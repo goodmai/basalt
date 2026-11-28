@@ -98,6 +98,19 @@ enum Reducer {
         return open.values.sorted { $0.seq < $1.seq }
     }
 
+    static func busyCI(_ events: [Event], at now: Date) -> [Event] {
+        var busy: [String: Event] = [:]
+        for event in events {
+            let key = event.ref ?? event.from
+            if event.type == "ci.busy" { busy[key] = event }
+            if event.type == "ci.idle" || event.type == "pr.merged" { busy[key] = nil }
+            if event.type == "ci.idle", event.ref == nil { busy = busy.filter { $0.value.from != event.from } }
+        }
+        return busy.values
+            .filter { (stamp.date(from: $0.ts) ?? .distantPast).addingTimeInterval(40 * 60) > now }
+            .sorted { $0.seq < $1.seq }
+    }
+
     static func lastSeen(_ events: [Event]) -> [String: Event] {
         events.reduce(into: [:]) { $0[$1.from] = $1 }
     }
@@ -211,6 +224,8 @@ func status(_ bus: Bus, now: Date = Date()) -> String {
     } else {
         lines.append("GPU: free")
     }
+    let ci = Reducer.busyCI(events, at: now)
+    lines.append(ci.isEmpty ? "CI: idle" : "CI: busy — " + ci.map { "\($0.ref ?? "?") by \($0.from) since \($0.ts)" }.joined(separator: "; "))
     let reviews = Reducer.openReviews(events)
     lines.append(reviews.isEmpty ? "Reviews waiting: none" : "Reviews waiting:")
     lines += reviews.map { "  \($0.ref ?? "?") from \($0.from) to \($0.to), since \($0.ts)" }
@@ -253,6 +268,14 @@ func selfTest() throws {
     try bus.append(from: "agy", to: "claude", type: "review.verdict", text: "LGTM", ref: "#1", now: start)
     try check(Reducer.openReviews(bus.events()).isEmpty, "a verdict closes the request")
     try check((try? bus.append(from: "claude", to: "agy", type: "nonsense", text: "")) == nil, "an unknown type is refused")
+    try bus.append(from: "claude", to: "all", type: "ci.busy", text: "pushed", ref: "PR#9", now: start)
+    try bus.append(from: "agy", to: "all", type: "ci.busy", text: "pushed", ref: "PR#8", now: start)
+    try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(60)).compactMap(\.ref) == ["PR#9", "PR#8"], "two pushes keep CI busy")
+    try bus.append(from: "claude", to: "all", type: "pr.merged", text: "merged", ref: "PR#9", now: start)
+    try bus.append(from: "agy", to: "all", type: "ci.idle", text: "done", ref: "PR#8", now: start)
+    try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(60)).isEmpty, "a merge or an idle event with the same ref frees CI")
+    try bus.append(from: "agy", to: "all", type: "ci.busy", text: "pushed", ref: "PR#7", now: start)
+    try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(41 * 60)).isEmpty, "a busy mark expires after 40 minutes")
     try check((try? refuseUnknownOptions(["tts", "--ttl", "900"])) == nil, "an unknown option is refused")
     try check((try? refuseUnknownOptions(["a -- b", "--", "x"])) != nil, "text with dashes passes")
     try check((try? Names.agent("Bad Name")) == nil && (try? Names.agent("all")) == nil, "bad agent names are refused")
@@ -260,7 +283,7 @@ func selfTest() throws {
     try check(try bus.wait("agy", timeout: 0).isEmpty, "wait with nothing new times out")
     try bus.append(from: "glm", to: "agy", type: "msg", text: "wake", now: start)
     try check(try bus.wait("agy", timeout: 5).map(\.text) == ["wake"], "wait returns an event that is already there")
-    print("self-test passed: 19 checks")
+    print("self-test passed: 22 checks")
 }
 
 func run(_ arguments: [String]) throws -> Int32 {
@@ -318,6 +341,11 @@ func run(_ arguments: [String]) throws -> Int32 {
             throw Failure(message: "GPU was taken first by \(after.holder ?? "?") (\(after.what))", code: 2)
         }
         print("GPU claimed by \(me) for \(minutes) min")
+        let ci = Reducer.busyCI(bus.events(), at: Date())
+        if !ci.isEmpty {
+            let runs = ci.map { "\($0.ref ?? "?") by \($0.from)" }.joined(separator: ", ")
+            FileHandle.standardError.write(Data("warning: CI is running on this Mac (\(runs)); speed numbers measured now do not count\n".utf8))
+        }
     case "agents":
         print(Array(Set(Names.known + Reducer.lastSeen(bus.events()).keys)).sorted().joined(separator: "\n"))
     default:
