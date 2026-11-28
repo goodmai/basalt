@@ -4,6 +4,7 @@ public enum ServingComputeRegime: String, Sendable, Codable, Equatable, CaseIter
     case memoryBound = "memory_bound"
     case computeBound = "compute_bound"
     case idle = "idle"
+    case unknown = "unknown"
 }
 
 public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
@@ -135,7 +136,7 @@ public enum AppleSiliconBandwidthTable: Sendable {
     public static func utilization(achievedGBps: Double, peakGBps: Double) -> Double {
         guard achievedGBps.isFinite, achievedGBps > 0, peakGBps.isFinite, peakGBps > 0 else { return 0 }
         let ratio = achievedGBps / peakGBps
-        return ratio.isFinite ? ratio : 0
+        return ratio.isFinite && ratio <= 1.0 ? ratio : 0
     }
 
     public static func classifyRegime(
@@ -150,7 +151,9 @@ public enum AppleSiliconBandwidthTable: Sendable {
         let decode = sanitizePositive(decodeTokPerSec)
         guard max(achieved, max(prefill, decode)) > 0 else { return .idle }
         if peak > 0, achieved > 0 {
-            return (achieved / peak) >= memoryBoundUtilizationThreshold ? .memoryBound : .computeBound
+            let ratio = achieved / peak
+            if ratio > 1.0 { return .unknown }
+            return ratio >= memoryBoundUtilizationThreshold ? .memoryBound : .computeBound
         }
         return max(decode, achieved) > 0 ? .memoryBound : .computeBound
     }

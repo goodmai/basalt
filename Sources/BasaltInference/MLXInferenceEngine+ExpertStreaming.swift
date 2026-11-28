@@ -10,13 +10,20 @@ extension MLXInferenceEngine {
         }
     }
 
+    public var activeWeightBytes: UInt64 { loadedActiveWeightBytes }
+
     public var expertTelemetry: ExpertTelemetry? {
         get async {
             guard let container else { return nil }
             return await container.performEvaluating(nonSendable: ()) { context, _ in
-                ExpertStreamingLoader.store(in: context.model).map {
-                    ExpertTelemetry(cache: $0.stats, capacityBytes: $0.capacity.rawValue, layers: $0.routing.layers(expertCounts: $0.expertCountsByLayer))
+                if let store = ExpertStreamingLoader.store(in: context.model) {
+                    return ExpertTelemetry(
+                        cache: store.stats,
+                        capacityBytes: store.capacity.rawValue,
+                        layers: store.routing.layers(expertCounts: store.expertCountsByLayer)
+                    )
                 }
+                return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()
             }
         }
     }

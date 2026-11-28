@@ -29,10 +29,15 @@ public struct MoELoadBalanceMetrics: Sendable, Codable, Equatable {
 }
 
 public enum MoELoadBalanceMath: Sendable {
+    public static func defaultMinDispatches(expertCount: Int) -> Int {
+        max(expertCount * 2, 16)
+    }
+
     public static func evaluate(
         counts: [Int],
         collapseEntropyThreshold: Double = 0.5,
-        collapseDeadFractionThreshold: Double = 0.25
+        collapseDeadFractionThreshold: Double = 0.25,
+        minDispatchesForCollapse: Int? = nil
     ) -> MoELoadBalanceMetrics {
         let clamped = counts.map { max(0, $0) }
         let expertCount = clamped.count
@@ -61,10 +66,12 @@ public enum MoELoadBalanceMath: Sendable {
         metrics.cvSquared = squaredCoefficientOfVariation(clamped, mean: mean)
         metrics.gini = giniCoefficient(clamped, total: totalDouble)
         metrics.maxToMeanRatio = finiteNonNegative(Double(maxCount) / mean)
+        let minSamples = max(1, minDispatchesForCollapse ?? defaultMinDispatches(expertCount: expertCount))
         metrics.collapseAlert = isCollapseAlert(
             metrics,
             entropyThreshold: collapseEntropyThreshold,
-            deadFractionThreshold: collapseDeadFractionThreshold
+            deadFractionThreshold: collapseDeadFractionThreshold,
+            minDispatches: minSamples
         )
         return metrics
     }
@@ -73,13 +80,15 @@ public enum MoELoadBalanceMath: Sendable {
         dispatchMap: [Int: Int],
         expertCount: Int,
         collapseEntropyThreshold: Double = 0.5,
-        collapseDeadFractionThreshold: Double = 0.25
+        collapseDeadFractionThreshold: Double = 0.25,
+        minDispatchesForCollapse: Int? = nil
     ) -> MoELoadBalanceMetrics {
         guard expertCount > 0 else {
             return evaluate(
                 counts: [],
                 collapseEntropyThreshold: collapseEntropyThreshold,
-                collapseDeadFractionThreshold: collapseDeadFractionThreshold
+                collapseDeadFractionThreshold: collapseDeadFractionThreshold,
+                minDispatchesForCollapse: minDispatchesForCollapse
             )
         }
         var dense = [Int](repeating: 0, count: expertCount)
@@ -89,7 +98,8 @@ public enum MoELoadBalanceMath: Sendable {
         return evaluate(
             counts: dense,
             collapseEntropyThreshold: collapseEntropyThreshold,
-            collapseDeadFractionThreshold: collapseDeadFractionThreshold
+            collapseDeadFractionThreshold: collapseDeadFractionThreshold,
+            minDispatchesForCollapse: minDispatchesForCollapse
         )
     }
 
@@ -126,9 +136,10 @@ public enum MoELoadBalanceMath: Sendable {
     private static func isCollapseAlert(
         _ metrics: MoELoadBalanceMetrics,
         entropyThreshold: Double,
-        deadFractionThreshold: Double
+        deadFractionThreshold: Double,
+        minDispatches: Int
     ) -> Bool {
-        guard metrics.totalDispatches > 0, metrics.expertCount > 1 else { return false }
+        guard metrics.totalDispatches >= minDispatches, metrics.expertCount > 1 else { return false }
         return metrics.normalizedRouterEntropy < entropyThreshold
             || metrics.deadExpertFraction >= deadFractionThreshold
             || metrics.maxToMeanRatio >= Double(metrics.expertCount) * 0.5

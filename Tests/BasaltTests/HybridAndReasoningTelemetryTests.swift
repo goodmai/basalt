@@ -121,7 +121,8 @@ struct HybridAndReasoningTelemetryTests {
 
         let snap = reducer.snapshot()
         #expect(snap.sampleCount == 2 && snap.totalThinkingTokens == 300 && snap.totalAnswerTokens == 100)
-        #expect(Swift.abs(snap.thinkingToAnswerRatio - 3.0) < 1e-12)
+        let ratio = try #require(snap.thinkingToAnswerRatio)
+        #expect(Swift.abs(ratio - 3.0) < 1e-12)
         #expect(Swift.abs(snap.meanNGramLoopRate - 0.375) < 1e-12)
         #expect(Swift.abs(snap.budgetTruncationRate - 0.5) < 1e-12)
         let meanDrop = try #require(snap.meanPostThinkEntropyDrop)
@@ -141,6 +142,13 @@ struct HybridAndReasoningTelemetryTests {
 
         reducer.reset()
         #expect(reducer.isEmpty && reducer.snapshot() == ReasoningTelemetrySnapshot())
+
+        var zeroAnswerReducer = ThinkingTelemetryReducer(windowCapacity: 2, nGramOrder: 4)
+        zeroAnswerReducer.record(ReasoningTurnRecord(thinkingTokens: 64, answerTokens: 0, hitTokenBudgetBeforeClose: true))
+        let zeroAnswerSnap = zeroAnswerReducer.snapshot()
+        #expect(zeroAnswerSnap.thinkingToAnswerRatio == nil)
+        let renderedZeroAnswer = TelemetryExport.renderReasoningTelemetry(zeroAnswerSnap)
+        #expect(!renderedZeroAnswer.contains("reasoning_thinking_to_answer_ratio"))
     }
 
     @Test("OpenMetrics rendering and Codable round-trip preserve recurrent state health and reasoning telemetry")

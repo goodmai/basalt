@@ -15,6 +15,7 @@ public protocol InferenceEngine: AudioTranscriber {
     var evictsKVInFullPrecision: Bool { get async }
     var hybridAnchorUsage: (count: Int, bytes: Int64)? { get async }
     var expertTelemetry: ExpertTelemetry? { get async }
+    var activeWeightBytes: UInt64 { get async }
     var activeDeltas: [OverlayInfo] { get async }
     func promptTokenCount(for request: GenerationRequest) async -> Int?
     func persistPromptCache(within deadline: Duration) async
@@ -41,6 +42,7 @@ extension InferenceEngine {
     public var evictsKVInFullPrecision: Bool { get async { false } }
     public var hybridAnchorUsage: (count: Int, bytes: Int64)? { get async { nil } }
     public var expertTelemetry: ExpertTelemetry? { get async { nil } }
+    public var activeWeightBytes: UInt64 { get async { 0 } }
     public var activeDeltas: [OverlayInfo] { get async { [] } }
     public func promptTokenCount(for request: GenerationRequest) async -> Int? { nil }
     public func persistPromptCache(within deadline: Duration) async {}

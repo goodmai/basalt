@@ -32,6 +32,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     var kvSharedRow = false
 
     @Flag(
+        name: .customLong("expert-routing-telemetry"),
+        help: "Record per-layer MoE routing telemetry on resident models (~1.9% decode overhead on Gemma-4-26B-A4B; off by default)"
+    )
+    var expertRoutingTelemetry = false
+
+    @Flag(
         name: [.customLong("speech-analyzer"), .customLong("experimental-speech-analyzer")],
         help: "Serve /v1/audio/transcriptions, the basalt_transcribe MCP tool and audio in /v1/pipeline through macOS SpeechAnalyzer on the Neural Engine when the loaded model has no audio encoder (and, for /v1/pipeline, no --pipeline-audio-model is set). The first request for a language may install its system speech assets (#222, #226, #230); --experimental-speech-analyzer is kept as an alias"
     )

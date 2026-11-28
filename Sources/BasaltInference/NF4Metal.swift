@@ -106,6 +106,12 @@ public enum NF4Metal {
             if Device.defaultDevice() == .gpu, !training, rows <= maxKernelRows, groupSizes.contains(groupSize),
                dtypes.contains(x.dtype), codes.dtype == .uint32, dtypes.contains(scales.dtype),
                codes.ndim == 2, scales.ndim == 2, scales.dim(0) == outputs {
+                if rows > 8 {
+                    let x2d = x.reshaped(rows, inputs)
+                    let head = matmul(x2d[0 ..< 8], codes: codes, scales: scales, groupSize: groupSize, training: false)
+                    let tail = matmul(x2d[8 ..< rows], codes: codes, scales: scales, groupSize: groupSize, training: false)
+                    return concatenated([head, tail], axis: 0).reshaped(leading + [outputs])
+                }
                 let r = rowsPerSimd(for: rows)
                 let rowGroups = (outputs + r - 1) / r
                 let tgRows = min(max(1, rowGroups), 2)

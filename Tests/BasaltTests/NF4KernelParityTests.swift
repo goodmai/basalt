@@ -63,4 +63,14 @@ struct NF4KernelParityTests {
             #expect(error < Self.tolerance, "gather K \(inputs): \(error)")
         }
     }
+
+    @Test("NF4Metal.matmul tiled M > 8 (9...16) matches dequantized reference (#889)", arguments: Array(9 ... 16))
+    func tiledHighRowCounts(rows: Int) {
+        withRandomState(MLXRandom.RandomState(seed: UInt64(889 + rows))) {
+            let (codes, scales) = NF4Metal.quantized(MLXRandom.normal([256, 256]) * 0.05, groupSize: 32)
+            let x = MLXRandom.normal([rows, 256]).asType(.bfloat16)
+            let error = Self.matmulError(x: x, codes: codes, scales: scales, groupSize: 32)
+            #expect(error < Self.tolerance, "tiled M \(rows): \(error)")
+        }
+    }
 }

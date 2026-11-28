@@ -158,6 +158,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var gpuActiveBytes: Int64 = 0
     public private(set) var gpuPeakBytes: Int64 = 0
     public var modelRAMMB = 0
+    public var activeModelWeightBytes: UInt64 = 0
     public private(set) var draftTokens = 0
     public private(set) var acceptedDraftTokens = 0
     public var model = ""
@@ -339,9 +340,9 @@ extension TelemetryCore {
         let decodeSeconds = elapsedDecode > 0
             ? elapsedDecode
             : (response.tokensPerSecond > 0 ? Double(response.completionTokens) / response.tokensPerSecond : 0)
-        let activeWeightBytes: UInt64 = modelRAMMB > 0
-            ? UInt64(modelRAMMB) * 1_048_576
-            : UInt64(max(0, response.memory.activeBytes))
+        let activeWeightBytes: UInt64 = activeModelWeightBytes > 0
+            ? activeModelWeightBytes
+            : (modelRAMMB > 0 ? UInt64(modelRAMMB) * 1_048_576 : UInt64(max(0, response.memory.activeBytes)))
         return ServingSLORecord(
             queueWaitSeconds: queueWaitSeconds,
             ttftSeconds: response.timeToFirstToken,

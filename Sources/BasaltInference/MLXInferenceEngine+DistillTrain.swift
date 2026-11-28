@@ -160,7 +160,9 @@ extension MLXInferenceEngine {
         let telemetry = sample
             ? TrainingStabilityMonitor.computeStepTelemetry(
                 step: index, before: before, after: model.trainableParameters(),
-                gradients: gradients, logits: values.count > 1 ? values[1] : nil, topK: monitor.topK)
+                gradients: gradients,
+                logitObservation: values.count > 1 ? .init(logits: values[1], mask: mask) : nil,
+                topK: monitor.topK)
             : nil
         return (values[0].item(Float.self), telemetry)
     }

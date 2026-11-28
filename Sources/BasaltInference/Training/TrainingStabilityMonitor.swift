@@ -59,6 +59,16 @@ package struct TrainingStabilityMonitor: Sendable, Equatable {
         return snapshot
     }
 
+    package struct LogitObservation {
+        package let logits: MLXArray
+        package let mask: MLXArray?
+
+        package init(logits: MLXArray, mask: MLXArray? = nil) {
+            self.logits = logits
+            self.mask = mask
+        }
+    }
+
     package static func computeStepTelemetry(
         step: Int,
         before: [String: MLXArray],
@@ -67,9 +77,27 @@ package struct TrainingStabilityMonitor: Sendable, Equatable {
         logits: MLXArray? = nil,
         topK: Int = defaultTopK
     ) -> TrainingStepTelemetry {
+        computeStepTelemetry(
+            step: step,
+            before: before,
+            after: after,
+            gradients: gradients,
+            logitObservation: logits.map { LogitObservation(logits: $0) },
+            topK: topK
+        )
+    }
+
+    package static func computeStepTelemetry(
+        step: Int,
+        before: [String: MLXArray],
+        after: ModuleParameters,
+        gradients: ModuleParameters? = nil,
+        logitObservation: LogitObservation?,
+        topK: Int = defaultTopK
+    ) -> TrainingStepTelemetry {
         let lazyLayers = buildLayerNorms(before: before, after: after)
         let lazyGradSq = buildGradNormSquared(gradients)
-        let lazyLogits = logits.flatMap(lazyLogitStats)
+        let lazyLogits = logitObservation.flatMap { lazyLogitStats($0.logits, mask: $0.mask) }
         var pending: [MLXArray] = []
         if let lazyLayers {
             pending.append(lazyLayers.deltaSqSums)
@@ -85,7 +113,7 @@ package struct TrainingStabilityMonitor: Sendable, Equatable {
         if !pending.isEmpty { eval(pending) }
         let layerRatios = lazyLayers.map(materializeLayerRatios) ?? []
         let gradNorm = lazyGradSq.map { Double($0.item(Float.self)).squareRoot() } ?? 0.0
-        let logitStats = resolveLogitStats(lazyLogits, hadInput: logits != nil)
+        let logitStats = resolveLogitStats(lazyLogits, hadInput: logitObservation != nil)
         return TrainingStepTelemetry.from(
             step: step,
             gradNorm: gradNorm,
@@ -95,8 +123,8 @@ package struct TrainingStabilityMonitor: Sendable, Equatable {
         )
     }
 
-    package static func computeLogitZLossStats(_ logits: MLXArray) -> LogitZLossStats {
-        guard let lazy = lazyLogitStats(logits) else {
+    package static func computeLogitZLossStats(_ logits: MLXArray, mask: MLXArray? = nil) -> LogitZLossStats {
+        guard let lazy = lazyLogitStats(logits, mask: mask) else {
             return LogitZLossStats(zLoss: 0.0, maxLogit: 0.0)
         }
         eval(lazy.zLoss, lazy.maxLogit)
@@ -106,11 +134,23 @@ package struct TrainingStabilityMonitor: Sendable, Equatable {
         )
     }
 
-    package static func lazyLogitStats(_ logits: MLXArray) -> (zLoss: MLXArray, maxLogit: MLXArray)? {
+    package static func lazyLogitStats(_ logits: MLXArray, mask: MLXArray? = nil) -> (zLoss: MLXArray, maxLogit: MLXArray)? {
         guard isMeasurable(logits) else { return nil }
         let f32 = stopGradient(logits).asType(.float32)
         let lse = f32.ndim > 0 ? MLX.logSumExp(f32, axis: -1) : f32
-        return (lse.square().mean(), f32.max())
+        guard let mask, f32.ndim >= 2, mask.shape == Array(f32.shape.dropLast()) else {
+            return (lse.square().mean(), f32.max())
+        }
+        let active = stopGradient(mask).asType(.float32) .> MLXArray(Float(0))
+        let activeFloat = active.asType(.float32)
+        let activeCount = activeFloat.sum()
+        let zero = MLXArray(Float(0), dtype: .float32)
+        let zLoss = MLX.where(activeCount .> zero, (lse.square() * activeFloat).sum() / MLX.maximum(activeCount, MLXArray(Float(1))), zero)
+        let rowMax = f32.max(axis: -1)
+        let negInf = MLXArray(-Float.greatestFiniteMagnitude, dtype: .float32)
+        let maskedMax = MLX.where(active, rowMax, negInf).max()
+        let maxLogit = MLX.where(activeCount .> zero, maskedMax, zero)
+        return (zLoss, maxLogit)
     }
 
     package static func grpoClippedTokenCount(
@@ -211,24 +251,40 @@ extension TrainingStabilityMonitor {
     private static func materializeLayerRatios(_ lazy: LazyLayerNorms) -> [LayerUpdateRatio] {
         let deltaSq = lazy.deltaSqSums.asArray(Float.self)
         let weightSq = lazy.weightSqSums.asArray(Float.self)
+        var weightNormByName: [String: Double] = [:]
+        weightNormByName.reserveCapacity(lazy.names.count)
+        for index in lazy.names.indices {
+            weightNormByName[lazy.names[index]] = Double(weightSq[index]).squareRoot()
+        }
         var ratios: [LayerUpdateRatio] = []
         ratios.reserveCapacity(lazy.names.count)
         for index in lazy.names.indices {
+            let name = lazy.names[index]
             let dSq = Double(deltaSq[index])
-            let wSq = Double(weightSq[index])
             let updateNorm = dSq.squareRoot()
-            let weightNorm = wSq.squareRoot()
-            guard weightNorm > 1e-8 else { continue }
-            let ratio = updateNorm / (weightNorm + TrainingStabilityMath.defaultEps)
+            let rawNorm = weightNormByName[name] ?? 0.0
+            let effectiveNorm = max(rawNorm, siblingLoraANorm(for: name, in: weightNormByName) ?? 0.0)
+            guard effectiveNorm > 1e-8 else { continue }
+            let ratio = updateNorm / (effectiveNorm + TrainingStabilityMath.defaultEps)
             let stepRMS = (dSq / Double(max(1, lazy.counts[index]))).squareRoot()
             ratios.append(LayerUpdateRatio(
-                layerName: lazy.names[index],
+                layerName: name,
                 updateNorm: updateNorm,
-                weightNorm: weightNorm,
+                weightNorm: effectiveNorm,
                 ratio: ratio,
                 stepRMS: stepRMS
             ))
         }
         return ratios
+    }
+
+    private static func siblingLoraANorm(for name: String, in norms: [String: Double]) -> Double? {
+        if name.hasSuffix(".lora_b") {
+            return norms[String(name.dropLast(7)) + ".lora_a"]
+        }
+        if name.hasSuffix(".loraB") {
+            return norms[String(name.dropLast(6)) + ".loraA"]
+        }
+        return nil
     }
 }

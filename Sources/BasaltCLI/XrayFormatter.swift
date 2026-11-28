@@ -29,7 +29,7 @@ enum XrayFormatter {
         lines.append("Model X-Ray Inspect")
         lines.append("  architecture : \(anatomy.architecture) (\(anatomy.modelType))")
         lines.append("  layers       : \(anatomy.layers.count)  hidden=\(anatomy.hiddenSize)  vocab=\(anatomy.vocabulary)")
-        lines.append(String(format: "  parameters   : %d (%.1f MB)  quant=%@", anatomy.parameterCount, sizeMB, anatomy.quantization ?? "dense"))
+        lines.append("  parameters   : \(anatomy.parameterCount) (\(String(format: "%.1f", sizeMB)) MB)  quant=\(anatomy.quantization ?? "dense")")
         let kinds = Dictionary(grouping: anatomy.layers, by: \.kind).mapValues(\.count)
         let kindSummary = kinds.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
         if !kindSummary.isEmpty { lines.append("  layer kinds  : \(kindSummary)") }

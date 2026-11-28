@@ -44,6 +44,8 @@ public actor MLXInferenceEngine: InferenceEngine {
     var promptCacheDisk: PromptCacheDiskStore?
     let telemetry: TelemetryTracker?
     var batchDecoder: BatchedDecoder?
+    var recurrentBaselineNorms: [Int: Double] = [:]
+    var loadedActiveWeightBytes: UInt64 = 0
 
     public init(
         _ configuration: EngineConfiguration = .standard,
@@ -213,6 +215,8 @@ extension MLXInferenceEngine {
         await persistPromptCache(within: Self.modelSwitchPersistDeadline)
         state = .reduce(state, .unloaded)
         batchDecoder = nil
+        recurrentBaselineNorms.removeAll()
+        loadedActiveWeightBytes = 0
         dropPromptCaches()
         cacheBlend = nil
         await releaseWiredMemory()
@@ -233,7 +237,14 @@ extension MLXInferenceEngine {
         leases[lease] = nil
         let launch = launches.removeValue(forKey: lease)
         guard epoch == modelEpoch, lease > modelFacts.cacheFence, faults.point != .keep, let launch else { return }
-        let stateHealth = telemetry != nil ? (launch.stateLayers ?? launch.cache?.layers).map { RecurrentStateInspector.inspect($0) } : nil
+        let stateHealth = telemetry != nil ? (launch.stateLayers ?? launch.cache?.layers).map {
+            RecurrentStateInspector.inspect($0, baselineNorms: recurrentBaselineNorms)
+        } : nil
+        if let stateHealth {
+            for layer in stateHealth.layers where layer.frobeniusNorm > 0 && recurrentBaselineNorms[layer.layerIndex] == nil {
+                recurrentBaselineNorms[layer.layerIndex] = layer.frobeniusNorm
+            }
+        }
         if let namespace {
             let (tokens, anchors) = (Array(prompt.prefix(launch.exactTokens.rawValue)), launch.anchors)
             for anchor in anchors {

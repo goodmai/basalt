@@ -91,7 +91,7 @@ struct XrayController: Sendable {
 
     @Sendable
     func frontierTelemetry(request: Request, context: BasicRequestContext) async throws -> Response {
-        let snapshot = await orchestrator.telemetry.snapshot()
+        let snapshot = await orchestrator.telemetrySnapshot()
         let payload = FrontierTelemetryResponse(
             loaded: await orchestrator.isLoaded,
             modelId: await orchestrator.currentModelId,

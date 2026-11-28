@@ -116,7 +116,7 @@ public struct ReasoningTurnRecord: Sendable, Equatable {
 
 public struct ReasoningTelemetrySnapshot: Sendable, Codable, Equatable {
     public var sampleCount: Int
-    public var thinkingToAnswerRatio: Double
+    public var thinkingToAnswerRatio: Double?
     public var meanNGramLoopRate: Double
     public var budgetTruncationRate: Double
     public var meanPostThinkEntropyDrop: Double?
@@ -143,10 +143,11 @@ public struct ReasoningTelemetrySnapshot: Sendable, Codable, Equatable {
         self.meanPostThinkEntropyDrop = meanPostThinkEntropyDrop.flatMap { $0.isFinite ? $0 : nil }
     }
 
-    public static func thinkingRatio(thinkingTokens: Int, answerTokens: Int) -> Double {
+    public static func thinkingRatio(thinkingTokens: Int, answerTokens: Int) -> Double? {
         let thinking = max(0, thinkingTokens)
         guard thinking > 0 else { return 0 }
-        return Double(thinking) / Double(max(1, answerTokens))
+        guard answerTokens > 0 else { return nil }
+        return Double(thinking) / Double(answerTokens)
     }
 
     enum CodingKeys: String, CodingKey {
