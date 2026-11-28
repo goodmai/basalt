@@ -195,14 +195,8 @@ extension MLXInferenceEngine {
             let rope = ropeSourceWithStatus(directory, modelType: modelType, modelPath: modelPath)
             let source = rope.url
             let loaded = try await loadContainer(from: source)
-            let smallM = configuration.smallMKernel
-            let q3 = configuration.q3Kernel
-            try await loaded.perform {
-                try PrismHadamard.prepareLoaded($0.model)
-                MACaQSwitchLinear.runInScaleDType($0.model)
-                SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: smallM)
-                ThreeBitQMV.installIfEnabled(in: $0.model, enabled: q3)
-            }
+            let modelConfig = ModelCache.config(at: directory)
+            let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig)
             try await probe(loaded, directory: directory, modelPath: modelPath)
             let drafts = configuration.mtp ? await loadMTPDrafter(for: loaded, directory: source, modelPath: modelPath) : false
             let capabilities = ModelCapabilities.of(modelType: modelType)
@@ -213,10 +207,12 @@ extension MLXInferenceEngine {
                 controlTokens: ControlTokenGuard(modelDirectory: directory),
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 description: modelPath, hasMTPDrafter: drafts, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
-                imageToken: Self.imageToken(in: ModelCache.config(at: directory)),
+                imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
+            recurrentBaselineNorms.removeAll()
+            loadedActiveWeightBytes = computedActiveBytes
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, epoch: epoch)
             logger.info("Sampling defaults from generation_config.json: \(samplingDefaults)")
@@ -226,6 +222,24 @@ extension MLXInferenceEngine {
             let failure = await Self.loadFailure(error, modelPath: modelPath)
             record(.loadFailed(epoch, failure))
             throw failure
+        }
+    }
+
+    private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?) async throws -> UInt64 {
+        let smallM = configuration.smallMKernel
+        let q3 = configuration.q3Kernel
+        let installExpertTap = configuration.expertRoutingTelemetry && telemetry != nil
+        let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
+        return try await loaded.perform {
+            try PrismHadamard.prepareLoaded($0.model)
+            MACaQSwitchLinear.runInScaleDType($0.model)
+            SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: smallM)
+            ThreeBitQMV.installIfEnabled(in: $0.model, enabled: q3)
+            let activeBytes = ActiveWeightEstimator.activeBytes(model: $0.model, expertsPerToken: expertsPerToken)
+            if installExpertTap {
+                ResidentExpertRoutingTap.installIfNeeded(in: $0.model)
+            }
+            return activeBytes
         }
     }
 

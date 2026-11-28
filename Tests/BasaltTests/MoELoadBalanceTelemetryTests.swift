@@ -117,6 +117,16 @@ struct MoELoadBalanceTelemetryTests {
         #expect(skewOnly.deadExpertCount == 0)
         #expect(abs(skewOnly.maxToMeanRatio - 2.0) < 1e-12)
         #expect(skewOnly.collapseAlert == true)
+
+        var sparseCounts = [Int](repeating: 0, count: 128)
+        for index in 0 ..< 16 { sparseCounts[index] = 1 }
+        let underSampled = MoELoadBalanceMath.evaluate(counts: sparseCounts)
+        #expect(underSampled.deadExpertFraction > 0.25)
+        #expect(underSampled.collapseAlert == false)
+
+        var collapsedLarge = [Int](repeating: 0, count: 128)
+        collapsedLarge[0] = 300
+        #expect(MoELoadBalanceMath.evaluate(counts: collapsedLarge).collapseAlert == true)
     }
 }
 

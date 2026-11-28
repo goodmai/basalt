@@ -71,8 +71,9 @@ extension MLXInferenceEngine {
         guard let text, !text.isEmpty else {
             throw .invalidRequestStructure(details: "causal_sweep requires \(label)Token or \(label)TokenID")
         }
-        if let direct = tokenizer.convertTokenToId(text) { return direct }
         let ids = tokenizer.encode(text: text, addSpecialTokens: false)
+        if ids.count == 1, let only = ids.first { return only }
+        if let direct = tokenizer.convertTokenToId(text), direct != tokenizer.unknownTokenId { return direct }
         guard ids.count == 1, let only = ids.first else {
             throw .invalidRequestStructure(details: "causal_sweep: \(label)Token '\(text)' encoded to \(ids.count) tokens; pass \(label)TokenID instead")
         }
@@ -215,10 +216,10 @@ private extension CausalSweepExecutor {
         let modules: [(path: String, name: String?, module: Module)] = model.namedModules().map {
             (path: $0.0, name: $0.0.split(separator: ".").last.map(String.init), module: $0.1)
         }.sorted { $0.path.split(separator: ".").count < $1.path.split(separator: ".").count }
-        guard let embedding = ["embed_tokens", "embeddings"].lazy.compactMap({ name in
+        guard let embedding = ["embed_tokens", "embeddings", "word_embeddings"].lazy.compactMap({ name in
             modules.first { $0.name == name && $0.module is Embedding }
         }).first, let table = embedding.module as? Embedding else {
-            throw .invalidRequestStructure(details: "causal_sweep: model exposes no embed_tokens or embeddings module")
+            throw .invalidRequestStructure(details: "causal_sweep: model exposes no embed_tokens, embeddings, or word_embeddings module")
         }
         let parent = embedding.path.split(separator: ".").dropLast().map { $0 + "." }.joined()
         let norm = ["norm", "norm_f", "embedding_norm", "final_norm"].lazy.compactMap { name in

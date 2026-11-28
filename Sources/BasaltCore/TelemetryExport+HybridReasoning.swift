@@ -44,12 +44,14 @@ extension TelemetryExport {
     }
 
     static func appendReasoningTelemetry(_ reasoning: ReasoningTelemetrySnapshot, into lines: inout [String]) {
-        appendGauge(
-            "reasoning_thinking_to_answer_ratio",
-            "Ratio of thinking tokens to answer tokens across recent reasoning turns.",
-            [("", reasoning.thinkingToAnswerRatio)],
-            into: &lines
-        )
+        if let ratio = reasoning.thinkingToAnswerRatio {
+            appendGauge(
+                "reasoning_thinking_to_answer_ratio",
+                "Ratio of thinking tokens to answer tokens across recent reasoning turns.",
+                [("", ratio)],
+                into: &lines
+            )
+        }
         appendGauge(
             "reasoning_ngram_loop_rate",
             "Mean repeated n-gram fraction inside thinking traces.",

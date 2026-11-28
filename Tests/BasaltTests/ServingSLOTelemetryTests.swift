@@ -117,6 +117,7 @@ struct ServingSLOTelemetryTests {
         #expect(AppleSiliconBandwidthTable.achievedBandwidthGBps(activeWeightBytes: 4_000_000_000, decodeTokensPerSecond: .nan) == 0)
         #expect(AppleSiliconBandwidthTable.utilization(achievedGBps: 100, peakGBps: 0) == 0)
         #expect(AppleSiliconBandwidthTable.utilization(achievedGBps: -5, peakGBps: 200) == 0)
+        #expect(AppleSiliconBandwidthTable.utilization(achievedGBps: 1141.9, peakGBps: 273.0) == 0)
     }
 }
 
@@ -228,6 +229,7 @@ struct ServingSLOBandwidthAndExportTests {
         RegimeCase(achieved: 0.0, peak: 273.0, prefill: 1800.0, decode: 0.0, expected: .computeBound),
         RegimeCase(achieved: 150.0, peak: 0.0, prefill: 0.0, decode: 40.0, expected: .memoryBound),
         RegimeCase(achieved: 0.0, peak: 273.0, prefill: 0.0, decode: 40.0, expected: .memoryBound),
+        RegimeCase(achieved: 1141.9, peak: 273.0, prefill: 1200.0, decode: 75.0, expected: .unknown),
     ])
     func regimeClassification(_ item: RegimeCase) {
         let actual = AppleSiliconBandwidthTable.classifyRegime(

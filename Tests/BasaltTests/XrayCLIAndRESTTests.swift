@@ -2,6 +2,7 @@ import ArgumentParser
 import Foundation
 import Hummingbird
 import HummingbirdTesting
+import MLXLMCommon
 import Testing
 @testable import BasaltCLI
 @testable import BasaltCore
@@ -171,5 +172,83 @@ struct XrayCLIAndRESTTests {
                 #expect(health.layers.allSatisfy { $0.nonFiniteCount == 0 })
             }
         }
+    }
+
+    @Test("XrayFormatter.formatInspect formats 64-bit parameterCount above Int32.max without overflow")
+    func formatterLargeParameterCount() {
+        let anatomy = ModelAnatomy(
+            modelType: "gemma4_unified",
+            architecture: "Gemma4UnifiedForConditionalGeneration",
+            layers: [],
+            parameterCount: 11_959_730_224,
+            bytes: ByteCount(10_987_599_968)
+        )
+        let rendered = XrayFormatter.formatInspect(anatomy, tensors: [])
+        #expect(rendered.contains("11959730224"))
+        #expect(!rendered.contains("-925171664"))
+    }
+
+    @Test("GET /v1/telemetry/frontier matches /api/v1/stats experts on resident MoE and tap preserves parameter keys")
+    func frontierExpertsAndActiveWeightFraction() async throws {
+        let container = try TinyModel.container(.qwen3Moe)
+        let (totalBytes, activeBytes, keysBefore, keysAfter, bytesAfter) = await container.perform { context in
+            let before = context.model.parameters().flattened()
+            let total = before.reduce(UInt64(0)) { $0 + UInt64(max(0, $1.1.nbytes)) }
+            let active = ActiveWeightEstimator.activeBytes(model: context.model, expertsPerToken: 2)
+            ResidentExpertRoutingTap.installIfNeeded(in: context.model)
+            let after = context.model.parameters().flattened()
+            let totalAfter = after.reduce(UInt64(0)) { $0 + UInt64(max(0, $1.1.nbytes)) }
+            return (total, active, Set(before.map(\.0)), Set(after.map(\.0)), totalAfter)
+        }
+        #expect(activeBytes > 0 && activeBytes < totalBytes)
+        #expect(keysBefore == keysAfter)
+        #expect(bytesAfter == totalBytes)
+
+        let tracker = TelemetryTracker()
+        let engine = MLXInferenceEngine(.standard, telemetry: tracker)
+        await engine.attach(container)
+        let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: tracker)
+        _ = try await orchestrator.generate(request: GenerationRequest(prompt: "hello", maxTokens: 4, temperature: 0))
+        let server = RESTServer(orchestrator: orchestrator, config: try ServerConfig(modelPath: "tiny-qwen3-moe"))
+        let app = Application(router: server.makeRouter())
+
+        try await app.test(.router) { client in
+            var statsExperts: ExpertTelemetry?
+            try await client.execute(uri: "/api/v1/stats", method: .get) { res in
+                #expect(res.status == .ok)
+                let snap = try JSONDecoder().decode(ServerTelemetrySnapshot.self, from: Data(res.body.readableBytesView))
+                statsExperts = snap.experts
+            }
+            try await client.execute(uri: "/v1/telemetry/frontier", method: .get) { res in
+                #expect(res.status == .ok)
+                let payload = try JSONDecoder().decode(FrontierTelemetryResponse.self, from: Data(res.body.readableBytesView))
+                let frontierExperts = try #require(payload.experts)
+                #expect(frontierExperts == statsExperts)
+                #expect(!frontierExperts.layers.isEmpty)
+                #expect(frontierExperts.layers.allSatisfy { ($0.loadBalance?.totalDispatches ?? 0) > 0 })
+            }
+        }
+    }
+}
+
+@Suite("ResidentExpertRoutingTap CompiledTrace & UntracedModule safety (#859)")
+struct ResidentExpertTapTests {
+    @Test("ResidentExpertRoutingTap conforms to UntracedModule and survives CompiledTrace on TinyModel.qwen35Moe")
+    func residentTapSurvivesCompiledTraceOnQwen35Moe() async throws {
+        let container = try TinyModel.container(.qwen35Moe)
+        let isUntraced = await container.perform { context -> Bool in
+            ResidentExpertRoutingTap.installIfNeeded(in: context.model)
+            return context.model.namedModules().contains { $0.1 is TappedSwitchLinear && $0.1 is UntracedModule }
+        }
+        #expect(isUntraced)
+        let tracker = TelemetryTracker()
+        let engine = MLXInferenceEngine(.standard, telemetry: tracker)
+        await engine.attach(container)
+        let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: tracker)
+        _ = try await orchestrator.generate(request: GenerationRequest(prompt: "hello", maxTokens: 4, temperature: 0))
+        let snap = await orchestrator.telemetrySnapshot()
+        let experts = try #require(snap.experts)
+        #expect(!experts.layers.isEmpty)
+        #expect(experts.layers.allSatisfy { ($0.loadBalance?.totalDispatches ?? 0) > 0 })
     }
 }
