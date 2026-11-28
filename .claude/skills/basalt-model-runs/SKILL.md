@@ -28,6 +28,19 @@ Bash only starts one of these. Don't write `for model in …; do …; done | tai
 - A run that was killed or shared the GPU invalidates its numbers from that point; discard and rerun them.
 - Speed numbers (tok/s, TTFT) come from a release build (`swift test -c release --filter <Suite>`, `swift run -c release`; do not use `swift build --build-tests -c release`, which omits `-enable-testing` for `@testable import`); a debug build is fine for memory, PPL and passkey.
 
+## Every run records telemetry
+
+A run that prints only tok/s hides what went wrong and what could be faster. Every real-model run, by any agent, saves the engine's telemetry next to its log and reads it before the numbers are reported (owner's rule, 2026-11-28).
+
+- **Through the server** (the default for anything beyond a kernel microbenchmark): `basalt serve --rest --model <repo>`, send the requests, then save `GET /api/v1/stats` and `GET /v1/telemetry/frontier` as `<log>.stats.json` and `<log>.frontier.json`.
+- **`PerformanceBenchmark` has no telemetry output.** Use it for the speed table, and pair it with one served run of the same model for the snapshots.
+- **Check a headroom reading before acting on it.** A utilization well under 1 is an estimate; compare decode speed with `mlx_lm generate` on the same pack first (Hy-MT3-1.8B read 0.61 and was already at 96% of mlx-lm).
+- **Read at least:** the compute regime and bandwidth utilization, prompt-cache hits against prefilled tokens, expert load balance and cache hit rate on a MoE, recurrent-state health on a hybrid, the health counters (NaN, OOM, fallbacks), TTFT against decode, and swapouts.
+- **Act on it.** An anomaly (a utilization above 1, a prefix that was not reused, a collapsed expert, a fallback path taken, a counter that stays at zero when it should move) becomes an issue with the snapshot attached, or a fix in the same PR. A headroom finding (utilization well under 1, a cold cache, a slow first token) becomes a speed-up issue.
+- **In the PR:** one line per model on what the telemetry showed, next to the speed table. "Telemetry: nothing unusual" is a valid line; no line is not.
+
+Telemetry that costs speed stays off the measured path: flags such as `--expert-routing-telemetry` go into a second run, not into the one whose tok/s is reported.
+
 ## Which models
 
 Cover at least two families for any speed or quality claim, plus one model the feature must refuse. Every model table includes a Gemma 4 of at least 12B (`gemma-4-12B-it-qat-4bit` or `gemma-4-26B-A4B-it-qat-4bit`); when the feature excludes Gemma 4, run it anyway and show the refusal or fallback. Llama is not used, neither for runs nor as the tiny test fixture:
