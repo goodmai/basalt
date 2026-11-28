@@ -7,7 +7,7 @@ import MLXVLM
 public enum ModelFamilyAliases {
     public static let llmModelTypes: [String] = [
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
-        "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3",
+        "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "hy_v3",
         "mimo", "mimo_v2_flash", "mimo-v2-flash",
         "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2",
         "bitnet", "bitnet_b1_58", "bitnet-b1.58",
@@ -183,6 +183,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], bailingHybrid),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .quest, .grammarJumpForward])),
+            (["hy_v3"], attention),
             ([RWKV7Model.modelType, XLSTMModel.modelType], rwkv7),
             (Mamba3Model.supportedModelTypes, mamba3),
             (GatedDeltaNet2Model.supportedModelTypes, gdn2),
