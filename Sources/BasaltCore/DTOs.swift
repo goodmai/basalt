@@ -99,6 +99,7 @@ public struct GenerationRequest: Codable, Sendable {
     public var presencePenalty: Double?
     public var repetitionPenalty: Double?
     public var thinkingBudget: Int?
+    public private(set) var answerTokenLimit: Int? = nil
     public var responseFormat: ResponseFormat?
     public private(set) var sessionId: String? = nil
     public private(set) var budgetKey: String? = nil
@@ -255,7 +256,7 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(xtcThreshold, in: 0.0...1.0, "xtc_threshold must be in [0.0, 1.0]")
         try Self.require(xtcProbability, in: 0.0...1.0, "xtc_probability must be in [0.0, 1.0]")
         try Self.require(topLogprobs, in: 0...20, "top_logprobs must be in [0, 20]")
-        if thinkingBudget != nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {
+        if thinkingBudget != nil, answerTokenLimit == nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {
             throw .invalidRequestStructure(details:
                 "max_tokens \(maxT) cannot hold the thinking_budget transition (\(Self.thinkingTransitionHeadroom) tokens) and an answer reserve of min(512, max_tokens/4)")
         }
@@ -273,6 +274,25 @@ public struct GenerationRequest: Codable, Sendable {
         _ value: Value?, in range: ClosedRange<Value>, _ message: String
     ) throws(BasaltError) {
         if let value, !range.contains(value) { throw .invalidRequestStructure(details: message) }
+    }
+}
+
+extension GenerationRequest {
+    public static let defaultThinkingBudget = 8192
+
+    public func reservingThinking() -> GenerationRequest {
+        guard answerTokenLimit == nil, let answer = maxTokens, 1...Self.maximumTokens ~= answer,
+              !requestDisablesThinking, isServiceRequest != true else { return self }
+        var copy = self
+        copy.answerTokenLimit = answer
+        let budget = min(Self.maximumTokens, max(0, thinkingBudget ?? Self.defaultThinkingBudget))
+        copy.maxTokens = min(Self.maximumTokens, answer + budget + Self.thinkingTransitionHeadroom)
+        return copy
+    }
+
+    public var effectiveThinkingBudget: Int? {
+        guard let answer = answerTokenLimit, let total = maxTokens else { return thinkingBudget }
+        return min(thinkingBudget ?? Int.max, max(0, total - answer - Self.thinkingTransitionHeadroom))
     }
 }
 

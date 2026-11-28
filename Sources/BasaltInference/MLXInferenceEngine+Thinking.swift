@@ -100,11 +100,16 @@ extension MLXInferenceEngine {
         return QwenReasoningProtocol.qwen3.budgetTransition
     }
 
+    static func budgetClosing(_ request: GenerationRequest, profile: any ModelProfile) -> String? {
+        guard request.effectiveThinkingBudget != nil else { return nil }
+        return reasoningProtocol(for: profile).flatMap { budgetTransition(for: $0, profile: profile) }?.beforeEndDelimiter
+    }
+
     static func applyingThinkingBudget(
-        _ budget: Int, to components: GenerationComponents, parameters: GenerateParameters,
+        _ request: GenerationRequest, to components: GenerationComponents, parameters: GenerateParameters,
         reasoning: ReasoningConfig?, tokenizer: any MLXLMCommon.Tokenizer, profile: any ModelProfile
     ) throws(BasaltError) -> GenerationComponents {
-        guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else {
+        guard let budget = request.effectiveThinkingBudget, let reasoning = reasoning ?? reasoningProtocol(for: profile) else {
             return components
         }
         guard let transition = budgetTransition(for: reasoning, profile: profile) else {
@@ -112,23 +117,26 @@ extension MLXInferenceEngine {
                 "thinking_budget ignored: \(type(of: profile)) declares no budget transition for \(reasoning.endDelimiter)")
             return components
         }
-        let answerReserve = GenerationRequest.thinkingAnswerReserve(maxTokens: parameters.maxTokens ?? 0)
-        func applying(_ budget: Int) throws -> GenerationComponents {
+        let limit = parameters.maxTokens ?? 0
+        let answerReserve = request.answerTokenLimit.map { min($0, limit) } ?? GenerationRequest.thinkingAnswerReserve(maxTokens: limit)
+        func applying(_ budget: Int, _ reserve: Int) throws -> GenerationComponents {
             let budgeted = try components.applyingThinkingBudget(
                 ThinkingBudgetConfiguration(
-                    maximumTokenCount: budget, minimumAnswerTokenCount: answerReserve, transitionOverride: transition),
+                    maximumTokenCount: budget, minimumAnswerTokenCount: reserve, transitionOverride: transition),
                 reasoning: reasoning, tokenizer: tokenizer)
             try budgeted.validate(parameters: parameters)
             return budgeted
         }
         do {
             do {
-                return try applying(budget)
+                return try applying(budget, answerReserve)
             } catch ThinkingBudgetError.insufficientGenerationTokenLimit(let required, let actual)
-                where budget >= required - actual {
-                return try applying(budget - (required - actual))
+                where budget >= required - actual || request.answerTokenLimit != nil {
+                let cut = min(budget, required - actual)
+                return try applying(budget - cut, max(0, answerReserve - (required - actual - cut)))
             }
         } catch {
+            guard request.thinkingBudget != nil else { return components }
             throw .invalidRequestStructure(details: "thinking_budget: \(error.localizedDescription)")
         }
     }

@@ -16,6 +16,7 @@ actor MockInferenceEngine: InferenceEngine {
     var mockTPS = 42.0
     var artificialDelay: TimeInterval = 0.0
     var mockReasoning: String? = nil
+    var mockReasoningTurn: ReasoningTurnRecord?
     var mockToolCalls: [ToolCallOutput] = []
     var mockTextAfterToolCall: String? = nil
     var lastRequest: GenerationRequest?
@@ -121,7 +122,7 @@ actor MockInferenceEngine: InferenceEngine {
             timeToFirstToken: metadata.timeToFirstToken, memory: metadata.memory,
             finishReason: metadata.finishReason, toolCalls: calls.isEmpty ? nil : calls,
             reasoningTokens: metadata.reasoningTokens
-        ).withConfidence(metadata.confidence)
+        ).withConfidence(metadata.confidence).withReasoningTurn(metadata.reasoningTurn)
     }
 
     func generateStream(request: GenerationRequest) async throws(BasaltError) -> AsyncStream<StreamChunk> {
@@ -166,7 +167,7 @@ actor MockInferenceEngine: InferenceEngine {
                     memory: .init(peakBytes: 1024, activeBytes: 512, cacheBytes: 256),
                     finishReason: finishReason,
                     reasoningTokens: mockReasoning.map { $0.split(separator: " ").count }
-                ).withConfidence(confidence)
+                ).withConfidence(confidence).withReasoningTurn(mockReasoningTurn)
                 continuation.yield(.metadata(metadata))
                 continuation.finish()
             }
@@ -204,6 +205,7 @@ extension MockInferenceEngine {
         await withCheckedContinuation { requestWaiters.append($0) }
     }
     func setMockReasoning(_ reasoning: String?) { mockReasoning = reasoning }
+    func setMockReasoningTurn(_ turn: ReasoningTurnRecord?) { mockReasoningTurn = turn }
     func setMockToolCall(_ call: ToolCallOutput?, text: String = "Mock response", after: String? = nil) {
         setMockToolCalls(call.map { [$0] } ?? [], text: text, after: after)
     }

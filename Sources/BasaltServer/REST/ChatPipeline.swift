@@ -60,6 +60,7 @@ struct ChatPipeline: Sendable {
         let model: String?
         let stream: Bool
         var enableThinking: Bool? = nil
+        var reservesThinking = false
     }
 
     struct Prepared: Sendable {
@@ -205,6 +206,7 @@ struct ChatPipeline: Sendable {
         built.xtcProbability = input.sampling.antiRepetition.xtcProbability
         try applyLogprobs(input.sampling.antiRepetition, to: &built)
         Self.applyThinkingPolicy(input: input, decision: decision, to: &built)
+        if input.reservesThinking { built = built.reservingThinking() }
         let request = built.withSpeculativeLookup(input.sampling.speculativeLookup)
             .withGrammarJumpForward(input.sampling.grammarJumpForward)
             .routed(by: headers, decision: decision).withOrigin(RequestOrigin(source: source, endpoint: endpoint, stream: input.stream))

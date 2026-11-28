@@ -73,7 +73,8 @@ struct ChatRequestFastReader {
         var cursor = ObjectCursor(root)
         let model = try cursor.string("model")
         let messages = try decodeMessages(cursor.raw("messages"))
-        let maxTokens = try cursor.int("max_tokens")
+        var maxTokens = try cursor.int("max_tokens")
+        if maxTokens == nil { maxTokens = try cursor.int("max_completion_tokens") }
         let temperature = try cursor.double("temperature")
         let topP = try cursor.double("top_p")
         let minP = try cursor.double("min_p")
