@@ -105,11 +105,11 @@ extension MLXInferenceEngine {
         _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy, params: GenerateParameters,
         container: ModelContainer
     ) async throws -> GenerationComponents {
-        guard let budget = request.thinkingBudget, policy != .disabled else { return components }
+        guard request.effectiveThinkingBudget != nil, policy != .disabled else { return components }
         let profile = profile
         return try await container.perform { context in
             try Self.applyingThinkingBudget(
-                budget, to: components, parameters: params,
+                request, to: components, parameters: params,
                 reasoning: context.configuration.reasoningConfig, tokenizer: context.tokenizer, profile: profile)
         }
     }
@@ -296,7 +296,7 @@ extension MLXInferenceEngine {
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
-            onyxReasoning: launch.onyxReasoning))
+            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile)))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,

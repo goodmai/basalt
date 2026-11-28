@@ -19,6 +19,7 @@ struct GenerationRelay: Sendable {
         var draftSource: DraftSource?
         var confidenceProbe: ConfidenceProbe?
         var onyxReasoning: OnyxReasoningBox?
+        var budgetClosing: String?
     }
 
     let setup: Setup
@@ -35,6 +36,8 @@ struct GenerationRelay: Sendable {
     private var toolCallRepairs = 0
     private var toolCallRejections = 0
     private var stoppedOnRepetition = false
+    private var answerTokens = 0
+    private var insideFrame = false
 
     init(_ setup: Setup) {
         self.setup = setup
@@ -52,8 +55,14 @@ struct GenerationRelay: Sendable {
         switch generation {
         case .chunk(let text):
             tokenCount += 1
+            let wasThinking = splitter.isThinking
             let chunks = onyxPrefix + route(splitter.feed(text))
-            if gate.isSaturated || setup.alarm.isTripped { return (chunks, true) }
+            let showsText = setup.forcedTool == nil && (scanner == nil || chunks.contains { if case .text = $0 { true } else { false } })
+            if showsText, !wasThinking, !splitter.isThinking, answerTokens > 0 || !text.allSatisfy(\.isNewline) {
+                answerTokens += 1
+                insideFrame = false
+            }
+            if gate.isSaturated || setup.alarm.isTripped || answerIsFull { return (chunks, true) }
             stoppedOnRepetition = repetition?.shouldStop(after: text) == true
             return (chunks, stoppedOnRepetition)
         case .info(let info):
@@ -133,11 +142,12 @@ struct GenerationRelay: Sendable {
         if setup.alarm.isTripped { return .error }
         if stoppedOnRepetition { return .repetition }
         let limit = setup.request.maxTokens ?? 1024
-        return limit > 0 && (lastInfo?.generationTokenCount ?? tokenCount) >= limit ? .length : .stop
+        return answerIsFull || limit > 0 && (lastInfo?.generationTokenCount ?? tokenCount) >= limit ? .length : .stop
     }
 
     private mutating func called(_ chunk: StreamChunk) -> (chunks: [StreamChunk], stops: Bool) {
         var chunks = route(splitter.feed("", final: true))
+        insideFrame = false
         if let admitted = gate.admit(chunk) { chunks.append(admitted) }
         return (chunks, gate.isSaturated)
     }
@@ -173,6 +183,7 @@ struct GenerationRelay: Sendable {
 
     private mutating func drainOnyxReasoning() -> [StreamChunk] {
         guard let drained = setup.onyxReasoning?.drainRelayStep() else { return [] }
+        if !drained.accountedInitial.isEmpty || !drained.additionalChunks.isEmpty { insideFrame = true }
         for text in drained.accountedInitial {
             health.feed(.reasoning(text))
             reasoningText += text
@@ -194,14 +205,27 @@ struct GenerationRelay: Sendable {
         guard let scanned = scanner?.feed(text) else { return [.text(text)] }
         return gate.admit(scanned)
     }
-    var isThinkingAtEnd: Bool { splitter.isThinking }
-    var completionTokenCount: Int { lastInfo?.generationTokenCount ?? tokenCount }
-    var finalFinishReason: GenerationResponse.FinishReason { finishReason }
 
     func attachInitial(into continuation: AsyncStream<StreamChunk>.Continuation, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
         if let echoed = setup.echoedPrefix { continuation.yield(.text(echoed)) }
         guard let box = setup.onyxReasoning else { return nil }
         return box.attachInitialEmitter { continuation.yield(.reasoning($0)) } ? now : nil
+    }
+}
+
+extension GenerationRelay {
+    var isThinkingAtEnd: Bool { splitter.isThinking || insideFrame }
+    var completionTokenCount: Int { lastInfo?.generationTokenCount ?? tokenCount }
+    var answerTokenCount: Int { answerTokens }
+
+    private var answerIsFull: Bool {
+        setup.request.answerTokenLimit.map { answerTokens >= $0 } ?? false
+    }
+
+    var reasoningTruncated: Bool {
+        if isThinkingAtEnd { return finishReason == .length }
+        guard let closing = setup.budgetClosing, !closing.isEmpty else { return false }
+        return reasoningText.hasSuffix(closing)
     }
 }
 
@@ -286,19 +310,18 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    fileprivate static func buildReasoningTurn(
+    static func buildReasoningTurn(
         relay: GenerationRelay,
         thinkingIDs: [Int],
         tokenTelemetry: [OutputTokenTelemetry]?
     ) -> ReasoningTurnRecord? {
         guard !thinkingIDs.isEmpty || relay.isThinkingAtEnd else { return nil }
         let answerTokens = max(0, relay.completionTokenCount - thinkingIDs.count)
-        let truncated = relay.isThinkingAtEnd && relay.finalFinishReason == .length
         let (thinkEntropy, answerEntropy) = splitSpanEntropies(tokenTelemetry: tokenTelemetry, thinkingCount: thinkingIDs.count)
         return ReasoningTurnRecord(
             thinkingTokens: thinkingIDs.count,
             answerTokens: answerTokens,
-            hitTokenBudgetBeforeClose: truncated,
+            hitTokenBudgetBeforeClose: relay.reasoningTruncated,
             thinkingTokenIDs: thinkingIDs,
             meanThinkingEntropy: thinkEntropy,
             meanAnswerEntropy: answerEntropy

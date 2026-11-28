@@ -370,6 +370,8 @@ extension GenerationResponse {
         return copy
     }
 
+    package var reasoningTruncated: Bool { reasoningTurn?.hitTokenBudgetBeforeClose == true }
+
     package func withReasoningTurn(_ turn: ReasoningTurnRecord?) -> GenerationResponse {
         var copy = self
         copy.reasoningTurn = turn

@@ -63,9 +63,11 @@ extension OpenAIController {
 
             struct CompletionTokensDetails: Codable, Equatable, Sendable {
                 var reasoningTokens: Int
+                var reasoningTruncated: Bool? = nil
 
                 enum CodingKeys: String, CodingKey {
                     case reasoningTokens = "reasoning_tokens"
+                    case reasoningTruncated = "reasoning_truncated"
                 }
             }
 
@@ -124,7 +126,8 @@ extension ChatCompletionChunk.Usage {
         self.completionTokens = result.completionTokens
         self.totalTokens = result.promptTokens + result.completionTokens
         self.promptTokensDetails = PromptTokensDetails(cachedTokens: result.cachedPromptTokens)
-        self.completionTokensDetails = CompletionTokensDetails(reasoningTokens: result.reasoningTokens ?? 0)
+        self.completionTokensDetails = CompletionTokensDetails(
+            reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)
     }
 }
 
@@ -269,6 +272,7 @@ extension SSEFastWriter {
         if let completionDetails = usage.completionTokensDetails {
             buffer.writeStaticString(",\"completion_tokens_details\":{\"reasoning_tokens\":")
             writeDecimal(completionDetails.reasoningTokens, into: &buffer)
+            if completionDetails.reasoningTruncated == true { buffer.writeStaticString(",\"reasoning_truncated\":true") }
             buffer.writeInteger(UInt8(ascii: "}"))
         }
         buffer.writeInteger(UInt8(ascii: "}"))

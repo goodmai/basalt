@@ -4,9 +4,11 @@ import BasaltCore
 extension OpenAIController {
     struct ReasoningTokens: Codable, Sendable {
         let reasoningTokens: Int
+        var reasoningTruncated: Bool? = nil
 
         enum CodingKeys: String, CodingKey {
             case reasoningTokens = "reasoning_tokens"
+            case reasoningTruncated = "reasoning_truncated"
         }
     }
 

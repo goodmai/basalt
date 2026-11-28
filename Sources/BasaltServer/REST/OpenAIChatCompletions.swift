@@ -21,7 +21,7 @@ extension OpenAIController {
                 sampling: dto.sampling(anti),
                 reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
                 responseFormat: format, model: dto.model, stream: stream,
-                enableThinking: dto.enableThinking), headers: request.headers)
+                enableThinking: dto.enableThinking, reservesThinking: true), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 try await pipeline.admitStream(prepared.request)
                 let topLP = anti.topLogprobs ?? anti.nProbs ?? 5
@@ -152,7 +152,8 @@ extension OpenAIController.ChatCompletionResponse {
                 promptTokensDetails: OpenAIController.CachedTokens(cachedTokens: result.cachedPromptTokens),
                 completionTokens: result.completionTokens,
                 totalTokens: result.promptTokens + result.completionTokens,
-                completionTokensDetails: OpenAIController.ReasoningTokens(reasoningTokens: result.reasoningTokens ?? 0)))
+                completionTokensDetails: OpenAIController.ReasoningTokens(
+                    reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)))
     }
 }
 

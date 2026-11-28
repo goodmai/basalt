@@ -71,7 +71,7 @@ struct RESTServerTests {
         let sent = try #require(await s.engine.lastRequest)
         #expect(sent.messages == [ChatMessageInput(role: .system, text: "Be terse."), ChatMessageInput(role: .user, text: "hi")])
         #expect(sent.prompt == "Be terse.\n\nhi")
-        #expect(sent.maxTokens == 77)
+        #expect(sent.answerTokenLimit == 77 && sent.maxTokens == 77 + GenerationRequest.defaultThinkingBudget + GenerationRequest.thinkingTransitionHeadroom)
         #expect(sent.temperature == nil, "absent temperature leaves the model's generation_config in charge")
         #expect(sent.topP == nil, "absent top_p leaves the model's generation_config in charge")
         #expect(sent.minP == nil, "absent min_p leaves the server default in charge")

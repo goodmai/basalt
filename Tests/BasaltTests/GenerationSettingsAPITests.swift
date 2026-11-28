@@ -11,7 +11,7 @@ import HTTPTypes
 @Suite("Generation settings over the wire (#105)")
 struct GenerationSettingsAPITests {
 
-    private func app(reasoning: String? = nil) async throws -> (Application<RouterResponder<BasicRequestContext>>, MockInferenceEngine) {
+    func app(reasoning: String? = nil) async throws -> (Application<RouterResponder<BasicRequestContext>>, MockInferenceEngine) {
         let engine = MockInferenceEngine()
         await engine.setMockReasoning(reasoning)
         let orch = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
@@ -20,7 +20,7 @@ struct GenerationSettingsAPITests {
         return (Application(router: server.makeRouter()), engine)
     }
 
-    private func post(_ app: Application<RouterResponder<BasicRequestContext>>, _ uri: String, _ json: String,
+    func post(_ app: Application<RouterResponder<BasicRequestContext>>, _ uri: String, _ json: String,
                       _ check: @escaping @Sendable (TestResponse) throws -> Void) async throws {
         try await app.test(.router) { client in
             try await client.execute(uri: uri, method: .post, headers: [.contentType: "application/json"],
@@ -28,11 +28,11 @@ struct GenerationSettingsAPITests {
         }
     }
 
-    private func object(_ response: TestResponse) throws -> [String: Any] {
+    func object(_ response: TestResponse) throws -> [String: Any] {
         try #require(try JSONSerialization.jsonObject(with: Data(String(buffer: response.body).utf8)) as? [String: Any])
     }
 
-    private func dataFrames(_ response: TestResponse) -> [[String: Any]] {
+    func dataFrames(_ response: TestResponse) -> [[String: Any]] {
         String(buffer: response.body).components(separatedBy: "\n\n").compactMap { frame in
             guard let line = frame.split(separator: "\n").first(where: { $0.hasPrefix("data: ") }) else { return nil }
             return try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any]
@@ -99,8 +99,8 @@ struct GenerationSettingsAPITests {
         #expect(await engine.lastRequest?.thinkingBudget == nil)
     }
 
-    @Test("A thinking_budget that max_tokens cannot hold is a 400 before a stream opens", arguments: [
-        "/v1/chat/completions", "/v1/responses",
+    @Test("A thinking_budget that max_output_tokens cannot hold is a 400 before a stream opens", arguments: [
+        "/v1/responses",
     ])
     func thinkingBudgetTooLargeForMaxTokensIsRejectedBeforeStreaming(_ uri: String) async throws {
         let (app, engine) = try await app()
@@ -246,5 +246,56 @@ struct GenerationSettingsAPITests {
             {"messages": [{"role": "user", "content": "hi"}], "input": "hi", "speculative_lookup": "yes", "stream": true}
             """#) { #expect($0.status == .badRequest) }
         #expect(await engine.lastRequest == nil)
+    }
+}
+
+@Suite("Chat completions reserve thinking beside the answer limit and report a truncated frame (#908)")
+struct ThinkingAnswerBudgetRESTTests {
+    let base = GenerationSettingsAPITests()
+
+    @Test("Chat completions: max_tokens bounds the answer, the thinking budget and its transition are added to the engine's limit (#908)")
+    func chatCompletionsReserveThinking() async throws {
+        let (app, engine) = try await base.app()
+        let sent = { (body: String) async throws -> GenerationRequest in
+            try await base.post(app, "/v1/chat/completions", body) { #expect($0.status == .ok) }
+            return try #require(await engine.lastRequest)
+        }
+        let plain = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}"#)
+        #expect(plain.answerTokenLimit == 64)
+        #expect(plain.maxTokens == 64 + GenerationRequest.defaultThinkingBudget + GenerationRequest.thinkingTransitionHeadroom)
+        #expect(plain.thinkingBudget == nil && plain.effectiveThinkingBudget == GenerationRequest.defaultThinkingBudget)
+
+        let budgeted = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": 84, "thinking_budget": 10}"#)
+        #expect(budgeted.answerTokenLimit == 84 && budgeted.maxTokens == 84 + 10 + 64 && budgeted.effectiveThinkingBudget == 10)
+
+        let off = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "reasoning_effort": "none"}"#)
+        #expect(off.answerTokenLimit == nil && off.maxTokens == 64)
+    }
+
+    @Test("Chat completions report reasoning_truncated in completion_tokens_details only when the thinking budget ran out (#908)")
+    func chatCompletionsReportTruncatedReasoning() async throws {
+        let (app, engine) = try await base.app(reasoning: "thinking it over")
+        let details: @Sendable ([String: Any]?) -> [String: Any]? = { $0?["completion_tokens_details"] as? [String: Any] }
+        let body = #"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}"#
+        let streamed = #"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "stream": true, "stream_options": {"include_usage": true}}"#
+
+        try await base.post(app, "/v1/chat/completions", body) { res in
+            let usage = try base.object(res)["usage"] as? [String: Any]
+            #expect(details(usage)?["reasoning_truncated"] == nil)
+        }
+        await engine.setMockReasoningTurn(ReasoningTurnRecord(thinkingTokens: 3, answerTokens: 7, hitTokenBudgetBeforeClose: true))
+        try await base.post(app, "/v1/chat/completions", body) { res in
+            let object = try base.object(res)
+            let message = (object["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any]
+            #expect(message?["content"] as? String == "Mock response")
+            let usage = details(object["usage"] as? [String: Any])
+            #expect(usage?["reasoning_truncated"] as? Bool == true)
+            #expect(usage?["reasoning_tokens"] as? Int == 3)
+            #expect((object["usage"] as? [String: Any])?["completion_tokens"] as? Int == 10)
+        }
+        try await base.post(app, "/v1/chat/completions", streamed) { res in
+            let usage = details(base.dataFrames(res).compactMap { $0["usage"] as? [String: Any] }.last)
+            #expect(usage?["reasoning_truncated"] as? Bool == true)
+        }
     }
 }
