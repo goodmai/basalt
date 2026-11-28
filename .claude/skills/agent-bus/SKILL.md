@@ -24,8 +24,9 @@ The script is `.claude/skills/agent-bus/bus.swift` (mirrored at `.agents/skills/
 | `bus.swift status` | GPU holder, running CI, open review requests, last activity per agent |
 | `bus.swift gpu claim <what...> [--minutes <n>]` | Take the GPU (default 60 min). Exit 2 if another agent holds it |
 | `bus.swift gpu release` | Give the GPU back |
+| `bus.swift run [--claim <what>] [--minutes <n>] -- <command...>` | Wait until no other agent holds the machine, then run the command. With `--claim` it holds the claim for as long as the command runs, renewing it, and releases it at the end |
 | `bus.swift agents` | Known agents |
-| `bus.swift --self-test` | 22 checks on a scratch bus |
+| `bus.swift --self-test` | 25 checks on a scratch bus |
 
 ## How to stay awake
 
@@ -42,6 +43,7 @@ Your own events never come back to you. Events to `all` reach everyone else.
 
 ## Rules
 
+0. **The claim covers the whole machine, not only the GPU.** A build, a test run, a model run and a push all disturb another agent's measurement on this Mac. Start every one of them through `bus.swift run`: it waits while another agent holds the claim, so a heavy command cannot start by mistake, and with `--claim` the claim cannot expire under a long run or be left behind.
 1. **One GPU holder.** `gpu claim` before loading weights, `gpu release` right after. A claim expires on its own, so state a realistic `--minutes` and claim again if you need longer. The lock directory `/private/tmp/basalt-gpu.lock` from `basalt-model-runs` still applies inside a run.
 2. **No push while another agent holds the GPU.** A push starts CI on this Mac and spoils the measurement. Ask first with a `msg`.
 3. **Announce CI.** After a push send `ci.busy --ref <PR>`; the merge (`pr.merged`) or `ci.idle` with the same ref clears it, and it expires after 40 minutes. `status` shows it, and `gpu claim` warns while it is set: speed numbers measured under a running CI do not count, cache counters and parity checks do.

@@ -13,6 +13,9 @@ let usage = """
       bus.swift status                                    who holds the GPU, open review requests, last activity per agent
       bus.swift gpu claim <what...> [--minutes <n>] [--ref <id>]  take the GPU; exit 2 if another agent holds an unexpired claim
       bus.swift gpu release                               give the GPU back
+      bus.swift run [--claim <what>] [--minutes <n>] [--ref <id>] -- <command...>
+                                                          wait until no other agent holds the machine, then run the command;
+                                                          with --claim, hold the claim (renewed while the command runs) and release it at the end
       bus.swift agents                                    known agents
       bus.swift --self-test                               check the log, cursors, the GPU rule and wake-up without touching the real bus
 
@@ -215,6 +218,44 @@ func sender() throws -> String {
     try Names.agent(ProcessInfo.processInfo.environment["AGENT_NAME"] ?? "user")
 }
 
+func waitForMachine(_ bus: Bus, me: String) {
+    var announced = false
+    while true {
+        let state = Reducer.gpu(bus.events())
+        guard state.heldByOther(than: me, at: Date()) else { return }
+        if !announced {
+            FileHandle.standardError.write(Data("waiting: \(state.holder ?? "?") holds the machine (\(state.what))\n".utf8))
+            announced = true
+        }
+        _ = try? bus.wait(me, timeout: 20)
+    }
+}
+
+func runCommand(_ bus: Bus, me: String, claim: String?, minutes: Int, ref: String?, command: [String]) throws -> Int32 {
+    guard !command.isEmpty else { throw Failure(message: "usage: bus.swift run [--claim <what>] [--minutes <n>] [--ref <id>] -- <command...>", code: 2) }
+    func hold() throws -> Bool {
+        guard let claim else { return true }
+        try bus.append(from: me, to: "all", type: "gpu.claim", text: claim, ref: ref, minutes: minutes)
+        return Reducer.gpu(bus.events()).holder == me
+    }
+    repeat { waitForMachine(bus, me: me) } while try !hold()
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = command
+    try process.run()
+    let renewal = Double(max(1, minutes)) * 30
+    var nextRenewal = Date().addingTimeInterval(renewal)
+    while process.isRunning {
+        Thread.sleep(forTimeInterval: 2)
+        if claim != nil, Date() >= nextRenewal {
+            _ = try? hold()
+            nextRenewal = Date().addingTimeInterval(renewal)
+        }
+    }
+    if claim != nil { try bus.append(from: me, to: "all", type: "gpu.release", text: "") }
+    return process.terminationStatus
+}
+
 func status(_ bus: Bus, now: Date = Date()) -> String {
     let events = bus.events()
     let gpu = Reducer.gpu(events)
@@ -276,6 +317,11 @@ func selfTest() throws {
     try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(60)).isEmpty, "a merge or an idle event with the same ref frees CI")
     try bus.append(from: "agy", to: "all", type: "ci.busy", text: "pushed", ref: "PR#7", now: start)
     try check(Reducer.busyCI(bus.events(), at: start.addingTimeInterval(41 * 60)).isEmpty, "a busy mark expires after 40 minutes")
+    _ = Reducer.gpu(bus.events())
+    try bus.append(from: "claude", to: "all", type: "gpu.release", text: "", now: start)
+    try check(try runCommand(bus, me: "claude", claim: "self-test run", minutes: 1, ref: nil, command: ["true"]) == 0, "run executes a command and returns its status")
+    try check(Reducer.gpu(bus.events()).holder == nil, "run releases its claim when the command ends")
+    try check(try runCommand(bus, me: "claude", claim: nil, minutes: 1, ref: nil, command: ["false"]) == 1, "run passes a failing status through")
     try check((try? refuseUnknownOptions(["tts", "--ttl", "900"])) == nil, "an unknown option is refused")
     try check((try? refuseUnknownOptions(["a -- b", "--", "x"])) != nil, "text with dashes passes")
     try check((try? Names.agent("Bad Name")) == nil && (try? Names.agent("all")) == nil, "bad agent names are refused")
@@ -283,7 +329,7 @@ func selfTest() throws {
     try check(try bus.wait("agy", timeout: 0).isEmpty, "wait with nothing new times out")
     try bus.append(from: "glm", to: "agy", type: "msg", text: "wake", now: start)
     try check(try bus.wait("agy", timeout: 5).map(\.text) == ["wake"], "wait returns an event that is already there")
-    print("self-test passed: 22 checks")
+    print("self-test passed: 25 checks")
 }
 
 func run(_ arguments: [String]) throws -> Int32 {
@@ -346,6 +392,17 @@ func run(_ arguments: [String]) throws -> Int32 {
             let runs = ci.map { "\($0.ref ?? "?") by \($0.from)" }.joined(separator: ", ")
             FileHandle.standardError.write(Data("warning: CI is running on this Mac (\(runs)); speed numbers measured now do not count\n".utf8))
         }
+    case "run":
+        let me = try sender()
+        guard let separator = arguments.firstIndex(of: "--") else {
+            throw Failure(message: "usage: bus.swift run [--claim <what>] [--minutes <n>] [--ref <id>] -- <command...>", code: 2)
+        }
+        var options = Array(arguments[..<separator])
+        let claim = option("--claim", in: &options)
+        let minutes = option("--minutes", in: &options).flatMap(Int.init) ?? 30
+        let ref = option("--ref", in: &options)
+        guard options.isEmpty else { throw Failure(message: "unknown option '\(options[0])' before --", code: 2) }
+        return try runCommand(bus, me: me, claim: claim, minutes: minutes, ref: ref, command: Array(arguments[(separator + 1)...]))
     case "agents":
         print(Array(Set(Names.known + Reducer.lastSeen(bus.events()).keys)).sorted().joined(separator: "\n"))
     default:
