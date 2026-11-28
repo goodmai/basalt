@@ -99,18 +99,6 @@ struct GenerationSettingsAPITests {
         #expect(await engine.lastRequest?.thinkingBudget == nil)
     }
 
-    @Test("A thinking_budget that max_output_tokens cannot hold is a 400 before a stream opens", arguments: [
-        "/v1/responses",
-    ])
-    func thinkingBudgetTooLargeForMaxTokensIsRejectedBeforeStreaming(_ uri: String) async throws {
-        let (app, engine) = try await app()
-        try await post(app, uri, #"""
-            {"messages": [{"role": "user", "content": "hi"}], "input": "hi", "thinking_budget": 10,
-             "max_tokens": 84, "max_output_tokens": 84, "stream": true}
-            """#) { #expect($0.status == .badRequest) }
-        #expect(await engine.lastRequest == nil)
-    }
-
     @Test("Anthropic: budget_tokens must be at least 1 and below max_tokens", arguments: [0, 6000, 7000])
     func anthropicBudgetMustBeBelowMaxTokens(_ budget: Int) async throws {
         let (app, engine) = try await app()
@@ -252,6 +240,44 @@ struct GenerationSettingsAPITests {
 @Suite("Chat completions reserve thinking beside the answer limit and report a truncated frame (#908)")
 struct ThinkingAnswerBudgetRESTTests {
     let base = GenerationSettingsAPITests()
+
+    @Test("Responses, Messages without a thinking block and the raw generate endpoints reserve thinking beside the answer limit; a Messages request with its own budget_tokens keeps Anthropic's total (#921)")
+    func otherEndpointsReserveThinking() async throws {
+        let (app, engine) = try await base.app()
+        let reserve = GenerationRequest.defaultThinkingBudget + GenerationRequest.thinkingTransitionHeadroom
+        let sent = { (uri: String, body: String) async throws -> GenerationRequest in
+            try await base.post(app, uri, body) { #expect($0.status == .ok) }
+            return try #require(await engine.lastRequest)
+        }
+        let responses = try await sent("/v1/responses", #"{"input": "hi", "max_output_tokens": 64}"#)
+        #expect(responses.answerTokenLimit == 64 && responses.maxTokens == 64 + reserve)
+        let budgeted = try await sent("/v1/responses", #"{"input": "hi", "max_output_tokens": 84, "thinking_budget": 10}"#)
+        #expect(budgeted.answerTokenLimit == 84 && budgeted.maxTokens == 84 + 10 + GenerationRequest.thinkingTransitionHeadroom)
+
+        let messages = try await sent("/v1/messages", #"{"model": "m", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}"#)
+        #expect(messages.answerTokenLimit == 64 && messages.maxTokens == 64 + reserve)
+        let anthropicBudget = try await sent("/v1/messages", #"{"model": "m", "max_tokens": 4096, "thinking": {"type": "enabled", "budget_tokens": 1024}, "messages": [{"role": "user", "content": "hi"}]}"#)
+        #expect(anthropicBudget.answerTokenLimit == nil && anthropicBudget.maxTokens == 4096 && anthropicBudget.thinkingBudget == 1024)
+
+        let raw = try await sent("/api/v1/generate", #"{"prompt": "hi", "maxTokens": 64}"#)
+        #expect(raw.answerTokenLimit == 64 && raw.maxTokens == 64 + reserve)
+    }
+
+    @Test("Responses report reasoning_truncated in output_tokens_details only when the thinking budget ran out (#921)")
+    func responsesReportTruncatedReasoning() async throws {
+        let (app, engine) = try await base.app(reasoning: "thinking it over")
+        let body = #"{"input": "hi", "max_output_tokens": 64}"#
+        let details: @Sendable ([String: Any]) -> [String: Any]? = { ($0["usage"] as? [String: Any])?["output_tokens_details"] as? [String: Any] }
+        try await base.post(app, "/v1/responses", body) { res in
+            let plain = details(try base.object(res))
+            #expect(plain?["reasoning_truncated"] == nil)
+        }
+        await engine.setMockReasoningTurn(ReasoningTurnRecord(thinkingTokens: 3, answerTokens: 7, hitTokenBudgetBeforeClose: true))
+        try await base.post(app, "/v1/responses", body) { res in
+            let usage = details(try base.object(res))
+            #expect(usage?["reasoning_truncated"] as? Bool == true && usage?["reasoning_tokens"] as? Int == 3)
+        }
+    }
 
     @Test("Chat completions: max_tokens bounds the answer, the thinking budget and its transition are added to the engine's limit (#908)")
     func chatCompletionsReserveThinking() async throws {

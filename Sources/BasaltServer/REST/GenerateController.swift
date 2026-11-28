@@ -16,7 +16,7 @@ struct GenerateController: Sendable {
         do {
             let buffer = try await request.body.collect(upTo: 1024 * 1024)
             let data = Data(buffer.readableBytesView)
-            dto = PromptCacheKey.scoped(try JSONDecoder().decode(GenerationRequest.self, from: data), headers: request.headers).routed(by: request.headers).withOrigin(RequestOrigin(source: "generate", endpoint: "/api/v1/generate", stream: false))
+            dto = PromptCacheKey.scoped(try JSONDecoder().decode(GenerationRequest.self, from: data), headers: request.headers).reservingThinking().routed(by: request.headers).withOrigin(RequestOrigin(source: "generate", endpoint: "/api/v1/generate", stream: false))
         } catch let httpError as any HTTPResponseError where httpError.status == .contentTooLarge {
             return ProviderErrorResponse.response(status: .contentTooLarge, message: "Request body too large.", path: "/api/v1/generate")
         } catch {
@@ -40,7 +40,7 @@ struct GenerateController: Sendable {
         do {
             let buffer = try await request.body.collect(upTo: 1024 * 1024)
             let data = Data(buffer.readableBytesView)
-            dto = PromptCacheKey.scoped(try JSONDecoder().decode(GenerationRequest.self, from: data), headers: request.headers).routed(by: request.headers).withOrigin(RequestOrigin(source: "generate", endpoint: "/api/v1/generate/stream", stream: true))
+            dto = PromptCacheKey.scoped(try JSONDecoder().decode(GenerationRequest.self, from: data), headers: request.headers).reservingThinking().routed(by: request.headers).withOrigin(RequestOrigin(source: "generate", endpoint: "/api/v1/generate/stream", stream: true))
         } catch let httpError as any HTTPResponseError where httpError.status == .contentTooLarge {
             return ProviderErrorResponse.response(status: .contentTooLarge, message: "Request body too large.", path: "/api/v1/generate/stream")
         } catch {

@@ -19,7 +19,7 @@ extension OpenAIController {
                 chat: dto.instructionMessages + conversation,
                 maxTokens: dto.maxOutputTokens ?? dto.maxTokens, sampling: dto.sampling(try pipeline.antiRepetition(body.antiRepetition, bodyBytes: data.count)),
                 reasoningEffort: dto.effectiveReasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
-                responseFormat: format, model: dto.model, stream: stream), headers: request.headers)
+                responseFormat: format, model: dto.model, stream: stream, reservesThinking: true), headers: request.headers)
             if stream { try await pipeline.admitStream(prepared.request) }
             let model = dto.model ?? modelId
             return await pipeline.respond(to: prepared, stream: stream) { chunks in
@@ -193,7 +193,8 @@ extension OpenAIController.ResponsesResponse {
                 inputTokensDetails: OpenAIController.CachedTokens(cachedTokens: result.cachedPromptTokens),
                 outputTokens: result.completionTokens,
                 totalTokens: result.promptTokens + result.completionTokens,
-                outputTokensDetails: OpenAIController.ReasoningTokens(reasoningTokens: result.reasoningTokens ?? 0)))
+                outputTokensDetails: OpenAIController.ReasoningTokens(
+                    reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)))
     }
 
     static func output(for result: GenerationResponse) -> [OutputItem] {
@@ -287,10 +288,12 @@ struct OpenAIResponsesStream: EventStreamEncoder {
     var usage: [String: Any] {
         let inTokens = final?.promptTokens ?? 0
         let outTokens = final?.completionTokens ?? 0
+        var details: [String: Any] = ["reasoning_tokens": final?.reasoningTokens ?? 0]
+        if final?.reasoningTruncated == true { details["reasoning_truncated"] = true }
         return [
             "input_tokens": inTokens, "output_tokens": outTokens, "total_tokens": inTokens + outTokens,
             "input_tokens_details": ["cached_tokens": final?.cachedPromptTokens ?? 0],
-            "output_tokens_details": ["reasoning_tokens": final?.reasoningTokens ?? 0]]
+            "output_tokens_details": details]
     }
 
     static func message(id: String, status: String, text: String?) -> [String: Any] {
