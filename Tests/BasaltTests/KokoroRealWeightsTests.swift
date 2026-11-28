@@ -5,6 +5,21 @@ import BasaltCore
 @testable import BasaltInference
 
 enum TTSRoundTripEval {
+    static func cachedSnapshot(repo: String, envKey: String) throws -> URL {
+        if let raw = ProcessInfo.processInfo.environment[envKey], !raw.isEmpty {
+            return URL(fileURLWithPath: raw)
+        }
+        let dirName = "models--" + repo.replacingOccurrences(of: "/", with: "--")
+        let snapshots = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".cache/huggingface/hub/\(dirName)/snapshots")
+        let entries = try FileManager.default.contentsOfDirectory(at: snapshots, includingPropertiesForKeys: nil)
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard let first = entries.first else {
+            throw BasaltError.modelNotFound(identifier: repo)
+        }
+        return first
+    }
+
     static let englishSentences: [(voice: String, text: String)] = [
         ("af_heart", "The quick brown fox jumps over the lazy dog."),
         ("af_heart", "Artificial intelligence is transforming modern software engineering."),
@@ -127,18 +142,14 @@ struct KokoroRealWeightsTests {
     @Test("Kokoro-82M real checkpoint loads all 548 tensors strictly and synthesizes 24 kHz speech",
           .enabled(if: ProcessInfo.processInfo.environment["BASALT_RUN_REAL_MODELS"] == "1"))
     func realCheckpointStrictLoadAndSynthesis() async throws {
-        let path = ProcessInfo.processInfo.environment["BASALT_KOKORO_DIR"]
-            ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--mlx-community--Kokoro-82M-bf16/snapshots/a71e4d38b236d968966a2002c4c895dbd12b1c3c"
-        let synth = try KokoroMLXSynthesizer(directory: URL(fileURLWithPath: path), modelID: "mlx-community/Kokoro-82M-bf16")
+        let dir = try TTSRoundTripEval.cachedSnapshot(repo: "mlx-community/Kokoro-82M-bf16", envKey: "BASALT_KOKORO_DIR")
+        let synth = try KokoroMLXSynthesizer(directory: dir, modelID: "mlx-community/Kokoro-82M-bf16")
         let report = try #require(synth.strictLoadReport)
-        #expect(report.checkpointKeyCount == 548)
-        #expect(report.modelParameterCount > 300)
+        #expect(report.checkpointKeyCount == 548 && report.modelParameterCount > 300)
 
-        let whisperPath = ProcessInfo.processInfo.environment["BASALT_WHISPER_DIR"]
-            ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb"
+        let whisperDir = try TTSRoundTripEval.cachedSnapshot(repo: "mlx-community/whisper-large-v3-turbo", envKey: "BASALT_WHISPER_DIR")
         let asr = MLXInferenceEngine(.standard)
-        try await asr.load(modelPath: whisperPath)
-        defer { Task { await asr.unload() } }
+        try await asr.load(modelPath: whisperDir.path)
 
         var totalAudioSec = 0.0
         var totalSynthSec = 0.0
@@ -163,10 +174,12 @@ struct KokoroRealWeightsTests {
             print("KOKORO_UTT[\(index)] (\(item.voice)): edits=\(edits)/\(words)")
         }
 
+        await asr.unload()
+        await synth.unload()
         let wer = Double(totalEdits) / Double(max(1, totalRefWords))
         let rtf = totalSynthSec / max(0.001, totalAudioSec)
         let peakMB = Double(Memory.peakMemory) / 1_048_576.0
         print("KOKORO_SUMMARY: RTF=\(String(format: "%.3f", rtf)) WER=\(String(format: "%.2f%%", wer * 100)) (\(totalEdits)/\(totalRefWords)) peakMB=\(String(format: "%.1f", peakMB))")
-        #expect(wer < 0.25)
+        #expect(wer < 0.08)
     }
 }

@@ -246,12 +246,30 @@ package enum KokoroPhonemizer {
         return ids
     }
 
-    private static func resolveEspeakVoice(voice: String, language: String?) -> String {
-        let lang = language?.lowercased() ?? ""
-        if lang.hasPrefix("ru") { return "ru" }
-        if lang.hasPrefix("en-gb") || voice.hasPrefix("bf_") || voice.hasPrefix("bm_") { return "en-gb" }
-        if lang.hasPrefix("fr") || voice.hasPrefix("ff_") { return "fr-fr" }
-        if lang.hasPrefix("es") || voice.hasPrefix("ef_") || voice.hasPrefix("em_") { return "es" }
+    private static let voicePrefixToEspeak: [(prefix: String, lang: String)] = [
+        ("bf_", "en-gb"), ("bm_", "en-gb"),
+        ("ff_", "fr-fr"),
+        ("ef_", "es"), ("em_", "es"),
+        ("if_", "it"), ("im_", "it"),
+        ("pf_", "pt-br"), ("pm_", "pt-br"),
+        ("hf_", "hi"), ("hm_", "hi"),
+        ("jf_", "ja"), ("jm_", "ja"),
+        ("zf_", "cmn"), ("zm_", "cmn"),
+    ]
+
+    private static let langPrefixToEspeak: [(prefix: String, lang: String)] = [
+        ("en-gb", "en-gb"), ("fr", "fr-fr"), ("es", "es"),
+        ("it", "it"), ("pt", "pt-br"), ("hi", "hi"),
+        ("ja", "ja"), ("zh", "cmn"), ("cmn", "cmn"),
+    ]
+
+    package static func resolveEspeakVoice(voice: String, language: String?) -> String {
+        if let lang = language?.lowercased(), let match = langPrefixToEspeak.first(where: { lang.hasPrefix($0.prefix) }) {
+            return match.lang
+        }
+        if let match = voicePrefixToEspeak.first(where: { voice.hasPrefix($0.prefix) }) {
+            return match.lang
+        }
         return "en-us"
     }
 
