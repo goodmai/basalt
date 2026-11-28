@@ -73,32 +73,44 @@ private enum EMeansTestFixtures {
 
 @Suite("Meta FAIR e-means Table 2 scaling laws, cosine decay, and JSONL vector parsing (#836)")
 struct EMeansScalingLawAndCoreTests {
-    @Test("Table 2 kneeBatchSize follows power-of-two rounding, clamps to [1, N], and switches to the /8 regime above 2M points")
-    func kneeBatchSizeFormulasAndLargeRegime() {
-        #expect(EMeansScalingLaw.kneeBatchSize(points: 4096, clusters: 32, epochs: 2.5) == 128)
-        #expect(EMeansScalingLaw.kneeBatchSize(points: 1_000_000, clusters: 1000, epochs: 2.5) == 32_768)
-        #expect(EMeansScalingLaw.kneeBatchSize(points: 10_000_000, clusters: 1000, epochs: 2.5) == 32_768)
+    @Test("Faiss 1.16 kneeBatchSize selects quality for d <= 16 and throughput for d > 16, rounds to powers of two, and clamps to [1, N]")
+    func kneeBatchSizeFormulasAndLowDimLaw() {
+        #expect(EMeansScalingLaw.kneeBatchSize(points: 4096, clusters: 32, epochs: 2.5, dimensions: 64) == 128)
+        #expect(EMeansScalingLaw.kneeBatchSize(points: 4096, clusters: 32, epochs: 2.5, dimensions: 4) == 16)
+        #expect(EMeansScalingLaw.kneeBatchSize(points: 1_000_000, clusters: 1000, epochs: 2.5, dimensions: 64) == 32_768)
+        #expect(EMeansScalingLaw.kneeBatchSize(points: 1_000_000, clusters: 1000, epochs: 2.5, dimensions: 16) == 4_096)
 
-        let atBoundary = EMeansScalingLaw.kneeBatchSize(points: 2_000_000, clusters: 1024, epochs: 2.5)
-        let aboveBoundary = EMeansScalingLaw.kneeBatchSize(points: 2_000_001, clusters: 1024, epochs: 2.5)
-        #expect(atBoundary == 65_536)
-        #expect(aboveBoundary == 8_192)
-        #expect(atBoundary / aboveBoundary == 8)
+        let autoHigh = EMeansScalingLaw.kneeBatchSize(points: 2_000_000, clusters: 1024, epochs: 2.5, dimensions: 17, law: .auto)
+        let autoLow = EMeansScalingLaw.kneeBatchSize(points: 2_000_000, clusters: 1024, epochs: 2.5, dimensions: 16, law: .auto)
+        let explicitThroughput = EMeansScalingLaw.kneeBatchSize(points: 2_000_000, clusters: 1024, epochs: 2.5, dimensions: 4, law: .throughput)
+        let explicitQuality = EMeansScalingLaw.kneeBatchSize(points: 2_000_000, clusters: 1024, epochs: 2.5, dimensions: 128, law: .quality)
+        #expect(autoHigh == explicitThroughput)
+        #expect(autoLow == explicitQuality)
+        #expect(autoHigh / autoLow == 8)
 
         let clampedSmall = EMeansScalingLaw.kneeBatchSize(points: 3, clusters: 2, epochs: 10.0)
         #expect((1 ... 3).contains(clampedSmall))
+
+        let cfg = EMeansConfig(clusters: 16)
+        #expect(cfg.resolvedRevivalThreshold(dimensions: 1) == 0)
+        #expect(cfg.resolvedRevivalThreshold(dimensions: 2) == 0)
+        #expect(cfg.resolvedRevivalThreshold(dimensions: 3) == cfg.revivalThreshold)
+        #expect(EMeansConfig.defaultRevivalDelta == 1e-4)
+        #expect(EMeansConfig.initialUsage == Float(1.0 / 65536.0))
     }
 
-    @Test("Table 2 peakStep and Eq. 5 cosine stepAlpha satisfy exact analytical values and monotonic decay bounds")
+    @Test("Faiss 1.16 peakStep and Eq. 5 cosine stepAlpha satisfy exact analytical values, [1e-4, 1] clamp, and monotonic decay bounds")
     func peakStepAndCosineScheduleBoundaries() {
         let expectedPeak = Float(
-            min(1.0, 0.824 * pow(32.0, -0.46) * pow(128.0, 0.90) * pow(4096.0, -0.45) * pow(2.5, -0.11)))
+            min(1.0, max(1e-4, 0.8244 * pow(32.0, -0.4617) * pow(128.0, 0.9003) * pow(4096.0, -0.4498) * pow(2.5, -0.1057))))
         let computedPeak = EMeansScalingLaw.peakStep(points: 4096, clusters: 32, batchSize: 128, epochs: 2.5)
         #expect(abs(computedPeak - expectedPeak) < 1e-6)
-        #expect(computedPeak > 0 && computedPeak <= 1.0)
+        #expect(computedPeak >= 1e-4 && computedPeak <= 1.0)
 
-        let clampedPeak = EMeansScalingLaw.peakStep(points: 16, clusters: 2, batchSize: 16, epochs: 0.5)
-        #expect(clampedPeak == 1.0)
+        let clampedHigh = EMeansScalingLaw.peakStep(points: 16, clusters: 2, batchSize: 16, epochs: 0.5)
+        #expect(clampedHigh == 1.0)
+        let clampedLow = EMeansScalingLaw.peakStep(points: 100_000_000, clusters: 1_000_000, batchSize: 1, epochs: 10.0)
+        #expect(clampedLow == EMeansScalingLaw.minPeakStep)
 
         let m = 80
         let a0: Float = 0.3
@@ -329,15 +341,36 @@ struct EMeansRQKVTests {
 
 @Suite("CLI emeans command parsing, validation refusal, and safetensors/jsonl file round-trip (#836)", .serialized)
 struct EMeansCLITests {
+    @Test("Low-dimensional inputs (d <= 2) disable dead-cluster revival and use the quality batch law under auto (#836)",
+          arguments: [1, 2])
+    func lowDimensionalDisablesRevival(dim: Int) throws {
+        var rng = SplitMix64(seed: UInt64(100 + dim))
+        let count = 1024
+        var values: [Float] = []
+        values.reserveCapacity(count * dim)
+        for i in 0 ..< count {
+            let base: Float = i < 960 ? 0.0 : 25.0
+            for _ in 0 ..< dim {
+                values.append(base + EMeansTestFixtures.nextNormal(&rng) * 0.2)
+            }
+        }
+        let points = MLXArray(values, [count, dim])
+        let cfg = EMeansConfig(clusters: 16, epochs: 2.5, seed: 3)
+        let res = try EMeans.fit(points, config: cfg)
+        #expect(res.metrics.revivals == 0)
+        #expect(res.metrics.trainMSE.isFinite && res.metrics.trainMSE >= 0)
+        #expect(res.metrics.batchSize == EMeansScalingLaw.kneeBatchSize(points: count, clusters: 16, epochs: 2.5, dimensions: dim, law: .quality))
+    }
+
     @Test("EMeansCommand parses valid arguments and refuses invalid cluster, epoch, and override values")
     func cliParsingAndRefusal() throws {
         let parsed = try EMeansCommand.parse([
             "--input", "vectors.safetensors", "--clusters", "32", "--epochs", "2.5",
             "--output", "out.safetensors", "--finalizer", "slow-ema",
-            "--slow-speed", "0.25", "--dtype", "bfloat16", "--seed", "7",
+            "--slow-speed", "0.25", "--dtype", "bfloat16", "--batch-law", "quality", "--seed", "7",
         ])
         let cfg = parsed.makeConfig()
-        #expect(cfg.clusters == 32 && cfg.epochs == 2.5 && cfg.seed == 7)
+        #expect(cfg.clusters == 32 && cfg.epochs == 2.5 && cfg.seed == 7 && cfg.batchLaw == .quality)
         #expect(cfg.finalizer == .slowEMA(speedMultiplier: 0.25) && cfg.assignmentDType == .bfloat16)
 
         for badArgs in [

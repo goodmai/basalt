@@ -7,8 +7,9 @@ extension EMeans {
         precondition(config.clusters >= 1 && config.epochs.isFinite && config.epochs > 0, "Invalid batched e-means config")
         let x = keys.asType(.float32)
         let t = x.dim(2)
+        let d = x.dim(3)
         let k = config.clusters
-        let batchSize = config.resolvedBatchSize(points: t)
+        let batchSize = config.resolvedBatchSize(points: t, dimensions: d)
         let schedule = EMeansSchedule(
             batchSize: batchSize,
             batchesPerEpoch: EMeansScalingLaw.batchesPerEpoch(points: t, batchSize: batchSize),
@@ -41,7 +42,7 @@ extension EMeans {
                 batch: batch, state: &state, step: step,
                 config: config, schedule: schedule, clusterIds: clusterIds)
             state.evalAll()
-            if shouldRevive(step: step, totalSteps: schedule.totalSteps, config: config) {
+            if shouldRevive(step: step, totalSteps: schedule.totalSteps, dimensions: d, config: config) {
                 reviveBatchedState(state: &state, config: config, signs: signs, rng: &rng)
                 state.evalAll()
             }
@@ -102,7 +103,7 @@ private extension EMeans {
             }
         }
         let centroids = takeAlong(keys, MLXArray(indices).reshaped(b, h, k, 1), axis: 2)
-        let emaCounts = MLXArray.ones([b, h, k, 1], dtype: .float32) * Float(1e-10)
+        let emaCounts = MLXArray.ones([b, h, k, 1], dtype: .float32) * EMeansConfig.initialUsage
         let emaSums = centroids * emaCounts
         var state = EMeansLoopState(centroids: centroids, emaCounts: emaCounts, emaSums: emaSums)
         switch config.finalizer {
@@ -112,7 +113,7 @@ private extension EMeans {
             state.finalCounts = MLXArray.zeros([b, h, k, 1], dtype: .float32)
             state.finalSums = MLXArray.zeros([b, h, k, d], dtype: .float32)
         case .slowEMA:
-            let slowN = MLXArray.ones([b, h, k, 1], dtype: .float32) * Float(1e-10)
+            let slowN = MLXArray.ones([b, h, k, 1], dtype: .float32) * EMeansConfig.initialUsage
             state.slowCounts = slowN
             state.slowSums = centroids * slowN
         }

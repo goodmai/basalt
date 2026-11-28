@@ -93,7 +93,7 @@ public enum EMeans {
         let n = points.dim(0)
         let d = points.dim(1)
         try config.validate(points: n, dimensions: d)
-        let batchSize = config.resolvedBatchSize(points: n)
+        let batchSize = config.resolvedBatchSize(points: n, dimensions: d)
         let schedule = EMeansSchedule(
             batchSize: batchSize,
             batchesPerEpoch: EMeansScalingLaw.batchesPerEpoch(points: n, batchSize: batchSize),
@@ -180,8 +180,10 @@ extension EMeans {
         return EMeansSplitUpdate(allIdx: allIdx, newCentroids: newCentroids, newCounts: newCounts)
     }
 
-    static func shouldRevive(step: Int, totalSteps: Int, config: EMeansConfig) -> Bool {
-        guard config.revivalInterval > 0 && config.revivalThreshold > 0 else { return false }
+    static func shouldRevive(step: Int, totalSteps: Int, dimensions: Int, config: EMeansConfig) -> Bool {
+        guard config.revivalInterval > 0 && config.resolvedRevivalThreshold(dimensions: dimensions) > 0 else {
+            return false
+        }
         guard (step + 1).isMultiple(of: config.revivalInterval) else { return false }
         return step + 1 < totalSteps || totalSteps <= config.revivalInterval
     }
@@ -248,7 +250,7 @@ private extension EMeans {
         let d = points.dim(1)
         let initIdx = EMeansCore.sampleUniqueIndices(count: points.dim(0), k: k, rng: &rng)
         let centroids = points.take(MLXArray(initIdx), axis: 0)
-        let emaCounts = MLXArray.ones([k], dtype: .float32) * Float(1e-10)
+        let emaCounts = MLXArray.ones([k], dtype: .float32) * EMeansConfig.initialUsage
         let emaSums = centroids * expandedDimensions(emaCounts, axis: -1)
         var state = EMeansLoopState(centroids: centroids, emaCounts: emaCounts, emaSums: emaSums)
         switch config.finalizer {
@@ -258,7 +260,7 @@ private extension EMeans {
             state.finalCounts = MLXArray.zeros([k], dtype: .float32)
             state.finalSums = MLXArray.zeros([k, d], dtype: .float32)
         case .slowEMA:
-            let slowN = MLXArray.ones([k], dtype: .float32) * Float(1e-10)
+            let slowN = MLXArray.ones([k], dtype: .float32) * EMeansConfig.initialUsage
             state.slowCounts = slowN
             state.slowSums = centroids * expandedDimensions(slowN, axis: -1)
         }
@@ -299,7 +301,7 @@ private extension EMeans {
                 batch: batch, state: &state, step: step,
                 config: config, schedule: schedule, clusterIds: clusterIds)
             state.evalAll()
-            if shouldRevive(step: step, totalSteps: schedule.totalSteps, config: config) {
+            if shouldRevive(step: step, totalSteps: schedule.totalSteps, dimensions: points.dim(1), config: config) {
                 reviveLoopState(state: &state, config: config, signs: signs, rng: &rng)
                 state.evalAll()
             }

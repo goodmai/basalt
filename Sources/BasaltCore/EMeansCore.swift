@@ -6,6 +6,12 @@ public enum EMeansPrecision: String, Sendable, Equatable, Hashable, CaseIterable
     case float16
 }
 
+public enum EMeansBatchLaw: String, Sendable, Equatable, Hashable, CaseIterable {
+    case auto
+    case throughput
+    case quality
+}
+
 public enum EMeansFinalizer: Sendable, Equatable, Hashable {
     case none
     case lastEpochMean
@@ -39,11 +45,15 @@ public enum EMeansError: Error, Sendable, Equatable, LocalizedError {
 }
 
 public struct EMeansConfig: Sendable, Equatable {
-    public static let defaultRevivalDelta: Float = 1.0 / 128.0
+    public static let defaultRevivalDelta: Float = 1e-4
+    public static let initialUsage: Float = 1.0 / 65536.0
+    public static let autoQualityMaxDimensions: Int = 16
+    public static let noRevivalMaxDimensions: Int = 2
 
     public var clusters: Int
     public var epochs: Double
     public var batchSize: Int?
+    public var batchLaw: EMeansBatchLaw = .auto
     public var peakStep: Float? = nil
     public var cosineFloor: Float = 0.1
     public var revivalInterval: Int = 5
@@ -83,16 +93,22 @@ public struct EMeansConfig: Sendable, Equatable {
         try validateRevivalAndFinalizer()
     }
 
-    public func resolvedBatchSize(points: Int) -> Int {
+    public func resolvedBatchSize(points: Int, dimensions: Int = 64) -> Int {
         if let batchSize {
             return min(max(1, points), max(1, batchSize))
         }
-        return EMeansScalingLaw.kneeBatchSize(points: points, clusters: clusters, epochs: epochs)
+        return EMeansScalingLaw.kneeBatchSize(
+            points: points, clusters: clusters, epochs: epochs,
+            dimensions: dimensions, law: batchLaw)
+    }
+
+    public func resolvedRevivalThreshold(dimensions: Int) -> Float {
+        dimensions <= Self.noRevivalMaxDimensions ? 0 : revivalThreshold
     }
 
     public func resolvedPeakStep(points: Int, batchSize: Int) -> Float {
         if let peakStep {
-            return min(1.0, max(Float.leastNormalMagnitude, peakStep))
+            return min(1.0, max(EMeansScalingLaw.minPeakStep, peakStep))
         }
         return EMeansScalingLaw.peakStep(points: points, clusters: clusters, batchSize: batchSize, epochs: epochs)
     }
@@ -131,12 +147,23 @@ public struct EMeansConfig: Sendable, Equatable {
 }
 
 public enum EMeansScalingLaw {
-    public static let largeDatasetThreshold = 2_000_000
+    public static let minPeakStep: Float = 1e-4
 
-    public static func kneeBatchSize(points n: Int, clusters k: Int, epochs t: Double) -> Int {
+    public static func kneeBatchSize(
+        points n: Int,
+        clusters k: Int,
+        epochs t: Double,
+        dimensions d: Int = 64,
+        law: EMeansBatchLaw = .auto
+    ) -> Int {
         guard n > 0, k > 0, t.isFinite, t > 0 else { return max(1, n) }
-        let coefficient = n > largeDatasetThreshold ? 0.0044 : 0.035
-        let raw = coefficient * pow(Double(k), 0.13) * pow(Double(n), 0.88) * pow(t, 0.81)
+        let resolvedLaw: EMeansBatchLaw = switch law {
+        case .auto: d <= EMeansConfig.autoQualityMaxDimensions ? .quality : .throughput
+        case .throughput: .throughput
+        case .quality: .quality
+        }
+        let coefficient = resolvedLaw == .quality ? 0.00439175 : 0.035134
+        let raw = coefficient * pow(Double(k), 0.134749) * pow(Double(n), 0.876473) * pow(t, 0.813344)
         let rounded = nearestPowerOfTwo(raw)
         return min(n, max(1, rounded))
     }
@@ -146,8 +173,8 @@ public enum EMeansScalingLaw {
         let safeK = Double(max(1, k))
         let safeB = Double(max(1, b))
         let safeT = t.isFinite && t > 0 ? t : 1.0
-        let raw = 0.824 * pow(safeK, -0.46) * pow(safeB, 0.90) * pow(safeN, -0.45) * pow(safeT, -0.11)
-        return min(1.0, max(Float.leastNormalMagnitude, Float(raw)))
+        let raw = 0.8244 * pow(safeK, -0.4617) * pow(safeB, 0.9003) * pow(safeN, -0.4498) * pow(safeT, -0.1057)
+        return min(1.0, max(minPeakStep, Float(raw)))
     }
 
     public static func stepAlpha(step t: Int, totalSteps m: Int, peakAlpha a0: Float, floor eps: Float = 0.1) -> Float {

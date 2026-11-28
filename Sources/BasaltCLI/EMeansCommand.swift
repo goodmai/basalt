@@ -4,6 +4,7 @@ import BasaltInference
 import Foundation
 
 extension EMeansPrecision: ExpressibleByArgument {}
+extension EMeansBatchLaw: ExpressibleByArgument {}
 
 public enum EMeansFinalizerOption: String, ExpressibleByArgument, Sendable, CaseIterable {
     case none
@@ -34,6 +35,9 @@ public struct EMeansCommand: AsyncParsableCommand {
 
     @Option(name: .long, help: "Override mini-batch size (default: scaling-law knee)")
     public var batchSize: Int?
+
+    @Option(name: .long, help: "Batch scaling law: auto (quality for d <= 16, throughput otherwise), throughput, or quality")
+    public var batchLaw: EMeansBatchLaw = .auto
 
     @Option(name: .long, help: "Override peak EMA step size in (0, 1]")
     public var peakStep: Float?
@@ -79,6 +83,7 @@ public struct EMeansCommand: AsyncParsableCommand {
             seed: seed,
             assignmentDType: dtype
         )
+        config.batchLaw = batchLaw
         config.peakStep = peakStep
         return config
     }
