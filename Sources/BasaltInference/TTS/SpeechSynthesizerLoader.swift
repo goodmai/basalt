@@ -79,6 +79,13 @@ public enum SpeechSynthesizerLoader {
             )
         case .soprano80M, .pocketTTS:
             return try loadSub200MBSynthesizer(family: family, identifier: identifier, directory: directory)
+        case .f5TTS:
+            let synth = try F5TTSSynthesizer(directory: directory, modelID: identifier)
+            return LoadedSynthesizer(
+                synthesizer: synth,
+                candidate: SpeechCandidate(id: identifier, model: synth.modelID, compute: .mlx, isAvailable: true, estimatedTTFAMs: TTSModelFamily.f5TTS.estimatedTTFAMs),
+                family: .f5TTS
+            )
         case .appleSpeech:
             throw .modelConfigurationInvalid(
                 path: directory.path,
@@ -139,6 +146,7 @@ public enum SpeechSynthesizerLoader {
         case .zonos3Mini: TTSVoiceCatalog.zonos3Voices(model: identifier, compute: .mlx)
         case .soprano80M: TTSVoiceCatalog.sopranoVoices(model: identifier, compute: .mlx)
         case .pocketTTS: TTSVoiceCatalog.pocketVoices(model: identifier, compute: .mlx)
+        case .f5TTS: F5TTSSynthesizer.defaultVoices(model: identifier)
         case .appleSpeech: []
         }
         return (candidate, voices)

@@ -30,10 +30,9 @@ struct F5TTSRealWeightsTests {
     @Test("F5DiTModel real checkpoint forward pass produces finite outputs",
           .enabled(if: ProcessInfo.processInfo.environment["BASALT_RUN_REAL_MODELS"] == "1"))
     func ditForwardFiniteCheck() async throws {
-        let f5Path = ProcessInfo.processInfo.environment["BASALT_F5_DIR"]
-            ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--lucasnewman--f5-tts-mlx/snapshots/2d719cadec8fd3887c8599475a5f65924d523654"
+        let f5Dir = try TTSRoundTripEval.cachedSnapshot(repo: "lucasnewman/f5-tts-mlx", envKey: "BASALT_F5_DIR")
         let model = F5DiTModel()
-        _ = try F5TTSWeightLoader.loadStrict(from: URL(fileURLWithPath: f5Path), into: model)
+        _ = try F5TTSWeightLoader.loadStrict(from: f5Dir, into: model)
         let x = MLXArray.ones([1, 8, 100], dtype: .float32) * Float(0.5)
         let cond = MLXArray.zeros([1, 8, 100], dtype: .float32)
         let text = MLXArray([Int32(39), 325, 615]).reshaped(1, 3)
@@ -47,13 +46,12 @@ struct F5TTSRealWeightsTests {
     @Test("F5-TTS v1 real checkpoint loads all 364 DiT tensors + 83 Vocos tensors strictly and synthesizes 20 EN sentences",
           .enabled(if: ProcessInfo.processInfo.environment["BASALT_RUN_REAL_MODELS"] == "1"))
     func realCheckpointStrictLoadAndRoundTripWER() async throws {
-        let env = ProcessInfo.processInfo.environment
-        let f5Path = env["BASALT_F5_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--lucasnewman--f5-tts-mlx/snapshots/2d719cadec8fd3887c8599475a5f65924d523654"
-        let vocosPath = env["BASALT_VOCOS_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--lucasnewman--vocos-mel-24khz/snapshots/ee89d00fac94b61e1235e0869f3e8d49711b7484"
-        let kokoroPath = env["BASALT_KOKORO_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--mlx-community--Kokoro-82M-bf16/snapshots/a71e4d38b236d968966a2002c4c895dbd12b1c3c"
-        let whisperPath = env["BASALT_WHISPER_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb"
+        let f5Dir = try TTSRoundTripEval.cachedSnapshot(repo: "lucasnewman/f5-tts-mlx", envKey: "BASALT_F5_DIR")
+        let vocosDir = try TTSRoundTripEval.cachedSnapshot(repo: "lucasnewman/vocos-mel-24khz", envKey: "BASALT_VOCOS_DIR")
+        let kokoroDir = try TTSRoundTripEval.cachedSnapshot(repo: "mlx-community/Kokoro-82M-bf16", envKey: "BASALT_KOKORO_DIR")
+        let whisperDir = try TTSRoundTripEval.cachedSnapshot(repo: "mlx-community/whisper-large-v3-turbo", envKey: "BASALT_WHISPER_DIR")
 
-        let kokoro = try KokoroMLXSynthesizer(directory: URL(fileURLWithPath: kokoroPath), modelID: "Kokoro-82M")
+        let kokoro = try KokoroMLXSynthesizer(directory: kokoroDir, modelID: "Kokoro-82M")
         let refText = "Hello everyone, this is a clear reference voice recording."
         var refAudio: [Float] = []
         for try await chunk in try await kokoro.synthesize(try SpeechRequest(model: "Kokoro-82M", input: refText, voice: "af_heart")) {
@@ -61,30 +59,35 @@ struct F5TTSRealWeightsTests {
         }
         await kokoro.unload()
 
-        let f5 = try F5TTSSynthesizer(modelDirectory: URL(fileURLWithPath: f5Path), vocosDirectory: URL(fileURLWithPath: vocosPath))
+        let f5 = try F5TTSSynthesizer(modelDirectory: f5Dir, vocosDirectory: vocosDir)
         #expect(f5.strictLoadReport.checkpointKeyCount == 364 && f5.strictLoadReport.modelParameterCount == 364)
         let items = TTSRoundTripEval.englishSentences.map { ($0.text, $0.text) }
         let config = F5EvalConfig(refAudio: refAudio, refText: refText, language: "en", items: items)
-        let wer = try await Self.evaluateF5(f5: f5, whisperPath: whisperPath, config: config)
-        #expect(wer < 0.35)
+        let wer = try await Self.evaluateF5(f5: f5, whisperPath: whisperDir.path, config: config)
+        await f5.unload()
+        #expect(wer < 0.08)
     }
 
     @Test("F5-TTS v1 Russian checkpoint synthesizes 20 Russian sentences with round-trip Whisper RU WER (#821)",
           .enabled(if: ProcessInfo.processInfo.environment["BASALT_RUN_REAL_MODELS"] == "1"))
     func russianRoundTripWER() async throws {
-        let env = ProcessInfo.processInfo.environment
-        let f5Path = env["BASALT_F5_RU_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--Misha24-10--F5-TTS_RUSSIAN/snapshots/ea166adeae4c80ec5ee423a671e2bdb83906cf84/F5TTS_v1_Base_v2"
-        let vocosPath = env["BASALT_VOCOS_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--lucasnewman--vocos-mel-24khz/snapshots/ee89d00fac94b61e1235e0869f3e8d49711b7484"
-        let whisperPath = env["BASALT_WHISPER_DIR"] ?? "/Users/alexeiboklag/.cache/huggingface/hub/models--mlx-community--whisper-large-v3-turbo/snapshots/a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb"
-        let refWav = try WAVEncoder.decode(try Data(contentsOf: URL(fileURLWithPath: env["BASALT_RU_REF_WAV"] ?? "/tmp/ref_ru_clean.wav")))
+        let ruRoot = try TTSRoundTripEval.cachedSnapshot(repo: "Misha24-10/F5-TTS_RUSSIAN", envKey: "BASALT_F5_RU_DIR")
+        let f5Dir = FileManager.default.fileExists(atPath: ruRoot.appending(component: "F5TTS_v1_Base_v2").path)
+            ? ruRoot.appending(component: "F5TTS_v1_Base_v2")
+            : ruRoot
+        let vocosDir = try TTSRoundTripEval.cachedSnapshot(repo: "lucasnewman/vocos-mel-24khz", envKey: "BASALT_VOCOS_DIR")
+        let whisperDir = try TTSRoundTripEval.cachedSnapshot(repo: "mlx-community/whisper-large-v3-turbo", envKey: "BASALT_WHISPER_DIR")
+        let refWavPath = try #require(ProcessInfo.processInfo.environment["BASALT_RU_REF_WAV"])
+        let refWav = try WAVEncoder.decode(try Data(contentsOf: URL(fileURLWithPath: refWavPath)))
         let refText = "Здр+авствуйте, +это ч+истая з+апись этал+онного р+усского г+олоса."
 
-        let f5 = try F5TTSSynthesizer(modelDirectory: URL(fileURLWithPath: f5Path), vocosDirectory: URL(fileURLWithPath: vocosPath))
+        let f5 = try F5TTSSynthesizer(modelDirectory: f5Dir, vocosDirectory: vocosDir)
         #expect(f5.strictLoadReport.checkpointKeyCount == 364 && f5.strictLoadReport.modelParameterCount == 364)
         let items = TTSRoundTripEval.russianSentences.map { ($0.stressed, $0.plain) }
         let config = F5EvalConfig(refAudio: refWav.samples, refText: refText, language: "ru", items: items)
-        let wer = try await Self.evaluateF5(f5: f5, whisperPath: whisperPath, config: config)
-        #expect(wer < 0.20)
+        let wer = try await Self.evaluateF5(f5: f5, whisperPath: whisperDir.path, config: config)
+        await f5.unload()
+        #expect(wer < 0.10)
     }
 
     private struct F5EvalConfig {
@@ -97,7 +100,6 @@ struct F5TTSRealWeightsTests {
     private static func evaluateF5(f5: F5TTSSynthesizer, whisperPath: String, config: F5EvalConfig) async throws -> Double {
         let asr = MLXInferenceEngine(.standard)
         try await asr.load(modelPath: whisperPath)
-        defer { Task { await asr.unload() } }
 
         var totalAudioSec = 0.0
         var totalSynthSec = 0.0
@@ -125,6 +127,7 @@ struct F5TTSRealWeightsTests {
             print("F5_\(config.language.uppercased())[\(index)]: edits=\(edits)/\(words)")
         }
 
+        await asr.unload()
         let wer = Double(totalEdits) / Double(max(1, totalRefWords))
         let rtf = totalSynthSec / max(0.001, totalAudioSec)
         let peakMB = Double(Memory.peakMemory) / 1_048_576.0

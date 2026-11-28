@@ -243,5 +243,51 @@ struct TTSTinyFixtureParityTests {
         try MLX.save(arrays: bad, url: dir.appending(component: "model_v1.safetensors"))
         let dErr = F5DiTModel(vocabSize: 32, dim: 32, depth: 2, heads: 2, melDim: 8)
         #expect(throws: BasaltError.self) { _ = try F5TTSWeightLoader.loadStrict(from: dir, into: dErr) }
+
+        let emptyOut = await synth1.synthesize(text: "ab", referenceAudio: [], referenceText: "ba")
+        #expect(emptyOut.isEmpty)
+        let refWavURL = dir.appending(component: "ref.wav")
+        try WAVEncoder.encode(samples: ref, sampleRate: 24_000).write(to: refWavURL)
+        var req = try SpeechRequest(model: "f5-tts", input: "ab", voice: "clone")
+        await #expect(throws: BasaltError.self) { _ = try await synth1.synthesize(req) }
+        req.referenceAudio = refWavURL.path
+        await #expect(throws: BasaltError.self) { _ = try await synth1.synthesize(req) }
+        req.instruct = "ba"
+        var chunks: [AudioChunk] = []
+        for try await chunk in try await synth1.synthesize(req) { chunks.append(chunk) }
+        #expect(!chunks.isEmpty && chunks.last?.isFinal == true)
+        #expect(TTSWaveformMetrics.allFinite(chunks.flatMap(\.samples)))
+        var tooLong = req
+        tooLong.input = String(repeating: "a", count: 800)
+        await #expect(throws: BasaltError.self) { _ = try await synth1.synthesize(tooLong) }
+        #expect(await !synth1.voices.isEmpty)
+        #expect(await synth1.resolveRoute(req).selected.isAvailable)
+        let resolvedVocos = try F5TTSSynthesizer.resolveVocosDirectory(for: dir)
+        #expect(resolvedVocos == vocosDir)
+        let inspected = try SpeechSynthesizerLoader.inspectOnDemand(identifier: "lucasnewman/f5-tts-mlx", directory: dir)
+        #expect(!inspected.voices.isEmpty && inspected.candidate.estimatedTTFAMs == TTSModelFamily.f5TTS.estimatedTTFAMs)
+        await synth1.unload()
+        #expect(await !synth1.resolveRoute(req).selected.isAvailable)
+        await #expect(throws: BasaltError.self) { _ = try await synth1.synthesize(req) }
+    }
+
+    @Test("TTSModelFamily detects F5-TTS and KokoroPhonemizer maps all 9 Kokoro-82M languages (#903)")
+    func f5DetectionAndKokoroLanguages() {
+        #expect(TTSModelFamily.detect(identifier: "lucasnewman/f5-tts-mlx") == .f5TTS)
+        #expect(TTSModelFamily.detect(identifier: "Misha24-10/F5-TTS_RUSSIAN") == .f5TTS)
+        let expected: [(String, String?, String)] = [
+            ("af_heart", nil, "en-us"),
+            ("bf_emma", nil, "en-gb"),
+            ("ff_siwis", nil, "fr-fr"),
+            ("ef_dora", nil, "es"),
+            ("if_sara", nil, "it"),
+            ("pf_dora", nil, "pt-br"),
+            ("hf_alpha", nil, "hi"),
+            ("jf_alpha", nil, "ja"),
+            ("zf_xiaobei", nil, "cmn"),
+        ]
+        for (voice, lang, want) in expected {
+            #expect(KokoroPhonemizer.resolveEspeakVoice(voice: voice, language: lang) == want)
+        }
     }
 }

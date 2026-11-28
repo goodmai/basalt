@@ -401,28 +401,109 @@ package struct F5SynthesisOptions: Sendable, Equatable {
     }
 }
 
-package actor F5TTSSynthesizer {
+public actor F5TTSSynthesizer: SpeechSynthesizer {
+    package static let maxTotalFrames = 2_800
+    public nonisolated let modelID: String
     package nonisolated let strictLoadReport: F5TTSWeightLoader.StrictLoadReport
-    private let dit: F5DiTModel
-    private let vocos: VocosModel
-    private let vocab: [Character: Int32]
+    private var dit: F5DiTModel?
+    private var vocos: VocosModel?
+    private var vocab: [Character: Int32]
+    private var epoch = 0
 
-    package init(modelDirectory: URL, vocosDirectory: URL) throws(BasaltError) {
+    public init(directory: URL, modelID: String? = nil) throws(BasaltError) {
+        let vocosDir = try Self.resolveVocosDirectory(for: directory)
+        try self.init(modelDirectory: directory, vocosDirectory: vocosDir, modelID: modelID)
+    }
+
+    package init(modelDirectory: URL, vocosDirectory: URL, modelID: String? = nil) throws(BasaltError) {
         let vocabMap = try F5TTSWeightLoader.loadVocab(from: modelDirectory)
         let model = F5DiTModel()
         let report = try F5TTSWeightLoader.loadStrict(from: modelDirectory, into: model)
         let vocoder = try VocosModel.loadStrict(from: vocosDirectory)
+        self.modelID = modelID ?? modelDirectory.lastPathComponent
         self.vocab = vocabMap
         self.dit = model
         self.vocos = vocoder
         self.strictLoadReport = report
     }
 
-    package init(dit: F5DiTModel, vocos: VocosModel, vocab: [Character: Int32], report: F5TTSWeightLoader.StrictLoadReport) {
+    package init(
+        dit: F5DiTModel,
+        vocos: VocosModel,
+        vocab: [Character: Int32],
+        report: F5TTSWeightLoader.StrictLoadReport,
+        modelID: String = "f5-tts"
+    ) {
+        self.modelID = modelID
         self.dit = dit
         self.vocos = vocos
         self.vocab = vocab
         self.strictLoadReport = report
+    }
+
+    public var voices: [VoiceSpec] {
+        get async { Self.defaultVoices(model: modelID) }
+    }
+
+    public func resolveRoute(_ request: SpeechRequest) async -> SpeechRouteDecision {
+        SpeechRouteDecision(
+            selected: SpeechCandidate(
+                id: modelID,
+                model: modelID,
+                compute: .mlx,
+                isAvailable: dit != nil && vocos != nil,
+                estimatedTTFAMs: TTSModelFamily.f5TTS.estimatedTTFAMs
+            )
+        )
+    }
+
+    public func unload() async {
+        epoch &+= 1
+        dit = nil
+        vocos = nil
+        vocab.removeAll()
+        Memory.clearCache()
+    }
+
+    public func synthesize(_ request: SpeechRequest) async throws(BasaltError) -> AsyncThrowingStream<AudioChunk, any Error> {
+        try request.validate()
+        guard let vocos, dit != nil else { throw .modelNotLoaded }
+        guard let refPath = request.referenceAudio, !refPath.isEmpty else {
+            throw .invalidRequestStructure(details: "f5-tts: reference_audio path is required for voice cloning")
+        }
+        let refText = (request.instruct ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !refText.isEmpty else {
+            throw .invalidRequestStructure(details: "f5-tts: instruct (reference transcript) is required alongside reference_audio")
+        }
+        let refSamples = try ReferenceAudioConditioner.loadWaveform(at: refPath, targetSampleRate: SpeechRequest.defaultSampleRate)
+        guard !refSamples.isEmpty else {
+            throw .invalidRequestStructure(details: "f5-tts: reference_audio decoded to zero samples")
+        }
+        let hop = max(1, vocos.head.hopLength)
+        let refFrames = max(1, refSamples.count / hop + 1)
+        let genFrames = max(8, Int((Double(refFrames) * Double(max(1, request.input.utf8.count)) / Double(refText.utf8.count)).rounded()))
+        guard refFrames + genFrames <= Self.maxTotalFrames else {
+            throw .invalidRequestStructure(
+                details: "f5-tts: estimated duration (\(refFrames + genFrames) frames) exceeds maximum of \(Self.maxTotalFrames) frames (~30s)"
+            )
+        }
+        return Self.makeSpeechStream(
+            owner: self,
+            text: request.input,
+            referenceAudio: refSamples,
+            referenceText: refText,
+            expectedEpoch: epoch
+        )
+    }
+
+    func runSynthesize(
+        text: String,
+        referenceAudio: [Float],
+        referenceText: String,
+        expectedEpoch: Int
+    ) throws(BasaltError) -> [Float] {
+        guard epoch == expectedEpoch, dit != nil, vocos != nil else { throw .modelNotLoaded }
+        return synthesize(text: text, referenceAudio: referenceAudio, referenceText: referenceText)
     }
 
     package func synthesize(
@@ -431,6 +512,7 @@ package actor F5TTSSynthesizer {
         referenceText: String,
         options: F5SynthesisOptions = .default
     ) -> [Float] {
+        guard let dit, let vocos, !referenceAudio.isEmpty else { return [] }
         var refScaled = referenceAudio
         let refRMS = TTSWaveformMetrics.rms(refScaled)
         if refRMS > 1e-6 && refRMS < 0.1 {

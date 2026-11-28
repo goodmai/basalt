@@ -8,12 +8,13 @@ public enum TTSModelFamily: String, Sendable, Codable, Equatable, CaseIterable {
     case zonos3Mini = "zonos3_mini"
     case soprano80M = "soprano_80m"
     case pocketTTS = "pocket_tts"
+    case f5TTS = "f5_tts"
     case appleSpeech = "apple_speech"
 
     public var defaultSampleRate: Int {
         switch self {
         case .zonos3Mini: Zonos3Catalog.sampleRate
-        case .kokoro82M, .qwen3TTS, .chatterbox, .cosyVoice3, .soprano80M, .pocketTTS, .appleSpeech: SpeechRequest.defaultSampleRate
+        case .kokoro82M, .qwen3TTS, .chatterbox, .cosyVoice3, .soprano80M, .pocketTTS, .f5TTS, .appleSpeech: SpeechRequest.defaultSampleRate
         }
     }
 
@@ -26,6 +27,7 @@ public enum TTSModelFamily: String, Sendable, Codable, Equatable, CaseIterable {
         case .zonos3Mini: 85
         case .soprano80M: 32
         case .pocketTTS: 38
+        case .f5TTS: 250
         case .appleSpeech: 20
         }
     }
@@ -33,7 +35,7 @@ public enum TTSModelFamily: String, Sendable, Codable, Equatable, CaseIterable {
     public var licenseSPDX: String {
         switch self {
         case .kokoro82M, .qwen3TTS, .cosyVoice3, .zonos3Mini, .soprano80M: "Apache-2.0"
-        case .chatterbox, .pocketTTS: "MIT"
+        case .chatterbox, .pocketTTS, .f5TTS: "MIT"
         case .appleSpeech: "Apple-System"
         }
     }
@@ -163,6 +165,11 @@ extension TTSModelFamily {
             || fm.fileExists(atPath: directory.appending(component: "voices.safetensors").path) {
             return .zonos3Mini
         }
+        if fm.fileExists(atPath: directory.appending(component: "vocab.txt").path)
+            && (fm.fileExists(atPath: directory.appending(component: "model_v1.safetensors").path)
+                || fm.fileExists(atPath: directory.appending(component: "model_last_inference.safetensors").path)) {
+            return .f5TTS
+        }
         if fm.fileExists(atPath: directory.appending(component: CoreAISpeechBundle.kokoroANEManifest).path) {
             return .kokoro82M
         }
@@ -188,6 +195,7 @@ extension TTSModelFamily {
         case "zonos3_mini", "zonos3", "zonos-3", "zonos_3": return .zonos3Mini
         case "soprano", "soprano_80m", "soprano-80m": return .soprano80M
         case "pocket_tts", "pocket-tts", "marvis_tts": return .pocketTTS
+        case "f5_tts", "f5-tts", "f5tts": return .f5TTS
         default: return detectFromConfigStructure(config)
         }
     }
@@ -213,6 +221,7 @@ extension TTSModelFamily {
         if lower.contains("chatterbox") { return .chatterbox }
         if lower.contains("soprano") { return .soprano80M }
         if lower.contains("pocket-tts") || lower.contains("pocket_tts") || lower.contains("pockettts") { return .pocketTTS }
+        if lower.contains("f5-tts") || lower.contains("f5_tts") || lower.contains("f5tts") { return .f5TTS }
         return nil
     }
 }
