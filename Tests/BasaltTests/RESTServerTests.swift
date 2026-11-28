@@ -369,7 +369,7 @@ struct RESTServerTests {
         }
         let sent = try #require(await s.engine.lastRequest)
         #expect(sent.prompt == "What is the capital of France?")
-        #expect(sent.maxTokens == 50)
+        #expect(sent.answerTokenLimit == 50)
     }
 
     @Test("Native generate: 400 on bad JSON, the engine's status on failure; /v1/generate returns the same body")

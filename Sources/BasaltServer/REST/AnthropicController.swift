@@ -30,7 +30,7 @@ extension AnthropicController {
                 chat: try pipeline.parsed { () throws(BasaltError) in try Self.chatMessages(system: dto.system, messages: dto.messages) },
                 maxTokens: dto.effectiveMaxTokens, sampling: dto.sampling(try pipeline.antiRepetition(body.antiRepetition, bodyBytes: data.count)),
                 reasoningEffort: dto.effectiveReasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
-                responseFormat: nil, model: dto.model, stream: stream), headers: request.headers)
+                responseFormat: nil, model: dto.model, stream: stream, reservesThinking: dto.thinkingBudget == nil), headers: request.headers)
             if stream { try await pipeline.admitStream(prepared.request) }
             let model = dto.model ?? modelId
             return await pipeline.respond(to: prepared, stream: stream) { chunks in
