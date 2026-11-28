@@ -97,6 +97,7 @@ extension ServeCommand {
         configuration.visionTowerBundle = experimental.aneVisionTower
         configuration.smallMKernel = experimental.smallMKernel
         configuration.q3Kernel = experimental.q3Kernel
+        configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
         configuration.kvSharedRow = experimental.kvSharedRow
         configuration.dllm = experimental.dllm
         configuration.expertRoutingTelemetry = experimental.expertRoutingTelemetry

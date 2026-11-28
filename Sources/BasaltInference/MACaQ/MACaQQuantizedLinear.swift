@@ -12,6 +12,7 @@ package struct MACaQLayerSpec: Codable, Sendable, Equatable {
     package var perExpertPreScale: Bool?
     package var scaleDType: String?
     package var hasBias: Bool?
+    package var levels: Bool?
 
     enum CodingKeys: String, CodingKey {
         case bits
@@ -21,6 +22,7 @@ package struct MACaQLayerSpec: Codable, Sendable, Equatable {
         case perExpertPreScale = "per_expert_pre_scale"
         case scaleDType = "scale_dtype"
         case hasBias = "has_bias"
+        case levels
     }
 
     package init(
@@ -65,8 +67,10 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
     package var activationMode: MACaQActivationMode
     package var useSmallMKernel: Bool = false
     package var useQ3Kernel: Bool = false
+    package var useLearnedLevelsKernel: Bool = false
     @ParameterInfo(key: "pre_scale") package var preScale: MLXArray
     @ParameterInfo(key: "row_scale") package var rowScale: MLXArray?
+    @ParameterInfo(key: "levels") package var levels: MLXArray?
     private var trainable = TrainableQuantizedKeys()
 
     func allowTraining(_ keys: [String]) {
@@ -124,10 +128,13 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         let pre = MLXArray.ones([inputs], dtype: .bfloat16)
         let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases)
         self.init(packed: packed, bias: bias, preScale: pre, spec: spec)
+        if spec.levels == true {
+            self._levels.wrappedValue = MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16)
+        }
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        if !training, activationMode != .fp16 || rowScale != nil {
+        if !training, levels == nil, activationMode != .fp16 || rowScale != nil {
             let spec = MACaQLayerSpec(bits: bits, groupSize: groupSize, mode: mode, hadamardBlock: hadamardBlock)
             let inputs = MACaQFusedLinearInputs(
                 packed: MACaQPackedWeights(weight: weight, scales: scales, biases: biases),
@@ -140,6 +147,12 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         let rotated = training
             ? MACaQFusedKernels.differentiableBlockHadamard(x, scaleVector: preScale, blockSize: hadamardBlock)
             : MACaQFusedKernels.blockHadamard(x, scaleVector: preScale, blockSize: hadamardBlock, isInverse: false)
+        if let levels {
+            let lvWeights = LearnedLevelsWeights(codes: weight, scales: scales, biases: biases, levels: levels, groupSize: groupSize)
+            let raw = LearnedLevelsMetal.matmul(rotated, weights: lvWeights, training: training || !useLearnedLevelsKernel)
+            let scaled = rowScale.map { (raw.asType(.float32) * $0.asType(.float32)).asType(x.dtype) } ?? raw
+            return bias.map { scaled + $0 } ?? scaled
+        }
         if !training, let raw = customKernelMatmul(rotated) {
             if let rowScale {
                 let scaled = (raw.asType(.float32) * rowScale.asType(.float32)).asType(x.dtype)
@@ -169,7 +182,13 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
     }
 
     package func unrotatedDenseWeight() -> MLXArray {
-        var wRot = dequantized(weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits, mode: mode).asType(.float32)
+        var wRot: MLXArray
+        if let levels {
+            let lvWeights = LearnedLevelsWeights(codes: weight, scales: scales, biases: biases, levels: levels, groupSize: groupSize)
+            wRot = LearnedLevelsMetal.dequantized(lvWeights, dtype: .float32)
+        } else {
+            wRot = dequantized(weight, scales: scales, biases: biases, groupSize: groupSize, bits: bits, mode: mode).asType(.float32)
+        }
         if let rowScale {
             wRot = wRot * rowScale.asType(.float32).expandedDimensions(axis: -1)
         }
@@ -186,8 +205,10 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
     @ParameterInfo(key: "scales") package var scales: MLXArray
     @ParameterInfo(key: "biases") package var biases: MLXArray?
     @ParameterInfo(key: "pre_scale") package var preScale: MLXArray
+    @ParameterInfo(key: "levels") package var levels: MLXArray?
     package var activationDType: DType?
     package var useQ3Kernel = false
+    package var useLearnedLevelsKernel = false
 
     package init(
         geometry: MACaQSwitchGeometry,
@@ -228,6 +249,9 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         let pre = MLXArray.ones(preShape, dtype: .bfloat16)
         let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases)
         self.init(geometry: geo, packed: packed, bias: bias, preScale: pre, spec: spec)
+        if spec.levels == true {
+            self._levels.wrappedValue = MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16)
+        }
     }
 
     public override func callAsFunction(
@@ -245,18 +269,24 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
             rotated = MACaQFusedKernels.switchBlockHadamard(
                 input, indices: indices, preScale: preScale, blockSize: hadamardBlock, numExperts: numExperts)
         }
-        let custom = !training && useQ3Kernel && !sortedIndices ? q3Gather(rotated, indices: indices, weight: w) : nil
-        var out = custom ?? MLX.gatherQuantizedMM(
-            rotated,
-            w,
-            scales: scales,
-            biases: biases,
-            rhsIndices: indices,
-            transpose: true,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            sortedIndices: sortedIndices)
+        var out: MLXArray
+        if let levels {
+            let lvWeights = LearnedLevelsWeights(codes: w, scales: scales, biases: biases, levels: levels, groupSize: groupSize)
+            out = LearnedLevelsMetal.gatherMatmul(rotated, weights: lvWeights, rhsIndices: indices, training: training || !useLearnedLevelsKernel)
+        } else {
+            let custom = !training && useQ3Kernel && !sortedIndices ? q3Gather(rotated, indices: indices, weight: w) : nil
+            out = custom ?? MLX.gatherQuantizedMM(
+                rotated,
+                w,
+                scales: scales,
+                biases: biases,
+                rhsIndices: indices,
+                transpose: true,
+                groupSize: groupSize,
+                bits: bits,
+                mode: mode,
+                sortedIndices: sortedIndices)
+        }
         if case .value(let b)? = params["bias"] {
             out = out + expandedDimensions(b[indices], axis: -2)
         }

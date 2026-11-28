@@ -34,6 +34,7 @@ public struct EngineConfiguration: Sendable {
     public var visionTowerBundle: String? = nil
     public var smallMKernel = false
     public var q3Kernel = false
+    public var learnedLevelsKernel = false
     public var kvSharedRow = false
     public var dllm = false
     public var expertRoutingTelemetry = false

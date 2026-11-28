@@ -26,6 +26,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     var q3Kernel = false
 
     @Flag(
+        name: .customLong("experimental-learned-levels-kernel"),
+        help: "Run MACaQ 4-bit learned 16-level layers (dense and MoE experts with a .levels table) through basalt's fused LUT Metal kernels (qmv, 8-row tiled qmm, gatherMatmul) instead of dequantized matmul (#929). Same as BASALT_LEARNED_LEVELS_KERNEL=1"
+    )
+    var learnedLevelsKernel = false
+
+    @Flag(
         name: .customLong("experimental-kv-shared-row"),
         help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as one 640-value row [rotated keys | unrotated values | rotated values] instead of 512 keys + 512 values: 0.625x global-layer KV bytes, with the k_norm weight folded into the queries and stock SDPA over two views of the row (#645). Requests without a prompt-cache namespace only. Not with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
     )

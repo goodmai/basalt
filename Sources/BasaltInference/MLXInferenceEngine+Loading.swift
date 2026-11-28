@@ -228,6 +228,7 @@ extension MLXInferenceEngine {
     private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?) async throws -> UInt64 {
         let smallM = configuration.smallMKernel
         let q3 = configuration.q3Kernel
+        let learnedLevels = configuration.learnedLevelsKernel
         let installExpertTap = configuration.expertRoutingTelemetry && telemetry != nil
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
         return try await loaded.perform {
@@ -235,6 +236,7 @@ extension MLXInferenceEngine {
             MACaQSwitchLinear.runInScaleDType($0.model)
             SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: smallM)
             ThreeBitQMV.installIfEnabled(in: $0.model, enabled: q3)
+            LearnedLevelsMetal.installIfEnabled(in: $0.model, enabled: learnedLevels)
             let activeBytes = ActiveWeightEstimator.activeBytes(model: $0.model, expertsPerToken: expertsPerToken)
             if installExpertTap {
                 ResidentExpertRoutingTap.installIfNeeded(in: $0.model)
