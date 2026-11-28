@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.14.0 — 2026-11-30
+
+Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, decode speed, time to first token and active memory are unchanged on six models (#892).
+
+### New model families
+- **GigaChat3.1-10B-A1.8B and GigaEdge-LLM (#893, #900).** The `deepseek_v3` family loads current `mlx-lm` packs (`q_lora_rank: null`, per-head `embed_q` / `unembed_out`) and matches `mlx-lm` on the same weights: 87 of 90 argmax positions at bf16, 90 of 90 in float32, 32 of 32 greedy tokens. Decode is 83.5 tok/s at 5.9 GB; GigaEdge-LLM runs at 614 tok/s. The MoE gate fix (expert weights from unbiased scores, `routed_scaling_factor` always applied, latent norm eps 1e-6) corrects every `deepseek_v3` model.
+- **Hy-MT3 translation family (#906, #907, #911).** `Hy-MT3-1.8B` and `Hy-MT3-7B` (`hunyuan_v1_dense`) match `mlx-lm` at every position of the reference passage and translate cleanly in five directions. `Hy-MT3-30B-A3B` brings the new `hy_v3` architecture (128 experts, top-8, sigmoid router with a selection bias, shared expert); it streams its experts on a 24 GB Mac at 7.4 tok/s, with the expert cache still to be tuned (#909).
+- **Parallel Loop Transformer (`LoopCoder-V2`, #820).** Loops over shared layers with the cross-loop shift and gated global / sliding-window attention; all loops of a one-token step run as one batched pass, 26.0 → 46.7 tok/s (#875).
+- **Looped and diffusion models.** Ouro and Huginn-0125 with `--experimental-loop-exit` (#832, #838, #863), LLaDA masked diffusion behind `--experimental-dllm` (#819, #833).
+- **Recurrent and state-space models.** RWKV-7 with the RWKV World tokenizer, xLSTM (perplexity 44 → 20.5 after honouring `force_bos_token_insert`), Mamba-3 and Gated DeltaNet-2 with real-weight parity tests (#840, #864, #867, #871).
+- **Attention and memory variants.** HC / mHC / iHC Sinkhorn, NSA / DSA / Gated MLA (#864), fast-weight TTT / Titans / LaCT (#848).
+- **Speech synthesis on real weights (#821, #902).** Kokoro-82M loads all 548 checkpoint tensors strictly and serves through `/v1/audio/speech`; 20 English sentences read back by Whisper give 1.48% word error rate (3 of 203 words, all digits). It needs `espeak-ng` installed. F5-TTS v1 with the Vocos vocoder clones a voice from a reference clip and its transcript in English and Russian (4.03% on 20 Russian sentences) and is served through the same endpoint, up to about 30 seconds per request (#910).
+- **Speech recognition.** Whisper and Parakeet-TDT behind `SpeechRecognitionModel`, with real-weight tests (#818, #838, #839); `models download` fetches the matching Whisper tokenizer (#854).
+
+### Thinking models answer (#908, #912)
+- **`max_tokens` bounds the visible answer; thinking has its own budget** (the request's `thinking_budget`, otherwise 8192 tokens) on `/v1/chat/completions`. Before, a short limit was spent on reasoning and the answer came back empty: 16 of 18 test requests on Qwen3.8-27B, Qwen3.6-35B and Inkling 2, now 0 of 18. Decode speed is unchanged.
+- **`completion_tokens_details.reasoning_truncated`** reports a reasoning frame that ran out of budget; `max_completion_tokens` is accepted.
+
+### Qwen3-Coder-Next on 24 GB (#642)
+- **Prefix reuse across agent turns.** `qwen3_next` was missing from the capability table, so every turn prefilled the whole prompt (#885).
+- **The automatic expert cache stays inside the arena planner's budget.** The 8-bit pack no longer asks for 19 GiB on a 24 GB Mac (#884).
+- **Tool calls.** A null argument in a history tool call no longer fails the request (#888); a parameter value may contain a literal `</parameter>`, and a stray backtick in prose no longer hides a call (#887).
+
+### Quantization and KV cache
+- **Stored GaugeRoPE codec (#647).** `models convert --to gaugerope` calibrates the projections once and saves them beside the weights; `--kv-bits gaugerope` then compresses from the first token (#882).
+- **NVFP4 conversion skips layers whose input width is not a multiple of 32 (#782).** MLX's nvfp4 kernel reads one scale byte past the buffer there, which gave NaN logits (#891).
+- **Affine and mixed conversion fall back per tensor** to the largest group size that divides the input dimension, and record it in `config.json` (#841, #866).
+
+### Telemetry, X-ray and kernels
+- **Frontier telemetry and Model X-Ray v2.** `basalt xray`, REST `/v1/xray/*` and `/v1/telemetry/frontier` (#880, #883). The bandwidth-utilization estimate counts only the active experts of a MoE, the collapse alert waits for a minimum sample, and `--expert-routing-telemetry` adds per-expert dispatch counts on resident MoE models (off by default: it costs 1.9% decode speed on Gemma-4-26B) (#904).
+- **NF4 kernel.** Batches of 9 to 16 rows are tiled in 8-row strips: `nf4_m16` 9.86 → 2.08 ms (#889, #904).
+- **Metal kernels.** A retro-review hardened all 43 kernels (#874); a deterministic before/after microbenchmark and parity suite covers them (#886); differentiable `QTIPLinear` decode (#881).
+- **Training.** Matched-RMS Muon, MuonClip QK-Clip and SOAP optimizers (#846, #853), DPO / GRPO (#840).
+
+### Fixes
+- **Tokenizers.** Bare `{` and `}` in `tokenizer.json` regexes compile under ICU, so Huginn-0125 loads (#842).
+- **Loop exit.** Skipped passes' KV copies are evaluated once per token; Huginn-0125 (32 passes) no longer runs out of memory (#849).
+- **Chat templates.** A macro parameter named `call` renders (#900).
+
+### Docs and tooling
+- **Monograph.** "Evolution of neural network architectures (1958–2027)" in six languages, with Appendix C tracking which architectures run on real weights (#816).
+- **Backend status is stated accurately** across all nine READMEs: scaffold, unwired and refused backends are marked (#828).
+- **Quality gate.** A fast-check metrics job with auto-updating README badges (#830).
+- **Agent bus.** `.claude/skills/agent-bus`: a shared event log with instant wake-up for the coding agents that share this Mac.
+
 ## 0.13.0 — 2026-11-26
 
 ### Inkling 2 Mini (#650)
