@@ -4,7 +4,7 @@
 
 ## Verified Models
 
-> **Backend status (`#828`):** Real-weight tests and measurements cover LLMs/VLMs (tables below), embeddings/rerank, `DeepSeek-OCR-2`, `Nemotron Transcribe` / Apple `SpeechAnalyzer`, and `Zyphra/ZONOS3-Mini-hf` neural TTS. Image/video generators (`LTX-2.5`, `Kandinsky 6.0`, `LingBot-Video`, `Wan 2.2`, `FLUX`, `Z-Image-Turbo`, `SeedVR2`, `ACE-Step 1.5`) and other TTS/duplex backends (`Kokoro-82M`, `Qwen3-TTS`, `CosyVoice 3`, `Chatterbox`, `Pocket TTS`, `LFM2.5-Audio`) currently ship as **scaffolds** (fixed random seed, partial weight loading) — real-weight implementations are tracked in [#824](https://github.com/goodmai/basalt/issues/824), [#821](https://github.com/goodmai/basalt/issues/821), [#818](https://github.com/goodmai/basalt/issues/818) and [#826](https://github.com/goodmai/basalt/issues/826).
+> **Backend status (`#828`):** Real-weight tests and measurements cover LLMs/VLMs (tables below), embeddings/rerank, `DeepSeek-OCR-2`, `Nemotron Transcribe` / Apple `SpeechAnalyzer`, and neural TTS (`Zyphra/ZONOS3-Mini-hf`, `mlx-community/Kokoro-82M-bf16`, `F5-TTS v1` + `Vocos-24kHz`). Image/video generators (`LTX-2.5`, `Kandinsky 6.0`, `LingBot-Video`, `Wan 2.2`, `FLUX`, `Z-Image-Turbo`, `SeedVR2`, `ACE-Step 1.5`) and remaining TTS/duplex backends (`Qwen3-TTS`, `CosyVoice 3`, `Chatterbox`, `Pocket TTS`, `LFM2.5-Audio`) currently ship as **scaffolds** (fixed random seed, partial weight loading) — real-weight implementations are tracked in [#824](https://github.com/goodmai/basalt/issues/824), [#821](https://github.com/goodmai/basalt/issues/821), [#818](https://github.com/goodmai/basalt/issues/818) and [#826](https://github.com/goodmai/basalt/issues/826).
 
 Models are downloaded from HuggingFace and cached in `~/.cache/huggingface/hub/`. Over 42 verified chat, MoE, QTIP, PV-Tuned, GSQ-RCO, OCR, neural TTS, embedding, rerank and System One decision checkpoints are published with one-click **Run with Basalt** ([`goodmai-run-with-basalt.static.hf.space`](https://goodmai-run-with-basalt.static.hf.space/?lang=en) → `basalt://run?model=...`) buttons in the [`goodmai` Hugging Face collection](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc).
 
@@ -12,6 +12,19 @@ Models are downloaded from HuggingFace and cached in `~/.cache/huggingface/hub/`
 basalt models download goodmai/gemma-4-12B-it-qat-4bit
 basalt models download goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native
 ```
+
+### Measured for 0.14
+
+M4 Pro, 24 GB, release build, November 2026.
+
+| Model / Kernel | Role / Architecture | Active memory | Throughput / Quality | Notes |
+|---|---|---|---|---|
+| `mlx-community/Kokoro-82M-bf16` | 82M StyleTTS2 + ALBERT + iSTFTNet TTS (`24 kHz`) | ~329 MB weights | 1.48% raw WER (20 EN sentences, `whisper-large-v3-turbo`) | Real-weight strict loader (`548/548` keys, `verify: .all`), wired to `basalt serve` (`/v1/audio/speech`); requires `espeak-ng`; EN measured, 9 language codes mapped (`ja`/`zh` experimental via `espeak-ng`), no Russian voice ([#902](https://github.com/goodmai/basalt/pull/902), [#910](https://github.com/goodmai/basalt/pull/910)) |
+| `lucasnewman/f5-tts-mlx` (EN) & `Misha24-10/F5-TTS_RUSSIAN` (RU) + `Vocos-24kHz` | 335M DiT flow-matching zero-shot TTS (`24 kHz`) | ~1.34 GB + ~54 MB Vocos | EN 1.48% WER (`f5-tts-mlx`) · RU 4.03% WER (`F5-TTS_RUSSIAN`, 20+20 sentences) | Real-weight strict loader (`364/364` + `83/83` keys, `verify: .all`), wired to `basalt serve` (`TTSModelFamily.f5TTS`, auto-discovered Vocos); requires `reference_audio` + transcript, capped at `≤ 30 s` (`maxTotalFrames = 2_800`) ([#902](https://github.com/goodmai/basalt/pull/902), [#910](https://github.com/goodmai/basalt/pull/910)) |
+| `NF4Metal` (`M > 8` 8-row tiled GEMM) | Custom Metal NF4 kernel (`#889`) | — | `nf4_m16`: `9.86 ms → 2.08 ms` (**4.74× faster**) | Exact parity verified for `M = 9...16` ([#904](https://github.com/goodmai/basalt/pull/904)) |
+| `Xylolabs/Hy-MT3-30B-A3B-MLX-4bit` (`hy_v3`) | 30B MoE (`128` experts, top-8, sigmoid + `expert_bias`) | `10.50 GiB` expert cache | `16.46 tok/s` (`+112.4%` vs `7.75 ± 0.04` on `main`) | `--experimental-expert-streaming`: miss `42.84% → 10.59%`, `0.605 → 0.175 GiB/tok`, `57.5%` next-layer prefetch hit rate, `0` swapouts, exact parity; drops to `6.00 GiB` / `9.40 tok/s` right after another large model before macOS reclaims file cache ([#909](https://github.com/goodmai/basalt/issues/909), [#911](https://github.com/goodmai/basalt/pull/911), [#914](https://github.com/goodmai/basalt/pull/914)) |
+| `goodmai/Qwen3.6-35B-A3B-8bit` | 35B MoE (`256` experts, 37.7 GB) | `9.00 GiB` expert cache | `13.75 ± 0.00 tok/s` (`+9.2%` vs `12.59 ± 0.31` on `main`) | `--experimental-expert-streaming`: miss `10.12% → 8.99%`, evictions `−13.9%`, `0.236 → 0.206 GiB/tok`, `0` swapouts, exact greedy parity ([#914](https://github.com/goodmai/basalt/pull/914)) |
+| `mlx-community/Qwen3-Coder-Next-4bit` | 80B-class MoE (`512` experts, top-10, 4-bit) | `10.50 GiB` expert cache | `13.65 ± 0.12 tok/s` (`−2.5%` vs `14.00 ± 0.06` on `main`) | `--experimental-expert-streaming`: miss `8.10% → 7.82%`, evictions `−1.1%`, `0.149 → 0.148 GiB/tok`, `0` swapouts, exact greedy parity; `−2.5%` regression tracked in [#909](https://github.com/goodmai/basalt/issues/909) ([#914](https://github.com/goodmai/basalt/pull/914)) |
 
 ### Measured for 0.12
 
@@ -37,7 +50,6 @@ M4 Pro, 24 GB, release build, November 2026.
 |---|---|---|---|---|
 | `Recursive/Flint-40B-A2.5B` (`flint-oQ3e`) | 40B-A2.5B hybrid sliding/full MoE (`512` routed, top-10 + 1 shared) | 17.61 GB | 67.02 tok/s decode · 273.5 tok/s prefill | native `oQ3e` (`groupSize = 32`) loader (#518, #522), 0 swap on 24 GB |
 | `Zyphra/ZONOS3-Mini-hf` | 1.6B Llama + 32-codebook FSQ multi-head DAC TTS (`44.1 kHz`) | 2.24 GB | RTF 0.228–0.263 (3.8–4.4× RT) | 43 languages, 27 voices, cross-lingual `embedding` + CFG `1.5` (#525, #527) |
-| `mlx-community/Kokoro-82M-bf16` | 82M StyleTTS2 + ALBERT + iSTFTNet TTS (`24 kHz`) | ~329 MB weights | 1.48% raw WER (20 EN sentences, `whisper-large-v3-turbo`) | Real-weight strict loader (`548/548` keys, `verify: .all`); requires `espeak-ng` (`brew install espeak-ng`); English/FR/ES voices (no Russian voice) |
 | `Qwen3-TTS`, `CosyVoice 3`, `Chatterbox`, `Pocket TTS` | **Scaffold** (fixed random seed, partial tensor match) | — | — | Not real-weight verified yet; tracked in [#821](https://github.com/goodmai/basalt/issues/821) |
 | `Tongyi-MAI/Z-Image-Turbo` (and `FLUX` / `Iris-3B` / `SANA-1.5`) | **Scaffold** (hash-embedding + partial DiT weight match) | — | — | Not real-weight verified yet; real-weight Z-Image-Turbo & FLUX-class DiT tracked in [#824](https://github.com/goodmai/basalt/issues/824) |
 | `Ricursive/Ripple-65B-4bit` | 65B gated-attention sparse MoE (`128` experts, top-8) | ~35 GB (64 GB+ resident, or SSD streaming) | architecture verified | NoPE / partial RoPE (#520, #522) |
