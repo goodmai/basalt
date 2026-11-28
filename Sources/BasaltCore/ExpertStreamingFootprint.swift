@@ -19,8 +19,29 @@ public struct ExpertStreaming: Sendable, Equatable {
         return false
     }
 
+    public static let defaultStreamingScratchBytes = ByteCount(3 * (1 << 28))
+
     public func cache(forExperts experts: ByteCount) -> ByteCount {
         cacheBytes ?? ByteCount(Int64(Double(experts.rawValue) * ExpertStreamingFootprint.expertCacheShare))
+    }
+
+    public func resolvedCacheBytes(
+        denseWeights: ByteCount,
+        expertBytes: ByteCount,
+        kvBytes: ByteCount = .zero,
+        host: ExpertArenaHost = .current()
+    ) -> ByteCount {
+        if let cacheBytes { return cacheBytes }
+        let share = cache(forExperts: expertBytes)
+        let workload = ExpertArenaWorkload(
+            denseWeightsBytes: max(.zero, denseWeights),
+            kvCacheBytes: max(.zero, kvBytes),
+            scratchOverheadBytes: Self.defaultStreamingScratchBytes,
+            expertBytesTotal: max(.zero, expertBytes)
+        )
+        let plan = arenaPlan(workload: workload, host: host)
+        guard plan.arenaBytes > .zero else { return share }
+        return plan.mode == .streaming ? plan.arenaBytes : min(share, plan.arenaBytes)
     }
 
     public func arenaPlan(workload: ExpertArenaWorkload, host: ExpertArenaHost) -> ExpertArenaPlan {
@@ -75,14 +96,13 @@ public struct ExpertStreamingFootprint: Sendable, Codable, Equatable {
     ) {
         guard expertBytes > .zero else { return nil }
         let resident = max(.zero, residentWeights)
-        let workload = ExpertArenaWorkload(
-            denseWeightsBytes: resident,
-            kvCacheBytes: max(.zero, kv),
-            expertBytesTotal: expertBytes
-        )
-        let plan = streaming.arenaPlan(workload: workload, host: host)
         self.residentWeights = resident
-        self.expertCache = plan.arenaBytes
+        self.expertCache = streaming.resolvedCacheBytes(
+            denseWeights: resident,
+            expertBytes: expertBytes,
+            kvBytes: max(.zero, kv),
+            host: host
+        )
         self.kv = kv
     }
 

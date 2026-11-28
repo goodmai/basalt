@@ -164,8 +164,14 @@ public enum ExpertStreamingLoader {
         throw failure ?? BasaltError.inferenceError("expert streaming: no model factory knows model_type \(base.modelType)")
     }
 
-    static func automaticCache(share: ByteCount, planned: ByteCount) -> ByteCount {
-        planned > .zero ? min(share, planned) : share
+    static func automaticCache(
+        streaming: ExpertStreaming = ExpertStreaming(),
+        denseWeights: ByteCount,
+        expertBytes: ByteCount,
+        kvBytes: ByteCount = .zero,
+        host: ExpertArenaHost = .current()
+    ) -> ByteCount {
+        streaming.resolvedCacheBytes(denseWeights: denseWeights, expertBytes: expertBytes, kvBytes: kvBytes, host: host)
     }
 
     static func load(
@@ -182,11 +188,7 @@ public enum ExpertStreamingLoader {
         let capacity: ByteCount = if let explicit = streaming.cacheBytes {
             explicit
         } else if ssdResident == .zero {
-            Self.automaticCache(
-                share: streaming.cache(forExperts: plan.expertBytes),
-                planned: ExpertArenaPlanner.planForCurrentHost(
-                    workload: ExpertArenaWorkload(denseWeightsBytes: denseWeights, expertBytesTotal: plan.expertBytes)
-                ).arenaBytes)
+            Self.automaticCache(streaming: streaming, denseWeights: denseWeights, expertBytes: plan.expertBytes)
         } else {
             ExpertArenaPlanner.planForCurrentHost(
                 workload: ExpertArenaWorkload(
