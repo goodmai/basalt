@@ -90,6 +90,34 @@ struct HYV3Tests {
         #expect(sanitized["model.layers.2.mlp.switch_mlp.up_proj.weight"]?.asType(.float32).asArray(Float.self) == stacked.asType(.float32).asArray(Float.self))
     }
 
+    @Test("With num_shared_experts 0 the MoE layers have no shared_mlp parameters and the forward is finite; with one shared expert removing its weights changes the logits")
+    func sharedExpertIsOptional() throws {
+        let config = TinyModel.Family.hyV3.config.replacingOccurrences(of: "\"num_shared_experts\": 1", with: "\"num_shared_experts\": 0")
+        try #require(config != TinyModel.Family.hyV3.config)
+        let model = try #require(try TinyModel.Family.hyV3.model(Data(config.utf8)) as? HYV3Model)
+        TinyModel.seedSpecialParameters(model, family: .hyV3)
+        let keys = Set(Self.shapes(model).keys)
+        #expect(!keys.contains { $0.contains(".shared_mlp.") })
+        #expect(keys.contains("model.layers.1.mlp.switch_mlp.gate_proj.weight"))
+        let logits = model(MLXArray(Self.tokens)[.newAxis], cache: nil).asType(.float32)
+        #expect(logits.shape == [1, Self.tokens.count, 256])
+        #expect(abs(logits).max().item(Float.self).isFinite)
+        #expect(Set(Self.shapes(try Self.model()).keys).contains("model.layers.1.mlp.shared_mlp.gate_proj.weight"))
+    }
+
+    @Test("A per-expert checkpoint that lacks one expert's tensor is not stacked: its keys stay, so the strict load can name what is missing")
+    func incompleteExpertSetIsLeftForTheLoader() throws {
+        let model = try Self.model()
+        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let removed = weights.removeValue(forKey: "model.layers.2.mlp.switch_mlp.up_proj.weight")
+        let stacked = try #require(removed)
+        for expert in 0 ..< 7 { weights["model.layers.2.mlp.experts.\(expert).up_proj.weight"] = stacked[expert] }
+        let sanitized = model.sanitize(weights: weights)
+        #expect(sanitized["model.layers.2.mlp.switch_mlp.up_proj.weight"] == nil)
+        #expect(sanitized["model.layers.2.mlp.experts.0.up_proj.weight"] != nil)
+        #expect(sanitized["model.layers.2.mlp.switch_mlp.gate_proj.weight"] != nil)
+    }
+
     @Test("A prefill of n − k tokens followed by k single-token steps through the caches gives the logits of one full forward over n tokens within 1e-3, the tolerance of the Qwen3-Next and PLT decode tests, and the same greedy token at every position",
           arguments: [1, 4, 12])
     func cachedDecodeMatchesFullForward(steps: Int) throws {
