@@ -79,7 +79,8 @@ enum LeJEPABackbone {
     }
 
     static func encode(
-        model: Module, inputIds: MLXArray, attentionMask: MLXArray? = nil, isCausal: Bool = false
+        model: Module, inputIds: MLXArray, attentionMask: MLXArray? = nil, isCausal: Bool = false,
+        activations: DType? = nil
     ) -> Output {
         let inputs = inputIds.ndim == 1 ? inputIds.reshaped(1, -1) : inputIds
         let inner = headlessBackbone(of: model)
@@ -92,6 +93,7 @@ enum LeJEPABackbone {
                     let scale = MLXArray(sqrt(Float(h.dim(-1))), dtype: .bfloat16)
                     h = h * scale.asType(h.dtype)
                 }
+                if let activations { h = h.asType(activations) }
                 let mask = Self.attentionMask(inputIds: inputs, attentionMask: attentionMask, isCausal: isCausal)
                 for block in blocks {
                     h = forwardBlock(block, h, mask: mask)
@@ -264,5 +266,27 @@ extension LeJEPABackbone {
             return down(silu(gate(x)) * up(x))
         }
         return x
+    }
+}
+
+struct LeJEPAAdapterMode: Codable, Equatable, Sendable {
+    static let fileName = "jepa_config.json"
+    static let meanPooling = "mean"
+
+    var pooling = LeJEPAAdapterMode.meanPooling
+    var isCausal: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case pooling
+        case isCausal = "is_causal"
+    }
+
+    static func load(adapter directory: URL) throws(BasaltError) -> LeJEPAAdapterMode? {
+        let url = directory.appending(component: fileName)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let mode = try? JSONDecoder().decode(LeJEPAAdapterMode.self, from: data), mode.pooling == meanPooling else {
+            throw .modelConfigurationInvalid(path: url.path, reason: "expected {\"pooling\": \"mean\", \"is_causal\": true|false}")
+        }
+        return mode
     }
 }

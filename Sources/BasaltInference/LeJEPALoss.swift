@@ -60,7 +60,7 @@ struct LeJEPALoss: Sendable {
         let global1 = reshaped[0..., 1 ..< 2, 0...]
         let globalCentroid = MLXArray(Float(0.5)) * (global0 + global1)
         let diff = reshaped - globalCentroid
-        return MLX.mean(MLX.sum(diff * diff, axis: -1))
+        return MLX.mean(diff * diff)
     }
 
     func sigRegLoss(_ projected: MLXArray, directions: MLXArray? = nil, seed: UInt64 = 42) -> MLXArray {
@@ -72,9 +72,9 @@ struct LeJEPALoss: Sendable {
         let step = maxKnot / Float(knotCount - 1)
         let knots = (0 ..< knotCount).map { Float($0) * step }
         let weights = (0 ..< knotCount).map { idx -> Float in
-            let trap: Float = (idx == 0 || idx == knotCount - 1) ? 0.5 : 1.0
+            let trap: Float = (idx == 0 || idx == knotCount - 1) ? 1.0 : 2.0
             let t = knots[idx]
-            return trap * step * exp(-t * t)
+            return trap * step * exp(-t * t / 2)
         }
         let tArray = MLXArray(knots).reshaped(1, 1, knotCount)
         let wArray = MLXArray(weights).reshaped(1, knotCount)

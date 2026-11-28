@@ -62,7 +62,7 @@ final class JEPAHead: Module {
 
     func encode(_ inputIds: MLXArray, attentionMask: MLXArray? = nil) -> MLXArray {
         let output = LeJEPABackbone.encode(
-            model: backbone, inputIds: inputIds, attentionMask: attentionMask, isCausal: isCausal)
+            model: backbone, inputIds: inputIds, attentionMask: attentionMask, isCausal: isCausal, activations: .float32)
         return LeJEPABackbone.pool(output, mask: attentionMask, strategy: poolingStrategy)
     }
 
