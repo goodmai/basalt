@@ -152,6 +152,7 @@ extension PVTuner {
         path: String, module: Module, maxSwitchExperts: Int
     ) -> PVQuantTarget? {
         if let mac = module as? MACaQQuantizedLinear {
+            guard mac.levels == nil else { return nil }
             let valid = ([2, 3, 4].contains(mac.bits) && mac.mode == .affine)
                 || (mac.bits == 4 && mac.mode == .mxfp4)
             guard valid else { return nil }
@@ -167,7 +168,7 @@ extension PVTuner {
                 isSwitch: false, elementCount: mac.weight.dim(0) * (mac.weight.dim(1) * 32 / mac.bits),
                 macaqPreScale: pCopy, macaqBlock: mac.hadamardBlock)
         }
-        guard let macs = module as? MACaQSwitchLinear else { return nil }
+        guard let macs = module as? MACaQSwitchLinear, macs.levels == nil else { return nil }
         let valid = ([2, 3, 4].contains(macs.bits) && macs.mode == .affine)
             || (macs.bits == 4 && macs.mode == .mxfp4)
         guard valid else { return nil }
@@ -243,9 +244,17 @@ extension PVTuner {
     ) -> MACaQQuantizedLinear? {
         let cols = mac.weight.dim(-1) * 32 / mac.bits
         guard cols.isMultiple(of: groupSize), cols.isMultiple(of: mac.hadamardBlock) else { return nil }
-        let dense = dequantized(
-            mac.weight, scales: mac.scales, biases: mac.biases,
-            groupSize: mac.groupSize, bits: mac.bits, mode: mac.mode)
+        let dense: MLXArray
+        if let levels = mac.levels {
+            let lvWeights = LearnedLevelsWeights(
+                codes: mac.weight, scales: mac.scales, biases: mac.biases,
+                levels: levels, groupSize: mac.groupSize)
+            dense = LearnedLevelsMetal.dequantized(lvWeights, dtype: .float32)
+        } else {
+            dense = dequantized(
+                mac.weight, scales: mac.scales, biases: mac.biases,
+                groupSize: mac.groupSize, bits: mac.bits, mode: mac.mode)
+        }
         let q = MLX.quantized(dense, groupSize: groupSize, bits: bits, mode: mode)
         var spec = MACaQLayerSpec(
             bits: bits, groupSize: groupSize, mode: mode, hadamardBlock: mac.hadamardBlock)
