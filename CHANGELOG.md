@@ -6,7 +6,7 @@ Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, dec
 
 ### New model families
 - **GigaChat3.1-10B-A1.8B and GigaEdge-LLM (#893, #900).** The `deepseek_v3` family loads current `mlx-lm` packs (`q_lora_rank: null`, per-head `embed_q` / `unembed_out`) and matches `mlx-lm` on the same weights: 87 of 90 argmax positions at bf16, 90 of 90 in float32, 32 of 32 greedy tokens. Decode is 83.5 tok/s at 5.9 GB; GigaEdge-LLM runs at 614 tok/s. The MoE gate fix (expert weights from unbiased scores, `routed_scaling_factor` always applied, latent norm eps 1e-6) corrects every `deepseek_v3` model.
-- **Hy-MT3 translation family (#906, #907, #911).** `Hy-MT3-1.8B` and `Hy-MT3-7B` (`hunyuan_v1_dense`) match `mlx-lm` at every position of the reference passage and translate cleanly in five directions. `Hy-MT3-30B-A3B` brings the new `hy_v3` architecture (128 experts, top-8, sigmoid router with a selection bias, shared expert); it streams its experts on a 24 GB Mac at 7.4 tok/s, with the expert cache still to be tuned (#909).
+- **Hy-MT3 translation family (#906, #907, #911).** `Hy-MT3-1.8B` and `Hy-MT3-7B` (`hunyuan_v1_dense`) match `mlx-lm` at every position of the reference passage and translate cleanly in five directions. `Hy-MT3-30B-A3B` brings the new `hy_v3` architecture (128 experts, top-8, sigmoid router with a selection bias, shared expert); it streams its experts on a 24 GB Mac at 16.5 tok/s when the expert cache gets its full 10.5 GiB (#914).
 - **Parallel Loop Transformer (`LoopCoder-V2`, #820).** Loops over shared layers with the cross-loop shift and gated global / sliding-window attention; all loops of a one-token step run as one batched pass, 26.0 → 46.7 tok/s (#875).
 - **Looped and diffusion models.** Ouro and Huginn-0125 with `--experimental-loop-exit` (#832, #838, #863), LLaDA masked diffusion behind `--experimental-dllm` (#819, #833).
 - **Recurrent and state-space models.** RWKV-7 with the RWKV World tokenizer, xLSTM (perplexity 44 → 20.5 after honouring `force_bos_token_insert`), Mamba-3 and Gated DeltaNet-2 with real-weight parity tests (#840, #864, #867, #871).
@@ -17,11 +17,24 @@ Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, dec
 ### Thinking models answer (#908, #912)
 - **`max_tokens` bounds the visible answer; thinking has its own budget** (the request's `thinking_budget`, otherwise 8192 tokens) on `/v1/chat/completions`. Before, a short limit was spent on reasoning and the answer came back empty: 16 of 18 test requests on Qwen3.8-27B, Qwen3.6-35B and Inkling 2, now 0 of 18. Decode speed is unchanged.
 - **`completion_tokens_details.reasoning_truncated`** reports a reasoning frame that ran out of budget; `max_completion_tokens` is accepted.
+- **The reserve also holds when a request turns thinking off**, because Inkling 2 reasons anyway; a cloud fallback is sent the client's limit, not the reserved total (#915).
+- **Thinking earns its cost on Qwen3.8-27B:** 20 of 20 checkable items right with it, 14 of 20 without, at about 80 times the tokens (#908).
 
 ### Qwen3-Coder-Next on 24 GB (#642)
 - **Prefix reuse across agent turns.** `qwen3_next` was missing from the capability table, so every turn prefilled the whole prompt (#885).
 - **The automatic expert cache stays inside the arena planner's budget.** The 8-bit pack no longer asks for 19 GiB on a 24 GB Mac (#884).
 - **Tool calls.** A null argument in a history tool call no longer fails the request (#888); a parameter value may contain a literal `</parameter>`, and a stray backtick in prose no longer hides a call (#887).
+
+### Streamed experts (#909, #914)
+- **The expert cache is sized by the arena planner, not capped at 25% of the experts**, eviction follows decayed use frequency, speculative prefetch no longer evicts recently used experts, and `hy_v3` gets next-layer prefetch. Measured alternating with the previous build on an idle machine, same tokens bitwise, no swap:
+
+  | Model | Before | After |
+  |---|---|---|
+  | `Hy-MT3-30B-A3B` 4-bit | 7.75 tok/s | 16.46 tok/s (cache 3.7 → 10.5 GiB, misses 43% → 11%) |
+  | `Qwen3.6-35B-A3B` 8-bit | 12.59 tok/s | 13.75 tok/s (+9%) |
+  | `Qwen3-Coder-Next` 4-bit | 14.00 tok/s | 13.65 tok/s (−2.5%) |
+
+- **Known limits.** Coder-Next is 2.5% slower. The cache size depends on the memory free at load: right after another large model the same Hy-MT3 run got 6.0 GiB and 9.4 tok/s. Both stay open in #909.
 
 ### Quantization and KV cache
 - **Stored GaugeRoPE codec (#647).** `models convert --to gaugerope` calibrates the projections once and saves them beside the weights; `--kv-bits gaugerope` then compresses from the first token (#882).
