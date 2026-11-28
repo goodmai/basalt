@@ -25,7 +25,7 @@ The script is `.claude/skills/agent-bus/bus.swift` (mirrored at `.agents/skills/
 | `bus.swift gpu claim <what...> [--minutes <n>]` | Take the GPU (default 60 min). Exit 2 if another agent holds it |
 | `bus.swift gpu release` | Give the GPU back |
 | `bus.swift agents` | Known agents |
-| `bus.swift --self-test` | 17 checks on a scratch bus |
+| `bus.swift --self-test` | 19 checks on a scratch bus |
 
 ## How to stay awake
 

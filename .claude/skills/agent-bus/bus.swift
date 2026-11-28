@@ -192,6 +192,12 @@ func option(_ name: String, in arguments: inout [String]) -> String? {
     return value
 }
 
+func refuseUnknownOptions(_ arguments: [String]) throws {
+    if let stray = arguments.first(where: { $0.range(of: #"^--[a-z][a-z-]*$"#, options: .regularExpression) != nil }) {
+        throw Failure(message: "unknown option '\(stray)' (options: --ref, --minutes, --timeout)", code: 2)
+    }
+}
+
 func sender() throws -> String {
     try Names.agent(ProcessInfo.processInfo.environment["AGENT_NAME"] ?? "user")
 }
@@ -247,12 +253,14 @@ func selfTest() throws {
     try bus.append(from: "agy", to: "claude", type: "review.verdict", text: "LGTM", ref: "#1", now: start)
     try check(Reducer.openReviews(bus.events()).isEmpty, "a verdict closes the request")
     try check((try? bus.append(from: "claude", to: "agy", type: "nonsense", text: "")) == nil, "an unknown type is refused")
+    try check((try? refuseUnknownOptions(["tts", "--ttl", "900"])) == nil, "an unknown option is refused")
+    try check((try? refuseUnknownOptions(["a -- b", "--", "x"])) != nil, "text with dashes passes")
     try check((try? Names.agent("Bad Name")) == nil && (try? Names.agent("all")) == nil, "bad agent names are refused")
     _ = try bus.take("agy")
     try check(try bus.wait("agy", timeout: 0).isEmpty, "wait with nothing new times out")
     try bus.append(from: "glm", to: "agy", type: "msg", text: "wake", now: start)
     try check(try bus.wait("agy", timeout: 5).map(\.text) == ["wake"], "wait returns an event that is already there")
-    print("self-test passed: 17 checks")
+    print("self-test passed: 19 checks")
 }
 
 func run(_ arguments: [String]) throws -> Int32 {
@@ -264,6 +272,7 @@ func run(_ arguments: [String]) throws -> Int32 {
     switch command {
     case "send":
         let ref = option("--ref", in: &arguments)
+        try refuseUnknownOptions(arguments)
         guard arguments.count >= 3 else { throw Failure(message: "usage: bus.swift send <to> <type> <text...> [--ref <id>]", code: 2) }
         let event = try bus.append(
             from: try sender(), to: try Names.agent(arguments[0], allowAll: true), type: arguments[1],
@@ -271,6 +280,7 @@ func run(_ arguments: [String]) throws -> Int32 {
         print("sent #\(event.seq) to \(event.to)")
     case "wait":
         let timeout = option("--timeout", in: &arguments).flatMap(Double.init)
+        try refuseUnknownOptions(arguments)
         guard let me = arguments.first else { throw Failure(message: "usage: bus.swift wait <me> [--timeout <seconds>]", code: 2) }
         let fresh = try bus.wait(try Names.agent(me), timeout: timeout)
         fresh.forEach { print($0.line) }
@@ -289,6 +299,7 @@ func run(_ arguments: [String]) throws -> Int32 {
         let me = try sender()
         let minutes = option("--minutes", in: &arguments).flatMap(Int.init) ?? 60
         let ref = option("--ref", in: &arguments)
+        try refuseUnknownOptions(arguments)
         guard let action = arguments.first, ["claim", "release"].contains(action) else {
             throw Failure(message: "usage: bus.swift gpu claim <what...> [--minutes <n>] | gpu release", code: 2)
         }
