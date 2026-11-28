@@ -375,8 +375,8 @@ struct ExpertStreamingPrefetchTests {
         #expect(warm.stats.hitRate > cold.stats.hitRate)
     }
 
-    @Test("Next-layer speculative prefetch resolves routers across all five MoE families, issues async reads, and matches unprefetched greedy decode bitwise",
-          arguments: ["lfm2_moe", "gemma4_moe", "qwen3_moe", "qwen3_5_moe", "qwen3_next"])
+    @Test("Next-layer speculative prefetch resolves routers across all six MoE families including hy_v3, issues async reads, and matches unprefetched greedy decode bitwise",
+          arguments: ["lfm2_moe", "gemma4_moe", "qwen3_moe", "qwen3_5_moe", "qwen3_next", "hy_v3"])
     func nextLayerPrefetchParity(family: String) async throws {
         let directory = try ExpertStreamingParityTests.source(family)
         defer { ExpertStreamingParityTests.removeGenerated(directory) }
@@ -403,6 +403,9 @@ struct ExpertStreamingPrefetchTests {
         #expect(prefetched.tokens == plain.tokens, "\(family)")
         #expect(prefetched.logits == plain.logits, "\(family)")
         #expect(prefetched.stats.prefetched > 0 && plain.stats.prefetched == 0, "\(family)")
+        if family == "hy_v3" {
+            #expect(prefetched.stats.prefetchHitRate > 0.5, "hy_v3 prefetch hit rate \(prefetched.stats.prefetchHitRate)")
+        }
     }
 }
 
@@ -421,5 +424,51 @@ extension ExpertStreamingParityTests {
         for directory in directories where !directory.path.hasPrefix(fixtures.path) {
             try? FileManager.default.removeItem(at: directory)
         }
+    }
+}
+
+@Suite("ExpertSlotTable frequency-aware eviction and speculative prefetch protection (#909)")
+struct ExpertCacheEvictionPolicyTests {
+    @Test("Speculative prefetch refuses to evict recently used live experts")
+    func speculativePrefetchProtectsRecentExperts() throws {
+        var table = ExpertSlotTable(slots: 4)
+        let first = table.place([1, 2, 3, 4])
+        _ = try #require(first)
+        let rawSpec = table.place([90, 91], prefetch: true, speculative: true)
+        let spec = try #require(rawSpec)
+        #expect(spec.loads.isEmpty && spec.evictions == 0)
+        for id in [1, 2, 3, 4] { #expect(table.slot(of: id) != nil) }
+        #expect(table.slot(of: 90) == nil && table.slot(of: 91) == nil)
+    }
+
+    @Test("Unused speculative slot is recycled before live demand slots")
+    func unusedSpeculativeEvictedBeforeLive() throws {
+        var table = ExpertSlotTable(slots: 3)
+        let first = table.place([1, 2])
+        _ = try #require(first)
+        let rawSpec = table.place([90], prefetch: true, speculative: true)
+        let spec = try #require(rawSpec)
+        #expect(spec.loads.count == 1 && spec.evictions == 0)
+        let rawDemand = table.place([50])
+        let demand = try #require(rawDemand)
+        #expect(demand.evictions == 1 && table.slot(of: 90) == nil)
+        #expect(table.slot(of: 1) != nil && table.slot(of: 2) != nil && table.slot(of: 50) != nil)
+    }
+
+    @Test("Frequency-aware eviction protects hot experts from one-hit tail scans")
+    func frequencyProtectsHotExpertsFromTailScan() throws {
+        var table = ExpertSlotTable(slots: 4)
+        for _ in 0 ..< 4 {
+            let hit = table.place([1, 2])
+            _ = try #require(hit)
+        }
+        for tail in 10 ... 18 {
+            let scan = table.place([tail])
+            _ = try #require(scan)
+        }
+        #expect(table.slot(of: 1) != nil && table.slot(of: 2) != nil)
+        let rawHot = table.place([1, 2])
+        let hotCheck = try #require(rawHot)
+        #expect(hotCheck.misses == 0 && hotCheck.loads.isEmpty)
     }
 }

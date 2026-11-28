@@ -63,13 +63,16 @@ extension ServeCommand {
     func admitComputePlan(chatPath: String, embeddings: (any EmbeddingEngine)?, decisions: (any DecisionEngine)?, perceive paths: PerceivePaths) async throws -> PlanVerdict {
         let chatDirectory = URL(fileURLWithPath: chatPath)
         let weights = ByteCount(Self.weightBytes(chatPath))
-        let budget = await SystemProfiler().detectResources().gpuMemory
+        let resources = await SystemProfiler().detectResources()
+        let budget = resources.gpuMemory
+        let host = ExpertArenaHost(resources: resources)
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
             directory: chatDirectory, workingSetBudget: ByteCount(budget),
             explicit: expertStreaming.setting, disabled: expertStreaming.disabled)
         let resident: ByteCount = if let resolvedStreaming {
             if let stacked = ModelFitAnalyzer.stackedExperts(in: chatDirectory),
-               let footprint = ExpertStreamingFootprint(residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: .zero, streaming: resolvedStreaming) {
+               let footprint = ExpertStreamingFootprint(
+                   residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: .zero, host: host, streaming: resolvedStreaming) {
                 footprint.residentWeights + footprint.expertCache
             } else {
                 resolvedStreaming.residentBytes(weights: weights, modelId: targetModel)

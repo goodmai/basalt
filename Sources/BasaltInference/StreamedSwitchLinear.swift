@@ -145,10 +145,13 @@ struct LayerRouter {
             guard let norm = modules["\(layerPath).\(name)"] as? any UnaryLayer else { return nil }
             return (norm, parameters["\(layerPath).\(name).weight"])
         }.first
-        if let gate = modules["\(moePath).gate"] as? Linear, let (norm, weight) = normEntry {
+        if let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).router.gate"]) as? Linear, let (norm, weight) = normEntry {
             let expertBias = parameters["\(moePath).expert_bias"]
             return (LayerRouter { hidden in
-                let logits = gate(norm(hidden))
+                let normed = norm(hidden)
+                let logits: MLXArray = gate is Quantized
+                    ? gate(normed).asType(.float32)
+                    : (expertBias != nil ? normed.asType(.float32).matmul(gate.weight.asType(.float32).T) : gate(normed))
                 guard let expertBias else { return logits }
                 return MLX.sigmoid(logits.asType(.float32)) + expertBias.asType(.float32)
             }, weight)

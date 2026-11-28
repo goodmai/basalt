@@ -153,7 +153,8 @@ extension ModelFitAnalyzer {
     }
 
     public static func classifyDirectory(
-        _ directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount = .zero, streaming: ExpertStreaming = ExpertStreaming()
+        _ directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount = .zero, streaming: ExpertStreaming = ExpertStreaming(),
+        host: ExpertArenaHost = .current()
     ) -> (fitLevel: FitLevel, streaming: ExpertStreamingFootprint?) {
         let shards = safetensorsShards(in: directory)
         let rawWeights = ByteCount(shards.reduce(Int64(0)) { $0 + resolvedFileSize(of: $1) })
@@ -163,9 +164,14 @@ extension ModelFitAnalyzer {
         guard level == .tooTight || residentContext(directory, weights: weights, budget: workingSetBudget) < residentContextFloor else {
             return (level, nil)
         }
+        let scopedHost = ExpertArenaHost(
+            totalRAMBytes: max(host.totalRAMBytes, workingSetBudget),
+            availableMemoryBytes: min(host.availableMemoryBytes, workingSetBudget),
+            metalWorkingSetBytes: min(host.metalWorkingSetBytes, workingSetBudget)
+        )
         guard let summary = stackedExperts(in: directory),
               let footprint = ExpertStreamingFootprint(
-                  residentWeights: summary.residentWeights, expertBytes: summary.expertBytes, kv: kvBytes, streaming: streaming),
+                  residentWeights: summary.residentWeights, expertBytes: summary.expertBytes, kv: kvBytes, host: scopedHost, streaming: streaming),
               footprint.required <= workingSetBudget else {
             return (level, nil)
         }

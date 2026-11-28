@@ -329,22 +329,37 @@ extension ExpertResidencyPolicy {
         capacity: Int,
         warmStart ranked: [Int] = []
     ) -> ExpertTraceReplayResult {
-        var table = ExpertSlotTable(slots: capacity)
-        if !ranked.isEmpty {
-            _ = table.warm(ranked)
+        let cap = max(0, capacity)
+        var resident: [Int: Int] = [:]
+        var clock = 0
+        for expert in Self.deduplicated(ranked).prefix(cap).reversed() {
+            clock += 1
+            resident[expert] = clock
         }
         var result = ExpertTraceReplayResult()
         for stepExperts in trace {
             let unique = Self.deduplicated(stepExperts)
             guard !unique.isEmpty else { continue }
-            if let placement = table.place(unique) {
-                result.hits += unique.count - placement.misses
-                result.misses += placement.misses
-                result.admissions += placement.loads.count
-                result.evictions += placement.evictions
-            } else {
+            guard unique.count <= cap else {
                 result.misses += unique.count
                 result.bypassed += unique.count
+                continue
+            }
+            clock += 1
+            let pinned = Set(unique)
+            for expert in unique where resident[expert] != nil { resident[expert] = clock }
+            for expert in unique {
+                if resident[expert] != nil {
+                    result.hits += 1
+                    continue
+                }
+                if resident.count >= cap, let victim = resident.filter({ !pinned.contains($0.key) }).min(by: { $0.value < $1.value })?.key {
+                    resident.removeValue(forKey: victim)
+                    result.evictions += 1
+                }
+                resident[expert] = clock
+                result.misses += 1
+                result.admissions += 1
             }
         }
         return result
