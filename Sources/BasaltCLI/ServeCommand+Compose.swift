@@ -44,6 +44,7 @@ extension ServeCommand {
         if exp.zeroCopyBody { experimental.zeroCopyBody = true }
         if exp.smallMKernel { experimental.smallMKernel = true }
         if exp.q3Kernel { experimental.q3Kernel = true }
+        if exp.learnedLevelsKernel { experimental.learnedLevelsKernel = true }
         if exp.kvSharedRow { experimental.kvSharedRow = true }
     }
 

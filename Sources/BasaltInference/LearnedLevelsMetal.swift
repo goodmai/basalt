@@ -61,8 +61,18 @@ public enum LearnedLevelsMetal {
             let biasF = biases.asType(.float32)
             let safeScale = which(scaleF .> 1e-12, scaleF, 1)
             let normalized = (groups - biasF) / safeScale
-            let diff = abs(normalized.expandedDimensions(axis: -1) - lv.reshaped(1, 1, levelCount))
-            let codes = argMin(diff, axis: -1).asType(.uint32)
+            let totalGroups = groups.dim(0)
+            let chunkGroups = 2048
+            let lvTable = lv.reshaped(1, 1, levelCount)
+            var codeChunks: [MLXArray] = []
+            codeChunks.reserveCapacity((totalGroups + chunkGroups - 1) / chunkGroups)
+            for start in stride(from: 0, to: totalGroups, by: chunkGroups) {
+                let end = min(totalGroups, start + chunkGroups)
+                let slice = normalized[start ..< end]
+                let diff = abs(slice.expandedDimensions(axis: -1) - lvTable)
+                codeChunks.append(argMin(diff, axis: -1).asType(.uint32))
+            }
+            let codes = codeChunks.count == 1 ? codeChunks[0] : concatenated(codeChunks, axis: 0)
             let shifts = MLXArray((0 ..< 8).map { UInt32(1) << UInt32(4 * $0) })
             let packed = (codes.reshaped(-1, 8) * shifts).sum(axis: -1).asType(.uint32)
             return LearnedLevelsWeights(
@@ -292,32 +302,40 @@ private extension LearnedLevelsMetal {
 extension LearnedLevelsMetal {
     private static let logger = BasaltLogger(module: "learned-levels")
 
-    static var envEnabled: Bool {
-        ProcessInfo.processInfo.environment["BASALT_LEARNED_LEVELS_KERNEL"] == "1"
+    static var envDisabled: Bool {
+        ProcessInfo.processInfo.environment["BASALT_LEARNED_LEVELS_KERNEL"] == "0"
     }
 
     static func installIfEnabled(in model: Module, enabled: Bool = false) {
-        guard enabled || envEnabled else { return }
-        let count = install(in: model)
-        if count > 0 {
-            logger.info("Experimental learned-levels Metal kernel (#929): \(count) MACaQ 4-bit learned-level layers use fused LUT qmv/qmm/gather kernels")
+        let useKernel = enabled || !envDisabled
+        let (count, downgradedActivations) = install(in: model, enabled: useKernel)
+        guard count > 0 else { return }
+        if useKernel {
+            logger.info("Learned-levels Metal kernel (#929): \(count) MACaQ 4-bit learned-level layers use fused LUT qmv/qmm/gather kernels")
+        } else {
+            logger.warn("Learned-levels Metal kernel disabled via BASALT_LEARNED_LEVELS_KERNEL=0: \(count) layers will run through dequantized fallback")
+        }
+        if downgradedActivations > 0 {
+            logger.warn("Learned-levels layers do not support w4a8/w4a4 activation quantization: \(downgradedActivations) layers run in fp16 activations")
         }
     }
 
     @discardableResult
-    package static func install(in model: Module, enabled: Bool = true) -> Int {
+    package static func install(in model: Module, enabled: Bool = true) -> (layers: Int, downgradedActivations: Int) {
         var count = 0
+        var downgraded = 0
         let leaves = model.leafModules().flattened().map(\.1)
         for module in leaves.isEmpty ? [model] : leaves {
             if let layer = module as? MACaQQuantizedLinear, layer.levels != nil {
                 layer.useLearnedLevelsKernel = enabled
                 count += 1
+                if layer.activationMode != .fp16 { downgraded += 1 }
             } else if let layer = module as? MACaQSwitchLinear, layer.levels != nil {
                 layer.useLearnedLevelsKernel = enabled
                 count += 1
             }
         }
-        return count
+        return (count, downgraded)
     }
 }
 

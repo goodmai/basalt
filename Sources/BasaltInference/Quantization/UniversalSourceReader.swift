@@ -100,7 +100,8 @@ package enum UniversalSourceReader {
         let mode = (first["mode"] as? String) ?? "affine"
         let bits = (first["bits"] as? Int) ?? 4
         let group = (first["group_size"] as? Int) ?? 64
-        let label = mode == "mxfp4" ? "macaq:mxfp4" : "macaq:affine:\(bits):\(group)"
+        let hasLevels = (first["levels"] as? Bool == true) || (first["per_expert_levels"] as? Bool == true)
+        let label = hasLevels ? "macaq-lv:\(bits):\(group)" : (mode == "mxfp4" ? "macaq:mxfp4" : "macaq:affine:\(bits):\(group)")
         let bpw = mode == "mxfp4" ? 4.27 : (Double(bits) + 32.0 / Double(max(1, group)))
         return DetectedSourceCheckpoint(format: label, effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
     }
@@ -456,9 +457,18 @@ extension UniversalSourceReader {
         let pre = msw.preScale.asType(.float32)
         var pieces: [MLXArray] = []
         for e in 0 ..< experts {
-            let deq = dequantized(
-                wPack[e], scales: msw.scales[e], biases: msw.biases?[e],
-                groupSize: msw.groupSize, bits: msw.bits, mode: msw.mode).asType(.float32)
+            let deq: MLXArray
+            if let levels = msw.levels {
+                let lv = levels.ndim == 2 ? levels[e] : levels
+                let slice = LearnedLevelsWeights(
+                    codes: wPack[e], scales: msw.scales[e], biases: msw.biases?[e],
+                    levels: lv, groupSize: msw.groupSize)
+                deq = LearnedLevelsMetal.dequantized(slice, dtype: .float32)
+            } else {
+                deq = dequantized(
+                    wPack[e], scales: msw.scales[e], biases: msw.biases?[e],
+                    groupSize: msw.groupSize, bits: msw.bits, mode: msw.mode).asType(.float32)
+            }
             let unrot = MACaQMath.rotateBlocks(deq, blockSize: msw.hadamardBlock)
             let scaleVec = pre.ndim == 2 ? pre[e] : pre
             pieces.append((unrot * scaleVec.expandedDimensions(axis: 0)).asType(dtype))

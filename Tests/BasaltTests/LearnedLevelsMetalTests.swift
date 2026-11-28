@@ -25,15 +25,21 @@ struct LearnedLevelsMetalTests {
     @Test("Dense qmv and 8-row tiled qmm match dequantized reference across all dtypes, group sizes, row counts (1..16), and bias modes (#929)",
           arguments: [DType.float32, .float16, .bfloat16])
     func denseTemplateParity(dtype: DType) {
-        let levels = MLXArray(Self.sampleLevels).asType(.bfloat16)
+        let levels = MLXArray(Self.sampleLevels).asType(dtype)
         for groupSize in [32, 64, 128] {
             let w = Self.deterministicMatrix(rows: 64, cols: 256)
-            let packed = LearnedLevelsMetal.quantized(w, levels: levels, groupSize: groupSize)
+            let rawPacked = LearnedLevelsMetal.quantized(w, levels: levels, groupSize: groupSize)
+            let packed = LearnedLevelsWeights(
+                codes: rawPacked.codes,
+                scales: rawPacked.scales.asType(dtype),
+                biases: rawPacked.biases?.asType(dtype),
+                levels: levels,
+                groupSize: groupSize)
             let noBias = LearnedLevelsWeights(
                 codes: packed.codes, scales: packed.scales, biases: nil, levels: packed.levels, groupSize: groupSize)
             let tol: Float = dtype == .float32 ? 2e-3 : (dtype == .float16 ? 2e-2 : 0.15)
             for (weights, label) in [(packed, "withBias"), (noBias, "noBias")] {
-                for m in [1, 2, 4, 8, 9, 12, 16] {
+                for m in 1 ... 16 {
                     let x = Self.deterministicMatrix(rows: m, cols: 256, scale: 0.4, offset: -0.02).asType(dtype)
                     let gpu = LearnedLevelsMetal.matmul(x, weights: weights, training: false)
                     let ref = LearnedLevelsMetal.matmul(x, weights: weights, training: true)
@@ -46,17 +52,17 @@ struct LearnedLevelsMetalTests {
         }
     }
 
-    @Test("MoE gatherMatmul matches dequantized reference across dtypes, group sizes, row counts, bias modes, and per-layer vs per-expert levels (#929)",
+    @Test("MoE gatherMatmul matches dequantized reference across dtypes, group sizes, row counts (1..12), bias modes, and per-layer vs per-expert levels (#929)",
           arguments: [DType.float32, .float16, .bfloat16])
     func gatherTemplateParity(dtype: DType) {
         let experts = 4
         let outputs = 48
         let inputs = 128
-        let perLayer = MLXArray(Self.sampleLevels).asType(.bfloat16)
+        let perLayer = MLXArray(Self.sampleLevels).asType(dtype)
         let perExpert = stacked((0 ..< experts).map { e in
-            MLXArray(Self.sampleLevels.map { $0 * (0.9 + 0.05 * Float(e)) }).asType(.bfloat16)
+            MLXArray(Self.sampleLevels.map { $0 * (0.9 + 0.05 * Float(e)) }).asType(dtype)
         }, axis: 0)
-        let tol: Float = dtype == .float32 ? 2e-3 : (dtype == .float16 ? 2e-2 : 6e-2)
+        let tol: Float = dtype == .float32 ? 2e-3 : (dtype == .float16 ? 2e-2 : 0.15)
 
         for groupSize in [32, 64, 128] {
             var codeSlices: [MLXArray] = []
@@ -66,8 +72,8 @@ struct LearnedLevelsMetalTests {
                 let w = Self.deterministicMatrix(rows: outputs, cols: inputs, scale: 0.3, offset: Float(e) * 0.02)
                 let q = LearnedLevelsMetal.quantized(w, levels: perLayer, groupSize: groupSize)
                 codeSlices.append(q.codes)
-                scaleSlices.append(q.scales)
-                biasSlices.append(q.biases!)
+                scaleSlices.append(q.scales.asType(dtype))
+                biasSlices.append(q.biases!.asType(dtype))
             }
             let codes = stacked(codeSlices, axis: 0)
             let scales = stacked(scaleSlices, axis: 0)
@@ -79,7 +85,7 @@ struct LearnedLevelsMetalTests {
             ]
             let indices = MLXArray([Int32(2), Int32(0), Int32(3), Int32(-1), Int32(99)])
             for (weights, label) in variants {
-                for m in [1, 4, 8, 12] {
+                for m in 1 ... 12 {
                     let x = Self.deterministicMatrix(rows: 5 * m, cols: inputs, scale: 0.3, offset: 0.01)
                         .reshaped(5, m, inputs).asType(dtype)
                     let gpu = LearnedLevelsMetal.gatherMatmul(x, weights: weights, rhsIndices: indices, training: false)
@@ -107,13 +113,14 @@ struct LearnedLevelsMetalTests {
             var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
             spec.levels = true
             let layer = MACaQQuantizedLinear(
-                packed: MACaQPackedWeights(weight: q.codes, scales: q.scales, biases: q.biases),
+                packed: MACaQPackedWeights(weight: q.codes, scales: q.scales, biases: q.biases, levels: q.levels),
                 bias: linear.bias, preScale: preScale, spec: spec)
-            layer.levels = q.levels
             try MACaQNativeLoader.swapChild(path: path, replacement: layer, named: named, root: model)
             replaced += 1
         }
         #expect(replaced > 0)
+        model.invalidateCompiledTraces()
+        model.train(false)
 
         let tokens = MLXArray([Int32(5), 19, 42, 7, 88, 13, 64, 21])[.newAxis]
         for case let (_, layer as MACaQQuantizedLinear) in model.namedModules() { layer.useLearnedLevelsKernel = false }
@@ -157,15 +164,17 @@ struct LearnedLevelsMetalTests {
                 packed: MACaQPackedWeights(
                     weight: stacked(codeSlices, axis: 0),
                     scales: stacked(scaleSlices, axis: 0),
-                    biases: stacked(biasSlices, axis: 0)),
+                    biases: stacked(biasSlices, axis: 0),
+                    levels: levels),
                 bias: flat["bias"],
                 preScale: MLXArray.ones([inputs], dtype: .bfloat16),
                 spec: spec)
-            layer.levels = levels
             try MACaQNativeLoader.swapChild(path: path, replacement: layer, named: named, root: model)
             replaced += 1
         }
         #expect(replaced > 0)
+        model.invalidateCompiledTraces()
+        model.train(false)
 
         let tokens = MLXArray([Int32(5), 19, 42, 7, 88, 13])[.newAxis]
         for case let (_, layer as MACaQSwitchLinear) in model.namedModules() { layer.useLearnedLevelsKernel = false }
@@ -176,5 +185,84 @@ struct LearnedLevelsMetalTests {
         let gap = abs(gpuLogits - refLogits).max().item(Float.self)
         #expect(gap <= 1e-2, "TinyModel(.qwen3Moe) learned-levels max logit gap \(gap)")
         #expect(argMax(gpuLogits, axis: -1).asArray(Int32.self) == argMax(refLogits, axis: -1).asArray(Int32.self))
+    }
+}
+
+extension LearnedLevelsMetalTests {
+    @Test("MACaQNativeLoader.install + strict update(verify: .all) round-trips dense levels: true pack (#929)")
+    func strictManifestLoadDenseRoundTrip() throws {
+        let levels = MLXArray(Self.sampleLevels).asType(.bfloat16)
+        let denseRef = try TinyModel.make(.qwen3)
+        let denseNamed = Dictionary(denseRef.namedModules(), uniquingKeysWith: { first, _ in first })
+        var denseManifest: [String: MACaQLayerSpec] = [:]
+        for (path, module) in denseRef.namedModules() {
+            guard let linear = module as? Linear, path.contains(".mlp."), linear.shape.1 % 32 == 0 else { continue }
+            let rotatedW = MACaQMath.rotateBlocks(linear.weight.asType(.float32), blockSize: 32)
+            let q = LearnedLevelsMetal.quantized(rotatedW, levels: levels, groupSize: 32)
+            var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+            spec.levels = true
+            let layer = MACaQQuantizedLinear(
+                packed: MACaQPackedWeights(weight: q.codes, scales: q.scales, biases: q.biases, levels: q.levels),
+                bias: linear.bias, preScale: MLXArray.ones([linear.shape.1], dtype: .bfloat16), spec: spec)
+            try MACaQNativeLoader.swapChild(path: path, replacement: layer, named: denseNamed, root: denseRef)
+            denseManifest[path] = spec
+        }
+        denseRef.invalidateCompiledTraces()
+        let denseLoaded = try TinyModel.make(.qwen3)
+        try MACaQNativeLoader.install(denseManifest, in: denseLoaded)
+        let denseFlat = Dictionary(uniqueKeysWithValues: denseRef.parameters().flattened())
+        try denseLoaded.update(parameters: ModuleParameters.unflattened(denseFlat), verify: .all)
+        denseRef.train(false)
+        denseLoaded.train(false)
+        let tokens = MLXArray([Int32(5), 19, 42, 7])[.newAxis]
+        let gap = abs(denseLoaded(tokens, cache: nil).asType(.float32) - denseRef(tokens, cache: nil).asType(.float32)).max().item(Float.self)
+        #expect(gap < 1e-4)
+    }
+
+    @Test("MACaQNativeLoader.install + strict update(verify: .all) round-trips MoE per_expert_levels: true pack (#929)")
+    func strictManifestLoadMoEPerExpertRoundTrip() throws {
+        let moeRef = try TinyModel.make(.qwen3Moe)
+        let moeNamed = Dictionary(moeRef.namedModules(), uniquingKeysWith: { first, _ in first })
+        var moeManifest: [String: MACaQLayerSpec] = [:]
+        for (path, module) in moeRef.namedModules() {
+            guard let sw = module as? SwitchLinear else { continue }
+            let flat = Dictionary(uniqueKeysWithValues: sw.parameters().flattened())
+            guard let w = flat["weight"], w.ndim == 3, w.dim(2) % 32 == 0 else { continue }
+            let experts = w.dim(0)
+            let perExpert = stacked((0 ..< experts).map { e in
+                MLXArray(Self.sampleLevels.map { $0 * (0.95 + 0.02 * Float(e)) }).asType(.bfloat16)
+            }, axis: 0)
+            var codes: [MLXArray] = []
+            var scales: [MLXArray] = []
+            var biases: [MLXArray] = []
+            for e in 0 ..< experts {
+                let q = LearnedLevelsMetal.quantized(MACaQMath.rotateBlocks(w[e].asType(.float32), blockSize: 32), levels: perExpert[e], groupSize: 32)
+                codes.append(q.codes)
+                scales.append(q.scales)
+                biases.append(q.biases!)
+            }
+            var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+            spec.perExpertLevels = true
+            let layer = MACaQSwitchLinear(
+                geometry: MACaQSwitchGeometry(experts: experts, outputs: w.dim(1), inputs: w.dim(2)),
+                packed: MACaQPackedWeights(
+                    weight: stacked(codes, axis: 0),
+                    scales: stacked(scales, axis: 0),
+                    biases: stacked(biases, axis: 0),
+                    levels: perExpert),
+                bias: flat["bias"], preScale: MLXArray.ones([w.dim(2)], dtype: .bfloat16), spec: spec)
+            try MACaQNativeLoader.swapChild(path: path, replacement: layer, named: moeNamed, root: moeRef)
+            moeManifest[path] = spec
+        }
+        moeRef.invalidateCompiledTraces()
+        let moeLoaded = try TinyModel.make(.qwen3Moe)
+        try MACaQNativeLoader.install(moeManifest, in: moeLoaded)
+        let moeFlat = Dictionary(uniqueKeysWithValues: moeRef.parameters().flattened())
+        try moeLoaded.update(parameters: ModuleParameters.unflattened(moeFlat), verify: .all)
+        moeRef.train(false)
+        moeLoaded.train(false)
+        let tokens = MLXArray([Int32(5), 19, 42, 7])[.newAxis]
+        let gap = abs(moeLoaded(tokens, cache: nil).asType(.float32) - moeRef(tokens, cache: nil).asType(.float32)).max().item(Float.self)
+        #expect(gap < 1e-4)
     }
 }

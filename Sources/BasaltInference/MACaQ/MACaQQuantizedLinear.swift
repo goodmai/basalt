@@ -13,6 +13,7 @@ package struct MACaQLayerSpec: Codable, Sendable, Equatable {
     package var scaleDType: String?
     package var hasBias: Bool?
     package var levels: Bool?
+    package var perExpertLevels: Bool?
 
     enum CodingKeys: String, CodingKey {
         case bits
@@ -23,6 +24,7 @@ package struct MACaQLayerSpec: Codable, Sendable, Equatable {
         case scaleDType = "scale_dtype"
         case hasBias = "has_bias"
         case levels
+        case perExpertLevels = "per_expert_levels"
     }
 
     package init(
@@ -67,7 +69,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
     package var activationMode: MACaQActivationMode
     package var useSmallMKernel: Bool = false
     package var useQ3Kernel: Bool = false
-    package var useLearnedLevelsKernel: Bool = false
+    package var useLearnedLevelsKernel: Bool = true
     @ParameterInfo(key: "pre_scale") package var preScale: MLXArray
     @ParameterInfo(key: "row_scale") package var rowScale: MLXArray?
     @ParameterInfo(key: "levels") package var levels: MLXArray?
@@ -98,6 +100,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         self.activationMode = activationMode
         self._preScale.wrappedValue = preScale
         self._rowScale.wrappedValue = rowScale
+        self._levels.wrappedValue = packed.levels
         let qMode = spec.quantizationMode
         if qMode == .affine {
             super.init(
@@ -126,11 +129,9 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         let hasBias = spec.hasBias ?? (linear.bias != nil)
         let bias = hasBias ? (linear.bias ?? MLXArray.zeros([outputs], dtype: .bfloat16)) : nil
         let pre = MLXArray.ones([inputs], dtype: .bfloat16)
-        let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases)
+        let levels = spec.levels == true ? MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16) : nil
+        let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases, levels: levels)
         self.init(packed: packed, bias: bias, preScale: pre, spec: spec)
-        if spec.levels == true {
-            self._levels.wrappedValue = MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16)
-        }
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -208,7 +209,7 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
     @ParameterInfo(key: "levels") package var levels: MLXArray?
     package var activationDType: DType?
     package var useQ3Kernel = false
-    package var useLearnedLevelsKernel = false
+    package var useLearnedLevelsKernel = true
 
     package init(
         geometry: MACaQSwitchGeometry,
@@ -224,6 +225,7 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         self._scales.wrappedValue = packed.scales
         self._biases.wrappedValue = packed.biases
         self._preScale.wrappedValue = preScale
+        self._levels.wrappedValue = packed.levels
         super.init(
             inputDims: geometry.inputs,
             outputDims: geometry.outputs,
@@ -247,11 +249,15 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         let bias = hasBias ? (flat["bias"] ?? MLXArray.zeros([geo.experts, geo.outputs], dtype: .bfloat16)) : nil
         let preShape = (spec.perExpertPreScale == true) ? [geo.experts, geo.inputs] : [geo.inputs]
         let pre = MLXArray.ones(preShape, dtype: .bfloat16)
-        let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases)
-        self.init(geometry: geo, packed: packed, bias: bias, preScale: pre, spec: spec)
-        if spec.levels == true {
-            self._levels.wrappedValue = MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16)
+        let levels: MLXArray? = if spec.perExpertLevels == true {
+            MLXArray.zeros([geo.experts, LearnedLevelsMetal.levelCount], dtype: .bfloat16)
+        } else if spec.levels == true {
+            MLXArray.zeros([LearnedLevelsMetal.levelCount], dtype: .bfloat16)
+        } else {
+            nil
         }
+        let packed = MACaQPackedWeights(weight: weight, scales: scales, biases: biases, levels: levels)
+        self.init(geometry: geo, packed: packed, bias: bias, preScale: pre, spec: spec)
     }
 
     public override func callAsFunction(
