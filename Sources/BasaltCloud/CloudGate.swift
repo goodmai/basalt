@@ -212,7 +212,7 @@ public struct CloudAnswer: AnswerTarget {
         let estimated = CloudGate.estimatedCost(
             model: model,
             promptTokens: ModelRouter.estimatedPromptTokens(request),
-            completionTokens: request.maxTokens ?? 1_024
+            completionTokens: request.clientTokenLimit ?? 1_024
         )
         let claim = await gate.reserve(model, estimatedCost: estimated)
         if let refusal = claim.refusal {
@@ -226,7 +226,7 @@ public struct CloudAnswer: AnswerTarget {
         let turns = request.messages ?? [ChatMessageInput(role: .user, text: request.prompt)]
         var chat = OpenRouterClient.ChatRequest(
             model: model, messages: turns.map { .init(role: $0.role.rawValue, content: SecretRedactor.redact($0.text)) },
-            temperature: request.temperature, maxTokens: request.maxTokens)
+            temperature: request.temperature, maxTokens: request.clientTokenLimit)
         chat.usage = .init(include: true)
         do {
             let response = try await client.chat(request: chat)

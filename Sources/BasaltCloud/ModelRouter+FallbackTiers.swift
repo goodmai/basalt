@@ -29,7 +29,7 @@ extension ModelRouter {
         if tier.isFree { return 0 }
         guard !exhausted else { return nil }
         let promptTokens = Self.estimatedPromptTokens(request)
-        let completionTokens = request.maxTokens ?? 1_024
+        let completionTokens = request.clientTokenLimit ?? 1_024
         let cost = estimateCost(model: tier.model, promptTokens: promptTokens, completionTokens: completionTokens)
         if let remaining, cost > remaining { return nil }
         return cost
@@ -52,7 +52,7 @@ extension ModelRouter {
     func assessFallbackTiers(_ request: GenerationRequest, localModel: String) async -> CloudAssessment? {
         guard Self.isFallbackEligible(request) else { return nil }
         let context = RoutingContext(request)
-        let completionTokens = request.maxTokens ?? 1_024
+        let completionTokens = request.clientTokenLimit ?? 1_024
         for tier in state.fallback.orderedTiers(sessionId: context.sessionId) {
             let exhausted = if let costTracker { await costTracker.isExhausted(scopes: context.budgetScopes) } else { false }
             let remaining = await costTracker?.remaining(scopes: context.budgetScopes)

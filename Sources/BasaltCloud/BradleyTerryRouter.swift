@@ -143,7 +143,7 @@ public struct RoutingOutcomeBias: Sendable, Codable, Equatable {
         switch response.finishReason {
         case .error: nil
         case .repetition: true
-        case .length where request.maxTokens == nil: true
+        case .length where request.clientTokenLimit == nil: true
         case .stop, .length: response.toolCallRepairs + response.toolCallRejections > 0
         }
     }

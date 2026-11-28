@@ -153,7 +153,7 @@ extension ModelRouter {
         cascade: CascadeExecutionMode,
         context: RoutingContext
     ) async throws -> GenerationResponse {
-        let totalBudget = max(1, request.maxTokens ?? 1_024)
+        let totalBudget = max(1, request.clientTokenLimit ?? 1_024)
         var acc = CascadeAccumulator()
 
         while acc.acceptedTokens < totalBudget {
@@ -208,7 +208,7 @@ extension ModelRouter {
         context: RoutingContext,
         into continuation: AsyncThrowingStream<StreamChunk, Error>.Continuation
     ) async throws {
-        let totalBudget = max(1, request.maxTokens ?? 1_024)
+        let totalBudget = max(1, request.clientTokenLimit ?? 1_024)
         var acc = CascadeAccumulator()
 
         while acc.acceptedTokens < totalBudget {
