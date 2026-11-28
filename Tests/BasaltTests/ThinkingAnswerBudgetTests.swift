@@ -19,6 +19,7 @@ struct ThinkingAnswerBudgetTests {
         #expect(plain.maxTokens == 64 + GenerationRequest.defaultThinkingBudget + GenerationRequest.thinkingTransitionHeadroom)
         #expect(plain.effectiveThinkingBudget == GenerationRequest.defaultThinkingBudget)
         #expect(plain.reservingThinking().maxTokens == plain.maxTokens)
+        #expect(plain.clientTokenLimit == 64 && GenerationRequest(prompt: "p", maxTokens: 50).clientTokenLimit == 50 && GenerationRequest(prompt: "p").clientTokenLimit == nil)
 
         let budgeted = Self.reserved(answer: 64, budget: 512)
         #expect(budgeted.maxTokens == 64 + 512 + 64 && budgeted.effectiveThinkingBudget == 512)
@@ -29,7 +30,7 @@ struct ThinkingAnswerBudgetTests {
         let legacy = GenerationRequest(prompt: "p", maxTokens: 64).with { $0.thinkingBudget = 7 }
         #expect(legacy.answerTokenLimit == nil && legacy.effectiveThinkingBudget == 7)
         let off = GenerationRequest(prompt: "p", maxTokens: 64).with { $0.enableThinking = false }.reservingThinking()
-        #expect(off.answerTokenLimit == nil && off.maxTokens == 64)
+        #expect(off.answerTokenLimit == 64 && off.maxTokens == plain.maxTokens)
         #expect(GenerationRequest(prompt: "p").reservingThinking().answerTokenLimit == nil)
         #expect(GenerationRequest(prompt: "p", maxTokens: 0).reservingThinking().maxTokens == 0)
     }
@@ -70,6 +71,16 @@ struct ThinkingAnswerBudgetTests {
             [.chunk("<TOOLCALL>"), .chunk("[{\"name\": \"lookup\","), .chunk(" \"arguments\":"), .chunk(" {}}]"), .chunk("</TOOLCALL>")])
         #expect(scanned.steps == 5)
         #expect(scanned.relay.answerTokenCount == 0)
+    }
+
+    @Test("A request that turns thinking off still keeps its answer when the model thinks anyway (Inkling 2 ignores reasoning_effort none): the reasoning does not count against max_tokens")
+    func disabledThinkingStillReservesForAModelThatThinks() {
+        let request = GenerationRequest(prompt: "p", maxTokens: 2).with { $0.reasoningEffort = "none" }.reservingThinking()
+        let run = GenerationRelayTests.run(
+            Setup(request: request, startsThinking: true),
+            [.chunk("a"), .chunk("b"), .chunk("c"), .chunk("d"), .chunk("</think>"), .chunk("X"), .chunk("Y"), .chunk("Z")])
+        #expect(run.transcript == ["reasoning: abcd", "text: XY"])
+        #expect(run.relay.answerTokenCount == 2 && run.metadata.finishReason == .length)
     }
 
     @Test("A request without an answer limit keeps max_tokens as the bound of thinking and answer together")

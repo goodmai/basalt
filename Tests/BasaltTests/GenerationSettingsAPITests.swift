@@ -269,7 +269,7 @@ struct ThinkingAnswerBudgetRESTTests {
         #expect(budgeted.answerTokenLimit == 84 && budgeted.maxTokens == 84 + 10 + 64 && budgeted.effectiveThinkingBudget == 10)
 
         let off = try await sent(#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "reasoning_effort": "none"}"#)
-        #expect(off.answerTokenLimit == nil && off.maxTokens == 64)
+        #expect(off.answerTokenLimit == 64 && off.maxTokens == plain.maxTokens)
     }
 
     @Test("Chat completions report reasoning_truncated in completion_tokens_details only when the thinking budget ran out (#908)")

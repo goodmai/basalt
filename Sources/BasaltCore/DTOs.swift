@@ -282,13 +282,15 @@ extension GenerationRequest {
 
     public func reservingThinking() -> GenerationRequest {
         guard answerTokenLimit == nil, let answer = maxTokens, 1...Self.maximumTokens ~= answer,
-              !requestDisablesThinking, isServiceRequest != true else { return self }
+              isServiceRequest != true else { return self }
         var copy = self
         copy.answerTokenLimit = answer
         let budget = min(Self.maximumTokens, max(0, thinkingBudget ?? Self.defaultThinkingBudget))
         copy.maxTokens = min(Self.maximumTokens, answer + budget + Self.thinkingTransitionHeadroom)
         return copy
     }
+
+    public var clientTokenLimit: Int? { answerTokenLimit ?? maxTokens }
 
     public var effectiveThinkingBudget: Int? {
         guard let answer = answerTokenLimit, let total = maxTokens else { return thinkingBudget }

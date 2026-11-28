@@ -298,7 +298,7 @@ extension ModelRouter {
         let estimated = estimateCost(
             model: model,
             promptTokens: Self.estimatedPromptTokens(request),
-            completionTokens: request.maxTokens ?? 1_024
+            completionTokens: request.clientTokenLimit ?? 1_024
         )
         guard let token = await costTracker.reserve(estimatedCost: estimated, scopes: context.budgetScopes) else {
             throw .invalidRequestStructure(details: "Cloud budget exhausted for \(model)")
@@ -349,7 +349,7 @@ extension ModelRouter {
             model: model,
             messages: cloudMessages(request),
             temperature: request.temperature,
-            maxTokens: request.maxTokens,
+            maxTokens: request.clientTokenLimit,
             stream: stream
         )
         req.usage = .init(include: true)
@@ -447,7 +447,7 @@ extension ModelRouter: CloudFallback {
         guard cloudClient != nil, let cloudModel = fallbackCloudModel, Self.isFallbackEligible(request) else { return nil }
         let context = RoutingContext(request)
         if let costTracker, await costTracker.isExhausted(scopes: context.budgetScopes) { return nil }
-        let completionTokens = request.maxTokens ?? 1_024
+        let completionTokens = request.clientTokenLimit ?? 1_024
         let choice = state.cost?.stickyTier(request, sessionId: context.sessionId, localModel: localModel, at: Date())
         let gap = choice?.capabilityGap ?? 0
         return CloudAssessment(
