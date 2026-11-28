@@ -320,7 +320,7 @@ extension UniversalModelConverter {
             return (1, 0)
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return try await encodeSINQTarget(request: request, workingSource: workingSource, outputURL: outputURL)
-        case .macaqAffine, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+        case .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
             return try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
         }
@@ -381,6 +381,10 @@ extension UniversalModelConverter {
             return try await encodeMACaQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL,
                 targetMode: .affine(bits: b, groupSize: g), onProgress: onProgress)
+        case .macaqLearnedLevels(let g):
+            return try await encodeMACaQTarget(
+                request: request, workingSource: workingSource, outputURL: outputURL,
+                targetMode: .learnedLevels(groupSize: g), onProgress: onProgress)
         case .macaqMXFP4:
             return try await encodeMACaQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL,

@@ -306,6 +306,7 @@ extension MoERWPipeline {
                 switch targetMode {
                 case .mxfp4: return .mxfp4
                 case .affine(let b, let g): return .affine(bits: b, groupSize: inF.isMultiple(of: g) ? g : 32)
+                case .learnedLevels(let g): return .learnedLevels(groupSize: inF.isMultiple(of: g) ? g : 32)
                 }
             }, onStep: onStep)
         let elapsed = ContinuousClock.now - startClock
@@ -465,6 +466,9 @@ extension MoERWPipeline {
             let ok = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
             let finalW = ok ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: bits) : wq
             return (finalW, sc, bi, res)
+        case .learnedLevels(let groupSize):
+            let lv = LearnedLevelsMetal.quantizeWithFlipRefine(frame: frame, groupSize: groupSize, maxIters: maxIters)
+            return (lv.packed.weight, lv.packed.scales, lv.packed.biases, lv.res)
         }
     }
 }

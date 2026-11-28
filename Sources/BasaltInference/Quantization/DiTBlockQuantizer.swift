@@ -47,10 +47,7 @@ package enum DiTBlockQuantizer {
         guard !shardURLs.isEmpty else {
             throw BasaltError.weightsCorrupted(path: weightDir.path, reason: "no .safetensors shards found")
         }
-        let (bits, groupSize, mode): (Int, Int, QuantizationMode) = switch targetMode {
-        case .mxfp4: (4, 32, .mxfp4)
-        case .affine(let b, let g): (b, g, .affine)
-        }
+        let (bits, groupSize, mode) = (targetMode.bits, targetMode.groupSize, targetMode.quantizationMode)
         let allKeys = Set(try buildShardIndex(for: shardURLs).keys)
         var writer = ShardWriter(directory: output, maxBytes: 4_500_000_000, metadata: ["format": "mlx"])
         var manifestModules: [String: MACaQLayerSpec] = [:]

@@ -104,6 +104,11 @@ extension ConvertModelSheet {
                 bitAndGroupPickers(draft, bitOptions: draft.supportedBits)
             }
             hadamardBlockPicker(draft)
+        case .macaqLearnedLevels:
+            Picker("Group Size", selection: binding(draft, \.groupSize, refreshOutput: true)) {
+                ForEach([32, 64, 128], id: \.self) { g in Text("\(g)").tag(g) }
+            }
+            hadamardBlockPicker(draft)
         case .macaqMoE:
             VStack(alignment: .leading, spacing: 4) {
                 Text("Target Budget: \(String(format: "%.2f", draft.moeBudgetBPW)) bpw")

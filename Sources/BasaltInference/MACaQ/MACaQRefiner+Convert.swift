@@ -337,6 +337,7 @@ extension MACaQRefiner {
         let packedW: MLXArray
         let packedS: MLXArray
         let packedB: MLXArray?
+        var packedLevels: MLXArray? = nil
         let res: MACaQFlipResult
         switch mode {
         case .mxfp4:
@@ -358,14 +359,20 @@ extension MACaQRefiner {
             let useRefined = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
             packedW = useRefined ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: bits) : wqInit
             (packedS, packedB) = (sInit, bInit)
+        case .learnedLevels(let groupSize):
+            let lv = LearnedLevelsMetal.quantizeWithFlipRefine(
+                frame: frame, groupSize: groupSize, maxIters: config.maxFlipIterations)
+            (packedW, packedS, packedB, packedLevels, res) = (
+                lv.packed.weight, lv.packed.scales, lv.packed.biases, lv.packed.levels, lv.res)
         }
         var spec = MACaQLayerSpec(
             bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode,
             hadamardBlock: config.hadamardBlock)
         spec.scaleDType = "\(packedS.dtype)"
         spec.hasBias = bias != nil
+        if packedLevels != nil { spec.levels = true }
         let layer = MACaQQuantizedLinear(
-            packed: MACaQPackedWeights(weight: packedW, scales: packedS, biases: packedB),
+            packed: MACaQPackedWeights(weight: packedW, scales: packedS, biases: packedB, levels: packedLevels),
             bias: bias, preScale: preSaved, spec: spec)
         eval(layer)
         return (layer, spec, res)
@@ -389,7 +396,7 @@ private enum MACaQSwitchBuilder {
             denseAll = rawW
         }
         let saveDType: DType = denseAll.dtype == .float16 ? .float16 : .bfloat16
-        var (wList, sList, bList, preList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
+        var (wList, sList, bList, preList, lvList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
         var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
         for e in 0 ..< item.numExperts {
             let hExp = reservoir.expertHessian(expert: e, minTokens: config.minExpertTokens, routerWeight: routerW)
@@ -405,6 +412,7 @@ private enum MACaQSwitchBuilder {
             wList.append(enc.w)
             sList.append(enc.s)
             if let b = enc.b { bList.append(b) }
+            if let lv = enc.lv { lvList.append(lv) }
             flipsSum += enc.res.flips
             beforeSum += enc.res.lossBefore
             afterSum += enc.res.lossAfter
@@ -416,10 +424,12 @@ private enum MACaQSwitchBuilder {
         spec.perExpertPreScale = true
         spec.scaleDType = sList.first.map { "\($0.dtype)" }
         spec.hasBias = bias != nil
+        if !lvList.isEmpty { spec.perExpertLevels = true }
         let packed = MACaQPackedWeights(
             weight: stacked(wList, axis: 0),
             scales: stacked(sList, axis: 0),
-            biases: bList.isEmpty ? nil : stacked(bList, axis: 0))
+            biases: bList.isEmpty ? nil : stacked(bList, axis: 0),
+            levels: lvList.isEmpty ? nil : stacked(lvList, axis: 0))
         let layer = MACaQSwitchLinear(
             geometry: MACaQSwitchGeometry(experts: item.numExperts, outputs: item.outFeatures, inputs: item.inFeatures),
             packed: packed,
@@ -435,7 +445,7 @@ private enum MACaQSwitchBuilder {
         mode: MACaQTargetMode,
         saveDType: DType,
         maxIters: Int
-    ) -> (w: MLXArray, s: MLXArray, b: MLXArray?, res: MACaQFlipResult) {
+    ) -> (w: MLXArray, s: MLXArray, b: MLXArray?, lv: MLXArray?, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
             let scr = MACaQMath.screenMXFP4Exponents(weight: frame.weight, hessianDiag: diagonal(frame.hessian))
@@ -444,7 +454,7 @@ private enum MACaQSwitchBuilder {
                 levelTable: MLXArray(MACaQMath.mxfp4SignedLevels), maxLevel: 14)
             let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
             let pk = MACaQMath.packMXFP4(sidx: grid.codes, e8m0: scr.e8m0)
-            return (pk.weight, pk.scales, nil, res)
+            return (pk.weight, pk.scales, nil, nil, res)
         case .affine(let bits, let groupSize):
             let (wq, sc, bi) = MLX.quantized(frame.weight.asType(saveDType), groupSize: groupSize, bits: bits, mode: .affine)
             let pSpec = PVCodeGrid.Spec(groupSize: groupSize, bits: bits, mode: .affine)
@@ -452,7 +462,10 @@ private enum MACaQSwitchBuilder {
             let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
             let ok = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
             let finalW = ok ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: bits) : wq
-            return (finalW, sc, bi, res)
+            return (finalW, sc, bi, nil, res)
+        case .learnedLevels(let groupSize):
+            let lv = LearnedLevelsMetal.quantizeWithFlipRefine(frame: frame, groupSize: groupSize, maxIters: maxIters)
+            return (lv.packed.weight, lv.packed.scales, lv.packed.biases, lv.packed.levels, lv.res)
         }
     }
 }
