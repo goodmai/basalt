@@ -74,6 +74,7 @@ public enum MetalKernelBenchRunner {
         Memory.clearCache()
         rows.append(benchQTIP(k: denseN, n: denseN, spec: denseSpec))
         Memory.clearCache()
+        rows.append(contentsOf: runExtendedFamilies(profile: profile, denseN: denseN, denseSpec: denseSpec, matmulSpec: matmulSpec))
         return rows
     }
 
