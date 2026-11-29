@@ -5,8 +5,17 @@ extension ModelRouter {
     static func isFallbackEligible(_ request: GenerationRequest) -> Bool {
         (request.tools?.isEmpty ?? true)
             && request.responseFormat == nil
-            && request.messages?.contains(where: { !$0.images.isEmpty }) != true
+            && request.messages?.contains(where: \.carriesMedia) != true
             && (ChatMessageInput.splittingPrefill(request.messages ?? [])?.prefill.isEmpty ?? true)
+    }
+
+    static func keepingMedia(_ request: GenerationRequest, on location: ModelLocation, localFallback: String?) throws(BasaltError) -> ModelLocation {
+        guard case .cloud = location, request.messages?.contains(where: \.carriesMedia) == true else { return location }
+        guard let localFallback else {
+            throw .invalidRequestStructure(
+                details: "a request with images or audio is served only by a local model; cloud models get text alone, so name a local model")
+        }
+        return .local(path: localFallback)
     }
 
     func openRouterSyncClient() -> OpenRouterClient? {

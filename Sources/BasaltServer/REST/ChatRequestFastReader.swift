@@ -285,7 +285,17 @@ extension ChatRequestFastReader {
         let type = try cursor.string("type")
         let text = try cursor.string("text")
         let imageUrl = decodeImageURL(cursor.nonNull("image_url"))
-        return OpenAIController.MessageContent.ContentBlock(type: type, text: text, imageUrl: imageUrl)
+        let inputAudio = decodeInputAudio(cursor.nonNull("input_audio"))
+        return OpenAIController.MessageContent.ContentBlock(type: type, text: text, imageUrl: imageUrl, inputAudio: inputAudio)
+    }
+
+    private static func decodeInputAudio(
+        _ val: UnsafeMutablePointer<yyjson_val>?
+    ) -> OpenAIController.MessageContent.InputAudio? {
+        guard let val else { return nil }
+        guard yyjson_is_obj(val) else { return OpenAIController.MessageContent.InputAudio(data: nil, format: nil) }
+        var cursor = ObjectCursor(val)
+        return OpenAIController.MessageContent.InputAudio(data: try? cursor.string("data"), format: try? cursor.string("format"))
     }
 
     private static func decodeImageURL(

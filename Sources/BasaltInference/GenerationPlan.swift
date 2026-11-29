@@ -15,7 +15,8 @@ enum PromptMedia: Equatable, Sendable {
     static func of(_ messages: [ChatMessageInput]?, carriesMoreThanTokens: Bool, tokens: [Int], imageToken: Int?) -> PromptMedia {
         guard carriesMoreThanTokens else { return .text }
         let digests = messages?.flatMap(\.images).map(\.digest) ?? []
-        guard !digests.isEmpty, let last = imageToken.flatMap({ tokens.lastIndex(of: $0) }) else { return .uncacheable }
+        let carriesAudio = messages?.contains { !$0.audios.isEmpty } == true
+        guard !digests.isEmpty, !carriesAudio, let last = imageToken.flatMap({ tokens.lastIndex(of: $0) }) else { return .uncacheable }
         return .images(digests: digests, end: last + 1)
     }
 }

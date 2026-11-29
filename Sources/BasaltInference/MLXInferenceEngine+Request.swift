@@ -54,9 +54,10 @@ extension MLXInferenceEngine {
         let prefill = continued.flatMap { $0.prefill.isEmpty ? nil : $0.prefill }
         let requestedPolicy = Self.reasoningPolicy(request: request, defaultReasoningEffort: configuration.reasoningEffort)
         let policy = prefill.map { Self.opensThinking($0) ? requestedPolicy : .disabled } ?? requestedPolicy
+        let audio = try await checkAudio(request.messages, container: container)
         let turns = (continued?.turns ?? request.messages).flatMap {
             $0.isEmpty ? nil : profile.turns(controlTokens.neutralize($0), for: policy)
-        }
+        }.map { audio?.marked($0) ?? $0 }
         let templateContext = profile.templateContext(for: policy).merging(request.ocrMode?.templateContext ?? [:]) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
         var draft: Draft
@@ -75,8 +76,10 @@ extension MLXInferenceEngine {
             (input, draft, anchorTurns) = try await renderingFallbacks(
                 turns ?? [], refusal: error, tools: tools, context: context, images: images, container: container)
         }
+        let encoded = try await encodingImages(input, container: container)
         return RenderedPrompt(
-            input: try await encodingImages(input, container: container), makeInput: draft.makeInput, template: draft.template, anchorTurns: anchorTurns, context: context,
+            input: try audio?.attach((request.messages ?? []).flatMap(\.audios).map(\.samples), to: encoded) ?? encoded,
+            makeInput: draft.makeInput, template: draft.template, anchorTurns: anchorTurns, context: context,
             policy: policy, prefill: prefill, images: images)
     }
 
@@ -291,7 +294,7 @@ extension MLXInferenceEngine {
         route: RelayRoute
     ) -> AsyncStream<StreamChunk> {
         let relay = GenerationRelay(GenerationRelay.Setup(
-            request: request, promptTokens: prompt.tokens.count, reusedTokens: launch.reusedTokens.rawValue, alarm: route.alarm,
+            request: request.withoutAudioSamples, promptTokens: prompt.tokens.count, reusedTokens: launch.reusedTokens.rawValue, alarm: route.alarm,
             controlTokens: controlTokens.tokens, startsThinking: route.startsThinking,
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,

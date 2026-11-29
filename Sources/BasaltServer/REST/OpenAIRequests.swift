@@ -10,12 +10,15 @@ extension OpenAIController {
             let type: String?
             let text: String?
             var imageUrl: ImageURL? = nil
+            var inputAudio: InputAudio? = nil
 
             var isImage: Bool { type?.contains("image") == true }
+            var isAudio: Bool { type == "input_audio" }
 
             enum CodingKeys: String, CodingKey {
                 case type, text
                 case imageUrl = "image_url"
+                case inputAudio = "input_audio"
             }
         }
 
@@ -58,10 +61,15 @@ extension OpenAIController {
 
         var textValue: String { text(imagesAs: ToolTranscript.imageOmitted) }
 
-        func text(imagesAs placeholder: String?) -> String {
+        func text(imagesAs placeholder: String?, audiosAs slot: String? = nil) -> String {
             switch self {
             case .text(let s):   s
-            case .blocks(let b): b.compactMap { $0.isImage ? placeholder : $0.text }.joined(separator: "\n")
+            case .blocks(let b): b.compactMap { block -> String? in
+                if block.isImage { return placeholder }
+                if block.isAudio { return slot }
+                guard let slot, let text = block.text else { return block.text }
+                return text.replacingOccurrences(of: slot, with: "")
+            }.joined(separator: "\n")
             }
         }
 
@@ -250,7 +258,9 @@ extension OpenAIController {
     }
 
     static func chatMessages(_ messages: [ChatMessage]) throws(BasaltError) -> [ChatMessageInput] {
+        try AudioInput.checkCount(messages.reduce(0) { $0 + ($1.content?.audioPartCount ?? 0) })
         let toolNames = toolNames(in: messages)
+        var audioSecondsLeft = AudioInput.maxSeconds
         var chat: [ChatMessageInput] = []
         for msg in messages {
             switch msg.type {
@@ -258,12 +268,12 @@ extension OpenAIController {
                 append(ToolCallOutput(id: msg.callId ?? "", name: msg.name ?? "tool", arguments: msg.arguments ?? msg.input ?? "{}"),
                        to: &chat)
             case "function_call_output", "custom_tool_call_output":
-                chat.append(ChatMessageInput(role: .tool, text: msg.output?.textValue ?? "",
+                chat.append(ChatMessageInput(role: .tool, text: try msg.output?.toolText() ?? "",
                                              toolCallId: msg.callId, toolName: msg.callId.flatMap { toolNames[$0] }))
             case "reasoning":
                 continue
             default:
-                if let input = try msg.chatInput(toolNames: toolNames) { chat.append(input) }
+                if let input = try msg.chatInput(toolNames: toolNames, audioSecondsLeft: &audioSecondsLeft) { chat.append(input) }
             }
         }
         return chat
@@ -303,18 +313,67 @@ extension OpenAIController.ChatMessage {
         }
     }
 
-    func chatInput(toolNames: [String: String]) throws(BasaltError) -> ChatMessageInput? {
+    func chatInput(toolNames: [String: String], audioSecondsLeft: inout Double) throws(BasaltError) -> ChatMessageInput? {
         let role = chatRole
         if role == .tool {
             return ChatMessageInput(
-                role: .tool, text: content?.textValue ?? "", toolCallId: toolCallId, toolName: toolCallId.flatMap { toolNames[$0] })
+                role: .tool, text: try content?.toolText() ?? "", toolCallId: toolCallId, toolName: toolCallId.flatMap { toolNames[$0] })
         }
-        let text = content?.text(imagesAs: nil) ?? ""
+        let text = content?.text(imagesAs: nil, audiosAs: (content?.audioPartCount ?? 0) > 0 ? AudioInput.slot : nil) ?? ""
         let images = try content?.images() ?? []
+        let audios = try content?.audios(secondsLeft: &audioSecondsLeft) ?? []
         let calls = (toolCalls ?? []).map {
             ToolCallOutput(id: $0.id ?? "", name: $0.function.name, arguments: $0.function.arguments ?? "{}")
         }
-        guard !text.isEmpty || !calls.isEmpty || !images.isEmpty else { return nil }
-        return ChatMessageInput(role: role, text: text, toolCalls: calls.isEmpty ? nil : calls, images: images)
+        guard !text.isEmpty || !calls.isEmpty || !images.isEmpty || !audios.isEmpty else { return nil }
+        return ChatMessageInput(role: role, text: text, toolCalls: calls.isEmpty ? nil : calls, images: images).withAudios(audios)
+    }
+}
+
+extension OpenAIController.MessageContent {
+    struct InputAudio: Codable, Sendable {
+        let data: String?
+        let format: String?
+
+        init(data: String?, format: String?) {
+            self.data = data
+            self.format = format
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case data, format
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try? decoder.container(keyedBy: CodingKeys.self)
+            data = try? container?.decodeIfPresent(String.self, forKey: .data)
+            format = try? container?.decodeIfPresent(String.self, forKey: .format)
+        }
+    }
+
+    var audioPartCount: Int {
+        guard case .blocks(let blocks) = self else { return 0 }
+        return blocks.count(where: \.isAudio)
+    }
+
+    func toolText() throws(BasaltError) -> String {
+        guard audioPartCount == 0 else {
+            throw .invalidRequestStructure(details: "a tool result cannot carry input_audio; send the audio in a user message")
+        }
+        return textValue
+    }
+
+    func audios(secondsLeft: inout Double) throws(BasaltError) -> [AudioInput] {
+        guard case .blocks(let blocks) = self else { return [] }
+        var audios: [AudioInput] = []
+        for block in blocks where block.isAudio {
+            guard let data = block.inputAudio?.data, let format = block.inputAudio?.format else {
+                throw .invalidRequestStructure(details: "an input_audio content part needs input_audio.data (base64) and input_audio.format (wav or mp3)")
+            }
+            let audio = try AudioInput(base64: data, format: format, secondsLeft: secondsLeft)
+            secondsLeft -= audio.seconds
+            audios.append(audio)
+        }
+        return audios
     }
 }

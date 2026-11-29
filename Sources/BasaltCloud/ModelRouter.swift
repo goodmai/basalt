@@ -166,7 +166,7 @@ public actor ModelRouter: Sendable {
         cloud: (OpenRouterClient, String) async throws -> Output
     ) async throws -> Output {
         let modelId = resolveModel(preferredModel, request: request, context: context)
-        switch try await makeRoutingDecision(modelId: modelId) {
+        switch try await Self.keepingMedia(request, on: makeRoutingDecision(modelId: modelId), localFallback: localFallbackModel) {
         case .local(let path):
             return try await local(path)
         case .cloud(_, let cloudModels):

@@ -132,12 +132,14 @@ enum TinyModel {
                 """
             case .gemma4Unified: """
                 {"model_type": "gemma4_unified", "vocab_size": 256, "image_token_id": 255, "audio_token_id": 254, "video_token_id": 253,
+                 "boa_token_id": 252, "eoa_token_index": 251,
                  "text_config": {"model_type": "gemma4_unified_text", "hidden_size": 64, "num_hidden_layers": 4, "intermediate_size": 128,
                   "num_attention_heads": 4, "num_key_value_heads": 2, "num_global_key_value_heads": 2, "head_dim": 16, "global_head_dim": 16,
                   "num_kv_shared_layers": 1, "hidden_size_per_layer_input": 16, "vocab_size": 256, "vocab_size_per_layer_input": 256,
                   "sliding_window": \(slidingWindow), "sliding_window_pattern": 2, "attention_k_eq_v": true, "use_double_wide_mlp": false,
                   "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"], "tie_word_embeddings": true},
-                 "vision_config": null, "audio_config": null}
+                 "vision_config": null,
+                 "audio_config": {"model_type": "gemma4_unified_audio", "audio_samples_per_token": 8, "audio_embed_dim": 8, "hidden_size": 8, "output_proj_dims": 8}}
                 """
             case .gemma4Moe: Self.gemma4.config.replacingOccurrences(
                 of: "\"rms_norm_eps\": 1e-6}",

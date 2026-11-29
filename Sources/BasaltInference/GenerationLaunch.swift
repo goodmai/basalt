@@ -301,8 +301,10 @@ struct GenerationLauncher {
         let launchParams = parameters(for: plan)
         let head = try blended.map { (anchors: [PromptCache](), kept: $0.cache as PromptCache?, start: reused + $0.tokens, state: $0.cache.state) }
             ?? HybridPrefixSnapshot.prefillHead(
-                input.text.tokens, into: cache, plan: prompt, model: context.model, prefill: launchParams.prefill, image: input.image)
-        let tail = LMInput(text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: head.start == 0 ? input.image : nil)
+                input.text.tokens, into: cache, plan: prompt, model: context.model, prefill: launchParams.prefill, media: input)
+        let first = head.start == 0
+        let tail = LMInput(
+            text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: first ? input.image : nil, audio: first ? input.audio : nil)
         let processor = components.makeProcessor(parameters: launchParams).map {
             PromptAnchoredProcessor(base: $0, prompt: input.text.tokens)
         }

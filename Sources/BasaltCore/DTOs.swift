@@ -234,6 +234,7 @@ public struct GenerationRequest: Codable, Sendable {
             throw .invalidRequestStructure(details: "prompt must not be empty")
         }
         try ImageInput.checkLimits(messages?.flatMap(\.images) ?? [])
+        try AudioInput.checkLimits(messages?.flatMap(\.audios) ?? [])
 
         let maxT = maxTokens ?? defaultMaxTokens
         guard 1...Self.maximumTokens ~= maxT else {

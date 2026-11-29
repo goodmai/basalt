@@ -1,0 +1,124 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXVLM
+import BasaltCore
+
+struct AudioPromptLayout: Sendable, Equatable {
+    let marker: String
+    let token: Int
+    let begin: Int
+    let end: Int?
+    let samplesPerToken: Int
+    let maxTokens: Int
+
+    init?(_ config: Gemma4UnifiedConfiguration, marker: String?) {
+        guard let audio = config.audioConfiguration, let token = config.audioTokenId, let marker, !marker.isEmpty,
+              audio.audioSamplesPerToken > 0, audio.audioSamplesPerToken == audio.outputProjectionDimensions,
+              config.audioSoftTokensPerImage > 0 else { return nil }
+        self.marker = marker
+        self.token = token
+        begin = config.boaTokenId
+        end = config.eoaTokenId
+        samplesPerToken = audio.audioSamplesPerToken
+        maxTokens = config.audioSoftTokensPerImage
+    }
+
+    static func of(_ context: ModelContext) -> AudioPromptLayout? {
+        guard let model = context.model as? Gemma4Unified, let token = model.config.audioTokenId else { return nil }
+        return AudioPromptLayout(model.config, marker: context.tokenizer.convertIdToToken(token))
+    }
+
+    func tokenCount(samples: Int) -> Int {
+        (samples + samplesPerToken - 1) / samplesPerToken
+    }
+
+    func tokenCounts(_ clips: [[Float]]) throws(BasaltError) -> [Int] {
+        var counts: [Int] = []
+        for clip in clips {
+            guard !clip.isEmpty else { throw .invalidRequestStructure(details: "an audio clip holds no samples") }
+            let count = tokenCount(samples: clip.count)
+            guard count <= maxTokens else {
+                let seconds = Double(maxTokens * samplesPerToken) / AudioClip.sampleRate
+                throw .invalidRequestStructure(
+                    details: "an audio clip of \(count) audio tokens is over this model's limit of \(maxTokens) audio tokens (\(seconds) s) per clip")
+            }
+            counts.append(count)
+        }
+        return counts
+    }
+
+    func marked(_ messages: [ChatMessageInput]) -> [ChatMessageInput] {
+        let typed = ControlTokenGuard(tokens: [marker])
+        return messages.map { message in
+            let text = typed.neutralize(message.text)
+            guard !message.audios.isEmpty || text != message.text else { return message }
+            return ChatMessageInput(
+                role: message.role, text: message.audios.isEmpty ? text : placing(message.audios.count, in: text),
+                toolCalls: message.toolCalls, toolCallId: message.toolCallId, toolName: message.toolName, images: message.images
+            ).withAudios(message.audios)
+        }
+    }
+
+    func placing(_ count: Int, in text: String) -> String {
+        let pieces = text.components(separatedBy: AudioInput.slot)
+        return String(repeating: marker, count: max(0, count - pieces.count + 1)) + pieces.joined(separator: marker)
+    }
+
+    func expanded(_ tokens: [Int], counts: [Int]) throws(BasaltError) -> [Int] {
+        let markers = tokens.count { $0 == token }
+        guard markers == counts.count else {
+            throw .invalidRequestStructure(details: "the rendered prompt holds \(markers) audio markers for \(counts.count) audio clips")
+        }
+        var pending = counts.makeIterator()
+        var out: [Int] = []
+        out.reserveCapacity(tokens.count + counts.reduce(0, +) + 2 * counts.count)
+        for id in tokens {
+            guard id == token, let count = pending.next() else {
+                out.append(id)
+                continue
+            }
+            out.append(begin)
+            out.append(contentsOf: repeatElement(token, count: count))
+            if let end { out.append(end) }
+        }
+        return out
+    }
+
+    func features(_ clips: [[Float]]) -> MLXArray {
+        concatenated(clips.map { clip -> MLXArray in
+            let rows = tokenCount(samples: clip.count)
+            return padded(MLXArray(clip), width: IntOrPair((0, rows * samplesPerToken - clip.count))).reshaped(rows, samplesPerToken)
+        })
+    }
+
+    func attach(_ clips: [[Float]], to input: LMInput) throws(BasaltError) -> LMInput {
+        let counts = try tokenCounts(clips)
+        let prompt = input.text.tokens
+        let ids = try expanded(prompt.asArray(Int.self), counts: counts)
+        let tokens = MLXArray(ids.map(Int32.init)).asType(prompt.dtype).reshaped(1, ids.count)
+        return LMInput(
+            text: LMInput.Text(tokens: tokens, mask: input.text.mask.map { ones(like: tokens).asType($0.dtype) }),
+            image: input.image, video: input.video, audio: LMInput.ProcessedAudio(features: features(clips)))
+    }
+}
+
+extension MLXInferenceEngine {
+    func checkAudio(_ messages: [ChatMessageInput]?, container: ModelContainer) async throws(BasaltError) -> AudioPromptLayout? {
+        guard let messages, messages.contains(where: { !$0.audios.isEmpty }) else { return nil }
+        try AudioInput.checkLimits(messages.flatMap(\.audios))
+        let (name, layout) = await container.perform { context in (context.configuration.name, AudioPromptLayout.of(context)) }
+        guard let layout else {
+            let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
+            throw .invalidRequestStructure(details: "\(model) does not take audio input; input_audio needs a Gemma 4 unified model such as google/gemma-4-12B-it")
+        }
+        return layout
+    }
+}
+
+extension GenerationRequest {
+    var withoutAudioSamples: GenerationRequest {
+        guard let messages, messages.contains(where: { !$0.audios.isEmpty }) else { return self }
+        return withMessages(messages.map { $0.withAudios($0.audios.map(\.withoutSamples)) })
+    }
+}
