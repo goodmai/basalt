@@ -123,9 +123,10 @@ public struct ConversionDraft: Sendable, Equatable {
     public var supportedBits: [Int] {
         switch family {
         case .macaq: [2, 3, 4]
+        case .macaqLearnedLevels: [4]
         case .flatQuant, .lirQuant: [2, 3, 4, 8]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqLearnedLevels, .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .dense, .gaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .dense, .gaugeRoPE: [bits]
         }
     }
 

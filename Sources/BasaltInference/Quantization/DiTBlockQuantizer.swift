@@ -40,6 +40,9 @@ package enum DiTBlockQuantizer {
         alpha: Float = 0.75,
         onStep: (@Sendable (String) -> Void)? = nil
     ) throws -> (shards: Int, bytesAfter: Int64) {
+        if case .learnedLevels = targetMode {
+            throw BasaltError.invalidRequestStructure(details: "macaq-lv is not supported for DiT checkpoints yet")
+        }
         let block = [32, 64].contains(hadamardBlock) ? hadamardBlock : 32
         let (weightDir, cfgURL, rawCfg) = try resolveWeightRoot(in: source)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
