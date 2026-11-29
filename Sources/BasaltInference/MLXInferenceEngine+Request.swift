@@ -111,12 +111,12 @@ extension MLXInferenceEngine {
         _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy, params: GenerateParameters,
         container: ModelContainer
     ) async throws -> GenerationComponents {
-        guard request.effectiveThinkingBudget != nil, policy != .disabled else { return components }
+        let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
+        guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return components }
         let profile = profile
         return try await container.perform { context in
-            try Self.applyingThinkingBudget(
-                request, to: components, parameters: params,
-                reasoning: context.configuration.reasoningConfig, tokenizer: context.tokenizer, profile: profile)
+            try Self.applyingReasoningControls(
+                request, loopThreshold: threshold, to: components, parameters: params, context: context, profile: profile)
         }
     }
 
