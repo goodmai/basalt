@@ -117,7 +117,7 @@ struct ServingSLOTelemetryTests {
         #expect(AppleSiliconBandwidthTable.achievedBandwidthGBps(activeWeightBytes: 4_000_000_000, decodeTokensPerSecond: .nan) == 0)
         #expect(AppleSiliconBandwidthTable.utilization(achievedGBps: 100, peakGBps: 0) == 0)
         #expect(AppleSiliconBandwidthTable.utilization(achievedGBps: -5, peakGBps: 200) == 0)
-        #expect(AppleSiliconBandwidthTable.utilization(achievedGBps: 1141.9, peakGBps: 273.0) == 0)
+        #expect(abs(AppleSiliconBandwidthTable.utilization(achievedGBps: 1141.9, peakGBps: 273.0) - 1141.9 / 273.0) < 1e-12)
     }
 }
 
@@ -179,6 +179,7 @@ struct ServingSLOSafetyAndCodableTests {
         original.achievedMemoryBandwidthGBps = 200
         original.peakMemoryBandwidthGBps = 273
         original.memoryBandwidthUtilization = 200.0 / 273.0
+        original.bandwidthAbovePeakRequests = 2
         original.regime = .memoryBound
         let encoded = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(ServingSLOSnapshot.self, from: encoded)
@@ -186,6 +187,7 @@ struct ServingSLOSafetyAndCodableTests {
         let raw = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         #expect(raw["sample_count"] as? Int == 12)
         #expect(raw["regime"] as? String == "memory_bound")
+        #expect(raw["bandwidth_above_peak_requests"] as? Int == 2)
 
         let emptyDecoded = try JSONDecoder().decode(ServingSLOSnapshot.self, from: Data("{}".utf8))
         #expect(emptyDecoded == ServingSLOSnapshot())
@@ -274,5 +276,121 @@ struct ServingSLOBandwidthAndExportTests {
         let filtered = TelemetryExport.renderServingSLO(nonFinite)
         #expect(!filtered.contains("basalt_tpot_seconds"))
         #expect(!filtered.contains("basalt_memory_bandwidth_gbps "))
+    }
+}
+
+@Suite("Decode weight traffic counts bytes per forward pass, not per emitted token (#954)")
+struct DecodeWeightTrafficTests {
+    static let peak = 273.0
+    static let targetBytes: UInt64 = 7_000_000_000
+    static let drafterBytes: UInt64 = 800_000_000
+
+    @Test("Plain decode reads the weights once per emitted token, as before")
+    func plainDecodeUnchanged() {
+        let plain = ServingSLORecord(decodeTokens: 100, decodeSeconds: 2.0)
+            .withDecodeDetail(activeWeightBytes: 4_000_000_000)
+        let viaSpeculative = DecodeWeightTraffic.speculative(
+            targetWeightBytes: 4_000_000_000, emittedTokens: 100, acceptedDraftTokens: 0,
+            verifyForwards: 0, drafterWeightBytes: 0, draftedTokens: 0)
+        #expect(plain.weightTraffic == viaSpeculative)
+        #expect(plain.weightTraffic.targetForwards == 100)
+        var reducer = ServingSLOReducer()
+        reducer.record(plain)
+        let snap = reducer.snapshot(peakBandwidthGBps: Self.peak)
+        #expect(abs(snap.achievedMemoryBandwidthGBps - 200.0) < 1e-9)
+        #expect(abs(snap.memoryBandwidthUtilization - 200.0 / Self.peak) < 1e-12)
+        #expect(snap.bandwidthAbovePeakRequests == 0)
+    }
+
+    @Test("An MTP run of three tokens per verify forward and three drafter forwards per round stays under the peak")
+    func mtpRoundsCountForwards() {
+        let rounds = 100, draftsPerRound = 3, acceptedPerRound = 2
+        let verifySeconds = 7.0 / (0.8 * Self.peak), drafterSeconds = 0.8 / (0.8 * Self.peak)
+        let decodeSeconds = Double(rounds) * (verifySeconds + Double(draftsPerRound) * drafterSeconds)
+        let emitted = rounds * (acceptedPerRound + 1)
+        let traffic = DecodeWeightTraffic.speculative(
+            targetWeightBytes: Self.targetBytes, emittedTokens: emitted, acceptedDraftTokens: rounds * acceptedPerRound,
+            verifyForwards: rounds, drafterWeightBytes: Self.drafterBytes, draftedTokens: rounds * draftsPerRound)
+        #expect(traffic.targetForwards == rounds)
+        #expect(traffic.drafterForwards == rounds * draftsPerRound)
+        var reducer = ServingSLOReducer()
+        reducer.record(ServingSLORecord(decodeTokens: emitted, decodeSeconds: decodeSeconds).withWeightTraffic(traffic))
+        let snap = reducer.snapshot(peakBandwidthGBps: Self.peak)
+        let expected = (7.0 * Double(rounds) + 0.8 * Double(rounds * draftsPerRound)) / decodeSeconds
+        #expect(abs(snap.achievedMemoryBandwidthGBps - expected) < 1e-9)
+        #expect(snap.achievedMemoryBandwidthGBps <= Self.peak)
+        #expect(abs(snap.memoryBandwidthUtilization - snap.achievedMemoryBandwidthGBps / Self.peak) < 1e-12)
+        #expect(snap.bandwidthAbovePeakRequests == 0)
+        #expect(snap.regime == .memoryBound)
+        let perEmittedToken = AppleSiliconBandwidthTable.achievedBandwidthGBps(
+            activeWeightBytes: Self.targetBytes, decodeTokensPerSecond: Double(emitted) / decodeSeconds)
+        #expect(perEmittedToken > Self.peak)
+    }
+
+    @Test("Passthrough tokens add one forward each and a round cut short by max tokens still counts its verify forward")
+    func passthroughAndTruncatedRounds() {
+        let mixed = DecodeWeightTraffic.speculative(
+            targetWeightBytes: Self.targetBytes, emittedTokens: 320, acceptedDraftTokens: 200,
+            verifyForwards: 100, drafterWeightBytes: 0, draftedTokens: 300)
+        #expect(mixed.targetForwards == 120)
+        #expect(mixed.drafterForwards == 0)
+        let truncated = DecodeWeightTraffic.speculative(
+            targetWeightBytes: Self.targetBytes, emittedTokens: 1, acceptedDraftTokens: 2,
+            verifyForwards: 1, drafterWeightBytes: Self.drafterBytes, draftedTokens: 3)
+        #expect(truncated.targetForwards == 1)
+        #expect(abs(truncated.gigabytesRead - (7.0 + 3 * 0.8)) < 1e-9)
+    }
+
+    @Test("Batched decode of four rows reads the weights once per step, so achieved bandwidth is weights over step time")
+    func batchedRowsShareOneWeightRead() {
+        let rows = 4, steps = 50, stepSeconds = 0.03
+        var reducer = ServingSLOReducer()
+        for _ in 0 ..< rows {
+            reducer.record(ServingSLORecord(decodeTokens: steps, decodeSeconds: Double(steps) * stepSeconds)
+                .withDecodeDetail(activeWeightBytes: Self.targetBytes))
+        }
+        let snap = reducer.snapshot(peakBandwidthGBps: Self.peak)
+        #expect(abs(snap.achievedMemoryBandwidthGBps - 7.0 / stepSeconds) < 1e-9)
+        #expect(snap.achievedMemoryBandwidthGBps <= Self.peak)
+        #expect(abs(snap.memoryBandwidthUtilization - snap.achievedMemoryBandwidthGBps / Self.peak) < 1e-12)
+        #expect(snap.bandwidthAbovePeakRequests == 0)
+    }
+
+    @Test("An estimate above the peak is reported as is and counted, never zeroed; within 5 % noise it is not counted")
+    func abovePeakIsFlaggedNotHidden() {
+        var reducer = ServingSLOReducer()
+        reducer.record(ServingSLORecord(decodeTokens: 75, decodeSeconds: 1.0)
+            .withDecodeDetail(activeWeightBytes: 15_225_333_333))
+        let snap = reducer.snapshot(peakBandwidthGBps: Self.peak)
+        #expect(abs(snap.memoryBandwidthUtilization - snap.achievedMemoryBandwidthGBps / Self.peak) < 1e-12)
+        #expect(snap.memoryBandwidthUtilization > 4.0)
+        #expect(snap.bandwidthAbovePeakRequests == 1)
+        #expect(snap.regime == .unknown)
+
+        var noisy = ServingSLOReducer()
+        noisy.record(ServingSLORecord(decodeTokens: 1, decodeSeconds: 1.0)
+            .withDecodeDetail(activeWeightBytes: UInt64(1.03 * Self.peak * 1e9)))
+        let noisySnap = noisy.snapshot(peakBandwidthGBps: Self.peak)
+        #expect(abs(noisySnap.memoryBandwidthUtilization - 1.03) < 1e-9)
+        #expect(noisySnap.bandwidthAbovePeakRequests == 0)
+        #expect(noisySnap.regime == .memoryBound)
+    }
+
+    @Test("TelemetryCore turns an MTP response into per-forward traffic and charges drafter bytes only to MTP drafts")
+    func telemetryCoreRecordsForwards() {
+        var core = TelemetryCore()
+        core.activeModelWeightBytes = Self.targetBytes
+        core.activeDrafterWeightBytes = Self.drafterBytes
+        let response = GenerationResponse(
+            generatedText: "", promptTokens: 10, completionTokens: 300, tokensPerSecond: 68,
+            generationTime: 4.9, timeToFirstToken: 0.5,
+            memory: GenerationResponse.MemoryUsage(peakBytes: 0, activeBytes: 0, cacheBytes: 0),
+            finishReason: .stop, draftTokens: 300, acceptedDraftTokens: 200, modelCalls: 100)
+        let mtp = core.sloRecord(for: response.reporting(degenerate: nil, draftSource: .mtp), queueWaitSeconds: 0)
+        #expect(mtp.weightTraffic == DecodeWeightTraffic(
+            targetWeightBytes: Self.targetBytes, targetForwards: 100,
+            drafterWeightBytes: Self.drafterBytes, drafterForwards: 300))
+        let lookup = core.sloRecord(for: response.reporting(degenerate: nil, draftSource: .lookup), queueWaitSeconds: 0)
+        #expect(lookup.weightTraffic == DecodeWeightTraffic(targetWeightBytes: Self.targetBytes, targetForwards: 100))
     }
 }

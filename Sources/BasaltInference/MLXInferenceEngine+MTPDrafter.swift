@@ -3,6 +3,10 @@ import Foundation
 import MLXLMCommon
 
 extension MLXInferenceEngine {
+    static func loadedDrafterBytes(drafts: Bool, _ assistants: [URL]) -> UInt64 {
+        drafts ? UInt64(max(0, drafterBytes(assistants).rawValue)) : 0
+    }
+
     static func fitBudget(_ workingSet: ByteCount, reserving drafter: ByteCount) -> ByteCount {
         max(.zero, workingSet - drafter)
     }

@@ -170,6 +170,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var gpuPeakBytes: Int64 = 0
     public var modelRAMMB = 0
     public var activeModelWeightBytes: UInt64 = 0
+    public var activeDrafterWeightBytes: UInt64 = 0
     public private(set) var draftTokens = 0
     public private(set) var acceptedDraftTokens = 0
     public var model = ""
@@ -361,9 +362,15 @@ extension TelemetryCore {
             prefillSeconds: prefillSeconds,
             decodeTokens: response.completionTokens,
             decodeSeconds: decodeSeconds
-        ).withDecodeDetail(
-            itlSamplesSeconds: response.itlSamplesSeconds ?? [],
-            activeWeightBytes: activeWeightBytes)
+        )
+        .withDecodeDetail(itlSamplesSeconds: response.itlSamplesSeconds ?? [])
+        .withWeightTraffic(.speculative(
+            targetWeightBytes: activeWeightBytes,
+            emittedTokens: response.completionTokens,
+            acceptedDraftTokens: response.acceptedDraftTokens ?? 0,
+            verifyForwards: response.modelCalls ?? 0,
+            drafterWeightBytes: response.draftSource == .mtp ? activeDrafterWeightBytes : 0,
+            draftedTokens: response.draftTokens ?? 0))
     }
 }
 

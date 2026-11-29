@@ -112,7 +112,7 @@ extension ModelOrchestratorActor {
         state = .reduce(state, .loaded(path: path, modelId: modelId, geometry: geometry, takes: takes))
         logger.info("Model size: \(sizeMB) MB")
         await telemetry.setModelMemory(mb: sizeMB)
-        await telemetry.setActiveWeightBytes(await engine.activeWeightBytes)
+        await telemetry.setActiveWeightBytes(await engine.activeWeightBytes, drafter: await engine.drafterWeightBytes)
         await telemetry.setModel(URL(fileURLWithPath: path).lastPathComponent)
     }
 

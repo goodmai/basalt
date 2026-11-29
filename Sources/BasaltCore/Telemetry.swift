@@ -116,8 +116,9 @@ public actor TelemetryTracker {
         core.modelRAMMB = mb
     }
 
-    public func setActiveWeightBytes(_ bytes: UInt64) {
+    public func setActiveWeightBytes(_ bytes: UInt64, drafter drafterBytes: UInt64 = 0) {
         core.activeModelWeightBytes = bytes
+        core.activeDrafterWeightBytes = drafterBytes
     }
 
     public func setModel(_ name: String) {

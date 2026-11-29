@@ -10,7 +10,9 @@ extension MLXInferenceEngine {
         }
     }
 
-    public var activeWeightBytes: UInt64 { loadedActiveWeightBytes }
+    public var activeWeightBytes: UInt64 { loadedWeightBytes.active }
+
+    public var drafterWeightBytes: UInt64 { loadedWeightBytes.drafter }
 
     public var expertTelemetry: ExpertTelemetry? {
         get async {

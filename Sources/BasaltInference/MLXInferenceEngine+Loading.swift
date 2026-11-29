@@ -213,7 +213,7 @@ extension MLXInferenceEngine {
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
             recurrentBaselineNorms.removeAll()
-            loadedActiveWeightBytes = computedActiveBytes
+            loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistants))
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, epoch: epoch)
             logger.info("Sampling defaults from generation_config.json: \(samplingDefaults)")
