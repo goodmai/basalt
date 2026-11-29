@@ -60,8 +60,14 @@ enum Qwen3NextTools {
         ToolCall.Function(name: name, arguments: arguments)
     }
 
-    static func parse(_ chunks: [String], tools: [Tool] = all) -> Parsed {
-        let processor = ToolCallProcessor(format: .xmlFunction, tools: MLXInferenceEngine.toolSpecs(tools.map(\.definition)))
+    static func parse(_ chunks: [String], tools: [Tool] = all, format: ToolCallFormat = .xmlFunction) -> Parsed {
+        parse(chunks, definitions: tools.map(\.definition), format: format)
+    }
+
+    static func parse(
+        _ chunks: [String], definitions: [ToolDefinition], format: ToolCallFormat = .xmlFunction, policy: ToolCallPolicy = .init()
+    ) -> Parsed {
+        let processor = ToolCallProcessor(format: format, tools: MLXInferenceEngine.toolSpecs(definitions), toolCallPolicy: policy)
         var outputs: [ToolCallProcessor.Output] = []
         for chunk in chunks { outputs += processor.processChunkOutputs(chunk) }
         outputs += processor.processEOSOutputs()
@@ -147,9 +153,10 @@ struct Qwen3NextToolCallTests {
         ])]))
     }
 
-    @Test("A value containing a literal </function>, <parameter=x>, </tool_call>, <function=…> or a </parameter> that no <parameter= or </function> follows stays inside its parameter (#887)", arguments: literalMarkup)
-    func literalMarkupStaysInTheValue(command: String) {
-        let parsed = Qwen3NextTools.parse([Qwen3NextTools.call("Bash", [("command", command)])])
+    @Test("A value containing a literal </function>, <parameter=x>, </tool_call>, <function=…> or a </parameter> that no <parameter= or </function> follows stays inside its parameter, in the qwen3_coder and the qwen3_5 XML form (#887, #963)",
+          arguments: [ToolCallFormat.xmlFunction, .qwen35], literalMarkup)
+    func literalMarkupStaysInTheValue(format: ToolCallFormat, command: String) {
+        let parsed = Qwen3NextTools.parse([Qwen3NextTools.call("Bash", [("command", command)])], format: format)
         #expect(parsed == Qwen3NextTools.Parsed(calls: [Qwen3NextTools.function("Bash", ["command": .string(command)])]))
     }
 
