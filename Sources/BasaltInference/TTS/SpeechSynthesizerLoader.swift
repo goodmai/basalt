@@ -151,16 +151,23 @@ public enum SpeechSynthesizerLoader {
         }
         return (candidate, voices)
     }
+}
 
+extension SpeechSynthesizerLoader {
     @discardableResult
     public static func probeSpeechSynthesizer(
         _ synthesizer: any SpeechSynthesizer,
-        voice: String? = nil
+        voice: String? = nil,
+        referenceAudio: String? = nil
     ) async throws(BasaltError) -> Float {
+        if synthesizer is F5TTSSynthesizer, referenceAudio == nil {
+            return 0
+        }
         let availableVoices = await synthesizer.voices
         let chosenVoice = voice ?? availableVoices.first?.id ?? "alloy"
         let modelName = availableVoices.first?.model ?? "tts-probe"
-        let request = try SpeechRequest(model: modelName, input: "Basalt ready.", voice: chosenVoice)
+        var request = try SpeechRequest(model: modelName, input: "Basalt ready.", voice: chosenVoice)
+        request.referenceAudio = referenceAudio
         let stream = try await synthesizer.synthesize(request)
         var collected: [Float] = []
         var sampleRate = 0

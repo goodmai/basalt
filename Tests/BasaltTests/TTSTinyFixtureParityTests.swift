@@ -330,3 +330,21 @@ struct TTSTinyFixtureParityTests {
         #expect((abs(logMel - expectedLogMel) / maximum(abs(expectedLogMel), MLXArray(Float(1)))).max().item(Float.self) < 1e-5)
     }
 }
+
+extension TTSTinyFixtureParityTests {
+    @Test("KokoroMLXSynthesizer.availableVoices filters to installed voice packs when voices/ is a subset (#903)")
+    func kokoroAvailableVoicesFiltersToInstalledPacks() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "kokoro-voices-\(UUID().uuidString)")
+        let voicesDir = dir.appending(component: "voices")
+        try FileManager.default.createDirectory(at: voicesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: voicesDir.appending(component: "af_heart.safetensors"))
+        try Data().write(to: voicesDir.appending(component: "bf_emma.safetensors"))
+
+        let filtered = KokoroMLXSynthesizer.availableVoices(model: "kokoro-test", directory: dir)
+        #expect(filtered.map(\.id) == ["af_heart", "bf_emma"])
+
+        let fallback = KokoroMLXSynthesizer.availableVoices(model: "kokoro-test", directory: nil)
+        #expect(fallback.count == TTSVoiceCatalog.kokoroVoiceIDs.count)
+    }
+}
