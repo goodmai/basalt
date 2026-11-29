@@ -126,31 +126,69 @@ package final class AliceAILinearAttention: Module {
 
     package func callAsFunction(
         _ x: MLXArray,
-        cache: ArraysCache?,
+        cache: (any KVCache)?,
         probe: (any ForwardProbe)? = nil,
         useKernel: Bool? = nil
+    ) -> MLXArray {
+        let steps = x.dim(1)
+        if let kdaCache = cache as? AliceAIKDACache,
+           steps > 1,
+           steps <= AliceAIKDACache.maximumRewind,
+           kdaCache.offset > 0
+        {
+            kdaCache.resetCheckpoints(savingCurrent: true)
+            var pieces: [MLXArray] = []
+            pieces.reserveCapacity(steps)
+            for idx in 0 ..< steps {
+                let slice = x[0..., idx ..< (idx + 1), 0...]
+                pieces.append(forwardChunk(slice, cache: cache, probe: probe, useKernel: useKernel))
+                kdaCache.pushCheckpoint()
+            }
+            return concatenated(pieces, axis: 1)
+        }
+        if let kdaCache = cache as? AliceAIKDACache {
+            kdaCache.resetCheckpoints(savingCurrent: steps == 1)
+        }
+        let out = forwardChunk(x, cache: cache, probe: probe, useKernel: useKernel)
+        if let kdaCache = cache as? AliceAIKDACache, steps == 1 {
+            kdaCache.pushCheckpoint()
+        }
+        return out
+    }
+
+    private func forwardChunk(
+        _ x: MLXArray,
+        cache: (any KVCache)?,
+        probe: (any ForwardProbe)?,
+        useKernel: Bool?
     ) -> MLXArray {
         let batch = x.dim(0)
         let steps = x.dim(1)
         let dtype = x.dtype
-        let ssmMask = cache?.makeMask(N: steps)
+        let arraysCache = cache as? ArraysCache
+        let kdaCache = cache as? AliceAIKDACache
+        let ssmMask = arraysCache?.makeMask(N: steps)
 
-        let (qConv, kConv, vConv) = convolveQKV(x, cache: cache, mask: ssmMask)
+        let (qConv, kConv, vConv) = convolveQKV(x, arraysCache: arraysCache, kdaCache: kdaCache, mask: ssmMask)
         let q = Self.l2Normalize(qConv.reshaped(batch, steps, kvHeads, headDim)) * scale
         let k = Self.l2Normalize(kConv.reshaped(batch, steps, kvHeads, headDim))
         let v = vConv.reshaped(batch, steps, numHeads, headVDim).asType(.float32)
         let (decay, beta) = computeDecayAndBeta(x, batch: batch, steps: steps)
 
+        let prevState = kdaCache?[3] ?? arraysCache?[3]
         let inputs = BailingHybridKDAInputs(q: q, k: k, v: v, decay: decay, beta: beta)
         let (recurrenceOut, nextState) = BailingHybridKDAOps.recurrentUpdate(
             inputs,
-            state: cache?[3],
+            state: prevState,
             mask: ssmMask,
             useKernel: useKernel ?? !training
         )
-        if let cache {
-            cache[3] = nextState
-            cache.advance(steps)
+        if let kdaCache {
+            kdaCache[3] = nextState
+            kdaCache.advance(steps)
+        } else if let arraysCache {
+            arraysCache[3] = nextState
+            arraysCache.advance(steps)
         }
 
         let gateRaw = gBProj(gAProj(x)).reshaped(batch, steps, numHeads, headVDim)
@@ -161,7 +199,9 @@ package final class AliceAILinearAttention: Module {
         }
         return oProj(gated.reshaped(batch, steps, -1))
     }
+}
 
+extension AliceAILinearAttention {
     package static func l2Normalize(_ x: MLXArray) -> MLXArray {
         let xf = x.asType(.float32)
         let norm = sqrt((xf * xf).sum(axis: -1, keepDims: true))
@@ -190,7 +230,12 @@ package final class AliceAILinearAttention: Module {
         return (decay, beta)
     }
 
-    private func convolveQKV(_ x: MLXArray, cache: ArraysCache?, mask: MLXArray?) -> (MLXArray, MLXArray, MLXArray) {
+    private func convolveQKV(
+        _ x: MLXArray,
+        arraysCache: ArraysCache?,
+        kdaCache: AliceAIKDACache?,
+        mask: MLXArray?
+    ) -> (MLXArray, MLXArray, MLXArray) {
         var qIn = qProj(x)
         var kIn = kProj(x)
         var vIn = vProj(x)
@@ -200,13 +245,17 @@ package final class AliceAILinearAttention: Module {
             kIn = MLX.where(expanded, kIn, MLXArray.zeros(like: kIn))
             vIn = MLX.where(expanded, vIn, MLXArray.zeros(like: vIn))
         }
-        let (qOut, qState) = causalConv(qIn, conv: qConv1d, state: cache?[0])
-        let (kOut, kState) = causalConv(kIn, conv: kConv1d, state: cache?[1])
-        let (vOut, vState) = causalConv(vIn, conv: vConv1d, state: cache?[2])
-        if let cache {
-            cache[0] = qState
-            cache[1] = kState
-            cache[2] = vState
+        let (qOut, qState) = causalConv(qIn, conv: qConv1d, state: kdaCache?[0] ?? arraysCache?[0])
+        let (kOut, kState) = causalConv(kIn, conv: kConv1d, state: kdaCache?[1] ?? arraysCache?[1])
+        let (vOut, vState) = causalConv(vIn, conv: vConv1d, state: kdaCache?[2] ?? arraysCache?[2])
+        if let kdaCache {
+            kdaCache[0] = qState
+            kdaCache[1] = kState
+            kdaCache[2] = vState
+        } else if let arraysCache {
+            arraysCache[0] = qState
+            arraysCache[1] = kState
+            arraysCache[2] = vState
         }
         return (qOut, kOut, vOut)
     }

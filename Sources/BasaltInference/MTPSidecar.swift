@@ -168,9 +168,17 @@ enum MTPSidecar {
             if let inkling = target as? Inkling2Model {
                 return (GreedyDraftingMTPDrafter(try Inkling2DSparkDraftModel.load(url: url, directory: directory, target: inkling)), url)
             }
+            if let alice = target as? AliceAIModel {
+                let weights = normalizeMTPWeights(try loadArrays(url: url))
+                return (try loadAliceAI(weights: weights, target: alice), url)
+            }
             guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
             let weights = normalizeMTPWeights(try loadArrays(url: url))
             return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead), url)
+        }
+        if let alice = target as? AliceAIModel {
+            guard let inShard = try inShardWeights(in: directory) else { return nil }
+            return (try loadAliceAI(weights: inShard.weights, target: alice), inShard.source)
         }
         guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
         guard let inShard = try inShardWeights(in: directory) else { return nil }
@@ -207,6 +215,16 @@ enum MTPSidecar {
         let model = NemotronHMTPDraftModel(target.configuration, moeLatentSize: target.moeLatentSize)
         var weights = try loadArrays(url: url)
         weights = model.sanitize(weights: weights)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+        eval(model)
+        return GreedyDraftingMTPDrafter(model)
+    }
+
+    private static func loadAliceAI(weights rawWeights: [String: MLXArray], target: AliceAIModel) throws -> any MTPDrafterModel {
+        let model = AliceAIMTPDraftModel(target.configuration)
+        let weights = model.sanitize(weights: rawWeights)
+        try validateQuantizedWeights(in: model, weights: weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         eval(model)

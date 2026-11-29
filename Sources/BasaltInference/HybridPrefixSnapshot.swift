@@ -5,7 +5,7 @@ import BasaltCore
 
 extension KVCache {
     var isSnapshotOnly: Bool {
-        self is ArraysCache || type(of: self) == RotatingKVCache.self || self is Inkling2WindowKVCache || self is RWKV7LayerCache || self is XLSTMLayerCache || self is FastWeightLayerCache
+        self is ArraysCache || self is AliceAIKDACache || type(of: self) == RotatingKVCache.self || self is Inkling2WindowKVCache || self is RWKV7LayerCache || self is XLSTMLayerCache || self is FastWeightLayerCache
     }
 
     var holdsWholeContext: Bool {
@@ -28,6 +28,7 @@ extension PromptCache {
             guard layer.isSnapshotOnly else { return layer }
             let copy = layer.copy()
             (copy as? ArraysCache)?.offset = count
+            (copy as? AliceAIKDACache)?.offset = count
             return copy
         })
         kept.state = state

@@ -65,13 +65,13 @@ struct AliceAIModelTests {
         }
     }
 
-    @Test("Tiny alice_ai has 3 ArraysCache + 1 KVCacheSimple, exact HF parameter keys and AnatomyScan report")
+    @Test("Tiny alice_ai has 3 AliceAIKDACache + 1 KVCacheSimple, exact HF parameter keys and AnatomyScan report")
     func architectureAnatomyAndCacheLayout() throws {
         let model = try #require(try TinyModel.make(.aliceAI) as? AliceAIModel)
         #expect(model.loraLayers.count == 4 && model.kvHeads == [2, 2, 2, 2])
         let caches = try model.newCache(parameters: nil)
         #expect(caches.count == 4)
-        #expect(caches.map { $0 is ArraysCache } == [true, true, true, false])
+        #expect(caches.map { $0 is AliceAIKDACache } == [true, true, true, false])
         #expect(caches[3] is KVCacheSimple)
 
         let keys = Set(model.parameters().flattened().map(\.0))
@@ -92,7 +92,7 @@ struct AliceAIModelTests {
         _ = model(MLXArray(Self.sequenceTokens)[.newAxis], cache: caches)
         eval(caches.flatMap { $0.innerState() })
         for idx in 0 ..< 3 {
-            let kdaCache = try #require(caches[idx] as? ArraysCache)
+            let kdaCache = try #require(caches[idx] as? AliceAIKDACache)
             #expect(kdaCache[0]?.shape == [1, 3, 64] && kdaCache[1]?.shape == [1, 3, 64] && kdaCache[2]?.shape == [1, 3, 64])
             #expect(kdaCache[3]?.shape == [1, 2, 32, 32] && kdaCache[3]?.dtype == .float32)
         }

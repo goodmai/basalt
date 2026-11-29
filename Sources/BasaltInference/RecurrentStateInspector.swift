@@ -136,6 +136,7 @@ public enum RecurrentStateInspector: Sendable {
         if cache is MambaCache { return "mamba" }
         if cache is ConvolutionStatesCache { return "conv_states" }
         if cache is ArraysCache { return "arrays" }
+        if cache is AliceAIKDACache { return "kda" }
         if let xlstm = cache as? XLSTMLayerCache {
             return xlstm.kind == .slstm ? "xlstm_slstm" : "xlstm_mlstm"
         }

@@ -77,7 +77,7 @@ package final class AliceAIDecoderLayer: Module {
         let normedAttn = inputLayerNorm(attnMixed)
         let attnOut: MLXArray
         if let linearAttn {
-            attnOut = linearAttn(normedAttn, cache: cache as? ArraysCache, probe: probe, useKernel: useKernel)
+            attnOut = linearAttn(normedAttn, cache: cache, probe: probe, useKernel: useKernel)
         } else if let selfAttn {
             attnOut = selfAttn(normedAttn, mask: mask, cache: cache, probe: probe)
         } else {
@@ -187,6 +187,18 @@ public final class AliceAIModel: Module, LLMModel, KVCacheDimensionProvider, LoR
         forwardWithProbe(inputs, cache: cache, probe: nil)
     }
 
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
+        let hidden = model(input.tokens, cache: cache, probe: nil, useKernel: nil)
+        let logits = projectLogits(hidden)
+        guard state?[mtpEmitFlagKey] ?? false else { return LMOutput(logits: logits) }
+        var outState = state ?? LMOutput.State()
+        outState[mtpLastHiddenStatesKey] = hidden
+        outState[mtpSharedKVStatesKey] = [:]
+        outState[mtpSharedKVOffsetsKey] = [:]
+        outState[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits, state: outState)
+    }
+
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
         projectLogits(model(inputs, cache: cache, probe: probe, useKernel: nil))
     }
@@ -195,7 +207,7 @@ public final class AliceAIModel: Module, LLMModel, KVCacheDimensionProvider, LoR
         projectLogits(model(inputs, cache: cache, probe: nil, useKernel: useKernel))
     }
 
-    private func projectLogits(_ hidden: MLXArray) -> MLXArray {
+    package func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }
@@ -205,7 +217,7 @@ public final class AliceAIModel: Module, LLMModel, KVCacheDimensionProvider, LoR
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         try model.layers.map { layer in
             if layer.isLinear {
-                return ArraysCache(size: 4)
+                return AliceAIKDACache()
             }
             return try makeAttentionKVCache(parameters: parameters)
         }
