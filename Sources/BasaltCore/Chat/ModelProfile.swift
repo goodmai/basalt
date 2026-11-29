@@ -148,6 +148,22 @@ public struct LiquidProfile: ModelProfile {
     public var defaultMinP: Float? { nil }
 }
 
+public struct MistralProfile: ModelProfile {
+    public let name = "mistral"
+
+    public init() {}
+
+    public func templateContext(for reasoning: ReasoningPolicy) -> [String: any Sendable] { [:] }
+
+    public var thinkingMarkers: ThinkingMarkers {
+        ThinkingMarkers(open: ["[THINK]"], close: ["[/THINK]"])
+    }
+
+    public var defaultMaxTokens: Int { 8192 }
+
+    public var defaultMinP: Float? { nil }
+}
+
 public struct FlintProfile: ModelProfile {
     public let name = "flint"
 
@@ -285,15 +301,21 @@ public enum ModelProfileRegistry {
         "bailing_hybrid": BailingHybridProfile(),
     ]
 
+    private static let prefixProfiles: [(String, any ModelProfile)] = [
+        ("gemma", GemmaProfile()),
+        ("lfm2", LiquidProfile()),
+        ("mistral", MistralProfile()),
+        ("ministral", MistralProfile()),
+        ("muse_glimmer", MuseGlimmerProfile()),
+        ("inkling2", InklingProfile()),
+    ]
+
     public static func profile(forModelType modelType: String?, chatTemplate: String? = nil) -> any ModelProfile {
         guard let t = modelType?.lowercased() else { return GenericProfile() }
         if let exact = exactProfiles[t] { return exact }
         if t.hasPrefix("qwen3") { return qwenProfile(t, chatTemplate: chatTemplate) }
-        if t.hasPrefix("gemma") { return GemmaProfile() }
-        if t.hasPrefix("lfm2") { return LiquidProfile() }
-        if t.hasPrefix("muse_glimmer") { return MuseGlimmerProfile() }
-        if t.hasPrefix("inkling2") { return InklingProfile() }
-        if t == "nemotron_h" || t == "nemotron_lightning" || t == "nemotron-lightning" {
+        if let match = prefixProfiles.first(where: { t.hasPrefix($0.0) }) { return match.1 }
+        if ["nemotron_h", "nemotron_lightning", "nemotron-lightning"].contains(t) {
             return NemotronProfile(switchesThinkingInConversation: chatTemplate?.contains("/no_think") == true)
         }
         return GenericProfile()
