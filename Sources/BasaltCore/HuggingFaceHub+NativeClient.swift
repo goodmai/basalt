@@ -36,7 +36,7 @@ extension HuggingFaceHub {
         guard let hostURL = URL(string: baseURL) else {
             throw .invalidURL
         }
-        let provider: HuggingFace::TokenProvider = token.map { .fixed(token: $0) } ?? .environment
+        let provider: HuggingFace::TokenProvider = resolveToken(explicit: token).map { .fixed(token: $0) } ?? HuggingFace::TokenProvider.none
         let hubCache = HuggingFace::HubCache(cacheDirectory: cacheRoot)
         return HuggingFace::HubClient(
             session: session,
@@ -56,29 +56,49 @@ extension HuggingFaceHub {
         onFile: @escaping Progress
     ) async throws -> URL {
         let repo = try Self.parseNativeRepoID(repoId)
-        let client = try makeNativeHubClient(token: token, cacheRoot: cacheRoot)
-        let details = try await modelDetails(repoId: repoId, token: token)
+        let resolvedToken = resolveToken(explicit: token)
+        let client = try makeNativeHubClient(token: resolvedToken, cacheRoot: cacheRoot)
+        let details = try await modelDetails(repoId: repoId, token: resolvedToken)
+        let targetName = subfolder.map { "\(repoId)/\($0)" } ?? repoId
         let downloadable = Set(HubRequest.downloadable((details.siblings ?? []).map(\.rfilename), subfolder: subfolder))
         guard !downloadable.isEmpty else {
-            throw HFError.modelNotFound(subfolder.map { "\(repoId)/\($0)" } ?? repoId)
+            throw HFError.emptyDownload(targetName)
         }
         let globs = subfolder.map { ["\($0)/**"] } ?? []
-        let snapshotDir = try await client.downloadSnapshot(
-            of: repo,
-            kind: .model,
-            revision: "main",
-            matching: globs,
-            localFilesOnly: false,
-            maxConcurrentDownloads: maxConcurrent,
-            progressHandler: nil
-        ) { rows in
-            for row in rows where downloadable.contains(row.path) {
-                let total = row.sizeBytes ?? 0
-                let done = Int64((Double(total) * row.fractionCompleted).rounded())
-                onFile(row.path, done, total)
+        let snapshotDir: URL
+        do {
+            snapshotDir = try await client.downloadSnapshot(
+                of: repo,
+                kind: .model,
+                revision: "main",
+                matching: globs,
+                localFilesOnly: false,
+                maxConcurrentDownloads: maxConcurrent,
+                progressHandler: nil
+            ) { rows in
+                for row in rows where downloadable.contains(row.path) {
+                    let total = row.sizeBytes ?? 0
+                    let done = Int64((Double(total) * row.fractionCompleted).rounded())
+                    onFile(row.path, done, total)
+                }
             }
+        } catch {
+            throw Self.mapNativeError(error, repoId: repoId)
         }
-        return subfolder.map { snapshotDir.appendingPathComponent($0) } ?? snapshotDir
+        let targetDir = subfolder.map { snapshotDir.appendingPathComponent($0) } ?? snapshotDir
+        try HubResponse.validateSnapshot(at: targetDir, repoId: targetName)
+        return targetDir
+    }
+
+    static func mapNativeError(_ error: any Error, repoId: String) -> any Error {
+        if error is HFError { return error }
+        if let http = error as? HuggingFace::HTTPClientError {
+            if let code = http.statusCode, let mapped = HubResponse.apiFailure(status: code, resource: repoId) {
+                return mapped
+            }
+            return HFError.downloadFailed("\(repoId): \(http.description)")
+        }
+        return error
     }
 
     package func searchCatalog(
@@ -101,13 +121,14 @@ extension HuggingFaceHub {
         guard let url = components?.url else {
             throw HFError.invalidURL
         }
-        let (data, response) = try await session.data(from: url)
+        let request = HubRequest.file(url, token: resolveToken())
+        let (data, response) = try await session.data(for: request, delegate: HubAuthRedirects())
         state = HubState.reduce(state, .fetched(bytes: data.count))
-        guard let code = (response as? HTTPURLResponse)?.statusCode else {
-            throw HFError.apiError(code: -1)
-        }
-        guard code == 200 else {
-            throw HFError.apiError(code: code)
+        if let failure = HubResponse.apiFailure(
+            status: (response as? HTTPURLResponse)?.statusCode,
+            resource: trimmed.isEmpty ? "huggingface.co" : trimmed
+        ) {
+            throw failure
         }
         return try JSONDecoder().decode([HFModelInfo].self, from: data)
     }
