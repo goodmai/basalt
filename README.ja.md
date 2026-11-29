@@ -6,6 +6,8 @@
 
 [English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · **日本語** · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
 
+> **Not affiliated with [jesdga95/basalt](https://github.com/jesdga95/basalt).** This project — goodmai/basalt, Swift and MLX for Apple Silicon, in development since April 2026 — is unrelated to the C++/CUDA inference engine for NVIDIA GPUs that took the same name in October 2026. We will move to a new name in a later release.
+
 📖 **モノグラフ：** [ニューラルネットワーク・アーキテクチャの進化（1958–2027）](docs/monograph/README.md)（著者 Aleksei Boklag、国連 6 公用語版）· **問題集：** basalt がすでに実行できる内容のチェックリスト [#816](https://github.com/goodmai/basalt/issues/816)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
