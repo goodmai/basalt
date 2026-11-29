@@ -277,6 +277,8 @@ extension MCPServer {
         case depthDiagnostics = "depth_diagnostics"
         case outlierProfile = "outlier_profile"
         case causalSweep = "causal_sweep"
+        case overlayExport = "overlay_export"
+        case overlayImport = "overlay_import"
     }
 
     private static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -289,6 +291,8 @@ extension MCPServer {
         case .depthDiagnostics: try await depthDiagnostics(args)
         case .outlierProfile: try await outlierProfile(args)
         case .causalSweep: try await causalSweep(args)
+        case .overlayExport: try await overlayExport(args)
+        case .overlayImport: try await overlayImport(args)
         }
     }
 

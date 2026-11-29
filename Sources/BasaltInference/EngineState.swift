@@ -32,6 +32,7 @@ struct ModelFacts: Sendable {
     var visionTower: CoreAIVisionTower?
     var polarRotated: Int?
     var deltas: [String: AppliedDelta] = [:]
+    var pristineParameterFingerprint: String?
     var cacheFence = 0
     var adapters: [String: ServedAdapter] = [:]
     var adapter: String?

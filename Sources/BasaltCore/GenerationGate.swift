@@ -223,6 +223,23 @@ enum ExclusiveWaiter {
 }
 
 extension GenerationGate {
+    public func tryExclusivelyIfIdle<T: Sendable>(
+        _ body: @Sendable () async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T {
+        guard !closed else { throw .serverBusy(retryAfterSeconds: nil) }
+        guard !Task.isCancelled else { throw .cancelled }
+        guard !exclusiveHeld, running.isEmpty, arriving == 0 else {
+            throw .serverBusy(retryAfterSeconds: 1)
+        }
+        exclusiveHeld = true
+        queueTurn = true
+        defer {
+            exclusiveHeld = false
+            promote()
+        }
+        return try await body()
+    }
+
     public func boundedExclusively<T: Sendable>(_ body: @Sendable () async throws -> T) async throws -> T {
         try await acquireBoundedExclusively()
         defer {

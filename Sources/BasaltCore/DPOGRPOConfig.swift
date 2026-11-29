@@ -125,6 +125,8 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var applyOverlay: Bool = false
     public var gate: GateRequest?
     public var stabilityTelemetryEvery: Int?
+    public var maxSharpeningTax: Float = 0.8
+    public var minEntropy: Float = 0.05
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {
@@ -132,6 +134,13 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         resolved.kind = optimizer
         resolved.weightDecay = weightDecay
         return resolved
+    }
+
+    public var sharpeningGuardConfig: ADPOConfig {
+        var guardConfig = ADPOConfig(objective: .dpo, segments: 1, beta: beta, emaDecay: nil)
+        guardConfig.maxSharpeningTax = maxSharpeningTax
+        guardConfig.minEntropy = minEntropy
+        return guardConfig
     }
 
     public init(
@@ -162,6 +171,8 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         try ConfigBounds.requireHalfOpen(labelSmoothing, in: 0.0 ..< 0.5, name: "labelSmoothing", prefix: prefix)
         try ConfigBounds.requirePositive(maxGradNorm, max: Float.greatestFiniteMagnitude, name: "maxGradNorm", prefix: prefix)
         try ConfigBounds.requireNonNegative(weightDecay, max: Float.greatestFiniteMagnitude, name: "weightDecay", prefix: prefix)
+        try ConfigBounds.requirePositive(maxSharpeningTax, max: 1, name: "maxSharpeningTax", prefix: prefix)
+        try ConfigBounds.requireNonNegative(minEntropy, max: Float.greatestFiniteMagnitude, name: "minEntropy", prefix: prefix)
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
     }
@@ -177,6 +188,9 @@ public struct OfflineDPOReport: Sendable, Equatable, Codable {
     public var outputPath: String = ""
     public var gatePassed: Bool?
     public var stabilitySummary: TrainingStabilitySummary?
+    public var entropyBefore: Float?
+    public var entropyAfter: Float?
+    public var sharpeningTax: Float?
 
     public init(outputPath: String = "") {
         self.outputPath = outputPath

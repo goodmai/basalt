@@ -22,6 +22,7 @@ extension ServeCommand {
             }
         }
         try await loadAdapters(into: orchestrator)
+        try await loadOverlays(into: orchestrator)
     }
 
     func loadAdapters(into orchestrator: some ModelOrchestrating) async throws {
@@ -77,7 +78,9 @@ extension ServeCommand {
             throw ExitCode.failure
         }
     }
+}
 
+extension ServeCommand {
     func loadEmbeddings() async throws -> (any EmbeddingEngine)? {
         guard embeddingModel != nil || rerankModel != nil else { return nil }
         func source(_ id: String?) async throws -> (id: String, directory: URL)? {

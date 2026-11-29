@@ -10,6 +10,7 @@ struct AppliedDelta: Sendable {
     var original: [Float] = []
     var modules: [String] = []
     var pack: PackedLayer?
+    var rankOne: ExportableRankOne?
 }
 
 extension MLXInferenceEngine {

@@ -130,6 +130,7 @@ struct ServeCommand: AsyncParsableCommand {
 
     @Option(name: .customLong("default-adapter"), help: "Fallback registered adapter name used when no X-Basalt-Adapter header or --harness-adapter mapping matches")
     var defaultAdapter: String?
+    @Option(name: .customLong("overlay"), help: "JSON overlay manifest file exported by overlay_export, applied at model load after fingerprint and gate verification; repeatable") var overlays: [String] = []
 
     @Flag(name: .customLong("dry-run"), help: "Perform a dry-run memory feasibility assessment and exit without starting the server")
     var dryRun: Bool = false

@@ -78,6 +78,12 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("dpo-beta"), help: "DPO inverse temperature beta (> 0, default 0.1)")
     var dpoBeta: Float = 0.1
 
+    @Option(name: .customLong("max-sharpening-tax"), help: "Maximum relative entropy drop 1 - H/H0 allowed during DPO before aborting (in (0, 1], default 0.8)")
+    var maxSharpeningTax: Float = 0.8
+
+    @Option(name: .customLong("min-entropy"), help: "Minimum policy entropy floor in nats allowed during DPO before aborting (>= 0, default 0.05)")
+    var minEntropy: Float = 0.05
+
     @Flag(name: .customLong("grpo"), help: "Train a LoRA adapter with DeepSeekMath GRPO on verifiable tasks (#822)")
     var grpo = false
 
@@ -141,6 +147,8 @@ extension TrainSubcommand {
 
     private func validatePostTrainingOptions() throws {
         try requireValid(dpoBeta.isFinite && dpoBeta > 0 && dpoBeta <= 100, "--dpo-beta must be finite and in (0, 100]")
+        try requireValid(maxSharpeningTax.isFinite && maxSharpeningTax > 0 && maxSharpeningTax <= 1, "--max-sharpening-tax must be finite and in (0, 1]")
+        try requireValid(minEntropy.isFinite && minEntropy >= 0, "--min-entropy must be finite and >= 0")
         try requireValid((2 ... 64).contains(grpoGroupSize), "--grpo-group-size must be in 2...64")
         try requireValid(grpoBetaKL.isFinite && grpoBetaKL >= 0 && grpoBetaKL <= 100, "--grpo-beta-kl must be finite and in [0, 100]")
         try requireValid((1 ... 10_000).contains(grpoRounds), "--grpo-rounds must be in 1...10000")
@@ -201,6 +209,8 @@ extension TrainSubcommand {
         config.applyOverlay = checkGate
         config.gate = checkGate ? GateRequest(heldOut: CorpusTrainRequest.defaultHeldOutPrompts) : nil
         config.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
+        config.maxSharpeningTax = maxSharpeningTax
+        config.minEntropy = minEntropy
         return config
     }
 
@@ -304,6 +314,9 @@ extension TrainSubcommand {
 
     private func printDPOSummary(_ report: OfflineDPOReport) {
         print("dpo margin: \(String(format: "%.3f", report.meanMarginBefore)) -> \(String(format: "%.3f", report.meanMarginAfter)), accuracy: \(String(format: "%.3f", report.preferenceAccuracyBefore)) -> \(String(format: "%.3f", report.preferenceAccuracyAfter)), KL: \(String(format: "%.4f", report.klDivergence))")
+        if let before = report.entropyBefore, let after = report.entropyAfter, let tax = report.sharpeningTax {
+            print("dpo entropy: \(String(format: "%.3f", before)) -> \(String(format: "%.3f", after)), sharpening tax: \(String(format: "%.3f", tax))")
+        }
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")
     }
