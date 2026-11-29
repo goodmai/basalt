@@ -2,6 +2,9 @@
 
 # basalt — 你的 Mac 现在就是 AI 实验室。
 
+> [!IMPORTANT]
+> **迁移至 Aulax：** 鉴于已存在同名的 **Basalt** 推理引擎，创始人已决定将本项目迁移至 **Aulax**，包括 GitHub（[`goodmai/Aulax`](https://github.com/goodmai/Aulax)）与 Hugging Face（[`huggingface.co/Aulax`](https://huggingface.co/Aulax)）。分阶段迁移计划（含 `v0.14.0` 向后兼容过渡期）详见 [#960](https://github.com/goodmai/basalt/issues/960)。
+
 > 在 Apple Silicon 上部署服务、训练、量化、编排并剖析开源 LLM、神经 TTS、ASR、OCR 与视觉模型（以及图像/视频/TTS 脚手架）。单个 Swift 6.4 二进制文件即可原生支持 **OpenAI API、Anthropic API 与 MCP**，上层配有原生 macOS 27 Liquid Glass 应用。运行时无需 Python，除非你主动请求，否则绝不访问云端。
 
 [English](README.md) · [Русский](README.ru.md) · **中文** · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**

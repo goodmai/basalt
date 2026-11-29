@@ -2,6 +2,9 @@
 
 # basalt — Mac Anda kini menjadi laboratorium AI.
 
+> [!IMPORTANT]
+> **Migrasi ke Aulax:** Sehubungan dengan adanya mesin inferensi **Basalt** lain yang tidak terkait, pendiri telah memutuskan untuk memigrasikan proyek ini ke **Aulax** di GitHub ([`goodmai/Aulax`](https://github.com/goodmai/Aulax)) dan Hugging Face ([`huggingface.co/Aulax`](https://huggingface.co/Aulax)). Ikuti rencana migrasi bertahap (termasuk masa transisi kompatibilitas di `v0.14.0`) di [#960](https://github.com/goodmai/basalt/issues/960).
+
 > Jalankan, latih, kuantisasi, susun, dan bedah LLM terbuka, TTS neural, ASR, OCR, dan model visi (serta scaffold gambar/video/TTS) di Apple Silicon. Satu biner Swift 6.4 mendukung **OpenAI API, Anthropic API, dan MCP**, dengan aplikasi native macOS 27 Liquid Glass di atasnya. Tanpa Python saat runtime. Tanpa cloud kecuali Anda memintanya.
 
 [English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · **Bahasa Indonesia** · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**

@@ -2,6 +2,9 @@
 
 # basalt — ваш Mac теперь AI-лаборатория.
 
+> [!IMPORTANT]
+> **Переход на Aulax:** В связи с наличием стороннего движка инференса **Basalt** фаундером принято решение о переходе проекта на **Aulax** на GitHub ([`goodmai/Aulax`](https://github.com/goodmai/Aulax)) и Hugging Face ([`huggingface.co/Aulax`](https://huggingface.co/Aulax)). План поэтапной миграции (переходный релиз `v0.14.0` с сохранением обратной совместимости) — в [#960](https://github.com/goodmai/basalt/issues/960).
+
 > Запускайте, дообучайте, квантуйте, объединяйте в стеки и разбирайте изнутри открытые LLM, нейросетевой TTS, ASR, OCR и vision-модели (плюс каркасы для видео, изображений и TTS) на Apple Silicon. Один бинарный файл на Swift 6.4 говорит на **OpenAI API, Anthropic API и MCP**, а поверх работает нативное приложение для macOS 27 Liquid Glass. Без Python в рантайме. Без облака — пока вы сами его не запросите.
 
 [English](README.md) · **Русский** · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**

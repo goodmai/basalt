@@ -2,6 +2,9 @@
 
 # basalt — 이제 당신의 Mac이 AI 연구실입니다.
 
+> [!IMPORTANT]
+> **Aulax 이전 안내:** 이미 존재하는 별도의 **Basalt** 추론 엔진과의 이름 중복으로 인해, 창립자는 본 프로젝트를 GitHub([`goodmai/Aulax`](https://github.com/goodmai/Aulax)) 및 Hugging Face([`huggingface.co/Aulax`](https://huggingface.co/Aulax))에서 **Aulax**로 이전하기로 결정했습니다. 단계별 이전 계획(`v0.14.0` 하위 호환 전환 기간 포함)은 [#960](https://github.com/goodmai/basalt/issues/960)에서 확인할 수 있습니다.
+
 > Apple Silicon에서 오픈 웨이트 LLM, 뉴럴 TTS, ASR, OCR 및 비전 모델(및 이미지/비디오/TTS 스캐폴드)을 서빙, 학습, 양자화, 구성(compose)하고 내부까지 분석하세요. 단일 Swift 6.4 바이너리가 **OpenAI API, Anthropic API, MCP**를 모두 지원하며, 그 위에 네이티브 macOS 27 Liquid Glass 앱이 올라갑니다. 런타임 Python 불필요. 요청하지 않는 한 클라우드 통신 없음.
 
 [English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · **한국어** · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**

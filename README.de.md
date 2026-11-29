@@ -2,6 +2,9 @@
 
 # basalt — dein Mac ist jetzt das KI-Labor.
 
+> [!IMPORTANT]
+> **Migration zu Aulax:** Aufgrund einer bereits bestehenden, unabhängigen **Basalt**-Inferenz-Engine hat der Gründer beschlossen, dieses Projekt auf GitHub ([`goodmai/Aulax`](https://github.com/goodmai/Aulax)) und Hugging Face ([`huggingface.co/Aulax`](https://huggingface.co/Aulax)) auf **Aulax** zu migrieren. Den schrittweisen Migrationsplan (inkl. Abwärtskompatibilität in `v0.14.0`) findest du in [#960](https://github.com/goodmai/basalt/issues/960).
+
 > Offene LLMs, neuronales TTS, ASR, OCR- und Vision-Modelle (sowie Bild-/Video-/TTS-Scaffolds) auf Apple Silicon bereitstellen, trainieren, quantisieren, komponieren und analysieren. Ein einziges Swift-6.4-Binary spricht die **OpenAI API, die Anthropic API und MCP**, mit einer nativen macOS-27-Liquid-Glass-App obendrauf. Kein Python zur Laufzeit. Keine Cloud, außer du forderst sie an.
 
 [English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · **Deutsch** · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
