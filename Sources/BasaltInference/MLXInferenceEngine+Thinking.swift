@@ -84,10 +84,16 @@ extension MLXInferenceEngine {
         startDelimiter: "<think>", endDelimiter: "</think>", promptStrategy: .alwaysOn, isSpecialToken: true,
         implicitEndDelimiters: ["<|tool_call_start|>"], budgetTransition: QwenReasoningProtocol.qwen3.budgetTransition)
 
+    static let gemmaReasoning = ReasoningConfig(
+        startDelimiter: "<|channel>", endDelimiter: "<channel|>", promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: false),
+        isSpecialToken: true,
+        budgetTransition: ReasoningBudgetTransition(beforeEndDelimiter: "\n\nI have to give the answer now, based on the thinking so far.\n"))
+
     static func reasoningProtocol(for profile: any ModelProfile) -> ReasoningConfig? {
         switch profile {
         case is QwenProfile:   QwenReasoningProtocol.tagged
         case is LiquidProfile: liquidReasoning
+        case is GemmaProfile:  gemmaReasoning
         default:               nil
         }
     }
@@ -109,7 +115,9 @@ extension MLXInferenceEngine {
         _ request: GenerationRequest, to components: GenerationComponents, parameters: GenerateParameters,
         reasoning: ReasoningConfig?, tokenizer: any MLXLMCommon.Tokenizer, profile: any ModelProfile
     ) throws(BasaltError) -> GenerationComponents {
-        guard let budget = request.effectiveThinkingBudget, let reasoning = reasoning ?? reasoningProtocol(for: profile) else {
+        guard let budget = request.effectiveThinkingBudget else { return components }
+        guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else {
+            BasaltLogger(module: "MLXInferenceEngine").info("thinking_budget ignored: \(type(of: profile)) has no reasoning protocol")
             return components
         }
         guard let transition = budgetTransition(for: reasoning, profile: profile) else {
