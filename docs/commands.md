@@ -96,7 +96,7 @@ The flags worth knowing on `serve`:
 | KV precision & layout | Full-precision fp16/bf16 (`BatchKVCache`, with prompt-cache reuse), uniform affine `--kv-bits` (`4`, `8`, `2`–`6`, and same-rung `auto` via `BatchQuantizedKVCache`), `--kv-head-split` / `--quest-top-k` when request falls on `.stock` | `--kv-zones` (`ZonedKVCache` / `EvictingKVCache`), `k8v4` / `k8v4h`, `polar4`, `turbo3` / `turbo4` / `turbo8v4`, cross-rung arrivals while another `auto` rung holds seats |
 | Decoding & constraints | Greedy and stochastic per-row samplers (`temperature`, `top_p`, `top_k`, `min_p`, penalties), `response_format` JSON schema masks, forced tool-choice grammar masks, same-adapter `--adapter` requests | `--grammar-jump-forward`, `--speculative-lookup` / `--speculative-recycling`, `--mtp`, `--cache-blend`, multimodal prompts (images/video/audio) or custom prompt masks, tight memory pressure |
 
-**Hybrid speculative decoding + structured output matrix (`#944`).** On hybrid attention/SSM models (`Qwen3.5`/`Qwen3.8` Gated DeltaNet, `Nemotron-H`, `Inkling-2`), grammar constraints (`response_format` JSON schema, forced tool-choice grammar, `--grammar-jump-forward`) interact with speculative paths as follows:
+**Hybrid speculative decoding + structured output matrix (`#944`).** On hybrid attention/SSM models (`Qwen3.5`/`Qwen3.8` Gated DeltaNet, `Nemotron-H`; MoE hybrids such as `Qwen3.5-MoE` and `Inkling-2` fall back from prompt-lookup at runtime), grammar constraints (`response_format` JSON schema, forced tool-choice grammar, `--grammar-jump-forward`) interact with speculative paths as follows:
 
 | Speculative path | With `response_format` / tool grammar | With `--grammar-jump-forward` | Recurrent-state rollback |
 |---|---|---|---|

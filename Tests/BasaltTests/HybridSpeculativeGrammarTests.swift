@@ -80,23 +80,28 @@ struct HybridSpeculativeGrammarTests {
         5: [10, 20, 30, 40],
     ]
 
-    @Test("GenerationPlan refuses MTP when constrained and allows speculative lookup on dense hybrids (#944)")
+    @Test("GenerationPlan refuses MTP when constrained (even with lookup off) and allows speculative lookup on dense hybrids (#944)")
     func generationPlanCompatibilityMatrix() throws {
-        for modelType in ["qwen3_5", "nemotron_h", "inkling2"] {
+        for modelType in ["qwen3_5", "nemotron_h"] {
             let caps = try #require(ModelCapabilities.of(modelType: modelType))
             var settings = GenerationPlan.Settings()
             settings.capabilities = caps
             settings.speculativeLookup = true
             let request = GenerationRequest(prompt: "test")
 
-            let constrainedMTP = GenerationPlan.make(
+            let constrainedLookup = GenerationPlan.make(
                 request, settings,
                 GenerationPlan.Facts(promptTokens: 32, constrained: true, hasMTPDrafter: true, modelIsHybrid: true, modelHasRecurrentState: true))
-            #expect(!constrainedMTP.drafts, "\(modelType) must disable MTP when constrained")
-            #expect(constrainedMTP.speculativeLookup, "\(modelType) allows prompt-lookup under constraints")
+            #expect(!constrainedLookup.drafts, "\(modelType) must disable MTP when constrained")
+            #expect(constrainedLookup.speculativeLookup, "\(modelType) allows prompt-lookup under constraints")
 
             var noLookup = settings
             noLookup.speculativeLookup = false
+            let constrainedMTPNoLookup = GenerationPlan.make(
+                request, noLookup,
+                GenerationPlan.Facts(promptTokens: 32, constrained: true, hasMTPDrafter: true, modelIsHybrid: true, modelHasRecurrentState: true))
+            #expect(!constrainedMTPNoLookup.drafts, "\(modelType) must disable MTP when constrained even with lookup off")
+
             let unconstrainedMTP = GenerationPlan.make(
                 request, noLookup,
                 GenerationPlan.Facts(promptTokens: 32, constrained: false, hasMTPDrafter: true, modelIsHybrid: true, modelHasRecurrentState: true))
@@ -116,7 +121,7 @@ struct HybridSpeculativeGrammarTests {
         #expect(!PromptLookupTokenIterator.supports(moeCache, routesExperts: PromptLookupTokenIterator.routesExperts(moeModel)))
     }
 
-    @Test("Greedy lookup, recycling, and grammar jump-forward match non-speculative constrained baseline and preserve MambaCache state (#944)",
+    @Test("Greedy lookup, recycling, and grammar jump-forward preserve MambaCache recurrent state across forced rejections and match constrained baseline (#944)",
           arguments: [TinyModel.Family.qwen35, .nemotronH])
     func greedySpeculativeGrammarParityAndStateEquality(family: TinyModel.Family) throws {
         let model = try TinyModel.make(family)
