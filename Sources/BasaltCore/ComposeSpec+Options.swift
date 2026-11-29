@@ -6,6 +6,7 @@ extension ComposeSpec {
         public var smallMKernel = false
         public var q3Kernel = false
         public var learnedLevelsKernel = false
+        public var pleOnDisk = false
         public var kvSharedRow = false
         public var kvUnrotatedKey = false
         public var speechAnalyzer = false
@@ -105,6 +106,7 @@ extension ComposeSpec {
             (experimental.smallMKernel, "--experimental-smallm-kernel"),
             (experimental.q3Kernel, "--experimental-q3-kernel"),
             (experimental.learnedLevelsKernel, "--experimental-learned-levels-kernel"),
+            (experimental.pleOnDisk, "--experimental-ple-on-disk"),
             (experimental.kvSharedRow, "--experimental-kv-shared-row"),
             (experimental.kvUnrotatedKey, "--experimental-kv-unrotated-key"),
             (experimental.adaptiveThinkingBudget, "--experimental-adaptive-thinking-budget"),
@@ -149,6 +151,7 @@ extension ComposeSpec {
             (experimental.smallMKernel != next.experimental.smallMKernel, "experimental.smallm_kernel is enabled once for the process at start"),
             (experimental.q3Kernel != next.experimental.q3Kernel, "experimental.q3_kernel is enabled once for the process at start"),
             (experimental.learnedLevelsKernel != next.experimental.learnedLevelsKernel, "experimental.learned_levels_kernel is enabled once for the process at start"),
+            (experimental.pleOnDisk != next.experimental.pleOnDisk, "experimental.ple_on_disk is bound to the model load at start"),
             (experimental.kvSharedRow != next.experimental.kvSharedRow, "experimental.kv_shared_row is bound to the engine configuration at start"),
             (experimental.kvUnrotatedKey != next.experimental.kvUnrotatedKey, "experimental.kv_unrotated_key is bound to the engine configuration at start"),
             (experimental.aneVisionTower != next.experimental.aneVisionTower, "experimental.ane_vision_tower is bound to the engine at start"),

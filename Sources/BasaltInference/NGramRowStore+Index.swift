@@ -305,10 +305,10 @@ extension NGramRowStore {
         }
         var records: [RawShardRecord] = []
         for key in tensorFile.keys.sorted() where key.hasSuffix(".weight") {
-            let tail = key.dropFirst(keyPrefix.count).dropLast(".weight".count)
-            guard let logicalShard = Int(tail), logicalShard >= 0 else { continue }
+            let baseKey = String(key.dropLast(".weight".count))
+            guard let logicalShard = baseKey == prefix ? 0 : Int(baseKey.dropFirst(keyPrefix.count)), logicalShard >= 0 else { continue }
             records.append(try parseShardRecord(
-                shards: shards, tensorFile: tensorFile, logicalShard: logicalShard, baseKey: "\(keyPrefix)\(logicalShard)"
+                shards: shards, tensorFile: tensorFile, logicalShard: logicalShard, baseKey: baseKey
             ))
         }
         return records

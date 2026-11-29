@@ -45,6 +45,7 @@ struct ComposeExperimentalParsingTests {
               zero_copy_body: true
               smallm_kernel: true
               q3_kernel: true
+              ple_on_disk: true
               speech_analyzer: true
               image_fallback: ocr
               ane_vision_tower: ./tower
@@ -77,6 +78,7 @@ struct ComposeExperimentalParsingTests {
         for cmd in [fromUp, fromDirect] {
             #expect(cmd.model == "mlx-community/Qwen3-4B-4bit")
             #expect(cmd.experimental.zeroCopyBody && cmd.experimental.smallMKernel && cmd.experimental.q3Kernel && cmd.experimental.speechAnalyzer)
+            #expect(cmd.experimental.pleOnDisk)
             #expect(cmd.experimental.imageFallback == .ocr)
             #expect(cmd.experimental.aneVisionTower == tower.standardizedFileURL.path)
             #expect(cmd.experimental.telemetryConfidenceEvery == 4)
@@ -189,6 +191,7 @@ struct ComposeExperimentalLiveReloadTests {
         ("experimental:\n  zero_copy_body: true\n", "experimental.zero_copy_body"),
         ("experimental:\n  smallm_kernel: true\n", "experimental.smallm_kernel"),
         ("experimental:\n  q3_kernel: true\n", "experimental.q3_kernel"),
+        ("experimental:\n  ple_on_disk: true\n", "experimental.ple_on_disk"),
         ("experimental:\n  samplers: true\n", "experimental.samplers"),
         ("experimental:\n  mtp_draft_head: true\n", "experimental.mtp_draft_head"),
         ("experimental:\n  expert_streaming: true\n", "experimental.expert_streaming"),

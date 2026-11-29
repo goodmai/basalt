@@ -73,7 +73,9 @@ extension ServeCommand {
 
     func assessMemory() async {
         log("🔍 Performing dry-run memory assessment for \(bold(targetModel))…")
-        let assessment = await MemoryEvaluator(expertStreaming: expertStreaming.setting, disableExpertStreaming: expertStreaming.disabled).evaluate(
+        let assessment = await MemoryEvaluator(
+            expertStreaming: expertStreaming.setting, disableExpertStreaming: expertStreaming.disabled, perLayerTableOnDisk: experimental.pleOnDisk
+        ).evaluate(
             modelId: targetModel, kvPrecision: kvCache.bits?.budgetPrecision, kvZones: kvCache.zones)
         let lines = assessment.reportLines(
             kvZones: kvCache.zoned, kvEvict: kvCache.evict,
@@ -99,6 +101,7 @@ extension ServeCommand {
         configuration.smallMKernel = experimental.smallMKernel
         configuration.q3Kernel = experimental.q3Kernel
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
+        configuration.pleOnDisk = experimental.pleOnDisk
         configuration.kvSharedRow = experimental.kvSharedRow
         configuration.kvUnrotatedKey = experimental.kvUnrotatedKey
         configuration.dllm = experimental.dllm

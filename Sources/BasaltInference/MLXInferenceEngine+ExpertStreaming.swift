@@ -53,6 +53,7 @@ extension MLXInferenceEngine {
             logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
             return native
         }
+        if let pleOnDisk = try await perLayerTableOnDisk(directory) { return pleOnDisk }
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
             directory: directory,
             workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
@@ -67,6 +68,16 @@ extension MLXInferenceEngine {
         if let capacity = await loaded.perform({ ExpertStreamingLoader.store(in: $0.model)?.capacity }) {
             logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(capacity.rawValue)) of expert slots")
         }
+        return loaded
+    }
+
+    private func perLayerTableOnDisk(_ directory: URL) async throws -> ModelContainer? {
+        guard configuration.pleOnDisk else { return nil }
+        guard let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) else {
+            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
+            return nil
+        }
+        logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
         return loaded
     }
 
