@@ -116,7 +116,7 @@ extension MLXInferenceEngine {
     static func reasoningProtocol(for profile: any ModelProfile) -> ReasoningConfig? {
         switch profile {
         case is QwenProfile:     QwenReasoningProtocol.tagged
-        case is LiquidProfile:   liquidReasoning
+        case let liquid as LiquidProfile: liquid.switchesThinking ? QwenReasoningProtocol.qwen3 : liquidReasoning
         case is GemmaProfile:    gemmaReasoning
         case is NemotronProfile: nemotronReasoning
         case is MistralProfile:  mistralReasoning
