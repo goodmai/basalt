@@ -41,9 +41,10 @@ extension EMeans {
             stepBatched(
                 batch: batch, state: &state, step: step,
                 config: config, schedule: schedule, clusterIds: clusterIds)
-            state.evalAll()
             if shouldRevive(step: step, totalSteps: schedule.totalSteps, dimensions: d, config: config) {
                 reviveBatchedState(state: &state, config: config, signs: signs, rng: &rng)
+                state.evalAll()
+            } else if (step + 1).isMultiple(of: evalStride) {
                 state.evalAll()
             }
         }

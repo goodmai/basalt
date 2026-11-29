@@ -49,6 +49,10 @@ extension NonFiniteLogitGuard: LogitStageConvertible {
     var logitStage: LogitStage { .nonFiniteGuard(self) }
 }
 
+extension ReasoningLoopTransitionProcessor: LogitStageConvertible {
+    var logitStage: LogitStage { .reasoningLoop(self) }
+}
+
 enum LogitStage {
     case penalty(PenaltyProcessor)
     case repetition(RepetitionContext)
@@ -61,6 +65,7 @@ enum LogitStage {
     case excludeTopChoices(ExcludeTopChoices)
     case dynamicTemperature(EntropyDynamicTemperature)
     case nonFiniteGuard(NonFiniteLogitGuard)
+    case reasoningLoop(ReasoningLoopTransitionProcessor)
     case other(any LogitProcessor)
 
     init(_ processor: any LogitProcessor) {
@@ -75,7 +80,7 @@ enum LogitStage {
         switch self {
         case .jsonConstraint: true
         case .other(let value): value is any ForcedTokenSource
-        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard:
+        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard, .reasoningLoop:
             false
         }
     }
@@ -93,6 +98,7 @@ enum LogitStage {
         case .excludeTopChoices(let value): value
         case .dynamicTemperature(let value): value
         case .nonFiniteGuard(let value): value
+        case .reasoningLoop(let value): value
         case .other(let value): value
         }
     }
@@ -102,7 +108,7 @@ enum LogitStage {
         case .dry(let value): .dry(value.copy())
         case .noRepeatNGram(let value): .noRepeatNGram(value.copy())
         case .other(let value): .other(value.copy())
-        case .penalty, .repetition, .presence, .logitProbe, .confidence, .jsonConstraint, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard:
+        case .penalty, .repetition, .presence, .logitProbe, .confidence, .jsonConstraint, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard, .reasoningLoop:
             self
         }
     }
@@ -121,6 +127,9 @@ enum LogitStage {
         case .noRepeatNGram(var value):
             value.prompt(tokens)
             self = .noRepeatNGram(value)
+        case .reasoningLoop(var value):
+            value.prompt(tokens)
+            self = .reasoningLoop(value)
         case .other(var value):
             value.prompt(tokens)
             self = .other(value)
@@ -142,6 +151,7 @@ enum LogitStage {
         case .excludeTopChoices(let value): value.process(logits: logits)
         case .dynamicTemperature(let value): value.process(logits: logits)
         case .nonFiniteGuard(let value): value.process(logits: logits)
+        case .reasoningLoop(let value): value.process(logits: logits)
         case .other(let value): value.process(logits: logits)
         }
     }
@@ -175,6 +185,9 @@ enum LogitStage {
         case .nonFiniteGuard(var value):
             value.didSample(token: token)
             self = .nonFiniteGuard(value)
+        case .reasoningLoop(var value):
+            value.didSample(token: token)
+            self = .reasoningLoop(value)
         case .other(var value):
             value.didSample(token: token)
             self = .other(value)
@@ -194,7 +207,7 @@ enum LogitStage {
             let tokens = source.takeForcedTokens(limit: limit)
             self = .other(source)
             return tokens
-        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard:
+        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard, .reasoningLoop:
             return []
         }
     }
@@ -213,7 +226,7 @@ enum LogitStage {
                 copy.didSample(token: token)
                 self = .other(copy)
             }
-        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard:
+        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard, .reasoningLoop:
             didSample(token: token)
         }
     }

@@ -50,6 +50,13 @@ struct LeJEPALoss: Sendable {
         return raw / norms
     }
 
+    static func servedSpace(_ pooled: MLXArray) -> MLXArray {
+        let z = pooled.asType(.float32)
+        let unit = z / MLX.maximum(MLX.sqrt(MLX.sum(z * z, axis: -1, keepDims: true)), MLXArray(Float(1e-9)))
+        let centered = unit - unit.mean(axis: 0, keepDims: true)
+        return centered * MLX.rsqrt(MLX.mean(centered * centered) + MLXArray(Float(1e-12)))
+    }
+
     static func invarianceLoss(_ projected: MLXArray, viewsPerScene: Int = GoodViewCollator.totalViewsPerScene) -> MLXArray {
         let z = projected.asType(.float32)
         let totalRows = z.dim(0)

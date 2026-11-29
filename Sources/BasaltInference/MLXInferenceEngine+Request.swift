@@ -25,6 +25,7 @@ struct PromptInput {
     var endsWithThinking: Bool
     var prefixAnswer: String
     var media: PromptMedia
+    var specialClosers: Set<String>
 }
 
 struct RelayRoute {
@@ -35,6 +36,7 @@ struct RelayRoute {
     var alarm: NonFiniteLogitAlarm
     var startsThinking: Bool
     var confidenceProbe: ConfidenceProbe?
+    var closesThinking = false
 }
 
 struct CacheClaim {
@@ -109,13 +111,13 @@ extension MLXInferenceEngine {
     func budgeted(
         _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy, params: GenerateParameters,
         container: ModelContainer
-    ) async throws -> GenerationComponents {
-        guard request.effectiveThinkingBudget != nil, policy != .disabled else { return components }
+    ) async throws -> (components: GenerationComponents, closesThinking: Bool) {
+        let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
+        guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return (components, false) }
         let profile = profile
         return try await container.perform { context in
-            try Self.applyingThinkingBudget(
-                request, to: components, parameters: params,
-                reasoning: context.configuration.reasoningConfig, tokenizer: context.tokenizer, profile: profile)
+            try Self.applyingReasoningControls(
+                request, loopThreshold: threshold, to: components, parameters: params, context: context, profile: profile)
         }
     }
 
@@ -127,7 +129,7 @@ extension MLXInferenceEngine {
         }
         let echoedPrefix = carries || rendered.prefill != nil ? nil : request.assistantPrefix.flatMap { $0.isEmpty ? nil : $0 }
         let tailIds = Array(rendered.input.text.tokens.asArray(Int.self).suffix(16))
-        let renderedTail = await container.perform { $0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false) }
+        let (renderedTail, specialClosers) = await container.perform { ($0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false), Self.specialThinkingClosers($0.tokenizer)) }
         let controlTokens = controlTokens
         let assistantPrefix = rendered.prefill.map { Self.guardedPrefill($0, after: renderedTail, controlTokens: controlTokens) } ?? echoedPrefix
         var input = rendered.input
@@ -141,7 +143,8 @@ extension MLXInferenceEngine {
         return PromptInput(
             input: input, tokens: tokens, renderedCount: rendered.input.text.tokens.dim(-1),
             carriesMoreThanTokens: carries, echoedPrefix: echoedPrefix, endsWithThinking: answer == nil, prefixAnswer: String(answer ?? ""),
-            media: .of(request.messages, carriesMoreThanTokens: carries, tokens: tokens, imageToken: snapshotsCarryMedia ? modelFacts.imageToken : nil))
+            media: .of(request.messages, carriesMoreThanTokens: carries, tokens: tokens, imageToken: snapshotsCarryMedia ? modelFacts.imageToken : nil),
+            specialClosers: specialClosers)
     }
 
     func checkImages(_ request: inout GenerationRequest, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
@@ -287,12 +290,6 @@ extension MLXInferenceEngine {
         return await snapshotBoundary(prompt.renderedCount, container: container, epoch: epoch, template: rendered.template, rendered.makeInput)
     }
 
-    func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
-        guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
-        try faults.check(.restoreFromDisk)
-        await restoreFromDisk(namespace, prompt: tokens, container: container, epoch: epoch)
-    }
-
     func relayStream(
         _ launch: GenerationLaunch, _ request: GenerationRequest, _ prompt: PromptInput, _ constraint: OutputConstraint?, _ plan: GenerationPlan,
         route: RelayRoute
@@ -303,7 +300,8 @@ extension MLXInferenceEngine {
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
-            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile)))
+            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile),
+            specialClosers: prompt.specialClosers, closesThinking: route.closesThinking))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,
