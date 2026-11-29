@@ -289,12 +289,6 @@ extension MLXInferenceEngine {
         return await snapshotBoundary(prompt.renderedCount, container: container, epoch: epoch, template: rendered.template, rendered.makeInput)
     }
 
-    func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
-        guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
-        try faults.check(.restoreFromDisk)
-        await restoreFromDisk(namespace, prompt: tokens, container: container, epoch: epoch)
-    }
-
     func relayStream(
         _ launch: GenerationLaunch, _ request: GenerationRequest, _ prompt: PromptInput, _ constraint: OutputConstraint?, _ plan: GenerationPlan,
         route: RelayRoute

@@ -25,6 +25,13 @@ struct AnchorSearch: Sendable {
 }
 
 extension MLXInferenceEngine {
+    func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
+        await noteRetokenizedPrefix(namespace, tokens: tokens, container: container, epoch: epoch)
+        guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
+        try faults.check(.restoreFromDisk)
+        await restoreFromDisk(namespace, prompt: tokens, container: container, epoch: epoch)
+    }
+
     static let modelSwitchPersistDeadline = Duration.seconds(10)
 
     func readPromptCaches<R: Sendable>(_ read: @Sendable (PromptCacheTree) throws -> R) rethrows -> R {
@@ -149,5 +156,20 @@ extension MLXInferenceEngine {
         }
         logger.info("Persisted \(written.count) prompt-cache paths in \(String(format: "%.2f", (ContinuousClock.now - started).inSeconds)) s"
             + (skipped > 0 ? "; \(skipped) paths skipped that could not be written within the \(deadline) deadline" : ""))
+    }
+}
+
+extension MLXInferenceEngine {
+    func noteRetokenizedPrefix(_ namespace: String?, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async {
+        guard let namespace, let branch = promptCaches.storedContinuation(of: tokens, in: namespace) else { return }
+        let stored = branch.stored
+        let prompt = Array(tokens[branch.matched...].prefix(PromptCacheTree.continuationWindow))
+        let retokenized = await container.perform { context in
+            PromptCacheTree.sameText(
+                context.tokenizer.decode(tokenIds: stored, skipSpecialTokens: false),
+                context.tokenizer.decode(tokenIds: prompt, skipSpecialTokens: false))
+        }
+        guard retokenized, epoch == modelEpoch else { return }
+        promptCaches.recordRetokenizedMismatch()
     }
 }
