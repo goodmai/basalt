@@ -221,6 +221,181 @@ struct RetokenizedPrefixTests {
     }
 }
 
+extension RetokenizedPrefixTests {
+    @Test("Multi-sibling branches detect retokenization behind a newer sibling and split interiors do not false-positive")
+    func multiSiblingAndSplitInterior() async throws {
+        let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 1 << 26))
+        await engine.attach(ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "tiny-merging"), model: try TinyModel.make(),
+            processor: MergingInputProcessor(), tokenizer: MergingTokenizer())))
+        let head = "the cat sat on "
+        for (prompt, key) in [
+            (head + "a", "ns"), (head + "x", "ns"), (head + "ab mat", "ns"),
+            (head + "ax", "split"), (head + "ay", "split"), (head + "ab mat", "split"),
+        ] {
+            _ = try await engine.generate(request: greedy(prompt, key: key, maxTokens: 2))
+        }
+        #expect(await engine.readPromptCaches { $0.retokenizedMismatches } == 1)
+        #expect(await engine.checkInvariants(idle: true) == [])
+    }
+
+    @Test("Orphaned retokenized branches evict whole before older healthy namespaces, revive on a live hit, and trim only their orphan suffix when unsplit")
+    func orphanBranchesEvictBeforeHealthy() throws {
+        let fixture = PromptCacheTreeTests()
+        let bpt = PromptCacheTreeTests.bytesPerToken
+        let alice = fixture.branch(1, 100)
+        let shared = Array(10 ..< 50)
+        let orphanTail = Array(200 ..< 260)
+        let liveTail = Array(300 ..< 360)
+        var tree = PromptCacheTree(byteBudget: ByteCount(200 * bpt))
+        tree.checkedStore("alice", tokens: alice, cache: fixture.cache(alice))
+        tree.checkedStore("bob", tokens: shared + orphanTail, cache: fixture.cache(shared + orphanTail))
+        tree.recordRetokenizedMismatch(in: "bob", prefix: shared, orphanedTail: orphanTail)
+
+        let prefixLease = try tree.required("bob", for: shared + liveTail)
+        #expect(prefixLease.reusedTokens == 40)
+        _ = consume prefixLease
+        #expect(tree.roots["bob"]?.children[10]?.orphanOffset == 40)
+
+        tree.checkedStore("bob", tokens: shared + liveTail, cache: fixture.cache(shared + liveTail))
+        #expect(tree.storedPrefix(of: alice, in: "alice") == 100)
+        #expect(tree.storedPrefix(of: shared + orphanTail, in: "bob") == 40)
+        #expect(tree.storedPrefix(of: shared + liveTail, in: "bob") == 100)
+        #expect(tree.roots["bob"]?.children[10]?.tokens == shared + liveTail)
+        #expect(tree.leafCount == 2 && tree.evictions == 1 && tree.retokenizedMismatches == 1)
+        #expect(tree.byteCount == ByteCount(200 * bpt))
+
+        var unsplit = PromptCacheTree(byteBudget: ByteCount(150 * bpt))
+        unsplit.checkedStore("bob", tokens: shared + orphanTail, cache: fixture.cache(shared + orphanTail))
+        unsplit.recordRetokenizedMismatch(in: "bob", prefix: shared, orphanedTail: orphanTail)
+        let revived = try unsplit.required("bob", for: shared + orphanTail + [999])
+        #expect(revived.reusedTokens == 100)
+        _ = consume revived
+        #expect(unsplit.roots["bob"]?.children[10]?.orphanOffset == nil)
+
+        unsplit.recordRetokenizedMismatch(in: "bob", prefix: shared, orphanedTail: orphanTail)
+        unsplit.checkedStore("alice", tokens: alice, cache: fixture.cache(alice))
+        #expect(unsplit.storedPrefix(of: shared + orphanTail, in: "bob") == 40)
+        #expect(unsplit.roots["bob"]?.children[10]?.orphanOffset == nil)
+        #expect(unsplit.storedPrefix(of: alice, in: "alice") == 100)
+        #expect(unsplit.checkInvariants(leases: 0) == [])
+    }
+
+    @Test("Repeated retokenized orphans stay bounded by the leaf limit and never evict a healthy namespace or sibling")
+    func leafLimitBoundsRepeatedOrphans() {
+        let fixture = PromptCacheTreeTests()
+        let alice = fixture.branch(1, 20)
+        let shared = Array(10 ..< 30)
+        let healthySibling = shared + [97, 120, 121]
+        var tree = PromptCacheTree(byteBudget: ByteCount(1 << 30), leafLimit: 4)
+        tree.checkedStore("alice", tokens: alice, cache: fixture.cache(alice))
+        tree.checkedStore("bob", tokens: healthySibling, cache: fixture.cache(healthySibling))
+        var previousTail = [97, 98, 99]
+        tree.checkedStore("bob", tokens: shared + previousTail, cache: fixture.cache(shared + previousTail))
+        for round in 0 ..< 16 {
+            let nextTail = [500 + round, 600 + round]
+            tree.recordRetokenizedMismatch(in: "bob", prefix: shared, orphanedTail: previousTail)
+            tree.checkedStore("bob", tokens: shared + nextTail, cache: fixture.cache(shared + nextTail))
+            #expect(tree.leafCount <= 4)
+            #expect(tree.storedPrefix(of: alice, in: "alice") == 20)
+            #expect(tree.storedPrefix(of: healthySibling, in: "bob") == healthySibling.count)
+            previousTail = nextTail
+        }
+        #expect(tree.retokenizedMismatches == 16 && tree.evictions >= 14)
+        #expect(tree.checkInvariants(leases: 0) == [])
+    }
+}
+
+extension RetokenizedPrefixTests {
+    @Test("Repeated retokenized rounds on the engine evict dead orphans under a tight budget while preserving an older healthy namespace")
+    func repeatedRetokenizedRoundsEvictOrphansOnEngine() async throws {
+        let tokenizer = MergingTokenizer()
+        let alice = "completely independent session prefix that stays healthy"
+        let prefix = "shared system prompt for the retokenizing agent "
+        let aliceTokens = tokenizer.encode(text: alice, addSpecialTokens: false)
+        let prefixTokens = tokenizer.encode(text: prefix, addSpecialTokens: false)
+        let budget = (aliceTokens.count + prefixTokens.count + 18) * TinyModel.cacheBytesPerToken
+        let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: budget))
+        await engine.attach(ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "tiny-merging-budget"), model: try TinyModel.make(),
+            processor: MergingInputProcessor(), tokenizer: tokenizer)))
+
+        _ = try await engine.generate(request: greedy(alice, key: "alice", maxTokens: 2))
+        var base = prefix
+        for round in 0 ..< 6 {
+            _ = try await engine.generate(request: greedy(base + "a", key: "bob", maxTokens: 2))
+            base += "ab\(round) "
+            _ = try await engine.generate(request: greedy(base, key: "bob", maxTokens: 2))
+        }
+        let state = await engine.readPromptCaches { tree in
+            (
+                mismatches: tree.retokenizedMismatches,
+                evictions: tree.evictions,
+                bytes: tree.byteCount,
+                leaves: tree.leafCount,
+                alicePrefix: tree.storedPrefix(of: aliceTokens, in: "alice")
+            )
+        }
+        #expect(state.mismatches == 6)
+        #expect(state.evictions == 6)
+        #expect(state.bytes == ByteCount(budget))
+        #expect(state.leaves == 2)
+        #expect(state.alicePrefix == aliceTokens.count)
+        #expect(await engine.checkInvariants(idle: true) == [])
+    }
+
+    @Test("On a hybrid model, retokenization re-anchors a snapshot at the shared text boundary and evicts the dead orphan snapshot before an older healthy namespace")
+    func hybridRetokenizationReanchorsAndEvictsOrphan() async throws {
+        let tokenizer = MergingTokenizer()
+        let alicePrompt = "completely separate conversation with its own prefix!"
+        let head = "the quick brown fox jumps over the lazy dog near "
+        let turn1Prompt = head + "a!"
+        let turn2Prompt = head + "ab mat!"
+        let turn3Prompt = head + "ac other!"
+        let aliceTokens = tokenizer.encode(text: alicePrompt, addSpecialTokens: false)
+        let headTokens = tokenizer.encode(text: head, addSpecialTokens: false)
+        let turn1Tokens = tokenizer.encode(text: turn1Prompt, addSpecialTokens: false)
+        let turn2Tokens = tokenizer.encode(text: turn2Prompt, addSpecialTokens: false)
+        let sample = try TinyHybrid.snapshotted(try TinyModel.make(.qwen35), aliceTokens)
+        let snapshotBytes = try #require(RecurrentSnapshot(of: sample)?.bytes)
+        let exactThree = ByteCount((aliceTokens.count - 1 + turn2Tokens.count - 1) * TinyHybrid.attentionBytesPerToken) + snapshotBytes * 3
+        let budget = exactThree + snapshotBytes / 2
+
+        let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: Int(budget.rawValue)))
+        await engine.attach(ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "tiny-qwen35-merging"), model: try TinyModel.make(.qwen35),
+            processor: MergingInputProcessor(), tokenizer: tokenizer)))
+
+        _ = try await engine.generate(request: greedy(alicePrompt, key: "alice", maxTokens: 4))
+        _ = try await engine.generate(request: greedy(turn1Prompt, key: "bob", maxTokens: 4))
+        _ = try await engine.generate(request: greedy(turn2Prompt, key: "bob", maxTokens: 4))
+
+        let afterTurn2 = await engine.readPromptCaches { tree in
+            (
+                mismatches: tree.retokenizedMismatches,
+                evictions: tree.evictions,
+                bytes: tree.byteCount,
+                aliceStored: tree.storedPrefix(of: aliceTokens, in: "alice"),
+                orphanStored: tree.storedPrefix(of: turn1Tokens, in: "bob"),
+                liveStored: tree.storedPrefix(of: turn2Tokens, in: "bob")
+            )
+        }
+        #expect(afterTurn2.mismatches == 1)
+        #expect(afterTurn2.evictions == 1)
+        #expect(afterTurn2.bytes <= budget)
+        #expect(afterTurn2.aliceStored == aliceTokens.count - 1)
+        #expect(afterTurn2.orphanStored == headTokens.count)
+        #expect(afterTurn2.liveStored == turn2Tokens.count - 1)
+
+        let turn3 = try await engine.generate(request: greedy(turn3Prompt, key: "bob", maxTokens: 8))
+        let freshTurn3 = try await engine.generate(request: greedy(turn3Prompt, key: nil, maxTokens: 8))
+        #expect(turn3.cachedPromptTokens == headTokens.count)
+        #expect(turn3.generatedText == freshTurn3.generatedText)
+        #expect(await engine.readPromptCaches { $0.retokenizedMismatches } == 1)
+        #expect(await engine.checkInvariants(idle: true) == [])
+    }
+}
+
 @Suite("Two sessions on two batch slots never read each other's K/V (#964)", .serialized)
 struct ParallelSessionCacheTests {
     struct Session: Sendable {

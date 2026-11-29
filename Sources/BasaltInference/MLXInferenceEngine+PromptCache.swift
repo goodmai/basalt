@@ -161,15 +161,19 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     func noteRetokenizedPrefix(_ namespace: String?, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async {
-        guard let namespace, let branch = promptCaches.storedContinuation(of: tokens, in: namespace) else { return }
-        let stored = branch.stored
-        let prompt = Array(tokens[branch.matched...].prefix(PromptCacheTree.continuationWindow))
-        let retokenized = await container.perform { context in
-            PromptCacheTree.sameText(
-                context.tokenizer.decode(tokenIds: stored, skipSpecialTokens: false),
-                context.tokenizer.decode(tokenIds: prompt, skipSpecialTokens: false))
+        guard let namespace, let found = promptCaches.storedContinuations(of: tokens, in: namespace) else { return }
+        let candidates = found.branches
+        let prompt = Array(tokens[found.matched...].prefix(PromptCacheTree.continuationWindow))
+        let matched = await container.perform { context -> [Int]? in
+            let promptText = context.tokenizer.decode(tokenIds: prompt, skipSpecialTokens: false)
+            return candidates.first { stored in
+                PromptCacheTree.sameText(
+                    context.tokenizer.decode(tokenIds: stored, skipSpecialTokens: false),
+                    promptText)
+            }
         }
-        guard retokenized, epoch == modelEpoch else { return }
-        promptCaches.recordRetokenizedMismatch()
+        guard let matched, epoch == modelEpoch else { return }
+        promptCaches.recordRetokenizedMismatch(
+            in: namespace, prefix: Array(tokens.prefix(found.matched)), orphanedTail: matched)
     }
 }
