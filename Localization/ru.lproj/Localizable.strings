@@ -244,6 +244,7 @@
 "Target Quantization" = "Целевой формат квантизации";
 "Format Family" = "Семейство формата";
 "MACaQ (Hadamard + Flip)" = "MACaQ (Адамар + Flip)";
+"MACaQ Learned Levels (16-LUT)" = "MACaQ выученные уровни (16-LUT)";
 "FlatQuant (Kronecker P1⊗P2)" = "FlatQuant (Кронекер P1⊗P2)";
 "LIRQuant (Givens Subspace)" = "LIRQuant (подпространство Гивенса)";
 "MACaQ MoE (Router-Weighted)" = "MACaQ MoE (взвешенный роутером)";

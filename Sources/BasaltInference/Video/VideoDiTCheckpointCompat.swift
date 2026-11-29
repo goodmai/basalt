@@ -103,8 +103,11 @@ extension VideoDiTCheckpointCompat {
         case .macaqAffine(let bits, let groupSize):
             return try convertToMACaQ(
                 module: module, mode: .affine(bits: bits, groupSize: groupSize),
-                request: request, source: workingSource, output: outputURL, onProgress: onProgress
-            )
+                request: request, source: workingSource, output: outputURL, onProgress: onProgress)
+        case .macaqLearnedLevels(let groupSize):
+            return try convertToMACaQ(
+                module: module, mode: .learnedLevels(groupSize: groupSize),
+                request: request, source: workingSource, output: outputURL, onProgress: onProgress)
         case .qtip(let bpw), .qtipBudget(let bpw), .gsqRCO(let bpw):
             let resolvedBPW = QTIPRate(bpw: bpw) != nil ? bpw : 2.0
             return try convertToQTIP(
@@ -140,8 +143,10 @@ extension VideoDiTCheckpointCompat {
         )
         return (written.shards, Int64(written.bytes))
     }
+}
 
-    private static func quantizeLinearToMACaQ(
+extension VideoDiTCheckpointCompat {
+    fileprivate static func quantizeLinearToMACaQ(
         _ linear: Linear,
         mode: MACaQTargetMode,
         hadamardBlock: Int,
@@ -167,10 +172,13 @@ extension VideoDiTCheckpointCompat {
         case .affine(let bits, let groupSize):
             let (wq, sc, bi) = MLX.quantized(frame.weight.asType(.bfloat16), groupSize: groupSize, bits: bits, mode: .affine)
             packed = MACaQPackedWeights(weight: wq, scales: sc, biases: bi)
+        case .learnedLevels(let groupSize):
+            packed = LearnedLevelsMetal.quantizeWithFlipRefine(frame: frame, groupSize: groupSize, maxIters: 2).packed
         }
         var spec = MACaQLayerSpec(bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode, hadamardBlock: hadamardBlock)
         spec.scaleDType = "\(packed.scales.dtype)"
         spec.hasBias = linear.bias != nil
+        if packed.levels != nil { spec.levels = true }
         let qLayer = MACaQQuantizedLinear(packed: packed, bias: linear.bias, preScale: pre, spec: spec)
         eval(qLayer)
         return (qLayer, spec)

@@ -6,25 +6,26 @@ import MLXNN
 
 package enum MACaQTargetMode: Sendable, Equatable {
     case affine(bits: Int, groupSize: Int)
+    case learnedLevels(groupSize: Int)
     case mxfp4
 
     package var bits: Int {
         switch self {
         case .affine(let bits, _): bits
-        case .mxfp4: 4
+        case .learnedLevels, .mxfp4: 4
         }
     }
 
     package var groupSize: Int {
         switch self {
-        case .affine(_, let groupSize): groupSize
+        case .affine(_, let groupSize), .learnedLevels(let groupSize): groupSize
         case .mxfp4: 32
         }
     }
 
     package var quantizationMode: QuantizationMode {
         switch self {
-        case .affine: .affine
+        case .affine, .learnedLevels: .affine
         case .mxfp4: .mxfp4
         }
     }
@@ -32,18 +33,25 @@ package enum MACaQTargetMode: Sendable, Equatable {
     package var label: String {
         switch self {
         case .affine(let bits, let groupSize): "affine:\(bits):\(groupSize)"
+        case .learnedLevels(let groupSize): "lv:4:\(groupSize)"
         case .mxfp4: "mxfp4"
         }
     }
 
     package static func parse(_ raw: String) throws(WeightConverter.Failure) -> MACaQTargetMode {
         if raw == "mxfp4" { return .mxfp4 }
+        if raw == "lv" || raw == "macaq-lv" { return .learnedLevels(groupSize: 64) }
         let parts = raw.split(separator: ":")
+        if (parts.first == "lv" || parts.first == "macaq-lv"),
+           (parts.count == 2 || (parts.count == 3 && parts[1] == "4")),
+           let group = Int(parts.last!), [32, 64, 128].contains(group) {
+            return .learnedLevels(groupSize: group)
+        }
         guard parts.count == 3, parts[0] == "affine",
               let bits = Int(parts[1]), [2, 3, 4].contains(bits),
               let group = Int(parts[2]), [32, 64, 128].contains(group)
         else {
-            throw .options("--experimental-macaq takes affine:<2|3|4>:<32|64|128> or mxfp4, got '\(raw)'")
+            throw .options("--experimental-macaq takes affine:<2|3|4>:<32|64|128>, lv:4:<32|64|128>, or mxfp4, got '\(raw)'")
         }
         return .affine(bits: bits, groupSize: group)
     }

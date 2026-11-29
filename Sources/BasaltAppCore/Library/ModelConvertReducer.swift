@@ -3,6 +3,7 @@ import Foundation
 
 public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable {
     case macaq
+    case macaqLearnedLevels
     case macaqMoE
     case flatQuant
     case lirQuant
@@ -21,6 +22,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     public var title: String {
         switch self {
         case .macaq: "MACaQ (Hadamard + Flip)"
+        case .macaqLearnedLevels: "MACaQ Learned Levels (16-LUT)"
         case .macaqMoE: "MACaQ MoE (Router-Weighted)"
         case .flatQuant: "FlatQuant (Kronecker P1⊗P2)"
         case .lirQuant: "LIRQuant (Givens Subspace)"
@@ -86,6 +88,8 @@ public struct ConversionDraft: Sendable, Equatable {
         switch family {
         case .macaq:
             useMXFP4InMACaQ ? .macaqMXFP4 : .macaqAffine(bits: min(max(bits, 2), 4), groupSize: groupSize)
+        case .macaqLearnedLevels:
+            .macaqLearnedLevels(groupSize: groupSize)
         case .macaqMoE:
             .macaqMoEBudget(bpw: moeBudgetBPW)
         case .flatQuant:
@@ -119,6 +123,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var supportedBits: [Int] {
         switch family {
         case .macaq: [2, 3, 4]
+        case .macaqLearnedLevels: [4]
         case .flatQuant, .lirQuant: [2, 3, 4, 8]
         case .affine: [2, 3, 4, 5, 6, 8]
         case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .dense, .gaugeRoPE: [bits]
@@ -151,7 +156,7 @@ public struct ConversionDraft: Sendable, Equatable {
             recipe: effectiveRecipe,
             pvTune: pvTune && target.supportsPVTune,
             stream: true)
-        req.hadamardBlock = (family == .macaq || family == .macaqMoE) ? hadamardBlock : nil
+        req.hadamardBlock = (family == .macaq || family == .macaqLearnedLevels || family == .macaqMoE) ? hadamardBlock : nil
         req.pvPreset = pvPreset
         req.pvTeacher = pvTeacher.isEmpty ? nil : pvTeacher
         let trimmedAdapter = adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines)

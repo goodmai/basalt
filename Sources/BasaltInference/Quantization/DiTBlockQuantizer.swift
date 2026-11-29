@@ -40,6 +40,9 @@ package enum DiTBlockQuantizer {
         alpha: Float = 0.75,
         onStep: (@Sendable (String) -> Void)? = nil
     ) throws -> (shards: Int, bytesAfter: Int64) {
+        if case .learnedLevels = targetMode {
+            throw BasaltError.invalidRequestStructure(details: "macaq-lv is not supported for DiT checkpoints yet")
+        }
         let block = [32, 64].contains(hadamardBlock) ? hadamardBlock : 32
         let (weightDir, cfgURL, rawCfg) = try resolveWeightRoot(in: source)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -47,10 +50,7 @@ package enum DiTBlockQuantizer {
         guard !shardURLs.isEmpty else {
             throw BasaltError.weightsCorrupted(path: weightDir.path, reason: "no .safetensors shards found")
         }
-        let (bits, groupSize, mode): (Int, Int, QuantizationMode) = switch targetMode {
-        case .mxfp4: (4, 32, .mxfp4)
-        case .affine(let b, let g): (b, g, .affine)
-        }
+        let (bits, groupSize, mode) = (targetMode.bits, targetMode.groupSize, targetMode.quantizationMode)
         let allKeys = Set(try buildShardIndex(for: shardURLs).keys)
         var writer = ShardWriter(directory: output, maxBytes: 4_500_000_000, metadata: ["format": "mlx"])
         var manifestModules: [String: MACaQLayerSpec] = [:]
