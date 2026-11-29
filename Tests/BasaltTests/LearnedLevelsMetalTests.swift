@@ -266,3 +266,51 @@ extension LearnedLevelsMetalTests {
         #expect(gap < 1e-4)
     }
 }
+
+extension LearnedLevelsMetalTests {
+    @Test("Dense qmv and MoE gatherMatmul match dequantized reference at K = 1024 and 2048 across multiple k16 += 32 strided loop passes (#929)",
+          arguments: [1024, 2048])
+    func stridedLargeKParity(cols: Int) {
+        let outputs = 64
+        for dtype in [DType.float32, .float16, .bfloat16] {
+            let tol: Float = dtype == .float32 ? 5e-3 : (dtype == .float16 ? 0.125 : 0.75)
+            let perLayer = MLXArray(Self.sampleLevels).asType(dtype)
+            let perExpert = stacked((0 ..< 4).map { e in
+                MLXArray(Self.sampleLevels.map { $0 * (0.9 + 0.05 * Float(e)) }).asType(dtype)
+            }, axis: 0)
+            for groupSize in [32, 64, 128] {
+                let w = Self.deterministicMatrix(rows: outputs, cols: cols, scale: 0.25, offset: 0.02)
+                let q = LearnedLevelsMetal.quantized(w, levels: perLayer, groupSize: groupSize)
+                let dense = LearnedLevelsWeights(
+                    codes: q.codes, scales: q.scales.asType(dtype), biases: q.biases?.asType(dtype),
+                    levels: perLayer, groupSize: groupSize)
+                for m in [1, 4] {
+                    let x = Self.deterministicMatrix(rows: m, cols: cols, scale: 0.25, offset: -0.01).asType(dtype)
+                    let gpu = LearnedLevelsMetal.matmul(x, weights: dense, training: false)
+                    let ref = LearnedLevelsMetal.matmul(x, weights: dense, training: true)
+                    eval(gpu, ref)
+                    let gap = abs(gpu.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                    #expect(gap <= tol, "dense K=\(cols) \(dtype) G=\(groupSize) M=\(m) gap=\(gap)")
+                }
+                let experts = (0 ..< 4).map { e in
+                    LearnedLevelsMetal.quantized(
+                        Self.deterministicMatrix(rows: outputs, cols: cols, scale: 0.25, offset: Float(e) * 0.01),
+                        levels: perLayer, groupSize: groupSize)
+                }
+                let moe = LearnedLevelsWeights(
+                    codes: stacked(experts.map(\.codes), axis: 0),
+                    scales: stacked(experts.map { $0.scales.asType(dtype) }, axis: 0),
+                    biases: stacked(experts.map { $0.biases!.asType(dtype) }, axis: 0),
+                    levels: perExpert, groupSize: groupSize)
+                let indices = MLXArray([Int32(3), Int32(0), Int32(2)])
+                let xm = Self.deterministicMatrix(rows: 3, cols: cols, scale: 0.25, offset: 0.01)
+                    .reshaped(3, 1, cols).asType(dtype)
+                let gpu = LearnedLevelsMetal.gatherMatmul(xm, weights: moe, rhsIndices: indices, training: false)
+                let ref = LearnedLevelsMetal.gatherMatmul(xm, weights: moe, rhsIndices: indices, training: true)
+                eval(gpu, ref)
+                let gap = abs(gpu.asType(.float32) - ref.asType(.float32)).max().item(Float.self)
+                #expect(gap <= tol, "moe K=\(cols) \(dtype) G=\(groupSize) gap=\(gap)")
+            }
+        }
+    }
+}
