@@ -15,7 +15,8 @@ enum PromptMedia: Equatable, Sendable {
     static func of(_ messages: [ChatMessageInput]?, carriesMoreThanTokens: Bool, tokens: [Int], imageToken: Int?) -> PromptMedia {
         guard carriesMoreThanTokens else { return .text }
         let digests = messages?.flatMap(\.images).map(\.digest) ?? []
-        guard !digests.isEmpty, let last = imageToken.flatMap({ tokens.lastIndex(of: $0) }) else { return .uncacheable }
+        let carriesAudio = messages?.contains { !$0.audios.isEmpty } == true
+        guard !digests.isEmpty, !carriesAudio, let last = imageToken.flatMap({ tokens.lastIndex(of: $0) }) else { return .uncacheable }
         return .images(digests: digests, end: last + 1)
     }
 }
@@ -46,6 +47,8 @@ struct GenerationPlan: Equatable, Sendable {
         var constrained = false
         var jumpsForward = false
         var hasMTPDrafter = false
+        var drafterKeepsState = false
+        var penalized = false
         var blendAvailable = false
         var modelIsHybrid: Bool?
         var modelHasRecurrentState: Bool?
@@ -71,9 +74,10 @@ struct GenerationPlan: Equatable, Sendable {
     ) -> String? {
         guard sameEpoch, cacheEnabled, settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
+        let budget = request.imageTokenBudget.map { "@\($0)" } ?? ""
         let key: String? = switch media {
         case .text: request.cacheKey
-        case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))" }
+        case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))\(budget)" }
         case .uncacheable: nil
         }
         return key.map { key in settings.adapter.map { "\(key)|adapter:\($0)" } ?? key }
@@ -92,15 +96,15 @@ struct GenerationPlan: Equatable, Sendable {
         var plan = cache(precision: precision, settings)
         let tokensOnly = !facts.carriesMoreThanTokens
         plan.speculativeLookup = tokensOnly && capabilities.allows(.speculativeLookup) && (request.speculativeLookup ?? settings.speculativeLookup)
-        plan.drafts = tokensOnly && capabilities.allows(.mtp) && drafts(plan, precision: precision, facts)
+        plan.drafts = tokensOnly && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, facts)
         plan.findsAnchors = tokensOnly && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
         plan.blends = tokensOnly && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
         plan.batchable = capabilities.allows(.batchedDecode) && batchable(plan, request, precision: precision, facts)
         return plan
     }
 
-    private static func drafts(_ plan: GenerationPlan, precision: KVPrecision?, _ facts: Facts) -> Bool {
-        !facts.constrained && !plan.speculativeLookup && plan.kvZones == nil && precision == nil
+    private static func drafts(_ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ facts: Facts) -> Bool {
+        return (facts.drafterKeepsState || !facts.penalized) && !facts.constrained && !plan.speculativeLookup && plan.kvZones == nil && precision == nil
             && facts.promptTokens <= MLXInferenceEngine.mtpPromptLimit && facts.hasMTPDrafter
     }
 
@@ -117,7 +121,9 @@ struct GenerationPlan: Equatable, Sendable {
         let mask = capabilities.allows(.kvHeadSplit) ? settings.kvHeadMask : nil
         guard zones == nil else { return GenerationPlan(kvZones: zones, kvHeadMask: mask, kvPrecision: precision) }
         if let precision, precision.isKVarN || precision.isGaugeRoPE { return GenerationPlan(kvPrecision: precision) }
-        guard precision == nil else { return GenerationPlan() }
+        guard precision == nil else {
+            return GenerationPlan(kEqVRow: settings.kEqVRow.flatMap { precision?.isUniformAffine == true && $0.quantizedGroupSize != nil ? $0 : nil })
+        }
         if let mask { return GenerationPlan(kvHeadMask: mask) }
         if capabilities.allows(.quest), let topK = settings.questTopK { return GenerationPlan(questTopK: topK) }
         if capabilities.allows(.quest), settings.attentionBackend != .standard {

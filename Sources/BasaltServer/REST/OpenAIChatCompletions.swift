@@ -15,13 +15,15 @@ extension OpenAIController {
             let stream = dto.stream == true
             let anti = try pipeline.antiRepetition(parsed.antiRepetition, bodyBytes: buffer.readableBytes)
             let chat = try pipeline.parsed { () throws(BasaltError) in try Self.chatMessages(dto.messages) }
+            let detailBudget = dto.imageTokenBudget != nil ? nil : try pipeline.parsed { () throws(BasaltError) in try Self.imageDetailBudget(dto.messages) }
             let model = dto.model ?? modelId
             let prepared = try pipeline.prepare(ChatPipeline.Input(
                 chat: chat, maxTokens: dto.maxTokens,
                 sampling: dto.sampling(anti),
                 reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
                 responseFormat: format, model: dto.model, stream: stream,
-                enableThinking: dto.enableThinking, reservesThinking: true), headers: request.headers)
+                enableThinking: dto.enableThinking, reservesThinking: true,
+                imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 try await pipeline.admitStream(prepared.request)
                 let topLP = anti.topLogprobs ?? anti.nProbs ?? 5
@@ -60,6 +62,7 @@ extension OpenAIController {
         let grammarJumpForward: Bool?
         let streamOptions: StreamOptions?
         let enableThinking: Bool?
+        var imageTokenBudget: Int? = nil
 
         struct StreamOptions: Codable, Sendable {
             let includeUsage: Bool?
@@ -84,6 +87,7 @@ extension OpenAIController {
             case speculativeLookup = "speculative_lookup"
             case grammarJumpForward = "grammar_jump_forward"
             case enableThinking = "enable_thinking"
+            case imageTokenBudget = "image_token_budget"
         }
 
         func sampling(_ antiRepetition: ChatPipeline.AntiRepetition) -> ChatPipeline.Sampling {

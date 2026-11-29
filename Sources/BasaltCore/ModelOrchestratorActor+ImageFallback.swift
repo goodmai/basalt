@@ -71,7 +71,8 @@ extension ChatMessageInput {
             }
             return ChatMessageInput(
                 role: message.role, text: ([message.text] + blocks).filter { !$0.isEmpty }.joined(separator: "\n\n"),
-                toolCalls: message.toolCalls, toolCallId: message.toolCallId, toolName: message.toolName)
+                toolCalls: message.toolCalls, toolCallId: message.toolCallId, toolName: message.toolName
+            ).withAudios(message.audios)
         }
     }
 }

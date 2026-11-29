@@ -13,11 +13,11 @@ struct FeatureMatrixTests {
         func applies(to family: TinyModel.Family) -> Bool {
             switch self {
             case .lookup: ![.qwen35Moe, .qwen3Next, .lfm2Moe, .sigmoidMoe, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact].contains(family)
-            case .mtp: [.qwen35, .prism].contains(family)
+            case .mtp: [.qwen35, .prism, .gemma4Unified].contains(family)
             case .cacheBlend: [.qwen3, .qwen3HeadDim32].contains(family)
             case .kvZones, .headSplit, .headSplitZoned: [.qwen3HeadDim32, .qwen3Next].contains(family)
-            case .quest: ![.gemma4, .gemma4Moe, .gemma4KEqV, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt].contains(family)
-            case .kvSharedRow: family == .gemma4KEqV
+            case .quest: ![.gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt].contains(family)
+            case .kvSharedRow: [.gemma4KEqV, .gemma4KEqV512].contains(family)
             }
         }
 
@@ -37,6 +37,8 @@ struct FeatureMatrixTests {
 
         func prepare(_ engine: MLXInferenceEngine, _ container: ModelContainer, _ family: TinyModel.Family) async throws {
             switch self {
+            case .mtp where family == .gemma4Unified:
+                await engine.useMTPDrafter(in: container) { _ in try? Gemma4AssistantMTPTests.drafter() }
             case .mtp where applies(to: family):
                 await engine.useMTPDrafter(in: container) { _ in try? GreedyDraftingMTPDrafter(MTPPromptCacheTests.head()) }
             case .kvZones: await engine.probeKVZones()
@@ -70,7 +72,7 @@ struct FeatureMatrixTests {
     }
 
     static let promptCacheBytes = 1 << 26
-    static let families = TinyModel.Family.allCases.filter { $0 != .qwen3Small && $0.decodesTokenByToken }
+    static let families = TinyModel.Family.allCases.filter { $0 != .qwen3Small && $0.decodesTokenByToken && $0.joinsSweeps }
 
     static var turns: [GenerationRequest] {
         [greedy(Conversation.firstTurn, key: nil, maxTokens: 16), greedy(Conversation.firstTurn, key: "matrix", maxTokens: 16),
@@ -112,7 +114,7 @@ struct FeatureMatrixTests {
         } else {
             #expect(reported == applies, "\(feature) on \(family) reported \(reported ? "on" : "off")")
         }
-        if feature == .cacheBlend || feature == .kvSharedRow {
+        if feature == .cacheBlend || feature == .kvSharedRow || feature == .mtp {
             #expect(replies.map(\.cachedPromptTokens) == plain.map(\.cachedPromptTokens))
         }
     }

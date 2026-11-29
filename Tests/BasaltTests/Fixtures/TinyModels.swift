@@ -8,7 +8,7 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4Unified, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3
 
         var decodesTokenByToken: Bool { self != .llada }
 
@@ -18,7 +18,7 @@ enum TinyModel {
             case .qwen3Small, .qwen3, .qwen3HeadDim32: Qwen3Model(try decoder.decode(Qwen3Configuration.self, from: config))
             case .qwen35, .qwen35Moe: Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: config))
             case .gemma3: Gemma3TextModel(try decoder.decode(Gemma3TextConfiguration.self, from: config))
-            case .gemma4, .gemma4Moe, .gemma4KEqV: Gemma4TextModel(try decoder.decode(Gemma4TextConfiguration.self, from: config))
+            case .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512: Gemma4TextModel(try decoder.decode(Gemma4TextConfiguration.self, from: config))
             case .qwen3Moe, .deepseekV3, .hyV3: try attentionMoEModel(config, decoder: decoder)
             case .sigmoidMoe, .nemotronH: NemotronHModel(try decoder.decode(NemotronHConfiguration.self, from: config))
             case .lfm2: LFM2Model(try decoder.decode(LFM2Configuration.self, from: config))
@@ -28,7 +28,7 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -46,7 +46,7 @@ enum TinyModel {
         }
 
         private func multimodalModel(_ config: Data, decoder: JSONDecoder) throws -> any LanguageModel {
-            if self == .gemma4Unified { return try TinyGemma4Unified.model(config) }
+            if [.gemma4Unified, .gemma4Vision].contains(self) { return try TinyGemma4Unified.model(config) }
             if self == .inkling2Loop { return try Inkling2Model(configurationData: config) }
             if self == .qwen3Next { return Qwen3NextModel(try decoder.decode(Qwen3NextConfiguration.self, from: config)) }
             if self == .bailingHybrid { return try BailingHybridModel(configurationData: config) }
@@ -66,7 +66,7 @@ enum TinyModel {
         var weightScale: Float {
             switch self {
             case .qwen3Small, .gemma3: 4
-            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4Unified, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3: 1
+            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3: 1
             }
         }
 
@@ -132,12 +132,14 @@ enum TinyModel {
                 """
             case .gemma4Unified: """
                 {"model_type": "gemma4_unified", "vocab_size": 256, "image_token_id": 255, "audio_token_id": 254, "video_token_id": 253,
+                 "boa_token_id": 252, "eoa_token_index": 251,
                  "text_config": {"model_type": "gemma4_unified_text", "hidden_size": 64, "num_hidden_layers": 4, "intermediate_size": 128,
                   "num_attention_heads": 4, "num_key_value_heads": 2, "num_global_key_value_heads": 2, "head_dim": 16, "global_head_dim": 16,
                   "num_kv_shared_layers": 1, "hidden_size_per_layer_input": 16, "vocab_size": 256, "vocab_size_per_layer_input": 256,
                   "sliding_window": \(slidingWindow), "sliding_window_pattern": 2, "attention_k_eq_v": true, "use_double_wide_mlp": false,
                   "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"], "tie_word_embeddings": true},
-                 "vision_config": null, "audio_config": null}
+                 "vision_config": null,
+                 "audio_config": {"model_type": "gemma4_unified_audio", "audio_samples_per_token": 8, "audio_embed_dim": 8, "hidden_size": 8, "output_proj_dims": 8}}
                 """
             case .gemma4Moe: Self.gemma4.config.replacingOccurrences(
                 of: "\"rms_norm_eps\": 1e-6}",
@@ -208,7 +210,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3:
+            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3:
                 extendedConfig
             }
         }
@@ -379,6 +381,8 @@ extension TinyModel.Family {
              "router_scaling_factor": 2.826, "enable_lm_head_fp32": true, "rms_norm_eps": 1e-5, "rope_theta": 11158840.0,
              "tie_word_embeddings": false, "max_position_embeddings": 256}
             """
+        case .gemma4Vision: TinyGemma4Unified.visionConfig
+        case .gemma4KEqV512: Self.gemma4KEqV.config.replacingOccurrences(of: "\"global_head_dim\": 64", with: "\"global_head_dim\": 512")
         case .mamba3Siso, .mamba3Mimo, .gdn2:
             recurrentConfig
         default:
@@ -393,14 +397,14 @@ extension TinyModel.Family {
     private static let familySeeds: [TinyModel.Family: UInt64] = [
         .qwen3Small: 56, .qwen3: 36, .qwen3HeadDim32: 36, .qwen35: 79, .qwen35Moe: 79,
         .qwen3Next: 642, .gemma3: 103, .gemma4: 228, .gemma4Moe: 228, .qwen3Moe: 228,
-        .sigmoidMoe: 228, .gemma4Unified: 274, .gemma4KEqV: 645, .inkling2Loop: 650,
+        .sigmoidMoe: 228, .gemma4Unified: 274, .gemma4KEqV: 645, .gemma4KEqV512: 938, .inkling2Loop: 650,
         .nemotronH: 30, .lfm2: 97, .lfm2Moe: 83, .prism: 7, .paddleOCR: 400,
         .deepSeekOCR: 401, .deepSeekOCR2: 413, .flint: 518, .ricursive: 520,
         .museGlimmer: 533, .museGlimmerText: 533, .ltxVideo: 584, .kandinskyCrossDiT: 585,
         .moeVideoDiT: 586, .bailingHybrid: 672, .ouro: 820, .llada: 819, .huginn: 125,
         .rwkv7: 825, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
-        .plt: 8201, .deepseekV3: 893, .hyV3: 907,
+        .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935,
     ]
 }
 

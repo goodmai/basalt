@@ -32,10 +32,22 @@ struct ExperimentalServeOptions: ParsableArguments {
     var learnedLevelsKernel = false
 
     @Flag(
+        name: .customLong("experimental-ple-on-disk"),
+        help: "Keep the per-layer token table of Gemma 4 E2B/E4B (embed_tokens_per_layer, larger than the transformer weights) in its safetensors shards and read only the rows of each forward's tokens with pread, as llama.cpp's lazy tensor read does; the dry-run fit check stops counting the table as resident. Unquantized and affine-quantized tables; models without the table load as usual (#940). A failed disk read stops the server, as expert streaming does"
+    )
+    var pleOnDisk = false
+
+    @Flag(
         name: .customLong("experimental-kv-shared-row"),
-        help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as one 640-value row [rotated keys | unrotated values | rotated values] instead of 512 keys + 512 values: 0.625x global-layer KV bytes, with the k_norm weight folded into the queries and stock SDPA over two views of the row (#645). Requests without a prompt-cache namespace only. Not with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
+        help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as one 640-value row [rotated keys | unrotated values | rotated values] instead of 512 keys + 512 values: 0.625x global-layer KV bytes, with the k_norm weight folded into the queries and stock SDPA over two views of the row (#645). With uniform --kv-bits (2-8 or auto) the row itself is quantized, 0.625x the stock quantized global-layer KV (#938). Not with --kv-bits k8v4/turbo/polar/kvarn/gaugerope, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
     )
     var kvSharedRow = false
+
+    @Flag(
+        name: .customLong("experimental-kv-unrotated-key"),
+        help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as its 512 unrotated values only and rebuild the keys (k_norm weight, then p-RoPE on the rotated quarter) from them on every attention read: 0.5x global-layer KV bytes, plain MLX ops, no fused kernel yet, so decode recomputes every cached key per step (#938). Not with --experimental-kv-shared-row, --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
+    )
+    var kvUnrotatedKey = false
 
     @Flag(
         name: .customLong("expert-routing-telemetry"),
@@ -54,6 +66,12 @@ struct ExperimentalServeOptions: ParsableArguments {
         help: "ocr: when the loaded model takes no images, read each image of a chat request with Apple's on-device Vision OCR and send its Markdown as a text block ([image N, OCR]) instead of refusing the request; responses say so in the X-Basalt-Image-Fallback header and, when not streamed, a basalt field (#403). Off by default until its quality is measured"
     )
     var imageFallback: ImageFallback?
+
+    @Option(
+        name: .customLong("image-token-budget"),
+        help: "Gemma 4 vision: soft tokens per image for requests that set neither image_token_budget nor image_url.detail: 70, 140, 280, 560 or 1120 (default: the checkpoint's max_soft_tokens, 280 on the released models). Low budgets suit captions and classification, high ones documents and OCR; other models ignore it (#942)"
+    )
+    var imageTokenBudget: Int?
 
     @Option(
         name: [.customLong("ane-vision-tower"), .customLong("experimental-ane-vision-tower")],
@@ -99,6 +117,9 @@ struct ExperimentalServeOptions: ParsableArguments {
     func validate() throws {
         if let loopExit, !(loopExit > 0 && loopExit < 1) { throw ValidationError("--experimental-loop-exit takes a fraction between 0 and 1, got \(loopExit)") }
         if telemetryConfidenceEvery < 0 { throw ValidationError("--telemetry-confidence-every takes 0 or a positive count, got \(telemetryConfidenceEvery)") }
+        if let imageTokenBudget, !ImageTokenBudget.supported.contains(imageTokenBudget) {
+            throw ValidationError("--image-token-budget takes one of \(ImageTokenBudget.supportedList), got \(imageTokenBudget)")
+        }
         if dllm, dflash {
             throw ValidationError("--experimental-dllm and --experimental-dflash cannot be combined: Fast-dLLM decodes a diffusion language model directly while DFlash drafts for an autoregressive target")
         }

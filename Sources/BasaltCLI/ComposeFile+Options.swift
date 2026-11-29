@@ -11,10 +11,13 @@ extension ComposeFile.Walk {
         out.smallMKernel = flag(field["smallm_kernel"], "\(path).smallm_kernel") ?? false
         out.q3Kernel = flag(field["q3_kernel"], "\(path).q3_kernel") ?? false
         out.learnedLevelsKernel = flag(field["learned_levels_kernel"], "\(path).learned_levels_kernel") ?? false
+        out.pleOnDisk = flag(field["ple_on_disk"], "\(path).ple_on_disk") ?? false
         out.kvSharedRow = flag(field["kv_shared_row"], "\(path).kv_shared_row") ?? false
+        out.kvUnrotatedKey = flag(field["kv_unrotated_key"], "\(path).kv_unrotated_key") ?? false
         out.speechAnalyzer = flag(field["speech_analyzer"], "\(path).speech_analyzer") ?? false
         out.imageFallback = text(field["image_fallback"], "\(path).image_fallback")
         out.aneVisionTower = text(field["ane_vision_tower"], "\(path).ane_vision_tower")
+        out.imageTokenBudget = integer(field["image_token_budget"], "\(path).image_token_budget")
         out.telemetryConfidenceEvery = integer(field["telemetry_confidence_every"], "\(path).telemetry_confidence_every")
         out.adaptiveThinkingBudget = flag(field["adaptive_thinking_budget"], "\(path).adaptive_thinking_budget") ?? false
         out.samplers = flag(field["samplers"], "\(path).samplers") ?? false

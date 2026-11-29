@@ -22,6 +22,7 @@ public struct EngineConfiguration: Sendable {
     public var mtp = false
     public var mtpBlockSize: Int?
     public var mtpDraftHead = false
+    public var mtpModel: String?
     public var experimentalSamplers = false
     public var grammarJumpForward = false
     public var hybridAnchors = 8
@@ -32,10 +33,13 @@ public struct EngineConfiguration: Sendable {
     public var probesModel = false
     public var recordConfidence = false
     public var visionTowerBundle: String? = nil
+    public var imageTokenBudget: Int? = nil
     public var smallMKernel = false
     public var q3Kernel = false
     public var learnedLevelsKernel = false
+    public var pleOnDisk = false
     public var kvSharedRow = false
+    public var kvUnrotatedKey = false
     public var dllm = false
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?

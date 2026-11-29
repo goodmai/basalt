@@ -1,0 +1,91 @@
+import Foundation
+import Testing
+import MLX
+import MLXNN
+import MLXLMCommon
+@testable import BasaltCore
+@testable import BasaltInference
+
+@Suite("Gemma 4's per-layer token table stays in its safetensors and each forward reads only its tokens' rows behind --experimental-ple-on-disk (#940)", .serialized)
+struct DiskEmbeddingTests {
+    static func checkpoint(quantized: Bool) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ple-on-disk-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var config = try #require(try JSONSerialization.jsonObject(with: Data(TinyModel.Family.gemma4.config.utf8)) as? [String: Any])
+        let model = try TinyModel.make(.gemma4)
+        if quantized {
+            config["quantization"] = ["group_size": 32, "bits": 4]
+            quantize(model: model, groupSize: 32, bits: 4, filter: { path, _ in path.hasSuffix(DiskEmbeddingLoader.tableName) })
+        }
+        try JSONSerialization.data(withJSONObject: config).write(to: directory.appendingPathComponent("config.json"))
+        try save(arrays: Dictionary(uniqueKeysWithValues: model.parameters().flattened()), url: directory.appendingPathComponent("model.safetensors"))
+        return directory
+    }
+
+    static func onDisk(_ directory: URL) async throws -> ModelContainer {
+        try #require(try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: ByteTokenizerLoader()))
+    }
+
+    static func store(in model: Module) -> NGramRowStore? {
+        model.namedModules().lazy.compactMap { ($0.1 as? DiskEmbedding)?.store }.first
+    }
+
+    @Test("Logits are bitwise equal and 16 greedy tokens identical with the table read from disk, unquantized and affine 4-bit", arguments: [false, true])
+    func parity(quantized: Bool) async throws {
+        let directory = try Self.checkpoint(quantized: quantized)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let resident = try await ExpertStreamingParityTests.outputs(try await loadModelContainer(from: directory, using: ByteTokenizerLoader()))
+        let container = try await Self.onDisk(directory)
+        let disk = try await ExpertStreamingParityTests.outputs(container)
+        #expect(disk.tokens == resident.tokens)
+        #expect(disk.logits == resident.logits)
+        let quantization = await container.perform { Self.store(in: $0.model)?.index.quantization }
+        #expect(quantization == (quantized ? NGramQuantization(groupSize: 32, bits: 4) : nil))
+    }
+
+    @Test("The loaded model keeps a one-element placeholder for the table, and a forward reads one row per distinct token and caches none")
+    func readsOnlyRequestedRows() async throws {
+        let directory = try Self.checkpoint(quantized: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let container = try await Self.onDisk(directory)
+        let tokens: [Int32] = [7, 3, 7, 200, 3]
+        let (shapes, stats, rowBytes) = try await container.perform { (context: ModelContext) throws -> ([String: [Int]], NGramRowCacheStats, Int) in
+            let shapes = Dictionary(uniqueKeysWithValues: context.model.parameters().flattened()
+                .filter { $0.0.contains(DiskEmbeddingLoader.tableName) }.map { ($0.0, $0.1.shape) })
+            let store = try #require(Self.store(in: context.model))
+            store.resetStats()
+            _ = context.model(MLXArray(tokens).reshaped(1, -1), cache: try context.model.newCache(parameters: nil))
+            return (shapes, store.stats, store.index.rowTotalBytes)
+        }
+        #expect(shapes == ["model.\(DiskEmbeddingLoader.tableName).weight": [1]])
+        #expect(stats.misses == 3 && stats.hits == 2)
+        #expect(stats.bytesRead == ByteCount(Int64(3 * rowBytes)))
+        #expect(stats.cachedRows == 0 && stats.capacityRows == 0)
+    }
+
+    @Test("A model without a per-layer table is not taken over, so the engine loads it as usual")
+    func modelWithoutTable() async throws {
+        let qwen3 = ExpertStreamingParityTests.fixtures.appendingPathComponent("qwen3")
+        #expect(try await DiskEmbeddingLoader.loadContainer(from: qwen3, tokenizerLoader: ByteTokenizerLoader()) == nil)
+    }
+
+    @Test("With the table on disk the fit analyzer counts its weight, scales and biases as SSD-resident, and without it counts nothing")
+    func fitStopsCountingTable() throws {
+        let directory = try Self.checkpoint(quantized: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (rows, columns, groupSize, bits, float32) = (256, 4 * 16, 32, 4, 4)
+        let packed = rows * (columns * bits / 32) * 4
+        let groups = rows * (columns / groupSize) * float32
+        #expect(ModelFitAnalyzer.ssdResidentBytes(in: directory) == .zero)
+        #expect(ModelFitAnalyzer.ssdResidentBytes(in: directory, perLayerTableOnDisk: true) == ByteCount(Int64(packed + 2 * groups)))
+    }
+
+    @Test("A plain table key (prefix.weight with scales and biases) indexes as one logical shard beside the sharded n-gram layout")
+    func plainTableIndexes() throws {
+        let directory = try Self.checkpoint(quantized: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try NGramRowStore(directory: directory, config: NGramRowStoreConfig(
+            tablePrefix: "model.\(DiskEmbeddingLoader.tableName)", quantization: NGramQuantization(groupSize: 32, bits: 4), maxCachedRows: 0))
+        #expect(store.index.totalRows == 256 && store.index.embedDim == 64 && store.index.shards.count == 1)
+    }
+}

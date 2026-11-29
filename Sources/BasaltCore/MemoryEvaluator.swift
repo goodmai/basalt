@@ -62,15 +62,18 @@ public actor MemoryEvaluator {
     private let profiler: SystemProfiler
     private let expertStreaming: ExpertStreaming?
     private let disableExpertStreaming: Bool
+    private let perLayerTableOnDisk: Bool
 
     public init(
         profiler: SystemProfiler = SystemProfiler(),
         expertStreaming: ExpertStreaming? = nil,
-        disableExpertStreaming: Bool = false
+        disableExpertStreaming: Bool = false,
+        perLayerTableOnDisk: Bool = false
     ) {
         self.profiler = profiler
         self.expertStreaming = expertStreaming
         self.disableExpertStreaming = disableExpertStreaming
+        self.perLayerTableOnDisk = perLayerTableOnDisk
     }
 
     public func evaluate(
@@ -258,7 +261,7 @@ extension MemoryEvaluator {
     ) -> MemoryAssessment {
         let id = modelId ?? directory.lastPathComponent
         let localSize = OrchestratorPolicy.resolvedDirectorySize(at: directory)
-        let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory)
+        let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory, perLayerTableOnDisk: perLayerTableOnDisk)
         let workingSize = max(Int64(0), localSize - ssdResident.rawValue)
         let modelMB = Int(workingSize / (1024 * 1024))
         let total = ModelDefinition.inferTotalParameters(id: id, name: "", ramMB: Int64(modelMB))

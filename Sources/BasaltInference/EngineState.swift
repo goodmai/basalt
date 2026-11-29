@@ -11,6 +11,7 @@ struct ModelFacts: Sendable {
     var fingerprint: String?
     var description = ""
     var hasMTPDrafter = false
+    var mtpDrafterKeepsState = false
     var isHybrid: Bool?
     var hasRecurrentState: Bool?
     var routesExperts: Bool?

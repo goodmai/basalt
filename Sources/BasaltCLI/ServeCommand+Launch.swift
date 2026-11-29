@@ -62,6 +62,7 @@ extension ServeCommand {
         }
         try kvCache.validateCombination()
         try validateKVSharedRow()
+        try validateMTPCombination()
         try promptCacheDisk.validate(sessionLog: sessionLog.mode)
         guard promptCacheDisk.megabytes == 0 || promptCache.promptCacheMB != 0 else {
             throw ValidationError("--prompt-cache-disk-mb persists the in-memory prompt cache, which --prompt-cache-mb 0 turns off")
@@ -72,7 +73,9 @@ extension ServeCommand {
 
     func assessMemory() async {
         log("🔍 Performing dry-run memory assessment for \(bold(targetModel))…")
-        let assessment = await MemoryEvaluator(expertStreaming: expertStreaming.setting, disableExpertStreaming: expertStreaming.disabled).evaluate(
+        let assessment = await MemoryEvaluator(
+            expertStreaming: expertStreaming.setting, disableExpertStreaming: expertStreaming.disabled, perLayerTableOnDisk: experimental.pleOnDisk
+        ).evaluate(
             modelId: targetModel, kvPrecision: kvCache.bits?.budgetPrecision, kvZones: kvCache.zones)
         let lines = assessment.reportLines(
             kvZones: kvCache.zoned, kvEvict: kvCache.evict,
@@ -95,10 +98,13 @@ extension ServeCommand {
         configuration.disableExpertStreaming = expertStreaming.disabled
         configuration.probesModel = modelProbe
         configuration.visionTowerBundle = experimental.aneVisionTower
+        configuration.imageTokenBudget = experimental.imageTokenBudget
         configuration.smallMKernel = experimental.smallMKernel
         configuration.q3Kernel = experimental.q3Kernel
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
+        configuration.pleOnDisk = experimental.pleOnDisk
         configuration.kvSharedRow = experimental.kvSharedRow
+        configuration.kvUnrotatedKey = experimental.kvUnrotatedKey
         configuration.dllm = experimental.dllm
         configuration.expertRoutingTelemetry = experimental.expertRoutingTelemetry
         return MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)

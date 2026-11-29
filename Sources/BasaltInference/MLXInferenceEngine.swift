@@ -77,7 +77,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         let (params, unbudgeted, shaping, exclusion, confidenceProbe) = try await checkedSampling(request)
         let settings = planSettings
         let toolSpecs = Self.toolSpecs(request.tools)
-        let images = try await checkImages(request.messages, container: container)
+        let images = try await checkImages(&request, container: container)
         do {
             let rendered = try await render(request, tools: toolSpecs, images: images, container: container)
             let components = try await budgeted(unbudgeted, request, rendered.policy, params: params, container: container)
@@ -89,9 +89,9 @@ public actor MLXInferenceEngine: InferenceEngine {
             let boundary = max(prompt.media.end, try await boundary(namespace, prompt, rendered, container: container, epoch: epoch))
             let plan = GenerationPlan.make(request, settings, GenerationPlan.Facts(
                 namespace: namespace, promptTokens: prompt.tokens.count, carriesMoreThanTokens: prompt.carriesMoreThanTokens,
-                constrained: constraint != nil, jumpsForward: constraint?.fastForward == true, hasMTPDrafter: hasMTPDrafter,
-                blendAvailable: cacheBlend != nil, modelIsHybrid: modelIsHybrid, modelHasRecurrentState: modelHasRecurrentState,
-                quantizedKVStart: configuration.quantizedKVStart))
+                constrained: constraint != nil, jumpsForward: constraint?.fastForward == true, hasMTPDrafter: hasMTPDrafter, drafterKeepsState: modelFacts.mtpDrafterKeepsState,
+                penalized: penalizes(request), blendAvailable: cacheBlend != nil,
+                modelIsHybrid: modelIsHybrid, modelHasRecurrentState: modelHasRecurrentState, quantizedKVStart: configuration.quantizedKVStart))
             try await restoreIfNeeded(namespace, drafts: plan.drafts, tokens: prompt.tokens, container: container, epoch: epoch)
             let claim = try claimCache(namespace, drafts: plan.drafts, tokens: prompt.tokens, mediaEnd: prompt.media.end)
             let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: configuration.hybridAnchors)

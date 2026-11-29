@@ -38,11 +38,15 @@ extension MLXInferenceEngine {
 
     static func chatInput(
         _ messages: [ChatMessageInput], normalisation: String, tools: [ToolSpec]?, context: [String: any Sendable]?,
-        images: [String: CIImage]
+        images: [String: CIImage], imageTokenBudget: Int?
     ) -> (@Sendable (String) -> UserInput, String?, String) {
         let last = messages[messages.count - 1]
         return (
-            { UserInput(chat: Self.chat(messages, lastText: $0, images: images), tools: tools, additionalContext: context) },
+            {
+                UserInput(
+                    chat: Self.chat(messages, lastText: $0, images: images), processing: .init(maxSoftTokens: imageTokenBudget),
+                    tools: tools, additionalContext: context)
+            },
             HybridPrefixSnapshot.templateKey([tools ?? [], context ?? [:], last.role.rawValue, last.toolCalls != nil, normalisation]),
             last.text
         )

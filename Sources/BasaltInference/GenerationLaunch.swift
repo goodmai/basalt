@@ -120,6 +120,12 @@ extension GenerateParameters {
         return capped
     }
 
+    var lastRowPrefill: GenerateParameters {
+        var lastRow = self
+        lastRow.prefill.lastRowLogitsOnly = true
+        return lastRow
+    }
+
     func paced(by pacer: PrefillPacer?) -> GenerateParameters {
         guard let pacer else { return self }
         var paced = self
@@ -156,36 +162,36 @@ struct GenerationLauncher {
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = mask.replacingFullAttention(try model.newCache(parameters: exact), zoning: zoning)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
         case .quest(let topK):
             let cache = QuestKVCache.replacingFullAttention(try model.newCache(parameters: params), topK: topK)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
         case .sageMX(let mode):
             let cache = SageMXKVCache.replacingFullAttention(try model.newCache(parameters: params), mode: mode)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
         case .kvarn(let useQJL):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exact), useQJL: useQJL)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
         case .gaugeRoPE(let layout):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exact), layout: layout, codecs: gaugeRoPECodecs)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
         case .zoned(let zones, let precision):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = ZonedKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones, precision: precision)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
         case .evicting(let zones):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = EvictingKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact, components: components))
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
         case .kEqVRow(let layout):
-            let cache = KEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params, components: components))
+            let cache = QuantizedKEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout, parameters: params)
+            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
         case .stock:
             return try stock(batch: batch, lookup: lookup)
         }
@@ -203,12 +209,12 @@ struct GenerationLauncher {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
                 input: input, model: model, layers: layers,
-                decoding: DecodingSettings(processor: components.logitProcessor(parameters: launchParams), parameters: launchParams),
+                decoding: DecodingSettings(processor: components.logitProcessor(parameters: launchParams), parameters: launchParams.lastRowPrefill),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         guard lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
               PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
-            return uncached(try TokenIterator(input: input, model: model, cache: fresh, parameters: launchParams, components: components), layers: fresh)
+            return uncached(try TokenIterator(input: input, model: model, cache: fresh, parameters: launchParams.lastRowPrefill, components: components), layers: fresh)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
@@ -222,14 +228,14 @@ struct GenerationLauncher {
     func mtp(_ request: MTPRequest, prompt: CachedPrompt, keepsCache: Bool) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: params)
         let drafter = MTPSidecar.probing(request.drafter, processor: components.makeProcessor(parameters: params))
+        guard let stateful = drafter as? any StatefulMTPDrafterModel else { return try sharedKVMTP(drafter, request: request, prompt: prompt, keepsCache: keepsCache) }
         let (reuse, boundary) = (prompt.reuse, prompt.boundary)
         let reused = reuse?.reusedTokens ?? 0
-        let stateful = drafter as? any StatefulMTPDrafterModel
-        let staged = keepsCache && stateful != nil && boundary >= reused && boundary < input.text.tokens.dim(-1)
+        let staged = keepsCache && boundary >= reused && boundary < input.text.tokens.dim(-1)
         var cache: PromptCache?
         var drafterState: MTPDrafterState?
         var kept: (cache: PromptCache, prefix: MTPPrefix)?
-        if staged, let stateful {
+        if staged {
             let layers = try reuse?.cache ?? PromptCache(context.model.newCache(parameters: params))
             var state = request.prefix?.state ?? stateful.makeState(parameters: params)
             if boundary > reused {
@@ -295,8 +301,10 @@ struct GenerationLauncher {
         let launchParams = parameters(for: plan)
         let head = try blended.map { (anchors: [PromptCache](), kept: $0.cache as PromptCache?, start: reused + $0.tokens, state: $0.cache.state) }
             ?? HybridPrefixSnapshot.prefillHead(
-                input.text.tokens, into: cache, plan: prompt, model: context.model, prefill: launchParams.prefill, image: input.image)
-        let tail = LMInput(text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: head.start == 0 ? input.image : nil)
+                input.text.tokens, into: cache, plan: prompt, model: context.model, prefill: launchParams.prefill, media: input)
+        let first = head.start == 0
+        let tail = LMInput(
+            text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: first ? input.image : nil, audio: first ? input.audio : nil)
         let processor = components.makeProcessor(parameters: launchParams).map {
             PromptAnchoredProcessor(base: $0, prompt: input.text.tokens)
         }
@@ -312,7 +320,7 @@ struct GenerationLauncher {
         if let batch, head.state == nil, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             return launching(try BatchedTokenIterator(
-                input: tail, model: context.model, layers: layers, decoding: DecodingSettings(processor: processor, parameters: launchParams),
+                input: tail, model: context.model, layers: layers, decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         if lookup.requested, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
@@ -323,6 +331,6 @@ struct GenerationLauncher {
         }
         return launching(try TokenIterator(
             input: tail, model: context.model, cache: cache.layers, state: head.state,
-            processor: processor, sampler: launchParams.sampler(), prefill: launchParams.prefill, maxTokens: launchParams.maxTokens))
+            processor: processor, sampler: launchParams.sampler(), prefill: launchParams.lastRowPrefill.prefill, maxTokens: launchParams.maxTokens))
     }
 }

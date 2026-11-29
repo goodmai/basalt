@@ -149,7 +149,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
     public static let defaultQuantizedGroupSize = 64
     public static let defaultQuantizedKVStart = 512
     public static let adaptiveKVPrecisionLadder: [KVPrecision?] = [nil, .q8, .k8v4, .q4]
-    static let supportedQuantizedGroupSizes = [32, 64, 128]
+    public static let supportedQuantizedGroupSizes = [32, 64, 128]
     static let fromConfig = Mutex<[String: (modified: Date, geometry: KVCacheGeometry)]>([:])
     static let recurrentStateBytes = 4.0
     static let proxyGBPer4kPerBillion = 0.034

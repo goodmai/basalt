@@ -5,6 +5,7 @@ public struct KEqVRowLayout: Sendable, Equatable {
     public let rotatedHalf: Int
     public let kvHeads: Int
     public let globalLayers: Int
+    public var unrotatedKey = false
 
     public init?(headDim: Int, partialRotaryFactor: Double, kvHeads: Int, globalLayers: Int) {
         let rotatedHalf = Int(partialRotaryFactor * Double(headDim) / 2)
@@ -29,6 +30,10 @@ public struct KEqVRowLayout: Sendable, Equatable {
     public var rotated: [Int] { Array(0 ..< rotatedHalf) + Array(headDim / 2 ..< headDim / 2 + rotatedHalf) }
     public var unrotated: [Int] { Array(rotatedHalf ..< headDim / 2) + Array(headDim / 2 + rotatedHalf ..< headDim) }
     public var rowWidth: Int { headDim + 2 * rotatedHalf }
+    public var storedWidth: Int { unrotatedKey ? headDim : rowWidth }
+    public var quantizedGroupSize: Int? {
+        unrotatedKey ? nil : KVCacheGeometry.quantizedGroupSize(keyDim: headDim, valueDim: 2 * rotatedHalf)
+    }
     public var keyOrder: [Int] { rotated + unrotated }
     public var valueOrder: [Int] { unrotated + rotated }
 
@@ -40,7 +45,7 @@ public struct KEqVRowLayout: Sendable, Equatable {
 
     public func globalBytesPerToken(elementBytes: Int = 2) -> (stock: Int, row: Int) {
         let perHead = globalLayers * kvHeads * elementBytes
-        return (perHead * 2 * headDim, perHead * rowWidth)
+        return (perHead * 2 * headDim, perHead * storedWidth)
     }
 
     static func globalLayerCount(_ text: [String: Any]) -> Int {
@@ -72,7 +77,7 @@ extension KVCacheGeometry {
 
     public func sharingKEqVRows(_ layout: KEqVRowLayout) -> KVCacheGeometry {
         let heads = Double(layout.globalLayers * layout.kvHeads)
-        let saved = heads * Double(2 * layout.headDim - layout.rowWidth)
+        let saved = heads * Double(2 * layout.headDim - layout.storedWidth)
         guard isFromConfig, elementsPerToken >= saved else { return self }
         return KVCacheGeometry(self, elementsPerToken: elementsPerToken - saved, keyElementsPerToken: keyElementsPerToken)
     }

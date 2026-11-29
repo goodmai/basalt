@@ -6,7 +6,9 @@ extension AudioClip {
         AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
     }
 
-    public init(encoded data: Data, format fileExtension: String) throws(BasaltError) {
+    public init(
+        encoded data: Data, format fileExtension: String, admitting admit: (Double) throws(BasaltError) -> Void = { _ in }
+    ) throws(BasaltError) {
         let fileExtension = try Self.checkedExtension(fileExtension)
         guard !data.isEmpty else { throw .invalidRequestStructure(details: "the audio file is empty") }
         guard data.count <= Self.maxBytes else {
@@ -17,10 +19,12 @@ extension AudioClip {
             throw .inferenceError("cannot stage the uploaded audio in the temporary directory")
         }
         defer { try? FileManager.default.removeItem(at: url) }
-        try self.init(samples: try Self.decode(url, as: fileExtension))
+        let samples = try Self.decode(url, as: fileExtension, admitting: admit)
+        try admit(Double(samples.count) / Self.sampleRate)
+        try self.init(samples: samples)
     }
 
-    static func decode(_ url: URL, as fileExtension: String) throws(BasaltError) -> [Float] {
+    static func decode(_ url: URL, as fileExtension: String, admitting admit: (Double) throws(BasaltError) -> Void) throws(BasaltError) -> [Float] {
         let file: AVAudioFile
         do {
             file = try AVAudioFile(forReading: url)
@@ -33,6 +37,7 @@ extension AudioClip {
         }
         let seconds = Double(file.length) / source.sampleRate
         guard seconds.isFinite, seconds <= maxSeconds else { throw tooLong(seconds) }
+        try admit(seconds)
         var readError: (any Error)?
         let output = try convert(from: source, frames: file.length) { frames in
             guard file.framePosition < file.length, let chunk = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: frames) else { return nil }

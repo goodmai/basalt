@@ -45,8 +45,10 @@ struct ComposeExperimentalParsingTests {
               zero_copy_body: true
               smallm_kernel: true
               q3_kernel: true
+              ple_on_disk: true
               speech_analyzer: true
               image_fallback: ocr
+              image_token_budget: 560
               ane_vision_tower: ./tower
               telemetry_confidence_every: 4
               adaptive_thinking_budget: true
@@ -77,7 +79,9 @@ struct ComposeExperimentalParsingTests {
         for cmd in [fromUp, fromDirect] {
             #expect(cmd.model == "mlx-community/Qwen3-4B-4bit")
             #expect(cmd.experimental.zeroCopyBody && cmd.experimental.smallMKernel && cmd.experimental.q3Kernel && cmd.experimental.speechAnalyzer)
+            #expect(cmd.experimental.pleOnDisk)
             #expect(cmd.experimental.imageFallback == .ocr)
+            #expect(cmd.experimental.imageTokenBudget == 560)
             #expect(cmd.experimental.aneVisionTower == tower.standardizedFileURL.path)
             #expect(cmd.experimental.telemetryConfidenceEvery == 4)
             #expect(cmd.thinking.experimentalAdaptiveThinkingBudget && cmd.sampling.experimentalSamplers)
@@ -103,6 +107,7 @@ struct ComposeExperimentalParsingTests {
         ("experimental:\n  telemetry_confidence_every: -1\n", "experimental.telemetry_confidence_every", "0 or a positive integer", 9),
         ("experimental:\n  telemetry_confidence_every: fast\n", "experimental.telemetry_confidence_every", "must be an integer", 9),
         ("experimental:\n  image_fallback: caption\n", "experimental.image_fallback", "must be ocr", 9),
+        ("experimental:\n  image_token_budget: 300\n", "experimental.image_token_budget", "must be one of 70, 140, 280, 560, 1120", 9),
         ("experimental:\n  ane_vision_tower: /nonexistent/tower\n", "experimental.ane_vision_tower", "not a Core AI vision tower bundle", 9),
         ("experimental:\n  expert_cache_gb: 2.0\n", "experimental.expert_cache_gb", "needs experimental.expert_streaming: true", 9),
         ("experimental:\n  expert_streaming: true\n  expert_cache_gb: 0\n", "experimental.expert_cache_gb", "must be positive", 10),
@@ -189,6 +194,7 @@ struct ComposeExperimentalLiveReloadTests {
         ("experimental:\n  zero_copy_body: true\n", "experimental.zero_copy_body"),
         ("experimental:\n  smallm_kernel: true\n", "experimental.smallm_kernel"),
         ("experimental:\n  q3_kernel: true\n", "experimental.q3_kernel"),
+        ("experimental:\n  ple_on_disk: true\n", "experimental.ple_on_disk"),
         ("experimental:\n  samplers: true\n", "experimental.samplers"),
         ("experimental:\n  mtp_draft_head: true\n", "experimental.mtp_draft_head"),
         ("experimental:\n  expert_streaming: true\n", "experimental.expert_streaming"),

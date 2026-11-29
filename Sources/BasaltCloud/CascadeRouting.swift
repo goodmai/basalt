@@ -45,7 +45,7 @@ public struct CascadeExecutionMode: Sendable, Equatable {
         (request.tools?.isEmpty ?? true)
             && request.responseFormat == nil
             && request.isServiceRequest != true
-            && request.messages?.contains(where: { !$0.images.isEmpty }) != true
+            && request.messages?.contains(where: \.carriesMedia) != true
     }
 
     public static func appendingAssistantPrefill(_ prefix: String, to request: GenerationRequest) -> GenerationRequest {

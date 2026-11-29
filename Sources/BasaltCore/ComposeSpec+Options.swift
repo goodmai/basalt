@@ -6,10 +6,13 @@ extension ComposeSpec {
         public var smallMKernel = false
         public var q3Kernel = false
         public var learnedLevelsKernel = false
+        public var pleOnDisk = false
         public var kvSharedRow = false
+        public var kvUnrotatedKey = false
         public var speechAnalyzer = false
         public var imageFallback: String?
         public var aneVisionTower: String?
+        public var imageTokenBudget: Int?
         public var telemetryConfidenceEvery: Int?
         public var adaptiveThinkingBudget = false
         public var samplers = false
@@ -74,6 +77,11 @@ extension ComposeSpec {
         return issues
     }
 
+    var imageTokenBudgetIssues: [Issue] {
+        guard let budget = experimental.imageTokenBudget, !ImageTokenBudget.supported.contains(budget) else { return [] }
+        return [Issue("experimental.image_token_budget", "must be one of \(ImageTokenBudget.supportedList)")]
+    }
+
     var mcpIssues: [Issue] {
         var issues: [Issue] = []
         do {
@@ -104,7 +112,9 @@ extension ComposeSpec {
             (experimental.smallMKernel, "--experimental-smallm-kernel"),
             (experimental.q3Kernel, "--experimental-q3-kernel"),
             (experimental.learnedLevelsKernel, "--experimental-learned-levels-kernel"),
+            (experimental.pleOnDisk, "--experimental-ple-on-disk"),
             (experimental.kvSharedRow, "--experimental-kv-shared-row"),
+            (experimental.kvUnrotatedKey, "--experimental-kv-unrotated-key"),
             (experimental.adaptiveThinkingBudget, "--experimental-adaptive-thinking-budget"),
             (experimental.samplers, "--experimental-samplers"),
             (experimental.mtpDraftHead, "--experimental-mtp-draft-head"),
@@ -117,6 +127,7 @@ extension ComposeSpec {
         }
         if let fallback = experimental.imageFallback { arguments += ["--image-fallback", fallback] }
         if let tower = experimental.aneVisionTower { arguments += ["--experimental-ane-vision-tower", (tower as NSString).expandingTildeInPath] }
+        if let budget = experimental.imageTokenBudget { arguments += ["--image-token-budget", String(budget)] }
         if let every = experimental.telemetryConfidenceEvery { arguments += ["--telemetry-confidence-every", String(every)] }
         if let cacheGB = experimental.expertCacheGB { arguments += ["--expert-cache-gb", String(cacheGB)] }
         if let split = experimental.kvHeadSplit { arguments += ["--kv-head-split", String(split)] }
@@ -147,8 +158,11 @@ extension ComposeSpec {
             (experimental.smallMKernel != next.experimental.smallMKernel, "experimental.smallm_kernel is enabled once for the process at start"),
             (experimental.q3Kernel != next.experimental.q3Kernel, "experimental.q3_kernel is enabled once for the process at start"),
             (experimental.learnedLevelsKernel != next.experimental.learnedLevelsKernel, "experimental.learned_levels_kernel is enabled once for the process at start"),
+            (experimental.pleOnDisk != next.experimental.pleOnDisk, "experimental.ple_on_disk is bound to the model load at start"),
             (experimental.kvSharedRow != next.experimental.kvSharedRow, "experimental.kv_shared_row is bound to the engine configuration at start"),
+            (experimental.kvUnrotatedKey != next.experimental.kvUnrotatedKey, "experimental.kv_unrotated_key is bound to the engine configuration at start"),
             (experimental.aneVisionTower != next.experimental.aneVisionTower, "experimental.ane_vision_tower is bound to the engine at start"),
+            (experimental.imageTokenBudget != next.experimental.imageTokenBudget, "experimental.image_token_budget is bound to the engine configuration at start"),
             (experimental.samplers != next.experimental.samplers, "experimental.samplers is bound to the engine configuration at start"),
             (experimental.mtpDraftHead != next.experimental.mtpDraftHead, "experimental.mtp_draft_head is bound to the engine configuration at start"),
             (experimental.expertStreaming != next.experimental.expertStreaming || experimental.expertCacheGB != next.experimental.expertCacheGB,

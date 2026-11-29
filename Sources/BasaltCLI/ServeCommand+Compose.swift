@@ -30,14 +30,8 @@ extension ServeCommand {
         try expertStreaming.validate()
         try kvCache.validateCombination()
         try validateKVSharedRow()
+        try validateMTPCombination()
         try mcpOptions.validate()
-    }
-
-    func validateKVSharedRow() throws {
-        guard experimental.kvSharedRow else { return }
-        if kvCache.bits != nil || kvCache.zoned || kvCache.headSplit != nil || kvCache.questTopK != nil || kvCache.attentionBackend != .standard {
-            throw ValidationError("--experimental-kv-shared-row does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend")
-        }
     }
 
     private mutating func applyComposeKernels(_ exp: ComposeSpec.Experimental) {
@@ -45,13 +39,16 @@ extension ServeCommand {
         if exp.smallMKernel { experimental.smallMKernel = true }
         if exp.q3Kernel { experimental.q3Kernel = true }
         if exp.learnedLevelsKernel { experimental.learnedLevelsKernel = true }
+        if exp.pleOnDisk { experimental.pleOnDisk = true }
         if exp.kvSharedRow { experimental.kvSharedRow = true }
+        if exp.kvUnrotatedKey { experimental.kvUnrotatedKey = true }
     }
 
     private mutating func applyComposeExperimental(_ exp: ComposeSpec.Experimental, usesSpeech: Bool) {
         if usesSpeech { experimental.speechAnalyzer = true }
         if experimental.imageFallback == nil, exp.imageFallback == "ocr" { experimental.imageFallback = .ocr }
         if experimental.aneVisionTower == nil, let tower = exp.aneVisionTower { experimental.aneVisionTower = tower }
+        if experimental.imageTokenBudget == nil, let budget = exp.imageTokenBudget { experimental.imageTokenBudget = budget }
         if experimental.telemetryConfidenceEvery == 0, let every = exp.telemetryConfidenceEvery { experimental.telemetryConfidenceEvery = every }
         if exp.adaptiveThinkingBudget { thinking.experimentalAdaptiveThinkingBudget = true }
         if exp.samplers { sampling.experimentalSamplers = true }

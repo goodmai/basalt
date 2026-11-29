@@ -54,41 +54,46 @@ extension MLXInferenceEngine {
         let prefill = continued.flatMap { $0.prefill.isEmpty ? nil : $0.prefill }
         let requestedPolicy = Self.reasoningPolicy(request: request, defaultReasoningEffort: configuration.reasoningEffort)
         let policy = prefill.map { Self.opensThinking($0) ? requestedPolicy : .disabled } ?? requestedPolicy
+        let audio = try await checkAudio(request.messages, container: container)
         let turns = (continued?.turns ?? request.messages).flatMap {
             $0.isEmpty ? nil : profile.turns(controlTokens.neutralize($0), for: policy)
-        }
+        }.map { audio?.marked($0) ?? $0 }
         let templateContext = profile.templateContext(for: policy).merging(request.ocrMode?.templateContext ?? [:]) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
+        let budget = request.imageTokenBudget
+        let drafting = { (step: String, messages: [ChatMessageInput]) -> Draft in
+            Self.chatInput(messages, normalisation: step, tools: tools, context: context, images: images, imageTokenBudget: budget)
+        }
         var draft: Draft
         var anchorTurns: [ChatMessageInput] = []
         if turns == nil, request.prompt.contains("<|turn|>") || request.prompt.contains("<|channel|>") {
             draft = ({ UserInput(prompt: $0) }, "raw", request.prompt)
         } else {
             anchorTurns = turns ?? profile.turns(controlTokens.neutralize([ChatMessageInput(role: .user, text: request.prompt)]), for: policy)
-            draft = Self.chatInput(anchorTurns, normalisation: "native", tools: tools, context: context, images: images)
+            draft = drafting("native", anchorTurns)
         }
         try faults.check(.tokenize)
         let input: LMInput
         do {
             input = try await container.prepare(input: draft.makeInput(draft.lastText))
         } catch where turns != nil && Self.isTemplateRefusal(error) {
-            (input, draft, anchorTurns) = try await renderingFallbacks(
-                turns ?? [], refusal: error, tools: tools, context: context, images: images, container: container)
+            (input, draft, anchorTurns) = try await renderingFallbacks(turns ?? [], refusal: error, drafting: drafting, container: container)
         }
+        let encoded = try await encodingImages(input, container: container)
         return RenderedPrompt(
-            input: try await encodingImages(input, container: container), makeInput: draft.makeInput, template: draft.template, anchorTurns: anchorTurns, context: context,
+            input: try audio?.attach((request.messages ?? []).flatMap(\.audios).map(\.samples), to: encoded) ?? encoded,
+            makeInput: draft.makeInput, template: draft.template, anchorTurns: anchorTurns, context: context,
             policy: policy, prefill: prefill, images: images)
     }
 
     func renderingFallbacks(
-        _ turns: [ChatMessageInput], refusal native: any Error, tools: [ToolSpec]?, context: [String: any Sendable]?,
-        images: [String: CIImage], container: ModelContainer
+        _ turns: [ChatMessageInput], refusal native: any Error, drafting: (String, [ChatMessageInput]) -> Draft, container: ModelContainer
     ) async throws -> (LMInput, Draft, [ChatMessageInput]) {
         var refusal = native
         var previous = turns
         for (step, messages) in Self.templateFallbacks(turns) where messages != previous {
             previous = messages
-            let draft: Draft = Self.chatInput(messages, normalisation: step, tools: tools, context: context, images: images)
+            let draft = drafting(step, messages)
             do {
                 let input = try await container.prepare(input: draft.makeInput(draft.lastText))
                 logger.info("Chat template refused native turns (\(Self.briefly(native))); rendered with \(step) turns")
@@ -139,14 +144,16 @@ extension MLXInferenceEngine {
             media: .of(request.messages, carriesMoreThanTokens: carries, tokens: tokens, imageToken: snapshotsCarryMedia ? modelFacts.imageToken : nil))
     }
 
-    func checkImages(_ messages: [ChatMessageInput]?, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
-        guard let messages, messages.contains(where: { !$0.images.isEmpty }) else { return [:] }
+    func checkImages(_ request: inout GenerationRequest, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
+        guard let messages = request.messages, messages.contains(where: { !$0.images.isEmpty }) else { return [:] }
         try ImageInput.checkLimits(messages.flatMap(\.images))
-        let (name, takesImages) = await container.perform { ($0.configuration.name, $0.model is any VLMModel) }
-        guard takesImages else {
-            let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
-            throw .invalidRequestStructure(details: "\(model) does not take images")
+        let (name, takesImages, takesBudget) = await container.perform {
+            ($0.configuration.name, $0.model is any VLMModel, $0.processor is Gemma4Processor || $0.processor is Gemma4UnifiedProcessor)
         }
+        let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
+        guard takesImages else { throw .invalidRequestStructure(details: "\(model) does not take images") }
+        request.imageTokenBudget = try ImageTokenBudget.resolve(
+            request, serveDefault: configuration.imageTokenBudget, takesBudget: takesBudget, model: model)
         return try Self.decodedImages(messages)
     }
 
@@ -176,7 +183,7 @@ extension MLXInferenceEngine {
             promptCaches.revokeHit()
         }
         var storedPrefix: MTPPrefix?
-        if drafts, let namespace {
+        if drafts, modelFacts.mtpDrafterKeepsState, let namespace {
             let prefix = Array(tokens.prefix(leased))
             storedPrefix = mtpPrefixes.last { $0.namespace == namespace && $0.tokens == prefix }?.prefix
             if leased > 0, storedPrefix == nil, lease != nil {
@@ -257,7 +264,7 @@ extension MLXInferenceEngine {
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
             capabilities: modelFacts.capabilities, adapter: adapterNamespace, polarRotated: modelFacts.polarRotated,
-            kEqVRow: configuration.kvSharedRow ? modelFacts.kEqVRow : nil)
+            kEqVRow: sharedKVRowLayout)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (
@@ -281,7 +288,7 @@ extension MLXInferenceEngine {
     }
 
     func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
-        guard let namespace, !drafts else { return }
+        guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
         try faults.check(.restoreFromDisk)
         await restoreFromDisk(namespace, prompt: tokens, container: container, epoch: epoch)
     }
@@ -291,7 +298,7 @@ extension MLXInferenceEngine {
         route: RelayRoute
     ) -> AsyncStream<StreamChunk> {
         let relay = GenerationRelay(GenerationRelay.Setup(
-            request: request, promptTokens: prompt.tokens.count, reusedTokens: launch.reusedTokens.rawValue, alarm: route.alarm,
+            request: request.withoutAudioSamples, promptTokens: prompt.tokens.count, reusedTokens: launch.reusedTokens.rawValue, alarm: route.alarm,
             controlTokens: controlTokens.tokens, startsThinking: route.startsThinking,
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,

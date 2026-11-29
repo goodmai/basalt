@@ -158,6 +158,7 @@ package enum ActiveWeightEstimator {
             return 0
         }
         let routedCounts = routedExpertCounts(in: model)
+        let inputOnlyRows = inputOnlyEmbeddingRows(in: model)
         var total: Double = 0
         for (name, array) in model.parameters().flattened() {
             let bytes = Double(max(0, array.nbytes))
@@ -166,6 +167,8 @@ package enum ActiveWeightEstimator {
                let k = expertsPerToken,
                k > 0, totalExperts > 0, k < totalExperts {
                 total += bytes * Double(k) / Double(totalExperts)
+            } else if let rows = inputOnlyRows[owner] {
+                total += bytes / Double(rows)
             } else {
                 total += bytes
             }
@@ -191,6 +194,23 @@ package enum ActiveWeightEstimator {
             }
         }
         return counts
+    }
+
+    private static func inputOnlyEmbeddingRows(in model: Module) -> [String: Int] {
+        var tables: [(path: String, shape: [Int])] = []
+        var headShapes = Set<[Int]>()
+        for (path, module) in model.namedModules() {
+            if let table = module as? Embedding, table.weight.ndim == 2, table.weight.dim(0) > 0 {
+                tables.append((path, [table.shape.0, table.shape.1]))
+            } else if let head = module as? Linear, head.weight.ndim == 2 {
+                headShapes.insert([head.shape.0, head.shape.1])
+            }
+        }
+        var rows: [String: Int] = [:]
+        for table in tables where headShapes.contains(table.shape) || table.path.hasSuffix("_per_layer") {
+            rows[table.path] = table.shape[0]
+        }
+        return rows
     }
 
     package static func resolveExpertsPerToken(from json: [String: Any]) -> Int? {

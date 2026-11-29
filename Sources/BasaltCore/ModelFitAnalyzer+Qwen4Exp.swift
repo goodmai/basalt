@@ -19,6 +19,7 @@ public struct Qwen4ExpTierRecommendation: Sendable, Equatable, Codable {
 extension ModelFitAnalyzer {
     public static let ssdResidentPLEKeyMarker = "ple.ple_embedding.ngram_embedding.shards."
     public static let defaultNGramRowCacheBytes = ByteCount(128 * 1_048_576)
+    public static let perLayerTableKeyMarker = "embed_tokens_per_layer."
 
     public struct ShardPartitionCounts: Sendable, Equatable {
         public let fileSize: Int64
@@ -26,22 +27,27 @@ extension ModelFitAnalyzer {
         public let ssdResidentBytes: Int64
         public let sharedExpertBytes: Int64
         public let weightCount: Int
+        public var perLayerTableBytes: Int64 = 0
     }
 
     public static func isSSDResidentPLEKey(_ key: String) -> Bool {
         key.hasPrefix(ssdResidentPLEKeyMarker) || key.contains("." + ssdResidentPLEKeyMarker)
     }
 
+    public static func isPerLayerTableKey(_ key: String) -> Bool {
+        key.hasPrefix(perLayerTableKeyMarker) || key.contains("." + perLayerTableKeyMarker)
+    }
+
     public static func isSharedExpertKey(_ key: String) -> Bool {
         key.contains(".shared_expert.") || key.contains(".shared_experts.") || key.contains(".shared_expert_gate.")
     }
 
-    public static func ssdResidentBytes(in directory: URL) -> ByteCount {
+    public static func ssdResidentBytes(in directory: URL, perLayerTableOnDisk: Bool = false) -> ByteCount {
         let shards = safetensorsShards(in: directory)
         var total: Int64 = 0
         for url in shards {
             guard let parsed = inspectShardPartition(at: url) else { continue }
-            total += parsed.ssdResidentBytes
+            total += parsed.ssdResidentBytes + (perLayerTableOnDisk ? parsed.perLayerTableBytes : 0)
         }
         return ByteCount(total)
     }
@@ -67,6 +73,7 @@ extension ModelFitAnalyzer {
         var expertBytes: Int64 = 0
         var ssdResidentBytes: Int64 = 0
         var sharedExpertBytes: Int64 = 0
+        var perLayerTableBytes: Int64 = 0
         var weightCount = 0
 
         for (key, value) in entries where key != "__metadata__" {
@@ -86,6 +93,11 @@ extension ModelFitAnalyzer {
                     return nil
                 }
                 sharedExpertBytes += span
+            } else if isPerLayerTableKey(key) {
+                guard let span = rawTensorBytes(value: value, headerLength: headerLength, fileSize: fileSize) else {
+                    return nil
+                }
+                perLayerTableBytes += span
             }
         }
         return ShardPartitionCounts(
@@ -93,7 +105,8 @@ extension ModelFitAnalyzer {
             expertBytes: expertBytes,
             ssdResidentBytes: ssdResidentBytes,
             sharedExpertBytes: sharedExpertBytes,
-            weightCount: weightCount
+            weightCount: weightCount,
+            perLayerTableBytes: perLayerTableBytes
         )
     }
 

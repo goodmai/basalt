@@ -193,20 +193,21 @@ extension MLXInferenceEngine {
             try faults.check(.load)
             if let gpuCacheLimit = configuration.gpuCacheLimit { Memory.cacheLimit = gpuCacheLimit }
             let rope = ropeSourceWithStatus(directory, modelType: modelType, modelPath: modelPath)
-            let source = rope.url
-            let loaded = try await loadContainer(from: source)
+            let (source, assistants) = (rope.url, mtpAssistants(target: directory, modelPath: modelPath))
+            let loaded = try await loadContainer(from: source, reserving: Self.drafterBytes(assistants))
             let modelConfig = ModelCache.config(at: directory)
             let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig)
             try await probe(loaded, directory: directory, modelPath: modelPath)
-            let drafts = configuration.mtp ? await loadMTPDrafter(for: loaded, directory: source, modelPath: modelPath) : false
             let capabilities = ModelCapabilities.of(modelType: modelType)
+            let drafts = configuration.mtp ? await loadMTPDrafter(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, assistants: assistants) : false
+            let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
             let facts = ModelFacts(
                 profile: ModelProfileRegistry.profile(forModelAt: modelPath),
                 samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
                 controlTokens: ControlTokenGuard(modelDirectory: directory),
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
-                description: modelPath, hasMTPDrafter: drafts, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
+                description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs)
@@ -342,8 +343,8 @@ extension MLXInferenceEngine {
     func useMTPDrafter(in container: ModelContainer, _ make: @Sendable (ModelContext) -> (any MTPDrafterModel)?) async -> Bool {
         let epoch = modelEpoch
         await container.update { $0.mtpDrafter = make($0) }
-        let drafts = await container.perform { $0.mtpDrafter != nil }
-        record(.learned(epoch) { $0.hasMTPDrafter = drafts })
+        let (drafts, keepsState) = await container.perform { ($0.mtpDrafter != nil, $0.mtpDrafter is any StatefulMTPDrafterModel) }
+        record(.learned(epoch) { ($0.hasMTPDrafter, $0.mtpDrafterKeepsState) = (drafts, keepsState) })
         return drafts
     }
 
@@ -369,26 +370,6 @@ extension MLXInferenceEngine {
             let warning = "--rope-yarn \(factor) does not apply to \(modelPath): \(error.reason); the model loads with its stock RoPE"
             logger.warn(warning)
             return (directory, ModelRoPEStatus(factor: nil, nativeContext: native, effectiveContext: native, loadWarnings: [warning]))
-        }
-    }
-
-    func loadMTPDrafter(for loaded: ModelContainer, directory: URL, modelPath: String) async -> Bool {
-        let logger = self.logger, speculativeLookup = configuration.speculativeLookup, draftHead = configuration.mtpDraftHead
-        return await useMTPDrafter(in: loaded) { context in
-            do {
-                guard let drafter = try MTPSidecar.load(directory: directory, target: context.model, draftHead: draftHead) else {
-                    logger.warn("--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Nemotron Lightning or Inkling 2 target plus mtp.safetensors); decoding stays plain")
-                    return nil
-                }
-                logger.info("MTP head loaded from \(MTPSidecar.file(in: directory)?.path ?? modelPath); requests without constraints, lookup or --kv-bits and prompts up to \(Self.mtpPromptLimit) tokens draft with it")
-                if speculativeLookup {
-                    logger.warn("--mtp with --speculative-lookup: lookup wins, so the MTP head drafts only for requests that set speculative_lookup to false")
-                }
-                return drafter
-            } catch {
-                logger.warn("--mtp: the MTP head of \(modelPath) did not load (\(error.localizedDescription)); decoding stays plain")
-                return nil
-            }
         }
     }
 }

@@ -11,12 +11,22 @@ public struct ChatMessageInput: Codable, Sendable, Equatable {
     public let toolCallId: String?
     public let toolName: String?
     private let attachedImages: [ImageInput]?
+    private var attachedAudios: [AudioInput]? = nil
 
     public var images: [ImageInput] { attachedImages ?? [] }
+    public var audios: [AudioInput] { attachedAudios ?? [] }
+    public var carriesMedia: Bool { !images.isEmpty || !audios.isEmpty }
 
     enum CodingKeys: String, CodingKey {
         case role, text, toolCalls, toolCallId, toolName
         case attachedImages = "images"
+        case attachedAudios = "audios"
+    }
+
+    public func withAudios(_ audios: [AudioInput]) -> ChatMessageInput {
+        var copy = self
+        copy.attachedAudios = audios.isEmpty ? nil : audios
+        return copy
     }
 
     public init(
