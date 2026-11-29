@@ -200,17 +200,7 @@ final class KokoroISTFTGenerator: Module {
     }
 
     static func forwardSTFT(_ signal: MLXArray, nFFT: Int, hopLength: Int) -> MLXArray {
-        let wave = signal[0].asType(.float32)
-        let pad = nFFT / 2
-        let padded = MLX.padded(wave, widths: [IntOrPair((pad, pad))], mode: .edge)
-        let totalLen = padded.dim(0)
-        let frames = max(1, (totalLen - nFFT) / hopLength + 1)
-        let starts = MLXArray(Int32(0) ..< Int32(frames)).expandedDimensions(axis: 1) * Int32(hopLength)
-        let offsets = MLXArray(Int32(0) ..< Int32(nFFT)).expandedDimensions(axis: 0)
-        let indices = (starts + offsets).reshaped(-1)
-        let framed = padded[indices].reshaped(frames, nFFT)
-        let window = MLXArray(ISTFTNetSynthesizer.hannWindow(length: nFFT)).reshaped(1, nFFT)
-        let spec = MLXFFT.rfft(framed * window, n: nFFT, axis: -1)
+        let spec = ISTFTNetSynthesizer.mlxForwardSTFT(signal[0], nFFT: nFFT, hopLength: hopLength)
         let real = spec.realPart()
         let imag = spec.imaginaryPart()
         let mag = sqrt(real * real + imag * imag + Float(1e-9))

@@ -194,11 +194,18 @@ package enum KokoroWeightLoader {
 
 package enum KokoroPhonemizer {
     package static let maxPhonemeTokens = 510
+    package static let defaultEspeakCandidates = [
+        "/opt/homebrew/bin/espeak-ng",
+        "/usr/local/bin/espeak-ng",
+        "/usr/bin/espeak-ng",
+    ]
 
-    package static func requireEspeakBinary() throws(BasaltError) -> String {
-        guard let binary = findEspeakBinary() else {
-            throw .invalidRequestStructure(
-                details: "kokoro: espeak-ng binary not found (install via 'brew install espeak-ng')"
+    package static func requireEspeakBinary(
+        candidates: [String] = defaultEspeakCandidates
+    ) throws(BasaltError) -> String {
+        guard let binary = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw .inferenceError(
+                "kokoro: espeak-ng binary not found (install via 'brew install espeak-ng')"
             )
         }
         return binary
@@ -212,7 +219,7 @@ package enum KokoroPhonemizer {
         let binary = try requireEspeakBinary()
         let espeakLang = resolveEspeakVoice(voice: voice, language: language)
         guard let ipa = runEspeak(binary: binary, lang: espeakLang, text: text), !ipa.isEmpty else {
-            throw .invalidRequestStructure(details: "kokoro: espeak-ng failed to phonemize input")
+            throw .inferenceError("kokoro: espeak-ng failed to phonemize input")
         }
         return normalizeEspeakIPA(ipa)
     }
@@ -271,13 +278,6 @@ package enum KokoroPhonemizer {
             return match.lang
         }
         return "en-us"
-    }
-
-    private static func findEspeakBinary() -> String? {
-        for path in ["/opt/homebrew/bin/espeak-ng", "/usr/local/bin/espeak-ng", "/usr/bin/espeak-ng"] {
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
-        }
-        return nil
     }
 
     private static func runEspeak(binary: String, lang: String, text: String) -> String? {

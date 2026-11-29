@@ -290,4 +290,41 @@ struct TTSTinyFixtureParityTests {
             #expect(KokoroPhonemizer.resolveEspeakVoice(voice: voice, language: lang) == want)
         }
     }
+
+    @Test("KokoroPhonemizer.requireEspeakBinary throws HTTP 500 inferenceError when espeak-ng is missing (#903)")
+    func kokoroMissingEspeakThrowsInferenceError() throws {
+        let error = #expect(throws: BasaltError.self) {
+            _ = try KokoroPhonemizer.requireEspeakBinary(candidates: ["/nonexistent/espeak-ng-missing"])
+        }
+        let thrown = try #require(error)
+        guard case .inferenceError(let message) = thrown else {
+            Issue.record("expected inferenceError, got \(thrown)")
+            return
+        }
+        #expect(thrown.httpStatus == 500)
+        #expect(message.contains("espeak-ng"))
+        #expect(thrown.errorDescription?.contains("espeak-ng") == true)
+    }
+
+    @Test("ISTFTNetSynthesizer.mlxForwardSTFT produces expected shape, sine peak bin, and matches Kokoro/Vocos callers (#903)")
+    func forwardSTFTSinePeakAndCallerParity() {
+        let nFFT = 32, hopLength = 8, bins = nFFT / 2 + 1, sampleCount = 96
+        let expectedFrames = (sampleCount + 2 * (nFFT / 2) - nFFT) / hopLength + 1
+        let wave = MLXArray((0 ..< sampleCount).map { i in sin(2.0 * Float.pi * 4.0 * Float(i) / Float(nFFT)) })
+        let spec = ISTFTNetSynthesizer.mlxForwardSTFT(wave, nFFT: nFFT, hopLength: hopLength)
+        let mag = sqrt(spec.realPart().square() + spec.imaginaryPart().square() + Float(1e-9))
+        eval(spec, mag)
+        #expect(spec.shape == [expectedFrames, bins])
+        let midFrame = mag[expectedFrames / 2].asArray(Float.self)
+        let peakBin = midFrame.enumerated().max(by: { $0.element < $1.element })?.offset
+        #expect(peakBin == 4)
+        let kokoroSpec = KokoroISTFTGenerator.forwardSTFT(wave.expandedDimensions(axis: 0), nFFT: nFFT, hopLength: hopLength)
+        #expect(kokoroSpec.shape == [1, expectedFrames, bins * 2])
+        #expect(abs(mag - kokoroSpec[0, 0..., ..<bins]).max().item(Float.self) < 1e-5)
+        let vocos = VocosModel(nMels: bins, dim: 16, intermediateDim: 32, numLayers: 1, nFFT: nFFT, hopLength: hopLength)
+        vocos.update(parameters: ModuleParameters.unflattened([("mel_fb", MLXArray.eye(bins, dtype: .float32))]))
+        let logMel = vocos.logMelSpectrogram(audio: wave)
+        #expect(logMel.shape == [expectedFrames, bins])
+        #expect(abs(logMel - log(maximum(mag, MLXArray(Float(1e-5))))).max().item(Float.self) < 1e-5)
+    }
 }
