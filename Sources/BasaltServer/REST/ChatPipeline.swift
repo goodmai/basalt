@@ -209,6 +209,7 @@ struct ChatPipeline: Sendable {
         built.xtcProbability = input.sampling.antiRepetition.xtcProbability
         try applyLogprobs(input.sampling.antiRepetition, to: &built)
         Self.applyThinkingPolicy(input: input, decision: decision, to: &built)
+        if (built.maxTokens ?? 0) > GenerationRequest.maximumTokens { built = built.withMaxTokens(GenerationRequest.maximumTokens) }
         if input.reservesThinking { built = built.reservingThinking() }
         let request = built.withSpeculativeLookup(input.sampling.speculativeLookup)
             .withGrammarJumpForward(input.sampling.grammarJumpForward)
@@ -220,7 +221,7 @@ struct ChatPipeline: Sendable {
         }
         let restModel = input.model.map(ModelsController.restModel(from:))
         if restModel == .path { throw rejection(.badRequest, ModelsController.pathRejected) }
-        return Prepared(request: request, requestedModel: restModel?.repoId)
+        return Prepared(request: request, requestedModel: service.isService ? nil : restModel?.repoId)
     }
 }
 
@@ -238,11 +239,8 @@ extension ChatPipeline {
     }
 
     func admitStream(_ request: GenerationRequest) async throws {
-        if let refusal = await orchestrator.admissionRefusal(for: request) {
-            var refused = rejection(HTTPResponse.Status(code: refusal.httpStatus, reasonPhrase: ""), ModelsController.publicMessage(for: refusal))
-            if case .memoryPressure(let seconds) = refusal { refused.response.headers[.retryAfter] = String(seconds) }
-            throw refused
-        }
+        guard let refusal = await orchestrator.admissionRefusal(for: request) else { return }
+        throw Rejection(response: ProviderErrorResponse.response(for: refusal, path: endpoint), message: ModelsController.publicMessage(for: refusal))
     }
 
     func harnessDecision(for chat: [ChatMessageInput], headers: HTTPFields) -> HarnessRouteDecision {
