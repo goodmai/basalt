@@ -99,7 +99,7 @@ struct ResidentExpertRoutingFollowUpTests {
         let q1 = QuantizedSwitchLinear(raw, groupSize: 64, bits: 4, mode: .affine)
         let host = TappedHostModel(switchLinear: q1)
         ResidentExpertRoutingTap.installIfNeeded(in: host)
-        let tapped = try #require(host.layers.first?.gateProj as? TappedSwitchLinear)
+        let tapped = try #require(host.layers.first?.gateProj as? TappedQuantizedSwitchLinear)
 
         let x = withRandomState(MLXRandom.RandomState(seed: 9052)) {
             MLXRandom.normal([1, 1, 1, 64], scale: 0.5).asType(.bfloat16)
