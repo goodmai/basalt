@@ -23,7 +23,7 @@ extension WeightConverter {
         guard let group = requestedGroupSize, packed == nil, !sourceQuantized, Self.isLinearLike(key, tensor),
               tensor.dim(-1) >= 32, !tensor.dim(-1).isMultiple(of: group) else { return }
         if let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized) {
-            summary.groupFallbacks[String(key.dropLast(".weight".count))] = target
+            summary.groupFallbacks[Self.layerBase(key)] = target
         } else {
             summary.groupMisfits[key] = GroupMisfit(inputs: tensor.dim(-1), bytes: tensor.nbytes)
         }

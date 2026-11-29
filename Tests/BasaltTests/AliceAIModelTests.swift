@@ -442,3 +442,87 @@ struct AliceAIProfileTests {
         #expect(!emittedText.contains("user:"))
     }
 }
+
+@Suite("AliceAI-Foundation-80B-A3B (alice_ai) P2: bare HF BF16 conversion (Q4 + mixed Q2) and streamed-expert parity (#982)", .serialized)
+struct AliceAIStreamingAndConversionTests {
+    static func writeBareHFDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("alice-ai-hf-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(TinyModel.Family.aliceAIConfig.utf8).write(to: dir.appendingPathComponent("config.json"))
+        let model = try TinyModel.make(.aliceAI)
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        var hfWeights: [String: MLXArray] = [:]
+        for (key, value) in flat {
+            if key.hasSuffix(".mlp.experts.gate_up_proj.weight") || key.hasSuffix(".mlp.experts.down_proj.weight") {
+                hfWeights[String(key.dropLast(".weight".count))] = value
+            } else {
+                hfWeights[key] = value
+            }
+        }
+        try save(arrays: hfWeights, url: dir.appendingPathComponent("model.safetensors"))
+        return dir
+    }
+
+    @Test("ModelFitAnalyzer recognizes both bare HF and quantized stacked experts while keeping shared experts and router resident")
+    func expertKeysAndStackedSummary() throws {
+        #expect(ModelFitAnalyzer.isStackedExpertKey("model.layers.0.mlp.experts.gate_up_proj"))
+        #expect(ModelFitAnalyzer.isStackedExpertKey("model.layers.0.mlp.experts.down_proj"))
+        #expect(ModelFitAnalyzer.isStackedExpertKey("model.layers.0.mlp.experts.gate_up_proj.weight"))
+        #expect(ModelFitAnalyzer.isStackedExpertKey("model.layers.0.mlp.experts.down_proj.scales"))
+        #expect(!ModelFitAnalyzer.isStackedExpertKey("model.layers.0.mlp.shared_expert.gate_proj.weight"))
+        #expect(!ModelFitAnalyzer.isStackedExpertKey("model.layers.0.mlp.gate.weight"))
+
+        let dir = try Self.writeBareHFDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(ExpertStreamingLoader.canStream(dir))
+        let summary = try #require(ModelFitAnalyzer.stackedExperts(in: dir))
+        #expect(summary.expertBytes > .zero && summary.residentWeights > .zero)
+    }
+
+    @Test("WeightConverter quantizes bare HF alice_ai 3D experts to Q4 and mixed Q2, and streamed experts match resident bitwise")
+    func convertAndStreamBareHFAndQ4() async throws {
+        await MLXInferenceEngine.registerAliceAIAliases()
+        let hfDir = try Self.writeBareHFDirectory()
+        let q4Dir = FileManager.default.temporaryDirectory.appendingPathComponent("alice-ai-q4-\(UUID().uuidString)")
+        let q2Dir = FileManager.default.temporaryDirectory.appendingPathComponent("alice-ai-q2-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: hfDir)
+            try? FileManager.default.removeItem(at: q4Dir)
+            try? FileManager.default.removeItem(at: q2Dir)
+        }
+
+        _ = try WeightConverter(precision: .affine(bits: 4, groupSize: 32)).run(source: hfDir, output: q4Dir)
+        let q4Arrays = try loadArrays(url: q4Dir.appendingPathComponent("model.safetensors"))
+        #expect(q4Arrays["model.layers.0.mlp.experts.gate_up_proj.weight"] != nil)
+        #expect(q4Arrays["model.layers.0.mlp.experts.gate_up_proj.scales"] != nil)
+        #expect(q4Arrays["model.layers.0.mlp.experts.down_proj.scales"] != nil)
+        #expect(q4Arrays["model.layers.0.mlp.experts.gate_up_proj"] == nil)
+        #expect(ExpertStreamingLoader.canStream(q4Dir))
+
+        let mixed = MixedBits(low: 2, high: 4, groupSize: 32, budgetBytes: 400_000)
+        _ = try WeightConverter(precision: .mixed(mixed)).run(source: hfDir, output: q2Dir)
+        let q2Arrays = try loadArrays(url: q2Dir.appendingPathComponent("model.safetensors"))
+        #expect(q2Arrays["model.layers.0.mlp.experts.gate_up_proj.scales"] != nil)
+        #expect(q2Arrays["model.layers.0.mlp.experts.down_proj.scales"] != nil)
+        #expect(ExpertStreamingLoader.canStream(q2Dir))
+
+        for (directory, expectQuantized) in [(hfDir, false), (q4Dir, true)] {
+            let resident = try await ExpertStreamingParityTests.outputs(
+                try await loadModelContainer(from: directory, using: ByteTokenizerLoader())
+            )
+            let full = try await ExpertStreamingParityTests.streamed(directory, cache: ByteCount(1 << 30))
+            let total = try #require(await full.perform { ExpertStreamingLoader.store(in: $0.model)?.expertBytes })
+            let quantizedFlags = await full.perform { ExpertStreamingLoader.store(in: $0.model)?.layouts.map { $0.quantization != nil } }
+            #expect(quantizedFlags == Array(repeating: expectQuantized, count: 8))
+            for cache in [ByteCount(1 << 30), total / 2, ByteCount(1)] {
+                let container = cache == ByteCount(1 << 30) ? full : try await ExpertStreamingParityTests.streamed(directory, cache: cache)
+                let streamed = try await ExpertStreamingParityTests.outputs(container)
+                #expect(streamed.tokens == resident.tokens)
+                #expect(streamed.logits == resident.logits)
+                let stats = try #require(await container.perform { ExpertStreamingLoader.store(in: $0.model)?.stats })
+                #expect(stats.misses > 0)
+                #expect(cache != ByteCount(1) || stats.hits == 0)
+            }
+        }
+    }
+}

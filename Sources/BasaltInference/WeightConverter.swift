@@ -210,8 +210,18 @@ extension WeightConverter {
             return BaseConfiguration.Quantization(groupSize: group, bits: bits)
         case .mixed(let mixed):
             guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: mixed.groupSize) else { return nil }
-            return BaseConfiguration.Quantization(groupSize: group, bits: mixed.bits(layer: String(key.dropLast(".weight".count))))
+            return BaseConfiguration.Quantization(groupSize: group, bits: mixed.bits(layer: Self.layerBase(key)))
         }
+    }
+
+    static func layerBase(_ key: String) -> String {
+        key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
+    }
+
+    static func isBareStackedExpert(_ path: [Substring]) -> Bool {
+        path.count >= 2
+            && path[path.count - 2] == "experts"
+            && (path.last == "gate_up_proj" || path.last == "down_proj")
     }
 
     static func quantizable(_ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, groupSize: Int) -> Bool {
@@ -239,8 +249,10 @@ extension WeightConverter {
 
     static func isLinearPath(_ key: String) -> Bool {
         let path = key.split(separator: ".")
-        guard path.last == "weight" else { return false }
-        return !path.dropLast().contains { part in
+        let bareExpert = isBareStackedExpert(path)
+        guard path.last == "weight" || bareExpert else { return false }
+        let parents = bareExpert ? path[...] : path.dropLast()
+        return !parents.contains { part in
             part == "gate" || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
         }
     }

@@ -93,7 +93,7 @@ extension WeightConverter {
                 }
                 let weight = Self.dense(tensor, packed)
                 candidates.append(BitPlan.Candidate(
-                    layer: String(key.dropLast(".weight".count)), elements: weight.size, scaleBytes: weight.dtype.size,
+                    layer: Self.layerBase(key), elements: weight.size, scaleBytes: weight.dtype.size,
                     score: Self.isPerExpert(key) ? nil : Self.noiseVariance(weight)))
             }
             Memory.clearCache()
