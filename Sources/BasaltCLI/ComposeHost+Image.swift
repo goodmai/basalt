@@ -206,7 +206,7 @@ extension ComposeHost {
         return aux
     }
 
-    private static func makePromptUpsampler(
+    static func makePromptUpsampler(
         using target: any AnswerTarget,
         flux3SceneCaption: Bool
     ) -> @Sendable (String) async throws -> String {
@@ -216,18 +216,18 @@ extension ComposeHost {
                     You are the prompt upsampler of a FLUX.3 text-to-image model. Expand the user's request into ONE detailed, self-contained scene caption: open with the medium convention (e.g. Full-color outdoor photograph, Studio photograph, Digital illustration), preserve every explicit subject, count, text and spatial cue, specify concrete lighting, materials and composition, and output ONLY the caption with no quotes or markdown:
                     \(rawPrompt)
                     """
-                let reply = try await target.answer(GenerationRequest(prompt: prompt, maxTokens: 240, temperature: 0.35))
+                let reply = try await target.answer(GenerationRequest(prompt: prompt, maxTokens: 240, temperature: 0.35).reservingThinking())
                 return reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
         return { rawPrompt in
             let prompt = "Expand this image prompt into 1-2 vivid visual sentences describing lighting, composition and texture. Reply ONLY with the expanded prompt:\n\(rawPrompt)"
-            let reply = try await target.answer(GenerationRequest(prompt: prompt, maxTokens: 160, temperature: 0.4))
+            let reply = try await target.answer(GenerationRequest(prompt: prompt, maxTokens: 160, temperature: 0.4).reservingThinking())
             return reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
-    private static func makeCandidateJudge(
+    static func makeCandidateJudge(
         using target: any AnswerTarget
     ) -> @Sendable (String, [ImageCompletedArtifact]) async throws -> Int {
         { prompt, candidates in
@@ -240,7 +240,7 @@ extension ComposeHost {
                 maxTokens: 16,
                 temperature: 0.0,
                 messages: images.isEmpty ? nil : [ChatMessageInput(role: .user, text: instruction, images: images)]
-            )
+            ).reservingThinking()
             let reply = try await target.answer(request)
             return parseJudgeIndex(reply.text, count: candidates.count)
         }
