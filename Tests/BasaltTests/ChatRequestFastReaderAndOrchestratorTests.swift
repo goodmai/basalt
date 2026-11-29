@@ -96,6 +96,33 @@ struct ChatRequestFastReaderParityTests {
         try Self.assertParity(nulls)
     }
 
+    @Test("chat_template_kwargs.enable_thinking switches thinking like top-level enable_thinking, the top-level value wins, and both readers agree")
+    func templateKwargsThinkingSwitch() throws {
+        let nested = #"{"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"enable_thinking": false, "other": 1}}"#
+        let both = #"{"messages": [{"role": "user", "content": "Hi"}], "enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}}"#
+        let none = #"{"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {}}"#
+        try Self.assertParity(nested)
+        try Self.assertParity(both)
+        try Self.assertParity(none)
+        #expect(try ChatRequestFastReader.read(Data(nested.utf8)).dto.thinkingSwitch == false)
+        #expect(try ChatRequestFastReader.read(Data(both.utf8)).dto.thinkingSwitch == true)
+        #expect(try ChatRequestFastReader.read(Data(none.utf8)).dto.thinkingSwitch == nil)
+        #expect(throws: (any Error).self) {
+            _ = try ChatRequestFastReader.read(Data(#"{"messages": [], "chat_template_kwargs": true}"#.utf8))
+        }
+    }
+
+    @Test("The session id comes from X-Basalt-Session, then X-Session-Id, then OpenCode's X-Opencode-Session-Id")
+    func sessionHeaders() {
+        var headers = HTTPFields()
+        headers[HTTPField.Name("x-opencode-session-id")!] = "oc-1"
+        #expect(GenerationRequest.sessionId(in: headers) == "oc-1")
+        headers[HTTPField.Name("x-session-id")!] = "s-1"
+        #expect(GenerationRequest.sessionId(in: headers) == "s-1")
+        headers[HTTPField.Name("x-basalt-session")!] = "b-1"
+        #expect(GenerationRequest.sessionId(in: headers) == "b-1")
+    }
+
     @Test("Multi-turn messages, tool calls, reasoning items and multimodal image_url variants match JSONDecoder")
     func messagesAndMultimodalParity() throws {
         let transcript = #"""

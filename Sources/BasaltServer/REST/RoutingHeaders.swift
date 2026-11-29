@@ -6,11 +6,12 @@ import BasaltCore
 extension GenerationRequest {
     static var sessionHeader: HTTPField.Name { HTTPField.Name("x-session-id")! }
     static var basaltSessionHeader: HTTPField.Name { HTTPField.Name("x-basalt-session")! }
+    static var opencodeSessionHeader: HTTPField.Name { HTTPField.Name("x-opencode-session-id")! }
     static var adapterHeader: HTTPField.Name { HTTPField.Name("x-basalt-adapter")! }
     static var anthropicVersionHeader: HTTPField.Name { HTTPField.Name("anthropic-version")! }
 
     static func sessionId(in headers: HTTPFields) -> String? {
-        (headers[basaltSessionHeader] ?? headers[sessionHeader]).flatMap { $0.isEmpty ? nil : String($0.prefix(128)) }
+        (headers[basaltSessionHeader] ?? headers[sessionHeader] ?? headers[opencodeSessionHeader]).flatMap { $0.isEmpty ? nil : String($0.prefix(128)) }
     }
 
     func routed(by headers: HTTPFields) -> GenerationRequest {
