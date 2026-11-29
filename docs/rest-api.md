@@ -66,7 +66,11 @@ curl -s http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-Supports streaming SSE, system prompts, and multi-turn conversation. Sending a HuggingFace model ID in the `"model"` field triggers a hot-swap automatically.
+Supports streaming SSE, system prompts, and multi-turn conversation.
+
+**The `"model"` field.** While a chat model is loaded, every request is served by it whatever `"model"` names (the mismatch is logged at debug level); switch models explicitly with `POST /v1/models/load`. Only when no chat model is loaded (the startup load is still running, or a reload failed) does a Hugging Face repo id in `"model"` load that model, and an id that is not in the cache is 404. A side request (a title or summary prompt, or `x-service-request: true`) never loads a model, so a client such as OpenCode that names a small model for titles cannot evict the main one; `basalt serve --pin-model` extends that to every request. The same holds for `/v1/responses` and `/v1/messages`.
+
+**`max_tokens` past the context.** `max_tokens` is clamped, not refused: to 131 072, to `--max-tokens`, and to the room the KV cache has left after the prompt (the clamp is logged as a warning). Only a prompt that leaves no room at all is refused: 413 on the OpenAI endpoints, and on `/v1/messages` a 400 `invalid_request_error` with Anthropic's wording, `prompt is too long: N tokens > M maximum`, where N is the prompt plus one generated token and M the tokens that fit.
 
 A reasoning model's thinking comes back as `message.reasoning` (stream: `delta.reasoning`), the OpenRouter / Ollama name, and the same text again as `reasoning_content`, the name vLLM, DeepSeek, llama.cpp and LM Studio clients read. Assistant turns sent back with either field are accepted; the reasoning itself is not put back into the prompt.
 

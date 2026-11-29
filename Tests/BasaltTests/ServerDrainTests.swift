@@ -82,7 +82,7 @@ struct ServerDrainTests {
         await orchestrator.gate.release(holder)
     }
 
-    @Test("A streaming prompt that cannot fit in memory is 413 before the SSE starts; a normal one still streams")
+    @Test("A streaming prompt that cannot fit in memory is 413 (400 prompt is too long on /v1/messages) before the SSE starts; a normal one still streams")
     func streamTooLargeBeforeSSE() async throws {
         let engine = MockInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
@@ -102,7 +102,7 @@ struct ServerDrainTests {
                     uri: endpoint.uri, method: .post, headers: [.contentType: "application/json"],
                     body: ByteBuffer(string: endpoint.body)
                 ) { res in
-                    #expect(res.status == .contentTooLarge, "\(endpoint.uri)")
+                    #expect(res.status == (endpoint.uri == "/v1/messages" ? .badRequest : .contentTooLarge), "\(endpoint.uri)")
                 }
             }
         }

@@ -26,6 +26,9 @@ package enum ProviderErrorResponse: Sendable {
         overrideMessage: String? = nil,
         retryAfter: String? = nil
     ) -> Response {
+        if shape == .anthropic, let tooLong = anthropicPromptTooLong(error) {
+            return response(status: .badRequest, message: overrideMessage ?? tooLong, error: error, shape: shape, retryAfter: retryAfter)
+        }
         let statusCode: Int
         if let basalt = error as? BasaltError {
             statusCode = basalt.httpStatus
@@ -110,6 +113,11 @@ package enum ProviderErrorResponse: Sendable {
     ) -> Response {
         let shape = ProviderErrorShape.forPath(path)
         return response(status: status, message: message, error: error, shape: shape, retryAfter: retryAfter)
+    }
+
+    package static func anthropicPromptTooLong(_ error: any Error) -> String? {
+        guard case .contextLengthExceeded(let maximum, let requested)? = error as? BasaltError else { return nil }
+        return "prompt is too long: \(requested) tokens > \(maximum) maximum"
     }
 
     private static func resolveRetryAfter(

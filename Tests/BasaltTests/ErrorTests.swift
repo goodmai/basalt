@@ -135,17 +135,18 @@ struct ProviderErrorResponseTests {
         (.inferenceError("msg"), 500, "server_error", "api_error", nil),
     ]
 
-    @Test("Every BasaltError case maps to its status, Retry-After and OpenAI and Anthropic error types", arguments: everyCase)
+    @Test("Every BasaltError case maps to its status, Retry-After and OpenAI and Anthropic error types; Anthropic's prompt too long is 400 with its own wording", arguments: everyCase)
     func everyCaseOnBothProviders(error: BasaltError, status: Int, openAIType: String, anthropicType: String, retryAfter: String?) async throws {
         for (shape, expectedType) in [(ProviderErrorShape.openAI, openAIType), (.anthropic, anthropicType)] {
+            let tooLong = shape == .anthropic ? ProviderErrorResponse.anthropicPromptTooLong(error) : nil
             let res = ProviderErrorResponse.response(for: error, shape: shape)
-            #expect(res.status.code == status)
+            #expect(res.status.code == (tooLong == nil ? status : 400))
             #expect(res.headers[.retryAfter] == retryAfter)
             let obj = try #require(try JSONSerialization.jsonObject(with: try await extractData(res)) as? [String: Any])
             #expect(obj["type"] as? String == "error")
             let errorObj = try #require(obj["error"] as? [String: Any])
             #expect(errorObj["type"] as? String == expectedType)
-            #expect(errorObj["message"] as? String == ModelsController.publicMessage(for: error))
+            #expect(errorObj["message"] as? String == tooLong ?? ModelsController.publicMessage(for: error))
         }
     }
 
