@@ -1,18 +1,22 @@
+import BasaltCore
 import MLX
 import MLXLMCommon
 
 struct ThinkingReopenGuard: LogitProcessor {
     let opener: Int
     let closer: Int
-    private var closed = MLXArray(false)
+    let initiallyClosed: Bool
+    private var closed: MLXArray
 
-    init(opener: Int, closer: Int) {
+    init(opener: Int, closer: Int, initiallyClosed: Bool = false) {
         self.opener = opener
         self.closer = closer
+        self.initiallyClosed = initiallyClosed
+        self.closed = MLXArray(initiallyClosed)
     }
 
     mutating func prompt(_ prompt: MLXArray) {
-        closed = MLXArray(false)
+        closed = MLXArray(initiallyClosed)
     }
 
     func process(logits: MLXArray) -> MLXArray {
@@ -28,11 +32,46 @@ struct ThinkingReopenGuard: LogitProcessor {
 }
 
 extension GenerationComponents {
-    func closingThinkingForTheTurn(_ reasoning: ReasoningConfig, tokenizer: any MLXLMCommon.Tokenizer) -> GenerationComponents {
+    func closingThinkingForTheTurn(
+        _ reasoning: ReasoningConfig,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        initiallyClosed: Bool = false
+    ) -> GenerationComponents {
         let opener = tokenizer.encode(text: reasoning.startDelimiter, addSpecialTokens: false)
         let closer = tokenizer.encode(text: reasoning.endDelimiter, addSpecialTokens: false)
         guard opener.count == 1, closer.count == 1 else { return self }
         let ids = (opener: opener[0], closer: closer[0])
-        return appendingBasaltProcessor { ThinkingReopenGuard(opener: ids.opener, closer: ids.closer) as any LogitProcessor }
+        return appendingBasaltProcessor {
+            ThinkingReopenGuard(opener: ids.opener, closer: ids.closer, initiallyClosed: initiallyClosed) as any LogitProcessor
+        }
+    }
+}
+
+extension MLXInferenceEngine {
+    static func suppressesUnpromptedThinking(policy: ReasoningPolicy, profile: any ModelProfile) -> Bool {
+        guard policy == .disabled || policy == .effort("none") else { return false }
+        return reasoningProtocol(for: profile)?.promptStrategy == ReasoningPromptStrategy.none
+    }
+
+    func budgeted(
+        _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy,
+        params: GenerateParameters, container: ModelContainer
+    ) async throws -> (components: GenerationComponents, closesThinking: Bool) {
+        let profile = profile
+        if Self.suppressesUnpromptedThinking(policy: policy, profile: profile) {
+            let blocked = await container.perform { context -> GenerationComponents in
+                guard let reasoning = context.configuration.reasoningConfig ?? Self.reasoningProtocol(for: profile) else {
+                    return components
+                }
+                return components.closingThinkingForTheTurn(reasoning, tokenizer: context.tokenizer, initiallyClosed: true)
+            }
+            return (blocked, true)
+        }
+        let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
+        guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return (components, false) }
+        return try await container.perform { context in
+            try Self.applyingReasoningControls(
+                request, loopThreshold: threshold, to: components, parameters: params, context: context, profile: profile)
+        }
     }
 }

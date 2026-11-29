@@ -304,3 +304,26 @@ struct ThinkingBudgetFamilyTransitionsTests {
             tokenizer: InklingThinkTokenizer())
     }
 }
+
+extension ThinkingBudgetFamilyTransitionsTests {
+    @Test("Inkling 2 with reasoning_effort=none or enable_thinking=false suppresses <|content_thinking|> from token 0 (#922)")
+    func inklingReasoningEffortNoneSuppressesThinking() async throws {
+        let engine = try await Self.engine(
+            id: "tiny-inkling2-none", family: .inkling2Loop,
+            reasoning: nil, profile: InklingProfile(), tokenizer: InklingThinkTokenizer())
+        let free = try await engine.generate(request: ThinkingModel.request(budget: nil, maxTokens: 16))
+        #expect((free.reasoningTokens ?? 0) > 0)
+
+        var effortNone = ThinkingModel.request(budget: nil, maxTokens: 16)
+        effortNone.reasoningEffort = "none"
+        let noneResult = try await engine.generate(request: effortNone)
+        #expect((noneResult.reasoningTokens ?? 0) == 0)
+        #expect(noneResult.reasoningText == nil)
+
+        var disabled = ThinkingModel.request(budget: nil, maxTokens: 16)
+        disabled.enableThinking = false
+        let disabledResult = try await engine.generate(request: disabled)
+        #expect((disabledResult.reasoningTokens ?? 0) == 0)
+        #expect(disabledResult.reasoningText == nil)
+    }
+}
