@@ -161,7 +161,7 @@ extension MTPSidecar {
         directory: URL, assistants: [URL], strict: Bool, target: any LanguageModel, draftHead: Bool
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         guard Gemma4AssistantDrafter.drafts(for: target) else {
-            return try load(directory: directory, target: target, draftHead: draftHead).map { (drafter: $0, source: file(in: directory) ?? directory) }
+            return try loadWithSource(directory: directory, target: target, draftHead: draftHead)
         }
         return try Gemma4AssistantDrafter.load(from: assistants, strict: strict, target: target)
     }

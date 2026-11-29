@@ -40,7 +40,7 @@ extension MLXInferenceEngine {
                     directory: directory, assistants: assistants, strict: named != nil, target: context.model, draftHead: draftHead) else {
                     logger.warn(Gemma4AssistantDrafter.drafts(for: context.model)
                         ? Gemma4AssistantDrafter.refusal(named: named, targetPath: modelPath, target: context.model)
-                        : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Nemotron Lightning or Inkling 2 target plus mtp.safetensors); decoding stays plain")
+                        : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")
                     return nil
                 }
                 logger.info("MTP head loaded from \(found.source.path); requests without constraints, lookup or --kv-bits and prompts up to \(Self.mtpPromptLimit) tokens draft with it")
