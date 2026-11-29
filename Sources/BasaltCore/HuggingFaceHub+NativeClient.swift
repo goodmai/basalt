@@ -91,14 +91,20 @@ extension HuggingFaceHub {
     }
 
     static func mapNativeError(_ error: any Error, repoId: String) -> any Error {
-        if error is HFError { return error }
+        if error is HFError || error is CancellationError { return error }
         if let http = error as? HuggingFace::HTTPClientError {
-            if let code = http.statusCode, let mapped = HubResponse.apiFailure(status: code, resource: repoId) {
-                return mapped
+            if let code = http.statusCode, code == 401 || code == 403 {
+                return HFError.unauthorized(repoId: repoId, statusCode: code)
             }
             return HFError.downloadFailed("\(repoId): \(http.description)")
         }
         return error
+    }
+
+    package static func shouldFallbackFromNativeDownload(_ error: any Error) -> Bool {
+        if error is CancellationError || (error as? URLError)?.code == .cancelled { return false }
+        if let hfError = error as? HFError { return hfError.isRetryable }
+        return true
     }
 
     package func searchCatalog(
