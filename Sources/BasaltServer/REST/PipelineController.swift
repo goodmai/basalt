@@ -27,6 +27,7 @@ struct PipelineController: Sendable {
         let questions: [String: SystemOneQuestion]?
         let task: String?
         let pages: String?
+        let seed: UInt64?
     }
 
     static func request(from data: Data, imageDirectories: [URL], defaultQuestions: [String: SystemOneQuestion] = [:]) throws(BasaltError) -> PipelineRequest {
@@ -51,7 +52,7 @@ struct PipelineController: Sendable {
                 throw .invalidRequestStructure(details: "pipeline: each attachment needs exactly one of data (base64) and path (MCP, inside a serve --image-dir directory)")
             }
         }
-        return try PipelineRequest(attachments: attachments, text: body.text, questions: body.questions ?? defaultQuestions, task: body.task, pages: body.pages)
+        return try PipelineRequest(attachments: attachments, text: body.text, questions: body.questions ?? defaultQuestions, task: body.task, pages: body.pages, seed: body.seed)
     }
 
     @Sendable

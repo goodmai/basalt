@@ -91,6 +91,7 @@ struct ChatRequestFastReader {
         let enableThinking = try cursor.bool("enable_thinking")
         let imageTokenBudget = try cursor.int("image_token_budget")
         let templateKwargs = try decodeTemplateKwargs(cursor.nonNull("chat_template_kwargs"))
+        let seed = try cursor.uint64("seed")
         return OpenAIController.ChatCompletionRequest(
             model: model, messages: messages, maxTokens: maxTokens, temperature: temperature,
             topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, stream: stream,
@@ -98,7 +99,7 @@ struct ChatRequestFastReader {
             repetitionPenalty: repetitionPenalty, thinkingBudget: thinkingBudget,
             speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
             streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget,
-            chatTemplateKwargs: templateKwargs)
+            chatTemplateKwargs: templateKwargs, seed: seed)
     }
 
     private static func decodeAntiRepetition(
@@ -168,6 +169,21 @@ private struct ObjectCursor {
                 throw ChatRequestFastReader.DecodeError(message: "integer overflow for '\(key)'")
             }
             return Int(s)
+        }
+        throw ChatRequestFastReader.DecodeError(message: "expected integer for '\(key)'")
+    }
+
+    mutating func uint64(_ key: StaticString) throws(ChatRequestFastReader.DecodeError) -> UInt64? {
+        guard let val = nonNull(key) else { return nil }
+        if yyjson_is_uint(val) {
+            return yyjson_get_uint(val)
+        }
+        if yyjson_is_sint(val) {
+            let s = yyjson_get_sint(val)
+            guard s >= 0 else {
+                throw ChatRequestFastReader.DecodeError(message: "expected non-negative integer for '\(key)'")
+            }
+            return UInt64(s)
         }
         throw ChatRequestFastReader.DecodeError(message: "expected integer for '\(key)'")
     }

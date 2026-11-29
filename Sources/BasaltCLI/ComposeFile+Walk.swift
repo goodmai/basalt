@@ -134,7 +134,8 @@ extension ComposeFile.Walk {
             var route = AnswerRoute(
                 model: text(field["model"], "\(path).model") ?? "",
                 adapter: text(field["adapter"], "\(path).adapter"),
-                fallback: text(field["fallback"], "\(path).fallback")
+                fallback: text(field["fallback"], "\(path).fallback"),
+                rule: path
             )
             if let when = field["when"] { route.when = self.when(when, path: "\(path).when") }
             return route

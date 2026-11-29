@@ -374,7 +374,8 @@ extension RESTServer {
         "/v1/pipeline":            { "post": { "summary": "Perceive (OCR of pdf/image attachments with serve --pipeline-ocr-model or Apple Vision, transcription of audio with serve --pipeline-audio-model, the chat model's audio encoder or SpeechAnalyzer (with --experimental-speech-analyzer)) → decide (System One on typed questions) → answer (the chat model, only for abstained questions and a task); returns perceived text, answers, the System 2 reply and a route receipt (swap_ms when serve --pipeline-memory loads models per stage; --pipeline-preset fills the models)" } },
         "/v1/pipelines/{name}":    { "post": { "summary": "The same request as /v1/pipeline, for a named pipeline of the compose file served with basalt compose up" } },
         "/v1/compose":             { "get":  { "summary": "Status of the compose system: pipelines, and per model whether it is loaded, the last use and idle unload of an on-demand model, and cloud spend today (basalt compose ps)" } },
-        "/v1/compose/apply":       { "post": { "summary": "Apply a changed compose file to the running system ({\"yaml\": ...}): loads added models, reloads changed ones, unloads removed ones and swaps the pipelines; refuses changes that need a restart (basalt compose up on a running system)" } }
+        "/v1/compose/apply":       { "post": { "summary": "Apply a changed compose file to the running system ({\"yaml\": ...}): loads added models, reloads changed ones, unloads removed ones and swaps the pipelines; refuses changes that need a restart (basalt compose up on a running system)" } },
+        "/v1/compose/plan":        { "post": { "summary": "Dry-run compute plan for a compose YAML ({\"yaml\", \"budget_gb\"?, \"assume_size_gb\"?}): checks local sizes without downloading or loading models" } }
       }
     }
     """

@@ -92,6 +92,12 @@ extension OpenAIController {
         var model: String
         var choices: [Choice]
         var usage: Usage?
+        var basaltReceipt: PipelineReceipt? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case id, object, created, model, choices, usage
+            case basaltReceipt = "basalt_receipt"
+        }
 
         init(
             id: String, object: String = "chat.completion.chunk", created: Int, model: String,
@@ -350,5 +356,42 @@ extension SSEFastWriter {
 
     private static func hexDigit(_ nibble: UInt8) -> UInt8 {
         nibble < 10 ? (UInt8(ascii: "0") &+ nibble) : (UInt8(ascii: "a") &+ nibble &- 10)
+    }
+}
+
+extension SSEFastWriter {
+    func finish(_ finishReason: String, receipt: PipelineReceipt?) -> ByteBuffer {
+        guard let receipt, let encoded = try? JSONEncoder().encode(receipt) else { return finish(finishReason) }
+        var buffer = Self.allocator.buffer(capacity: prefix.count + finishReason.utf8.count + encoded.count + 96)
+        writePrefix(into: &buffer)
+        buffer.writeStaticString("\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"")
+        Self.writeEscaped(finishReason, into: &buffer)
+        buffer.writeStaticString("\"}],\"basalt_receipt\":")
+        buffer.writeBytes(encoded)
+        buffer.writeStaticString("}\n\n")
+        return buffer
+    }
+
+    func usage(_ result: GenerationResponse, receipt: PipelineReceipt?) -> ByteBuffer {
+        guard let receipt, let encoded = try? JSONEncoder().encode(receipt) else { return usage(result) }
+        let chunkUsage = ChatCompletionChunk.Usage(result)
+        var buffer = Self.allocator.buffer(capacity: prefix.count + encoded.count + 256)
+        writePrefix(into: &buffer)
+        buffer.writeStaticString("\"choices\":[],\"usage\":")
+        Self.writeUsageObject(chunkUsage, into: &buffer)
+        buffer.writeStaticString(",\"basalt_receipt\":")
+        buffer.writeBytes(encoded)
+        buffer.writeStaticString("}\n\n")
+        return buffer
+    }
+
+    func receiptFrame(_ receipt: PipelineReceipt) -> ByteBuffer {
+        let encoded = (try? JSONEncoder().encode(receipt)) ?? Data("{}".utf8)
+        var buffer = Self.allocator.buffer(capacity: prefix.count + encoded.count + 64)
+        writePrefix(into: &buffer)
+        buffer.writeStaticString("\"choices\":[],\"basalt_receipt\":")
+        buffer.writeBytes(encoded)
+        buffer.writeStaticString("}\n\n")
+        return buffer
     }
 }

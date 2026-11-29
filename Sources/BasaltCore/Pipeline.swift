@@ -46,6 +46,7 @@ public struct PipelineRequest: Sendable {
     public let questions: [String: SystemOneQuestion]
     public let task: String?
     public let pages: String?
+    public var seed: UInt64?
 
     static func audioSeconds(_ attachments: [PipelineAttachment]) -> Double {
         attachments.reduce(0) { total, attachment in
@@ -55,7 +56,7 @@ public struct PipelineRequest: Sendable {
     }
 
     public init(
-        attachments: [PipelineAttachment], text: String?, questions: [String: SystemOneQuestion]?, task: String?, pages: String?
+        attachments: [PipelineAttachment], text: String?, questions: [String: SystemOneQuestion]?, task: String?, pages: String?, seed: UInt64? = nil
     ) throws(BasaltError) {
         func refuse(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "pipeline: \(reason)") }
         let (text, task, questions) = (Self.nonBlank(text), Self.nonBlank(task), questions ?? [:])
@@ -72,7 +73,7 @@ public struct PipelineRequest: Sendable {
             try SystemOneCore.validate(question, name: name)
         }
         if let pages { _ = try OCRPageSelection(pages) }
-        (self.attachments, self.text, self.questions, self.task, self.pages) = (attachments, text, questions, task, pages)
+        (self.attachments, self.text, self.questions, self.task, self.pages, self.seed) = (attachments, text, questions, task, pages, seed)
     }
 
     static func nonBlank(_ text: String?) -> String? {
@@ -136,6 +137,7 @@ public struct PipelineStageReceipt: Codable, Sendable, Equatable {
     public let escalated: Bool
     public let question: String?
     public var route: Int?
+    public var rule: String?
     public var cost: Double?
     public var skipped: [String]?
 
@@ -147,7 +149,7 @@ public struct PipelineStageReceipt: Codable, Sendable, Equatable {
     public init(_ reply: PipelineCore.System2Reply) {
         (stage, model, ms, tokens) = (.answer, reply.model, reply.ms, reply.tokens)
         (confidence, escalated, question) = (nil, false, reply.call.question)
-        (route, cost, skipped) = (reply.route, reply.cost, reply.skipped.isEmpty ? nil : reply.skipped)
+        (route, rule, cost, skipped) = (reply.route, reply.rule, reply.cost, reply.skipped.isEmpty ? nil : reply.skipped)
     }
 }
 

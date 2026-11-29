@@ -37,10 +37,11 @@ extension OpenAIController {
             }
             if stream { try await pipeline.admitStream(prepared.request) }
             let includeUsage = dto.streamOptions?.includeUsage == true
-            return await pipeline.respond(to: prepared, stream: stream) { chunks in
-                OpenAIChatStream(model: model, includeUsage: includeUsage).response(streaming: chunks)
-            } completed: { result in
-                try JSONEncoder().encode(ChatCompletionResponse(result: result, model: model))
+            let includeReceipt = ChatPipeline.wantsReceipt(in: request.headers)
+            return await pipeline.respond(to: prepared, stream: stream, includeReceipt: includeReceipt) { payload in
+                OpenAIChatStream(model: model, includeUsage: includeUsage, receiptContext: payload.receipt).response(streaming: payload.chunks)
+            } completed: { payload in
+                try JSONEncoder().encode(ChatCompletionResponse(result: payload.response, model: model, basaltReceipt: payload.receipt))
             }
         }
     }
@@ -67,6 +68,7 @@ extension OpenAIController {
         let enableThinking: Bool?
         var imageTokenBudget: Int? = nil
         var chatTemplateKwargs: ChatTemplateKwargs? = nil
+        var seed: UInt64? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -89,7 +91,7 @@ extension OpenAIController {
         }
 
         enum CodingKeys: String, CodingKey {
-            case model, messages, temperature, stream
+            case model, messages, temperature, stream, seed
             case streamOptions = "stream_options"
             case maxTokens = "max_tokens"
             case topP = "top_p"
@@ -111,7 +113,8 @@ extension OpenAIController {
             ChatPipeline.Sampling(
                 temperature: temperature, topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, topK: topK,
                 presencePenalty: presencePenalty, repetitionPenalty: repetitionPenalty,
-                speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward, antiRepetition: antiRepetition)
+                speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
+                antiRepetition: antiRepetition, seed: seed)
         }
     }
 
@@ -122,6 +125,12 @@ extension OpenAIController {
         let model: String
         let choices: [Choice]
         let usage: Usage
+        var basaltReceipt: PipelineReceipt? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case id, object, created, model, choices, usage
+            case basaltReceipt = "basalt_receipt"
+        }
 
         struct ChoiceLogprobs: Codable, Sendable {
             let content: [OutputTokenTelemetry]?
@@ -157,7 +166,7 @@ extension OpenAIController {
 }
 
 extension OpenAIController.ChatCompletionResponse {
-    init(result: GenerationResponse, model: String) {
+    init(result: GenerationResponse, model: String, basaltReceipt: PipelineReceipt? = nil) {
         let calls = result.toolCalls ?? []
         let onlyCalls = !calls.isEmpty && result.generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let message = OpenAIController.ChatMessage(
@@ -174,7 +183,8 @@ extension OpenAIController.ChatCompletionResponse {
                 completionTokens: result.completionTokens,
                 totalTokens: result.promptTokens + result.completionTokens,
                 completionTokensDetails: OpenAIController.ReasoningTokens(
-                    reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)))
+                    reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)),
+            basaltReceipt: basaltReceipt)
     }
 }
 
@@ -183,6 +193,7 @@ struct OpenAIChatStream: EventStreamEncoder {
     let created: Int
     let model: String
     let includeUsage: Bool
+    let receiptContext: ChatPipeline.ReceiptContext?
     let writer: SSEFastWriter
     var toolCallCount = 0
     var final: GenerationResponse?
@@ -190,12 +201,14 @@ struct OpenAIChatStream: EventStreamEncoder {
     init(
         model: String, includeUsage: Bool,
         id: String = "chatcmpl-\(UUID().uuidString)",
-        created: Int = Int(Date().timeIntervalSince1970)
+        created: Int = Int(Date().timeIntervalSince1970),
+        receiptContext: ChatPipeline.ReceiptContext? = nil
     ) {
         self.id = id
         self.created = created
         self.model = model
         self.includeUsage = includeUsage
+        self.receiptContext = receiptContext
         self.writer = SSEFastWriter(id: id, created: created, model: model)
     }
 
@@ -237,14 +250,20 @@ struct OpenAIChatStream: EventStreamEncoder {
             return
         }
         let finishReason = OpenAIController.finishReason(final?.finishReason, calledTools: toolCallCount > 0)
+        let receipt = final.flatMap { receiptContext?.build(for: $0) }
         if let telemetry = final?.tokenTelemetry {
             yield(XrayTokensController.streamingLogprobsFinishFrame(
                 id: id, created: created, model: model, finishReason: finishReason, telemetry: telemetry))
-        } else {
+            if includeUsage, let final {
+                yield(writer.usage(final, receipt: receipt))
+            } else if let receipt {
+                yield(writer.receiptFrame(receipt))
+            }
+        } else if includeUsage, let final {
             yield(writer.finish(finishReason))
-        }
-        if includeUsage, let final {
-            yield(writer.usage(final))
+            yield(writer.usage(final, receipt: receipt))
+        } else {
+            yield(writer.finish(finishReason, receipt: receipt))
         }
         yield(SSEFastWriter.doneFrame())
     }
