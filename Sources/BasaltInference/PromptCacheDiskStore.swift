@@ -29,7 +29,7 @@ enum PromptCacheDiskError: Error, CustomStringConvertible {
 }
 
 public struct PromptCacheDiskStore: Sendable {
-    static let formatVersion = 1
+    static let formatVersion = 2
     static let fileExtension = "safetensors"
     static let temporaryPrefix = ".tmp-"
     static let lockName = ".lock"

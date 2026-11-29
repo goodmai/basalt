@@ -45,7 +45,7 @@ struct DeepseekV3Tests {
         return engine
     }
 
-    @Test("With q_lora_rank null the fixture builds as the fork's DeepseekV3Model: a plain q_proj and no low-rank query pair, a 32-rank KV latent beside 8 RoPE dims, one dense layer then two MoE layers of 8 routed experts and one shared expert, a random router, and a stock KV cache per layer")
+    @Test("With q_lora_rank null the fixture builds as the fork's DeepseekV3Model: a plain q_proj and no low-rank query pair, a 32-rank KV latent beside 8 RoPE dims split per head into embed_q (W_UK) and unembed_out (W_UV), one dense layer then two MoE layers of 8 routed experts and one shared expert, a random router, and a stock KV cache per layer")
     func fixtureLoads() throws {
         let model = try Self.model()
         let shapes = Self.shapes(model)
@@ -54,7 +54,9 @@ struct DeepseekV3Tests {
         #expect(shapes["model.layers.0.self_attn.q_proj.weight"] == [128, 64])
         #expect(shapes["model.layers.0.self_attn.q_a_proj.weight"] == nil)
         #expect(shapes["model.layers.0.self_attn.kv_a_proj_with_mqa.weight"] == [40, 64])
-        #expect(shapes["model.layers.0.self_attn.kv_b_proj.weight"] == [160, 32])
+        #expect(shapes["model.layers.0.self_attn.kv_b_proj.weight"] == nil)
+        #expect(shapes["model.layers.0.self_attn.embed_q.weight"] == [4, 32, 24])
+        #expect(shapes["model.layers.0.self_attn.unembed_out.weight"] == [4, 16, 32])
         #expect(shapes["model.layers.0.self_attn.o_proj.weight"] == [64, 64])
         #expect(shapes["model.layers.0.mlp.gate_proj.weight"] == [128, 64])
         #expect(shapes["model.layers.0.mlp.switch_mlp.gate_proj.weight"] == nil)

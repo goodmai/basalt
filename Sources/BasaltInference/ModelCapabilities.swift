@@ -119,6 +119,11 @@ struct ModelCapabilities: Equatable, Sendable {
 
     static func refuseUnverifiedKVBits(_ precision: KVPrecision?, modelType: String?, path: String) throws(BasaltError) {
         guard precision != nil, of(modelType: modelType)?.allows(.kvQuantization) != true else { return }
+        if let modelType, ["deepseek_v3", "deepseek-v3"].contains(modelType.lowercased()) {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
+        }
         if modelType?.lowercased() == BailingHybridModel.modelType {
             throw .modelConfigurationInvalid(
                 path: path,
@@ -190,7 +195,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (HyperConnectionModel.modelTypes, hyperConnection),
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], bailingHybrid),
-            (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .quest, .grammarJumpForward])),
+            (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3"], attention),
             ([RWKV7Model.modelType, XLSTMModel.modelType], rwkv7),
             (Mamba3Model.supportedModelTypes, mamba3),

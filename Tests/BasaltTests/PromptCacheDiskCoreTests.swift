@@ -36,14 +36,14 @@ struct PromptCacheDiskCoreTests {
         var fingerprint = PromptCacheFingerprint(version: "9.9")
         fingerprint.addWeights("model.safetensors", identity: "blob abc 10")
         fingerprint.addDescription("config.json", contents: Data("{}".utf8))
-        #expect(fingerprint.finalize() == "1ae4fac742b3228a622f45e74a8b86cecb46c21cd53b5e9d66e2f6c4cf04a17c")
+        #expect(fingerprint.finalize() == "599aa1215ef524e6855758d5e0bc1869ed822e6248dd484e17140e6efc141f19")
     }
 
     @Test("The manifest written into a file decodes back from its safetensors header")
     func manifestRoundTrip() throws {
         let written = Manifest.encode(fingerprint: "fp", model: "m", namespace: "ns", tokens: [1, 2, 3], servesAnyPrefix: true)
         #expect(written == [
-            "basalt_format": "1", "basalt_fingerprint": "fp", "basalt_model": "m", "basalt_namespace": "ns",
+            "basalt_format": "2", "basalt_fingerprint": "fp", "basalt_model": "m", "basalt_namespace": "ns",
             "basalt_tokens": "1,2,3", "basalt_serves_any_prefix": "true",
         ])
         let header = Dictionary(uniqueKeysWithValues: written.map { (Manifest.Key.inHeader($0.key), $0.value) })
@@ -57,7 +57,7 @@ struct PromptCacheDiskCoreTests {
     @Test("A header without metadata, with missing fields or under another name is unusable; another format is skipped")
     func manifestValidation() throws {
         let name = Self.entry([1, 2, 3]).name
-        let full = ["1.basalt_format": "1", "1.basalt_fingerprint": "fp", "1.basalt_namespace": "ns", "1.basalt_tokens": "1,2,3"]
+        let full = ["1.basalt_format": "2", "1.basalt_fingerprint": "fp", "1.basalt_namespace": "ns", "1.basalt_tokens": "1,2,3"]
         func problem(_ header: [String: String], _ name: String) -> String? {
             guard case .failure(let error) = Manifest.decode(header: header, name: name, bytes: 1) else { return nil }
             return error.description

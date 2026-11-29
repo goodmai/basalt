@@ -139,10 +139,10 @@ struct KVCacheGeometryTests {
         #expect(KVCacheGeometry(config: config)!.elementsPerToken == 3 * 4 * (512 + 512))
     }
 
-    @Test("MLA (DeepSeek V3): MLX caches the decompressed per-head K (nope + rope) and V, not the latent")
+    @Test("MLA (deepseek_v2): MLX caches the decompressed per-head K (nope + rope) and V, not the latent")
     func mla() {
         let g = KVCacheGeometry(config: [
-            "model_type": "deepseek_v3", "num_hidden_layers": 61, "num_attention_heads": 128,
+            "model_type": "deepseek_v2", "num_hidden_layers": 61, "num_attention_heads": 128,
             "num_key_value_heads": 128, "hidden_size": 7168, "kv_lora_rank": 512,
             "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
         ])!
@@ -153,7 +153,7 @@ struct KVCacheGeometryTests {
     @Test("MLA k8v4: 8-bit keys count the 192-wide K heads and 4-bit values the 128-wide V heads, not an even K/V split")
     func mlaKeyAndValueDimsPriceSeparately() {
         let g = KVCacheGeometry(config: [
-            "model_type": "deepseek_v3", "num_hidden_layers": 61, "num_attention_heads": 128,
+            "model_type": "deepseek_v2", "num_hidden_layers": 61, "num_attention_heads": 128,
             "num_key_value_heads": 128, "hidden_size": 7168, "kv_lora_rank": 512,
             "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128,
         ])!
@@ -306,5 +306,23 @@ struct KVCacheGeometryTests {
         #expect(g.maxTokens(fitting: ByteCount(budget)).rawValue == 20_000)
         #expect(g.maxTokens(fitting: ByteCount(g.fixedStateBytes - 1)).rawValue == 0)
         #expect(Self.dense(layers: 64, kvHeads: 8).maxTokens(fitting: ByteCount(4 << 30)).rawValue == 16_384)
+    }
+}
+
+extension KVCacheGeometryTests {
+    @Test("Latent MLA (deepseek_v3, GigaChat3.1-10B): each layer caches kv_lora_rank + qk_rope_head_dim = 576 values per token, 29,952 B over 26 layers in bf16 instead of 32 heads of 192-wide K and V, 21.3 times less (#924)",
+          arguments: ["deepseek_v3", "deepseek-v3"])
+    func latentMLA(modelType: String) {
+        let config: [String: Any] = [
+            "model_type": modelType, "num_hidden_layers": 26, "num_attention_heads": 32,
+            "num_key_value_heads": 32, "hidden_size": 1536, "kv_lora_rank": 512,
+            "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 192,
+        ]
+        let g = KVCacheGeometry(config: config)!
+        #expect(g.bytes(tokens: TokenCount(1)).rawValue == 26 * (512 + 64) * 2)
+        #expect(g.keyElementsPerToken == 26 * 512)
+        var expanded = config
+        expanded["model_type"] = "deepseek_v2"
+        #expect(KVCacheGeometry(config: expanded)!.bytes(tokens: TokenCount(1)).rawValue == 26 * 32 * (192 + 192) * 2)
     }
 }
