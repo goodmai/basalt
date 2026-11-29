@@ -169,6 +169,9 @@ struct ReasoningLoopTransitionProcessorTests {
             #expect(arrayEqual(untouched, logits2D).item(Bool.self))
             processor.didSample(token: MLXArray(Int32([10, 20, 30, 40][index % 4])))
         }
+        #expect(processor.phase == .observingReasoning)
+        #expect(processor.detector.reasoningTokenCount == 11)
+        processor.didSample(token: MLXArray(Int32(10)))
         #expect(processor.phase == .forcing(index: 0))
         #expect(processor.didTriggerTransition)
 
@@ -203,7 +206,7 @@ struct ReasoningLoopTransitionProcessorTests {
         )
         let logits = MLXArray([Float](repeating: 0, count: 256)).reshaped(1, 256)
 
-        for token in [1, 2, 3, 4, 251] {
+        for token in [1, 2, 3, 4, 251, 5] {
             processor.didSample(token: MLXArray(Int32(token)))
         }
         #expect(processor.phase == .finished)
@@ -229,8 +232,7 @@ struct ReasoningLoopTransitionProcessorTests {
         #expect(processor.detector.reasoningTokenCount == 0)
 
         processor.didSample(token: MLXArray(Int32(250)))
-        #expect(processor.phase == .observingReasoning)
-        for index in 0 ..< 12 {
+        for index in 0 ..< 13 {
             processor.didSample(token: MLXArray(Int32([1, 2, 3, 4][index % 4])))
         }
         #expect(processor.phase == .forcing(index: 0))
@@ -243,22 +245,36 @@ struct ReasoningLoopTransitionProcessorTests {
         #expect(processor.phase == .observingReasoning)
     }
 
-    @Test("copy isolates state and an unexpected token during forcing stands down cleanly")
-    func copyIsolationAndStandDown() {
+    @Test("copy isolates state, multi-token didSample consumes all tokens, and an unexpected token during forcing stands down cleanly")
+    func copyIsolationMultiTokenAndStandDown() {
         let detector = ReasoningLoopDetector(threshold: 0.25, minReasoningTokens: 12, windowSize: 32, ngramSize: 4)
         let original = ReasoningLoopTransitionProcessor(
             detector: detector, transitionTokenIds: [100, 101, 251], startTokenId: 250, endTokenId: 251, startsInReasoning: true
         )
         var branch = original.copy()
-        for index in 0 ..< 12 {
-            branch.didSample(token: MLXArray(Int32([7, 8, 9, 10][index % 4])))
-        }
+        branch.didSample(token: MLXArray([Int32(7), 8, 9, 10, 7, 8, 9, 10, 7, 8, 9, 10]))
+        branch.didSample(token: MLXArray(Int32(7)))
         #expect(branch.phase == .forcing(index: 0))
         #expect(original.phase == .observingReasoning)
         #expect(original.detector.reasoningTokenCount == 0)
 
         branch.didSample(token: MLXArray(Int32(42)))
         #expect(branch.phase == .finished)
+    }
+
+    @Test("Resumes from matched transition prefix when an upstream processor already started forcing the closing transition")
+    func resumesFromMatchedTransitionPrefix() {
+        let detector = ReasoningLoopDetector(threshold: 0.25, minReasoningTokens: 12, windowSize: 32, ngramSize: 4)
+        var processor = ReasoningLoopTransitionProcessor(
+            detector: detector, transitionTokenIds: [100, 101, 102, 251], startTokenId: 250, endTokenId: 251, startsInReasoning: true
+        )
+        for token in [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3] {
+            processor.didSample(token: MLXArray(Int32(token)))
+        }
+        processor.didSample(token: MLXArray(Int32(100)))
+        processor.didSample(token: MLXArray(Int32(101)))
+        #expect(processor.phase == .forcing(index: 2))
+        #expect(processor.didTriggerTransition)
     }
 
     @Test("Multi-token start and end delimiters track partial prefixes without miscounting delimiter tokens")
@@ -272,18 +288,19 @@ struct ReasoningLoopTransitionProcessorTests {
             startsInReasoning: false
         )
         processor.didSample(token: MLXArray(Int32(240)))
-        #expect(processor.phase == .awaitingStart)
         processor.didSample(token: MLXArray(Int32(240)))
+        #expect(processor.phase == .awaitingStart)
         processor.didSample(token: MLXArray(Int32(241)))
+        processor.didSample(token: MLXArray(Int32(242)))
         #expect(processor.phase == .observingReasoning)
 
-        processor.didSample(token: MLXArray(Int32(242)))
-        #expect(processor.detector.reasoningTokenCount == 0)
         processor.didSample(token: MLXArray(Int32(10)))
+        #expect(processor.detector.reasoningTokenCount == 0)
+        processor.didSample(token: MLXArray(Int32(242)))
         #expect(processor.detector.reasoningTokenCount == 2)
 
-        processor.didSample(token: MLXArray(Int32(242)))
         processor.didSample(token: MLXArray(Int32(243)))
+        processor.didSample(token: MLXArray(Int32(99)))
         #expect(processor.phase == .finished)
     }
 
@@ -298,7 +315,7 @@ struct ReasoningLoopTransitionProcessorTests {
         let snapshot = chain.copy()
         let logits = MLXArray([Float](repeating: 0, count: 256)).reshaped(1, 256)
 
-        for index in 0 ..< 12 {
+        for index in 0 ..< 13 {
             chain.didSampleForced(MLXArray(Int32([1, 2, 3, 4][index % 4])))
         }
         #expect(chain.takeForcedTokens(limit: 4).isEmpty)
@@ -309,7 +326,7 @@ struct ReasoningLoopTransitionProcessorTests {
 
 @Suite("Reasoning loop guard validation, CLI and TinyModel qwen35 integration (#923)", .serialized)
 struct ReasoningLoopIntegrationTests {
-    @Test("GenerationRequest validates reasoning_loop_threshold in (0, 1] and round-trips through JSON")
+    @Test("GenerationRequest validates reasoningLoopThreshold in (0, 1] and round-trips through JSON")
     func requestValidationAndCodable() throws {
         var valid = GenerationRequest(prompt: "hi", maxTokens: 64)
         valid.reasoningLoopThreshold = 0.25
@@ -326,7 +343,7 @@ struct ReasoningLoopIntegrationTests {
 
         let encoded = try JSONEncoder().encode(valid)
         let json = try #require(String(data: encoded, encoding: .utf8))
-        #expect(json.contains("\"reasoning_loop_threshold\""))
+        #expect(json.contains("\"reasoningLoopThreshold\""))
         let decoded = try JSONDecoder().decode(GenerationRequest.self, from: encoded)
         #expect(decoded.reasoningLoopThreshold == 1.0)
     }
@@ -346,7 +363,7 @@ struct ReasoningLoopIntegrationTests {
         #expect(throws: (any Error).self) { try ServeCommand.parse(["--experimental-reasoning-loop-threshold", "1.2"]) }
     }
 
-    @Test("applyingReasoningLoopGuard attaches only for supported reasoning protocols and chains after ThinkingBudgetProcessor")
+    @Test("applyingReasoningLoopGuard attaches ThinkingReopenGuard on loop-only turns and chains cleanly with ThinkingBudgetProcessor")
     func applyingReasoningLoopGuardProtocolSelection() throws {
         let tokenizer = LoopTestTokenizer()
         let base = GenerationComponents()
@@ -364,12 +381,26 @@ struct ReasoningLoopIntegrationTests {
         let qwen = MLXInferenceEngine.applyingReasoningLoopGuard(
             threshold: 0.25, to: base, reasoning: nil, tokenizer: tokenizer, profile: QwenProfile()
         )
-        #expect(qwen.logitProcessorFactory?() is ReasoningLoopTransitionProcessor)
+        let qwenChain = try #require(qwen.logitProcessorFactory?() as? LogitProcessorChain)
+        #expect(qwenChain.stages.count == 2)
+        guard case .reasoningLoop = qwenChain.stages[0],
+              case .other(let qwenReopen) = qwenChain.stages[1],
+              qwenReopen is ThinkingReopenGuard else {
+            Issue.record("Expected [reasoningLoop, ThinkingReopenGuard] for loop-only Qwen turn")
+            return
+        }
 
         let gemma = MLXInferenceEngine.applyingReasoningLoopGuard(
             threshold: 0.25, to: base, reasoning: nil, tokenizer: tokenizer, profile: GemmaProfile()
         )
-        let gemmaProcessor = try #require(gemma.logitProcessorFactory?() as? ReasoningLoopTransitionProcessor)
+        let gemmaChain = try #require(gemma.logitProcessorFactory?() as? LogitProcessorChain)
+        #expect(gemmaChain.stages.count == 2)
+        guard case .reasoningLoop(let gemmaProcessor) = gemmaChain.stages[0],
+              case .other(let gemmaReopen) = gemmaChain.stages[1],
+              gemmaReopen is ThinkingReopenGuard else {
+            Issue.record("Expected [reasoningLoop, ThinkingReopenGuard] for loop-only Gemma turn")
+            return
+        }
         #expect(gemmaProcessor.endTokenSequences == [[LoopTestTokenizer.channelEnd]])
 
         let budgeted = try MLXInferenceEngine.applyingThinkingBudget(
@@ -378,12 +409,14 @@ struct ReasoningLoopIntegrationTests {
             reasoning: QwenReasoningProtocol.tagged, tokenizer: tokenizer, profile: QwenProfile()
         )
         let chained = MLXInferenceEngine.applyingReasoningLoopGuard(
-            threshold: 0.25, to: budgeted, reasoning: QwenReasoningProtocol.tagged, tokenizer: tokenizer, profile: QwenProfile()
+            threshold: 0.25, to: budgeted, reasoning: QwenReasoningProtocol.tagged, tokenizer: tokenizer, profile: QwenProfile(),
+            closingTurn: false
         )
         let chain = try #require(chained.logitProcessorFactory?() as? LogitProcessorChain)
-        #expect(chain.stages.count == 2)
-        guard case .reasoningLoop = chain.stages[1] else {
-            Issue.record("Expected reasoningLoop stage after ThinkingBudgetProcessor")
+        #expect(chain.stages.count == 3)
+        guard case .other(let reopenStage) = chain.stages[1], reopenStage is ThinkingReopenGuard,
+              case .reasoningLoop = chain.stages[2] else {
+            Issue.record("Expected [ThinkingBudgetProcessor, ThinkingReopenGuard, reasoningLoop] chain")
             return
         }
     }
@@ -394,6 +427,7 @@ struct ReasoningLoopIntegrationTests {
         let tokenizer = LoopTestTokenizer()
         let transition = try #require(QwenReasoningProtocol.qwen3.budgetTransition)
         let warmup = 16
+        let observedBeforeForce = warmup + 1
         let answerTail = 16
         let detector = ReasoningLoopDetector(threshold: 0.25, minReasoningTokens: warmup, windowSize: 32, ngramSize: 4)
         let loopGuard = try #require(ReasoningLoopTransitionProcessor.make(
@@ -409,7 +443,7 @@ struct ReasoningLoopIntegrationTests {
         })
         let promptTokens = tokenizer.encode(text: "Explain why 2+2=4", addSpecialTokens: false)
             + [LoopTestTokenizer.endOfTurn, LoopTestTokenizer.open]
-        let totalTokens = warmup + loopGuard.transitionTokenIds.count + answerTail
+        let totalTokens = observedBeforeForce + loopGuard.transitionTokenIds.count + answerTail
         let iterator = try TokenIterator(
             input: LMInput(tokens: MLXArray(promptTokens.map(Int32.init))),
             model: model,
@@ -419,19 +453,104 @@ struct ReasoningLoopIntegrationTests {
         let emitted = Array(iterator)
 
         #expect(emitted.count == totalTokens)
-        let expectedWarmup = (0 ..< warmup).map { cycle[$0 % cycle.count] }
-        #expect(Array(emitted.prefix(warmup)) == expectedWarmup)
-        #expect(Array(emitted[warmup ..< (warmup + loopGuard.transitionTokenIds.count)]) == loopGuard.transitionTokenIds)
+        let expectedWarmup = (0 ..< observedBeforeForce).map { cycle[$0 % cycle.count] }
+        #expect(Array(emitted.prefix(observedBeforeForce)) == expectedWarmup)
+        #expect(Array(emitted[observedBeforeForce ..< (observedBeforeForce + loopGuard.transitionTokenIds.count)]) == loopGuard.transitionTokenIds)
 
         let prefixText = tokenizer.decode(
-            tokenIds: Array(emitted.prefix(warmup + loopGuard.transitionTokenIds.count)),
+            tokenIds: Array(emitted.prefix(observedBeforeForce + loopGuard.transitionTokenIds.count)),
             skipSpecialTokens: false
         )
         let split = ReasoningTelemetryMath.splitThinkingAndAnswer(text: prefixText)
         #expect(!split.unclosed)
-        #expect(split.thinking == "ABCDABCDABCDABCD" + transition.beforeEndDelimiter)
+        #expect(split.thinking == "ABCDABCDABCDABCDA" + transition.beforeEndDelimiter)
         #expect(split.answer == transition.afterEndDelimiter)
-        #expect(emitted.dropFirst(warmup + loopGuard.transitionTokenIds.count).count == answerTail)
+        #expect(emitted.dropFirst(observedBeforeForce + loopGuard.transitionTokenIds.count).count == answerTail)
+    }
+}
+
+extension ReasoningLoopIntegrationTests {
+    @Test("TinyModel qwen35 with both thinkingBudget and reasoningLoopThreshold active emits the closing transition exactly once without duplication")
+    func combinedBudgetAndLoopGuardEmitsTransitionOnce() throws {
+        let model = try TinyModel.make(.qwen35)
+        let tokenizer = LoopTestTokenizer()
+        let transition = try #require(QwenReasoningProtocol.qwen3.budgetTransition)
+        let budget = 12
+        let loopGuard = try #require(ReasoningLoopTransitionProcessor.make(
+            detector: ReasoningLoopDetector(threshold: 0.25, minReasoningTokens: 14, windowSize: 32, ngramSize: 4),
+            reasoning: QwenReasoningProtocol.tagged,
+            transition: transition,
+            tokenizer: tokenizer
+        ))
+        let cycle = [65, 66, 67, 68]
+        let inducer = LoopInducingLogitProcessor(cycle: cycle, stopOnToken: LoopTestTokenizer.close)
+        let base = GenerationComponents(logitProcessorFactory: { inducer })
+        let budgeted = try MLXInferenceEngine.applyingThinkingBudget(
+            GenerationRequest(prompt: "hi", maxTokens: 200).with { $0.thinkingBudget = budget },
+            to: base,
+            parameters: GenerateParameters(maxTokens: 200, temperature: 0),
+            reasoning: QwenReasoningProtocol.tagged,
+            tokenizer: tokenizer,
+            profile: QwenProfile()
+        )
+        let combined = budgeted.appendingBasaltProcessor { loopGuard }
+        let promptTokens = tokenizer.encode(text: "Explain why 2+2=4", addSpecialTokens: false)
+            + [LoopTestTokenizer.endOfTurn, LoopTestTokenizer.open]
+        let totalTokens = budget + loopGuard.transitionTokenIds.count + 16
+        let iterator = try TokenIterator(
+            input: LMInput(tokens: MLXArray(promptTokens.map(Int32.init))),
+            model: model,
+            parameters: GenerateParameters(maxTokens: totalTokens, temperature: 0),
+            components: combined
+        )
+        let emitted = Array(iterator)
+        let decoded = tokenizer.decode(tokenIds: emitted, skipSpecialTokens: false)
+        let split = ReasoningTelemetryMath.splitThinkingAndAnswer(text: decoded)
+
+        #expect(!split.unclosed)
+        #expect(decoded.components(separatedBy: transition.beforeEndDelimiter).count - 1 == 1, "\(decoded)")
+        #expect(decoded.components(separatedBy: "</think>").count - 1 == 1, "\(decoded)")
+        #expect(split.thinking == "ABCDABCDABCD" + transition.beforeEndDelimiter)
+        #expect(!split.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    @Test("Loop-only turn with ThinkingReopenGuard prevents a reopen-biased model from reopening <think> in the answer")
+    func loopOnlyTurnBlocksReopeningThinking() throws {
+        let model = try TinyModel.make(.qwen35)
+        let tokenizer = LoopTestTokenizer()
+        let transition = try #require(QwenReasoningProtocol.qwen3.budgetTransition)
+        let cycle = [65, 66, 67, 68]
+        let inducer = LoopInducingLogitProcessor(cycle: cycle, stopOnToken: LoopTestTokenizer.close)
+        let reopenBias = ReopenBias(opener: LoopTestTokenizer.open, closer: LoopTestTokenizer.close)
+        let biased = GenerationComponents(logitProcessorFactory: {
+            var chain = LogitProcessorChain(capacity: 2)
+            chain.append(inducer)
+            chain.append(reopenBias)
+            return chain
+        })
+        let guarded = MLXInferenceEngine.applyingReasoningLoopGuard(
+            threshold: 0.25, to: biased, reasoning: QwenReasoningProtocol.tagged, tokenizer: tokenizer, profile: QwenProfile()
+        )
+        let promptTokens = tokenizer.encode(text: "Solve it", addSpecialTokens: false)
+            + [LoopTestTokenizer.endOfTurn, LoopTestTokenizer.open]
+        let transitionLength = tokenizer.encode(
+            text: transition.beforeEndDelimiter + "</think>" + transition.afterEndDelimiter,
+            addSpecialTokens: false
+        ).count
+        let totalTokens = ReasoningLoopDetector.defaultMinReasoningTokens + 1 + transitionLength + 16
+        let iterator = try TokenIterator(
+            input: LMInput(tokens: MLXArray(promptTokens.map(Int32.init))),
+            model: model,
+            parameters: GenerateParameters(maxTokens: totalTokens, temperature: 0),
+            components: guarded
+        )
+        let decoded = tokenizer.decode(tokenIds: Array(iterator), skipSpecialTokens: false)
+        let split = ReasoningTelemetryMath.splitThinkingAndAnswer(text: decoded)
+
+        #expect(!split.unclosed)
+        #expect(split.thinking.hasSuffix(transition.beforeEndDelimiter))
+        #expect(!split.answer.contains("<think>"), "\(split.answer)")
+        #expect(!split.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 
     @Test("MLXInferenceEngine on TinyModel qwen35 ignores reasoningLoopThreshold when thinking is disabled and keeps cached reruns deterministic")

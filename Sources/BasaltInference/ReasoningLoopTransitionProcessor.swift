@@ -33,7 +33,7 @@ public struct ReasoningLoopDetector: Sendable, Equatable {
 
     public var shouldTransition: Bool {
         guard reasoningTokenCount >= minReasoningTokens,
-              threshold.isFinite, threshold > 0, threshold <= 1
+              ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold)
         else { return false }
         return currentLoopRate >= threshold
     }
@@ -68,6 +68,8 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor, Sendable {
     public private(set) var phase: Phase
     public private(set) var didTriggerTransition = false
     private var pending: [Int] = []
+    private var deferredTokens: [MLXArray] = []
+    private var recentTokens: [Int] = []
 
     public init(
         detector: ReasoningLoopDetector,
@@ -106,7 +108,7 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor, Sendable {
         transition: ReasoningBudgetTransition,
         tokenizer: any MLXLMCommon.Tokenizer
     ) -> ReasoningLoopTransitionProcessor? {
-        guard detector.threshold.isFinite, detector.threshold > 0, detector.threshold <= 1 else { return nil }
+        guard ReasoningTelemetryMath.isValidReasoningLoopThreshold(detector.threshold) else { return nil }
         let startIds = tokenizer.encode(text: reasoning.startDelimiter, addSpecialTokens: false)
         var endSequences: [[Int]] = []
         for delimiter in [reasoning.endDelimiter] + reasoning.implicitEndDelimiters {
@@ -133,6 +135,8 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor, Sendable {
     public mutating func prompt(_ prompt: MLXArray) {
         detector.reset()
         pending.removeAll(keepingCapacity: true)
+        deferredTokens.removeAll(keepingCapacity: true)
+        recentTokens.removeAll(keepingCapacity: true)
         didTriggerTransition = false
         guard !transitionTokenIds.isEmpty else {
             phase = .finished
@@ -152,11 +156,37 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor, Sendable {
     }
 
     public mutating func didSample(token: MLXArray) {
-        guard phase != .finished, token.size == 1 else { return }
-        consume(token.item(Int.self))
+        guard phase != .finished else { return }
+        deferredTokens.append(token)
+        drainDeferred(keep: needsImmediateTracking ? 0 : 1)
+    }
+}
+
+extension ReasoningLoopTransitionProcessor {
+    private var needsImmediateTracking: Bool {
+        if case .forcing = phase { return true }
+        return false
     }
 
-    private mutating func consume(_ tokenId: Int) {
+    private mutating func drainDeferred(keep: Int) {
+        var triggerPending = false
+        while deferredTokens.count > keep {
+            let batch = deferredTokens.removeFirst()
+            for tokenId in batch.asArray(Int.self) {
+                consume(tokenId, triggerPending: &triggerPending)
+                if phase == .finished {
+                    deferredTokens.removeAll(keepingCapacity: true)
+                    return
+                }
+            }
+            if triggerPending { break }
+        }
+        if triggerPending {
+            engageTransition()
+        }
+    }
+
+    private mutating func consume(_ tokenId: Int, triggerPending: inout Bool) {
         switch phase {
         case .finished:
             return
@@ -173,6 +203,9 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor, Sendable {
             if inside { phase = .observingReasoning }
         case .observingReasoning:
             observeReasoning(tokenId)
+            if phase == .observingReasoning, pending.isEmpty, detector.shouldTransition {
+                triggerPending = true
+            }
         }
     }
 
@@ -186,13 +219,51 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor, Sendable {
         let held = Self.longestSuffixProperPrefix(of: pending, matching: endTokenSequences)
         let committedCount = pending.count - held.count
         for index in 0 ..< committedCount {
-            detector.record(pending[index])
+            let committed = pending[index]
+            detector.record(committed)
+            recordRecent(committed)
         }
         pending = held
-        if pending.isEmpty, detector.shouldTransition {
-            phase = transitionTokenIds.isEmpty ? .finished : .forcing(index: 0)
-            didTriggerTransition = !transitionTokenIds.isEmpty
+    }
+
+    private mutating func engageTransition() {
+        while !deferredTokens.isEmpty {
+            let batch = deferredTokens.removeFirst()
+            for tokenId in batch.asArray(Int.self) {
+                observeReasoning(tokenId)
+                if phase == .finished {
+                    deferredTokens.removeAll(keepingCapacity: true)
+                    return
+                }
+            }
         }
+        guard phase == .observingReasoning, pending.isEmpty, detector.shouldTransition else { return }
+        let matched = matchedTransitionPrefixLength()
+        if matched >= transitionTokenIds.count {
+            phase = .finished
+        } else {
+            phase = .forcing(index: matched)
+            didTriggerTransition = true
+        }
+    }
+
+    private mutating func recordRecent(_ tokenId: Int) {
+        guard !transitionTokenIds.isEmpty else { return }
+        recentTokens.append(tokenId)
+        if recentTokens.count > transitionTokenIds.count {
+            recentTokens.removeFirst(recentTokens.count - transitionTokenIds.count)
+        }
+    }
+
+    private func matchedTransitionPrefixLength() -> Int {
+        let upper = min(recentTokens.count, transitionTokenIds.count)
+        guard upper > 0 else { return 0 }
+        for length in stride(from: upper, through: 1, by: -1) {
+            if recentTokens.suffix(length).elementsEqual(transitionTokenIds.prefix(length)) {
+                return length
+            }
+        }
+        return 0
     }
 
     private mutating func advanceBoundary(_ tokenId: Int, inside: inout Bool) {

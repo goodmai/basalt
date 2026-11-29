@@ -131,7 +131,7 @@ public struct GenerationRequest: Codable, Sendable {
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
         case logprobs
         case topLogprobs = "top_logprobs"
-        case reasoningLoopThreshold = "reasoning_loop_threshold"
+        case reasoningLoopThreshold
     }
 
     public init(

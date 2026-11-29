@@ -67,16 +67,18 @@ extension MLXInferenceEngine {
         to components: GenerationComponents,
         reasoning: ReasoningConfig?,
         tokenizer: any MLXLMCommon.Tokenizer,
-        profile: any ModelProfile
+        profile: any ModelProfile,
+        closingTurn: Bool = true
     ) -> GenerationComponents {
-        guard let threshold, threshold.isFinite, threshold > 0, threshold <= 1 else { return components }
+        guard let threshold, ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) else { return components }
         guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else { return components }
         guard let transition = budgetTransition(for: reasoning, profile: profile) else { return components }
         let detector = ReasoningLoopDetector(threshold: threshold)
         guard let prototype = ReasoningLoopTransitionProcessor.make(
             detector: detector, reasoning: reasoning, transition: transition, tokenizer: tokenizer
         ) else { return components }
-        return components.appendingBasaltProcessor { prototype }
+        let guarded = components.appendingBasaltProcessor { prototype }
+        return closingTurn ? guarded.closingThinkingForTheTurn(reasoning, tokenizer: tokenizer) : guarded
     }
 
     static func applyingReasoningControls(
@@ -88,15 +90,17 @@ extension MLXInferenceEngine {
         profile: any ModelProfile
     ) throws(BasaltError) -> GenerationComponents {
         let reasoning = context.configuration.reasoningConfig
+        let hasBudget = request.effectiveThinkingBudget != nil
         var current = components
-        if request.effectiveThinkingBudget != nil {
+        if hasBudget {
             current = try applyingThinkingBudget(
                 request, to: current, parameters: parameters,
                 reasoning: reasoning, tokenizer: context.tokenizer, profile: profile)
         }
         return applyingReasoningLoopGuard(
             threshold: loopThreshold, to: current,
-            reasoning: reasoning, tokenizer: context.tokenizer, profile: profile)
+            reasoning: reasoning, tokenizer: context.tokenizer, profile: profile,
+            closingTurn: !hasBudget)
     }
 
     func sequenceBreakerIds(for request: GenerationRequest) async -> Set<Int> {
