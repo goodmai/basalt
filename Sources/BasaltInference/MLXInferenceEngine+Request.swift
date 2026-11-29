@@ -254,7 +254,9 @@ extension MLXInferenceEngine {
             logger.warn(warning)
         }
         return try await container.performEvaluating(nonSendable: (input, prompt)) { context, values in
-            try Self.launch(input: values.0, prompt: values.1, options: options, context: context)
+            var launch = try Self.launch(input: values.0, prompt: values.1, options: options, context: context)
+            launch.reasoningConfig = context.configuration.reasoningConfig
+            return launch
         }
     }
 
@@ -300,7 +302,7 @@ extension MLXInferenceEngine {
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
-            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile),
+            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile, reasoning: launch.reasoningConfig),
             specialClosers: prompt.specialClosers, closesThinking: route.closesThinking))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
