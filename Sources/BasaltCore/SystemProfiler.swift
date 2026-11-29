@@ -169,27 +169,15 @@ public actor SystemProfiler {
         }
     }
     
-    /// Available RAM only — the cheap part of `detectResources()`, for periodic telemetry.
     public func currentAvailableRAM() -> Int64 {
         Self.availableSystemMemory()
     }
 
     public static func availableSystemMemory() -> Int64 {
-        var vmStats = vm_statistics64()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
-        let result = withUnsafeMutablePointer(to: &vmStats) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
-            }
-        }
-        guard result == KERN_SUCCESS else {
-            return Int64(ProcessInfo.processInfo.physicalMemory) / 2
-        }
-        let availablePages = Int64(vmStats.free_count) + Int64(vmStats.inactive_count)
-        return availablePages * Int64(getpagesize())
+        let total = Int64(clamping: ProcessInfo.processInfo.physicalMemory)
+        return ExpertArenaHost.availableMemoryIncludingPurgeable(totalRAM: total)
     }
 
-    /// Get available disk space
     private func getAvailableDiskSpace() -> Int64 {
         let fileURL = URL(fileURLWithPath: NSHomeDirectory())
         

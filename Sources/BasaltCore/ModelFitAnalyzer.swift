@@ -180,6 +180,16 @@ extension ModelFitAnalyzer {
 
     public static let residentContextFloor = 8_192
 
+    public static func estimatedKVBytes(
+        directory: URL,
+        contextLength: Int = residentContextFloor,
+        kvPrecision: KVPrecision? = nil,
+        kvZones: KVZones? = nil
+    ) -> ByteCount {
+        guard let geometry = KVCacheGeometry.load(modelDirectory: directory) else { return .zero }
+        return geometry.bytes(tokens: TokenCount(max(0, contextLength)), kvPrecision: kvPrecision, zones: kvZones)
+    }
+
     static func residentContext(_ directory: URL, weights: ByteCount, budget: ByteCount) -> Int {
         guard let geometry = KVCacheGeometry.load(modelDirectory: directory) else { return .max }
         return MemoryEvaluator.contextBudget(budget: budget, weights: weights, kv: geometry, kvPrecision: nil, kvZones: nil)

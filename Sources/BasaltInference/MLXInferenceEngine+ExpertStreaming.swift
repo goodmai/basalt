@@ -56,14 +56,22 @@ extension MLXInferenceEngine {
             logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
             return native
         }
+        let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
+            directory: directory,
+            kvPrecision: configuration.kvPrecision,
+            kvZones: configuration.kvZones
+        )
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
             directory: directory,
             workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
+            kvBytes: kvBytes,
             explicit: configuration.expertStreaming,
             disabled: configuration.disableExpertStreaming
         )
         guard let expertStreaming = resolvedStreaming else { return try await residentContainer(directory) }
-        guard let loaded = try await ExpertStreamingLoader.loadContainer(from: directory, streaming: expertStreaming, tokenizerLoader: DefaultTokenizerLoader()) else {
+        guard let loaded = try await ExpertStreamingLoader.loadContainer(
+            from: directory, streaming: expertStreaming, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
+        ) else {
             logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
             return try await residentContainer(directory)
         }
