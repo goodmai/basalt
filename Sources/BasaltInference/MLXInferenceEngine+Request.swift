@@ -25,6 +25,7 @@ struct PromptInput {
     var endsWithThinking: Bool
     var prefixAnswer: String
     var media: PromptMedia
+    var specialClosers: Set<String>
 }
 
 struct RelayRoute {
@@ -127,7 +128,9 @@ extension MLXInferenceEngine {
         }
         let echoedPrefix = carries || rendered.prefill != nil ? nil : request.assistantPrefix.flatMap { $0.isEmpty ? nil : $0 }
         let tailIds = Array(rendered.input.text.tokens.asArray(Int.self).suffix(16))
-        let renderedTail = await container.perform { $0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false) }
+        let (renderedTail, specialClosers) = await container.perform {
+            ($0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false), Self.specialThinkingClosers($0.tokenizer))
+        }
         let controlTokens = controlTokens
         let assistantPrefix = rendered.prefill.map { Self.guardedPrefill($0, after: renderedTail, controlTokens: controlTokens) } ?? echoedPrefix
         var input = rendered.input
@@ -141,7 +144,8 @@ extension MLXInferenceEngine {
         return PromptInput(
             input: input, tokens: tokens, renderedCount: rendered.input.text.tokens.dim(-1),
             carriesMoreThanTokens: carries, echoedPrefix: echoedPrefix, endsWithThinking: answer == nil, prefixAnswer: String(answer ?? ""),
-            media: .of(request.messages, carriesMoreThanTokens: carries, tokens: tokens, imageToken: snapshotsCarryMedia ? modelFacts.imageToken : nil))
+            media: .of(request.messages, carriesMoreThanTokens: carries, tokens: tokens, imageToken: snapshotsCarryMedia ? modelFacts.imageToken : nil),
+            specialClosers: specialClosers)
     }
 
     func checkImages(_ request: inout GenerationRequest, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
@@ -303,7 +307,8 @@ extension MLXInferenceEngine {
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
-            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile)))
+            onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile),
+            specialClosers: prompt.specialClosers))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,

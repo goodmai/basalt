@@ -18,6 +18,8 @@ struct ReasoningMarkers: Sendable {
     init(tokenizer: any MLXLMCommon.Tokenizer) {
         closers = Set(MLXInferenceEngine.thinkingClosers.map { tokenizer.encode(text: $0, addSpecialTokens: false) })
             .filter { !$0.isEmpty }.sorted { $0.count > $1.count }
+        let special = MLXInferenceEngine.specialThinkingClosers(tokenizer)
+        closerTexts = MLXInferenceEngine.thinkingClosers.filter { !special.contains($0) }.map { Array($0.utf8) }
         let singleTokenClosers = Set(closers.filter { $0.count == 1 }.joined())
         for opener in MLXInferenceEngine.thinkingOpeners {
             let ids = tokenizer.encode(text: opener, addSpecialTokens: false)

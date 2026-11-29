@@ -16,6 +16,10 @@ extension MLXInferenceEngine {
         markers.compactMap { text.range(of: $0) }.min { $0.lowerBound < $1.lowerBound }
     }
 
+    static func specialThinkingClosers(_ tokenizer: any MLXLMCommon.Tokenizer) -> Set<String> {
+        Set(thinkingClosers.filter { tokenizer.encode(text: $0, addSpecialTokens: false).count == 1 })
+    }
+
     static func opensThinking(_ prefill: String) -> Bool {
         let start = prefill.drop(while: \.isWhitespace)
         return thinkingOpeners.contains { start.hasPrefix($0) }
@@ -133,7 +137,7 @@ extension MLXInferenceEngine {
                     maximumTokenCount: budget, minimumAnswerTokenCount: reserve, transitionOverride: transition),
                 reasoning: reasoning, tokenizer: tokenizer)
             try budgeted.validate(parameters: parameters)
-            return budgeted
+            return budgeted.closingThinkingForTheTurn(reasoning, tokenizer: tokenizer)
         }
         do {
             do {

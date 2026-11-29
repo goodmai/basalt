@@ -7,15 +7,19 @@ struct ThinkingSplitter: Sendable {
     }
 
     private(set) var isThinking: Bool
+    private let specialClosers: Set<String>
     private var trimsAnswerStart = false
     private var dropsNewline = false
     private var buffer = ""
+    private var chunkStarts: [Int] = []
 
-    init(startsThinking: Bool) {
+    init(startsThinking: Bool, specialClosers: Set<String> = []) {
         isThinking = startsThinking
+        self.specialClosers = specialClosers
     }
 
     mutating func feed(_ text: String, final: Bool = false) -> [Segment] {
+        if !buffer.isEmpty, !text.isEmpty { chunkStarts.append(buffer.unicodeScalars.count) }
         buffer.append(text)
         dropLeadingNewline()
         var segments: [Segment] = []
@@ -25,12 +29,12 @@ struct ThinkingSplitter: Sendable {
                 guard buffer.count > held else { break }
                 let cut = buffer.index(buffer.endIndex, offsetBy: -held)
                 append(String(buffer[..<cut]), to: &segments)
-                buffer.removeSubrange(..<cut)
+                consume(upTo: cut)
                 break
             }
             let opensThinking = !isThinking && MLXInferenceEngine.thinkingOpeners.contains(String(buffer[boundary]))
             append(String(buffer[..<boundary.lowerBound]), to: &segments)
-            buffer.removeSubrange(..<boundary.upperBound)
+            consume(upTo: boundary.upperBound)
             dropsNewline = true
             dropLeadingNewline()
             if isThinking, !opensThinking { trimsAnswerStart = true }
@@ -42,14 +46,38 @@ struct ThinkingSplitter: Sendable {
     private mutating func dropLeadingNewline() {
         guard dropsNewline, let first = buffer.first else { return }
         dropsNewline = false
-        if first == "\n" { buffer.removeFirst() }
+        if first == "\n" { consume(upTo: buffer.index(after: buffer.startIndex)) }
+    }
+
+    private mutating func consume(upTo end: String.Index) {
+        let count = buffer.unicodeScalars.distance(from: buffer.startIndex, to: end)
+        buffer.removeSubrange(..<end)
+        chunkStarts = chunkStarts.map { $0 - count }.filter { $0 > 0 }
     }
 
     private func nextMarker() -> Range<String.Index>? {
-        if isThinking { return MLXInferenceEngine.firstMarker(MLXInferenceEngine.thinkingClosers, in: buffer) }
+        if isThinking { return firstCloser(MLXInferenceEngine.thinkingClosers) }
         return [MLXInferenceEngine.firstMarker(MLXInferenceEngine.thinkingOpeners, in: buffer),
-                MLXInferenceEngine.firstMarker(MLXInferenceEngine.strayThinkingClosers, in: buffer)]
+                firstCloser(MLXInferenceEngine.strayThinkingClosers)]
             .compactMap { $0 }.min { $0.lowerBound < $1.lowerBound }
+    }
+
+    private func firstCloser(_ closers: [String]) -> Range<String.Index>? {
+        closers.compactMap { closer -> Range<String.Index>? in
+            var from = buffer.startIndex
+            while let found = buffer.range(of: closer, range: from..<buffer.endIndex) {
+                if !specialClosers.contains(closer) || arrivedInOneChunk(found) { return found }
+                from = buffer.index(after: found.lowerBound)
+            }
+            return nil
+        }.min { $0.lowerBound < $1.lowerBound }
+    }
+
+    private func arrivedInOneChunk(_ range: Range<String.Index>) -> Bool {
+        let scalars = buffer.unicodeScalars
+        let lower = scalars.distance(from: scalars.startIndex, to: range.lowerBound)
+        let upper = scalars.distance(from: scalars.startIndex, to: range.upperBound)
+        return !chunkStarts.contains { $0 > lower && $0 < upper }
     }
 
     private mutating func append(_ text: String, to segments: inout [Segment]) {

@@ -3,8 +3,8 @@ import Testing
 
 @Suite("The stream splits into reasoning and answer at thinking markers, holding back a possible marker across chunks")
 struct ThinkingSplitterTests {
-    static func run(_ chunks: [String], startsThinking: Bool = false) -> [ThinkingSplitter.Segment] {
-        var splitter = ThinkingSplitter(startsThinking: startsThinking)
+    static func run(_ chunks: [String], startsThinking: Bool = false, specialClosers: Set<String> = []) -> [ThinkingSplitter.Segment] {
+        var splitter = ThinkingSplitter(startsThinking: startsThinking, specialClosers: specialClosers)
         return chunks.flatMap { splitter.feed($0) } + splitter.feed("", final: true)
     }
 
@@ -36,6 +36,15 @@ struct ThinkingSplitterTests {
     func startsThinkingAndStrayCloser() {
         #expect(Self.joined(Self.run(["still planning</think>Yes"], startsThinking: true)) == ("still planning", "Yes"))
         #expect(Self.joined(Self.run(["Yes</think> indeed"])) == ("", "Yes indeed"))
+    }
+
+    @Test("A closer the tokenizer has as one special token counts only when it arrives in one chunk; spelled over several chunks it stays text (#962)")
+    func specialCloserMustArriveWhole() {
+        let special: Set<String> = ["</think>"]
+        #expect(Self.joined(Self.run(["plan <", "/think", "> more", "</think>", "Yes"], startsThinking: true, specialClosers: special))
+            == ("plan </think> more", "Yes"))
+        #expect(Self.joined(Self.run(["Yes <", "/think>", " indeed"], specialClosers: special)) == ("", "Yes </think> indeed"))
+        #expect(Self.joined(Self.run(["plan <", "/think>Yes"], startsThinking: true)) == ("plan ", "Yes"))
     }
 
     @Test("Without the final flush, text that could start a marker stays buffered")
