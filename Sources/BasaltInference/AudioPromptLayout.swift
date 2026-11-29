@@ -4,13 +4,36 @@ import MLXLMCommon
 import MLXVLM
 import BasaltCore
 
+enum AudioEncoding: Sendable, Equatable {
+    case rawPcm(samplesPerToken: Int, maxTokens: Int)
+    case lfm3Mel(featureSize: Int)
+}
+
 struct AudioPromptLayout: Sendable, Equatable {
+    private static let lfm3SamplesPerToken: Int = {
+        let extractor = LFM3AudioFeatureExtractor()
+        return extractor.hopLength * extractor.encoderStride
+    }()
+
     let marker: String
     let token: Int
-    let begin: Int
+    let begin: Int?
     let end: Int?
-    let samplesPerToken: Int
-    let maxTokens: Int
+    let encoding: AudioEncoding
+
+    var samplesPerToken: Int {
+        switch encoding {
+        case .rawPcm(let samplesPerToken, _): samplesPerToken
+        case .lfm3Mel: Self.lfm3SamplesPerToken
+        }
+    }
+
+    var maxTokens: Int? {
+        switch encoding {
+        case .rawPcm(_, let maxTokens): maxTokens
+        case .lfm3Mel: nil
+        }
+    }
 
     init?(_ config: Gemma4UnifiedConfiguration, marker: String?) {
         guard let audio = config.audioConfiguration, let token = config.audioTokenId, let marker, !marker.isEmpty,
@@ -20,32 +43,74 @@ struct AudioPromptLayout: Sendable, Equatable {
         self.token = token
         begin = config.boaTokenId
         end = config.eoaTokenId
-        samplesPerToken = audio.audioSamplesPerToken
-        maxTokens = config.audioSoftTokensPerImage
+        encoding = .rawPcm(samplesPerToken: audio.audioSamplesPerToken, maxTokens: config.audioSoftTokensPerImage)
+    }
+
+    private init?(audioTokenId: Int, audioEncoder: LFM3AudioEncoderConfiguration, marker: String?) {
+        guard let marker, !marker.isEmpty,
+              audioEncoder.numMelBins > 0, audioEncoder.numMelBins.isMultiple(of: 8) else { return nil }
+        self.marker = marker
+        self.token = audioTokenId
+        begin = nil
+        end = nil
+        encoding = .lfm3Mel(featureSize: audioEncoder.numMelBins)
+    }
+
+    init?(_ config: LFM3AudioConfiguration, marker: String?) {
+        self.init(audioTokenId: config.audioTokenId, audioEncoder: config.audioEncoderConfiguration, marker: marker)
+    }
+
+    init?(_ config: LFM3OmniConfiguration, marker: String?) {
+        self.init(audioTokenId: config.audioTokenId, audioEncoder: config.audioEncoderConfiguration, marker: marker)
     }
 
     static func of(_ context: ModelContext) -> AudioPromptLayout? {
-        guard let model = context.model as? Gemma4Unified, let token = model.config.audioTokenId else { return nil }
-        return AudioPromptLayout(model.config, marker: context.tokenizer.convertIdToToken(token))
+        if let model = context.model as? Gemma4Unified, let token = model.config.audioTokenId {
+            return AudioPromptLayout(model.config, marker: context.tokenizer.convertIdToToken(token))
+        }
+        if let model = context.model as? LFM3Audio {
+            return AudioPromptLayout(model.config, marker: context.tokenizer.convertIdToToken(model.config.audioTokenId))
+        }
+        if let model = context.model as? LFM3Omni {
+            return AudioPromptLayout(model.config, marker: context.tokenizer.convertIdToToken(model.config.audioTokenId))
+        }
+        return nil
     }
 
     func tokenCount(samples: Int) -> Int {
-        (samples + samplesPerToken - 1) / samplesPerToken
+        switch encoding {
+        case .rawPcm(let samplesPerToken, _):
+            return (samples + samplesPerToken - 1) / samplesPerToken
+        case .lfm3Mel(let featureSize):
+            let extractor = LFM3AudioFeatureExtractor(featureSize: featureSize)
+            return extractor.numEncoderTokens(forFrames: extractor.numFrames(for: samples))
+        }
     }
 
     func tokenCounts(_ clips: [[Float]]) throws(BasaltError) -> [Int] {
-        var counts: [Int] = []
-        for clip in clips {
-            guard !clip.isEmpty else { throw .invalidRequestStructure(details: "an audio clip holds no samples") }
-            let count = tokenCount(samples: clip.count)
-            guard count <= maxTokens else {
-                let seconds = Double(maxTokens * samplesPerToken) / AudioClip.sampleRate
-                throw .invalidRequestStructure(
-                    details: "an audio clip of \(count) audio tokens is over this model's limit of \(maxTokens) audio tokens (\(seconds) s) per clip")
+        switch encoding {
+        case .rawPcm(let samplesPerToken, let maxTokens):
+            var counts: [Int] = []
+            for clip in clips {
+                guard !clip.isEmpty else { throw .invalidRequestStructure(details: "an audio clip holds no samples") }
+                let count = (clip.count + samplesPerToken - 1) / samplesPerToken
+                guard count <= maxTokens else {
+                    let seconds = Double(maxTokens * samplesPerToken) / AudioClip.sampleRate
+                    throw .invalidRequestStructure(
+                        details: "an audio clip of \(count) audio tokens is over this model's limit of \(maxTokens) audio tokens (\(seconds) s) per clip")
+                }
+                counts.append(count)
             }
-            counts.append(count)
+            return counts
+        case .lfm3Mel(let featureSize):
+            let extractor = LFM3AudioFeatureExtractor(featureSize: featureSize)
+            var counts: [Int] = []
+            for clip in clips {
+                guard !clip.isEmpty else { throw .invalidRequestStructure(details: "an audio clip holds no samples") }
+                counts.append(extractor.numEncoderTokens(forFrames: extractor.numFrames(for: clip.count)))
+            }
+            return counts
         }
-        return counts
     }
 
     func marked(_ messages: [ChatMessageInput]) -> [ChatMessageInput] {
@@ -78,28 +143,41 @@ struct AudioPromptLayout: Sendable, Equatable {
                 out.append(id)
                 continue
             }
-            out.append(begin)
+            if let begin { out.append(begin) }
             out.append(contentsOf: repeatElement(token, count: count))
             if let end { out.append(end) }
         }
         return out
     }
 
-    func features(_ clips: [[Float]]) -> MLXArray {
-        concatenated(clips.map { clip -> MLXArray in
-            let rows = tokenCount(samples: clip.count)
-            return padded(MLXArray(clip), width: IntOrPair((0, rows * samplesPerToken - clip.count))).reshaped(rows, samplesPerToken)
-        })
+    private func processedAudio(_ clips: [[Float]]) throws(BasaltError) -> LMInput.ProcessedAudio {
+        switch encoding {
+        case .rawPcm(let samplesPerToken, _):
+            let rows = concatenated(clips.map { clip -> MLXArray in
+                let count = (clip.count + samplesPerToken - 1) / samplesPerToken
+                return padded(MLXArray(clip), width: IntOrPair((0, count * samplesPerToken - clip.count))).reshaped(count, samplesPerToken)
+            })
+            return LMInput.ProcessedAudio(features: rows)
+        case .lfm3Mel(let featureSize):
+            let extractor = LFM3AudioFeatureExtractor(featureSize: featureSize)
+            do {
+                let extracted = try extractor.extract(waveforms: clips.map { MLXArray($0) })
+                return LMInput.ProcessedAudio(features: extracted.features, mask: extracted.attentionMask)
+            } catch {
+                throw BasaltError.invalidRequestStructure(details: "failed to extract LFM3 audio features: \(error.localizedDescription)")
+            }
+        }
     }
 
     func attach(_ clips: [[Float]], to input: LMInput) throws(BasaltError) -> LMInput {
         let counts = try tokenCounts(clips)
         let prompt = input.text.tokens
         let ids = try expanded(prompt.asArray(Int.self), counts: counts)
+        let audio = try processedAudio(clips)
         let tokens = MLXArray(ids.map(Int32.init)).asType(prompt.dtype).reshaped(1, ids.count)
         return LMInput(
             text: LMInput.Text(tokens: tokens, mask: input.text.mask.map { ones(like: tokens).asType($0.dtype) }),
-            image: input.image, video: input.video, audio: LMInput.ProcessedAudio(features: features(clips)))
+            image: input.image, video: input.video, audio: audio)
     }
 }
 
@@ -110,7 +188,7 @@ extension MLXInferenceEngine {
         let (name, layout) = await container.perform { context in (context.configuration.name, AudioPromptLayout.of(context)) }
         guard let layout else {
             let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
-            throw .invalidRequestStructure(details: "\(model) does not take audio input; input_audio needs a Gemma 4 unified model such as google/gemma-4-12B-it")
+            throw .invalidRequestStructure(details: "\(model) does not take audio input; input_audio needs a Gemma 4 unified or LFM3 Audio/Omni model")
         }
         return layout
     }

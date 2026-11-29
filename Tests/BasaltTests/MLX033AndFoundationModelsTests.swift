@@ -476,7 +476,7 @@ struct VideoFrameSamplerAndAliasesTests {
         for type in ["lfm3", "lfm3_moe", "deepseek_v3", "deepseek-v3", "mimo", "mimo_v2_flash", "minimax", "minimax_m1", "bitnet", "falcon_h1", "falcon-h1", "hunyuan_mt", "hunyuan_v1_dense"] {
             #expect(await llm.contains(type), "Expected LLMTypeRegistry to contain \(type)")
         }
-        for vlmType in ["lfm2_vl", "lfm3_vl", "lfm3-vl"] {
+        for vlmType in ["lfm2_vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni"] {
             #expect(await vlm.contains(vlmType), "Expected VLMTypeRegistry to contain \(vlmType)")
         }
 
@@ -489,6 +489,14 @@ struct VideoFrameSamplerAndAliasesTests {
         #expect(lfm3VLModel is LFM3VL)
         #expect(lfm3VLModel(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
 
+        let lfm3AudioModel = try await vlm.createModel(configuration: Data(TinyModel.Family.lfm3Audio.config.utf8), modelType: "lfm3_audio")
+        #expect(lfm3AudioModel is LFM3Audio)
+        #expect(lfm3AudioModel(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
+
+        let lfm3OmniModel = try await vlm.createModel(configuration: Data(TinyModel.Family.lfm3Omni.config.utf8), modelType: "lfm3_omni")
+        #expect(lfm3OmniModel is LFM3Omni)
+        #expect(lfm3OmniModel(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
+
         let hunyuanConfig = """
             {"model_type": "hunyuan_mt", "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
              "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-5, "vocab_size": 256, "head_dim": 16}
@@ -500,6 +508,10 @@ struct VideoFrameSamplerAndAliasesTests {
         #expect(ModelCapabilities.of(modelType: "lfm3")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "lfm3_vl")?.allows(.kvQuantization) == true)
         #expect(ModelCapabilities.of(modelType: "lfm3_vl")?.allows(.cacheBlend) == false)
+        #expect(ModelCapabilities.of(modelType: "lfm3_audio")?.allows(.kvQuantization) == true)
+        #expect(ModelCapabilities.of(modelType: "lfm3_audio")?.allows(.cacheBlend) == false)
+        #expect(ModelCapabilities.of(modelType: "lfm3_omni")?.allows(.kvQuantization) == true)
+        #expect(ModelCapabilities.of(modelType: "lfm3_omni")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "mimo")?.allows(.cacheBlend) == true)
         #expect(ModelCapabilities.of(modelType: "mimo_v2_flash")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "minimax")?.allows(.batchedDecode) == true)
