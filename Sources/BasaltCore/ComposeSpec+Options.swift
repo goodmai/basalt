@@ -19,6 +19,7 @@ extension ComposeSpec {
         public var mtpDraftHead = false
         public var expertStreaming = false
         public var expertCacheGB: Double?
+        public var expertRoutingTelemetry = false
         public var kvHeadSplit: Double?
         public var questTopK: Int?
         public var ropeYarn: Double?
@@ -119,6 +120,7 @@ extension ComposeSpec {
             (experimental.samplers, "--experimental-samplers"),
             (experimental.mtpDraftHead, "--experimental-mtp-draft-head"),
             (experimental.expertStreaming, "--experimental-expert-streaming"),
+            (experimental.expertRoutingTelemetry, "--expert-routing-telemetry"),
             (mcp.enabled, "--mcp"),
             (mcp.rest, "--rest"),
             (mcp.researchTools, "--research-tools"),
@@ -167,6 +169,8 @@ extension ComposeSpec {
             (experimental.mtpDraftHead != next.experimental.mtpDraftHead, "experimental.mtp_draft_head is bound to the engine configuration at start"),
             (experimental.expertStreaming != next.experimental.expertStreaming || experimental.expertCacheGB != next.experimental.expertCacheGB,
              "experimental.expert_streaming is bound to the engine configuration at start"),
+            (experimental.expertRoutingTelemetry != next.experimental.expertRoutingTelemetry,
+             "experimental.expert_routing_telemetry is bound to the model load at start"),
             (experimental.kvHeadSplit != next.experimental.kvHeadSplit, "experimental.kv_head_split is bound to the engine configuration at start"),
             (experimental.questTopK != next.experimental.questTopK, "experimental.quest_top_k is bound to the engine configuration at start"),
             (experimental.ropeYarn != next.experimental.ropeYarn, "experimental.rope_yarn is bound to the model load at start"),
