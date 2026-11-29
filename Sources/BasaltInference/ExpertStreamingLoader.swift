@@ -148,15 +148,26 @@ public enum ExpertStreamingLoader {
         Family(types: LLMModelFactory.shared.typeRegistry) { LLMModelFactory(typeRegistry: $0, modelRegistry: LLMRegistry.shared) },
     ]
 
+    struct LoadBudget {
+        let streaming: ExpertStreaming
+        let kvBytes: ByteCount
+    }
+
     static func loadContainer(
-        from directory: URL, streaming: ExpertStreaming, tokenizerLoader: any TokenizerLoader
+        from directory: URL,
+        streaming: ExpertStreaming,
+        kvBytes: ByteCount = .zero,
+        tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
+        let budget = LoadBudget(streaming: streaming, kvBytes: kvBytes)
         var failure: (any Error)?
         for family in families where await family.types.contains(base.modelType) {
             do {
-                return try await load(directory, family: family, base: base, configuration: configuration, streaming: streaming, tokenizerLoader: tokenizerLoader)
+                return try await load(
+                    directory, family: family, base: base, configuration: configuration,
+                    budget: budget, tokenizerLoader: tokenizerLoader)
             } catch {
                 failure = error
             }
@@ -175,7 +186,7 @@ public enum ExpertStreamingLoader {
     }
 
     static func load(
-        _ directory: URL, family: Family, base: BaseConfiguration, configuration: Data, streaming: ExpertStreaming,
+        _ directory: URL, family: Family, base: BaseConfiguration, configuration: Data, budget: LoadBudget,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
@@ -185,14 +196,17 @@ public enum ExpertStreamingLoader {
         let totalShardBytes = ByteCount(shards.reduce(Int64(0)) { $0 + $1.fileSize })
         let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory)
         let denseWeights = max(.zero, totalShardBytes - plan.expertBytes - ssdResident)
-        let capacity: ByteCount = if let explicit = streaming.cacheBytes {
+        let capacity: ByteCount = if let explicit = budget.streaming.cacheBytes {
             explicit
         } else if ssdResident == .zero {
-            Self.automaticCache(streaming: streaming, denseWeights: denseWeights, expertBytes: plan.expertBytes)
+            Self.automaticCache(
+                streaming: budget.streaming, denseWeights: denseWeights,
+                expertBytes: plan.expertBytes, kvBytes: budget.kvBytes)
         } else {
             ExpertArenaPlanner.planForCurrentHost(
                 workload: ExpertArenaWorkload(
                     denseWeightsBytes: denseWeights,
+                    kvCacheBytes: budget.kvBytes,
                     expertBytesTotal: plan.expertBytes,
                     ngramRowCacheBytes: ssdResident > .zero ? ModelFitAnalyzer.defaultNGramRowCacheBytes : .zero
                 )
