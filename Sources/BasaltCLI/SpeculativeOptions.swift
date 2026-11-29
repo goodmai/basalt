@@ -16,7 +16,7 @@ struct SpeculativeOptions: ParsableArguments {
 
     @Flag(
         name: .customLong("mtp"),
-        help: "Draft with the model's multi-token-prediction head (mtp.safetensors, e.g. MTPLX packs of Qwen3.5/3.8 and Bonsai 2), verified in one forward pass and exact at any temperature (greedy drafts, the target samples every token); requests without JSON constraints, speculative lookup, --kv-bits or --kv-zones and prompts up to 8192 tokens (prefilled in one forward; a follow-up turn reuses the stored prefix from the prompt cache and prefills only the new tail)"
+        help: "Draft with the model's multi-token-prediction head (mtp.safetensors, e.g. MTPLX packs of Qwen3.5/3.8 and Bonsai 2; Gemma 4 drafts with a separate checkpoint, see --mtp-model), verified in one forward pass and exact at any temperature (greedy drafts, the target samples every token); requests without JSON constraints, speculative lookup, --kv-bits or --kv-zones and prompts up to 8192 tokens (prefilled in one forward; a follow-up turn reuses the stored prefix from the prompt cache and prefills only the new tail)"
     )
     var mtp = false
 
@@ -32,6 +32,12 @@ struct SpeculativeOptions: ParsableArguments {
     )
     var mtpDraftHead = false
 
+    @Option(
+        name: .customLong("mtp-model"),
+        help: "With --mtp on a Gemma 4 target, the drafter checkpoint: a repo id in the local cache or a directory (Google's google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant, model_type gemma4_assistant or gemma4_unified_assistant). Without it basalt scans the local cache (config.json only) for an assistant whose backbone width, head dims and counts, vocab and sliding window fit the target, preferring <target repo>-assistant, then google/gemma-4-*-it-assistant, moves to the next when one fails to load, and decodes plainly, with a warning naming the repo to download, when none fits. The drafter's weights count in the memory fit. Gemma 4 targets loaded as VLMs (gemma4, gemma4_unified) only; other targets ignore it with a warning. Greedy drafts, so output is unchanged"
+    )
+    var mtpModel: String?
+
     @Flag(
         name: .customLong("grammar-jump-forward"),
         help: "Feed XGrammar-forced spans in one forward pass during constrained decoding (opt-in; JSON schema and forced tool calls)"
@@ -41,6 +47,7 @@ struct SpeculativeOptions: ParsableArguments {
     func configure(_ configuration: inout EngineConfiguration) {
         (configuration.speculativeLookup, configuration.speculativeRecycling) = (speculativeLookup, speculativeRecycling)
         (configuration.mtp, configuration.mtpBlockSize, configuration.mtpDraftHead) = (mtp, mtpBlock, mtpDraftHead)
+        configuration.mtpModel = mtpModel
         configuration.grammarJumpForward = grammarJumpForward
     }
 }

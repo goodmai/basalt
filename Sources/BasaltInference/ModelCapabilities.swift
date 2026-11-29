@@ -160,6 +160,7 @@ struct ModelCapabilities: Equatable, Sendable {
         let nemotron = ModelCapabilities(verified: all.subtracting([.cacheBlend]))
         let gemma3 = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .batchedDecode]))
         let gemma4 = ModelCapabilities(verified: all.subtracting([.mtp, .quest]))
+        let gemma4Drafting = ModelCapabilities(verified: all.subtracting([.quest]))
         let flint = ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .kvQuantization, .grammarJumpForward])
         let falconH1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .kvQuantization, .grammarJumpForward])
         let bailingHybrid = ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])
@@ -174,7 +175,8 @@ struct ModelCapabilities: Equatable, Sendable {
             ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
             ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
             (["gemma3", "gemma3_text"], gemma3),
-            (["gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text"], gemma4),
+            (["gemma4_text", "gemma4_unified_text"], gemma4),
+            (["gemma4", "gemma4_unified"], gemma4Drafting),
             ([FlintModel.modelType], flint),
             ([OuroModel.modelType], flint),
             ([HuginnModel.modelType], flint),

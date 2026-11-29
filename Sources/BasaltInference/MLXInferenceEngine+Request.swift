@@ -176,7 +176,7 @@ extension MLXInferenceEngine {
             promptCaches.revokeHit()
         }
         var storedPrefix: MTPPrefix?
-        if drafts, let namespace {
+        if drafts, modelFacts.mtpDrafterKeepsState, let namespace {
             let prefix = Array(tokens.prefix(leased))
             storedPrefix = mtpPrefixes.last { $0.namespace == namespace && $0.tokens == prefix }?.prefix
             if leased > 0, storedPrefix == nil, lease != nil {
@@ -281,7 +281,7 @@ extension MLXInferenceEngine {
     }
 
     func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
-        guard let namespace, !drafts else { return }
+        guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
         try faults.check(.restoreFromDisk)
         await restoreFromDisk(namespace, prompt: tokens, container: container, epoch: epoch)
     }

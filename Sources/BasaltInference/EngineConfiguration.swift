@@ -22,6 +22,7 @@ public struct EngineConfiguration: Sendable {
     public var mtp = false
     public var mtpBlockSize: Int?
     public var mtpDraftHead = false
+    public var mtpModel: String?
     public var experimentalSamplers = false
     public var grammarJumpForward = false
     public var hybridAnchors = 8

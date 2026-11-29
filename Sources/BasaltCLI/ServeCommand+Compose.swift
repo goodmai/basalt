@@ -30,6 +30,7 @@ extension ServeCommand {
         try expertStreaming.validate()
         try kvCache.validateCombination()
         try validateKVSharedRow()
+        try validateMTPCombination()
         try mcpOptions.validate()
     }
 
@@ -37,6 +38,12 @@ extension ServeCommand {
         guard experimental.kvSharedRow else { return }
         if kvCache.bits != nil || kvCache.zoned || kvCache.headSplit != nil || kvCache.questTopK != nil || kvCache.attentionBackend != .standard {
             throw ValidationError("--experimental-kv-shared-row does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend")
+        }
+    }
+
+    func validateMTPCombination() throws {
+        if speculative.mtp, experimental.kvSharedRow {
+            throw ValidationError("--experimental-kv-shared-row does not combine with --mtp: drafting requests build a stock KV cache and would silently lose the shared K=V row")
         }
     }
 

@@ -28,7 +28,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    func loadContainer(from directory: URL) async throws -> ModelContainer {
+    func loadContainer(from directory: URL, reserving drafter: ByteCount = .zero) async throws -> ModelContainer {
         if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
@@ -55,7 +55,7 @@ extension MLXInferenceEngine {
         }
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
             directory: directory,
-            workingSetBudget: PromptCacheBudget.gpuWorkingSet(),
+            workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
             explicit: configuration.expertStreaming,
             disabled: configuration.disableExpertStreaming
         )

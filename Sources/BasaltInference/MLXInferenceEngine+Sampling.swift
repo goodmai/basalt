@@ -6,6 +6,13 @@ import BasaltCore
 extension MLXInferenceEngine {
     static let presenceContextSize = 1024
 
+    func penalizes(_ request: GenerationRequest) -> Bool {
+        let repetition = request.repetitionPenalty.map(Float.init) ?? configuration.repetitionPenalty
+            ?? samplingDefaults.repetitionPenalty.map(Float.init)
+        let shaping = BaseSamplingStages(request: request, breakers: [])
+        return ![nil, 0, 1].contains(repetition) || shaping?.presence != nil || shaping?.dryMultiplier != nil
+    }
+
     func sampling(for request: GenerationRequest, breakers: Set<Int> = []) -> (
         GenerateParameters, GenerationComponents, shaping: (@Sendable () -> EntropyDynamicTemperature)?,
         exclusion: (@Sendable () -> ExcludeTopChoices)?

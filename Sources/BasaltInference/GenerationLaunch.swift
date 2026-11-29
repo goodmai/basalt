@@ -222,14 +222,14 @@ struct GenerationLauncher {
     func mtp(_ request: MTPRequest, prompt: CachedPrompt, keepsCache: Bool) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: params)
         let drafter = MTPSidecar.probing(request.drafter, processor: components.makeProcessor(parameters: params))
+        guard let stateful = drafter as? any StatefulMTPDrafterModel else { return try sharedKVMTP(drafter, request: request, prompt: prompt, keepsCache: keepsCache) }
         let (reuse, boundary) = (prompt.reuse, prompt.boundary)
         let reused = reuse?.reusedTokens ?? 0
-        let stateful = drafter as? any StatefulMTPDrafterModel
-        let staged = keepsCache && stateful != nil && boundary >= reused && boundary < input.text.tokens.dim(-1)
+        let staged = keepsCache && boundary >= reused && boundary < input.text.tokens.dim(-1)
         var cache: PromptCache?
         var drafterState: MTPDrafterState?
         var kept: (cache: PromptCache, prefix: MTPPrefix)?
-        if staged, let stateful {
+        if staged {
             let layers = try reuse?.cache ?? PromptCache(context.model.newCache(parameters: params))
             var state = request.prefix?.state ?? stateful.makeState(parameters: params)
             if boundary > reused {

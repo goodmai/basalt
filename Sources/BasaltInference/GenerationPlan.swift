@@ -46,6 +46,8 @@ struct GenerationPlan: Equatable, Sendable {
         var constrained = false
         var jumpsForward = false
         var hasMTPDrafter = false
+        var drafterKeepsState = false
+        var penalized = false
         var blendAvailable = false
         var modelIsHybrid: Bool?
         var modelHasRecurrentState: Bool?
@@ -92,15 +94,15 @@ struct GenerationPlan: Equatable, Sendable {
         var plan = cache(precision: precision, settings)
         let tokensOnly = !facts.carriesMoreThanTokens
         plan.speculativeLookup = tokensOnly && capabilities.allows(.speculativeLookup) && (request.speculativeLookup ?? settings.speculativeLookup)
-        plan.drafts = tokensOnly && capabilities.allows(.mtp) && drafts(plan, precision: precision, facts)
+        plan.drafts = tokensOnly && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, facts)
         plan.findsAnchors = tokensOnly && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
         plan.blends = tokensOnly && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
         plan.batchable = capabilities.allows(.batchedDecode) && batchable(plan, request, precision: precision, facts)
         return plan
     }
 
-    private static func drafts(_ plan: GenerationPlan, precision: KVPrecision?, _ facts: Facts) -> Bool {
-        !facts.constrained && !plan.speculativeLookup && plan.kvZones == nil && precision == nil
+    private static func drafts(_ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ facts: Facts) -> Bool {
+        return (facts.drafterKeepsState || !facts.penalized) && !facts.constrained && !plan.speculativeLookup && plan.kvZones == nil && precision == nil
             && facts.promptTokens <= MLXInferenceEngine.mtpPromptLimit && facts.hasMTPDrafter
     }
 

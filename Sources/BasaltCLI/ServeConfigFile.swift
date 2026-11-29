@@ -213,6 +213,7 @@ extension ServeConfigFile {
         "serve.speculative.recycling": .flag(on: "--speculative-recycling", off: nil),
         "serve.speculative.mtp": .flag(on: "--mtp", off: nil),
         "serve.speculative.mtp_block": .int("--mtp-block"),
+        "serve.speculative.mtp_model": .text("--mtp-model"),
         "serve.sampling.top_k": .int("--top-k"),
         "serve.sampling.min_p": .number("--min-p"),
         "serve.sampling.repetition_penalty": .number("--repetition-penalty"),
