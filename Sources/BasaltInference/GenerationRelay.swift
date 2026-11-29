@@ -278,7 +278,12 @@ extension MLXInferenceEngine {
         await self.keep(tokens: inputs.promptTokens, namespace: relay.setup.alarm.isTripped ? nil : inputs.namespace, releasing: inputs.leaseID, epoch: inputs.epoch)
         if !Task.isCancelled, !inputs.faults.endsStream {
             let generationTime = (clock.now - startTime).inSeconds + inputs.prefillSeconds
-            let timeToFirstToken = (firstTokenAt.map { ($0 - startTime).inSeconds } ?? 0) + inputs.prefillSeconds
+            let timeToFirstToken = Self.resolveTimeToFirstToken(
+                startTime: startTime,
+                firstChunkAt: firstTokenAt,
+                firstReasoningAt: relay.setup.onyxReasoning?.firstEmittedAt,
+                prefillSeconds: inputs.prefillSeconds
+            )
             let response = await metadata(
                 relay, inputs, generationTime: generationTime,
                 timeToFirstToken: timeToFirstToken, itlSamplesSeconds: itlSamples)
@@ -343,6 +348,17 @@ extension MLXInferenceEngine {
         let meanThink = thinkSlice.isEmpty ? nil : thinkSlice.reduce(0, +) / Double(thinkSlice.count)
         let meanAnswer = answerSlice.isEmpty ? nil : answerSlice.reduce(0, +) / Double(answerSlice.count)
         return (meanThink, meanAnswer)
+    }
+
+    static func resolveTimeToFirstToken(
+        startTime: ContinuousClock.Instant,
+        firstChunkAt: ContinuousClock.Instant?,
+        firstReasoningAt: ContinuousClock.Instant?,
+        prefillSeconds: TimeInterval
+    ) -> TimeInterval {
+        let earliest = [firstChunkAt, firstReasoningAt].compactMap(\.self).min()
+        let firstDelta = earliest.map { max(0, ($0 - startTime).inSeconds) } ?? 0
+        return firstDelta + prefillSeconds
     }
 
     fileprivate static func recordChunkTimestamp(

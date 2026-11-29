@@ -481,9 +481,13 @@ struct VideoFrameSamplerAndAliasesTests {
         }
 
         let probeTokens = MLXArray([Int32(1)]).reshaped(1, 1)
-        let lfm3Data = Data(TinyModel.Family.lfm2.config.replacingOccurrences(of: "\"lfm2\"", with: "\"lfm3\"").utf8)
-        let lfm3Model = try await llm.createModel(configuration: lfm3Data, modelType: "lfm3")
+        let lfm3Model = try await llm.createModel(configuration: Data(TinyModel.Family.lfm3.config.utf8), modelType: "lfm3")
+        #expect(lfm3Model is LFM3Model)
         #expect(lfm3Model(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
+
+        let lfm3VLModel = try await vlm.createModel(configuration: Data(TinyModel.Family.lfm3VL.config.utf8), modelType: "lfm3_vl")
+        #expect(lfm3VLModel is LFM3VL)
+        #expect(lfm3VLModel(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
 
         let hunyuanConfig = """
             {"model_type": "hunyuan_mt", "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
@@ -494,6 +498,8 @@ struct VideoFrameSamplerAndAliasesTests {
 
         #expect(ModelCapabilities.of(modelType: "lfm3")?.allows(.kvQuantization) == true)
         #expect(ModelCapabilities.of(modelType: "lfm3")?.allows(.cacheBlend) == false)
+        #expect(ModelCapabilities.of(modelType: "lfm3_vl")?.allows(.kvQuantization) == true)
+        #expect(ModelCapabilities.of(modelType: "lfm3_vl")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "mimo")?.allows(.cacheBlend) == true)
         #expect(ModelCapabilities.of(modelType: "mimo_v2_flash")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "minimax")?.allows(.batchedDecode) == true)

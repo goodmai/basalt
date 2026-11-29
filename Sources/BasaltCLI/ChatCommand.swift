@@ -3,8 +3,6 @@ import ArgumentParser
 import BasaltCore
 import BasaltInference
 
-// MARK: — chat (subcommand)
-
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 struct ChatCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -44,6 +42,7 @@ struct ChatCommand: AsyncParsableCommand {
 
     static func request(_ prompt: String, history: [ChatMessageInput], maxTokens: Int, sessionId: String) -> GenerationRequest {
         GenerationRequest(prompt: prompt, maxTokens: maxTokens, messages: history + [ChatMessageInput(role: .user, text: prompt)])
+            .reservingThinking()
             .withCacheKey(cacheKey(sessionId))
             .withRouting(sessionId: sessionId, budgetKey: nil)
             .withOrigin(RequestOrigin(source: "cli", endpoint: "chat", stream: true))
@@ -107,7 +106,7 @@ struct ChatCommand: AsyncParsableCommand {
         let resolvedPath = try await resolveModelPath()
 
         let engine = MLXInferenceEngine(promptCacheDisk: try promptCacheDisk.store())
-        let orchestrator = ModelOrchestratorActor(engine: engine, maxTokens: maxTokens, sessionLog: writer)
+        let orchestrator = ModelOrchestratorActor(engine: engine, maxTokens: Self.orchestratorMaxTokens(for: maxTokens), sessionLog: writer)
 
         log("Loading model from \(bold(resolvedPath))…")
         do {
@@ -159,17 +158,14 @@ struct ChatCommand: AsyncParsableCommand {
     }
 
     private func resolveModelPath() async throws -> String {
-        // Explicit local path wins
         if let explicit = modelPath {
             return explicit
         }
 
-        // Check if --model is provided
         if let modelId = model {
             return try await resolveAndDownloadIfNeeded(modelId: modelId)
         }
 
-        // Epic 4.2: Interactive Model Selection if no model is provided
         do {
             let selectedModelId = try await interactiveModelPicker()
             return try await resolveAndDownloadIfNeeded(modelId: selectedModelId)
@@ -245,5 +241,12 @@ struct ChatCommand: AsyncParsableCommand {
 
     private func log(_ msg: String) {
         fputs("[chat] \(msg)\n", stderr)
+    }
+}
+
+@available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
+extension ChatCommand {
+    static func orchestratorMaxTokens(for maxTokens: Int) -> Int {
+        GenerationRequest(prompt: "", maxTokens: maxTokens).reservingThinking().maxTokens ?? maxTokens
     }
 }

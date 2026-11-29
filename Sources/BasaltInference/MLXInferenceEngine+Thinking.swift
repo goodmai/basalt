@@ -84,6 +84,11 @@ extension MLXInferenceEngine {
             }
         }
     }
+}
+
+extension MLXInferenceEngine {
+    static let budgetTransitionNotice = "\n\nI have to give the answer now, based on the thinking so far.\n"
+
     static let liquidReasoning = ReasoningConfig(
         startDelimiter: "<think>", endDelimiter: "</think>", promptStrategy: .alwaysOn, isSpecialToken: true,
         implicitEndDelimiters: ["<|tool_call_start|>"], budgetTransition: QwenReasoningProtocol.qwen3.budgetTransition)
@@ -91,28 +96,51 @@ extension MLXInferenceEngine {
     static let gemmaReasoning = ReasoningConfig(
         startDelimiter: "<|channel>", endDelimiter: "<channel|>", promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: false),
         isSpecialToken: true,
-        budgetTransition: ReasoningBudgetTransition(beforeEndDelimiter: "\n\nI have to give the answer now, based on the thinking so far.\n"))
+        budgetTransition: ReasoningBudgetTransition(beforeEndDelimiter: budgetTransitionNotice))
+
+    static let nemotronReasoning = ReasoningConfig(
+        startDelimiter: "<think>", endDelimiter: "</think>", promptStrategy: .templateFlag(key: "enable_thinking", defaultOn: true),
+        isSpecialToken: true,
+        budgetTransition: ReasoningBudgetTransition(beforeEndDelimiter: budgetTransitionNotice, afterEndDelimiter: "\n\n"))
+
+    static let mistralReasoning = ReasoningConfig(
+        startDelimiter: "[THINK]", endDelimiter: "[/THINK]", promptStrategy: .alwaysOn, isSpecialToken: true,
+        implicitEndDelimiters: ["[TOOL_CALLS]"],
+        budgetTransition: ReasoningBudgetTransition(beforeEndDelimiter: budgetTransitionNotice))
+
+    static let inklingReasoning = ReasoningConfig(
+        startDelimiter: "<|content_thinking|>", endDelimiter: "<|end_message|>", promptStrategy: .none, isSpecialToken: true,
+        budgetTransition: ReasoningBudgetTransition(
+            beforeEndDelimiter: budgetTransitionNotice, afterEndDelimiter: "<|message_model|><|content_text|>"))
 
     static func reasoningProtocol(for profile: any ModelProfile) -> ReasoningConfig? {
         switch profile {
-        case is QwenProfile:   QwenReasoningProtocol.tagged
-        case is LiquidProfile: liquidReasoning
-        case is GemmaProfile:  gemmaReasoning
-        default:               nil
+        case is QwenProfile:     QwenReasoningProtocol.tagged
+        case let liquid as LiquidProfile: liquid.switchesThinking ? QwenReasoningProtocol.qwen3 : liquidReasoning
+        case is GemmaProfile:    gemmaReasoning
+        case is NemotronProfile: nemotronReasoning
+        case is MistralProfile:  mistralReasoning
+        case is InklingProfile:  inklingReasoning
+        default:                 nil
         }
     }
 
     static func budgetTransition(for reasoning: ReasoningConfig, profile: any ModelProfile) -> ReasoningBudgetTransition? {
         if let declared = reasoning.budgetTransition { return declared }
-        guard profile is QwenProfile, reasoning.endDelimiter == QwenReasoningProtocol.qwen3.endDelimiter else {
-            return nil
+        if let fallback = reasoningProtocol(for: profile), fallback.endDelimiter == reasoning.endDelimiter {
+            return fallback.budgetTransition ?? (profile is QwenProfile ? QwenReasoningProtocol.qwen3.budgetTransition : nil)
         }
-        return QwenReasoningProtocol.qwen3.budgetTransition
+        guard reasoning.startDelimiter == mistralReasoning.startDelimiter,
+              reasoning.endDelimiter == mistralReasoning.endDelimiter else { return nil }
+        return mistralReasoning.budgetTransition
     }
 
-    static func budgetClosing(_ request: GenerationRequest, profile: any ModelProfile) -> String? {
+    static func budgetClosing(
+        _ request: GenerationRequest, profile: any ModelProfile, reasoning: ReasoningConfig? = nil
+    ) -> String? {
         guard request.effectiveThinkingBudget != nil else { return nil }
-        return reasoningProtocol(for: profile).flatMap { budgetTransition(for: $0, profile: profile) }?.beforeEndDelimiter
+        return (reasoning ?? reasoningProtocol(for: profile))
+            .flatMap { budgetTransition(for: $0, profile: profile) }?.beforeEndDelimiter
     }
 
     static func applyingThinkingBudget(
@@ -144,8 +172,10 @@ extension MLXInferenceEngine {
                 return try applying(budget, answerReserve)
             } catch ThinkingBudgetError.insufficientGenerationTokenLimit(let required, let actual)
                 where budget >= required - actual || request.answerTokenLimit != nil {
-                let cut = min(budget, required - actual)
-                return try applying(budget - cut, max(0, answerReserve - (required - actual - cut)))
+                let shortfall = required - actual
+                let spare = max(0, answerReserve - GenerationRequest.thinkingAnswerReserve(maxTokens: limit))
+                let cut = min(budget, max(0, shortfall - spare))
+                return try applying(budget - cut, max(0, answerReserve - (shortfall - cut)))
             }
         } catch {
             guard request.thinkingBudget != nil else { return components }

@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased (v0.14.0)
+
+Merged after the 0.14.0 notes below were written; folds into 0.14.0 at tagging. Items marked #973 land with that PR. Numbers: M4 Pro, 24 GB, release build.
+
+### Models
+- **LiquidAI LFM3 (`lfm3` text, #971, #973).** Short-conv, full and sliding-window attention layers with sandwich norm via the fork's `LFM3Model`; Liquid profile with `enable_thinking`, a `TinyModel.Family.lfm3` fixture and hybrid-cache tests. `LiquidAI/LFM3-1.7B-MLX-4bit` decodes at 156–170 tok/s with a 1.16 GB GPU peak, answers correctly with and without thinking, and reuses the prompt cache on turn 2. `lfm3_vl`, `lfm3_audio` and `lfm3_omni` are later phases of #971.
+- **Gemma 4 (#946).** The K=V shared row works with uniform `--kv-bits` 2–8 (0.625× the stock 4-bit bytes, exact greedy parity) and an experimental unrotated-key form (`--experimental-kv-unrotated-key`, #938); plain prefill asks for last-row logits only, so KV-shared layers skip the other prompt rows (#939); the E2B/E4B per-layer token table can stay in its safetensors and is read per row (`--experimental-ple-on-disk`, #940); OpenAI `input_audio` reaches the 12B unified model, other models refuse with a 400 (#941); `image_url.detail` low/high sets a 70/1120-token image budget per request (`image_token_budget`, `--image-token-budget`, #942); input-only embedding tables count one row per token in the active-weight estimate (#936). Follow-ups: Responses merge keeps media, assistant audio is refused, `detail` is validated and inherited (#951, #969).
+- **`hy_v3`** accepts a checkpoint with no shared expert and reports an incomplete per-expert set instead of trapping (#920, #933).
+- **Qwen3.5 / Slonik** in-shard MTP heads load with per-layer mixed precision (#926, #968).
+
+### Speculative decoding
+- **`--mtp` on Gemma 4 with Google's assistant drafters (#935, #946).** `google/gemma-4-*-it-assistant` is found by a cache scan that reads only `config.json`, or named by `--mtp-model`. On `gemma-4-12B-it-qat-4bit` decode goes from 19.0–21.2 to 32.4–38.4 tok/s (≈1.7×, acceptance 0.78–0.86). On `gemma-4-26B-A4B-it-qat-4bit` there is no gain and time to first token grows from 0.46 s to 26.85 s; open in #967.
+- The largest matching drafter is reserved in the memory fit (#951, #969). Speculative decoding with structured output keeps the recurrent state on Gated DeltaNet and Mamba hybrids (test, #944, #947).
+
+### Thinking
+- **The thinking budget is enforced on Gemma 4 (#953, #955).** It was ignored; `gemma-4-12B-it-qat-4bit` now closes its reasoning at the budget and answers (606, correct) instead of returning an empty reply. A profile with no reasoning protocol logs that the budget is ignored.
+- **The budget is reserved on every endpoint:** `/v1/responses`, `/v1/messages` without a thinking block and `/api/v1/generate` (#921, #927); MCP and CLI paths (#921, #973). A request with `max_tokens: 131072` keeps its budget (it was 0, #951).
+- **No reopen after a forced close**, and a one-token closer counts only as a whole chunk, so a literal `</think>` in the reasoning stays reasoning (#962, #968). Opt-in loop transition for Qwen (#923, #968). Forced-close transitions for Nemotron, Mistral (`[THINK]`) and Inkling 2 (#922, #973). Inkling's time to first token counts its first reasoning chunk (#901, #973).
+
+### Quality & telemetry
+- **`basalt models quality <pack> --reference <file>` (#958, #969)** scores a pack against a BF16 reference by mean and p99 KL (top-k + tail), top-1 agreement and PPL ratio, teacher-forced through the engine. First runs (96 prompts): `Qwen3.8-27B-PV-MACaQ-4bit` KL 0.0145, top-1 96.68 %, PPL ratio 1.014; PV-MACaQ 3-bit KL 0.0567 against 0.0954 for plain 3-bit; `gemma-4-12B-it-qat-4bit` KL 0.0419. Table in [docs/models.md](docs/models.md#quality-against-bf16-014).
+- **Expert placement (`--expert-profile`, #957, #969).** Decayed routing counts per (layer, expert), at most `--expert-swaps-per-step` promotions between decode steps, and a profile saved beside the model that pre-warms the cache on the next launch. Real-model run pending.
+- **MTP-aware bandwidth telemetry (#954, #969).** Frontier bandwidth counts weight bytes per forward (target verify + drafter); utilization is achieved/peak, and over-peak requests are flagged as `bandwidth_above_peak_requests` instead of zeroed.
+- **Prompt cache (#964, #968).** Cancel mid-prefill leaves no partial prefix, parallel sessions keep their own prefixes (tests), and `/api/v1/stats` counts `retokenized_prefix_mismatches`.
+- Expert arena from reclaimable RAM with the loader KV budget aligned to admission (#925), a byte-capped resident routing store (#905), and CoT monitorability scorers with an opt-in monitor (#928) (all #973).
+
+### API
+- `chat_template_kwargs.enable_thinking` on `/v1/chat/completions`; the session id is read from `X-Basalt-Session`, `X-Session-Id`, then OpenCode's `X-Opencode-Session-Id` (#959, #965).
+- `max_tokens` above 131072 is clamped, prompt-too-long errors use Anthropic's wording, side requests never switch models, and `--pin-model` serves every request with the loaded model (#959, #969).
+- Forced or required `tool_choice` on Qwen3-Coder-Next uses an XML tool-call grammar (#642, #968). Tool-call edge cases (repeated typed parameters, closing tags inside strings, `string|null` unions, 32 KiB unicode) are covered by tests (#963, #969).
+- Private Hugging Face downloads: token resolution, clear 401/403/404 handling and a non-empty snapshot check (#931, #973).
+
+### Tooling
+- **Converter.** `macaq-lv` universal converter target with CLI, REST and macOS wiring (#929, #949) on Format A learned 16-level Metal decode kernels (#932, #948).
+- **LeJEPA (#930).** `train-jepa` loss matches the reference implementation with float32 activations and a stop on a non-finite gradient (#945); nDCG@10 / recall@100 against SciFact qrels, `--served-sigreg`, `--views-from-qrels` and `--lora-top-layers` (#968).
+- **e-means (#836).** Scaling laws and epsilon aligned with faiss 1.16 (#934); batched e-means evaluates every 16 steps instead of every mini-batch (#968).
+- Research cores, not wired to `serve`: Flash-Next n-gram prefetch scheduler and GSQ-RCO routed-expert kernel (#639), Edge0 group-latent expert mixer (#643), group-latent factorizer (#644), self-rewrite chain ledger (#676), YaRN preflight (#729) (all #969); shard-streamed PV-MACaQ for `qwen4_exp` (#640) and a GGUF `qwen3_next` layout (#642) (#973).
+- **CI and agents.** Unit tests skip GPU suites on draft PRs (#972), integrate with the agent bus claim and a nightly run (#956); the agent bus gets a durable home and liveness (#952); TSan Span alignment and stream relays that exit on disconnect (#919, #973).
+- **Docs.** The README states that basalt is not affiliated with jesdga95/basalt (#966); model lists split into a top list and a collapsible full list.
+
 ## 0.14.0 — 2026-11-30
 
 Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, decode speed, time to first token and active memory are unchanged on six models (#892).

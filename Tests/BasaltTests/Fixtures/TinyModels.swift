@@ -8,7 +8,7 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense
 
         var decodesTokenByToken: Bool { self != .llada }
 
@@ -19,7 +19,7 @@ enum TinyModel {
             case .qwen35, .qwen35Moe: Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: config))
             case .gemma3: Gemma3TextModel(try decoder.decode(Gemma3TextConfiguration.self, from: config))
             case .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512: Gemma4TextModel(try decoder.decode(Gemma4TextConfiguration.self, from: config))
-            case .qwen3Moe, .deepseekV3, .hyV3: try attentionMoEModel(config, decoder: decoder)
+            case .qwen3Moe, .deepseekV3, .hyV3, .hunyuanV1Dense: try attentionMoEModel(config, decoder: decoder)
             case .sigmoidMoe, .nemotronH: NemotronHModel(try decoder.decode(NemotronHConfiguration.self, from: config))
             case .lfm2: LFM2Model(try decoder.decode(LFM2Configuration.self, from: config))
             case .lfm2Moe: LFM2MoEModel(try decoder.decode(LFM2MoEConfiguration.self, from: config))
@@ -28,14 +28,14 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .tttLinear, .tttMlp, .titans, .lact, .plt: try multimodalModel(config, decoder: decoder)
             }
         }
 
         private func attentionMoEModel(_ config: Data, decoder: JSONDecoder) throws -> any LanguageModel {
             if self == .deepseekV3 { return DeepseekV3Model(try decoder.decode(DeepseekV3Configuration.self, from: config)) }
             if self == .hyV3 { return HYV3Model(try decoder.decode(HYV3Configuration.self, from: config)) }
-            return Qwen3MoEModel(try decoder.decode(Qwen3MoEConfiguration.self, from: config))
+            return try extraAttentionModel(config, decoder: decoder)
         }
 
         private func videoModel(_ config: Data, decoder: JSONDecoder) throws -> any LanguageModel {
@@ -66,7 +66,7 @@ enum TinyModel {
         var weightScale: Float {
             switch self {
             case .qwen3Small, .gemma3: 4
-            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3: 1
+            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense: 1
             }
         }
 
@@ -210,7 +210,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3:
+            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense:
                 extendedConfig
             }
         }
@@ -383,7 +383,7 @@ extension TinyModel.Family {
             """
         case .gemma4Vision: TinyGemma4Unified.visionConfig
         case .gemma4KEqV512: Self.gemma4KEqV.config.replacingOccurrences(of: "\"global_head_dim\": 64", with: "\"global_head_dim\": 512")
-        case .mamba3Siso, .mamba3Mimo, .gdn2:
+        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL:
             recurrentConfig
         default:
             fastWeightConfig
@@ -404,7 +404,7 @@ extension TinyModel.Family {
         .moeVideoDiT: 586, .bailingHybrid: 672, .ouro: 820, .llada: 819, .huginn: 125,
         .rwkv7: 825, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
-        .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935,
+        .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .hunyuanV1Dense: 920,
     ]
 }
 
@@ -415,6 +415,8 @@ extension TinyModel.Family {
         case .mhc: return try HyperConnectionModel(configurationData: config)
         case .mamba3Siso, .mamba3Mimo: return try Mamba3Model(configurationData: config)
         case .gdn2: return try GatedDeltaNet2Model(configurationData: config)
+        case .lfm3: return LFM3Model(try JSONDecoder.json5().decode(LFM3Configuration.self, from: config))
+        case .lfm3VL: return try lfm3VLModel(config)
         default: return nil
         }
     }
@@ -441,6 +443,16 @@ extension TinyModel.Family {
              "num_key_value_heads": 2, "attention_head_dim": 16, "rms_norm_eps": 1e-5,
              "tie_word_embeddings": false}
             """
+        case .lfm3: """
+            {"model_type": "lfm3", "vocab_size": 256, "hidden_size": 64, "intermediate_size": 128,
+             "num_hidden_layers": 6, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+             "norm_eps": 1e-5, "conv_bias": false, "conv_L_cache": 7, "sliding_window": \(TinyModel.slidingWindow),
+             "use_sandwich_norm": true, "tie_word_embeddings": true,
+             "layer_types": ["conv", "full_attention", "conv", "sliding_attention", "conv", "full_attention"],
+             "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5},
+              "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}}}
+            """
+        case .lfm3VL: Self.lfm3VLConfig
         default:
             preconditionFailure("Unexpected TinyModel.Family in recurrentConfig: \(self)")
         }
@@ -487,6 +499,8 @@ extension TinyModel.Family {
              "memory_mode": "swiglu", "use_weight_norm": true, "muon_steps": 5, "base_lr": 0.05,
              "conv_kernel": 4, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "tie_word_embeddings": false}
             """
+        case .hunyuanV1Dense:
+            Self.hunyuanV1DenseConfig
         default:
             preconditionFailure("Unexpected TinyModel.Family in fastWeightConfig: \(self)")
         }

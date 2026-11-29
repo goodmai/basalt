@@ -40,8 +40,13 @@ public struct ExpertStreaming: Sendable, Equatable {
             expertBytesTotal: max(.zero, expertBytes)
         )
         let plan = arenaPlan(workload: workload, host: host)
-        guard plan.arenaBytes > .zero else { return share }
-        return plan.mode == .streaming ? plan.arenaBytes : min(share, plan.arenaBytes)
+        if plan.arenaBytes > .zero {
+            return plan.mode == .streaming ? plan.arenaBytes : min(share, plan.arenaBytes)
+        }
+        let remaining = plan.workingSetCapBytes > plan.fixedFootprintBytes
+            ? plan.workingSetCapBytes - plan.fixedFootprintBytes
+            : .zero
+        return min(share, min(remaining, max(.zero, expertBytes)))
     }
 
     public func arenaPlan(workload: ExpertArenaWorkload, host: ExpertArenaHost) -> ExpertArenaPlan {

@@ -13,6 +13,44 @@ basalt models download goodmai/gemma-4-12B-it-qat-4bit
 basalt models download goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native
 ```
 
+### New in 0.14
+
+Excerpt: the full 0.14 measurement table is in [the English version](../../models.md#measured-for-014).
+
+| Model / Kernel | Role / Architecture | Active memory | Throughput / Quality | Notes |
+|---|---|---|---|---|
+| `LiquidAI/LFM3-1.7B-MLX-4bit` | 1.7B hybrid (`lfm3`: 13 short-conv, 6 full-attention and 5 sliding-window layers, sandwich norm) | 1.16 GB GPU peak (0.97 GB weights) | 156–170 tok/s | **New.** Correct answers with and without thinking (`enable_thinking`), prompt-cache reuse on turn 2; in [#973](https://github.com/goodmai/basalt/pull/973). `LiquidAI/LFM3-VL-2B-MLX-4bit` (`lfm3_vl`) is phase 2 and not verified yet ([#971](https://github.com/goodmai/basalt/issues/971)) |
+
+#### Gemma 4 assistant drafters (`--mtp`)
+
+Google publishes a small drafter for every Gemma 4 size: `google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant`. `--mtp` finds one that fits the target in the local cache, or takes the one named by `--mtp-model`. The target verifies every drafted token, so output is unchanged ([`--mtp-model`](../../commands.md), [#935](https://github.com/goodmai/basalt/issues/935), [#946](https://github.com/goodmai/basalt/pull/946)).
+
+```bash
+basalt serve --model mlx-community/gemma-4-12B-it-qat-4bit --mtp --mtp-model google/gemma-4-12B-it-assistant --rest
+```
+
+M4 Pro, 24 GB, release build (main `f5fc04d`), four cases (reasoning, no thinking, code, second turn):
+
+| Target | Decode, plain | Decode, `--mtp` | TTFT first request, plain → `--mtp` | Draft acceptance |
+|---|---|---|---|---|
+| `mlx-community/gemma-4-12B-it-qat-4bit` | 19.0–21.2 tok/s | 32.4–38.4 tok/s (≈1.7×) | 1.08 → 5.23 s | 0.78–0.86 |
+| `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | 56.3–64.5 tok/s | 54.8–67.3 tok/s (no gain) | 0.46 → 26.85 s | 0.76–0.89 |
+
+Use the drafter on the 12B dense model. On the 26B-A4B MoE it brings no decode gain and costs first-token time; that regression is open in [#967](https://github.com/goodmai/basalt/issues/967).
+
+#### Quality against BF16 (0.14)
+
+`basalt models quality <pack> --reference <file>` scores a quantized pack against a BF16 reference without loading the BF16 model on the Mac: mean and p99 KL divergence (a lower bound: the reference's top 32 tokens plus one tail bucket), top-1 agreement and the PPL ratio, teacher-forced through the engine ([how it works](../../commands.md#quality-suite), [#958](https://github.com/goodmai/basalt/issues/958)). References: 96 prompts (32 chat, 32 code, 32 reasoning) with greedy 256-token continuations from the public BF16 checkpoints, thinking off. M4 Pro, 24 GB, release build (main `60a3086`).
+
+| Pack | KL mean | KL p99 | Top-1 | PPL ratio | Chat top-1 | Reasoning top-1 |
+|---|---|---|---|---|---|---|
+| `goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX` | **0.0145** | **0.184** | **96.68 %** | **1.014** | 93.85 % | 98.41 % |
+| `goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX` | 0.0567 | 0.730 | 93.74 % | 1.058 | 88.28 % | 96.79 % |
+| `goodmai/Qwen3.8-27B-3bit-MLX-TextOnly` | 0.0954 | 1.177 | 91.88 % | 1.108 | 85.61 % | 95.64 % |
+| `mlx-community/gemma-4-12B-it-qat-4bit` | 0.0419 | 0.697 | 95.63 % | 1.054 | 92.85 % | 97.58 % |
+
+PV-MACaQ at 3 bits removes about 40 % of the KL of plain 3-bit and halves its PPL penalty (+10.8 % → +5.8 %); at 4 bits it is close to BF16. Chat is the most sensitive category on every pack, reasoning the least. Not yet scored: QTIP, GSQ-RCO and NVFP4 packs, KV formats, Gemma 4 26B-A4B.
+
 ### Measured for 0.12
 
 M4 Pro, 24 GB, release build (`620641c` / `82a99d4`), November 2026 (`--reasoning-effort none --kv-bits 4`).

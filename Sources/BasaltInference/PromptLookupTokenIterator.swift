@@ -433,8 +433,9 @@ extension PromptLookupTokenIterator {
     }
 
     fileprivate var draftRoom: Int {
-        guard let start = lookupOptions.kvQuantization?.quantizedKVStart, history.count <= start + 1 else { return .max }
-        return Swift.max(0, start - history.count)
+        let cap = lookupOptions.maxDraftTokens ?? .max
+        guard let start = lookupOptions.kvQuantization?.quantizedKVStart, history.count <= start + 1 else { return cap }
+        return Swift.min(cap, Swift.max(0, start - history.count))
     }
 }
 

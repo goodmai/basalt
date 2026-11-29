@@ -79,6 +79,31 @@ package enum UnifiedMemoryBridge {
         return try body(bytes.bytes)
     }
 
+    package static func withAlignedSpan<Scalar: BitwiseCopyable, R, E: Error>(
+        raw: UnsafeRawBufferPointer,
+        as _: Scalar.Type = Scalar.self,
+        _ body: (Span<Scalar>) throws(E) -> R
+    ) throws(E) -> R {
+        let count = raw.count / MemoryLayout<Scalar>.stride
+        guard count > 0, let base = raw.baseAddress else {
+            return try body(UnsafeBufferPointer<Scalar>(start: nil, count: 0).span)
+        }
+        if Int(bitPattern: base) % MemoryLayout<Scalar>.alignment == 0 {
+            let bound = base.assumingMemoryBound(to: Scalar.self)
+            return try body(UnsafeBufferPointer(start: bound, count: count).span)
+        }
+        let aligned = Array<Scalar>(unsafeUninitializedCapacity: count) { dst, initializedCount in
+            if let dstBase = dst.baseAddress {
+                UnsafeMutableRawPointer(dstBase).copyMemory(
+                    from: base, byteCount: count * MemoryLayout<Scalar>.stride)
+            }
+            initializedCount = count
+        }
+        return try aligned.withUnsafeBufferPointer { buf throws(E) -> R in
+            try body(buf.span)
+        }
+    }
+
     package static func withContiguousSpan<Scalar: HasDType & BitwiseCopyable, R, E: Error>(
         of array: MLXArray,
         as _: Scalar.Type = Scalar.self,
@@ -90,12 +115,7 @@ package enum UnifiedMemoryBridge {
         let bytes = prepared.asData(access: .noCopyIfContiguous).data
         defer { withExtendedLifetime(prepared) {} }
         return try bytes.withUnsafeBytes { raw throws(E) -> R in
-            let count = raw.count / MemoryLayout<Scalar>.stride
-            guard let base = raw.baseAddress else {
-                return try body(UnsafeBufferPointer<Scalar>(start: nil, count: 0).span)
-            }
-            let bound = base.assumingMemoryBound(to: Scalar.self)
-            return try body(UnsafeBufferPointer(start: bound, count: count).span)
+            try withAlignedSpan(raw: raw, as: Scalar.self, body)
         }
     }
 

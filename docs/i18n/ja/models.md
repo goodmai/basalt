@@ -11,6 +11,44 @@ basalt models download goodmai/gemma-4-12B-it-qat-4bit
 basalt models download goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native
 ```
 
+### 0.14 の新項目
+
+ここでは抜粋のみを載せています。0.14 の実測表全体は英語版を参照してください：[Measured for 0.14](../../models.md#measured-for-014)。
+
+| モデル / カーネル | 用途 / アーキテクチャ | 実効メモリ | スループット / 品質 | 備考 |
+|---|---|---|---|---|
+| `LiquidAI/LFM3-1.7B-MLX-4bit` | 1.7B ハイブリッド（`lfm3`：短い畳み込み 13 層、フルアテンション 6 層、スライディングウィンドウ 5 層、サンドイッチ正規化） | GPU ピーク 1.16 GB（重み 0.97 GB） | 156–170 tok/s | **新規。** 思考あり・なし（`enable_thinking`）のどちらでも正答し、2 ターン目でプロンプトキャッシュを再利用；[#973](https://github.com/goodmai/basalt/pull/973) に含まれます。`LiquidAI/LFM3-VL-2B-MLX-4bit`（`lfm3_vl`）はフェーズ 2 で、未検証です（[#971](https://github.com/goodmai/basalt/issues/971)） |
+
+#### Gemma 4 アシスタントドラフター（`--mtp`）
+
+Google は Gemma 4 の各サイズ向けに小さなドラフターを公開しています：`google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant`。`--mtp` はターゲットに合うドラフターをローカルキャッシュから探すか、`--mtp-model` で指定されたものを使います。ターゲットがドラフトされたトークンをすべて検証するため、出力は変わりません（[`--mtp-model`](../../commands.md)、[#935](https://github.com/goodmai/basalt/issues/935)、[#946](https://github.com/goodmai/basalt/pull/946)）。
+
+```bash
+basalt serve --model mlx-community/gemma-4-12B-it-qat-4bit --mtp --mtp-model google/gemma-4-12B-it-assistant --rest
+```
+
+M4 Pro、24 GB、release ビルド（main `f5fc04d`）、4 ケース（推論、思考なし、コード、2 ターン目）：
+
+| ターゲット | デコード（通常） | デコード（`--mtp`） | 最初のリクエストの TTFT（通常 → `--mtp`） | ドラフト受理率 |
+|---|---|---|---|---|
+| `mlx-community/gemma-4-12B-it-qat-4bit` | 19.0–21.2 tok/s | 32.4–38.4 tok/s（約 1.7 倍） | 1.08 → 5.23 s | 0.78–0.86 |
+| `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | 56.3–64.5 tok/s | 54.8–67.3 tok/s（向上なし） | 0.46 → 26.85 s | 0.76–0.89 |
+
+ドラフターは 12B dense モデルで使ってください。26B-A4B MoE ではデコードが速くならず、最初のトークンまでの時間が延びます。この退行は [#967](https://github.com/goodmai/basalt/issues/967) で追跡中です。
+
+#### BF16 に対する品質（0.14）
+
+`basalt models quality <pack> --reference <file>` は、Mac 上で BF16 モデルを読み込まずに、量子化パックを BF16 リファレンスと比較して採点します：平均および p99 の KL ダイバージェンス（下限値：リファレンスの上位 32 トークンと 1 つのテールバケット）、top-1 一致率、PPL 比を、エンジンを通した教師強制で求めます（[仕組み](../../commands.md#quality-suite)、[#958](https://github.com/goodmai/basalt/issues/958)）。リファレンス：96 プロンプト（チャット 32、コード 32、推論 32）に対する公開 BF16 チェックポイントの 256 トークンの貪欲生成、思考オフ。M4 Pro、24 GB、release ビルド（main `60a3086`）。
+
+| パック | KL 平均 | KL p99 | Top-1 | PPL 比 | チャット top-1 | 推論 top-1 |
+|---|---|---|---|---|---|---|
+| `goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX` | **0.0145** | **0.184** | **96.68 %** | **1.014** | 93.85 % | 98.41 % |
+| `goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX` | 0.0567 | 0.730 | 93.74 % | 1.058 | 88.28 % | 96.79 % |
+| `goodmai/Qwen3.8-27B-3bit-MLX-TextOnly` | 0.0954 | 1.177 | 91.88 % | 1.108 | 85.61 % | 95.64 % |
+| `mlx-community/gemma-4-12B-it-qat-4bit` | 0.0419 | 0.697 | 95.63 % | 1.054 | 92.85 % | 97.58 % |
+
+3-bit の PV-MACaQ は通常の 3-bit に比べて KL を約 40 % 減らし、PPL の悪化を半分にします（+10.8 % → +5.8 %）。4-bit では BF16 にほぼ並びます。どのパックでもチャットが最も敏感なカテゴリーで、推論が最も影響を受けにくいカテゴリーです。未採点：QTIP、GSQ-RCO、NVFP4 パック、KV 形式、Gemma 4 26B-A4B。
+
 ### 0.12 向け実測値
 
 M4 Pro、24 GB、release ビルド（`620641c` / `82a99d4`）、2026 年 11 月（`--reasoning-effort none --kv-bits 4`）。

@@ -51,7 +51,7 @@ struct ExperimentalServeOptions: ParsableArguments {
 
     @Flag(
         name: .customLong("expert-routing-telemetry"),
-        help: "Record per-layer MoE routing telemetry on resident models (~1.9% decode overhead on Gemma-4-26B-A4B; off by default)"
+        help: "Record per-layer MoE routing telemetry on resident models (~1.9% decode overhead on Gemma-4-26B-A4B; UntracedModule decode cost on resident Qwen3.5/3.6 MoE has not yet been measured; off by default)"
     )
     var expertRoutingTelemetry = false
 

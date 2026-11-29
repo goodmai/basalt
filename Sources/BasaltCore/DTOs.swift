@@ -155,12 +155,6 @@ public struct GenerationRequest: Codable, Sendable {
             || xtcThreshold != nil || xtcProbability != nil
     }
 
-    public func withMaxTokens(_ maxTokens: Int) -> GenerationRequest {
-        var copy = self
-        copy.maxTokens = maxTokens
-        return copy
-    }
-
     public func withRouting(sessionId: String?, budgetKey: String?) -> GenerationRequest {
         var copy = self
         copy.sessionId = sessionId
@@ -292,11 +286,27 @@ extension GenerationRequest {
               isServiceRequest != true else { return self }
         var copy = self
         let budget = min(Self.maximumTokens, max(0, thinkingBudget ?? Self.defaultThinkingBudget))
-        let room = Self.maximumTokens - budget - Self.thinkingTransitionHeadroom
-        let limit = requestDisablesThinking ? answer : min(answer, max(room, Self.maximumTokens / 2))
+        let limit = reservedAnswerLimit(for: answer, within: Self.maximumTokens)
         copy.answerTokenLimit = limit
         copy.maxTokens = min(Self.maximumTokens, limit + budget + Self.thinkingTransitionHeadroom)
         return copy
+    }
+
+    public func withMaxTokens(_ maxTokens: Int) -> GenerationRequest {
+        var copy = self
+        copy.maxTokens = maxTokens
+        if let answer = copy.answerTokenLimit, answer >= maxTokens {
+            copy.answerTokenLimit = copy.reservedAnswerLimit(for: answer, within: maxTokens)
+        }
+        return copy
+    }
+
+    private func reservedAnswerLimit(for answer: Int, within ceiling: Int) -> Int {
+        let bound = max(0, ceiling)
+        guard !requestDisablesThinking else { return min(answer, bound) }
+        let budget = min(bound, max(0, thinkingBudget ?? Self.defaultThinkingBudget))
+        let room = bound - budget - Self.thinkingTransitionHeadroom
+        return min(answer, max(room, bound / 2))
     }
 
     public var clientTokenLimit: Int? { answerTokenLimit ?? maxTokens }

@@ -35,6 +35,20 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
         )
     }
 
+    public struct VMPageCounts: Sendable, Equatable {
+        public var internalPages: Int64
+        public var purgeablePages: Int64
+        public var wiredPages: Int64
+        public var compressedPages: Int64
+
+        public init(internalPages: Int64, purgeablePages: Int64, wiredPages: Int64, compressedPages: Int64) {
+            self.internalPages = internalPages
+            self.purgeablePages = purgeablePages
+            self.wiredPages = wiredPages
+            self.compressedPages = compressedPages
+        }
+    }
+
     public static func availableMemoryIncludingPurgeable(totalRAM: Int64) -> Int64 {
         var vmStats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
@@ -46,10 +60,27 @@ public struct ExpertArenaHost: Sendable, Equatable, Codable {
         guard status == KERN_SUCCESS else {
             return max(0, totalRAM / 2)
         }
-        let pages = Int64(vmStats.free_count) + Int64(vmStats.inactive_count) + Int64(vmStats.purgeable_count)
-        let bytes = pages.multipliedReportingOverflow(by: Int64(getpagesize()))
-        let raw = bytes.overflow ? totalRAM : bytes.partialValue
-        return min(max(0, totalRAM), max(0, raw))
+        let pages = VMPageCounts(
+            internalPages: Int64(vmStats.internal_page_count),
+            purgeablePages: Int64(vmStats.purgeable_count),
+            wiredPages: Int64(vmStats.wire_count),
+            compressedPages: Int64(vmStats.compressor_page_count)
+        )
+        return reclaimableBytes(totalRAM: totalRAM, pageSize: Int64(getpagesize()), pages: pages)
+    }
+
+    public static func reclaimableBytes(totalRAM: Int64, pageSize: Int64, pages: VMPageCounts) -> Int64 {
+        let clampedTotal = max(0, totalRAM)
+        guard clampedTotal > 0, pageSize > 0 else { return 0 }
+        let anonymousNonPurgeable = max(0, max(0, pages.internalPages) - max(0, pages.purgeablePages))
+        let wired = max(0, pages.wiredPages)
+        let compressed = max(0, pages.compressedPages)
+        let (anonPlusWired, ov1) = anonymousNonPurgeable.addingReportingOverflow(wired)
+        let (nonReclaimablePages, ov2) = anonPlusWired.addingReportingOverflow(compressed)
+        if ov1 || ov2 { return 0 }
+        let (usedBytes, ov3) = nonReclaimablePages.multipliedReportingOverflow(by: pageSize)
+        if ov3 || usedBytes >= clampedTotal { return 0 }
+        return clampedTotal - usedBytes
     }
 }
 

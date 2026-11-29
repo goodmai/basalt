@@ -253,6 +253,8 @@ package actor HuggingFaceHub {
     let apiURL: String
     private let requireVerified: Bool
     let usesCustomProtocols: Bool
+    let tokenEnvironment: [String: String]?
+    let homeDirectory: URL?
     var state = HubState()
     package var bytesFetched: Int { state.bytesFetched }
 
@@ -260,8 +262,16 @@ package actor HuggingFaceHub {
         (URLSessionConfiguration.default.protocolClasses ?? []).map { ObjectIdentifier($0) }
     )
 
-    package init(configuration: URLSessionConfiguration = .default, endpoint: String = "https://huggingface.co", requireVerified: Bool = false) {
+    package init(
+        configuration: URLSessionConfiguration = .default,
+        endpoint: String = "https://huggingface.co",
+        requireVerified: Bool = false,
+        environment: [String: String]? = nil,
+        homeDirectory: URL? = nil
+    ) {
         self.requireVerified = requireVerified
+        self.tokenEnvironment = environment
+        self.homeDirectory = homeDirectory
         let configuredIDs = Set((configuration.protocolClasses ?? []).map { ObjectIdentifier($0) })
         self.usesCustomProtocols = !configuredIDs.isSubset(of: Self.defaultProtocolClassIDs)
         baseURL = endpoint
@@ -295,27 +305,24 @@ extension HuggingFaceHub {
             throw HFError.invalidURL
         }
 
-        let (data, response) = try await session.data(from: url)
-
-        switch (response as? HTTPURLResponse)?.statusCode {
-        case 200:
-            var models = try JSONDecoder().decode([HFModelInfo].self, from: data)
-            if let quant {
-                models = models.filter { $0.quantization.lowercased() == quant.lowercased() }
-            }
-            return models
-        case let code?:
-            throw HFError.apiError(code: code)
-        case .none:
-            throw HFError.apiError(code: -1)
+        let request = HubRequest.file(url, token: resolveToken())
+        let (data, response) = try await session.data(for: request, delegate: HubAuthRedirects())
+        if let failure = HubResponse.apiFailure(status: (response as? HTTPURLResponse)?.statusCode, resource: author) {
+            throw failure
         }
+        var models = try JSONDecoder().decode([HFModelInfo].self, from: data)
+        if let quant {
+            models = models.filter { $0.quantization.lowercased() == quant.lowercased() }
+        }
+        return models
     }
 
-    package func remoteWeightBytes(repoId: String) async throws -> Int64? {
+    package func remoteWeightBytes(repoId: String, token: String? = nil) async throws -> Int64? {
         guard Self.isRepoId(repoId), let url = URL(string: "\(apiURL)/models/\(repoId)?blobs=true") else { throw HFError.invalidRepoId(repoId) }
-        let (data, response) = try await session.data(from: url)
+        let request = HubRequest.file(url, token: resolveToken(explicit: token))
+        let (data, response) = try await session.data(for: request, delegate: HubAuthRedirects())
         state = HubState.reduce(state, .fetched(bytes: data.count))
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw HFError.modelNotFound(repoId) }
+        if let failure = HubResponse.apiFailure(status: (response as? HTTPURLResponse)?.statusCode, resource: repoId) { throw failure }
         return Self.weightBytes(try JSONDecoder().decode(HFModelDetails.self, from: data))
     }
 
@@ -328,38 +335,35 @@ extension HuggingFaceHub {
         guard Self.isRepoId(repoId), let url = URL(string: "\(apiURL)/models/\(repoId)") else {
             throw HFError.invalidRepoId(repoId)
         }
-        let req = HubRequest.file(url, token: token)
-        let (data, response) = try await session.data(for: req)
+        let req = HubRequest.file(url, token: resolveToken(explicit: token))
+        let (data, response) = try await session.data(for: req, delegate: HubAuthRedirects())
         state = HubState.reduce(state, .fetched(bytes: data.count))
-
-        switch (response as? HTTPURLResponse)?.statusCode {
-        case 200:
-            return try JSONDecoder().decode(HFModelDetails.self, from: data)
-        default:
-            throw HFError.modelNotFound(repoId)
+        if let failure = HubResponse.apiFailure(status: (response as? HTTPURLResponse)?.statusCode, resource: repoId) {
+            throw failure
         }
+        return try JSONDecoder().decode(HFModelDetails.self, from: data)
     }
 
-    package func treeDigests(repoId: String, revision: String) async throws -> [String: HubDigest] {
+    package func treeDigests(repoId: String, revision: String, token: String? = nil) async throws -> [String: HubDigest] {
         guard Self.isRepoId(repoId), let encoded = revision.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
               let url = URL(string: "\(apiURL)/models/\(repoId)/tree/\(encoded)?recursive=true") else {
             throw HFError.invalidRepoId(repoId)
         }
-        let (data, response) = try await session.data(from: url)
+        let req = HubRequest.file(url, token: resolveToken(explicit: token))
+        let (data, response) = try await session.data(for: req, delegate: HubAuthRedirects())
         state = HubState.reduce(state, .fetched(bytes: data.count))
-        let status = (response as? HTTPURLResponse)?.statusCode
-        guard status == 200 else { throw HFError.apiError(code: status ?? -1) }
+        if let failure = HubResponse.apiFailure(status: (response as? HTTPURLResponse)?.statusCode, resource: repoId) { throw failure }
         let entries = try JSONDecoder().decode([HubTreeEntry].self, from: data)
         return Dictionary(entries.compactMap { entry in entry.digest.map { (entry.path, $0) } }, uniquingKeysWith: { first, _ in first })
     }
 
-    package func fetch(repoId: String, path: String, range: ClosedRange<Int>? = nil) async throws -> (data: Data, fileSize: Int64) {
+    package func fetch(repoId: String, path: String, range: ClosedRange<Int>? = nil, token: String? = nil) async throws -> (data: Data, fileSize: Int64) {
         guard Self.isRepoId(repoId), Self.isRelativePath(path),
               let url = HubRequest.resolveURL(endpoint: baseURL, repoId: repoId, path: path) else {
             throw HFError.invalidRepoId("\(repoId)/\(path)")
         }
-        let request = HubRequest.file(url, token: nil, range: range.map(HubRequest.rangeHeader))
-        let (bytes, response) = try await session.bytes(for: request)
+        let request = HubRequest.file(url, token: resolveToken(explicit: token), range: range.map(HubRequest.rangeHeader))
+        let (bytes, response) = try await session.bytes(for: request, delegate: HubAuthRedirects())
         let http = response as? HTTPURLResponse
         if let failure = HubResponse.fetchFailure(status: http?.statusCode, ranged: range != nil, resource: "\(repoId)/\(path)") {
             bytes.task.cancel()
@@ -390,27 +394,30 @@ extension HuggingFaceHub {
         repoId: String,
         subfolder: String? = nil,
         token: String? = nil,
+        cacheRoot: URL = ModelCache.root,
         onFile: @escaping Progress
     ) async throws -> URL {
+        let resolvedToken = resolveToken(explicit: token)
         if !usesCustomProtocols, !requireVerified, baseURL == "https://huggingface.co" {
             return try await addingCompanionFiles(to: downloadSnapshotNative(
                 repoId: repoId,
                 subfolder: subfolder,
-                token: token,
+                token: resolvedToken,
+                cacheRoot: cacheRoot,
                 onFile: onFile
             ))
         }
 
-        let details = try await modelDetails(repoId: repoId, token: token)
-        let destDir = ModelCache.cacheDir(for: repoId)
-
-        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-
+        let details = try await modelDetails(repoId: repoId, token: resolvedToken)
+        let targetName = subfolder.map { "\(repoId)/\($0)" } ?? repoId
         let siblings = details.siblings ?? []
         let filesToDownload = HubRequest.downloadable(siblings.map(\.rfilename), subfolder: subfolder)
         guard !filesToDownload.isEmpty else {
-            throw HFError.modelNotFound(subfolder.map { "\(repoId)/\($0)" } ?? repoId)
+            throw HFError.emptyDownload(targetName)
         }
+
+        let destDir = ModelCache.cacheDir(for: repoId, root: cacheRoot)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
 
         let sizeByName = Dictionary(
             siblings.compactMap { sib in sib.size.map { (sib.rfilename, Int64($0)) } },
@@ -432,14 +439,16 @@ extension HuggingFaceHub {
                     guard let url = HubRequest.resolveURL(endpoint: self.baseURL, repoId: repoId, path: filename) else {
                         throw HFError.downloadFailed(filename)
                     }
-                    let file = HubFile(name: filename, url: url, destination: destDir.appendingPathComponent(filename))
-                    try await self.transfer(file, token: token, onProgress: onFile)
+                    let file = HubFile(name: filename, url: url, destination: destDir.appendingPathComponent(filename), repoId: repoId)
+                    try await self.transfer(file, token: resolvedToken, onProgress: onFile)
                 }
                 active += 1
             }
             for try await _ in group {}
         }
-        return try await addingCompanionFiles(to: subfolder.map { destDir.appendingPathComponent($0) } ?? destDir)
+        let targetDir = subfolder.map { destDir.appendingPathComponent($0) } ?? destDir
+        try HubResponse.validateSnapshot(at: targetDir, repoId: targetName)
+        return try await addingCompanionFiles(to: targetDir)
     }
 
     private func transfer(_ file: HubFile, token: String?, onProgress: @escaping Progress) async throws {
@@ -470,8 +479,8 @@ extension HuggingFaceHub {
         while true {
             do {
                 return try await downloadFileWithResume(file, token: token, onProgress: onProgress)
-            } catch HFError.digestMissing(let name) {
-                throw HFError.digestMissing(name)
+            } catch let error as HFError where !error.isRetryable {
+                throw error
             } catch {
                 guard let delay = HubRetry.delay(afterFailedAttempt: attempt) else { throw error }
                 try await Task.sleep(for: delay)
@@ -482,14 +491,16 @@ extension HuggingFaceHub {
 
     func downloadFileWithResume(_ file: HubFile, token: String?, onProgress: @escaping Progress) async throws {
         let fileManager = FileManager.default
-        try fileManager.createDirectory(at: file.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let existingSize = try Self.fileSize(at: file.destination)
-
-        let head = HubRequest.file(file.url, token: token, method: "HEAD")
+        let authToken = resolveToken(explicit: token)
+        let resource = file.repoId ?? file.name
+        let head = HubRequest.file(file.url, token: authToken, method: "HEAD")
         let (_, headResponse) = try await session.data(for: head, delegate: HubHeadRedirects())
+        if let failure = HubResponse.headFailure(headResponse, resource: resource) { throw failure }
         let remoteSize = HubResponse.remoteSize(headResponse)
         let digest = HubDigest(headResponse)
         if digest == nil, requireVerified { throw HFError.digestMissing(file.name) }
+        try fileManager.createDirectory(at: file.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let existingSize = try Self.fileSize(at: file.destination)
         var plan = HubTransferPlan(existingSize: existingSize, remoteSize: remoteSize)
         if plan == .skip, let digest, try !digest.verifyExisting(file) { plan = .startNew }
         if case .resume = plan, (try? file.destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { plan = .startNew }
@@ -506,17 +517,19 @@ extension HuggingFaceHub {
         }
 
         var hasher = try digest?.streamingHasher(prefix: plan.offset > 0 ? file.destination : nil)
-        let (tempURL, response) = try await session.download(for: HubRequest.file(file.url, token: token, range: plan.rangeHeader))
+        let request = HubRequest.file(file.url, token: authToken, range: plan.rangeHeader)
+        let (tempURL, response) = try await session.download(for: request, delegate: HubAuthRedirects())
         defer { try? fileManager.removeItem(at: tempURL) }
-        guard let http = response as? HTTPURLResponse, http.statusCode == plan.expectedStatus else {
+        let http = response as? HTTPURLResponse
+        if let failure = HubResponse.transferFailure(status: http?.statusCode, expected: plan.expectedStatus, resource: resource, file: file.name) {
             try? fileManager.removeItem(at: file.destination)
-            throw HFError.downloadFailed(file.name)
+            throw failure
         }
         try saveChunkedTempFile(
             from: tempURL,
             to: file,
             plan: plan,
-            contentLength: http.expectedContentLength,
+            contentLength: http?.expectedContentLength ?? -1,
             hasher: &hasher,
             onProgress: onProgress
         )
@@ -567,32 +580,5 @@ extension HuggingFaceHub {
     package static func isRelativePath(_ path: String) -> Bool {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         return !path.contains("\\") && !path.contains("\0") && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
-    }
-}
-
-package enum HFError: Error, LocalizedError {
-    case invalidURL
-    case invalidRepoId(String)
-    case apiError(code: Int)
-    case modelNotFound(String)
-    case downloadFailed(String)
-    case digestMismatch(file: String, expected: String, actual: String)
-    case digestMissing(String)
-    case unverifiedSnapshot(path: String, files: [String])
-
-    package var errorDescription: String? {
-        switch self {
-        case .invalidURL:              return "Invalid HuggingFace URL."
-        case .invalidRepoId(let id):   return "Not a HuggingFace repo id: \(id) (expected owner/name with letters, digits, '-', '_' or '.')"
-        case .apiError(let code):      return "HuggingFace API error: HTTP \(code)"
-        case .modelNotFound(let id):   return "Model not found: \(id)"
-        case .downloadFailed(let f):   return "Download failed: \(f)"
-        case .digestMismatch(let file, let expected, let actual):
-            return "Download of \(file) does not match its digest: expected \(expected), got \(actual)"
-        case .digestMissing(let file):
-            return "The server sent no digest for \(file), and --require-verified refuses a file it cannot verify"
-        case .unverifiedSnapshot(let path, let files):
-            return "Refusing to load \(path): not verified: \(files.joined(separator: ", ")). Run `basalt models inspect \(path) --verify` to see each file's verdict, or re-download with `basalt models download <repo> --require-verified`"
-        }
     }
 }

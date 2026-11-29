@@ -11,10 +11,12 @@ import Testing
 final class OracleDrafter: Module, MTPDrafterModel {
     let continuation: [Int]
     let promptLength: Int
+    let requiresSharedTargetKV: Bool
 
-    init(continuation: [Int], promptLength: Int) {
+    init(continuation: [Int], promptLength: Int, requiresSharedTargetKV: Bool = true) {
         self.continuation = continuation
         self.promptLength = promptLength
+        self.requiresSharedTargetKV = requiresSharedTargetKV
         super.init()
     }
 
@@ -225,5 +227,162 @@ struct Gemma4AssistantMTPLoadTests {
             == "the target's sliding_window 0 is not positive, so its sliding layers would hand the drafter more K/V than its window")
         #expect(Gemma4AssistantDrafter.mismatch(try Self.drafter(config), text: try Self.targetText()) == nil)
         #expect(!Gemma4AssistantDrafter.fits(directory, text: try Self.targetText()))
+    }
+}
+
+@Suite("Gemma 4 assistant TTFT, warm cache prefill, and MoE/streaming admission (#967)", .serialized)
+struct Gemma4AssistantTTFTAndAdmissionTests {
+    @Test("Loading a Gemma 4 assistant warms its draft path without mutating target weights and resolves the target norm dtype",
+          arguments: Gemma4AssistantMTPTests.targets)
+    func loadWarmsDrafterWithoutMutatingTarget(family: TinyModel.Family) throws {
+        let target = try TinyModel.make(family)
+        let beforeTarget = Dictionary(uniqueKeysWithValues: target.parameters().flattened().map {
+            ($0.0, ($0.1 + MLXArray(0, dtype: $0.1.dtype)).asType($0.1.dtype))
+        })
+        eval(Array(beforeTarget.values))
+        let config = Gemma4AssistantMTPTests.drafterConfig(for: family)
+        let directory = try Gemma4AssistantMTPTests.checkpoint(config)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let drafter = try #require(try Gemma4AssistantDrafter.load(directory: directory, target: target) as? GreedySharedKVDrafter)
+        let parsed = try JSONDecoder.json5().decode(Gemma4AssistantConfiguration.self, from: Data(config.utf8))
+        #expect(Gemma4AssistantDrafter.activationDType(target: target, drafter: drafter) == .float32)
+        Gemma4AssistantDrafter.warmUp(drafter.inner, configuration: parsed, target: target)
+        Gemma4AssistantDrafter.warmUp(drafter, configuration: parsed, target: try TinyModel.make(.gemma4))
+        for (key, value) in target.parameters().flattened() {
+            let expected = try #require(beforeTarget[key])
+            #expect(abs(value - expected).max().item(Float.self) == 0, "\(key)")
+        }
+    }
+
+    @Test("HybridPrefixSnapshot.prefillHead and sharedKVMTP use last-row prefill while preserving KV caches, uncached parity, and repeated warm turns",
+          arguments: Gemma4AssistantMTPTests.targets)
+    func lastRowPrefillAndRepeatedWarmTurnsMatchPlain(family: TinyModel.Family) async throws {
+        let model = try TinyModel.make(family)
+        let tokens = MLXArray(TinyModel.tokens(Conversation.firstTurn).map(Int32.init))
+        let boundary = tokens.dim(-1) - 3
+        let headCache = PromptCache(try model.newCache(parameters: nil))
+        let head = try HybridPrefixSnapshot.prefillHead(
+            tokens, into: headCache, plan: CachedPrompt(boundary: boundary), model: model, prefill: GenerateParameters().prefill)
+        let refCache = try model.newCache(parameters: nil)
+        _ = try model.prepare(LMInput(tokens: tokens[.ellipsis, ..<boundary]), cache: refCache, state: nil, prefill: GenerateParameters().prefill)
+        eval(refCache.flatMap { $0.innerState() })
+        #expect(head.start == boundary)
+        for (a, b) in zip(headCache.layers, refCache) {
+            #expect(a.offset == b.offset)
+            for (x, y) in zip(a.state, b.state) {
+                #expect(allClose(x, y, rtol: 0, atol: 0).item(Bool.self))
+            }
+        }
+        let config = Gemma4AssistantMTPTests.drafterConfig(for: family)
+        func run(cacheBytes: Int, drafting: Bool) async throws -> [GenerationResponse] {
+            let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: cacheBytes, mtp: drafting))
+            let container = try TinyModel.container(family)
+            await engine.attach(container)
+            if drafting {
+                await engine.useMTPDrafter(in: container) { _ in try? GreedySharedKVDrafter(Gemma4AssistantMTPTests.assistant(config)) }
+            }
+            let key: String? = cacheBytes > 0 ? "ns" : nil
+            return [
+                try await engine.generate(request: greedy(Conversation.firstTurn, key: key, maxTokens: 16)),
+                try await engine.generate(request: greedy(Conversation.firstTurn, key: key, maxTokens: 16)),
+            ]
+        }
+        let plainUncached = try await run(cacheBytes: 0, drafting: false)
+        let draftedUncached = try await run(cacheBytes: 0, drafting: true)
+        #expect(draftedUncached.map(\.generatedText) == plainUncached.map(\.generatedText))
+        #expect(draftedUncached.allSatisfy { ($0.draftTokens ?? 0) > 0 })
+        let plainWarm = try await run(cacheBytes: 1 << 26, drafting: false)
+        let draftedWarm = try await run(cacheBytes: 1 << 26, drafting: true)
+        #expect(draftedWarm.map(\.generatedText) == plainWarm.map(\.generatedText))
+        #expect(draftedWarm.map(\.cachedPromptTokens) == plainWarm.map(\.cachedPromptTokens))
+        #expect((draftedWarm.last?.cachedPromptTokens ?? 0) > 0)
+        #expect(draftedWarm.allSatisfy { ($0.draftTokens ?? 0) > 0 })
+    }
+
+    @Test("Gemma 4 assistant admission refuses transitions into SSD streaming or working-set overflow, skips bare --mtp on MoE, warns on explicit MoE, and admits fitting dense targets")
+    func admissionDecisionsAndWarnings() throws {
+        let moe = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/ReferenceLogits/qwen3_moe")
+        let geometry = try #require(KVCacheGeometry.load(modelDirectory: moe))
+        let weights = try #require(ModelFitAnalyzer.stackedExperts(in: moe)).totalShardBytes
+        let floorRoom = geometry.bytes(tokens: TokenCount(ModelFitAnalyzer.residentContextFloor)) * 2
+        let roomy = weights + floorRoom + geometry.bytes(tokens: TokenCount(64)) * 2
+        let drafter = roomy - (weights + floorRoom / 2)
+        func evalAdmission(
+            isMoE: Bool, drafterBytes: ByteCount = drafter, explicitModel: Bool,
+            workingSet: ByteCount, explicitStreaming: ExpertStreaming? = nil, disableStreaming: Bool = false
+        ) -> Gemma4AssistantAdmission {
+            Gemma4AssistantAdmission.evaluate(Gemma4AssistantAdmission.Request(
+                directory: moe, isMoE: isMoE, drafterBytes: drafterBytes, explicitModel: explicitModel,
+                workingSet: workingSet, kvBytes: .zero, explicitStreaming: explicitStreaming,
+                disableStreaming: disableStreaming, environment: [:]))
+        }
+        let alreadyStreaming = evalAdmission(isMoE: true, explicitModel: true, workingSet: roomy * 4, explicitStreaming: ExpertStreaming())
+        #expect(alreadyStreaming == .skipTargetStreamsExperts)
+        #expect(!alreadyStreaming.admitsDrafter && alreadyStreaming.reserveBytes == .zero)
+        #expect(alreadyStreaming.warning(modelPath: "m")?.contains("streams routed experts") == true)
+
+        let pushedToStreaming = evalAdmission(isMoE: true, explicitModel: true, workingSet: roomy)
+        #expect(pushedToStreaming == .skipPushesIntoExpertStreaming(drafterBytes: drafter, workingSet: roomy))
+        #expect(!pushedToStreaming.admitsDrafter && pushedToStreaming.reserveBytes == .zero)
+        #expect(pushedToStreaming.warning(modelPath: "m")?.contains("SSD expert streaming") == true)
+
+        let exceedsWorkingSet = evalAdmission(isMoE: true, explicitModel: true, workingSet: roomy, disableStreaming: true)
+        #expect(exceedsWorkingSet == .skipExceedsWorkingSet(drafterBytes: drafter, workingSet: roomy))
+        #expect(!exceedsWorkingSet.admitsDrafter && exceedsWorkingSet.reserveBytes == .zero)
+        #expect(exceedsWorkingSet.warning(modelPath: "m")?.contains("resident working set") == true)
+
+        let autoMoE = evalAdmission(isMoE: true, explicitModel: false, workingSet: roomy * 4)
+        #expect(autoMoE == .skipMoEAuto)
+        #expect(!autoMoE.admitsDrafter && autoMoE.reserveBytes == .zero)
+        #expect(autoMoE.warning(modelPath: "m")?.contains("--mtp-model") == true)
+
+        let explicitMoE = evalAdmission(isMoE: true, explicitModel: true, workingSet: roomy * 4)
+        #expect(explicitMoE == .admitMoEExplicit(reserving: drafter))
+        #expect(explicitMoE.admitsDrafter && explicitMoE.reserveBytes == drafter)
+        #expect(explicitMoE.warning(modelPath: "m")?.contains("MoE") == true)
+
+        let dense = evalAdmission(isMoE: false, explicitModel: false, workingSet: roomy * 4)
+        #expect(dense == .admit(reserving: drafter))
+        #expect(dense.admitsDrafter && dense.reserveBytes == drafter)
+        #expect(dense.warning(modelPath: "m") == nil)
+    }
+
+    @Test("mtpAssistantPlan skips bare --mtp on Gemma 4 MoE, admits explicit --mtp-model when resident, admits dense Gemma 4, and keeps non-Gemma-4 MTP loading enabled")
+    func assistantPlanRouting() async throws {
+        let root = Gemma4AssistantMTPLoadTests.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gemmaDense = Gemma4AssistantMTPLoadTests.snapshot("org/gemma-dense", in: root)
+        let gemmaMoE = Gemma4AssistantMTPLoadTests.snapshot("org/gemma-moe", in: root)
+        let qwen = Gemma4AssistantMTPLoadTests.snapshot("org/qwen", in: root)
+        let denseAssistant = Gemma4AssistantMTPLoadTests.snapshot("org/gemma-dense-assistant", in: root)
+        let moeAssistant = Gemma4AssistantMTPLoadTests.snapshot("org/gemma-moe-assistant", in: root)
+        try Gemma4AssistantMTPTests.write(TinyModel.Family.gemma4Unified.config, to: gemmaDense, weights: false)
+        try Gemma4AssistantMTPTests.write(TinyGemma4Unified.visionConfig, to: gemmaMoE, weights: false)
+        try Gemma4AssistantMTPTests.write(TinyModel.Family.qwen35.config, to: qwen, weights: false)
+        try Gemma4AssistantMTPTests.write(Gemma4AssistantMTPTests.drafterConfig, to: denseAssistant)
+        try Gemma4AssistantMTPTests.write(Gemma4AssistantMTPTests.drafterConfig(for: .gemma4Vision), to: moeAssistant)
+        let budget = ByteCount(1 << 30)
+
+        let autoEngine = MLXInferenceEngine(EngineConfiguration(mtp: true))
+        let densePlan = await autoEngine.mtpAssistantPlan(target: gemmaDense, source: gemmaDense, modelPath: gemmaDense.path, root: root, workingSet: budget)
+        #expect(!densePlan.skipDrafterLoad && densePlan.assistants.first?.path == denseAssistant.path && densePlan.reserveBytes > .zero)
+        let moeAutoPlan = await autoEngine.mtpAssistantPlan(target: gemmaMoE, source: gemmaMoE, modelPath: gemmaMoE.path, root: root, workingSet: budget)
+        #expect(moeAutoPlan.skipDrafterLoad && moeAutoPlan.assistants.isEmpty && moeAutoPlan.reserveBytes == .zero)
+        let qwenPlan = await autoEngine.mtpAssistantPlan(target: qwen, source: qwen, modelPath: qwen.path, root: root, workingSet: budget)
+        #expect(qwenPlan == .plain)
+        let disabledPlan = await MLXInferenceEngine(EngineConfiguration()).mtpAssistantPlan(
+            target: gemmaDense, source: gemmaDense, modelPath: gemmaDense.path, root: root, workingSet: budget)
+        #expect(disabledPlan == .plain)
+
+        let explicitEngine = MLXInferenceEngine(EngineConfiguration(mtp: true, mtpModel: moeAssistant.path))
+        let moeExplicitPlan = await explicitEngine.mtpAssistantPlan(target: gemmaMoE, source: gemmaMoE, modelPath: gemmaMoE.path, root: root, workingSet: budget)
+        #expect(!moeExplicitPlan.skipDrafterLoad && moeExplicitPlan.assistants.map(\.path) == [moeAssistant.path] && moeExplicitPlan.reserveBytes > .zero)
+
+        let container = try TinyModel.container(.gemma4Vision)
+        await autoEngine.attach(container)
+        let skipped = await autoEngine.loadMTPDrafterIfEnabled(
+            for: container, directory: gemmaMoE, modelPath: gemmaMoE.path,
+            capabilities: ModelCapabilities.of(modelType: "gemma4"), plan: moeAutoPlan)
+        #expect(!skipped)
     }
 }

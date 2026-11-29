@@ -199,6 +199,7 @@ extension ServeConfigFile {
         "serve.grammar_jump_forward": .flag(on: "--grammar-jump-forward", off: nil),
         "serve.expert_streaming.enabled": .flag(on: "--experimental-expert-streaming", off: "--no-expert-streaming"),
         "serve.expert_streaming.cache_gb": .number("--expert-cache-gb"),
+        "serve.expert_routing_telemetry": .flag(on: "--expert-routing-telemetry", off: nil),
         "serve.kv.bits": .text("--kv-bits"),
         "serve.kv.zones": .flag(on: "--kv-zones", off: nil),
         "serve.kv.evict": .number("--kv-evict"),

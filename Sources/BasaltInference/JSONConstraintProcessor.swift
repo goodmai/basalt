@@ -16,11 +16,21 @@ struct ReasoningMarkers: Sendable {
     }
 
     init(tokenizer: any MLXLMCommon.Tokenizer) {
-        closers = Set(MLXInferenceEngine.thinkingClosers.map { tokenizer.encode(text: $0, addSpecialTokens: false) })
-            .filter { !$0.isEmpty }.sorted { $0.count > $1.count }
-        let special = MLXInferenceEngine.specialThinkingClosers(tokenizer)
-        closerTexts = MLXInferenceEngine.thinkingClosers.filter { !special.contains($0) }.map { Array($0.utf8) }
-        let singleTokenClosers = Set(closers.filter { $0.count == 1 }.joined())
+        let encoded = MLXInferenceEngine.thinkingClosers.compactMap { marker -> (marker: String, ids: [Int])? in
+            let ids = tokenizer.encode(text: marker, addSpecialTokens: false)
+            return ids.isEmpty ? nil : (marker, ids)
+        }
+        let special = encoded.filter { $0.ids.count == 1 }
+        if special.isEmpty {
+            closers = Set(encoded.map(\.ids)).sorted {
+                $0.count != $1.count ? $0.count > $1.count : $0.lexicographicallyPrecedes($1)
+            }
+            closerTexts = encoded.map { Array($0.marker.utf8) }
+        } else {
+            closers = Set(special.map(\.ids)).sorted { $0.lexicographicallyPrecedes($1) }
+            closerTexts = []
+        }
+        let singleTokenClosers = Set(special.map { $0.ids[0] })
         for opener in MLXInferenceEngine.thinkingOpeners {
             let ids = tokenizer.encode(text: opener, addSpecialTokens: false)
             guard let first = ids.first else { continue }

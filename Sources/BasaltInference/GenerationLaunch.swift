@@ -60,6 +60,7 @@ struct LookupOptions {
     var routesExperts = true
     var kvQuantization: GenerateParameters?
     var draftConditions: DraftConditions?
+    var maxDraftTokens: Int?
 
     var requested: Bool { speculative || jumpForward }
 }
@@ -309,19 +310,19 @@ struct GenerationLauncher {
             PromptAnchoredProcessor(base: $0, prompt: input.text.tokens)
         }
         let hybrid = cache.isHybrid
-        func launching(_ iterator: some TokenIteratorProtocol) -> MLXInferenceEngine.GenerationLaunch {
+        func launching(_ iterator: some TokenIteratorProtocol, ownsStateLayers: Bool = true) -> MLXInferenceEngine.GenerationLaunch {
             let keepable = iterator.state == nil || hybrid
             let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1) - reused)
             return MLXInferenceEngine.GenerationLaunch(
                 stream: stream, task: task, cache: keepable ? head.kept : nil, anchors: keepable ? head.anchors : [],
                 reusedTokens: TokenCount(reused), exactTokens: TokenCount(blended?.exactPrefix ?? Int.max), prefillSeconds: prefill,
-                onyxReasoning: onyx, stateLayers: cache.layers)
+                onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil)
         }
         if let batch, head.state == nil, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             return launching(try BatchedTokenIterator(
                 input: tail, model: context.model, layers: layers, decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
-                stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
+                stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
         }
         if lookup.requested, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(

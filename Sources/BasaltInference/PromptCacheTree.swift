@@ -44,6 +44,7 @@ final class PromptCacheNode {
     weak var parent: PromptCacheNode?
     var lastUse: Int
     var pins = 0
+    var orphanOffset: Int?
 
     init(tokens: [Int], layers: [[MLXArray]], lastUse: Int) {
         self.tokens = tokens
@@ -123,12 +124,13 @@ struct PromptCacheTree {
             return nil
         }
         let path = HybridPrefixSnapshot.restorable(Self.walk(from: root, along: Array(prompt.dropLast())))
-        guard let deepest = path.last?.node else {
+        guard let last = path.last else {
             if countsAccess { misses += 1 }
             return nil
         }
+        let deepest = last.node
         if countsAccess { hits += 1; tieredKV.recordLookup(namespace: namespace, tokens: Array(prompt.dropLast())) }
-        touch(deepest)
+        touch(deepest, used: last.used, revive: countsAccess)
         deepest.pins += 1
         let layers = deepest.layers.indices.map { layer -> KVCache in
             if let recurrent = deepest.snapshot?.layers[layer] {
@@ -202,11 +204,16 @@ struct PromptCacheTree {
         }
     }
 
-    private mutating func touch(_ node: PromptCacheNode) {
+    private mutating func touch(_ node: PromptCacheNode, used: Int? = nil, revive: Bool = true) {
         clock += 1
-        var current: PromptCacheNode? = node
+        if revive, let orphan = node.orphanOffset, (used ?? node.tokens.count) > orphan {
+            node.orphanOffset = nil
+        }
+        node.lastUse = clock
+        var current = node.parent
         while let visited = current {
             visited.lastUse = clock
+            if revive { visited.orphanOffset = nil }
             current = visited.parent
         }
     }
@@ -220,6 +227,10 @@ struct PromptCacheTree {
         let before = node.bytes
         let head = PromptCacheNode(
             tokens: Array(node.tokens[..<count]), layers: Self.slice(node.layers, 0..<count), lastUse: node.lastUse)
+        if let orphan = node.orphanOffset {
+            head.orphanOffset = orphan < count ? orphan : nil
+            node.orphanOffset = orphan <= count ? 0 : orphan - count
+        }
         node.layers = Self.slice(node.layers, count..<node.tokens.count)
         node.tokens = Array(node.tokens[count...])
         if let parent = node.parent {
@@ -251,13 +262,16 @@ struct PromptCacheTree {
             eval(joined)
             return joined
         }
+        child.orphanOffset = parent.orphanOffset ?? child.orphanOffset.map { parent.tokens.count + $0 }
         child.tokens = parent.tokens + child.tokens
         child.lastUse = max(child.lastUse, parent.lastUse)
         attach(child, to: grandparent)
     }
+}
 
+extension PromptCacheTree {
     private func evictionVictim() -> PromptCacheNode? {
-        var victim: (node: PromptCacheNode, rank: (Int, Int, Int))?
+        var victim: (node: PromptCacheNode, rank: (Int, Int, Int, Int))?
         var pending = roots.values.map { (node: $0, depth: 0) }
         while let (node, depth) = pending.popLast() {
             let reach = depth + node.tokens.count
@@ -265,7 +279,7 @@ struct PromptCacheTree {
             let isLeaf = node.children.isEmpty
             guard node.pins == 0, !node.tokens.isEmpty, isLeaf || (node.snapshot != nil && byteCount > byteBudget)
             else { continue }
-            let rank = (node.lastUse, isLeaf ? 1 : 0, reach)
+            let rank = (node.orphanOffset == nil ? 1 : 0, node.lastUse, isLeaf ? 1 : 0, reach)
             if victim.map({ rank < $0.rank }) ?? true {
                 victim = (node, rank)
             }
@@ -280,19 +294,30 @@ struct PromptCacheTree {
                 dropSnapshot(victim)
                 continue
             }
-            let bytesPerToken = max(1, victim.bytes.rawValue / Int64(victim.tokens.count))
-            let keep = leafCount > leafLimit
-                ? 0 : victim.tokens.count - Int(((byteCount - byteBudget).rawValue + bytesPerToken - 1) / bytesPerToken)
-            let before = victim.bytes
-            if keep > 0, victim.snapshot == nil {
-                victim.layers = Self.slice(victim.layers, 0..<keep)
-                victim.tokens = Array(victim.tokens.prefix(keep))
-                byteCount += victim.bytes - before
-            } else {
-                remove(victim)
-                byteCount -= before
-            }
+            evictLeaf(victim)
         }
+    }
+
+    private mutating func evictLeaf(_ victim: PromptCacheNode) {
+        let before = victim.bytes
+        let keep = trimmedTokenCount(for: victim)
+        if keep > 0, victim.snapshot == nil {
+            victim.layers = Self.slice(victim.layers, 0..<keep)
+            victim.tokens = Array(victim.tokens.prefix(keep))
+            if let orphan = victim.orphanOffset, keep <= orphan { victim.orphanOffset = nil }
+            byteCount += victim.bytes - before
+        } else {
+            remove(victim)
+            byteCount -= before
+        }
+    }
+
+    private func trimmedTokenCount(for victim: PromptCacheNode) -> Int {
+        guard leafCount <= leafLimit, victim.orphanOffset != 0 else { return 0 }
+        let bytesPerToken = max(1, victim.bytes.rawValue / Int64(victim.tokens.count))
+        let needed = Int(((byteCount - byteBudget).rawValue + bytesPerToken - 1) / bytesPerToken)
+        let keep = victim.tokens.count - needed
+        return victim.orphanOffset.map { min(keep, $0) } ?? keep
     }
 }
 
@@ -315,7 +340,7 @@ extension PromptCacheTree {
             if let row = layer as? KEqVRowKVCache, rowTemplates[index] == nil { rowTemplates[index] = row.emptied() }
         }
         let root = roots[namespace] ?? PromptCacheNode(tokens: [], layers: [], lastUse: 0)
-        let path = Self.walk(from: root, along: tokens)
+        var path = Self.walk(from: root, along: tokens)
         let matched = path.reduce(0) { $0 + $1.used }
         guard matched < tokens.count else {
             if let last = path.last { keepSnapshot(snapshot, at: last) }
@@ -325,6 +350,7 @@ extension PromptCacheTree {
         let range = matched ..< tokens.count
         let estimatedBytes = Self.slicedBytes(cache.layers, range: range) + (snapshot?.bytes ?? 0)
         if snapshot != nil, estimatedBytes > byteBudget { return }
+        let splitOrphan = detachOrphanSuffix(&path)
         prepareRoom(for: estimatedBytes, preserving: path)
         if snapshot != nil, path.isEmpty, byteCount + estimatedBytes > byteBudget { return }
         let recordedBytes = cache.byteCount.rawValue
@@ -334,8 +360,16 @@ extension PromptCacheTree {
             layers: Self.extractLayers(from: cache, range: range, drainSource: drainSource),
             lastUse: 0)
         leaf.snapshot = snapshot
-        insert(leaf, under: root, along: path)
+        insert(leaf, under: root, along: path, mergeParent: splitOrphan)
         tieredKV.recordStore(namespace: namespace, tokens: tokens, bytes: recordedBytes, layerCount: cache.layers.count)
+    }
+
+    private mutating func detachOrphanSuffix(_ path: inout [Step]) -> Bool {
+        guard let last = path.last, last.used < last.node.tokens.count, last.node.pins == 0,
+              let orphan = last.node.orphanOffset, orphan <= last.used
+        else { return false }
+        path[path.count - 1] = (split(last.node, at: last.used), last.used)
+        return true
     }
 
     private mutating func prepareRoom(for incoming: ByteCount, preserving path: [Step]) {
@@ -401,7 +435,9 @@ extension PromptCacheTree {
         return !addsLeaf || leafCount < leafLimit || leaves().contains(where: { $0.pins == 0 })
     }
 
-    private mutating func insert(_ leaf: PromptCacheNode, under root: PromptCacheNode, along path: [Step]) {
+    private mutating func insert(
+        _ leaf: PromptCacheNode, under root: PromptCacheNode, along path: [Step], mergeParent: Bool = false
+    ) {
         var parent = root
         for step in path {
             parent = step.used < step.node.tokens.count ? split(step.node, at: step.used) : step.node
@@ -411,6 +447,7 @@ extension PromptCacheTree {
         }
         attach(leaf, to: parent)
         byteCount += leaf.bytes
+        if mergeParent, parent.children.count == 1 { merge(parent) }
         settle(leaf)
     }
 
@@ -430,6 +467,9 @@ extension PromptCacheTree {
             bytes += node.bytes
             pins += node.pins
             if node.pins < 0 { problems.append("a \(node.tokens.count)-token node has \(node.pins) pins") }
+            if let orphan = node.orphanOffset, orphan < 0 || orphan >= node.tokens.count {
+                problems.append("a \(node.tokens.count)-token node has orphanOffset \(orphan)")
+            }
             pending.append(contentsOf: node.children.values)
         }
         if bytes != byteCount { problems.append("byteCount is \(byteCount.rawValue) but the nodes hold \(bytes.rawValue) bytes") }
@@ -541,26 +581,5 @@ extension PromptCacheTree {
             bytes,
             retokenizedMismatches)
         return delta
-    }
-}
-
-extension PromptCacheTree {
-    static let continuationWindow = 64
-
-    func storedContinuation(of tokens: [Int], in namespace: String, limit: Int = PromptCacheTree.continuationWindow) -> (matched: Int, stored: [Int])? {
-        guard let root = roots[namespace] else { return nil }
-        let path = Self.walk(from: root, along: tokens)
-        let matched = path.reduce(0) { $0 + $1.used }
-        guard matched < tokens.count else { return nil }
-        if let last = path.last, last.used < last.node.tokens.count {
-            return (matched, Array(last.node.tokens[last.used...].prefix(limit)))
-        }
-        guard let next = (path.last?.node ?? root).children.values.max(by: { $0.lastUse < $1.lastUse }) else { return nil }
-        return (matched, Array(next.tokens.prefix(limit)))
-    }
-
-    static func sameText(_ stored: String, _ prompt: String) -> Bool {
-        let overlap = min(stored.unicodeScalars.count, prompt.unicodeScalars.count)
-        return overlap > 0 && stored.unicodeScalars.prefix(overlap).elementsEqual(prompt.unicodeScalars.prefix(overlap))
     }
 }

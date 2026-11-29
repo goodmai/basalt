@@ -197,14 +197,23 @@ struct MetalKernelBenchSuiteTests {
         #expect(cmpMd.contains("OK"))
     }
 
-    @Test("MetalKernelBenchRunner smoke suite passes #228 parity across all 15 kernels including exact router indices")
+    @Test("MetalKernelBenchRunner smoke suite passes #228 parity across all 22 kernels including extended families and exact router indices")
     func runnerSmokeEndToEnd() {
         let meta = Self.makeMeta(buildConfig: "debug", profile: "smoke")
         let report = MetalKernelBenchRunner.runAll(profile: .smoke, iterations: 3, warmup: 1, metadata: meta)
-        #expect(report.rows.count == 15)
+        #expect(report.rows.count == 22)
+        let names = Set(report.rows.map(\.name))
+        #expect(names.count == report.rows.count)
+        for expected in [
+            "macaq_wht_64", "learned_levels_m1", "e8p_decode",
+            "kda_step", "gdn2_step", "kvarn_decode", "gsq_rco_gather",
+        ] {
+            #expect(names.contains(expected), "Missing extended kernel row \(expected)")
+        }
         for row in report.rows {
             #expect(row.timing.medianMs.isFinite && row.timing.medianMs > 0, "Expected positive medianMs for \(row.name)")
             #expect(row.timing.iqrMs.isFinite && row.timing.iqrMs >= 0, "Expected finite iqrMs for \(row.name)")
+            #expect(row.timing.effectiveGBps.isFinite && row.timing.effectiveGBps > 0, "Expected positive effectiveGBps for \(row.name)")
             #expect(row.parity.passed, "Parity failed for \(row.name): diff=\(row.parity.maxAbsDiff) tol=\(row.parity.tolerance)")
         }
         #expect(report.allParityPassed)
