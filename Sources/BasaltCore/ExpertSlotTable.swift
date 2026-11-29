@@ -232,3 +232,15 @@ public struct ExpertSlotTable: Sendable, Equatable {
         evictions += 1
     }
 }
+
+extension ExpertSlotTable {
+    public var residents: [Int] { expertIn.compactMap { $0 } }
+
+    public mutating func replace(_ victim: Int, with expert: Int) -> Load? {
+        guard let slot = slotOf[victim], slotOf[expert] == nil else { return nil }
+        var evictions = 0
+        evictIfOccupied(slot: slot, evictions: &evictions)
+        (expertIn[slot], slotOf[expert], lastUse[slot], lastDemandStep[slot]) = (expert, slot, clock, demandSteps)
+        return Load(expert: expert, slot: slot)
+    }
+}

@@ -227,13 +227,15 @@ final class LayerState {
 final class ExpertStore {
     let layouts: [ExpertLayout]
     private let files: [FileHandle]
-    fileprivate var modules: UniqueArray<ModuleSlots>
-    private let groups: [LayerState]
+    var modules: UniqueArray<ModuleSlots>
+    let groups: [LayerState]
     private let groupOfModule: [Int]
     private var hasPrefill = false
     var warmStart = true
+    var skipsNextWarmStart = false
     var nextLayerPrefetch = true
-    private(set) var stats = ExpertCacheStats()
+    var stats = ExpertCacheStats()
+    var placement: ExpertPlacement?
     private(set) var routing = ExpertRouting()
     let capacity: ByteCount
 
@@ -316,6 +318,7 @@ final class ExpertStore {
         if hasPrefill { warmFromPrefill() }
         state.inFlight.take()?.finish()
         routing.record(module: state.layer, routed)
+        observeDecode(group: state.group, routed: routed)
         observePrediction(on: state, actual: routed)
         if !predicted.isEmpty { startPrefetch(group: state.group + 1, predicted: predicted) }
         return routed
@@ -347,10 +350,12 @@ final class ExpertStore {
 
     func warmFromPrefill() {
         hasPrefill = false
+        let skipping = skipsNextWarmStart
+        skipsNextWarmStart = false
         var loadRequests: [ExpertReader.Request] = []
         for state in groups {
             defer { state.prefillCounts.removeAll(keepingCapacity: true) }
-            guard warmStart, !state.prefillCounts.isEmpty else { continue }
+            guard warmStart, !skipping, !state.prefillCounts.isEmpty else { continue }
             let ranked = state.prefillCounts.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }.map(\.key)
             for member in state.modules {
                 let placement = modules[member].table.warm(ranked)
@@ -408,10 +413,16 @@ final class ExpertStore {
         }
     }
 
-    private func requests(module: Int, _ loads: [ExpertSlotTable.Load]) -> [ExpertReader.Request] {
+    func requests(module: Int, _ loads: [ExpertSlotTable.Load]) -> [ExpertReader.Request] {
         var batch: [ExpertReader.Request] = []
         stats.bytesRead += modules[module].appendRequests(for: loads, files: files, into: &batch)
         return batch
+    }
+}
+
+extension ExpertStore {
+    func mapRouted(module: Int, _ routed: [Int], ids: [Int], slots: [Int]?) -> [UInt32] {
+        modules[module].mapRouted(routed, ids: ids, slots: slots)
     }
 
     func read(module: Int, _ ids: [Int]) -> ExpertArrays {
@@ -439,12 +450,6 @@ final class ExpertStore {
         }
         let gs = layout.globalScales.map { table in MLXArray(ids.map { table[$0] }, [ids.count]).asType(.float32) }
         return ExpertArrays(weight: parts[0]!, scales: parts[1], biases: parts[2], bias: parts[3], globalScale: gs)
-    }
-}
-
-extension ExpertStore {
-    func mapRouted(module: Int, _ routed: [Int], ids: [Int], slots: [Int]?) -> [UInt32] {
-        modules[module].mapRouted(routed, ids: ids, slots: slots)
     }
 }
 

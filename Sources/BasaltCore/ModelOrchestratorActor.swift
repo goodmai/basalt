@@ -171,6 +171,7 @@ extension ModelOrchestratorActor {
                 await withTaskCancellationShield {
                     await self.gate.shutdown(deadline: deadline)
                     await self.engine.persistPromptCache(within: deadline)
+                    await self.engine.persistExpertProfile()
                     await self.sessionLog?.close()
                 }
             }

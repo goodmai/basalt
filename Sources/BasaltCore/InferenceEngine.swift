@@ -20,6 +20,7 @@ public protocol InferenceEngine: AudioTranscriber {
     var activeDeltas: [OverlayInfo] { get async }
     func promptTokenCount(for request: GenerationRequest) async -> Int?
     func persistPromptCache(within deadline: Duration) async
+    func persistExpertProfile() async
     func apply(_ directive: MemoryDirective) async -> MemoryLimits?
     func pace(with pacer: PrefillPacer) async
     var adapterNames: [String] { get async }
@@ -48,6 +49,7 @@ extension InferenceEngine {
     public var activeDeltas: [OverlayInfo] { get async { [] } }
     public func promptTokenCount(for request: GenerationRequest) async -> Int? { nil }
     public func persistPromptCache(within deadline: Duration) async {}
+    public func persistExpertProfile() async {}
     public func apply(_ directive: MemoryDirective) async -> MemoryLimits? { nil }
     public func pace(with pacer: PrefillPacer) async {}
     public var adapterNames: [String] { get async { [] } }

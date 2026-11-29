@@ -73,6 +73,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var expertStreaming: ExpertStreamingOptions
 
+    @OptionGroup var expertPlacement: ExpertPlacementOptions
+
     @OptionGroup var promptCache: PromptCacheOptions
 
     @OptionGroup var promptCacheDisk: PromptCacheDiskOptions
