@@ -16,7 +16,7 @@ public enum ModelFamilyAliases {
     ]
 
     public static let vlmModelTypes: [String] = [
-        "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl",
+        "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni",
     ]
 
     public static func registerAll() async {
@@ -44,6 +44,12 @@ public enum ModelFamilyAliases {
         let vlm = VLMTypeRegistry.shared
         for type in ["lfm3_vl", "lfm3-vl"] {
             await vlm.registerModelType(type) { LFM3VL(try decoder.decode(LFM3VLConfiguration.self, from: $0)) }
+        }
+        for type in ["lfm3_audio", "lfm3-audio"] {
+            await vlm.registerModelType(type) { LFM3Audio(try decoder.decode(LFM3AudioConfiguration.self, from: $0)) }
+        }
+        for type in ["lfm3_omni", "lfm3-omni"] {
+            await vlm.registerModelType(type) { LFM3Omni(try decoder.decode(LFM3OmniConfiguration.self, from: $0)) }
         }
         await registerFastWeightModels()
     }
@@ -173,7 +179,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (["qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_8", "qwen3.8", PrismHadamard.modelType], qwen35),
             (["qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_8_moe", "qwen3.8_moe"], qwen35),
             ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
-            ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
+            ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
             (["gemma3", "gemma3_text"], gemma3),
             (["gemma4_text", "gemma4_unified_text"], gemma4),
             (["gemma4", "gemma4_unified"], gemma4Drafting),
