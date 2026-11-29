@@ -11,6 +11,44 @@ basalt models download goodmai/gemma-4-12B-it-qat-4bit
 basalt models download goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native
 ```
 
+### 0.14 版本新增
+
+以下仅为摘录；完整的 0.14 实测表见英文版：[Measured for 0.14](../../models.md#measured-for-014)。
+
+| 模型 / 内核 | 定位 / 架构 | 活跃内存 | 吞吐 / 质量 | 说明 |
+|---|---|---|---|---|
+| `LiquidAI/LFM3-1.7B-MLX-4bit` | 1.7B 混合架构（`lfm3`：13 个短卷积层、6 个全注意力层和 5 个滑动窗口层，三明治归一化） | GPU 峰值 1.16 GB（权重 0.97 GB） | 156–170 tok/s | **新。** 开启与关闭思考（`enable_thinking`）时回答均正确，第二轮复用提示缓存；见 [#973](https://github.com/goodmai/basalt/pull/973)。`LiquidAI/LFM3-VL-2B-MLX-4bit`（`lfm3_vl`）属于第 2 阶段，尚未验证（[#971](https://github.com/goodmai/basalt/issues/971)） |
+
+#### Gemma 4 辅助草稿模型（`--mtp`）
+
+Google 为每个 Gemma 4 尺寸发布了一个小型草稿模型：`google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant`。`--mtp` 会在本地缓存中查找与目标模型匹配的草稿模型，或使用 `--mtp-model` 指定的模型。目标模型会验证每个草稿 token，因此输出不变（[`--mtp-model`](../../commands.md)，[#935](https://github.com/goodmai/basalt/issues/935)，[#946](https://github.com/goodmai/basalt/pull/946)）。
+
+```bash
+basalt serve --model mlx-community/gemma-4-12B-it-qat-4bit --mtp --mtp-model google/gemma-4-12B-it-assistant --rest
+```
+
+M4 Pro，24 GB，release 构建（main `f5fc04d`），四个用例（推理、无思考、代码、第二轮）：
+
+| 目标模型 | 解码（普通） | 解码（`--mtp`） | 首个请求 TTFT（普通 → `--mtp`） | 草稿接受率 |
+|---|---|---|---|---|
+| `mlx-community/gemma-4-12B-it-qat-4bit` | 19.0–21.2 tok/s | 32.4–38.4 tok/s（约 1.7×） | 1.08 → 5.23 s | 0.78–0.86 |
+| `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | 56.3–64.5 tok/s | 54.8–67.3 tok/s（无提升） | 0.46 → 26.85 s | 0.76–0.89 |
+
+建议在 12B 稠密模型上使用草稿模型。在 26B-A4B MoE 上它不提升解码速度，反而增加首 token 时间；该回退问题见 [#967](https://github.com/goodmai/basalt/issues/967)。
+
+#### 相对 BF16 的质量（0.14）
+
+`basalt models quality <pack> --reference <file>` 无需在 Mac 上加载 BF16 模型，即可对照 BF16 参考为量化包打分：平均与 p99 KL 散度（下界：参考的前 32 个 token 加一个尾部桶）、top-1 一致率和 PPL 比值，通过引擎以教师强制方式计算（[原理](../../commands.md#quality-suite)，[#958](https://github.com/goodmai/basalt/issues/958)）。参考数据：96 个提示（32 个对话、32 个代码、32 个推理），取公开 BF16 检查点的 256 token 贪心续写，关闭思考。M4 Pro，24 GB，release 构建（main `60a3086`）。
+
+| 量化包 | KL 均值 | KL p99 | Top-1 | PPL 比值 | 对话 top-1 | 推理 top-1 |
+|---|---|---|---|---|---|---|
+| `goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX` | **0.0145** | **0.184** | **96.68 %** | **1.014** | 93.85 % | 98.41 % |
+| `goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX` | 0.0567 | 0.730 | 93.74 % | 1.058 | 88.28 % | 96.79 % |
+| `goodmai/Qwen3.8-27B-3bit-MLX-TextOnly` | 0.0954 | 1.177 | 91.88 % | 1.108 | 85.61 % | 95.64 % |
+| `mlx-community/gemma-4-12B-it-qat-4bit` | 0.0419 | 0.697 | 95.63 % | 1.054 | 92.85 % | 97.58 % |
+
+3-bit 的 PV-MACaQ 比普通 3-bit 减少约 40 % 的 KL，PPL 损失减半（+10.8 % → +5.8 %）；4-bit 时已接近 BF16。在所有量化包上，对话都是最敏感的类别，推理最不敏感。尚未打分：QTIP、GSQ-RCO 和 NVFP4 量化包、KV 格式、Gemma 4 26B-A4B。
+
 ### 0.12 版本实测
 
 测试环境：M4 Pro，24 GB 内存，release 构建（`620641c` / `82a99d4`），2026 年 11 月（`--reasoning-effort none --kv-bits 4`）。
