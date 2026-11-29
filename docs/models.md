@@ -97,6 +97,7 @@ M4 Pro, 24 GB, on a 68 W adapter, release build, greedy decoding, November 2026.
 | `ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit` | 35B MoE | 21 GB | ✅ untested above 24 GB |
 | `LiquidAI/LFM2.5-8B-A1B-MLX-4bit` | 8B MoE | 4.5 GB | ✅ ~76 TPS (always reasons) |
 | `LiquidAI/LFM2.5-24B-A2B-MLX-4bit` | 24B MoE | 12.6 GB | ✅ ~40 TPS (always reasons) |
+| `LiquidAI/LFM3-1.7B-MLX-4bit` | 1.7B hybrid (`lfm3`: 13 short-conv, 6 full-attention and 5 sliding-window layers) | 0.97 GB weights | Not yet measured; thinking follows `enable_thinking` ([#971](https://github.com/goodmai/basalt/issues/971)) |
 | `huihui-ai/Huihui-Qwen3.8-27B-abliterated` (Base BF16) | 27B | ~54 GB | ❌ Needs 64GB+ (Use 4-bit MLX version on 24GB) |
 | `mlx-community/gemma-4-26b-a4b-it-4bit` | 26B MoE | 14.5 GB | ❌ Gibberish output |
 | `mlx-community/Qwen3.6-27B-4bit` | 27B | 14.5 GB | ❌ Gibberish output |

@@ -23,7 +23,7 @@ public enum ModelFamilyAliases {
         let llm = LLMTypeRegistry.shared
         let decoder = JSONDecoder.json5()
         for type in ["lfm3", "lfm-3"] {
-            await llm.registerModelType(type) { LFM2Model(try decoder.decode(LFM2Configuration.self, from: $0)) }
+            await llm.registerModelType(type) { LFM3Model(try decoder.decode(LFM3Configuration.self, from: $0)) }
         }
         for type in ["lfm3_moe", "lfm-3-moe"] {
             await llm.registerModelType(type) { LFM2MoEModel(try decoder.decode(LFM2MoEConfiguration.self, from: $0)) }

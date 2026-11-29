@@ -133,11 +133,17 @@ public struct NemotronProfile: ModelProfile {
 }
 
 public struct LiquidProfile: ModelProfile {
-    public let name = "lfm2"
+    public let switchesThinking: Bool
 
-    public init() {}
+    public var name: String { switchesThinking ? "lfm3" : "lfm2" }
 
-    public func templateContext(for reasoning: ReasoningPolicy) -> [String: any Sendable] { [:] }
+    public init(switchesThinking: Bool = false) {
+        self.switchesThinking = switchesThinking
+    }
+
+    public func templateContext(for reasoning: ReasoningPolicy) -> [String: any Sendable] {
+        switchesThinking && reasoning == .disabled ? ["enable_thinking": false] : [:]
+    }
 
     public var thinkingMarkers: ThinkingMarkers {
         ThinkingMarkers(open: ["<think>"], close: ["</think>"])
@@ -304,6 +310,8 @@ public enum ModelProfileRegistry {
     private static let prefixProfiles: [(String, any ModelProfile)] = [
         ("gemma", GemmaProfile()),
         ("lfm2", LiquidProfile()),
+        ("lfm3", LiquidProfile(switchesThinking: true)),
+        ("lfm-3", LiquidProfile(switchesThinking: true)),
         ("mistral", MistralProfile()),
         ("ministral", MistralProfile()),
         ("muse_glimmer", MuseGlimmerProfile()),

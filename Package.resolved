@@ -42,7 +42,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/goodmai/mlx-swift-lm",
       "state" : {
-        "revision" : "8a3e1cb37d618c98ba876eeb9756ae1a70bac317"
+        "revision" : "39b6035f73183bc0a55b8a4c44acb32817ace91e"
       }
     },
     {

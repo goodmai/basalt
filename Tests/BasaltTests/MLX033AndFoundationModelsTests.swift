@@ -481,8 +481,8 @@ struct VideoFrameSamplerAndAliasesTests {
         }
 
         let probeTokens = MLXArray([Int32(1)]).reshaped(1, 1)
-        let lfm3Data = Data(TinyModel.Family.lfm2.config.replacingOccurrences(of: "\"lfm2\"", with: "\"lfm3\"").utf8)
-        let lfm3Model = try await llm.createModel(configuration: lfm3Data, modelType: "lfm3")
+        let lfm3Model = try await llm.createModel(configuration: Data(TinyModel.Family.lfm3.config.utf8), modelType: "lfm3")
+        #expect(lfm3Model is LFM3Model)
         #expect(lfm3Model(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
 
         let hunyuanConfig = """
