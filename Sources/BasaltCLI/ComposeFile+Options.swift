@@ -24,6 +24,7 @@ extension ComposeFile.Walk {
         out.mtpDraftHead = flag(field["mtp_draft_head"], "\(path).mtp_draft_head") ?? false
         out.expertStreaming = flag(field["expert_streaming"], "\(path).expert_streaming") ?? false
         out.expertCacheGB = number(field["expert_cache_gb"], "\(path).expert_cache_gb")
+        out.expertRoutingTelemetry = flag(field["expert_routing_telemetry"], "\(path).expert_routing_telemetry") ?? false
         out.kvHeadSplit = number(field["kv_head_split"], "\(path).kv_head_split")
         out.questTopK = integer(field["quest_top_k"], "\(path).quest_top_k")
         out.ropeYarn = number(field["rope_yarn"], "\(path).rope_yarn")
