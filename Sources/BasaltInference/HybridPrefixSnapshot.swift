@@ -62,10 +62,12 @@ enum HybridPrefixSnapshot {
         guard cache.isHybrid else { return ([], cache, reused, cache.state) }
         guard boundary > reused, boundary < prompt.dim(-1) else { return ([], nil, reused, cache.state) }
         var state = cache.state
+        var headPrefill = prefill
+        headPrefill.lastRowLogitsOnly = true
         func advance(_ range: Range<Int>) throws -> PromptCache {
             let first = range.lowerBound == 0
             let slice = LMInput(text: LMInput.Text(tokens: prompt[.ellipsis, range]), image: first ? media?.image : nil, audio: first ? media?.audio : nil)
-            switch try model.prepare(slice, cache: cache.layers, state: state, prefill: prefill) {
+            switch try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill) {
             case .tokens(let rest):
                 if rest.tokens.size > 0 {
                     state = model(rest[text: .newAxis], cache: cache.layers, state: state).state ?? state
