@@ -180,6 +180,8 @@ extension EMeans {
         return EMeansSplitUpdate(allIdx: allIdx, newCentroids: newCentroids, newCounts: newCounts)
     }
 
+    static let evalStride = 16
+
     static func shouldRevive(step: Int, totalSteps: Int, dimensions: Int, config: EMeansConfig) -> Bool {
         guard config.revivalInterval > 0 && config.resolvedRevivalThreshold(dimensions: dimensions) > 0 else {
             return false
@@ -300,9 +302,10 @@ private extension EMeans {
             stepBatch2D(
                 batch: batch, state: &state, step: step,
                 config: config, schedule: schedule, clusterIds: clusterIds)
-            state.evalAll()
             if shouldRevive(step: step, totalSteps: schedule.totalSteps, dimensions: points.dim(1), config: config) {
                 reviveLoopState(state: &state, config: config, signs: signs, rng: &rng)
+                state.evalAll()
+            } else if (step + 1).isMultiple(of: evalStride) {
                 state.evalAll()
             }
         }
