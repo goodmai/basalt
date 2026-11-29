@@ -314,20 +314,32 @@ extension ADPOTrainer {
         pairs: [TokenizedPreferencePair]
     ) -> Float {
         guard !pairs.isEmpty else { return 0 }
+        let chunkSize = 128
         var total: Float = 0
         for pair in pairs {
             let pLen = pair.promptIds.count
             let rLen = pair.chosenIds.count
+            guard rLen > 0 else { continue }
             let full = pair.promptIds + pair.chosenIds
             let inputs = MLXArray(full.dropLast().map(Int32.init)).reshaped([1, pLen + rLen - 1])
-            let logits = model(inputs, cache: nil).asType(.float32)
-            let responseLogits = logits[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...].reshaped([rLen, logits.dim(-1)])
-            let logProbs = responseLogits - logSumExp(responseLogits, axis: -1, keepDims: true)
-            let probs = exp(logProbs)
-            let safeLogProbs = maximum(logProbs, MLXArray(Float(-100.0)))
-            let meanEnt = (-(probs * safeLogProbs).sum(axis: -1)).mean()
-            eval(meanEnt)
-            total += meanEnt.item(Float.self)
+            let logits = model(inputs, cache: nil)
+            let vocab = logits.dim(-1)
+            var sumEnt: Float = 0
+            var offset = 0
+            while offset < rLen {
+                let end = min(offset + chunkSize, rLen)
+                let slice = logits[0..., (pLen - 1 + offset) ..< (pLen - 1 + end), 0...]
+                    .reshaped([end - offset, vocab])
+                    .asType(.float32)
+                let logProbs = slice - logSumExp(slice, axis: -1, keepDims: true)
+                let probs = exp(logProbs)
+                let safeLogProbs = maximum(logProbs, MLXArray(Float(-100.0)))
+                let chunkSum = (-(probs * safeLogProbs).sum(axis: -1)).sum()
+                eval(chunkSum)
+                sumEnt += chunkSum.item(Float.self)
+                offset = end
+            }
+            total += sumEnt / Float(rLen)
         }
         return total / Float(pairs.count)
     }

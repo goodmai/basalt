@@ -57,7 +57,7 @@ M4 Pro, 24 GB, release build (main `e9b14e42`), four cases (reasoning, no thinki
 | `mlx-community/gemma-4-12B-it-qat-4bit` | `--mtp` (`gemma-4-12B-it-assistant`) | **31.4–36.2** (mean 34.5, **1.68×**) | **0.89 s** / **0.67 s** | 83.7 % | 12.05 GB |
 | `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | plain | 58.7–68.5 (mean 66.4) | 0.75 s / 0.29 s | — | 15.17 GB |
 | `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | `--mtp` (auto: skips MoE auto-draft) | 61.0–69.0 (mean 66.8) | **0.46 s** / **0.29 s** | skipped | 15.17 GB |
-| `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | `--mtp --mtp-model google/gemma-4-26B-A4B-it-assistant` | **59.1–72.1** (mean 69.3, +4.4 %) | 4.76 s (0.38 s next) / **0.31 s** | 87.1 % | 16.02 GB |
+| `mlx-community/gemma-4-26B-A4B-it-qat-4bit` | `--mtp --mtp-model google/gemma-4-26B-A4B-it-assistant` | 59.1–72.1 (mean 69.3; +4.4 %, within plain's range — no measurable speedup) | 4.76 s (0.38 s next) / 0.31 s | 87.1 % | 16.02 GB |
 
 `--mtp` gives a strong ~1.7× speedup on the 12B dense model with sub-second cold TTFT (`5.23 s → 0.89 s`). On 26B-A4B MoE, bare `--mtp` automatically skips drafting so cold TTFT stays `0.46 s` and the model stays 100 % resident; passing `--mtp-model` explicitly opts in while staying resident (`16.02 GB` peak) with `0.31 s` warm turn-2 TTFT (`#967`).
 

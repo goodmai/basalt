@@ -6,10 +6,12 @@ import BasaltCore
 
 enum AudioEncoding: Sendable, Equatable {
     case rawPcm(samplesPerToken: Int, maxTokens: Int)
-    case lfm3Mel(featureSize: Int)
+    case lfm3Mel(featureSize: Int, maxTokens: Int)
 }
 
 struct AudioPromptLayout: Sendable, Equatable {
+    static let lfm3DefaultMaxTokens = 3_750
+
     private static let lfm3SamplesPerToken: Int = {
         let extractor = LFM3AudioFeatureExtractor()
         return extractor.hopLength * extractor.encoderStride
@@ -30,8 +32,7 @@ struct AudioPromptLayout: Sendable, Equatable {
 
     var maxTokens: Int? {
         switch encoding {
-        case .rawPcm(_, let maxTokens): maxTokens
-        case .lfm3Mel: nil
+        case .rawPcm(_, let maxTokens), .lfm3Mel(_, let maxTokens): maxTokens
         }
     }
 
@@ -47,25 +48,29 @@ struct AudioPromptLayout: Sendable, Equatable {
     }
 
     private init?(
-        audioTokenId: Int, audioEncoder: LFM3AudioEncoderConfiguration, marker: String?,
+        audioTokenId: Int, audioEncoder: LFM3AudioEncoderConfiguration, maxTokens: Int, marker: String?,
         begin: Int? = nil, end: Int? = nil
     ) {
         guard let marker, !marker.isEmpty,
-              audioEncoder.numMelBins > 0, audioEncoder.numMelBins.isMultiple(of: 8) else { return nil }
+              audioEncoder.numMelBins > 0, audioEncoder.numMelBins.isMultiple(of: 8),
+              maxTokens > 0 else { return nil }
         self.marker = marker
         self.token = audioTokenId
         self.begin = begin
         self.end = end
-        encoding = .lfm3Mel(featureSize: audioEncoder.numMelBins)
+        encoding = .lfm3Mel(featureSize: audioEncoder.numMelBins, maxTokens: maxTokens)
     }
 
-    init?(_ config: LFM3AudioConfiguration, marker: String?) {
-        self.init(audioTokenId: config.audioTokenId, audioEncoder: config.audioEncoderConfiguration, marker: marker)
-    }
-
-    init?(_ config: LFM3OmniConfiguration, marker: String?) {
+    init?(_ config: LFM3AudioConfiguration, marker: String?, maxTokens: Int = Self.lfm3DefaultMaxTokens) {
         self.init(
-            audioTokenId: config.audioTokenId, audioEncoder: config.audioEncoderConfiguration, marker: marker,
+            audioTokenId: config.audioTokenId, audioEncoder: config.audioEncoderConfiguration,
+            maxTokens: maxTokens, marker: marker)
+    }
+
+    init?(_ config: LFM3OmniConfiguration, marker: String?, maxTokens: Int = Self.lfm3DefaultMaxTokens) {
+        self.init(
+            audioTokenId: config.audioTokenId, audioEncoder: config.audioEncoderConfiguration,
+            maxTokens: maxTokens, marker: marker,
             begin: config.visionStartTokenId, end: config.visionEndTokenId)
     }
 
@@ -82,13 +87,15 @@ struct AudioPromptLayout: Sendable, Equatable {
         return nil
     }
 
-    func tokenCount(samples: Int) -> Int {
-        switch encoding {
-        case .rawPcm(let samplesPerToken, _):
-            return (samples + samplesPerToken - 1) / samplesPerToken
-        case .lfm3Mel(let featureSize):
-            let extractor = LFM3AudioFeatureExtractor(featureSize: featureSize)
-            return extractor.numEncoderTokens(forFrames: extractor.numFrames(for: samples))
+    private static func pcmTokenCount(_ samples: Int, perToken: Int) -> Int {
+        (samples + perToken - 1) / perToken
+    }
+
+    private static func checkLimit(_ count: Int, maxTokens: Int, samplesPerToken: Int) throws(BasaltError) {
+        guard count <= maxTokens else {
+            let seconds = Double(maxTokens * samplesPerToken) / AudioClip.sampleRate
+            throw .invalidRequestStructure(
+                details: "an audio clip of \(count) audio tokens is over this model's limit of \(maxTokens) audio tokens (\(seconds) s) per clip")
         }
     }
 
@@ -98,21 +105,19 @@ struct AudioPromptLayout: Sendable, Equatable {
             var counts: [Int] = []
             for clip in clips {
                 guard !clip.isEmpty else { throw .invalidRequestStructure(details: "an audio clip holds no samples") }
-                let count = (clip.count + samplesPerToken - 1) / samplesPerToken
-                guard count <= maxTokens else {
-                    let seconds = Double(maxTokens * samplesPerToken) / AudioClip.sampleRate
-                    throw .invalidRequestStructure(
-                        details: "an audio clip of \(count) audio tokens is over this model's limit of \(maxTokens) audio tokens (\(seconds) s) per clip")
-                }
+                let count = Self.pcmTokenCount(clip.count, perToken: samplesPerToken)
+                try Self.checkLimit(count, maxTokens: maxTokens, samplesPerToken: samplesPerToken)
                 counts.append(count)
             }
             return counts
-        case .lfm3Mel(let featureSize):
+        case .lfm3Mel(let featureSize, let maxTokens):
             let extractor = LFM3AudioFeatureExtractor(featureSize: featureSize)
             var counts: [Int] = []
             for clip in clips {
                 guard !clip.isEmpty else { throw .invalidRequestStructure(details: "an audio clip holds no samples") }
-                counts.append(extractor.numEncoderTokens(forFrames: extractor.numFrames(for: clip.count)))
+                let count = extractor.numEncoderTokens(forFrames: extractor.numFrames(for: clip.count))
+                try Self.checkLimit(count, maxTokens: maxTokens, samplesPerToken: Self.lfm3SamplesPerToken)
+                counts.append(count)
             }
             return counts
         }
@@ -159,11 +164,11 @@ struct AudioPromptLayout: Sendable, Equatable {
         switch encoding {
         case .rawPcm(let samplesPerToken, _):
             let rows = concatenated(clips.map { clip -> MLXArray in
-                let count = (clip.count + samplesPerToken - 1) / samplesPerToken
+                let count = Self.pcmTokenCount(clip.count, perToken: samplesPerToken)
                 return padded(MLXArray(clip), width: IntOrPair((0, count * samplesPerToken - clip.count))).reshaped(count, samplesPerToken)
             })
             return LMInput.ProcessedAudio(features: rows)
-        case .lfm3Mel(let featureSize):
+        case .lfm3Mel(let featureSize, _):
             let extractor = LFM3AudioFeatureExtractor(featureSize: featureSize)
             do {
                 let extracted = try extractor.extract(waveforms: clips.map { MLXArray($0) })

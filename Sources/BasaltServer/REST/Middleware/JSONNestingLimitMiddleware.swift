@@ -57,7 +57,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         if mediaBodyPaths.contains(normalized) { return Self.bodyLimit }
         if smallControlPaths.contains(normalized) || normalized.hasPrefix("/v1/mcp/approvals") { return ModelsHubController.bodyLimit }
         if normalized == "/v1/models/convert" || normalized == "/api/v1/models/convert" { return ModelsConvertController.bodyLimit }
-        if normalized == "/v1/compose/apply" || normalized == "/v1/compose/diff" { return ComposeController.bodyLimit }
+        if normalized == "/v1/compose/apply" || normalized == "/v1/compose/diff" || normalized == "/v1/compose/plan" { return ComposeController.bodyLimit }
         if oneMBPaths.contains(normalized) { return 1024 * 1024 }
         return 4 * 1024 * 1024
     }

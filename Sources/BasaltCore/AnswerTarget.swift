@@ -55,6 +55,7 @@ public struct AnswerRouter: Sendable {
     public struct Routed: Sendable, Equatable {
         public let reply: AnswerReply
         public let rule: Int?
+        public var rulePath: String? = nil
         public let skipped: [String]
     }
 
@@ -62,9 +63,16 @@ public struct AnswerRouter: Sendable {
     public let targets: [String: any AnswerTarget]
     public let fallback: any AnswerTarget
     public let defaultAdapter: String?
+    public let pipelineName: String
 
-    public init(routes: [AnswerRoute], targets: [String: any AnswerTarget], fallback: any AnswerTarget, defaultAdapter: String? = nil) {
-        (self.routes, self.targets, self.fallback, self.defaultAdapter) = (routes, targets, fallback, defaultAdapter)
+    public init(
+        routes: [AnswerRoute],
+        targets: [String: any AnswerTarget],
+        fallback: any AnswerTarget,
+        defaultAdapter: String? = nil,
+        pipelineName: String = ComposeSpec.defaultPipeline
+    ) {
+        (self.routes, self.targets, self.fallback, self.defaultAdapter, self.pipelineName) = (routes, targets, fallback, defaultAdapter, pipelineName)
     }
 
     public func costLeft() async -> Set<String> {
@@ -75,6 +83,7 @@ public struct AnswerRouter: Sendable {
 
     public func answer(_ request: GenerationRequest, situation: AnswerSituation) async throws(BasaltError) -> Routed {
         let choice = AnswerRouting.choose(routes, situation)
+        let rulePath = choice.map { routes[$0.rule].rule ?? ComposeSpec.routeRulePath(pipeline: pipelineName, index: $0.rule) }
         var skipped: [String] = []
         for step in choice?.steps ?? [] {
             let name = step.model
@@ -89,13 +98,13 @@ public struct AnswerRouter: Sendable {
             }
             do {
                 let adapted = step.adapter != nil ? request.withAdapter(step.adapter) : request
-                return Routed(reply: try await target.answer(adapted), rule: choice?.rule, skipped: skipped)
+                return Routed(reply: try await target.answer(adapted), rule: choice?.rule, rulePath: rulePath, skipped: skipped)
             } catch {
                 if Task.isCancelled { throw .cancelled }
                 skipped.append("\(name): \(error.localizedDescription)")
             }
         }
         let fallbackRequest = defaultAdapter != nil && request.adapter == nil ? request.withAdapter(defaultAdapter) : request
-        return Routed(reply: try await fallback.answer(fallbackRequest), rule: choice?.rule, skipped: skipped)
+        return Routed(reply: try await fallback.answer(fallbackRequest), rule: choice?.rule, rulePath: rulePath, skipped: skipped)
     }
 }

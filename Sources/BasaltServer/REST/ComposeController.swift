@@ -55,6 +55,7 @@ package struct ComposeControl: Sendable {
     package let status: @Sendable () async -> ComposeStatus
     package let apply: @Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff
     package var preview: @Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff = { _ throws(BasaltError) in throw .invalidRequestStructure(details: "compose diff is not available") }
+    package var plan: @Sendable (ComposePlanRequest) async throws(BasaltError) -> ComposePlanResponse = { _ throws(BasaltError) in throw .invalidRequestStructure(details: "compose plan is not available") }
     package var events: ComposeEvents?
     package var heartbeat = Duration.seconds(15)
 
@@ -72,6 +73,7 @@ struct ComposeController: Sendable {
         group.get("/compose") { _, _ in Self.json(await control.status()) }
         group.post("/compose/apply") { request, _ in await Self.change(request, path: "/v1/compose/apply", control.apply) }
         group.post("/compose/diff") { request, _ in await Self.change(request, path: "/v1/compose/diff", control.preview) }
+        group.post("/compose/plan") { request, _ in await Self.plan(request, control.plan) }
         group.get("/compose/events") { _, _ in Self.events(control.events, heartbeat: control.heartbeat) }
     }
 
@@ -82,6 +84,19 @@ struct ComposeController: Sendable {
                 throw BasaltError.invalidRequestStructure(details: "\(path) takes {\"yaml\": \"<compose file>\", \"base\", \"variables\", \"profiles\"}")
             }
             return Self.json(try await run(request))
+        } catch {
+            return ProviderErrorResponse.response(for: error, path: path)
+        }
+    }
+
+    static func plan(_ request: Request, _ run: @Sendable (ComposePlanRequest) async throws(BasaltError) -> ComposePlanResponse) async -> Response {
+        let path = "/v1/compose/plan"
+        do {
+            let data = Data(try await request.body.collect(upTo: Self.bodyLimit).readableBytesView)
+            guard let parsed = try? JSONDecoder().decode(ComposePlanRequest.self, from: data) else {
+                throw BasaltError.invalidRequestStructure(details: "\(path) takes {\"yaml\": \"<compose file>\", \"budget_gb\"?, \"assume_size_gb\"?}")
+            }
+            return Self.json(try await run(parsed))
         } catch {
             return ProviderErrorResponse.response(for: error, path: path)
         }

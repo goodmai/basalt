@@ -54,6 +54,9 @@ public protocol ModelOrchestrating: Actor {
     func research<T: Sendable>(
         _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T
+    func researchIfIdle<T: Sendable>(
+        _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T
     func preemptibly<T: Sendable>(
         _ body: @Sendable (any ModelLab, StepLease) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T
@@ -70,6 +73,12 @@ extension ModelOrchestrating {
 
     public func sharedImagePromptEmbedding(_ prompt: String, dimension: Int) async throws -> [Float]? {
         nil
+    }
+
+    public func researchIfIdle<T: Sendable>(
+        _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T {
+        try await research(body)
     }
     public func setCloudFallback(
         _ fallback: (any CloudFallback)?, arbiter: HybridArbiter = HybridArbiter(),

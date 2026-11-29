@@ -21,9 +21,10 @@ public struct AnswerRoute: Sendable, Equatable {
     public var model: String
     public var adapter: String?
     public var fallback: String?
+    public var rule: String?
 
-    public init(when: When = When(), model: String, adapter: String? = nil, fallback: String? = nil) {
-        (self.when, self.model, self.adapter, self.fallback) = (when, model, adapter, fallback)
+    public init(when: When = When(), model: String, adapter: String? = nil, fallback: String? = nil, rule: String? = nil) {
+        (self.when, self.model, self.adapter, self.fallback, self.rule) = (when, model, adapter, fallback, rule)
     }
 }
 

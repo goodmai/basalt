@@ -107,7 +107,8 @@ enum TestRerunCoordinator {
         attachmentsPath: String,
         xunitPath: String,
         maxRerun: Int,
-        runCommand: ([String]) -> RunnerResult
+        runCommand: ([String]) -> RunnerResult,
+        exportCoverage: () -> Void = {}
     ) -> RerunOutcome {
         preparePaths(attachmentsPath: attachmentsPath, xunitPath: xunitPath)
         let first = runCommand([
@@ -136,6 +137,7 @@ enum TestRerunCoordinator {
         let rerun = runCommand(["test", "--skip-build", "--filter", filter])
         if rerun.exitCode == 0 {
             print("::warning::All \(failed.count) failed test(s) passed on 1x rerun — marking as flaky.")
+            exportCoverage()
             return RerunOutcome(
                 exitCode: 0, rerunFilter: filter, failedTests: failed,
                 summaryMarkdown: FlakeSummary.flakyMarkdown(tests: failed))
@@ -160,16 +162,94 @@ enum TestRerunCoordinator {
 
 enum SwiftProcessRunner {
     static func runSwift(arguments: [String]) -> RunnerResult {
+        runTool(executable: "swift", arguments: arguments)
+    }
+
+    static func runTool(executable: String, arguments: [String], stdoutURL: URL? = nil) -> RunnerResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["swift"] + arguments
+        process.arguments = [executable] + arguments
+        var outHandle: FileHandle?
+        if let stdoutURL {
+            FileManager.default.createFile(atPath: stdoutURL.path, contents: nil)
+            outHandle = FileHandle(forWritingAtPath: stdoutURL.path)
+            process.standardOutput = outHandle
+        }
+        defer { try? outHandle?.close() }
         do {
             try process.run()
             process.waitUntilExit()
             return RunnerResult(exitCode: process.terminationStatus)
         } catch {
-            fputs("Failed to launch swift: \(error)\n", stderr)
+            fputs("Failed to launch \(executable): \(error)\n", stderr)
             return RunnerResult(exitCode: 1)
+        }
+    }
+
+    static func captureStdout(executable: String, arguments: [String]) -> String? {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [executable] + arguments
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return nil
+        }
+    }
+}
+
+enum CoverageBackfill {
+    static func exportIfMissing() {
+        guard let rawPath = SwiftProcessRunner.captureStdout(executable: "swift", arguments: ["test", "--show-codecov-path"]),
+              !rawPath.isEmpty else { return }
+        let codecovURL = URL(fileURLWithPath: rawPath)
+        if FileManager.default.fileExists(atPath: codecovURL.path) { return }
+        let codecovDir = codecovURL.deletingLastPathComponent()
+        let profraws = profrawFiles(in: codecovDir)
+        let binaries = testBinaries(in: codecovDir.deletingLastPathComponent())
+        guard !profraws.isEmpty, let firstBinary = binaries.first else {
+            print("::warning::Cannot backfill \(codecovURL.lastPathComponent): profraws=\(profraws.count), binaries=\(binaries.count)")
+            return
+        }
+        let profdataURL = codecovDir.appendingPathComponent("default.profdata")
+        let mergeArgs = ["llvm-profdata", "merge", "-sparse"] + profraws.map(\.path) + ["-o", profdataURL.path]
+        guard SwiftProcessRunner.runTool(executable: "xcrun", arguments: mergeArgs).exitCode == 0 else {
+            print("::warning::llvm-profdata merge failed during coverage backfill.")
+            return
+        }
+        var exportArgs = [
+            "llvm-cov", "export", "--skip-expansions", "--ignore-filename-regex=/.build/",
+            "-instr-profile=\(profdataURL.path)", firstBinary.path,
+        ]
+        for extra in binaries.dropFirst() {
+            exportArgs += ["-object", extra.path]
+        }
+        let exported = SwiftProcessRunner.runTool(executable: "xcrun", arguments: exportArgs, stdoutURL: codecovURL)
+        if exported.exitCode != 0 {
+            try? FileManager.default.removeItem(at: codecovURL)
+            print("::warning::llvm-cov export failed during coverage backfill (exit \(exported.exitCode)).")
+        }
+    }
+
+    static func profrawFiles(in directory: URL) -> [URL] {
+        let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return items.filter { $0.pathExtension == "profraw" }.sorted { $0.path < $1.path }
+    }
+
+    static func testBinaries(in productsDir: URL) -> [URL] {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: productsDir, includingPropertiesForKeys: nil)) ?? []
+        return items.filter { $0.pathExtension == "xctest" }.sorted { $0.path < $1.path }.compactMap { bundle in
+            let name = bundle.deletingPathExtension().lastPathComponent
+            let candidate = bundle.appendingPathComponent("Contents/MacOS/\(name)")
+            return fm.isExecutableFile(atPath: candidate.path) ? candidate : nil
         }
     }
 }
@@ -211,16 +291,24 @@ enum SelfTest {
         let xunit = root.appendingPathComponent("flaky/xunit.xml").path
         let att = root.appendingPathComponent("flaky/att").path
         var calls = 0
-        let outcome = TestRerunCoordinator.execute(attachmentsPath: att, xunitPath: xunit, maxRerun: 10) { args in
-            calls += 1
-            if calls == 1 {
-                let st = XUnitExtractor.companionSwiftTestingPath(for: xunit)
-                try? xmlDocument(failingCount: 1).write(toFile: st, atomically: true, encoding: .utf8)
-                return RunnerResult(exitCode: 1)
-            }
-            return RunnerResult(exitCode: 0)
-        }
+        var exportedCoverage = 0
+        let outcome = TestRerunCoordinator.execute(
+            attachmentsPath: att,
+            xunitPath: xunit,
+            maxRerun: 10,
+            runCommand: { _ in
+                calls += 1
+                if calls == 1 {
+                    let st = XUnitExtractor.companionSwiftTestingPath(for: xunit)
+                    try? xmlDocument(failingCount: 1).write(toFile: st, atomically: true, encoding: .utf8)
+                    return RunnerResult(exitCode: 1)
+                }
+                return RunnerResult(exitCode: 0)
+            },
+            exportCoverage: { exportedCoverage += 1 }
+        )
         try require(calls == 2, "expected 2 calls for flaky pass, got \(calls)")
+        try require(exportedCoverage == 1, "expected coverage export once on flaky pass, got \(exportedCoverage)")
         try require(outcome.exitCode == 0, "expected exit 0 on flaky pass")
         try require(outcome.failedTests == ["BasaltTests.FlakeSuite/case1"], "unexpected failed list: \(outcome.failedTests)")
         try require(outcome.rerunFilter == "BasaltTests\\.FlakeSuite\\/case1", "unexpected filter: \(String(describing: outcome.rerunFilter))")
@@ -231,15 +319,23 @@ enum SelfTest {
         let xunit = root.appendingPathComponent("persist/xunit.xml").path
         let att = root.appendingPathComponent("persist/att").path
         var calls = 0
-        let outcome = TestRerunCoordinator.execute(attachmentsPath: att, xunitPath: xunit, maxRerun: 10) { _ in
-            calls += 1
-            if calls == 1 {
-                let st = XUnitExtractor.companionSwiftTestingPath(for: xunit)
-                try? xmlDocument(failingCount: 2).write(toFile: st, atomically: true, encoding: .utf8)
-            }
-            return RunnerResult(exitCode: 1)
-        }
+        var exportedCoverage = 0
+        let outcome = TestRerunCoordinator.execute(
+            attachmentsPath: att,
+            xunitPath: xunit,
+            maxRerun: 10,
+            runCommand: { _ in
+                calls += 1
+                if calls == 1 {
+                    let st = XUnitExtractor.companionSwiftTestingPath(for: xunit)
+                    try? xmlDocument(failingCount: 2).write(toFile: st, atomically: true, encoding: .utf8)
+                }
+                return RunnerResult(exitCode: 1)
+            },
+            exportCoverage: { exportedCoverage += 1 }
+        )
         try require(calls == 2, "expected 2 calls for persistent failure, got \(calls)")
+        try require(exportedCoverage == 0, "expected no coverage export on persistent failure")
         try require(outcome.exitCode == 1, "expected exit 1 on persistent failure")
         try require(outcome.failedTests.count == 2, "expected 2 failed tests")
         try require(outcome.summaryMarkdown?.contains("Persistent Test Failures") == true, "missing persistent summary")
@@ -275,7 +371,8 @@ let outcome = TestRerunCoordinator.execute(
     attachmentsPath: args[0],
     xunitPath: args[1],
     maxRerun: maxRerun,
-    runCommand: SwiftProcessRunner.runSwift(arguments:)
+    runCommand: SwiftProcessRunner.runSwift(arguments:),
+    exportCoverage: CoverageBackfill.exportIfMissing
 )
 if let summary = outcome.summaryMarkdown {
     FlakeSummary.append(summary, to: ProcessInfo.processInfo.environment["GITHUB_STEP_SUMMARY"])

@@ -369,7 +369,9 @@ adapters:
 Run `basalt compose train -f basalt.yaml` (with optional `--adapter`, `--force`, `--resume`) to train declared adapters onto disk, then select an `adapter:` in `pipeline.answer` or any entry of `pipeline.answer.routes`.
 
 ## Receipts
-Each `/v1/pipeline` response, and each session log record, carries a receipt. Per stage it gives the model, milliseconds and tokens. Decide stages also carry their cost and any cloud stages that were skipped. Answer stages carry the rule that fired (`route`), the cost and the skipped models. `swap_ms` is the time spent loading on-demand and sequential models.
+Each `/v1/pipeline` response, and each session log record, carries a receipt. Per stage it gives the model, milliseconds and tokens. Decide stages also carry their cost and any cloud stages that were skipped. Answer stages carry the rule that fired (`route`, plus optional `rule` YAML path such as `pipeline.answer.routes[0]`), the cost and the skipped models. `swap_ms` is the time spent loading on-demand and sequential models.
+
+Sending `x-basalt-receipt: 1` on `/v1/chat/completions` returns the same `PipelineReceipt` under top-level `basalt_receipt` (in the final SSE chunk when streaming; omitted when the header is absent). Both `/v1/chat/completions` and `/v1/pipeline` accept an optional integer `seed` for deterministic request-local sampling. `POST /v1/compose/plan` (and `basalt compose plan --budget-gb <GB>`) dry-run admission against a target memory tier using cache sizes and optional `assume_size_gb` without loading or downloading models.
 
 ## Bundled hardware-tiered profiles (`#526`)
 

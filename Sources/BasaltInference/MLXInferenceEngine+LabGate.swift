@@ -20,11 +20,9 @@ extension MLXInferenceEngine {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
         if let request { try Self.validate(request) }
         let key = Self.describe(source)
-        guard modelFacts.deltas[key] == nil else { throw .invalidRequestStructure(details: "adapter_apply: \(key) is already applied; undo it first") }
-        guard !modelFacts.deltas.values.contains(where: { $0.pack != nil }) else {
-            throw .invalidRequestStructure(details: "adapter_apply: cannot apply an adapter while a tensor_pack overlay is active; undo the pack first")
-        }
+        try checkAdapterSlotAvailable(key)
         let epoch = modelEpoch
+        let rankOne = rankOneRecord(for: source, gate: request)
         record(.learned(epoch) { $0.deltas[key] = AppliedDelta() })
         let modules: [String]
         do throws(BasaltError) {
@@ -37,10 +35,19 @@ extension MLXInferenceEngine {
             throw .inferenceHardwareFailure(reason: "the model was replaced while the adapter was applied; nothing is applied")
         }
         let info = register(nil, description: key, lifetime: request == nil ? OverlayRegistry.defaultLifetime : nil)
-        weightsChanged { $0.deltas[key] = AppliedDelta(info: info, modules: modules) }
+        weightsChanged { $0.deltas[key] = AppliedDelta(info: info, modules: modules, rankOne: rankOne) }
         scheduleUndo(of: info)
         guard let request else { return AdapterVerdict(overlay: info, report: nil) }
         return try await verdict(on: info, key: key, request)
+    }
+
+    private func checkAdapterSlotAvailable(_ key: String) throws(BasaltError) {
+        guard modelFacts.deltas[key] == nil else {
+            throw .invalidRequestStructure(details: "adapter_apply: \(key) is already applied; undo it first")
+        }
+        guard !modelFacts.deltas.values.contains(where: { $0.pack != nil }) else {
+            throw .invalidRequestStructure(details: "adapter_apply: cannot apply an adapter while a tensor_pack overlay is active; undo the pack first")
+        }
     }
 
     private func verdict(on info: OverlayInfo, key: String, _ request: GateRequest) async throws(BasaltError) -> AdapterVerdict {

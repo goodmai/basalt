@@ -22,6 +22,7 @@ extension MLXInferenceEngine {
         let source = try await Self.labRun(container, "the steering commit") { context in try Self.steeringSource(commit, context: context) }
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while the steering commit was measured; retry") }
         let verdict = try await applyAdapter(source, gate: commit.gate)
+        if let overlay = verdict.overlay { tagSteeringManifest(overlay.id, layer: commit.layer) }
         guard let maxAnti = commit.maxAntiSteeringRate, let overlay = verdict.overlay else { return verdict }
         return try await enforceAntiSteeringGate(
             commit,

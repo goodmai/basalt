@@ -41,7 +41,7 @@ extension PipelineRunner {
                 confidence: base.confidence,
                 escalated: (userDecision?.escalate ?? false) || gate.action == .escalate
             )
-            (copy.route, copy.cost, copy.skipped) = (base.route, base.cost, base.skipped)
+            (copy.route, copy.rule, copy.cost, copy.skipped) = (base.route, base.rule, base.cost, base.skipped)
             return copy
         }
         return DecidedStage(decision: userDecision, receipt: receipt, epistemic: gate)
@@ -63,7 +63,7 @@ extension PipelineRunner {
         let answering = typed ? origin : RequestOrigin(source: PipelineCore.perceivedSource, endpoint: origin.endpoint, stream: false)
         let routeSituation = await situation(request, decision: decided.decision, route: route, epistemic: decided.epistemic)
         for call in route.calls {
-            replies.append(try await answer(call, origin: answering, routing: routing, situation: routeSituation))
+            replies.append(try await answer(call, origin: answering, routing: routing, situation: routeSituation, seed: request.seed))
         }
         let (answers, system2) = PipelineCore.answers(route, replies: replies, questions: request.questions, decision: decided.decision)
         return ExecutedRoute(answers: answers, system2: system2, replies: replies)

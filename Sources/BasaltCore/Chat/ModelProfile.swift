@@ -14,12 +14,16 @@ public protocol ModelProfile: Sendable {
     func turns(_ turns: [ChatMessageInput], for reasoning: ReasoningPolicy) -> [ChatMessageInput]
 
     var writesToolCallsAsText: Bool { get }
+
+    var stripsTrailingPromptWhitespace: Bool { get }
 }
 
 extension ModelProfile {
     public func turns(_ turns: [ChatMessageInput], for reasoning: ReasoningPolicy) -> [ChatMessageInput] { turns }
 
     public var writesToolCallsAsText: Bool { false }
+
+    public var stripsTrailingPromptWhitespace: Bool { false }
 }
 
 public struct ThinkingMarkers: Sendable {

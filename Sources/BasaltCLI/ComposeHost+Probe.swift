@@ -91,9 +91,24 @@ enum ComposeProbe {
 }
 
 extension ComposeHost {
+    func plan(_ request: ComposePlanRequest) async throws(BasaltError) -> ComposePlanResponse {
+        try await Self.plan(request, admission: admission)
+    }
+
+    static func plan(_ request: ComposePlanRequest, admission: ComposeAdmission) async throws(BasaltError) -> ComposePlanResponse {
+        let apply = ComposeApply(yaml: request.yaml, base: request.base, variables: request.variables, profiles: request.profiles)
+        let spec = try Self.parse(apply)
+        let (bytes, power) = await admission.budget()
+        return try spec.dryRunPlan(
+            sizes: admission.sizes, defaultBudgetBytes: bytes, power: power,
+            budgetGB: request.budgetGB, assumeSizeGB: request.assumeSizeGB)
+    }
+
     nonisolated var control: ComposeControl {
         var control = ComposeControl(status: { await self.status() }, apply: { request throws(BasaltError) in try await self.apply(request) })
-        (control.preview, control.events) = ({ request throws(BasaltError) in try await self.preview(request) }, events)
+        control.preview = { request throws(BasaltError) in try await self.preview(request) }
+        control.plan = { request throws(BasaltError) in try await self.plan(request) }
+        control.events = events
         return control
     }
 }

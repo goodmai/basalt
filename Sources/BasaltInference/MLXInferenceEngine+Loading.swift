@@ -41,7 +41,8 @@ struct TokenizerBridge: MLXLMCommon.Tokenizer {
 struct DefaultTokenizerLoader: TokenizerLoader {
     func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
         if let rwkv = try RWKVWorldTokenizer.load(from: directory) { return rwkv }
-        return BOSInsertingTokenizer.wrapping(TokenizerBridge(try await MLXInferenceEngine.upstreamTokenizer(at: directory)), directory: directory)
+        let bridged = TokenizerBridge(try await MLXInferenceEngine.upstreamTokenizer(at: directory))
+        return MetaspaceBoundaryTokenizer.wrapping(BOSInsertingTokenizer.wrapping(bridged, directory: directory), directory: directory)
     }
 }
 
@@ -196,7 +197,7 @@ extension MLXInferenceEngine {
             let (source, assistantPlan) = (rope.url, mtpAssistantPlan(target: directory, source: rope.url, modelPath: modelPath))
             let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
             let modelConfig = ModelCache.config(at: directory)
-            let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig)
+            let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath)
             try await probe(loaded, directory: directory, modelPath: modelPath)
             let capabilities = ModelCapabilities.of(modelType: modelType)
             let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
@@ -226,13 +227,23 @@ extension MLXInferenceEngine {
         }
     }
 
-    private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?) async throws -> UInt64 {
+    static func validateLoadedModel(_ model: any LanguageModel, modelPath: String) throws(BasaltError) {
+        guard let deepseek = model as? DeepseekV3Model else { return }
+        do {
+            try deepseek.prepare()
+        } catch {
+            throw .modelConfigurationInvalid(path: modelPath, reason: "deepseek_v3 MLA projection validation failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String) async throws -> UInt64 {
         let smallM = configuration.smallMKernel
         let q3 = configuration.q3Kernel
         let learnedLevels = configuration.learnedLevelsKernel
         let installExpertTap = configuration.expertRoutingTelemetry && telemetry != nil
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
         return try await loaded.perform {
+            try Self.validateLoadedModel($0.model, modelPath: modelPath)
             try PrismHadamard.prepareLoaded($0.model)
             MACaQSwitchLinear.runInScaleDType($0.model)
             SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: smallM)

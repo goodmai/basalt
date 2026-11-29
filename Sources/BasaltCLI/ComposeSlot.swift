@@ -35,9 +35,16 @@ actor ComposeSlot {
         return try await host.preview(request)
     }
 
+    func plan(_ request: ComposePlanRequest) async throws(BasaltError) -> ComposePlanResponse {
+        if let host { return try await host.plan(request) }
+        return try await ComposeHost.plan(request, admission: .machine)
+    }
+
     nonisolated var control: ComposeControl {
         var control = ComposeControl(status: { await self.status() }, apply: { request throws(BasaltError) in try await self.apply(request) })
-        (control.preview, control.events) = ({ request throws(BasaltError) in try await self.preview(request) }, events)
+        control.preview = { request throws(BasaltError) in try await self.preview(request) }
+        control.plan = { request throws(BasaltError) in try await self.plan(request) }
+        control.events = events
         return control
     }
 }

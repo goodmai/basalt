@@ -219,6 +219,7 @@ extension MCPToolCatalog {
         let candidates = list.tools + [generateVideo] + research + [
             introspectDescriptor, phasorProbeDescriptor, depthDiagnosticsTool,
             outlierProfileDescriptor, causalSweepDescriptor, selfEditStartDescriptor, selfEditStatusDescriptor,
+            overlayExportDescriptor, overlayImportDescriptor,
         ]
         return MCPToolsList(tools: candidates.filter { descriptor in
             if MCPToolName(rawValue: descriptor.name) != nil {

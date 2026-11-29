@@ -61,8 +61,12 @@ public enum OfflineDPOTrainer {
         }
         defer { _ = PHMAdapterApplicator.revert(in: context.model) }
         let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
+        let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)))
+        let entropyBefore = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
         let before = evaluate(model: context.model, cached: cached, config: config)
-        let (losses, stabilitySummary) = try runSteps(model: context.model, cached: cached, config: config)
+        let (losses, stabilitySummary) = try runSteps(
+            model: context.model, cached: cached, evalSubset: evalSubset, entropyBefore: entropyBefore, config: config)
+        let entropyAfter = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
         let after = evaluate(model: context.model, cached: cached, config: config)
         var gatePassed: Bool?
         if let gate = config.gate {
@@ -78,6 +82,9 @@ public enum OfflineDPOTrainer {
         report.klDivergence = after.klDivergence
         report.gatePassed = gatePassed
         report.stabilitySummary = stabilitySummary
+        report.entropyBefore = entropyBefore
+        report.entropyAfter = entropyAfter
+        report.sharpeningTax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: entropyAfter)
         return report
     }
 }
@@ -219,6 +226,8 @@ extension OfflineDPOTrainer {
     static func runSteps(
         model: any LanguageModel,
         cached: [CachedDPOPair],
+        evalSubset: [TokenizedPreferencePair],
+        entropyBefore: Float,
         config: OfflineDPOConfig
     ) throws -> (losses: [Float], stabilitySummary: TrainingStabilitySummary?) {
         let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
@@ -256,6 +265,7 @@ extension OfflineDPOTrainer {
             }
             monitor.recordStep(step: step, before: before, after: model.trainableParameters(), gradients: gradients, into: &stability)
             losses.append(loss)
+            try checkEntropyGuard(model: model, evalSubset: evalSubset, entropyBefore: entropyBefore, step: step, config: config)
         }
         return (losses, monitor.isEnabled ? stability.finalize() : nil)
     }
@@ -303,5 +313,29 @@ extension OfflineDPOTrainer {
             cursor += 1
         }
         return batch
+    }
+}
+
+extension OfflineDPOTrainer {
+    static func checkEntropyGuard(
+        model: any LanguageModel,
+        evalSubset: [TokenizedPreferencePair],
+        entropyBefore: Float,
+        step: Int,
+        config: OfflineDPOConfig
+    ) throws {
+        var guardConfig = config.sharpeningGuardConfig
+        if entropyBefore.isFinite, entropyBefore < guardConfig.minEntropy {
+            guardConfig.minEntropy = 0
+        }
+        let currentEntropy = ADPOTrainer.policyEntropy(model: model, pairs: evalSubset)
+        guard !ADPOMetrics.isEntropyCollapsed(before: entropyBefore, current: currentEntropy, config: guardConfig) else {
+            let tax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: currentEntropy)
+            throw BasaltError.inferenceError(
+                "dpo: sharpening-tax/entropy guard stopped training at step \(step + 1) "
+                + "(entropy \(String(format: "%.4f", currentEntropy)), minEntropy \(guardConfig.minEntropy), "
+                + "sharpeningTax \(String(format: "%.4f", tax)), maxSharpeningTax \(guardConfig.maxSharpeningTax))"
+            )
+        }
     }
 }

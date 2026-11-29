@@ -18,6 +18,8 @@ public protocol ModelLab: ModelResearch {
     func runCausalSweep(_ request: CausalSweepRequest) async throws(BasaltError) -> CausalSweepReport
     func runOutlierProfile(_ request: OutlierProfileRequest) async throws(BasaltError) -> OutlierProfileReport
     func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport
+    func exportOverlay(_ id: OverlayID) async throws(BasaltError) -> OverlayManifest
+    func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict
 }
 
 extension ModelLab {
@@ -51,6 +53,12 @@ extension ModelLab {
     }
     public func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport {
         throw Self.unavailable("corpus training")
+    }
+    public func exportOverlay(_ id: OverlayID) async throws(BasaltError) -> OverlayManifest {
+        throw Self.unavailable("overlay export")
+    }
+    public func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict {
+        throw Self.unavailable("overlay import")
     }
 
     static func unavailable(_ mode: String) -> BasaltError {

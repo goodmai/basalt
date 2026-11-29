@@ -30,6 +30,7 @@ public enum PipelineCore {
         public let tokens: Int
         public let ms: Int
         public var route: Int?
+        public var rule: String?
         public var cost: Double?
         public var skipped: [String] = []
 
@@ -126,13 +127,13 @@ public enum PipelineCore {
         state.isEmpty ? task : "Context:\n" + state + "\n\nTask:\n" + task
     }
 
-    public static func request(for call: System2Call, origin: RequestOrigin) -> GenerationRequest {
+    public static func request(for call: System2Call, origin: RequestOrigin, seed: UInt64? = nil) -> GenerationRequest {
         let message = [ChatMessageInput(role: .user, text: call.prompt)]
-        guard call.question != nil else {
-            return GenerationRequest(prompt: call.prompt, temperature: nil, topP: nil, messages: message).withOrigin(origin)
-        }
-        var request = GenerationRequest(prompt: call.prompt, maxTokens: questionMaxTokens, temperature: 0, topP: nil, messages: message)
-        request.enableThinking = false
+        var request = call.question == nil
+            ? GenerationRequest(prompt: call.prompt, temperature: nil, topP: nil, messages: message)
+            : GenerationRequest(prompt: call.prompt, maxTokens: questionMaxTokens, temperature: 0, topP: nil, messages: message)
+        if call.question != nil { request.enableThinking = false }
+        request.seed = seed
         return request.withOrigin(origin)
     }
 

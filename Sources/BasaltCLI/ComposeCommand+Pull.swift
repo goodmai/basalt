@@ -14,11 +14,33 @@ extension ComposeCommand {
         @Option(name: .customLong("assume-size"), help: "Count a model whose size is neither in the cache nor known to the Hugging Face API as this many GB, instead of refusing")
         var assumeSize: Double?
 
+        @Option(name: .customLong("budget-gb"), help: "Plan against this working-set memory budget in GB instead of this Mac's GPU working set")
+        var budgetGB: Double?
+
+        func validate() throws {
+            if let budgetGB {
+                do { _ = try ComposeSpec.bytes(fromGB: budgetGB, field: "--budget-gb") } catch {
+                    throw ValidationError("--budget-gb must be a positive finite number")
+                }
+            }
+            if let assumeSize {
+                do { _ = try ComposeSpec.bytes(fromGB: assumeSize, field: "--assume-size") } catch {
+                    throw ValidationError("--assume-size must be a positive finite number")
+                }
+            }
+        }
+
         func run() async throws {
             let spec = try source.spec()
             let remote = await ComposeCommand.remoteSizes(spec) { try await HuggingFaceHub().remoteWeightBytes(repoId: $0) }
-            let sizes = ComposeCommand.sizes(remote: remote, assume: assumeSize.map { Int64($0 * 1_000_000_000) })
-            let (verdict, unknown) = spec.plan(sizes, budgetBytes: await SystemProfiler().detectResources().gpuMemory, power: PowerSource.current())
+            let sizes = ComposeCommand.sizes(remote: remote, assume: assumeSize.map { Int64(($0 * ComposeSpec.bytesPerGigabyte).rounded()) })
+            let budgetBytes: Int64
+            if let budgetGB {
+                budgetBytes = try ComposeSpec.bytes(fromGB: budgetGB, field: "budget-gb")
+            } else {
+                budgetBytes = await SystemProfiler().detectResources().gpuMemory
+            }
+            let (verdict, unknown) = spec.plan(sizes, budgetBytes: budgetBytes, power: PowerSource.current())
             for line in ComposeCommand.lines(spec, verdict: verdict, unknown: unknown) { print(line) }
             if verdict.refusal != nil || !unknown.isEmpty { throw ExitCode.failure }
         }

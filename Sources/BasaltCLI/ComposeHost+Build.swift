@@ -13,7 +13,7 @@ extension ComposeHost {
                 ?? services.decisions(view, localDeciders(view, of: spec, held: held), chat.gate, besideDecode, cloudGate)
             systems[name] = PipelineSystem(
                 decisions: decisions,
-                stages: try stages(view, held: held, first: first),
+                stages: try stages(view, held: held, first: first, pipeline: name),
                 speech: speechSynthesizer(for: view, held: held),
                 image: imageSynthesizer(for: view, of: spec, held: held)
             )
@@ -21,7 +21,7 @@ extension ComposeHost {
         return systems
     }
 
-    func stages(_ view: ComposeSpec, held: [String: ComposeHeld], first: Bool) throws -> PipelineStages {
+    func stages(_ view: ComposeSpec, held: [String: ComposeHeld], first: Bool, pipeline: String = ComposeSpec.defaultPipeline) throws -> PipelineStages {
         func orchestrator(_ name: String?) -> (any ModelOrchestrating)? {
             switch name.flatMap({ held[$0] }) {
             case .resident(let model): model
@@ -38,19 +38,21 @@ extension ComposeHost {
         stages.shareMedia = view.cascade.contains { view.models[$0]?.data == ComposeSpec.shareMedia }
         stages.epistemic = view.epistemic
         stages.hasTools = view.routes.contains { $0.when.decide["epistemic_verdict"] == EpistemicVerdict.needsTool.rawValue }
-        stages.answers = try router(view, held: held)
+        stages.answers = try router(view, held: held, pipeline: pipeline)
         return stages
     }
 
-    func router(_ view: ComposeSpec, held: [String: ComposeHeld]) throws -> AnswerRouter? {
+    func router(_ view: ComposeSpec, held: [String: ComposeHeld], pipeline: String = ComposeSpec.defaultPipeline) throws -> AnswerRouter? {
         guard !view.routes.isEmpty || view.answer != spec.answer || view.answerAdapter != nil else { return nil }
         var targets: [String: any AnswerTarget] = [:]
         for name in view.answerModels { targets[name] = try target(name, held: held, in: view) }
+        let fallbackRule = "\(ComposeSpec.pipelinePath(pipeline)).answer"
         return AnswerRouter(
-            routes: view.routes.isEmpty ? [AnswerRoute(model: view.answer, adapter: view.answerAdapter)] : view.routes,
+            routes: view.routes.isEmpty ? [AnswerRoute(model: view.answer, adapter: view.answerAdapter, rule: fallbackRule)] : view.routes,
             targets: targets,
             fallback: try target(view.answer, held: held, in: view),
-            defaultAdapter: view.answerAdapter
+            defaultAdapter: view.answerAdapter,
+            pipelineName: pipeline
         )
     }
 

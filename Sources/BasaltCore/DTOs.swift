@@ -96,6 +96,7 @@ public struct GenerationRequest: Codable, Sendable {
     public private(set) var messages: [ChatMessageInput]?
     public var assistantPrefix: String? = nil
     public var topK: Int?
+    public var seed: UInt64? = nil
     public var presencePenalty: Double?
     public var repetitionPenalty: Double?
     public var thinkingBudget: Int?
@@ -133,7 +134,7 @@ public struct GenerationRequest: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case prompt, maxTokens, temperature, topP, minP, dynamicTemperature, enableThinking, reasoningEffort
         case isServiceRequest, tools, toolChoice, cacheKey, messages
-        case topK, presencePenalty, repetitionPenalty, thinkingBudget, responseFormat, speculativeLookup
+        case topK, seed, presencePenalty, repetitionPenalty, thinkingBudget, responseFormat, speculativeLookup
         case grammarJumpForward = "grammar_jump_forward"
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
         case logprobs

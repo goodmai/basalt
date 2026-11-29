@@ -23,10 +23,10 @@ extension PipelineRunner {
     }
 
     func answer(
-        _ call: PipelineCore.System2Call, origin: RequestOrigin, routing: RoutingIdentity, situation: AnswerSituation?
+        _ call: PipelineCore.System2Call, origin: RequestOrigin, routing: RoutingIdentity, situation: AnswerSituation?, seed: UInt64? = nil
     ) async throws(BasaltError) -> PipelineCore.System2Reply {
         let started = ContinuousClock.now
-        let request = PipelineCore.request(for: call, origin: origin).withRouting(sessionId: routing.sessionId, budgetKey: routing.budgetKey)
+        let request = PipelineCore.request(for: call, origin: origin, seed: seed).withRouting(sessionId: routing.sessionId, budgetKey: routing.budgetKey)
         guard let router = stages.answers, var situation else {
             let response = try await chat.generate(request: request)
             return PipelineCore.System2Reply(
@@ -36,7 +36,7 @@ extension PipelineRunner {
         situation.promptTokens = AnswerSituation.estimatedTokens(call.prompt)
         let routed = try await router.answer(request, situation: situation)
         var reply = PipelineCore.System2Reply(call: call, model: routed.reply.model, text: routed.reply.text, tokens: routed.reply.tokens, ms: Self.elapsed(since: started))
-        (reply.route, reply.cost, reply.skipped) = (routed.rule, routed.reply.cost, routed.skipped)
+        (reply.route, reply.rule, reply.cost, reply.skipped) = (routed.rule, routed.rulePath, routed.reply.cost, routed.skipped)
         return reply
     }
 }

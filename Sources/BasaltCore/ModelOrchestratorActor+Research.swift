@@ -17,6 +17,22 @@ extension ModelOrchestratorActor {
         return try await body(model)
     }
 
+    public func researchIfIdle<T: Sendable>(
+        _ body: @Sendable (any ModelResearch) async throws(BasaltError) -> T
+    ) async throws(BasaltError) -> T {
+        guard await engine.isLoaded else { throw .modelNotLoaded }
+        guard let model = engine as? any ModelResearch else {
+            throw .invalidRequestStructure(details: "the inference engine of this server has no research tools")
+        }
+        let engine = self.engine
+        return try await gate.tryExclusivelyIfIdle { () async throws(BasaltError) -> T in
+            if await engine.activeAdapter != nil {
+                try await engine.useAdapter(nil)
+            }
+            return try await body(model)
+        }
+    }
+
     public func preemptibly<T: Sendable>(
         _ body: @Sendable (any ModelLab, StepLease) async throws(BasaltError) -> T
     ) async throws(BasaltError) -> T {

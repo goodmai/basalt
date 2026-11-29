@@ -44,6 +44,7 @@ extension ServeCommand {
         if network.announceReady, mcp { throw ValidationError("--announce-ready writes to stdout, which --mcp uses for JSON-RPC; use one or the other") }
         let adapterSpecs = try Self.adapterSources(adapters)
         try validateHarnessRouting(registeredAdapters: Set(adapterSpecs.keys))
+        try validateOverlays()
         guard maxConcurrent >= 1 else {
             throw ValidationError("--max-concurrent must be at least 1, got \(maxConcurrent)")
         }

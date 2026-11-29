@@ -14,6 +14,7 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "gemma_add_knowledge",
         "weights_delta",
         "overlay_undo",
+        "overlay_import",
         "adapter_apply",
         "tensor_pack",
         "steer_commit",

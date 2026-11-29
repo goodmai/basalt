@@ -243,5 +243,17 @@ struct DeepseekV3LatentMLATests {
         let odd = try JSONDecoder.json5().decode(
             DeepseekV3Configuration.self, from: Data(TinyModel.Family.deepseekV3.config.replacingOccurrences(of: "\"qk_rope_head_dim\": 8", with: "\"qk_rope_head_dim\": 7").utf8))
         #expect(throws: (any Error).self) { try odd.validateModelConfiguration() }
+        let validModel = try LatentMLA.model(.base)
+        try MLXInferenceEngine.validateLoadedModel(validModel, modelPath: "gigachat")
+        let badModel = try LatentMLA.model(.combined)
+        badModel.update(parameters: ModuleParameters.unflattened([
+            ("model.layers.0.self_attn.kv_b_proj.weight", MLXArray.zeros([16, 32], dtype: .float32)),
+        ]))
+        let err = #expect(throws: BasaltError.self) { try MLXInferenceEngine.validateLoadedModel(badModel, modelPath: "gigachat") }
+        if case .modelConfigurationInvalid(let path, let reason) = err {
+            #expect(path == "gigachat" && reason.contains("deepseek_v3"))
+        } else {
+            Issue.record("expected modelConfigurationInvalid, got \(String(describing: err))")
+        }
     }
 }

@@ -32,7 +32,8 @@ extension MLXInferenceEngine {
         if let effectiveMinP = request.minP.map(Float.init) ?? configuration.minP ?? profile.defaultMinP {
             params.minP = effectiveMinP
         }
-        params.seed = configuration.seed
+        let effectiveSeed = request.seed ?? configuration.seed
+        params.seed = effectiveSeed
 
         let components = BaseSamplingStages(request: request, breakers: breakers).map { stages in
             GenerationComponents(logitProcessorFactory: { stages.build() })
@@ -41,7 +42,7 @@ extension MLXInferenceEngine {
         var exclusion: (@Sendable () -> ExcludeTopChoices)?
         if let probability = request.xtcProbability.map(Float.init), probability > 0, temperature > 0 {
             let threshold = request.xtcThreshold.map(Float.init) ?? ExcludeTopChoices.defaultThreshold
-            let seed = configuration.seed
+            let seed = effectiveSeed
             exclusion = { ExcludeTopChoices(threshold: threshold, probability: probability, seed: seed) }
         }
         var shaping: (@Sendable () -> EntropyDynamicTemperature)?

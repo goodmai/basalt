@@ -16,11 +16,11 @@ struct ChatPipeline: Sendable {
         var minP: Double?
         var dynamicTemperature: Bool?
         var topK: Int?
-        var presencePenalty: Double?
-        var repetitionPenalty: Double?
+        var presencePenalty: Double?, repetitionPenalty: Double?
         var speculativeLookup: Bool?
         var grammarJumpForward: Bool?
         var antiRepetition = AntiRepetition()
+        var seed: UInt64? = nil
     }
 
     struct AntiRepetition: Decodable, Sendable {
@@ -196,7 +196,7 @@ struct ChatPipeline: Sendable {
         built.toolChoice = input.tools.choice
         let decision = harnessDecision(for: input.chat, headers: headers)
         built.cacheKey = Self.scopedCacheKey(PromptCacheKey.resolve(isService: service.isService, headers: headers), decision: decision)
-        built.topK = input.sampling.topK
+        (built.topK, built.seed) = (input.sampling.topK, input.sampling.seed)
         built.presencePenalty = input.sampling.presencePenalty
         built.repetitionPenalty = input.sampling.repetitionPenalty
         built.thinkingBudget = input.thinkingBudget

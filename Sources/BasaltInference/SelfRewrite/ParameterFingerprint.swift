@@ -46,7 +46,17 @@ public struct ParameterFingerprint: Sendable, Equatable {
     }
 
     public static func capture(of model: Module) -> ParameterFingerprint {
-        let flat = model.parameters().flattened()
+        captureFiltered(of: model, skipLoRA: false)
+    }
+
+    public static func capturePristine(of model: Module) -> ParameterFingerprint {
+        captureFiltered(of: model, skipLoRA: true)
+    }
+
+    private static func captureFiltered(of model: Module, skipLoRA: Bool) -> ParameterFingerprint {
+        let flat = model.parameters().flattened().filter { name, _ in
+            !skipLoRA || (!name.hasSuffix(".lora_a") && !name.hasSuffix(".lora_b"))
+        }
         eval(flat.map(\.1))
         var digests: [String: ParameterDigest] = [:]
         digests.reserveCapacity(flat.count)
