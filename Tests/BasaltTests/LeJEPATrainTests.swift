@@ -42,6 +42,7 @@ struct LeJEPATrainTests {
             }
         }
         #expect(report.losses.count == 20 && report.gradNorms.count == 20 && report.invarianceLosses.count == 20)
+        #expect(report.servedSigRegLosses == nil)
         let early = report.losses.prefix(5).reduce(0, +), late = report.losses.suffix(5).reduce(0, +)
         #expect(late < early * 0.9, "\(report.losses)")
         #expect(await Self.weights(container) == before)
@@ -171,7 +172,8 @@ struct LeJEPATrainTests {
             (request { $0.rank = 0 }, "rank"), (request { $0.iterations = 0 }, "iterations"), (request { $0.batchSize = 5000 }, "batchSize"),
             (request { $0.maxSeqLen = 2 }, "maxSeqLen"), (request { $0.learningRate = .nan }, "learningRate"), (request { $0.warmupRatio = 2 }, "warmupRatio"),
             (request { $0.maxGradNorm = 0 }, "maxGradNorm"), (request { $0.datasetPath = "/nonexistent/x.jsonl" }, "could not read"),
-            (request { $0.output = existing }, "already exists"),
+            (request { $0.output = existing }, "already exists"), (request { $0.servedSigReg = -1 }, "servedSigReg"),
+            (request { $0.loraTopLayers = 0 }, "loraTopLayers"), (request { ($0.loraTopLayers, $0.layers) = (2, [0]) }, "loraTopLayers"),
         ]
         for (request, fragment) in cases {
             let error = await #expect(throws: BasaltError.self) { try await engine.trainJEPA(request) }

@@ -4,16 +4,19 @@ import MLX
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("Base against LeJEPA-tuned embeddings of one corpus on a real encoder: isotropy, e-means list balance and inverted-file recall@10 (#930)", .serialized)
+@Suite("Base against LeJEPA-tuned embeddings of one corpus on a real encoder: isotropy, e-means list balance, inverted-file recall@10 and, with qrels, nDCG@10 and recall@100 (#930)", .serialized)
 struct LeJEPAEMeansRealModelTests {
     struct Setup: Sendable {
         let model: String
         let adapter: String
         let corpus: String
+        var queries: String?
+        var qrels: String?
     }
 
     struct Passage: Decodable {
-        let text: String
+        var id: String?
+        var text: String
     }
 
     struct IndexRow: Codable {
@@ -45,7 +48,9 @@ struct LeJEPAEMeansRealModelTests {
     static var setup: Setup? {
         guard env["BASALT_E2E"] == "1", let model = env["BASALT_E2E_JEPA_MODEL_PATH"],
               let adapter = env["BASALT_E2E_JEPA_ADAPTER_PATH"], let corpus = env["BASALT_E2E_JEPA_CORPUS_PATH"] else { return nil }
-        return Setup(model: expanded(model), adapter: expanded(adapter), corpus: expanded(corpus))
+        return Setup(
+            model: expanded(model), adapter: expanded(adapter), corpus: expanded(corpus),
+            queries: env["BASALT_E2E_JEPA_QUERIES_PATH"].map(expanded), qrels: env["BASALT_E2E_JEPA_QRELS_PATH"].map(expanded))
     }
 
     static var listCounts: [Int] {
@@ -65,13 +70,13 @@ struct LeJEPAEMeansRealModelTests {
         return String(decoding: try encoder.encode(value), as: UTF8.self)
     }
 
-    static func texts(_ path: String) throws -> [String] {
+    static func passages(_ path: String) throws -> [Passage] {
         let decoder = JSONDecoder()
         let passages = try String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)
             .split(whereSeparator: \.isNewline)
-            .compactMap { try? decoder.decode(Passage.self, from: Data($0.utf8)).text }
-            .map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(characterLimit)) }
-            .filter { !$0.isEmpty }
+            .compactMap { try? decoder.decode(Passage.self, from: Data($0.utf8)) }
+            .map { Passage(id: $0.id, text: String($0.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(characterLimit))) }
+            .filter { !$0.text.isEmpty }
         return Array(passages.prefix(textLimit))
     }
 
@@ -150,14 +155,24 @@ struct LeJEPAEMeansRealModelTests {
         let setup = try #require(Self.setup)
         let log = try await ModelRunLog("lejepa-emeans", modelPath: setup.model)
         defer { log.releaseGPU() }
-        let texts = try Self.texts(setup.corpus)
+        let passages = try Self.passages(setup.corpus)
+        let texts = passages.map(\.text)
+        let retrieval = try Self.retrievalQueries(setup)
+        let ids = passages.compactMap(\.id)
+        try #require(retrieval.ids.isEmpty || ids.count == passages.count, "retrieval needs an id on every corpus line")
         let largest = try #require(Self.listCounts.max(), "BASALT_E2E_JEPA_LISTS has no list count")
         try #require(texts.count >= 2 * largest + Self.queryCount, "\(texts.count) texts cannot fill \(largest) lists and \(Self.queryCount) queries")
         log.record("corpus", "\(texts.count) texts from \(setup.corpus), first \(Self.characterLimit) characters each, lists \(Self.listCounts), adapter \(setup.adapter)")
+        log.record("queries", "\(retrieval.ids.count) judged queries from \(setup.queries ?? "-") against \(setup.qrels ?? "-"), prompt \(String(reflecting: Self.queryPrompt(model: setup.model)))")
         var base: [[Float]] = []
         for variant in ["base", "jepa"] {
-            let vectors = try await Self.embedded(variant, texts: texts, setup: setup, log: log)
-            try #require(vectors.count == texts.count)
+            let embedded = try await Self.embedded(variant, texts: texts + retrieval.texts, setup: setup, log: log)
+            try #require(embedded.count == texts.count + retrieval.texts.count)
+            let vectors = Array(embedded.prefix(texts.count))
+            if !retrieval.ids.isEmpty {
+                let row = try Self.retrieval(variant, corpus: vectors, ids: ids, queries: Array(embedded.dropFirst(texts.count)), retrieval: retrieval, log: log)
+                #expect(row.ndcgAt10.isFinite && row.recallAt100.isFinite && row.queries == retrieval.ids.count, "\(row)")
+            }
             if variant == "base" {
                 base = vectors
             } else {
@@ -171,6 +186,79 @@ struct LeJEPAEMeansRealModelTests {
                     "\(variant) \(outcome.statistics)")
             #expect(outcome.fullProbeRecalls.count == Self.listCounts.count && outcome.fullProbeRecalls.allSatisfy { $0 == 1 },
                     "\(variant) \(outcome.fullProbeRecalls)")
+        }
+    }
+}
+
+extension LeJEPAEMeansRealModelTests {
+    struct Retrieval {
+        var ids: [String] = []
+        var texts: [String] = []
+        var qrels: [String: [String: Int]] = [:]
+    }
+
+    struct RetrievalRow: Codable {
+        var variant: String
+        var queries: Int
+        var ndcgAt10: Double
+        var recallAt100: Double
+    }
+
+    static func retrievalQueries(_ setup: Setup) throws -> Retrieval {
+        guard let queriesPath = setup.queries, let qrelsPath = setup.qrels else { return Retrieval() }
+        let qrels = BEIRData.qrels(tsv: try String(contentsOf: URL(fileURLWithPath: qrelsPath), encoding: .utf8))
+        let texts = BEIRData.texts(jsonl: try String(contentsOf: URL(fileURLWithPath: queriesPath), encoding: .utf8))
+        let ids = qrels.keys.filter { texts[$0] != nil }.sorted()
+        let prompt = queryPrompt(model: setup.model)
+        return Retrieval(ids: ids, texts: ids.map { prompt + texts[$0, default: ""] }, qrels: qrels)
+    }
+
+    static func queryPrompt(model: String) -> String {
+        let url = URL(fileURLWithPath: model).appending(component: "config_sentence_transformers.json")
+        guard let data = try? Data(contentsOf: url), let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let prompts = object["prompts"] as? [String: Any] else { return "" }
+        return prompts["query"] as? String ?? ""
+    }
+
+    static func matrix(_ rows: [[Float]]) -> MLXArray {
+        MLXArray(rows.flatMap { $0 }, [rows.count, rows[0].count])
+    }
+
+    static func ranked(corpus: [[Float]], queries: [[Float]], k: Int) -> [[Int]] {
+        let order = MLX.argSort(-MLX.matmul(matrix(queries), matrix(corpus).transposed()), axis: -1)[0..., ..<min(k, corpus.count)]
+        let (flat, width) = (order.asArray(Int32.self), order.dim(1))
+        return (0 ..< queries.count).map { row in flat[row * width ..< (row + 1) * width].map(Int.init) }
+    }
+
+    static func retrieval(
+        _ variant: String, corpus: [[Float]], ids: [String], queries: [[Float]], retrieval: Retrieval, log: ModelRunLog
+    ) throws -> RetrievalRow {
+        let rankings = ranked(corpus: corpus, queries: queries, k: 100)
+        let judged = zip(retrieval.ids, rankings).map { query, ranking in
+            (relevance: retrieval.qrels[query, default: [:]], ranked: ranking.map { ids[$0] })
+        }
+        let count = Double(max(judged.count, 1))
+        let row = RetrievalRow(
+            variant: variant, queries: judged.count,
+            ndcgAt10: judged.map { RetrievalMetrics.ndcg(ranked: $0.ranked, relevance: $0.relevance, k: 10) }.reduce(0, +) / count,
+            recallAt100: judged.map { RetrievalMetrics.recall(ranked: $0.ranked, relevance: $0.relevance, k: 100) }.reduce(0, +) / count)
+        log.record("ndcg@10", String(format: "%@ %.4f over %d queries, exact cosine", variant, row.ndcgAt10, row.queries))
+        log.record("recall@100", String(format: "%@ %.4f over %d queries, exact cosine", variant, row.recallAt100, row.queries))
+        try queryRecall(variant, corpus: corpus, queries: queries, truth: rankings.map { Array($0.prefix(10)) }, log: log)
+        return row
+    }
+
+    static func queryRecall(_ variant: String, corpus: [[Float]], queries: [[Float]], truth: [[Int]], log: ModelRunLog) throws {
+        let flat = queries.flatMap { $0 }
+        for lists in listCounts {
+            let index = try EMeans.invertedFile(matrix(corpus), config: EMeansConfig(clusters: lists))
+            for nprobe in probes where nprobe <= lists {
+                let began = ContinuousClock.now
+                let recall = index.recall(queries: flat, truth: truth, nprobe: nprobe)
+                let milliseconds = (ContinuousClock.now - began).inSeconds * 1000 / Double(max(truth.count, 1))
+                try log.record("query-recall", json(RecallRow(
+                    variant: variant, lists: lists, nprobe: nprobe, recallAt10: recall, millisecondsPerQuery: milliseconds)))
+            }
         }
     }
 }

@@ -369,6 +369,7 @@ public struct LeJEPATrainRequest: Sendable, Codable, Equatable {
     public var output: String?
     public var rank: Int = 16
     public var layers: [Int]?
+    public var loraTopLayers: Int?
     public var batchSize: Int = 256
     public var maxSeqLen: Int = 64
     public var iterations: Int
@@ -380,6 +381,7 @@ public struct LeJEPATrainRequest: Sendable, Codable, Equatable {
     public var lambda: Float = 0.02
     public var maxGradNorm: Float = 1.0
     public var isCausal: Bool = false
+    public var servedSigReg: Float = 0
 
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {
         var resolved = optimizerOptions ?? TrainingOptimizerOptions(kind: optimizer, weightDecay: weightDecay)
@@ -399,6 +401,7 @@ public struct LeJEPATrainReport: Sendable, Codable, Equatable {
     public var invarianceLosses: [Float]
     public var sigRegLosses: [Float]
     public var gradNorms: [Float]
+    public var servedSigRegLosses: [Float]?
     public var embeddingRankBefore: Int?
     public var embeddingRankAfter: Int?
     public var adapterDirectory: String?
