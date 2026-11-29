@@ -212,7 +212,9 @@ extension ChatRequestFastReader {
             throw DecodeError(message: "expected object for 'chat_template_kwargs'")
         }
         var cursor = ObjectCursor(val)
-        return OpenAIController.ChatCompletionRequest.ChatTemplateKwargs(enableThinking: try cursor.bool("enable_thinking"))
+        return OpenAIController.ChatCompletionRequest.ChatTemplateKwargs(
+            enableThinking: try cursor.bool("enable_thinking"),
+            verification: try cursor.bool("verification"))
     }
 
     fileprivate static func decodeStreamOptions(

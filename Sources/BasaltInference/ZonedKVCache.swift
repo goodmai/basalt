@@ -1,4 +1,5 @@
 import MLX
+import MLXLLM
 import MLXLMCommon
 import BasaltCore
 
@@ -83,7 +84,7 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
     static func probe(_ model: any LanguageModel, precision: KVPrecision) throws -> (attendsThroughCache: Bool, rotatesValues: Bool, readsThroughUpdate: Bool) {
         let caches = replacingFullAttention(try model.newCache(parameters: nil), zones: .standard, precision: precision)
         let zoned = caches.compactMap { $0 as? ZonedKVCache }
-        guard !zoned.isEmpty else { return (false, false, false) }
+        guard !zoned.isEmpty, !model.usesLatentMLACache else { return (false, false, false) }
         _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
         return (zoned.allSatisfy { !$0.materializedForCaller && $0.headsQuantize == true }, zoned.allSatisfy(\.rotatesValues), zoned.allSatisfy(\.materializedForCaller))
     }
@@ -93,7 +94,7 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
     ) throws -> Bool {
         let caches = replacingFullAttention(try model.newCache(parameters: nil), zones: zones, precision: precision)
         let zoned = caches.compactMap { $0 as? ZonedKVCache }
-        guard !zoned.isEmpty else { return false }
+        guard !zoned.isEmpty, !model.usesLatentMLACache else { return false }
         let prompt = MLXArray((0...(zones.windowTokens + 1)).map { Int32(1 + $0 % 64) })
         if case .tokens(let rest) = try model.prepare(LMInput(tokens: prompt), cache: caches, state: nil, prefill: prefill) {
             _ = model(rest[text: .newAxis], cache: caches, state: nil)
@@ -266,4 +267,8 @@ extension ZonedKVCache {
         let output = rotatedValues(middleOutput) + matmul(weights[.ellipsis, split...], tokens[1])
         return output.reshaped(batch, heads, length, -1)
     }
+}
+
+extension LanguageModel {
+    var usesLatentMLACache: Bool { (self as? DeepseekV3Model)?.latentKVCache == true }
 }

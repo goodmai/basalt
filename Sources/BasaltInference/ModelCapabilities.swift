@@ -7,7 +7,7 @@ import MLXVLM
 public enum ModelFamilyAliases {
     public static let llmModelTypes: [String] = [
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
-        "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "hy_v3",
+        "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "hy_v3",
         "mimo", "mimo_v2_flash", "mimo-v2-flash",
         "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2",
         "bitnet", "bitnet_b1_58", "bitnet-b1.58",
@@ -16,7 +16,7 @@ public enum ModelFamilyAliases {
     ]
 
     public static let vlmModelTypes: [String] = [
-        "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl",
+        "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni",
     ]
 
     public static func registerAll() async {
@@ -44,6 +44,12 @@ public enum ModelFamilyAliases {
         let vlm = VLMTypeRegistry.shared
         for type in ["lfm3_vl", "lfm3-vl"] {
             await vlm.registerModelType(type) { LFM3VL(try decoder.decode(LFM3VLConfiguration.self, from: $0)) }
+        }
+        for type in ["lfm3_audio", "lfm3-audio"] {
+            await vlm.registerModelType(type) { LFM3Audio(try decoder.decode(LFM3AudioConfiguration.self, from: $0)) }
+        }
+        for type in ["lfm3_omni", "lfm3-omni"] {
+            await vlm.registerModelType(type) { LFM3Omni(try decoder.decode(LFM3OmniConfiguration.self, from: $0)) }
         }
         await registerFastWeightModels()
     }
@@ -113,6 +119,11 @@ struct ModelCapabilities: Equatable, Sendable {
 
     static func refuseUnverifiedKVBits(_ precision: KVPrecision?, modelType: String?, path: String) throws(BasaltError) {
         guard precision != nil, of(modelType: modelType)?.allows(.kvQuantization) != true else { return }
+        if let modelType, ["deepseek_v3", "deepseek-v3"].contains(modelType.lowercased()) {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
+        }
         if modelType?.lowercased() == BailingHybridModel.modelType {
             throw .modelConfigurationInvalid(
                 path: path,
@@ -173,7 +184,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (["qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_8", "qwen3.8", PrismHadamard.modelType], qwen35),
             (["qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_8_moe", "qwen3.8_moe"], qwen35),
             ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
-            ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
+            ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
             (["gemma3", "gemma3_text"], gemma3),
             (["gemma4_text", "gemma4_unified_text"], gemma4),
             (["gemma4", "gemma4_unified"], gemma4Drafting),
@@ -184,8 +195,8 @@ struct ModelCapabilities: Equatable, Sendable {
             (HyperConnectionModel.modelTypes, hyperConnection),
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], bailingHybrid),
-            (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .quest, .grammarJumpForward])),
-            (["hy_v3"], attention),
+            (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
+            (["hy_v3", "deepseek"], attention),
             ([RWKV7Model.modelType, XLSTMModel.modelType], rwkv7),
             (Mamba3Model.supportedModelTypes, mamba3),
             (GatedDeltaNet2Model.supportedModelTypes, gdn2),

@@ -275,7 +275,7 @@ public struct ModelDatabase: Sendable {
                 ramMB: 59500, contextWindow: 131072, quantization: "bfloat16", quality: 0.97,
                 totalParameters: 30.0, activeParameters: 30.0)
         )
-    ] + translateGemmaModels
+    ] + translateGemmaModels + sageA15Models
 
     public static func find(id: String) -> ModelDefinition? {
         allModels.first { $0.id == id }

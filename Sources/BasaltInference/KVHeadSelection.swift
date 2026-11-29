@@ -174,6 +174,12 @@ extension KVHeadClassifier {
     }
 }
 
+struct KVHeadSelectionSingleHead: Error, CustomStringConvertible {
+    var description: String {
+        "every attention cache holds one shared KV head (an MLA latent), so there are no heads to split"
+    }
+}
+
 struct KVHeadSelectionOverBudget: Error, CustomStringConvertible {
     let trials: Int
 
@@ -194,6 +200,7 @@ extension KVHeadClassifier {
     ) async throws -> KVHeadSelection {
         let url = storedSelection(for: directory, ratio: ratio)
         let heads = try await container.performEvaluating(nonSendable: ()) { context, _ in try attentionHeads(model: context.model) }
+        guard heads.contains(where: { $0 > 1 }) else { throw KVHeadSelectionSingleHead() }
         if let data = try? Data(contentsOf: url), let stored = try? JSONDecoder().decode(KVHeadSelection.self, from: data), stored.fits(heads) {
             return stored
         }

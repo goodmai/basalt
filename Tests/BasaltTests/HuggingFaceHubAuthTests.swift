@@ -387,4 +387,65 @@ struct HuggingFaceHubNativeAuthTests {
         try FileManager.default.createSymbolicLink(at: linkedDir.appendingPathComponent("config.json"), withDestinationURL: blob)
         try HubResponse.validateSnapshot(at: linkedDir, repoId: "o/r")
     }
+
+    @Test("Native snapshot download maps post-metadata HTTP 404 to downloadFailed instead of modelNotFound")
+    func nativeSnapshotMapsPostMetadata404ToDownloadFailed() async throws {
+        let root = try HuggingFaceHubTokenAndRedirectTests.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repoId = "LiquidAI/LFM3-Omni-2B-MLX-4bit"
+        let detailsBody = Data(#"{"id":"LiquidAI/LFM3-Omni-2B-MLX-4bit","siblings":[{"rfilename":"config.json","size":16}]}"#.utf8)
+        let host = StubURLProtocol.host { request, _ in
+            request.url?.path == "/api/models/\(repoId)"
+                ? (200, ["Content-Type": "application/json"], detailsBody)
+                : (404, ["Content-Type": "application/json"], Data(#"{"error":"Not Found"}"#.utf8))
+        }
+        let hub = HuggingFaceHub(
+            configuration: StubURLProtocol.configuration,
+            endpoint: "https://\(host)",
+            environment: [:],
+            homeDirectory: root
+        )
+        let error = await #expect(throws: HFError.self) {
+            _ = try await hub.downloadSnapshotNative(
+                repoId: repoId,
+                cacheRoot: root.appendingPathComponent("cache-404")
+            ) { _, _, _ in }
+        }
+        let hfError = try #require(error)
+        guard case .downloadFailed(let detail) = hfError else {
+            Issue.record("Expected downloadFailed on post-metadata 404, got \(hfError)")
+            return
+        }
+        #expect(detail.contains(repoId))
+        #expect(HuggingFaceHub.shouldFallbackFromNativeDownload(hfError))
+    }
+
+    @Test("shouldFallbackFromNativeDownload falls back only on transient or transfer errors")
+    func nativeFallbackClassification() {
+        let fallbackErrors: [any Error] = [
+            HFError.downloadFailed("o/r: HTTP 404"),
+            HFError.apiError(code: 503),
+            HFError.digestMismatch(file: "config.json", expected: "aaa", actual: "bbb"),
+            URLError(.timedOut),
+        ]
+        for error in fallbackErrors {
+            #expect(HuggingFaceHub.shouldFallbackFromNativeDownload(error))
+        }
+
+        let terminalErrors: [any Error] = [
+            CancellationError(),
+            URLError(.cancelled),
+            HFError.unauthorized(repoId: "o/r", statusCode: 401),
+            HFError.unauthorized(repoId: "o/r", statusCode: 403),
+            HFError.modelNotFound("o/r"),
+            HFError.emptyDownload("o/r"),
+            HFError.invalidRepoId("bad/id/extra"),
+            HFError.invalidURL,
+            HFError.digestMissing("config.json"),
+            HFError.unverifiedSnapshot(path: "/tmp/model", files: ["config.json"]),
+        ]
+        for error in terminalErrors {
+            #expect(!HuggingFaceHub.shouldFallbackFromNativeDownload(error))
+        }
+    }
 }

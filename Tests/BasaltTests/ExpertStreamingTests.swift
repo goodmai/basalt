@@ -411,7 +411,7 @@ struct ExpertStreamingPrefetchTests {
 
 extension ExpertStreamingParityTests {
     static func source(_ family: String) throws -> URL {
-        guard let tiny = ["qwen3_next": TinyModel.Family.qwen3Next, "deepseek_v3": .deepseekV3, "hy_v3": .hyV3][family] else { return fixtures.appendingPathComponent(family) }
+        guard let tiny = ["qwen3_next": TinyModel.Family.qwen3Next, "deepseek_v3": .deepseekV3, "hy_v3": .hyV3, "deepseek": .deepseekV1][family] else { return fixtures.appendingPathComponent(family) }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("expert-streaming-\(family)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try Data(tiny.config.utf8).write(to: directory.appendingPathComponent("config.json"))

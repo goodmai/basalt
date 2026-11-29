@@ -122,6 +122,13 @@ public struct GenerationRequest: Codable, Sendable {
     public var ocrMode: OCRMode? = nil
     public var imageTokenBudget: Int? = nil
     public var imageDetailBudget: Int? = nil
+    public var templateVerification: Bool? = nil
+
+    public var templateContext: [String: any Sendable] {
+        var context = ocrMode?.templateContext ?? [:]
+        if let templateVerification { context["verification"] = templateVerification }
+        return context
+    }
 
     enum CodingKeys: String, CodingKey {
         case prompt, maxTokens, temperature, topP, minP, dynamicTemperature, enableThinking, reasoningEffort

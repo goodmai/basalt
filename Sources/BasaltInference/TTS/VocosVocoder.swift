@@ -102,17 +102,7 @@ package final class VocosModel: Module {
     }
 
     package func logMelSpectrogram(audio: MLXArray) -> MLXArray {
-        let wave = audio.asType(.float32)
-        let nFFT = head.nFFT
-        let hop = head.hopLength
-        let pad = nFFT / 2
-        let padded = MLX.padded(wave, widths: [IntOrPair((pad, pad))], mode: .edge)
-        let frames = max(1, (padded.dim(0) - nFFT) / hop + 1)
-        let starts = MLXArray(Int32(0) ..< Int32(frames)).expandedDimensions(axis: 1) * Int32(hop)
-        let offsets = MLXArray(Int32(0) ..< Int32(nFFT)).expandedDimensions(axis: 0)
-        let framed = padded[(starts + offsets).reshaped(-1)].reshaped(frames, nFFT)
-        let window = MLXArray(ISTFTNetSynthesizer.hannWindow(length: nFFT)).reshaped(1, nFFT)
-        let spec = MLXFFT.rfft(framed * window, n: nFFT, axis: -1)
+        let spec = ISTFTNetSynthesizer.mlxForwardSTFT(audio, nFFT: head.nFFT, hopLength: head.hopLength)
         let mag = sqrt(spec.realPart().square() + spec.imaginaryPart().square() + Float(1e-9))
         let mel = matmul(mag, melFilterbank)
         return log(maximum(mel, MLXArray(Float(1e-5))))

@@ -60,7 +60,7 @@ extension MLXInferenceEngine {
         let turns = (continued?.turns ?? request.messages).flatMap {
             $0.isEmpty ? nil : profile.turns(controlTokens.neutralize($0), for: policy)
         }.map { audio?.marked($0) ?? $0 }
-        let templateContext = profile.templateContext(for: policy).merging(request.ocrMode?.templateContext ?? [:]) { $1 }
+        let templateContext = profile.templateContext(for: policy).merging(request.templateContext) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
         let budget = request.imageTokenBudget
         let drafting = { (step: String, messages: [ChatMessageInput]) -> Draft in
@@ -78,8 +78,8 @@ extension MLXInferenceEngine {
         let input: LMInput
         do {
             input = try await container.prepare(input: draft.makeInput(draft.lastText))
-        } catch where turns != nil && Self.isTemplateRefusal(error) {
-            (input, draft, anchorTurns) = try await renderingFallbacks(turns ?? [], refusal: error, drafting: drafting, container: container)
+        } catch where !anchorTurns.isEmpty && Self.isTemplateRefusal(error) {
+            (input, draft, anchorTurns) = try await renderingFallbacks(anchorTurns, refusal: error, drafting: drafting, container: container)
         }
         let encoded = try await encodingImages(input, container: container)
         return RenderedPrompt(
