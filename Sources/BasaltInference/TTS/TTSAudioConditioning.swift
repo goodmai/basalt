@@ -178,6 +178,22 @@ package enum ISTFTNetSynthesizer {
         }
     }
 
+    package static func mlxForwardSTFT(
+        _ wave: MLXArray,
+        nFFT: Int,
+        hopLength: Int
+    ) -> MLXArray {
+        let wave32 = wave.asType(.float32)
+        let pad = nFFT / 2
+        let padded = MLX.padded(wave32, widths: [IntOrPair((pad, pad))], mode: .edge)
+        let frames = max(1, (padded.dim(0) - nFFT) / hopLength + 1)
+        let starts = MLXArray(Int32(0) ..< Int32(frames)).expandedDimensions(axis: 1) * Int32(hopLength)
+        let offsets = MLXArray(Int32(0) ..< Int32(nFFT)).expandedDimensions(axis: 0)
+        let framed = padded[(starts + offsets).reshaped(-1)].reshaped(frames, nFFT)
+        let window = MLXArray(hannWindow(length: nFFT)).reshaped(1, nFFT)
+        return MLXFFT.rfft(framed * window, n: nFFT, axis: -1)
+    }
+
     package static func mlxInverseSTFT(
         magnitude: MLXArray,
         phase: MLXArray,
