@@ -69,11 +69,22 @@ struct CLITests {
         #expect(KVPrecision.flagConflict(kvBitsSet: true, fixed: .gaugeRoPE, zones: false) == nil)
     }
 
-    @Test("--experimental-kv-shared-row parses and refuses --kv-bits, --quest-top-k, --attention-backend and --kv-head-split (#645)")
+    @Test("--experimental-kv-shared-row parses, takes uniform --kv-bits and auto, and refuses other KV formats, --quest-top-k, --attention-backend and --kv-head-split (#645, #938)")
     func kvSharedRowFlag() throws {
         #expect(try ServeCommand.parse(["--experimental-kv-shared-row"]).experimental.kvSharedRow)
-        for other in [["--kv-bits", "4"], ["--quest-top-k", "8"], ["--attention-backend", "sagemx"], ["--kv-head-split", "0.5"]] {
+        for bits in ["4", "8", "auto"] {
+            #expect(try ServeCommand.parse(["--experimental-kv-shared-row", "--kv-bits", bits]).kvCache.bits != nil)
+        }
+        for other in [["--kv-bits", "turbo4"], ["--kv-bits", "gaugerope"], ["--quest-top-k", "8"], ["--attention-backend", "sagemx"], ["--kv-head-split", "0.5"]] {
             #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--experimental-kv-shared-row"] + other) }
+        }
+    }
+
+    @Test("--experimental-kv-unrotated-key parses and refuses --kv-bits, --experimental-kv-shared-row and --kv-head-split (#938)")
+    func kvUnrotatedKeyFlag() throws {
+        #expect(try ServeCommand.parse(["--experimental-kv-unrotated-key"]).experimental.kvUnrotatedKey)
+        for other in [["--kv-bits", "4"], ["--kv-bits", "auto"], ["--experimental-kv-shared-row"], ["--kv-head-split", "0.5"]] {
+            #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--experimental-kv-unrotated-key"] + other) }
         }
     }
 

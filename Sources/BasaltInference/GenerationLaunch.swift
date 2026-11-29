@@ -184,7 +184,7 @@ struct GenerationLauncher {
             let cache = EvictingKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones)
             return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact, components: components))
         case .kEqVRow(let layout):
-            let cache = KEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout)
+            let cache = QuantizedKEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout, parameters: params)
             return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params, components: components))
         case .stock:
             return try stock(batch: batch, lookup: lookup)

@@ -100,6 +100,7 @@ extension ServeCommand {
         configuration.q3Kernel = experimental.q3Kernel
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
         configuration.kvSharedRow = experimental.kvSharedRow
+        configuration.kvUnrotatedKey = experimental.kvUnrotatedKey
         configuration.dllm = experimental.dllm
         configuration.expertRoutingTelemetry = experimental.expertRoutingTelemetry
         return MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)

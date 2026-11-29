@@ -119,7 +119,9 @@ struct GenerationPlan: Equatable, Sendable {
         let mask = capabilities.allows(.kvHeadSplit) ? settings.kvHeadMask : nil
         guard zones == nil else { return GenerationPlan(kvZones: zones, kvHeadMask: mask, kvPrecision: precision) }
         if let precision, precision.isKVarN || precision.isGaugeRoPE { return GenerationPlan(kvPrecision: precision) }
-        guard precision == nil else { return GenerationPlan() }
+        guard precision == nil else {
+            return GenerationPlan(kEqVRow: settings.kEqVRow.flatMap { precision?.isUniformAffine == true && $0.quantizedGroupSize != nil ? $0 : nil })
+        }
         if let mask { return GenerationPlan(kvHeadMask: mask) }
         if capabilities.allows(.quest), let topK = settings.questTopK { return GenerationPlan(questTopK: topK) }
         if capabilities.allows(.quest), settings.attentionBackend != .standard {

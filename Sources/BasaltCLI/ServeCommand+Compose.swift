@@ -34,25 +34,13 @@ extension ServeCommand {
         try mcpOptions.validate()
     }
 
-    func validateKVSharedRow() throws {
-        guard experimental.kvSharedRow else { return }
-        if kvCache.bits != nil || kvCache.zoned || kvCache.headSplit != nil || kvCache.questTopK != nil || kvCache.attentionBackend != .standard {
-            throw ValidationError("--experimental-kv-shared-row does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend")
-        }
-    }
-
-    func validateMTPCombination() throws {
-        if speculative.mtp, experimental.kvSharedRow {
-            throw ValidationError("--experimental-kv-shared-row does not combine with --mtp: drafting requests build a stock KV cache and would silently lose the shared K=V row")
-        }
-    }
-
     private mutating func applyComposeKernels(_ exp: ComposeSpec.Experimental) {
         if exp.zeroCopyBody { experimental.zeroCopyBody = true }
         if exp.smallMKernel { experimental.smallMKernel = true }
         if exp.q3Kernel { experimental.q3Kernel = true }
         if exp.learnedLevelsKernel { experimental.learnedLevelsKernel = true }
         if exp.kvSharedRow { experimental.kvSharedRow = true }
+        if exp.kvUnrotatedKey { experimental.kvUnrotatedKey = true }
     }
 
     private mutating func applyComposeExperimental(_ exp: ComposeSpec.Experimental, usesSpeech: Bool) {

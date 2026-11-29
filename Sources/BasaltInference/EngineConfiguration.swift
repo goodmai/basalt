@@ -37,6 +37,7 @@ public struct EngineConfiguration: Sendable {
     public var q3Kernel = false
     public var learnedLevelsKernel = false
     public var kvSharedRow = false
+    public var kvUnrotatedKey = false
     public var dllm = false
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?

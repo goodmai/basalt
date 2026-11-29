@@ -33,9 +33,15 @@ struct ExperimentalServeOptions: ParsableArguments {
 
     @Flag(
         name: .customLong("experimental-kv-shared-row"),
-        help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as one 640-value row [rotated keys | unrotated values | rotated values] instead of 512 keys + 512 values: 0.625x global-layer KV bytes, with the k_norm weight folded into the queries and stock SDPA over two views of the row (#645). Requests without a prompt-cache namespace only. Not with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
+        help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as one 640-value row [rotated keys | unrotated values | rotated values] instead of 512 keys + 512 values: 0.625x global-layer KV bytes, with the k_norm weight folded into the queries and stock SDPA over two views of the row (#645). With uniform --kv-bits (2-8 or auto) the row itself is quantized, 0.625x the stock quantized global-layer KV (#938). Not with --kv-bits k8v4/turbo/polar/kvarn/gaugerope, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
     )
     var kvSharedRow = false
+
+    @Flag(
+        name: .customLong("experimental-kv-unrotated-key"),
+        help: "On Gemma 4 12B, 26B-A4B and 31B (attention_k_eq_v), store each global-layer KV head as its 512 unrotated values only and rebuild the keys (k_norm weight, then p-RoPE on the rotated quarter) from them on every attention read: 0.5x global-layer KV bytes, plain MLX ops, no fused kernel yet, so decode recomputes every cached key per step (#938). Not with --experimental-kv-shared-row, --kv-bits, --kv-zones, --kv-head-split, --quest-top-k or --attention-backend"
+    )
+    var kvUnrotatedKey = false
 
     @Flag(
         name: .customLong("expert-routing-telemetry"),

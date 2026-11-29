@@ -195,6 +195,9 @@ struct Gemma4AssistantMTPLoadTests {
         #expect(try ServeCommand.parse(["--mtp"]).speculative.mtp)
         #expect(try ServeCommand.parse(["--experimental-kv-shared-row"]).experimental.kvSharedRow)
         #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--mtp", "--experimental-kv-shared-row"]) }
+        #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--mtp", "--experimental-kv-unrotated-key"]) }
+        #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--mtp-model", "org/drafter"]) }
+        #expect(try ServeCommand.parse(["--mtp", "--mtp-model", "org/drafter"]).speculative.mtpModel == "org/drafter")
     }
 
     @Test("A drafter whose query heads are not a multiple of the target's K/V heads, or a target without a positive sliding window, is refused")

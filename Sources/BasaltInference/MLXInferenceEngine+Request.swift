@@ -257,7 +257,7 @@ extension MLXInferenceEngine {
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
             capabilities: modelFacts.capabilities, adapter: adapterNamespace, polarRotated: modelFacts.polarRotated,
-            kEqVRow: configuration.kvSharedRow ? modelFacts.kEqVRow : nil)
+            kEqVRow: sharedKVRowLayout)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (
