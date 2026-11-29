@@ -340,7 +340,20 @@ extension LearnedLevelsMetal {
 }
 
 private enum LearnedLevelsMetalSource {
-    static let header = "#include <metal_simdgroup>\n"
+    static let header = """
+        #include <metal_simdgroup>
+        template <typename T>
+        inline float basalt_lv_dot8(uint32_t word, thread const float* x, const device T* lut) {
+            return float(lut[word & 15u]) * x[0]
+                + float(lut[(word >> 4) & 15u]) * x[1]
+                + float(lut[(word >> 8) & 15u]) * x[2]
+                + float(lut[(word >> 12) & 15u]) * x[3]
+                + float(lut[(word >> 16) & 15u]) * x[4]
+                + float(lut[(word >> 20) & 15u]) * x[5]
+                + float(lut[(word >> 24) & 15u]) * x[6]
+                + float(lut[word >> 28]) * x[7];
+        }
+        """
 
     static let qmv = """
         constexpr int R = 4;
@@ -349,40 +362,37 @@ private enum LearnedLevelsMetalSource {
         const uint K = uint(x_shape[1]);
         const uint N = uint(w_shape[0]);
         const uint KW = uint(w_shape[1]);
+        const uint KW2 = KW >> 1;
         const uint KG = uint(scales_shape[1]);
         if (n0 >= N) { return; }
-        float lut[16];
-        for (int i = 0; i < 16; i++) { lut[i] = float(levels[i]); }
+        const device uint2* w2ptr = reinterpret_cast<const device uint2*>(w);
         float acc[M][R];
         for (int m = 0; m < M; m++) {
             for (int r = 0; r < R; r++) { acc[m][r] = 0.0f; }
         }
-        for (uint k8 = lane; k8 < KW; k8 += 32u) {
-            float xv[M][8];
+        for (uint k16 = lane; k16 < KW2; k16 += 32u) {
+            float xv[M][16];
             float xsum[M];
             for (int m = 0; m < M; m++) {
-                const size_t xOff = size_t(m) * size_t(K) + size_t(k8) * 8u;
-                float s8 = 0.0f;
-                for (int j = 0; j < 8; j++) {
+                const size_t xOff = size_t(m) * size_t(K) + size_t(k16) * 16u;
+                float s16 = 0.0f;
+                for (int j = 0; j < 16; j++) {
                     const float v = float(x[xOff + size_t(j)]);
                     xv[m][j] = v;
-                    s8 += v;
+                    s16 += v;
                 }
-                xsum[m] = s8;
+                xsum[m] = s16;
             }
-            const uint g = (k8 * 8u) / uint(G);
+            const uint g = (k16 * 16u) / uint(G);
             for (int r = 0; r < R; r++) {
                 const uint n = n0 + uint(r);
                 if (n >= N) { break; }
-                const uint32_t word = w[size_t(n) * size_t(KW) + size_t(k8)];
+                const uint2 w2 = w2ptr[size_t(n) * size_t(KW2) + size_t(k16)];
                 const size_t sgOff = size_t(n) * size_t(KG) + size_t(g);
                 const float s = float(scales[sgOff]);
                 const float b = HAS_BIAS ? float(biases[sgOff]) : 0.0f;
                 for (int m = 0; m < M; m++) {
-                    float p = 0.0f;
-                    for (int j = 0; j < 8; j++) {
-                        p += lut[(word >> (4u * uint(j))) & 15u] * xv[m][j];
-                    }
+                    const float p = basalt_lv_dot8(w2.x, xv[m], levels) + basalt_lv_dot8(w2.y, xv[m] + 8, levels);
                     acc[m][r] += HAS_BIAS ? (p * s + xsum[m] * b) : (p * s);
                 }
             }
@@ -406,6 +416,7 @@ private enum LearnedLevelsMetalSource {
         const int64_t E = int64_t(w_shape[0]);
         const uint N = uint(w_shape[1]);
         const uint KW = uint(w_shape[2]);
+        const uint KW2 = KW >> 1;
         const uint KG = uint(scales_shape[2]);
         if (n0 >= N) { return; }
         const int64_t expert = idx[bIdx];
@@ -421,42 +432,37 @@ private enum LearnedLevelsMetalSource {
             }
             return;
         }
-        const size_t lvBase = PER_EXPERT_LV ? size_t(expert) * 16u : 0u;
-        float lut[16];
-        for (int i = 0; i < 16; i++) { lut[i] = float(levels[lvBase + size_t(i)]); }
-        const size_t wBase = size_t(expert) * size_t(N) * size_t(KW);
+        const auto lvPtr = levels + (PER_EXPERT_LV ? size_t(expert) * 16u : 0u);
+        const device uint2* w2ptr = reinterpret_cast<const device uint2*>(w) + size_t(expert) * size_t(N) * size_t(KW2);
         const size_t sBase = size_t(expert) * size_t(N) * size_t(KG);
         const size_t xBase = size_t(bIdx) * size_t(M) * size_t(K);
         float acc[M][R];
         for (int m = 0; m < M; m++) {
             for (int r = 0; r < R; r++) { acc[m][r] = 0.0f; }
         }
-        for (uint k8 = lane; k8 < KW; k8 += 32u) {
-            float xv[M][8];
+        for (uint k16 = lane; k16 < KW2; k16 += 32u) {
+            float xv[M][16];
             float xsum[M];
             for (int m = 0; m < M; m++) {
-                const size_t xOff = xBase + size_t(m) * size_t(K) + size_t(k8) * 8u;
-                float s8 = 0.0f;
-                for (int j = 0; j < 8; j++) {
+                const size_t xOff = xBase + size_t(m) * size_t(K) + size_t(k16) * 16u;
+                float s16 = 0.0f;
+                for (int j = 0; j < 16; j++) {
                     const float v = float(x[xOff + size_t(j)]);
                     xv[m][j] = v;
-                    s8 += v;
+                    s16 += v;
                 }
-                xsum[m] = s8;
+                xsum[m] = s16;
             }
-            const uint g = (k8 * 8u) / uint(G);
+            const uint g = (k16 * 16u) / uint(G);
             for (int r = 0; r < R; r++) {
                 const uint n = n0 + uint(r);
                 if (n >= N) { break; }
-                const uint32_t word = w[wBase + size_t(n) * size_t(KW) + size_t(k8)];
+                const uint2 w2 = w2ptr[size_t(n) * size_t(KW2) + size_t(k16)];
                 const size_t sgOff = sBase + size_t(n) * size_t(KG) + size_t(g);
                 const float s = float(scales[sgOff]);
                 const float b = HAS_BIAS ? float(biases[sgOff]) : 0.0f;
                 for (int m = 0; m < M; m++) {
-                    float p = 0.0f;
-                    for (int j = 0; j < 8; j++) {
-                        p += lut[(word >> (4u * uint(j))) & 15u] * xv[m][j];
-                    }
+                    const float p = basalt_lv_dot8(w2.x, xv[m], lvPtr) + basalt_lv_dot8(w2.y, xv[m] + 8, lvPtr);
                     acc[m][r] += HAS_BIAS ? (p * s + xsum[m] * b) : (p * s);
                 }
             }
