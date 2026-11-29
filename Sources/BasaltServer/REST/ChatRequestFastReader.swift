@@ -90,13 +90,15 @@ struct ChatRequestFastReader {
         let streamOptions = try decodeStreamOptions(cursor.nonNull("stream_options"))
         let enableThinking = try cursor.bool("enable_thinking")
         let imageTokenBudget = try cursor.int("image_token_budget")
+        let templateKwargs = try decodeTemplateKwargs(cursor.nonNull("chat_template_kwargs"))
         return OpenAIController.ChatCompletionRequest(
             model: model, messages: messages, maxTokens: maxTokens, temperature: temperature,
             topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, stream: stream,
             reasoningEffort: reasoningEffort, topK: topK, presencePenalty: presencePenalty,
             repetitionPenalty: repetitionPenalty, thinkingBudget: thinkingBudget,
             speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
-            streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget)
+            streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget,
+            chatTemplateKwargs: templateKwargs)
     }
 
     private static func decodeAntiRepetition(
@@ -202,6 +204,17 @@ private struct ObjectCursor {
 }
 
 extension ChatRequestFastReader {
+    fileprivate static func decodeTemplateKwargs(
+        _ val: UnsafeMutablePointer<yyjson_val>?
+    ) throws(DecodeError) -> OpenAIController.ChatCompletionRequest.ChatTemplateKwargs? {
+        guard let val else { return nil }
+        guard yyjson_is_obj(val) else {
+            throw DecodeError(message: "expected object for 'chat_template_kwargs'")
+        }
+        var cursor = ObjectCursor(val)
+        return OpenAIController.ChatCompletionRequest.ChatTemplateKwargs(enableThinking: try cursor.bool("enable_thinking"))
+    }
+
     fileprivate static func decodeStreamOptions(
         _ val: UnsafeMutablePointer<yyjson_val>?
     ) throws(DecodeError) -> OpenAIController.ChatCompletionRequest.StreamOptions? {
