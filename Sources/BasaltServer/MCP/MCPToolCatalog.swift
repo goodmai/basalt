@@ -163,6 +163,7 @@ enum MCPToolCatalog {
             "regex":       ["type": "string",  "description": "Constrain the answer to this regular expression (XGrammar syntax)"],
             "grammar":     ["type": "string",  "description": "Constrain the answer to this EBNF/GBNF grammar (XGrammar dialect, root rule \"root\")"],
             "maxTokens":   ["type": "integer", "description": "Max tokens to generate (default 65536)"],
+            "thinkingBudget": ["type": "integer", "minimum": 0, "maximum": GenerationRequest.maximumTokens, "description": "Max reasoning tokens before closing the thinking frame (default \(GenerationRequest.defaultThinkingBudget) when maxTokens is set)"],
             "temperature": ["type": "number",  "description": "Sampling temperature 0–2 (default: the model's generation_config, else 0.7)"],
             "topP":        ["type": "number",  "description": "Nucleus sampling p (default: the model's generation_config, else 0.9)"],
             "minP":        ["type": "number",  "description": "Min-P 0–1, overrides the server default (0 = off)"],

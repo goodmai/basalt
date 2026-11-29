@@ -81,11 +81,13 @@ enum MCPArguments {
         )
         request.minP = try double("minP", in: args)
         request.dynamicTemperature = try optionalBoolean("dynamicTemperature", in: args)
+        request.thinkingBudget = try integer("thinkingBudget", in: args, 0 ... GenerationRequest.maximumTokens)
         request.cacheKey = PromptCacheKey.resolve(isService: false)
         let (regex, grammar) = (try MCPArguments.string("regex", in: args), try MCPArguments.string("grammar", in: args))
         guard regex == nil || grammar == nil else { throw .invalidParams("give regex or grammar, not both") }
         request.responseFormat = regex.map(ResponseFormat.regex) ?? grammar.map(ResponseFormat.grammar)
-        let built = request.withSpeculativeLookup(speculativeLookup)
+        let built = request.reservingThinking()
+            .withSpeculativeLookup(speculativeLookup)
             .withGrammarJumpForward(grammarJumpForward)
             .withOrigin(RequestOrigin(source: "mcp", endpoint: "tools/call generate", stream: false))
         do {
@@ -220,6 +222,8 @@ struct ToolResult: Encodable, Sendable {
         let tokensPerSecond: Double
         let completionTokens: Int
         let finishReason: String
+        let reasoningTokens: Int?
+        let reasoningTruncated: Bool?
     }
 
     let content: [[String: String]]
@@ -239,7 +243,9 @@ struct ToolResult: Encodable, Sendable {
         result._meta = Meta(
             tokensPerSecond: response.tokensPerSecond,
             completionTokens: response.completionTokens,
-            finishReason: response.finishReason.rawValue
+            finishReason: response.finishReason.rawValue,
+            reasoningTokens: response.reasoningTokens,
+            reasoningTruncated: response.reasoningTruncated ? true : nil
         )
         return result
     }
