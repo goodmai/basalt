@@ -135,9 +135,13 @@ struct ResidentExpertRoutingFollowUpTests {
     @Test("Compose experimental.expert_routing_telemetry and ServeConfigFile serve.expert_routing_telemetry wire --expert-routing-telemetry")
     func composeAndServeConfigWiring() throws {
         let yaml = """
+        version: 2
+        name: routing-telemetry
         models:
           main:
-            model: mlx-community/Qwen3-30B-A3B-4bit
+            source: mlx-community/Qwen3-30B-A3B-4bit
+        pipeline:
+          answer: main
         experimental:
           expert_routing_telemetry: true
         """
@@ -150,8 +154,10 @@ struct ResidentExpertRoutingFollowUpTests {
         #expect(spec.experimentalRestartReason(to: off)?.contains("expert_routing_telemetry") == true)
 
         let serveYAML = """
-        serve:
-          expert_routing_telemetry: true
+        version: 1
+        defaults:
+          serve:
+            expert_routing_telemetry: true
         """
         let tokens = try ServeConfigFile.tokens(yaml: serveYAML, file: "basalt.yaml", cli: [])
         #expect(tokens.contains("--expert-routing-telemetry"))
