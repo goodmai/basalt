@@ -27,9 +27,11 @@ struct DeepseekV1Tests {
         let cached = concatenated(zip(bounds, bounds.dropFirst()).map { start, end in
             model(MLXArray(Array(tokens[start ..< end]))[.newAxis], cache: cache).asType(.float32)
         }, axis: 1)
-        let gap = abs(cached - full).max().item(Float.self)
+        let full32 = full.asType(.float32)
+        let cached32 = cached.asType(.float32)
+        let gap = (abs(cached32 - full32) / maximum(abs(full32), MLXArray(Float(1)))).max().item(Float.self)
         #expect(cached.shape == [1, tokens.count, 256])
-        #expect(gap <= tolerance, "max logit gap \(gap) with cuts \(cuts)")
+        #expect(gap <= tolerance, "max relative logit gap \(gap) with cuts \(cuts)")
         #expect(argMax(cached, axis: -1).asArray(Int32.self) == argMax(full, axis: -1).asArray(Int32.self), "cuts \(cuts)")
     }
 

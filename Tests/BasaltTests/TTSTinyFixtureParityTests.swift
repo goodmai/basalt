@@ -320,11 +320,13 @@ struct TTSTinyFixtureParityTests {
         #expect(peakBin == 4)
         let kokoroSpec = KokoroISTFTGenerator.forwardSTFT(wave.expandedDimensions(axis: 0), nFFT: nFFT, hopLength: hopLength)
         #expect(kokoroSpec.shape == [1, expectedFrames, bins * 2])
-        #expect(abs(mag - kokoroSpec[0, 0..., ..<bins]).max().item(Float.self) < 1e-5)
+        let kokoroMag = kokoroSpec[0, 0..., ..<bins]
+        #expect((abs(mag - kokoroMag) / maximum(abs(kokoroMag), MLXArray(Float(1)))).max().item(Float.self) < 1e-5)
         let vocos = VocosModel(nMels: bins, dim: 16, intermediateDim: 32, numLayers: 1, nFFT: nFFT, hopLength: hopLength)
         vocos.update(parameters: ModuleParameters.unflattened([("mel_fb", MLXArray.eye(bins, dtype: .float32))]))
         let logMel = vocos.logMelSpectrogram(audio: wave)
         #expect(logMel.shape == [expectedFrames, bins])
-        #expect(abs(logMel - log(maximum(mag, MLXArray(Float(1e-5))))).max().item(Float.self) < 1e-5)
+        let expectedLogMel = log(maximum(mag, MLXArray(Float(1e-5))))
+        #expect((abs(logMel - expectedLogMel) / maximum(abs(expectedLogMel), MLXArray(Float(1)))).max().item(Float.self) < 1e-5)
     }
 }

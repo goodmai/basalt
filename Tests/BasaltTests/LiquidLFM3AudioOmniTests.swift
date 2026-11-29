@@ -63,8 +63,8 @@ struct LiquidLFM3AudioOmniTests {
         #expect(contextOmni?.end == omniModel.config.visionEndTokenId)
 
         let extractor = LFM3AudioFeatureExtractor(featureSize: audioModel.config.audioEncoderConfiguration.numMelBins)
-        #expect(audioLayout.begin == nil && audioLayout.end == nil && audioLayout.maxTokens == nil)
-        #expect(omniLayout.begin == omniModel.config.visionStartTokenId && omniLayout.end == omniModel.config.visionEndTokenId && omniLayout.maxTokens == nil)
+        #expect(audioLayout.begin == nil && audioLayout.end == nil && audioLayout.maxTokens == AudioPromptLayout.lfm3DefaultMaxTokens)
+        #expect(omniLayout.begin == omniModel.config.visionStartTokenId && omniLayout.end == omniModel.config.visionEndTokenId && omniLayout.maxTokens == AudioPromptLayout.lfm3DefaultMaxTokens)
         #expect(audioLayout.token == audioModel.config.audioTokenId)
         #expect(audioLayout.samplesPerToken == extractor.hopLength * extractor.encoderStride)
 
@@ -89,6 +89,8 @@ struct LiquidLFM3AudioOmniTests {
         #expect(mask.shape == [2, max(longFrames, shortFrames)])
         #expect(mask.asType(.int32).sum(axis: -1).asArray(Int.self) == [longFrames, shortFrames])
 
+        let cappedLayout = try #require(AudioPromptLayout(audioModel.config, marker: "<|audio|>", maxTokens: 2))
+        #expect(throws: BasaltError.self) { try cappedLayout.attach([longClip], to: Self.prompt([1, 242, 2])) }
         #expect(throws: BasaltError.self) { try audioLayout.attach([[]], to: Self.prompt([1, 242, 2])) }
         #expect(throws: BasaltError.self) { try audioLayout.attach([longClip, shortClip], to: Self.prompt([1, 242, 2])) }
         #expect(throws: BasaltError.self) { try audioLayout.attach([longClip], to: Self.prompt([1, 2, 3])) }
@@ -111,12 +113,12 @@ struct LiquidLFM3AudioOmniTests {
         #expect(spokenValues != silentValues)
 
         let chunk = try Self.prefill(model, input: speechInput, stepSize: 4)
-        #expect(allClose(chunk.logits, full.logits, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+        #expect(Self.relativeGap(chunk.logits, full.logits) < 1e-4)
 
         let next = MLXArray([Int32(25)])[.newAxis]
         let stepFull = model(next, cache: full.cache)
         let stepChunk = model(next, cache: chunk.cache)
-        #expect(allClose(stepChunk, stepFull, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+        #expect(Self.relativeGap(stepChunk, stepFull) < 1e-4)
     }
 
     @Test("Tiny LFM3Omni prefills simultaneous image and audio prompts to finite logits and matches chunked prefill and next-token decode")
@@ -139,12 +141,12 @@ struct LiquidLFM3AudioOmniTests {
         #expect(fullValues.allSatisfy { $0.isFinite })
 
         let chunk = try Self.prefill(model, input: input, stepSize: 4)
-        #expect(allClose(chunk.logits, full.logits, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+        #expect(Self.relativeGap(chunk.logits, full.logits) < 1e-4)
 
         let next = MLXArray([Int32(25)])[.newAxis]
         let stepFull = model(next, cache: full.cache)
         let stepChunk = model(next, cache: chunk.cache)
-        #expect(allClose(stepChunk, stepFull, rtol: 1e-4, atol: 1e-4).item(Bool.self))
+        #expect(Self.relativeGap(stepChunk, stepFull) < 1e-4)
     }
 
     @Test("On the engine, LFM3Audio and LFM3Omni follow-up text turns past the sliding window reuse the cached prompt and match a full prefill",
@@ -205,5 +207,11 @@ extension LiquidLFM3AudioOmniTests {
             throw BasaltError.inferenceError("expected .logits from LFM3 prepare")
         }
         return (output.logits[0, -1], cache)
+    }
+
+    static func relativeGap(_ a: MLXArray, _ b: MLXArray) -> Float {
+        let af = a.asType(.float32)
+        let bf = b.asType(.float32)
+        return (abs(af - bf) / maximum(abs(bf), MLXArray(Float(1)))).max().item(Float.self)
     }
 }
