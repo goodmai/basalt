@@ -434,11 +434,14 @@ extension ModelOrchestratorActor {
             let task = Task {
                 var result = SessionLogResult()
                 for await chunk in source {
+                    if Task.isCancelled { break }
                     result.absorb(chunk)
-                    continuation.yield(chunk)
+                    if case .terminated = continuation.yield(chunk) { break }
                 }
                 let status = Task.isCancelled ? "cancelled" : result.metadata?.finishReason == .error ? "error" : "ok"
-                await sessionLog.logResponse(request, id: id, status: status, result: result, queueWait: queueWait)
+                await withTaskCancellationShield {
+                    await sessionLog.logResponse(request, id: id, status: status, result: result, queueWait: queueWait)
+                }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -524,12 +527,15 @@ extension ModelOrchestratorActor {
             let task = Task { @concurrent in
                 var result: GenerationResponse?
                 for await chunk in stream {
+                    if Task.isCancelled { break }
                     if case .metadata(let metadata) = chunk { result = metadata }
-                    continuation.yield(chunk)
+                    if case .terminated = continuation.yield(chunk) { break }
                 }
-                await self.finish(ticket)
-                await telemetry.requestFinished(with: result, queueWaitSeconds: queueWaitSeconds)
-                if let result { await cloudFallback?.recordLocalOutcome(request, response: result, localModel: localModel) }
+                await withTaskCancellationShield {
+                    await self.finish(ticket)
+                    await telemetry.requestFinished(with: result, queueWaitSeconds: queueWaitSeconds)
+                    if let result { await cloudFallback?.recordLocalOutcome(request, response: result, localModel: localModel) }
+                }
                 continuation.finish()
             }
             Task { await gate.onCancel(ticket) { task.cancel() } }

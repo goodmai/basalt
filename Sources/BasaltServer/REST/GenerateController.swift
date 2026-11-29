@@ -77,20 +77,22 @@ struct GenerateController: Sendable {
         AsyncStream { continuation in
             let task = Task {
                 var failed = false
+                var terminated = false
                 for await chunk in stream {
+                    if Task.isCancelled { break }
                     if case .metadata(let meta) = chunk, meta.finishReason == .error {
                         failed = true
                         var errorBuffer = ByteBuffer()
                         errorBuffer.writeString("event: error\ndata: {\"error\":\"generation failed\"}\n\n")
-                        continuation.yield(errorBuffer)
+                        if case .terminated = continuation.yield(errorBuffer) { terminated = true; break }
                         continue
                     }
                     let event = formatSSE(chunk: chunk)
                     var buffer = ByteBuffer()
                     buffer.writeString(event)
-                    continuation.yield(buffer)
+                    if case .terminated = continuation.yield(buffer) { terminated = true; break }
                 }
-                if !failed && !Task.isCancelled {
+                if !failed && !terminated && !Task.isCancelled {
                     var doneBuffer = ByteBuffer()
                     doneBuffer.writeString("data: [DONE]\n\n")
                     continuation.yield(doneBuffer)
