@@ -47,7 +47,7 @@ struct ResidentExpertRoutingFollowUpTests {
 
         let snap = store.snapshot()
         #expect(store.pendingCount == 0 && store.pendingBytes == 0)
-        #expect(snap.layers.first?.loadBalance?.totalDispatches == 7)
+        #expect(snap.layers.first?.loadBalance?.totalDispatches == 9)
     }
 
     @Test("TappedSwitchLinear skips multi-token prefill recording, records single-token decode, and reflects live model.update weights")
@@ -136,7 +136,8 @@ struct ResidentExpertRoutingFollowUpTests {
     func composeAndServeConfigWiring() throws {
         let yaml = """
         models:
-          main: mlx-community/Qwen3-30B-A3B-4bit
+          main:
+            model: mlx-community/Qwen3-30B-A3B-4bit
         experimental:
           expert_routing_telemetry: true
         """

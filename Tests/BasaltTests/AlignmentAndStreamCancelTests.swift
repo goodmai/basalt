@@ -2,6 +2,7 @@ import Foundation
 import Hummingbird
 import MLX
 import NIOCore
+import Synchronization
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -70,13 +71,16 @@ struct AlignmentAndStreamCancelTests {
 
         let response = StubEventEncoder().response(streaming: source)
         let (firstChunk, gotFirst) = AsyncStream.makeStream(of: Void.self)
+        let writes = Mutex(0)
         let reader = Task {
-            var count = 0
             try await response.body.write(
                 MockWriter { _ in
-                    count += 1
-                    if count == 1 { gotFirst.yield(); gotFirst.finish() }
-                    if count >= 2 { throw CancellationError() }
+                    let n = writes.withLock { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if n == 1 { gotFirst.yield(); gotFirst.finish() }
+                    if n >= 2 { throw CancellationError() }
                 }
             )
         }
@@ -85,8 +89,9 @@ struct AlignmentAndStreamCancelTests {
         _ = try? await reader.value
         continuation.finish()
 
-        let engine = MockInferenceEngine(cannedTokens: Array(repeating: "tok", count: 40))
-        let orchestrator = ModelOrchestratorActor(engine: engine, maxConcurrent: 1)
+        let engine = MockInferenceEngine()
+        try await engine.load(modelPath: "mock")
+        let orchestrator = ModelOrchestratorActor(engine: engine, gate: GenerationGate(maxConcurrent: 1))
         let stream1 = try await orchestrator.generateStream(request: GenerationRequest(prompt: "hi", maxTokens: 40))
         var it1 = stream1.makeAsyncIterator()
         _ = await it1.next()
@@ -101,5 +106,5 @@ struct AlignmentAndStreamCancelTests {
 private struct MockWriter: ResponseBodyWriter {
     let onWrite: @Sendable (ByteBuffer) async throws -> Void
     mutating func write(_ buffer: ByteBuffer) async throws { try await onWrite(buffer) }
-    mutating func finish(_ trailingHeaders: HTTPFields?) async throws {}
+    consuming func finish(_ trailingHeaders: HTTPFields?) async throws {}
 }
