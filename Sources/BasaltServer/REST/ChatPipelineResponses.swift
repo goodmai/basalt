@@ -19,12 +19,22 @@ extension EventStreamEncoder {
         let body = AsyncStream<ByteBuffer> { continuation in
             let task = Task {
                 var encoder = self
-                func yield(_ frames: [String]) {
-                    for frame in frames { continuation.yield(ByteBuffer(string: frame)) }
+                var terminated = false
+                func yield(_ frames: [String]) -> Bool {
+                    for frame in frames {
+                        if case .terminated = continuation.yield(ByteBuffer(string: frame)) {
+                            terminated = true
+                            return false
+                        }
+                    }
+                    return true
                 }
-                yield(encoder.opening())
-                for await chunk in chunks { yield(encoder.frames(for: chunk)) }
-                if !Task.isCancelled { yield(encoder.closing()) }
+                if yield(encoder.opening()) {
+                    for await chunk in chunks {
+                        if Task.isCancelled || !yield(encoder.frames(for: chunk)) { break }
+                    }
+                    if !terminated, !Task.isCancelled { _ = yield(encoder.closing()) }
+                }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }

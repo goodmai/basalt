@@ -250,10 +250,15 @@ struct OpenAIChatStream: EventStreamEncoder {
         let body = AsyncStream<ByteBuffer> { continuation in
             let task = Task {
                 var encoder = self
+                var terminated = false
                 for await chunk in chunks {
-                    encoder.emit(chunk) { _ = continuation.yield($0) }
+                    if Task.isCancelled { break }
+                    encoder.emit(chunk) {
+                        if case .terminated = continuation.yield($0) { terminated = true }
+                    }
+                    if terminated { break }
                 }
-                if !Task.isCancelled {
+                if !terminated, !Task.isCancelled {
                     encoder.emitClosing { _ = continuation.yield($0) }
                 }
                 continuation.finish()
