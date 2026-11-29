@@ -172,8 +172,10 @@ extension MLXInferenceEngine {
                 return try applying(budget, answerReserve)
             } catch ThinkingBudgetError.insufficientGenerationTokenLimit(let required, let actual)
                 where budget >= required - actual || request.answerTokenLimit != nil {
-                let cut = min(budget, required - actual)
-                return try applying(budget - cut, max(0, answerReserve - (required - actual - cut)))
+                let shortfall = required - actual
+                let spare = max(0, answerReserve - GenerationRequest.thinkingAnswerReserve(maxTokens: limit))
+                let cut = min(budget, max(0, shortfall - spare))
+                return try applying(budget - cut, max(0, answerReserve - (shortfall - cut)))
             }
         } catch {
             guard request.thinkingBudget != nil else { return components }

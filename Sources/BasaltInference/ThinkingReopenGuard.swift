@@ -16,7 +16,7 @@ struct ThinkingReopenGuard: LogitProcessor {
     }
 
     func process(logits: MLXArray) -> MLXArray {
-        guard opener < logits.dim(-1) else { return logits }
+        guard opener >= 0, opener < logits.dim(-1) else { return logits }
         let index = MLXArray([Int32(opener)]).reshaped(Array(repeating: 1, count: max(0, logits.ndim - 1)) + [1])
         let blocked = MLX.where(closed, MLXArray(-Float.infinity).asType(logits.dtype), takeAlong(logits, index, axis: -1))
         return putAlong(logits, index, values: blocked, axis: -1)

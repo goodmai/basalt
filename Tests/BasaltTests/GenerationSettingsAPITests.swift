@@ -11,10 +11,10 @@ import HTTPTypes
 @Suite("Generation settings over the wire (#105)")
 struct GenerationSettingsAPITests {
 
-    func app(reasoning: String? = nil) async throws -> (Application<RouterResponder<BasicRequestContext>>, MockInferenceEngine) {
+    func app(reasoning: String? = nil, maxTokens: Int = 65_536) async throws -> (Application<RouterResponder<BasicRequestContext>>, MockInferenceEngine) {
         let engine = MockInferenceEngine()
         await engine.setMockReasoning(reasoning)
-        let orch = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
+        let orch = ModelOrchestratorActor(engine: engine, maxTokens: maxTokens, telemetry: TelemetryTracker())
         try await orch.loadModel(path: "mock")
         let server = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "mock"))
         return (Application(router: server.makeRouter()), engine)

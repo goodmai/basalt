@@ -233,4 +233,74 @@ struct ThinkingBudgetFamilyTransitionsTests {
         #expect(MLXInferenceEngine.budgetClosing(budgeted, profile: GenericProfile(), reasoning: QwenReasoningProtocol.tagged) == nil)
         #expect(MLXInferenceEngine.reasoningProtocol(for: GenericProfile()) == nil)
     }
+
+    private static func tokensAfterClose(
+        family: TinyModel.Family = .qwen3Small,
+        prompt: [Int],
+        components: GenerationComponents,
+        closer: Int,
+        maxTokens: Int
+    ) throws -> [Int] {
+        let iterator = try TokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))),
+            model: try TinyModel.make(family),
+            parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
+            components: components)
+        let emitted = Array(iterator)
+        let index = try #require(emitted.firstIndex(of: closer))
+        return Array(emitted.dropFirst(index + 1))
+    }
+
+    private static func assertReopenBlocked<T: MLXLMCommon.Tokenizer>(
+        family: TinyModel.Family = .qwen3Small,
+        budget: Int,
+        maxTokens: Int,
+        reasoning: ReasoningConfig,
+        profile: any ModelProfile,
+        tokenizer: T
+    ) throws {
+        let opener = try #require(tokenizer.convertTokenToId(reasoning.startDelimiter))
+        let closer = try #require(tokenizer.convertTokenToId(reasoning.endDelimiter))
+        let bias = ReopenBias(opener: opener, closer: closer)
+        let biased = GenerationComponents(logitProcessorFactory: { bias })
+        let transition = MLXInferenceEngine.budgetTransition(for: reasoning, profile: profile)
+        let unguarded = try biased.applyingThinkingBudget(
+            ThinkingBudgetConfiguration(maximumTokenCount: budget, transitionOverride: transition),
+            reasoning: reasoning, tokenizer: tokenizer)
+        let guarded = try MLXInferenceEngine.applyingThinkingBudget(
+            ThinkingModel.request(budget: budget, maxTokens: maxTokens), to: biased,
+            parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0),
+            reasoning: reasoning, tokenizer: tokenizer, profile: profile)
+        let prompt = try tokenizer.applyChatTemplate(
+            messages: [["role": "user", "content": ThinkingModel.prompt]], tools: nil, additionalContext: nil)
+
+        let unguardedAfter = try tokensAfterClose(
+            family: family, prompt: prompt, components: unguarded, closer: closer, maxTokens: maxTokens)
+        let guardedAfter = try tokensAfterClose(
+            family: family, prompt: prompt, components: guarded, closer: closer, maxTokens: maxTokens)
+        #expect(unguardedAfter.contains(opener))
+        #expect(!guardedAfter.contains(opener))
+        let visible = tokenizer.decode(tokenIds: guardedAfter, skipSpecialTokens: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(!visible.isEmpty)
+    }
+
+    @Test("After the budget forces the close, Nemotron, Mistral, and Inkling 2 mask their opener for the rest of the turn (#962)")
+    func forcedCloseIsNotReopenedAcrossFamilies() throws {
+        try Self.assertReopenBlocked(
+            budget: 6, maxTokens: 200,
+            reasoning: MLXInferenceEngine.nemotronReasoning,
+            profile: NemotronProfile(switchesThinkingInConversation: false),
+            tokenizer: ThinkTokenizer())
+        try Self.assertReopenBlocked(
+            budget: 6, maxTokens: 200,
+            reasoning: MLXInferenceEngine.mistralReasoning,
+            profile: MistralProfile(),
+            tokenizer: MistralThinkTokenizer())
+        try Self.assertReopenBlocked(
+            family: .inkling2Loop, budget: 4, maxTokens: 160,
+            reasoning: MLXInferenceEngine.inklingReasoning,
+            profile: InklingProfile(),
+            tokenizer: InklingThinkTokenizer())
+    }
 }

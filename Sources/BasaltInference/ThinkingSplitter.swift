@@ -22,7 +22,7 @@ struct ThinkingSplitter: Sendable {
     }
 
     mutating func feed(_ text: String, final: Bool = false) -> [Segment] {
-        if !buffer.isEmpty, !text.isEmpty { chunkStarts.append(buffer.unicodeScalars.count) }
+        if !text.isEmpty { chunkStarts.append(buffer.unicodeScalars.count) }
         buffer.append(text)
         dropLeadingNewline()
         var segments: [Segment] = []
@@ -58,7 +58,7 @@ struct ThinkingSplitter: Sendable {
     private mutating func consume(upTo end: String.Index) {
         let count = buffer.unicodeScalars.distance(from: buffer.startIndex, to: end)
         buffer.removeSubrange(..<end)
-        chunkStarts = chunkStarts.map { $0 - count }.filter { $0 > 0 }
+        chunkStarts = chunkStarts.compactMap { $0 >= count ? $0 - count : nil }
     }
 
     private func nextMarker() -> Range<String.Index>? {
@@ -69,21 +69,24 @@ struct ThinkingSplitter: Sendable {
     }
 
     private func firstCloser(_ closers: [String]) -> Range<String.Index>? {
-        closers.compactMap { closer -> Range<String.Index>? in
+        let active = specialClosers.isEmpty ? closers : closers.filter { specialClosers.contains($0) }
+        return active.compactMap { closer -> Range<String.Index>? in
             var from = buffer.startIndex
             while let found = buffer.range(of: closer, range: from..<buffer.endIndex) {
-                if !specialClosers.contains(closer) || arrivedInOneChunk(found) { return found }
+                if specialClosers.isEmpty || arrivedAsWholeChunk(found) { return found }
                 from = buffer.index(after: found.lowerBound)
             }
             return nil
         }.min { $0.lowerBound < $1.lowerBound }
     }
 
-    private func arrivedInOneChunk(_ range: Range<String.Index>) -> Bool {
+    private func arrivedAsWholeChunk(_ range: Range<String.Index>) -> Bool {
         let scalars = buffer.unicodeScalars
         let lower = scalars.distance(from: scalars.startIndex, to: range.lowerBound)
         let upper = scalars.distance(from: scalars.startIndex, to: range.upperBound)
-        return !chunkStarts.contains { $0 > lower && $0 < upper }
+        let starts = chunkStarts.contains(lower)
+        let ends = upper == scalars.count || chunkStarts.contains(upper)
+        return starts && ends && !chunkStarts.contains { $0 > lower && $0 < upper }
     }
 
     private mutating func append(_ text: String, to segments: inout [Segment]) {
