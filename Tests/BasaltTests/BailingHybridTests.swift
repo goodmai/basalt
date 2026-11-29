@@ -22,6 +22,11 @@ struct BailingHybridTests {
          "use_qk_norm": true}
         """
 
+    @Test("Ling-3.0 reasoning is the Qwen 3 <think> protocol opened by enable_thinking, so budgets and loop guards apply")
+    func reasoningProtocolIsQwen3() {
+        #expect(MLXInferenceEngine.reasoningProtocol(for: BailingHybridProfile()) == QwenReasoningProtocol.qwen3)
+    }
+
     @Test("Ling-3.0-tiny config decodes, computes MLA layer schedule with trailing remainders, validates, and reports exact KV geometry")
     func configurationAndGeometry() throws {
         let config = try JSONDecoder.json5().decode(BailingHybridConfiguration.self, from: Data(Self.ling3TinyConfigJSON.utf8)).validated()
