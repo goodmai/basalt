@@ -69,9 +69,9 @@ extension MLXInferenceEngine {
         var draft: Draft
         var anchorTurns: [ChatMessageInput] = []
         if turns == nil, request.prompt.contains("<|turn|>") || request.prompt.contains("<|channel|>") {
-            draft = ({ UserInput(prompt: $0) }, "raw", request.prompt)
+            draft = ({ UserInput(prompt: $0) }, "raw", Self.normalizedRawPrompt(request.prompt, stripTrailing: profile.stripsTrailingPromptWhitespace))
         } else {
-            anchorTurns = turns ?? profile.turns(controlTokens.neutralize([ChatMessageInput(role: .user, text: request.prompt)]), for: policy)
+            anchorTurns = turns ?? profile.turns(controlTokens.neutralize([ChatMessageInput(role: .user, text: Self.normalizedRawPrompt(request.prompt, stripTrailing: profile.stripsTrailingPromptWhitespace))]), for: policy)
             draft = drafting("native", anchorTurns)
         }
         try faults.check(.tokenize)
