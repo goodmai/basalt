@@ -36,6 +36,8 @@ extension MLXInferenceEngine {
         guard request.warmupRatio.isFinite, (0 ... 1).contains(request.warmupRatio) else { throw refused("warmupRatio must be in [0, 1]") }
         guard request.lambda.isFinite, request.lambda >= 0 else { throw refused("lambda must be finite and non-negative") }
         guard request.maxGradNorm.isFinite, request.maxGradNorm > 0 else { throw refused("maxGradNorm must be finite and positive") }
+        guard request.servedSigReg.isFinite, request.servedSigReg >= 0 else { throw refused("servedSigReg must be finite and non-negative") }
+        guard (request.loraTopLayers ?? 1) >= 1, request.loraTopLayers == nil || request.layers == nil else { throw refused("loraTopLayers must be positive and is exclusive with layers") }
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train_jepa")
     }
 
@@ -68,7 +70,7 @@ extension MLXInferenceEngine {
         guard let hidden = LeJEPABackbone.encode(model: context.model, inputIds: probe.inputIds[0 ..< 1], isCausal: request.isCausal).hiddenStates else {
             throw BasaltError.invalidRequestStructure(details: "train_jepa: this architecture has no attention-only encoder path (hybrid and recurrent layers are not supported)")
         }
-        let configuration = try attachLoRA(to: context.model, layers: request.layers, rank: request.rank)
+        let configuration = try attachLoRA(to: context.model, layers: loraLayers(request, model: context.model), rank: request.rank)
         defer { detachLoRA(from: context.model) }
         let head = JEPAHead(
             backbone: context.model, inputDim: hidden.dim(-1), hiddenDim: jepaHidden, outputDim: jepaProjection,
@@ -104,16 +106,21 @@ extension MLXInferenceEngine {
         }
         let schedule = jepaSchedule(request)
         let step = valueAndGrad(model: head) { head, arrays in
-            let out = loss(head(arrays[0], attentionMask: arrays[1]).projected, directions: arrays[2])
-            return [out.total, out.invariance, out.sigReg]
+            let (embeddings, projected) = head(arrays[0], attentionMask: arrays[1])
+            let out = loss(projected, directions: arrays[2])
+            guard arrays.count > 3 else { return [out.total, out.invariance, out.sigReg] }
+            let served = loss.sigRegLoss(LeJEPALoss.servedSpace(embeddings), directions: arrays[3])
+            return [out.total + MLXArray(request.servedSigReg) * served, out.invariance, out.sigReg, served]
         }
         var report = LeJEPATrainReport()
+        var served: [Float] = []
         for index in 0 ..< request.iterations {
             try Task.checkCancellation()
-            var rng = SplitMix64(seed: UInt64(index) &+ 42)
+            let seed = UInt64(index) &+ 42
+            var rng = SplitMix64(seed: seed)
             let batch = try collator.collate(scenes: jepaScenes(dataset.scenes, batchSize: request.batchSize, step: index), encode: encode, rng: &rng)
-            let directions = LeJEPALoss.unitDirections(projDim: jepaProjection, sliceCount: jepaSlices, seed: UInt64(index) &+ 42)
-            let (values, gradients) = step(head, [batch.inputIds, batch.attentionMask, directions])
+            let directions = LeJEPALoss.unitDirections(projDim: jepaProjection, sliceCount: jepaSlices, seed: seed)
+            let (values, gradients) = step(head, [batch.inputIds, batch.attentionMask, directions] + servedDirections(request, head: head, seed: seed))
             let (clipped, norm) = clipGradNorm(gradients: gradients, maxNorm: request.maxGradNorm)
             eval(values, norm)
             let total = values[0].item(Float.self)
@@ -133,9 +140,25 @@ extension MLXInferenceEngine {
             report.invarianceLosses.append(values[1].item(Float.self))
             report.sigRegLosses.append(values[2].item(Float.self))
             report.gradNorms.append(norm.item(Float.self))
+            served += values.dropFirst(3).map { $0.item(Float.self) }
         }
-        return LeJEPATrainReport(
+        var result = LeJEPATrainReport(
             losses: reported(report.losses), invarianceLosses: reported(report.invarianceLosses),
             sigRegLosses: reported(report.sigRegLosses), gradNorms: reported(report.gradNorms))
+        result.servedSigRegLosses = served.isEmpty ? nil : reported(served)
+        return result
+    }
+}
+
+extension MLXInferenceEngine {
+    static func loraLayers(_ request: LeJEPATrainRequest, model: Module) -> [Int]? {
+        guard let top = request.loraTopLayers else { return request.layers }
+        let count = loraBlocks(of: model).count
+        return Array(max(0, count - top) ..< count)
+    }
+
+    static func servedDirections(_ request: LeJEPATrainRequest, head: JEPAHead, seed: UInt64) -> [MLXArray] {
+        guard request.servedSigReg > 0 else { return [] }
+        return [LeJEPALoss.unitDirections(projDim: head.projector.inputDim, sliceCount: jepaSlices, seed: seed)]
     }
 }
