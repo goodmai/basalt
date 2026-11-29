@@ -7,6 +7,7 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - '**.md'
       - 'docs/**'
@@ -37,7 +38,7 @@ jobs:
     # the repository setting "require approval for all external contributors" (a fork PR could
     # edit this file); this condition is a second layer that keeps fork PRs off the runner even
     # once a run is approved.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
     timeout-minutes: 90
     # MLX serializes every eval on one mutex, so tests past half the cores only park cooperative
     # threads on it and starve live-server tests into their time limits; the run is no slower (#427).
