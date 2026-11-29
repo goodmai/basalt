@@ -193,6 +193,7 @@ extension ServeConfigFile {
         "serve.speculative.experimental_mtp_draft_head": .flag(on: "--experimental-mtp-draft-head", off: nil),
         "serve.experimental_adaptive_thinking_budget": .flag(on: "--experimental-adaptive-thinking-budget", off: nil),
         "serve.image_fallback": .text("--image-fallback"),
+        "serve.image_token_budget": .int("--image-token-budget"),
         "serve.speech_analyzer": .flag(on: "--speech-analyzer", off: nil),
         "serve.ane_vision_tower": .text("--ane-vision-tower"),
         "serve.grammar_jump_forward": .flag(on: "--grammar-jump-forward", off: nil),

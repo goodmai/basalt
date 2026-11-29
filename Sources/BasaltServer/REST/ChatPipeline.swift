@@ -61,6 +61,8 @@ struct ChatPipeline: Sendable {
         let stream: Bool
         var enableThinking: Bool? = nil
         var reservesThinking = false
+        var imageTokenBudget: Int? = nil
+        var imageDetailBudget: Int? = nil
     }
 
     struct Prepared: Sendable {
@@ -139,8 +141,8 @@ struct ChatPipeline: Sendable {
         guard condition else { throw rejection(.badRequest, message) }
     }
 
-    func parsed(_ chat: () throws(BasaltError) -> [ChatMessageInput]) throws -> [ChatMessageInput] {
-        do { return try chat() } catch {
+    func parsed<Value>(_ parse: () throws(BasaltError) -> Value) throws -> Value {
+        do { return try parse() } catch {
             throw rejection(HTTPResponse.Status(code: error.httpStatus, reasonPhrase: ""), ModelsController.publicMessage(for: error))
         }
     }
@@ -197,6 +199,7 @@ struct ChatPipeline: Sendable {
         built.presencePenalty = input.sampling.presencePenalty
         built.repetitionPenalty = input.sampling.repetitionPenalty
         built.thinkingBudget = input.thinkingBudget
+        (built.imageTokenBudget, built.imageDetailBudget) = (input.imageTokenBudget, input.imageDetailBudget)
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase

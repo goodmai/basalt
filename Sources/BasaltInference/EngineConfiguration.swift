@@ -33,6 +33,7 @@ public struct EngineConfiguration: Sendable {
     public var probesModel = false
     public var recordConfidence = false
     public var visionTowerBundle: String? = nil
+    public var imageTokenBudget: Int? = nil
     public var smallMKernel = false
     public var q3Kernel = false
     public var learnedLevelsKernel = false

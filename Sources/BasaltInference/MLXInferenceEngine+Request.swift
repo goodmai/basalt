@@ -60,21 +60,24 @@ extension MLXInferenceEngine {
         }.map { audio?.marked($0) ?? $0 }
         let templateContext = profile.templateContext(for: policy).merging(request.ocrMode?.templateContext ?? [:]) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
+        let budget = request.imageTokenBudget
+        let drafting = { (step: String, messages: [ChatMessageInput]) -> Draft in
+            Self.chatInput(messages, normalisation: step, tools: tools, context: context, images: images, imageTokenBudget: budget)
+        }
         var draft: Draft
         var anchorTurns: [ChatMessageInput] = []
         if turns == nil, request.prompt.contains("<|turn|>") || request.prompt.contains("<|channel|>") {
             draft = ({ UserInput(prompt: $0) }, "raw", request.prompt)
         } else {
             anchorTurns = turns ?? profile.turns(controlTokens.neutralize([ChatMessageInput(role: .user, text: request.prompt)]), for: policy)
-            draft = Self.chatInput(anchorTurns, normalisation: "native", tools: tools, context: context, images: images)
+            draft = drafting("native", anchorTurns)
         }
         try faults.check(.tokenize)
         let input: LMInput
         do {
             input = try await container.prepare(input: draft.makeInput(draft.lastText))
         } catch where turns != nil && Self.isTemplateRefusal(error) {
-            (input, draft, anchorTurns) = try await renderingFallbacks(
-                turns ?? [], refusal: error, tools: tools, context: context, images: images, container: container)
+            (input, draft, anchorTurns) = try await renderingFallbacks(turns ?? [], refusal: error, drafting: drafting, container: container)
         }
         let encoded = try await encodingImages(input, container: container)
         return RenderedPrompt(
@@ -84,14 +87,13 @@ extension MLXInferenceEngine {
     }
 
     func renderingFallbacks(
-        _ turns: [ChatMessageInput], refusal native: any Error, tools: [ToolSpec]?, context: [String: any Sendable]?,
-        images: [String: CIImage], container: ModelContainer
+        _ turns: [ChatMessageInput], refusal native: any Error, drafting: (String, [ChatMessageInput]) -> Draft, container: ModelContainer
     ) async throws -> (LMInput, Draft, [ChatMessageInput]) {
         var refusal = native
         var previous = turns
         for (step, messages) in Self.templateFallbacks(turns) where messages != previous {
             previous = messages
-            let draft: Draft = Self.chatInput(messages, normalisation: step, tools: tools, context: context, images: images)
+            let draft = drafting(step, messages)
             do {
                 let input = try await container.prepare(input: draft.makeInput(draft.lastText))
                 logger.info("Chat template refused native turns (\(Self.briefly(native))); rendered with \(step) turns")
@@ -142,14 +144,16 @@ extension MLXInferenceEngine {
             media: .of(request.messages, carriesMoreThanTokens: carries, tokens: tokens, imageToken: snapshotsCarryMedia ? modelFacts.imageToken : nil))
     }
 
-    func checkImages(_ messages: [ChatMessageInput]?, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
-        guard let messages, messages.contains(where: { !$0.images.isEmpty }) else { return [:] }
+    func checkImages(_ request: inout GenerationRequest, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
+        guard let messages = request.messages, messages.contains(where: { !$0.images.isEmpty }) else { return [:] }
         try ImageInput.checkLimits(messages.flatMap(\.images))
-        let (name, takesImages) = await container.perform { ($0.configuration.name, $0.model is any VLMModel) }
-        guard takesImages else {
-            let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
-            throw .invalidRequestStructure(details: "\(model) does not take images")
+        let (name, takesImages, takesBudget) = await container.perform {
+            ($0.configuration.name, $0.model is any VLMModel, $0.processor is Gemma4Processor || $0.processor is Gemma4UnifiedProcessor)
         }
+        let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
+        guard takesImages else { throw .invalidRequestStructure(details: "\(model) does not take images") }
+        request.imageTokenBudget = try ImageTokenBudget.resolve(
+            request, serveDefault: configuration.imageTokenBudget, takesBudget: takesBudget, model: model)
         return try Self.decodedImages(messages)
     }
 

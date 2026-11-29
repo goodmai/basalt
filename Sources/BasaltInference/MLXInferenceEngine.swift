@@ -77,7 +77,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         let (params, unbudgeted, shaping, exclusion, confidenceProbe) = try await checkedSampling(request)
         let settings = planSettings
         let toolSpecs = Self.toolSpecs(request.tools)
-        let images = try await checkImages(request.messages, container: container)
+        let images = try await checkImages(&request, container: container)
         do {
             let rendered = try await render(request, tools: toolSpecs, images: images, container: container)
             let components = try await budgeted(unbudgeted, request, rendered.policy, params: params, container: container)

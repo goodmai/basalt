@@ -68,6 +68,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     var imageFallback: ImageFallback?
 
     @Option(
+        name: .customLong("image-token-budget"),
+        help: "Gemma 4 vision: soft tokens per image for requests that set neither image_token_budget nor image_url.detail: 70, 140, 280, 560 or 1120 (default: the checkpoint's max_soft_tokens, 280 on the released models). Low budgets suit captions and classification, high ones documents and OCR; other models ignore it (#942)"
+    )
+    var imageTokenBudget: Int?
+
+    @Option(
         name: [.customLong("ane-vision-tower"), .customLong("experimental-ane-vision-tower")],
         help: "Run PaddleOCR-VL's vision encoder on the Neural Engine from a Core AI tower bundle (metadata.json + tower.aimodel, fixed patch-count buckets), specialized when the model loads and tracked in ~/.basalt/cache/coreai-vision/ (#224, #226, #400); images whose patch grid fits no bucket stay on the GPU tower. Build the bundle with swift scripts/paddle_tower_export.swift <snapshot> <out>; --experimental-ane-vision-tower is kept as an alias"
     )
@@ -111,6 +117,9 @@ struct ExperimentalServeOptions: ParsableArguments {
     func validate() throws {
         if let loopExit, !(loopExit > 0 && loopExit < 1) { throw ValidationError("--experimental-loop-exit takes a fraction between 0 and 1, got \(loopExit)") }
         if telemetryConfidenceEvery < 0 { throw ValidationError("--telemetry-confidence-every takes 0 or a positive count, got \(telemetryConfidenceEvery)") }
+        if let imageTokenBudget, !ImageTokenBudget.supported.contains(imageTokenBudget) {
+            throw ValidationError("--image-token-budget takes one of \(ImageTokenBudget.supportedList), got \(imageTokenBudget)")
+        }
         if dllm, dflash {
             throw ValidationError("--experimental-dllm and --experimental-dflash cannot be combined: Fast-dLLM decodes a diffusion language model directly while DFlash drafts for an autoregressive target")
         }

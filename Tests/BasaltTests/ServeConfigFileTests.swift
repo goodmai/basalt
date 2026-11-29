@@ -31,6 +31,7 @@ struct ServeConfigFileTests {
         },
         Group(yaml: "serve: { experimental_adaptive_thinking_budget: true }", flags: ["--experimental-adaptive-thinking-budget"]) { "\($0.thinking.experimentalAdaptiveThinkingBudget)" },
         Group(yaml: "serve: { image_fallback: ocr }", flags: ["--image-fallback", "ocr"]) { "\(String(describing: $0.experimental.imageFallback))" },
+        Group(yaml: "serve: { image_token_budget: 1120 }", flags: ["--image-token-budget", "1120"]) { "\($0.experimental.imageTokenBudget ?? 0)" },
         Group(yaml: "serve: { expert_streaming: { enabled: true, cache_gb: 2.5 } }", flags: ["--experimental-expert-streaming", "--expert-cache-gb", "2.5"]) {
             "\($0.expertStreaming.enabled) \($0.expertStreaming.cacheGB ?? 0)"
         },

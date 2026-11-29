@@ -48,6 +48,7 @@ extension ServeCommand {
         if usesSpeech { experimental.speechAnalyzer = true }
         if experimental.imageFallback == nil, exp.imageFallback == "ocr" { experimental.imageFallback = .ocr }
         if experimental.aneVisionTower == nil, let tower = exp.aneVisionTower { experimental.aneVisionTower = tower }
+        if experimental.imageTokenBudget == nil, let budget = exp.imageTokenBudget { experimental.imageTokenBudget = budget }
         if experimental.telemetryConfidenceEvery == 0, let every = exp.telemetryConfidenceEvery { experimental.telemetryConfidenceEvery = every }
         if exp.adaptiveThinkingBudget { thinking.experimentalAdaptiveThinkingBudget = true }
         if exp.samplers { sampling.experimentalSamplers = true }

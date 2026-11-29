@@ -24,20 +24,24 @@ extension OpenAIController {
 
         struct ImageURL: Codable, Sendable {
             let url: String?
+            var detail: String? = nil
 
-            init(url: String?) {
+            init(url: String?, detail: String? = nil) {
                 self.url = url
+                self.detail = detail
             }
 
             enum CodingKeys: String, CodingKey {
-                case url
+                case url, detail
             }
 
             init(from decoder: Decoder) throws {
                 if let url = try? decoder.singleValueContainer().decode(String.self) {
                     self.url = url
                 } else {
-                    url = try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .url)
+                    let container = try? decoder.container(keyedBy: CodingKeys.self)
+                    url = try? container?.decodeIfPresent(String.self, forKey: .url)
+                    detail = try? container?.decodeIfPresent(String.self, forKey: .detail)
                 }
             }
         }
@@ -71,6 +75,11 @@ extension OpenAIController {
                 return text.replacingOccurrences(of: slot, with: "")
             }.joined(separator: "\n")
             }
+        }
+
+        var imageDetails: [String?] {
+            guard case .blocks(let blocks) = self else { return [] }
+            return blocks.filter(\.isImage).map { $0.imageUrl?.detail }
         }
 
         func images() throws(BasaltError) -> [ImageInput] {
@@ -277,6 +286,17 @@ extension OpenAIController {
             }
         }
         return chat
+    }
+
+    static func imageDetailBudget(_ messages: [ChatMessage]) throws(BasaltError) -> Int? {
+        var budgets: Set<Int?> = []
+        for detail in messages.flatMap({ $0.content?.imageDetails ?? [] }) {
+            budgets.insert(try ImageTokenBudget.detail(detail))
+        }
+        guard budgets.count <= 1 else {
+            throw .invalidRequestStructure(details: "every image of a request needs the same image_url.detail; send image_token_budget to set one budget for all")
+        }
+        return budgets.first ?? nil
     }
 
     static func toolNames(in messages: [ChatMessage]) -> [String: String] {

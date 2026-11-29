@@ -64,6 +64,7 @@ struct ChatRequestFastReaderParityTests {
           "grammar_jump_forward": true,
           "speculative_lookup": false,
           "thinking_budget": 512,
+          "image_token_budget": 280,
           "repetition_penalty": 1.1,
           "presence_penalty": 0.4,
           "top_k": 40,
@@ -105,7 +106,7 @@ struct ChatRequestFastReaderParityTests {
               "role": "user",
               "content": [
                 {"type": "text", "text": "Inspect both images"},
-                {"type": "image_url", "image_url": {"url": "\#(Self.onePixelPNG)"}},
+                {"type": "image_url", "image_url": {"url": "\#(Self.onePixelPNG)", "detail": "high"}},
                 {"type": "image_url", "image_url": "\#(Self.onePixelPNG)"}
               ]
             },

@@ -17,6 +17,7 @@ extension ComposeFile.Walk {
         out.speechAnalyzer = flag(field["speech_analyzer"], "\(path).speech_analyzer") ?? false
         out.imageFallback = text(field["image_fallback"], "\(path).image_fallback")
         out.aneVisionTower = text(field["ane_vision_tower"], "\(path).ane_vision_tower")
+        out.imageTokenBudget = integer(field["image_token_budget"], "\(path).image_token_budget")
         out.telemetryConfidenceEvery = integer(field["telemetry_confidence_every"], "\(path).telemetry_confidence_every")
         out.adaptiveThinkingBudget = flag(field["adaptive_thinking_budget"], "\(path).adaptive_thinking_budget") ?? false
         out.samplers = flag(field["samplers"], "\(path).samplers") ?? false

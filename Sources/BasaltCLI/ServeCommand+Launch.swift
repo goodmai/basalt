@@ -98,6 +98,7 @@ extension ServeCommand {
         configuration.disableExpertStreaming = expertStreaming.disabled
         configuration.probesModel = modelProbe
         configuration.visionTowerBundle = experimental.aneVisionTower
+        configuration.imageTokenBudget = experimental.imageTokenBudget
         configuration.smallMKernel = experimental.smallMKernel
         configuration.q3Kernel = experimental.q3Kernel
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel

@@ -119,6 +119,8 @@ public struct GenerationRequest: Codable, Sendable {
     public var logitProbe: LogitProbe? = nil
     public private(set) var recordConfidence = false
     public var ocrMode: OCRMode? = nil
+    public var imageTokenBudget: Int? = nil
+    public var imageDetailBudget: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case prompt, maxTokens, temperature, topP, minP, dynamicTemperature, enableThinking, reasoningEffort
@@ -257,6 +259,7 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(xtcThreshold, in: 0.0...1.0, "xtc_threshold must be in [0.0, 1.0]")
         try Self.require(xtcProbability, in: 0.0...1.0, "xtc_probability must be in [0.0, 1.0]")
         try Self.require(topLogprobs, in: 0...20, "top_logprobs must be in [0, 20]")
+        try ImageTokenBudget.check(imageTokenBudget)
         if thinkingBudget != nil, answerTokenLimit == nil, !requestDisablesThinking, maxT - Self.thinkingAnswerReserve(maxTokens: maxT) < Self.thinkingTransitionHeadroom {
             throw .invalidRequestStructure(details:
                 "max_tokens \(maxT) cannot hold the thinking_budget transition (\(Self.thinkingTransitionHeadroom) tokens) and an answer reserve of min(512, max_tokens/4)")

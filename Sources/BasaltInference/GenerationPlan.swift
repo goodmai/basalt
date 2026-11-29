@@ -74,9 +74,10 @@ struct GenerationPlan: Equatable, Sendable {
     ) -> String? {
         guard sameEpoch, cacheEnabled, settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
+        let budget = request.imageTokenBudget.map { "@\($0)" } ?? ""
         let key: String? = switch media {
         case .text: request.cacheKey
-        case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))" }
+        case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))\(budget)" }
         case .uncacheable: nil
         }
         return key.map { key in settings.adapter.map { "\(key)|adapter:\($0)" } ?? key }

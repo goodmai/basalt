@@ -89,13 +89,14 @@ struct ChatRequestFastReader {
         let grammarJumpForward = try cursor.bool("grammar_jump_forward")
         let streamOptions = try decodeStreamOptions(cursor.nonNull("stream_options"))
         let enableThinking = try cursor.bool("enable_thinking")
+        let imageTokenBudget = try cursor.int("image_token_budget")
         return OpenAIController.ChatCompletionRequest(
             model: model, messages: messages, maxTokens: maxTokens, temperature: temperature,
             topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, stream: stream,
             reasoningEffort: reasoningEffort, topK: topK, presencePenalty: presencePenalty,
             repetitionPenalty: repetitionPenalty, thinkingBudget: thinkingBudget,
             speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
-            streamOptions: streamOptions, enableThinking: enableThinking)
+            streamOptions: streamOptions, enableThinking: enableThinking, imageTokenBudget: imageTokenBudget)
     }
 
     private static func decodeAntiRepetition(
@@ -307,7 +308,7 @@ extension ChatRequestFastReader {
         }
         if yyjson_is_obj(val) {
             var cursor = ObjectCursor(val)
-            return OpenAIController.MessageContent.ImageURL(url: try? cursor.string("url"))
+            return OpenAIController.MessageContent.ImageURL(url: try? cursor.string("url"), detail: try? cursor.string("detail"))
         }
         return OpenAIController.MessageContent.ImageURL(url: nil)
     }
