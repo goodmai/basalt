@@ -79,12 +79,17 @@ struct ReviewCommand: AsyncParsableCommand {
         return try Self.readCapped(FileHandle(forReadingFrom: URL(fileURLWithPath: diff)))
     }
 
-    static func review(prompt: String, orchestrator: some ModelOrchestrating, maxTokens: Int) async throws -> String {
+    static func request(prompt: String, maxTokens: Int) -> GenerationRequest {
         var request = GenerationRequest(prompt: prompt, maxTokens: maxTokens, temperature: 0,
                                         messages: [ChatMessageInput(role: .user, text: prompt)])
         request.enableThinking = false
-        request = request.withOrigin(RequestOrigin(source: "cli", endpoint: "review", stream: false))
-        return try await orchestrator.generate(request: request).generatedText
+        return request
+            .reservingThinking()
+            .withOrigin(RequestOrigin(source: "cli", endpoint: "review", stream: false))
+    }
+
+    static func review(prompt: String, orchestrator: some ModelOrchestrating, maxTokens: Int) async throws -> String {
+        try await orchestrator.generate(request: request(prompt: prompt, maxTokens: maxTokens)).generatedText
     }
 
     func run() async throws {
@@ -101,7 +106,10 @@ struct ReviewCommand: AsyncParsableCommand {
         guard let model, let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model ?? "")' is not in the local cache; run `basalt models download \(model ?? "")` first")
         }
-        let orchestrator = ModelOrchestratorActor(engine: MLXInferenceEngine())
+        let orchestrator = ModelOrchestratorActor(
+            engine: MLXInferenceEngine(),
+            maxTokens: max(65_536, Self.request(prompt: "", maxTokens: maxTokens).maxTokens ?? maxTokens)
+        )
         defer { await orchestrator.shutdown() }
         try await orchestrator.loadModel(path: modelPath)
         let report = try await Self.review(prompt: prompt, orchestrator: orchestrator, maxTokens: maxTokens)

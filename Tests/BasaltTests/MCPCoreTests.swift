@@ -71,7 +71,8 @@ struct MCPCoreTests {
         let numeric = try object(#"{"prompt":"p","speculativeLookup":1}"#)
         #expect(failure { _ = try MCPArguments.generation(numeric) } == .invalidParams("speculativeLookup must be a boolean"))
         let request = try MCPArguments.generation(try object(#"{"prompt":"p","maxTokens":8,"grammarJumpForward":true,"speculativeLookup":null}"#))
-        #expect(request.prompt == "p" && request.maxTokens == 8)
+        #expect(request.prompt == "p" && request.answerTokenLimit == 8)
+        #expect(request.maxTokens == 8 + GenerationRequest.defaultThinkingBudget + GenerationRequest.thinkingTransitionHeadroom)
         #expect(request.grammarJumpForward == true && request.speculativeLookup == nil)
     }
 
