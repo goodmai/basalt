@@ -40,12 +40,7 @@ public struct MaterializedTensorSnapshot: Sendable {
         let bytes = storage.asData(access: .noCopyIfContiguous).data
         defer { withExtendedLifetime(storage) {} }
         return try bytes.withUnsafeBytes { raw throws(E) -> R in
-            let count = raw.count / MemoryLayout<Scalar>.stride
-            guard let base = raw.baseAddress else {
-                return try body(UnsafeBufferPointer<Scalar>(start: nil, count: 0).span)
-            }
-            let bound = base.assumingMemoryBound(to: Scalar.self)
-            return try body(UnsafeBufferPointer(start: bound, count: count).span)
+            try UnifiedMemoryBridge.withAlignedSpan(raw: raw, as: Scalar.self, body)
         }
     }
 
