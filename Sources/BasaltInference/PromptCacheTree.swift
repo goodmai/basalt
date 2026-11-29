@@ -90,7 +90,8 @@ struct PromptCacheTree {
     private(set) var misses = 0
     private(set) var rowTemplates: [Int: KEqVRowKVCache] = [:]
     private(set) var evictions = 0
-    private var reported = (hits: 0, misses: 0, evictions: 0, entries: 0, tokens: 0, bytes: Int64(0))
+    private(set) var retokenizedMismatches = 0
+    private var reported = (hits: 0, misses: 0, evictions: 0, entries: 0, tokens: 0, bytes: Int64(0), retokenized: 0)
     private var clock = 0
     var tieredKV: TieredPromptCacheTracker
 
@@ -503,7 +504,8 @@ extension PromptCacheTree {
     var telemetry: CacheTelemetry {
         CacheTelemetry(
             hits: hits, misses: misses, evictions: evictions,
-            cachedEntries: leafCount, cachedTokens: cachedTokenCount, cachedBytes: byteCount.rawValue
+            cachedEntries: leafCount, cachedTokens: cachedTokenCount, cachedBytes: byteCount.rawValue,
+            retokenizedPrefixMismatches: retokenizedMismatches
         ).withTiered(tieredKV.metrics)
     }
 
@@ -511,6 +513,10 @@ extension PromptCacheTree {
         guard hits > 0 else { return }
         hits -= 1
         misses += 1
+    }
+
+    mutating func recordRetokenizedMismatch() {
+        retokenizedMismatches += 1
     }
 
     mutating func takeTelemetryDelta() -> CacheTelemetry? {
@@ -522,9 +528,10 @@ extension PromptCacheTree {
             evictions: max(0, evictions - reported.evictions),
             cachedEntries: leafCount,
             cachedTokens: tokens,
-            cachedBytes: bytes
+            cachedBytes: bytes,
+            retokenizedPrefixMismatches: retokenizedMismatches - reported.retokenized
         ).withTiered(tieredKV.metrics)
-        let changed = delta.hits > 0 || delta.misses > 0 || delta.evictions > 0
+        let changed = delta.hits > 0 || delta.misses > 0 || delta.evictions > 0 || retokenizedMismatches > reported.retokenized
             || reported.entries != leafCount || reported.tokens != tokens || reported.bytes != bytes
         guard changed else { return nil }
         reported = (
@@ -533,7 +540,29 @@ extension PromptCacheTree {
             max(reported.evictions, evictions),
             leafCount,
             tokens,
-            bytes)
+            bytes,
+            retokenizedMismatches)
         return delta
+    }
+}
+
+extension PromptCacheTree {
+    static let continuationWindow = 64
+
+    func storedContinuation(of tokens: [Int], in namespace: String, limit: Int = PromptCacheTree.continuationWindow) -> (matched: Int, stored: [Int])? {
+        guard let root = roots[namespace] else { return nil }
+        let path = Self.walk(from: root, along: tokens)
+        let matched = path.reduce(0) { $0 + $1.used }
+        guard matched < tokens.count else { return nil }
+        if let last = path.last, last.used < last.node.tokens.count {
+            return (matched, Array(last.node.tokens[last.used...].prefix(limit)))
+        }
+        guard let next = (path.last?.node ?? root).children.values.max(by: { $0.lastUse < $1.lastUse }) else { return nil }
+        return (matched, Array(next.tokens.prefix(limit)))
+    }
+
+    static func sameText(_ stored: String, _ prompt: String) -> Bool {
+        let overlap = min(stored.unicodeScalars.count, prompt.unicodeScalars.count)
+        return overlap > 0 && stored.unicodeScalars.prefix(overlap).elementsEqual(prompt.unicodeScalars.prefix(overlap))
     }
 }

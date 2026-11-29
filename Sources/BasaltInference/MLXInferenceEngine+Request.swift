@@ -292,6 +292,7 @@ extension MLXInferenceEngine {
     }
 
     func restoreIfNeeded(_ namespace: String?, drafts: Bool, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async throws {
+        await noteRetokenizedPrefix(namespace, tokens: tokens, container: container, epoch: epoch)
         guard let namespace, !drafts || !modelFacts.mtpDrafterKeepsState else { return }
         try faults.check(.restoreFromDisk)
         await restoreFromDisk(namespace, prompt: tokens, container: container, epoch: epoch)

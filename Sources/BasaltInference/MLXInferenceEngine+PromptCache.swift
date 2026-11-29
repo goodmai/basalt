@@ -151,3 +151,18 @@ extension MLXInferenceEngine {
             + (skipped > 0 ? "; \(skipped) paths skipped that could not be written within the \(deadline) deadline" : ""))
     }
 }
+
+extension MLXInferenceEngine {
+    func noteRetokenizedPrefix(_ namespace: String?, tokens: [Int], container: ModelContainer, epoch: ModelEpoch) async {
+        guard let namespace, let branch = promptCaches.storedContinuation(of: tokens, in: namespace) else { return }
+        let stored = branch.stored
+        let prompt = Array(tokens[branch.matched...].prefix(PromptCacheTree.continuationWindow))
+        let retokenized = await container.perform { context in
+            PromptCacheTree.sameText(
+                context.tokenizer.decode(tokenIds: stored, skipSpecialTokens: false),
+                context.tokenizer.decode(tokenIds: prompt, skipSpecialTokens: false))
+        }
+        guard retokenized, epoch == modelEpoch else { return }
+        promptCaches.recordRetokenizedMismatch()
+    }
+}

@@ -8,10 +8,11 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
     public var cachedTokens: Int
     public var cachedBytes: Int64
     public var tiered: TieredKVMetrics?
+    public var retokenizedPrefixMismatches: Int?
 
     public init(
         hits: Int = 0, misses: Int = 0, evictions: Int = 0,
-        cachedEntries: Int = 0, cachedTokens: Int = 0, cachedBytes: Int64 = 0
+        cachedEntries: Int = 0, cachedTokens: Int = 0, cachedBytes: Int64 = 0, retokenizedPrefixMismatches: Int = 0
     ) {
         self.hits = max(0, hits)
         self.misses = max(0, misses)
@@ -20,6 +21,7 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
         self.cachedTokens = max(0, cachedTokens)
         self.cachedBytes = max(0, cachedBytes)
         self.tiered = nil
+        self.retokenizedPrefixMismatches = max(0, retokenizedPrefixMismatches)
     }
 
     public func withTiered(_ tiered: TieredKVMetrics?) -> CacheTelemetry {
@@ -35,12 +37,14 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
 
     public var isEmpty: Bool {
         hits == 0 && misses == 0 && evictions == 0 && cachedEntries == 0 && cachedTokens == 0 && cachedBytes == 0
+            && (retokenizedPrefixMismatches ?? 0) == 0
     }
 
     public mutating func record(_ delta: CacheTelemetry) {
         hits += max(0, delta.hits)
         misses += max(0, delta.misses)
         evictions += max(0, delta.evictions)
+        retokenizedPrefixMismatches = (retokenizedPrefixMismatches ?? 0) + max(0, delta.retokenizedPrefixMismatches ?? 0)
         cachedEntries = max(0, delta.cachedEntries)
         cachedTokens = max(0, delta.cachedTokens)
         cachedBytes = max(0, delta.cachedBytes)
@@ -50,6 +54,7 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case hits, misses, evictions, tiered
         case cachedEntries = "cached_entries", cachedTokens = "cached_tokens", cachedBytes = "cached_bytes"
+        case retokenizedPrefixMismatches = "retokenized_prefix_mismatches"
     }
 }
 
