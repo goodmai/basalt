@@ -25,7 +25,8 @@ extension OpenAIController {
                 reasoningEffort: dto.reasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
                 responseFormat: format, model: dto.model, stream: stream,
                 enableThinking: dto.thinkingSwitch, reservesThinking: true,
-                imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget), headers: request.headers)
+                imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
+                templateVerification: dto.chatTemplateKwargs?.verification), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 try await pipeline.admitStream(prepared.request)
                 let topLP = anti.topLogprobs ?? anti.nProbs ?? 5
@@ -71,9 +72,11 @@ extension OpenAIController {
 
         struct ChatTemplateKwargs: Codable, Sendable {
             let enableThinking: Bool?
+            var verification: Bool? = nil
 
             enum CodingKeys: String, CodingKey {
                 case enableThinking = "enable_thinking"
+                case verification
             }
         }
 
