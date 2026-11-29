@@ -58,6 +58,14 @@ package struct HubFile: Equatable, Sendable {
     package let name: String
     package let url: URL
     package let destination: URL
+    package let repoId: String?
+
+    package init(name: String, url: URL, destination: URL, repoId: String? = nil) {
+        self.name = name
+        self.url = url
+        self.destination = destination
+        self.repoId = repoId
+    }
 }
 
 package enum HubRequest {
@@ -69,9 +77,33 @@ package enum HubRequest {
     package static func file(_ url: URL, token: String?, method: String = "GET", range: String? = nil) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let token, !token.isEmpty { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let range { request.setValue(range, forHTTPHeaderField: "Range") }
         return request
+    }
+
+    package static func sameOrigin(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs,
+              let lhsScheme = lhs.scheme?.lowercased(),
+              let rhsScheme = rhs.scheme?.lowercased(),
+              let lhsHost = lhs.host?.lowercased(),
+              let rhsHost = rhs.host?.lowercased() else {
+            return false
+        }
+        return lhsScheme == rhsScheme && lhsHost == rhsHost && lhs.port == rhs.port
+    }
+
+    package static func redirected(_ newRequest: URLRequest, from originalRequest: URLRequest?) -> URLRequest {
+        var copy = newRequest
+        if sameOrigin(originalRequest?.url, newRequest.url) {
+            if copy.value(forHTTPHeaderField: "Authorization") == nil,
+               let auth = originalRequest?.value(forHTTPHeaderField: "Authorization") {
+                copy.setValue(auth, forHTTPHeaderField: "Authorization")
+            }
+        } else {
+            copy.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        return copy
     }
 
     package static func rangeHeader(_ range: ClosedRange<Int>) -> String {
@@ -88,10 +120,69 @@ package enum HubRequest {
 }
 
 package enum HubResponse {
+    package static func apiFailure(status: Int?, resource: String) -> HFError? {
+        switch status {
+        case 200: nil
+        case let code? where code == 401 || code == 403: .unauthorized(repoId: resource, statusCode: code)
+        case 404: .modelNotFound(resource)
+        default: .apiError(code: status ?? -1)
+        }
+    }
+
     package static func fetchFailure(status: Int?, ranged: Bool, resource: String) -> HFError? {
         if status == (ranged ? 206 : 200) { return nil }
-        if status == 404 { return .modelNotFound(resource) }
-        return .apiError(code: status ?? -1)
+        switch status {
+        case let code? where code == 401 || code == 403: return .unauthorized(repoId: resource, statusCode: code)
+        case 404: return .modelNotFound(resource)
+        default: return .apiError(code: status ?? -1)
+        }
+    }
+
+    package static func headFailure(_ response: URLResponse, resource: String) -> HFError? {
+        guard let code = (response as? HTTPURLResponse)?.statusCode else { return nil }
+        switch code {
+        case 401, 403: return .unauthorized(repoId: resource, statusCode: code)
+        case 404: return .modelNotFound(resource)
+        default: return nil
+        }
+    }
+
+    package static func transferFailure(status: Int?, expected: Int, resource: String, file: String) -> HFError? {
+        if status == expected { return nil }
+        switch status {
+        case let code? where code == 401 || code == 403: return .unauthorized(repoId: resource, statusCode: code)
+        case 404: return .modelNotFound(resource)
+        default: return .downloadFailed(file)
+        }
+    }
+
+    package static func validateSnapshot(at directory: URL, repoId: String) throws(HFError) {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+              isDirectory.boolValue,
+              let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: nil) else {
+            throw .emptyDownload(repoId)
+        }
+        var totalBytes: Int64 = 0
+        var fileCount = 0
+        for case let item as URL in enumerator {
+            guard let size = snapshotFileSize(at: item) else { continue }
+            fileCount += 1
+            totalBytes += size
+        }
+        guard fileCount > 0, totalBytes > 0 else {
+            throw .emptyDownload(repoId)
+        }
+    }
+
+    private static func snapshotFileSize(at item: URL) -> Int64? {
+        let name = item.lastPathComponent
+        guard name != ".DS_Store", !(name.hasPrefix(".") && name.hasSuffix(".sha256")) else { return nil }
+        let resolved = item.resolvingSymlinksInPath()
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue else { return nil }
+        return (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
     }
 
     package static func totalSize(contentRange: String?) -> Int64? {
@@ -110,7 +201,8 @@ package final class HubHeadRedirects: NSObject, URLSessionTaskDelegate, Sendable
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest
     ) async -> URLRequest? {
-        response.value(forHTTPHeaderField: "X-Linked-Size") == nil ? request : nil
+        guard response.value(forHTTPHeaderField: "X-Linked-Size") == nil else { return nil }
+        return HubRequest.redirected(request, from: task.originalRequest)
     }
 }
 
