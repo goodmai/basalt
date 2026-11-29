@@ -8,7 +8,7 @@ struct HarnessCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "harness",
         abstract: "Validate or optimize an agent harness (Claude Code, opencode, AGENTS.md)",
-        subcommands: [HarnessValidateCommand.self, HarnessOptimizeCommand.self]
+        subcommands: [HarnessValidateCommand.self, HarnessOptimizeCommand.self, HarnessLibraryCommand.self]
     )
 }
 
@@ -90,10 +90,17 @@ struct HarnessOptimizeCommand: AsyncParsableCommand {
     @Flag(name: .customLong("no-library"), help: "Do not read or write the Experience Library")
     var noLibrary = false
 
+    @Option(help: "Candidate selector: default | ensemble")
+    var selector = "default"
+
     func validate() throws {
         guard HarnessLedger.kRange.contains(k) else { throw ValidationError("--k must be in \(HarnessLedger.kRange)") }
         if let proposerMaxTokens, !HarnessOptimizer.TokenBudgets.proposerRange.contains(proposerMaxTokens) {
             throw ValidationError("--proposer-max-tokens must be in \(HarnessOptimizer.TokenBudgets.proposerRange)")
+        }
+        guard HarnessSelectorMode(rawValue: selector) != nil else {
+            let allowed = HarnessSelectorMode.allCases.map(\.rawValue).joined(separator: ", ")
+            throw ValidationError("--selector must be one of: \(allowed)")
         }
     }
 
@@ -116,8 +123,90 @@ struct HarnessOptimizeCommand: AsyncParsableCommand {
         )
         var tokens = HarnessOptimizer.TokenBudgets()
         tokens.proposer = proposerMaxTokens
-        let result = try await HarnessOptimizer(orchestrator: orchestrator, spec: spec, library: libraryStore, tokens: tokens)
-            .optimize(task: harnessTask, base: loaded.tree, k: k, skipped: loaded.skipped)
+        let selectorOptions = HarnessSelectorOptions(mode: HarnessSelectorMode(rawValue: selector) ?? .default)
+        let result = try await HarnessOptimizer(
+            orchestrator: orchestrator, spec: spec, library: libraryStore, tokens: tokens, selector: selectorOptions
+        ).optimize(task: harnessTask, base: loaded.tree, k: k, skipped: loaded.skipped)
         try printJSON(result)
+    }
+}
+
+struct HarnessLibraryOptions: ParsableArguments {
+    @Option(help: "Experience Library directory (default ~/.basalt/harness-library)")
+    var library: String?
+
+    func store() -> HarnessExperienceLibrary {
+        HarnessExperienceLibrary(
+            rootDirectory: library.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? HarnessExperienceLibrary.defaultRoot
+        )
+    }
+}
+
+struct HarnessLibraryCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "library",
+        abstract: "Inspect, promote, or demote lessons in the Harness Experience Library",
+        subcommands: [
+            HarnessLibraryListCommand.self,
+            HarnessLibraryPromoteCommand.self,
+            HarnessLibraryDemoteCommand.self,
+        ]
+    )
+}
+
+struct HarnessLibraryListCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "list",
+        abstract: "List lessons in the Harness Experience Library (promoted only by default)"
+    )
+
+    @Option(help: "Optional substring query for topic, cue, or content")
+    var query: String?
+
+    @Option(help: "Optional domain filter")
+    var domain: String?
+
+    @Flag(name: .customLong("include-staged"), help: "Include staged (unpromoted) lessons")
+    var includeStaged = false
+
+    @OptionGroup var libraryOptions: HarnessLibraryOptions
+
+    func run() async throws {
+        let entries = try await libraryOptions.store().query(query, domain: domain, includeStaged: includeStaged)
+        try printJSON(entries)
+    }
+}
+
+struct HarnessLibraryPromoteCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "promote",
+        abstract: "Promote a staged lesson so it is visible to default queries and harness optimization"
+    )
+
+    @Argument(help: "Lesson slug or <domain>/<slug> to promote")
+    var id: String
+
+    @OptionGroup var libraryOptions: HarnessLibraryOptions
+
+    func run() async throws {
+        let entry = try await libraryOptions.store().promote(id: id)
+        try printJSON(entry)
+    }
+}
+
+struct HarnessLibraryDemoteCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "demote",
+        abstract: "Demote a promoted lesson back to staged quarantine"
+    )
+
+    @Argument(help: "Lesson slug or <domain>/<slug> to demote")
+    var id: String
+
+    @OptionGroup var libraryOptions: HarnessLibraryOptions
+
+    func run() async throws {
+        let entry = try await libraryOptions.store().demote(id: id)
+        try printJSON(entry)
     }
 }

@@ -128,18 +128,20 @@ enum MCPToolCatalog {
                     ],
                     "directory": ["type": "string", "description": "Repository root that contains the harness"],
                     "files": ["type": "object", "additionalProperties": ["type": "string"], "description": "Alternative to directory: {path: content}"],
-                    "surface": surfaceProperty
+                    "surface": surfaceProperty,
+                    "selector": ["type": "string", "enum": HarnessSelectorMode.allCases.map(\.rawValue), "description": "Candidate selector: default or ensemble (default default)"]
                 ]
             ])
         ),
         MCPToolDescriptor(
             name: "harness_library_query",
-            description: "Query stored lessons and component attributions from the Harness Experience Library.",
+            description: "Query stored lessons and component attributions from the Harness Experience Library (promoted only by default).",
             inputSchema: AnyCodable([
                 "type": "object",
                 "properties": [
                     "query": ["type": "string", "description": "Optional substring query for topic, cue, or content"],
-                    "domain": ["type": "string", "description": "Optional domain filter"]
+                    "domain": ["type": "string", "description": "Optional domain filter"],
+                    "includeStaged": ["type": "boolean", "description": "Include staged (unpromoted) lessons (default false)"]
                 ]
             ])
         ),

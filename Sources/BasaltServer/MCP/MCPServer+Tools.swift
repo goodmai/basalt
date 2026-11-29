@@ -213,8 +213,11 @@ extension MCPServer {
 
     private func queryLibrary(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         guard let library else { throw .libraryMissing }
+        let query = try MCPArguments.string("query", in: args)
+        let domain = try MCPArguments.string("domain", in: args)
+        let includeStaged = try MCPArguments.optionalBoolean("includeStaged", in: args) ?? false
         do {
-            return .json(try await library.query(args?["query"] as? String, domain: args?["domain"] as? String))
+            return .json(try await library.query(query, domain: domain, includeStaged: includeStaged))
         } catch {
             throw .internalError("Cannot read the Experience Library: \(error)")
         }
@@ -246,8 +249,9 @@ extension MCPServer {
         let input = try loadHarness(args)
         var tokens = HarnessOptimizer.TokenBudgets()
         tokens.proposer = arguments.proposerMaxTokens
+        let selector = HarnessSelectorOptions(mode: arguments.selector, decisions: decisions)
         do {
-            let optimizer = HarnessOptimizer(orchestrator: orchestrator, spec: input.spec, library: library, tokens: tokens)
+            let optimizer = HarnessOptimizer(orchestrator: orchestrator, spec: input.spec, library: library, tokens: tokens, selector: selector)
             return .json(try await optimizer.optimize(
                 task: arguments.task, base: input.harness.tree, k: arguments.k, skipped: input.harness.skipped
             ))

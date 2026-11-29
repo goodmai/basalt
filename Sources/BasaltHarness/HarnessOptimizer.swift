@@ -356,15 +356,18 @@ public struct HarnessOptimizer: Sendable {
     let spec: HarnessSurfaceSpec
     let library: HarnessExperienceLibrary?
     let tokens: TokenBudgets
+    let selector: HarnessSelectorOptions
 
     public init(
         orchestrator: any ModelOrchestrating, spec: HarnessSurfaceSpec,
-        library: HarnessExperienceLibrary?, tokens: TokenBudgets = TokenBudgets()
+        library: HarnessExperienceLibrary?, tokens: TokenBudgets = TokenBudgets(),
+        selector: HarnessSelectorOptions = HarnessSelectorOptions()
     ) {
         self.orchestrator = orchestrator
         self.spec = spec
         self.library = library
         self.tokens = tokens
+        self.selector = selector
     }
 
     public func optimize(
@@ -468,7 +471,13 @@ public struct HarnessOptimizer: Sendable {
     }
 
     private func select(_ runs: [HarnessRunView], task: HarnessTask, warnings: inout [String]) async throws -> HarnessSelection {
-        let finalists = ContrastiveSelector.finalists(runs)
+        if selector.mode == .ensemble {
+            return try await selectEnsemble(runs, task: task, warnings: &warnings)
+        }
+        return try await judgeFinalists(ContrastiveSelector.finalists(runs), task: task, warnings: &warnings)
+    }
+
+    func judgeFinalists(_ finalists: [HarnessRunView], task: HarnessTask, warnings: inout [String]) async throws -> HarnessSelection {
         guard finalists.count > 1 else {
             let ids = finalists.map(\.candidateId)
             return HarnessSelection(winnerId: ids[0], finalists: ids, judged: false, judgeFallback: false)
