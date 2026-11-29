@@ -155,29 +155,46 @@ enum MTPSidecar {
     }
 
     static func load(directory: URL, target: any LanguageModel, draftHead: Bool = false) throws -> (any MTPDrafterModel)? {
-        guard let url = file(in: directory) else { return nil }
-        if let nemotron = target as? NemotronLightningModel {
-            return try loadNemotron(url: url, target: nemotron)
-        }
-        if let inkling = target as? Inkling2Model {
-            return GreedyDraftingMTPDrafter(try Inkling2DSparkDraftModel.load(url: url, directory: directory, target: inkling))
+        try loadWithSource(directory: directory, target: target, draftHead: draftHead)?.drafter
+    }
+
+    static func loadWithSource(
+        directory: URL, target: any LanguageModel, draftHead: Bool = false
+    ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
+        if let url = file(in: directory) {
+            if let nemotron = target as? NemotronLightningModel {
+                return (try loadNemotron(url: url, target: nemotron), url)
+            }
+            if let inkling = target as? Inkling2Model {
+                return (GreedyDraftingMTPDrafter(try Inkling2DSparkDraftModel.load(url: url, directory: directory, target: inkling)), url)
+            }
+            guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
+            let weights = normalizeMTPWeights(try loadArrays(url: url))
+            return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead), url)
         }
         guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
+        guard let inShard = try inShardWeights(in: directory) else { return nil }
+        let drafter = try loadQwen35(
+            directory: directory, weights: inShard.weights, sourceLabel: inShard.source.lastPathComponent,
+            target: target, draftHead: draftHead)
+        return (drafter, inShard.source)
+    }
+
+    private static func loadQwen35(
+        directory: URL, weights rawWeights: [String: MLXArray], sourceLabel: String,
+        target: any LanguageModel, draftHead: Bool
+    ) throws -> any MTPDrafterModel {
         let data = try Data(contentsOf: directory.appending(component: "config.json"))
         let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let textConfig = root?["text_config"] as? [String: Any] ?? root
-        guard let hiddenSize = textConfig?["hidden_size"] as? Int else { throw MTPSidecarError.malformed("config.json has no hidden_size") }
-        var weights = try loadArrays(url: url)
-        guard let preconvertedNorms = preconvertedNorms(weights) else { throw MTPSidecarError.malformed("\(url.lastPathComponent) has no mtp.norm.weight") }
+        guard textConfig?["hidden_size"] is Int else { throw MTPSidecarError.malformed("config.json has no hidden_size") }
+        guard let preconvertedNorms = preconvertedNorms(rawWeights) else { throw MTPSidecarError.malformed("\(sourceLabel) has no mtp.norm.weight") }
         let model = target is Qwen35Model
             ? Qwen35MTPDraftModel(try JSONDecoder.json5().decode(Qwen35Configuration.self, from: data), preconvertedNorms: preconvertedNorms)
             : Qwen35MTPDraftModel(try JSONDecoder.json5().decode(Qwen35TextConfiguration.self, from: data), preconvertedNorms: preconvertedNorms)
-        weights = model.sanitize(weights: weights)
-        if let quantization = try quantization(of: weights, hiddenSize: hiddenSize) {
-            quantize(model: model) { path, _ in
-                weights["\(path).scales"] == nil ? nil : (quantization.groupSize, quantization.bits, .affine)
-            }
-        }
+        let weights = model.sanitize(weights: rawWeights)
+        try validateQuantizedWeights(in: model, weights: weights)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         eval(model)
         if draftHead, !model.useDraftHead(of: target) {
@@ -194,5 +211,121 @@ enum MTPSidecar {
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         eval(model)
         return GreedyDraftingMTPDrafter(model)
+    }
+}
+
+extension MTPSidecar {
+    static func normalizedMTPKey(_ key: String) -> String? {
+        if key.hasPrefix("mtp.") { return key }
+        if key.hasPrefix("language_model.mtp.") {
+            return String(key.dropFirst("language_model.".count))
+        }
+        return nil
+    }
+
+    static func normalizeMTPWeights(_ weights: [String: MLXArray]) -> [String: MLXArray] {
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(weights.count)
+        for (key, value) in weights {
+            out[normalizedMTPKey(key) ?? key] = value
+        }
+        return out
+    }
+
+    static func inShardWeights(in directory: URL) throws -> (weights: [String: MLXArray], source: URL)? {
+        let entries = indexedMTPShards(in: directory) ?? scannedMTPShards(in: directory)
+        var collected: [String: MLXArray] = [:]
+        var matchedShards: [URL] = []
+        for entry in entries {
+            let lazy = try loadArrays(url: entry.shard)
+            var matched = false
+            for key in entry.keys {
+                guard let normalized = normalizedMTPKey(key), let value = lazy[key] else { continue }
+                collected[normalized] = value
+                matched = true
+            }
+            if matched { matchedShards.append(entry.shard) }
+        }
+        guard !collected.isEmpty, let first = matchedShards.first else { return nil }
+        return (collected, matchedShards.count == 1 ? first : directory)
+    }
+
+    static func validateQuantizedWeights(in model: Module, weights: [String: MLXArray]) throws(MTPSidecarError) {
+        for (path, module) in model.leafModules().flattened() {
+            let scales = weights["\(path).scales"]
+            let packed = weights["\(path).weight"]
+            guard scales != nil || packed?.dtype == .uint32 else { continue }
+            let pair = try packedWeightPair(path: path, module: module, packed: packed, scales: scales)
+            try validatePackedGeometry(path: path, unquantized: pair.unquantized, packed: pair.packed, scales: pair.scales, weights: weights)
+        }
+    }
+
+    private static func packedWeightPair(
+        path: String, module: Module, packed: MLXArray?, scales: MLXArray?
+    ) throws(MTPSidecarError) -> (unquantized: MLXArray, packed: MLXArray, scales: MLXArray) {
+        guard case .value(let unquantized) = module.parameters()["weight"],
+              let scales, let packed, packed.dtype == .uint32,
+              unquantized.ndim >= 2, packed.ndim == unquantized.ndim, scales.ndim == unquantized.ndim else {
+            throw MTPSidecarError.malformed("\(path) has invalid quantized weight or scales")
+        }
+        return (unquantized, packed, scales)
+    }
+
+    private static func validatePackedGeometry(
+        path: String, unquantized: MLXArray, packed: MLXArray, scales: MLXArray, weights: [String: MLXArray]
+    ) throws(MTPSidecarError) {
+        let origInCols = unquantized.dim(-1)
+        let groups = scales.dim(-1)
+        let totalBits = packed.dim(-1) * 32
+        guard origInCols > 0, groups > 0, origInCols.isMultiple(of: groups), totalBits.isMultiple(of: origInCols) else {
+            throw MTPSidecarError.malformed("\(path) shapes \(packed.shape) and \(scales.shape) do not match width \(origInCols)")
+        }
+        let groupSize = origInCols / groups
+        let bits = totalBits / origInCols
+        guard isValidQuantization(
+            groupSize: groupSize, bits: bits,
+            hasBiases: weights["\(path).biases"] != nil,
+            hasGlobalScale: weights["\(path).global_scale"] != nil) else {
+            throw MTPSidecarError.malformed("\(path) quantization (bits=\(bits), group_size=\(groupSize)) is not supported")
+        }
+    }
+
+    private static func isValidQuantization(
+        groupSize: Int, bits: Int, hasBiases: Bool, hasGlobalScale: Bool
+    ) -> Bool {
+        if hasGlobalScale { return !hasBiases && bits == 4 && groupSize == 16 }
+        if hasBiases { return [2, 3, 4, 5, 6, 8].contains(bits) && [32, 64, 128].contains(groupSize) }
+        return (bits == 4 && (groupSize == 16 || groupSize == 32)) || (bits == 8 && groupSize == 32)
+    }
+
+    private static func indexedMTPShards(in directory: URL) -> [(shard: URL, keys: [String])]? {
+        let index = directory.appending(component: "model.safetensors.index.json")
+        guard let data = try? Data(contentsOf: index),
+              let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String],
+              !map.isEmpty else { return nil }
+        let files = Set(map.values)
+        guard files.allSatisfy({ isSafeShardName($0) && FileManager.default.fileExists(atPath: directory.appending(component: $0).path) }) else {
+            return nil
+        }
+        var byFile: [String: [String]] = [:]
+        for (key, file) in map where normalizedMTPKey(key) != nil {
+            byFile[file, default: []].append(key)
+        }
+        return byFile.keys.sorted().map { (shard: directory.appending(component: $0), keys: byFile[$0] ?? []) }
+    }
+
+    private static func isSafeShardName(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+    }
+
+    private static func scannedMTPShards(in directory: URL) -> [(shard: URL, keys: [String])] {
+        var result: [(shard: URL, keys: [String])] = []
+        for shard in ModelFitAnalyzer.safetensorsShards(in: directory) {
+            let size = (try? FileManager.default.attributesOfItem(atPath: shard.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
+            guard case .success(let header) = ModelInspector.readSafetensors(at: shard, fileSize: size) else { continue }
+            let mtpKeys = header.tensors.keys.filter { normalizedMTPKey($0) != nil }
+            if !mtpKeys.isEmpty { result.append((shard: shard, keys: mtpKeys)) }
+        }
+        return result
     }
 }
