@@ -97,6 +97,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     )
     var loopExit: Float?
 
+    @Option(
+        name: .customLong("experimental-reasoning-loop-threshold"),
+        help: "Experimental (#923): force the reasoning closing transition when the sliding-window reasoning 4-gram repetition rate reaches this fraction in (0, 1] after warmup (default: off)"
+    )
+    var reasoningLoopThreshold: Double?
+
     @Flag(
         name: .customLong("experimental-dllm"),
         help: "Experimental (#819): decode masked-diffusion language models (model_type llada) with Fast-dLLM: blocks of 32 tokens unmasked in parallel above 0.9 confidence over a dual prompt/suffix KV cache. Such models are refused without this flag; other models decode as usual"
@@ -116,6 +122,9 @@ struct ExperimentalServeOptions: ParsableArguments {
 
     func validate() throws {
         if let loopExit, !(loopExit > 0 && loopExit < 1) { throw ValidationError("--experimental-loop-exit takes a fraction between 0 and 1, got \(loopExit)") }
+        if let threshold = reasoningLoopThreshold, !ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) {
+            throw ValidationError("--experimental-reasoning-loop-threshold takes a fraction in (0, 1], got \(threshold)")
+        }
         if telemetryConfidenceEvery < 0 { throw ValidationError("--telemetry-confidence-every takes 0 or a positive count, got \(telemetryConfidenceEvery)") }
         if let imageTokenBudget, !ImageTokenBudget.supported.contains(imageTokenBudget) {
             throw ValidationError("--image-token-budget takes one of \(ImageTokenBudget.supportedList), got \(imageTokenBudget)")

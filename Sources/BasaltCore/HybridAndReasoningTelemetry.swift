@@ -162,6 +162,10 @@ public struct ReasoningTelemetrySnapshot: Sendable, Codable, Equatable {
 }
 
 public enum ReasoningTelemetryMath: Sendable {
+    public static func isValidReasoningLoopThreshold(_ threshold: Double) -> Bool {
+        threshold.isFinite && threshold > 0 && threshold <= 1
+    }
+
     public static func nGramRepetitionRate(tokens: [Int], n: Int = 4) -> Double {
         guard n > 0, tokens.count > n else { return 0.0 }
         let totalWindows = tokens.count - n + 1

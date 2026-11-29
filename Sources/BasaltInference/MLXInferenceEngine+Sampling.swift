@@ -62,6 +62,52 @@ extension MLXInferenceEngine {
         return (components.appendingBasaltProcessor { ConfidenceProbeRecorder(probe: probe) }, probe)
     }
 
+    static func applyingReasoningLoopGuard(
+        threshold: Double?,
+        to components: GenerationComponents,
+        reasoning: ReasoningConfig?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        profile: any ModelProfile,
+        closingTurn: Bool = true
+    ) -> GenerationComponents {
+        guard let threshold, ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) else { return components }
+        guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else { return components }
+        guard let transition = budgetTransition(for: reasoning, profile: profile) else { return components }
+        let detector = ReasoningLoopDetector(threshold: threshold)
+        guard let spec = ReasoningLoopTransitionProcessor.makeSpec(
+            detector: detector, reasoning: reasoning, transition: transition, tokenizer: tokenizer
+        ) else { return components }
+        let guarded = components.appendingBasaltProcessor { ReasoningLoopTransitionProcessor(spec) }
+        return closingTurn ? guarded.closingThinkingForTheTurn(reasoning, tokenizer: tokenizer) : guarded
+    }
+
+    static func applyingReasoningControls(
+        _ request: GenerationRequest,
+        loopThreshold: Double?,
+        to components: GenerationComponents,
+        parameters: GenerateParameters,
+        context: ModelContext,
+        profile: any ModelProfile
+    ) throws(BasaltError) -> (components: GenerationComponents, closesThinking: Bool) {
+        let reasoning = context.configuration.reasoningConfig
+        let resolved = reasoning ?? reasoningProtocol(for: profile)
+        let hasTransition = resolved.flatMap { budgetTransition(for: $0, profile: profile) } != nil
+        let hasBudget = request.effectiveThinkingBudget != nil
+        var current = components
+        if hasBudget {
+            current = try applyingThinkingBudget(
+                request, to: current, parameters: parameters,
+                reasoning: reasoning, tokenizer: context.tokenizer, profile: profile)
+        }
+        let guarded = applyingReasoningLoopGuard(
+            threshold: loopThreshold, to: current,
+            reasoning: reasoning, tokenizer: context.tokenizer, profile: profile,
+            closingTurn: !hasBudget)
+        let loopEnabled = loopThreshold.map(ReasoningTelemetryMath.isValidReasoningLoopThreshold) == true
+        let closesThinking = hasTransition && (hasBudget || loopEnabled)
+        return (guarded, closesThinking)
+    }
+
     func sequenceBreakerIds(for request: GenerationRequest) async -> Set<Int> {
         guard (request.dryMultiplier ?? 0) > 0, let container else { return [] }
         let strings = request.drySequenceBreakers ?? DRYPenalty.defaultSequenceBreakers

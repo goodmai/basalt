@@ -36,6 +36,7 @@ struct RelayRoute {
     var alarm: NonFiniteLogitAlarm
     var startsThinking: Bool
     var confidenceProbe: ConfidenceProbe?
+    var closesThinking = false
 }
 
 struct CacheClaim {
@@ -110,13 +111,13 @@ extension MLXInferenceEngine {
     func budgeted(
         _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy, params: GenerateParameters,
         container: ModelContainer
-    ) async throws -> GenerationComponents {
-        guard request.effectiveThinkingBudget != nil, policy != .disabled else { return components }
+    ) async throws -> (components: GenerationComponents, closesThinking: Bool) {
+        let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
+        guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return (components, false) }
         let profile = profile
         return try await container.perform { context in
-            try Self.applyingThinkingBudget(
-                request, to: components, parameters: params,
-                reasoning: context.configuration.reasoningConfig, tokenizer: context.tokenizer, profile: profile)
+            try Self.applyingReasoningControls(
+                request, loopThreshold: threshold, to: components, parameters: params, context: context, profile: profile)
         }
     }
 
@@ -300,7 +301,7 @@ extension MLXInferenceEngine {
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
             onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile),
-            specialClosers: prompt.specialClosers))
+            specialClosers: prompt.specialClosers, closesThinking: route.closesThinking))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,

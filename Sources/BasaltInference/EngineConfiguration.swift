@@ -43,6 +43,7 @@ public struct EngineConfiguration: Sendable {
     public var dllm = false
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?
+    public var reasoningLoopThreshold: Double? = nil
 }
 
 extension EngineConfiguration {

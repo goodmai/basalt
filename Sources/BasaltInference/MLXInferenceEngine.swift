@@ -80,7 +80,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         let images = try await checkImages(&request, container: container)
         do {
             let rendered = try await render(request, tools: toolSpecs, images: images, container: container)
-            let components = try await budgeted(unbudgeted, request, rendered.policy, params: params, container: container)
+            let (components, closesThinking) = try await budgeted(unbudgeted, request, rendered.policy, params: params, container: container)
             let prompt = try await promptInput(rendered, request: request, container: container, epoch: epoch)
             let namespace = GenerationPlan.cacheNamespace(
                 request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
@@ -116,7 +116,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             let route = RelayRoute(
                 namespace: namespace, leaseID: claim.leaseID, epoch: epoch, container: container, alarm: alarm,
                 startsThinking: Self.relayStartsThinking(prompt, constrained: constraint != nil, policy: rendered.policy),
-                confidenceProbe: confidenceProbe)
+                confidenceProbe: confidenceProbe, closesThinking: closesThinking)
             return relayStream(launch, request, prompt, constraint, plan, route: route)
         } catch let err as BasaltError {
             throw err

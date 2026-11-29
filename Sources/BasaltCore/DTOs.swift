@@ -99,6 +99,7 @@ public struct GenerationRequest: Codable, Sendable {
     public var presencePenalty: Double?
     public var repetitionPenalty: Double?
     public var thinkingBudget: Int?
+    public var reasoningLoopThreshold: Double? = nil
     public private(set) var answerTokenLimit: Int? = nil
     public var responseFormat: ResponseFormat?
     public private(set) var sessionId: String? = nil
@@ -130,6 +131,7 @@ public struct GenerationRequest: Codable, Sendable {
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
         case logprobs
         case topLogprobs = "top_logprobs"
+        case reasoningLoopThreshold
     }
 
     public init(
@@ -250,6 +252,7 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(presencePenalty, in: -2.0...2.0, "presence_penalty must be in [-2.0, 2.0]")
         try Self.require(repetitionPenalty, in: Double.leastNonzeroMagnitude...2.0, "repetition_penalty must be in (0.0, 2.0]")
         try Self.require(thinkingBudget, in: 0...Self.maximumTokens, "thinking_budget must be in [0, \(Self.maximumTokens)]")
+        try Self.require(reasoningLoopThreshold, in: Double.leastNonzeroMagnitude...1.0, "reasoningLoopThreshold must be in (0.0, 1.0]")
         try Self.require(dryMultiplier, in: 0.0...Double.greatestFiniteMagnitude, "dry_multiplier must be >= 0")
         try Self.require(dryBase, in: 1.0...Double.greatestFiniteMagnitude, "dry_base must be >= 1")
         try Self.require(dryAllowedLength, in: 1...Int.max, "dry_allowed_length must be >= 1")

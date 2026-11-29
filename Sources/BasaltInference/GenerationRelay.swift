@@ -21,6 +21,7 @@ struct GenerationRelay: Sendable {
         var onyxReasoning: OnyxReasoningBox?
         var budgetClosing: String?
         var specialClosers: Set<String> = []
+        var closesThinking = false
     }
 
     let setup: Setup
@@ -43,7 +44,9 @@ struct GenerationRelay: Sendable {
     init(_ setup: Setup) {
         self.setup = setup
         declaredTools = Set(setup.request.tools?.map(\.name) ?? [])
-        splitter = ThinkingSplitter(startsThinking: setup.startsThinking, specialClosers: setup.specialClosers, reopens: setup.budgetClosing == nil)
+        splitter = ThinkingSplitter(
+            startsThinking: setup.startsThinking, specialClosers: setup.specialClosers,
+            reopens: setup.budgetClosing == nil && !setup.closesThinking)
         gate = ToolCallGate(request: setup.request)
         scanner = setup.scansToolCallText ? NemotronToolCallScanner() : nil
         repetition = setup.guardsRepetition ? RepetitionGuard() : nil
