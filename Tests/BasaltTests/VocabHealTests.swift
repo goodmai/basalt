@@ -113,6 +113,21 @@ struct VocabHealTests {
         #expect(throws: BasaltError.self) {
             _ = try VocabHealCore.heal(sourceDirectory: srcDir, outputDirectory: srcDir, spec: validSpec)
         }
+        let linkParent = try VocabHealFixture.makeTempDir()
+        let symlinkedSource = linkParent.appendingPathComponent("src-link")
+        try FileManager.default.createSymbolicLink(at: symlinkedSource, withDestinationURL: srcDir)
+        let nestedOutput = srcDir.appendingPathComponent("nested-out")
+        let nonEmptyOut = try VocabHealFixture.makeTempDir()
+        try Data("keep".utf8).write(to: nonEmptyOut.appendingPathComponent("existing.txt"))
+        defer {
+            try? FileManager.default.removeItem(at: linkParent)
+            try? FileManager.default.removeItem(at: nonEmptyOut)
+        }
+        for badOut in [symlinkedSource, nestedOutput, nonEmptyOut] {
+            #expect(throws: BasaltError.self) {
+                _ = try VocabHealCore.heal(sourceDirectory: srcDir, outputDirectory: badOut, spec: validSpec)
+            }
+        }
         #expect(throws: BasaltError.self) {
             _ = try VocabHealCore.heal(sourceDirectory: srcDir, outputDirectory: outDir, spec: validSpec, options: VocabHealOptions(epsilon: 0))
         }

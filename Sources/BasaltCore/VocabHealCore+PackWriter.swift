@@ -1,5 +1,43 @@
 import Foundation
 
+extension VocabPackWriter {
+    static func validateDirectories(source: URL, output: URL) throws(BasaltError) {
+        let fm = FileManager.default
+        var isSourceDir: ObjCBool = false
+        guard fm.fileExists(atPath: source.path, isDirectory: &isSourceDir), isSourceDir.boolValue else {
+            throw .modelNotFound(identifier: source.path)
+        }
+        let sourceCanon = canonicalComponents(source)
+        let outputCanon = canonicalComponents(output)
+        guard sourceCanon != outputCanon else {
+            throw .invalidRequestStructure(details: "output directory must differ from source directory")
+        }
+        guard !outputCanon.starts(with: sourceCanon), !sourceCanon.starts(with: outputCanon) else {
+            throw .invalidRequestStructure(details: "output directory must not overlap or nest inside source directory")
+        }
+        var isOutDir: ObjCBool = false
+        if fm.fileExists(atPath: output.path, isDirectory: &isOutDir) {
+            guard isOutDir.boolValue else {
+                throw .invalidRequestStructure(details: "output path exists and is not a directory: \(output.path)")
+            }
+            let existing = (try? fm.contentsOfDirectory(atPath: output.path)) ?? []
+            guard existing.isEmpty else {
+                throw .invalidRequestStructure(details: "output directory must be empty: \(output.path)")
+            }
+        }
+    }
+
+    private static func canonicalComponents(_ url: URL) -> [String] {
+        var existing = url.standardizedFileURL
+        var missing: [String] = []
+        while !FileManager.default.fileExists(atPath: existing.path), existing.pathComponents.count > 1 {
+            missing.insert(existing.lastPathComponent, at: 0)
+            existing = existing.deletingLastPathComponent()
+        }
+        return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
+    }
+}
+
 enum VocabPackWriter {
     static func write(
         source: URL,
@@ -51,10 +89,6 @@ enum VocabPackWriter {
     private static func linkOrCopyItem(from src: URL, to dst: URL) throws(BasaltError) {
         let resolved = src.resolvingSymlinksInPath()
         let fm = FileManager.default
-        if fm.fileExists(atPath: dst.path) {
-            try? fm.removeItem(at: dst)
-        }
-        if (try? fm.linkItem(at: resolved, to: dst)) != nil { return }
         let temp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).tmp.\(UUID().uuidString)")
         defer { try? fm.removeItem(at: temp) }
         do {

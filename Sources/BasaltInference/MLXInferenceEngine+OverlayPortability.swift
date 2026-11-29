@@ -11,16 +11,16 @@ struct ExportableRankOne: Sendable {
     var output: [Float]
     var scale: Float
     var gates: GateRequest?
-    var fingerprint: String
+    var fingerprint: String?
 
-    func manifest() throws(BasaltError) -> OverlayManifest {
+    func manifest(fingerprint resolvedFingerprint: String) throws(BasaltError) -> OverlayManifest {
         try OverlayManifest(
             kind: kind,
             layer: layer,
             module: module,
             factors: OverlayManifest.RankOneFactors(input: input, output: output, scale: scale),
             gates: gates,
-            fingerprint: fingerprint
+            fingerprint: fingerprint ?? resolvedFingerprint
         )
     }
 }
@@ -32,6 +32,8 @@ private struct CapturedParameterFingerprint: Sendable {
 
 extension MLXInferenceEngine {
     public func exportOverlay(_ id: OverlayID) async throws(BasaltError) -> OverlayManifest {
+        guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
+        guard launches.isEmpty, leases.isEmpty else { throw .serverBusy(retryAfterSeconds: 1) }
         _ = await overlays()
         guard let applied = modelFacts.deltas.values.first(where: { $0.info?.id == id }) else {
             throw .invalidRequestStructure(details: "overlay_export: no active overlay with id \(id.rawValue)")
@@ -39,7 +41,17 @@ extension MLXInferenceEngine {
         guard let record = applied.rankOne else {
             throw .invalidRequestStructure(details: "overlay_export: overlay \(id.rawValue) is not an exportable rank-1 or steering overlay")
         }
-        return try record.manifest()
+        let fingerprint: String
+        if let existing = record.fingerprint {
+            fingerprint = existing
+        } else {
+            let epoch = modelEpoch
+            fingerprint = try await pristineParameterFingerprint(in: container, epoch: epoch)
+            guard self.container === container, modelEpoch == epoch else {
+                throw .inferenceHardwareFailure(reason: "the model was replaced while exporting the overlay")
+            }
+        }
+        return try record.manifest(fingerprint: fingerprint)
     }
 
     public func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict {
@@ -72,11 +84,10 @@ extension MLXInferenceEngine {
         }
         let live = modelFacts.deltas.filter { !$0.value.slice.isEmpty || $0.value.pack != nil }
         let captured = try await Self.labRun(container, "parameter fingerprint") { context -> CapturedParameterFingerprint in
-            let pristine = Self.loraModules(of: context.model).isEmpty
             let hash = try Self.lifted(live, in: context.model) {
-                ParameterFingerprint.capture(of: context.model).aggregateHash
+                ParameterFingerprint.capturePristine(of: context.model).aggregateHash
             }
-            return CapturedParameterFingerprint(hash: hash, pristine: pristine)
+            return CapturedParameterFingerprint(hash: hash, pristine: true)
         }
         if captured.pristine, self.container === container, modelEpoch == epoch {
             record(.learned(epoch) { $0.pristineParameterFingerprint = captured.hash })
@@ -84,14 +95,8 @@ extension MLXInferenceEngine {
         return captured.hash
     }
 
-    func rankOneRecord(
-        for source: AdapterSource,
-        gate: GateRequest?,
-        container: ModelContainer,
-        epoch: ModelEpoch
-    ) async throws(BasaltError) -> ExportableRankOne? {
+    func rankOneRecord(for source: AdapterSource, gate: GateRequest?) -> ExportableRankOne? {
         guard case .rankOne(let module, let input, let output, let scale) = source else { return nil }
-        let fingerprint = try await pristineParameterFingerprint(in: container, epoch: epoch)
         return ExportableRankOne(
             kind: .rankOneAdapter,
             layer: OverlayManifest.inferredLayer(from: module),
@@ -100,7 +105,7 @@ extension MLXInferenceEngine {
             output: output,
             scale: scale,
             gates: gate,
-            fingerprint: fingerprint
+            fingerprint: nil
         )
     }
 

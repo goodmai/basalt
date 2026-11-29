@@ -22,11 +22,7 @@ extension MLXInferenceEngine {
         let key = Self.describe(source)
         try checkAdapterSlotAvailable(key)
         let epoch = modelEpoch
-        let rankOne = try await rankOneRecord(for: source, gate: request, container: container, epoch: epoch)
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceHardwareFailure(reason: "the model was replaced while the adapter was prepared; nothing is applied")
-        }
-        try checkAdapterSlotAvailable(key)
+        let rankOne = rankOneRecord(for: source, gate: request)
         record(.learned(epoch) { $0.deltas[key] = AppliedDelta() })
         let modules: [String]
         do throws(BasaltError) {

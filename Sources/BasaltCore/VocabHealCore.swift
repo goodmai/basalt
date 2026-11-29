@@ -154,13 +154,7 @@ public enum VocabHealCore {
     }
 
     private static func validateDirectories(source: URL, output: URL) throws(BasaltError) {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDir), isDir.boolValue else {
-            throw .modelNotFound(identifier: source.path)
-        }
-        guard source.standardizedFileURL != output.standardizedFileURL else {
-            throw .invalidRequestStructure(details: "output directory must differ from source directory")
-        }
+        try VocabPackWriter.validateDirectories(source: source, output: output)
     }
 
     private static func healTable(

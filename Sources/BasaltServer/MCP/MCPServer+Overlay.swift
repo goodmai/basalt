@@ -87,7 +87,7 @@ extension MCPServer {
     func overlayExport(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         let id = OverlayID(try MCPArguments.required("id", MCPArguments.integer("id", in: args, ResearchCall.nonNegative)))
         do throws(BasaltError) {
-            return .json(try await orchestrator.research { model throws(BasaltError) in
+            return .json(try await orchestrator.researchIfIdle { model throws(BasaltError) in
                 try await ResearchCall.lab(model).exportOverlay(id)
             })
         } catch {

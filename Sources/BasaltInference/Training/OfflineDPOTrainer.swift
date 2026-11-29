@@ -324,7 +324,10 @@ extension OfflineDPOTrainer {
         step: Int,
         config: OfflineDPOConfig
     ) throws {
-        let guardConfig = config.sharpeningGuardConfig
+        var guardConfig = config.sharpeningGuardConfig
+        if entropyBefore.isFinite, entropyBefore < guardConfig.minEntropy {
+            guardConfig.minEntropy = 0
+        }
         let currentEntropy = ADPOTrainer.policyEntropy(model: model, pairs: evalSubset)
         guard !ADPOMetrics.isEntropyCollapsed(before: entropyBefore, current: currentEntropy, config: guardConfig) else {
             let tax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: currentEntropy)

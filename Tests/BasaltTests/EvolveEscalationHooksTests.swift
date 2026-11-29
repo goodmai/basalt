@@ -71,6 +71,7 @@ struct EvolveEscalationCoreAndCLITests {
             #expect(throws: BasaltError.self) { try candidate.validate() }
         }
         #expect(throws: BasaltError.self) { _ = try OverlayManifest.fromJSON("{not json") }
+        #expect(throws: BasaltError.self) { _ = try OverlayManifest.load(fromFile: "/dev/zero") }
     }
 
     @Test("CLI parses repeatable serve --overlay and models train --dpo-pairs with sharpening-tax/entropy flags")
@@ -373,14 +374,28 @@ struct OfflineDPOEntropyGuardTests {
         #expect(FileManager.default.fileExists(atPath: normalOut.appending(component: "adapters.safetensors").path))
         #expect(try await WeightDeltaTests.logits(container) == pristineLogits)
 
+        let collapseH0 = try await container.perform { context in
+            let parsed = try PreferencePairsLoader.load(from: collapsePairs.path)
+            let tokenized = try OfflineDPOTrainer.tokenize(parsed, maxSeqLen: 128, context: context)
+            return ADPOTrainer.policyEntropy(model: context.model, pairs: tokenized)
+        }
         let minEntOut = scratch.appending(component: "min-ent-adapter")
-        var minEntConfig = OfflineDPOConfig(pairsPath: collapsePairs.path, beta: 0.5, iterations: 6, learningRate: 1e-2, batchSize: 2, maxSeqLen: 128)
+        var minEntConfig = OfflineDPOConfig(pairsPath: collapsePairs.path, beta: 0.5, iterations: 15, learningRate: 2e-2, batchSize: 2, maxSeqLen: 128)
         (minEntConfig.rank, minEntConfig.layers, minEntConfig.output) = (4, [0, 1, 2, 3], minEntOut.path)
-        minEntConfig.minEntropy = max(h0 + 1.0, 6.0)
+        minEntConfig.minEntropy = collapseH0 * 0.9999
+        minEntConfig.maxSharpeningTax = 0.99
         let minEntError = await #expect(throws: BasaltError.self) { _ = try await engine.trainOfflineDPO(minEntConfig) }
         #expect(minEntError?.localizedDescription.contains("sharpening-tax/entropy guard") == true)
         #expect(!FileManager.default.fileExists(atPath: minEntOut.appending(component: "adapters.safetensors").path))
         #expect(try await WeightDeltaTests.logits(container) == pristineLogits)
+
+        let lowBaseOut = scratch.appending(component: "low-base-adapter")
+        var lowBaseConfig = OfflineDPOConfig(pairsPath: normalPairs.path, beta: 0.2, iterations: 2, learningRate: 1e-3, batchSize: 2, maxSeqLen: 128)
+        (lowBaseConfig.rank, lowBaseConfig.layers, lowBaseConfig.output) = (4, [2, 3], lowBaseOut.path)
+        lowBaseConfig.minEntropy = h0 + 1.0
+        lowBaseConfig.maxSharpeningTax = 0.99
+        let lowBaseReport = try await engine.trainOfflineDPO(lowBaseConfig)
+        #expect(lowBaseReport.losses.count == 2)
 
         let taxOut = scratch.appending(component: "tax-adapter")
         var taxConfig = OfflineDPOConfig(pairsPath: collapsePairs.path, beta: 0.5, iterations: 15, learningRate: 2e-2, batchSize: 2, maxSeqLen: 128)

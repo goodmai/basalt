@@ -68,7 +68,7 @@ extension OpenAIController {
         let enableThinking: Bool?
         var imageTokenBudget: Int? = nil
         var chatTemplateKwargs: ChatTemplateKwargs? = nil
-        var seed: UInt64? = nil
+        var seed: Int64? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -114,7 +114,7 @@ extension OpenAIController {
                 temperature: temperature, topP: topP, minP: minP, dynamicTemperature: dynamicTemperature, topK: topK,
                 presencePenalty: presencePenalty, repetitionPenalty: repetitionPenalty,
                 speculativeLookup: speculativeLookup, grammarJumpForward: grammarJumpForward,
-                antiRepetition: antiRepetition, seed: seed)
+                antiRepetition: antiRepetition, seed: seed.flatMap { $0 >= 0 ? UInt64($0) : nil })
         }
     }
 

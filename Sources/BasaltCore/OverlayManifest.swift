@@ -187,10 +187,13 @@ extension OverlayManifest {
     }
 
     public static func load(fromFile path: String) throws(BasaltError) -> OverlayManifest {
-        let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).resolvingSymlinksInPath()
         let data: Data
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard (attributes[.type] as? FileAttributeType) == .typeRegular else {
+                throw BasaltError.invalidRequestStructure(details: "overlay manifest \(url.path) must be a regular file")
+            }
             if let size = attributes[.size] as? NSNumber, size.intValue > maxFileBytes {
                 throw BasaltError.invalidRequestStructure(details: "overlay manifest \(url.path) exceeds \(maxFileBytes) bytes")
             }
