@@ -8,9 +8,9 @@ extension MLXInferenceEngine {
     }
 
     static func drafterBytes(_ assistants: [URL]) -> ByteCount {
-        ByteCount(assistants.first.map { ModelFitAnalyzer.safetensorsShards(in: $0) }?.reduce(Int64(0)) { total, shard in
+        ByteCount(assistants.map { ModelFitAnalyzer.safetensorsShards(in: $0).reduce(Int64(0)) { total, shard in
             total + ((try? FileManager.default.attributesOfItem(atPath: shard.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0)
-        } ?? 0)
+        } }.max() ?? 0)
     }
 
     func mtpAssistants(target directory: URL, modelPath: String, root: URL = ModelCache.root) -> [URL] {

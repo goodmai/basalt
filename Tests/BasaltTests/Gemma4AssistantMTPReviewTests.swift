@@ -101,7 +101,7 @@ struct Gemma4AssistantMTPLoadTests {
         #expect(throws: (any Error).self) { try Gemma4AssistantDrafter.load(from: found, strict: true, target: target) }
     }
 
-    @Test("The scan runs only for a gemma4 or gemma4_unified target and keeps the assistants that fit it; a named drafter is kept as given; the assistant's safetensors bytes are what the fit reserves")
+    @Test("The scan runs only for a gemma4 or gemma4_unified target and keeps the assistants that fit it; a named drafter is kept as given; the fit reserves the safetensors bytes of the largest candidate, whichever of them loads")
     func scanScopeAndDrafterBytes() async throws {
         let root = Self.temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -124,6 +124,9 @@ struct Gemma4AssistantMTPLoadTests {
         #expect(size > 0)
         #expect(MLXInferenceEngine.drafterBytes([fitting]) == ByteCount(size))
         #expect(MLXInferenceEngine.drafterBytes([]) == .zero)
+        try Data(count: Int(size) + 64).write(to: wide.appending(component: "model.safetensors"))
+        #expect(MLXInferenceEngine.drafterBytes([fitting, wide]) == ByteCount(size + 64))
+        #expect(MLXInferenceEngine.drafterBytes([wide, fitting]) == ByteCount(size + 64))
     }
 
     @Test("Reserving the drafter's bytes turns a MoE that just fits resident with its context floor into an expert-streaming load (#793)")

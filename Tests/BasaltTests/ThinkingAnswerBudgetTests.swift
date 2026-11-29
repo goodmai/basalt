@@ -58,6 +58,24 @@ struct ThinkingAnswerBudgetTests {
         #expect((try? negative.validated()) == nil)
     }
 
+    @Test("At the max_tokens maximum the thinking budget comes out of the answer share, which keeps at least half the maximum, so the forced close never fires at token 0 (#951)")
+    func reservationAtTheMaximumKeepsTheBudget() {
+        let cap = GenerationRequest.maximumTokens, headroom = GenerationRequest.thinkingTransitionHeadroom
+        let budgeted = Self.reserved(answer: cap, budget: 1024)
+        #expect(budgeted.maxTokens == cap && budgeted.answerTokenLimit == cap - 1024 - headroom)
+        #expect(budgeted.effectiveThinkingBudget == 1024)
+        let unbudgeted = Self.reserved(answer: cap)
+        #expect(unbudgeted.effectiveThinkingBudget == GenerationRequest.defaultThinkingBudget)
+        let nearCap = Self.reserved(answer: cap - 100, budget: 4096)
+        #expect(nearCap.answerTokenLimit == cap - 4096 - headroom && nearCap.effectiveThinkingBudget == 4096)
+        let whole = Self.reserved(answer: cap, budget: cap)
+        #expect(whole.maxTokens == cap && whole.answerTokenLimit == cap / 2)
+        #expect(whole.effectiveThinkingBudget == cap - cap / 2 - headroom)
+        let off = GenerationRequest(prompt: "p", maxTokens: cap).with { $0.thinkingBudget = 1024; $0.enableThinking = false }.reservingThinking()
+        #expect(off.answerTokenLimit == cap && off.maxTokens == cap)
+        #expect((try? budgeted.validated()) != nil)
+    }
+
     @Test("Tokens that show no text do not count against the answer limit: a forced tool call's arguments and tool-call text held by the scanner run past a short max_tokens")
     func toolCallTokensAreNotAnswerTokens() {
         let forced = GenerationRelayTests.run(

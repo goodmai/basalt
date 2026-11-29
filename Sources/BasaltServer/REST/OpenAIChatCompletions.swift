@@ -15,7 +15,9 @@ extension OpenAIController {
             let stream = dto.stream == true
             let anti = try pipeline.antiRepetition(parsed.antiRepetition, bodyBytes: buffer.readableBytes)
             let chat = try pipeline.parsed { () throws(BasaltError) in try Self.chatMessages(dto.messages) }
-            let detailBudget = dto.imageTokenBudget != nil ? nil : try pipeline.parsed { () throws(BasaltError) in try Self.imageDetailBudget(dto.messages) }
+            let detailBudget = try pipeline.parsed { () throws(BasaltError) in
+                try Self.imageDetailBudget(dto.messages, overridden: dto.imageTokenBudget != nil)
+            }
             let model = dto.model ?? modelId
             let prepared = try pipeline.prepare(ChatPipeline.Input(
                 chat: chat, maxTokens: dto.maxTokens,

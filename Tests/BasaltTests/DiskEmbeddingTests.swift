@@ -8,11 +8,11 @@ import MLXLMCommon
 
 @Suite("Gemma 4's per-layer token table stays in its safetensors and each forward reads only its tokens' rows behind --experimental-ple-on-disk (#940)", .serialized)
 struct DiskEmbeddingTests {
-    static func checkpoint(quantized: Bool) throws -> URL {
+    static func checkpoint(quantized: Bool, family: TinyModel.Family = .gemma4) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ple-on-disk-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var config = try #require(try JSONSerialization.jsonObject(with: Data(TinyModel.Family.gemma4.config.utf8)) as? [String: Any])
-        let model = try TinyModel.make(.gemma4)
+        var config = try #require(try JSONSerialization.jsonObject(with: Data(family.config.utf8)) as? [String: Any])
+        let model = try TinyModel.make(family)
         if quantized {
             config["quantization"] = ["group_size": 32, "bits": 4]
             quantize(model: model, groupSize: 32, bits: 4, filter: { path, _ in path.hasSuffix(DiskEmbeddingLoader.tableName) })
@@ -78,6 +78,27 @@ struct DiskEmbeddingTests {
         let groups = rows * (columns / groupSize) * float32
         #expect(ModelFitAnalyzer.ssdResidentBytes(in: directory) == .zero)
         #expect(ModelFitAnalyzer.ssdResidentBytes(in: directory, perLayerTableOnDisk: true) == ByteCount(Int64(packed + 2 * groups)))
+    }
+
+    @Test("With the flag on, a MoE that has a per-layer table still streams its experts, and a model with no routed experts falls back to the table on disk (#951)")
+    func expertStreamingComesFirst() async throws {
+        var configuration = EngineConfiguration()
+        configuration.pleOnDisk = true
+        configuration.expertStreaming = ExpertStreaming()
+        let engine = MLXInferenceEngine(configuration)
+        let moe = try Self.checkpoint(quantized: false, family: .gemma4Moe)
+        defer { try? FileManager.default.removeItem(at: moe) }
+        let dense = try Self.checkpoint(quantized: false)
+        defer { try? FileManager.default.removeItem(at: dense) }
+        for directory in [moe, dense] {
+            try Data(RWKVWorldTokenizerTests.vocabulary.utf8).write(to: directory.appending(component: RWKVWorldVocabulary.fileName))
+        }
+        let streamed = try await engine.loadContainer(from: moe)
+        let streamedKinds = await streamed.perform { (ExpertStreamingLoader.store(in: $0.model) != nil, Self.store(in: $0.model) != nil) }
+        #expect(streamedKinds.0 && !streamedKinds.1)
+        let onDisk = try await engine.loadContainer(from: dense)
+        let onDiskKinds = await onDisk.perform { (ExpertStreamingLoader.store(in: $0.model) != nil, Self.store(in: $0.model) != nil) }
+        #expect(!onDiskKinds.0 && onDiskKinds.1)
     }
 
     @Test("A plain table key (prefix.weight with scales and biases) indexes as one logical shard beside the sharded n-gram layout")
