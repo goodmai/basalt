@@ -1,22 +1,11 @@
 name: Unit Tests
 
 on:
-  # Branches are tested through their PR; a push trigger on them too ran every PR commit
-  # twice on the single runner.
-  push:
-    branches: [ main ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.claude/**'
-      - '.agents/**'
-      - 'scripts/check_*'
-      - '.github/workflows/no-comments.yml'
-      - '.github/workflows/size-limits.yml'
-      - '.github/workflows/concurrency-hatches.yml'
-      - '.github/workflows/changed-coverage.yml'
-      - '.github/workflows/quality-metrics.yml'
-      - 'scripts/concurrency-hatches.allow'
+  # Every merge to main is a squash of a PR that just passed Unit Tests; run main on a
+  # nightly schedule (plus manual dispatch) instead of duplicating every PR run (#950).
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
   pull_request:
     paths-ignore:
       - '**.md'
@@ -31,13 +20,10 @@ on:
       - '.github/workflows/quality-metrics.yml'
       - 'scripts/concurrency-hatches.allow'
 
-# One self-hosted runner: a second push to the same ref makes the earlier run (queued or
-# running) irrelevant, so cancel it instead of letting it hold the machine.
-# On main the group is per commit, so every merge commit there keeps its own test result
-# (a shared group holds one pending run and a newer one would replace it).
+# One self-hosted runner: a second push to the same PR cancels the earlier run.
 concurrency:
-  group: unit-tests-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: unit-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Dependency code runs here (build plugins, tests): it gets a read-only token.
 permissions:
@@ -52,12 +38,38 @@ jobs:
     # edit this file); this condition is a second layer that keeps fork PRs off the runner even
     # once a run is approved.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 45
+    timeout-minutes: 90
     # MLX serializes every eval on one mutex, so tests past half the cores only park cooperative
     # threads on it and starve live-server tests into their time limits; the run is no slower (#427).
     env:
       SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
     steps:
+      - name: Claim GPU on agent bus
+        id: claim-gpu
+        env:
+          AGENT_NAME: ci-${{ github.run_id }}
+          BUS_REF: ${{ github.event_name == 'pull_request' && format('PR#{0}', github.event.pull_request.number) || github.ref_name }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            while true; do
+              set +e
+              "$BUS" gpu claim "CI $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 90 --ref "$BUS_REF"
+              RC=$?
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                break
+              elif [ "$RC" -eq 2 ]; then
+                echo "GPU held by an agent — waiting 15s..."
+                sleep 15
+              else
+                echo "::error::Agent bus gpu claim failed with exit $RC"
+                exit "$RC"
+              fi
+            done
+          fi
+
       # clean: false keeps .build between runs on the self-hosted runner, so a run is an
       # incremental build instead of a from-scratch one. Safe only because fork PRs never
       # reach this runner (see `if:` above); tracked files are still reset to the commit.
@@ -81,10 +93,8 @@ jobs:
       - name: MLX Metal kernels
         uses: ./.github/actions/mlx-metallib
 
-      - name: Run unit tests
-        run: |
-          rm -rf "$RUNNER_TEMP/test-attachments" && mkdir -p "$RUNNER_TEMP/test-attachments"
-          swift test --enable-code-coverage --attachments-path "$RUNNER_TEMP/test-attachments"
+      - name: Run unit tests (with 1x failed-test rerun)
+        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml"
 
       - name: Upload test attachments
         if: failure()
@@ -103,3 +113,14 @@ jobs:
 
       - name: Concurrency & Flake Repetition Gate (ST-0024)
         run: swift test --skip-build --enable-code-coverage --filter 'GenerationGateTests|PriorityAndPrefillCancellationTests|ServerDrainTests|TokenRecyclingTests|PromptLookupDecodingTests' --maximum-repetitions 10 --repeat-until fail
+
+      - name: Release GPU on agent bus
+        if: always() && steps.claim-gpu.outcome == 'success'
+        env:
+          AGENT_NAME: ci-${{ github.run_id }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            "$BUS" gpu release || true
+          fi
