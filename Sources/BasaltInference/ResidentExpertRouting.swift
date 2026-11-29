@@ -5,25 +5,38 @@ import MLXLMCommon
 import BasaltCore
 
 final class ResidentExpertRoutingStore {
-    private static let maxPendingArrays = 8192
+    static let defaultMaxPendingBytes = 4 * 1024 * 1024
     private(set) var routing = ExpertRouting()
     let expertCountsByLayer: [Int: Int]
+    let maxPendingBytes: Int
     private var pending: [(layer: Int, indices: MLXArray)] = []
+    private(set) var pendingBytes = 0
 
-    init(expertCountsByLayer: [Int: Int]) {
+    init(expertCountsByLayer: [Int: Int], maxPendingBytes: Int = defaultMaxPendingBytes) {
         self.expertCountsByLayer = expertCountsByLayer
+        self.maxPendingBytes = max(1, maxPendingBytes)
     }
+
+    var pendingCount: Int { pending.count }
 
     func record(layer: Int, indices: MLXArray) {
         guard indices.size > 0 else { return }
-        if pending.count >= Self.maxPendingArrays { drain() }
+        let entryBytes = max(1, indices.nbytes)
+        if !pending.isEmpty, pendingBytes + entryBytes > maxPendingBytes {
+            drain()
+        }
         pending.append((layer, stopGradient(indices)))
+        pendingBytes += entryBytes
+        if pendingBytes >= maxPendingBytes {
+            drain()
+        }
     }
 
     func drain() {
         guard !pending.isEmpty else { return }
         let batch = pending
         pending.removeAll(keepingCapacity: true)
+        pendingBytes = 0
         let flat = batch.map { $0.indices.reshaped(-1).asType(.int32) }
         eval(flat)
         for (item, arr) in zip(batch, flat) {
@@ -46,23 +59,27 @@ private protocol ResidentExpertTapMarker: AnyObject {
     var routingStore: ResidentExpertRoutingStore { get }
 }
 
-private struct UnreflectedSwitchDelegate {
-    let forward: (MLXArray, MLXArray, Bool) -> MLXArray
+private struct TappedQuantizationSpec {
+    let groupSize: Int
+    let bits: Int
+    let mode: QuantizationMode
 }
 
 final class TappedSwitchLinear: SwitchLinear, ResidentExpertTapMarker, UntracedModule {
     @ModuleInfo(key: "scales") var scales: MLXArray?
     @ModuleInfo(key: "biases") var biases: MLXArray?
     @ParameterInfo(key: "global_scale") var globalScale: MLXArray?
-    private let delegate: UnreflectedSwitchDelegate
+    private let quantized: TappedQuantizationSpec?
     let routingStore: ResidentExpertRoutingStore
     let layerIndex: Int
 
     init?(wrapping source: SwitchLinear, layerIndex: Int, store: ResidentExpertRoutingStore) {
         let params = Dictionary(source.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         guard let weight = params["weight"], weight.ndim >= 3 else { return nil }
-        self.delegate = UnreflectedSwitchDelegate { x, indices, sorted in
-            source(x, indices, sortedIndices: sorted)
+        if let q = source as? QuantizedSwitchLinear {
+            self.quantized = TappedQuantizationSpec(groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        } else {
+            self.quantized = nil
         }
         self.routingStore = store
         self.layerIndex = layerIndex
@@ -83,8 +100,29 @@ final class TappedSwitchLinear: SwitchLinear, ResidentExpertTapMarker, UntracedM
     }
 
     override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
-        routingStore.record(layer: layerIndex, indices: indices)
-        return delegate.forward(x, indices, sortedIndices)
+        if x.ndim > 0, x.size == x.dim(-1) {
+            routingStore.record(layer: layerIndex, indices: indices)
+        }
+        if let quantized, let scales = self.scales {
+            var result = MLX.gatherQuantizedMM(
+                x,
+                self.weight,
+                scales: scales,
+                biases: self.biases,
+                rhsIndices: indices,
+                transpose: true,
+                groupSize: quantized.groupSize,
+                bits: quantized.bits,
+                mode: quantized.mode,
+                globalScale: self.globalScale,
+                sortedIndices: sortedIndices
+            )
+            if let bias = self.bias {
+                result = result + MLX.expandedDimensions(bias[indices], axis: -2)
+            }
+            return result
+        }
+        return super.callAsFunction(x, indices, sortedIndices: sortedIndices)
     }
 }
 
@@ -119,7 +157,11 @@ package enum ResidentExpertRoutingTap {
             }
         }
         guard !updates.isEmpty else { return }
-        _ = try? model.update(modules: ModuleChildren.unflattened(updates), verify: .noUnusedKeys)
+        do {
+            try model.update(modules: ModuleChildren.unflattened(updates), verify: .noUnusedKeys)
+        } catch {
+            BasaltLogger(module: "ExpertRouting").warn("ResidentExpertRoutingTap install failed: \(error.localizedDescription)")
+        }
     }
 
     static func store(in model: Module) -> ResidentExpertRoutingStore? {

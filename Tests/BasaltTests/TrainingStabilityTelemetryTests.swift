@@ -319,7 +319,7 @@ struct TrainingStabilityMonitorTests {
     }
 
     @Test("Zero-initialized lora_b scales against sibling lora_a norm and masked z-loss ignores padding")
-    func loraBSiblingNormAndMaskedZLoss() {
+    func loraBSiblingNormAndMaskedZLoss() throws {
         let loraABefore = MLXArray([Float(1.0), 0.0, 0.0, 1.0], [2, 2])
         let loraBBefore = MLXArray.zeros([2, 2], dtype: .float32)
         let before = TrainingStabilityMonitor.snapshotWeights(
@@ -329,6 +329,9 @@ struct TrainingStabilityMonitorTests {
         let loraBAfter = MLXArray([Float(1e-3), 0.0, 0.0, 1e-3], [2, 2])
         let after = NestedDictionary.unflattened([("layer0.lora_a", loraAAfter), ("layer0.lora_b", loraBAfter)])
         let telemetry = TrainingStabilityMonitor.computeStepTelemetry(step: 0, before: before, after: after)
+        let loraBRatio = try #require(telemetry.topLayerRatios.first(where: { $0.layerName == "layer0.lora_b" }))
+        #expect(Swift.abs(loraBRatio.weightNorm - sqrt(2.0)) < 1e-4)
+        #expect(Swift.abs(loraBRatio.ratio - 1e-3) < 1e-4)
         #expect(telemetry.maxUpdateToWeightRatio < 0.01)
 
         let logits = MLXArray([Float(100.0), 0.0, 1.0, 2.0], [1, 2, 2])
