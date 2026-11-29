@@ -5,7 +5,7 @@ import Testing
 
 @Suite("Expert arena sizing: reclaimable file-cache invariance, KV agreement, and tight-headroom cap (#925)")
 struct ExpertArenaStabilizationTests {
-    private static func gib(_ value: Double) -> ByteCount {
+    private func gib(_ value: Double) -> ByteCount {
         ByteCount(Int64((value * Double(ExpertArenaPlanner.gib)).rounded()))
     }
 
