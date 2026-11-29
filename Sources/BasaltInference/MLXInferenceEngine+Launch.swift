@@ -76,6 +76,7 @@ extension MLXInferenceEngine {
         var mtpPrefix: MTPPrefix?
         var onyxReasoning: OnyxReasoningBox?
         var stateLayers: [any KVCache]?
+        var reasoningConfig: ReasoningConfig?
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
