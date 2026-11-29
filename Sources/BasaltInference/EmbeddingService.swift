@@ -42,8 +42,13 @@ public struct EmbeddingService: EmbeddingEngine {
             let hasPoolingFile = FileManager.default.fileExists(
                 atPath: directory.appending(path: "1_Pooling/config.json").path)
             let baseStrategy = await loaded.poolingStrategy
-            self.isCausal = isCausal ?? (embeddingAdapter == nil && baseStrategy == .last)
-            self.poolingStrategyOverride = (embeddingAdapter != nil || isCausal == false) && !hasPoolingFile && baseStrategy == .last ? .mean : nil
+            if let trained = try embeddingAdapter.flatMap(LeJEPAAdapterMode.load(adapter:)) {
+                self.isCausal = isCausal ?? trained.isCausal
+                self.poolingStrategyOverride = .mean
+            } else {
+                self.isCausal = isCausal ?? (embeddingAdapter == nil && baseStrategy == .last)
+                self.poolingStrategyOverride = (embeddingAdapter != nil || isCausal == false) && !hasPoolingFile && baseStrategy == .last ? .mean : nil
+            }
             embedder = loaded
             let readme = (try? String(contentsOf: directory.appending(component: "README.md"), encoding: .utf8)) ?? ""
             models.append(EmbeddingModelInfo(

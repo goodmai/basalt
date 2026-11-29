@@ -83,6 +83,8 @@ extension MLXInferenceEngine {
         try withTaskCancellationShield {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try JSONEncoder().encode(configuration).write(to: directory.appending(component: "adapter_config.json"))
+            try JSONEncoder().encode(LeJEPAAdapterMode(isCausal: request.isCausal))
+                .write(to: directory.appending(component: LeJEPAAdapterMode.fileName))
             try LoRATrain.saveLoRAWeights(model: context.model, url: directory.appending(component: "adapters.safetensors"))
             try MLX.save(arrays: Dictionary(uniqueKeysWithValues: head.projector.parameters().flattened()), url: directory.appending(component: "jepa_projector.safetensors"))
         }
@@ -96,7 +98,6 @@ extension MLXInferenceEngine {
     ) throws -> LeJEPATrainReport {
         let views = GoodViewCollator.totalViewsPerScene
         let loss = LeJEPALoss(baseLambda: request.lambda, referenceSamples: request.batchSize * views, sliceCount: jepaSlices, viewsPerScene: views)
-        let directions = LeJEPALoss.unitDirections(projDim: jepaProjection, sliceCount: jepaSlices, seed: 42)
         let optimizer = TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate)
         if optimizer.usesQKClip {
             try QKClipController.validateTrainableSupport(for: head.backbone, prefix: "train_jepa")
@@ -111,13 +112,20 @@ extension MLXInferenceEngine {
             try Task.checkCancellation()
             var rng = SplitMix64(seed: UInt64(index) &+ 42)
             let batch = try collator.collate(scenes: jepaScenes(dataset.scenes, batchSize: request.batchSize, step: index), encode: encode, rng: &rng)
+            let directions = LeJEPALoss.unitDirections(projDim: jepaProjection, sliceCount: jepaSlices, seed: UInt64(index) &+ 42)
             let (values, gradients) = step(head, [batch.inputIds, batch.attentionMask, directions])
             let (clipped, norm) = clipGradNorm(gradients: gradients, maxNorm: request.maxGradNorm)
+            eval(values, norm)
+            let total = values[0].item(Float.self)
+            guard total.isFinite, norm.item(Float.self).isFinite else {
+                throw BasaltError.inferenceError(
+                    "train_jepa: the loss or its gradient became non-finite at step \(index) (loss \(total), invariance \(values[1].item(Float.self)), "
+                        + "SIGReg \(values[2].item(Float.self)), gradient norm \(norm.item(Float.self))); "
+                        + "the steps before it: loss \(report.losses.suffix(4)), gradient norm \(report.gradNorms.suffix(4)); nothing was saved")
+            }
             optimizer.learningRate = schedule(index)
             optimizer.update(model: head, gradients: clipped)
-            eval(head, optimizer, values, norm)
-            let total = values[0].item(Float.self)
-            guard total.isFinite else { throw BasaltError.inferenceError("train_jepa: the loss became non-finite at step \(index); nothing was saved") }
+            eval(head, optimizer)
             if optimizer.usesQKClip {
                 QKClipController.measureAndClip(model: head.backbone, inputs: batch.inputIds, isCausal: request.isCausal, options: optimizer.options)
             }

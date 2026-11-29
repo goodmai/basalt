@@ -67,6 +67,34 @@ struct LeJEPALossTests {
         #expect(abs(collapsedOut.effectiveLambda - expectedLambda) < 1e-6)
     }
 
+    @Test("Both terms equal the reference implementation's formulas computed on the host: the invariance is the mean squared distance to the global centroid over every element, and SIGReg on collapsed Z = 0 is N times the 17-knot integral of (1 - exp(-t^2/2))^2 exp(-t^2/2) with weights 2dt inside and dt at the ends (#930)")
+    func termsMatchTheReferenceFormulas() {
+        let (scenes, views, dim) = (3, 8, 6)
+        let values = (0 ..< scenes * views * dim).map { Float(sin(Double($0) * 0.37)) }
+        let z = MLXArray(values, [scenes * views, dim])
+        var squared: Float = 0
+        for scene in 0 ..< scenes {
+            for view in 0 ..< views {
+                for d in 0 ..< dim {
+                    let at = { (v: Int) in values[(scene * views + v) * dim + d] }
+                    let gap = at(view) - 0.5 * (at(0) + at(1))
+                    squared += gap * gap
+                }
+            }
+        }
+        let invariance = LeJEPALoss.invarianceLoss(z, viewsPerScene: views).item(Float.self)
+        #expect(abs(invariance - squared / Float(scenes * views * dim)) < 1e-5)
+
+        let dt: Float = 3.0 / 16.0
+        let integral = (0 ... 16).reduce(Float(0)) { sum, k in
+            let window = exp(-pow(Float(k) * dt, 2) / 2)
+            return sum + (k == 0 || k == 16 ? dt : 2 * dt) * window * pow(1 - window, 2)
+        }
+        let rows = 40
+        let collapsed = LeJEPALoss(sliceCount: 32).sigRegLoss(MLXArray.zeros([rows, dim], type: Float.self), seed: 3).item(Float.self)
+        #expect(abs(collapsed - Float(rows) * integral) < 1e-3)
+    }
+
     @Test("LeJEPALoss produces finite, non-zero gradients through MLXNN.valueAndGrad on JEPAHead")
     func valueAndGradFlow() throws {
         let backbone = try LeJEPABackboneTests.tinyQwen3Encoder()
