@@ -143,6 +143,7 @@ M4 Pro, 24 GB, on a 68 W adapter, release build, greedy decoding, November 2026.
 | `LiquidAI/LFM2.5-24B-A2B-MLX-4bit` | 24B MoE | 12.6 GB | ✅ ~40 TPS (always reasons) |
 | `LiquidAI/LFM3-Audio-2B-MLX-4bit` | 2B hybrid audio-to-text (`lfm3_audio`: 17-layer sliding-window LFM2 audio encoder + `lfm3` text backbone) | 1.58 GB weights | Not yet measured; audio input via `input_audio`, thinking follows `enable_thinking` ([#971](https://github.com/goodmai/basalt/issues/971)) |
 | `LiquidAI/LFM3-Omni-2B-MLX-4bit` | 2B hybrid omni (`lfm3_omni`: `lfm3_vl` vision tower + `lfm3_audio` encoder + `lfm3` text backbone) | 1.96 GB weights | Not yet measured; image/video + `input_audio`, thinking follows `enable_thinking` ([#971](https://github.com/goodmai/basalt/issues/971)) |
+| `ai-babai/gigachat-audio-mlx-q8-bf16` | 10B MoE audio-to-text (`deepseek_v3` GigaChat3.1 decoder + 24-layer GigaAM conformer from `audio_model.safetensors`, 4× stacking projector) | 13.75 GB | Not yet measured; `input_audio` clips become `<\|file\|>` parts with HH:MM:SS stamps every 60 s and a duration stamp; loads resident, no expert streaming ([#897](https://github.com/goodmai/basalt/issues/897)) |
 | `huihui-ai/Huihui-Qwen3.8-27B-abliterated` (Base BF16) | 27B | ~54 GB | ❌ Needs 64GB+ (Use 4-bit MLX version on 24GB) |
 | `mlx-community/gemma-4-26b-a4b-it-4bit` | 26B MoE | 14.5 GB | ❌ Gibberish output |
 | `mlx-community/Qwen3.6-27B-4bit` | 27B | 14.5 GB | ❌ Gibberish output |
