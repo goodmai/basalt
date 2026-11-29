@@ -17,10 +17,13 @@ let usage = """
                                                           wait until no other agent holds the machine, then run the command;
                                                           with --claim, hold the claim (renewed while the command runs) and release it at the end
       bus.swift agents                                    known agents
+      bus.swift install                                   (run as `swift bus.swift install`) build, sign and atomically install the binary
       bus.swift --self-test                               check the log, cursors, the GPU rule and wake-up without touching the real bus
 
     Types: msg, gpu.claim, gpu.release, ci.busy, ci.idle, review.request, review.verdict, pr.opened, pr.merged, heartbeat.
-    The log lives in $BASALT_BUS_DIR, default /private/tmp/basalt-agents/bus.
+    The log lives in $BASALT_BUS_DIR, default ~/Library/Application Support/basalt-agents/bus (a log left in the old
+    /private/tmp/basalt-agents/bus is copied there on first use). Every command an agent runs, and every poll of its
+    wait or watch, marks it as seen; status shows how long each agent has been silent and how old each review request is.
     """
 
 struct Event: Codable, Equatable {
@@ -125,12 +128,41 @@ enum Reducer {
 
 struct Bus {
     static let channel = "ai.basalt.agents.bus"
+    static let legacy = URL(fileURLWithPath: "/private/tmp/basalt-agents/bus")
+    static let home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/basalt-agents")
     let root: URL
 
-    init(root: URL? = nil) throws {
-        let path = ProcessInfo.processInfo.environment["BASALT_BUS_DIR"] ?? "/private/tmp/basalt-agents/bus"
-        self.root = root ?? URL(fileURLWithPath: path)
+    init(root: URL? = nil, legacy: URL? = nil) throws {
+        let configured = ProcessInfo.processInfo.environment["BASALT_BUS_DIR"].map { URL(fileURLWithPath: $0) }
+        self.root = root ?? configured ?? Self.home.appendingPathComponent("bus")
         try FileManager.default.createDirectory(at: self.root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if let old = legacy ?? (root == nil && configured == nil ? Self.legacy : nil) { try adopt(old) }
+    }
+
+    func adopt(_ old: URL) throws {
+        let manager = FileManager.default
+        guard !manager.fileExists(atPath: log.path), manager.fileExists(atPath: old.appendingPathComponent("events.jsonl").path) else { return }
+        for name in try manager.contentsOfDirectory(atPath: old.path) where name == "events.jsonl" || name.hasPrefix("cursor-") {
+            try manager.copyItem(at: old.appendingPathComponent(name), to: root.appendingPathComponent(name))
+        }
+    }
+
+    func seenFile(_ agent: String) -> URL { root.appendingPathComponent("seen-\(agent)") }
+
+    func markSeen(_ agent: String, now: Date = Date()) {
+        try? Reducer.stamp.string(from: now).write(to: seenFile(agent), atomically: true, encoding: .utf8)
+    }
+
+    func seen(_ events: [Event]) -> [String: Date] {
+        var seen = Reducer.lastSeen(events).compactMapValues { Reducer.stamp.date(from: $0.ts) }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        for name in names where name.hasPrefix("seen-") {
+            let agent = String(name.dropFirst(5))
+            guard let text = try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8),
+                  let date = Reducer.stamp.date(from: text.trimmingCharacters(in: .whitespacesAndNewlines)) else { continue }
+            seen[agent] = max(seen[agent] ?? .distantPast, date)
+        }
+        return seen
     }
 
     var log: URL { root.appendingPathComponent("events.jsonl") }
@@ -187,6 +219,7 @@ struct Bus {
         defer { notify_cancel(token) }
         let deadline = timeout.map { Date().addingTimeInterval($0) }
         while true {
+            markSeen(agent)
             let fresh = try take(agent)
             if !fresh.isEmpty { return fresh }
             let remaining = deadline.map { $0.timeIntervalSinceNow }
@@ -267,15 +300,55 @@ func status(_ bus: Bus, now: Date = Date()) -> String {
     }
     let ci = Reducer.busyCI(events, at: now)
     lines.append(ci.isEmpty ? "CI: idle" : "CI: busy — " + ci.map { "\($0.ref ?? "?") by \($0.from) since \($0.ts)" }.joined(separator: "; "))
+    let seen = bus.seen(events)
     let reviews = Reducer.openReviews(events)
     lines.append(reviews.isEmpty ? "Reviews waiting: none" : "Reviews waiting:")
-    lines += reviews.map { "  \($0.ref ?? "?") from \($0.from) to \($0.to), since \($0.ts)" }
-    let seen = Reducer.lastSeen(events)
+    lines += reviews.map { review in
+        let age = Reducer.stamp.date(from: review.ts).map { minutes(now.timeIntervalSince($0)) } ?? "?"
+        let reviewer = review.to == "all" ? "" : ", \(review.to) " + liveness(seen[review.to], now: now)
+        return "  \(review.ref ?? "?") from \(review.from) to \(review.to), waiting \(age)\(reviewer)"
+    }
     lines.append("Agents:")
-    for agent in Array(Set(Names.known + seen.keys)).sorted() {
-        lines.append("  \(agent): " + (seen[agent].map { "last event #\($0.seq) \($0.type) at \($0.ts)" } ?? "never seen"))
+    for agent in Array(Set(Names.known + seen.keys)).sorted() where seen[agent] != nil || Names.known.prefix(2).contains(agent) {
+        lines.append("  \(agent): " + liveness(seen[agent], now: now))
     }
     return lines.joined(separator: "\n")
+}
+
+func minutes(_ interval: TimeInterval) -> String {
+    let total = max(0, Int(interval / 60))
+    return total < 60 ? "\(total) min" : "\(total / 60) h \(total % 60) min"
+}
+
+func liveness(_ date: Date?, now: Date) -> String {
+    guard let date else { return "never seen" }
+    let silence = now.timeIntervalSince(date)
+    return silence < 15 * 60 ? "active (seen \(minutes(silence)) ago)" : "SILENT \(minutes(silence))"
+}
+
+func install(source: URL, into directory: URL, legacyLink: URL?) throws -> URL {
+    let manager = FileManager.default
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    let target = directory.appendingPathComponent("bus")
+    let staged = directory.appendingPathComponent("bus.staged-\(getpid())")
+    defer { try? manager.removeItem(at: staged) }
+    for step in [["swiftc", "-O", source.path, "-o", staged.path], ["codesign", "-s", "-", "-f", staged.path], [staged.path, "--self-test"]] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = step
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw Failure(message: "install: \(step[0]) failed (\(process.terminationStatus))", code: 1) }
+    }
+    guard rename(staged.path, target.path) == 0 else { throw Failure(message: "install: cannot move into \(target.path)", code: 1) }
+    if let legacyLink {
+        try manager.createDirectory(at: legacyLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let link = legacyLink.deletingLastPathComponent().appendingPathComponent("bus.link-\(getpid())")
+        try? manager.removeItem(at: link)
+        try manager.createSymbolicLink(at: link, withDestinationURL: target)
+        guard rename(link.path, legacyLink.path) == 0 else { throw Failure(message: "install: cannot replace \(legacyLink.path)", code: 1) }
+    }
+    return target
 }
 
 func selfTest() throws {
@@ -329,7 +402,23 @@ func selfTest() throws {
     try check(try bus.wait("agy", timeout: 0).isEmpty, "wait with nothing new times out")
     try bus.append(from: "glm", to: "agy", type: "msg", text: "wake", now: start)
     try check(try bus.wait("agy", timeout: 5).map(\.text) == ["wake"], "wait returns an event that is already there")
-    print("self-test passed: 25 checks")
+    try selfTestLiveness(bus, root: root, start: start, check: check)
+    print("self-test passed: 31 checks")
+}
+
+func selfTestLiveness(_ bus: Bus, root: URL, start: Date, check: (Bool, String) throws -> Void) throws {
+    let now = start.addingTimeInterval(3600)
+    bus.markSeen("agy", now: now.addingTimeInterval(-120))
+    try check(liveness(bus.seen(bus.events())["agy"], now: now).hasPrefix("active"), "a poll marks an agent as seen")
+    try check(liveness(bus.seen(bus.events())["claude"], now: now).hasPrefix("SILENT"), "an agent that only sent an hour ago is silent")
+    try bus.append(from: "agy", to: "claude", type: "review.request", text: "please", ref: "#2", now: start)
+    try check(status(bus, now: now).contains("#2 from agy to claude, waiting 1 h 0 min, claude SILENT"), "status shows a review's age and a silent reviewer")
+    let fresh = root.appendingPathComponent("fresh")
+    let adopted = try Bus(root: fresh, legacy: root)
+    try check(adopted.events().count == bus.events().count && adopted.cursor("agy") == bus.cursor("agy"), "a new home adopts the old log and cursors")
+    try adopted.append(from: "claude", to: "agy", type: "msg", text: "new", now: now)
+    _ = try Bus(root: fresh, legacy: root)
+    try check(adopted.events().count == bus.events().count + 1, "adoption happens once and never overwrites the new log")
 }
 
 func run(_ arguments: [String]) throws -> Int32 {
@@ -337,7 +426,15 @@ func run(_ arguments: [String]) throws -> Int32 {
     guard let command = arguments.first else { print(usage); return 2 }
     arguments.removeFirst()
     if command == "--self-test" { try selfTest(); return 0 }
+    if command == "install" {
+        let source = URL(fileURLWithPath: CommandLine.arguments[0])
+        guard source.pathExtension == "swift" else { throw Failure(message: "run install from the source: swift bus.swift install", code: 2) }
+        let target = try install(source: source, into: Bus.home.appendingPathComponent("bin"), legacyLink: Bus.legacy.appendingPathComponent("bus"))
+        print("installed \(target.path); \(Bus.legacy.appendingPathComponent("bus").path) points to it")
+        return 0
+    }
     let bus = try Bus()
+    if let me = try? sender(), me != "user" { bus.markSeen(me) }
     switch command {
     case "send":
         let ref = option("--ref", in: &arguments)
