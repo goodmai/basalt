@@ -116,6 +116,9 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .customLong("max-tokens"), help: "Default maximum tokens to generate (default: 65536, range: 2048-128000)")
     var maxTokens: Int = 65536
 
+    @Flag(name: .customLong("pin-model"), help: "Serve every request with the loaded model whatever its \"model\" field names: no request loads or switches a model, even while the startup load runs (switch with POST /v1/models/load or the MCP tool)")
+    var pinModel = false
+
     @OptionGroup var mcpOptions: MCPOptions
 
     @Option(name: .customLong("adapter"), help: "Serve a LoRA adapter on the loaded model as name=directory or name=hf:org/repo (a Hugging Face repo, taken from the local cache or, after checking that it holds an adapter, downloaded and verified like a model); an mlx-lm adapter (adapter_config.json and adapters.safetensors) or a PEFT one (adapter_model.safetensors), checked against the model at startup; repeatable. A request picks one with the X-Basalt-Adapter header (unknown name: 400); requests for different adapters take turns, the same adapter runs concurrently") var adapters: [String] = []
@@ -241,6 +244,7 @@ extension ServeCommand {
             engine: engine, maxTokens: maxTokens, kv: .init(precision: kvCache.bits?.fixedPrecision, adaptive: kvCache.bits == .auto, zones: kvCache.zones),
             telemetry: telemetry, gate: GenerationGate(maxConcurrent: maxConcurrent, maxQueue: maxQueue), sessionLog: sessionLogWriter)
         await orchestrator.setAdaptiveThinkingBudget(thinking.experimentalAdaptiveThinkingBudget)
+        await orchestrator.setPinsModel(pinModel)
         return orchestrator
     }
 

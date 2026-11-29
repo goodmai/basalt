@@ -642,7 +642,7 @@ struct RESTServerTests {
             (.authenticationFailed(details: "d"), 401, "authentication_error", nil),
             (.invalidRequestStructure(details: "d"), 400, "invalid_request_error", nil),
             (.modelConfigurationInvalid(path: "p", reason: "r"), 422, "invalid_request_error", nil),
-            (.contextLengthExceeded(maxTokens: 10, requested: 20), 413, "invalid_request_error", nil),
+            (.contextLengthExceeded(maxTokens: 10, requested: 20), 400, "invalid_request_error", nil),
             (.rateLimitExceeded(retryAfter: "9"), 429, "rate_limit_error", "9"),
             (.modelSwitching(from: "a", to: "b"), 503, "overloaded_error", "1"),
             (.serverBusy(retryAfterSeconds: 3), 503, "overloaded_error", "3"),

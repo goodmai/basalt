@@ -17,6 +17,7 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
     private var thermal = ThermalLevel.current
     private var pacesThermally = false
     private var adaptiveThinkingBudget = false
+    private var pinsModel = false
     var media = MediaFallbacks()
 
     public typealias KVOptions = OrchestratorKVOptions
@@ -78,6 +79,10 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
 
     public func setAdaptiveThinkingBudget(_ enabled: Bool) {
         adaptiveThinkingBudget = enabled
+    }
+
+    public func setPinsModel(_ pinned: Bool) {
+        pinsModel = pinned
     }
 }
 
@@ -155,9 +160,11 @@ extension ModelOrchestratorActor {
     }
 
     func autoSwitch(to modelId: String?) async throws(BasaltError) {
-        guard let id = modelId, !id.isEmpty, id != "basalt" else { return }
-        if await engine.isLoaded { return }
-        guard id != currentModelId else { return }
+        guard !pinsModel, let id = modelId, !id.isEmpty, id != "basalt", id != currentModelId else { return }
+        if await engine.isLoaded {
+            logger.debug("Serving the loaded model '\(modelInfo)' for a request naming '\(id)'")
+            return
+        }
         try await switchModel(to: id)
     }
 
