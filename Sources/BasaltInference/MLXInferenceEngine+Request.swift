@@ -300,6 +300,8 @@ extension MLXInferenceEngine {
             request: request.withoutAudioSamples, promptTokens: prompt.tokens.count, reusedTokens: launch.reusedTokens.rawValue, alarm: route.alarm,
             controlTokens: controlTokens.tokens, startsThinking: route.startsThinking,
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
+            textToolCallStyle: request.tools?.isEmpty == false ? profile.textToolCallStyle : .none,
+            stopStrings: profile.stopStrings,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
             onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile, reasoning: launch.reasoningConfig),

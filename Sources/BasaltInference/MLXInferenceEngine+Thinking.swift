@@ -6,10 +6,10 @@ import Jinja
 import BasaltCore
 
 extension MLXInferenceEngine {
-    static let thinkingOpeners = ["<think>", "<|channel>thought", "<|channel|>thought", "[THINK]"]
-    static let thinkingClosers = ["</think>", "<channel|>", "<|channel|>", "<|turn|>", "[/THINK]"]
-    static let strayThinkingClosers = ["</think>", "<channel|>", "[/THINK]"]
-    static let prefillThinkingClosers = ["</think>", "<channel|>", "<|channel|>", "[/THINK]"]
+    static let thinkingOpeners = ["<think>", "<|channel>thought", "<|channel|>thought", "[THINK]", "[COT_START]"]
+    static let thinkingClosers = ["</think>", "<channel|>", "<|channel|>", "<|turn|>", "[/THINK]", "[COT_END]"]
+    static let strayThinkingClosers = ["</think>", "<channel|>", "[/THINK]", "[COT_END]"]
+    static let prefillThinkingClosers = ["</think>", "<channel|>", "<|channel|>", "[/THINK]", "[COT_END]"]
     static let thinkingMarkerHoldback = (thinkingOpeners + thinkingClosers).map(\.count).max()! - 1
 
     static func firstMarker(_ markers: [String], in text: some StringProtocol) -> Range<String.Index>? {
@@ -113,6 +113,12 @@ extension MLXInferenceEngine {
         budgetTransition: ReasoningBudgetTransition(
             beforeEndDelimiter: budgetTransitionNotice, afterEndDelimiter: "<|message_model|><|content_text|>"))
 
+    static let aliceAIReasoning = ReasoningConfig(
+        startDelimiter: AliceAIProfile.cotStartMarker, endDelimiter: AliceAIProfile.cotEndMarker,
+        promptStrategy: .alwaysOn, isSpecialToken: true,
+        implicitEndDelimiters: [AliceAIProfile.toolCallStartMarker],
+        budgetTransition: ReasoningBudgetTransition(beforeEndDelimiter: budgetTransitionNotice))
+
     static func reasoningProtocol(for profile: any ModelProfile) -> ReasoningConfig? {
         switch profile {
         case is QwenProfile:     QwenReasoningProtocol.tagged
@@ -122,6 +128,7 @@ extension MLXInferenceEngine {
         case is MistralProfile:  mistralReasoning
         case is InklingProfile:  inklingReasoning
         case is BailingHybridProfile: QwenReasoningProtocol.qwen3
+        case is AliceAIProfile:  aliceAIReasoning
         default:                 nil
         }
     }

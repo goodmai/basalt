@@ -125,6 +125,7 @@ extension MLXInferenceEngine {
         await registerHyperConnectionAliases()
         await registerMamba3Aliases()
         await registerGatedDeltaNet2Aliases()
+        await registerAliceAIAliases()
     }
 
     public static func registerAliases() async {

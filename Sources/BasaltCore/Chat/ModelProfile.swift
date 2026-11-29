@@ -15,7 +15,11 @@ public protocol ModelProfile: Sendable {
 
     var writesToolCallsAsText: Bool { get }
 
+    var textToolCallStyle: TextToolCallStyle { get }
+
     var stripsTrailingPromptWhitespace: Bool { get }
+
+    var stopStrings: [String] { get }
 }
 
 extension ModelProfile {
@@ -23,7 +27,11 @@ extension ModelProfile {
 
     public var writesToolCallsAsText: Bool { false }
 
+    public var textToolCallStyle: TextToolCallStyle { writesToolCallsAsText ? .nemotron : .none }
+
     public var stripsTrailingPromptWhitespace: Bool { false }
+
+    public var stopStrings: [String] { [] }
 }
 
 public struct ThinkingMarkers: Sendable {
@@ -320,6 +328,9 @@ public enum ModelProfileRegistry {
         ("ministral", MistralProfile()),
         ("muse_glimmer", MuseGlimmerProfile()),
         ("inkling2", InklingProfile()),
+        ("alice_ai", AliceAIProfile()),
+        ("alice-ai", AliceAIProfile()),
+        ("aliceai", AliceAIProfile()),
     ]
 
     public static func profile(forModelType modelType: String?, chatTemplate: String? = nil) -> any ModelProfile {
