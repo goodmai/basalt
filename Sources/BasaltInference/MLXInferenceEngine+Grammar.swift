@@ -38,51 +38,48 @@ extension MLXInferenceEngine {
     var idleGrammars: [String: [GrammarConstraint]] { grammarPool.idle }
 
     func outputConstraint(for request: GenerationRequest, allowsFastForward: Bool = true) async throws(BasaltError) -> OutputConstraint? {
-        let forcedTool = request.toolChoice?.forcedTool.flatMap { name in request.tools?.first { $0.name == name } }
-        let format = forcedTool.map { $0.parametersJSON.map { .jsonSchema($0) } ?? .jsonObject } ?? request.responseFormat
-        guard let format else { return nil }
+        let epoch = modelEpoch
+        let toolFormat = await resolvedToolCallFormat(for: request)
+        guard epoch == modelEpoch else {
+            throw .inferenceError("the model changed while preparing the output constraint")
+        }
+        let (format, forcedToolName, rawJSONToolName): (ResponseFormat, String?, String?)
+        switch XMLToolGrammar.resolveConstraint(for: request, toolCallFormat: toolFormat) {
+        case .none:
+            return nil
+        case .unconstrainedForced(let name, let reason):
+            logger.info("tool_choice \(name): arguments left unconstrained, \(reason)")
+            return nil
+        case .constrained(let resolved, let forcedName, let rawJSONName):
+            (format, forcedToolName, rawJSONToolName) = (resolved, forcedName, rawJSONName)
+        }
         func unconstrained(_ reason: String) throws(BasaltError) -> OutputConstraint? {
-            guard let forcedTool else { throw .invalidRequestStructure(details: "response_format: \(reason)") }
-            logger.info("tool_choice \(forcedTool.name): arguments left unconstrained, \(reason)")
+            guard let forcedToolName else { throw .invalidRequestStructure(details: "response_format: \(reason)") }
+            logger.info("tool_choice \(forcedToolName): arguments left unconstrained, \(reason)")
             return nil
         }
         let schema: String
         do { schema = try format.grammarSource() } catch { return try unconstrained(error.message) }
-        let epoch = modelEpoch
         let vocabulary: GrammarVocabulary
         switch await loadedGrammarVocabulary() {
         case .success(let loaded): vocabulary = loaded
         case .failure(let error): return try unconstrained(error.reason)
         }
         guard !vocabulary.stopTokens.isEmpty else { return try unconstrained("the model declares no stop token to end the document") }
-        let fastForwardRequested = allowsFastForward && (request.grammarJumpForward ?? configuration.grammarJumpForward)
-        let fastForward: Bool
-        if fastForwardRequested, let container {
-            fastForward = await supportsMultiTokenForward(container, epoch: epoch)
-        } else {
-            fastForward = false
-        }
+        let fastForward = await resolvedFastForward(for: request, allowsFastForward: allowsFastForward, epoch: epoch)
         guard epoch == modelEpoch else {
             throw .inferenceError("the model changed while preparing the output constraint")
         }
         let poolKey = format.kind + ":" + schema + (fastForward ? ":ff" : "")
         let grammar: GrammarConstraint
-        if let idle = grammarPool.take(poolKey) {
-            grammar = idle
-        } else {
-            do {
-                grammar = try Self.compile(format, source: schema, vocabulary: vocabulary, fastForward: fastForward)
-            } catch GrammarError.invalidJSONSchema(let message) {
-                return try unconstrained(message)
-            } catch GrammarError.constraintCompilationFailed(let message) {
-                return try unconstrained("the \(format.kind) does not compile: \(message)")
-            } catch {
-                return try unconstrained("\(error)")
-            }
+        do {
+            grammar = try acquireGrammar(format, source: schema, poolKey: poolKey, vocabulary: vocabulary, fastForward: fastForward)
+        } catch {
+            return try unconstrained(error.reason)
         }
         return OutputConstraint(
             session: GrammarSession(schema: schema, grammar: grammar, poolKey: poolKey), vocabulary: vocabulary,
-            toolName: forcedTool?.name, fastForward: fastForward)
+            toolName: rawJSONToolName, fastForward: fastForward)
     }
 
     static func compile(
@@ -148,5 +145,41 @@ extension MLXInferenceEngine {
             if let id = context.tokenizer.convertTokenToId(token) { ids.insert(id) }
         }
         return ids
+    }
+}
+
+extension MLXInferenceEngine {
+    fileprivate func resolvedToolCallFormat(for request: GenerationRequest) async -> ToolCallFormat? {
+        guard let name = request.toolChoice?.forcedTool,
+              request.tools?.contains(where: { $0.name == name }) == true,
+              let container else {
+            return nil
+        }
+        return await container.perform { $0.configuration.toolCallFormat ?? $0.model.toolCallFormat }
+    }
+
+    fileprivate func resolvedFastForward(
+        for request: GenerationRequest, allowsFastForward: Bool, epoch: ModelEpoch
+    ) async -> Bool {
+        guard allowsFastForward && (request.grammarJumpForward ?? configuration.grammarJumpForward),
+              let container else {
+            return false
+        }
+        return await supportsMultiTokenForward(container, epoch: epoch)
+    }
+
+    fileprivate func acquireGrammar(
+        _ format: ResponseFormat, source: String, poolKey: String, vocabulary: GrammarVocabulary, fastForward: Bool
+    ) throws(ConstraintUnavailable) -> GrammarConstraint {
+        if let idle = grammarPool.take(poolKey) { return idle }
+        do {
+            return try Self.compile(format, source: source, vocabulary: vocabulary, fastForward: fastForward)
+        } catch GrammarError.invalidJSONSchema(let message) {
+            throw ConstraintUnavailable(reason: message)
+        } catch GrammarError.constraintCompilationFailed(let message) {
+            throw ConstraintUnavailable(reason: "the \(format.kind) does not compile: \(message)")
+        } catch {
+            throw ConstraintUnavailable(reason: "\(error)")
+        }
     }
 }
