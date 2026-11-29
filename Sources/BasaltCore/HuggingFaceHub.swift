@@ -399,16 +399,26 @@ extension HuggingFaceHub {
     ) async throws -> URL {
         let resolvedToken = resolveToken(explicit: token)
         if !usesCustomProtocols, !requireVerified, baseURL == "https://huggingface.co" {
-            return try await addingCompanionFiles(to: downloadSnapshotNative(
-                repoId: repoId,
-                subfolder: subfolder,
-                token: resolvedToken,
-                cacheRoot: cacheRoot,
-                onFile: onFile
-            ))
+            let nativeDir: URL?
+            do {
+                nativeDir = try await downloadSnapshotNative(
+                    repoId: repoId, subfolder: subfolder, token: resolvedToken, cacheRoot: cacheRoot, onFile: onFile
+                )
+            } catch where Self.shouldFallbackFromNativeDownload(error) {
+                HubSidecar.logger.warn("Native snapshot download failed for \(repoId) (\(error.localizedDescription)); falling back to URLSession downloader")
+                nativeDir = nil
+            }
+            if let nativeDir { return try await addingCompanionFiles(to: nativeDir) }
         }
+        return try await downloadViaURLSession(
+            repoId: repoId, subfolder: subfolder, token: resolvedToken, cacheRoot: cacheRoot, onFile: onFile
+        )
+    }
 
-        let details = try await modelDetails(repoId: repoId, token: resolvedToken)
+    private func downloadViaURLSession(
+        repoId: String, subfolder: String?, token: String?, cacheRoot: URL, onFile: @escaping Progress
+    ) async throws -> URL {
+        let details = try await modelDetails(repoId: repoId, token: token)
         let targetName = subfolder.map { "\(repoId)/\($0)" } ?? repoId
         let siblings = details.siblings ?? []
         let filesToDownload = HubRequest.downloadable(siblings.map(\.rfilename), subfolder: subfolder)
@@ -440,7 +450,7 @@ extension HuggingFaceHub {
                         throw HFError.downloadFailed(filename)
                     }
                     let file = HubFile(name: filename, url: url, destination: destDir.appendingPathComponent(filename), repoId: repoId)
-                    try await self.transfer(file, token: resolvedToken, onProgress: onFile)
+                    try await self.transfer(file, token: token, onProgress: onFile)
                 }
                 active += 1
             }
