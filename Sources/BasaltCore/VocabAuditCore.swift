@@ -164,7 +164,7 @@ public enum VocabAuditCore {
         return auditTable(input, data: headData)
     }
 
-    private static func mapShard(_ url: URL) throws(BasaltError) -> Data {
+    static func mapShard(_ url: URL) throws(BasaltError) -> Data {
         let resolved = url.resolvingSymlinksInPath()
         do {
             return try Data(contentsOf: resolved, options: .mappedIfSafe)
@@ -201,7 +201,7 @@ public enum VocabAuditCore {
         return VocabOutcomeBuilder.build(input: input, candidates: candidates, norms: scan, stats: stats, cosine: cosine)
     }
 
-    private static func baselineNorms(
+    static func baselineNorms(
         norms: [Double],
         finite: [Bool],
         excluded: Set<Int>,
@@ -372,7 +372,7 @@ struct VocabAuditMetadata: Sendable {
         return found
     }
 
-    private static func readOptionalJSON(_ url: URL) throws(BasaltError) -> [String: Any]? {
+    static func readOptionalJSON(_ url: URL) throws(BasaltError) -> [String: Any]? {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let data: Data
         do {
@@ -386,7 +386,7 @@ struct VocabAuditMetadata: Sendable {
         return json
     }
 
-    private static func strictInt(_ value: Any?) -> Int? {
+    static func strictInt(_ value: Any?) -> Int? {
         guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let id = number.intValue
         return number.doubleValue == Double(id) ? id : nil

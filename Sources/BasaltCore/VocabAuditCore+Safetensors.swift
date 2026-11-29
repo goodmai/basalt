@@ -85,7 +85,7 @@ enum VocabSafetensorsLocator {
         return (embed, head)
     }
 
-    private static func discoverTensorShards(in directory: URL) throws(BasaltError) -> [String: URL] {
+    static func discoverTensorShards(in directory: URL) throws(BasaltError) -> [String: URL] {
         let indexURL = directory.appendingPathComponent("model.safetensors.index.json")
         if FileManager.default.fileExists(atPath: indexURL.path) {
             return try shardsFromIndex(at: indexURL, directory: directory)
@@ -125,7 +125,7 @@ enum VocabSafetensorsLocator {
         return map
     }
 
-    private static func pickKey(from names: [String], suffixes: [String], exactFallback: Set<String>) -> String? {
+    static func pickKey(from names: [String], suffixes: [String], exactFallback: Set<String>) -> String? {
         let eligible = names.filter { key in
             key.split(separator: ".").allSatisfy { !ignoredComponents.contains(String($0)) }
         }
@@ -140,7 +140,7 @@ enum VocabSafetensorsLocator {
         keys.min { lhs, rhs in lhs.count == rhs.count ? lhs < rhs : lhs.count < rhs.count }
     }
 
-    private static func readHeader(at shardURL: URL) throws(BasaltError) -> (entries: [String: Any], payloadStart: Int, fileSize: Int64) {
+    static func readHeader(at shardURL: URL) throws(BasaltError) -> (entries: [String: Any], payloadStart: Int, fileSize: Int64) {
         let resolved = shardURL.resolvingSymlinksInPath()
         guard FileManager.default.fileExists(atPath: resolved.path) else {
             throw .weightsCorrupted(path: shardURL.path, reason: "referenced safetensors shard is missing")
@@ -172,7 +172,7 @@ enum VocabSafetensorsLocator {
         }
     }
 
-    private struct SpanCheckInput {
+    struct SpanCheckInput {
         let name: String
         let rows: Int
         let cols: Int
@@ -184,7 +184,7 @@ enum VocabSafetensorsLocator {
         let path: String
     }
 
-    private static func parseTensorLocation(name: String, in shardURL: URL) throws(BasaltError) -> VocabTensorLocation {
+    static func parseTensorLocation(name: String, in shardURL: URL) throws(BasaltError) -> VocabTensorLocation {
         let header = try readHeader(at: shardURL)
         guard let entry = header.entries[name] as? [String: Any],
               let dtypeName = entry["dtype"] as? String,
@@ -214,7 +214,7 @@ enum VocabSafetensorsLocator {
         )
     }
 
-    private static func validatedSpan(_ check: SpanCheckInput) throws(BasaltError) -> (offset: Int, bytes: Int) {
+    static func validatedSpan(_ check: SpanCheckInput) throws(BasaltError) -> (offset: Int, bytes: Int) {
         let (elems, elemOverflow) = check.rows.multipliedReportingOverflow(by: check.cols)
         let (expectedBytes, byteOverflow) = elems.multipliedReportingOverflow(by: check.elemBytes)
         let (absBegin, beginOverflow) = check.payloadStart.addingReportingOverflow(check.begin)
