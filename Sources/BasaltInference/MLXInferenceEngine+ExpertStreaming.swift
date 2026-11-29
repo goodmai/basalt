@@ -22,7 +22,8 @@ extension MLXInferenceEngine {
                     return ExpertTelemetry(
                         cache: store.stats,
                         capacityBytes: store.capacity.rawValue,
-                        layers: store.routing.layers(expertCounts: store.expertCountsByLayer)
+                        layers: store.routing.layers(expertCounts: store.expertCountsByLayer),
+                        placement: store.placementStats
                     )
                 }
                 return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()

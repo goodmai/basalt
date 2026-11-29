@@ -253,6 +253,7 @@ extension MLXInferenceEngine {
         await wireWorkingSet(epoch: epoch)
         await probeKVHeads(directory: directory)
         await probeAttentionCaches(directory: directory, epoch: epoch)
+        await startExpertPlacement(loaded, directory: directory, epoch: epoch)
         record(.warmed(epoch))
     }
 

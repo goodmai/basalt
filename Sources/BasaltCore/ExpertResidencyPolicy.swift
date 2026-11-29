@@ -38,24 +38,36 @@ public struct ExpertRoutingProfile: Sendable, Codable, Equatable {
 
     public var version: Int
     public var modelId: String
+    public var revision: String?
+    public var quantization: String?
     public var totalTokens: Int
     public var layers: [LayerProfile]
 
     public init(
         version: Int = Self.currentVersion,
         modelId: String,
+        revision: String? = nil,
+        quantization: String? = nil,
         totalTokens: Int,
         layers: [LayerProfile]
     ) {
         self.version = version
         self.modelId = modelId
+        (self.revision, self.quantization) = (revision, quantization)
         self.totalTokens = max(0, totalTokens)
         self.layers = layers
+    }
+
+    public var key: ExpertProfileKey? {
+        guard let revision, let quantization else { return nil }
+        return ExpertProfileKey(model: modelId, revision: revision, quantization: quantization)
     }
 
     enum CodingKeys: String, CodingKey {
         case version
         case modelId = "model_id"
+        case revision
+        case quantization
         case totalTokens = "total_tokens"
         case layers
     }

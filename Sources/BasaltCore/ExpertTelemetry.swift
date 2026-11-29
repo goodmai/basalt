@@ -52,13 +52,14 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var cache: ExpertCacheStats
     public var capacityBytes: Int64
     public var layers: [ExpertLayerRouting]
+    public var placement: ExpertPlacementStats?
 
-    public init(cache: ExpertCacheStats, capacityBytes: Int64, layers: [ExpertLayerRouting]) {
-        (self.cache, self.capacityBytes, self.layers) = (cache, capacityBytes, layers)
+    public init(cache: ExpertCacheStats, capacityBytes: Int64, layers: [ExpertLayerRouting], placement: ExpertPlacementStats? = nil) {
+        (self.cache, self.capacityBytes, self.layers, self.placement) = (cache, capacityBytes, layers, placement)
     }
 
     enum CodingKeys: String, CodingKey {
-        case cache, layers
+        case cache, layers, placement
         case capacityBytes = "capacity_bytes"
     }
 }
