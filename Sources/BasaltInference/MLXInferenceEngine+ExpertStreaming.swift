@@ -10,7 +10,9 @@ extension MLXInferenceEngine {
         }
     }
 
-    public var activeWeightBytes: UInt64 { loadedActiveWeightBytes }
+    public var activeWeightBytes: UInt64 { loadedWeightBytes.active }
+
+    public var drafterWeightBytes: UInt64 { loadedWeightBytes.drafter }
 
     public var expertTelemetry: ExpertTelemetry? {
         get async {
@@ -20,7 +22,8 @@ extension MLXInferenceEngine {
                     return ExpertTelemetry(
                         cache: store.stats,
                         capacityBytes: store.capacity.rawValue,
-                        layers: store.routing.layers(expertCounts: store.expertCountsByLayer)
+                        layers: store.routing.layers(expertCounts: store.expertCountsByLayer),
+                        placement: store.placementStats
                     )
                 }
                 return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()
@@ -53,17 +56,19 @@ extension MLXInferenceEngine {
             logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
             return native
         }
-        if let pleOnDisk = try await perLayerTableOnDisk(directory) { return pleOnDisk }
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
             directory: directory,
             workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
             explicit: configuration.expertStreaming,
             disabled: configuration.disableExpertStreaming
         )
-        guard let expertStreaming = resolvedStreaming else { return try await loadModelContainer(from: directory, using: DefaultTokenizerLoader()) }
+        guard let expertStreaming = resolvedStreaming else { return try await residentContainer(directory) }
         guard let loaded = try await ExpertStreamingLoader.loadContainer(from: directory, streaming: expertStreaming, tokenizerLoader: DefaultTokenizerLoader()) else {
             logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
-            return try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
+            return try await residentContainer(directory)
+        }
+        if configuration.pleOnDisk {
+            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
         }
         if let capacity = await loaded.perform({ ExpertStreamingLoader.store(in: $0.model)?.capacity }) {
             logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(capacity.rawValue)) of expert slots")
@@ -71,14 +76,15 @@ extension MLXInferenceEngine {
         return loaded
     }
 
-    private func perLayerTableOnDisk(_ directory: URL) async throws -> ModelContainer? {
-        guard configuration.pleOnDisk else { return nil }
-        guard let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) else {
+    private func residentContainer(_ directory: URL) async throws -> ModelContainer {
+        if configuration.pleOnDisk {
+            if let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+                logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
+                return loaded
+            }
             logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
-            return nil
         }
-        logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
-        return loaded
+        return try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
     }
 
     static func expertReserve(_ container: ModelContainer) async -> ByteCount {

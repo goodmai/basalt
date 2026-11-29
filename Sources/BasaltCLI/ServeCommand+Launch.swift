@@ -96,6 +96,7 @@ extension ServeCommand {
         configuration.wiresWorkingSet = wiredLimit
         configuration.expertStreaming = expertStreaming.setting
         configuration.disableExpertStreaming = expertStreaming.disabled
+        configuration.expertPlacement = expertPlacement.settings
         configuration.probesModel = modelProbe
         configuration.visionTowerBundle = experimental.aneVisionTower
         configuration.imageTokenBudget = experimental.imageTokenBudget

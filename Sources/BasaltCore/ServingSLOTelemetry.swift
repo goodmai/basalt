@@ -24,6 +24,7 @@ public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
     public var achievedMemoryBandwidthGBps: Double = 0
     public var peakMemoryBandwidthGBps: Double = 0
     public var memoryBandwidthUtilization: Double = 0
+    public var bandwidthAbovePeakRequests: Int = 0
     public var regime: ServingComputeRegime = .idle
 
     public init() {}
@@ -46,6 +47,7 @@ public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
         achievedMemoryBandwidthGBps = try Self.decodeMetric(c, .achievedMemoryBandwidthGBps)
         peakMemoryBandwidthGBps = try Self.decodeMetric(c, .peakMemoryBandwidthGBps)
         memoryBandwidthUtilization = try Self.decodeMetric(c, .memoryBandwidthUtilization)
+        bandwidthAbovePeakRequests = try Self.decodeCount(c, .bandwidthAbovePeakRequests)
         regime = try c.decodeIfPresent(ServingComputeRegime.self, forKey: .regime) ?? .idle
     }
 
@@ -75,6 +77,7 @@ public struct ServingSLOSnapshot: Sendable, Codable, Equatable {
         case achievedMemoryBandwidthGBps = "achieved_memory_bandwidth_gbps"
         case peakMemoryBandwidthGBps = "peak_memory_bandwidth_gbps"
         case memoryBandwidthUtilization = "memory_bandwidth_utilization"
+        case bandwidthAbovePeakRequests = "bandwidth_above_peak_requests"
         case regime
     }
 }
@@ -87,7 +90,7 @@ public struct ServingSLORecord: Sendable, Equatable {
     public var decodeTokens: Int
     public var decodeSeconds: Double
     public var itlSamplesSeconds: [Double]
-    public var activeWeightBytes: UInt64
+    public var weightTraffic: DecodeWeightTraffic
 
     public init(
         queueWaitSeconds: Double = 0,
@@ -104,7 +107,7 @@ public struct ServingSLORecord: Sendable, Equatable {
         self.decodeTokens = decodeTokens
         self.decodeSeconds = decodeSeconds
         self.itlSamplesSeconds = []
-        self.activeWeightBytes = 0
+        self.weightTraffic = DecodeWeightTraffic(targetWeightBytes: 0, targetForwards: 0)
     }
 
     public func withDecodeDetail(
@@ -113,14 +116,54 @@ public struct ServingSLORecord: Sendable, Equatable {
     ) -> ServingSLORecord {
         var copy = self
         copy.itlSamplesSeconds = itlSamplesSeconds
-        copy.activeWeightBytes = activeWeightBytes
+        copy.weightTraffic = DecodeWeightTraffic(targetWeightBytes: activeWeightBytes, targetForwards: decodeTokens)
         return copy
+    }
+
+    public func withWeightTraffic(_ traffic: DecodeWeightTraffic) -> ServingSLORecord {
+        var copy = self
+        copy.weightTraffic = traffic
+        return copy
+    }
+}
+
+public struct DecodeWeightTraffic: Sendable, Equatable {
+    public let targetWeightBytes: UInt64
+    public let targetForwards: Int
+    public let drafterWeightBytes: UInt64
+    public let drafterForwards: Int
+
+    public init(targetWeightBytes: UInt64, targetForwards: Int, drafterWeightBytes: UInt64 = 0, drafterForwards: Int = 0) {
+        self.targetWeightBytes = targetWeightBytes
+        self.targetForwards = max(0, targetForwards)
+        self.drafterWeightBytes = drafterWeightBytes
+        self.drafterForwards = drafterWeightBytes > 0 ? max(0, drafterForwards) : 0
+    }
+
+    public static func speculative(
+        targetWeightBytes: UInt64, emittedTokens: Int, acceptedDraftTokens: Int,
+        verifyForwards: Int, drafterWeightBytes: UInt64, draftedTokens: Int
+    ) -> DecodeWeightTraffic {
+        let forwardsThatEmittedOneUnacceptedTokenEach = emittedTokens - max(0, acceptedDraftTokens)
+        return DecodeWeightTraffic(
+            targetWeightBytes: targetWeightBytes,
+            targetForwards: max(verifyForwards, forwardsThatEmittedOneUnacceptedTokenEach),
+            drafterWeightBytes: drafterWeightBytes,
+            drafterForwards: draftedTokens)
+    }
+
+    public var gigabytesRead: Double {
+        let target = Double(targetWeightBytes) * Double(targetForwards)
+        let drafter = Double(drafterWeightBytes) * Double(drafterForwards)
+        let total = (target + drafter) / 1e9
+        return total.isFinite ? total : 0
     }
 }
 
 public enum AppleSiliconBandwidthTable: Sendable {
     public static let fallbackBandwidthGBps: Double = 100.0
     public static let memoryBoundUtilizationThreshold: Double = 0.50
+    public static let peakMeasurementNoiseRatio: Double = 1.05
 
     public static func peakBandwidthGBps(for chipModel: String, gpuCores: Int? = nil) -> Double {
         let normalized = chipModel.replacingOccurrences(of: "_", with: " ")
@@ -136,7 +179,7 @@ public enum AppleSiliconBandwidthTable: Sendable {
     public static func utilization(achievedGBps: Double, peakGBps: Double) -> Double {
         guard achievedGBps.isFinite, achievedGBps > 0, peakGBps.isFinite, peakGBps > 0 else { return 0 }
         let ratio = achievedGBps / peakGBps
-        return ratio.isFinite && ratio <= 1.0 ? ratio : 0
+        return ratio.isFinite ? ratio : 0
     }
 
     public static func classifyRegime(
@@ -152,7 +195,7 @@ public enum AppleSiliconBandwidthTable: Sendable {
         guard max(achieved, max(prefill, decode)) > 0 else { return .idle }
         if peak > 0, achieved > 0 {
             let ratio = achieved / peak
-            if ratio > 1.0 { return .unknown }
+            if ratio > peakMeasurementNoiseRatio { return .unknown }
             return ratio >= memoryBoundUtilizationThreshold ? .memoryBound : .computeBound
         }
         return max(decode, achieved) > 0 ? .memoryBound : .computeBound
@@ -212,7 +255,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
         let prefillSeconds: Double
         let decodeTokens: Int
         let decodeSeconds: Double
-        let activeWeightBytes: UInt64
+        let weightGigabytesRead: Double
 
         init(_ record: ServingSLORecord) {
             queueWaitSeconds = Self.nonNegative(record.queueWaitSeconds)
@@ -225,7 +268,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
             let dTok = max(0, record.decodeTokens)
             decodeTokens = dSec > 0 ? dTok : 0
             decodeSeconds = dTok > 0 ? dSec : 0
-            activeWeightBytes = record.activeWeightBytes
+            weightGigabytesRead = dTok > 0 && dSec > 0 ? record.weightTraffic.gigabytesRead : 0
         }
 
         private static func nonNegative(_ value: Double) -> Double? {
@@ -244,6 +287,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
         var decodeSeconds = 0.0
         var weightedGB = 0.0
         var weightedSeconds = 0.0
+        var requestsAbovePeak = 0
     }
 
     private var requests: FixedRingBuffer<StoredRequest>
@@ -282,7 +326,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
         let peak = peakBandwidthGBps.isFinite && peakBandwidthGBps > 0 ? peakBandwidthGBps : 0
         out.peakMemoryBandwidthGBps = peak
         guard !isEmpty else { return out }
-        let totals = accumulateTotals()
+        let totals = accumulateTotals(peakGBps: peak)
         let ttfts = requests.elements.compactMap(\.ttftSeconds).sorted()
         let waits = requests.elements.compactMap(\.queueWaitSeconds).sorted()
         let itls = itlSamples.elements.sorted()
@@ -300,6 +344,7 @@ public struct ServingSLOReducer: Sendable, Equatable {
         out.achievedMemoryBandwidthGBps = Self.safeRate(totals.weightedGB, over: totals.weightedSeconds)
         out.memoryBandwidthUtilization = AppleSiliconBandwidthTable.utilization(
             achievedGBps: out.achievedMemoryBandwidthGBps, peakGBps: peak)
+        out.bandwidthAbovePeakRequests = totals.requestsAbovePeak
         out.regime = AppleSiliconBandwidthTable.classifyRegime(
             achievedGBps: out.achievedMemoryBandwidthGBps, peakGBps: peak,
             prefillTokPerSec: out.prefillTokensPerSecond, decodeTokPerSec: out.decodeTokensPerSecond)
@@ -310,16 +355,20 @@ public struct ServingSLOReducer: Sendable, Equatable {
         sortedQuantile(values.filter { $0.isFinite && $0 >= 0 }.sorted(), quantile: quantile)
     }
 
-    private func accumulateTotals() -> Totals {
+    private func accumulateTotals(peakGBps: Double) -> Totals {
+        let implausibleGBps = peakGBps * AppleSiliconBandwidthTable.peakMeasurementNoiseRatio
         var totals = Totals()
         for entry in requests.elements {
             totals.prefillTokens += entry.prefillTokens
             totals.prefillSeconds += entry.prefillSeconds
             totals.decodeTokens += entry.decodeTokens
             totals.decodeSeconds += entry.decodeSeconds
-            if entry.activeWeightBytes > 0, entry.decodeTokens > 0, entry.decodeSeconds > 0 {
-                totals.weightedGB += (Double(entry.activeWeightBytes) / 1e9) * Double(entry.decodeTokens)
+            if entry.weightGigabytesRead > 0, entry.decodeSeconds > 0 {
+                totals.weightedGB += entry.weightGigabytesRead
                 totals.weightedSeconds += entry.decodeSeconds
+                if peakGBps > 0, entry.weightGigabytesRead / entry.decodeSeconds > implausibleGBps {
+                    totals.requestsAbovePeak += 1
+                }
             }
         }
         return totals

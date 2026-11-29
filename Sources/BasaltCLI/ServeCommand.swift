@@ -73,6 +73,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var expertStreaming: ExpertStreamingOptions
 
+    @OptionGroup var expertPlacement: ExpertPlacementOptions
+
     @OptionGroup var promptCache: PromptCacheOptions
 
     @OptionGroup var promptCacheDisk: PromptCacheDiskOptions
@@ -115,6 +117,9 @@ struct ServeCommand: AsyncParsableCommand {
 
     @Option(name: .customLong("max-tokens"), help: "Default maximum tokens to generate (default: 65536, range: 2048-128000)")
     var maxTokens: Int = 65536
+
+    @Flag(name: .customLong("pin-model"), help: "Serve every request with the loaded model whatever its \"model\" field names: no request loads or switches a model, even while the startup load runs (switch with POST /v1/models/load or the MCP tool)")
+    var pinModel = false
 
     @OptionGroup var mcpOptions: MCPOptions
 
@@ -241,6 +246,7 @@ extension ServeCommand {
             engine: engine, maxTokens: maxTokens, kv: .init(precision: kvCache.bits?.fixedPrecision, adaptive: kvCache.bits == .auto, zones: kvCache.zones),
             telemetry: telemetry, gate: GenerationGate(maxConcurrent: maxConcurrent, maxQueue: maxQueue), sessionLog: sessionLogWriter)
         await orchestrator.setAdaptiveThinkingBudget(thinking.experimentalAdaptiveThinkingBudget)
+        await orchestrator.setPinsModel(pinModel)
         return orchestrator
     }
 

@@ -108,6 +108,7 @@ struct OwnedFileDescriptor: ~Copyable {
 public final class NGramRowStore {
     public let index: NGramTableIndex
     public let layerID: Int
+    public let shardURLs: [URL]
     public private(set) var stats = NGramRowCacheStats()
     private var descriptors: UniqueArray<OwnedFileDescriptor>
     private var cache: NGramRowLRUCache
@@ -147,6 +148,7 @@ public final class NGramRowStore {
             ?? max(0, min(maxByBytes, tableIndex.totalRows))
         self.index = tableIndex
         self.layerID = config.layerID
+        self.shardURLs = urls
         self.descriptors = opened
         self.cache = NGramRowLRUCache(capacity: capacity, rowBytes: tableIndex.rowTotalBytes)
         self.stats.capacityRows = capacity
@@ -324,7 +326,7 @@ extension NGramRowStore {
         stats.hits += totalRequested - missed.count
         stats.bytesRead += ByteCount(readBytes)
         stats.cachedRows = cache.count
-        return decodeBatch(scratch: scratch, layout: layout)
+        return Self.decodeBatch(scratch: scratch, layout: layout, index: index)
     }
 
     private func loadRowsIntoCacheOnly(_ rowIDs: [Int]) throws(BasaltError) {
@@ -471,7 +473,7 @@ extension NGramRowStore {
         }
     }
 
-    private func decodeBatch(scratch: [UInt8], layout: BatchLayout) -> MLXArray {
+    fileprivate static func decodeBatch(scratch: [UInt8], layout: BatchLayout, index: NGramTableIndex) -> MLXArray {
         let weights = MLXArray(Data(scratch[0 ..< layout.weightBytes]), [layout.uniqueCount, index.weightCols], dtype: index.weightDType)
         guard let quant = index.quantization, let scalesDType = index.scalesDType else { return weights }
         let scales = MLXArray(
@@ -506,5 +508,82 @@ extension NGramRowStore {
             }
         }
         return (unique, gather)
+    }
+}
+
+extension NGramRowStore {
+    public func rawRowBytes(at row: Int) throws(BasaltError) -> [UInt8] {
+        guard !isClosed else {
+            throw .inferenceError("ngram row store: store is closed")
+        }
+        let location = try index.locate(row: row)
+        if let slot = cache.touch(row) {
+            var cached = [UInt8](repeating: 0, count: index.rowTotalBytes)
+            cached.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                cache.copyBytes(fromSlot: slot, into: base)
+            }
+            return cached
+        }
+        return try Self.readRawRow(at: location, index: index) { self.descriptors[$0].descriptor }
+    }
+
+    static func readRawRow(
+        at location: NGramRowLocation,
+        index: NGramTableIndex,
+        descriptor: (Int) -> Int32
+    ) throws(BasaltError) -> [UInt8] {
+        var segments: [(file: Int, offset: Int64, dst: Int, count: Int)] = [
+            (location.weightFileIndex, location.weightOffset, 0, index.rowWeightBytes)
+        ]
+        if let file = location.scalesFileIndex, let offset = location.scalesOffset, index.rowScalesBytes > 0 {
+            segments.append((file, offset, index.rowWeightBytes, index.rowScalesBytes))
+        }
+        if let file = location.biasesFileIndex, let offset = location.biasesOffset, index.rowBiasesBytes > 0 {
+            segments.append((file, offset, index.rowWeightBytes + index.rowScalesBytes, index.rowBiasesBytes))
+        }
+        var buffer = [UInt8](repeating: 0, count: index.rowTotalBytes)
+        let failure = buffer.withUnsafeMutableBytes { raw -> BasaltError? in
+            guard let base = raw.baseAddress else { return nil }
+            for segment in segments {
+                let slice = UnsafeMutableRawBufferPointer(start: base + segment.dst, count: segment.count)
+                let read = ExpertReader.pread(descriptor(segment.file), into: slice, at: segment.offset)
+                if read != segment.count {
+                    return .inferenceError("ngram row store: short read \(read) of \(segment.count) bytes at \(segment.offset)")
+                }
+            }
+            return nil
+        }
+        if let failure { throw failure }
+        return buffer
+    }
+
+    public static func decodeRows(_ rows: [[UInt8]], index: NGramTableIndex) throws(BasaltError) -> MLXArray {
+        guard !rows.isEmpty else {
+            return MLXArray.zeros([0, index.embedDim], dtype: index.outputDType)
+        }
+        for (position, row) in rows.enumerated() where row.count != index.rowTotalBytes {
+            throw .inferenceError("ngram row store: row \(position) byte length \(row.count) != expected \(index.rowTotalBytes)")
+        }
+        let layout = try BatchLayout(uniqueCount: rows.count, index: index)
+        var scratch = [UInt8](repeating: 0, count: layout.totalBytes)
+        scratch.withUnsafeMutableBytes { dst in
+            guard let dstBase = dst.baseAddress else { return }
+            for (position, row) in rows.enumerated() {
+                row.withUnsafeBytes { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    (dstBase + position * index.rowWeightBytes).copyMemory(from: srcBase, byteCount: index.rowWeightBytes)
+                    if index.rowScalesBytes > 0 {
+                        (dstBase + layout.scalesOffset + position * index.rowScalesBytes)
+                            .copyMemory(from: srcBase + index.rowWeightBytes, byteCount: index.rowScalesBytes)
+                    }
+                    if index.rowBiasesBytes > 0 {
+                        (dstBase + layout.biasesOffset + position * index.rowBiasesBytes)
+                            .copyMemory(from: srcBase + index.rowWeightBytes + index.rowScalesBytes, byteCount: index.rowBiasesBytes)
+                    }
+                }
+            }
+        }
+        return decodeBatch(scratch: scratch, layout: layout, index: index)
     }
 }

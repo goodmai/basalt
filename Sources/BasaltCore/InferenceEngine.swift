@@ -16,9 +16,11 @@ public protocol InferenceEngine: AudioTranscriber {
     var hybridAnchorUsage: (count: Int, bytes: Int64)? { get async }
     var expertTelemetry: ExpertTelemetry? { get async }
     var activeWeightBytes: UInt64 { get async }
+    var drafterWeightBytes: UInt64 { get async }
     var activeDeltas: [OverlayInfo] { get async }
     func promptTokenCount(for request: GenerationRequest) async -> Int?
     func persistPromptCache(within deadline: Duration) async
+    func persistExpertProfile() async
     func apply(_ directive: MemoryDirective) async -> MemoryLimits?
     func pace(with pacer: PrefillPacer) async
     var adapterNames: [String] { get async }
@@ -43,9 +45,11 @@ extension InferenceEngine {
     public var hybridAnchorUsage: (count: Int, bytes: Int64)? { get async { nil } }
     public var expertTelemetry: ExpertTelemetry? { get async { nil } }
     public var activeWeightBytes: UInt64 { get async { 0 } }
+    public var drafterWeightBytes: UInt64 { get async { 0 } }
     public var activeDeltas: [OverlayInfo] { get async { [] } }
     public func promptTokenCount(for request: GenerationRequest) async -> Int? { nil }
     public func persistPromptCache(within deadline: Duration) async {}
+    public func persistExpertProfile() async {}
     public func apply(_ directive: MemoryDirective) async -> MemoryLimits? { nil }
     public func pace(with pacer: PrefillPacer) async {}
     public var adapterNames: [String] { get async { [] } }

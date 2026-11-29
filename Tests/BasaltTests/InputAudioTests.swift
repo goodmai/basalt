@@ -334,6 +334,17 @@ struct InputAudioLimitTests {
         #expect(response.request == nil)
     }
 
+    @Test("input_audio in an assistant message, trailing prefill or earlier turn, is a 400 that says so, not a marker-count mismatch (#951)", arguments: [false, true])
+    func assistantAudioIsRefused(trailing: Bool) async throws {
+        let part = AudioPartFixture.part(data: AudioPartFixture.shortWAV, format: "wav")
+        let assistant = #"{"role":"assistant","content":[{"type":"text","text":"It says"},\#(part)]}"#
+        let turns = trailing ? #"{"role":"user","content":"hi"},\#(assistant)"# : #"{"role":"user","content":"hi"},\#(assistant),{"role":"user","content":"again"}"#
+        let response = try await InputAudioRESTTests.post(#"{"messages":[\#(turns)],"max_tokens":8}"#)
+        #expect(response.status == .badRequest)
+        #expect(response.text.contains("an assistant message cannot carry input_audio; send the audio in a user message"))
+        #expect(response.request == nil)
+    }
+
     @Test("Two clips interleaved with text keep their places: each marker lands where its part sits")
     func markersFollowPartOrder() throws {
         let part = AudioPartFixture.part(data: AudioPartFixture.shortWAV, format: "wav")

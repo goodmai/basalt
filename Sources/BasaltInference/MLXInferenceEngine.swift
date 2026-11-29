@@ -45,7 +45,8 @@ public actor MLXInferenceEngine: InferenceEngine {
     let telemetry: TelemetryTracker?
     var batchDecoder: BatchedDecoder?
     var recurrentBaselineNorms: [Int: Double] = [:]
-    var loadedActiveWeightBytes: UInt64 = 0
+    var loadedWeightBytes: (active: UInt64, drafter: UInt64) = (0, 0)
+    var expertProfiles: ExpertProfileKeeper?
 
     public init(
         _ configuration: EngineConfiguration = .standard,
@@ -213,10 +214,11 @@ extension MLXInferenceEngine {
 
     func unloadCurrentModel() async {
         await persistPromptCache(within: Self.modelSwitchPersistDeadline)
+        await persistExpertProfile()
         state = .reduce(state, .unloaded)
         batchDecoder = nil
         recurrentBaselineNorms.removeAll()
-        loadedActiveWeightBytes = 0
+        loadedWeightBytes = (0, 0)
         dropPromptCaches()
         cacheBlend = nil
         await releaseWiredMemory()

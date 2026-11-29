@@ -291,9 +291,11 @@ extension GenerationRequest {
         guard answerTokenLimit == nil, let answer = maxTokens, 1...Self.maximumTokens ~= answer,
               isServiceRequest != true else { return self }
         var copy = self
-        copy.answerTokenLimit = answer
         let budget = min(Self.maximumTokens, max(0, thinkingBudget ?? Self.defaultThinkingBudget))
-        copy.maxTokens = min(Self.maximumTokens, answer + budget + Self.thinkingTransitionHeadroom)
+        let room = Self.maximumTokens - budget - Self.thinkingTransitionHeadroom
+        let limit = requestDisablesThinking ? answer : min(answer, max(room, Self.maximumTokens / 2))
+        copy.answerTokenLimit = limit
+        copy.maxTokens = min(Self.maximumTokens, limit + budget + Self.thinkingTransitionHeadroom)
         return copy
     }
 

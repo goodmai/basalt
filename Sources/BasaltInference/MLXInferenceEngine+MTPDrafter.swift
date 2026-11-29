@@ -3,14 +3,18 @@ import Foundation
 import MLXLMCommon
 
 extension MLXInferenceEngine {
+    static func loadedDrafterBytes(drafts: Bool, _ assistants: [URL]) -> UInt64 {
+        drafts ? UInt64(max(0, drafterBytes(assistants).rawValue)) : 0
+    }
+
     static func fitBudget(_ workingSet: ByteCount, reserving drafter: ByteCount) -> ByteCount {
         max(.zero, workingSet - drafter)
     }
 
     static func drafterBytes(_ assistants: [URL]) -> ByteCount {
-        ByteCount(assistants.first.map { ModelFitAnalyzer.safetensorsShards(in: $0) }?.reduce(Int64(0)) { total, shard in
+        ByteCount(assistants.map { ModelFitAnalyzer.safetensorsShards(in: $0).reduce(Int64(0)) { total, shard in
             total + ((try? FileManager.default.attributesOfItem(atPath: shard.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0)
-        } ?? 0)
+        } }.max() ?? 0)
     }
 
     func mtpAssistants(target directory: URL, modelPath: String, root: URL = ModelCache.root) -> [URL] {

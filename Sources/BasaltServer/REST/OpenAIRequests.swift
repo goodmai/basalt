@@ -288,13 +288,14 @@ extension OpenAIController {
         return chat
     }
 
-    static func imageDetailBudget(_ messages: [ChatMessage]) throws(BasaltError) -> Int? {
+    static func imageDetailBudget(_ messages: [ChatMessage], overridden: Bool) throws(BasaltError) -> Int? {
         var budgets: Set<Int?> = []
-        for detail in messages.flatMap({ $0.content?.imageDetails ?? [] }) {
+        for detail in messages.flatMap({ $0.content?.imageDetails ?? [] }).compactMap({ $0 }) {
             budgets.insert(try ImageTokenBudget.detail(detail))
         }
+        guard !overridden else { return nil }
         guard budgets.count <= 1 else {
-            throw .invalidRequestStructure(details: "every image of a request needs the same image_url.detail; send image_token_budget to set one budget for all")
+            throw .invalidRequestStructure(details: "every image of a request that sets image_url.detail needs the same value; send image_token_budget to set one budget for all")
         }
         return budgets.first ?? nil
     }
@@ -310,7 +311,8 @@ extension OpenAIController {
 
     private static func append(_ call: ToolCallOutput, to chat: inout [ChatMessageInput]) {
         if let last = chat.last, last.role == .assistant {
-            chat[chat.count - 1] = ChatMessageInput(role: .assistant, text: last.text, toolCalls: (last.toolCalls ?? []) + [call])
+            chat[chat.count - 1] = ChatMessageInput(
+                role: .assistant, text: last.text, toolCalls: (last.toolCalls ?? []) + [call], images: last.images).withAudios(last.audios)
         } else {
             chat.append(ChatMessageInput(role: .assistant, text: "", toolCalls: [call]))
         }
@@ -338,6 +340,9 @@ extension OpenAIController.ChatMessage {
         if role == .tool {
             return ChatMessageInput(
                 role: .tool, text: try content?.toolText() ?? "", toolCallId: toolCallId, toolName: toolCallId.flatMap { toolNames[$0] })
+        }
+        if role == .assistant, (content?.audioPartCount ?? 0) > 0 {
+            throw .invalidRequestStructure(details: "an assistant message cannot carry input_audio; send the audio in a user message")
         }
         let text = content?.text(imagesAs: nil, audiosAs: (content?.audioPartCount ?? 0) > 0 ? AudioInput.slot : nil) ?? ""
         let images = try content?.images() ?? []

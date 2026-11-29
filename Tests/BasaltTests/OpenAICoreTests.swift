@@ -50,6 +50,20 @@ struct OpenAICoreTests {
         ])
     }
 
+    @Test("Responses input items: a call merged into the assistant message before it keeps that message's text and images (#951)")
+    func mergedCallKeepsImages() throws {
+        let chat = try OpenAIController.chatMessages(try messages(#"""
+        [{"role": "user", "content": "go"},
+         {"role": "assistant", "content": [{"type": "output_text", "text": "look"}, {"type": "input_image", "image_url": "\#(ImageInputTests.pngURI)"}]},
+         {"type": "function_call", "call_id": "c1", "name": "read", "arguments": "{}"}]
+        """#))
+        let image = try ImageInput(url: ImageInputTests.pngURI)
+        #expect(chat == [
+            ChatMessageInput(role: .user, text: "go"),
+            ChatMessageInput(role: .assistant, text: "look", toolCalls: [ToolCallOutput(id: "c1", name: "read", arguments: "{}")], images: [image]),
+        ])
+    }
+
     @Test("Chat messages: developer is system, tool results get the called name, empty turns without calls are dropped")
     func chatFormatToChat() throws {
         let chat = try OpenAIController.chatMessages(try messages(#"""

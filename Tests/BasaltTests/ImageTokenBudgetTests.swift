@@ -36,9 +36,11 @@ struct ImageTokenBudgetRESTTests {
         return #"{"messages": [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, \#(parts.joined(separator: ", "))]}]\#(extra)}"#
     }
 
-    @Test("detail low is 70, high is 1120, auto or none is no budget; image_token_budget reaches the engine as sent and makes detail, even mixed, irrelevant", arguments: [
+    @Test("detail low is 70, high is 1120, auto or none is no budget; an image without detail takes the value the others set; image_token_budget reaches the engine as sent and makes detail, even mixed, irrelevant", arguments: [
         (chat(["low"]), Int?.none, Int?.some(70)),
         (chat(["high", "high"]), nil, 1120),
+        (chat(["low", nil]), nil, 70),
+        (chat([nil, "high"]), nil, 1120),
         (chat(["auto"]), nil, nil),
         (chat([nil]), nil, nil),
         (chat([nil], budget: "560"), 560, nil),
@@ -52,13 +54,14 @@ struct ImageTokenBudgetRESTTests {
         #expect(result.sent?.imageDetailBudget == detail)
     }
 
-    @Test("An unsupported budget, a non-integer budget, an unknown detail and two different details are 400s that reach no engine", arguments: [
+    @Test("An unsupported budget, a non-integer budget, an unknown detail even beside image_token_budget, and two different explicit details are 400s that reach no engine", arguments: [
         (chat([nil], budget: "300"), "image_token_budget must be one of 70, 140, 280, 560, 1120, got 300"),
         (chat([nil], budget: "0"), "image_token_budget must be one of 70, 140, 280, 560, 1120"),
         (chat([nil], budget: #""big""#), "Cannot decode request"),
         (chat(["medium"]), "image_url.detail must be low, high or auto, got 'medium'"),
-        (chat(["low", "high"]), "every image of a request needs the same image_url.detail"),
-        (chat(["low", nil]), "every image of a request needs the same image_url.detail"),
+        (chat(["medium"], budget: "280"), "image_url.detail must be low, high or auto, got 'medium'"),
+        (chat(["low", "high"]), "every image of a request that sets image_url.detail needs the same value"),
+        (chat(["low", "auto"]), "every image of a request that sets image_url.detail needs the same value"),
     ])
     func refusals(body: String, problem: String) async throws {
         let result = try await post(body)
