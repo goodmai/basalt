@@ -44,20 +44,12 @@ enum XMLToolGrammar {
     }
 
     static func forTool(_ tool: ToolDefinition) -> String? {
-        forTools([tool])
-    }
-
-    static func forTools(_ tools: [ToolDefinition]) -> String? {
-        guard let parsed = parseTools(tools) else { return nil }
+        guard let parsed = parseTool(tool) else { return nil }
         return renderGrammar(for: parsed)
     }
 
     static func responseFormat(for tool: ToolDefinition) -> ResponseFormat? {
         forTool(tool).map { .grammar($0) }
-    }
-
-    static func responseFormat(forTools tools: [ToolDefinition]) -> ResponseFormat? {
-        forTools(tools).map { .grammar($0) }
     }
 
     static func resolveConstraint(
@@ -106,18 +98,6 @@ enum XMLToolGrammar {
 }
 
 extension XMLToolGrammar {
-    private static func parseTools(_ tools: [ToolDefinition]) -> [ParsedTool]? {
-        var seen: Set<String> = []
-        var parsed: [ParsedTool] = []
-        for tool in tools where seen.insert(tool.name).inserted {
-            guard let entry = parseTool(tool) else { return nil }
-            parsed.append(entry)
-        }
-        guard !parsed.isEmpty else { return nil }
-        parsed.sort { $0.name < $1.name }
-        return parsed
-    }
-
     private static func parseTool(_ tool: ToolDefinition) -> ParsedTool? {
         guard !tool.name.isEmpty else { return nil }
         guard let json = tool.parametersJSON else {
@@ -131,24 +111,26 @@ extension XMLToolGrammar {
         if let typeValue = schema["type"], typeValue != .string("object") {
             return nil
         }
-        guard let requiredSet = parseRequired(schema["required"]),
+        guard let requiredList = parseRequired(schema["required"]),
               let additional = parseAdditionalProperties(schema["additionalProperties"]) else {
             return nil
         }
         return parseParameters(
             toolName: tool.name,
             propertiesValue: schema["properties"],
-            required: requiredSet,
+            propertyOrder: orderedPropertyNames(in: json),
+            requiredOrder: requiredList,
             additional: additional)
     }
 
-    private static func parseRequired(_ value: JSONValue?) -> Set<String>? {
+    private static func parseRequired(_ value: JSONValue?) -> [String]? {
         guard let value else { return [] }
         guard case .array(let items) = value else { return nil }
-        var required: Set<String> = []
+        var required: [String] = []
+        var seen: Set<String> = []
         for item in items {
             guard case .string(let name) = item, !name.isEmpty else { return nil }
-            required.insert(name)
+            if seen.insert(name).inserted { required.append(name) }
         }
         return required
     }
@@ -165,18 +147,20 @@ extension XMLToolGrammar {
     private static func parseParameters(
         toolName: String,
         propertiesValue: JSONValue?,
-        required: Set<String>,
+        propertyOrder: [String],
+        requiredOrder: [String],
         additional: AdditionalPolicy
     ) -> ParsedTool? {
         guard let propertiesValue else {
-            let params = required.sorted().map { ParameterRule(name: $0, valueKind: .text, required: true) }
+            let params = requiredOrder.map { ParameterRule(name: $0, valueKind: .text, required: true) }
             return ParsedTool(
                 name: toolName,
                 parameters: params,
                 allowsAdditionalParameters: additional != .forbidden)
         }
         guard case .object(let properties) = propertiesValue else { return nil }
-        let names = Set(properties.keys).union(required).sorted()
+        let requiredSet = Set(requiredOrder)
+        let names = mergedParameterOrder(properties: properties, declared: propertyOrder, required: requiredOrder)
         var params: [ParameterRule] = []
         params.reserveCapacity(names.count)
         for name in names {
@@ -184,12 +168,31 @@ extension XMLToolGrammar {
             params.append(ParameterRule(
                 name: name,
                 valueKind: parseValueKind(properties[name]),
-                required: required.contains(name)))
+                required: requiredSet.contains(name)))
         }
         return ParsedTool(
             name: toolName,
             parameters: params,
             allowsAdditionalParameters: additional == .allowed)
+    }
+
+    private static func mergedParameterOrder(
+        properties: [String: JSONValue],
+        declared: [String],
+        required: [String]
+    ) -> [String] {
+        var ordered: [String] = []
+        var seen: Set<String> = []
+        for name in declared where properties[name] != nil && seen.insert(name).inserted {
+            ordered.append(name)
+        }
+        for name in properties.keys.sorted() where seen.insert(name).inserted {
+            ordered.append(name)
+        }
+        for name in required where seen.insert(name).inserted {
+            ordered.append(name)
+        }
+        return ordered
     }
 
     private static func parseValueKind(_ schema: JSONValue?) -> ValueKind {
@@ -208,52 +211,162 @@ extension XMLToolGrammar {
     }
 
     private static func parseEnumLiterals(_ items: [JSONValue]) -> [String]? {
-        var literals: Set<String> = []
+        var literals: [String] = []
+        var seen: Set<String> = []
         for item in items {
+            let text: String
             switch item {
-            case .string(let text):
-                guard !text.contains("</parameter>") else { return nil }
-                literals.insert(text)
+            case .string(let value):
+                guard !value.contains("</parameter>") else { return nil }
+                text = value
             case .int(let value):
-                literals.insert(String(value))
+                text = String(value)
             case .double(let value):
                 guard value.isFinite else { return nil }
-                literals.insert(String(value))
+                text = String(value)
             case .bool(let value):
-                literals.insert(value ? "true" : "false")
+                text = value ? "true" : "false"
             case .null, .array, .object:
                 return nil
             }
+            if seen.insert(text).inserted { literals.append(text) }
         }
-        return literals.sorted()
+        return literals
     }
 }
 
 extension XMLToolGrammar {
-    private static func renderGrammar(for tools: [ParsedTool]) -> String {
+    static func orderedPropertyNames(in json: String) -> [String] {
+        let bytes = Array(json.utf8)
+        var cursor = 0
+        skipWhitespace(bytes, &cursor)
+        guard cursor < bytes.count, bytes[cursor] == 0x7B else { return [] }
+        cursor += 1
+        while cursor < bytes.count {
+            skipWhitespace(bytes, &cursor)
+            if cursor >= bytes.count || bytes[cursor] == 0x7D { return [] }
+            guard let key = readJSONString(bytes, &cursor) else { return [] }
+            skipWhitespace(bytes, &cursor)
+            guard cursor < bytes.count, bytes[cursor] == 0x3A else { return [] }
+            cursor += 1
+            skipWhitespace(bytes, &cursor)
+            if key == "properties", cursor < bytes.count, bytes[cursor] == 0x7B {
+                return readObjectKeys(bytes, &cursor)
+            }
+            guard skipJSONValue(bytes, &cursor) else { return [] }
+            skipWhitespace(bytes, &cursor)
+            if cursor < bytes.count, bytes[cursor] == 0x2C { cursor += 1 }
+        }
+        return []
+    }
+
+    private static func readObjectKeys(_ bytes: [UInt8], _ cursor: inout Int) -> [String] {
+        guard cursor < bytes.count, bytes[cursor] == 0x7B else { return [] }
+        cursor += 1
+        var keys: [String] = []
+        while cursor < bytes.count {
+            skipWhitespace(bytes, &cursor)
+            if cursor >= bytes.count || bytes[cursor] == 0x7D { return keys }
+            guard let key = readJSONString(bytes, &cursor) else { return keys }
+            skipWhitespace(bytes, &cursor)
+            guard cursor < bytes.count, bytes[cursor] == 0x3A else { return keys }
+            cursor += 1
+            keys.append(key)
+            guard skipJSONValue(bytes, &cursor) else { return keys }
+            skipWhitespace(bytes, &cursor)
+            if cursor < bytes.count, bytes[cursor] == 0x2C { cursor += 1 }
+        }
+        return keys
+    }
+
+    private static func skipWhitespace(_ bytes: [UInt8], _ cursor: inout Int) {
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                cursor += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    private static func readJSONString(_ bytes: [UInt8], _ cursor: inout Int) -> String? {
+        guard cursor < bytes.count, bytes[cursor] == 0x22 else { return nil }
+        let start = cursor
+        cursor += 1
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            if byte == 0x5C {
+                cursor += 2
+            } else if byte == 0x22 {
+                cursor += 1
+                return try? JSONDecoder().decode(String.self, from: Data(bytes[start ..< cursor]))
+            } else {
+                cursor += 1
+            }
+        }
+        return nil
+    }
+
+    private static func skipJSONValue(_ bytes: [UInt8], _ cursor: inout Int) -> Bool {
+        skipWhitespace(bytes, &cursor)
+        guard cursor < bytes.count else { return false }
+        let first = bytes[cursor]
+        if first == 0x22 { return readJSONString(bytes, &cursor) != nil }
+        if first == 0x7B || first == 0x5B { return skipJSONContainer(bytes, &cursor) }
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            if byte == 0x2C || byte == 0x7D || byte == 0x5D
+                || byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                return true
+            }
+            cursor += 1
+        }
+        return true
+    }
+
+    private static func skipJSONContainer(_ bytes: [UInt8], _ cursor: inout Int) -> Bool {
+        var depth = 0
+        while cursor < bytes.count {
+            let byte = bytes[cursor]
+            if byte == 0x22 {
+                guard readJSONString(bytes, &cursor) != nil else { return false }
+                continue
+            }
+            if byte == 0x7B || byte == 0x5B {
+                depth += 1
+            } else if byte == 0x7D || byte == 0x5D {
+                depth -= 1
+                if depth == 0 {
+                    cursor += 1
+                    return true
+                }
+            }
+            cursor += 1
+        }
+        return false
+    }
+}
+
+extension XMLToolGrammar {
+    private static func renderGrammar(for tool: ParsedTool) -> String {
         var lines: [String] = []
         var helpers = HelperNeeds()
-        let rootBody = tools.count == 1
-            ? "tool_0"
-            : "(" + tools.indices.map { "tool_\($0)" }.joined(separator: " | ") + ")"
-        lines.append(#"root ::= "<tool_call>\n<function=" \#(rootBody) "</function>\n</tool_call>""#)
-        for (toolIndex, tool) in tools.enumerated() {
-            appendToolRules(tool, index: toolIndex, into: &lines, helpers: &helpers)
-        }
+        lines.append(#"root ::= "<tool_call>\n<function=" tool_0 "</function>\n</tool_call>""#)
+        appendToolRules(tool, into: &lines, helpers: &helpers)
         appendHelperRules(helpers, into: &lines)
         return lines.joined(separator: "\n")
     }
 
     private static func appendToolRules(
         _ tool: ParsedTool,
-        index: Int,
         into lines: inout [String],
         helpers: inout HelperNeeds
     ) {
         var parts = ["\"\(escapeLiteral(tool.name))>\\n\""]
         var paramLines: [String] = []
         for (paramIndex, param) in tool.parameters.enumerated() {
-            let ruleName = "tool_\(index)_p\(paramIndex)"
+            let ruleName = "tool_0_p\(paramIndex)"
             parts.append(param.required ? ruleName : "\(ruleName)?")
             paramLines.append(parameterRuleLine(ruleName: ruleName, parameter: param, helpers: &helpers))
         }
@@ -262,7 +375,7 @@ extension XMLToolGrammar {
             helpers.anyParam = true
             helpers.paramValue = true
         }
-        lines.append("tool_\(index) ::= " + parts.joined(separator: " "))
+        lines.append("tool_0 ::= " + parts.joined(separator: " "))
         lines.append(contentsOf: paramLines)
     }
 

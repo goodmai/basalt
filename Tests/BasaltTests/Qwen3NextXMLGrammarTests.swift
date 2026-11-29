@@ -64,12 +64,13 @@ struct Qwen3NextXMLGrammarTests {
         let ebnf = try #require(XMLToolGrammar.forTool(Qwen3NextTools.read.definition))
         let requiredOnly = Qwen3NextTools.call("Read", [("file_path", "README.md")])
         let withOffset = Qwen3NextTools.call("Read", [("file_path", "README.md"), ("offset", "42")])
-        let withAll = Qwen3NextTools.call("Read", [("file_path", "README.md"), ("limit", "20"), ("offset", "42")])
+        let withAll = Qwen3NextTools.call("Read", [("file_path", "README.md"), ("offset", "42"), ("limit", "20")])
 
         #expect(try Self.accepts(ebnf, requiredOnly))
         #expect(try Self.allowsOnlyEOS(ebnf, after: requiredOnly))
         #expect(try Self.accepts(ebnf, withOffset))
         #expect(try Self.accepts(ebnf, withAll))
+        #expect(try !Self.accepts(ebnf, Qwen3NextTools.call("Read", [("file_path", "README.md"), ("limit", "20"), ("offset", "42")])))
 
         #expect(try !Self.accepts(ebnf, "Let me read README.md."))
         #expect(try !Self.accepts(ebnf, Qwen3NextTools.call("Bash", [("command", "ls")])))
@@ -90,13 +91,16 @@ struct Qwen3NextXMLGrammarTests {
         let editEBNF = try #require(XMLToolGrammar.forTool(Qwen3NextTools.edit.definition))
         let editCall = Qwen3NextTools.call("Edit", [
             ("file_path", "Sources/App/Budget.swift"),
-            ("new_string", Qwen3NextToolCallTests.code),
             ("old_string", "return total"),
+            ("new_string", Qwen3NextToolCallTests.code),
             ("replace_all", "true"),
         ])
         #expect(try Self.accepts(editEBNF, editCall))
         #expect(try !Self.accepts(editEBNF, Qwen3NextTools.call("Edit", [
-            ("file_path", "a.swift"), ("new_string", "b"), ("old_string", "a"), ("replace_all", "yes"),
+            ("file_path", "a.swift"), ("new_string", "b"), ("old_string", "a"),
+        ])))
+        #expect(try !Self.accepts(editEBNF, Qwen3NextTools.call("Edit", [
+            ("file_path", "a.swift"), ("old_string", "a"), ("new_string", "b"), ("replace_all", "yes"),
         ])))
         #expect(Qwen3NextTools.parse([editCall]) == Qwen3NextTools.Parsed(calls: [Qwen3NextTools.function("Edit", [
             "file_path": .string("Sources/App/Budget.swift"),
@@ -119,46 +123,26 @@ struct Qwen3NextXMLGrammarTests {
         }
     }
 
-    @Test("Required tool choice alternates across all declared tools in deterministic sorted order, accepts any declared tool, rejects prose and undeclared tools, and returns nil for an empty tool list")
-    func requiredMultiToolAlternation() throws {
-        #expect(XMLToolGrammar.forTools([]) == nil)
-        let definitions = Qwen3NextTools.all.map(\.definition)
-        let ebnf = try #require(XMLToolGrammar.forTools(definitions))
-        #expect(ebnf == XMLToolGrammar.forTools(definitions.reversed()))
-
-        let readCall = Qwen3NextTools.call("Read", [("file_path", "Package.swift")])
-        let editCall = Qwen3NextTools.call("Edit", [
-            ("file_path", "a.swift"), ("new_string", "let x = 2"), ("old_string", "let x = 1"),
-        ])
-        let bashCall = Qwen3NextTools.call("Bash", [("command", "swift test"), ("timeout", "60000")])
-
-        for payload in [readCall, editCall, bashCall] {
-            #expect(try Self.accepts(ebnf, payload))
-            #expect(try Self.allowsOnlyEOS(ebnf, after: payload))
-        }
-        #expect(try !Self.accepts(ebnf, "I will answer in plain text."))
-        #expect(try !Self.accepts(ebnf, Qwen3NextTools.call("Delete", [("file_path", "a.swift")])))
-
-        #expect(Qwen3NextTools.parse([bashCall]) == Qwen3NextTools.Parsed(
-            calls: [Qwen3NextTools.function("Bash", ["command": .string("swift test"), "timeout": .int(60000)])]))
-    }
-
-    @Test("EBNF string literal escaping handles quotes, backslashes, newlines, tabs and control bytes, and reordered schema properties yield identical grammars")
-    func escapingAndDeterministicOrdering() throws {
+    @Test("EBNF string literal escaping and JSON schema property declaration order preservation")
+    func escapingAndSchemaPropertyOrder() throws {
         #expect(XMLToolGrammar.escapeLiteral("a\"b\\c\nd\re\tf\0") == #"a\"b\\c\nd\re\tf\0"#)
         #expect(XMLToolGrammar.escapeLiteral("\u{0007}") == #"\u0007"#)
 
-        let first = ToolDefinition(
+        let zFirst = ToolDefinition(
             name: "Search",
             parametersJSON: #"{"type": "object", "properties": {"z": {"type": "number"}, "a": {"type": "string"}}, "required": ["z", "a"]}"#)
-        let reordered = ToolDefinition(
+        let aFirst = ToolDefinition(
             name: "Search",
             parametersJSON: #"{"required": ["a", "z"], "properties": {"a": {"type": "string"}, "z": {"type": "number"}}, "type": "object"}"#)
-        let firstEBNF = try #require(XMLToolGrammar.forTool(first))
-        #expect(firstEBNF == XMLToolGrammar.forTool(reordered))
-        #expect(try Self.accepts(firstEBNF, Qwen3NextTools.call("Search", [("a", "query"), ("z", "-0.25")])))
-        #expect(try Self.accepts(firstEBNF, Qwen3NextTools.call("Search", [("a", "query"), ("z", "1.5E+3")])))
-        #expect(try !Self.accepts(firstEBNF, Qwen3NextTools.call("Search", [("a", "query"), ("z", "nan")])))
+        let zFirstEBNF = try #require(XMLToolGrammar.forTool(zFirst))
+        let aFirstEBNF = try #require(XMLToolGrammar.forTool(aFirst))
+        #expect(zFirstEBNF != aFirstEBNF)
+        #expect(try Self.accepts(zFirstEBNF, Qwen3NextTools.call("Search", [("z", "-0.25"), ("a", "query")])))
+        #expect(try Self.accepts(zFirstEBNF, Qwen3NextTools.call("Search", [("z", "1.5E+3"), ("a", "query")])))
+        #expect(try !Self.accepts(zFirstEBNF, Qwen3NextTools.call("Search", [("a", "query"), ("z", "-0.25")])))
+        #expect(try !Self.accepts(zFirstEBNF, Qwen3NextTools.call("Search", [("z", "nan"), ("a", "query")])))
+        #expect(try Self.accepts(aFirstEBNF, Qwen3NextTools.call("Search", [("a", "query"), ("z", "-0.25")])))
+        #expect(try !Self.accepts(aFirstEBNF, Qwen3NextTools.call("Search", [("z", "-0.25"), ("a", "query")])))
 
         let quoted = ToolDefinition(
             name: "Quote",
@@ -180,8 +164,6 @@ extension Qwen3NextXMLGrammarTests {
             parametersJSON: #"{"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"], "additionalProperties": true}"#)
         let extensibleEBNF = try #require(XMLToolGrammar.forTool(extensible))
         #expect(XMLToolGrammar.responseFormat(for: extensible) == .grammar(extensibleEBNF))
-        #expect(XMLToolGrammar.responseFormat(forTools: [extensible]) == .grammar(extensibleEBNF))
-        #expect(XMLToolGrammar.responseFormat(forTools: []) == nil)
         #expect(try Self.accepts(extensibleEBNF, Qwen3NextTools.call("Run", [("cmd", "ls"), ("cwd", "/tmp")])))
         #expect(try !Self.accepts(extensibleEBNF, Qwen3NextTools.call("Run", [("cwd", "/tmp")])))
 
