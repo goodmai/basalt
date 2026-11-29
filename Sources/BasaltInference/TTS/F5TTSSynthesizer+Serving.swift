@@ -3,6 +3,13 @@ import MLX
 import BasaltCore
 
 extension F5TTSSynthesizer {
+    package static func estimatedTotalFrames(refFrames: Int, text: String, referenceText: String) -> Int {
+        let refChars = max(1, referenceText.utf8.count)
+        let genChars = max(1, text.utf8.count)
+        let genFrames = max(8, Int((Double(refFrames) * Double(genChars) / Double(refChars)).rounded()))
+        return refFrames + genFrames
+    }
+
     package static func defaultVoices(model: String) -> [VoiceSpec] {
         [
             VoiceSpec(id: "clone", name: "Voice Clone (requires reference_audio)", language: "en", model: model, compute: .mlx),
