@@ -485,6 +485,10 @@ struct VideoFrameSamplerAndAliasesTests {
         #expect(lfm3Model is LFM3Model)
         #expect(lfm3Model(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
 
+        let lfm3VLModel = try await vlm.createModel(configuration: Data(TinyModel.Family.lfm3VL.config.utf8), modelType: "lfm3_vl")
+        #expect(lfm3VLModel is LFM3VL)
+        #expect(lfm3VLModel(LMInput.Text(tokens: probeTokens), cache: nil, state: nil).logits.dim(-1) == 256)
+
         let hunyuanConfig = """
             {"model_type": "hunyuan_mt", "hidden_size": 64, "num_hidden_layers": 2, "intermediate_size": 128,
              "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-5, "vocab_size": 256, "head_dim": 16}
@@ -494,6 +498,8 @@ struct VideoFrameSamplerAndAliasesTests {
 
         #expect(ModelCapabilities.of(modelType: "lfm3")?.allows(.kvQuantization) == true)
         #expect(ModelCapabilities.of(modelType: "lfm3")?.allows(.cacheBlend) == false)
+        #expect(ModelCapabilities.of(modelType: "lfm3_vl")?.allows(.kvQuantization) == true)
+        #expect(ModelCapabilities.of(modelType: "lfm3_vl")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "mimo")?.allows(.cacheBlend) == true)
         #expect(ModelCapabilities.of(modelType: "mimo_v2_flash")?.allows(.cacheBlend) == false)
         #expect(ModelCapabilities.of(modelType: "minimax")?.allows(.batchedDecode) == true)
