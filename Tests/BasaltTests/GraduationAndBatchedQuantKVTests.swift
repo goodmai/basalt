@@ -32,6 +32,20 @@ struct GraduationFlagAndCacheTests {
         #expect(ModelFitAnalyzer.hasStackedExperts(in: directory) == expected)
     }
 
+    private static let fixedHost = ExpertArenaHost(
+        totalRAMBytes: ByteCount(24 * ExpertArenaPlanner.gib),
+        availableMemoryBytes: ByteCount(16 * ExpertArenaPlanner.gib),
+        metalWorkingSetBytes: ByteCount(16 * ExpertArenaPlanner.gib)
+    )
+
+    private static func scopedHost(budget: ByteCount) -> ExpertArenaHost {
+        ExpertArenaHost(
+            totalRAMBytes: max(fixedHost.totalRAMBytes, budget),
+            availableMemoryBytes: min(fixedHost.availableMemoryBytes, budget),
+            metalWorkingSetBytes: min(fixedHost.metalWorkingSetBytes, budget)
+        )
+    }
+
     @Test("ModelFitAnalyzer and MemoryEvaluator auto-enable SSD expert streaming on Streaming-tier stacked MoE directories unless disabled")
     func streamingTierAutoAdmissionAndOverrides() async throws {
         let moeDir = Self.fixtures.appendingPathComponent("qwen3_moe")
@@ -45,14 +59,21 @@ struct GraduationFlagAndCacheTests {
         let tightBudget = footprint.required + ByteCount(4_096)
         #expect(tightBudget < summary.totalShardBytes)
 
-        let classified = ModelFitAnalyzer.classifyDirectory(moeDir, workingSetBudget: tightBudget)
+        let expectedStreaming = try #require(
+            ExpertStreamingFootprint(residentWeights: summary.residentWeights, expertBytes: summary.expertBytes, kv: .zero, host: Self.scopedHost(budget: tightBudget))
+        )
+        let classified = ModelFitAnalyzer.classifyDirectory(moeDir, workingSetBudget: tightBudget, host: Self.fixedHost)
         #expect(classified.fitLevel == .moeTieredStreaming)
-        #expect(classified.streaming == footprint)
+        #expect(classified.streaming == expectedStreaming)
+        let explicit = ModelFitAnalyzer.classifyDirectory(
+            moeDir, workingSetBudget: tightBudget, streaming: ExpertStreaming(cacheBytes: footprint.expertCache), host: Self.fixedHost
+        )
+        #expect(explicit.streaming == footprint)
         #expect(ModelFitAnalyzer.autoExpertStreaming(directory: moeDir, workingSetBudget: tightBudget, environment: [:]) == ExpertStreaming())
 
         let geometry = try #require(KVCacheGeometry.load(modelDirectory: moeDir))
         let roomyBudget = summary.totalShardBytes * 2 + geometry.bytes(tokens: TokenCount(ModelFitAnalyzer.residentContextFloor)) * 2
-        #expect(ModelFitAnalyzer.classifyDirectory(moeDir, workingSetBudget: roomyBudget).fitLevel.fitsResident)
+        #expect(ModelFitAnalyzer.classifyDirectory(moeDir, workingSetBudget: roomyBudget, host: Self.fixedHost).fitLevel.fitsResident)
         #expect(ModelFitAnalyzer.autoExpertStreaming(directory: moeDir, workingSetBudget: roomyBudget, environment: [:]) == nil)
         #expect(ModelFitAnalyzer.autoExpertStreaming(directory: denseDir, workingSetBudget: tightBudget, environment: [:]) == nil)
         #expect(ModelFitAnalyzer.autoExpertStreaming(directory: moeDir, workingSetBudget: tightBudget, disabled: true, environment: [:]) == nil)
