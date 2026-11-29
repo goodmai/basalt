@@ -193,13 +193,13 @@ extension MLXInferenceEngine {
             try faults.check(.load)
             if let gpuCacheLimit = configuration.gpuCacheLimit { Memory.cacheLimit = gpuCacheLimit }
             let rope = ropeSourceWithStatus(directory, modelType: modelType, modelPath: modelPath)
-            let (source, assistants) = (rope.url, mtpAssistants(target: directory, modelPath: modelPath))
-            let loaded = try await loadContainer(from: source, reserving: Self.drafterBytes(assistants))
+            let (source, assistantPlan) = (rope.url, mtpAssistantPlan(target: directory, source: rope.url, modelPath: modelPath))
+            let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
             let modelConfig = ModelCache.config(at: directory)
             let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig)
             try await probe(loaded, directory: directory, modelPath: modelPath)
             let capabilities = ModelCapabilities.of(modelType: modelType)
-            let drafts = configuration.mtp ? await loadMTPDrafter(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, assistants: assistants) : false
+            let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
             let facts = ModelFacts(
@@ -213,7 +213,7 @@ extension MLXInferenceEngine {
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
             recurrentBaselineNorms.removeAll()
-            loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistants))
+            loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan.assistants))
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, epoch: epoch)
             logger.info("Sampling defaults from generation_config.json: \(samplingDefaults)")

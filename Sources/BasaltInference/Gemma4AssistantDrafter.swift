@@ -119,7 +119,10 @@ enum Gemma4AssistantDrafter {
         let model = Gemma4AssistantDraftModel(configuration)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
         try MLXLMCommon.loadWeights(modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization)
-        return GreedySharedKVDrafter(model)
+        eval(model)
+        let drafter = GreedySharedKVDrafter(model)
+        warmUp(drafter, configuration: configuration, target: target)
+        return drafter
     }
 
     static func mismatch(_ drafter: Gemma4AssistantConfiguration, target: any LanguageModel) -> String? {
@@ -164,5 +167,52 @@ extension MTPSidecar {
             return try loadWithSource(directory: directory, target: target, draftHead: draftHead)
         }
         return try Gemma4AssistantDrafter.load(from: assistants, strict: strict, target: target)
+    }
+}
+
+extension Gemma4AssistantDrafter {
+    static func warmUp(_ drafter: any MTPDrafterModel, configuration: Gemma4AssistantConfiguration, target: any LanguageModel) {
+        let underlying: Module = (drafter as? GreedySharedKVDrafter)?.inner ?? drafter
+        eval(underlying)
+        guard let text = textConfiguration(of: target),
+              text.kvHeads > 0, text.headDim > 0, text.slidingWindow > 0 else { return }
+        let fullKVHeads = text.attentionKEqV ? (text.globalKVHeads ?? text.kvHeads) : text.kvHeads
+        let fullHeadDim = text.globalHeadDim > 0 ? text.globalHeadDim : text.headDim
+        guard fullKVHeads > 0, fullHeadDim > 0 else { return }
+        autoreleasepool {
+            let dtype = activationDType(target: target, drafter: drafter)
+            let slidingKV = MLXArray.zeros([1, text.kvHeads, 1, text.headDim], dtype: dtype)
+            let fullKV = MLXArray.zeros([1, fullKVHeads, 1, fullHeadDim], dtype: dtype)
+            let probe = MTPDraftInput(
+                lastToken: MLXArray([Int32(0)]),
+                lastHidden: MLXArray.zeros([1, 1, configuration.backboneHiddenSize], dtype: dtype),
+                sharedKV: [
+                    "sliding_attention": (slidingKV, slidingKV),
+                    "full_attention": (fullKV, fullKV),
+                ],
+                queryOffset: 1,
+                blockSize: 2
+            )
+            let warmed = drafter.draftBlock(target: target, input: probe, sampler: ArgMaxSampler())
+            eval(warmed)
+        }
+    }
+
+    static func activationDType(target: any LanguageModel, drafter: any MTPDrafterModel) -> DType {
+        let underlying: Module = (drafter as? GreedySharedKVDrafter)?.inner ?? drafter
+        if let dtype = normWeightDType(in: target, keys: ["language_model.model.norm.weight", "model.norm.weight"]) {
+            return dtype
+        }
+        if let dtype = normWeightDType(in: underlying, keys: ["model.norm.weight"]) {
+            return dtype
+        }
+        return .bfloat16
+    }
+
+    private static func normWeightDType(in module: Module, keys: [String]) -> DType? {
+        for (path, array) in module.parameters().flattened() where keys.contains(path) && array.dtype.isFloatingPoint {
+            return array.dtype
+        }
+        return nil
     }
 }
