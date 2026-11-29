@@ -36,7 +36,7 @@ public actor CloudAPIClient: Sendable {
     ) {
         self.config = config
         self.sleep = sleep
-        let configuration = configuration.copy() as! URLSessionConfiguration
+        let configuration = (configuration.copy() as? URLSessionConfiguration) ?? configuration
         configuration.timeoutIntervalForRequest = config.timeout
         configuration.timeoutIntervalForResource = config.timeout * 2
         self.session = URLSession(configuration: configuration)
