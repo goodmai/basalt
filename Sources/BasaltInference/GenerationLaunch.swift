@@ -60,6 +60,7 @@ struct LookupOptions {
     var routesExperts = true
     var kvQuantization: GenerateParameters?
     var draftConditions: DraftConditions?
+    var maxDraftTokens: Int?
 
     var requested: Bool { speculative || jumpForward }
 }

@@ -11,10 +11,12 @@ import Testing
 final class OracleDrafter: Module, MTPDrafterModel {
     let continuation: [Int]
     let promptLength: Int
+    let requiresSharedTargetKV: Bool
 
-    init(continuation: [Int], promptLength: Int) {
+    init(continuation: [Int], promptLength: Int, requiresSharedTargetKV: Bool = true) {
         self.continuation = continuation
         self.promptLength = promptLength
+        self.requiresSharedTargetKV = requiresSharedTargetKV
         super.init()
     }
 
