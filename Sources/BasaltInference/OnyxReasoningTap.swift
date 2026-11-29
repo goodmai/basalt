@@ -110,11 +110,16 @@ final class OnyxReasoningBox: Sendable {
         var initialBufferedForEmitter: [String] = []
         var accountingQueue: [String] = []
         var laterChunks: [String] = []
+        var firstEmittedAt: ContinuousClock.Instant?
     }
 
     private let state = Mutex(State())
 
-    func record(_ step: OnyxReasoningStateMachine.Step) {
+    var firstEmittedAt: ContinuousClock.Instant? {
+        state.withLock { $0.firstEmittedAt }
+    }
+
+    func record(_ step: OnyxReasoningStateMachine.Step, at now: ContinuousClock.Instant = ContinuousClock.now) {
         switch step {
         case .none:
             return
@@ -125,6 +130,9 @@ final class OnyxReasoningBox: Sendable {
             }
         case .reasoningChunk(let text):
             let emitter = state.withLock { state -> (@Sendable (String) -> Void)? in
+                if state.firstEmittedAt == nil {
+                    state.firstEmittedAt = now
+                }
                 if state.initialPhase {
                     state.accountingQueue.append(text)
                     if let live = state.initialEmitter {
