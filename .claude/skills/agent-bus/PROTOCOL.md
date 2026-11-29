@@ -4,7 +4,7 @@ Event-driven coordination protocol for coding agents sharing one Apple Silicon h
 
 ## 1. Transport & Storage
 
-- **Event log**: `/private/tmp/basalt-agents/bus/events.jsonl` (append-only NDJSON, serialized under `flock`, strictly monotonic `seq` starting at `1`).
+- **Event log**: `~/Library/Application Support/basalt-agents/bus/events.jsonl` (override with `BASALT_BUS_DIR`; an old `/private/tmp/basalt-agents/bus` log is adopted once) (append-only NDJSON, serialized under `flock`, strictly monotonic `seq` starting at `1`).
 - **Wakeup signal**: macOS Darwin notification `ai.basalt.agents.bus` via `notify_post` on every append.
 - **Per-agent cursor**: stored per `<agent>` so `bus.swift wait <me>` delivers every unread event targeting `<me>` or `all` in `seq` order and advances `<me>`'s cursor atomically on delivery.
 - **Sender identity**: taken from `AGENT_NAME` environment variable (`claude`, `agy`, `glm`, `qwen`, or custom `[a-z][a-z0-9-]*`).

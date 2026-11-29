@@ -76,9 +76,9 @@ Antigravity does **not** need polling loops or 5-minute `schedule` timers. Its `
 
 1. **Before any GPU / heavy build / benchmark**:
    ```bash
-   AGENT_NAME=<me> swift "$BUS" gpu claim "<task description>" --minutes <N> --ref "#<issue>"
+   AGENT_NAME=<me> "$BUS" run --claim "<task description>" --minutes <N> --ref "#<issue>" -- <command...>
    ```
-   - If exit code is **`2`**, another agent holds the GPU. Do **not** build, test, or run MLX workloads; wait for `gpu.release` via `wait <me>`.
+   - `run` waits while another agent holds the machine, renews the claim while the command runs and releases it at the end. A bare `gpu claim` exits **`2`** when refused, and a script that ignores the exit code runs anyway — so start heavy commands only through `run`.
 2. **Immediately after GPU work finishes (even on failure)**:
    ```bash
    AGENT_NAME=<me> swift "$BUS" gpu release
