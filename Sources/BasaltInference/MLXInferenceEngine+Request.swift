@@ -181,8 +181,8 @@ extension MLXInferenceEngine {
                 promptCaches.revokeHit()
             }
         }
-        if Self.clearsBeforePrefill(newTokens: tokens.count - (lease?.reusedTokens ?? 0)) { clearForLongPrefill(tokens.count) }
         let fork = mediaEnd > 0 ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
+        if Self.clearsBeforePrefill(newTokens: tokens.count - (lease?.reusedTokens ?? 0)) { clearForLongPrefill(tokens.count) }
         let reuse: (cache: PromptCache, reusedTokens: Int)? = switch lease {
         case let held?: (held.cache, held.reusedTokens)
         case nil: nil
