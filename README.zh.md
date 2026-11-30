@@ -11,7 +11,7 @@
 📖 **专著：**[神经网络架构的演进（1958–2027）](docs/monograph/evo.zh.md)，作者 Aleksei Boklag，提供联合国六种官方语言版本（[全部](docs/monograph/README.md)）· **习题集：** basalt 已能运行的内容，清单见 [#816](https://github.com/goodmai/basalt/issues/816)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.13.0](https://img.shields.io/badge/release-v0.13.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.13.0)
+[![Release v0.14.0](https://img.shields.io/badge/release-v0.14.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.14.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
