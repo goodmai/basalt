@@ -47,6 +47,8 @@ public enum ComposeSchema {
             Field("expert_streaming", .boolean), Field("expert_cache_gb", .number),
             Field("expert_routing_telemetry", .boolean),
             Field("kv_head_split", .number), Field("quest_top_k", .integer), Field("rope_yarn", .number),
+            Field("paged_kv", .boolean),
+            Field("ring_attention", .integer),
         ],
         "mcp": [
             Field("enabled", .boolean), Field("rest", .boolean), Field("research_tools", .boolean),

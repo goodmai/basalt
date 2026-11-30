@@ -92,9 +92,8 @@ extension MLXInferenceEngine {
                 MTPRequest(drafter: drafter, blockSize: options.mtpBlockSize ?? MTPSidecar.defaultBlockSize(for: drafter), prefix: options.mtpPrefix), prompt: prompt,
                 keepsCache: options.keepsCache)
         }
-        guard options.keepsCache else {
-            return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup)
-        }
+        if let shards = options.ringShards, !carriesMoreThanTokens(input) { return try start.sharded(prompt, shards: shards, keepsCache: options.keepsCache) }
+        guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
         return try start.cached(prompt, batch: options.batch, lookup: options.lookup, rows: options.kEqVRow)
     }
 

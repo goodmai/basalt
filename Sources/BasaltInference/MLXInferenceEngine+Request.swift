@@ -163,7 +163,7 @@ extension MLXInferenceEngine {
     }
 
     func claimCache(_ namespace: String?, drafts: Bool, tokens: [Int], mediaEnd: Int) throws -> CacheClaim {
-        var lease: PromptCacheLease? = if let namespace { promptCaches.lease(namespace, for: tokens) } else { nil }
+        var lease: PromptCacheLease? = if let namespace { promptCaches.lease(namespace, for: tokens, pagedBlockTokens: drafts ? nil : pagedKVBlockTokens) } else { nil }
         let leased = switch lease {
         case let held?: held.reusedTokens
         case nil: 0
@@ -230,6 +230,7 @@ extension MLXInferenceEngine {
         (options.mtp, options.mtpBlockSize, options.mtpPrefix) = (plan.drafts, configuration.mtpBlockSize, mtpPrefix)
         (options.pacer, options.prefillScratch) = (prefillPacer, modelFacts.prefillScratch)
         options.diffusion = configuration.dllm ? BlockDiffusionConfig.live() : nil
+        options.ringShards = plan.ringShards
     }
 
     func launching(_ input: LMInput, _ prompt: CachedPrompt, options: LaunchOptions, container: ModelContainer) async throws -> GenerationLaunch {
@@ -256,7 +257,7 @@ extension MLXInferenceEngine {
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
             capabilities: modelFacts.capabilities, adapter: adapterNamespace, polarRotated: modelFacts.polarRotated,
-            kEqVRow: sharedKVRowLayout)
+            kEqVRow: sharedKVRowLayout, ringShards: ringShards)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (

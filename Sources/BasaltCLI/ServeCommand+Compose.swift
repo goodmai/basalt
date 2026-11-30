@@ -30,6 +30,8 @@ extension ServeCommand {
         try expertStreaming.validate()
         try kvCache.validateCombination()
         try validateKVSharedRow()
+        try validatePagedKV()
+        try validateRingAttention()
         try validateMTPCombination()
         try mcpOptions.validate()
     }
@@ -42,6 +44,8 @@ extension ServeCommand {
         if exp.pleOnDisk { experimental.pleOnDisk = true }
         if exp.kvSharedRow { experimental.kvSharedRow = true }
         if exp.kvUnrotatedKey { experimental.kvUnrotatedKey = true }
+        if exp.pagedKV { experimental.pagedKV = true }
+        if experimental.ringAttention == nil, let shards = exp.ringAttention { experimental.ringAttention = shards }
     }
 
     private mutating func applyComposeExperimental(_ exp: ComposeSpec.Experimental, usesSpeech: Bool) {

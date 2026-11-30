@@ -63,6 +63,8 @@ extension ServeCommand {
         }
         try kvCache.validateCombination()
         try validateKVSharedRow()
+        try validatePagedKV()
+        try validateRingAttention()
         try validateMTPCombination()
         try promptCacheDisk.validate(sessionLog: sessionLog.mode)
         guard promptCacheDisk.megabytes == 0 || promptCache.promptCacheMB != 0 else {
@@ -107,6 +109,8 @@ extension ServeCommand {
         configuration.pleOnDisk = experimental.pleOnDisk
         configuration.kvSharedRow = experimental.kvSharedRow
         configuration.kvUnrotatedKey = experimental.kvUnrotatedKey
+        configuration.pagedKV = experimental.pagedKV
+        configuration.ringShards = experimental.ringAttention
         configuration.dllm = experimental.dllm
         configuration.expertRoutingTelemetry = experimental.expertRoutingTelemetry
         configuration.reasoningLoopThreshold = experimental.reasoningLoopThreshold

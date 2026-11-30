@@ -9,6 +9,7 @@ extension ComposeSpec {
         public var pleOnDisk = false
         public var kvSharedRow = false
         public var kvUnrotatedKey = false
+        public var pagedKV = false
         public var speechAnalyzer = false
         public var imageFallback: String?
         public var aneVisionTower: String?
@@ -23,6 +24,7 @@ extension ComposeSpec {
         public var kvHeadSplit: Double?
         public var questTopK: Int?
         public var ropeYarn: Double?
+        public var ringAttention: Int?
 
         public init() {}
     }
@@ -116,6 +118,7 @@ extension ComposeSpec {
             (experimental.pleOnDisk, "--experimental-ple-on-disk"),
             (experimental.kvSharedRow, "--experimental-kv-shared-row"),
             (experimental.kvUnrotatedKey, "--experimental-kv-unrotated-key"),
+            (experimental.pagedKV, "--experimental-paged-kv"),
             (experimental.adaptiveThinkingBudget, "--experimental-adaptive-thinking-budget"),
             (experimental.samplers, "--experimental-samplers"),
             (experimental.mtpDraftHead, "--experimental-mtp-draft-head"),
@@ -135,6 +138,7 @@ extension ComposeSpec {
         if let split = experimental.kvHeadSplit { arguments += ["--kv-head-split", String(split)] }
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
         if let factor = experimental.ropeYarn { arguments += ["--rope-yarn", String(factor)] }
+        if let shards = experimental.ringAttention { arguments += ["--experimental-ring-attention", String(shards)] }
         arguments += mcp.enable.flatMap { ["--mcp-enable", $0] }
         arguments += mcp.disable.flatMap { ["--mcp-disable", $0] }
         arguments += mcp.imageDirs.flatMap { ["--image-dir", ($0 as NSString).expandingTildeInPath] }
@@ -163,6 +167,7 @@ extension ComposeSpec {
             (experimental.pleOnDisk != next.experimental.pleOnDisk, "experimental.ple_on_disk is bound to the model load at start"),
             (experimental.kvSharedRow != next.experimental.kvSharedRow, "experimental.kv_shared_row is bound to the engine configuration at start"),
             (experimental.kvUnrotatedKey != next.experimental.kvUnrotatedKey, "experimental.kv_unrotated_key is bound to the engine configuration at start"),
+            (experimental.pagedKV != next.experimental.pagedKV, "experimental.paged_kv is bound to the engine configuration at start"),
             (experimental.aneVisionTower != next.experimental.aneVisionTower, "experimental.ane_vision_tower is bound to the engine at start"),
             (experimental.imageTokenBudget != next.experimental.imageTokenBudget, "experimental.image_token_budget is bound to the engine configuration at start"),
             (experimental.samplers != next.experimental.samplers, "experimental.samplers is bound to the engine configuration at start"),
@@ -174,6 +179,7 @@ extension ComposeSpec {
             (experimental.kvHeadSplit != next.experimental.kvHeadSplit, "experimental.kv_head_split is bound to the engine configuration at start"),
             (experimental.questTopK != next.experimental.questTopK, "experimental.quest_top_k is bound to the engine configuration at start"),
             (experimental.ropeYarn != next.experimental.ropeYarn, "experimental.rope_yarn is bound to the model load at start"),
+            (experimental.ringAttention != next.experimental.ringAttention, "experimental.ring_attention is bound to the engine configuration at start"),
             (mcp != next.mcp, "mcp options are bound to the server transport at start"),
         ]
         return checks.first(where: \.0)?.1

@@ -161,5 +161,6 @@ public enum RecurrentStateInspector: Sendable {
             || cache is GaugeRoPEKVCache
             || cache is DSALatentKVCache
             || cache is CacheList
+            || cache is PagedKVCache
     }
 }

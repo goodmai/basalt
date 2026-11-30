@@ -190,6 +190,8 @@ extension ServeConfigFile {
         "serve.experimental_ple_on_disk": .flag(on: "--experimental-ple-on-disk", off: nil),
         "serve.experimental_kv_shared_row": .flag(on: "--experimental-kv-shared-row", off: nil),
         "serve.experimental_kv_unrotated_key": .flag(on: "--experimental-kv-unrotated-key", off: nil),
+        "serve.experimental_paged_kv": .flag(on: "--experimental-paged-kv", off: nil),
+        "serve.experimental_ring_attention": .int("--experimental-ring-attention"),
         "serve.speculative.experimental_mtp_draft_head": .flag(on: "--experimental-mtp-draft-head", off: nil),
         "serve.experimental_adaptive_thinking_budget": .flag(on: "--experimental-adaptive-thinking-budget", off: nil),
         "serve.image_fallback": .text("--image-fallback"),

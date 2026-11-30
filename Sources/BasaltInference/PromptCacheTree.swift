@@ -95,6 +95,7 @@ struct PromptCacheTree {
     private var reported = (hits: 0, misses: 0, evictions: 0, entries: 0, tokens: 0, bytes: Int64(0), retokenized: 0)
     private var clock = 0
     var tieredKV: TieredPromptCacheTracker
+    var pagedKV = PagedKVUsage()
 
     init(byteBudget: ByteCount, leafLimit: Int = PromptCacheTree.maxLeaves, anchorLimit: Int = 1) {
         (self.byteBudget, self.leafLimit, self.anchorLimit) = (byteBudget, leafLimit, anchorLimit)
@@ -118,7 +119,7 @@ struct PromptCacheTree {
         roots[namespace].map { Self.walk(from: $0, along: tokens).reduce(0) { $0 + $1.used } } ?? 0
     }
 
-    mutating func lease(_ namespace: String, for prompt: [Int], countsAccess: Bool = true) -> PromptCacheLease? {
+    mutating func lease(_ namespace: String, for prompt: [Int], countsAccess: Bool = true, pagedBlockTokens: Int? = nil) -> PromptCacheLease? {
         guard let root = roots[namespace] else {
             if countsAccess { misses += 1 }
             return nil
@@ -136,6 +137,7 @@ struct PromptCacheTree {
             if let recurrent = deepest.snapshot?.layers[layer] {
                 return recurrent.copy()
             }
+            if let pagedBlockTokens, let paged = PagedKVCache.borrowing(path, layer: layer, blockTokens: pagedBlockTokens) { return paged }
             let template = deepest.layers[layer].count == 1 ? rowTemplates[layer]?.emptied() : nil
             var cache: KVCache = template ?? KVCacheSimple()
             cache.state = deepest.layers[layer].indices.map { part in

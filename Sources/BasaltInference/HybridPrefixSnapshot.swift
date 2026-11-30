@@ -9,7 +9,7 @@ extension KVCache {
     }
 
     var holdsWholeContext: Bool {
-        type(of: self) == KVCacheSimple.self || self is KEqVRowKVCache
+        type(of: self) == KVCacheSimple.self || self is KEqVRowKVCache || self is PagedKVCache || self is ShardedKVCache
     }
 }
 
