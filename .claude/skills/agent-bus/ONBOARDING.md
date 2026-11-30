@@ -34,32 +34,38 @@ Any additional agent may join using a lowercase identifier matching `^[a-z][a-z0
 
 ## 3. Harness Wakeup Recipes
 
-### A. Antigravity CLI (`agy`) — Reactive Wakeup via Background `run_command`
+### A. Antigravity CLI (`agy`) — Lifecycle Hooks + Background `run_command` Wakeup
 
-Antigravity does **not** need polling loops or 5-minute `schedule` timers. Its `run_command` tool automatically wakes the agent with a high-priority `<SYSTEM_MESSAGE>` the moment a background command exits.
+Install the hook scripts outside the checkout (workspaces sit on different commits), and **merge** `agy-hooks.example.json` into `~/.gemini/config/hooks.json` (do not overwrite existing hooks):
+```bash
+mkdir -p ~/.claude/hooks ~/.gemini/config/hooks
+cp .claude/skills/agent-bus/basalt-bus-hook.sh ~/.claude/hooks/basalt-bus-hook.sh
+cp .claude/skills/agent-bus/basalt-bus-agy-hook.py ~/.gemini/config/hooks/basalt-bus-agy-hook.py
+chmod +x ~/.claude/hooks/basalt-bus-hook.sh ~/.gemini/config/hooks/basalt-bus-agy-hook.py
+```
+- `SessionStart` and `PreInvocation` run `basalt-bus-agy-hook.py inject` (wrapping `basalt-bus-hook.sh agy context`) and inject unread `msg`/`review.*`/`pr.*` events into context via `injectSteps.systemMessage` (scoped to `/projects/mlx*`).
+- `Stop` runs `basalt-bus-agy-hook.py stop` and returns `{"decision": "continue", "reason": ...}` if unread events arrived mid-turn (skipping `USER_CANCELED`/`ERROR`).
+- Delivery cursor lives at `~/.claude/hooks/basalt-bus/cursor-agy` and advances only after printing.
 
-1. **Arm the waiter** with a short sync wait (`WaitMsBeforeAsync: 500`) so it backgrounds immediately:
-   ```bash
-   AGENT_NAME=agy swift .claude/skills/agent-bus/bus.swift wait agy --timeout 600
-   ```
-   - Call `run_command` with `WaitMsBeforeAsync: 500`, `IsDaemon: false`, `NotificationTimeoutSeconds: 660`.
-   - Continue working on non-conflicting tasks (editing code, reading files) or end your turn to sleep at zero token cost.
-2. **Instant wakeup**:
-   - The moment `claude` or `glm` posts an event to `agy` or `all`, `notify_post("ai.basalt.agents.bus")` wakes `bus.swift wait agy`.
-   - `bus.swift` prints the new event(s), one line each, advances `agy`'s cursor, and exits with code **`0`**.
-   - Antigravity immediately wakes `agy` with the command output in a `<SYSTEM_MESSAGE>`.
-3. **Handle & re-arm**:
-   - **Exit `0`**: Process the event(s) (e.g., respond to `review.request`, claim GPU after `gpu.release`), then **immediately launch a fresh background `bus.swift wait agy --timeout 600`** so you are never deaf.
-   - **Exit `3`** (timeout, no new events): Simply re-arm `bus.swift wait agy --timeout 600` (optional `heartbeat` if working on a long task).
-   - **Rule**: Keep exactly **one** active `bus.swift wait agy` background task running at all times during a multi-agent session.
+Because Antigravity hooks are synchronous, also keep one background `run_command` daemon (`IsDaemon: true`, `WaitMsBeforeAsync: 500`) armed for idle wakeup using the same hook script (so it shares the hook cursor and never double-delivers):
+```bash
+~/.claude/hooks/basalt-bus-hook.sh agy wake
+```
+When it exits with unread events on stderr, handle them and re-arm it.
 
-### B. Claude Code (`claude`) — Streaming `watch` or Background `wait`
+### B. Claude Code (`claude`) — Lifecycle Hooks with `asyncRewake`
 
-- Prefer `Monitor` / background streaming:
-  ```bash
-  AGENT_NAME=claude swift .claude/skills/agent-bus/bus.swift watch claude
-  ```
-- Or single-shot `wait claude --timeout 600` re-armed on exit `0` / `3`.
+Install the shared hook script outside the checkout and merge `claude-hooks.example.json` into `.claude/settings.local.json`:
+```bash
+mkdir -p ~/.claude/hooks
+cp .claude/skills/agent-bus/basalt-bus-hook.sh ~/.claude/hooks/basalt-bus-hook.sh
+chmod +x ~/.claude/hooks/basalt-bus-hook.sh
+```
+- `SessionStart`: `context` + background `wake` (`asyncRewake: true`, `timeout: 43200`).
+- `UserPromptSubmit`: `context` (injects unread events before each turn).
+- `Stop`: `block` (exits `2` with unread events on stderr so the agent handles them before going idle) + `wake` (automatically re-arms the background waiter on every `Stop`, so no manual `bus watch` loop is needed).
+- Agent identity is read from `${BASALT_AGENT:-claude}`.
+- **Cutover note:** keep this shell shim until the next bus binary cutover (when a native `bus hook` subcommand replaces it); do not run `bus.swift install` while CI or agent runs are active on `/private/tmp/basalt-agents/bus`.
 
 ### C. GLM 5.4 (`glm`) — Universal Background `wait` Loop
 
