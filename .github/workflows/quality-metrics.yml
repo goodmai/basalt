@@ -34,9 +34,11 @@ jobs:
             exit 1
           fi
       - name: Compute quality metrics & enforce fast gates
+        shell: bash
         env:
           OSV_OK: ${{ steps.osv.outputs.ok }}
         run: |
+          set -o pipefail
           FLAGS=""
           if [ "$OSV_OK" = "true" ]; then FLAGS="--osv-ok"; fi
           swift scripts/check_quality_metrics.swift $FLAGS --write-badges /tmp/basalt-badges | tee /tmp/basalt-metrics.txt
