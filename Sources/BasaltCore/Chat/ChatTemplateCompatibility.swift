@@ -7,6 +7,7 @@ public enum ChatTemplateCompatibility {
     private static let loopOpening = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*for\s+(.+?)\s+in\b"#)
     private static let loopClosing = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*(?:endfor|endmacro)\b"#)
     private static let macroOpening = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*macro\s+\w+\s*\((.*)\)"#, options: .dotMatchesLineSeparators)
+    private static let assignment = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*set\s+([\w\s,]+?)\s*="#)
     private static let stringLiteral = try! NSRegularExpression(
         pattern: #"'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*""#, options: .dotMatchesLineSeparators)
     private static let reservedIdentifier = try! NSRegularExpression(
@@ -17,6 +18,7 @@ public enum ChatTemplateCompatibility {
         var output = ""
         var cursor = 0
         var loopsBindingReserved: [Bool] = []
+        var templateBindsReserved = false
         for range in scanner.codeTagRanges() {
             if range.lowerBound > cursor {
                 output += String(chars[cursor ..< range.lowerBound])
@@ -26,7 +28,10 @@ public enum ChatTemplateCompatibility {
             if let opening = loopOpening.firstMatch(in: segment, range: whole) ?? macroOpening.firstMatch(in: segment, range: whole) {
                 loopsBindingReserved.append(bindsReserved(targets: (segment as NSString).substring(with: opening.range(at: 1))))
             }
-            if loopsBindingReserved.contains(true) { segment = renamingOutsideStringLiterals(segment) }
+            if let set = assignment.firstMatch(in: segment, range: whole), bindsReserved(targets: (segment as NSString).substring(with: set.range(at: 1))) {
+                if loopsBindingReserved.isEmpty { templateBindsReserved = true } else { loopsBindingReserved[loopsBindingReserved.count - 1] = true }
+            }
+            if templateBindsReserved || loopsBindingReserved.contains(true) { segment = renamingOutsideStringLiterals(segment) }
             if loopClosing.firstMatch(in: segment, range: whole) != nil { _ = loopsBindingReserved.popLast() }
             output += segment
             cursor = range.upperBound
