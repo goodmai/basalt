@@ -326,14 +326,14 @@ extension QKClipController {
     }
 
     private static func hasTrainableDenseProjection(_ module: any UnaryLayer) -> Bool {
-        guard !(module is QuantizedLinear), !(module is LoRALayer) else { return false }
+        guard isPlainDenseProjection(module) else { return false }
         return module.trainableParameters().flattened().contains { $0.0 == "weight" }
     }
 
     private static func scaleProjection(_ module: any UnaryLayer, channelScales: [Float]) -> Bool {
         guard channelScales.contains(where: { $0 < 1.0 - 1e-7 }) else { return false }
         let trainable = Dictionary(uniqueKeysWithValues: module.trainableParameters().flattened())
-        guard !(module is QuantizedLinear), !(module is LoRALayer),
+        guard isPlainDenseProjection(module),
               let weight = trainable["weight"], weight.ndim == 2, weight.dim(0) == channelScales.count else {
             return false
         }
@@ -402,9 +402,9 @@ extension QKClipController {
         let modules: [(path: String, name: String?, module: Module)] = model.namedModules()
             .map { (path: $0.0, name: $0.0.split(separator: ".").last.map(String.init), module: $0.1) }
             .sorted { $0.path.split(separator: ".").count < $1.path.split(separator: ".").count }
-        guard let found = modules.first(where: {
-            ($0.name == "embed_tokens" || $0.name == "embeddings") && $0.module is Embedding
-        }), let embed = found.module as? any UnaryLayer else { return nil }
+        let found = modules.first(where: { $0.name == "embed_tokens" && $0.module is Embedding })
+            ?? modules.first(where: { $0.name == "embeddings" && $0.module is Embedding })
+        guard let found, let embed = found.module as? any UnaryLayer else { return nil }
         var h0 = stopGradient(embed(inputs))
         let parentPath = found.path.split(separator: ".").dropLast().joined(separator: ".")
         let parentModule = parentPath.isEmpty ? model : modules.first(where: { $0.path == parentPath })?.module
@@ -516,7 +516,7 @@ extension QKClipController {
                 if hints.scale == nil, let v = child.value as? Float { hints.scale = v }
             case "nHeads", "attentionHeads", "numHeads", "numAttentionHeads":
                 if hints.qHeads == nil, let v = child.value as? Int { hints.qHeads = v }
-            case "nKvHeads", "kvHeads", "numKeyValueHeads", "nKVHeads":
+            case "nKvHeads", "kvHeads", "numKeyValueHeads", "nKVHeads", "numKVHeads":
                 if hints.kvHeads == nil, let v = child.value as? Int { hints.kvHeads = v }
             case "effectiveHeadDim", "headDim", "headDimensions":
                 if hints.headDim == nil, let v = child.value as? Int { hints.headDim = v }

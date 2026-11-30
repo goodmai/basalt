@@ -309,6 +309,11 @@ extension TrainSubcommand {
         print("held-out NLL: \(report.nllBefore.map { String(format: "%.3f", $0) } ?? "-") -> \(report.nllAfter.map { String(format: "%.3f", $0) } ?? "-")")
         if let step = report.resumedAt { print("resumed at step \(step) of \(iterations)") }
         if let stability = report.provenance?.stabilitySummary { print(stability.formattedSummaryLine()) }
+        if let curve = report.provenance?.qkClipCurve, let first = curve.first, let last = curve.last {
+            let peak = curve.map(\.maxLogit).max() ?? 0
+            let clipped = curve.filter { $0.clippedLayers > 0 }.count
+            print("qk-clip: steps=\(curve.count) maxLogit=\(String(format: "%.2f", first.maxLogit))->\(String(format: "%.2f", last.maxLogit)) peak=\(String(format: "%.2f", peak)) clippedSteps=\(clipped)")
+        }
         print("adapter: \(report.adapterDirectory ?? "-")")
     }
 

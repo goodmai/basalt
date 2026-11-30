@@ -70,8 +70,16 @@ extension MLXInferenceEngine {
         guard let hidden = LeJEPABackbone.encode(model: context.model, inputIds: probe.inputIds[0 ..< 1], isCausal: request.isCausal).hiddenStates else {
             throw BasaltError.invalidRequestStructure(details: "train_jepa: this architecture has no attention-only encoder path (hybrid and recurrent layers are not supported)")
         }
-        let configuration = try attachLoRA(to: context.model, layers: loraLayers(request, model: context.model), rank: request.rank)
-        defer { detachLoRA(from: context.model) }
+        let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
+        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "train_jepa") }
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
+        let configuration = try attachLoRA(to: context.model, layers: loraLayers(request, model: context.model), rank: request.rank, keys: keys)
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            detachLoRA(from: context.model)
+        }
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "train_jepa") }
         let head = JEPAHead(
             backbone: context.model, inputDim: hidden.dim(-1), hiddenDim: jepaHidden, outputDim: jepaProjection,
             isCausal: request.isCausal, poolingStrategy: .mean)

@@ -1,5 +1,19 @@
 import Foundation
 
+public struct QKClipStepRecord: Sendable, Codable, Equatable {
+    public var step: Int
+    public var maxLogit: Float
+    public var clippedLayers: Int
+    public var clippedHeads: Int
+
+    public init(step: Int, maxLogit: Float, clippedLayers: Int, clippedHeads: Int) {
+        self.step = step
+        self.maxLogit = maxLogit
+        self.clippedLayers = clippedLayers
+        self.clippedHeads = clippedHeads
+    }
+}
+
 public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
     public static let defaultWeightDecay: Float = 0.0
     public static let defaultQKClipTau: Float = 100.0
@@ -69,11 +83,6 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
 
     public func validateAdapterCompatible(prefix: String = "optimizer") throws(BasaltError) {
         try validate(prefix: prefix)
-        guard kind != .muonclip else {
-            throw .invalidRequestStructure(
-                details: "\(prefix): muonclip requires full-parameter training with trainable Q/K projections (or trainable QK-norms); adapter-based trainers freeze base weights — use muon instead"
-            )
-        }
     }
 
     private func requireNonNegative(_ value: Float, name: String, prefix: String) throws(BasaltError) {

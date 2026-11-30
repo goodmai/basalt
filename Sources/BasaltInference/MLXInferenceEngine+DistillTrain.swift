@@ -22,14 +22,18 @@ extension MLXInferenceEngine {
         for row in rows.heldOut { before += try await steps.read { context in nll([row], context.model) } }
         let monitor = TrainingStabilityMonitor(sampleEvery: request.stabilityTelemetryEvery ?? 0)
         var stability = TrainingStabilityAccumulator()
+        var qkClipCurve: [QKClipStepRecord] = []
         while progress.step < request.iterations {
-            let (next, stepTelemetry) = try await steps.section(&state) { [progress, rows] context, state in
+            let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, rows] context, state in
                 let stepOut = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
                     try distillStepMonitored(rows.train, index: progress.step, batchSize: request.batchSize, optimizer: optimizer, model: context.model, monitor: monitor)
                 }
-                return (progress.advanced(by: stepOut.loss), stepOut.telemetry)
+                return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
             }
             if let stepTelemetry { stability.record(stepTelemetry) }
+            if let qkClip {
+                qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads))
+            }
             try await steps.confirm()
             guard next.losses.last?.isFinite != false else {
                 AdapterCheckpoint.discard(in: directory)
@@ -44,7 +48,7 @@ extension MLXInferenceEngine {
         AdapterCheckpoint.discard(in: directory)
         let count = Float(rows.heldOut.count)
         let summary = monitor.isEnabled ? stability.finalize() : nil
-        return DistillRun(losses: reported(progress.losses), nllBefore: before / count, nllAfter: after / count, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary)
+        return DistillRun(losses: reported(progress.losses), nllBefore: before / count, nllAfter: after / count, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary, qkClipCurve: qkClipCurve.isEmpty ? nil : qkClipCurve)
     }
 
     static func started(
@@ -131,21 +135,23 @@ extension MLXInferenceEngine {
         }
         return total / Float(rows.count)
     }
+}
 
+extension MLXInferenceEngine {
     static func distillStep(_ rows: [DistillRow], index: Int, batchSize: Int, optimizer: TrainingOptimizer, model: any LanguageModel) throws -> Float {
         try distillStepMonitored(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model, monitor: TrainingStabilityMonitor()).loss
     }
 
     static func distillStepMonitored(
         _ rows: [DistillRow], index: Int, batchSize: Int, optimizer: TrainingOptimizer, model: any LanguageModel, monitor: TrainingStabilityMonitor
-    ) throws -> (loss: Float, telemetry: TrainingStepTelemetry?) {
+    ) throws -> (loss: Float, telemetry: TrainingStepTelemetry?, qkClip: QKClipStats?) {
         try Task.checkCancellation()
         let sample = monitor.shouldSample(step: index)
         let before = sample ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
         if optimizer.usesQKClip {
-            let loss = try distillStepWithQKClip(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model)
+            let (loss, qkClip) = try distillStepWithQKClip(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model)
             let telemetry = sample ? TrainingStabilityMonitor.computeStepTelemetry(step: index, before: before, after: model.trainableParameters(), topK: monitor.topK) : nil
-            return (loss, telemetry)
+            return (loss, telemetry, qkClip)
         }
         let step = valueAndGrad(model: model as Module) { _, arrays in
             let logits = model(arrays[0], cache: nil).asType(.float32)
@@ -164,18 +170,16 @@ extension MLXInferenceEngine {
                 logitObservation: values.count > 1 ? .init(logits: values[1], mask: mask) : nil,
                 topK: monitor.topK)
             : nil
-        return (values[0].item(Float.self), telemetry)
+        return (values[0].item(Float.self), telemetry, nil)
     }
-}
 
-extension MLXInferenceEngine {
     private static func distillStepWithQKClip(
         _ rows: [DistillRow],
         index: Int,
         batchSize: Int,
         optimizer: TrainingOptimizer,
         model: any LanguageModel
-    ) throws -> Float {
+    ) throws -> (loss: Float, qkClip: QKClipStats) {
         try QKClipController.validateTrainableSupport(for: model, prefix: "train")
         let layers = QKClipController.attentionLayers(of: model)
         let probe = QKResidualProbe()
@@ -196,13 +200,16 @@ extension MLXInferenceEngine {
         let (values, gradients) = step(model as Module, [inputs, targets, mask])
         optimizer.update(model: model as Module, gradients: gradients)
         eval(model as Module, optimizer, values)
-        QKClipController.applyClip(
+        let stats = QKClipController.applyClip(
             model: model,
             layers: layers,
             layerMaxLogitArrays: Array(values.dropFirst()),
             tau: optimizer.options.qkClipTau,
             alpha: optimizer.options.qkClipAlpha
         )
-        return values[0].item(Float.self)
+        BasaltLogger(module: "MuonClip").info(
+            "step=\(index) maxLogit=\(String(format: "%.3f", stats.maxObservedLogit)) tau=\(optimizer.options.qkClipTau) clippedLayers=\(stats.clippedLayers) clippedHeads=\(stats.clippedHeads)"
+        )
+        return (values[0].item(Float.self), stats)
     }
 }

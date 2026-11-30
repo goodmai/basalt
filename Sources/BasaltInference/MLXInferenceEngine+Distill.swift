@@ -17,6 +17,7 @@ struct DistillRun: Sendable {
     var tooLong: Int
     var resumedAt: Int?
     var stabilitySummary: TrainingStabilitySummary? = nil
+    var qkClipCurve: [QKClipStepRecord]? = nil
 }
 
 extension MLXInferenceEngine {
@@ -33,6 +34,9 @@ extension MLXInferenceEngine {
     ) async throws(BasaltError) -> DistillReport {
         try Self.validate(request)
         let steps = try adapterSteps(layers: request.layers, method: Self.configuredMethod(explicit: request.method, fallbackRank: request.rank), lease: lease, what: request.onPolicy ? "on-policy distillation" : "distillation")
+        if request.effectiveOptimizerOptions.kind == .muonclip {
+            try await steps.read { try QKClipController.validateModelSupport(for: $0.model, prefix: "distill") }
+        }
         let data: Data
         do { data = try Data(contentsOf: URL(fileURLWithPath: (request.prompts as NSString).expandingTildeInPath)) } catch {
             throw .invalidRequestStructure(details: "distill: could not read the prompts \(request.prompts): \(error.localizedDescription)")
@@ -64,6 +68,7 @@ extension MLXInferenceEngine {
         }
         (report.losses, report.teacherNLLBefore, report.teacherNLLAfter, report.resumedAt) = (run.losses, run.nllBefore, run.nllAfter, run.resumedAt)
         report.stabilitySummary = run.stabilitySummary
+        report.qkClipCurve = run.qkClipCurve
         report.rejected["too_long", default: 0] += run.tooLong
         report.adapterDirectory = directory.path
         report.verdict = try await applyDistilled(directory, gate: request.gate, steps: steps)

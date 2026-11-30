@@ -345,13 +345,17 @@ extension MuonClipOptimizerParityTests {
         #expect(allAfter.allSatisfy { $0.isFinite })
     }
 
-    @Test("CLI subcommands, MCP schemas, and adapter validators accept soap and refuse muonclip early before work starts")
+    @Test("CLI subcommands, MCP schemas, and adapter validators accept soap and muonclip while rejecting invalid optimizer flags early")
     func cliAndMCPParsingForMuonClipAndSOAP() throws {
         var fullClip = TrainingOptimizerOptions(kind: .muonclip)
         fullClip.qkClipTau = 75.0
         fullClip.qkClipAlpha = 0.4
         try fullClip.validate(prefix: "full")
-        #expect(throws: BasaltError.self) { try fullClip.validateAdapterCompatible(prefix: "adapter") }
+        try fullClip.validateAdapterCompatible(prefix: "adapter")
+
+        var badClip = TrainingOptimizerOptions(kind: .muonclip)
+        badClip.qkClipTau = 0.0
+        #expect(throws: BasaltError.self) { try badClip.validateAdapterCompatible(prefix: "adapter") }
 
         let trainSoap = try TrainSubcommand.parse([
             "org/model", "--dataset", "local.jsonl", "--optimizer", "soap",
@@ -361,13 +365,23 @@ extension MuonClipOptimizerParityTests {
         let soapOpts = trainSoap.optimizerOptions.buildOptions()
         #expect(soapOpts.soapPrecondFreq == 5 && soapOpts.soapMaxPrecondDim == 512 && soapOpts.soapShampooBeta == 0.9)
 
+        let trainClip = try TrainSubcommand.parse([
+            "org/model", "--dataset", "local.jsonl", "--optimizer", "muonclip",
+            "--qk-clip-tau", "75.0", "--qk-clip-alpha", "0.4",
+        ])
+        #expect(trainClip.optimizer == .muonclip)
+        let clipOpts = trainClip.optimizerOptions.buildOptions()
+        #expect(clipOpts.qkClipTau == 75.0 && clipOpts.qkClipAlpha == 0.4)
+
         let distillBase = ["org/model", "--prompts", "p.jsonl", "--teacher-url", "http://127.0.0.1:8080/v1", "--teacher-model", "t"]
         let distillSoap = try DistillSubcommand.parse(distillBase + ["--optimizer", "soap", "--soap-precond-freq", "4"])
         #expect(distillSoap.optimizer == .soap && distillSoap.optimizerOptions.buildOptions().soapPrecondFreq == 4)
+        let distillClip = try DistillSubcommand.parse(distillBase + ["--optimizer", "muonclip", "--qk-clip-tau", "60.0"])
+        #expect(distillClip.optimizer == .muonclip && distillClip.optimizerOptions.buildOptions().qkClipTau == 60.0)
+        let jepaClip = try TrainJepaSubcommand.parse(["org/model", "--dataset", "s.jsonl", "--optimizer", "muonclip"])
+        #expect(jepaClip.optimizer == .muonclip)
 
-        #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--optimizer", "muonclip", "--qk-clip-tau", "75.0"]) }
-        #expect(throws: (any Error).self) { _ = try DistillSubcommand.parse(distillBase + ["--optimizer", "muonclip"]) }
-        #expect(throws: (any Error).self) { _ = try TrainJepaSubcommand.parse(["org/model", "--dataset", "s.jsonl", "--optimizer", "muonclip"]) }
+        #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--optimizer", "muonclip", "--qk-clip-tau", "0"]) }
         #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--optimizer", "soap", "--soap-precond-freq", "0"]) }
         #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--optimizer", "soap", "--soap-shampoo-beta", "1.0"]) }
         #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--optimizer", "adamw", "--qk-clip-tau", "50"]) }
@@ -377,39 +391,36 @@ extension MuonClipOptimizerParityTests {
         #expect(mcpJepa.optimizer == .soap && mcpJepa.effectiveOptimizerOptions.soapMaxPrecondDim == 256)
         let mcpTrain = try TrainRequest(mcp: ["heldOut": ["Hi"], "optimizer": "soap", "soapPrecondFreq": 8])
         #expect(mcpTrain.optimizer == .soap && mcpTrain.effectiveOptimizerOptions.soapPrecondFreq == 8)
+        let mcpDistillClip = try DistillRequest(mcp: ["prompts": "p.jsonl", "teacherUrl": "http://127.0.0.1:8080/v1", "teacherModel": "t", "heldOut": ["Hi"], "optimizer": "muonclip", "qkClipTau": 55.0])
+        #expect(mcpDistillClip.optimizer == .muonclip && mcpDistillClip.effectiveOptimizerOptions.qkClipTau == 55.0)
+        let mcpTrainClip = try TrainRequest(mcp: ["heldOut": ["Hi"], "optimizer": "muonclip", "qkClipAlpha": 0.3])
+        #expect(mcpTrainClip.optimizer == .muonclip && mcpTrainClip.effectiveOptimizerOptions.qkClipAlpha == 0.3)
 
         #expect(ResearchTool.trainProperties["qkClipTau"] != nil && ResearchTool.trainProperties["soapMaxPrecondDim"] != nil)
         #expect(ResearchTool.trainProperties["soapBeta1"] != nil && ResearchTool.trainProperties["soapBeta2"] != nil && ResearchTool.trainProperties["soapEps"] != nil)
         #expect(ResearchTool.distillProperties["qkClipTau"] != nil && ResearchTool.distillProperties["soapPrecondFreq"] != nil)
         #expect(ResearchTool.trainJepaProperties["soapShampooBeta"] != nil)
-        #expect(throws: MCPFailure.self) { _ = try DistillRequest(mcp: ["prompts": "p.jsonl", "teacherUrl": "http://127.0.0.1:8080/v1", "teacherModel": "t", "heldOut": ["Hi"], "optimizer": "muonclip"]) }
-        #expect(throws: MCPFailure.self) { _ = try TrainRequest(mcp: ["heldOut": ["Hi"], "optimizer": "muonclip"]) }
         #expect(throws: MCPFailure.self) { _ = try LeJEPATrainRequest(mcp: ["datasetPath": "s.jsonl", "optimizer": "soap", "soapShampooBeta": 1.5]) }
         #expect(throws: MCPFailure.self) { _ = try TrainRequest(mcp: ["heldOut": ["Hi"], "optimizer": "adamw", "qkClipTau": 50.0]) }
         #expect(throws: MCPFailure.self) { _ = try TrainRequest(mcp: ["heldOut": ["Hi"], "optimizer": "muon", "soapPrecondFreq": 5]) }
+        #expect(throws: MCPFailure.self) { _ = try TrainRequest(mcp: ["heldOut": ["Hi"], "optimizer": "muonclip", "qkClipTau": -1.0]) }
 
         var dpoClip = OfflineDPOConfig(pairsPath: "pairs.jsonl")
         dpoClip.optimizer = .muonclip
         var grpoClip = GRPOConfig()
         grpoClip.optimizer = .muonclip
-        #expect(throws: BasaltError.self) { try dpoClip.validate() }
-        #expect(throws: BasaltError.self) { try grpoClip.validate() }
+        try dpoClip.validate()
+        try grpoClip.validate()
     }
 
-    @Test("Distillation with Matched-RMS Muon and SOAP lowers held-out NLL and resumes identically, while LoRA MuonClip refuses cleanly")
-    func distillMuonSOAPAndLoRAMuonClipRefusal() async throws {
+    @Test("Distillation with Matched-RMS Muon and SOAP lowers held-out NLL and resumes identically without clipping")
+    func distillMuonSOAPAndResumeUnchanged() async throws {
         let engine = try await TinyModel.engine(.qwen3)
         let container = try #require(await engine.container)
         let before = await DistillTests.baseWeights(container)
         let scratch = FileManager.default.temporaryDirectory.appending(path: "r5-distill-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-
-        var refusedRequest = PreemptibleTrainingTests.request(output: scratch.appending(component: "refused-muonclip"), iterations: 2)
-        refusedRequest.optimizer = .muonclip
-        refusedRequest.optimizerOptions = TrainingOptimizerOptions(kind: .muonclip)
-        await #expect(throws: BasaltError.self) { _ = try await engine.distill(refusedRequest, lease: nil) }
-        #expect(!FileManager.default.fileExists(atPath: scratch.appending(component: "refused-muonclip").path))
 
         for kind in [TrainingOptimizerKind.muon, TrainingOptimizerKind.soap] {
             let (full, copy) = (scratch.appending(component: "full-\(kind.rawValue)"), scratch.appending(component: "resumed-\(kind.rawValue)"))
@@ -432,6 +443,7 @@ extension MuonClipOptimizerParityTests {
             request.optimizerOptions = options
             let reference = try await PreemptibleTrainingTests.run(engine, request, lease: snapshot)
             #expect(reference.losses.count == 6 && reference.losses.allSatisfy(\.isFinite))
+            #expect(reference.qkClipCurve == nil)
             #expect(reference.nllAfter < reference.nllBefore, "\(kind.rawValue): \(reference.nllBefore) -> \(reference.nllAfter)")
 
             var resume = PreemptibleTrainingTests.request(output: copy, iterations: 6)

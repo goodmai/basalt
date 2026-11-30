@@ -90,6 +90,7 @@ public struct DistillReport: Sendable, Codable {
     public var adapterDirectory: String?
     public var resumedAt: Int?
     public var stabilitySummary: TrainingStabilitySummary?
+    public var qkClipCurve: [QKClipStepRecord]?
     public var verdict: AdapterVerdict?
 
     public init() {}

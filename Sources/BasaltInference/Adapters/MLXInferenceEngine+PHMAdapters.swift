@@ -204,6 +204,8 @@ extension MLXInferenceEngine {
         into model: any LanguageModel,
         refused: (String) -> BasaltError
     ) throws(BasaltError) -> any ModelAdapter {
+        let saved = snapshotDirectoryBaseTensors(directory, in: model)
+        defer { try? restoreBaseTensors(saved, in: model) }
         guard let custom = try loadCustomAdapter(at: directory, refused: refused) else {
             let weights = try loraContainer(at: directory, for: model, refused)
             _ = try attachContainer(weights, to: model, refused)

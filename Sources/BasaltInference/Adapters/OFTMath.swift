@@ -252,8 +252,11 @@ public struct OFTAdapterContainer: ModelAdapter, Sendable, Equatable {
     public func load(into model: any LanguageModel) throws {
         _ = try PHMAdapterApplicator.apply(to: model, spec: configuration.spec, targetSuffixes: configuration.oftParameters.keys)
         let expected = Dictionary(uniqueKeysWithValues: model.trainableParameters().flattened().map { ($0.0, $0.1.shape) })
+        let allParams = Dictionary(model.parameters().flattened().map { ($0.0, $0.1.shape) }, uniquingKeysWith: { first, _ in first })
         let actual = tensors.mapValues(\.shape)
-        guard actual == expected else {
+        let matchesExpected = expected.allSatisfy { actual[$0.key] == $0.value }
+        let extrasValid = actual.allSatisfy { expected[$0.key] != nil || allParams[$0.key] == $0.value }
+        guard matchesExpected, extrasValid else {
             _ = PHMAdapterApplicator.revert(in: model)
             throw BasaltError.invalidRequestStructure(details: "oft adapter weights do not match target model shapes")
         }

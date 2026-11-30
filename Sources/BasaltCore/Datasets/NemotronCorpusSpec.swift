@@ -248,6 +248,7 @@ public struct AdapterProvenance: Sendable, Codable, Equatable {
     public var nllAfter: Float
     public var gatePassed: Bool?
     public var stabilitySummary: TrainingStabilitySummary?
+    public var qkClipCurve: [QKClipStepRecord]?
 
     public init(
         corpus: CorpusSourceSpec,
@@ -270,6 +271,7 @@ public struct AdapterProvenance: Sendable, Codable, Equatable {
         self.nllAfter = 0
         self.gatePassed = nil
         self.stabilitySummary = nil
+        self.qkClipCurve = nil
     }
 }
 
