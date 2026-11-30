@@ -45,6 +45,7 @@ struct ReasoningPolicyTests {
         #expect(GemmaProfile().templateContext(for: .modelDefault).isEmpty)
         #expect(GemmaProfile().templateContext(for: .disabled)["enable_thinking"] as? Bool == false)
         #expect(GemmaProfile().templateContext(for: .effort("low"))["enable_thinking"] as? Bool == true)
+        #expect(GemmaProfile().defaultMinP == nil)
     }
 }
 

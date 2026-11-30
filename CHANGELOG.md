@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- **Gemma sampling & reasoning loop window (#993).** `GemmaProfile.defaultMinP` no longer forces `0.9` (default Gemma sampling at `T > 0` now follows `generation_config.json`, `--min-p`, or per-request `min_p` across all Gemma packs), and opt-in `ReasoningLoopTransitionProcessor.defaultWindowSize` widens from `128` to `512` (catching repeating cycles up to ~380 tokens at threshold `0.25`).
+
 ## 0.14.0 — 2026-11-30
 
 Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, decode speed, time to first token and active memory are unchanged on six baseline models (#892).

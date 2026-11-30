@@ -104,7 +104,7 @@ public struct GemmaProfile: ModelProfile {
 
     public var defaultMaxTokens: Int { 4096 }
 
-    public var defaultMinP: Float? { 0.9 }
+    public var defaultMinP: Float? { nil }
 }
 
 public struct NemotronProfile: ModelProfile {
