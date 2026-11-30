@@ -8,7 +8,7 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, deepseekV1, aliceAI
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, deepseekV1, aliceAI
 
         var decodesTokenByToken: Bool { self != .llada }
 
@@ -28,7 +28,7 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -68,7 +68,7 @@ enum TinyModel {
         var weightScale: Float {
             switch self {
             case .qwen3Small, .gemma3: 4
-            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI: 1
+            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI: 1
             case .gigachatAudio: 1
             }
         }
@@ -213,7 +213,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI:
+            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI:
                 extendedConfig
             case .gigachatAudio: Self.deepseekV3.config
             }
@@ -394,7 +394,7 @@ extension TinyModel.Family {
             """
         case .gemma4Vision: TinyGemma4Unified.visionConfig
         case .gemma4KEqV512: Self.gemma4KEqV.config.replacingOccurrences(of: "\"global_head_dim\": 64", with: "\"global_head_dim\": 512")
-        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI:
+        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet:
             recurrentConfig
         default:
             fastWeightConfig
@@ -413,7 +413,7 @@ extension TinyModel.Family {
         .deepSeekOCR: 401, .deepSeekOCR2: 413, .flint: 518, .ricursive: 520,
         .museGlimmer: 533, .museGlimmerText: 533, .ltxVideo: 584, .kandinskyCrossDiT: 585,
         .moeVideoDiT: 586, .bailingHybrid: 672, .ouro: 820, .llada: 819, .huginn: 125,
-        .rwkv7: 825, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
+        .rwkv7: 825, .retnet: 816, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
         .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982,
         .gigachatAudio: 897,
@@ -432,6 +432,7 @@ extension TinyModel.Family {
         case .lfm3Audio: return try lfm3AudioModel(config)
         case .lfm3Omni: return try lfm3OmniModel(config)
         case .aliceAI: return try AliceAIModel(configurationData: config)
+        case .retnet: return try RetNetModel(configurationData: config)
         default: return nil
         }
     }
@@ -471,6 +472,13 @@ extension TinyModel.Family {
         case .lfm3Audio: Self.lfm3AudioConfig
         case .lfm3Omni: Self.lfm3OmniConfig
         case .aliceAI: Self.aliceAIConfig
+        case .retnet: """
+            {"model_type": "retnet", "vocab_size": 256, "hidden_size": 64, "num_hidden_layers": 3,
+             "num_heads": 4, "num_kv_heads": null, "expand_k": 1, "expand_v": 2, "hidden_ratio": 2,
+             "intermediate_size": 128, "hidden_act": "swish", "use_output_gate": true, "use_short_conv": false,
+             "feature_map": null, "elementwise_affine": true, "fuse_norm": true, "norm_eps": 1e-6,
+             "attn": null, "tie_word_embeddings": false}
+            """
         default:
             preconditionFailure("Unexpected TinyModel.Family in recurrentConfig: \(self)")
         }
@@ -550,8 +558,8 @@ extension TinyModel {
             (suffixes, scale) = ([".phi_weight", ".bias_pre", ".bias_post", ".bias_res"], 0.25)
         case .mamba3Siso, .mamba3Mimo:
             (suffixes, scale) = ([".dt_bias", ".A_log", ".D", ".B_bias", ".C_bias", ".mimo_x", ".mimo_z", ".mimo_o"], 0.25)
-        case .gdn2:
-            (suffixes, scale) = ([".A_log", ".dt_bias"], 0.25)
+        case .gdn2, .retnet:
+            (suffixes, scale) = ([".A_log", ".dt_bias", ".g_norm_swish_gate.weight"], 0.25)
         case .tttLinear, .tttMlp, .titans, .lact:
             (suffixes, scale) = ([".b1_init", ".b2_init", ".ttt_norm_bias", ".ttt_lr_gate.bias", ".alpha_proj.bias", ".eta_proj.bias", ".theta_proj.bias", ".lr_proj.bias"], 0.2)
         default:

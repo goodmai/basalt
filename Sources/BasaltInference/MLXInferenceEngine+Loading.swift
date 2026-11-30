@@ -92,6 +92,7 @@ extension MLXInferenceEngine {
         await registry.registerModelType(PLTModel.modelType) { data in try PLTModel(configurationData: data) }
         await registry.registerModelType(RWKV7Model.modelType) { data in try RWKV7Model(configurationData: data) }
         await registry.registerModelType(XLSTMModel.modelType) { data in try XLSTMModel(configurationData: data) }
+        await registry.registerModelType(RetNetModel.modelType) { data in try RetNetModel(configurationData: data) }
         await registry.registerModelType(PrismHadamard.modelType) { data in
             try PrismHadamard.model(configuration: data)
         }

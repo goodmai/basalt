@@ -198,7 +198,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),
-            ([RWKV7Model.modelType, XLSTMModel.modelType], rwkv7),
+            ([RWKV7Model.modelType, XLSTMModel.modelType, RetNetModel.modelType], rwkv7),
             (Mamba3Model.supportedModelTypes, mamba3),
             (GatedDeltaNet2Model.supportedModelTypes, gdn2),
             (["qwen3_next"], mamba3),
