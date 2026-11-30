@@ -6,12 +6,14 @@ import BasaltCore
 struct KVHeadMask: Codable, Sendable, Equatable {
     let retrieval: [[Int]]
 
-    func replacingFullAttention(_ caches: [any KVCache], zoning: HeadSplitKVCache.Zoning? = nil) -> [any KVCache] {
+    func replacingFullAttention(
+        _ caches: [any KVCache], zoning: HeadSplitKVCache.Zoning? = nil, attendsThroughCache: Bool = true
+    ) -> [any KVCache] {
         var layer = 0
         return caches.map { cache in
             guard type(of: cache) == KVCacheSimple.self, layer < retrieval.count else { return cache }
             defer { layer += 1 }
-            return HeadSplitKVCache(retrieval: retrieval[layer], zoning: zoning)
+            return HeadSplitKVCache(retrieval: retrieval[layer], zoning: zoning, attendsThroughCache: attendsThroughCache)
         }
     }
 }
@@ -27,6 +29,7 @@ final class HeadSplitKVCache: KVCacheAttentionProtocol {
     }
 
     let retrieval: [Int]
+    let requiresAttentionThroughCache: Bool
     private let full: RetrievalCache
     private let stream: KVCacheSimple
     private(set) var offset = 0
@@ -45,20 +48,23 @@ final class HeadSplitKVCache: KVCacheAttentionProtocol {
         let queryHeads: Int
     }
 
-    private init(retrieval: [Int], full: RetrievalCache, stream: KVCacheSimple) {
+    private init(retrieval: [Int], full: RetrievalCache, stream: KVCacheSimple, attendsThroughCache: Bool = true) {
         self.retrieval = retrieval
+        requiresAttentionThroughCache = attendsThroughCache
         self.full = full
         self.stream = stream
     }
 
-    convenience init(retrieval: [Int], zoning: Zoning? = nil) {
-        let full: RetrievalCache = zoning.map { .zoned(ZonedKVCache(zones: $0.zones, precision: $0.precision)) } ?? .simple(KVCacheSimple())
-        self.init(retrieval: retrieval, full: full, stream: KVCacheSimple())
+    convenience init(retrieval: [Int], zoning: Zoning? = nil, attendsThroughCache: Bool = true) {
+        let full: RetrievalCache = zoning.map {
+            .zoned(ZonedKVCache(zones: $0.zones, precision: $0.precision, attendsThroughCache: attendsThroughCache))
+        } ?? .simple(KVCacheSimple())
+        self.init(retrieval: retrieval, full: full, stream: KVCacheSimple(), attendsThroughCache: attendsThroughCache)
     }
 
-    convenience init(splitting dense: KVCacheSimple, retrieval: [Int]) {
+    convenience init(splitting dense: KVCacheSimple, retrieval: [Int], attendsThroughCache: Bool = true) {
         let full = KVCacheSimple()
-        self.init(retrieval: retrieval, full: .simple(full), stream: KVCacheSimple())
+        self.init(retrieval: retrieval, full: .simple(full), stream: KVCacheSimple(), attendsThroughCache: attendsThroughCache)
         let state = dense.state
         guard state.count == 2 else { return }
         let heads = layout(kvHeads: state[0].dim(1), queryHeads: state[0].dim(1))
@@ -192,7 +198,7 @@ final class HeadSplitKVCache: KVCacheAttentionProtocol {
         guard let streamCopy = stream.copy() as? KVCacheSimple else {
             preconditionFailure("KVCacheSimple copies to its own type")
         }
-        let copied = HeadSplitKVCache(retrieval: retrieval, full: full.cloned(), stream: streamCopy)
+        let copied = HeadSplitKVCache(retrieval: retrieval, full: full.cloned(), stream: streamCopy, attendsThroughCache: requiresAttentionThroughCache)
         (copied.offset, copied.materializedForCaller, copied.hasEvicted, copied.layout) =
             (offset, materializedForCaller, hasEvicted, layout)
         return copied

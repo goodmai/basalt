@@ -45,6 +45,7 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
 
     let zones: KVZones
     let precision: KVPrecision
+    let requiresAttentionThroughCache: Bool
     private let exact: KVCacheSimple
     private var middle: (keys: MiddleKeys, values: QuantizedRows)?
     private(set) var materializedForCaller = false
@@ -53,15 +54,17 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
     private(set) var evictedCount = 0
     private(set) var evictionRefused = false
 
-    init(zones: KVZones, precision: KVPrecision) {
+    init(zones: KVZones, precision: KVPrecision, attendsThroughCache: Bool = true) {
         self.zones = zones
         self.precision = precision
+        requiresAttentionThroughCache = attendsThroughCache
         exact = KVCacheSimple()
     }
 
     private init(source: ZonedKVCache, exact: KVCacheSimple) {
         zones = source.zones
         precision = source.precision
+        requiresAttentionThroughCache = source.requiresAttentionThroughCache
         self.exact = exact
         middle = source.middle
         materializedForCaller = source.materializedForCaller
@@ -85,6 +88,7 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
         let caches = replacingFullAttention(try model.newCache(parameters: nil), zones: .standard, precision: precision)
         let zoned = caches.compactMap { $0 as? ZonedKVCache }
         guard !zoned.isEmpty, !model.usesLatentMLACache else { return (false, false, false) }
+        guard LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return (false, false, true) }
         _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
         return (zoned.allSatisfy { !$0.materializedForCaller && $0.headsQuantize == true }, zoned.allSatisfy(\.rotatesValues), zoned.allSatisfy(\.materializedForCaller))
     }
@@ -92,7 +96,9 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
     static func prefillsWithinWindow(
         _ model: any LanguageModel, zones: KVZones, precision: KVPrecision, prefill: PrefillParameters
     ) throws -> Bool {
-        let caches = replacingFullAttention(try model.newCache(parameters: nil), zones: zones, precision: precision)
+        let raw = try model.newCache(parameters: nil)
+        let attends = LeJEPABackbone.ownsAllLayerCaches(model, caches: raw)
+        let caches = replacingFullAttention(raw, zones: zones, precision: precision, attendsThroughCache: attends)
         let zoned = caches.compactMap { $0 as? ZonedKVCache }
         guard !zoned.isEmpty, !model.usesLatentMLACache else { return false }
         let prompt = MLXArray((0...(zones.windowTokens + 1)).map { Int32(1 + $0 % 64) })
@@ -102,8 +108,10 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
         return zoned.allSatisfy { !$0.evictionRefused }
     }
 
-    static func replacingFullAttention(_ caches: [any KVCache], zones: KVZones, precision: KVPrecision) -> [any KVCache] {
-        caches.map { type(of: $0) == KVCacheSimple.self ? ZonedKVCache(zones: zones, precision: precision) : $0 }
+    static func replacingFullAttention(
+        _ caches: [any KVCache], zones: KVZones, precision: KVPrecision, attendsThroughCache: Bool = true
+    ) -> [any KVCache] {
+        caches.map { type(of: $0) == KVCacheSimple.self ? ZonedKVCache(zones: zones, precision: precision, attendsThroughCache: attendsThroughCache) : $0 }
     }
 
     var sinkCount: Int { min(zones.sinkTokens, exact.offset) }

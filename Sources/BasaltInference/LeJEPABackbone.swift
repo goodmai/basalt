@@ -42,6 +42,12 @@ enum LeJEPABackbone {
         return !direct.isEmpty ? direct : (childModule(of: model, key: "language_model").map(layers(of:)) ?? [])
     }
 
+    static func ownsAllLayerCaches(_ model: any LanguageModel, caches: [any KVCache]) -> Bool {
+        let attentionBlocks = transformerBlocks(of: model).filter { childModule(of: $0, key: "self_attn") != nil }
+        let attentionCaches = caches.count { !($0 is ArraysCache) }
+        return attentionBlocks.isEmpty || attentionCaches >= attentionBlocks.count
+    }
+
     static func headlessBackbone(of model: Module) -> Module {
         childModule(of: model, key: "model") ?? model
     }

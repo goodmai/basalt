@@ -4,7 +4,7 @@ import MLX
 
 package enum KVarNFlashDecodeMetal {
     package static let supportedDTypes: Set<DType> = [.bfloat16, .float16, .float32]
-    package static let maxHeadDim = 256
+    package static let maxHeadDim = 512
 
     package struct Inputs {
         package var queries: MLXArray

@@ -5,7 +5,7 @@ import MLX
 package enum SageMXAttentionMetal {
     package static let uosThreshold: Float = 7.25
     package static let supportedDTypes: Set<DType> = [.bfloat16, .float16, .float32]
-    package static let maxHeadDim = 256
+    package static let maxHeadDim = 512
 
     package static let onlineSoftmaxPNQHeader = """
         inline float basalt_pnq_prob8(float p) {

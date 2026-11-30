@@ -4,7 +4,7 @@ import MLX
 
 package enum BlockSparseRoutingMetal {
     package static let supportedDTypes: Set<DType> = [.bfloat16, .float16, .float32]
-    package static let maxHeadDim = 256
+    package static let maxHeadDim = 512
 
     package struct Config: Sendable {
         package static let defaultGates: [Float] = [0.2, 0.5, 0.3]

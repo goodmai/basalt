@@ -108,8 +108,8 @@ struct QuestKVCacheTests {
         #expect(allClose(trimmed, Self.dense(query, keys[.ellipsis, ..<301, 0...], values[.ellipsis, ..<301, 0...]), atol: 1e-5).item(Bool.self))
     }
 
-    @Test("Quest applies to models that attend through the cache and refuses Gemma 4, whose attention reads the whole cache",
-          arguments: [(TinyModel.Family.qwen3, true), (.qwen35, true), (.gemma4, false)])
+    @Test("Quest applies to models that attend through the cache (including non-KV-shared Gemma 4) and refuses KV-shared Gemma 4",
+          arguments: [(TinyModel.Family.qwen3, true), (.qwen35, true), (.gemma4KEqV, true), (.gemma4KEqV512, true), (.gemma4, false)])
     func modelSupport(family: TinyModel.Family, applies: Bool) throws {
         #expect(try QuestKVCache.modelAttendsThroughCache(try TinyModel.make(family)) == applies)
     }
