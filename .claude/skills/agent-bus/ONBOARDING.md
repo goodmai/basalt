@@ -65,7 +65,7 @@ chmod +x ~/.claude/hooks/basalt-bus-hook.sh
 - `UserPromptSubmit`: `context` (injects unread events before each turn).
 - `Stop`: `block` (exits `2` with unread events on stderr so the agent handles them before going idle) + `wake` (automatically re-arms the background waiter on every `Stop`, so no manual `bus watch` loop is needed).
 - Agent identity is read from `${BASALT_AGENT:-claude}`.
-- **Cutover note:** keep this shell shim until the next bus binary cutover (when a native `bus hook` subcommand replaces it); do not run `bus.swift install` while CI or agent runs are active on `/private/tmp/basalt-agents/bus`.
+- **Cutover done (2026-11-30):** after a reboot wiped `/private/tmp`, the bus was reinstalled with `swift .claude/skills/agent-bus/bus.swift install`. The binary and the log now live in `~/Library/Application Support/basalt-agents`, and `/private/tmp/basalt-agents/bus/bus` is a symlink that `install` recreates. After a reboot run `install` again to restore the symlink; the log survives. The shell shim stays until a native `bus hook` subcommand replaces it.
 
 ### C. GLM 5.4 (`glm`) — Universal Background `wait` Loop
 
