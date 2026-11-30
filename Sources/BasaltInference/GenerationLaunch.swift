@@ -95,6 +95,7 @@ struct LaunchOptions {
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
     var prefillScratch: PrefillAttentionScratch?
     var diffusion: BlockDiffusionConfig?
+    var ringShards: Int?
 }
 
 struct MTPRequest {

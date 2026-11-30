@@ -6,6 +6,8 @@ extension MLXInferenceEngine {
     func probeAttentionCaches(directory: URL, epoch: ModelEpoch) async {
         await probeQuest()
         await probeKEqVRow(config: ModelCache.config(at: directory))
+        await probePagedKV()
+        await probeRingAttention()
     }
 
     var kvRowRequested: Bool { configuration.kvSharedRow || configuration.kvUnrotatedKey }

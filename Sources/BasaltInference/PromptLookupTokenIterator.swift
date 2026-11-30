@@ -406,7 +406,7 @@ extension PromptLookupTokenIterator {
     }
 
     static func supports(_ cache: [KVCache], routesExperts: Bool) -> Bool {
-        PromptCache(cache).isSharable || stagesRounds(cache) || (isReplayableHybrid(cache) && !routesExperts)
+        !cache.contains(where: { $0 is PagedKVCache }) && (PromptCache(cache).isSharable || stagesRounds(cache) || (isReplayableHybrid(cache) && !routesExperts))
     }
 
     static func stagesRounds(_ cache: [KVCache]) -> Bool {

@@ -239,6 +239,7 @@ extension MLXInferenceEngine {
         leases[lease] = nil
         let launch = launches.removeValue(forKey: lease)
         guard epoch == modelEpoch, lease > modelFacts.cacheFence, faults.point != .keep, let launch else { return }
+        promptCaches.notePaged(launch.stateLayers ?? launch.cache?.layers ?? [])
         let stateHealth = telemetry != nil ? (launch.stateLayers ?? launch.cache?.layers).map {
             RecurrentStateInspector.inspect($0, baselineNorms: recurrentBaselineNorms)
         } : nil

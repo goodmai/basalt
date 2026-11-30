@@ -49,6 +49,18 @@ struct ExperimentalServeOptions: ParsableArguments {
     )
     var kvUnrotatedKey = false
 
+    @Option(
+        name: .customLong("experimental-ring-attention"),
+        help: "Ring Attention, phase 1 (#1000): keep the KV of each full-attention layer in this many contiguous sequence shards (1-64) and merge per-shard partial attention with an exact online softmax instead of one attention pass over the whole cache. All shards live in this process, so it proves the merge and saves no memory; a multi-token step rebalances the shards and a decode step appends to the last one. Models with sliding-window, recurrent or latent-cache layers, and Gemma 4, keep the stock cache. Does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k, --attention-backend, the Gemma 4 K=V row flags or --mtp"
+    )
+    var ringAttention: Int?
+
+    @Flag(
+        name: .customLong("experimental-paged-kv"),
+        help: "Lease a cached prompt prefix to a request as shared 256-token KV blocks of the prompt-cache tree instead of copying it into the request's own cache; the request copies only the block it appends into and gathers its blocks with stock concatenation on every step, a reference path without a paged-attention kernel (#999). Full-attention layers only: sliding-window and recurrent layers keep their own cache. A paged request decodes outside the batch, without speculative lookup or grammar jump-forward. Not with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k, --attention-backend, --experimental-kv-shared-row, --experimental-kv-unrotated-key, --mtp, --speculative-lookup, --cache-blend or --prompt-cache-mb 0"
+    )
+    var pagedKV = false
+
     @Flag(
         name: .customLong("expert-routing-telemetry"),
         help: "Record per-layer MoE routing telemetry on resident models (~1.9% decode overhead on Gemma-4-26B-A4B; UntracedModule decode cost on resident Qwen3.5/3.6 MoE has not yet been measured; off by default)"

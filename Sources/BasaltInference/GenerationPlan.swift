@@ -38,6 +38,7 @@ struct GenerationPlan: Equatable, Sendable {
         var adapter: String?
         var polarRotated: Int?
         var kEqVRow: KEqVRowLayout?
+        var ringShards: Int?
     }
 
     struct Facts: Sendable {
@@ -68,6 +69,7 @@ struct GenerationPlan: Equatable, Sendable {
     var blends = false
     var batchable = false
     var kEqVRow: KEqVRowLayout?
+    var ringShards: Int?
 
     static func cacheNamespace(
         _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool
@@ -132,7 +134,7 @@ struct GenerationPlan: Equatable, Sendable {
                 mobaTopK: settings.mobaTopK,
                 nsaWindow: settings.nsaWindow)
         }
-        return GenerationPlan(kEqVRow: settings.kEqVRow)
+        return GenerationPlan(kEqVRow: settings.kEqVRow, ringShards: settings.ringShards)
     }
 
     private static func zones(_ settings: Settings) -> KVZones? {

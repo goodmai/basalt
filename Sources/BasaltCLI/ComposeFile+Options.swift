@@ -14,6 +14,7 @@ extension ComposeFile.Walk {
         out.pleOnDisk = flag(field["ple_on_disk"], "\(path).ple_on_disk") ?? false
         out.kvSharedRow = flag(field["kv_shared_row"], "\(path).kv_shared_row") ?? false
         out.kvUnrotatedKey = flag(field["kv_unrotated_key"], "\(path).kv_unrotated_key") ?? false
+        out.pagedKV = flag(field["paged_kv"], "\(path).paged_kv") ?? false
         out.speechAnalyzer = flag(field["speech_analyzer"], "\(path).speech_analyzer") ?? false
         out.imageFallback = text(field["image_fallback"], "\(path).image_fallback")
         out.aneVisionTower = text(field["ane_vision_tower"], "\(path).ane_vision_tower")
@@ -28,6 +29,7 @@ extension ComposeFile.Walk {
         out.kvHeadSplit = number(field["kv_head_split"], "\(path).kv_head_split")
         out.questTopK = integer(field["quest_top_k"], "\(path).quest_top_k")
         out.ropeYarn = number(field["rope_yarn"], "\(path).rope_yarn")
+        out.ringAttention = integer(field["ring_attention"], "\(path).ring_attention")
         spec.experimental = out
     }
 

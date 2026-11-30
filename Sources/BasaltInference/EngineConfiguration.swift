@@ -41,6 +41,8 @@ public struct EngineConfiguration: Sendable {
     public var pleOnDisk = false
     public var kvSharedRow = false
     public var kvUnrotatedKey = false
+    public var pagedKV = false
+    public var ringShards: Int? = nil
     public var dllm = false
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?
@@ -59,6 +61,7 @@ extension EngineConfiguration {
         configuration.mobaTopK = max(1, mobaTopK)
         configuration.nsaWindow = max(1, nsaWindow)
         configuration.questTopK = questTopK.map { max(1, $0) }
+        configuration.ringShards = ringShards.map { max(1, $0) }
         return configuration
     }
 
