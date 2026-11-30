@@ -417,10 +417,15 @@ extension MLXInferenceEngine {
         }
         let epoch = modelEpoch
         let precision = configuration.kvPrecision ?? .q8
-        let probed = (try? await container.perform { try ZonedKVCache.probe($0.model, precision: precision) })
-            ?? (attendsThroughCache: false, rotatesValues: false, readsThroughUpdate: false)
+        let (probed, uniformKeyNorms) = (try? await container.perform { context in
+            let raw = try context.model.newCache(parameters: nil)
+            return (
+                try ZonedKVCache.probe(context.model, precision: precision),
+                LeJEPABackbone.hasUniformKeyNorms(context.model, caches: raw))
+        }) ?? ((attendsThroughCache: false, rotatesValues: false, readsThroughUpdate: false), false)
         let attends = probed.attendsThroughCache
-        let evictable = zones.evictedMiddleFraction > 0 && (attends || probed.readsThroughUpdate)
+        let uniformKeys = zones.evictedMiddleFraction > 0 && uniformKeyNorms
+        let evictable = zones.evictedMiddleFraction > 0 && !uniformKeys && (attends || probed.readsThroughUpdate)
         let chunks = evictable ? await prefillsWithinWindow(zones: zones, precision: precision, container: container) : false
         let rotationUnavailable = attends && precision.rotatesValues && !probed.rotatesValues
         let throughUpdate = !attends && chunks
@@ -428,6 +433,18 @@ extension MLXInferenceEngine {
             ($0.attendsThroughZones, $0.prefillsInChunks, $0.valueRotationUnavailable, $0.evictsThroughUpdate) =
                 (attends, attends && chunks, rotationUnavailable, throughUpdate)
         })
+        logKVZonesProbe(
+            zones: zones, precision: precision, attends: attends, throughUpdate: throughUpdate,
+            rotationUnavailable: rotationUnavailable, uniformKeys: uniformKeys)
+    }
+
+    private func logKVZonesProbe(
+        zones: KVZones, precision: KVPrecision, attends: Bool, throughUpdate: Bool,
+        rotationUnavailable: Bool, uniformKeys: Bool
+    ) {
+        if uniformKeys {
+            logger.warn("--kv-evict does not apply to this model: its full-attention key norm scales are uniform (e.g. Gemma 4 k_norm), so key L2 norms cannot rank tokens; the KV cache keeps every token and is sized that way.")
+        }
         if throughUpdate {
             logger.info("--kv-evict on this model: its attention reads the whole cache through update() or shares KV across layers, so its full-attention layers keep \(zones.sinkTokens) sink tokens, the last \(zones.windowTokens) and \(Int(((1 - zones.evictedMiddleFraction) * 100).rounded()))% of the tokens between them in fp16; --kv-zones and --kv-bits do not apply to its cache")
         } else if !attends {
@@ -477,39 +494,6 @@ extension MLXInferenceEngine {
             logger.info("KV head split: \(selection.keptHeads) KV heads chosen by output fidelity keep the whole context, the rest keep \(HeadSplitKVCache.sinkTokens) sink and \(HeadSplitKVCache.windowTokens) recent tokens (\(measured))")
         } catch {
             logger.warn("--kv-head-split does not apply: \(error); the KV cache stays dense")
-        }
-    }
-
-    func probeQuest() async {
-        let (probeQuestCache, probeSage, kvarnPrecision) = (
-            configuration.questTopK != nil,
-            configuration.attentionBackend != .standard,
-            configuration.kvPrecision?.isKVarN == true ? configuration.kvPrecision : nil)
-        guard probeQuestCache || probeSage || kvarnPrecision != nil,
-              modelFacts.capabilities.allows(.quest), let container = warmingContainer else { return }
-        let epoch = modelEpoch
-        do {
-            let attends = try await container.perform { context in
-                if probeQuestCache, try !QuestKVCache.modelAttendsThroughCache(context.model) { return false }
-                if probeSage, try !SageMXKVCache.modelAttendsThroughCache(context.model) { return false }
-                if let prec = kvarnPrecision, try !KVarNKVCache.modelAttendsThroughCache(context.model, useQJL: prec.useQJL) { return false }
-                return true
-            }
-            guard attends else {
-                logger.warn("Custom full-attention cache does not apply to this model: its full-attention layers read the whole cache through cache.update or share KV across layers (e.g. Gemma 4 E2B/E4B), so attention stays dense")
-                return
-            }
-        } catch {
-            logger.warn("Custom full-attention cache probe failed (\(error.localizedDescription)); attention stays dense")
-            return
-        }
-        record(.learned(epoch) { $0.questApplies = true })
-        if let questTopK = configuration.questTopK {
-            logger.info("Quest: a decode step attends to \(QuestKVCache.sinkTokens) sink tokens, the last \(QuestKVCache.windowTokens) or more, and the \(questTopK) best \(QuestKVCache.blockTokens)-token blocks between them")
-        } else if configuration.attentionBackend != .standard {
-            logger.info("Attention backend: \(configuration.attentionBackend.rawValue)\(configuration.attentionBackendLogDetail) enabled on full-attention layers")
-        } else if let prec = configuration.kvPrecision, prec.isKVarN {
-            logger.info("KV cache: \(prec) 2-bit tile compression enabled on full-attention layers")
         }
     }
 

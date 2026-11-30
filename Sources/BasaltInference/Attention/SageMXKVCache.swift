@@ -21,6 +21,7 @@ final class SageMXKVCache: KVCacheAttentionProtocol {
 
     static let blockTokens = 64
     static let minTokensForKernel = 64
+    static let maxDenseSageMXHeadDim = 256
 
     let mode: Mode
     let base = KVCacheSimple()
@@ -28,6 +29,7 @@ final class SageMXKVCache: KVCacheAttentionProtocol {
     var valueCentroids: MLXArray?
     var indexedBlocks = 0
     private(set) var kernelSteps = 0
+    private(set) var observedHeadDim = 0
     private(set) var materializedForCaller = false
 
     var requiresAttentionThroughCache: Bool { true }
@@ -40,12 +42,21 @@ final class SageMXKVCache: KVCacheAttentionProtocol {
         caches.map { type(of: $0) == KVCacheSimple.self ? SageMXKVCache(mode: mode) : $0 }
     }
 
-    static func modelAttendsThroughCache(_ model: any LanguageModel) throws -> Bool {
-        let caches = replacingFullAttention(try model.newCache(parameters: nil), mode: .sagemx)
+    static func probe(_ model: any LanguageModel, mode: Mode = .sagemx) throws -> (attendsThroughCache: Bool, headDim: Int) {
+        let caches = replacingFullAttention(try model.newCache(parameters: nil), mode: mode)
         let probes = caches.compactMap { $0 as? SageMXKVCache }
-        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return false }
+        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else {
+            return (false, 0)
+        }
         _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
-        return probes.allSatisfy { !$0.materializedForCaller }
+        let maxDim = probes.map(\.observedHeadDim).max() ?? 0
+        let attends = probes.allSatisfy { !$0.materializedForCaller }
+        if case .sagemx = mode, maxDim > maxDenseSageMXHeadDim { return (false, maxDim) }
+        return (attends, maxDim)
+    }
+
+    static func modelAttendsThroughCache(_ model: any LanguageModel, mode: Mode = .sagemx) throws -> Bool {
+        try probe(model, mode: mode).attendsThroughCache
     }
 
     var offset: Int { base.offset }
@@ -108,9 +119,10 @@ final class SageMXKVCache: KVCacheAttentionProtocol {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
+        observedHeadDim = queries.dim(-1)
         let (k, v) = base.update(keys: keys, values: values)
         updateCentroidsForMode(keys: k, values: v)
-        guard Self.supports(queries: queries, keys: k, mask: mask) else {
+        guard Self.supports(queries: queries, keys: k, mask: mask, mode: mode) else {
             return MLXFast.scaledDotProductAttention(queries: queries, keys: k, values: v, scale: scale, mask: mask)
         }
         return attendForMode(queries: queries, keys: k, values: v, scale: scale, mask: mask)
@@ -194,11 +206,12 @@ extension SageMXKVCache {
     }
 
     static func supports(
-        queries: MLXArray, keys: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode
+        queries: MLXArray, keys: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, mode: Mode = .sagemx
     ) -> Bool {
         if case .array = mask { return false }
         let d = queries.dim(-1)
-        return queries.dim(0) == 1 && d.isMultiple(of: 32) && d <= SageMXAttentionMetal.maxHeadDim
+        let maxDim = mode == .sagemx ? maxDenseSageMXHeadDim : BlockSparseRoutingMetal.maxHeadDim
+        return queries.dim(0) == 1 && d.isMultiple(of: 32) && d <= maxDim
             && SageMXAttentionMetal.supportedDTypes.contains(queries.dtype)
             && queries.dim(1).isMultiple(of: max(1, keys.dim(1)))
     }

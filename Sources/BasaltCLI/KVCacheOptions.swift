@@ -22,7 +22,7 @@ struct KVCacheOptions: ParsableArguments {
     @Option(name: .customLong("quest-top-k"), help: ArgumentHelp("Experimental: on long prompts, each decode step of a full-attention layer attends to 128 sink tokens, the last 256 or more, and only these many 64-token blocks between them, picked per KV head by their key bounds (Quest). Models whose attention reads the whole cache or shares KV across layers (like Gemma 4 E2B/E4B) stay dense. Not with --kv-bits, --kv-zones or --kv-head-split, and only for requests without a prompt-cache namespace"))
     var questTopK: Int?
 
-    @Option(name: .customLong("attention-backend"), help: ArgumentHelp("Experimental: full-attention Metal backend for non-cached requests: standard (default MLX SDPA), sagemx (SageAttention/MXAttention UOS+PNQ mean-centered kernel, #551/#634), moba (MoBA centroid-routed block-sparse Metal kernel, #551/#634), or nsa (experimental mean-pooled, fixed-gate 3-branch NSA approximation, #845)"))
+    @Option(name: .customLong("attention-backend"), help: ArgumentHelp("Experimental: full-attention Metal backend for non-cached requests: standard (default MLX SDPA), sagemx (SageAttention/MXAttention UOS+PNQ mean-centered kernel for head_dim <= 256, #551/#634/#1013), moba (MoBA centroid-routed block-sparse Metal kernel up to head_dim 512, #551/#634/#1011), or nsa (experimental mean-pooled, fixed-gate 3-branch NSA approximation up to head_dim 512, #845/#1011)"))
     var attentionBackend: AttentionBackend = .standard
 
     @Option(name: .customLong("moba-top-k"), help: ArgumentHelp("With --attention-backend moba or nsa, number of 64-token blocks selected alongside fixed or window branches (1...4096, default 8)"))

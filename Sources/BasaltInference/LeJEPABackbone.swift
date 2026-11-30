@@ -280,6 +280,32 @@ extension LeJEPABackbone {
     }
 }
 
+extension LeJEPABackbone {
+    static func hasUniformKeyNorms(_ model: any LanguageModel, caches: [any KVCache]) -> Bool {
+        let blocks = transformerBlocks(of: model)
+        var sawKeyNorm = false
+        for (idx, block) in blocks.enumerated() {
+            let isFullAttention = idx >= caches.count || type(of: caches[idx]) == KVCacheSimple.self
+            guard isFullAttention, let attn = childModule(of: block, key: "self_attn"),
+                  let kNorm = childModule(of: attn, key: "k_norm")
+                    ?? childModule(of: attn, key: "k_layernorm")
+                    ?? childModule(of: attn, key: "qk_norm")
+            else { continue }
+            sawKeyNorm = true
+            guard let weight = kNorm.parameters().flattened().first(where: { $0.0 == "weight" })?.1 else {
+                return true
+            }
+            let w = weight.asType(.float32)
+            let mean = w.mean()
+            let std = sqrt(maximum((w - mean).square().mean(), Float(0)))
+            let cv = std / maximum(abs(mean), Float(1e-6))
+            eval(cv)
+            if cv.item(Float.self) >= 1e-3 { return false }
+        }
+        return sawKeyNorm
+    }
+}
+
 struct LeJEPAAdapterMode: Codable, Equatable, Sendable {
     static let fileName = "jepa_config.json"
     static let meanPooling = "mean"

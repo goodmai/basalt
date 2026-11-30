@@ -49,8 +49,10 @@ enum KVPhaseMode: String, CaseIterable, Sendable, CustomStringConvertible {
             return try QuestKVCache.modelAttendsThroughCache(model) ? nil : throughUpdate
         case .kvarn:
             return try KVarNKVCache.modelAttendsThroughCache(model) ? nil : throughUpdate
-        case .moba, .nsa:
-            return try SageMXKVCache.modelAttendsThroughCache(model) ? nil : throughUpdate
+        case .moba:
+            return try SageMXKVCache.modelAttendsThroughCache(model, mode: .moba(topBlocks: 8)) ? nil : throughUpdate
+        case .nsa:
+            return try SageMXKVCache.modelAttendsThroughCache(model, mode: .nsa(topBlocks: 8, window: 256)) ? nil : throughUpdate
         case .zonedK8V4, .zonedK8V4Evict50:
             return try ZonedKVCache.modelAttendsThroughCache(model)
                 ? nil : "\(throughUpdate), or its head dimension has no quantization group"
