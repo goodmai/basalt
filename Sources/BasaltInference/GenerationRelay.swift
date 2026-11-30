@@ -24,6 +24,7 @@ struct GenerationRelay: Sendable {
         var budgetClosing: String?
         var specialClosers: Set<String> = []
         var closesThinking = false
+        var ringFailure: RingFailureAlarm? = nil
     }
 
     let setup: Setup
@@ -161,7 +162,7 @@ extension GenerationRelay {
     }
 
     private var finishReason: GenerationResponse.FinishReason {
-        if setup.alarm.isTripped { return .error }
+        if setup.alarm.isTripped || setup.ringFailure?.isTripped == true { return .error }
         if stoppedOnRepetition { return .repetition }
         if stoppedOnStopString { return .stop }
         let limit = setup.request.maxTokens ?? 1024
@@ -182,7 +183,7 @@ extension GenerationRelay {
             answerTokens += 1
             insideFrame = false
         }
-        if gate.isSaturated || setup.alarm.isTripped || answerIsFull { return (chunks, true) }
+        if gate.isSaturated || setup.alarm.isTripped || setup.ringFailure?.isTripped == true || answerIsFull { return (chunks, true) }
         stoppedOnRepetition = repetition?.shouldStop(after: text) == true
         return (chunks, stoppedOnRepetition)
     }
@@ -292,7 +293,8 @@ extension MLXInferenceEngine {
         let completed = inputs.faults.point != .settle && !(Task.isCancelled || stoppedAfterCall)
         await Self.settle(inputs.task, cancelled: !completed)
         if completed, let session = inputs.constraint?.session { await self.recycle(session, epoch: inputs.epoch) }
-        await self.keep(tokens: inputs.promptTokens, namespace: relay.setup.alarm.isTripped ? nil : inputs.namespace, releasing: inputs.leaseID, epoch: inputs.epoch)
+        let failed = relay.setup.alarm.isTripped || relay.setup.ringFailure?.isTripped == true
+        await self.keep(tokens: inputs.promptTokens, namespace: failed ? nil : inputs.namespace, releasing: inputs.leaseID, epoch: inputs.epoch)
         if !Task.isCancelled, !inputs.faults.endsStream {
             let generationTime = (clock.now - startTime).inSeconds + inputs.prefillSeconds
             let timeToFirstToken = Self.resolveTimeToFirstToken(

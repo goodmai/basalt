@@ -257,7 +257,7 @@ extension MLXInferenceEngine {
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
             capabilities: modelFacts.capabilities, adapter: adapterNamespace, polarRotated: modelFacts.polarRotated,
-            kEqVRow: sharedKVRowLayout, ringShards: ringShards)
+            kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (
@@ -293,7 +293,7 @@ extension MLXInferenceEngine {
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
             onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile, reasoning: launch.reasoningConfig),
-            specialClosers: prompt.specialClosers, closesThinking: route.closesThinking))
+            specialClosers: prompt.specialClosers, closesThinking: route.closesThinking, ringFailure: launch.ringFailure))
         let inputs = RelayInputs(
             stream: launch.stream, task: launch.task, prefillSeconds: launch.prefillSeconds,
             promptTokens: prompt.tokens, namespace: route.namespace, leaseID: route.leaseID, epoch: route.epoch, constraint: constraint,

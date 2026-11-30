@@ -32,12 +32,33 @@ enum RingAttentionCore {
         return rows .>= columns
     }
 
+    static func shardMask(
+        _ mask: MLXFast.ScaledDotProductAttentionMaskMode, queries: Int, ranges: [Range<Int>], total: Int
+    ) -> MLXArray? {
+        guard ranges.count != 1 else { return shardMask(mask, queries: queries, shard: ranges[0], total: total) }
+        guard !ranges.isEmpty else { return nil }
+        if case .causal = mask {
+            let firstRow = total - queries
+            guard let upper = ranges.last?.upperBound, upper - 1 > firstRow else { return nil }
+            let rows = MLXArray(Int32(firstRow) ..< Int32(total))[0..., .newAxis]
+            let columns = MLXArray(ranges.flatMap { Int32($0.lowerBound) ..< Int32($0.upperBound) })[.newAxis]
+            return rows .>= columns
+        }
+        return mask.mask.map { array in
+            array.take(MLXArray(ranges.flatMap { Int32($0.lowerBound) ..< Int32($0.upperBound) }), axis: -1)
+        }
+    }
+
+    static func emptyPartial(batch: Int, heads: Int, rows: Int, valueDim: Int, dtype: DType) -> Partial {
+        Partial(
+            logMass: broadcast(MLXArray(-Float.infinity), to: [batch, heads, rows, 1]),
+            output: MLXArray.zeros([batch, heads, rows, valueDim], dtype: dtype))
+    }
+
     static func partial(queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float, mask: MLXArray?) -> Partial {
         let (batch, heads, rows) = (queries.dim(0), queries.dim(1), queries.dim(2))
         guard keys.dim(2) > 0 else {
-            return Partial(
-                logMass: broadcast(MLXArray(-Float.infinity), to: [batch, heads, rows, 1]),
-                output: MLXArray.zeros([batch, heads, rows, values.dim(3)], dtype: values.dtype))
+            return emptyPartial(batch: batch, heads: heads, rows: rows, valueDim: values.dim(3), dtype: values.dtype)
         }
         let (kvHeads, groups) = (keys.dim(1), heads / keys.dim(1))
         let grouped = groups > 1

@@ -215,6 +215,7 @@ extension MLXInferenceEngine {
     func unloadCurrentModel() async {
         await persistPromptCache(within: Self.modelSwitchPersistDeadline)
         await persistExpertProfile()
+        await shutdownDistributedRing()
         state = .reduce(state, .unloaded)
         batchDecoder = nil
         recurrentBaselineNorms.removeAll()

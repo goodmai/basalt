@@ -219,6 +219,7 @@ extension MLXInferenceEngine {
             loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan.assistants))
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, epoch: epoch)
+            try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
             logger.info("Sampling defaults from generation_config.json: \(samplingDefaults)")
             for line in ModelCache.config(at: directory).map(architectureLines(config:)) ?? [] { logger.info(line) }
             logger.info("Model loaded and initialized successfully.")
@@ -346,6 +347,11 @@ extension ModelContext {
     var batch: BatchCore? {
         get { userInfo["basalt.batch"] as? BatchCore }
         set { userInfo["basalt.batch"] = newValue }
+    }
+
+    var ringSession: DistributedRingSession? {
+        get { userInfo["basalt.ringSession"] as? DistributedRingSession }
+        set { userInfo["basalt.ringSession"] = newValue }
     }
 }
 

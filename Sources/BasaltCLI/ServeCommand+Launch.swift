@@ -111,6 +111,7 @@ extension ServeCommand {
         configuration.kvUnrotatedKey = experimental.kvUnrotatedKey
         configuration.pagedKV = experimental.pagedKV
         configuration.ringShards = experimental.ringAttention
+        configuration.ringHostfile = experimental.ringHostfile
         configuration.dllm = experimental.dllm
         configuration.expertRoutingTelemetry = experimental.expertRoutingTelemetry
         configuration.reasoningLoopThreshold = experimental.reasoningLoopThreshold

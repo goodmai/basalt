@@ -399,6 +399,8 @@ extension PromptCacheTree {
             simple.state = [MLXArray.zeros([1, 1, 0, 1]), MLXArray.zeros([1, 1, 0, 1])]
         } else if let row = layer as? KEqVRowKVCache {
             row.state = []
+        } else if let sharded = layer as? ShardedKVCache {
+            sharded.state = []
         }
     }
 

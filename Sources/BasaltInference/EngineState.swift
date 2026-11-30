@@ -26,6 +26,7 @@ struct ModelFacts: Sendable {
     var questApplies = false
     var kEqVRow: KEqVRowLayout?
     var ringApplies = false
+    var ringDistributed = false
     var capabilities = ModelCapabilities.unrestricted
     var imageToken: Int?
     var transcribesAudio = false

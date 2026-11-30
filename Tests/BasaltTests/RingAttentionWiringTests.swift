@@ -7,10 +7,11 @@ import MLXLMCommon
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("--experimental-ring-attention: flag, config file and Compose wiring, plan routing, launch and end-to-end greedy parity with the flag on (#1000 P1)", .serialized)
+@Suite("--experimental-ring-attention: flag, hostfile, config file and Compose wiring, plan routing, launch and end-to-end greedy parity (#1000 P1+P2)", .serialized)
 struct RingAttentionWiringTests {
     static let flag = "--experimental-ring-attention"
-    static let expectedSupport: [TinyModel.Family: Bool] = [.qwen3: true, .qwen3HeadDim32: true, .qwen35: false, .gemma4: false]
+    static let hostfileFlag = "--experimental-ring-hostfile"
+    static let expectedSupport: [TinyModel.Family: Bool] = [.qwen3: true, .qwen3HeadDim32: true, .qwen35: true, .gemma4KEqV: true, .gemma4: false]
 
     static func refusal(_ arguments: [String]) -> String? {
         do {
@@ -154,5 +155,63 @@ struct RingAttentionWiringTests {
         if ring.applies {
             #expect((ring.replies.last?.cachedPromptTokens ?? 0) > 0, "the second turn on \(family) must reuse its stored prefix through the sharded cache")
         }
+    }
+
+    @Test("Hostfile option requires >= 2 shards, --max-concurrent 1, matching rank count, wires into EngineConfiguration and disables distributed prompt-cache reuse; ring-worker validates rank and hostfile")
+    func hostfileAndWorkerValidation() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "ring-hostfile-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let hostfile = scratch.appending(component: "hosts.json")
+        try Data(#"[["127.0.0.1:29500"], ["127.0.0.1:29501"]]"#.utf8).write(to: hostfile)
+
+        #expect(Self.refusal([Self.hostfileFlag, hostfile.path])?.contains("at least 2") == true)
+        #expect(Self.refusal([Self.flag, "1", Self.hostfileFlag, hostfile.path])?.contains("at least 2") == true)
+        #expect(Self.refusal([Self.flag, "3", Self.hostfileFlag, hostfile.path])?.contains("defines 2 ranks") == true)
+        #expect(Self.refusal([Self.flag, "2", Self.hostfileFlag, hostfile.path, "--max-concurrent", "2"])?.contains("--max-concurrent 1") == true)
+
+        let serve = try ServeCommand.parse([Self.flag, "2", Self.hostfileFlag, hostfile.path])
+        #expect(serve.experimental.ringHostfile == hostfile.path)
+        let engine = try serve.makeEngine()
+        #expect(await engine.configuration.ringHostfile == hostfile.path)
+
+        let tokens = try ServeConfigFile.tokens(
+            yaml: "version: 1\ndefaults:\n  serve:\n    experimental_ring_attention: 2\n    experimental_ring_hostfile: \(hostfile.path)\n",
+            file: "basalt.yaml", cli: [])
+        #expect(tokens.contains("--experimental-ring-hostfile=\(hostfile.path)"))
+
+        let distributed = GenerationPlan.Settings(ringShards: 2, ringDistributed: true)
+        let req = greedy("hi", key: "k", maxTokens: 4)
+        #expect(GenerationPlan.cacheNamespace(req, distributed, cacheEnabled: true, media: .text, sameEpoch: true) == nil)
+        #expect(GenerationPlan.cacheNamespace(req, GenerationPlan.Settings(ringShards: 2), cacheEnabled: true, media: .text, sameEpoch: true) == "k")
+
+        let worker = try RingWorkerCommand.parse([
+            "--model-path", scratch.path, Self.flag, "2", Self.hostfileFlag, hostfile.path, "--rank", "1",
+        ])
+        #expect(worker.shards == 2 && worker.rank == 1 && worker.hostfile == hostfile.path)
+        #expect(throws: (any Error).self) {
+            _ = try RingWorkerCommand.parse(["--model-path", scratch.path, Self.flag, "2", Self.hostfileFlag, hostfile.path, "--rank", "0"])
+        }
+        #expect(throws: (any Error).self) {
+            _ = try RingWorkerCommand.parse(["--model-path", scratch.path, Self.flag, "2", Self.hostfileFlag, hostfile.path, "--rank", "2"])
+        }
+    }
+}
+
+extension RingAttentionWiringTests {
+    @Test("Hostfile refuses adapters, --rope-yarn, --research-tools and --overlay so all ranks run identical weights and config")
+    func hostfileRefusesDivergentRankZeroFlags() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "ring-diverge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let hostfile = scratch.appending(component: "hosts.json")
+        try Data(#"[["127.0.0.1:29500"], ["127.0.0.1:29501"]]"#.utf8).write(to: hostfile)
+        let base = [Self.flag, "2", Self.hostfileFlag, hostfile.path]
+        #expect(Self.refusal(base + ["--rope-yarn", "2"])?.contains("--rope-yarn") == true)
+        #expect(Self.refusal(base + ["--research-tools"])?.contains("--research-tools") == true)
+        #expect(Self.refusal(base + ["--adapter", "a=\(scratch.path)"])?.contains("--adapter") == true)
+        let overlay = scratch.appending(component: "overlay.json")
+        try Data("{}".utf8).write(to: overlay)
+        #expect(Self.refusal(base + ["--overlay", overlay.path])?.contains("--overlay") == true)
     }
 }

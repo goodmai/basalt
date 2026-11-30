@@ -43,6 +43,7 @@ public struct EngineConfiguration: Sendable {
     public var kvUnrotatedKey = false
     public var pagedKV = false
     public var ringShards: Int? = nil
+    public var ringHostfile: String? = nil
     public var dllm = false
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?

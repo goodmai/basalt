@@ -2,6 +2,15 @@ import MLXLMCommon
 
 extension GenerationLauncher {
     func sharded(_ prompt: CachedPrompt, shards: Int, keepsCache: Bool) throws -> MLXInferenceEngine.GenerationLaunch {
+        if let session = context.ringSession {
+            let failure = RingFailureAlarm()
+            let iterator = try RingDistributedTokenIterator(
+                input: input, model: context.model, session: session,
+                parameters: params.lastRowPrefill, components: components, failure: failure)
+            var launch = uncached(iterator, layers: iterator.cache)
+            launch.ringFailure = failure
+            return launch
+        }
         guard keepsCache else {
             let fresh = ShardedKVCache.replacingFullAttention(try context.model.newCache(parameters: params), shards: shards)
             return uncached(

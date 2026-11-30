@@ -179,6 +179,7 @@ extension ModelOrchestratorActor {
                     await self.gate.shutdown(deadline: deadline)
                     await self.engine.persistPromptCache(within: deadline)
                     await self.engine.persistExpertProfile()
+                    await self.engine.shutdownDistributedRing()
                     await self.sessionLog?.close()
                 }
             }

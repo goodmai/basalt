@@ -143,14 +143,14 @@ struct ShardedKVCacheTests {
         #expect(mask.shape == [5, 17])
     }
 
-    @Test("The probe accepts a stack of full-attention layers that attend through the cache and refuses a hybrid stack and Gemma 4",
-          arguments: [(TinyModel.Family.qwen3, true), (.qwen3HeadDim32, true), (.qwen35, false), (.gemma4, false)])
+    @Test("The probe accepts dense, hybrid and non-KV-shared Gemma 4 stacks that attend through the cache and refuses KV-shared Gemma 4",
+          arguments: [(TinyModel.Family.qwen3, true), (.qwen3HeadDim32, true), (.qwen35, true), (.gemma4KEqV, true), (.gemma4, false)])
     func modelSupport(family: TinyModel.Family, applies: Bool) throws {
         #expect(try ShardedKVCache.modelAttendsThroughShards(try TinyModel.make(family)) == applies)
     }
 
-    @Test("On tiny models with 2, 3 and 4 shards, the prefill's last logits and the next token's logits stay within a relative 1e-3 of the stock cache with the same argmax; a hybrid family shards only its full-attention layers",
-          arguments: [TinyModel.Family.qwen3, .qwen3HeadDim32, .qwen35], [2, 3, 4])
+    @Test("On tiny models with 2, 3 and 4 shards, the prefill's last logits and the next token's logits stay within a relative 1e-3 of the stock cache with the same argmax; hybrid and Gemma 4 K=V models shard only their full-attention layers",
+          arguments: [TinyModel.Family.qwen3, .qwen3HeadDim32, .qwen35, .gemma4KEqV], [2, 3, 4])
     func tinyModelLogitsMatchStock(family: TinyModel.Family, shards: Int) throws {
         let model = try TinyModel.make(family)
         let prompt = Self.prompt(40).reshaped(1, -1)
@@ -167,8 +167,8 @@ struct ShardedKVCacheTests {
         #expect(ring.compactMap { $0 as? ShardedKVCache }.allSatisfy { $0.mergedSteps == 3 && $0.denseSteps == 0 && !$0.materializedForCaller })
     }
 
-    @Test("Greedy token ids with 2, 3 and 4 shards equal the stock cache's, for a prompt in one forward and one prefilled in chunks of 16",
-          arguments: [(TinyModel.Family.qwen3, 2, 512), (.qwen3, 3, 16), (.qwen3, 4, 16), (.qwen3HeadDim32, 2, 16), (.qwen3HeadDim32, 3, 512), (.qwen3HeadDim32, 4, 512)])
+    @Test("Greedy token ids with 2, 3 and 4 shards equal the stock cache's, for a prompt in one forward and one prefilled in chunks of 16 across dense, hybrid and non-KV-shared Gemma 4",
+          arguments: [(TinyModel.Family.qwen3, 2, 512), (.qwen3, 3, 16), (.qwen3, 4, 16), (.qwen3HeadDim32, 2, 16), (.qwen35, 2, 16), (.qwen35, 3, 512), (.gemma4KEqV, 2, 16), (.gemma4KEqV, 3, 512)])
     func greedyTokensMatchStock(family: TinyModel.Family, shards: Int, stepSize: Int) throws {
         let model = try TinyModel.make(family)
         var parameters = GenerateParameters(maxTokens: 12, temperature: 0)
@@ -205,5 +205,82 @@ struct ShardedKVCacheTests {
             input: LMInput(tokens: second), model: model, cache: try model.newCache(parameters: nil), parameters: parameters))
         #expect(scratch.count == 10)
         #expect(continued == scratch)
+    }
+}
+
+extension ShardedKVCacheTests {
+    @Test("Hybrid and non-KV-shared Gemma 4 stacks preserve exact greedy parity through HybridPrefixSnapshot prefillHead and second-turn prefix reuse",
+          arguments: [TinyModel.Family.qwen35, .gemma4KEqV])
+    func hybridPrefixReuseAndSnapshotReplay(family: TinyModel.Family) throws {
+        let model = try TinyModel.make(family)
+        let parameters = GenerateParameters(maxTokens: 10, temperature: 0)
+        let first = Self.prompt(28)
+        let second = concatenated([first, Self.prompt(12, salt: 73)])
+        let ring = PromptCache(ShardedKVCache.replacingFullAttention(try model.newCache(parameters: nil), shards: 3))
+        #expect(ring.isHybrid)
+        let head = try HybridPrefixSnapshot.prefillHead(
+            first, into: ring, plan: CachedPrompt(cuts: [14], boundary: 27), model: model, prefill: parameters.prefill)
+        let kept = try #require(head.kept)
+        #expect(kept.isSnapshot(of: 27) && head.anchors.count == 1)
+        let reused = PromptCache(ShardedKVCache.replacingFullAttention(kept.layers.map { $0.copy() }, shards: 3))
+        let continued = Array(try TokenIterator(
+            input: LMInput(tokens: second[27...]), model: model, cache: reused.layers, state: head.state, parameters: parameters))
+        let scratch = Array(try TokenIterator(
+            input: LMInput(tokens: second), model: model, cache: try model.newCache(parameters: nil), parameters: parameters))
+        #expect(scratch.count == 10 && continued == scratch)
+    }
+
+    @Test("Distributed single-rank ShardedKVCache keeps 1/S KV bytes per rank and matches stock attention across chunked prefill, decode and trim",
+          arguments: [2, 4])
+    func distributedSingleRankShardsMatchStock(shards: Int) {
+        let context = Self.context(1024, seed: 88)
+        let transports = (0 ..< shards).map { _ in MockRingTransport() }
+        let caches = (0 ..< shards).map { ShardedKVCache(shards: shards, localRank: $0, transport: transports[$0]) }
+        func runStep(_ range: Range<Int>, seed: UInt64) {
+            let queries = Self.normal([1, Self.kvHeads * Self.groups, range.count, Self.dim], seed)
+            let mask: MLXFast.ScaledDotProductAttentionMaskMode = range.count == 1 ? .none : .causal
+            let expected = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: context.keys[.ellipsis, ..<range.upperBound, 0...],
+                values: context.values[.ellipsis, ..<range.upperBound, 0...], scale: Self.scale, mask: mask)
+            var gathered: [RingAttentionCore.Partial] = []
+            for (cache, transport) in zip(caches, transports) {
+                transport.replay = nil
+                let probe = cache.copy() as! ShardedKVCache
+                _ = probe.updateAndAttend(
+                    queries: queries, keys: context.keys[.ellipsis, range, 0...], values: context.values[.ellipsis, range, 0...],
+                    scale: Self.scale, mask: mask)
+                gathered.append(contentsOf: transport.captured)
+            }
+            for (cache, transport) in zip(caches, transports) {
+                transport.replay = gathered
+                let output = cache.updateAndAttend(
+                    queries: queries, keys: context.keys[.ellipsis, range, 0...], values: context.values[.ellipsis, range, 0...],
+                    scale: Self.scale, mask: mask)
+                #expect(Self.relativeGap(output, expected) < Self.tolerance)
+            }
+        }
+        for start in stride(from: 0, to: 1016, by: 254) { runStep(start ..< min(1016, start + 254), seed: UInt64(100 + start)) }
+        for pos in 1016 ..< 1024 { runStep(pos ..< (pos + 1), seed: UInt64(200 + pos)) }
+        let stock = KVCacheSimple()
+        _ = stock.update(keys: context.keys, values: context.values)
+        let stockBytes = stock.innerState().reduce(0) { $0 + $1.nbytes }
+        let stepBytes = 256 * Self.kvHeads * Self.dim * 2 * MemoryLayout<Float>.size
+        for (rank, cache) in caches.enumerated() {
+            let activeBytes = cache.state.reduce(0) { $0 + $1.nbytes }
+            #expect(cache.offset == 1024 && cache.shardSizes[rank] == 1024 / shards)
+            #expect(activeBytes == stockBytes / shards)
+            #expect(cache.localShardBytes <= stockBytes / shards + stepBytes)
+        }
+        for cache in caches { #expect(cache.trim(19) == 19 && cache.offset == 1005) }
+    }
+}
+
+private final class MockRingTransport: RingPartialTransport {
+    var captured: [RingAttentionCore.Partial] = []
+    var replay: [RingAttentionCore.Partial]?
+    func gathered(_ local: [RingAttentionCore.Partial]) -> [RingAttentionCore.Partial] {
+        if let replay { return replay }
+        captured = local
+        return local
     }
 }
