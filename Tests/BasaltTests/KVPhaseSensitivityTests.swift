@@ -273,18 +273,21 @@ struct KVPhaseHarnessTests {
         }
     }
 
-    @Test("A mode the model would bypass is a refusal: Gemma 4 reads its cache through update(), so Quest, KVarN, MoBA and the zoned cache refuse it and fp16 eviction applies; Qwen3 takes them and refuses fp16 eviction")
+    @Test("A mode the model would bypass is a refusal: KV-shared Gemma 4 refuses Quest, KVarN, MoBA, NSA and zoned caches (keeping fp16 eviction), while non-KV-shared Gemma 4 and Qwen3 accept them and refuse fp16 eviction")
     func refusalsFollowHowTheModelReadsItsCache() throws {
-        let gemma = try TinyModel.make(.gemma4)
+        let gemmaShared = try TinyModel.make(.gemma4)
+        let gemmaGlobal = try TinyModel.make(.gemma4KEqV)
         let qwen = try TinyModel.make(.qwen3HeadDim32)
         for mode in [KVPhaseMode.quest16, .kvarn, .moba, .nsa, .zonedK8V4, .zonedK8V4Evict50] {
-            #expect(try mode.refusal(gemma) != nil, "\(mode) on Gemma 4")
+            #expect(try mode.refusal(gemmaShared) != nil, "\(mode) on KV-shared Gemma 4")
+            #expect(try mode.refusal(gemmaGlobal) == nil, "\(mode) on non-KV-shared Gemma 4")
             #expect(try mode.refusal(qwen) == nil, "\(mode) on Qwen3")
         }
-        #expect(try KVPhaseMode.evict50.refusal(gemma) == nil)
+        #expect(try KVPhaseMode.evict50.refusal(gemmaShared) == nil)
+        #expect(try KVPhaseMode.evict50.refusal(gemmaGlobal) != nil)
         #expect(try KVPhaseMode.evict50.refusal(qwen) != nil)
         for mode in [KVPhaseMode.fp16, .uniformQ4] {
-            #expect(try mode.refusal(gemma) == nil && mode.refusal(qwen) == nil)
+            #expect(try mode.refusal(gemmaShared) == nil && mode.refusal(gemmaGlobal) == nil && mode.refusal(qwen) == nil)
         }
         #expect(Set(KVPhaseMode.allCases.map(\.rawValue)).isSuperset(of: ["fp16", "uniform-q4", "quest16", "kvarn", "moba", "nsa", "zoned-k8v4", "zoned-k8v4-evict50"]))
     }

@@ -30,6 +30,8 @@ final class SageMXKVCache: KVCacheAttentionProtocol {
     private(set) var kernelSteps = 0
     private(set) var materializedForCaller = false
 
+    var requiresAttentionThroughCache: Bool { true }
+
     init(mode: Mode) {
         self.mode = mode
     }
@@ -41,7 +43,7 @@ final class SageMXKVCache: KVCacheAttentionProtocol {
     static func modelAttendsThroughCache(_ model: any LanguageModel) throws -> Bool {
         let caches = replacingFullAttention(try model.newCache(parameters: nil), mode: .sagemx)
         let probes = caches.compactMap { $0 as? SageMXKVCache }
-        guard !probes.isEmpty else { return false }
+        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return false }
         _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
         return probes.allSatisfy { !$0.materializedForCaller }
     }

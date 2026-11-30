@@ -20,6 +20,8 @@ final class KVarNKVCache: KVCacheAttentionProtocol {
     private(set) var compressedSteps = 0
     private(set) var materializedForCaller = false
 
+    var requiresAttentionThroughCache: Bool { true }
+
     init(useQJL: Bool) {
         self.useQJL = useQJL
     }
@@ -31,7 +33,7 @@ final class KVarNKVCache: KVCacheAttentionProtocol {
     static func modelAttendsThroughCache(_ model: any LanguageModel, useQJL: Bool = false) throws -> Bool {
         let caches = replacingFullAttention(try model.newCache(parameters: nil), useQJL: useQJL)
         let probes = caches.compactMap { $0 as? KVarNKVCache }
-        guard !probes.isEmpty else { return false }
+        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return false }
         _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
         return probes.allSatisfy { !$0.materializedForCaller }
     }
@@ -118,6 +120,10 @@ final class KVarNKVCache: KVCacheAttentionProtocol {
             if tilesByHead.isEmpty {
                 return MLXFast.scaledDotProductAttention(queries: queries, keys: tk, values: tv, scale: scale, mask: mask)
             }
+            if case .array = mask {
+                let (fullK, fullV) = materializedKV(fallbackKeys: tk, fallbackValues: tv)
+                return MLXFast.scaledDotProductAttention(queries: queries, keys: fullK, values: fullV, scale: scale, mask: mask)
+            }
             compressedSteps += 1
             return decodeCompressedMultiQuery(queries: queries, scale: scale)
         }
@@ -127,19 +133,6 @@ final class KVarNKVCache: KVCacheAttentionProtocol {
         }
         compressedSteps += 1
         return decodeCompressed(queries: queries, scale: scale)
-    }
-
-    private func decodeCompressedMultiQuery(queries: MLXArray, scale: Float) -> MLXArray {
-        let lQ = queries.dim(2)
-        let tailLen = tailKeys?.dim(2) ?? 0
-        var slices: [MLXArray] = []
-        slices.reserveCapacity(lQ)
-        for i in 0 ..< lQ {
-            let validTail = max(0, tailLen - (lQ - 1 - i))
-            let qStep = queries[0..., 0..., i ..< (i + 1), 0...]
-            slices.append(decodeCompressed(queries: qStep, scale: scale, tailLimit: validTail))
-        }
-        return concatenated(slices, axis: 2)
     }
 
     private func appendTail(keys: MLXArray, values: MLXArray) {
@@ -222,6 +215,19 @@ final class KVarNKVCache: KVCacheAttentionProtocol {
 }
 
 extension KVarNKVCache {
+    private func decodeCompressedMultiQuery(queries: MLXArray, scale: Float) -> MLXArray {
+        let lQ = queries.dim(2)
+        let tailLen = tailKeys?.dim(2) ?? 0
+        var slices: [MLXArray] = []
+        slices.reserveCapacity(lQ)
+        for i in 0 ..< lQ {
+            let validTail = max(0, tailLen - (lQ - 1 - i))
+            let qStep = queries[0..., 0..., i ..< (i + 1), 0...]
+            slices.append(decodeCompressed(queries: qStep, scale: scale, tailLimit: validTail))
+        }
+        return concatenated(slices, axis: 2)
+    }
+
     private func materializedKV(fallbackKeys: MLXArray, fallbackValues: MLXArray) -> (MLXArray, MLXArray) {
         let tk = tailKeys ?? fallbackKeys
         let tv = tailValues ?? fallbackValues

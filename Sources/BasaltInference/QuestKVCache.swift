@@ -19,6 +19,8 @@ final class QuestKVCache: KVCacheAttentionProtocol {
     private let windowSteps = MLXArray(Int32(0) ..< Int32(QuestKVCache.windowTokens + QuestKVCache.blockTokens))
     private let blockSteps = MLXArray(Int32(0) ..< Int32(QuestKVCache.blockTokens)).reshaped(1, 1, 1, -1)
 
+    var requiresAttentionThroughCache: Bool { true }
+
     init(topK: Int, usesKernel: Bool = true) {
         self.topK = topK
         self.usesKernel = usesKernel
@@ -31,7 +33,7 @@ final class QuestKVCache: KVCacheAttentionProtocol {
     static func modelAttendsThroughCache(_ model: any LanguageModel) throws -> Bool {
         let caches = replacingFullAttention(try model.newCache(parameters: nil), topK: 1)
         let quest = caches.compactMap { $0 as? QuestKVCache }
-        guard !quest.isEmpty, !model.usesLatentMLACache else { return false }
+        guard !quest.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else { return false }
         _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
         return quest.allSatisfy { !$0.materializedForCaller }
     }

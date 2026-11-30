@@ -429,7 +429,7 @@ extension MLXInferenceEngine {
                 (attends, attends && chunks, rotationUnavailable, throughUpdate)
         })
         if throughUpdate {
-            logger.info("--kv-evict on this model: its attention reads the whole cache through update() (Gemma 4), so its full-attention layers keep \(zones.sinkTokens) sink tokens, the last \(zones.windowTokens) and \(Int(((1 - zones.evictedMiddleFraction) * 100).rounded()))% of the tokens between them in fp16; --kv-zones and --kv-bits do not apply to its cache")
+            logger.info("--kv-evict on this model: its attention reads the whole cache through update() or shares KV across layers, so its full-attention layers keep \(zones.sinkTokens) sink tokens, the last \(zones.windowTokens) and \(Int(((1 - zones.evictedMiddleFraction) * 100).rounded()))% of the tokens between them in fp16; --kv-zones and --kv-bits do not apply to its cache")
         } else if !attends {
             logger.warn("--kv-zones does not apply to this model: its attention reads the whole cache through update(), or its head dimension has no quantization group. Its quantized requests use uniform --kv-bits, k8v4 as 8-bit\(zones.evictedMiddleFraction > 0 ? ", and --kv-evict keeps every token" : "").")
         } else if rotationUnavailable {
@@ -481,14 +481,22 @@ extension MLXInferenceEngine {
     }
 
     func probeQuest() async {
-        let needsAttentionProbe = configuration.questTopK != nil
-            || configuration.attentionBackend != .standard
-            || configuration.kvPrecision?.isKVarN == true
-        guard needsAttentionProbe, modelFacts.capabilities.allows(.quest), let container = warmingContainer else { return }
+        let (probeQuestCache, probeSage, kvarnPrecision) = (
+            configuration.questTopK != nil,
+            configuration.attentionBackend != .standard,
+            configuration.kvPrecision?.isKVarN == true ? configuration.kvPrecision : nil)
+        guard probeQuestCache || probeSage || kvarnPrecision != nil,
+              modelFacts.capabilities.allows(.quest), let container = warmingContainer else { return }
         let epoch = modelEpoch
         do {
-            guard try await container.perform({ try QuestKVCache.modelAttendsThroughCache($0.model) }) else {
-                logger.warn("Custom full-attention cache does not apply to this model: its full-attention layers read the whole cache through cache.update (Gemma 4 does), so attention stays dense")
+            let attends = try await container.perform { context in
+                if probeQuestCache, try !QuestKVCache.modelAttendsThroughCache(context.model) { return false }
+                if probeSage, try !SageMXKVCache.modelAttendsThroughCache(context.model) { return false }
+                if let prec = kvarnPrecision, try !KVarNKVCache.modelAttendsThroughCache(context.model, useQJL: prec.useQJL) { return false }
+                return true
+            }
+            guard attends else {
+                logger.warn("Custom full-attention cache does not apply to this model: its full-attention layers read the whole cache through cache.update or share KV across layers (e.g. Gemma 4 E2B/E4B), so attention stays dense")
                 return
             }
         } catch {

@@ -292,7 +292,7 @@ enum KVBitsSetting: Equatable, ExpressibleByArgument {
     static let zonesHelp = ArgumentHelp(
         "With --kv-bits: keep the first \(KVZones.standard.sinkTokens) and the last \(KVZones.standard.windowTokens) tokens of each full-attention layer in fp16 and quantize the tokens between them as they arrive")
 
-    static let zonesAssumption = "assumed to apply; serve checks the model at load and sizes a model whose attention bypasses the zoned cache (Gemma 4) or whose head dimension has no quantization group as uniform --kv-bits, k8v4 as 8-bit"
+    static let zonesAssumption = "assumed to apply; serve checks the model at load and sizes a model whose attention bypasses the zoned cache (such as KV-shared Gemma 4 E2B/E4B) or whose head dimension has no quantization group as uniform --kv-bits, k8v4 as 8-bit"
 
     static let evictHelp = ArgumentHelp(
         "With --kv-zones: drop this fraction (0 to 0.9) of the middle tokens of each full-attention layer as they leave the recent window, the ones whose keys have the largest L2 norm (default: keep all)")
