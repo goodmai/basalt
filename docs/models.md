@@ -41,7 +41,7 @@ M4 Pro, 24 GB, release build, November 2026.
 | `tomg-group-umd/huginn-0125` | 3.5B recurrent-depth looped LM (`affine:4:32`, up to 32 passes) | 7.25–7.59 GB peak (2.73 GB weights) | 5.21 tok/s (32 passes, PPL 22.74) → 11.95 tok/s (`2.29×` at `--experimental-loop-exit 0.1`, 12.5 passes, PPL 23.18 / +1.9%) | Flat peak memory across exit thresholds after lazy-slice eval fix; `trace_run` reports passes per token ([#820](https://github.com/goodmai/basalt/issues/820), [#838](https://github.com/goodmai/basalt/pull/838), [#849](https://github.com/goodmai/basalt/pull/849), [#863](https://github.com/goodmai/basalt/pull/863)) |
 | `fla-hub/rwkv7-2.9B-world` | 2.9B RWKV-7 recurrent LLM (`fp32`, RWKV World tokenizer) | 6.2 GB peak | Prose PPL 22.61 · code PPL 1.61 · 18.1 tok/s (debug) | Native RWKV World vocabulary + lossless greedy longest-byte encoder; 1536 prefix + 512 scored tokens ([#825](https://github.com/goodmai/basalt/issues/825), [#840](https://github.com/goodmai/basalt/pull/840), [#871](https://github.com/goodmai/basalt/pull/871)) |
 | `NX-AI/xLSTM-7b` | 7B mLSTM/sLSTM recurrent LLM (`affine:4:64`) | 5.8 GB peak (4.65 GB weights) | Prose PPL 20.55 · code PPL 1.89 · 24.0 tok/s (debug) | `force_bos_token_insert` lowered prose PPL from 44 to 20.55; 1536 prefix + 512 scored tokens ([#843](https://github.com/goodmai/basalt/issues/843), [#864](https://github.com/goodmai/basalt/pull/864), [#871](https://github.com/goodmai/basalt/pull/871)) |
-| `state-spaces/mamba3-mimo-187m` | 187M Mamba-3 MIMO RoPE-SSM (`fp32`) | 0.66 GB peak | Prose PPL 88.39 · code PPL 15.47 · 45.0 tok/s (debug) | Stepped == chunked fp32 parity (`8e-5`); 1536 prefix + 512 scored tokens ([#847](https://github.com/goodmai/basalt/issues/847), [#867](https://github.com/goodmai/basalt/pull/867), [#871](https://github.com/goodmai/basalt/pull/871)) |
+| `state-spaces/mamba3-mimo-187m` | 187M Mamba-3 MIMO RoPE-SSM (`fp32`) | 0.66 GB peak (0.53 GB served) | Prose PPL 88.39 · code PPL 15.47 · 45.0 tok/s (debug) · 286 tok/s served (release) | Needs a safetensors pack: [build it](#building-the-mamba-3-pack). Stepped == chunked fp32 parity (`8e-5`); 1536 prefix + 512 scored tokens ([#847](https://github.com/goodmai/basalt/issues/847), [#867](https://github.com/goodmai/basalt/pull/867), [#871](https://github.com/goodmai/basalt/pull/871)) |
 
 ### Gemma 4 assistant drafters (`--mtp`)
 
@@ -153,6 +153,43 @@ M4 Pro, 24 GB, on a 68 W adapter, release build, greedy decoding, November 2026.
 > **Note on 24GB RAM Macs:** 
 > - Unquantized 27B/35B models (~54 GB weights) exceed physical memory. Use MLX 4-bit / Dynamic Quant (DQ) quantized weights (e.g. `AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit`, `Ex0bit/MYTHOS-26B-A4B-PRISM-PRO-DQ-MLX`) which comfortably fit in ~15 GB RAM.
 > - Models > 10GB constrain KV-cache size under heavy multi-turn contexts. The KV cache takes `2 · layers · kv_heads · head_dim · 2 B` per token (fp16), read from the model's `config.json`; hybrid models count only their full-attention layers plus a fixed recurrent state, sliding-window layers stop at the window, `--kv-bits 4|8` stores `bits + 0.5` bits per element (`--kv-bits` does not apply to sliding-window layers). Qwen3-4B: 144 KiB per token, 4.5 GiB at 32k tokens; Ornith-1.5-9B (8 of 32 layers full attention): 32 KiB per token, 1.05 GiB at 32k. `serve --dry-run`, `models check`, `fit` (its quantization grid and decode-speed estimate — the RAM column and fit level still count weights only) and the memory-derived token budget use this figure (cap = min(requested max_tokens, --max-tokens, KV room − prompt tokens), where the KV room is Metal's recommended working set minus the loaded weights and the prompt-cache budget, and the prompt is counted with the model's tokenizer; a prompt that does not fit at all is refused with 413 before generation); without a downloaded config they fall back to a parameter-count estimate that is close for dense 7B–32B models but several times off for small, hybrid and MoE ones. Estimates, not measurements: the recurrent state of Mamba layers (Jamba, NemotronH) is not counted, only their attention layers; MLA models (DeepSeek V2/V3) are counted as the decompressed per-head K and V that MLX caches, not the compressed latent.
+
+## Building the Mamba-3 pack
+
+`state-spaces/mamba3-mimo-187m` ships `pytorch_model.bin` and a config without `model_type`, so basalt cannot load it directly. Build a safetensors pack once; any machine with Python works, and a free Colab CPU runtime takes about a minute.
+
+```python
+import json, pathlib
+import torch
+from huggingface_hub import hf_hub_download
+from safetensors.torch import save_file
+
+src = "state-spaces/mamba3-mimo-187m"
+out = pathlib.Path("mamba3-mimo-187m")
+out.mkdir(exist_ok=True)
+
+config = json.load(open(hf_hub_download(src, "config.json")))
+config["model_type"] = "mamba3"
+json.dump(config, open(out / "config.json", "w"), indent=2)
+
+state = torch.load(hf_hub_download(src, "pytorch_model.bin"), map_location="cpu", weights_only=True)
+save_file({k: v.contiguous() for k, v in state.items()}, str(out / "model.safetensors"))
+
+for name in ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"]:
+    (out / name).write_bytes(pathlib.Path(hf_hub_download("meta-llama/Llama-3.1-8B", name)).read_bytes())
+```
+
+- `weights_only=True` keeps `torch.load` from running code stored in the pickle. Tensor names stay as they are (183 tensors).
+- The checkpoint uses the Llama 3.1 tokenizer. `meta-llama/Llama-3.1-8B` is a gated repository: accept its licence on Hugging Face and log in (`hf auth login`) before running the script. The tokenizer files stay under the Llama 3.1 Community License, so do not publish the pack without checking that licence.
+- Run it from the folder, or upload the folder to a private repository of your own and name that:
+
+```bash
+basalt serve --rest --model ./mamba3-mimo-187m
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":32,"temperature":0}'
+```
+
+The model is a base language model without a chat template, so the server passes the message text as a plain prompt and the reply is a continuation (" Paris. It is the capital of France…"). To check a pack, run `BASALT_E2E_MAMBA3_PATH=<folder> swift test -c release --filter Mamba3RealWeightTests`: every tensor must load and stepped decode must equal the chunked pass.
 
 ## Downloading Models (mlx-community, huihui-ai, Ex0bit)
 
