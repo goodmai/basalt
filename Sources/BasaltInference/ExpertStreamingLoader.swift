@@ -270,6 +270,7 @@ public enum ExpertStreamingLoader {
                 continue
             }
             try files.copyItem(at: item.resolvingSymlinksInPath(), to: target)
+            try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
             let header = try shards[index].header(placeholders: plan.placeholders[index] ?? [:], dropping: plan.dropped[index] ?? [])
             let handle = try FileHandle(forWritingTo: target)
             try handle.seek(toOffset: 8)
