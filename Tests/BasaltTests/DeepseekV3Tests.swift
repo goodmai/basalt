@@ -153,4 +153,23 @@ struct DeepseekV3Tests {
         #expect(compatible.contains("macro other(x, call_count=0)"))
         #expect(!compatible.contains("render_function_call_item"))
     }
+
+    @Test("A chat template that assigns call with set inside a macro (GigaChat3.1-Audio) is renamed from that set to the end of the macro, the macro's own name and string literals stay, and a later macro keeps call untouched")
+    func setNamedCallIsRenamed() throws {
+        let template = """
+            {%- macro render_function_call(message) -%}
+            {%- set call = message['content'] -%}
+            {{- '{"name": "' ~ call['name'] ~ '"}' ~ ' -> ' ~ call -}}
+            {%- endmacro -%}
+            {%- macro role(message) -%}{{ 'function call' }}{%- endmacro -%}
+            {{- render_function_call(messages[0]) -}}
+            """
+        let compatible = ChatTemplateCompatibility.renamingReservedLoopVariables(template)
+        #expect(compatible.contains("set call_item = message['content']"))
+        #expect(compatible.contains("call_item['name']") && compatible.contains("' -> ' ~ call_item -}}"))
+        #expect(compatible.contains("macro render_function_call(message)"))
+        #expect(compatible.contains("render_function_call(messages[0])"))
+        #expect(compatible.contains("'function call'"))
+        #expect(!compatible.contains(#"set call ="#))
+    }
 }
