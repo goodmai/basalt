@@ -525,4 +525,32 @@ struct AliceAIStreamingAndConversionTests {
             }
         }
     }
+
+    @Test("WeightConverter keeps bare stacked expert keys dense for non-AliceAI families (Gemma 4, Qwen3.5-MoE) (#982)")
+    func nonAliceAIBareExpertsStayDense() throws {
+        #expect(!WeightConverter.isLinearPath("model.language_model.layers.0.experts.gate_up_proj"))
+        #expect(WeightConverter.isLinearPath("model.layers.0.mlp.experts.gate_up_proj", allowBareExperts: true))
+
+        for (modelType, key) in [
+            ("gemma4", "model.language_model.layers.0.experts.gate_up_proj"),
+            ("qwen3_5_moe", "model.layers.0.mlp.experts.gate_up_proj"),
+        ] {
+            let src = FileManager.default.temporaryDirectory.appendingPathComponent("bare-\(modelType)-src-\(UUID().uuidString)")
+            let dst = FileManager.default.temporaryDirectory.appendingPathComponent("bare-\(modelType)-dst-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+            defer {
+                try? FileManager.default.removeItem(at: src)
+                try? FileManager.default.removeItem(at: dst)
+            }
+            try Data("{\"model_type\": \"\(modelType)\"}".utf8).write(to: src.appendingPathComponent("config.json"))
+            let expert = MLXArray.ones([4, 64, 32], dtype: .bfloat16)
+            let linear = MLXArray.ones([32, 32], dtype: .bfloat16)
+            try save(arrays: [key: expert, "model.layers.0.self_attn.q_proj.weight": linear], url: src.appendingPathComponent("model.safetensors"))
+            _ = try WeightConverter(precision: .affine(bits: 4, groupSize: 32)).run(source: src, output: dst)
+            let out = try loadArrays(url: dst.appendingPathComponent("model.safetensors"))
+            #expect(out[key] != nil && out[key]?.dtype == .bfloat16)
+            #expect(out[key + ".weight"] == nil && out[key + ".scales"] == nil)
+            #expect(out["model.layers.0.self_attn.q_proj.scales"] != nil)
+        }
+    }
 }

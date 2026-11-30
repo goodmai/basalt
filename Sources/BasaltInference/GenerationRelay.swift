@@ -188,7 +188,8 @@ extension GenerationRelay {
     }
 
     private mutating func called(_ chunk: StreamChunk) -> (chunks: [StreamChunk], stops: Bool) {
-        var chunks = route(splitter.feed("", final: true))
+        let trailing = stopper?.finish() ?? ""
+        var chunks = route(splitter.feed(trailing, final: true))
         insideFrame = false
         if let admitted = gate.admit(chunk) { chunks.append(admitted) }
         return (chunks, gate.isSaturated)

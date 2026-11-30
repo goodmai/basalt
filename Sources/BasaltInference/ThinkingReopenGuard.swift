@@ -37,13 +37,22 @@ extension GenerationComponents {
         tokenizer: any MLXLMCommon.Tokenizer,
         initiallyClosed: Bool = false
     ) -> GenerationComponents {
+        withThinkingClosedForTheTurn(reasoning, tokenizer: tokenizer, initiallyClosed: initiallyClosed).components
+    }
+
+    func withThinkingClosedForTheTurn(
+        _ reasoning: ReasoningConfig,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        initiallyClosed: Bool = false
+    ) -> (components: GenerationComponents, attached: Bool) {
         let opener = tokenizer.encode(text: reasoning.startDelimiter, addSpecialTokens: false)
         let closer = tokenizer.encode(text: reasoning.endDelimiter, addSpecialTokens: false)
-        guard opener.count == 1, closer.count == 1 else { return self }
+        guard opener.count == 1, closer.count == 1 else { return (self, false) }
         let ids = (opener: opener[0], closer: closer[0])
-        return appendingBasaltProcessor {
+        let updated = appendingBasaltProcessor {
             ThinkingReopenGuard(opener: ids.opener, closer: ids.closer, initiallyClosed: initiallyClosed) as any LogitProcessor
         }
+        return (updated, true)
     }
 }
 
@@ -59,13 +68,13 @@ extension MLXInferenceEngine {
     ) async throws -> (components: GenerationComponents, closesThinking: Bool) {
         let profile = profile
         if Self.suppressesUnpromptedThinking(policy: policy, profile: profile) {
-            let blocked = await container.perform { context -> GenerationComponents in
+            return await container.perform { context -> (GenerationComponents, Bool) in
                 guard let reasoning = context.configuration.reasoningConfig ?? Self.reasoningProtocol(for: profile) else {
-                    return components
+                    return (components, false)
                 }
-                return components.closingThinkingForTheTurn(reasoning, tokenizer: context.tokenizer, initiallyClosed: true)
+                let result = components.withThinkingClosedForTheTurn(reasoning, tokenizer: context.tokenizer, initiallyClosed: true)
+                return (result.components, result.attached)
             }
-            return (blocked, true)
         }
         let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
         guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return (components, false) }
