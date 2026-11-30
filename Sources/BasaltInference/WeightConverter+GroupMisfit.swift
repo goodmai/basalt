@@ -14,16 +14,21 @@ extension WeightConverter {
         }
     }
 
-    static func fittingGroup(_ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, requested: Int) -> Int? {
+    static func fittingGroup(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, requested: Int, allowBareExperts: Bool = false
+    ) -> Int? {
         let candidates = packed == nil ? [requested, 64, 32].filter { $0 <= requested } : [requested]
-        return candidates.first { quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: $0) }
+        return candidates.first {
+            quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: $0, allowBareExperts: allowBareExperts)
+        }
     }
 
     func noteGroupChoice(_ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, into summary: inout Summary) {
-        guard let group = requestedGroupSize, packed == nil, !sourceQuantized, Self.isLinearLike(key, tensor),
+        guard let group = requestedGroupSize, packed == nil, !sourceQuantized,
+              Self.isLinearLike(key, tensor, allowBareExperts: allowsBareStackedExperts),
               tensor.dim(-1) >= 32, !tensor.dim(-1).isMultiple(of: group) else { return }
         if let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized) {
-            summary.groupFallbacks[String(key.dropLast(".weight".count))] = target
+            summary.groupFallbacks[Self.layerBase(key)] = target
         } else {
             summary.groupMisfits[key] = GroupMisfit(inputs: tensor.dim(-1), bytes: tensor.nbytes)
         }

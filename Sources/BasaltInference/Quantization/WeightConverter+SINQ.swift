@@ -24,9 +24,10 @@ extension WeightConverter {
         try checkNF4Source(layout, source: source)
         let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf) }
         var converter = self
+        converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
         var bitPlan: BitPlan?
         if case .mixed(var mixed) = precision {
-            let made = try plan(layout, mixed)
+            let made = try converter.plan(layout, mixed)
             mixed.highLayers = made.highLayers
             converter.precision = .mixed(mixed)
             bitPlan = made
@@ -290,16 +291,16 @@ extension WeightConverter {
         case .source, .dense:
             return nil
         case .mxfp4:
-            return Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32) ? .mxfp4 : nil
+            return Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts) ? .mxfp4 : nil
         case .nvfp4:
             return nil
         case .nf4(let groupSize):
-            return Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize) ? .nf4(groupSize: groupSize) : nil
+            return Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize, allowBareExperts: allowsBareStackedExperts) ? .nf4(groupSize: groupSize) : nil
         case .affine(let bits, let groupSize):
-            return Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: groupSize).map { .affine(bits: bits, groupSize: $0) }
+            return Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: groupSize, allowBareExperts: allowsBareStackedExperts).map { .affine(bits: bits, groupSize: $0) }
         case .mixed(let mixed):
-            guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: mixed.groupSize) else { return nil }
-            return .affine(bits: mixed.bits(layer: String(key.dropLast(".weight".count))), groupSize: group)
+            guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: mixed.groupSize, allowBareExperts: allowsBareStackedExperts) else { return nil }
+            return .affine(bits: mixed.bits(layer: Self.layerBase(key)), groupSize: group)
         }
     }
 }

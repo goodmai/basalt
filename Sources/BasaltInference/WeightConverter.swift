@@ -46,6 +46,7 @@ package struct WeightConverter: Sendable {
     package var recipe: SINQRecipe
     package var sinqConfig: SINQConfig
     package var maxShardBytes = 5 << 30
+    var allowsBareStackedExperts = false
 
     package init(
         precision: Precision,
@@ -113,9 +114,10 @@ package struct WeightConverter: Sendable {
         try checkNF4Source(layout, source: source)
         let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf) }
         var converter = self
+        converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
         var bitPlan: BitPlan?
         if case .mixed(var mixed) = precision {
-            let made = try plan(layout, mixed)
+            let made = try converter.plan(layout, mixed)
             mixed.highLayers = made.highLayers
             converter.precision = .mixed(mixed)
             bitPlan = made
@@ -170,9 +172,9 @@ extension WeightConverter {
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let pair = isWeight ? lora?.pairs[base] : nil
         let nf4: Int? = if case .nf4(let groupSize) = precision,
-            Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize) { groupSize } else { nil }
-        let useMXFP4 = precision == .mxfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32)
-        let useNVFP4 = precision == .nvfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32)
+            Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize, allowBareExperts: allowsBareStackedExperts) { groupSize } else { nil }
+        let useMXFP4 = precision == .mxfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts)
+        let useNVFP4 = precision == .nvfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         if nf4 == nil, !useMXFP4, !useNVFP4, pair == nil, let packed, let target, packed.quantization.asTuple == target.asTuple {
             return packed.arrays(base, weight: tensor)
@@ -206,17 +208,29 @@ extension WeightConverter {
         case .source, .nf4, .mxfp4, .nvfp4:
             return packed?.quantization
         case .affine(let bits, let groupSize):
-            guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: groupSize) else { return nil }
+            guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: groupSize, allowBareExperts: allowsBareStackedExperts) else { return nil }
             return BaseConfiguration.Quantization(groupSize: group, bits: bits)
         case .mixed(let mixed):
-            guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: mixed.groupSize) else { return nil }
-            return BaseConfiguration.Quantization(groupSize: group, bits: mixed.bits(layer: String(key.dropLast(".weight".count))))
+            guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: mixed.groupSize, allowBareExperts: allowsBareStackedExperts) else { return nil }
+            return BaseConfiguration.Quantization(groupSize: group, bits: mixed.bits(layer: Self.layerBase(key)))
         }
     }
 
-    static func quantizable(_ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, groupSize: Int) -> Bool {
+    static func layerBase(_ key: String) -> String {
+        key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
+    }
+
+    static func isBareStackedExpert(_ path: [Substring]) -> Bool {
+        path.count >= 2
+            && path[path.count - 2] == "experts"
+            && (path.last == "gate_up_proj" || path.last == "down_proj")
+    }
+
+    static func quantizable(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, groupSize: Int, allowBareExperts: Bool = false
+    ) -> Bool {
         if let packed { return (packed.scales.dim(-1) * packed.quantization.groupSize) % groupSize == 0 }
-        return !sourceQuantized && isLinearLike(key, tensor) && tensor.dim(-1) % groupSize == 0
+        return !sourceQuantized && isLinearLike(key, tensor, allowBareExperts: allowBareExperts) && tensor.dim(-1) % groupSize == 0
     }
 
     static func dense(_ tensor: MLXArray, _ packed: PackedWeight?) -> MLXArray {
@@ -233,20 +247,24 @@ extension WeightConverter {
             globalScale: packed.globalScale)
     }
 
-    static func isLinearLike(_ key: String, _ tensor: MLXArray) -> Bool {
-        (2 ... 3).contains(tensor.ndim) && tensor.dtype.isFloatingPoint && isLinearPath(key)
+    static func isLinearLike(_ key: String, _ tensor: MLXArray, allowBareExperts: Bool = false) -> Bool {
+        (2 ... 3).contains(tensor.ndim) && tensor.dtype.isFloatingPoint && isLinearPath(key, allowBareExperts: allowBareExperts)
     }
 
-    static func isLinearPath(_ key: String) -> Bool {
+    static func isLinearPath(_ key: String, allowBareExperts: Bool = false) -> Bool {
         let path = key.split(separator: ".")
-        guard path.last == "weight" else { return false }
-        return !path.dropLast().contains { part in
+        let bareExpert = allowBareExperts && isBareStackedExpert(path)
+        guard path.last == "weight" || bareExpert else { return false }
+        let parents = bareExpert ? path[...] : path.dropLast()
+        return !parents.contains { part in
             part == "gate" || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
         }
     }
 
-    static func takesNF4(_ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, groupSize: Int) -> Bool {
-        guard (2 ... 3).contains(tensor.ndim), isLinearPath(key) else { return false }
+    static func takesNF4(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool, groupSize: Int, allowBareExperts: Bool = false
+    ) -> Bool {
+        guard (2 ... 3).contains(tensor.ndim), isLinearPath(key, allowBareExperts: allowBareExperts) else { return false }
         guard let packed else { return !sourceQuantized && tensor.dtype.isFloatingPoint && tensor.dim(-1) % groupSize == 0 }
         return packed.quantization.bits == 4 && packed.quantization.mode == .affine
             && (packed.scales.dim(-1) * packed.quantization.groupSize) % groupSize == 0
@@ -367,6 +385,7 @@ struct SourceLayout {
     let shards: [URL]
     let shardOf: [String: URL]
     let quantization: BaseConfiguration.PerLayerQuantization?
+    let allowsBareStackedExperts: Bool
 
     init(directory: URL, config: [String: Any], configData: Data) throws {
         let index = (try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")))
@@ -380,6 +399,9 @@ struct SourceLayout {
             for key in try loadArrays(url: shard).keys { shardOf[key] = shard }
         }
         self.shardOf = shardOf
+        let modelType = (config["model_type"] as? String)
+            ?? ((config["text_config"] as? [String: Any])?["model_type"] as? String)
+        allowsBareStackedExperts = modelType.map { AliceAIModel.supportedModelTypes.contains($0.lowercased()) } ?? false
         quantization = (config["quantization"] == nil && config["quantization_config"] == nil)
             ? nil : try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData).perLayerQuantization
         for key in shardOf.keys where key.hasSuffix(".scales") {

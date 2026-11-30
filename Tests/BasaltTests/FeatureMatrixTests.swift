@@ -12,11 +12,11 @@ struct FeatureMatrixTests {
 
         func applies(to family: TinyModel.Family) -> Bool {
             switch self {
-            case .lookup: ![.qwen35Moe, .qwen3Next, .lfm2Moe, .sigmoidMoe, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact].contains(family)
+            case .lookup: ![.qwen35Moe, .qwen3Next, .lfm2Moe, .sigmoidMoe, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .aliceAI].contains(family)
             case .mtp: [.qwen35, .prism, .gemma4Unified].contains(family)
             case .cacheBlend: [.qwen3, .qwen3HeadDim32].contains(family)
             case .kvZones, .headSplit, .headSplitZoned: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense].contains(family)
-            case .quest: ![.gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3].contains(family)
+            case .quest: ![.gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .gigachatAudio].contains(family)
             case .kvSharedRow: [.gemma4KEqV, .gemma4KEqV512].contains(family)
             }
         }
@@ -120,7 +120,7 @@ struct FeatureMatrixTests {
     }
 
     @Test("Four concurrent requests decoded in one batch each get their solo greedy text, sliding-window families included (#319, #255)",
-          .timeLimit(.minutes(1)), arguments: families.filter { ![.inkling2Loop, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt].contains($0) })
+          .timeLimit(.minutes(1)), arguments: families.filter { ![.inkling2Loop, .rwkv7, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI].contains($0) })
     func batchedDecodeMatchesSolo(family: TinyModel.Family) async throws {
         let expected = try await BatchedRoutingTests.solo(4, family: family)
         let engine = await BatchFixture.engine(try TinyModel.make(family), id: "tiny-\(family)", batchSlots: 4)

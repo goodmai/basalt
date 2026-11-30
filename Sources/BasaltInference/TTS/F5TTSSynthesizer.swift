@@ -481,10 +481,10 @@ public actor F5TTSSynthesizer: SpeechSynthesizer {
         }
         let hop = max(1, vocos.head.hopLength)
         let refFrames = max(1, refSamples.count / hop + 1)
-        let genFrames = max(8, Int((Double(refFrames) * Double(max(1, request.input.utf8.count)) / Double(refText.utf8.count)).rounded()))
-        guard refFrames + genFrames <= Self.maxTotalFrames else {
+        let totalFrames = Self.estimatedTotalFrames(refFrames: refFrames, text: request.input, referenceText: refText)
+        guard totalFrames <= Self.maxTotalFrames else {
             throw .invalidRequestStructure(
-                details: "f5-tts: estimated duration (\(refFrames + genFrames) frames) exceeds maximum of \(Self.maxTotalFrames) frames (~30s)"
+                details: "f5-tts: estimated duration (\(totalFrames) frames) exceeds maximum of \(Self.maxTotalFrames) frames (~30s)"
             )
         }
         return Self.makeSpeechStream(
@@ -523,15 +523,12 @@ public actor F5TTSSynthesizer: SpeechSynthesizer {
         let refFrames = refMel.dim(1)
         let melDim = refMel.dim(2)
         let fullText = referenceText.trimmingCharacters(in: .whitespacesAndNewlines) + " " + text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let refChars = max(1, referenceText.utf8.count)
-        let genChars = max(1, text.utf8.count)
-        let genFrames = max(8, Int((Double(refFrames) * Double(genChars) / Double(refChars)).rounded()))
-        let totalFrames = refFrames + genFrames
+        let totalFrames = Self.estimatedTotalFrames(refFrames: refFrames, text: text, referenceText: referenceText)
 
         let tokenIDs = fullText.map { vocab[$0] ?? 0 }
         let idsArray = MLXArray(tokenIDs).reshaped(1, tokenIDs.count)
 
-        let condPad = MLXArray.zeros([1, genFrames, melDim], dtype: .float32)
+        let condPad = MLXArray.zeros([1, totalFrames - refFrames, melDim], dtype: .float32)
         let condMel = concatenated([refMel, condPad], axis: 1)
 
         var y = withRandomState(MLXRandom.RandomState(seed: options.seed)) {

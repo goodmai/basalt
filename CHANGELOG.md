@@ -1,77 +1,61 @@
 # Changelog
 
-## Unreleased (v0.14.0)
+## 0.14.0 — 2026-11-30
 
-Merged after the 0.14.0 notes below were written; folds into 0.14.0 at tagging. Items marked #973 land with that PR. Numbers: M4 Pro, 24 GB, release build.
+Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, decode speed, time to first token and active memory are unchanged on six baseline models (#892).
 
-### Models
-- **LiquidAI LFM3 (`lfm3` text, `lfm3_vl` vision, `lfm3_audio` audio, `lfm3_omni` multimodal, #971, #973, #983).** Short-conv, full and sliding-window attention layers with sandwich norm via the fork's `LFM3Model`, `LFM3VLModel`, `LFM3Audio`, and `LFM3Omni`; Liquid profile with `enable_thinking`, Slaney log-mel `AudioPromptLayout` with per-clip token cap, `TinyModel.Family` fixtures and hybrid/multimodal parity tests. `LiquidAI/LFM3-1.7B-MLX-4bit` decodes at 156–170 tok/s (1.16 GB GPU peak) and `LiquidAI/LFM3-VL-2B-MLX-4bit` decodes at 138.1–157.4 tok/s (1.72 GB GPU peak, accurate image OCR, 61 % turn-2 cache reuse). Real-model gate for `LFM3-Audio-2B` and `LFM3-Omni-2B` follows #983.
-- **`deepseek_v3` latent MLA (#924, #983).** Caches the compressed MLA latent (`c_kv` + shared `k_pe`, ~21× smaller KV cache) with absorbed decode and per-chunk expanded prefill, `KVCacheGeometry` latent sizing, prompt-cache disk format v2, load-time `prepare()` validation, and refusal of per-head caches (`--kv-bits`, `--kv-zones`, `--kv-head-split`, and Quest — `deepseek_v3` no longer verifies Quest).
+### New model families
+- **LiquidAI LFM3 (`lfm3` text, `lfm3_vl` vision, `lfm3_audio` audio, `lfm3_omni` multimodal, #971, #973, #983).** Short-conv, full and sliding-window attention layers with sandwich norm via the fork's `LFM3Model`, `LFM3VLModel`, `LFM3Audio`, and `LFM3Omni`; Liquid profile with `enable_thinking`, Slaney log-mel `AudioPromptLayout` with per-clip token cap, `TinyModel.Family` fixtures and hybrid/multimodal parity tests. All four packs verified on Release M4 Pro 24 GB: `LFM3-1.7B-MLX-4bit` 156–170 tok/s (1.16 GB GPU peak), `LFM3-VL-2B-MLX-4bit` 138.1–157.4 tok/s (1.72 GB peak, OCR, 61 % turn-2 cache), `LFM3-Audio-2B-MLX-4bit` 167.2 tok/s mean (peak 178.5, 220.3 GB/s 80.7 %, 1.64 GB peak, ASR `4729`, 51.1 % turn-2 cache), and `LFM3-Omni-2B-MLX-4bit` 156.1 tok/s mean (peak 177.5, 264.9 GB/s 97.0 %, 1.96 GB peak, verified image + audio + joint omni turn, 48.9 % turn-2 cache).
+- **GigaChat3.1-10B-A1.8B, GigaChat3.1-Audio and GigaEdge-LLM (#893, #897, #900, #986).** The `deepseek_v3` family loads current `mlx-lm` packs (`q_lora_rank: null`, per-head `embed_q` / `unembed_out`) and matches `mlx-lm` on the same weights: 87 of 90 argmax positions at bf16, 90 of 90 in float32, 32 of 32 greedy tokens. Decode is 83.5 tok/s at 5.9 GB; GigaEdge-LLM runs at 614 tok/s. The MoE gate fix (expert weights from unbiased scores, `routed_scaling_factor` always applied, latent norm eps 1e-6) corrects every `deepseek_v3` model. GigaChat3.1-Audio (#897, #986) adds the 24-layer GigaAM conformer encoder (`audio_model.safetensors`, 4× stacking projector), `AudioPrompting`, 60 s HH:MM:SS timestamps + duration stamps, and the latent-MLA wrapper guard.
+- **`deepseek_v3` latent MLA (#924, #983).** Caches the compressed MLA latent (`c_kv` + shared `k_pe`, ~21× smaller KV cache) with absorbed decode and per-chunk expanded prefill, `KVCacheGeometry` latent sizing, prompt-cache disk format v2, load-time `prepare()` validation, and refusal of per-head caches (`--kv-bits`, `--kv-zones`, `--kv-head-split`, and Quest).
 - **DeepSeek-MoE v1 (`deepseek`, #896, #983).** Fork `DeepseekV1Model`, `TinyModel.Family.deepseekV1`, capability row, and cached/streamed-expert parity tests for `GigaChat-20B-A3B`.
+- **AliceAI-Foundation-80B-A3B (`alice_ai`, #982, #986).** KDA + Block AttnRes + 512-expert MoE (top-8 + 1 shared), `AliceAIProfile`, bare stacked-expert converter and expert streaming, rewindable `AliceAIKDACache` + `AliceAIMTPDraftModel` (`MTPSidecar`), `TinyModel.Family.aliceAI` parity and MTP tests.
 - **Sage-A1.5 (`qwen3_5_moe`, #980, #983).** Unfused per-expert weight stacking in `Qwen35MoE` LLM/VLM sanitize, `chat_template_kwargs.verification` forwarding on `/v1/chat/completions`, and `ModelDatabase` catalog entries.
-- **Ling-3.0 (`bailing_hybrid`, #672, #983).** Real-model gate suite covering cache parity, thinking, and tool round-trip on real weights.
-- **Gemma 4 (#946).** The K=V shared row works with uniform `--kv-bits` 2–8 (0.625× the stock 4-bit bytes, exact greedy parity) and an experimental unrotated-key form (`--experimental-kv-unrotated-key`, #938); plain prefill asks for last-row logits only, so KV-shared layers skip the other prompt rows (#939); the E2B/E4B per-layer token table can stay in its safetensors and is read per row (`--experimental-ple-on-disk`, #940); OpenAI `input_audio` reaches the 12B unified model, other models refuse with a 400 (#941); `image_url.detail` low/high sets a 70/1120-token image budget per request (`image_token_budget`, `--image-token-budget`, #942); input-only embedding tables count one row per token in the active-weight estimate (#936). Follow-ups: Responses merge keeps media, assistant audio is refused, `detail` is validated and inherited (#951, #969).
-- **`hy_v3`** accepts a checkpoint with no shared expert and reports an incomplete per-expert set instead of trapping (#920, #933).
+- **Ling-3.0 (`bailing_hybrid`, #672, #983, #986).** Real-model gate suite covering cache parity, thinking, and tool round-trip on real weights, plus Qwen 3 `<think>` reasoning protocol wiring (thinking budgets, loop guards, and reasoning split).
+- **Hy-MT3 translation family (#906, #907, #911).** `Hy-MT3-1.8B` and `Hy-MT3-7B` (`hunyuan_v1_dense`) match `mlx-lm` at every position of the reference passage and translate cleanly in five directions. `Hy-MT3-30B-A3B` brings the new `hy_v3` architecture (128 experts, top-8, sigmoid router with a selection bias, shared expert); it streams its experts on a 24 GB Mac at 16.5 tok/s when the expert cache gets its full 10.5 GiB (#914). `hy_v3` accepts a checkpoint with no shared expert and reports an incomplete per-expert set instead of trapping (#920, #933).
+- **Gemma 4 (#946, #951, #969).** The K=V shared row works with uniform `--kv-bits` 2–8 (0.625× the stock 4-bit bytes, exact greedy parity) and an experimental unrotated-key form (`--experimental-kv-unrotated-key`, #938); plain prefill asks for last-row logits only, so KV-shared layers skip the other prompt rows (#939); the E2B/E4B per-layer token table can stay in its safetensors and is read per row (`--experimental-ple-on-disk`, #940); OpenAI `input_audio` reaches the 12B unified model, other models refuse with a 400 (#941); `image_url.detail` low/high sets a 70/1120-token image budget per request (`image_token_budget`, `--image-token-budget`, #942); input-only embedding tables count one row per token in the active-weight estimate (#936). Follow-ups: Responses merge keeps media, assistant audio is refused, `detail` is validated and inherited (#951, #969).
 - **Qwen3.5 / Slonik** in-shard MTP heads load with per-layer mixed precision (#926, #968).
-- **TTS cleanup (#903, #983).** Deduplicated forward STFT framing across Kokoro/Vocos and classified missing `espeak-ng` as HTTP 500 `inferenceError`.
+- **Parallel Loop Transformer (`LoopCoder-V2`, #820).** Loops over shared layers with the cross-loop shift and gated global / sliding-window attention; all loops of a one-token step run as one batched pass, 26.0 → 46.7 tok/s (#875).
+- **Looped and diffusion models.** Ouro and Huginn-0125 with `--experimental-loop-exit` (#832, #838, #863), LLaDA masked diffusion behind `--experimental-dllm` (#819, #833).
+- **Recurrent and state-space models.** RWKV-7 with the RWKV World tokenizer, xLSTM (perplexity 44 → 20.5 after honouring `force_bos_token_insert`), Mamba-3 and Gated DeltaNet-2 with real-weight parity tests (#840, #864, #867, #871).
+- **Attention and memory variants.** HC / mHC / iHC Sinkhorn, NSA / DSA / Gated MLA (#864), fast-weight TTT / Titans / LaCT (#848).
+- **Speech synthesis on real weights (#821, #902, #903, #910, #983, #986).** Kokoro-82M loads all 548 checkpoint tensors strictly and serves through `/v1/audio/speech`; 20 English sentences read back by Whisper give 1.48 % word error rate (3 of 203 words, all digits), and Release served RTF is **0.0406** mean (**0.0353** warm, ~28.4× RT). It needs `espeak-ng` installed (missing `espeak-ng` is classified as HTTP 500 `inferenceError`) and filters `voices` to installed `.safetensors` packs (#903). F5-TTS v1 with the Vocos vocoder clones a voice from a reference clip and its transcript in English (1.48 % WER, Release RTF **1.025** / **1.014** warm) and Russian (4.03 % WER, Release RTF **1.084** / **1.069** warm) through the same endpoint, up to ~30 s per request; deduplicated forward STFT & F5 frame-count helpers and skipped reference-free startup probes for F5 (#903, #983, #986).
+- **Speech recognition.** Whisper and Parakeet-TDT behind `SpeechRecognitionModel`, with real-weight tests (#818, #838, #839); `models download` fetches the matching Whisper tokenizer (#854).
 
 ### Speculative decoding
 - **`--mtp` on Gemma 4 with Google's assistant drafters (#935, #946, #967, #973).** `google/gemma-4-*-it-assistant` is found by a cache scan that reads only `config.json`, or named by `--mtp-model`. After #967 (verified on `e9b14e42`): on `gemma-4-12B-it-qat-4bit` decode reaches 31.4–36.2 tok/s (mean 34.5 vs 20.6 plain, 1.68×, acceptance 83.7 %) with cold TTFT cut from 5.23 s to 0.89 s (warm turn 2: 0.67 s, 12.05 GB peak). On `gemma-4-26B-A4B-it-qat-4bit`, bare `--mtp` automatically skips MoE auto-drafting so cold TTFT stays 0.46 s (15.17 GB resident); explicit `--mtp --mtp-model google/gemma-4-26B-A4B-it-assistant` stays resident (16.02 GB peak, warm turn-2 TTFT 0.31 s, acceptance 87.1 %) with no measurable decode speedup over plain (59.1–72.1 vs 58.7–68.5 tok/s, mean +4.4 % inside noise; cold TTFT 4.76 s vs 0.75 s plain).
 - The largest matching drafter is reserved in the memory fit (#951, #969). Speculative decoding with structured output keeps the recurrent state on Gated DeltaNet and Mamba hybrids (test, #944, #947).
 
-### Thinking
-- **The thinking budget is enforced on Gemma 4 (#953, #955).** It was ignored; `gemma-4-12B-it-qat-4bit` now closes its reasoning at the budget and answers (606, correct) instead of returning an empty reply. A profile with no reasoning protocol logs that the budget is ignored.
-- **The budget is reserved on every endpoint:** `/v1/responses`, `/v1/messages` without a thinking block and `/api/v1/generate` (#921, #927); MCP and CLI paths (#921, #973). A request with `max_tokens: 131072` keeps its budget (it was 0, #951).
-- **No reopen after a forced close**, and a one-token closer counts only as a whole chunk, so a literal `</think>` in the reasoning stays reasoning (#962, #968). Opt-in loop transition for Qwen (#923, #968). Forced-close transitions for Nemotron, Mistral (`[THINK]`) and Inkling 2 (#922, #973). Inkling's time to first token counts its first reasoning chunk (#901, #973).
+### Thinking models answer (#901, #908, #912, #921, #922)
+- **`max_tokens` bounds the visible answer; thinking has its own budget** (the request's `thinking_budget`, otherwise 8192 tokens) across every endpoint: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/api/v1/generate`, MCP and CLI (#908, #912, #921, #927, #973). Verified **36 / 36** non-empty accurate answers at `max_tokens = 32` across `/v1/responses`, `/v1/messages` and `/api/v1/generate` on both `Inkling-2-Mini-oQ3e-mtp` (18/18) and `Qwen3.8-27B-3bit` (18/18). A request with `max_tokens: 131072` keeps its budget (it was 0, #951).
+- **`completion_tokens_details.reasoning_truncated`** reports a reasoning frame that ran out of budget; `max_completion_tokens` is accepted. The reserve also holds when a request turns thinking off, and a cloud fallback receives the client's limit (#915).
+- **Enforced thinking budget & no reopen after forced close (#922, #953, #955, #962, #968, #973, #986).** Gemma 4 enforces `thinking_budget` cleanly; one-token closers count only as whole chunks so literal `</think>` stays in reasoning; opt-in loop transition for Qwen (#923); forced-close transitions for Nemotron, Mistral (`[THINK]`) and Inkling 2; `ThinkingReopenGuard(initiallyClosed: true)` masks `<|content_thinking|>` from token 0 when Inkling 2 disables thinking (`reasoning_effort: "none"` / `enable_thinking: false`, #922, #986).
+- **Inkling 2 flat TTFT (#901, #973).** Inkling's time to first token counts its first reasoning chunk: Release `PerformanceBenchmark -t 64/96/128/192/256` is flat at **0.359–0.368 s** (down from 3.67 s at `-t 256`).
+- **Paired thinking quality across four models (#908, #922):** 20-item checkable set ON vs OFF — `Qwen3.8-27B-3bit` 20/20 vs 14/20, `gemma-4-12B-it-qat-4bit` 20/20 vs 14/20, `Qwen3.6-35B-A3B-NVFP4` 20/20 vs 12/20, `NVIDIA-Nemotron-3-Nano-4B-4bit` 19/20 vs 7/20 (0 empty replies across all 4 models).
 
-### Quality & telemetry
+### Quality, telemetry, X-ray & self-evolution
 - **`basalt models quality <pack> --reference <file>` (#958, #969)** scores a pack against a BF16 reference by mean and p99 KL (top-k + tail), top-1 agreement and PPL ratio, teacher-forced through the engine. First runs (96 prompts): `Qwen3.8-27B-PV-MACaQ-4bit` KL 0.0145, top-1 96.68 %, PPL ratio 1.014; PV-MACaQ 3-bit KL 0.0567 against 0.0954 for plain 3-bit; `gemma-4-12B-it-qat-4bit` KL 0.0419. Table in [docs/models.md](docs/models.md#quality-against-bf16-014).
-- **Expert placement (`--expert-profile`, #957, #969).** Decayed routing counts per (layer, expert), at most `--expert-swaps-per-step` promotions between decode steps, and a profile saved beside the model that pre-warms the cache on the next launch. Real-model run pending.
-- **MTP-aware bandwidth telemetry (#954, #969).** Frontier bandwidth counts weight bytes per forward (target verify + drafter); utilization is achieved/peak, and over-peak requests are flagged as `bandwidth_above_peak_requests` instead of zeroed. Verified on `gemma-4-12B-it-qat-4bit` + `--mtp`: `171.5 / 273 GB/s` (62.8 % utilization vs `356.1 GB/s` / `0.00` before), `bandwidth_above_peak_requests: 0`.
-- **Prompt cache (#964, #968).** Cancel mid-prefill leaves no partial prefix, parallel sessions keep their own prefixes (tests), and `/api/v1/stats` counts `retokenized_prefix_mismatches`.
-- Expert arena from reclaimable RAM with the loader KV budget aligned to admission (#925), a byte-capped resident routing store (#905), and CoT monitorability scorers with an opt-in monitor (#928) (all #973).
+- **Vocabulary audit & surgical heal (#981, #984).** `basalt models vocab-audit` and `vocab-heal` detect and repair broken embedding/lm_head rows, with sparse-row `mlx_sparse_row` reader, Metaspace round-trip guard, and load-time warnings in `basalt serve`.
+- **Self-evolution harness (#976, #977, #978, #984, #986).** Engine/server lifecycle hooks (`EvolveEngineHooks`), shared-KV probe benchmark (`scripts/probe_prefix_bench.swift`), `ProbeSelectionCore` ensemble selection, lesson quarantine with CLI/MCP controls, and cross-adapter overlay portability & escalation hooks.
+- **Expert placement (`--expert-profile`, #957, #969).** Decayed routing counts per (layer, expert), at most `--expert-swaps-per-step` promotions between decode steps, and a profile saved beside the model that pre-warms the cache on the next launch.
+- **Frontier telemetry, Model X-Ray v2 & MTP-aware bandwidth (#880, #883, #904, #905, #954, #969, #973).** `basalt xray`, REST `/v1/xray/*` and `/v1/telemetry/frontier`. Bandwidth counts active MoE experts and weight bytes per forward (target verify + drafter); over-peak requests increment `bandwidth_above_peak_requests` instead of zeroing (`gemma-4-12B` + `--mtp`: `171.5 / 273 GB/s`, 62.8 %, `0` above-peak). Byte-capped resident routing store (#905), `--expert-routing-telemetry` opt-in (off by default: −1.9 % on Gemma-4-26B), and CoT monitorability scorers with an opt-in monitor (#928).
+- **Prompt cache (#964, #968).** Cancel mid-prefill leaves no partial prefix, parallel sessions keep their own prefixes, and `/api/v1/stats` counts `retokenized_prefix_mismatches`.
+- **NF4 & Metal kernels (#874, #881, #886, #889, #904).** 8-row tiled NF4 GEMM (`nf4_m16`: 9.86 → 2.08 ms); retro-review hardened all 43 Metal kernels with deterministic parity/microbenchmark suite; differentiable `QTIPLinear` decode.
+- **Training.** Matched-RMS Muon, MuonClip QK-Clip and SOAP optimizers (#846, #853), DPO / GRPO (#840).
 
-### API
-- `chat_template_kwargs.enable_thinking` on `/v1/chat/completions`; the session id is read from `X-Basalt-Session`, `X-Session-Id`, then OpenCode's `X-Opencode-Session-Id` (#959, #965).
+### API & downloads
+- `chat_template_kwargs.enable_thinking` on `/v1/chat/completions`; session id resolution checks `X-Basalt-Session`, `X-Session-Id`, then `X-Opencode-Session-Id` (#959, #965).
 - `max_tokens` above 131072 is clamped, prompt-too-long errors use Anthropic's wording, side requests never switch models, and `--pin-model` serves every request with the loaded model (#959, #969).
 - Forced or required `tool_choice` on Qwen3-Coder-Next uses an XML tool-call grammar (#642, #968; verified on `mlx-community/Qwen3-Coder-Next-4bit` at 13.63 GB GPU peak, 0 non-finite recurrent states across 36 GDN layers). Tool-call edge cases (repeated typed parameters, closing tags inside strings, `string|null` unions, 32 KiB unicode) are covered by tests (#963, #969).
-- Private Hugging Face downloads: token resolution, clear 401/403/404 handling, a non-empty snapshot check (#931, #973), and URLSession download fallback when native snapshot download fails on an existing repo (#983).
-
-### Tooling
-- **Converter.** `macaq-lv` universal converter target with CLI, REST and macOS wiring (#929, #949) on Format A learned 16-level Metal decode kernels (#932, #948).
-- **LeJEPA (#930).** `train-jepa` loss matches the reference implementation with float32 activations and a stop on a non-finite gradient (#945); nDCG@10 / recall@100 against SciFact qrels, `--served-sigreg`, `--views-from-qrels` and `--lora-top-layers` (#968).
-- **e-means (#836).** Scaling laws and epsilon aligned with faiss 1.16 (#934); batched e-means evaluates every 16 steps instead of every mini-batch (#968).
-- Research cores, not wired to `serve`: Flash-Next n-gram prefetch scheduler and GSQ-RCO routed-expert kernel (#639), Edge0 group-latent expert mixer (#643), group-latent factorizer (#644), self-rewrite chain ledger (#676), YaRN preflight (#729) (all #969); shard-streamed PV-MACaQ for `qwen4_exp` (#640) and a GGUF `qwen3_next` layout (#642) (#973).
-- **CI and agents.** Unit tests skip GPU suites on draft PRs (#972), integrate with the agent bus claim and a nightly run (#956); the agent bus gets a durable home and liveness (#952); TSan Span alignment and stream relays that exit on disconnect (#919, #973).
-- **Docs.** The README states that basalt is not affiliated with jesdga95/basalt (#966); model lists split into a top list and a collapsible full list.
-
-## 0.14.0 — 2026-11-30
-
-Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, decode speed, time to first token and active memory are unchanged on six models (#892).
-
-### New model families
-- **GigaChat3.1-10B-A1.8B and GigaEdge-LLM (#893, #900).** The `deepseek_v3` family loads current `mlx-lm` packs (`q_lora_rank: null`, per-head `embed_q` / `unembed_out`) and matches `mlx-lm` on the same weights: 87 of 90 argmax positions at bf16, 90 of 90 in float32, 32 of 32 greedy tokens. Decode is 83.5 tok/s at 5.9 GB; GigaEdge-LLM runs at 614 tok/s. The MoE gate fix (expert weights from unbiased scores, `routed_scaling_factor` always applied, latent norm eps 1e-6) corrects every `deepseek_v3` model.
-- **Hy-MT3 translation family (#906, #907, #911).** `Hy-MT3-1.8B` and `Hy-MT3-7B` (`hunyuan_v1_dense`) match `mlx-lm` at every position of the reference passage and translate cleanly in five directions. `Hy-MT3-30B-A3B` brings the new `hy_v3` architecture (128 experts, top-8, sigmoid router with a selection bias, shared expert); it streams its experts on a 24 GB Mac at 16.5 tok/s when the expert cache gets its full 10.5 GiB (#914).
-- **Parallel Loop Transformer (`LoopCoder-V2`, #820).** Loops over shared layers with the cross-loop shift and gated global / sliding-window attention; all loops of a one-token step run as one batched pass, 26.0 → 46.7 tok/s (#875).
-- **Looped and diffusion models.** Ouro and Huginn-0125 with `--experimental-loop-exit` (#832, #838, #863), LLaDA masked diffusion behind `--experimental-dllm` (#819, #833).
-- **Recurrent and state-space models.** RWKV-7 with the RWKV World tokenizer, xLSTM (perplexity 44 → 20.5 after honouring `force_bos_token_insert`), Mamba-3 and Gated DeltaNet-2 with real-weight parity tests (#840, #864, #867, #871).
-- **Attention and memory variants.** HC / mHC / iHC Sinkhorn, NSA / DSA / Gated MLA (#864), fast-weight TTT / Titans / LaCT (#848).
-- **Speech synthesis on real weights (#821, #902).** Kokoro-82M loads all 548 checkpoint tensors strictly and serves through `/v1/audio/speech`; 20 English sentences read back by Whisper give 1.48% word error rate (3 of 203 words, all digits). It needs `espeak-ng` installed. F5-TTS v1 with the Vocos vocoder clones a voice from a reference clip and its transcript in English and Russian (4.03% on 20 Russian sentences) and is served through the same endpoint, up to about 30 seconds per request (#910).
-- **Speech recognition.** Whisper and Parakeet-TDT behind `SpeechRecognitionModel`, with real-weight tests (#818, #838, #839); `models download` fetches the matching Whisper tokenizer (#854).
-
-### Thinking models answer (#908, #912)
-- **`max_tokens` bounds the visible answer; thinking has its own budget** (the request's `thinking_budget`, otherwise 8192 tokens) on `/v1/chat/completions`. Before, a short limit was spent on reasoning and the answer came back empty: 16 of 18 test requests on Qwen3.8-27B, Qwen3.6-35B and Inkling 2, now 0 of 18. Decode speed is unchanged.
-- **`completion_tokens_details.reasoning_truncated`** reports a reasoning frame that ran out of budget; `max_completion_tokens` is accepted.
-- **The reserve also holds when a request turns thinking off**, because Inkling 2 reasons anyway; a cloud fallback is sent the client's limit, not the reserved total (#915).
-- **Thinking earns its cost on Qwen3.8-27B:** 20 of 20 checkable items right with it, 14 of 20 without, at about 80 times the tokens (#908).
+- Private Hugging Face downloads: token resolution, clear 401/403/404 handling, non-empty snapshot validation (#931, #973), and URLSession download fallback when native snapshot download fails on an existing repo (#983).
 
 ### Qwen3-Coder-Next on 24 GB (#642)
 - **Prefix reuse across agent turns.** `qwen3_next` was missing from the capability table, so every turn prefilled the whole prompt (#885).
 - **The automatic expert cache stays inside the arena planner's budget.** The 8-bit pack no longer asks for 19 GiB on a 24 GB Mac (#884).
 - **Tool calls.** A null argument in a history tool call no longer fails the request (#888); a parameter value may contain a literal `</parameter>`, and a stray backtick in prose no longer hides a call (#887).
 
-### Streamed experts (#909, #914)
-- **The expert cache is sized by the arena planner, not capped at 25% of the experts**, eviction follows decayed use frequency, speculative prefetch no longer evicts recently used experts, and `hy_v3` gets next-layer prefetch. Measured alternating with the previous build on an idle machine, same tokens bitwise, no swap:
+### Streamed experts (#909, #914, #925)
+- **The expert cache is sized by the arena planner from reclaimable RAM with the loader KV budget aligned to admission (#914, #925, #973)**, eviction follows decayed use frequency, speculative prefetch no longer evicts recently used experts, and `hy_v3` gets next-layer prefetch. Measured alternating with the previous build on an idle machine, same tokens bitwise, no swap:
 
   | Model | Before | After |
   |---|---|---|
@@ -79,29 +63,20 @@ Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle. Against 0.13.0, dec
   | `Qwen3.6-35B-A3B` 8-bit | 12.59 tok/s | 13.75 tok/s (+9%) |
   | `Qwen3-Coder-Next` 4-bit | 14.00 tok/s | 13.65 tok/s (−2.5%) |
 
-- **Known limits.** Coder-Next is 2.5% slower. The cache size depends on the memory free at load: right after another large model the same Hy-MT3 run got 6.0 GiB and 9.4 tok/s. Both stay open in #909.
+- **Known limits.** Coder-Next is 2.5% slower; cache size depends on memory free at load. Tracked in #909.
 
 ### Quantization and KV cache
+- **Converter (`macaq-lv`, #929, #932, #948, #949).** Universal converter target with CLI, REST and macOS wiring on Format A learned 16-level Metal decode kernels.
 - **Stored GaugeRoPE codec (#647).** `models convert --to gaugerope` calibrates the projections once and saves them beside the weights; `--kv-bits gaugerope` then compresses from the first token (#882).
 - **NVFP4 conversion skips layers whose input width is not a multiple of 32 (#782).** MLX's nvfp4 kernel reads one scale byte past the buffer there, which gave NaN logits (#891).
 - **Affine and mixed conversion fall back per tensor** to the largest group size that divides the input dimension, and record it in `config.json` (#841, #866).
 
-### Telemetry, X-ray and kernels
-- **Frontier telemetry and Model X-Ray v2.** `basalt xray`, REST `/v1/xray/*` and `/v1/telemetry/frontier` (#880, #883). The bandwidth-utilization estimate counts only the active experts of a MoE, the collapse alert waits for a minimum sample, and `--expert-routing-telemetry` adds per-expert dispatch counts on resident MoE models (off by default: it costs 1.9% decode speed on Gemma-4-26B) (#904).
-- **NF4 kernel.** Batches of 9 to 16 rows are tiled in 8-row strips: `nf4_m16` 9.86 → 2.08 ms (#889, #904).
-- **Metal kernels.** A retro-review hardened all 43 kernels (#874); a deterministic before/after microbenchmark and parity suite covers them (#886); differentiable `QTIPLinear` decode (#881).
-- **Training.** Matched-RMS Muon, MuonClip QK-Clip and SOAP optimizers (#846, #853), DPO / GRPO (#840).
-
-### Fixes
-- **Tokenizers.** Bare `{` and `}` in `tokenizer.json` regexes compile under ICU, so Huginn-0125 loads (#842).
-- **Loop exit.** Skipped passes' KV copies are evaluated once per token; Huginn-0125 (32 passes) no longer runs out of memory (#849).
-- **Chat templates.** A macro parameter named `call` renders (#900).
-
-### Docs and tooling
-- **Monograph.** "Evolution of neural network architectures (1958–2027)" in six languages, with Appendix C tracking which architectures run on real weights (#816).
-- **Backend status is stated accurately** across all nine READMEs: scaffold, unwired and refused backends are marked (#828).
-- **Quality gate.** A fast-check metrics job with auto-updating README badges (#830).
-- **Agent bus.** `.claude/skills/agent-bus`: a shared event log with instant wake-up for the coding agents that share this Mac.
+### Fixes, docs & tooling
+- **Tokenizers, loop exit & templates.** Bare `{` and `}` in `tokenizer.json` regexes compile under ICU, so Huginn-0125 loads (#842). Skipped passes' KV copies evaluate once per token so Huginn-0125 (32 passes) no longer OOMs (#849). Chat template macro parameters named `call` render (#900).
+- **LeJEPA (#930) & e-means (#836).** `train-jepa` loss matches reference with float32 activations and non-finite gradient stop (#945), nDCG@10 / recall@100 against SciFact qrels, `--served-sigreg`, `--views-from-qrels` and `--lora-top-layers` (#968). e-means aligned with faiss 1.16 (#934) with 16-step batched evaluation (#968).
+- **Research cores (not wired to `serve`).** Flash-Next n-gram prefetch scheduler and GSQ-RCO routed-expert kernel (#639), Edge0 group-latent expert mixer (#643), group-latent factorizer (#644), self-rewrite chain ledger (#676), YaRN preflight (#729), shard-streamed PV-MACaQ for `qwen4_exp` (#640), and GGUF `qwen3_next` layout (#642) (#969, #973).
+- **Monograph & READMEs.** "Evolution of neural network architectures (1958–2027)" in six languages with Appendix C (#816); backend status stated accurately across all nine READMEs (#828); non-affiliation note (#966); top + collapsible full model lists; quality gate with auto-updating README badges (#830).
+- **CI and agents.** Unit tests skip GPU suites on draft PRs (#972), integrate with the agent bus claim and nightly runs (#956); durable agent bus with liveness (#952); TSan Span alignment and disconnect-aware stream relays (#919, #973).
 
 ## 0.13.0 — 2026-11-26
 

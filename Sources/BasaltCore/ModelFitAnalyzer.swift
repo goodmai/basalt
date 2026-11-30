@@ -209,10 +209,15 @@ extension ModelFitAnalyzer {
         (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
     }
 
+    static func isBareStackedExpertKey(_ key: String) -> Bool {
+        key.hasSuffix(".experts.gate_up_proj") || key.hasSuffix(".experts.down_proj")
+    }
+
     static func isStackedExpertKey(_ key: String) -> Bool {
         key.contains(".switch_mlp.") || key.contains(".switch_glu.")
             || key.contains(".experts.gate_proj.") || key.contains(".experts.up_proj.") || key.contains(".experts.down_proj.")
             || key.contains(".experts.gate_up_proj.") || key.contains(".experts.w13.") || key.contains(".experts.w2.")
+            || isBareStackedExpertKey(key)
     }
 
     static func stackedTensorBytes(
@@ -225,7 +230,7 @@ extension ModelFitAnalyzer {
             return nil
         }
         let spanBytes = offsets[1] - offsets[0]
-        if key.hasSuffix(".weight") {
+        if key.hasSuffix(".weight") || isBareStackedExpertKey(key) {
             guard shape.count == 3, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
             return (Int64(spanBytes), true)
         }

@@ -179,6 +179,7 @@ struct HarnessOptimizeArguments: Sendable {
     let task: HarnessTask
     let k: Int
     let proposerMaxTokens: Int?
+    let selector: HarnessSelectorMode
 
     init(_ args: [String: Any]?) throws(MCPFailure) {
         guard let prompt = args?["task"] as? String, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -193,11 +194,13 @@ struct HarnessOptimizeArguments: Sendable {
         }
         try MCPArguments.requireStrings(["domain", "slug"], in: args)
         let proposerMaxTokens = try Self.proposerMaxTokens(args)
+        let selector = try Self.selectorMode(args)
         guard let terms = (args?["requiredTerms"] ?? [String]()) as? [String] else {
             throw .invalidParams("requiredTerms must be an array of strings")
         }
         self.k = k
         self.proposerMaxTokens = proposerMaxTokens
+        self.selector = selector
         task = HarnessTask(
             slug: HarnessExperienceLibrary.slugify((args?["slug"] as? String) ?? String(prompt.prefix(48))),
             prompt: prompt,
@@ -214,6 +217,15 @@ struct HarnessOptimizeArguments: Sendable {
             throw .invalidParams("proposerMaxTokens must be an integer in \(range)")
         }
         return tokens
+    }
+
+    private static func selectorMode(_ args: [String: Any]?) throws(MCPFailure) -> HarnessSelectorMode {
+        guard let raw = try MCPArguments.string("selector", in: args) else { return .default }
+        guard let mode = HarnessSelectorMode(rawValue: raw) else {
+            let allowed = HarnessSelectorMode.allCases.map(\.rawValue).joined(separator: ", ")
+            throw .invalidParams("selector must be one of: \(allowed)")
+        }
+        return mode
     }
 }
 

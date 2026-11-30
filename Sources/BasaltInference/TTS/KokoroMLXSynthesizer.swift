@@ -223,7 +223,7 @@ public actor KokoroMLXSynthesizer: SpeechSynthesizer {
     }
 
     public var voices: [VoiceSpec] {
-        get async { TTSVoiceCatalog.kokoroVoices(model: config.modelID, compute: .mlx) }
+        get async { Self.availableVoices(model: config.modelID, directory: checkpointDirectory) }
     }
 
     public func resolveRoute(_ request: SpeechRequest) async -> SpeechRouteDecision {
@@ -417,6 +417,20 @@ extension KokoroMLXSynthesizer {
         )
         eval(wave)
         return TTSWaveformMetrics.normalizeSoft(wave.asArray(Float.self))
+    }
+
+    static func availableVoices(model: String, directory: URL?) -> [VoiceSpec] {
+        let catalog = TTSVoiceCatalog.kokoroVoices(model: model, compute: .mlx)
+        guard let directory else { return catalog }
+        let voicesDir = directory.appending(component: "voices")
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: voicesDir.path) else { return catalog }
+        let installed = Set(entries.compactMap { name -> String? in
+            guard name.hasSuffix(".safetensors") else { return nil }
+            return String(name.dropLast(".safetensors".count))
+        })
+        guard !installed.isEmpty else { return catalog }
+        let filtered = catalog.filter { installed.contains($0.id) }
+        return filtered.isEmpty ? catalog : filtered
     }
 
     static func encodePhonemeTokens(_ text: String, vocabSize: Int) -> [Int32] {

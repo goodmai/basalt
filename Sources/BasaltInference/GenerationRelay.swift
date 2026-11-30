@@ -12,6 +12,8 @@ struct GenerationRelay: Sendable {
         var controlTokens: [String] = []
         var startsThinking = false
         var scansToolCallText = false
+        var textToolCallStyle: TextToolCallStyle? = nil
+        var stopStrings: [String] = []
         var echoedPrefix: String?
         var forcedTool: String?
         var prefixAnswer = ""
@@ -28,7 +30,8 @@ struct GenerationRelay: Sendable {
     private let declaredTools: Set<String>
     private var splitter: ThinkingSplitter
     private var gate: ToolCallGate
-    private var scanner: NemotronToolCallScanner?
+    private var scanner: TextToolCallScanner?
+    private var stopper: StopStringMatcher?
     private var repetition: RepetitionGuard?
     private var health: DegenerateOutputDetector
     private var forcedArguments: String
@@ -38,6 +41,7 @@ struct GenerationRelay: Sendable {
     private var toolCallRepairs = 0
     private var toolCallRejections = 0
     private var stoppedOnRepetition = false
+    private var stoppedOnStopString = false
     private var answerTokens = 0
     private var insideFrame = false
 
@@ -48,7 +52,9 @@ struct GenerationRelay: Sendable {
             startsThinking: setup.startsThinking, specialClosers: setup.specialClosers,
             reopens: setup.budgetClosing == nil && !setup.closesThinking)
         gate = ToolCallGate(request: setup.request)
-        scanner = setup.scansToolCallText ? NemotronToolCallScanner() : nil
+        let toolStyle = setup.textToolCallStyle ?? (setup.scansToolCallText ? .nemotron : .none)
+        scanner = TextToolCallScanner(style: toolStyle)
+        stopper = StopStringMatcher(stops: setup.stopStrings)
         repetition = setup.guardsRepetition ? RepetitionGuard() : nil
         health = DegenerateOutputDetector(controlTokens: setup.controlTokens)
         forcedArguments = setup.prefixAnswer
@@ -57,18 +63,8 @@ struct GenerationRelay: Sendable {
     mutating func step(_ generation: Generation) -> (chunks: [StreamChunk], stops: Bool) {
         let onyxPrefix = drainOnyxReasoning()
         switch generation {
-        case .chunk(let text):
-            tokenCount += 1
-            let wasThinking = splitter.isThinking
-            let chunks = onyxPrefix + route(splitter.feed(text))
-            let showsText = setup.forcedTool == nil && (scanner == nil || chunks.contains { if case .text = $0 { true } else { false } })
-            if showsText, !wasThinking, !splitter.isThinking, answerTokens > 0 || !text.allSatisfy(\.isNewline) {
-                answerTokens += 1
-                insideFrame = false
-            }
-            if gate.isSaturated || setup.alarm.isTripped || answerIsFull { return (chunks, true) }
-            stoppedOnRepetition = repetition?.shouldStop(after: text) == true
-            return (chunks, stoppedOnRepetition)
+        case .chunk(let raw):
+            return handleChunk(raw, prefix: onyxPrefix)
         case .info(let info):
             lastInfo = info
             return (onyxPrefix, false)
@@ -79,9 +75,8 @@ struct GenerationRelay: Sendable {
             let res = called(resolved(rejection))
             return (onyxPrefix + res.chunks, res.stops)
         @unknown default:
-            break
+            return (onyxPrefix, false)
         }
-        return (onyxPrefix, false)
     }
 
     mutating func drained(_ info: GenerateCompletionInfo?) {
@@ -94,7 +89,8 @@ struct GenerationRelay: Sendable {
             for text in unemitted { onyxTail.append(.reasoning(text)) }
         }
         onyxTail += drainOnyxReasoning()
-        let chunks = onyxTail + route(splitter.feed("", final: true)) + gate.admit(scanner?.finish() ?? [])
+        let trailing = stopper?.finish() ?? ""
+        let chunks = onyxTail + route(splitter.feed(trailing, final: true)) + gate.admit(scanner?.finish() ?? [])
         guard let forcedTool = setup.forcedTool else { return chunks }
         let arguments = forcedArguments.trimmingCharacters(in: .whitespacesAndNewlines)
         if (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) is [String: Any] {
@@ -142,15 +138,58 @@ struct GenerationRelay: Sendable {
         )
     }
 
+    func attachInitial(into continuation: AsyncStream<StreamChunk>.Continuation, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+        if let echoed = setup.echoedPrefix { continuation.yield(.text(echoed)) }
+        guard let box = setup.onyxReasoning else { return nil }
+        return box.attachInitialEmitter { continuation.yield(.reasoning($0)) } ? now : nil
+    }
+}
+
+extension GenerationRelay {
+    var isThinkingAtEnd: Bool { splitter.isThinking || insideFrame }
+    var completionTokenCount: Int { lastInfo?.generationTokenCount ?? tokenCount }
+    var answerTokenCount: Int { answerTokens }
+
+    private var answerIsFull: Bool {
+        setup.request.answerTokenLimit.map { answerTokens >= $0 } ?? false
+    }
+
+    var reasoningTruncated: Bool {
+        if isThinkingAtEnd { return finishReason == .length }
+        guard let closing = setup.budgetClosing, !closing.isEmpty else { return false }
+        return reasoningText.hasSuffix(closing)
+    }
+
     private var finishReason: GenerationResponse.FinishReason {
         if setup.alarm.isTripped { return .error }
         if stoppedOnRepetition { return .repetition }
+        if stoppedOnStopString { return .stop }
         let limit = setup.request.maxTokens ?? 1024
         return answerIsFull || limit > 0 && (lastInfo?.generationTokenCount ?? tokenCount) >= limit ? .length : .stop
     }
 
+    private mutating func handleChunk(_ raw: String, prefix: [StreamChunk]) -> (chunks: [StreamChunk], stops: Bool) {
+        tokenCount += 1
+        let (text, hitStop) = stopper?.feed(raw) ?? (raw, false)
+        let wasThinking = splitter.isThinking
+        let chunks = prefix + route(splitter.feed(text))
+        if hitStop {
+            stoppedOnStopString = true
+            return (chunks, true)
+        }
+        let showsText = setup.forcedTool == nil && (scanner == nil || chunks.contains { if case .text = $0 { true } else { false } })
+        if showsText, !wasThinking, !splitter.isThinking, answerTokens > 0 || !text.allSatisfy(\.isNewline) {
+            answerTokens += 1
+            insideFrame = false
+        }
+        if gate.isSaturated || setup.alarm.isTripped || answerIsFull { return (chunks, true) }
+        stoppedOnRepetition = repetition?.shouldStop(after: text) == true
+        return (chunks, stoppedOnRepetition)
+    }
+
     private mutating func called(_ chunk: StreamChunk) -> (chunks: [StreamChunk], stops: Bool) {
-        var chunks = route(splitter.feed("", final: true))
+        let trailing = stopper?.finish() ?? ""
+        var chunks = route(splitter.feed(trailing, final: true))
         insideFrame = false
         if let admitted = gate.admit(chunk) { chunks.append(admitted) }
         return (chunks, gate.isSaturated)
@@ -208,28 +247,6 @@ struct GenerationRelay: Sendable {
         }
         guard let scanned = scanner?.feed(text) else { return [.text(text)] }
         return gate.admit(scanned)
-    }
-
-    func attachInitial(into continuation: AsyncStream<StreamChunk>.Continuation, now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
-        if let echoed = setup.echoedPrefix { continuation.yield(.text(echoed)) }
-        guard let box = setup.onyxReasoning else { return nil }
-        return box.attachInitialEmitter { continuation.yield(.reasoning($0)) } ? now : nil
-    }
-}
-
-extension GenerationRelay {
-    var isThinkingAtEnd: Bool { splitter.isThinking || insideFrame }
-    var completionTokenCount: Int { lastInfo?.generationTokenCount ?? tokenCount }
-    var answerTokenCount: Int { answerTokens }
-
-    private var answerIsFull: Bool {
-        setup.request.answerTokenLimit.map { answerTokens >= $0 } ?? false
-    }
-
-    var reasoningTruncated: Bool {
-        if isThinkingAtEnd { return finishReason == .length }
-        guard let closing = setup.budgetClosing, !closing.isEmpty else { return false }
-        return reasoningText.hasSuffix(closing)
     }
 }
 

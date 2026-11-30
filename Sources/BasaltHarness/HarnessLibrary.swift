@@ -2,7 +2,12 @@ import Foundation
 import BasaltCore
 import Synchronization
 
-public struct HarnessKnowledgeEntry: Codable, Sendable, Equatable {
+public enum HarnessKnowledgeStatus: String, Codable, Sendable, Equatable {
+    case staged
+    case promoted
+}
+
+public struct HarnessKnowledgeEntry: Sendable, Equatable {
     public let slug: String
     public let topic: String
     public let domain: String
@@ -12,6 +17,41 @@ public struct HarnessKnowledgeEntry: Codable, Sendable, Equatable {
     public let attributions: [HarnessComponentAttribution]
     public let delta: [String: String]?
     public let createdAt: String
+    public var status: HarnessKnowledgeStatus = .staged
+}
+
+extension HarnessKnowledgeEntry: Codable {
+    enum CodingKeys: String, CodingKey {
+        case slug, topic, domain, content, cue, confidence, attributions, delta, createdAt, status
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        slug = try container.decode(String.self, forKey: .slug)
+        topic = try container.decode(String.self, forKey: .topic)
+        domain = try container.decode(String.self, forKey: .domain)
+        content = try container.decode(String.self, forKey: .content)
+        cue = try container.decode(String.self, forKey: .cue)
+        confidence = try container.decode(String.self, forKey: .confidence)
+        attributions = try container.decode([HarnessComponentAttribution].self, forKey: .attributions)
+        delta = try container.decodeIfPresent([String: String].self, forKey: .delta)
+        createdAt = try container.decode(String.self, forKey: .createdAt)
+        status = try container.decodeIfPresent(HarnessKnowledgeStatus.self, forKey: .status) ?? .promoted
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(slug, forKey: .slug)
+        try container.encode(topic, forKey: .topic)
+        try container.encode(domain, forKey: .domain)
+        try container.encode(content, forKey: .content)
+        try container.encode(cue, forKey: .cue)
+        try container.encode(confidence, forKey: .confidence)
+        try container.encode(attributions, forKey: .attributions)
+        try container.encodeIfPresent(delta, forKey: .delta)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(status, forKey: .status)
+    }
 }
 
 struct HarnessKnowledgeDraft: Sendable {
@@ -57,12 +97,13 @@ public struct HarnessLibraryLimits: Sendable, Equatable {
 
 public enum HarnessLibraryError: Error, Equatable, CustomStringConvertible {
     case invalidArgument(String)
+    case notFound(String)
     case full(String)
     case io(String)
 
     public var description: String {
         switch self {
-        case .invalidArgument(let message), .full(let message), .io(let message): message
+        case .invalidArgument(let message), .notFound(let message), .full(let message), .io(let message): message
         }
     }
 }
@@ -107,7 +148,8 @@ public struct HarnessExperienceLibrary: Sendable {
             let entry = HarnessKnowledgeEntry(
                 slug: slug, topic: topic, domain: domainSlug, content: draft.content, cue: cue,
                 confidence: draft.confidence, attributions: draft.attributions, delta: draft.delta,
-                createdAt: ISO8601DateFormatter().string(from: Date())
+                createdAt: ISO8601DateFormatter().string(from: Date()),
+                status: .staged
             )
             entries.append(entry)
             let encoded = try Self.encoder.encode(entries)
@@ -124,7 +166,7 @@ public struct HarnessExperienceLibrary: Sendable {
                 try? FileManager.default.removeItem(at: taskDir)
                 throw HarnessLibraryError.io("cannot write the library: \(error.localizedDescription)")
             }
-            let index = Self.renderIndex(domain: domainSlug, entries: entries.filter { $0.domain == domainSlug })
+            let index = Self.renderIndex(domain: domainSlug, entries: entries.filter { $0.domain == domainSlug && $0.status == .promoted })
             do {
                 try Data(index.utf8).write(to: domainDir.appendingPathComponent("INDEX.md"), options: .atomic)
             } catch {
@@ -134,18 +176,20 @@ public struct HarnessExperienceLibrary: Sendable {
         } }
     }
 
-    @concurrent public func query(_ text: String? = nil, domain: String? = nil) async throws -> [HarnessKnowledgeEntry] {
+    @concurrent public func query(_ text: String? = nil, domain: String? = nil, includeStaged: Bool = false) async throws -> [HarnessKnowledgeEntry] {
         let needle = text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let domainSlug = domain.flatMap { $0.isEmpty ? nil : Self.slugify($0) }
         return try loadEntries(quarantineCorrupt: false).filter { entry in
+            if !includeStaged, entry.status != .promoted { return false }
             if let domainSlug, entry.domain != domainSlug { return false }
             return needle.isEmpty || [entry.topic, entry.cue, entry.content].contains { $0.lowercased().contains(needle) }
         }
     }
 
-    public func index(domain: String) async throws -> String {
+    public func index(domain: String, includeStaged: Bool = false) async throws -> String {
         let domainSlug = Self.slugify(domain)
-        let indexable = try await query(domain: domainSlug).filter { HarnessLeakGuard.forbiddenToken(in: $0.topic + "\n" + $0.cue) == nil }
+        let indexable = try await query(domain: domainSlug, includeStaged: includeStaged)
+            .filter { HarnessLeakGuard.forbiddenToken(in: $0.topic + "\n" + $0.cue) == nil }
         return Self.renderIndex(domain: domainSlug, entries: indexable)
     }
 
@@ -267,6 +311,7 @@ extension HarnessExperienceLibrary {
             "domain: \(yamlString(entry.domain))",
             "cue: \(yamlString(entry.cue))",
             "confidence: \(yamlString(entry.confidence))",
+            "status: \(yamlString(entry.status.rawValue))",
             "created_at: \(yamlString(entry.createdAt))",
             "---",
             "",
@@ -290,5 +335,65 @@ extension HarnessExperienceLibrary {
             "- [\(entry.confidence)] \(entry.topic) | cue: \(entry.cue) | harnesses/\(entry.slug)/EXPERIENCE.md"
         }
         return lines.joined(separator: "\n") + "\n"
+    }
+}
+
+extension HarnessExperienceLibrary {
+    @discardableResult
+    public func promote(id: String) async throws -> HarnessKnowledgeEntry {
+        try await setStatus(.promoted, for: id)
+    }
+
+    @discardableResult
+    public func demote(id: String) async throws -> HarnessKnowledgeEntry {
+        try await setStatus(.staged, for: id)
+    }
+
+    private static func entryIndex(for rawId: String, in entries: [HarnessKnowledgeEntry]) throws -> Int {
+        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { throw HarnessLibraryError.invalidArgument("entry id must not be empty") }
+        let matches = id.contains("/")
+            ? entries.indices.filter { "\(entries[$0].domain)/\(entries[$0].slug)" == id }
+            : entries.indices.filter { entries[$0].slug == id }
+        if matches.isEmpty { throw HarnessLibraryError.notFound("entry '\(id)' not found") }
+        if matches.count > 1 { throw HarnessLibraryError.invalidArgument("ambiguous entry id '\(id)'; qualify as <domain>/<slug>") }
+        return matches[0]
+    }
+
+    private func setStatus(_ status: HarnessKnowledgeStatus, for id: String) async throws -> HarnessKnowledgeEntry {
+        try await onWriterQueue { try withLock {
+            var entries = try loadEntries(quarantineCorrupt: false)
+            let index = try Self.entryIndex(for: id, in: entries)
+            if entries[index].status == status { return entries[index] }
+            entries[index].status = status
+            let updated = entries[index]
+            try persistStatusChange(entries: entries, updated: updated)
+            return updated
+        } }
+    }
+
+    private func persistStatusChange(entries: [HarnessKnowledgeEntry], updated: HarnessKnowledgeEntry) throws {
+        let encoded = try Self.encoder.encode(entries)
+        guard encoded.count <= limits.maxLibraryBytes else {
+            throw HarnessLibraryError.full("library would exceed \(limits.maxLibraryBytes) bytes")
+        }
+        let domainDir = rootDirectory.appendingPathComponent(updated.domain, isDirectory: true)
+        let taskDir = domainDir.appendingPathComponent("harnesses/\(updated.slug)", isDirectory: true)
+        do {
+            try encoded.write(to: entriesURL, options: .atomic)
+            if FileManager.default.fileExists(atPath: taskDir.path) {
+                try Data(Self.renderExperience(updated).utf8).write(to: taskDir.appendingPathComponent("EXPERIENCE.md"), options: .atomic)
+            }
+        } catch {
+            throw HarnessLibraryError.io("cannot write the library: \(error.localizedDescription)")
+        }
+        let domainIndex = Self.renderIndex(domain: updated.domain, entries: entries.filter { $0.domain == updated.domain && $0.status == .promoted })
+        if FileManager.default.fileExists(atPath: domainDir.path) {
+            do {
+                try Data(domainIndex.utf8).write(to: domainDir.appendingPathComponent("INDEX.md"), options: .atomic)
+            } catch {
+                logger.warn("INDEX.md for \(updated.domain) not updated: \(error.localizedDescription)")
+            }
+        }
     }
 }

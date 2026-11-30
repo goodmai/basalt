@@ -108,19 +108,6 @@ extension MLXInferenceEngine {
             details: "Chat template rejected the conversation: \(Self.briefly(native)); after normalising: \(Self.briefly(refusal))")
     }
 
-    func budgeted(
-        _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy, params: GenerateParameters,
-        container: ModelContainer
-    ) async throws -> (components: GenerationComponents, closesThinking: Bool) {
-        let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
-        guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return (components, false) }
-        let profile = profile
-        return try await container.perform { context in
-            try Self.applyingReasoningControls(
-                request, loopThreshold: threshold, to: components, parameters: params, context: context, profile: profile)
-        }
-    }
-
     func promptInput(_ rendered: RenderedPrompt, request: GenerationRequest, container: ModelContainer, epoch: ModelEpoch) async throws -> PromptInput {
         logger.trace("Input prepared. Starting MLX generation...")
         let carries = Self.carriesMoreThanTokens(rendered.input)
@@ -300,6 +287,8 @@ extension MLXInferenceEngine {
             request: request.withoutAudioSamples, promptTokens: prompt.tokens.count, reusedTokens: launch.reusedTokens.rawValue, alarm: route.alarm,
             controlTokens: controlTokens.tokens, startsThinking: route.startsThinking,
             scansToolCallText: profile.writesToolCallsAsText && request.tools?.isEmpty == false,
+            textToolCallStyle: request.tools?.isEmpty == false ? profile.textToolCallStyle : .none,
+            stopStrings: profile.stopStrings,
             echoedPrefix: prompt.echoedPrefix, forcedTool: constraint?.toolName, prefixAnswer: prompt.prefixAnswer,
             guardsRepetition: constraint == nil, draftSource: plan.draftSource, confidenceProbe: route.confidenceProbe,
             onyxReasoning: launch.onyxReasoning, budgetClosing: Self.budgetClosing(request, profile: profile, reasoning: launch.reasoningConfig),

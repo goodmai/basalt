@@ -87,13 +87,16 @@ extension WeightConverter {
             for key in arrays.keys.sorted() where !layout.isCompanion(key) {
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
-                guard Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, requested: mixed.groupSize) != nil else {
+                guard Self.fittingGroup(
+                    key, tensor, packed: packed, sourceQuantized: layout.quantization != nil,
+                    requested: mixed.groupSize, allowBareExperts: layout.allowsBareStackedExperts
+                ) != nil else {
                     fixedBytes += tensor.nbytes + (packed?.scales.nbytes ?? 0) + (packed?.biases?.nbytes ?? 0)
                     continue
                 }
                 let weight = Self.dense(tensor, packed)
                 candidates.append(BitPlan.Candidate(
-                    layer: String(key.dropLast(".weight".count)), elements: weight.size, scaleBytes: weight.dtype.size,
+                    layer: Self.layerBase(key), elements: weight.size, scaleBytes: weight.dtype.size,
                     score: Self.isPerExpert(key) ? nil : Self.noiseVariance(weight)))
             }
             Memory.clearCache()
