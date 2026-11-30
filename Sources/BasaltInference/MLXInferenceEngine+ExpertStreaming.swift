@@ -42,9 +42,6 @@ extension MLXInferenceEngine {
         }
         if let macaq = try await MACaQNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Experimental MACaQ native weights: \(directory.lastPathComponent) runs fused Hadamard + channel-balanced low-bit decode on basalt's Metal kernels")
-            if configuration.pleOnDisk {
-                logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) loads through the MACaQ native loader, which keeps any per-layer token table resident")
-            }
             return macaq
         }
         if let basis = try await BasisTransformNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
