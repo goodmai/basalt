@@ -4,13 +4,13 @@ public enum ChatTemplateCompatibility {
     static let reservedLoopVariable = "call"
     static let renamedLoopVariable = "call_item"
 
-    private static let loopOpening = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*for\s+(.+?)\s+in\b"#)
-    private static let loopClosing = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*(?:endfor|endmacro)\b"#)
-    private static let macroOpening = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*macro\s+\w+\s*\((.*)\)"#, options: .dotMatchesLineSeparators)
-    private static let assignment = try! NSRegularExpression(pattern: #"^\{%[-+]?\s*set\s+([\w\s,]+?)\s*="#)
-    private static let stringLiteral = try! NSRegularExpression(
+    private static let loopOpening = try? NSRegularExpression(pattern: #"^\{%[-+]?\s*for\s+(.+?)\s+in\b"#)
+    private static let loopClosing = try? NSRegularExpression(pattern: #"^\{%[-+]?\s*(?:endfor|endmacro)\b"#)
+    private static let macroOpening = try? NSRegularExpression(pattern: #"^\{%[-+]?\s*macro\s+\w+\s*\((.*)\)"#, options: .dotMatchesLineSeparators)
+    private static let assignment = try? NSRegularExpression(pattern: #"^\{%[-+]?\s*set\s+([\w\s,]+?)\s*="#)
+    private static let stringLiteral = try? NSRegularExpression(
         pattern: #"'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*""#, options: .dotMatchesLineSeparators)
-    private static let reservedIdentifier = try! NSRegularExpression(
+    private static let reservedIdentifier = try? NSRegularExpression(
         pattern: #"(?<![\w.])"# + reservedLoopVariable + #"(?!\w)"#)
     public static func renamingReservedLoopVariables(_ template: String) -> String {
         let chars = Array(template)
@@ -25,14 +25,14 @@ public enum ChatTemplateCompatibility {
             }
             var segment = String(chars[range])
             let whole = NSRange(location: 0, length: (segment as NSString).length)
-            if let opening = loopOpening.firstMatch(in: segment, range: whole) ?? macroOpening.firstMatch(in: segment, range: whole) {
+            if let opening = loopOpening?.firstMatch(in: segment, range: whole) ?? macroOpening?.firstMatch(in: segment, range: whole) {
                 loopsBindingReserved.append(bindsReserved(targets: (segment as NSString).substring(with: opening.range(at: 1))))
             }
-            if let set = assignment.firstMatch(in: segment, range: whole), bindsReserved(targets: (segment as NSString).substring(with: set.range(at: 1))) {
+            if let set = assignment?.firstMatch(in: segment, range: whole), bindsReserved(targets: (segment as NSString).substring(with: set.range(at: 1))) {
                 if loopsBindingReserved.isEmpty { templateBindsReserved = true } else { loopsBindingReserved[loopsBindingReserved.count - 1] = true }
             }
             if templateBindsReserved || loopsBindingReserved.contains(true) { segment = renamingOutsideStringLiterals(segment) }
-            if loopClosing.firstMatch(in: segment, range: whole) != nil { _ = loopsBindingReserved.popLast() }
+            if loopClosing?.firstMatch(in: segment, range: whole) != nil { _ = loopsBindingReserved.popLast() }
             output += segment
             cursor = range.upperBound
         }
@@ -46,6 +46,7 @@ public enum ChatTemplateCompatibility {
     }
 
     private static func renamingOutsideStringLiterals(_ segment: String) -> String {
+        guard let reservedIdentifier, let stringLiteral else { return segment }
         let source = segment as NSString
         var output = ""
         var cursor = 0
