@@ -54,18 +54,29 @@ enum DiskEmbeddingLoader {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
+        guard let view = try prepare(for: model, in: directory, base: base) else { return nil }
+        defer { try? FileManager.default.removeItem(at: view) }
+        let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
+        return try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
+    }
+
+    static func prepare(
+        for model: any LanguageModel, in directory: URL, base: BaseConfiguration
+    ) throws -> URL? {
         guard let path = tablePath(in: model) else { return nil }
         let urls = try ExpertStreamingLoader.shardURLs(in: directory)
         let shards = try urls.map { try SafetensorsShard(url: $0) }
         let source = try sourceTable(of: path, model: model, shards: shards)
+        let quant = try quantization(base, path: path, sourcePrefix: source.prefix, quantized: source.quantized)
         let store = try NGramRowStore(shards: urls, config: NGramRowStoreConfig(
-            tablePrefix: source.prefix, quantization: try quantization(base, path: path, quantized: source.quantized), maxCachedRows: 0))
+            tablePrefix: source.prefix, quantization: quant, maxCachedRows: 0))
         try install(DiskEmbedding(store: store), at: path, in: model)
         let plan = residentPlan(prefix: source.prefix, shards: shards, itemSize: store.index.weightDType.size)
-        let view = try ExpertStreamingLoader.residentView(of: directory, shards: shards, plan: plan)
-        defer { try? FileManager.default.removeItem(at: view) }
-        let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
-        return try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
+        return try ExpertStreamingLoader.residentView(of: directory, shards: shards, plan: plan)
+    }
+
+    static func isInstalled(in model: any LanguageModel) -> Bool {
+        model.namedModules().contains { $0.1 is DiskEmbedding }
     }
 
     static func tablePath(in model: any LanguageModel) -> String? {
@@ -89,10 +100,20 @@ enum DiskEmbeddingLoader {
         return (String(key.dropLast(".weight".count)), sanitized["\(path).scales"] != nil)
     }
 
-    static func quantization(_ base: BaseConfiguration, path: String, quantized: Bool) throws -> NGramQuantization? {
+    static func quantization(
+        _ base: BaseConfiguration, path: String, sourcePrefix: String? = nil, quantized: Bool
+    ) throws -> NGramQuantization? {
         guard quantized else { return nil }
-        guard let (groupSize, bits, mode) = base.perLayerQuantization?.quantization(layer: path)?.asTuple, mode == .affine else {
-            throw BasaltError.inferenceError("disk per-layer table: \(path) is quantized without an affine quantization config; only unquantized and affine tables are read from disk")
+        let perLayer = base.perLayerQuantization
+        let resolved: BaseConfiguration.Quantization? = if let perLayer, perLayer.perLayerQuantization[path] != nil {
+            perLayer.quantization(layer: path)
+        } else if let perLayer, let sourcePrefix, perLayer.perLayerQuantization[sourcePrefix] != nil {
+            perLayer.quantization(layer: sourcePrefix)
+        } else {
+            perLayer?.quantization(layer: path)
+        }
+        guard let (groupSize, bits, mode) = resolved?.asTuple, mode == .affine else {
+            throw BasaltError.inferenceError("--experimental-ple-on-disk: \(path) is quantized without an affine quantization config; only unquantized and affine tables are read from disk — drop --experimental-ple-on-disk to load resident")
         }
         return NGramQuantization(groupSize: groupSize, bits: bits, mode: mode)
     }

@@ -40,8 +40,11 @@ extension MLXInferenceEngine {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio
         }
-        if let macaq = try await MACaQNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+        if let macaq = try await MACaQNativeLoader.loadContainer(
+            from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: configuration.pleOnDisk
+        ) {
             logger.info("Experimental MACaQ native weights: \(directory.lastPathComponent) runs fused Hadamard + channel-balanced low-bit decode on basalt's Metal kernels")
+            if configuration.pleOnDisk { await logPerLayerDiskStatus(in: macaq, directory: directory) }
             return macaq
         }
         if let basis = try await BasisTransformNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
@@ -86,6 +89,14 @@ extension MLXInferenceEngine {
             logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(capacity.rawValue)) of expert slots")
         }
         return loaded
+    }
+
+    private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL) async {
+        if await container.perform({ DiskEmbeddingLoader.isInstalled(in: $0.model) }) {
+            logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
+        } else {
+            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
+        }
     }
 
     private func residentContainer(_ directory: URL) async throws -> ModelContainer {
