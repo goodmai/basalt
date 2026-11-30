@@ -363,7 +363,7 @@ package enum MACaQNativeLoader {
     }
 
     package static func loadContainer(
-        from directory: URL, tokenizerLoader: any TokenizerLoader
+        from directory: URL, tokenizerLoader: any TokenizerLoader, pleOnDisk: Bool = false
     ) async throws -> ModelContainer? {
         guard let manifest = try manifest(in: directory) else { return nil }
         let rawConfig = try Data(contentsOf: directory.appending(component: "config.json"))
@@ -376,16 +376,19 @@ package enum MACaQNativeLoader {
         var failure: (any Error)?
         await MLXInferenceEngine.registerAliases()
         let scaleKeys = safetensorsScaleKeys(in: directory)
-        let perLayer = (try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig))?.perLayerQuantization
+        let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
+        let perLayer = base?.perLayerQuantization
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                let view = try pleOnDisk ? base.flatMap { try DiskEmbeddingLoader.prepare(for: model, in: directory, base: $0) } : nil
+                defer { if let view { try? FileManager.default.removeItem(at: view) } }
                 try install(manifest.modules, in: model)
                 if let perLayer {
                     try installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
                 }
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                return try await family.factory(registry).loadContainer(from: view ?? directory, using: tokenizerLoader)
             } catch {
                 failure = error
             }
@@ -431,7 +434,7 @@ package enum MACaQNativeLoader {
         in model: Module
     ) throws(BasaltError) {
         let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-        for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) {
+        for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) && !(leaf is DiskEmbedding) {
             guard let quantizable = leaf as? Quantizable else { continue }
             let stripped = path.hasPrefix("language_model.")
                 ? String(path.dropFirst("language_model.".count)) : path
