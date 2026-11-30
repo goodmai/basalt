@@ -82,7 +82,9 @@ struct Gemma4GlobalKVCacheTests {
         #expect(try QuestKVCache.modelAttendsThroughCache(model) == expected)
         #expect(try KVarNKVCache.modelAttendsThroughCache(model, useQJL: false) == expected)
         #expect(try KVarNKVCache.modelAttendsThroughCache(model, useQJL: true) == expected)
-        #expect(try SageMXKVCache.modelAttendsThroughCache(model) == expected)
+        #expect(try SageMXKVCache.modelAttendsThroughCache(model, mode: .moba(topBlocks: 8)) == expected)
+        #expect(try SageMXKVCache.modelAttendsThroughCache(model, mode: .nsa(topBlocks: 8, window: 64)) == expected)
+        #expect(try SageMXKVCache.modelAttendsThroughCache(model, mode: .sagemx) == (expected && family != .gemma4KEqV512))
         #expect(try ZonedKVCache.modelAttendsThroughCache(model) == expected)
         let zonedProbe = try ZonedKVCache.probe(model, precision: .k8v4h)
         #expect(zonedProbe.attendsThroughCache == expected)
@@ -299,7 +301,7 @@ struct Gemma4HeadDim512KernelParityTests {
             #expect(!any(isNaN(logits)).item(Bool.self) && !any(isInf(logits)).item(Bool.self))
         }
         let prompt260 = MLXArray((0 ..< 260).map { Int32(1 + $0 % 200) }).reshaped(1, -1)
-        for mode in [SageMXKVCache.Mode.sagemx, .moba(topBlocks: 1), .nsa(topBlocks: 1, window: 32)] {
+        for mode in [SageMXKVCache.Mode.moba(topBlocks: 1), .nsa(topBlocks: 1, window: 32)] {
             let caches = SageMXKVCache.replacingFullAttention(try model.newCache(parameters: nil), mode: mode)
             _ = model(prompt260, cache: caches)
             let logits = model(step, cache: caches)[0, -1]
@@ -307,6 +309,12 @@ struct Gemma4HeadDim512KernelParityTests {
             #expect(caches.compactMap { $0 as? SageMXKVCache }.allSatisfy { $0.kernelSteps >= 1 && !$0.materializedForCaller })
             #expect(!any(isNaN(logits)).item(Bool.self) && !any(isInf(logits)).item(Bool.self))
         }
+        let sagemxCaches = SageMXKVCache.replacingFullAttention(try model.newCache(parameters: nil), mode: .sagemx)
+        _ = model(prompt260, cache: sagemxCaches)
+        let sagemxLogits = model(step, cache: sagemxCaches)[0, -1]
+        eval(sagemxLogits)
+        #expect(sagemxCaches.compactMap { $0 as? SageMXKVCache }.allSatisfy { $0.kernelSteps == 0 && !$0.materializedForCaller })
+        #expect(!any(isNaN(sagemxLogits)).item(Bool.self) && !any(isInf(sagemxLogits)).item(Bool.self))
         let prompt520 = MLXArray((0 ..< 520).map { Int32(1 + $0 % 200) }).reshaped(1, -1)
         let questCaches = QuestKVCache.replacingFullAttention(try model.newCache(parameters: nil), topK: 1)
         _ = model(prompt520, cache: questCaches)
@@ -322,5 +330,29 @@ struct Gemma4HeadDim512KernelParityTests {
         eval(zonedLogits)
         #expect(zonedCaches.compactMap { $0 as? ZonedKVCache }.allSatisfy { $0.quantizedCount > 0 && $0.rotatesValues && !$0.materializedForCaller })
         #expect(!any(isNaN(zonedLogits)).item(Bool.self) && !any(isInf(zonedLogits)).item(Bool.self))
+    }
+
+    @Test("Engine load probes refuse --kv-evict on Gemma 4 (global and KV-shared) and refuse dense --attention-backend sagemx at d=512 while keeping moba/nsa active (#1013)")
+    func engineLoadProbesGuardEvictionAndWideSageMX() async throws {
+        let globalContainer = try TinyModel.container(.gemma4KEqV512)
+        let sharedContainer = try TinyModel.container(.gemma4)
+        for (container, expectsZones) in [(globalContainer, true), (sharedContainer, false)] {
+            let engine = MLXInferenceEngine(EngineConfiguration(kvPrecision: .k8v4, kvZones: KVZones.standard.evicting(0.5)))
+            await engine.attach(container)
+            await engine.probeKVZones()
+            #expect(await engine.supportsKVZones == expectsZones)
+            #expect(await !engine.supportsKVEviction)
+            #expect(await !engine.evictsKVInFullPrecision)
+        }
+        let sagemxEngine = MLXInferenceEngine(EngineConfiguration(attentionBackend: .sagemx))
+        await sagemxEngine.attach(globalContainer)
+        await sagemxEngine.probeQuest()
+        #expect(await !sagemxEngine.questApplies)
+        for backend in [AttentionBackend.moba, .nsa] {
+            let sparseEngine = MLXInferenceEngine(EngineConfiguration(attentionBackend: backend, mobaTopK: 8))
+            await sparseEngine.attach(globalContainer)
+            await sparseEngine.probeQuest()
+            #expect(await sparseEngine.questApplies)
+        }
     }
 }

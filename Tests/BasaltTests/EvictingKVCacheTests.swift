@@ -138,9 +138,9 @@ struct EvictingKVCacheTests {
 
 @Suite("fp16 eviction for Gemma 4 in the engine")
 struct EvictingKVCacheEngineTests {
-    @Test("At load only a model that reads its cache through update() with --kv-evict set evicts in fp16; zones stay off for it and on for Qwen3",
+    @Test("At load Gemma 4 refuses --kv-evict because of uniform k_norm scales, while an update-reading model without uniform k_norm evicts in fp16 (#1013)",
           arguments: [
-            (TinyModel.Family.gemma4, KVZones.standard.evicting(0.5), false, true),
+            (TinyModel.Family.gemma4, KVZones.standard.evicting(0.5), false, false),
             (.gemma4, KVZones.standard, false, false),
             (.qwen3HeadDim32, KVZones.standard.evicting(0.5), true, false),
           ])
@@ -151,6 +151,18 @@ struct EvictingKVCacheEngineTests {
         #expect(await engine.supportsKVZones == takesZones)
         #expect(await engine.evictsKVInFullPrecision == evictsInFP16)
         #expect(await engine.planSettings.evictsThroughUpdate == evictsInFP16)
+    }
+
+    @Test("At load an update-reading model without uniform k_norm enables fp16 eviction when --kv-evict is set")
+    func loadEnablesFP16EvictionOnNonUniformUpdateReader() async throws {
+        let engine = MLXInferenceEngine(EngineConfiguration(kvPrecision: .q8, kvZones: KVZones.standard.evicting(0.5)))
+        await engine.attach(ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "self-attending"), model: SelfAttendingModel(),
+            processor: ByteInputProcessor(), tokenizer: ByteTokenizer())))
+        await engine.probeKVZones()
+        #expect(await !engine.supportsKVZones)
+        #expect(await engine.evictsKVInFullPrecision)
+        #expect(await engine.planSettings.evictsThroughUpdate)
     }
 
     @Test("A quantized Gemma 4 launch with fp16-middle zones generates on the evicting cache: the text of a direct evicting run")

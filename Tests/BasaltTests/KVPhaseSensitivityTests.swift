@@ -273,19 +273,24 @@ struct KVPhaseHarnessTests {
         }
     }
 
-    @Test("A mode the model would bypass is a refusal: KV-shared Gemma 4 refuses Quest, KVarN, MoBA, NSA and zoned caches (keeping fp16 eviction), while non-KV-shared Gemma 4 and Qwen3 accept them and refuse fp16 eviction")
+    @Test("A mode the model would bypass or cannot rank is a refusal: KV-shared Gemma 4 refuses Quest, KVarN, MoBA, NSA, zoned and eviction; non-KV-shared Gemma 4 accepts Quest/KVarN/MoBA/NSA/zoned and refuses eviction; varied-k_norm Qwen3 accepts zoned eviction; update-reading models without uniform k_norm accept fp16 eviction")
     func refusalsFollowHowTheModelReadsItsCache() throws {
         let gemmaShared = try TinyModel.make(.gemma4)
         let gemmaGlobal = try TinyModel.make(.gemma4KEqV)
-        let qwen = try TinyModel.make(.qwen3HeadDim32)
-        for mode in [KVPhaseMode.quest16, .kvarn, .moba, .nsa, .zonedK8V4, .zonedK8V4Evict50] {
+        let qwen = try ZonedKVCacheEngineTests.qwen3(hiddenSize: 128, variedKeyNorm: true)
+        let updateReader = SelfAttendingModel()
+        for mode in [KVPhaseMode.quest16, .kvarn, .moba, .nsa, .zonedK8V4] {
             #expect(try mode.refusal(gemmaShared) != nil, "\(mode) on KV-shared Gemma 4")
             #expect(try mode.refusal(gemmaGlobal) == nil, "\(mode) on non-KV-shared Gemma 4")
             #expect(try mode.refusal(qwen) == nil, "\(mode) on Qwen3")
         }
-        #expect(try KVPhaseMode.evict50.refusal(gemmaShared) == nil)
+        #expect(try KVPhaseMode.zonedK8V4Evict50.refusal(gemmaShared) != nil)
+        #expect(try KVPhaseMode.zonedK8V4Evict50.refusal(gemmaGlobal) != nil)
+        #expect(try KVPhaseMode.zonedK8V4Evict50.refusal(qwen) == nil)
+        #expect(try KVPhaseMode.evict50.refusal(gemmaShared) != nil)
         #expect(try KVPhaseMode.evict50.refusal(gemmaGlobal) != nil)
         #expect(try KVPhaseMode.evict50.refusal(qwen) != nil)
+        #expect(try KVPhaseMode.evict50.refusal(updateReader) == nil)
         for mode in [KVPhaseMode.fp16, .uniformQ4] {
             #expect(try mode.refusal(gemmaShared) == nil && mode.refusal(gemmaGlobal) == nil && mode.refusal(qwen) == nil)
         }

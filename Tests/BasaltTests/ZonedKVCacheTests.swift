@@ -289,13 +289,23 @@ struct ZonedKVCacheEngineTests {
         return Qwen3Model(try JSONDecoder().decode(Qwen3Configuration.self, from: Data(config.utf8)))
     }
 
-    static func qwen3(hiddenSize: Int) throws -> Qwen3Model {
+    static func qwen3(hiddenSize: Int, variedKeyNorm: Bool = false) throws -> Qwen3Model {
+        let headDim = hiddenSize / 4
         let config = """
             {"hidden_size": \(hiddenSize), "num_hidden_layers": 1, "intermediate_size": 64,
-             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": \(hiddenSize / 4), "rms_norm_eps": 1e-5,
+             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": \(headDim), "rms_norm_eps": 1e-5,
              "vocab_size": 256, "rope_theta": 10000.0, "tie_word_embeddings": false}
             """
-        return Qwen3Model(try JSONDecoder().decode(Qwen3Configuration.self, from: Data(config.utf8)))
+        let model = Qwen3Model(try JSONDecoder().decode(Qwen3Configuration.self, from: Data(config.utf8)))
+        if variedKeyNorm {
+            let weights = (0 ..< headDim).map { Float(0.7 + 0.6 * Double($0) / Double(max(1, headDim - 1))) }
+            let kNormUpdates = model.parameters().flattened().compactMap { key, _ -> (String, MLXArray)? in
+                key.hasSuffix("k_norm.weight") ? (key, MLXArray(weights)) : nil
+            }
+            model.update(parameters: ModuleParameters.unflattened(Dictionary(uniqueKeysWithValues: kNormUpdates)))
+            eval(model)
+        }
+        return model
     }
 
     static func text(_ stream: AsyncStream<Generation>) async -> String {
@@ -331,16 +341,27 @@ struct ZonedKVCacheEngineTests {
         }
     }
 
-    @Test("At load the engine reports eviction only when the model's default prefill chunks fit the recent window; without --kv-evict it never does",
+    @Test("At load the engine reports eviction only when key norms vary and default prefill chunks fit the recent window; without --kv-evict it never does",
           arguments: [(KVZones.standard.evicting(0.5), true), (KVZones(sinkTokens: 4, windowTokens: 16, migrationStep: 8, evictedMiddleFraction: 0.5), false), (KVZones.standard, false)])
     func loadReportsWhetherEvictionApplies(zones: KVZones, applies: Bool) async throws {
         let engine = MLXInferenceEngine(EngineConfiguration(kvPrecision: .k8v4, kvZones: zones))
         await engine.attach(ModelContainer(context: ModelContext(
-            configuration: ModelConfiguration(id: "tiny-qwen3-evict"), model: try Self.qwen3(hiddenSize: 128),
+            configuration: ModelConfiguration(id: "tiny-qwen3-evict"), model: try Self.qwen3(hiddenSize: 128, variedKeyNorm: true),
             processor: ByteInputProcessor(), tokenizer: ByteTokenizer())))
         await engine.probeKVZones()
         #expect(await engine.supportsKVZones)
         #expect(await engine.supportsKVEviction == applies)
+    }
+
+    @Test("Uniform full-attention k_norm scales refuse --kv-evict at load while keeping --kv-zones intact (#1013)")
+    func uniformKeyNormRefusesEvictionAtLoad() async throws {
+        let engine = MLXInferenceEngine(EngineConfiguration(kvPrecision: .k8v4, kvZones: KVZones.standard.evicting(0.5)))
+        await engine.attach(ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "tiny-qwen3-uniform-knorm"), model: try Self.qwen3(hiddenSize: 128),
+            processor: ByteInputProcessor(), tokenizer: ByteTokenizer())))
+        await engine.probeKVZones()
+        #expect(await engine.supportsKVZones)
+        #expect(await !engine.supportsKVEviction)
     }
 
     @Test("A quantized launch with zones generates on the zoned cache: the text of a direct zoned run, not the uniform-quantized one")

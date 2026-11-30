@@ -84,9 +84,9 @@ struct KVEvictGemmaRealModelTests {
         try await log.step("load") { try await engine.load(modelPath: path) }
         let container = try #require(await engine.container)
         let geometry = try #require(KVCacheGeometry.load(modelDirectory: URL(fileURLWithPath: path)))
-        let wired = await (zones: engine.supportsKVZones, fp16Eviction: engine.evictsKVInFullPrecision)
-        log.record("probe", "zonesApply=\(wired.zones) evictsInFP16=\(wired.fp16Eviction) length=\(Self.length) corpusBytes=\(corpus.utf8.count)")
-        #expect(wired.fp16Eviction && !wired.zones, "the engine must pick the fp16 evicting cache for Gemma 4")
+        let wired = await (zones: engine.supportsKVZones, evict: engine.supportsKVEviction, fp16Eviction: engine.evictsKVInFullPrecision)
+        log.record("probe", "zonesApply=\(wired.zones) evictApplies=\(wired.evict) evictsInFP16=\(wired.fp16Eviction) length=\(Self.length) corpusBytes=\(corpus.utf8.count)")
+        #expect(!wired.evict && !wired.fp16Eviction, "uniform k_norm on Gemma 4 refuses --kv-evict at load (#1013)")
         let runs = try await kvBytesAndGreedy(container: container, corpus: corpus, geometry: geometry, log: log)
         #expect(runs[0.5].map { $0.bytes < runs[0]?.bytes ?? 0 } == true)
         try await passkeys(container: container, corpus: corpus, log: log)
