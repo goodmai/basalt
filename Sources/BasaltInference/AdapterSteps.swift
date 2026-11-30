@@ -82,30 +82,50 @@ struct AdapterSteps: Sendable {
     }
 
     func withLoRA<R>(_ state: inout AdapterState, context: ModelContext, _ body: (ModelContext, TrainingOptimizer, LoRAConfiguration) throws -> R) throws -> R {
-        let configuration = try MLXInferenceEngine.attachLoRA(to: context.model, layers: layers, rank: rank)
-        defer { MLXInferenceEngine.detachLoRA(from: context.model) }
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
+        let configuration = try MLXInferenceEngine.attachLoRA(to: context.model, layers: layers, rank: rank, keys: keys)
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            MLXInferenceEngine.detachLoRA(from: context.model)
+        }
+        if state.optimizer.usesQKClip {
+            qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: what)
+        }
         if state.weights.isEmpty {
-            state.weights = context.model.trainableParameters().flattened()
+            let flat = context.model.trainableParameters().flattened()
+            state.weights = state.optimizer.usesQKClip ? QKClipController.cloneParameters(flat) : flat
         } else {
             context.model.update(parameters: .unflattened(state.weights))
         }
         let result = try body(context, state.optimizer, configuration)
-        state.weights = context.model.trainableParameters().flattened()
-        eval(state.weights.map(\.1))
+        let updated = context.model.trainableParameters().flattened()
+        state.weights = state.optimizer.usesQKClip ? QKClipController.cloneParameters(updated) : updated
+        if !state.optimizer.usesQKClip { eval(state.weights.map(\.1)) }
         return result
     }
 
     func withAdapter<R>(_ state: inout AdapterState, context: ModelContext, _ body: (ModelContext, TrainingOptimizer, ConfiguredAdapter) throws -> R) throws -> R {
-        let configuration = try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: layers, method: method)
-        defer { _ = PHMAdapterApplicator.revert(in: context.model) }
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
+        let configuration = try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: layers, method: method, keys: keys)
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            _ = PHMAdapterApplicator.revert(in: context.model)
+        }
+        if state.optimizer.usesQKClip {
+            qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: what)
+        }
         if state.weights.isEmpty {
-            state.weights = context.model.trainableParameters().flattened()
+            let flat = context.model.trainableParameters().flattened()
+            state.weights = state.optimizer.usesQKClip ? QKClipController.cloneParameters(flat) : flat
         } else {
             context.model.update(parameters: .unflattened(state.weights))
         }
         let result = try body(context, state.optimizer, configuration)
-        state.weights = context.model.trainableParameters().flattened()
-        eval(state.weights.map(\.1))
+        let updated = context.model.trainableParameters().flattened()
+        state.weights = state.optimizer.usesQKClip ? QKClipController.cloneParameters(updated) : updated
+        if !state.optimizer.usesQKClip { eval(state.weights.map(\.1)) }
         return result
     }
 

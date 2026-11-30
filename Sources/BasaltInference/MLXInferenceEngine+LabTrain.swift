@@ -21,6 +21,9 @@ extension MLXInferenceEngine {
     public func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport {
         guard let container else { throw .modelNotLoaded }
         try Self.validate(request)
+        if request.effectiveOptimizerOptions.kind == .muonclip {
+            try await Self.labRun(container, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
+        }
         if let adpo = request.adpo { return try await trainADPO(request, adpo: adpo, container: container) }
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
@@ -139,8 +142,15 @@ extension MLXInferenceEngine {
         _ pairs: [TrainingTask], heldOut: [TrainingTask], request: TrainRequest, directory: URL, context: ModelContext
     ) throws -> TrainingRun {
         let method = configuredMethod(explicit: request.method, fallbackRank: request.rank)
-        let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method)
-        defer { _ = PHMAdapterApplicator.revert(in: context.model) }
+        let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
+        let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method, keys: keys)
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            _ = PHMAdapterApplicator.revert(in: context.model)
+        }
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "train") }
         let texts = try pairs.map { try trainingText($0, context) }
         let parameters = LoRATrain.Parameters(
             batchSize: min(4, texts.count), iterations: request.iterations, stepsPerReport: 1, stepsPerEval: Int.max, validationBatches: 1)
@@ -412,8 +422,15 @@ extension MLXInferenceEngine {
             throw BasaltError.invalidRequestStructure(details: "train: no valid tokenized preference pairs after vocabulary filtering")
         }
         let method = configuredMethod(explicit: request.method, fallbackRank: request.rank)
-        let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method)
-        defer { _ = PHMAdapterApplicator.revert(in: context.model) }
+        let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
+        let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method, keys: keys)
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            _ = PHMAdapterApplicator.revert(in: context.model)
+        }
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "train") }
         var options = ADPOOptimizeOptions(
             iterations: request.iterations,
             learningRate: request.learningRate,

@@ -83,14 +83,22 @@ public enum GRPOTrainer {
     ) throws -> GRPOReport {
         let score = scorer ?? Self.defaultScore
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "grpo")
+        let usesQKClip = config.effectiveOptimizerOptions.kind == .muonclip
+        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "grpo") }
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
         let accuracyBefore = try evaluateHeldOut(heldOut, context: context, score: score)
         let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
         let configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
-            try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: config.layers, method: method)
+            try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: config.layers, method: method, keys: keys)
         }
-        defer { _ = PHMAdapterApplicator.revert(in: context.model) }
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            _ = PHMAdapterApplicator.revert(in: context.model)
+        }
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "grpo") }
         let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
         let outcome = try runRounds(practice: practice, config: config, optimizer: optimizer, context: context, score: score)
         let accuracyAfter = try evaluateHeldOut(heldOut, context: context, score: score)

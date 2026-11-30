@@ -42,6 +42,9 @@ extension MLXInferenceEngine {
         try Self.validateCorpusRequest(request)
         let resolvedMethod = Self.configuredMethod(explicit: request.method, fallbackRank: request.rank)
         let steps = try adapterSteps(layers: request.layers, method: resolvedMethod, lease: lease, what: "corpus training")
+        if request.effectiveOptimizerOptions.kind == .muonclip {
+            try await steps.read { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
+        }
         let fetched = try await HFDatasetStreamer.load(request.corpus, transport: transport, home: home, environment: environment)
         let parsedRows = try NemotronRowMapper.parseJSONLines(fetched.jsonl)
         let split = try NemotronRowMapper.prepare(rows: parsedRows, spec: request.corpus, heldOutFraction: request.heldOutFraction)
@@ -81,6 +84,7 @@ extension MLXInferenceEngine {
         (provenance.trainRows, provenance.heldOutRows, provenance.rowDigest) = (split.train.count, split.heldOut.count, digest)
         (provenance.iterations, provenance.nllBefore, provenance.nllAfter) = (request.iterations, run.nllBefore, run.nllAfter)
         provenance.stabilitySummary = run.stabilitySummary
+        provenance.qkClipCurve = run.qkClipCurve
         if request.applyOverlay {
             let verdict = try await applyDistilled(directory, gate: request.gate, steps: steps)
             report.verdict = verdict
@@ -129,14 +133,18 @@ enum CorpusAdapterRunner {
         for row in rows.heldOut { before += try await steps.read { context in MLXInferenceEngine.nll([row], context.model) } }
         let monitor = TrainingStabilityMonitor(sampleEvery: request.stabilityTelemetryEvery ?? 0)
         var stability = TrainingStabilityAccumulator()
+        var qkClipCurve: [QKClipStepRecord] = []
         while progress.step < request.iterations {
-            let (next, stepTelemetry) = try await steps.section(&state) { [progress, rows] context, state in
+            let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, rows] context, state in
                 let stepOut = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
                     try MLXInferenceEngine.distillStepMonitored(rows.train, index: progress.step, batchSize: request.batchSize, optimizer: optimizer, model: context.model, monitor: monitor)
                 }
-                return (progress.advanced(by: stepOut.loss), stepOut.telemetry)
+                return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
             }
             if let stepTelemetry { stability.record(stepTelemetry) }
+            if let qkClip {
+                qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads))
+            }
             try await steps.confirm()
             guard next.losses.last?.isFinite != false else {
                 AdapterCheckpoint.discard(in: directory)
@@ -155,7 +163,7 @@ enum CorpusAdapterRunner {
         AdapterCheckpoint.discard(in: directory)
         let denom = Float(max(1, rows.heldOut.count))
         let summary = monitor.isEnabled ? stability.finalize() : nil
-        return (DistillRun(losses: MLXInferenceEngine.reported(progress.losses), nllBefore: before / denom, nllAfter: after / denom, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary), digest)
+        return (DistillRun(losses: MLXInferenceEngine.reported(progress.losses), nllBefore: before / denom, nllAfter: after / denom, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary, qkClipCurve: qkClipCurve.isEmpty ? nil : qkClipCurve), digest)
     }
 
     private static func startState(

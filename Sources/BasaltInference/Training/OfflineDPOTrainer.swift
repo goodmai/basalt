@@ -59,8 +59,15 @@ public enum OfflineDPOTrainer {
         guard !tokenized.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "dpo: no valid tokenized preference pairs within maxSeqLen \(config.maxSeqLen)")
         }
-        defer { _ = PHMAdapterApplicator.revert(in: context.model) }
+        let usesQKClip = config.effectiveOptimizerOptions.kind == .muonclip
+        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "dpo") }
+        var qkRestore: QKClipTrainableRestore?
+        defer {
+            qkRestore?.restore()
+            _ = PHMAdapterApplicator.revert(in: context.model)
+        }
         let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "dpo") }
         let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)))
         let entropyBefore = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
         let before = evaluate(model: context.model, cached: cached, config: config)
@@ -133,8 +140,9 @@ extension OfflineDPOTrainer {
         }
         let cached = try cacheReference(tokenized, referenceFree: config.referenceFree, model: model)
         let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
+        let keys = QKClipController.targetKeysIfNeeded(for: model, usesQKClip: config.effectiveOptimizerOptions.kind == .muonclip)
         let configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
-            try MLXInferenceEngine.attachConfiguredAdapter(to: model, layers: config.layers, method: method)
+            try MLXInferenceEngine.attachConfiguredAdapter(to: model, layers: config.layers, method: method, keys: keys)
         }
         return (configuration, cached)
     }

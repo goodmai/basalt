@@ -11,7 +11,7 @@ extension MLXInferenceEngine {
     public func gate(_ request: GateRequest) async throws(BasaltError) -> GateReport {
         guard let container else { throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first") }
         try Self.validate(request)
-        let live = modelFacts.deltas.filter { !$0.value.slice.isEmpty || $0.value.pack != nil }
+        let live = modelFacts.deltas.filter { !$0.value.slice.isEmpty || $0.value.pack != nil || !$0.value.baseTensors.isEmpty }
         let family = (modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription)).flatMap(ModelCache.config(at:))?["model_type"] as? String
         return try await Self.labRun(container, "the quality gate") { context in try Self.gate(request, context: context, live: live, family: family) }
     }
@@ -24,9 +24,9 @@ extension MLXInferenceEngine {
         let epoch = modelEpoch
         let rankOne = rankOneRecord(for: source, gate: request)
         record(.learned(epoch) { $0.deltas[key] = AppliedDelta() })
-        let modules: [String]
+        let attached: (modules: [String], baseTensors: [SavedBaseTensor])
         do throws(BasaltError) {
-            modules = try await Self.labRun(container, "the adapter") { context in try Self.attach(source, to: context.model) }
+            attached = try await Self.labRun(container, "the adapter") { context in try Self.attachAdapterDelta(source, to: context.model) }
         } catch {
             record(.learned(epoch) { $0.deltas[key] = nil })
             throw error
@@ -35,7 +35,7 @@ extension MLXInferenceEngine {
             throw .inferenceHardwareFailure(reason: "the model was replaced while the adapter was applied; nothing is applied")
         }
         let info = register(nil, description: key, lifetime: request == nil ? OverlayRegistry.defaultLifetime : nil)
-        weightsChanged { $0.deltas[key] = AppliedDelta(info: info, modules: modules, rankOne: rankOne) }
+        weightsChanged { $0.deltas[key] = AppliedDelta(info: info, modules: attached.modules, baseTensors: attached.baseTensors, rankOne: rankOne) }
         scheduleUndo(of: info)
         guard let request else { return AdapterVerdict(overlay: info, report: nil) }
         return try await verdict(on: info, key: key, request)
@@ -188,6 +188,11 @@ extension MLXInferenceEngine {
             try pack.restore(in: model)
             return AppliedDelta(pack: PackedLayer(path: pack.path, layer: current))
         }
+        if !applied.baseTensors.isEmpty {
+            let current = snapshotBaseTensors(keys: applied.baseTensors.map(\.name), in: model)
+            try restoreBaseTensors(applied.baseTensors, in: model)
+            return AppliedDelta(baseTensors: current)
+        }
         let tensor = try writableTensor(name, in: model)
         let indices: [any MLXArrayIndex] = applied.slice
         var current = applied
@@ -198,6 +203,31 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
+    static func attachAdapterDelta(_ source: AdapterSource, to model: any LanguageModel) throws(BasaltError) -> (modules: [String], baseTensors: [SavedBaseTensor]) {
+        switch source {
+        case .rankOne(let module, let input, let output, let scale):
+            return (try attachRankOne(module, input: input, output: output, scale: scale, to: model), [])
+        case .directory(let path):
+            let url = URL(fileURLWithPath: path)
+            let saved = snapshotDirectoryBaseTensors(url, in: model)
+            do {
+                let modules = try attachDirectory(url, to: model)
+                return (modules, saved)
+            } catch {
+                try? restoreBaseTensors(saved, in: model)
+                throw error
+            }
+        }
+    }
+
+    static func snapshotDirectoryBaseTensors(_ directory: URL, in model: Module) -> [SavedBaseTensor] {
+        let weightsURL = directory.appending(component: "adapters.safetensors")
+        guard FileManager.default.fileExists(atPath: weightsURL.path),
+              let arrays = try? MLX.loadArrays(url: weightsURL) else { return [] }
+        let allowed = QKClipController.allowedAdapterBaseKeys(in: model)
+        return snapshotBaseTensors(keys: arrays.keys.filter { allowed.contains($0) }.sorted(), in: model)
+    }
+
     static func attach(_ source: AdapterSource, to model: any LanguageModel) throws(BasaltError) -> [String] {
         switch source {
         case .directory(let path): try attachDirectory(URL(fileURLWithPath: path), to: model)
@@ -262,14 +292,27 @@ extension MLXInferenceEngine {
 
     static func checkShapes(_ adapter: LoRAContainer, in model: Module, _ refused: (String) -> BasaltError) throws(BasaltError) {
         let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        let params = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        let allowedBase = QKClipController.allowedAdapterBaseKeys(in: model)
         let rank = adapter.configuration.loraParameters.rank
         for (key, value) in adapter.parameters.flattened() {
-            guard let linear = modules[key.split(separator: ".").dropLast().joined(separator: ".")] as? Linear else {
-                throw refused("\(key) belongs to no linear layer of this model")
+            let ownerPath = key.split(separator: ".").dropLast().joined(separator: ".")
+            if key.hasSuffix(".lora_a") || key.hasSuffix(".lora_b") || key.hasSuffix(".m") {
+                guard let linear = modules[ownerPath] as? Linear else {
+                    throw refused("\(key) belongs to no linear layer of this model")
+                }
+                let (outputs, inputs) = linear.shape
+                let expected = key.hasSuffix(".lora_a") ? [inputs, rank] : key.hasSuffix(".lora_b") ? [rank, outputs] : value.shape
+                guard value.shape == expected else { throw refused("\(key) has shape \(value.shape), the layer needs \(expected)") }
+            } else {
+                guard allowedBase.contains(key), let existing = params[key], let owner = modules[ownerPath], !(owner is Quantized),
+                      writableDeltaTypes.contains(existing.dtype) else {
+                    throw refused("\(key) belongs to no linear layer of this model")
+                }
+                guard value.shape == existing.shape else {
+                    throw refused("\(key) has shape \(value.shape), the layer needs \(existing.shape)")
+                }
             }
-            let (outputs, inputs) = linear.shape
-            let expected = key.hasSuffix(".lora_a") ? [inputs, rank] : key.hasSuffix(".lora_b") ? [rank, outputs] : value.shape
-            guard value.shape == expected else { throw refused("\(key) has shape \(value.shape), the layer needs \(expected)") }
         }
     }
 

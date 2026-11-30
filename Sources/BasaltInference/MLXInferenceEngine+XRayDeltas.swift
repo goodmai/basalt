@@ -4,11 +4,18 @@ import MLXNN
 import MLXLMCommon
 import BasaltCore
 
+struct SavedBaseTensor: Sendable {
+    let name: String
+    let shape: [Int]
+    let values: [Float]
+}
+
 struct AppliedDelta: Sendable {
     var info: OverlayInfo?
     var slice: [Range<Int>] = []
     var original: [Float] = []
     var modules: [String] = []
+    var baseTensors: [SavedBaseTensor] = []
     var pack: PackedLayer?
     var rankOne: ExportableRankOne?
 }
@@ -96,7 +103,9 @@ extension MLXInferenceEngine {
             }
         }
     }
+}
 
+extension MLXInferenceEngine {
     static func describe(_ delta: WeightDelta) -> String {
         let slice = delta.slice.map { "[" + $0.map { "\($0.lowerBound)..<\($0.upperBound)" }.joined(separator: ", ") + "]" } ?? ""
         return "weights_delta \(delta.tensor)\(slice) += \(delta.values?.count ?? 0) values × \(delta.scale)"
@@ -117,12 +126,43 @@ extension MLXInferenceEngine {
     }
 
     static func restore(_ applied: AppliedDelta, of name: String, in model: Module) throws(BasaltError) {
-        guard applied.modules.isEmpty else { return try detach(applied.modules, from: model) }
+        if !applied.modules.isEmpty || !applied.baseTensors.isEmpty {
+            if !applied.modules.isEmpty { try detach(applied.modules, from: model) }
+            if !applied.baseTensors.isEmpty { try restoreBaseTensors(applied.baseTensors, in: model) }
+            return
+        }
         if let pack = applied.pack { return try pack.restore(in: model) }
         let tensor = try writableTensor(name, in: model)
         let indices: [any MLXArrayIndex] = applied.slice
         tensor[indices] = MLXArray(applied.original, applied.slice.map(\.count)).asType(tensor.dtype)
         eval(tensor)
+        model.invalidateCompiledTraces()
+    }
+
+    static func snapshotBaseTensors(keys: some Sequence<String>, in model: Module) -> [SavedBaseTensor] {
+        let params = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        var saved: [SavedBaseTensor] = []
+        for key in keys {
+            guard let array = params[key], writableDeltaTypes.contains(array.dtype) else { continue }
+            let flat = array.asType(.float32)
+            eval(flat)
+            saved.append(SavedBaseTensor(name: key, shape: array.shape, values: flat.asArray(Float.self)))
+        }
+        return saved
+    }
+
+    static func restoreBaseTensors(_ saved: [SavedBaseTensor], in model: Module) throws(BasaltError) {
+        guard !saved.isEmpty else { return }
+        let params = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        var updates: [(String, MLXArray)] = []
+        updates.reserveCapacity(saved.count)
+        for entry in saved {
+            guard let existing = params[entry.name], existing.shape == entry.shape else { continue }
+            updates.append((entry.name, MLXArray(entry.values, entry.shape).asType(existing.dtype)))
+        }
+        guard !updates.isEmpty else { return }
+        eval(updates.map(\.1))
+        model.update(parameters: ModuleParameters.unflattened(updates))
         model.invalidateCompiledTraces()
     }
 
