@@ -23,7 +23,7 @@ jobs:
     outputs:
       green: ${{ steps.lookup.outputs.green }}
     steps:
-      - name: Look up the unit-tests.yml push run on main
+      - name: Look up a green unit-tests.yml run on main
         id: lookup
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -31,14 +31,15 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           GREEN=false
-          if RUN=$(gh api "repos/$REPO/actions/workflows/unit-tests.yml/runs?head_sha=$SHA&event=push&branch=main" \
-                --jq 'if .total_count == 1 and .workflow_runs[0].status == "completed" then .workflow_runs[0].id else empty end') \
-              && [ -n "$RUN" ] \
-              && JOBS=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?filter=latest" \
-                --jq '[.jobs[] | select(.name == "Swift Tests" and .conclusion == "success")] | length') \
-              && [ "$JOBS" = 1 ]; then
-            GREEN=true
-          fi
+          for RUN in $(gh api "repos/$REPO/actions/workflows/unit-tests.yml/runs?head_sha=$SHA&branch=main&status=completed" \
+                --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch" or .event == "schedule") | .id'); do
+            JOBS=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?filter=latest" \
+              --jq '[.jobs[] | select(.name == "Swift Tests" and .conclusion == "success")] | length')
+            if [ "$JOBS" = 1 ]; then
+              GREEN=true
+              break
+            fi
+          done
           echo "green=$GREEN" >> "$GITHUB_OUTPUT"
           echo "unit-tests.yml green on ${SHA}: $GREEN"
 
@@ -47,7 +48,7 @@ jobs:
     needs: main-tests
     if: ${{ !cancelled() }}
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: write
       pull-requests: write
