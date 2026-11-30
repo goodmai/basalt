@@ -5,7 +5,7 @@ import BasaltCore
 
 public struct ReasoningLoopDetector: Sendable, Equatable {
     public static let defaultMinReasoningTokens = 64
-    public static let defaultWindowSize = 128
+    public static let defaultWindowSize = 512
     public static let defaultNGramSize = 4
 
     public let threshold: Double

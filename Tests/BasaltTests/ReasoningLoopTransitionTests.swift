@@ -149,6 +149,13 @@ struct ReasoningLoopDetectorTests {
         }
         #expect(!detector.shouldTransition)
     }
+
+    @Test("Default window catches a 200-token reasoning cycle that a 128-token window misses (#993)")
+    func defaultWindowCatchesLongReasoningCycle() {
+        var detector = ReasoningLoopDetector(threshold: 0.25)
+        for index in 0 ..< 420 { detector.record(index % 200) }
+        #expect(ReasoningLoopDetector.defaultWindowSize == 512 && detector.shouldTransition)
+    }
 }
 
 @Suite("ReasoningLoopTransitionProcessor unit behavior (#923)", .serialized)
