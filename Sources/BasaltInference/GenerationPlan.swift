@@ -39,6 +39,7 @@ struct GenerationPlan: Equatable, Sendable {
         var polarRotated: Int?
         var kEqVRow: KEqVRowLayout?
         var ringShards: Int?
+        var ringDistributed = false
     }
 
     struct Facts: Sendable {
@@ -74,7 +75,7 @@ struct GenerationPlan: Equatable, Sendable {
     static func cacheNamespace(
         _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool
     ) -> String? {
-        guard sameEpoch, cacheEnabled, settings.capabilities.allows(.promptCacheReuse),
+        guard sameEpoch, cacheEnabled, !settings.ringDistributed, settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
         let budget = request.imageTokenBudget.map { "@\($0)" } ?? ""
         let key: String? = switch media {

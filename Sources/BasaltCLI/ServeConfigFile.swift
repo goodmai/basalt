@@ -192,6 +192,7 @@ extension ServeConfigFile {
         "serve.experimental_kv_unrotated_key": .flag(on: "--experimental-kv-unrotated-key", off: nil),
         "serve.experimental_paged_kv": .flag(on: "--experimental-paged-kv", off: nil),
         "serve.experimental_ring_attention": .int("--experimental-ring-attention"),
+        "serve.experimental_ring_hostfile": .text("--experimental-ring-hostfile"),
         "serve.speculative.experimental_mtp_draft_head": .flag(on: "--experimental-mtp-draft-head", off: nil),
         "serve.experimental_adaptive_thinking_budget": .flag(on: "--experimental-adaptive-thinking-budget", off: nil),
         "serve.image_fallback": .text("--image-fallback"),

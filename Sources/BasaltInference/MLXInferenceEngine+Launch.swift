@@ -34,7 +34,7 @@ extension MLXInferenceEngine {
             if Task.isCancelled { throw .cancelled }
             throw .inferenceHardwareFailure(reason: "Stream finished without metadata")
         }
-        guard finalResponse.finishReason != .error else { throw .nonFiniteLogits }
+        guard finalResponse.finishReason != .error else { throw await generationFailureError() }
 
         let fullReasoning = reasoningChunks.joined()
         return GenerationResponse(
@@ -77,6 +77,7 @@ extension MLXInferenceEngine {
         var onyxReasoning: OnyxReasoningBox?
         var stateLayers: [any KVCache]?
         var reasoningConfig: ReasoningConfig?
+        var ringFailure: RingFailureAlarm? = nil
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {

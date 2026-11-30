@@ -37,6 +37,11 @@ enum LeJEPABackbone {
         return []
     }
 
+    static func transformerBlocks(of model: Module) -> [Module] {
+        let direct = layers(of: model)
+        return !direct.isEmpty ? direct : (childModule(of: model, key: "language_model").map(layers(of:)) ?? [])
+    }
+
     static func headlessBackbone(of model: Module) -> Module {
         childModule(of: model, key: "model") ?? model
     }
