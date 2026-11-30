@@ -62,25 +62,76 @@ extension MLXInferenceEngine {
         return reasoningProtocol(for: profile)?.promptStrategy == ReasoningPromptStrategy.none
     }
 
+    static func keepsThinkingCeiling(
+        endsWithThinking: Bool,
+        policy: ReasoningPolicy,
+        reasoning: ReasoningConfig?,
+        suppressedFromStart: Bool
+    ) -> Bool {
+        if endsWithThinking { return true }
+        if suppressedFromStart { return false }
+        guard let reasoning else { return false }
+        let disabled = policy == .disabled || policy == .effort("none")
+        switch reasoning.promptStrategy {
+        case .alwaysOn, .none: return true
+        case .templateFlag(_, let defaultOn): return policy == .modelDefault ? defaultOn : !disabled
+        }
+    }
+
+    static func effectiveParameters(
+        _ params: GenerateParameters,
+        request: GenerationRequest,
+        endsWithThinking: Bool,
+        policy: ReasoningPolicy,
+        reasoning: ReasoningConfig?,
+        suppressedFromStart: Bool
+    ) -> GenerateParameters {
+        guard let answerLimit = request.answerTokenLimit,
+              !keepsThinkingCeiling(
+                  endsWithThinking: endsWithThinking,
+                  policy: policy,
+                  reasoning: reasoning,
+                  suppressedFromStart: suppressedFromStart)
+        else { return params }
+        var narrowed = params
+        narrowed.maxTokens = answerLimit
+        return narrowed
+    }
+
     func budgeted(
         _ components: GenerationComponents, _ request: GenerationRequest, _ policy: ReasoningPolicy,
-        params: GenerateParameters, container: ModelContainer
-    ) async throws -> (components: GenerationComponents, closesThinking: Bool) {
+        endsWithThinking: Bool, params: GenerateParameters, container: ModelContainer
+    ) async throws -> (components: GenerationComponents, closesThinking: Bool, params: GenerateParameters) {
         let profile = profile
         if Self.suppressesUnpromptedThinking(policy: policy, profile: profile) {
-            return await container.perform { context -> (GenerationComponents, Bool) in
-                guard let reasoning = context.configuration.reasoningConfig ?? Self.reasoningProtocol(for: profile) else {
-                    return (components, false)
+            return await container.perform { context -> (GenerationComponents, Bool, GenerateParameters) in
+                let reasoning = context.configuration.reasoningConfig ?? Self.reasoningProtocol(for: profile)
+                guard let reasoning else {
+                    return (components, false, Self.effectiveParameters(
+                        params, request: request, endsWithThinking: endsWithThinking,
+                        policy: policy, reasoning: nil, suppressedFromStart: false))
                 }
                 let result = components.withThinkingClosedForTheTurn(reasoning, tokenizer: context.tokenizer, initiallyClosed: true)
-                return (result.components, result.attached)
+                let adjusted = Self.effectiveParameters(
+                    params, request: request, endsWithThinking: endsWithThinking,
+                    policy: policy, reasoning: reasoning, suppressedFromStart: result.attached)
+                return (result.components, result.attached, adjusted)
             }
         }
         let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
-        guard policy != .disabled, request.effectiveThinkingBudget != nil || threshold != nil else { return (components, false) }
         return try await container.perform { context in
-            try Self.applyingReasoningControls(
-                request, loopThreshold: threshold, to: components, parameters: params, context: context, profile: profile)
+            let reasoning = context.configuration.reasoningConfig ?? Self.reasoningProtocol(for: profile)
+            let adjusted = Self.effectiveParameters(
+                params, request: request, endsWithThinking: endsWithThinking,
+                policy: policy, reasoning: reasoning, suppressedFromStart: false)
+            let keepsCeiling = Self.keepsThinkingCeiling(
+                endsWithThinking: endsWithThinking, policy: policy, reasoning: reasoning, suppressedFromStart: false)
+            guard policy != .disabled, keepsCeiling || request.answerTokenLimit == nil,
+                  request.effectiveThinkingBudget != nil || threshold != nil
+            else { return (components, false, adjusted) }
+            let (controlled, closes) = try Self.applyingReasoningControls(
+                request, loopThreshold: threshold, to: components, parameters: adjusted, context: context, profile: profile)
+            return (controlled, closes, adjusted)
         }
     }
 }

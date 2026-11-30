@@ -36,11 +36,15 @@ struct LongPromptMemoryRealModelTests {
             let before = (Self.megabytes(Memory.activeMemory), Self.megabytes(Memory.cacheMemory))
             Memory.peakMemory = 0
             let response = try await log.step("\(variant) round \(round + 1)") {
-                try await engine.generate(request: GenerationRequest(prompt: Self.prompt(key: key, depth: depth), maxTokens: 32, temperature: 0).withCacheKey("shared"))
+                let request = GenerationRequest(prompt: Self.prompt(key: key, depth: depth), maxTokens: 32, temperature: 0)
+                    .with { $0.enableThinking = false }
+                    .reservingThinking()
+                    .withCacheKey("shared")
+                return try await engine.generate(request: request)
             }
             let ok = response.generatedText.contains(String(key))
             found += ok ? 1 : 0
-            log.record("result", "\(variant) round=\(round + 1) prompt_tokens=\(response.promptTokens) cached=\(response.cachedPromptTokens) ok=\(ok) before_active_mb=\(before.0) before_cache_mb=\(before.1) after_active_mb=\(Self.megabytes(Memory.activeMemory)) after_cache_mb=\(Self.megabytes(Memory.cacheMemory)) peak_mb=\(Self.megabytes(Memory.peakMemory))")
+            log.record("result", "\(variant) round=\(round + 1) prompt_tokens=\(response.promptTokens) cached=\(response.cachedPromptTokens) reasoning_tokens=\(response.reasoningTokens ?? 0) ok=\(ok) text=\(response.generatedText.debugDescription) before_active_mb=\(before.0) before_cache_mb=\(before.1) after_active_mb=\(Self.megabytes(Memory.activeMemory)) after_cache_mb=\(Self.megabytes(Memory.cacheMemory)) peak_mb=\(Self.megabytes(Memory.peakMemory))")
         }
         #expect(found == 3)
     }

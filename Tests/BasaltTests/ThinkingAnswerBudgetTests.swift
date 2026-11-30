@@ -155,8 +155,34 @@ struct ThinkingAnswerBudgetTests {
 
         var reducer = ThinkingTelemetryReducer(windowCapacity: 4)
         for record in [cut, answered].compactMap({ $0 }) { reducer.record(record) }
-        #expect(reducer.snapshot().sampleCount == 2)
-        #expect(Swift.abs(reducer.snapshot().budgetTruncationRate - 0.5) < 1e-12)
+        let reducerSnapshot = reducer.snapshot()
+        #expect(reducerSnapshot.sampleCount == 2)
+        #expect(Swift.abs(reducerSnapshot.budgetTruncationRate - 0.5) < 1e-12)
+    }
+
+    @Test("Effective maxTokens drops the thinking reservation when the loaded model will not think, preventing spurious context-overflow warnings at 128K (#672)")
+    func effectiveParametersNarrowsWhenThinkingIsOff() {
+        let off = GenerationRequest(prompt: "p", maxTokens: 64).with { $0.enableThinking = false }.reservingThinking()
+        let on = Self.reserved(answer: 64)
+        let inflated = GenerateParameters(maxTokens: on.maxTokens)
+        let cases: [(GenerationRequest, Bool, ReasoningPolicy, ReasoningConfig?, Bool, Int?)] = [
+            (off, false, .disabled, MLXInferenceEngine.reasoningProtocol(for: BailingHybridProfile()), false, 64),
+            (on, true, .modelDefault, MLXInferenceEngine.reasoningProtocol(for: BailingHybridProfile()), false, inflated.maxTokens),
+            (on, false, .modelDefault, MLXInferenceEngine.reasoningProtocol(for: GemmaProfile()), false, 64),
+            (on, false, .effort("high"), MLXInferenceEngine.reasoningProtocol(for: GemmaProfile()), false, inflated.maxTokens),
+            (off, false, .effort("none"), MLXInferenceEngine.reasoningProtocol(for: InklingProfile()), true, 64),
+            (off, false, .effort("none"), MLXInferenceEngine.reasoningProtocol(for: InklingProfile()), false, inflated.maxTokens),
+            (off, false, .disabled, MLXInferenceEngine.reasoningProtocol(for: MistralProfile()), false, inflated.maxTokens),
+            (on, false, .modelDefault, nil, false, 64),
+        ]
+        for (req, ends, policy, reasoning, suppressed, expected) in cases {
+            let effective = MLXInferenceEngine.effectiveParameters(
+                inflated, request: req, endsWithThinking: ends, policy: policy, reasoning: reasoning, suppressedFromStart: suppressed)
+            #expect(effective.maxTokens == expected)
+        }
+        let rope = ModelRoPEStatus(factor: nil, nativeContext: 131_072, effectiveContext: 131_072)
+        #expect(rope.contextOverflowWarning(promptTokens: 129_586, maxTokens: 64) == nil)
+        #expect(rope.contextOverflowWarning(promptTokens: 129_586, maxTokens: inflated.maxTokens ?? 0) != nil)
     }
 }
 
