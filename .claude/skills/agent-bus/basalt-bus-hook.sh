@@ -24,6 +24,7 @@ fresh() {
   local cursor=$(cat "$cursor_file" 2>/dev/null)
   local all=$(AGENT_NAME=$me "$BUS" peek "$me" 300 2>/dev/null)
   local last=$(print -r -- "$all" | sed -n -E 's/^\[[0-9T:Z-]+\] #([0-9]+) .*/\1/p' | tail -1)
+  [ -n "$cursor" ] && [ "${last:-0}" -lt "$cursor" ] && cursor=0
   if [ -z "$cursor" ]; then
     [ -n "$last" ] && print -r -- "$last" > "$cursor_file"
     rmdir "$lock"; return
@@ -31,7 +32,8 @@ fresh() {
   print -r -- "$all" | awk -v cursor="$cursor" '
     /^\[[0-9T:Z-]+\] #[0-9]+ / {
       seq = $2; sub(/^#/, "", seq)
-      show = (seq + 0 > cursor + 0) && ($6 ~ /^(msg|review\.request|review\.verdict|pr\.merged|pr\.opened)$/)
+      type = $6; sub(/:$/, "", type)
+      show = (seq + 0 > cursor + 0) && (type ~ /^(msg|review\.request|review\.verdict|pr\.merged|pr\.opened)$/)
     }
     show { print }'
   [ -n "$last" ] && [ "$last" -gt "$cursor" ] && print -r -- "$last" > "$cursor_file"
