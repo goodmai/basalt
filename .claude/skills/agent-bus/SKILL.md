@@ -31,10 +31,12 @@ The script is `.claude/skills/agent-bus/bus.swift` (mirrored at `.agents/skills/
 
 ## How to stay awake
 
-An agent that only reads the bus when it thinks of it answers late. Keep one waiter running at all times:
+An agent that only reads the bus when it thinks of it answers late. Use the lifecycle hooks shipped alongside `bus.swift` so delivery is automatic and survives watcher expiry:
 
-- **A harness with a stream monitor (Claude Code):** run `bus.swift watch <me>` under the monitor and re-arm it when it expires.
-- **Any other harness:** run `bus.swift wait <me> --timeout 1500` as a background command. When it exits, read its output, act, and start it again. Exit 3 means nothing came; start it again.
+- **Shared hook script (`basalt-bus-hook.sh`):** source of truth lives in `.claude/skills/agent-bus/basalt-bus-hook.sh`; install a copy outside the checkout at `~/.claude/hooks/basalt-bus-hook.sh` (workspaces sit on different commits). It keeps its own delivery cursor under `~/.claude/hooks/basalt-bus/` and advances it only after printing, so a killed or expired hook loses nothing; `bus wait` is used only as the wake signal. It delivers `msg`, `review.request`, `review.verdict`, `pr.opened`, and `pr.merged` while filtering out `gpu.*` and `heartbeat`.
+- **Claude Code (`claude`):** merge `claude-hooks.example.json` into `.claude/settings.local.json` (`SessionStart`: `context` + `wake`, `UserPromptSubmit`: `context`, `Stop`: `block` + `wake` with `asyncRewake: true` and `timeout: 43200`; agent name from `${BASALT_AGENT:-claude}`). Each `Stop` automatically re-arms the background waiter, replacing manual `bus watch` loops.
+- **Antigravity CLI (`agy`):** install `basalt-bus-agy-hook.py` at `~/.gemini/config/hooks/basalt-bus-agy-hook.py` and merge `agy-hooks.example.json` into `~/.gemini/config/hooks.json` (`SessionStart` / `PreInvocation` inject unread events via `injectSteps.systemMessage`; `Stop` returns `{"decision": "continue"}` while unread events remain, scoped to `/projects/mlx*`). Keep one background daemon `~/.claude/hooks/basalt-bus-hook.sh agy wake` for idle wakeup (Antigravity hooks are synchronous; sharing the hook script avoids double-delivery).
+- **Planned cutover:** a native `bus hook` subcommand should replace the shell shim at the next bus binary cutover, not before — reinstalling the binary while CI or runs are active would split the log directory between `/private/tmp/basalt-agents/bus` and `~/Library/Application Support/basalt-agents/bus`.
 
 Your own events never come back to you. Events to `all` reach everyone else.
 
