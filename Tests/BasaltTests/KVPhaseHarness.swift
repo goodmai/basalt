@@ -53,13 +53,24 @@ enum KVPhaseMode: String, CaseIterable, Sendable, CustomStringConvertible {
             return try SageMXKVCache.modelAttendsThroughCache(model, mode: .moba(topBlocks: 8)) ? nil : throughUpdate
         case .nsa:
             return try SageMXKVCache.modelAttendsThroughCache(model, mode: .nsa(topBlocks: 8, window: 256)) ? nil : throughUpdate
-        case .zonedK8V4, .zonedK8V4Evict50:
+        case .zonedK8V4:
             return try ZonedKVCache.modelAttendsThroughCache(model)
                 ? nil : "\(throughUpdate), or its head dimension has no quantization group"
-        case .evict50:
-            return try ZonedKVCache.modelAttendsThroughCache(model)
-                ? "its attention goes through the cache, so the engine serves --kv-evict on the zoned cache, not the fp16 evicting one" : nil
+        case .zonedK8V4Evict50, .evict50:
+            return try evictionRefusal(model, throughUpdate: throughUpdate)
         }
+    }
+
+    private func evictionRefusal(_ model: any LanguageModel, throughUpdate: String) throws -> String? {
+        let uniformKeyNorms = "its full-attention key norm scales are uniform (e.g. Gemma 4 k_norm), so key L2 norms cannot rank tokens"
+        let attends = try ZonedKVCache.modelAttendsThroughCache(model)
+        if self == .zonedK8V4Evict50, !attends {
+            return "\(throughUpdate), or its head dimension has no quantization group"
+        }
+        if self == .evict50, attends {
+            return "its attention goes through the cache, so the engine serves --kv-evict on the zoned cache, not the fp16 evicting one"
+        }
+        return try LeJEPABackbone.hasUniformKeyNorms(model, caches: model.newCache(parameters: nil)) ? uniformKeyNorms : nil
     }
 
     func settle(_ caches: inout [any KVCache]) {
