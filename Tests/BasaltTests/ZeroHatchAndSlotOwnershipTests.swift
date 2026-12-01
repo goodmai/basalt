@@ -96,7 +96,7 @@ struct ZeroHatchAndSlotOwnershipTests {
         try pipe.fileHandleForWriting.close()
         await server.run()
         let replies = captured.withLock { $0 }
-        #expect(replies.count == 2)
+        try #require(replies.count == 2)
         #expect(replies[0].contains("\"id\":1"))
         #expect(replies[1].contains("\"id\":2"))
     }
