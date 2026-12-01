@@ -2,22 +2,7 @@ extension Chess {
     public init(fen: String) throws(EnvError) {
         let fields = fen.split(separator: " ")
         guard fields.count >= 4 else { throw .malformed("FEN needs at least 4 fields: \(fen)") }
-        var squares = InlineArray<64, UInt8>(repeating: 0)
-        let ranks = fields[0].split(separator: "/")
-        guard ranks.count == 8 else { throw .malformed("FEN needs 8 ranks: \(fen)") }
-        for (row, rank) in ranks.enumerated() {
-            var file = 0
-            for character in rank {
-                if let skip = character.wholeNumberValue {
-                    file += skip
-                    continue
-                }
-                guard file < 8, let piece = Self.piece(for: character) else { throw .malformed("bad FEN rank: \(rank)") }
-                squares[(7 - row) * 8 + file] = piece
-                file += 1
-            }
-            guard file == 8 else { throw .malformed("bad FEN rank: \(rank)") }
-        }
+        let squares = try Self.board(placement: fields[0])
         var rights: UInt8 = 0
         for (index, letter) in "KQkq".enumerated() where fields[2].contains(letter) { rights |= 1 << UInt8(index) }
         var enPassant: Int8 = -1
@@ -35,6 +20,26 @@ extension Chess {
         position.recordPosition()
         position.outcome = position.evaluateOutcome()
         self = position
+    }
+
+    static func board(placement: Substring) throws(EnvError) -> InlineArray<64, UInt8> {
+        var squares = InlineArray<64, UInt8>(repeating: 0)
+        let ranks = placement.split(separator: "/")
+        guard ranks.count == 8 else { throw .malformed("FEN needs 8 ranks: \(placement)") }
+        for (row, rank) in ranks.enumerated() {
+            var file = 0
+            for character in rank {
+                if let skip = character.wholeNumberValue {
+                    file += skip
+                    continue
+                }
+                guard file < 8, let piece = Self.piece(for: character) else { throw .malformed("bad FEN rank: \(rank)") }
+                squares[(7 - row) * 8 + file] = piece
+                file += 1
+            }
+            guard file == 8 else { throw .malformed("bad FEN rank: \(rank)") }
+        }
+        return squares
     }
 
     static func piece(for character: Character) -> UInt8? {
