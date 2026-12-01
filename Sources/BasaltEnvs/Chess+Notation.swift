@@ -29,12 +29,11 @@ extension Chess {
         guard fields[1] == "w" || fields[1] == "b" else { throw .malformed("bad side to move: \(fields[1])") }
         var position = Chess(
             board: squares, castling: rights, enPassantSquare: enPassant, halfmoveClock: clock, whiteToMove: true)
-        if fields[1] == "b" {
-            position.flip()
-            position.historyCount = 0
-            position.recordPosition()
-            position.outcome = position.evaluateOutcome()
-        }
+        if fields[1] == "b" { position.flip() }
+        if position.enPassantSquare >= 0, !position.hasLegalEnPassant { position.enPassantSquare = -1 }
+        position.historyCount = 0
+        position.recordPosition()
+        position.outcome = position.evaluateOutcome()
         self = position
     }
 
@@ -85,12 +84,11 @@ public struct ChessPuzzle: Sendable {
         let fields = csvLine.split(separator: ",", omittingEmptySubsequences: false)
         guard fields.count >= 8 else { throw .malformed("puzzle line needs 8 fields") }
         let moves = fields[2].split(separator: " ")
-        guard let mate = fields[7].split(separator: " ").compactMap(Self.mateLength).first else {
+        guard fields[7].split(separator: " ").contains(where: { $0.hasPrefix("mateIn") }) else {
             throw .malformed("puzzle \(fields[0]) has no mateIn theme")
         }
-        let longest = Self.themes.upperBound - 1
-        guard moves.count % 2 == 0, mate == longest ? moves.count >= 2 * mate : moves.count == 2 * mate else {
-            throw .malformed("puzzle \(fields[0]) has \(moves.count) moves for mate in \(mate)")
+        guard moves.count >= 2, moves.count % 2 == 0 else {
+            throw .malformed("puzzle \(fields[0]) has \(moves.count) moves; a mate line is one reply and an odd solution")
         }
         var position = try Chess(fen: String(fields[1]))
         _ = try position.step(try position.action(uci: moves[0]))
@@ -102,17 +100,10 @@ public struct ChessPuzzle: Sendable {
             actions.append(action)
             last = try position.step(action).outcome
         }
-        guard last == .won else { throw .malformed("puzzle \(fields[0]) does not end in checkmate") }
+        guard last == .sideToMoveLost else { throw .malformed("puzzle \(fields[0]) does not end in checkmate") }
         identifier = String(fields[0])
         start = begin
         solution = actions
         mateIn = moves.count / 2
-    }
-
-    static let themes = 1 ..< 6
-
-    private static func mateLength(_ theme: Substring) -> Int? {
-        guard theme.hasPrefix("mateIn"), let length = Int(theme.dropFirst(6)), themes.contains(length) else { return nil }
-        return length
     }
 }

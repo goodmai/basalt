@@ -77,6 +77,15 @@ extension Chess {
         return moves
     }
 
+    var hasLegalEnPassant: Bool {
+        let moves = pseudoMoves()
+        let king = kingSquare
+        for index in 0 ..< moves.count where moves[index].kind == .enPassant && isSafe(moves[index], king: king) {
+            return true
+        }
+        return false
+    }
+
     var hasLegalMove: Bool {
         let moves = pseudoMoves()
         let king = kingSquare

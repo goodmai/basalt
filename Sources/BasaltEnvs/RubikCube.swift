@@ -81,7 +81,7 @@ public struct RubikCube: TaskEnvironment {
         return true
     }
 
-    public var outcome: EnvOutcome { isSolved ? .won : .ongoing }
+    public var outcome: EnvOutcome { isSolved ? .solved : .ongoing }
 
     public var legalMask: ActionMask { ActionMask(first: 18) }
 

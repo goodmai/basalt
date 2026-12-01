@@ -11,7 +11,8 @@ public struct EnvSpec: Sendable, Equatable {
 
 public enum EnvOutcome: UInt8, Sendable, Equatable {
     case ongoing
-    case won
+    case solved
+    case sideToMoveLost
     case draw
 }
 

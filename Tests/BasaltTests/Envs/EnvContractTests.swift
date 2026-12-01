@@ -48,6 +48,7 @@ struct EnvContractTests {
         #expect(Chess.spec.actionCount == 4672)
         #expect(Chess.spec.maskWords == ActionMask.wordCount)
         #expect(Chess.spec.observationLength == 71)
+        #expect(Checkers.spec.observationLength == 35)
     }
 
     @Test("Goals are at least four tokens long and stay inside the goal vocabulary")
@@ -104,7 +105,7 @@ struct EnvContractTests {
     func finishedGamesRefuseSteps() throws {
         var mated = try Chess(fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
         let result = try mated.step(mated.action(uci: "f7g7"))
-        #expect(result.outcome == .won)
+        #expect(result.outcome == .sideToMoveLost)
         #expect(mated.legalMask.isEmpty)
         #expect(throws: EnvError.episodeOver) { try mated.step(0) }
     }
@@ -124,8 +125,41 @@ struct EnvContractTests {
         try batch.step([action, action, action], results: &results)
         #expect(results == Array(repeating: StepResult(outcome: .ongoing, sideToMoveChanged: true), count: 3))
         #expect(throws: EnvError.self) { try batch.step([action], results: &results) }
+        let lost = Checkers(ownMen: 1, ownKings: 0, opponentMen: 0x210, opponentKings: 0)
+        #expect(lost.outcome == .sideToMoveLost)
+        batch.replace(at: 0, with: lost)
+        let next = try #require(batch.environments[1].legalMask.action(atRank: 0))
+        try batch.step([0, next, next], results: &results)
+        #expect(results[0] == StepResult(outcome: .sideToMoveLost, sideToMoveChanged: false))
+        #expect(results[1].sideToMoveChanged)
+        #expect(batch.environments[0].observation == lost.observation)
         batch.replace(at: 1, with: Checkers())
         #expect(batch.environments[1].observation == Checkers().observation)
+    }
+
+    @Test("Board tokens and each kind of meta token use separate id ranges, so one embedding table can serve them all")
+    func tokenRangesDoNotOverlap() throws {
+        var checkers = Checkers()
+        var chess = Chess()
+        var rng = EnvRNG(seed: 21)
+        for _ in 0 ..< 60 {
+            let draughts = checkers.observation
+            #expect(draughts[0 ..< 32].allSatisfy { $0 <= 4 })
+            #expect((5 ... 37).contains(draughts[32]))
+            #expect((38 ... 46).contains(draughts[33]))
+            #expect((47 ... 49).contains(draughts[34]))
+            let board = chess.observation
+            #expect(board[0 ..< 64].allSatisfy { $0 <= 12 })
+            #expect(board[64 ..< 68].allSatisfy { $0 == 13 || $0 == 14 })
+            #expect((15 ... 23).contains(board[68]))
+            #expect((24 ... 33).contains(board[69]))
+            #expect((34 ... 36).contains(board[70]))
+            guard let first = checkers.legalMask.randomAction(using: &rng),
+                let second = chess.legalMask.randomAction(using: &rng)
+            else { break }
+            _ = try checkers.step(first)
+            _ = try chess.step(second)
+        }
     }
 
     @Test("A resource budget accepts charges up to its limits and refuses the one that would exceed them")

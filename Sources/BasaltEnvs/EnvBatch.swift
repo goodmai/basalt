@@ -28,6 +28,11 @@ public struct EnvBatch<Environment: TaskEnvironment>: Sendable {
         guard actions.count == count else { throw .malformed("expected \(count) actions, got \(actions.count)") }
         results.removeAll(keepingCapacity: true)
         for index in environments.indices {
+            let outcome = environments[index].outcome
+            guard outcome == .ongoing else {
+                results.append(StepResult(outcome: outcome, sideToMoveChanged: false))
+                continue
+            }
             results.append(try environments[index].step(actions[index]))
         }
     }

@@ -51,7 +51,8 @@ struct ChessTests {
         #expect(position.board[60] == ChessPiece.king + ChessPiece.opponent)
         #expect(position.board[36] == ChessPiece.pawn + ChessPiece.opponent)
         #expect(position.perft(1) == 20)
-        #expect(position.observation[68] == 15 + 1 + 4)
+        #expect(position.enPassantSquare == -1)
+        #expect(position.observation[68] == 15)
     }
 
     @Test("Flipping the colours of a position leaves its perft unchanged")
@@ -84,7 +85,7 @@ struct ChessTests {
     @Test("Fool's mate is a win for the side that delivered it")
     func checkmateIsAWin() throws {
         let position = try Self.play("f2f3 e7e5 g2g4 d8h4")
-        #expect(position.outcome == .won)
+        #expect(position.outcome == .sideToMoveLost)
         #expect(position.whiteToMove)
     }
 
@@ -94,6 +95,9 @@ struct ChessTests {
         #expect(try Chess(fen: "7k/8/5K2/8/8/8/8/8 w - - 0 1").outcome == .draw)
         #expect(try Chess(fen: "7k/8/5K2/8/8/8/8/6N1 w - - 0 1").outcome == .draw)
         #expect(try Chess(fen: "7k/8/5K2/8/8/8/8/6R1 w - - 0 1").outcome == .ongoing)
+        #expect(try Chess(fen: "7k/8/5K2/8/8/2b5/8/B7 w - - 0 1").outcome == .draw)
+        #expect(try Chess(fen: "7k/8/5K2/8/8/1b6/8/B7 w - - 0 1").outcome == .ongoing)
+        #expect(try Chess(fen: "7k/8/5K2/8/8/8/8/5NN1 w - - 0 1").outcome == .ongoing)
     }
 
     @Test("The third occurrence of a position is a draw and the count is visible in the observation")
@@ -120,6 +124,8 @@ struct ChessTests {
         #expect(try Chess(fen: fen).observation[69] == 24 + 9)
         #expect(try Self.play("b1b2", from: fen).outcome == .ongoing)
         #expect(try Self.play("b1b2 h8g8", from: fen).outcome == .draw)
+        #expect(try Self.play("b1b2", from: "7k/8/8/8/8/8/8/KR6 w - - 99 80").outcome == .draw)
+        #expect(try Chess(fen: "7k/8/8/8/8/8/8/KR6 w - - 100 80").outcome == .draw)
     }
 
     @Test("En passant is offered only on the move after the double push")
@@ -128,6 +134,20 @@ struct ChessTests {
         #expect(try Self.play("a2a4", from: fen).legalMask.contains(try Self.play("a2a4", from: fen).action(uci: "b4a3")))
         let later = try Self.play("a2a4 e8e7 e1e2", from: fen)
         #expect(throws: EnvError.self) { try later.action(uci: "b4a3") }
+    }
+
+    @Test("The en passant square exists only while a legal capture does, in the state, the observation and the repetition count")
+    func enPassantNeedsALegalCapture() throws {
+        let capturable = try Self.play("a2a4", from: "4k3/8/8/8/1p6/8/P7/4K3 w - - 0 1")
+        #expect(capturable.enPassantSquare >= 0)
+        #expect(capturable.observation[68] == 16)
+        let pinned = try Self.play("e2e4", from: "8/8/8/8/k2p3R/8/4P3/4K3 w - - 0 1")
+        #expect(pinned.enPassantSquare == -1)
+        #expect(throws: EnvError.self) { try pinned.action(uci: "d4e3") }
+        #expect(try Chess(fen: "4k3/8/8/8/4P3/8/8/4K3 b - e3 0 1").enPassantSquare == -1)
+        let repeated = try Self.play("e2e4 g8f6 g1f3 f6g8 f3g1 g8f6 g1f3 f6g8 f3g1")
+        #expect(repeated.repetitions == 3)
+        #expect(repeated.outcome == .draw)
     }
 
     @Test("Malformed FEN and move text are reported, not trapped", arguments: ["", "8/8 w - -", "9/8/8/8/8/8/8/8 w - - 0 1", "8/8/8/8/8/8/8/8 x - - 0 1", "8/8/8/8/8/8/8/8 w - z9 0 1"])
@@ -154,6 +174,14 @@ struct ChessPuzzleTests {
         }
     }
 
+    @Test("A line tagged with two mate themes is measured by its moves, not by the first tag")
+    func doubleTaggedPuzzleUsesItsMoves() throws {
+        let line = "5XJQH,8/4p3/R2b2k1/6pp/8/6PK/4r2P/5R2 w - - 2 38,f1f8 g5g4 h3h4 e2h2,993,77,89,377,deflection mate mateIn1 mateIn2 oneMove short"
+        let puzzle = try ChessPuzzle(csvLine: line[...])
+        #expect(puzzle.mateIn == 2)
+        #expect(puzzle.distance == 3)
+    }
+
     @Test("The mateIn5 theme covers longer mates, and the distance follows the move list")
     func longestThemeCoversLongerMates() throws {
         let line = "0CULL,5rk1/pBp2ppp/5n2/5q2/Q3r3/2B4P/PP2nPPK/R3R3 w - - 3 18,b7e4 f6g4 h3g4 f5f4 g2g3 f4f2 e4g2 f2g3 h2h1 g3h4 g2h3 h4h3,2100,80,90,50,mate mateIn5"
@@ -169,7 +197,7 @@ struct ChessPuzzleTests {
         for broken in [
             "x,8/8/8/8/8/8/8/8 w - - 0 1",
             good.replacingOccurrences(of: "mateIn1", with: "fork"),
-            good.replacingOccurrences(of: "mateIn1", with: "mateIn2"),
+            good.replacingOccurrences(of: "d1h5 d5g2", with: "d1h5 d5g2 g1g2"),
             good.replacingOccurrences(of: "d5g2", with: "d5d1"),
             good.replacingOccurrences(of: "d5g2", with: "a8a1"),
         ] {

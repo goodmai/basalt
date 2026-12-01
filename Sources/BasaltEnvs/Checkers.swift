@@ -30,11 +30,19 @@ enum CheckersGeometry {
     }
 }
 
+public struct CheckersKey: Hashable, Sendable {
+    public let ownMen: UInt32
+    public let ownKings: UInt32
+    public let opponentMen: UInt32
+    public let opponentKings: UInt32
+}
+
 public struct Checkers: TaskEnvironment {
     public static let spec = EnvSpec(
-        actionCount: 128, observationLength: 34, vocabSize: 47,
+        actionCount: 128, observationLength: 35, vocabSize: 50,
         goalLength: TwoPlayerGoal.length, goalVocabSize: TwoPlayerGoal.vocabSize, isTwoPlayer: true)
     public static let drawAfterQuietPlies = 80
+    public static let drawAfterRepetitions = 3
 
     public private(set) var ownMen: UInt32
     public private(set) var ownKings: UInt32
@@ -44,6 +52,8 @@ public struct Checkers: TaskEnvironment {
     public private(set) var firstPlayerToMove = true
     public private(set) var quietPlies: UInt8 = 0
     public private(set) var outcome: EnvOutcome = .ongoing
+    var history = InlineArray<81, UInt64>(repeating: 0)
+    var historyCount = 0
 
     public init() {
         self.init(ownMen: 0x0000_0FFF, ownKings: 0, opponentMen: 0xFFF0_0000, opponentKings: 0)
@@ -54,7 +64,19 @@ public struct Checkers: TaskEnvironment {
         self.ownKings = ownKings
         self.opponentMen = opponentMen
         self.opponentKings = opponentKings
-        if movesMask().isEmpty { outcome = .won }
+        if movesMask().isEmpty { outcome = .sideToMoveLost }
+        recordPosition()
+    }
+
+    public var key: CheckersKey {
+        CheckersKey(ownMen: ownMen, ownKings: ownKings, opponentMen: opponentMen, opponentKings: opponentKings)
+    }
+
+    public var repetitions: Int {
+        guard historyCount > 0 else { return 0 }
+        var total = 0
+        for index in 0 ..< historyCount where history[index] == history[historyCount - 1] { total += 1 }
+        return total
     }
 
     public var legalMask: ActionMask {
@@ -77,6 +99,7 @@ public struct Checkers: TaskEnvironment {
         }
         tokens[offset + 32] = UInt8(5 + (activeJumpSquare >= 0 ? Int(activeJumpSquare) : 32))
         tokens[offset + 33] = UInt8(38 + min(Int(quietPlies) / 10, 8))
+        tokens[offset + 34] = UInt8(47 + min(max(repetitions, 1), 3) - 1)
     }
 
     public mutating func step(_ action: Int) throws(EnvError) -> StepResult {
@@ -187,10 +210,20 @@ extension Checkers {
         opponentKings = kings
         firstPlayerToMove.toggle()
         activeJumpSquare = -1
+        if quietPlies == 0 { historyCount = 0 }
+        recordPosition()
         if movesMask().isEmpty {
-            outcome = .won
-        } else if Int(quietPlies) >= Self.drawAfterQuietPlies {
+            outcome = .sideToMoveLost
+        } else if Int(quietPlies) >= Self.drawAfterQuietPlies || repetitions >= Self.drawAfterRepetitions {
             outcome = .draw
         }
+    }
+
+    private mutating func recordPosition() {
+        guard historyCount < 81 else { return }
+        var hash = UInt64(ownMen) << 32 | UInt64(opponentMen)
+        hash = (hash ^ (UInt64(ownKings) << 32 | UInt64(opponentKings)) &* 0x9E37_79B9_7F4A_7C15) &* 0xBF58_476D_1CE4_E5B9
+        history[historyCount] = hash ^ (hash >> 29) ^ (firstPlayerToMove ? 1 : 0)
+        historyCount += 1
     }
 }

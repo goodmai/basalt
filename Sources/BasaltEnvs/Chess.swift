@@ -106,7 +106,7 @@ public struct Chess: TaskEnvironment {
     public internal(set) var halfmoveClock: UInt8
     public internal(set) var whiteToMove: Bool
     public internal(set) var outcome: EnvOutcome = .ongoing
-    var history: InlineArray<100, UInt64>
+    var history: InlineArray<101, UInt64>
     var historyCount = 0
 
     public init() {

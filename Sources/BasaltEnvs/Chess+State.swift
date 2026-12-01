@@ -16,6 +16,7 @@ extension Chess {
             halfmoveClock = min(halfmoveClock + 1, 250)
         }
         flip()
+        if enPassantSquare >= 0, !hasLegalEnPassant { enPassantSquare = -1 }
         recordPosition()
     }
 
@@ -46,37 +47,34 @@ extension Chess {
             hash ^= keys[square * 13 + Int(board[square])]
         }
         hash ^= keys[64 * 13 + Int(castling)]
-        if enPassantSquare >= 0, canCaptureEnPassant { hash ^= keys[64 * 13 + 16 + Int(enPassantSquare) % 8] }
+        if enPassantSquare >= 0 { hash ^= keys[64 * 13 + 16 + Int(enPassantSquare) % 8] }
         return hash
     }
 
-    private var canCaptureEnPassant: Bool {
-        let target = Int(enPassantSquare)
-        let file = target % 8
-        return (file > 0 && board[target - 9] == ChessPiece.pawn) || (file < 7 && board[target - 7] == ChessPiece.pawn)
-    }
-
     mutating func recordPosition() {
-        guard historyCount < 100 else { return }
+        guard historyCount < 101 else { return }
         history[historyCount] = positionHash
         historyCount += 1
     }
 
     var hasInsufficientMaterial: Bool {
-        var minors = 0
+        var knights = 0
+        var bishopsBySquareColor = [0, 0]
         for square in 0 ..< 64 {
             let piece = board[square] > ChessPiece.opponent ? board[square] - ChessPiece.opponent : board[square]
             switch piece {
             case 0, ChessPiece.king: continue
-            case ChessPiece.knight, ChessPiece.bishop: minors += 1
+            case ChessPiece.knight: knights += 1
+            case ChessPiece.bishop: bishopsBySquareColor[(square / 8 + square % 8) % 2] += 1
             default: return false
             }
         }
-        return minors <= 1
+        let bishops = bishopsBySquareColor[0] + bishopsBySquareColor[1]
+        return knights + bishops <= 1 || (knights == 0 && (bishopsBySquareColor[0] == 0 || bishopsBySquareColor[1] == 0))
     }
 
     func evaluateOutcome() -> EnvOutcome {
-        if !hasLegalMove { return isInCheck ? .won : .draw }
+        if !hasLegalMove { return isInCheck ? .sideToMoveLost : .draw }
         let drawn =
             Int(halfmoveClock) >= Self.drawAfterHalfmoves || repetitions >= Self.drawAfterRepetitions
             || hasInsufficientMaterial

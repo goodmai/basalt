@@ -71,7 +71,7 @@ struct RubikCubeTests {
         }
         var last = EnvOutcome.ongoing
         for action in RubikCube.solution(ofScramble: moves) { last = try cube.step(action).outcome }
-        #expect(last == .won)
+        #expect(last == .solved)
         #expect(cube.observation == cube.goalTokens(solverToMove: true))
     }
 
