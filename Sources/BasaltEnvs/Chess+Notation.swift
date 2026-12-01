@@ -15,7 +15,13 @@ extension Chess {
         var position = Chess(
             board: squares, castling: rights, enPassantSquare: enPassant, halfmoveClock: clock, whiteToMove: true)
         if fields[1] == "b" { position.flip() }
-        if position.enPassantSquare >= 0, !position.hasLegalEnPassant { position.enPassantSquare = -1 }
+        if position.enPassantSquare >= 0 {
+            let target = Int(position.enPassantSquare)
+            guard target / 8 == 5, position.board[target - 8] == ChessPiece.pawn + ChessPiece.opponent else {
+                throw .malformed("en passant square \(fields[3]) has no pawn that just advanced two squares")
+            }
+            if !position.hasLegalEnPassant { position.enPassantSquare = -1 }
+        }
         position.historyCount = 0
         position.recordPosition()
         position.outcome = position.evaluateOutcome()

@@ -150,7 +150,7 @@ struct ChessTests {
         #expect(repeated.outcome == .draw)
     }
 
-    @Test("Malformed FEN and move text are reported, not trapped", arguments: ["", "8/8 w - -", "9/8/8/8/8/8/8/8 w - - 0 1", "8/8/8/8/8/8/8/8 x - - 0 1", "8/8/8/8/8/8/8/8 w - z9 0 1"])
+    @Test("Malformed FEN and move text are reported, not trapped", arguments: ["", "8/8 w - -", "9/8/8/8/8/8/8/8 w - - 0 1", "8/8/8/8/8/8/8/8 x - - 0 1", "8/8/8/8/8/8/8/8 w - z9 0 1", "4k3/8/8/8/8/8/1P6/4K3 w - a3 0 1", "4k3/8/8/3P4/8/8/8/4K3 w - e6 0 1"])
     func malformedFENIsReported(fen: String) {
         #expect(throws: EnvError.self) { try Chess(fen: fen) }
         #expect(throws: EnvError.self) { try Chess().action(uci: "e2") }
