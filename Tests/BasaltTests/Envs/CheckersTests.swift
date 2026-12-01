@@ -41,6 +41,9 @@ struct CheckersTests {
         #expect(position.observation[32] == 37)
         #expect(position.observation.count == 35)
         #expect((position.ownMen | position.ownKings).nonzeroBitCount == 1)
+        #expect(position.repetitions == 1)
+        let start = Checkers(ownMen: Self.bits([1, 3]), ownKings: 0, opponentMen: Self.bits([5, 13, 31]), opponentKings: 0)
+        #expect(CheckersEndgames.turns(from: start).map(\.key) == [position.key])
     }
 
     @Test("A man crowned by a jump ends the turn even when another capture is available")

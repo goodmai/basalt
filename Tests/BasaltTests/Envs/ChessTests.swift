@@ -128,6 +128,13 @@ struct ChessTests {
         #expect(try Chess(fen: "7k/8/8/8/8/8/8/KR6 w - - 100 80").outcome == .draw)
     }
 
+    @Test("Checkmate delivered on the hundredth halfmove is a win, not a draw by the fifty-move rule")
+    func mateOutranksTheHalfmoveDraw() throws {
+        let mated = try Self.play("a1a8", from: "7k/8/6K1/8/8/8/8/R7 w - - 99 80")
+        #expect(mated.halfmoveClock == 100)
+        #expect(mated.outcome == .sideToMoveLost)
+    }
+
     @Test("En passant is offered only on the move after the double push")
     func enPassantExpires() throws {
         let fen = "4k3/8/8/8/1p6/8/P7/4K3 w - - 0 1"
