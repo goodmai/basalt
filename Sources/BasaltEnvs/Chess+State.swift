@@ -78,6 +78,13 @@ extension Chess {
         return knights + darkBishops + lightBishops <= 1 || (knights == 0 && (darkBishops == 0 || lightBishops == 0))
     }
 
+    public func isTactical(_ action: Int) -> Bool {
+        guard let target = ChessMove.target(ofAction: action) else { return false }
+        let piece = board[action / 73]
+        let pawnEvent = piece == ChessPiece.pawn && (target / 8 == 7 || target == Int(enPassantSquare))
+        return Self.isOpponent(board[target]) || pawnEvent
+    }
+
     func evaluateOutcome() -> EnvOutcome {
         if !hasLegalMove { return isInCheck ? .sideToMoveLost : .draw }
         let drawn =
