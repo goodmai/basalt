@@ -1,0 +1,158 @@
+import BasaltEnvs
+import Testing
+
+@Suite("Every task environment honours one contract for observations, masks and steps")
+struct EnvContractTests {
+    struct Playout: Equatable {
+        var actions: [Int] = []
+        var turnChanges = 0
+        var outcome = EnvOutcome.ongoing
+    }
+
+    static func playout<Environment: TaskEnvironment>(_ start: Environment, seed: UInt64, limit: Int) throws -> Playout {
+        var environment = start
+        var rng = EnvRNG(seed: seed)
+        var playout = Playout()
+        let spec = Environment.spec
+        while playout.actions.count < limit, let action = environment.legalMask.randomAction(using: &rng) {
+            let tokens = environment.observation
+            try #require(tokens.count == spec.observationLength)
+            try #require(tokens.allSatisfy { Int($0) < spec.vocabSize })
+            try #require(action < spec.actionCount)
+            let result = try environment.step(action)
+            playout.actions.append(action)
+            playout.turnChanges += result.sideToMoveChanged ? 1 : 0
+            playout.outcome = result.outcome
+            try #require(result.outcome == environment.outcome)
+        }
+        return playout
+    }
+
+    static func rejectsEveryMaskedAction<Environment: TaskEnvironment>(_ environment: Environment) -> Bool {
+        let mask = environment.legalMask
+        for action in -1 ... Environment.spec.actionCount where !mask.contains(action) {
+            var copy = environment
+            guard (try? copy.step(action)) == nil else { return false }
+        }
+        return true
+    }
+
+    @Test("Specs give the action count, observation length, vocabulary and player count of each environment")
+    func specsDescribeEachEnvironment() {
+        #expect(RubikCube.spec.actionCount == 18)
+        #expect(RubikCube.spec.maskWords == 1)
+        #expect(!RubikCube.spec.isTwoPlayer)
+        #expect(Checkers.spec.actionCount == 128)
+        #expect(Checkers.spec.maskWords == 2)
+        #expect(Checkers.spec.isTwoPlayer)
+        #expect(Chess.spec.actionCount == 4672)
+        #expect(Chess.spec.maskWords == ActionMask.wordCount)
+        #expect(Chess.spec.observationLength == 71)
+    }
+
+    @Test("Goals are at least four tokens long and stay inside the goal vocabulary")
+    func goalsAreTokenSequences() {
+        for solverToMove in [true, false] {
+            let goals = [
+                (RubikCube().goalTokens(solverToMove: solverToMove), RubikCube.spec),
+                (Checkers().goalTokens(solverToMove: solverToMove), Checkers.spec),
+                (Chess().goalTokens(solverToMove: solverToMove), Chess.spec),
+            ]
+            for (tokens, spec) in goals {
+                #expect(tokens.count == spec.goalLength)
+                #expect(tokens.count >= 4)
+                #expect(tokens.allSatisfy { Int($0) < spec.goalVocabSize })
+            }
+        }
+        #expect(Chess().goalTokens(solverToMove: true) != Chess().goalTokens(solverToMove: false))
+    }
+
+    @Test("A random playout only ever takes masked-in actions and reports the outcome the state holds", arguments: [1, 2, 3] as [UInt64])
+    func playoutsStayLegal(seed: UInt64) throws {
+        #expect(try Self.playout(RubikCube(), seed: seed, limit: 60).actions.count == 60)
+        let checkers = try Self.playout(Checkers(), seed: seed, limit: 600)
+        #expect(checkers.outcome != .ongoing)
+        #expect(checkers.turnChanges < checkers.actions.count)
+        let chess = try Self.playout(Chess(), seed: seed, limit: 1200)
+        #expect(chess.outcome != .ongoing)
+        #expect(chess.turnChanges == chess.actions.count)
+    }
+
+    @Test("The same seed replays the same trajectory and a different seed does not", arguments: [7, 11] as [UInt64])
+    func seedsAreDeterministic(seed: UInt64) throws {
+        #expect(try Self.playout(Chess(), seed: seed, limit: 80) == Self.playout(Chess(), seed: seed, limit: 80))
+        #expect(try Self.playout(Checkers(), seed: seed, limit: 80) == Self.playout(Checkers(), seed: seed, limit: 80))
+        #expect(try Self.playout(Chess(), seed: seed, limit: 80) != Self.playout(Chess(), seed: seed + 1, limit: 80))
+    }
+
+    @Test("Stepping an action outside the mask is refused in every environment")
+    func maskedActionsAreRefused() throws {
+        #expect(Self.rejectsEveryMaskedAction(RubikCube()))
+        var checkers = Checkers()
+        var chess = Chess()
+        var rng = EnvRNG(seed: 5)
+        for _ in 0 ..< 12 {
+            #expect(Self.rejectsEveryMaskedAction(checkers))
+            #expect(Self.rejectsEveryMaskedAction(chess))
+            _ = try checkers.step(try #require(checkers.legalMask.randomAction(using: &rng)))
+            _ = try chess.step(try #require(chess.legalMask.randomAction(using: &rng)))
+        }
+        #expect(throws: EnvError.illegalAction(4672)) { try chess.step(4672) }
+    }
+
+    @Test("A finished game has an empty mask and refuses further steps")
+    func finishedGamesRefuseSteps() throws {
+        var mated = try Chess(fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
+        let result = try mated.step(mated.action(uci: "f7g7"))
+        #expect(result.outcome == .won)
+        #expect(mated.legalMask.isEmpty)
+        #expect(throws: EnvError.episodeOver) { try mated.step(0) }
+    }
+
+    @Test("A batch writes observations and bit masks side by side and steps every environment")
+    func batchStepsEveryEnvironment() throws {
+        var batch = EnvBatch([Checkers(), Checkers(), Checkers()])
+        var tokens: [UInt8] = []
+        var masks: [UInt64] = []
+        var results: [StepResult] = []
+        batch.writeObservations(into: &tokens)
+        batch.writeMasks(into: &masks)
+        #expect(tokens.count == 3 * Checkers.spec.observationLength)
+        #expect(masks.count == 3 * Checkers.spec.maskWords)
+        #expect(masks[0].nonzeroBitCount + masks[1].nonzeroBitCount == 7)
+        let action = try #require(Checkers().legalMask.action(atRank: 0))
+        try batch.step([action, action, action], results: &results)
+        #expect(results == Array(repeating: StepResult(outcome: .ongoing, sideToMoveChanged: true), count: 3))
+        #expect(throws: EnvError.self) { try batch.step([action], results: &results) }
+        batch.replace(at: 1, with: Checkers())
+        #expect(batch.environments[1].observation == Checkers().observation)
+    }
+
+    @Test("A resource budget accepts charges up to its limits and refuses the one that would exceed them")
+    func budgetRefusesOverspend() {
+        var budget = ResourceBudget(maxSteps: 2, maxFlops: 100)
+        let charges = [
+            budget.charge(steps: 1, flops: 60), budget.charge(flops: 41),
+            budget.charge(steps: 1, flops: 40), budget.charge(steps: 1),
+        ]
+        #expect(charges == [true, false, true, false])
+        #expect(budget.steps == 2)
+        #expect(budget.flops == 100)
+    }
+
+    @Test("An action mask counts, ranks and iterates its bits in ascending order")
+    func maskEnumeratesItsBits() {
+        var mask = ActionMask()
+        for action in [4671, 0, 64, 130, -1, ActionMask.capacity] { mask.insert(action) }
+        var seen: [Int] = []
+        mask.forEach { seen.append($0) }
+        #expect(seen == [0, 64, 130, 4671])
+        #expect(mask.count == 4)
+        #expect(mask.action(atRank: 2) == 130)
+        #expect(mask.action(atRank: 4) == nil)
+        #expect(!mask.contains(-1))
+        #expect(!mask.contains(ActionMask.capacity))
+        var rng = EnvRNG(seed: 1)
+        #expect(ActionMask().randomAction(using: &rng) == nil)
+    }
+}

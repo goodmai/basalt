@@ -1,0 +1,93 @@
+import BasaltEnvs
+import Foundation
+import Testing
+
+@Suite("Rubik's cube in the half-turn metric with canonical scrambles")
+struct RubikCubeTests {
+    static func statesByDepth(_ maxDepth: Int) -> [Int] {
+        var counts = [Int](repeating: 0, count: maxDepth + 1)
+        for distance in RubikCube.exactDistances(maxDepth: maxDepth).values { counts[Int(distance)] += 1 }
+        return counts
+    }
+
+    @Test("Quarter turns have order four and half turns order two", arguments: 0 ..< 18)
+    func movesHaveTheirOrder(action: Int) throws {
+        var cube = RubikCube()
+        let order = action % 3 == 1 ? 2 : 4
+        for turn in 1 ... order {
+            _ = try cube.step(action)
+            #expect(cube.isSolved == (turn == order))
+        }
+    }
+
+    @Test("A move followed by its inverse restores the cube", arguments: 0 ..< 18)
+    func inverseUndoesMove(action: Int) throws {
+        var rng = EnvRNG(seed: UInt64(action))
+        var cube = RubikCube.scramble(depth: 9, using: &rng).cube
+        let before = cube.key
+        _ = try cube.step(action)
+        #expect(cube.key != before)
+        _ = try cube.step(RubikCube.inverse(action))
+        #expect(cube.key == before)
+    }
+
+    @Test("The commutator of two adjacent faces has order six")
+    func adjacentCommutatorHasOrderSix() throws {
+        var cube = RubikCube()
+        for round in 1 ... 6 {
+            for action in [0, 6, RubikCube.inverse(0), RubikCube.inverse(6)] { _ = try cube.step(action) }
+            #expect(cube.isSolved == (round == 6))
+        }
+    }
+
+    @Test("Breadth-first search finds 18, 243, 3240 and 43239 states at depths one to four")
+    func stateCountsMatchTheGroup() {
+        #expect(Self.statesByDepth(4) == [1, 18, 243, 3240, 43239])
+    }
+
+    @Test(
+        "Breadth-first search finds 574908 states at depth five",
+        .enabled(if: ProcessInfo.processInfo.environment["BASALT_ENVS_DEEP"] != nil))
+    func deepStateCountMatchesTheGroup() {
+        #expect(Self.statesByDepth(5).last == 574_908)
+    }
+
+    @Test("Canonical scrambles of length one and two number 18 and 243, the same as the states they reach")
+    func canonicalSequencesAreCounted() {
+        #expect(RubikCube.canonicalSequenceCount(length: 1) == 18)
+        #expect(RubikCube.canonicalSequenceCount(length: 2) == 243)
+        #expect(RubikCube.isCanonical(3, after: 0))
+        #expect(!RubikCube.isCanonical(0, after: 3))
+        #expect(!RubikCube.isCanonical(1, after: 2))
+    }
+
+    @Test("A scramble of depth k is canonical and its reversed inverse solves it in k moves", arguments: [1, 5, 13, 20, 26])
+    func scrambleIsSolvedByItsInverse(depth: Int) throws {
+        var rng = EnvRNG(seed: UInt64(depth))
+        var (cube, moves) = RubikCube.scramble(depth: depth, using: &rng)
+        #expect(moves.count == depth)
+        for index in moves.indices.dropFirst() {
+            #expect(RubikCube.isCanonical(moves[index], after: moves[index - 1]))
+        }
+        var last = EnvOutcome.ongoing
+        for action in RubikCube.solution(ofScramble: moves) { last = try cube.step(action).outcome }
+        #expect(last == .won)
+        #expect(cube.observation == cube.goalTokens(solverToMove: true))
+    }
+
+    @Test("Scrambles of depth up to four never land further from solved than their depth", arguments: 1 ... 4)
+    func scrambleDepthBoundsDistance(depth: Int) {
+        let distances = RubikCube.exactDistances(maxDepth: 4)
+        var rng = EnvRNG(seed: 99)
+        for _ in 0 ..< 50 {
+            let cube = RubikCube.scramble(depth: depth, using: &rng).cube
+            #expect(distances[cube.key].map { Int($0) <= depth } == true)
+        }
+    }
+
+    @Test("The cube rejects an action outside its eighteen moves")
+    func outOfRangeActionIsRejected() {
+        var cube = RubikCube()
+        #expect(throws: EnvError.illegalAction(18)) { try cube.step(18) }
+    }
+}
