@@ -35,7 +35,7 @@ struct LongPrefillCacheTests {
     @Test("A diverging prompt above the long-prefill threshold records its fork before clearing the cache so the next hybrid request reuses the prefix (#999)")
     func longDivergingPromptStillMaterializesForkSnapshot() async throws {
         let prefix = String(repeating: "The grass is green. The sky is blue. ", count: 230)
-        #expect(TinyModel.tokens(prefix).count > MemoryDirective.longContextTokens)
+        try #require(TinyModel.tokens(prefix).count > MemoryDirective.longContextTokens)
         let engine = try await TinyModel.engine(.gemma4KEqV, promptCacheBytes: 1 << 30)
         _ = try await engine.generate(request: GenerationRequest(prompt: prefix + "Question 0?", maxTokens: 1, temperature: 0).withCacheKey("ns"))
         let second = try await engine.generate(request: GenerationRequest(prompt: prefix + "Question 1?", maxTokens: 1, temperature: 0).withCacheKey("ns"))
