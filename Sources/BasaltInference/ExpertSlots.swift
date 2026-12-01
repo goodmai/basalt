@@ -70,10 +70,13 @@ enum ExpertReader {
     }
 
     static func wait(_ block: UnsafeMutablePointer<aiocb>) -> Int {
-        while aio_error(block) == EINPROGRESS {
-            var pending: [1 of UnsafePointer<aiocb>?] = [UnsafePointer(block)]
-            var span = pending.mutableSpan
-            _ = span.withUnsafeMutableBufferPointer { aio_suspend($0.baseAddress, 1, nil) }
+        if aio_error(block) == EINPROGRESS, aio_cancel(block.pointee.aio_fildes, block) == AIO_NOTCANCELED {
+            while aio_error(block) == EINPROGRESS {
+                var pending: [1 of UnsafePointer<aiocb>?] = [UnsafePointer(block)]
+                var span = pending.mutableSpan
+                var recheck = timespec(tv_sec: 0, tv_nsec: 1_000_000)
+                _ = span.withUnsafeMutableBufferPointer { aio_suspend($0.baseAddress, 1, &recheck) }
+            }
         }
         return max(0, aio_return(block))
     }

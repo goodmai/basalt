@@ -31,4 +31,19 @@ struct LongPrefillCacheTests {
         #expect(!MLXInferenceEngine.clearsBeforePrefill(newTokens: MemoryDirective.longContextTokens - 1))
         #expect(MLXInferenceEngine.clearsBeforePrefill(newTokens: MemoryDirective.longContextTokens))
     }
+
+    @Test("A diverging prompt above the long-prefill threshold records its fork before clearing the cache so the next hybrid request reuses the prefix (#999)")
+    func longDivergingPromptStillMaterializesForkSnapshot() async throws {
+        let prefix = String(repeating: "The grass is green. The sky is blue. ", count: 230)
+        try #require(TinyModel.tokens(prefix).count > MemoryDirective.longContextTokens)
+        let engine = try await TinyModel.engine(.gemma4KEqV, promptCacheBytes: 1 << 30)
+        _ = try await engine.generate(request: GenerationRequest(prompt: prefix + "Question 0?", maxTokens: 1, temperature: 0).withCacheKey("ns"))
+        let second = try await engine.generate(request: GenerationRequest(prompt: prefix + "Question 1?", maxTokens: 1, temperature: 0).withCacheKey("ns"))
+        let third = try await engine.generate(request: GenerationRequest(prompt: prefix + "Question 2?", maxTokens: 4, temperature: 0).withCacheKey("ns"))
+        let uncached = try await engine.generate(request: GenerationRequest(prompt: prefix + "Question 2?", maxTokens: 4, temperature: 0))
+        #expect(second.cachedPromptTokens == 0)
+        #expect(third.cachedPromptTokens >= MemoryDirective.longContextTokens)
+        #expect(third.generatedText == uncached.generatedText)
+        #expect(await engine.checkInvariants(idle: true) == [])
+    }
 }

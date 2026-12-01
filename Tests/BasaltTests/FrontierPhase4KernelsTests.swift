@@ -433,6 +433,32 @@ struct FrontierOwnershipAndZeroCopyTests {
         #expect(readBack == payload)
     }
 
+    @Test("ExpertReader finishes when more tasks wait on reads than the pool has threads", .timeLimit(.minutes(5)))
+    func expertReaderSurvivesABlockedPool() async throws {
+        let expected = (0 ..< 512).map { UInt8(($0 * 7 + 3) & 0xFF) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("expert-aio-pool-\(UUID().uuidString).bin")
+        try Data(expected).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let descriptor = handle.fileDescriptor
+        let intact = await withTaskGroup(of: Bool.self) { group in
+            for _ in 0 ..< ProcessInfo.processInfo.activeProcessorCount * 2 {
+                group.addTask {
+                    var bytes = [UInt8](repeating: 0, count: expected.count)
+                    for _ in 0 ..< 50 {
+                        bytes.withUnsafeMutableBytes { raw in
+                            ExpertReader.read([ExpertReader.Request(descriptor: descriptor, offset: 0, destination: raw.baseAddress!, count: raw.count)])
+                        }
+                    }
+                    return bytes == expected
+                }
+            }
+            return await group.allSatisfy { $0 }
+        }
+        #expect(intact)
+    }
+
     @Test("TokenRepetitionWindow UniqueArray borrow/mutate and ModuleSlots positions map match reference")
     func uniqueArrayRepetitionWindowAndModuleSlots() throws {
         var window = TokenRepetitionWindow(probeSize: 4, threshold: 3, minTokens: 8, retain: 12)

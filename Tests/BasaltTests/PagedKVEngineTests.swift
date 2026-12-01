@@ -68,6 +68,59 @@ struct PagedKVEngineTests {
         #expect(await engine.checkInvariants(idle: true) == [])
     }
 
+    static func concurrentRound(
+        _ family: TinyModel.Family, batchSlots: Int, pagedKV: Bool
+    ) async throws -> (texts: [String], reused: [Int], batchedRows: Int, paged: PagedKVUsage) {
+        let engine = try await Self.engine(family, EngineConfiguration(promptCacheBytes: Self.cacheBytes, batchSlots: batchSlots, pagedKV: pagedKV))
+        let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker(), gate: GenerationGate(maxConcurrent: 3))
+        let warm = GenerationRequest(
+            prompt: "", maxTokens: 1, temperature: 0,
+            messages: [ChatMessageInput(role: .user, text: Self.longTurn)]
+        ).withCacheKey("ns")
+        _ = try await orchestrator.generate(request: warm)
+        let rowsBefore = await engine.batchedRows
+        let questions = ["explain the first part", "explain the build", "list the files"]
+        let replies = try await withThrowingTaskGroup(of: (Int, GenerationResponse).self) { group in
+            for (index, question) in questions.enumerated() {
+                group.addTask {
+                    let request = GenerationRequest(
+                        prompt: "", maxTokens: 8, temperature: 0,
+                        messages: [
+                            ChatMessageInput(role: .user, text: Self.longTurn),
+                            ChatMessageInput(role: .assistant, text: "Ready."),
+                            ChatMessageInput(role: .user, text: question),
+                        ]
+                    ).withCacheKey("ns")
+                    return (index, try await orchestrator.generate(request: request))
+                }
+            }
+            var ordered: [Int: GenerationResponse] = [:]
+            for try await (index, reply) in group { ordered[index] = reply }
+            return questions.indices.compactMap { ordered[$0] }
+        }
+        let rows = await engine.batchedRows - rowsBefore
+        let paged = await engine.readPromptCaches { $0.pagedKV }
+        #expect(await engine.checkInvariants(idle: true) == [])
+        return (replies.map(\.generatedText), replies.map(\.cachedPromptTokens), rows, paged)
+    }
+
+    @Test("Concurrent stock-batched, stock-solo and paged rounds all reuse the warmed multi-turn prefix on dense, sliding-window and recurrent models (#999)",
+          arguments: [TinyModel.Family.qwen3, .gemma4, .gemma4KEqV, .qwen35])
+    func concurrentStockAndPagedReuseTheSharedPrefix(family: TinyModel.Family) async throws {
+        let expected = TinyModel.tokens(Self.longTurn).count - 1
+        let batched = try await Self.concurrentRound(family, batchSlots: 3, pagedKV: false)
+        let solo = try await Self.concurrentRound(family, batchSlots: 1, pagedKV: false)
+        let paged = try await Self.concurrentRound(family, batchSlots: 3, pagedKV: true)
+        #expect(batched.reused == [expected, expected, expected])
+        #expect(solo.reused == [expected, expected, expected])
+        #expect(paged.reused == [expected, expected, expected])
+        #expect(batched.batchedRows == 3)
+        #expect(paged.paged.requests == 3 && paged.paged.sharedBytes > ByteCount.zero)
+        #expect(paged.texts == solo.texts)
+        #expect(batched.texts == solo.texts)
+        #expect(solo.texts.allSatisfy { !$0.isEmpty })
+    }
+
     @Test("With an option the paged path does not cover, or with the flag off, the lease stays stock and no request is counted as paged")
     func conflictingOptionsStayStock() async throws {
         let paged = try await Self.engine(.qwen3, EngineConfiguration(promptCacheBytes: Self.cacheBytes, pagedKV: true))

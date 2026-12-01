@@ -62,10 +62,27 @@ struct PagedKVRealModelTests {
 
     static func megabytes(_ bytes: Int) -> Int { bytes / 1_048_576 }
 
+    static var prefix: String {
+        Array(repeating: LongPromptMemoryRealModelTests.filler, count: max(1, prefixTokens / 22)).joined(separator: "\n")
+    }
+
+    static func warmRequest() -> GenerationRequest {
+        GenerationRequest(
+            prompt: "", maxTokens: 1, temperature: 0,
+            messages: [ChatMessageInput(role: .user, text: prefix)]
+        ).withCacheKey("paged-kv")
+    }
+
     static func request(_ index: Int) -> GenerationRequest {
-        let prefix = Array(repeating: LongPromptMemoryRealModelTests.filler, count: max(1, prefixTokens / 22)).joined(separator: "\n")
-        let question = "\n\nQuestion \(index): \(questions[index % questions.count]) Answer in one short sentence."
-        return GenerationRequest(prompt: prefix + question, maxTokens: maxTokens, temperature: 0).withCacheKey("paged-kv")
+        let question = "Question \(index): \(questions[index % questions.count]) Explain your answer in detail across four sentences, quoting the exact sentences from the passage."
+        return GenerationRequest(
+            prompt: "", maxTokens: maxTokens, temperature: 0,
+            messages: [
+                ChatMessageInput(role: .user, text: prefix),
+                ChatMessageInput(role: .assistant, text: "Ready."),
+                ChatMessageInput(role: .user, text: question),
+            ]
+        ).withCacheKey("paged-kv")
     }
 
     static func concurrently(_ orchestrator: ModelOrchestratorActor<MLXInferenceEngine>, count: Int) async throws -> [GenerationResponse] {
@@ -85,7 +102,7 @@ struct PagedKVRealModelTests {
     static func measured(_ count: Int, on engine: MLXInferenceEngine, variant: Variant, log: ModelRunLog) async throws -> Round {
         await engine.releaseCaches()
         let orchestrator = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker(), gate: GenerationGate(maxConcurrent: count))
-        let warm = try await log.step("\(variant.rawValue) n=\(count) warm") { try await orchestrator.generate(request: Self.request(0)) }
+        let warm = try await log.step("\(variant.rawValue) n=\(count) warm") { try await orchestrator.generate(request: Self.warmRequest()) }
         let tree = await engine.readPromptCaches { (bytes: $0.byteCount.rawValue, tokens: $0.cachedTokenCount) }
         let before = await engine.readPromptCaches { $0.pagedKV }
         let rowsBefore = await engine.batchedRows
@@ -145,6 +162,10 @@ struct PagedKVRealModelTests {
         try #require(batched.count == paged.count && solo.count == paged.count && !paged.isEmpty)
         for index in paged.indices {
             log.record("gate", Self.gate(batched[index], solo[index], paged[index]))
+            #expect((batched[index].reusedTokens.min() ?? 0) > 0, "n=\(batched[index].requests): stock-batched did not reuse the warmed prefix")
+            #expect((solo[index].reusedTokens.min() ?? 0) > 0, "n=\(solo[index].requests): stock-solo did not reuse the warmed prefix")
+            #expect((paged[index].reusedTokens.min() ?? 0) > 0, "n=\(paged[index].requests): paged did not reuse the warmed prefix")
+            #expect(batched[index].batchedRows == batched[index].requests, "n=\(batched[index].requests): stock-batched did not batch every request")
             #expect(paged[index].pagedRequests == paged[index].requests, "n=\(paged[index].requests): not every request leased its prefix as blocks")
             #expect(paged[index].texts == solo[index].texts, "n=\(paged[index].requests): greedy answers differ between paged KV and the unbatched stock cache")
         }
