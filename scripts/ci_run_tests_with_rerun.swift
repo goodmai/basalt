@@ -102,20 +102,33 @@ enum FlakeSummary {
     }
 }
 
+struct TestRunScope {
+    var filter: String? = nil
+    var skip: String? = nil
+}
+
 enum TestRerunCoordinator {
     static func execute(
         attachmentsPath: String,
         xunitPath: String,
         maxRerun: Int,
+        scope: TestRunScope = TestRunScope(),
         runCommand: ([String]) -> RunnerResult,
         exportCoverage: () -> Void = {}
     ) -> RerunOutcome {
         preparePaths(attachmentsPath: attachmentsPath, xunitPath: xunitPath)
-        let first = runCommand([
+        var firstArgs = [
             "test", "--enable-code-coverage",
             "--attachments-path", attachmentsPath,
             "--xunit-output", xunitPath,
-        ])
+        ]
+        if let filter = scope.filter, !filter.isEmpty {
+            firstArgs += ["--filter", filter]
+        }
+        if let skip = scope.skip, !skip.isEmpty {
+            firstArgs += ["--skip", skip]
+        }
+        let first = runCommand(firstArgs)
         if first.exitCode == 0 {
             return RerunOutcome(exitCode: 0, rerunFilter: nil, failedTests: [], summaryMarkdown: nil)
         }
@@ -262,7 +275,8 @@ enum SelfTest {
             try testFlakyPass(root: root)
             try testPersistentFailure(root: root)
             try testExceedsCap(root: root)
-            print("ci_run_tests_with_rerun self-test passed (3/3).")
+            try testFilterAndSkipForwarded(root: root)
+            print("ci_run_tests_with_rerun self-test passed (4/4).")
             return 0
         } catch {
             fputs("ci_run_tests_with_rerun self-test FAILED: \(error)\n", stderr)
@@ -355,22 +369,74 @@ enum SelfTest {
         try require(outcome.exitCode == 1, "expected exit 1 above cap")
         try require(outcome.rerunFilter == nil, "expected no rerun filter above cap")
     }
+
+    private static func testFilterAndSkipForwarded(root: URL) throws {
+        let xunit = root.appendingPathComponent("scoped/xunit.xml").path
+        let att = root.appendingPathComponent("scoped/att").path
+        var recordedArgs: [String] = []
+        let outcome = TestRerunCoordinator.execute(
+            attachmentsPath: att,
+            xunitPath: xunit,
+            maxRerun: 10,
+            scope: TestRunScope(filter: "SuiteA", skip: "SuiteB")
+        ) { args in
+            recordedArgs = args
+            return RunnerResult(exitCode: 0)
+        }
+        try require(outcome.exitCode == 0, "expected exit 0 for scoped run")
+        try require(recordedArgs.contains("--filter") && recordedArgs.contains("SuiteA"), "missing --filter args: \(recordedArgs)")
+        try require(recordedArgs.contains("--skip") && recordedArgs.contains("SuiteB"), "missing --skip args: \(recordedArgs)")
+    }
+}
+
+struct ParsedCLIArgs {
+    let attachmentsPath: String
+    let xunitPath: String
+    let maxRerun: Int
+    let filter: String?
+    let skip: String?
+
+    static func parse(_ args: [String]) -> ParsedCLIArgs? {
+        var positional: [String] = []
+        var filter: String?
+        var skip: String?
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == "--filter" || arg == "--skip" {
+                guard idx + 1 < args.count else { return nil }
+                if arg == "--filter" { filter = args[idx + 1] } else { skip = args[idx + 1] }
+                idx += 2
+            } else {
+                positional.append(arg)
+                idx += 1
+            }
+        }
+        guard positional.count >= 2 else { return nil }
+        return ParsedCLIArgs(
+            attachmentsPath: positional[0],
+            xunitPath: positional[1],
+            maxRerun: positional.count >= 3 ? (Int(positional[2]) ?? 10) : 10,
+            filter: filter,
+            skip: skip
+        )
+    }
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
 if args == ["--self-test"] {
     exit(SelfTest.runAll())
 }
-guard args.count >= 2 else {
-    fputs("usage: swift scripts/ci_run_tests_with_rerun.swift <attachments_dir> <xunit_xml_path> [max_flake_rerun]\n", stderr)
+guard let parsed = ParsedCLIArgs.parse(args) else {
+    fputs("usage: swift scripts/ci_run_tests_with_rerun.swift <attachments_dir> <xunit_xml_path> [max_flake_rerun] [--filter <regex>] [--skip <regex>]\n", stderr)
     fputs("       swift scripts/ci_run_tests_with_rerun.swift --self-test\n", stderr)
     exit(2)
 }
-let maxRerun = args.count >= 3 ? (Int(args[2]) ?? 10) : 10
 let outcome = TestRerunCoordinator.execute(
-    attachmentsPath: args[0],
-    xunitPath: args[1],
-    maxRerun: maxRerun,
+    attachmentsPath: parsed.attachmentsPath,
+    xunitPath: parsed.xunitPath,
+    maxRerun: parsed.maxRerun,
+    scope: TestRunScope(filter: parsed.filter, skip: parsed.skip),
     runCommand: SwiftProcessRunner.runSwift(arguments:),
     exportCoverage: CoverageBackfill.exportIfMissing
 )

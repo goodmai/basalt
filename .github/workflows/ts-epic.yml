@@ -1,0 +1,105 @@
+name: TS Epic Tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'Sources/BasaltEnvs/**'
+      - 'Sources/BasaltSolver/**'
+      - 'Sources/BasaltSolverMLX/**'
+      - 'Sources/BasaltCLI/Solver*'
+      - 'Sources/BasaltCore/PairedTestCore+Significance.swift'
+      - 'Tests/BasaltTests/Envs/**'
+      - 'Tests/BasaltTests/Solver/**'
+      - '.github/workflows/ts-epic.yml'
+
+concurrency:
+  group: ts-epic-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ts-tests:
+    name: TS Epic Swift Tests
+    runs-on: [self-hosted, macOS, ARM64]
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
+    timeout-minutes: 45
+    env:
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+      TS_SUITE_FILTER: '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|SearchRuntimeTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests)/'
+    steps:
+      - name: Claim GPU on agent bus
+        id: claim-gpu
+        env:
+          AGENT_NAME: ci-${{ github.run_id }}
+          BUS_REF: ${{ github.event_name == 'pull_request' && format('PR#{0}', github.event.pull_request.number) || github.ref_name }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            while true; do
+              set +e
+              "$BUS" gpu claim "CI TS $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 45 --ref "$BUS_REF"
+              RC=$?
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                break
+              elif [ "$RC" -eq 2 ]; then
+                echo "GPU held by an agent — waiting 15s..."
+                sleep 15
+              else
+                echo "::error::Agent bus gpu claim failed with exit $RC"
+                exit "$RC"
+              fi
+            done
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
+          fetch-depth: 0
+
+      - name: Configure Swift toolchain
+        uses: ./.github/actions/xcode-toolchain
+
+      - name: Metal toolchain
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build tests
+        run: swift build --build-tests --enable-code-coverage -Xswiftc -warnings-as-errors
+
+      - name: MLX Metal kernels
+        uses: ./.github/actions/mlx-metallib
+
+      - name: Run TS-epic tests (with 1x failed-test rerun)
+        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/ts-attachments" "$RUNNER_TEMP/ts-xunit.xml" --filter "$TS_SUITE_FILTER"
+
+      - name: Upload test attachments
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
+        with:
+          name: ts-test-attachments-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ts-attachments
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Changed-line coverage
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" "origin/$BASE_REF"
+
+      - name: Release GPU on agent bus
+        if: always() && steps.claim-gpu.outcome == 'success'
+        env:
+          AGENT_NAME: ci-${{ github.run_id }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            "$BUS" gpu release || true
+          fi
