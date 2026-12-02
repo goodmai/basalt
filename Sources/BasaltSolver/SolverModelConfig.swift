@@ -24,8 +24,11 @@ public struct SolverModelConfig: Sendable, Equatable {
     }
 
     public func validate() throws(SolverConfigError) {
-        guard latentDimensions > 0, latentDimensions % attentionHeads == 0 else {
-            throw .invalid("latent dimensions \(latentDimensions) must be a positive multiple of \(attentionHeads) heads")
+        guard vocabSize > 0, observationLength > 0, actionCount > 0, goalVocabSize > 0 else {
+            throw .invalid("environment spec sizes must all be positive")
+        }
+        guard attentionHeads > 0, latentDimensions > 0, latentDimensions % attentionHeads == 0 else {
+            throw .invalid("latent dimensions \(latentDimensions) must be a positive multiple of \(attentionHeads) positive heads")
         }
         guard operatorDimensions > 0, operatorDimensions < latentDimensions else {
             throw .invalid("operator dimensions \(operatorDimensions) must be positive and below \(latentDimensions)")

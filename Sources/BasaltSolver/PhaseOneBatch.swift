@@ -33,18 +33,11 @@ public struct PhaseOneBatch: Sendable, Equatable {
 
     public static func sample(
         from trajectories: [Trajectory], batchSize: Int, horizon: Int,
+        terminalFraction: Double = 0,
         using rng: inout some RandomNumberGenerator
     ) -> PhaseOneBatch? {
-        let usable = trajectories.filter { $0.stepCount > 0 }
-        guard let first = usable.first, batchSize > 0, horizon > 0,
-            usable.allSatisfy({ $0.observationLength == first.observationLength })
-        else { return nil }
-        var batch = PhaseOneBatch(batchSize: batchSize, horizon: horizon, observationLength: first.observationLength)
-        for row in 0 ..< batchSize {
-            let trajectory = usable[Int.random(in: 0 ..< usable.count, using: &rng)]
-            batch.fill(row: row, from: trajectory, start: Int.random(in: 0 ..< trajectory.stepCount, using: &rng))
-        }
-        return batch
+        TrajectoryPool(trajectories)?.sample(
+            batchSize: batchSize, horizon: horizon, terminalFraction: terminalFraction, using: &rng)
     }
 
     mutating func fill(row: Int, from trajectory: Trajectory, start: Int) {
@@ -69,5 +62,71 @@ public struct PhaseOneBatch: Sendable, Equatable {
             validTerminal[row] = 1
             terminalIndex[row] = Int32(last - start)
         }
+    }
+}
+
+public struct TrajectoryPool: Sendable {
+    public let trajectories: [Trajectory]
+    public let observationLength: Int
+    public let totalSteps: Int
+    private let cumulativeSteps: [Int]
+    private let decisiveIndices: [Int]
+
+    public init?(_ trajectories: [Trajectory]) {
+        let usable = trajectories.filter { $0.stepCount > 0 }
+        guard let first = usable.first,
+            usable.allSatisfy({ $0.observationLength == first.observationLength })
+        else { return nil }
+        var cumulative: [Int] = []
+        cumulative.reserveCapacity(usable.count)
+        var decisive: [Int] = []
+        var running = 0
+        for (index, trajectory) in usable.enumerated() {
+            running += trajectory.stepCount
+            cumulative.append(running)
+            if trajectory.isDecisive { decisive.append(index) }
+        }
+        self.trajectories = usable
+        self.observationLength = first.observationLength
+        self.totalSteps = running
+        self.cumulativeSteps = cumulative
+        self.decisiveIndices = decisive
+    }
+
+    public func sample(
+        batchSize: Int, horizon: Int, terminalFraction: Double = 0,
+        using rng: inout some RandomNumberGenerator
+    ) -> PhaseOneBatch? {
+        guard batchSize > 0, horizon > 0, totalSteps > 0 else { return nil }
+        var batch = PhaseOneBatch(batchSize: batchSize, horizon: horizon, observationLength: observationLength)
+        for row in 0 ..< batchSize {
+            let pickTerminal = !decisiveIndices.isEmpty && terminalFraction > 0
+                && Double.random(in: 0 ..< 1, using: &rng) < terminalFraction
+            if pickTerminal {
+                let trajectory = trajectories[decisiveIndices[Int.random(in: 0 ..< decisiveIndices.count, using: &rng)]]
+                let earliest = max(0, trajectory.stepCount - horizon)
+                batch.fill(row: row, from: trajectory, start: Int.random(in: earliest ..< trajectory.stepCount, using: &rng))
+            } else {
+                let step = Int.random(in: 0 ..< totalSteps, using: &rng)
+                let index = trajectoryIndex(forStep: step)
+                let offset = step - (index > 0 ? cumulativeSteps[index - 1] : 0)
+                batch.fill(row: row, from: trajectories[index], start: offset)
+            }
+        }
+        return batch
+    }
+
+    private func trajectoryIndex(forStep step: Int) -> Int {
+        var low = 0
+        var high = cumulativeSteps.count - 1
+        while low < high {
+            let mid = (low + high) / 2
+            if cumulativeSteps[mid] <= step {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
     }
 }

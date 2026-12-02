@@ -176,6 +176,63 @@ struct PhaseOneDataTests {
     }
 }
 
+@Suite("Trajectory replay, proportional pooling and tactical bounds")
+struct TrajectoryPoolAndReplayTests {
+    @Test("Replaying a Lichess puzzle produces a decisive trajectory ending in checkmate")
+    func replayChessPuzzleProducesDecisiveTrajectory() throws {
+        let line = "0000H,r4rk1/pp3ppp/8/2bqp2b/3N4/P2Bn2P/1PPN1P2/R1BQ1RK1 w - - 1 15,d1h5 d5g2,1032,78,100,92,mate mateIn1"
+        let puzzle = try ChessPuzzle(csvLine: line[...])
+        let trajectory = try TrajectoryGenerator.chessPuzzle(puzzle)
+        #expect(trajectory.stepCount == 1)
+        #expect(trajectory.outcome == .sideToMoveLost)
+        #expect(trajectory.winnerToMove(at: 0) == true)
+        #expect(trajectory.winnerToMove(at: 1) == false)
+        #expect(trajectory.winnerToMove(at: -1) == nil)
+        #expect(trajectory.winnerToMove(at: 2) == nil)
+        #expect(throws: EnvError.self) {
+            _ = try TrajectoryGenerator.replay(from: Chess(), actions: [4672])
+        }
+    }
+
+    @Test("TrajectoryPool samples proportionally to step count and honors terminalFraction on long games")
+    func poolSamplesProportionallyAndAnchorsTerminals() throws {
+        var rng = EnvRNG(seed: 19)
+        let short = TrajectoryGenerator.cubeSolution(depth: 1, using: &rng)
+        let long = TrajectoryGenerator.cubeSolution(depth: 19, using: &rng)
+        let pool = try #require(TrajectoryPool([short, long]))
+        #expect(pool.totalSteps == 20)
+        let batch = try #require(pool.sample(batchSize: 400, horizon: 4, using: &rng))
+        var oneStepRows = 0
+        for row in 0 ..< 400 where batch.terminalIndex[row] == 1 && batch.validTransition[row * 4 + 1] == 0 {
+            oneStepRows += 1
+        }
+        #expect(oneStepRows < 100)
+        let games = (0 ..< 10).map { _ in
+            TrajectoryGenerator.play(from: Checkers(), maxSteps: 250, tacticalProbability: 0.5, using: &rng)
+        }
+        let gamePool = try #require(TrajectoryPool(games))
+        let anchored = try #require(gamePool.sample(batchSize: 128, horizon: 4, terminalFraction: 1.0, using: &rng))
+        #expect(anchored.validTerminal.allSatisfy { $0 == 1 })
+        #expect(anchored.validTransition.enumerated().filter { $0.offset % 4 == 0 }.allSatisfy { $0.element == 1 })
+    }
+
+    @Test("Public isTactical rejects empty squares, opponent pieces, backwards men and out-of-range actions")
+    func illegalMovesAreNotTactical() {
+        let chess = Chess()
+        #expect(!chess.isTactical(16 * 73))
+        #expect(!chess.isTactical(48 * 73))
+        let blockers = Checkers(ownMen: 1 << 0, ownKings: 0, opponentMen: 1 << 5, opponentKings: 0)
+        #expect(!blockers.isTactical(-1))
+        #expect(!blockers.isTactical(128))
+        #expect(!blockers.isTactical(5 * 4 + 0))
+        #expect(!blockers.isTactical(4 * 4 + 1))
+        #expect(!blockers.isTactical(0 * 4 + 2))
+        let blockedPromotion = Checkers(ownMen: 1 << 24, ownKings: 0, opponentMen: 1 << 28, opponentKings: 0)
+        #expect(!blockedPromotion.isTactical(24 * 4 + 0))
+        #expect(!blockedPromotion.isTactical(24 * 4 + 1))
+    }
+}
+
 @Suite("Phase one schedules and model configuration")
 struct PhaseOneScheduleTests {
     @Test("Target momentum rises from 0.99 to 0.999 along a cosine and stays there")
@@ -190,6 +247,9 @@ struct PhaseOneScheduleTests {
     @Test("The rollout horizon warms up through one, four and eight steps")
     func rolloutHorizonWarmsUp() {
         #expect([0, 33, 34, 66, 67, 100, 200].map { PhaseOneSchedule.rolloutHorizon(step: $0, totalSteps: 100) } == [1, 1, 4, 4, 8, 8, 8])
+        #expect(PhaseOneSchedule.rolloutHorizon(step: 100, totalSteps: 100, full: 0) == 1)
+        #expect(PhaseOneSchedule.batchHorizon(full: 1) == 4)
+        #expect(PhaseOneSchedule.batchHorizon(full: 8) == 8)
     }
 
     @Test("Rollout weights sum to one at every horizon, so the loss scale does not jump when the horizon grows", arguments: [1, 4, 8])
@@ -199,6 +259,9 @@ struct PhaseOneScheduleTests {
         #expect(abs(weights.reduce(0, +) - 1) < 1e-12)
         #expect(zip(weights, weights.dropFirst()).allSatisfy { abs($1 / $0 - 0.9) < 1e-12 })
         #expect(PhaseOneSchedule.rolloutWeights(horizon: 0, discount: 0.9).isEmpty)
+        #expect(PhaseOneSchedule.rolloutWeights(horizon: 2, discount: -1).isEmpty)
+        #expect(PhaseOneSchedule.rolloutWeights(horizon: 2, discount: .nan).isEmpty)
+        #expect(PhaseOneSchedule.rolloutWeights(horizon: 3, discount: 0) == [1, 0, 0])
     }
 
     @Test("A model configuration takes its sizes from the environment and rejects inconsistent dimensions")
@@ -209,6 +272,11 @@ struct PhaseOneScheduleTests {
         #expect(config.actionCount == 4672)
         #expect(config.isTwoPlayer)
         try config.validate()
+        config.attentionHeads = 0
+        #expect(throws: SolverConfigError.self) { try config.validate() }
+        config.attentionHeads = -8
+        #expect(throws: SolverConfigError.self) { try config.validate() }
+        config.attentionHeads = 8
         config.latentDimensions = 250
         #expect(throws: SolverConfigError.self) { try config.validate() }
         config.latentDimensions = 256
@@ -217,6 +285,10 @@ struct PhaseOneScheduleTests {
         config.operatorDimensions = 64
         config.rolloutHorizon = 3
         #expect(throws: SolverConfigError.self) { try config.validate() }
+        let badSpec = EnvSpec(
+            actionCount: 0, observationLength: 10, vocabSize: 10,
+            goalLength: 4, goalVocabSize: 4, isTwoPlayer: false)
+        #expect(throws: SolverConfigError.self) { try SolverModelConfig(spec: badSpec).validate() }
         #expect(SolverModelConfig(spec: RubikCube.spec).goalLength == 48)
     }
 }

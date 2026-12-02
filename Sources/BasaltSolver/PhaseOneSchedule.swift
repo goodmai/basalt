@@ -10,16 +10,22 @@ public enum PhaseOneSchedule {
     }
 
     public static func rolloutHorizon(step: Int, totalSteps: Int, full: Int = 8) -> Int {
+        let limit = max(1, full)
         let stage = progress(step: step, totalSteps: totalSteps)
         if stage < 1.0 / 3 { return 1 }
-        return stage < 2.0 / 3 ? max(1, full / 2) : full
+        return stage < 2.0 / 3 ? max(1, limit / 2) : limit
+    }
+
+    public static func batchHorizon(full: Int = 8) -> Int {
+        max(SolverModelConfig.horizons.upperBound, full)
     }
 
     public static func rolloutWeights(horizon: Int, discount: Double) -> [Double] {
-        guard horizon > 0 else { return [] }
+        guard horizon > 0, discount.isFinite, discount >= 0 else { return [] }
         var weights = [1.0]
         for _ in 1 ..< horizon { weights.append((weights.last ?? 1) * discount) }
         let total = weights.reduce(0, +)
+        guard total.isFinite, total > 0 else { return [] }
         return weights.map { $0 / total }
     }
 }
