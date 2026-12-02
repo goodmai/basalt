@@ -84,6 +84,7 @@ public struct BasaltCLI: AsyncParsableCommand {
             SelfEditCommand.self,
             XrayCommand.self,
             PuzzlesCommand.self,
+            SolverCommand.self,
             RingWorkerCommand.self,
         ],
         defaultSubcommand: ChatCommand.self
