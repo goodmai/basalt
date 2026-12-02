@@ -210,4 +210,19 @@ extension ToolCallEdgeCaseTests {
         #expect(ToolCallEdgeCases.utf8(wire["new_string"]) == Array(expected.utf8))
         #expect(ToolCallEdgeCases.utf8(history["new_string"]) == Array(expected.utf8))
     }
+
+    @Test("ToolCallRepairer strips GigaChat function_call and message_sep markers when rebuilding a call")
+    func repairsGigaChatProtocolMarkers() throws {
+        let raw = "<|function_call|>\n{\"name\": \"Edit\", \"arguments\": {\"file_path\": \"a.swift\"}}\n<|message_sep|>"
+        let repaired = try #require(ToolCallRepairer.repairToolCall(
+            name: nil,
+            callID: "call_gc_1",
+            rawText: raw,
+            truncated: false,
+            declaredTools: ["Edit"]
+        ))
+        #expect(repaired.id == "call_gc_1")
+        #expect(repaired.name == "Edit")
+        #expect(repaired.arguments == #"{"file_path":"a.swift"}"#)
+    }
 }

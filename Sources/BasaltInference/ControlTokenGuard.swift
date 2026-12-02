@@ -8,7 +8,7 @@ struct ControlTokenGuard: Sendable, Equatable {
     let tokens: [String]
 
     init(tokens: [String]) {
-        self.tokens = Set(tokens.filter(Self.isMarkup)).sorted { $0.count > $1.count }
+        self.tokens = Set(tokens.compactMap(Self.normalizedMarkup)).sorted { $0.count > $1.count }
     }
 
     init(modelDirectory: URL) {
@@ -16,7 +16,17 @@ struct ControlTokenGuard: Sendable, Equatable {
     }
 
     static func isMarkup(_ token: String) -> Bool {
-        token.count >= 3 && token.contains(where: { "<[|".contains($0) }) && !token.contains(where: \.isWhitespace)
+        normalizedMarkup(token) != nil
+    }
+
+    static func normalizedMarkup(_ token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3,
+              trimmed.contains(where: { "<[|".contains($0) }),
+              !trimmed.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        return trimmed
     }
 
     static func addedTokens(in directory: URL) -> [String] {

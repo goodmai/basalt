@@ -141,7 +141,11 @@ struct PromptCacheTree {
             let template = deepest.layers[layer].count == 1 ? rowTemplates[layer]?.emptied() : nil
             var cache: KVCache = template ?? KVCacheSimple()
             cache.state = deepest.layers[layer].indices.map { part in
-                concatenated(path.map { $0.node.layers[layer][part][.ellipsis, ..<$0.used, 0...] }, axis: 2)
+                if path.count == 1 {
+                    let slice = deepest.layers[layer][part]
+                    return last.used == slice.dim(2) ? slice : slice[.ellipsis, ..<last.used, 0...]
+                }
+                return concatenated(path.map { $0.node.layers[layer][part][.ellipsis, ..<$0.used, 0...] }, axis: 2)
             }
             return cache
         }
@@ -401,6 +405,8 @@ extension PromptCacheTree {
             row.state = []
         } else if let sharded = layer as? ShardedKVCache {
             sharded.state = []
+        } else if let paged = layer as? PagedKVCache {
+            paged.release()
         }
     }
 
