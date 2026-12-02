@@ -121,15 +121,20 @@ public struct Chess: TaskEnvironment {
         self.init(board: squares, castling: 15, enPassantSquare: -1, halfmoveClock: 0, whiteToMove: true)
     }
 
-    init(board: InlineArray<64, UInt8>, castling: UInt8, enPassantSquare: Int8, halfmoveClock: UInt8, whiteToMove: Bool) {
+    init(
+        board: InlineArray<64, UInt8>, castling: UInt8, enPassantSquare: Int8, halfmoveClock: UInt8,
+        whiteToMove: Bool, ready: Bool = true
+    ) {
         self.board = board
         self.castling = castling
         self.enPassantSquare = enPassantSquare
         self.halfmoveClock = halfmoveClock
         self.whiteToMove = whiteToMove
         history = InlineArray(repeating: 0)
-        recordPosition()
-        outcome = evaluateOutcome()
+        if ready {
+            recordPosition()
+            outcome = evaluateOutcome()
+        }
     }
 
     public var repetitions: Int {
@@ -154,7 +159,7 @@ public struct Chess: TaskEnvironment {
 
     public func writeObservation(into tokens: inout [UInt8], at offset: Int) {
         for square in 0 ..< 64 { tokens[offset + square] = board[square] }
-        for bit in 0 ..< 4 { tokens[offset + 64 + bit] = 13 + (castling >> UInt8(bit)) & 1 }
+        for bit in 0 ..< 4 { tokens[offset + 64 + bit] = 13 + ((castling >> UInt8(bit)) & 1) }
         tokens[offset + 68] = enPassantSquare < 0 ? 15 : 16 + UInt8(enPassantSquare % 8)
         tokens[offset + 69] = 24 + min(halfmoveClock / 10, 9)
         tokens[offset + 70] = 34 + UInt8(min(max(repetitions, 1), 3) - 1)

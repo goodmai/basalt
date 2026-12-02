@@ -18,9 +18,16 @@ public struct EnvBatch<Environment: TaskEnvironment>: Sendable {
     public func writeMasks(into words: inout [UInt64]) {
         let width = Environment.spec.maskWords
         if words.count != count * width { words = [UInt64](repeating: 0, count: count * width) }
+        let copyWords = min(width, ActionMask.wordCount)
         for index in environments.indices {
+            let base = index * width
+            guard environments[index].outcome == .ongoing else {
+                for word in 0 ..< width { words[base + word] = 0 }
+                continue
+            }
             let mask = environments[index].legalMask
-            for word in 0 ..< width { words[index * width + word] = mask.words[word] }
+            for word in 0 ..< copyWords { words[base + word] = mask.words[word] }
+            for word in copyWords ..< width { words[base + word] = 0 }
         }
     }
 

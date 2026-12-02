@@ -13,7 +13,7 @@ extension Chess {
             halfmoveClock = 0
             historyCount = 0
         } else {
-            halfmoveClock = min(halfmoveClock + 1, 250)
+            halfmoveClock = halfmoveClock < 250 ? halfmoveClock + 1 : 250
         }
         flip()
         if enPassantSquare >= 0, !hasLegalEnPassant { enPassantSquare = -1 }
@@ -59,18 +59,23 @@ extension Chess {
 
     var hasInsufficientMaterial: Bool {
         var knights = 0
-        var bishopsBySquareColor = [0, 0]
+        var darkBishops = 0
+        var lightBishops = 0
         for square in 0 ..< 64 {
             let piece = board[square] > ChessPiece.opponent ? board[square] - ChessPiece.opponent : board[square]
             switch piece {
             case 0, ChessPiece.king: continue
             case ChessPiece.knight: knights += 1
-            case ChessPiece.bishop: bishopsBySquareColor[(square / 8 + square % 8) % 2] += 1
+            case ChessPiece.bishop:
+                if (square / 8 + square % 8) % 2 == 0 {
+                    darkBishops += 1
+                } else {
+                    lightBishops += 1
+                }
             default: return false
             }
         }
-        let bishops = bishopsBySquareColor[0] + bishopsBySquareColor[1]
-        return knights + bishops <= 1 || (knights == 0 && (bishopsBySquareColor[0] == 0 || bishopsBySquareColor[1] == 0))
+        return knights + darkBishops + lightBishops <= 1 || (knights == 0 && (darkBishops == 0 || lightBishops == 0))
     }
 
     func evaluateOutcome() -> EnvOutcome {

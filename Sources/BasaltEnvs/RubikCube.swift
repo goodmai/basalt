@@ -83,14 +83,16 @@ public struct RubikCube: TaskEnvironment {
 
     public var outcome: EnvOutcome { isSolved ? .solved : .ongoing }
 
-    public var legalMask: ActionMask { ActionMask(first: 18) }
+    public var legalMask: ActionMask { isSolved ? ActionMask() : ActionMask(first: 18) }
 
     public var key: CubeKey {
-        var parts: [UInt64] = [0, 0, 0]
-        for index in 0 ..< 48 {
-            parts[index / 16] |= UInt64(stickers[index]) << UInt64(index % 16 * 3)
-        }
-        return CubeKey(low: parts[0], middle: parts[1], high: parts[2])
+        var low: UInt64 = 0
+        var middle: UInt64 = 0
+        var high: UInt64 = 0
+        for index in 0 ..< 16 { low |= UInt64(stickers[index]) << UInt64(index * 3) }
+        for index in 0 ..< 16 { middle |= UInt64(stickers[index + 16]) << UInt64(index * 3) }
+        for index in 0 ..< 16 { high |= UInt64(stickers[index + 32]) << UInt64(index * 3) }
+        return CubeKey(low: low, middle: middle, high: high)
     }
 
     public func writeObservation(into tokens: inout [UInt8], at offset: Int) {
@@ -102,12 +104,14 @@ public struct RubikCube: TaskEnvironment {
     }
 
     public mutating func step(_ action: Int) throws(EnvError) -> StepResult {
+        guard outcome == .ongoing else { throw .episodeOver }
         guard action >= 0, action < 18 else { throw .illegalAction(action) }
         apply(action)
         return StepResult(outcome: outcome, sideToMoveChanged: false)
     }
 
-    mutating func apply(_ action: Int) {
+    public mutating func apply(_ action: Int) {
+        guard action >= 0, action < 18 else { return }
         let previous = stickers
         let base = action * 48
         for index in 0 ..< 48 {
@@ -118,7 +122,8 @@ public struct RubikCube: TaskEnvironment {
 
 extension RubikCube {
     public static func inverse(_ action: Int) -> Int {
-        action / 3 * 3 + (2 - action % 3)
+        guard action >= 0, action < 18 else { return -1 }
+        return action / 3 * 3 + (2 - action % 3)
     }
 
     public static func isCanonical(_ action: Int, after previous: Int?) -> Bool {
@@ -132,6 +137,7 @@ extension RubikCube {
         depth: Int, using rng: inout some RandomNumberGenerator
     ) -> (cube: RubikCube, moves: [Int]) {
         var cube = RubikCube()
+        guard depth > 0 else { return (cube, []) }
         var moves: [Int] = []
         moves.reserveCapacity(depth)
         while moves.count < depth {
@@ -159,8 +165,9 @@ extension RubikCube {
 
     public static func exactDistances(maxDepth: Int) -> [CubeKey: UInt8] {
         var distances: [CubeKey: UInt8] = [RubikCube().key: 0]
+        guard maxDepth > 0 else { return distances }
         var frontier = [RubikCube()]
-        for depth in 0 ..< maxDepth {
+        for depth in 0 ..< min(maxDepth, 254) {
             var next: [RubikCube] = []
             for cube in frontier {
                 for action in 0 ..< 18 {

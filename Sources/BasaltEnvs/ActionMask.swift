@@ -1,4 +1,4 @@
-public struct ActionMask: Sendable {
+public struct ActionMask: Sendable, Equatable {
     public static let wordCount = 73
     public static let capacity = wordCount * 64
 
@@ -10,7 +10,13 @@ public struct ActionMask: Sendable {
 
     public init(first count: Int) {
         self.init()
+        guard count > 0 else { return }
         for action in 0 ..< min(count, Self.capacity) { insert(action) }
+    }
+
+    public static func == (lhs: ActionMask, rhs: ActionMask) -> Bool {
+        for index in 0 ..< Self.wordCount where lhs.words[index] != rhs.words[index] { return false }
+        return true
     }
 
     public mutating func insert(_ action: Int) {
@@ -45,6 +51,7 @@ public struct ActionMask: Sendable {
     }
 
     public func action(atRank rank: Int) -> Int? {
+        guard rank >= 0 else { return nil }
         var remaining = rank
         for index in 0 ..< Self.wordCount {
             var word = words[index]

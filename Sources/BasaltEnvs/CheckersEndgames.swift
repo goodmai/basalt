@@ -1,7 +1,8 @@
 public enum CheckersEndgames {
     public static func positions(maxPieces: Int) -> [Checkers] {
+        guard maxPieces >= 2 else { return [] }
         var all: [Checkers] = []
-        for total in 2 ... max(2, maxPieces) {
+        for total in 2 ... maxPieces {
             for own in 1 ..< total {
                 for ownKings in 0 ... own {
                     for opponentKings in 0 ... total - own {

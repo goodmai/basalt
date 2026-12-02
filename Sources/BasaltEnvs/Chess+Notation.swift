@@ -3,48 +3,88 @@ extension Chess {
         let fields = fen.split(separator: " ")
         guard fields.count >= 4 else { throw .malformed("FEN needs at least 4 fields: \(fen)") }
         let squares = try Self.board(placement: fields[0])
-        var rights: UInt8 = 0
-        for (index, letter) in "KQkq".enumerated() where fields[2].contains(letter) { rights |= 1 << UInt8(index) }
+        let rights = try Self.castlingRights(fields[2], in: squares)
         var enPassant: Int8 = -1
         if fields[3] != "-" {
             guard let square = Self.square(named: fields[3]) else { throw .malformed("bad en passant square: \(fields[3])") }
             enPassant = Int8(square)
         }
-        let clock = fields.count > 4 ? UInt8(clamping: Int(fields[4]) ?? 0) : 0
+        let clock: UInt8
+        if fields.count > 4 {
+            guard let parsed = Int(fields[4]), parsed >= 0 else {
+                throw .malformed("bad halfmove clock: \(fields[4])")
+            }
+            clock = UInt8(clamping: parsed)
+        } else {
+            clock = 0
+        }
         guard fields[1] == "w" || fields[1] == "b" else { throw .malformed("bad side to move: \(fields[1])") }
         var position = Chess(
-            board: squares, castling: rights, enPassantSquare: enPassant, halfmoveClock: clock, whiteToMove: true)
+            board: squares, castling: rights, enPassantSquare: enPassant, halfmoveClock: clock,
+            whiteToMove: true, ready: false)
         if fields[1] == "b" { position.flip() }
         if position.enPassantSquare >= 0 {
             let target = Int(position.enPassantSquare)
-            guard target / 8 == 5, position.board[target - 8] == ChessPiece.pawn + ChessPiece.opponent else {
+            guard target / 8 == 5,
+                position.board[target] == 0,
+                position.board[target + 8] == 0,
+                position.board[target - 8] == ChessPiece.pawn + ChessPiece.opponent
+            else {
                 throw .malformed("en passant square \(fields[3]) has no pawn that just advanced two squares")
             }
             if !position.hasLegalEnPassant { position.enPassantSquare = -1 }
         }
-        position.historyCount = 0
         position.recordPosition()
         position.outcome = position.evaluateOutcome()
         self = position
     }
 
+    static func castlingRights(_ field: Substring, in squares: borrowing InlineArray<64, UInt8>) throws(EnvError) -> UInt8 {
+        if field == "-" { return 0 }
+        var rights: UInt8 = 0
+        for character in field {
+            let bit: UInt8
+            switch character {
+            case "K": bit = 1
+            case "Q": bit = 2
+            case "k": bit = 4
+            case "q": bit = 8
+            default: throw .malformed("bad castling rights: \(field)")
+            }
+            guard rights & bit == 0 else { throw .malformed("duplicate castling right: \(field)") }
+            rights |= bit
+        }
+        if squares[4] != ChessPiece.king { rights &= ~3 }
+        if squares[7] != ChessPiece.rook { rights &= ~1 }
+        if squares[0] != ChessPiece.rook { rights &= ~2 }
+        if squares[60] != ChessPiece.king + ChessPiece.opponent { rights &= ~12 }
+        if squares[63] != ChessPiece.rook + ChessPiece.opponent { rights &= ~4 }
+        if squares[56] != ChessPiece.rook + ChessPiece.opponent { rights &= ~8 }
+        return rights
+    }
+
     static func board(placement: Substring) throws(EnvError) -> InlineArray<64, UInt8> {
         var squares = InlineArray<64, UInt8>(repeating: 0)
-        let ranks = placement.split(separator: "/")
+        let ranks = placement.split(separator: "/", omittingEmptySubsequences: false)
         guard ranks.count == 8 else { throw .malformed("FEN needs 8 ranks: \(placement)") }
+        var whiteKings = 0
+        var blackKings = 0
         for (row, rank) in ranks.enumerated() {
             var file = 0
             for character in rank {
-                if let skip = character.wholeNumberValue {
-                    file += skip
+                if let scalar = character.asciiValue, (49 ... 56).contains(scalar) {
+                    file += Int(scalar - 48)
                     continue
                 }
                 guard file < 8, let piece = Self.piece(for: character) else { throw .malformed("bad FEN rank: \(rank)") }
+                if piece == ChessPiece.king { whiteKings += 1 }
+                if piece == ChessPiece.king + ChessPiece.opponent { blackKings += 1 }
                 squares[(7 - row) * 8 + file] = piece
                 file += 1
             }
             guard file == 8 else { throw .malformed("bad FEN rank: \(rank)") }
         }
+        guard whiteKings == 1, blackKings == 1 else { throw .malformed("FEN needs one king per side: \(placement)") }
         return squares
     }
 
@@ -56,16 +96,16 @@ extension Chess {
 
     static func square(named name: Substring) -> Int? {
         let scalars = Array(name.utf8)
-        guard scalars.count >= 2, (97 ... 104).contains(scalars[0]), (49 ... 56).contains(scalars[1]) else { return nil }
+        guard scalars.count == 2, (97 ... 104).contains(scalars[0]), (49 ... 56).contains(scalars[1]) else { return nil }
         return Int(scalars[1] - 49) * 8 + Int(scalars[0] - 97)
     }
 
     public func action(uci: Substring) throws(EnvError) -> Int {
-        guard uci.count >= 4, let from = Self.square(named: uci.prefix(2)),
+        guard uci.count == 4 || uci.count == 5, let from = Self.square(named: uci.prefix(2)),
             let to = Self.square(named: uci.dropFirst(2).prefix(2))
         else { throw .malformed("bad UCI move: \(uci)") }
         var promotion: UInt8 = 0
-        if uci.count > 4 {
+        if uci.count == 5 {
             guard let piece = Self.piece(for: Character(uci.dropFirst(4).prefix(1).uppercased())) else {
                 throw .malformed("bad UCI promotion: \(uci)")
             }

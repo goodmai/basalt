@@ -11,11 +11,11 @@ struct RubikCubeTests {
     }
 
     @Test("Quarter turns have order four and half turns order two", arguments: 0 ..< 18)
-    func movesHaveTheirOrder(action: Int) throws {
+    func movesHaveTheirOrder(action: Int) {
         var cube = RubikCube()
         let order = action % 3 == 1 ? 2 : 4
         for turn in 1 ... order {
-            _ = try cube.step(action)
+            cube.apply(action)
             #expect(cube.isSolved == (turn == order))
         }
     }
@@ -32,10 +32,10 @@ struct RubikCubeTests {
     }
 
     @Test("The commutator of two adjacent faces has order six")
-    func adjacentCommutatorHasOrderSix() throws {
+    func adjacentCommutatorHasOrderSix() {
         var cube = RubikCube()
         for round in 1 ... 6 {
-            for action in [0, 6, RubikCube.inverse(0), RubikCube.inverse(6)] { _ = try cube.step(action) }
+            for action in [0, 6, RubikCube.inverse(0), RubikCube.inverse(6)] { cube.apply(action) }
             #expect(cube.isSolved == (round == 6))
         }
     }
@@ -85,9 +85,15 @@ struct RubikCubeTests {
         }
     }
 
-    @Test("The cube rejects an action outside its eighteen moves")
+    @Test("The cube rejects an action outside its eighteen moves and guards negative helper bounds")
     func outOfRangeActionIsRejected() {
-        var cube = RubikCube()
-        #expect(throws: EnvError.illegalAction(18)) { try cube.step(18) }
+        var solved = RubikCube()
+        #expect(throws: EnvError.episodeOver) { try solved.step(18) }
+        var rng = EnvRNG(seed: 1)
+        var scrambled = RubikCube.scramble(depth: 3, using: &rng).cube
+        #expect(throws: EnvError.illegalAction(18)) { try scrambled.step(18) }
+        #expect(RubikCube.inverse(18) == -1)
+        #expect(RubikCube.scramble(depth: -1, using: &rng).moves.isEmpty)
+        #expect(RubikCube.exactDistances(maxDepth: -1).count == 1)
     }
 }

@@ -49,6 +49,10 @@ struct EnvContractTests {
         #expect(Chess.spec.maskWords == ActionMask.wordCount)
         #expect(Chess.spec.observationLength == 71)
         #expect(Checkers.spec.observationLength == 35)
+        let custom = EnvSpec(
+            actionCount: 2, observationLength: 3, vocabSize: 4,
+            goalLength: 4, goalVocabSize: 2, isTwoPlayer: false)
+        #expect(custom.maskWords == 1)
     }
 
     @Test("Goals are at least four tokens long and stay inside the goal vocabulary")
@@ -70,7 +74,9 @@ struct EnvContractTests {
 
     @Test("A random playout only ever takes masked-in actions and reports the outcome the state holds", arguments: [1, 2, 3] as [UInt64])
     func playoutsStayLegal(seed: UInt64) throws {
-        #expect(try Self.playout(RubikCube(), seed: seed, limit: 60).actions.count == 60)
+        var cubeRng = EnvRNG(seed: seed)
+        let scrambled = RubikCube.scramble(depth: 10, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled, seed: seed, limit: 60).actions.count == 60)
         let checkers = try Self.playout(Checkers(), seed: seed, limit: 600)
         #expect(checkers.outcome != .ongoing)
         #expect(checkers.turnChanges < checkers.actions.count)
@@ -88,10 +94,11 @@ struct EnvContractTests {
 
     @Test("Stepping an action outside the mask is refused in every environment")
     func maskedActionsAreRefused() throws {
+        var rng = EnvRNG(seed: 5)
         #expect(Self.rejectsEveryMaskedAction(RubikCube()))
+        #expect(Self.rejectsEveryMaskedAction(RubikCube.scramble(depth: 3, using: &rng).cube))
         var checkers = Checkers()
         var chess = Chess()
-        var rng = EnvRNG(seed: 5)
         for _ in 0 ..< 12 {
             #expect(Self.rejectsEveryMaskedAction(checkers))
             #expect(Self.rejectsEveryMaskedAction(chess))
@@ -103,11 +110,26 @@ struct EnvContractTests {
 
     @Test("A finished game has an empty mask and refuses further steps")
     func finishedGamesRefuseSteps() throws {
+        var solvedCube = RubikCube()
+        #expect(solvedCube.legalMask.isEmpty)
+        #expect(throws: EnvError.episodeOver) { try solvedCube.step(0) }
+        var lostCheckers = Checkers(ownMen: 1, ownKings: 0, opponentMen: 0x210, opponentKings: 0)
+        #expect(lostCheckers.legalMask.isEmpty)
+        #expect(throws: EnvError.episodeOver) { try lostCheckers.step(0) }
         var mated = try Chess(fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
         let result = try mated.step(mated.action(uci: "f7g7"))
         #expect(result.outcome == .sideToMoveLost)
         #expect(mated.legalMask.isEmpty)
         #expect(throws: EnvError.episodeOver) { try mated.step(0) }
+        var rng = EnvRNG(seed: 1)
+        var cubeBatch = EnvBatch([RubikCube(), RubikCube.scramble(depth: 3, using: &rng).cube])
+        var cubeMasks: [UInt64] = []
+        var cubeResults: [StepResult] = []
+        cubeBatch.writeMasks(into: &cubeMasks)
+        #expect(cubeMasks[0] == 0)
+        #expect(cubeMasks[1].nonzeroBitCount == 18)
+        try cubeBatch.step([0, 0], results: &cubeResults)
+        #expect(cubeResults[0] == StepResult(outcome: .solved, sideToMoveChanged: false))
     }
 
     @Test("A batch writes observations and bit masks side by side and steps every environment")
@@ -161,17 +183,24 @@ struct EnvContractTests {
             _ = try chess.step(second)
         }
     }
+}
 
+@Suite("Resource budget and action mask primitives honour bounds and ordering")
+struct EnvPrimitiveTests {
     @Test("A resource budget accepts charges up to its limits and refuses the one that would exceed them")
     func budgetRefusesOverspend() {
         var budget = ResourceBudget(maxSteps: 2, maxFlops: 100)
         let charges = [
             budget.charge(steps: 1, flops: 60), budget.charge(flops: 41),
             budget.charge(steps: 1, flops: 40), budget.charge(steps: 1),
+            budget.charge(steps: -1), budget.charge(flops: -1), budget.charge(steps: .max),
         ]
-        #expect(charges == [true, false, true, false])
+        #expect(charges == [true, false, true, false, false, false, false])
         #expect(budget.steps == 2)
         #expect(budget.flops == 100)
+        let clamped = ResourceBudget(maxSteps: -5, maxFlops: -10)
+        #expect(clamped.maxSteps == 0)
+        #expect(clamped.maxFlops == 0)
     }
 
     @Test("An action mask counts, ranks and iterates its bits in ascending order")
@@ -184,6 +213,8 @@ struct EnvContractTests {
         #expect(mask.count == 4)
         #expect(mask.action(atRank: 2) == 130)
         #expect(mask.action(atRank: 4) == nil)
+        #expect(mask.action(atRank: -1) == nil)
+        #expect(ActionMask(first: -1) == ActionMask())
         #expect(!mask.contains(-1))
         #expect(!mask.contains(ActionMask.capacity))
         var rng = EnvRNG(seed: 1)

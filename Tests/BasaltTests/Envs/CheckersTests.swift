@@ -102,10 +102,33 @@ struct CheckersTests {
         #expect(position.quietPlies == 0)
         #expect(position.repetitions == 1)
         #expect(Checkers.drawAfterQuietPlies == 80)
+        var kings = Checkers(ownMen: 0, ownKings: Self.bits([0, 1]), opponentMen: 0, opponentKings: Self.bits([30, 31]))
+        var seen: Set<CheckersKey> = [kings.key]
+        for _ in 0 ..< 80 {
+            var chosen: Int?
+            kings.legalMask.forEach { action in
+                guard chosen == nil else { return }
+                var next = kings
+                guard (try? next.step(action)) != nil, next.quietPlies > kings.quietPlies,
+                    next.outcome != .sideToMoveLost, !seen.contains(next.key)
+                else { return }
+                if next.outcome == .draw { chosen = action; return }
+                var replyState = next
+                guard let reply = next.legalMask.action(atRank: 0),
+                    (try? replyState.step(reply)) != nil, replyState.quietPlies > next.quietPlies
+                else { return }
+                chosen = action
+            }
+            _ = try kings.step(try #require(chosen))
+            seen.insert(kings.key)
+        }
+        #expect(kings.outcome == .draw)
     }
 
     @Test("With two pieces on the board every solved position leads, by best play, to a side with no move in exactly the stated number of turns")
     func endgameDistancesAreExact() throws {
+        #expect(CheckersEndgames.positions(maxPieces: 1).isEmpty)
+        #expect(CheckersEndgames.distances(maxPieces: 1).isEmpty)
         let distances = CheckersEndgames.distances(maxPieces: 2)
         #expect(distances.values.contains { $0 > 0 })
         #expect(distances.values.contains { $0 < 0 })

@@ -126,6 +126,7 @@ struct ChessTests {
         #expect(try Self.play("b1b2 h8g8", from: fen).outcome == .draw)
         #expect(try Self.play("b1b2", from: "7k/8/8/8/8/8/8/KR6 w - - 99 80").outcome == .draw)
         #expect(try Chess(fen: "7k/8/8/8/8/8/8/KR6 w - - 100 80").outcome == .draw)
+        #expect(try Chess(fen: "7k/8/8/8/8/8/8/KR6 w - - 255 150").perft(2) > 0)
     }
 
     @Test("Checkmate delivered on the hundredth halfmove is a win, not a draw by the fifty-move rule")
@@ -157,12 +158,26 @@ struct ChessTests {
         #expect(repeated.outcome == .draw)
     }
 
-    @Test("Malformed FEN and move text are reported, not trapped", arguments: ["", "8/8 w - -", "9/8/8/8/8/8/8/8 w - - 0 1", "8/8/8/8/8/8/8/8 x - - 0 1", "8/8/8/8/8/8/8/8 w - z9 0 1", "4k3/8/8/8/8/8/1P6/4K3 w - a3 0 1", "4k3/8/8/3P4/8/8/8/4K3 w - e6 0 1"])
-    func malformedFENIsReported(fen: String) {
+    @Test(
+        "Malformed FEN and move text are reported, not trapped",
+        arguments: [
+            "", "8/8 w - -", "9/8/8/8/8/8/8/8 w - - 0 1", "8/8/8/8/8/8/8/8 x - - 0 1",
+            "8/8/8/8/8/8/8/8 w - z9 0 1", "4k3/8/8/8/8/8/1P6/4K3 w - a3 0 1",
+            "4k3/8/8/3P4/8/8/8/4K3 w - e6 0 1", "4k3/8/4N3/3Pp3/8/8/8/4K3 w - e6 0 1",
+            "8/8/4K3/3Pp3/8/8/8/4k3 w - e6 0 1", "4k3/4p3/8/3Pp3/8/8/8/4K3 w - e6 0 1",
+            "/8/8/8/8/8/8/8/8 w - - 0 1", "8//8/8/8/8/8/8 w - - 0 1",
+            "8/8/8/8/8/8/8/8 w - - 0 1", "4k3/8/8/8/8/8/8/4K3 w XYZ - 0 1",
+            "4k3/8/8/8/8/8/8/4K3 w KK - 0 1", "4k3/8/8/8/8/8/8/4K3 w - - -5 1",
+            "4k3/8/8/8/8/8/8/4K3 w - - abc 1", "4k3/8/8/8/8/8/8/4K3 w - e6xyz 0 1",
+        ])
+    func malformedFENIsReported(fen: String) throws {
         #expect(throws: EnvError.self) { try Chess(fen: fen) }
         #expect(throws: EnvError.self) { try Chess().action(uci: "e2") }
         #expect(throws: EnvError.self) { try Chess().action(uci: "e2e5") }
         #expect(throws: EnvError.self) { try Chess().action(uci: "e2e4x") }
+        #expect(throws: EnvError.self) { try Chess().action(uci: "a7a8qgarbage") }
+        let stripped = try Chess(fen: "4k3/8/8/8/8/8/8/4K3 w KQkq - 0 1")
+        #expect(Array(stripped.observation[64 ..< 68]) == [13, 13, 13, 13])
     }
 }
 

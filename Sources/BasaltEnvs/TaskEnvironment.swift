@@ -6,6 +6,22 @@ public struct EnvSpec: Sendable, Equatable {
     public let goalVocabSize: Int
     public let isTwoPlayer: Bool
 
+    public init(
+        actionCount: Int,
+        observationLength: Int,
+        vocabSize: Int,
+        goalLength: Int,
+        goalVocabSize: Int,
+        isTwoPlayer: Bool
+    ) {
+        self.actionCount = actionCount
+        self.observationLength = observationLength
+        self.vocabSize = vocabSize
+        self.goalLength = goalLength
+        self.goalVocabSize = goalVocabSize
+        self.isTwoPlayer = isTwoPlayer
+    }
+
     public var maskWords: Int { (actionCount + 63) / 64 }
 }
 
@@ -81,12 +97,14 @@ public struct ResourceBudget: Sendable, Equatable {
     public private(set) var flops = 0
 
     public init(maxSteps: Int, maxFlops: Int) {
-        self.maxSteps = maxSteps
-        self.maxFlops = maxFlops
+        self.maxSteps = max(0, maxSteps)
+        self.maxFlops = max(0, maxFlops)
     }
 
     public mutating func charge(steps addedSteps: Int = 0, flops addedFlops: Int = 0) -> Bool {
-        guard steps + addedSteps <= maxSteps, flops + addedFlops <= maxFlops else { return false }
+        guard addedSteps >= 0, addedFlops >= 0,
+            addedSteps <= maxSteps - steps, addedFlops <= maxFlops - flops
+        else { return false }
         steps += addedSteps
         flops += addedFlops
         return true

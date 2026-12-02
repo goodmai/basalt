@@ -14,9 +14,18 @@ extension Chess {
     }
 
     var hasLegalEnPassant: Bool {
-        let moves = pseudoMoves()
+        let target = Int(enPassantSquare)
+        guard target / 8 == 5, target < 64 else { return false }
         let king = kingSquare
-        for index in 0 ..< moves.count where moves[index].kind == .enPassant && isSafe(moves[index], king: king) {
+        let file = target % 8
+        if file > 0, board[target - 9] == ChessPiece.pawn,
+            isSafe(ChessMove(from: UInt8(target - 9), to: UInt8(target), promotion: 0, kind: .enPassant), king: king)
+        {
+            return true
+        }
+        if file < 7, board[target - 7] == ChessPiece.pawn,
+            isSafe(ChessMove(from: UInt8(target - 7), to: UInt8(target), promotion: 0, kind: .enPassant), king: king)
+        {
             return true
         }
         return false
@@ -89,7 +98,7 @@ extension Chess {
         for target in [file > 0 ? square + 7 : -1, file < 7 ? square + 9 : -1] where target >= 0 {
             if Self.isOpponent(board[target]) {
                 addPawnAdvance(from: square, to: target, kind: .quiet, moves: &moves)
-            } else if target == Int(enPassantSquare) {
+            } else if board[target] == 0, target == Int(enPassantSquare) {
                 addPawnAdvance(from: square, to: target, kind: .enPassant, moves: &moves)
             }
         }
