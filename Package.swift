@@ -57,6 +57,11 @@ let package = Package(
             swiftSettings: swiftSettings
         ),
         .target(
+            name: "BasaltEnvs",
+            path: "Sources/BasaltEnvs",
+            swiftSettings: swiftSettings
+        ),
+        .target(
             name: "BasaltHarness",
             dependencies: ["BasaltCore"],
             path: "Sources/BasaltHarness",
@@ -175,7 +180,7 @@ let package = Package(
             name: "BasaltTests",
             dependencies: [
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
-                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech",
+                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
                 .product(name: "CoreMetrics", package: "swift-metrics"),
                 .product(name: "MetricsTestKit", package: "swift-metrics"),
