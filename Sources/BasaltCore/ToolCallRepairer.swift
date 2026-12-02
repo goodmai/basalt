@@ -19,10 +19,8 @@ public enum ToolCallRepairer: Sendable {
         declaredTools: Set<String>
     ) -> ToolCallOutput? {
         guard !truncated else { return nil }
-        // Strip only the protocol's own markers. Cutting at the last brace instead would drop the
-        // tail of an argument that contains one ("git log --format={h} -n 5" losing " -n 5").
         var payload = rawText
-        for tag in ["</tool_call>", "<end_function_call>", "<|call|>", "[TOOL_CALLS]"] {
+        for tag in ["</tool_call>", "<end_function_call>", "<|call|>", "[TOOL_CALLS]", "<|function_call|>", "<|message_sep|>"] {
             payload = payload.replacingOccurrences(of: tag, with: "")
         }
         // Mistral: `name[ARGS]{…}` — the arguments object follows the marker.

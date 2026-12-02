@@ -375,9 +375,9 @@ package enum MACaQNativeLoader {
         }
         var failure: (any Error)?
         await MLXInferenceEngine.registerAliases()
-        let scaleKeys = safetensorsScaleKeys(in: directory)
         let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
         let perLayer = base?.perLayerQuantization
+        let scaleKeys: Set<String> = perLayer != nil ? safetensorsScaleKeys(in: directory) : []
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
