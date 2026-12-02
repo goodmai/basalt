@@ -9,7 +9,7 @@ on:
       - 'Sources/BasaltSolver/**'
       - 'Sources/BasaltSolverMLX/**'
       - 'Sources/BasaltCLI/Solver*'
-      - 'Sources/BasaltCore/PairedTestCore+Significance.swift'
+      - 'Sources/BasaltCore/PairedTestCore?Significance.swift'
       - 'Tests/BasaltTests/Envs/**'
       - 'Tests/BasaltTests/Solver/**'
       - '.github/workflows/ts-epic.yml'
