@@ -113,6 +113,17 @@ public struct Checkers: TaskEnvironment {
         return StepResult(outcome: outcome, sideToMoveChanged: true)
     }
 
+    public func isTactical(_ action: Int) -> Bool {
+        guard action >= 0, action < 128 else { return false }
+        let square = action / 4
+        let direction = action % 4
+        let bit: UInt32 = 1 << UInt32(square)
+        guard (ownMen | ownKings) & bit != 0, directions(from: square).contains(direction) else { return false }
+        if canJump(square, direction) { return true }
+        let target = CheckersGeometry.steps[square * 4 + direction]
+        return target >= 0 && ownMen & bit != 0 && target / 4 == 7 && occupied & (1 << UInt32(target)) == 0
+    }
+
     public func perft(_ depth: Int) -> Int {
         guard depth > 0 else { return 1 }
         var total = 0
@@ -132,7 +143,7 @@ extension Checkers {
         ownKings & (1 << UInt32(square)) != 0 ? 0 ..< 4 : 0 ..< 2
     }
 
-    private func canJump(_ square: Int, _ direction: Int) -> Bool {
+    func canJump(_ square: Int, _ direction: Int) -> Bool {
         let landing = CheckersGeometry.jumps[square * 4 + direction]
         guard landing >= 0 else { return false }
         let over = CheckersGeometry.steps[square * 4 + direction]

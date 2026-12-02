@@ -55,9 +55,12 @@ public protocol TaskEnvironment: Sendable {
     func writeObservation(into tokens: inout [UInt8], at offset: Int)
     func goalTokens(solverToMove: Bool) -> [UInt8]
     mutating func step(_ action: Int) throws(EnvError) -> StepResult
+    func isTactical(_ action: Int) -> Bool
 }
 
 extension TaskEnvironment {
+    public func isTactical(_ action: Int) -> Bool { false }
+
     public var observation: [UInt8] {
         var tokens = [UInt8](repeating: 0, count: Self.spec.observationLength)
         writeObservation(into: &tokens, at: 0)

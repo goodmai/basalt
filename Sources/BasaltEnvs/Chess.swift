@@ -28,6 +28,19 @@ public struct ChessMove: Sendable, Equatable {
     }
 }
 
+extension ChessMove {
+    static func target(ofAction action: Int) -> Int? {
+        guard action >= 0, action < 4672 else { return nil }
+        let from = action / 73
+        let plane = action % 73
+        if plane >= 64 {
+            return ChessGeometry.square(from, ChessGeometry.Offset(rank: 1, file: (plane - 64) % 3 - 1))
+        }
+        if plane >= 56 { return ChessGeometry.square(from, ChessGeometry.knightOffsets[plane - 56]) }
+        return ChessGeometry.square(from, ChessGeometry.directions[plane / 7], times: plane % 7 + 1)
+    }
+}
+
 public enum ChessPiece {
     public static let pawn: UInt8 = 1
     public static let knight: UInt8 = 2
