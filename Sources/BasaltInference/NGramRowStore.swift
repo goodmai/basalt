@@ -45,19 +45,22 @@ public struct NGramRowStoreConfig: Sendable, Equatable {
     public var maxCacheBytes: ByteCount
     public var maxCachedRows: Int?
     public var layerID: Int
+    public var bypassOSPageCache: Bool
 
     public init(
         tablePrefix: String? = nil,
         quantization: NGramQuantization? = nil,
         maxCacheBytes: ByteCount = ModelFitAnalyzer.defaultNGramRowCacheBytes,
         maxCachedRows: Int? = nil,
-        layerID: Int = 2
+        layerID: Int = 2,
+        bypassOSPageCache: Bool = true
     ) {
         self.tablePrefix = tablePrefix
         self.quantization = quantization
         self.maxCacheBytes = max(.zero, maxCacheBytes)
         self.maxCachedRows = maxCachedRows
         self.layerID = layerID
+        self.bypassOSPageCache = bypassOSPageCache
     }
 }
 
@@ -141,7 +144,7 @@ public final class NGramRowStore {
         var opened = UniqueArray<OwnedFileDescriptor>()
         opened.reserveCapacity(urls.count)
         for url in urls {
-            opened.append(try OwnedFileDescriptor(opening: url, noCache: true))
+            opened.append(try OwnedFileDescriptor(opening: url, noCache: config.bypassOSPageCache))
         }
         let maxByBytes = Int(min(Int64(Int.max), config.maxCacheBytes.rawValue / Int64(max(1, tableIndex.rowTotalBytes))))
         let capacity = config.maxCachedRows.map { max(0, min($0, tableIndex.totalRows)) }
