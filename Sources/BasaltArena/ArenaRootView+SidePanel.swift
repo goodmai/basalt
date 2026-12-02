@@ -1,0 +1,101 @@
+import BasaltEnvs
+import SwiftUI
+
+extension ArenaRootView {
+    var sidePanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if store.mode.isPuzzleMode {
+                puzzleCard
+            } else {
+                positionNotationCard
+            }
+
+            Text("Moves (\(store.moveHistory.count))")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                if store.moveHistory.isEmpty {
+                    Text("No moves played yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.moveHistory.suffix(8)) { item in
+                        HStack {
+                            Text("\(item.ply).")
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Text(item.actor)
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Text(item.notation)
+                                .font(.system(.caption, design: .monospaced).bold())
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
+            .padding(8)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            Text("Model Output (REST /v1/chat/completions)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(store.modelTranscript.isEmpty ? "No model reply yet." : store.modelTranscript)
+                .font(.system(.caption, design: .monospaced))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .textSelection(.enabled)
+                .padding(8)
+                .background(Color.secondary.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var puzzleCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                ForEach(ArenaCorpusKind.allCases) { kind in
+                    Button(kind.rawValue) { store.selectCorpus(kind) }
+                        .buttonStyle(.bordered)
+                        .tint(store.corpusKind == kind ? .accentColor : .secondary)
+                        .controlSize(.mini)
+                }
+                Spacer()
+                Text("Score: \(store.puzzlesSolved)/\(store.puzzlesAttempted)")
+                    .font(.caption.monospacedDigit().bold())
+            }
+            if store.game == .chess, let puzzle = store.currentChessPuzzle() {
+                Text("White to move • Mate in \(puzzle.mateIn) • #\(store.currentPuzzleIndex + 1)/\(store.chessPuzzles.count)")
+                    .font(.subheadline.bold())
+                Text(puzzle.fen)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+            } else if store.game == .checkers, let puzzle = store.currentCheckersPuzzle() {
+                Text("Side \(puzzle.sideToMove) • Win in \(puzzle.winInPlies) hops • #\(store.currentPuzzleIndex + 1)/\(store.checkersPuzzles.count)")
+                    .font(.subheadline.bold())
+                Text(puzzle.pdn)
+                    .font(.system(.caption2, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(10)
+        .background(Color.accentColor.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var positionNotationCard: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(store.game == .chess ? "FEN" : "PDN")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(store.game == .chess ? store.chess.fen : store.checkers.pdn)
+                .font(.system(.caption2, design: .monospaced))
+                .textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}

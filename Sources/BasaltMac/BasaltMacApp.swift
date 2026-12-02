@@ -1,5 +1,6 @@
 import BasaltApp
 import BasaltAppCore
+import BasaltArena
 import Foundation
 import AppKit
 import SwiftUI
@@ -70,6 +71,7 @@ struct MenuBarLabel: View {
 @main
 struct BasaltMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @State private var arenaStore = ArenaStore()
     private var model: AppModel? { delegate.model }
 
     var body: some Scene {
@@ -81,6 +83,10 @@ struct BasaltMacApp: App {
                                        description: Text("Basalt.app carries its engine in Contents/Helpers/basalt. Set BASALT_HELPER to run from a build folder."))
             }
         }
+        Window("Arena", id: "arena") {
+            ArenaRootView(store: arenaStore)
+        }
+        .keyboardShortcut("a", modifiers: [.command, .option])
         Window("Monitor", id: "monitor") {
             if let model { MonitorView(store: model.monitor) }
         }
