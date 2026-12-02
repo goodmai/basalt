@@ -1,5 +1,5 @@
 {
-  "originHash" : "950bf57a57f02e623bf5a77a2e0a8d48890afbcd01c6c949eb5f2e2292aac41f",
+  "originHash" : "edb247d42899c48bae4ccf361653cb59563f8b594697a3b1e6252e643179fa79",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -221,8 +221,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-nio.git",
       "state" : {
-        "revision" : "2f58d8ef84438d6517fc78bcea2f8527e3c72936",
-        "version" : "2.105.0"
+        "revision" : "b003027fc38b649a43e9aad77c3d4e4a2c5b6997",
+        "version" : "2.105.2"
       }
     },
     {
