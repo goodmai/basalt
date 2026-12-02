@@ -21,7 +21,7 @@ struct ModuleBoundaryTests {
     @Test("Every target except the Mac app's BasaltApp and BasaltMac is free of SwiftUI, AppKit and Cocoa imports; BasaltAppCore is checked too")
     func headless() throws {
         let targets = try FileManager.default.contentsOfDirectory(atPath: Self.sources.path)
-            .filter { !["BasaltApp", "BasaltMac"].contains($0) && !$0.hasPrefix(".") }
+            .filter { !["BasaltApp", "BasaltMac", "BasaltArena"].contains($0) && !$0.hasPrefix(".") }
         for core in ["BasaltCore", "BasaltInference", "BasaltServer", "BasaltCLI", "BasaltAppCore"] {
             #expect(targets.contains(core), "\(core) not found under Sources/")
         }

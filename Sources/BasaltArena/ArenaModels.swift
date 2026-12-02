@@ -1,0 +1,136 @@
+import BasaltEnvs
+import Foundation
+
+public enum ArenaGame: String, CaseIterable, Identifiable, Sendable {
+    case chess = "Chess"
+    case checkers = "Checkers"
+
+    public var id: String { rawValue }
+}
+
+public enum ArenaMode: String, CaseIterable, Identifiable, Sendable {
+    case playHumanVsModel = "Human vs Model"
+    case playModelVsModel = "Model vs Model"
+    case chessMatePuzzles = "Chess Mate 2-5 Puzzles"
+    case checkersWinPuzzles = "Checkers Win Puzzles"
+
+    public var id: String { rawValue }
+
+    public var isPuzzleMode: Bool {
+        self == .chessMatePuzzles || self == .checkersWinPuzzles
+    }
+
+    public var game: ArenaGame {
+        self == .checkersWinPuzzles ? .checkers : .chess
+    }
+}
+
+public struct ArenaMoveRecord: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let ply: Int
+    public let actor: String
+    public let notation: String
+
+    public init(id: UUID = UUID(), ply: Int, actor: String, notation: String) {
+        self.id = id
+        self.ply = ply
+        self.actor = actor
+        self.notation = notation
+    }
+}
+
+public enum ArenaCorpusKind: String, CaseIterable, Identifiable, Sendable {
+    case builtIn = "Built-in"
+    case corpus1k = "1K"
+    case corpus10k = "10K"
+    case corpus100k = "100K"
+    case eval1k = "Eval 1K"
+
+    public var id: String { rawValue }
+
+    public func fileURL(game: ArenaGame, directory: URL? = nil) -> URL? {
+        let base = directory ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".basalt/puzzles")
+        switch (game, self) {
+        case (_, .builtIn): return nil
+        case (.chess, .corpus1k): return base.appending(path: "chess/chess_mate2to5_1k.jsonl")
+        case (.chess, .corpus10k): return base.appending(path: "chess/chess_mate2to5_10k.jsonl")
+        case (.chess, .corpus100k): return base.appending(path: "chess/chess_mate2to5_100k.jsonl")
+        case (.chess, .eval1k): return base.appending(path: "chess/chess_mate2to5_eval_1k.jsonl")
+        case (.checkers, .corpus1k): return base.appending(path: "checkers/checkers_win_1k.jsonl")
+        case (.checkers, .corpus10k): return base.appending(path: "checkers/checkers_win_10k.jsonl")
+        case (.checkers, .corpus100k): return base.appending(path: "checkers/checkers_win_100k.jsonl")
+        case (.checkers, .eval1k): return base.appending(path: "checkers/checkers_win_eval_1k.jsonl")
+        }
+    }
+}
+
+public enum ArenaCorpusLoader {
+    public static let sampleChessPuzzles: [VerifiedChessPuzzle] = [
+        VerifiedChessPuzzle(
+            id: "sample_mate2_backrank",
+            mateIn: 2,
+            rating: 1134,
+            fen: "6k1/5ppp/r1p5/p1n1rP2/8/2P2N1P/2P3P1/3R2K1 w - - 0 1",
+            solutionUCI: ["d1d8", "e5e8", "d8e8"]
+        ),
+        VerifiedChessPuzzle(
+            id: "sample_mate2_promotion",
+            mateIn: 2,
+            rating: 1034,
+            fen: "1r3r1k/q5P1/4p2p/3p3p/3P1P2/2P5/2QK3P/3R2R1 w - - 0 1",
+            solutionUCI: ["c2h7", "h8h7", "g7g8q"]
+        ),
+        VerifiedChessPuzzle(
+            id: "sample_mate3_endgame",
+            mateIn: 3,
+            rating: 1163,
+            fen: "6nr/p4p1p/k1p5/1p6/1QN5/2P1P3/4KPqP/8 w - - 6 1",
+            solutionUCI: ["b4a5", "a6b7", "c4d6", "b7b8", "a5d8"]
+        ),
+    ]
+
+    public static let sampleCheckersPuzzles: [VerifiedCheckersPuzzle] = [
+        VerifiedCheckersPuzzle(
+            id: "sample_checkers_doublejump",
+            sideToMove: "white",
+            winInPlies: 2,
+            pdn: "W:W22:B18,11",
+            solutionPDN: ["22x15", "15x8"]
+        ),
+        VerifiedCheckersPuzzle(
+            id: "sample_checkers_win1",
+            sideToMove: "white",
+            winInPlies: 1,
+            pdn: "W:W14:B10",
+            solutionPDN: ["14x7"]
+        ),
+    ]
+
+    public static func loadChessPuzzles(kind: ArenaCorpusKind, directory: URL? = nil, limit: Int = 200) -> [VerifiedChessPuzzle] {
+        guard let url = kind.fileURL(game: .chess, directory: directory),
+              let content = try? String(contentsOf: url, encoding: .utf8) else {
+            return sampleChessPuzzles
+        }
+        return decodeLines(content, as: VerifiedChessPuzzle.self, limit: limit)
+    }
+
+    public static func loadCheckersPuzzles(kind: ArenaCorpusKind, directory: URL? = nil, limit: Int = 200) -> [VerifiedCheckersPuzzle] {
+        guard let url = kind.fileURL(game: .checkers, directory: directory),
+              let content = try? String(contentsOf: url, encoding: .utf8) else {
+            return sampleCheckersPuzzles
+        }
+        return decodeLines(content, as: VerifiedCheckersPuzzle.self, limit: limit)
+    }
+
+    private static func decodeLines<T: Decodable>(_ content: String, as type: T.Type, limit: Int) -> [T] {
+        let decoder = JSONDecoder()
+        var items: [T] = []
+        for line in content.split(whereSeparator: \.isNewline) {
+            if items.count >= limit { break }
+            guard let data = line.data(using: .utf8),
+                  let decoded = try? decoder.decode(T.self, from: data) else { continue }
+            items.append(decoded)
+        }
+        return items
+    }
+}

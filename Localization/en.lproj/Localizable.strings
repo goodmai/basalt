@@ -358,3 +358,4 @@
 "Estimated Size: %@ → %@" = "Estimated Size: %@ → %@";
 "Peak Conversion RAM: %@" = "Peak Conversion RAM: %@";
 "%@ of %@" = "%@ of %@";
+"Arena" = "Arena";

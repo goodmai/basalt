@@ -60,10 +60,15 @@ public struct Checkers: TaskEnvironment {
     }
 
     public init(ownMen: UInt32, ownKings: UInt32, opponentMen: UInt32, opponentKings: UInt32) {
+        self.init(ownMen: ownMen, ownKings: ownKings, opponentMen: opponentMen, opponentKings: opponentKings, firstPlayerToMove: true)
+    }
+
+    init(ownMen: UInt32, ownKings: UInt32, opponentMen: UInt32, opponentKings: UInt32, firstPlayerToMove: Bool) {
         self.ownMen = ownMen
         self.ownKings = ownKings
         self.opponentMen = opponentMen
         self.opponentKings = opponentKings
+        self.firstPlayerToMove = firstPlayerToMove
         if movesMask().isEmpty { outcome = .sideToMoveLost }
         recordPosition()
     }

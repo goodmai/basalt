@@ -149,6 +149,12 @@ let package = Package(
             swiftSettings: swiftSettings
         ),
         .target(
+            name: "BasaltArena",
+            dependencies: ["BasaltCore", "BasaltAppCore", "BasaltEnvs"],
+            path: "Sources/BasaltArena",
+            swiftSettings: swiftSettings
+        ),
+        .target(
             name: "BasaltApp",
             dependencies: [
                 "BasaltCore", "BasaltAppCore",
@@ -159,14 +165,14 @@ let package = Package(
         ),
         .executableTarget(
             name: "BasaltMac",
-            dependencies: ["BasaltApp", "BasaltAppCore"],
+            dependencies: ["BasaltApp", "BasaltAppCore", "BasaltArena"],
             path: "Sources/BasaltMac",
             swiftSettings: swiftSettings
         ),
         .target(
             name: "BasaltCLI",
             dependencies: [
-                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech",
+                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Yams", package: "Yams"),
             ],
@@ -186,7 +192,7 @@ let package = Package(
             name: "BasaltTests",
             dependencies: [
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
-                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver",
+                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltArena",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
                 .product(name: "CoreMetrics", package: "swift-metrics"),
                 .product(name: "MetricsTestKit", package: "swift-metrics"),

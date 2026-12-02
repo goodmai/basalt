@@ -1,0 +1,181 @@
+import ArgumentParser
+import BasaltEnvs
+import Foundation
+
+struct PuzzlesCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "puzzles",
+        abstract: "Generate and verify Chess mate-in-2..5 and Checkers forced-win corpora",
+        subcommands: [Generate.self, Verify.self]
+    )
+
+    struct Generate: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "Build verified 1K/10K/100K + disjoint eval 1K corpora")
+
+        @Option(name: .long, help: "Input raw Lichess CSV file.")
+        var lichessCSV: String = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".basalt/puzzles/raw/lichess_mate2to5_w.csv").path
+
+        @Option(name: .long, help: "Output directory for JSONL corpora.")
+        var outputDir: String = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".basalt/puzzles").path
+
+        @Option(name: .long, help: "Total unique Checkers puzzles to generate (train 100K + eval 1K).")
+        var checkersTotal: Int = 101_000
+
+        mutating func run() async throws {
+            let outURL = URL(fileURLWithPath: outputDir)
+            try await runChess(outURL: outURL)
+            try await runCheckers(outURL: outURL)
+        }
+
+        private func runChess(outURL: URL) async throws {
+            let csvURL = URL(fileURLWithPath: lichessCSV)
+            let data = try String(contentsOf: csvURL, encoding: .utf8)
+            let lines = data.split(whereSeparator: \.isNewline).map(String.init)
+            let split = PuzzleCorpusBuilder.buildChessSplit(csvLines: lines)
+            let chessDir = outURL.appending(path: "chess")
+            try FileManager.default.createDirectory(at: chessDir, withIntermediateDirectories: true)
+            try writeJSONL(split.train1k, to: chessDir.appending(path: "chess_mate2to5_1k.jsonl"))
+            try writeJSONL(split.train10k, to: chessDir.appending(path: "chess_mate2to5_10k.jsonl"))
+            try writeJSONL(split.train100k, to: chessDir.appending(path: "chess_mate2to5_100k.jsonl"))
+            try writeJSONL(split.eval1k, to: chessDir.appending(path: "chess_mate2to5_eval_1k.jsonl"))
+            print("Chess corpora written: 1k=\(split.train1k.count) 10k=\(split.train10k.count) 100k=\(split.train100k.count) eval=\(split.eval1k.count)")
+        }
+
+        private func runCheckers(outURL: URL) async throws {
+            var collected: [VerifiedCheckersPuzzle] = []
+            var seenPDN: Set<String> = []
+            collected.reserveCapacity(checkersTotal)
+            for pos in CheckersEndgames.positions(maxPieces: 2) {
+                if collected.count >= checkersTotal { break }
+                if let puzzle = PuzzleCorpusBuilder.solveCheckersPuzzle(from: pos, id: "chk_2p_\(collected.count)", maxTurns: 9),
+                   seenPDN.insert(puzzle.pdn).inserted {
+                    collected.append(puzzle)
+                }
+            }
+            let workers = max(2, ProcessInfo.processInfo.activeProcessorCount)
+            var wave: UInt64 = 1
+            while collected.count < checkersTotal {
+                let batchSeedBase = wave * 1000
+                let results = await withTaskGroup(of: [VerifiedCheckersPuzzle].self) { group in
+                    for w in 0 ..< workers {
+                        let seed = batchSeedBase + UInt64(w)
+                        group.addTask {
+                            let candidates = PuzzleCorpusBuilder.sampleCheckersCandidates(seed: seed, count: 4000)
+                            var found: [VerifiedCheckersPuzzle] = []
+                            for (idx, pos) in candidates.enumerated() {
+                                if let puzzle = PuzzleCorpusBuilder.solveCheckersPuzzle(from: pos, id: "chk_\(seed)_\(idx)", maxTurns: 5) {
+                                    found.append(puzzle)
+                                }
+                            }
+                            return found
+                        }
+                    }
+                    var combined: [VerifiedCheckersPuzzle] = []
+                    for await part in group { combined.append(contentsOf: part) }
+                    return combined
+                }
+                for item in results where collected.count < checkersTotal {
+                    if seenPDN.insert(item.pdn).inserted { collected.append(item) }
+                }
+                wave += 1
+                if wave % 5 == 0 {
+                    print("Checkers progress: \(collected.count)/\(checkersTotal)")
+                }
+            }
+            let evalCount = min(1000, collected.count)
+            let eval1k = Array(collected.prefix(evalCount))
+            let trainPool = Array(collected.dropFirst(evalCount))
+            let train1k = Array(trainPool.prefix(1000))
+            let train10k = Array(trainPool.prefix(10_000))
+            let train100k = Array(trainPool.prefix(100_000))
+            let dir = outURL.appending(path: "checkers")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try writeJSONL(train1k, to: dir.appending(path: "checkers_win_1k.jsonl"))
+            try writeJSONL(train10k, to: dir.appending(path: "checkers_win_10k.jsonl"))
+            try writeJSONL(train100k, to: dir.appending(path: "checkers_win_100k.jsonl"))
+            try writeJSONL(eval1k, to: dir.appending(path: "checkers_win_eval_1k.jsonl"))
+            print("Checkers corpora written: 1k=\(train1k.count) 10k=\(train10k.count) 100k=\(train100k.count) eval=\(eval1k.count)")
+        }
+
+        private func writeJSONL<T: Encodable>(_ items: [T], to url: URL) throws {
+            let encoder = JSONEncoder()
+            var output = Data()
+            output.reserveCapacity(items.count * 180)
+            for item in items {
+                output.append(try encoder.encode(item))
+                output.append(0x0A)
+            }
+            try output.write(to: url, options: .atomic)
+        }
+    }
+
+    struct Verify: ParsableCommand {
+        static let configuration = CommandConfiguration(abstract: "Verify all Chess and Checkers JSONL corpora and disjointness")
+
+        @Option(name: .long, help: "Directory containing chess/ and checkers/ JSONL files.")
+        var dir: String = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: ".basalt/puzzles").path
+
+        mutating func run() throws {
+            let base = URL(fileURLWithPath: dir)
+            let chessFiles = [
+                ("1k", "chess/chess_mate2to5_1k.jsonl", 1000),
+                ("10k", "chess/chess_mate2to5_10k.jsonl", 10_000),
+                ("100k", "chess/chess_mate2to5_100k.jsonl", 100_000),
+                ("eval", "chess/chess_mate2to5_eval_1k.jsonl", 1000),
+            ]
+            var chessTrainFENs: Set<String> = []
+            for (tag, rel, expected) in chessFiles {
+                let items = try decode(VerifiedChessPuzzle.self, at: base.appending(path: rel))
+                guard items.count == expected else {
+                    throw ValidationError("\(rel): expected \(expected) rows, got \(items.count)")
+                }
+                for item in items {
+                    guard item.sideToMove == "white", (2 ... 5).contains(item.mateIn),
+                          Chess.verifyMateLine(fen: item.fen, solutionUCI: item.solutionUCI) == item.mateIn else {
+                        throw ValidationError("Invalid chess puzzle \(item.id) in \(rel)")
+                    }
+                    if tag == "eval" && chessTrainFENs.contains(item.fen) {
+                        throw ValidationError("Overlap detected between eval and train FEN: \(item.fen)")
+                    }
+                    if tag != "eval" { chessTrainFENs.insert(item.fen) }
+                }
+                print("Verified \(rel): \(items.count) valid White mate-in-2..5 puzzles")
+            }
+
+            let checkersFiles = [
+                ("1k", "checkers/checkers_win_1k.jsonl", 1000),
+                ("10k", "checkers/checkers_win_10k.jsonl", 10_000),
+                ("100k", "checkers/checkers_win_100k.jsonl", 100_000),
+                ("eval", "checkers/checkers_win_eval_1k.jsonl", 1000),
+            ]
+            var checkersTrainPDNs: Set<String> = []
+            for (tag, rel, expected) in checkersFiles {
+                let items = try decode(VerifiedCheckersPuzzle.self, at: base.appending(path: rel))
+                guard items.count == expected else {
+                    throw ValidationError("\(rel): expected \(expected) rows, got \(items.count)")
+                }
+                for item in items {
+                    guard VerifiedCheckersPuzzle.verify(pdn: item.pdn, solutionPDN: item.solutionPDN) else {
+                        throw ValidationError("Invalid checkers puzzle \(item.id) in \(rel)")
+                    }
+                    if tag == "eval" && checkersTrainPDNs.contains(item.pdn) {
+                        throw ValidationError("Overlap detected between checkers eval and train PDN: \(item.pdn)")
+                    }
+                    if tag != "eval" { checkersTrainPDNs.insert(item.pdn) }
+                }
+                print("Verified \(rel): \(items.count) valid forced-win Checkers puzzles")
+            }
+        }
+
+        private func decode<T: Decodable>(_ type: T.Type, at url: URL) throws -> [T] {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            let decoder = JSONDecoder()
+            return try content.split(whereSeparator: \.isNewline).map {
+                try decoder.decode(T.self, from: Data($0.utf8))
+            }
+        }
+    }
+}
