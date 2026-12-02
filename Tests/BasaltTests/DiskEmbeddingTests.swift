@@ -43,24 +43,39 @@ struct DiskEmbeddingTests {
         #expect(quantization == (quantized ? NGramQuantization(groupSize: 32, bits: 4) : nil))
     }
 
-    @Test("The loaded model keeps a one-element placeholder for the table, and a forward reads one row per distinct token and caches none")
+    @Test("The loaded model keeps a one-element placeholder for the table, reads distinct rows on cold miss, and hits the bounded LRU on repeat")
     func readsOnlyRequestedRows() async throws {
         let directory = try Self.checkpoint(quantized: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let container = try await Self.onDisk(directory)
         let tokens: [Int32] = [7, 3, 7, 200, 3]
-        let (shapes, stats, rowBytes) = try await container.perform { (context: ModelContext) throws -> ([String: [Int]], NGramRowCacheStats, Int) in
+        let (shapes, first, second, rowBytes) = try await container.perform { (context: ModelContext) throws -> ([String: [Int]], NGramRowCacheStats, NGramRowCacheStats, Int) in
             let shapes = Dictionary(uniqueKeysWithValues: context.model.parameters().flattened()
                 .filter { $0.0.contains(DiskEmbeddingLoader.tableName) }.map { ($0.0, $0.1.shape) })
             let store = try #require(Self.store(in: context.model))
             store.resetStats()
-            _ = context.model(MLXArray(tokens).reshaped(1, -1), cache: try context.model.newCache(parameters: nil))
-            return (shapes, store.stats, store.index.rowTotalBytes)
+            let batch = MLXArray(tokens).reshaped(1, -1)
+            let cold = context.model(batch, cache: try context.model.newCache(parameters: nil)).asArray(Float.self)
+            let firstStats = store.stats
+            let warm = context.model(batch, cache: try context.model.newCache(parameters: nil)).asArray(Float.self)
+            #expect(cold == warm)
+            return (shapes, firstStats, store.stats, store.index.rowTotalBytes)
         }
         #expect(shapes == ["model.\(DiskEmbeddingLoader.tableName).weight": [1]])
-        #expect(stats.misses == 3 && stats.hits == 2)
-        #expect(stats.bytesRead == ByteCount(Int64(3 * rowBytes)))
-        #expect(stats.cachedRows == 0 && stats.capacityRows == 0)
+        #expect(first.misses == 3 && first.hits == 2)
+        #expect(first.bytesRead == ByteCount(Int64(3 * rowBytes)))
+        #expect(first.cachedRows == 3 && first.capacityRows > 0)
+        #expect(Int64(first.capacityRows) <= max(1, DiskEmbeddingLoader.defaultRowCacheBytes.rawValue / Int64(rowBytes)))
+        #expect(second.misses == 3 && second.hits == 7)
+        #expect(second.bytesRead == ByteCount(Int64(3 * rowBytes)))
+    }
+
+    @Test("NGramRowStoreConfig defaults to F_NOCACHE while DiskEmbeddingLoader enables bounded OS page-cache reads")
+    func defaultOSPageCacheConfig() throws {
+        #expect(NGramRowStoreConfig().bypassOSPageCache)
+        let custom = NGramRowStoreConfig(maxCacheBytes: DiskEmbeddingLoader.defaultRowCacheBytes, bypassOSPageCache: false)
+        #expect(!custom.bypassOSPageCache)
+        #expect(custom.maxCacheBytes == DiskEmbeddingLoader.defaultRowCacheBytes)
     }
 
     @Test("A model without a per-layer table is not taken over, so the engine loads it as usual")

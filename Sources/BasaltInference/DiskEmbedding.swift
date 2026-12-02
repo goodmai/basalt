@@ -33,6 +33,7 @@ extension ExpertPlan {
 
 enum DiskEmbeddingLoader {
     static let tableName = "embed_tokens_per_layer"
+    static let defaultRowCacheBytes = ByteCount(32 * 1_048_576)
 
     static func loadContainer(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws -> ModelContainer? {
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
@@ -69,7 +70,8 @@ enum DiskEmbeddingLoader {
         let source = try sourceTable(of: path, model: model, shards: shards)
         let quant = try quantization(base, path: path, sourcePrefix: source.prefix, quantized: source.quantized)
         let store = try NGramRowStore(shards: urls, config: NGramRowStoreConfig(
-            tablePrefix: source.prefix, quantization: quant, maxCachedRows: 0))
+            tablePrefix: source.prefix, quantization: quant,
+            maxCacheBytes: defaultRowCacheBytes, bypassOSPageCache: false))
         try install(DiskEmbedding(store: store), at: path, in: model)
         let plan = residentPlan(prefix: source.prefix, shards: shards, itemSize: store.index.weightDType.size)
         return try ExpertStreamingLoader.residentView(of: directory, shards: shards, plan: plan)
