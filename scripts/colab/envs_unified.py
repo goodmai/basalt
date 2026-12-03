@@ -616,6 +616,7 @@ class ChessEnv:
             self.board = chess.Board.from_chess960_pos(scharnagl)
         else:
             self.board = chess.Board()
+        self._amap_cache: dict[int, chess.Move] | None = None
 
     @property
     def env_name(self) -> str:
@@ -623,8 +624,12 @@ class ChessEnv:
 
     is_two_player = True
 
-    def clone(self) -> "ChessEnv":
-        env = ChessEnv(board=self.board, chess960=self.chess960, scharnagl=self.scharnagl)
+    def clone(self, fast: bool = False) -> "ChessEnv":
+        env = object.__new__(ChessEnv)
+        env.chess960 = self.chess960
+        env.scharnagl = self.scharnagl
+        env.board = self.board.copy(stack=(not fast))
+        env._amap_cache = None
         return env
 
     @property
@@ -641,9 +646,13 @@ class ChessEnv:
         return "ongoing"
 
     def legal_action_map(self) -> dict[int, chess.Move]:
+        if self._amap_cache is not None:
+            return self._amap_cache
         if self.outcome != "ongoing":
-            return {}
-        return {_chess_canonical_action(self.board, mv): mv for mv in self.board.legal_moves}
+            self._amap_cache = {}
+            return self._amap_cache
+        self._amap_cache = {_chess_canonical_action(self.board, mv): mv for mv in self.board.legal_moves}
+        return self._amap_cache
 
     def legal_actions(self) -> list[int]:
         return sorted(self.legal_action_map().keys())
@@ -659,6 +668,7 @@ class ChessEnv:
         if mv is None:
             raise ValueError(f"Illegal Chess action: {action}")
         self.board.push(mv)
+        self._amap_cache = None
         return self.outcome, True
 
     def encode_obs(self) -> list[int]:
@@ -734,6 +744,16 @@ def solve_chess(env: ChessEnv, depth: int = 3) -> tuple[int | None, float]:
             for _, p in b.piece_map().items():
                 v = vals[p.piece_type]
                 s += v if p.color == b.turn else -v
+            if abs(s) >= 2.5:
+                strong_color = b.turn if s > 0 else (not b.turn)
+                wk = b.king(not strong_color)
+                sk = b.king(strong_color)
+                if wk is not None and sk is not None:
+                    wf, wr = chess.square_file(wk), chess.square_rank(wk)
+                    edge_dist = min(wf, 7 - wf) + min(wr, 7 - wr)
+                    k_dist = chess.square_distance(sk, wk)
+                    bonus = 0.04 * (6 - edge_dist) + 0.02 * (7 - k_dist)
+                    s += bonus if s > 0 else -bonus
             return s
         moves = sorted(
             b.legal_moves,
@@ -776,36 +796,35 @@ def generate_chess_puzzle(
     chess960: bool,
     difficulty: int,
     rng: random.Random,
+    search_depth: int | None = None,
 ) -> tuple[ChessEnv, int, float, float]:
-    # difficulty: 1=mate-in-1/easy endgame, 2=mate-in-2/medium, 3=mate-in-3/rapid tactical
+    # difficulty: 1=mate-in-1, 2=forced mate-in-2 (excluding mate-in-1), 3=rapid tactical with Black defenders
     scharnagl = rng.randint(0, 959) if chess960 else 518
     edge_squares = [0, 1, 2, 3, 4, 5, 6, 7, 56, 57, 58, 59, 60, 61, 62, 63, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55]
-    for _ in range(30):
+    max_tries = 50 if difficulty >= 2 else 30
+    for _ in range(max_tries):
         b = chess.Board(chess960=chess960)
         b.clear()
         bk = rng.choice(edge_squares) if difficulty <= 2 else rng.randint(0, 63)
-        wk_cands = [s for s in range(64) if s != bk and chess.square_distance(s, bk) >= 2 and (difficulty > 1 or chess.square_distance(s, bk) <= 3)]
+        wk_cands = [s for s in range(64) if s != bk and chess.square_distance(s, bk) >= 2 and (difficulty > 1 or chess.square_distance(s, bk) <= 4)]
         if not wk_cands:
             continue
         wk = rng.choice(wk_cands)
         b.set_piece_at(wk, chess.Piece(chess.KING, chess.WHITE))
         b.set_piece_at(bk, chess.Piece(chess.KING, chess.BLACK))
+        heavy = rng.choice([chess.QUEEN, chess.ROOK])
         if difficulty == 1:
-            piece_pool = [chess.QUEEN, chess.ROOK]
-            n_extra = 2
+            extra_types = [heavy, rng.choice([chess.QUEEN, chess.ROOK])]
         elif difficulty == 2:
-            piece_pool = [chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT]
-            n_extra = rng.randint(2, 3)
+            extra_types = [heavy] + [rng.choice([chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT]) for _ in range(rng.randint(1, 2))]
         else:
-            piece_pool = [chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT, chess.PAWN]
-            n_extra = rng.randint(3, 4)
+            extra_types = [heavy] + [rng.choice([chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT, chess.PAWN]) for _ in range(rng.randint(2, 3))]
         occ = {wk, bk}
-        for _i in range(n_extra):
+        for pt in extra_types:
             sq = rng.randint(8, 55)
             if sq in occ:
                 continue
             occ.add(sq)
-            pt = rng.choice(piece_pool)
             b.set_piece_at(sq, chess.Piece(pt, chess.WHITE))
         if difficulty >= 3 and rng.random() < 0.6:
             sq = rng.randint(8, 55)
@@ -818,17 +837,35 @@ def generate_chess_puzzle(
         env = ChessEnv(board=b, chess960=chess960, scharnagl=scharnagl)
         if env.outcome != "ongoing":
             continue
-        search_d = 1 if difficulty == 1 else 2
-        act, val = solve_chess(env, depth=search_d)
-        if act is not None and (val > 500.0 if difficulty == 1 else val > 5.0):
-            if val > 500.0:
-                plies_to_mate = max(1, int(round(1000.0 + search_d - val)))
+        if difficulty == 1:
+            act, val = solve_chess(env, depth=1)
+            if act is not None and val > 500.0:
+                return env, act, 1.0, 1.0
+        elif difficulty == 2:
+            _, v1 = solve_chess(env, depth=1)
+            if v1 > 500.0:
+                continue
+            search_d = 3 if search_depth is None else max(3, search_depth)
+            act, val = solve_chess(env, depth=search_d)
+            if act is not None and val > 500.0:
+                plies_to_mate = max(2, int(round(1000.0 + search_d - val)))
                 est_dist = float((plies_to_mate + 1) // 2)
-                v_norm = 1.0
-            else:
-                est_dist = float(max(2, min(14, int(14.0 - min(10.0, val)))))
-                v_norm = float(max(-1.0, min(1.0, val / 10.0)))
-            return env, act, v_norm, est_dist
+                return env, act, 1.0, est_dist
+        else:
+            _, v1 = solve_chess(env, depth=1)
+            if v1 > 500.0:
+                continue
+            search_d = 2 if search_depth is None else search_depth
+            act, val = solve_chess(env, depth=search_d)
+            if act is not None and val > 5.0:
+                if val > 500.0:
+                    plies_to_mate = max(2, int(round(1000.0 + search_d - val)))
+                    est_dist = float((plies_to_mate + 1) // 2)
+                    v_norm = 1.0
+                else:
+                    est_dist = float(max(2, min(14, int(14.0 - min(10.0, val)))))
+                    v_norm = float(max(-1.0, min(1.0, val / 10.0)))
+                return env, act, v_norm, est_dist
 
     # Fallback: clean K+Q+R vs K endgame
     b = chess.Board(chess960=chess960)
