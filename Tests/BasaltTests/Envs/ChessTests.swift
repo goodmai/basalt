@@ -226,4 +226,29 @@ struct ChessPuzzleTests {
             #expect(throws: EnvError.self) { try ChessPuzzle(csvLine: broken[...]) }
         }
     }
+
+    @Test("ChessMateSolver detects forced mate distance and selects legal defensive replies")
+    func alphaBetaMateAndDefender() throws {
+        let mateInOne = try Chess(fen: "6k1/5ppp/8/8/8/8/5Q2/4R1K1 w - - 0 1")
+        #expect(ChessMateSolver.forcedMateDistance(from: mateInOne, maxMoves: 2) == 1)
+        let lines = ChessPuzzleFixture.lichessForcedMates.split(separator: "\n")
+        var checkedMate2 = 0
+        var checkedMate3 = 0
+        for line in lines {
+            let puzzle = try ChessPuzzle(csvLine: line)
+            guard (2 ... 3).contains(puzzle.mateIn) else { continue }
+            if puzzle.mateIn == 2 && checkedMate2 >= 2 { continue }
+            if puzzle.mateIn == 3 && checkedMate3 >= 2 { continue }
+            let found = try #require(ChessMateSolver.forcedMateDistance(from: puzzle.start, maxMoves: puzzle.mateIn))
+            #expect(found <= puzzle.distance)
+            var afterFirst = puzzle.start
+            _ = try afterFirst.step(puzzle.solution[0])
+            let reply = try #require(ChessMateSolver.bestDefensiveReply(from: afterFirst, maxDefenderPlies: 2 * puzzle.mateIn - 2))
+            #expect(afterFirst.legalMask.contains(reply))
+            if puzzle.mateIn == 2 { checkedMate2 += 1 } else { checkedMate3 += 1 }
+            if checkedMate2 >= 2 && checkedMate3 >= 2 { break }
+        }
+        #expect(checkedMate2 == 2 && checkedMate3 == 2)
+        #expect(ChessMateSolver.forcedMateDistance(from: Chess(), maxMoves: 2) == nil)
+    }
 }

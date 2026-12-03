@@ -26,7 +26,14 @@ extension SolverCommand {
         var puzzlesPath: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles/chess/chess_mate2to5_10k.jsonl").path
 
+        @Flag(name: .long, help: "Benchmark single-thread EnvBatch transitions/sec only.")
+        var envSpeed: Bool = false
+
         mutating func run() async throws {
+            if envSpeed {
+                runEnvSpeedBenchmark()
+                return
+            }
             let setup = try Train.environmentSetup(env: env)
             var modelCfg = SolverModelConfig(spec: setup.spec)
             modelCfg.latentDimensions = dim
@@ -115,6 +122,17 @@ extension SolverCommand {
                 r.deficitEffectiveRank, r.deficitMeanPairCos, r.turnMinorityRecall, r.turnMacroF1,
                 r.winnerTermDeltaNorm, r.loserTermDeltaNorm, r.qSoftEntropy, r.logKS,
                 r.val.bankSUtilization, r.val.bankOUtilization, r.maxLatentRMSDiff, r.maxOpNormDiff, r.val.muError, r.val.sigmaErrorSq))
+        }
+
+        private func runEnvSpeedBenchmark() {
+            let rubik = EnvBatch.measureTransitionsPerSecond(initial: RubikCube(), batchSize: 1024, rounds: 300)
+            let checkers = EnvBatch.measureTransitionsPerSecond(initial: Checkers(), batchSize: 1024, rounds: 300)
+            let chess = EnvBatch.measureTransitionsPerSecond(initial: Chess(), batchSize: 1024, rounds: 100)
+            for (name, res) in [("rubik", rubik), ("checkers", checkers), ("chess", chess)] {
+                print(String(
+                    format: "ENV_SPEED env=%@ batch=1024 transitions=%d elapsed=%.3fs transitionsPerSec=%.0f",
+                    name, res.transitions, res.elapsedSeconds, res.transitionsPerSecond))
+            }
         }
     }
 }

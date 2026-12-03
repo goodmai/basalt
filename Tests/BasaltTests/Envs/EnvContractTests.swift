@@ -220,4 +220,23 @@ struct EnvPrimitiveTests {
         var rng = EnvRNG(seed: 1)
         #expect(ActionMask().randomAction(using: &rng) == nil)
     }
+
+    @Test("DatasetSplit gives deterministic non-overlapping 80/10/10 partitions and throughput runs")
+    func datasetSplitAndEnvThroughput() {
+        var counts: [DatasetSplit: Int] = [.train: 0, .validation: 0, .test: 0]
+        var rng = EnvRNG(seed: 777)
+        for index in 0 ..< 2000 {
+            let id = "puzzle_\(index)"
+            let split = DatasetSplit.assign(identifier: id)
+            #expect(split == DatasetSplit.assign(identifier: id))
+            counts[split, default: 0] += 1
+            let cube = RubikCube.scramble(depth: (index % 7) + 1, using: &rng).cube
+            #expect(DatasetSplit.assign(cubeKey: cube.key) == DatasetSplit.assign(cubeKey: cube.key))
+        }
+        #expect((counts[.train, default: 0]) > 1450)
+        #expect((counts[.validation, default: 0]) > 140)
+        #expect((counts[.test, default: 0]) > 140)
+        let speed = EnvBatch.measureTransitionsPerSecond(initial: RubikCube(), batchSize: 16, rounds: 5)
+        #expect(speed.transitions == 80 && speed.transitionsPerSecond > 0)
+    }
 }
