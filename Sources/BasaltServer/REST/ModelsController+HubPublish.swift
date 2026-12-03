@@ -89,49 +89,46 @@ extension ModelsHubController {
 
     private func streamPublish(sourceDir: URL, req: HubPublishRequest) -> Response {
         let operations = operations
-        let body = AsyncStream<ByteBuffer> { continuation in
-            let task = Task {
-                let throttle = Mutex(HubProgressThrottle())
-                let encoder = JSONEncoder()
-                do {
-                    let result = try await operations.publish(sourceDir, req) { file, done, total in
-                        let nowNs = DispatchTime.now().uptimeNanoseconds
-                        let telemetry = throttle.withLock { state in
-                            state.record(file: file, done: done, total: total, at: nowNs)
-                        }
-                        if let telemetry,
-                           let payload = try? encoder.encode(
-                               ProgressEvent(
-                                   model: req.repoId,
-                                   done: telemetry.done,
-                                   total: telemetry.total,
-                                   bytesPerSecond: telemetry.bytesPerSecond,
-                                   etaSeconds: telemetry.etaSeconds
-                               )
-                           )
-                        {
-                            continuation.yield(ByteBuffer(string: "event: progress\ndata: \(String(decoding: payload, as: UTF8.self))\n\n"))
-                        }
+        return SSEStream.response { continuation in
+            let throttle = Mutex(HubProgressThrottle())
+            let encoder = JSONEncoder()
+            do {
+                let result = try await operations.publish(sourceDir, req) { file, done, total in
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    let telemetry = throttle.withLock { state in
+                        state.record(file: file, done: done, total: total, at: nowNs)
                     }
-                    let doneObj: [String: Any] = [
-                        "repo": result.repoId,
-                        "url": result.url,
-                        "uploaded_files": result.uploadedFiles,
-                        "total_bytes": result.totalBytes,
-                        "status": "published",
-                    ]
-                    let doneData = (try? JSONSerialization.data(withJSONObject: doneObj)) ?? Data()
-                    continuation.yield(ByteBuffer(string: "event: done\ndata: \(String(decoding: doneData, as: UTF8.self))\n\n"))
-                } catch {
-                    let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    let errData = (try? JSONSerialization.data(withJSONObject: ["error": ["message": msg]])) ?? Data()
-                    continuation.yield(ByteBuffer(string: "event: error\ndata: \(String(decoding: errData, as: UTF8.self))\n\n"))
+                    if let telemetry,
+                       let payload = try? encoder.encode(
+                           ProgressEvent(
+                               model: req.repoId,
+                               done: telemetry.done,
+                               total: telemetry.total,
+                               bytesPerSecond: telemetry.bytesPerSecond,
+                               etaSeconds: telemetry.etaSeconds
+                           )
+                       )
+                    {
+                        SSEStream.yieldEvent("progress", data: String(decoding: payload, as: UTF8.self), to: continuation)
+                    }
                 }
-                continuation.finish()
+                guard !Task.isCancelled else { return }
+                let doneObj: [String: Any] = [
+                    "repo": result.repoId,
+                    "url": result.url,
+                    "uploaded_files": result.uploadedFiles,
+                    "total_bytes": result.totalBytes,
+                    "status": "published",
+                ]
+                let doneData = (try? JSONSerialization.data(withJSONObject: doneObj)) ?? Data()
+                SSEStream.yieldEvent("done", data: String(decoding: doneData, as: UTF8.self), to: continuation)
+            } catch {
+                guard !SSEStream.isCancellation(error) else { return }
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let errData = (try? JSONSerialization.data(withJSONObject: ["error": ["message": msg]])) ?? Data()
+                SSEStream.yieldEvent("error", data: String(decoding: errData, as: UTF8.self), to: continuation)
             }
-            continuation.onTermination = { _ in task.cancel() }
         }
-        return Response(status: .ok, headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"], body: ResponseBody(asyncSequence: body))
     }
 
     static func resolveCachedSnapshot(for repoId: String, in cacheRoot: URL) -> URL? {

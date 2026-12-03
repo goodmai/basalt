@@ -213,17 +213,6 @@ extension ImagesController {
         storeDirectory: URL?,
         started: ContinuousClock.Instant
     ) -> Response {
-        let body = AsyncStream<ByteBuffer> { continuation in
-            let task = Task {
-                await streamSSE(
-                    stream: stream,
-                    storeDirectory: storeDirectory,
-                    started: started,
-                    continuation: continuation
-                )
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
         var headers: HTTPFields = [
             .contentType: "text/event-stream",
             .cacheControl: "no-cache",
@@ -235,7 +224,14 @@ extension ImagesController {
         if let fallback = decision.fallbackFrom {
             headers[fallbackHeader] = fallback
         }
-        return Response(status: .ok, headers: headers, body: ResponseBody(asyncSequence: body))
+        return SSEStream.response(headers: headers) { continuation in
+            await streamSSE(
+                stream: stream,
+                storeDirectory: storeDirectory,
+                started: started,
+                continuation: continuation
+            )
+        }
     }
 
     private static func streamSSE(
@@ -247,27 +243,28 @@ extension ImagesController {
         let encoder = makeJSONEncoder()
         do {
             for try await event in stream {
+                guard !Task.isCancelled else { return }
                 switch event {
                 case .partial(let frame):
                     let wire = ImagePartialSSEEvent(frame: frame)
                     let json = try encoder.encode(wire)
-                    continuation.yield(ByteBuffer(string: "data: \(String(decoding: json, as: UTF8.self))\n\n"))
+                    guard SSEStream.yieldEvent(data: String(decoding: json, as: UTF8.self), to: continuation) else { return }
                 case .completed(let artifact):
                     let persisted = try ImageArtifactStore.persist(artifact, in: storeDirectory)
                     let elapsed = max(artifact.elapsedMs, elapsedMilliseconds(since: started))
                     let wire = ImageCompletedSSEEvent(artifact: artifact, persisted: persisted, elapsedMs: elapsed)
                     let json = try encoder.encode(wire)
-                    continuation.yield(ByteBuffer(string: "data: \(String(decoding: json, as: UTF8.self))\n\n"))
+                    guard SSEStream.yieldEvent(data: String(decoding: json, as: UTF8.self), to: continuation) else { return }
                 }
             }
-            continuation.yield(ByteBuffer(string: "data: [DONE]\n\n"))
+            SSEStream.yieldEvent(data: "[DONE]", to: continuation)
         } catch {
+            guard !SSEStream.isCancellation(error) else { return }
             let message = ModelsController.publicMessage(for: error)
             if let json = try? JSONSerialization.data(withJSONObject: ["type": "error", "message": message, "error": ["message": message]]) {
-                continuation.yield(ByteBuffer(string: "event: error\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                SSEStream.yieldEvent("error", data: String(decoding: json, as: UTF8.self), to: continuation)
             }
         }
-        continuation.finish()
     }
 
     static func makeJSONEncoder() -> JSONEncoder {

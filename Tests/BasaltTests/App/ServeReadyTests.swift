@@ -42,7 +42,9 @@ struct ServeReadyTests {
 
 enum EngineClientProbe {
     static func status(_ port: Int) async throws -> Int {
-        let (_, response) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/api/v1/health")!)
+        let session = URLSession.isolated
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)/api/v1/health")!)
         return (response as? HTTPURLResponse)?.statusCode ?? 0
     }
 }
