@@ -1,6 +1,6 @@
 # **Хронологическая эволюция методов дообучения больших нейросетей (2018–2027): таксономия, математические механизмы, бенчмарки и протоколы**
 
-**Автор:** Aleksei Boklag (Алексей Боклаг) · **Лицензия:** текст — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ru), листинги кода — MIT · Опубликовано в [basalt](https://github.com/goodmai/basalt), 3 декабря 2026 г. · Часть II (продолжение [Монографии 1](evo.ru.md)) · Задачник: issue [#1075](https://github.com/goodmai/basalt/issues/1075)
+**Автор:** Aleksei Boklag (Алексей Боклаг) · **Лицензия:** текст — [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ru), листинги кода — MIT · Опубликовано в [basalt](https://github.com/goodmai/basalt), 3 декабря 2026 г. · Часть II (продолжение [Монографии 1](evo.ru.md)) · Задачник: issue [#1075](https://github.com/goodmai/basalt/issues/1075) · Переводы: [English](finetune.en.md) · [Français](finetune.fr.md) · [Español](finetune.es.md) · [中文](finetune.zh.md) · [العربية](finetune.ar.md)
 
 ## **Введение**
 

@@ -26,6 +26,15 @@ Taxonomy, mathematical mechanisms, empirical benchmarks (Tables A1–A5), six ve
 | Language | File |
 |---|---|
 | Русский (original) | [finetune.ru.md](finetune.ru.md) |
+| English | [finetune.en.md](finetune.en.md) |
+| Français | [finetune.fr.md](finetune.fr.md) |
+| Español | [finetune.es.md](finetune.es.md) |
+| 中文 | [finetune.zh.md](finetune.zh.md) |
+| العربية | [finetune.ar.md](finetune.ar.md) |
+
+The Russian text is the original. The other five official UN languages are translations made with AI assistance; where they differ, the Russian version is authoritative.
+
+Also on the [website](https://bas-alt.vercel.app/monograph/finetune/) and tracked in problem-book issue [#1075](https://github.com/goodmai/basalt/issues/1075).
 
 **What basalt supports.** Appendix C (`Приложение В` / `Приложение C`) of each monograph maps its mechanisms to `basalt`: supported, partial, not yet, or out of scope, with the file, flag, or issue for each. Problem-book checklists live in [#816](https://github.com/goodmai/basalt/issues/816) (Monograph 1) and [#1075](https://github.com/goodmai/basalt/issues/1075) (Monograph 2).
 
