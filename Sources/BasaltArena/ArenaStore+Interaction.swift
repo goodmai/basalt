@@ -80,7 +80,7 @@ extension ArenaStore {
                 targets.insert(dest)
             }
         }
-        return targets
+        return targets.union(chess960GuiTargets(from: origin))
     }
 
     public func legalCheckersDestinations(from pdnOrigin: Int) -> Set<Int> {
@@ -98,7 +98,7 @@ extension ArenaStore {
         guard !isThinking, let gateway = makeGateway() else { return }
         isThinking = true
         defer { isThinking = false }
-        if game == .chess {
+        if game.isChessFamily {
             await playChessModelTurn(gateway: gateway)
         } else {
             await playCheckersModelTurn(gateway: gateway)
@@ -113,7 +113,7 @@ extension ArenaStore {
         isAutoPlaying = true
         autoPlayTask = Task {
             while !Task.isCancelled && isAutoPlaying {
-                let ongoing = game == .chess ? chess.outcome == .ongoing : checkers.outcome == .ongoing
+                let ongoing = game.isChessFamily ? chess.outcome == .ongoing : checkers.outcome == .ongoing
                 if !ongoing { break }
                 await requestModelMove()
                 if moveHistory.count >= 160 { break }

@@ -5,26 +5,59 @@ public struct SolverResourceBudget: Sendable, Equatable {
     public var ledger: ResourceBudget
     public let flopsBase: Int
     public let flopsPerSim: Int
+    public var maxFlopsPerMove: Int?
+    public var maxDepthBin: Int
 
     public var remainingFlops: Int { ledger.maxFlops - ledger.flops }
-    public var canRunRoot: Bool { remainingFlops >= flopsBase }
+    public var canRunRoot: Bool {
+        ledger.steps < ledger.maxSteps
+            && remainingFlops >= flopsBase
+            && (maxFlopsPerMove.map { $0 >= flopsBase } ?? true)
+    }
 
-    public init(maxSteps: Int = 1000, totalFlops: Int, flopsBase: Int, flopsPerSim: Int) {
+    public var activeStepMaxDepthBin: Int {
+        let clamped = max(0, min(5, maxDepthBin))
+        for k in stride(from: clamped, through: 0, by: -1) where isBinAllowed(k) {
+            return k
+        }
+        return 0
+    }
+
+    public init(
+        maxSteps: Int = 1000,
+        totalFlops: Int,
+        flopsBase: Int,
+        flopsPerSim: Int,
+        maxFlopsPerMove: Int? = nil,
+        maxDepthBin: Int = 5
+    ) {
         self.ledger = ResourceBudget(maxSteps: maxSteps, maxFlops: max(0, totalFlops))
         self.flopsBase = max(1, flopsBase)
         self.flopsPerSim = max(0, flopsPerSim)
+        self.maxFlopsPerMove = maxFlopsPerMove.map { max(0, $0) }
+        self.maxDepthBin = max(0, min(5, maxDepthBin))
     }
 
     public func additionalCost(forDepthIndex k: Int) -> Int {
         k <= 0 ? 0 : (1 << k) * flopsPerSim
     }
 
+    public func stepCost(forDepthIndex k: Int) -> Int {
+        flopsBase + additionalCost(forDepthIndex: k)
+    }
+
     public func isBinAllowed(_ k: Int) -> Bool {
-        k >= 0 && k <= 5 && (flopsBase + additionalCost(forDepthIndex: k) <= remainingFlops)
+        guard k >= 0, k <= min(5, maxDepthBin) else { return false }
+        let cost = stepCost(forDepthIndex: k)
+        if let cap = maxFlopsPerMove, cost > cap { return false }
+        return cost <= remainingFlops
     }
 
     public mutating func consume(depthIndex k: Int) -> Bool {
-        ledger.charge(steps: 1, flops: flopsBase + additionalCost(forDepthIndex: k))
+        guard k >= 0, k <= min(5, maxDepthBin) else { return false }
+        let cost = stepCost(forDepthIndex: k)
+        if let cap = maxFlopsPerMove, cost > cap { return false }
+        return ledger.charge(steps: 1, flops: cost)
     }
 }
 

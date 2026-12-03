@@ -16,6 +16,9 @@ struct PuzzlesCommand: AsyncParsableCommand {
         var lichessCSV: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles/raw/lichess_mate2to5_w.csv").path
 
+        @Option(name: .long, help: "Optional Chess960 Lichess CSV file.")
+        var chess960CSV: String?
+
         @Option(name: .long, help: "Output directory for JSONL corpora.")
         var outputDir: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles").path
@@ -26,6 +29,9 @@ struct PuzzlesCommand: AsyncParsableCommand {
         mutating func run() async throws {
             let outURL = URL(fileURLWithPath: outputDir)
             try await runChess(outURL: outURL)
+            if let chess960CSV, !chess960CSV.isEmpty {
+                try runChess960(csvPath: chess960CSV, outURL: outURL)
+            }
             try await runCheckers(outURL: outURL)
         }
 
@@ -34,13 +40,23 @@ struct PuzzlesCommand: AsyncParsableCommand {
             let data = try String(contentsOf: csvURL, encoding: .utf8)
             let lines = data.split(whereSeparator: \.isNewline).map(String.init)
             let split = PuzzleCorpusBuilder.buildChessSplit(csvLines: lines)
-            let chessDir = outURL.appending(path: "chess")
-            try FileManager.default.createDirectory(at: chessDir, withIntermediateDirectories: true)
-            try writeJSONL(split.train1k, to: chessDir.appending(path: "chess_mate2to5_1k.jsonl"))
-            try writeJSONL(split.train10k, to: chessDir.appending(path: "chess_mate2to5_10k.jsonl"))
-            try writeJSONL(split.train100k, to: chessDir.appending(path: "chess_mate2to5_100k.jsonl"))
-            try writeJSONL(split.eval1k, to: chessDir.appending(path: "chess_mate2to5_eval_1k.jsonl"))
-            print("Chess corpora written: 1k=\(split.train1k.count) 10k=\(split.train10k.count) 100k=\(split.train100k.count) eval=\(split.eval1k.count)")
+            try writeChessCorpus(split, to: outURL.appending(path: "chess"), prefix: "chess_mate2to5", label: "Chess")
+        }
+
+        private func runChess960(csvPath: String, outURL: URL) throws {
+            let data = try String(contentsOf: URL(fileURLWithPath: csvPath), encoding: .utf8)
+            let lines = data.split(whereSeparator: \.isNewline).map(String.init)
+            let split = PuzzleCorpusBuilder.buildChess960Split(csvLines: lines)
+            try writeChessCorpus(split, to: outURL.appending(path: "chess960"), prefix: "chess960_mate2to5", label: "Chess960")
+        }
+
+        private func writeChessCorpus(_ split: CorpusSplit<VerifiedChessPuzzle>, to dir: URL, prefix: String, label: String) throws {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try writeJSONL(split.train1k, to: dir.appending(path: "\(prefix)_1k.jsonl"))
+            try writeJSONL(split.train10k, to: dir.appending(path: "\(prefix)_10k.jsonl"))
+            try writeJSONL(split.train100k, to: dir.appending(path: "\(prefix)_100k.jsonl"))
+            try writeJSONL(split.eval1k, to: dir.appending(path: "\(prefix)_eval_1k.jsonl"))
+            print("\(label) corpora written: 1k=\(split.train1k.count) 10k=\(split.train10k.count) 100k=\(split.train100k.count) eval=\(split.eval1k.count)")
         }
 
         private func runCheckers(outURL: URL) async throws {
@@ -120,31 +136,42 @@ struct PuzzlesCommand: AsyncParsableCommand {
 
         mutating func run() throws {
             let base = URL(fileURLWithPath: dir)
-            let chessFiles = [
-                ("1k", "chess/chess_mate2to5_1k.jsonl", 1000),
-                ("10k", "chess/chess_mate2to5_10k.jsonl", 10_000),
-                ("100k", "chess/chess_mate2to5_100k.jsonl", 100_000),
-                ("eval", "chess/chess_mate2to5_eval_1k.jsonl", 1000),
+            try verifyChessFiles(base: base, prefix: "chess/chess_mate2to5", default960: false)
+            if FileManager.default.fileExists(atPath: base.appending(path: "chess960/chess960_mate2to5_1k.jsonl").path) {
+                try verifyChessFiles(base: base, prefix: "chess960/chess960_mate2to5", default960: true)
+            }
+            try verifyCheckersFiles(base: base)
+        }
+
+        private func verifyChessFiles(base: URL, prefix: String, default960: Bool) throws {
+            let files = [
+                ("1k", "\(prefix)_1k.jsonl", 1000),
+                ("10k", "\(prefix)_10k.jsonl", 10_000),
+                ("100k", "\(prefix)_100k.jsonl", 100_000),
+                ("eval", "\(prefix)_eval_1k.jsonl", 1000),
             ]
-            var chessTrainFENs: Set<String> = []
-            for (tag, rel, expected) in chessFiles {
+            var trainFENs: Set<String> = []
+            for (tag, rel, expected) in files {
                 let items = try decode(VerifiedChessPuzzle.self, at: base.appending(path: rel))
                 guard items.count == expected else {
                     throw ValidationError("\(rel): expected \(expected) rows, got \(items.count)")
                 }
                 for item in items {
+                    let is960 = item.isChess960 || default960
                     guard item.sideToMove == "white", (2 ... 5).contains(item.mateIn),
-                          Chess.verifyMateLine(fen: item.fen, solutionUCI: item.solutionUCI) == item.mateIn else {
+                          Chess.verifyMateLine(fen: item.fen, solutionUCI: item.solutionUCI, isChess960: is960) == item.mateIn else {
                         throw ValidationError("Invalid chess puzzle \(item.id) in \(rel)")
                     }
-                    if tag == "eval" && chessTrainFENs.contains(item.fen) {
+                    if tag == "eval" && trainFENs.contains(item.fen) {
                         throw ValidationError("Overlap detected between eval and train FEN: \(item.fen)")
                     }
-                    if tag != "eval" { chessTrainFENs.insert(item.fen) }
+                    if tag != "eval" { trainFENs.insert(item.fen) }
                 }
                 print("Verified \(rel): \(items.count) valid White mate-in-2..5 puzzles")
             }
+        }
 
+        private func verifyCheckersFiles(base: URL) throws {
             let checkersFiles = [
                 ("1k", "checkers/checkers_win_1k.jsonl", 1000),
                 ("10k", "checkers/checkers_win_10k.jsonl", 10_000),

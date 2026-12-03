@@ -1,5 +1,6 @@
 import BasaltAppCore
 import BasaltEnvs
+import BasaltSolver
 import Foundation
 import Observation
 
@@ -14,6 +15,10 @@ public final class ArenaStore {
     public var selectedModel: String = ""
     public var chess = Chess()
     public var checkers = Checkers()
+    public var scharnaglIndex: Int = 518
+    public var rapidPreset: RapidTimePreset = .rapid3p2
+    public var rapidClock = RapidClockState(control: RapidTimeControl.preset(.rapid3p2))
+    public var rapidClockEnabled = false
     public var selectedSquare: Int?
     public var lastMoveSquares: Set<Int> = []
     public var moveHistory: [ArenaMoveRecord] = []
@@ -22,6 +27,7 @@ public final class ArenaStore {
     public var isThinking = false
     public var isAutoPlaying = false
     public var chessPuzzles: [VerifiedChessPuzzle] = ArenaCorpusLoader.sampleChessPuzzles
+    public var chess960Puzzles: [VerifiedChessPuzzle] = ArenaCorpusLoader.sampleChess960Puzzles
     public var checkersPuzzles: [VerifiedCheckersPuzzle] = ArenaCorpusLoader.sampleCheckersPuzzles
     public var currentPuzzleIndex = 0
     public var puzzlesSolved = 0
@@ -31,6 +37,7 @@ public final class ArenaStore {
     let customGateway: (any ArenaModelGateway)?
     let puzzleDirectory: URL?
     var autoPlayTask: Task<Void, Never>?
+    var turnStartedAt: ContinuousClock.Instant?
 
     public init(gateway: (any ArenaModelGateway)? = nil, puzzleDirectory: URL? = nil) {
         self.customGateway = gateway
@@ -39,8 +46,9 @@ public final class ArenaStore {
     }
 
     public func currentChessPuzzle() -> VerifiedChessPuzzle? {
-        guard chessPuzzles.indices.contains(currentPuzzleIndex) else { return nil }
-        return chessPuzzles[currentPuzzleIndex]
+        let list = game == .chess960 ? chess960Puzzles : chessPuzzles
+        guard list.indices.contains(currentPuzzleIndex) else { return nil }
+        return list[currentPuzzleIndex]
     }
 
     public func currentCheckersPuzzle() -> VerifiedCheckersPuzzle? {
@@ -64,10 +72,12 @@ public final class ArenaStore {
     public func selectGame(_ newGame: ArenaGame) {
         stopAutoPlay()
         game = newGame
-        if mode == .chessMatePuzzles && newGame == .checkers {
-            mode = .checkersWinPuzzles
-        } else if mode == .checkersWinPuzzles && newGame == .chess {
-            mode = .chessMatePuzzles
+        if mode.isPuzzleMode {
+            switch newGame {
+            case .chess: mode = .chessMatePuzzles
+            case .chess960: mode = .chess960MatePuzzles
+            case .checkers: mode = .checkersWinPuzzles
+            }
         }
         resetSelectionAndTranscript()
         if mode.isPuzzleMode {
@@ -86,13 +96,19 @@ public final class ArenaStore {
 
     public func reloadPuzzles() {
         chessPuzzles = ArenaCorpusLoader.loadChessPuzzles(kind: corpusKind, directory: puzzleDirectory)
+        chess960Puzzles = ArenaCorpusLoader.loadChess960Puzzles(kind: corpusKind, directory: puzzleDirectory)
         checkersPuzzles = ArenaCorpusLoader.loadCheckersPuzzles(kind: corpusKind, directory: puzzleDirectory)
         currentPuzzleIndex = 0
         if mode.isPuzzleMode { applyCurrentPuzzlePosition() }
     }
 
     public func selectPuzzle(at index: Int) {
-        let count = game == .chess ? chessPuzzles.count : checkersPuzzles.count
+        let count: Int
+        switch game {
+        case .chess: count = chessPuzzles.count
+        case .chess960: count = chess960Puzzles.count
+        case .checkers: count = checkersPuzzles.count
+        }
         guard count > 0 else { return }
         currentPuzzleIndex = ((index % count) + count) % count
         applyCurrentPuzzlePosition()
@@ -103,9 +119,11 @@ public final class ArenaStore {
         lastMoveSquares = []
         moveHistory = []
         lastPuzzleVerdict = nil
-        if game == .chess, let puzzle = currentChessPuzzle(), let pos = try? Chess(fen: puzzle.fen) {
+        if game.isChessFamily, let puzzle = currentChessPuzzle(),
+           let pos = try? Chess(fen: puzzle.fen, isChess960: puzzle.isChess960 || game == .chess960) {
             chess = pos
-            statusText = "Chess Mate-in-\(puzzle.mateIn) (\(puzzle.id))"
+            let label = game == .chess960 ? "Chess960" : "Chess"
+            statusText = "\(label) Mate-in-\(puzzle.mateIn) (\(puzzle.id))"
         } else if game == .checkers, let puzzle = currentCheckersPuzzle(), let pos = try? Checkers(pdn: puzzle.pdn) {
             checkers = pos
             statusText = "Checkers Win-in-\(puzzle.winInPlies) (\(puzzle.id))"
@@ -114,11 +132,12 @@ public final class ArenaStore {
 
     public func resetLiveBoard() {
         stopAutoPlay()
-        chess = Chess()
+        chess = makeInitialChessBoard()
         checkers = Checkers()
+        resetRapidClock()
         resetSelectionAndTranscript()
         moveHistory = []
-        statusText = "\(game.rawValue) Ready"
+        statusText = game == .chess960 ? "Chess960 #\(scharnaglIndex) Ready" : "\(game.rawValue) Ready"
     }
 
     public func stopAutoPlay() {
@@ -127,7 +146,7 @@ public final class ArenaStore {
         autoPlayTask = nil
     }
 
-    private func resetSelectionAndTranscript() {
+    func resetSelectionAndTranscript() {
         selectedSquare = nil
         lastMoveSquares = []
         lastPuzzleVerdict = nil

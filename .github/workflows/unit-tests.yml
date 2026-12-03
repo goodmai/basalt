@@ -103,7 +103,7 @@ jobs:
         uses: ./.github/actions/mlx-metallib
 
       - name: Run unit tests (with 1x failed-test rerun)
-        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml" --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|SearchRuntimeTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests)/'
+        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml" --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests)/'
 
       - name: Upload test attachments
         if: failure()

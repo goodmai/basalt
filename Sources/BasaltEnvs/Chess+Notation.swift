@@ -1,9 +1,9 @@
 extension Chess {
-    public init(fen: String) throws(EnvError) {
+    public init(fen: String, isChess960: Bool? = nil) throws(EnvError) {
         let fields = fen.split(separator: " ")
         guard fields.count >= 4 else { throw .malformed("FEN needs at least 4 fields: \(fen)") }
         let squares = try Self.board(placement: fields[0])
-        let rights = try Self.castlingRights(fields[2], in: squares)
+        let parsedCastling = try ChessXFENParser.parseCastlingField(fields[2], in: squares, isChess960: isChess960)
         var enPassant: Int8 = -1
         if fields[3] != "-" {
             guard let square = Self.square(named: fields[3]) else { throw .malformed("bad en passant square: \(fields[3])") }
@@ -20,8 +20,13 @@ extension Chess {
         }
         guard fields[1] == "w" || fields[1] == "b" else { throw .malformed("bad side to move: \(fields[1])") }
         var position = Chess(
-            board: squares, castling: rights, enPassantSquare: enPassant, halfmoveClock: clock,
-            whiteToMove: true, ready: false)
+            board: squares,
+            castling: parsedCastling.bits,
+            enPassantSquare: enPassant,
+            halfmoveClock: clock,
+            options: InitOptions(
+                whiteToMove: true, ready: false,
+                isChess960: parsedCastling.isChess960, castlingFiles: parsedCastling.files))
         if fields[1] == "b" { position.flip() }
         if position.enPassantSquare >= 0 {
             let target = Int(position.enPassantSquare)
@@ -115,7 +120,13 @@ extension Chess {
         let moves = legalMoves()
         for index in 0 ..< moves.count {
             let move = moves[index]
-            if Int(move.from) == from ^ mirror, Int(move.to) == to ^ mirror, move.promotion == promotion {
+            let expectedTo: Int
+            if !isChess960 && (move.kind == .castleKingSide || move.kind == .castleQueenSide) {
+                expectedTo = move.kind == .castleKingSide ? 6 : 2
+            } else {
+                expectedTo = Int(move.to)
+            }
+            if Int(move.from) == from ^ mirror, expectedTo == to ^ mirror, move.promotion == promotion {
                 return move.action
             }
         }
@@ -128,20 +139,25 @@ public struct ChessPuzzle: Sendable {
     public let start: Chess
     public let solution: [Int]
     public let mateIn: Int
+    public let isChess960: Bool
+    public let fischerRandomIndex: Int?
 
     public var distance: Int { solution.count }
 
-    public init(csvLine: Substring) throws(EnvError) {
+    public init(csvLine: Substring, isChess960: Bool? = nil, fischerRandomIndex: Int? = nil) throws(EnvError) {
         let fields = csvLine.split(separator: ",", omittingEmptySubsequences: false)
         guard fields.count >= 8 else { throw .malformed("puzzle line needs 8 fields") }
+        let themes = fields[7].split(separator: " ")
         let moves = fields[2].split(separator: " ")
-        guard fields[7].split(separator: " ").contains(where: { $0.hasPrefix("mateIn") }) else {
+        guard themes.contains(where: { $0.hasPrefix("mateIn") }) else {
             throw .malformed("puzzle \(fields[0]) has no mateIn theme")
         }
         guard moves.count >= 2, moves.count % 2 == 0 else {
             throw .malformed("puzzle \(fields[0]) has \(moves.count) moves; a mate line is one reply and an odd solution")
         }
-        var position = try Chess(fen: String(fields[1]))
+        let theme960 = themes.contains { $0.utf8.map { $0 >= 65 && $0 <= 90 ? $0 + 32 : $0 }.elementsEqual("chess960".utf8) }
+        let resolved960: Bool? = isChess960 ?? (fischerRandomIndex != nil || theme960 ? true : nil)
+        var position = try Chess(fen: String(fields[1]), isChess960: resolved960)
         _ = try position.step(try position.action(uci: moves[0]))
         let begin = position
         var actions: [Int] = []
@@ -156,5 +172,7 @@ public struct ChessPuzzle: Sendable {
         start = begin
         solution = actions
         mateIn = moves.count / 2
+        self.isChess960 = begin.isChess960
+        self.fischerRandomIndex = fischerRandomIndex
     }
 }

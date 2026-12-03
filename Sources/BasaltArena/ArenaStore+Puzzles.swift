@@ -7,10 +7,15 @@ extension ArenaStore {
         isThinking = true
         defer { isThinking = false }
         puzzlesAttempted += 1
-        if game == .chess, let puzzle = currentChessPuzzle() {
-            let prompts = ArenaNotationParser.chessPuzzlePrompt(puzzle: puzzle)
+        if game.isChessFamily, let puzzle = currentChessPuzzle() {
+            let is960 = puzzle.isChess960 || game == .chess960
+            let prompts = is960
+                ? ArenaNotationParser.chess960PuzzlePrompt(puzzle: puzzle)
+                : ArenaNotationParser.chessPuzzlePrompt(puzzle: puzzle)
             await runPuzzleQuery(gateway: gateway, system: prompts.system, user: prompts.user) { reply in
-                let check = ArenaNotationParser.verifyChessPuzzleResponse(reply, puzzle: puzzle)
+                let check = is960
+                    ? ArenaNotationParser.verifyChess960PuzzleResponse(reply, puzzle: puzzle)
+                    : ArenaNotationParser.verifyChessPuzzleResponse(reply, puzzle: puzzle)
                 applyChessVerification(puzzle: puzzle, ucis: check.ucis, solved: check.solved)
             }
         } else if game == .checkers, let puzzle = currentCheckersPuzzle() {
@@ -24,7 +29,7 @@ extension ArenaStore {
 
     public func replayExpectedSolution() {
         applyCurrentPuzzlePosition()
-        if game == .chess, let puzzle = currentChessPuzzle() {
+        if game.isChessFamily, let puzzle = currentChessPuzzle() {
             for uci in puzzle.solutionUCI {
                 if let action = try? chess.action(uci: Substring(uci)) {
                     performChessMove(action: action, uci: uci, actor: chess.whiteToMove ? "Solution (W)" : "Solution (B)")

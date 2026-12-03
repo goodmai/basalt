@@ -41,16 +41,20 @@ extension Chess {
         let piece = board[from]
         board[from] = 0
         switch move.kind {
-        case .enPassant: board[to - 8] = 0
+        case .enPassant:
+            board[to - 8] = 0
+            board[to] = piece
         case .castleKingSide:
-            board[7] = 0
+            board[to] = 0
+            board[6] = ChessPiece.king
             board[5] = ChessPiece.rook
         case .castleQueenSide:
-            board[0] = 0
+            board[to] = 0
+            board[2] = ChessPiece.king
             board[3] = ChessPiece.rook
-        case .quiet, .doublePush: break
+        case .quiet, .doublePush:
+            board[to] = move.promotion != 0 ? move.promotion : piece
         }
-        board[to] = move.promotion != 0 ? move.promotion : piece
     }
 
     var kingSquare: Int {

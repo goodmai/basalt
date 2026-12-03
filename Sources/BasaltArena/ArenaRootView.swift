@@ -12,6 +12,12 @@ public struct ArenaRootView: View {
     public var body: some View {
         VStack(spacing: 12) {
             topControls
+            if store.game == .chess960 && !store.mode.isPuzzleMode {
+                chess960Bar
+            }
+            if store.game.isChessFamily && !store.mode.isPuzzleMode {
+                rapidClockHUD
+            }
             HStack(alignment: .top, spacing: 16) {
                 boardColumn
                 sidePanel
@@ -68,7 +74,7 @@ public struct ArenaRootView: View {
     private var boardColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
             Group {
-                if store.game == .chess {
+                if store.game.isChessFamily {
                     ChessBoardView(
                         chess: store.chess,
                         selectedSquare: store.selectedSquare,

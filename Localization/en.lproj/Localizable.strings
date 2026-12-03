@@ -359,3 +359,13 @@
 "Peak Conversion RAM: %@" = "Peak Conversion RAM: %@";
 "%@ of %@" = "%@ of %@";
 "Arena" = "Arena";
+"Chess960" = "Chess960";
+"Chess960 Mate Puzzles" = "Chess960 Mate Puzzles";
+"Random 960" = "Random 960";
+"Rapid Clock" = "Rapid Clock";
+"Scharnagl #" = "Scharnagl #";
+"1+0 Bullet" = "1+0 Bullet";
+"3+2 Rapid" = "3+2 Rapid";
+"5+0 Blitz" = "5+0 Blitz";
+"Fast Eval" = "Fast Eval";
+"Flagged" = "Flagged";

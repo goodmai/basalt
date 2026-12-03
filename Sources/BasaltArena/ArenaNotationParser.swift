@@ -104,7 +104,7 @@ public enum ArenaNotationParser {
         return (actions, hops, false)
     }
 
-    private static func tokenize(_ text: String) -> [String] {
+    static func tokenize(_ text: String) -> [String] {
         text.lowercased().split { character in
             !character.isASCII || (!character.isLetter && !character.isNumber)
         }.map(String.init)

@@ -65,8 +65,9 @@ extension ArenaRootView {
                 Text("Score: \(store.puzzlesSolved)/\(store.puzzlesAttempted)")
                     .font(.caption.monospacedDigit().bold())
             }
-            if store.game == .chess, let puzzle = store.currentChessPuzzle() {
-                Text("White to move • Mate in \(puzzle.mateIn) • #\(store.currentPuzzleIndex + 1)/\(store.chessPuzzles.count)")
+            if store.game.isChessFamily, let puzzle = store.currentChessPuzzle() {
+                let count = store.game == .chess960 ? store.chess960Puzzles.count : store.chessPuzzles.count
+                Text("White to move • Mate in \(puzzle.mateIn) • #\(store.currentPuzzleIndex + 1)/\(count)")
                     .font(.subheadline.bold())
                 Text(puzzle.fen)
                     .font(.system(.caption2, design: .monospaced))
@@ -86,12 +87,18 @@ extension ArenaRootView {
 
     private var positionNotationCard: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(store.game == .chess ? "FEN" : "PDN")
+            Text(store.game.isChessFamily ? "FEN" : "PDN")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text(store.game == .chess ? store.chess.fen : store.checkers.pdn)
+            Text(store.game.isChessFamily ? store.chess.fen : store.checkers.pdn)
                 .font(.system(.caption2, design: .monospaced))
                 .textSelection(.enabled)
+            if store.game == .chess960 {
+                Text("XFEN: \(store.chess.xfen)")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
