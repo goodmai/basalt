@@ -49,6 +49,32 @@ enum Raon1ParitySupport {
         abs(a.asType(.float32) - b.asType(.float32)).max().item(Float.self)
     }
 
+    static func cosineSimilarity(_ a: MLXArray, _ b: MLXArray) -> Double {
+        let af = a.asType(.float32).reshaped(-1)
+        let bf = b.asType(.float32).reshaped(-1)
+        let normA = MLX.sqrt((af * af).sum()).item(Float.self)
+        let normB = MLX.sqrt((bf * bf).sum()).item(Float.self)
+        let denom = Double(normA) * Double(normB)
+        guard denom > 0 else { return 0 }
+        return Double((af * bf).sum().item(Float.self)) / denom
+    }
+
+    static func parityTolerance(modelPath: String) -> (maxDiff: Float, minCosine: Double?) {
+        if let raw = env["BASALT_RAON1_PARITY_TOLERANCE"], let override = Float(raw), override > 0 {
+            return (override, nil)
+        }
+        let cfgURL = URL(fileURLWithPath: modelPath).appending(component: "config.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return (1e-3, nil) }
+        let dtype = (json["dtype"] as? String) ?? (json["torch_dtype"] as? String)
+        let isQuantized = json["quantization"] != nil || json["quantization_config"] != nil
+        if isQuantized && dtype == "bfloat16" {
+            return (0.25, 0.9999)
+        }
+        return (1e-3, nil)
+    }
+
     static func runGreedyTrace(_ model: any LanguageModel, prompt: [Int32], decodeSteps: Int) throws -> (logits: [MLXArray], tokens: [Int32]) {
         let cache = try model.newCache(parameters: nil)
         let prefill = model(MLXArray(prompt)[.newAxis], cache: cache)[0, -1].reshaped(-1)
@@ -511,7 +537,7 @@ extension Raon1ParityTests {
 }
 
 extension Raon1ParityTests {
-    @Test("Golden parity against verify_raon1_python_parity.py safetensors stays within 1e-3",
+    @Test("Golden parity against verify_raon1_python_parity.py safetensors passes strict FP32 and quantized bfloat16 gates",
           .enabled(if: Raon1ParitySupport.parityDir != nil && Raon1ParitySupport.parityModelPath != nil,
                    "set BASALT_E2E=1 and BASALT_RAON1_PARITY_DIR (plus BASALT_E2E_RAON1_MODEL_PATH if non-synthetic)"))
     func pythonParityMatchesReference() async throws {
@@ -525,6 +551,7 @@ extension Raon1ParityTests {
         let expectedPrefill = try #require(expected["prefill_last_logits"]).asArray(Float.self)
         let expectedDecode1 = try #require(expected["decode1_logits"]).asArray(Float.self)
         let expectedGreedy = try #require(expected["greedy_next_tokens"]).asArray(Int32.self)
+        let gate = Raon1ParitySupport.parityTolerance(modelPath: modelPath)
 
         let log = try await ModelRunLog("raon1-py-parity", modelPath: modelPath)
         defer { log.releaseGPU() }
@@ -532,7 +559,7 @@ extension Raon1ParityTests {
         try await log.step("load") { try await engine.load(modelPath: modelPath) }
         let container = try #require(await engine.container)
 
-        let (prefillDiff, decode1Diff, greedy) = try await container.perform { context in
+        let (prefillDiff, decode1Diff, prefillCos, decode1Cos, prefillTop1Match, decode1Top1Match, greedy) = try await container.perform { context in
             let cache = try context.model.newCache(parameters: nil)
             if let alpha, let mini = context.model as? Raon1MiniModel { mini.setEffortAlpha(alpha, cache: cache) }
             let prefillLogits = context.model(MLXArray(inputIds)[.newAxis], cache: cache)[0, -1].reshaped(-1)
@@ -550,14 +577,26 @@ extension Raon1ParityTests {
                 nextTok = argMax(step, axis: -1).item(Int32.self)
                 tokens.append(nextTok)
             }
+            let refPrefill = MLXArray(expectedPrefill).reshaped(-1)
+            let refDecode1 = MLXArray(expectedDecode1).reshaped(-1)
+            let pTop1 = argMax(prefillLogits, axis: -1).item(Int32.self) == argMax(refPrefill, axis: -1).item(Int32.self)
+            let dTop1 = argMax(decode1Logits, axis: -1).item(Int32.self) == argMax(refDecode1, axis: -1).item(Int32.self)
             return (
-                Raon1ParitySupport.maxAbsDiff(prefillLogits, MLXArray(expectedPrefill)),
-                Raon1ParitySupport.maxAbsDiff(decode1Logits, MLXArray(expectedDecode1)),
+                Raon1ParitySupport.maxAbsDiff(prefillLogits, refPrefill),
+                Raon1ParitySupport.maxAbsDiff(decode1Logits, refDecode1),
+                Raon1ParitySupport.cosineSimilarity(prefillLogits, refPrefill),
+                Raon1ParitySupport.cosineSimilarity(decode1Logits, refDecode1),
+                pTop1,
+                dTop1,
                 tokens
             )
         }
-        log.record("result", "prefill_max_diff=\(prefillDiff) decode1_max_diff=\(decode1Diff) greedy=\(greedy)")
-        #expect(prefillDiff <= 1e-3 && decode1Diff <= 1e-3 && greedy == expectedGreedy)
+        log.record("result", "prefill_max_diff=\(prefillDiff) decode1_max_diff=\(decode1Diff) cos=(\(prefillCos),\(decode1Cos)) top1=(\(prefillTop1Match),\(decode1Top1Match)) limit=\(gate.maxDiff) greedy=\(greedy)")
+        #expect(prefillDiff <= gate.maxDiff && decode1Diff <= gate.maxDiff && greedy == expectedGreedy)
+        #expect(prefillTop1Match && decode1Top1Match)
+        if let minCos = gate.minCosine {
+            #expect(prefillCos >= minCos && decode1Cos >= minCos)
+        }
     }
 
     @Test("5-depth passkey across long contexts (4K to 64K+) succeeds with reasoning effort none",

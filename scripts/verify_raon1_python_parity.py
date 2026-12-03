@@ -15,6 +15,18 @@ DEFAULT_PROMPT_TOKENS = [1, 42, 17, 101, 200, 7, 88, 13]
 GREEDY_DECODE_COUNT = 8
 
 
+def warn_if_legacy_mlx() -> None:
+    parts = []
+    for piece in mx.__version__.split(".")[:3]:
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    if tuple(parts) < (0, 32, 4):
+        print(
+            f"warning: mlx {mx.__version__} has a bfloat16 load_vector accumulation bug in qmv_quad (fixed in mlx>=0.32.4 / mlx-swift 0.33.0)",
+            file=sys.stderr,
+        )
+
+
 def resolve_snapshot(model_ref: str, local_only: bool) -> Path:
     direct = Path(model_ref).expanduser()
     if direct.is_dir():
@@ -389,6 +401,7 @@ def resolve_prompt_tokens(args, snapshot_dir: Path, vocab_size: int) -> list[int
 
 
 def main() -> int:
+    warn_if_legacy_mlx()
     args = parse_args()
     snapshot_dir = resolve_snapshot(args.model, args.local_only)
     mod = import_raon_module(snapshot_dir)
