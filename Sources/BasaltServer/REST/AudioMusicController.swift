@@ -197,28 +197,20 @@ extension AudioMusicController {
     ) -> Response {
         let forces24k = request.responseFormat == .pcm24k
         let declaredRate = forces24k ? 24_000 : active.descriptor.defaultSampleRate
-        let body = AsyncThrowingStream<ByteBuffer, any Error> { continuation in
-            let task = Task {
-                do {
-                    for try await chunk in stream where !chunk.samples.isEmpty {
-                        let outChunk = forces24k && chunk.sampleRate != 24_000 ? chunk.resampled(to: 24_000) : chunk
-                        var buffer = ByteBuffer()
-                        buffer.writeBytes(outChunk.encodePCM16LE())
-                        continuation.yield(buffer)
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
         let headers: HTTPFields = [
             .contentType: SpeechAudioFormat.pcm.contentType,
             modelHeader: active.modelIdentifier,
             sampleRateHeader: String(declaredRate),
         ]
-        return Response(status: .ok, headers: headers, body: ResponseBody(asyncSequence: body))
+        return SSEStream.throwingResponse(headers: headers) { continuation in
+            for try await chunk in stream where !chunk.samples.isEmpty {
+                guard !Task.isCancelled else { return }
+                let outChunk = forces24k && chunk.sampleRate != 24_000 ? chunk.resampled(to: 24_000) : chunk
+                var buffer = ByteBuffer()
+                buffer.writeBytes(outChunk.encodePCM16LE())
+                guard SSEStream.yield(buffer, to: continuation) else { return }
+            }
+        }
     }
 
     private static func sseResponse(
@@ -227,14 +219,10 @@ extension AudioMusicController {
         active: any MusicSynthesizer,
         started: ContinuousClock.Instant
     ) -> Response {
-        let body = AsyncStream<ByteBuffer> { continuation in
-            let task = Task {
-                await streamMusicSSE(stream: stream, request: request, active: active, started: started, continuation: continuation)
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
         let headers: HTTPFields = [.contentType: "text/event-stream", .cacheControl: "no-cache", .connection: "keep-alive"]
-        return Response(status: .ok, headers: headers, body: ResponseBody(asyncSequence: body))
+        return SSEStream.response(headers: headers) { continuation in
+            await streamMusicSSE(stream: stream, request: request, active: active, started: started, continuation: continuation)
+        }
     }
 
     private static func streamMusicSSE(
@@ -251,14 +239,16 @@ extension AudioMusicController {
         var rate = forces24k ? 24_000 : active.descriptor.defaultSampleRate
         do {
             for try await chunk in stream where !chunk.samples.isEmpty {
+                guard !Task.isCancelled else { return }
                 let outChunk = forces24k && chunk.sampleRate != 24_000 ? chunk.resampled(to: 24_000) : chunk
                 if outChunk.sampleRate > 0 { rate = outChunk.sampleRate }
                 totalSamples += outChunk.samples.count
                 let delta = MusicDeltaEvent(audio: outChunk.encodePCM16LE().base64EncodedString(), sampleRate: rate)
                 if let json = try? encoder.encode(delta) {
-                    continuation.yield(ByteBuffer(string: "event: music.delta\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                    guard SSEStream.yieldEvent("music.delta", data: String(decoding: json, as: UTF8.self), to: continuation) else { return }
                 }
             }
+            guard !Task.isCancelled else { return }
             let parts = started.duration(to: .now).components
             let elapsedMs = Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
             let receipt = MusicReceipt(
@@ -270,14 +260,14 @@ extension AudioMusicController {
                 seed: request.options.seed ?? 0
             )
             if let json = try? encoder.encode(MusicDoneEvent(receipt: receipt)) {
-                continuation.yield(ByteBuffer(string: "event: music.done\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                SSEStream.yieldEvent("music.done", data: String(decoding: json, as: UTF8.self), to: continuation)
             }
         } catch {
+            guard !SSEStream.isCancellation(error) else { return }
             let message = ModelsController.publicMessage(for: error)
             if let json = try? JSONSerialization.data(withJSONObject: ["type": "error", "error": ["message": message]]) {
-                continuation.yield(ByteBuffer(string: "event: error\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                SSEStream.yieldEvent("error", data: String(decoding: json, as: UTF8.self), to: continuation)
             }
         }
-        continuation.finish()
     }
 }

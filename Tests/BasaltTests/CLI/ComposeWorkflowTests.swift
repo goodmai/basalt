@@ -92,7 +92,9 @@ struct ComposeWorkflowTests {
         }
         try await Application(router: server.makeRouter()).test(.live) { client in
             let port = try #require(client.port)
-            let (lines, _) = try await URLSession.shared.bytes(from: try #require(URL(string: "http://localhost:\(port)/v1/compose/events")))
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let (lines, _) = try await session.bytes(from: try #require(URL(string: "http://localhost:\(port)/v1/compose/events")))
             var first: String?
             for try await line in lines.lines where line.hasPrefix("data: ") {
                 first = ComposeCommand.event(line)

@@ -107,19 +107,25 @@ struct ComposeController: Sendable {
         let encoder = JSONEncoder()
         (encoder.dateEncodingStrategy, encoder.outputFormatting) = (.iso8601, [.sortedKeys])
         let body = AsyncStream<ByteBuffer>(bufferingPolicy: .bufferingNewest(ComposeEvents.kept)) { continuation in
-            let task = Task {
-                for await event in await events.stream().cancelOnGracefulShutdown() {
-                    guard let data = try? encoder.encode(event) else { continue }
-                    continuation.yield(ByteBuffer(string: "event: \(event.kind)\ndata: \(String(decoding: data, as: UTF8.self))\n\n"))
+            let heartbeatTask = Task {
+                while !Task.isCancelled, (try? await Task.sleep(for: heartbeat)) != nil {
+                    guard SSEStream.yield(ByteBuffer(string: ": keep-alive\n\n"), to: continuation) else { break }
                 }
-                continuation.finish()
             }
-            let heartbeat = Task {
-                while (try? await Task.sleep(for: heartbeat)) != nil { continuation.yield(ByteBuffer(string: ": keep-alive\n\n")) }
+            let task = Task {
+                defer {
+                    heartbeatTask.cancel()
+                    continuation.finish()
+                }
+                for await event in await events.stream().cancelOnGracefulShutdown() {
+                    guard !Task.isCancelled else { break }
+                    guard let data = try? encoder.encode(event) else { continue }
+                    guard SSEStream.yieldEvent(event.kind, data: String(decoding: data, as: UTF8.self), to: continuation) else { break }
+                }
             }
             continuation.onTermination = { _ in
                 task.cancel()
-                heartbeat.cancel()
+                heartbeatTask.cancel()
             }
         }
         return Response(status: .ok, headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"], body: ResponseBody(asyncSequence: body))

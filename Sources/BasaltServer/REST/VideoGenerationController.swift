@@ -180,12 +180,6 @@ extension VideoGenerationController {
         storeDirectory: URL?,
         started: ContinuousClock.Instant
     ) -> Response {
-        let body = AsyncStream<ByteBuffer> { continuation in
-            let task = Task {
-                await streamSSE(stream: stream, storeDirectory: storeDirectory, started: started, continuation: continuation)
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
         let headers: HTTPFields = [
             .contentType: "text/event-stream",
             .cacheControl: "no-cache",
@@ -193,7 +187,9 @@ extension VideoGenerationController {
             modelHeader: active.modelIdentifier,
             codecHeader: codec.rawValue,
         ]
-        return Response(status: .ok, headers: headers, body: ResponseBody(asyncSequence: body))
+        return SSEStream.response(headers: headers) { continuation in
+            await streamSSE(stream: stream, storeDirectory: storeDirectory, started: started, continuation: continuation)
+        }
     }
 
     private static func streamSSE(
@@ -205,27 +201,28 @@ extension VideoGenerationController {
         let encoder = ImagesController.makeJSONEncoder()
         do {
             for try await event in stream {
+                guard !Task.isCancelled else { return }
                 switch event {
                 case .progress(let prog):
                     let wire = VideoProgressSSEEvent(progress: prog)
                     let json = try encoder.encode(wire)
-                    continuation.yield(ByteBuffer(string: "data: \(String(decoding: json, as: UTF8.self))\n\n"))
+                    guard SSEStream.yieldEvent(data: String(decoding: json, as: UTF8.self), to: continuation) else { return }
                 case .completed(let result):
                     let persisted = try VideoArtifactStore.persist(result, in: storeDirectory)
                     let elapsed = max(result.elapsedMs, ImagesController.elapsedMilliseconds(since: started))
                     let wire = VideoCompletedSSEEvent(result: result, persisted: persisted, elapsedMs: elapsed)
                     let json = try encoder.encode(wire)
-                    continuation.yield(ByteBuffer(string: "data: \(String(decoding: json, as: UTF8.self))\n\n"))
+                    guard SSEStream.yieldEvent(data: String(decoding: json, as: UTF8.self), to: continuation) else { return }
                 }
             }
-            continuation.yield(ByteBuffer(string: "data: [DONE]\n\n"))
+            SSEStream.yieldEvent(data: "[DONE]", to: continuation)
         } catch {
+            guard !SSEStream.isCancellation(error) else { return }
             let message = ModelsController.publicMessage(for: error)
             if let json = try? JSONSerialization.data(withJSONObject: ["type": "error", "message": message, "error": ["message": message]]) {
-                continuation.yield(ByteBuffer(string: "event: error\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                SSEStream.yieldEvent("error", data: String(decoding: json, as: UTF8.self), to: continuation)
             }
         }
-        continuation.finish()
     }
 }
 
