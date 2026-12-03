@@ -121,7 +121,7 @@ extension MLXInferenceEngine {
 
     static func reasoningProtocol(for profile: any ModelProfile) -> ReasoningConfig? {
         switch profile {
-        case is QwenProfile:     QwenReasoningProtocol.tagged
+        case is QwenProfile, is DRTuluProfile: QwenReasoningProtocol.tagged
         case let liquid as LiquidProfile: liquid.switchesThinking ? QwenReasoningProtocol.qwen3 : liquidReasoning
         case is GemmaProfile:    gemmaReasoning
         case is NemotronProfile: nemotronReasoning
@@ -136,7 +136,7 @@ extension MLXInferenceEngine {
     static func budgetTransition(for reasoning: ReasoningConfig, profile: any ModelProfile) -> ReasoningBudgetTransition? {
         if let declared = reasoning.budgetTransition { return declared }
         if let fallback = reasoningProtocol(for: profile), fallback.endDelimiter == reasoning.endDelimiter {
-            return fallback.budgetTransition ?? (profile is QwenProfile ? QwenReasoningProtocol.qwen3.budgetTransition : nil)
+            return fallback.budgetTransition ?? ((profile is QwenProfile || profile is DRTuluProfile) ? QwenReasoningProtocol.qwen3.budgetTransition : nil)
         }
         guard reasoning.startDelimiter == mistralReasoning.startDelimiter,
               reasoning.endDelimiter == mistralReasoning.endDelimiter else { return nil }

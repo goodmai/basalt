@@ -5,6 +5,7 @@ public enum TextToolCallStyle: Sendable, Equatable {
     case nemotron
     case aliceAI
     case gigaChat
+    case drTulu
 }
 
 public struct AliceAIProfile: ModelProfile {
@@ -143,6 +144,7 @@ public enum TextToolCallScanner: Sendable {
     case nemotron(NemotronToolCallScanner)
     case aliceAI(AliceAIToolCallScanner)
     case gigaChat(GigaChatToolCallScanner)
+    case drTulu(DRTuluToolCallScanner)
 
     public init?(style: TextToolCallStyle) {
         switch style {
@@ -150,6 +152,7 @@ public enum TextToolCallScanner: Sendable {
         case .nemotron: self = .nemotron(NemotronToolCallScanner())
         case .aliceAI: self = .aliceAI(AliceAIToolCallScanner())
         case .gigaChat: self = .gigaChat(GigaChatToolCallScanner())
+        case .drTulu: self = .drTulu(DRTuluToolCallScanner())
         }
     }
 
@@ -173,6 +176,10 @@ public enum TextToolCallScanner: Sendable {
             let chunks = scanner.feed(text)
             self = .gigaChat(scanner)
             return chunks
+        case .drTulu(var scanner):
+            let chunks = scanner.feed(text)
+            self = .drTulu(scanner)
+            return chunks
         }
     }
 
@@ -189,6 +196,10 @@ public enum TextToolCallScanner: Sendable {
         case .gigaChat(var scanner):
             let chunks = scanner.finish()
             self = .gigaChat(scanner)
+            return chunks
+        case .drTulu(var scanner):
+            let chunks = scanner.finish()
+            self = .drTulu(scanner)
             return chunks
         }
     }
@@ -222,7 +233,7 @@ public struct StopStringMatcher: Sendable {
         return pending
     }
 
-    private static func holdbackCount(in text: String, stops: [String]) -> Int {
+    static func holdbackCount(in text: String, stops: [String]) -> Int {
         var best = 0
         for stop in stops {
             let limit = min(text.count, stop.count - 1)
