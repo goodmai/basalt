@@ -6,42 +6,66 @@ public struct CorpusSplit<T: Sendable>: Sendable {
 }
 
 public enum PuzzleCorpusBuilder {
-    public static func buildChessSplit<S: Sequence<String>>(csvLines: S, evalPerDepth: Int = 250, oneKPerDepth: Int = 250, tenKPerDepth: Int = 2500) -> CorpusSplit<VerifiedChessPuzzle> {
+    public static func buildChessSplit<S: Sequence<String>>(
+        csvLines: S, evalPerDepth: Int = 250, oneKPerDepth: Int = 250, tenKPerDepth: Int = 2500
+    ) -> CorpusSplit<VerifiedChessPuzzle> {
+        buildChessVariantSplit(
+            csvLines: csvLines, isChess960: nil,
+            evalPerDepth: evalPerDepth, oneKPerDepth: oneKPerDepth, tenKPerDepth: tenKPerDepth)
+    }
+
+    static func buildChessVariantSplit<S: Sequence<String>>(
+        csvLines: S, isChess960: Bool?, evalPerDepth: Int, oneKPerDepth: Int, tenKPerDepth: Int
+    ) -> CorpusSplit<VerifiedChessPuzzle> {
         var buckets: [[VerifiedChessPuzzle]] = [[], [], [], []]
         var seenFEN: Set<String> = []
         let caps = [48_000, 52_000, 15_700, 3_500]
         for line in csvLines {
-            guard !line.isEmpty, let parsed = try? ChessPuzzle(csvLine: Substring(line)) else { continue }
-            guard parsed.start.whiteToMove, (2 ... 5).contains(parsed.mateIn) else { continue }
-            let bucket = parsed.mateIn - 2
-            guard buckets[bucket].count < caps[bucket] else { continue }
-            let fen = parsed.start.fen
-            guard seenFEN.insert(fen).inserted else { continue }
-            var cursor = parsed.start
-            var ucis: [String] = []
-            ucis.reserveCapacity(parsed.solution.count)
-            var valid = true
-            for action in parsed.solution {
-                guard let uci = cursor.uci(forAction: action), (try? cursor.step(action)) != nil else {
-                    valid = false
-                    break
-                }
-                ucis.append(uci)
-            }
-            guard valid, cursor.outcome == .sideToMoveLost else { continue }
-            let rating = Int(line.split(separator: ",", omittingEmptySubsequences: false).dropFirst(3).first ?? "") ?? 1500
-            buckets[bucket].append(VerifiedChessPuzzle(
-                id: parsed.identifier,
-                mateIn: parsed.mateIn,
-                rating: rating,
-                fen: fen,
-                solutionUCI: ucis
-            ))
+            guard !line.isEmpty,
+                  let puzzle = verifiedPuzzle(csvLine: Substring(line), isChess960: isChess960),
+                  (2 ... 5).contains(puzzle.mateIn)
+            else { continue }
+            let bucket = puzzle.mateIn - 2
+            guard buckets[bucket].count < caps[bucket], seenFEN.insert(puzzle.fen).inserted else { continue }
+            buckets[bucket].append(puzzle)
             if buckets[0].count >= 50_000 && buckets[1].count >= 50_000 && buckets[2].count >= 15_500 && buckets[3].count >= 3_500 {
                 break
             }
         }
         return partitionChessBuckets(buckets: buckets, evalPerDepth: evalPerDepth, oneKPerDepth: oneKPerDepth, tenKPerDepth: tenKPerDepth)
+    }
+
+    static func verifiedPuzzle(csvLine: Substring, isChess960: Bool? = nil) -> VerifiedChessPuzzle? {
+        guard let parsed = try? ChessPuzzle(csvLine: csvLine, isChess960: isChess960), parsed.start.whiteToMove else {
+            return nil
+        }
+        var cursor = parsed.start
+        var ucis: [String] = []
+        ucis.reserveCapacity(parsed.solution.count)
+        for action in parsed.solution {
+            guard let uci = cursor.uci(forAction: action), (try? cursor.step(action)) != nil else { return nil }
+            ucis.append(uci)
+        }
+        guard cursor.outcome == .sideToMoveLost else { return nil }
+        let rating = Int(csvLine.split(separator: ",", omittingEmptySubsequences: false).dropFirst(3).first ?? "") ?? 1500
+        if let spIndex = parsed.fischerRandomIndex {
+            return VerifiedChessPuzzle(
+                id: parsed.identifier,
+                mateIn: parsed.mateIn,
+                rating: rating,
+                fen: parsed.start.fen,
+                solutionUCI: ucis,
+                fischerRandomIndex: spIndex
+            )
+        }
+        return VerifiedChessPuzzle(
+            id: parsed.identifier,
+            mateIn: parsed.mateIn,
+            rating: rating,
+            fen: parsed.start.fen,
+            solutionUCI: ucis,
+            game: parsed.isChess960 ? "chess960" : "chess"
+        )
     }
 
     private static func partitionChessBuckets(

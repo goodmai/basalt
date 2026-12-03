@@ -19,7 +19,7 @@ struct SolverCommand: AsyncParsableCommand {
         @Option(name: .long, help: "Training phase (1).")
         var phase: Int = 1
 
-        @Option(name: .long, help: "Environment: rubik | checkers | chess.")
+        @Option(name: .long, help: "Environment: rubik | checkers | draughts100 | chess | chess960 | chess960_rapid.")
         var env: String = "rubik"
 
         @Option(name: .long, help: "Latent dimension.")
@@ -97,24 +97,33 @@ struct SolverCommand: AsyncParsableCommand {
             switch env.lowercased() {
             case "rubik": return EnvSetup(spec: RubikCube.spec, goalTokens: RubikCube().goalTokens(solverToMove: true))
             case "checkers": return EnvSetup(spec: Checkers.spec, goalTokens: Checkers().goalTokens(solverToMove: true))
-            case "chess": return EnvSetup(spec: Chess.spec, goalTokens: Chess().goalTokens(solverToMove: true))
-            default: throw ValidationError("Unknown env '\(env)'; expected rubik | checkers | chess")
+            case "draughts100": return EnvSetup(spec: Draughts100.spec, goalTokens: Draughts100().goalTokens(solverToMove: true))
+            case "chess", "fast_chess", "chess960", "chess960_rapid":
+                return EnvSetup(spec: Chess.spec, goalTokens: Chess().goalTokens(solverToMove: true))
+            default: throw ValidationError("Unknown env '\(env)'; expected rubik | checkers | draughts100 | chess | chess960 | chess960_rapid")
             }
         }
 
         static func sampleTrajectories(
             env: String, count: Int, puzzlesPath: String = "", offset: Int = 0, rng: inout EnvRNG
         ) -> [Trajectory] {
-            if env.lowercased() == "chess" {
-                let loaded = loadChessPuzzleTrajectories(path: puzzlesPath, offset: offset, limit: count / 2)
+            let lower = env.lowercased()
+            if lower == "chess" || lower == "chess960" || lower == "chess960_rapid" {
+                let is960 = lower != "chess"
+                let loaded = loadChessPuzzleTrajectories(path: puzzlesPath, offset: offset, limit: count / 2, default960: is960)
+                let indices = is960 ? DatasetSplit.fischerRandomIndices(for: .train) : []
                 let mixed = loaded + (0 ..< max(1, count - loaded.count)).map { idx in
-                    TrajectoryGenerator.play(from: Chess(), maxSteps: 48, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
+                    let start: Chess = is960 && !indices.isEmpty
+                        ? ((try? Chess(fischerRandomIndex: indices[(idx + offset) % indices.count])) ?? Chess())
+                        : Chess()
+                    return TrajectoryGenerator.play(from: start, maxSteps: 48, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
                 }
                 return mixed
             }
-            let endgames = env.lowercased() == "checkers" ? CheckersEndgames.positions(maxPieces: 3) : []
+            let endgames = lower == "checkers" ? CheckersEndgames.positions(maxPieces: 3) : []
+            let draughtsEndgames = lower == "draughts100" ? Draughts100Endgames.positions(maxPieces: 2) : []
             return (0 ..< count).map { idx in
-                switch env.lowercased() {
+                switch lower {
                 case "rubik":
                     return TrajectoryGenerator.cubeSolution(depth: 1 + ((idx + offset) % 12), using: &rng)
                 case "checkers":
@@ -123,21 +132,30 @@ struct SolverCommand: AsyncParsableCommand {
                         return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
                     }
                     return TrajectoryGenerator.play(from: Checkers(), maxSteps: 64, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
+                case "draughts100":
+                    if !draughtsEndgames.isEmpty, idx % 3 == 0 {
+                        let pos = draughtsEndgames[(idx + offset) % draughtsEndgames.count]
+                        return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
+                    }
+                    return TrajectoryGenerator.play(from: Draughts100(), maxSteps: 64, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
                 default:
                     return TrajectoryGenerator.play(from: Chess(), maxSteps: 48, tacticalProbability: 0.25, using: &rng)
                 }
             }
         }
 
-        private static func loadChessPuzzleTrajectories(path: String, offset: Int, limit: Int) -> [Trajectory] {
+        private static func loadChessPuzzleTrajectories(
+            path: String, offset: Int, limit: Int, default960: Bool = false
+        ) -> [Trajectory] {
             guard !path.isEmpty, limit > 0, let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
-            struct Row: Decodable { let fen: String; let solution_uci: [String] }
+            struct Row: Decodable { let fen: String; let solution_uci: [String]; let game: String?; let fischer_random_index: Int? }
             let decoder = JSONDecoder()
             var out: [Trajectory] = []
             for line in raw.split(separator: "\n").dropFirst(offset) {
                 guard out.count < limit, let data = line.data(using: .utf8),
-                      let row = try? decoder.decode(Row.self, from: data),
-                      var pos = try? Chess(fen: row.fen) else { continue }
+                      let row = try? decoder.decode(Row.self, from: data) else { continue }
+                let is960 = row.game == "chess960" || row.fischer_random_index != nil || default960
+                guard var pos = try? Chess(fen: row.fen, isChess960: is960) else { continue }
                 let startPos = pos
                 var actions: [Int] = []
                 for uci in row.solution_uci {

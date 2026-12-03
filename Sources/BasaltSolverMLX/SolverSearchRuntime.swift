@@ -8,12 +8,20 @@ public struct SearchStepOptions: Sendable, Equatable {
     public var useEncoderInsteadOfPredictor: Bool = false
     public var temperature: Float = 0
     public var vPrune: Float = -0.9
+    public var moveDeadline: ContinuousClock.Instant? = nil
 
-    public init(sampleDepth: Bool = false, useEncoderInsteadOfPredictor: Bool = false, temperature: Float = 0, vPrune: Float = -0.9) {
+    public init(
+        sampleDepth: Bool = false,
+        useEncoderInsteadOfPredictor: Bool = false,
+        temperature: Float = 0,
+        vPrune: Float = -0.9,
+        moveDeadline: ContinuousClock.Instant? = nil
+    ) {
         self.sampleDepth = sampleDepth
         self.useEncoderInsteadOfPredictor = useEncoderInsteadOfPredictor
         self.temperature = temperature
         self.vPrune = vPrune
+        self.moveDeadline = moveDeadline
     }
 }
 
@@ -34,6 +42,7 @@ public struct SearchStepSummary: Sendable {
     public let envSteps: Int
     public let envCopies: Int
     public let visitCounts: [Int: Int]
+    public let timedOut: Bool
 }
 
 public actor SolverLatentActor {
@@ -105,18 +114,27 @@ public actor SolverLatentActor {
                 signals: DepthSignals(focus: motivation.focus, curiosity: motivation.curiosity, normalizedEntropy: rootEval.normEntropy),
                 budget: budget),
             sample: options.sampleDepth, rng: &localRNG)
-        _ = budget.consume(depthIndex: depthDist.selectedBin)
-        let sims = depthDist.selectedBin == 0 ? 0 : depthDist.selectedDepth
-        let flopsSpent = budget.flopsBase + budget.additionalCost(forDepthIndex: depthDist.selectedBin)
-        guard sims > 0 else {
+        var chosenBin = depthDist.selectedBin
+        var chosenDepth = depthDist.selectedDepth
+        if !budget.consume(depthIndex: chosenBin) {
+            guard chosenBin != 0, budget.consume(depthIndex: 0) else {
+                throw SolverDecodeError.emptyLegalMask
+            }
+            chosenBin = 0
+            chosenDepth = DepthRegulator.depthValues[0]
+        }
+        let sims = chosenBin == 0 ? 0 : chosenDepth
+        let flopsSpent = budget.stepCost(forDepthIndex: chosenBin)
+        let deadlineExceeded = options.moveDeadline.map { ContinuousClock.now >= $0 } ?? false
+        guard sims > 0, !deadlineExceeded else {
             let greedyAction = selectActionFromPriors(
                 rootEval.priors, legalMask: state.legalMask, temperature: options.temperature, using: &localRNG)
             return SearchStepSummary(
                 chosenAction: greedyAction, value: rootEval.value, dWin: rootEval.dWin, dLoss: rootEval.dLoss,
-                entropy: rootEval.normEntropy, depthChosen: depthDist.selectedDepth, depthBin: depthDist.selectedBin,
+                entropy: rootEval.normEntropy, depthChosen: chosenDepth, depthBin: chosenBin,
                 depthLogProb: depthDist.selectedLogProb, expectedCostRatio: depthDist.expectedCostRatio,
                 prunedLeaves: 0, predictionError: 0, novelty: rootEval.novelty,
-                flopsSpent: flopsSpent, envSteps: 0, envCopies: 0, visitCounts: [:])
+                flopsSpent: flopsSpent, envSteps: 0, envCopies: 0, visitCounts: [:], timedOut: deadlineExceeded)
         }
 
         let input = TreeSearchInput(
@@ -125,10 +143,11 @@ public actor SolverLatentActor {
         let treeOut = executeTreeSearch(state: state, rootEval: rootEval, sims: sims, input: input, rng: &localRNG)
         return SearchStepSummary(
             chosenAction: treeOut.action, value: rootEval.value, dWin: rootEval.dWin, dLoss: rootEval.dLoss,
-            entropy: rootEval.normEntropy, depthChosen: depthDist.selectedDepth, depthBin: depthDist.selectedBin,
+            entropy: rootEval.normEntropy, depthChosen: chosenDepth, depthBin: chosenBin,
             depthLogProb: depthDist.selectedLogProb, expectedCostRatio: depthDist.expectedCostRatio,
             prunedLeaves: treeOut.pruned, predictionError: 0, novelty: rootEval.novelty,
-            flopsSpent: flopsSpent, envSteps: treeOut.envSteps, envCopies: treeOut.envCopies, visitCounts: treeOut.visits)
+            flopsSpent: flopsSpent, envSteps: treeOut.envSteps, envCopies: treeOut.envCopies, visitCounts: treeOut.visits,
+            timedOut: treeOut.timedOut)
     }
 
     public consuming func releaseResources() {

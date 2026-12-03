@@ -1,13 +1,16 @@
 extension Chess {
     mutating func play(_ move: ChessMove) {
         let piece = board[Int(move.from)]
-        let captures = board[Int(move.to)] != 0 || move.kind == .enPassant
+        let isCastle = move.kind == .castleKingSide || move.kind == .castleQueenSide
+        let captures = (!isCastle && board[Int(move.to)] != 0) || move.kind == .enPassant
         Self.apply(move, to: &board)
         if piece == ChessPiece.king { castling &= ~3 }
-        if move.from == 7 { castling &= ~1 }
-        if move.from == 0 { castling &= ~2 }
-        if move.to == 63 { castling &= ~4 }
-        if move.to == 56 { castling &= ~8 }
+        if move.from == castlingFiles[0] { castling &= ~1 }
+        if move.from == castlingFiles[1] { castling &= ~2 }
+        if !isCastle {
+            if move.to == 56 + castlingFiles[2] { castling &= ~4 }
+            if move.to == 56 + castlingFiles[3] { castling &= ~8 }
+        }
         enPassantSquare = move.kind == .doublePush ? Int8(move.from) + 8 : -1
         if piece == ChessPiece.pawn || captures {
             halfmoveClock = 0
@@ -31,6 +34,12 @@ extension Chess {
             }
         }
         castling = (castling & 3) << 2 | castling >> 2
+        let f0 = castlingFiles[0]
+        let f1 = castlingFiles[1]
+        castlingFiles[0] = castlingFiles[2]
+        castlingFiles[1] = castlingFiles[3]
+        castlingFiles[2] = f0
+        castlingFiles[3] = f1
         if enPassantSquare >= 0 { enPassantSquare ^= 56 }
         whiteToMove.toggle()
     }

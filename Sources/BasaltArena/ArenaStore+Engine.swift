@@ -46,12 +46,22 @@ extension ArenaStore {
     func playChessModelTurn(gateway: any ArenaModelGateway) async {
         guard chess.outcome == .ongoing else { return }
         let side = chess.whiteToMove ? "Model (W)" : "Model (B)"
-        var prompt = ArenaNotationParser.chessMovePrompt(chess: chess, recentMoves: moveHistory.map(\.notation))
+        let clockNote = rapidClockEnabled
+            ? "W \(rapidClock.formattedClock(whiteToMove: true)) | B \(rapidClock.formattedClock(whiteToMove: false))"
+            : nil
+        var prompt = chess.isChess960
+            ? ArenaNotationParser.chess960MovePrompt(
+                chess: chess, scharnaglIndex: scharnaglIndex,
+                recentMoves: moveHistory.map(\.notation), clockSummary: clockNote)
+            : ArenaNotationParser.chessMovePrompt(chess: chess, recentMoves: moveHistory.map(\.notation))
         for attempt in 0 ..< 2 {
             do {
                 let reply = try await gateway.complete(request: ArenaNotationParser.chatRequest(model: activeModel(), system: prompt.system, user: prompt.user))
                 modelTranscript = reply
-                if let picked = ArenaNotationParser.extractChessMove(from: reply, chess: chess) {
+                let picked = chess.isChess960
+                    ? ArenaNotationParser.extractChess960Move(from: reply, chess: chess)
+                    : ArenaNotationParser.extractChessMove(from: reply, chess: chess)
+                if let picked {
                     performChessMove(action: picked.action, uci: picked.uci, actor: side)
                     return
                 }
@@ -92,15 +102,20 @@ extension ArenaStore {
     func matchingChessLegalMove(from origin: Int, to target: Int) -> (action: Int, uci: String)? {
         let prefix = Chess.squareName(origin) + Chess.squareName(target)
         let matches = chess.legalMovesUCI.filter { $0.uci.hasPrefix(prefix) }
-        return matches.first(where: { $0.uci.hasSuffix("q") }) ?? matches.first
+        if let direct = matches.first(where: { $0.uci.hasSuffix("q") }) ?? matches.first {
+            return direct
+        }
+        return resolveChess960GuiCastle(from: origin, to: target)
     }
 
     func performChessMove(action: Int, uci: String, actor: String) {
+        let movedByWhite = chess.whiteToMove
         _ = try? chess.step(action)
         moveHistory.append(ArenaMoveRecord(ply: moveHistory.count + 1, actor: actor, notation: uci))
         if let from = parseAbsSquare(uci.prefix(2)), let to = parseAbsSquare(uci.dropFirst(2).prefix(2)) {
             lastMoveSquares = [from, to]
         }
+        guard recordRapidTurnMove(whiteMoved: movedByWhite) else { return }
         statusText = chess.outcome == .ongoing ? (chess.whiteToMove ? "White to move" : "Black to move") : (chess.outcome == .draw ? "Draw" : (chess.whiteToMove ? "Black wins (Checkmate)" : "White wins (Checkmate)"))
     }
 

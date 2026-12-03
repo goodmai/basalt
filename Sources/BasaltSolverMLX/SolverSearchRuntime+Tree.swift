@@ -20,7 +20,7 @@ extension SolverLatentActor {
         sims: Int,
         input: TreeSearchInput,
         rng: inout EnvRNG
-    ) -> (action: Int, pruned: Int, envSteps: Int, envCopies: Int, visits: [Int: Int]) {
+    ) -> (action: Int, pruned: Int, envSteps: Int, envCopies: Int, visits: [Int: Int], timedOut: Bool) {
         var tree = ProtocolTree(rootState: state, config: ProtocolTreeConfig(vPrune: input.options.vPrune))
         let curSub = self.subgoalVector ?? input.zSub
         var slotMap: [Int: MLXArray] = [0: rootEval.zRoot]
@@ -29,7 +29,12 @@ extension SolverLatentActor {
             curiosity: input.motivation.curiosity, priors: rootEval.priors))
         let motVec = MLXArray([input.motivation.focus, input.motivation.curiosity, input.motivation.shift]).reshaped(1, 3)
         let ctx = EvalContext(model: input.model, bankS: input.bankS, bankO: input.bankO, zSub: curSub, globalRaw: input.globalRaw)
+        var timedOut = false
         for _ in 0 ..< sims where !tree.allRootChildrenDead {
+            if let deadline = input.options.moveDeadline, ContinuousClock.now >= deadline {
+                timedOut = true
+                break
+            }
             expandSingleSimulation(
                 tree: &tree, slotMap: &slotMap, ctx: ctx, focus: input.motivation.focus, motVec: motVec,
                 useEncoderInsteadOfPredictor: input.options.useEncoderInsteadOfPredictor)
@@ -40,6 +45,6 @@ extension SolverLatentActor {
         for cIdx in tree.nodes[0].childIndices {
             visits[tree.nodes[cIdx].action] = tree.nodes[cIdx].visits
         }
-        return (bestAction, tree.prunedLeavesCount, tree.envStepCount, tree.envCopyCount, visits)
+        return (bestAction, tree.prunedLeavesCount, tree.envStepCount, tree.envCopyCount, visits, timedOut)
     }
 }

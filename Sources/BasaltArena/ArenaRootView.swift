@@ -12,6 +12,12 @@ public struct ArenaRootView: View {
     public var body: some View {
         VStack(spacing: 12) {
             topControls
+            if store.game == .chess960 && !store.mode.isPuzzleMode {
+                chess960Bar
+            }
+            if store.game.isChessFamily && !store.mode.isPuzzleMode {
+                rapidClockHUD
+            }
             HStack(alignment: .top, spacing: 16) {
                 boardColumn
                 sidePanel
@@ -23,44 +29,44 @@ public struct ArenaRootView: View {
     }
 
     private var topControls: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 4) {
-                ForEach(ArenaMode.allCases) { item in
-                    Button(item.rawValue) { store.selectMode(item) }
-                        .buttonStyle(.bordered)
-                        .tint(store.mode == item ? .accentColor : .secondary)
-                        .controlSize(.small)
-                }
-            }
-            Spacer()
-            HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
                 ForEach(ArenaGame.allCases) { item in
-                    Button(item.rawValue) { store.selectGame(item) }
+                    Button(LocalizedStringKey(item.rawValue)) { store.selectGame(item) }
                         .buttonStyle(.bordered)
                         .tint(store.game == item ? .accentColor : .secondary)
                         .controlSize(.small)
                         .disabled(store.mode.isPuzzleMode)
                 }
-            }
-            Button(store.selectedModel.isEmpty ? "REST: \(store.serverURLText)" : store.selectedModel) {
-                showServerPopover.toggle()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .popover(isPresented: $showServerPopover) {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("REST Server URL", text: $store.serverURLText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
-                    TextField("Model ID (optional)", text: $store.selectedModel)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 240)
-                    Button("Connect") {
-                        showServerPopover = false
-                        Task { await store.connectServer() }
-                    }
+                Spacer()
+                Button(store.selectedModel.isEmpty ? "REST: \(store.serverURLText)" : store.selectedModel) {
+                    showServerPopover.toggle()
                 }
-                .padding(12)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .popover(isPresented: $showServerPopover) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("REST Server URL", text: $store.serverURLText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                        TextField("Model ID (optional)", text: $store.selectedModel)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 240)
+                        Button("Connect") {
+                            showServerPopover = false
+                            Task { await store.connectServer() }
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            HStack(spacing: 4) {
+                ForEach(ArenaMode.allCases) { item in
+                    Button(LocalizedStringKey(item.rawValue)) { store.selectMode(item) }
+                        .buttonStyle(.bordered)
+                        .tint(store.mode == item ? .accentColor : .secondary)
+                        .controlSize(.small)
+                }
             }
         }
     }
@@ -68,7 +74,8 @@ public struct ArenaRootView: View {
     private var boardColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
             Group {
-                if store.game == .chess {
+                switch store.game {
+                case .chess, .chess960:
                     ChessBoardView(
                         chess: store.chess,
                         selectedSquare: store.selectedSquare,
@@ -76,13 +83,21 @@ public struct ArenaRootView: View {
                         lastMoveSquares: store.lastMoveSquares,
                         onTapSquare: { store.tapChessSquare($0) }
                     )
-                } else {
+                case .checkers:
                     CheckersBoardView(
                         checkers: store.checkers,
                         selectedPDN: store.selectedSquare,
                         legalTargets: store.selectedSquare.map { store.legalCheckersDestinations(from: $0) } ?? [],
                         lastMoveSquares: store.lastMoveSquares,
                         onTapPDN: { store.tapCheckersSquare($0) }
+                    )
+                case .draughts100:
+                    Draughts100BoardView(
+                        draughts: store.draughts100,
+                        selectedPDN: store.selectedSquare,
+                        legalTargets: store.selectedSquare.map { store.legalDraughts100Destinations(from: $0) } ?? [],
+                        lastMoveSquares: store.lastMoveSquares,
+                        onTapPDN: { store.tapDraughts100Square($0) }
                     )
                 }
             }

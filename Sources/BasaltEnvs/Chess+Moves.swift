@@ -2,7 +2,12 @@ extension Chess {
     private func isSafe(_ move: ChessMove, king: Int) -> Bool {
         var next = board
         Self.apply(move, to: &next)
-        let kingAfter = Int(move.from) == king ? Int(move.to) : king
+        let kingAfter: Int
+        switch move.kind {
+        case .castleKingSide: kingAfter = 6
+        case .castleQueenSide: kingAfter = 2
+        default: kingAfter = Int(move.from) == king ? Int(move.to) : king
+        }
         return kingAfter >= 0 && !Self.isAttacked(kingAfter, in: next)
     }
 
@@ -105,16 +110,31 @@ extension Chess {
     }
 
     private func addCastles(to moves: inout ChessMoveList) {
-        guard castling & 3 != 0, board[4] == ChessPiece.king, !Self.isAttacked(4, in: board) else { return }
-        if castling & 1 != 0, board[7] == ChessPiece.rook, board[5] == 0, board[6] == 0,
-            !Self.isAttacked(5, in: board)
-        {
-            moves.append(ChessMove(from: 4, to: 6, promotion: 0, kind: .castleKingSide))
+        guard castling & 3 != 0 else { return }
+        let king = kingSquare
+        guard (0 ..< 8).contains(king) else { return }
+        tryAddCastle(kind: .castleKingSide, kingFrom: king, to: &moves)
+        tryAddCastle(kind: .castleQueenSide, kingFrom: king, to: &moves)
+    }
+
+    private func tryAddCastle(kind: ChessMove.Kind, kingFrom: Int, to moves: inout ChessMoveList) {
+        let isKingSide = kind == .castleKingSide
+        let bit: UInt8 = isKingSide ? 1 : 2
+        let rookFrom = Int(castlingFiles[isKingSide ? 0 : 1])
+        guard (castling & bit) != 0,
+            isKingSide ? rookFrom > kingFrom : rookFrom < kingFrom,
+            board[rookFrom] == ChessPiece.rook
+        else { return }
+        let kingDest = isKingSide ? 6 : 2
+        let rookDest = isKingSide ? 5 : 3
+        let minSq = min(min(kingFrom, kingDest), min(rookFrom, rookDest))
+        let maxSq = max(max(kingFrom, kingDest), max(rookFrom, rookDest))
+        for sq in minSq ... maxSq where sq != kingFrom && sq != rookFrom && board[sq] != 0 {
+            return
         }
-        if castling & 2 != 0, board[0] == ChessPiece.rook, board[1] == 0, board[2] == 0, board[3] == 0,
-            !Self.isAttacked(3, in: board)
-        {
-            moves.append(ChessMove(from: 4, to: 2, promotion: 0, kind: .castleQueenSide))
+        for sq in min(kingFrom, kingDest) ... max(kingFrom, kingDest) where Self.isAttacked(sq, in: board) {
+            return
         }
+        moves.append(ChessMove(from: UInt8(kingFrom), to: UInt8(rookFrom), promotion: 0, kind: kind))
     }
 }
