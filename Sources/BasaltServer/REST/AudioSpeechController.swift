@@ -237,24 +237,6 @@ extension AudioSpeechController {
         let declaredRate = forces24k
             ? SpeechRequest.defaultSampleRate
             : (TTSModelFamily.detect(identifier: decision.selected.model)?.defaultSampleRate ?? SpeechRequest.defaultSampleRate)
-        let body = AsyncThrowingStream<ByteBuffer, any Error> { continuation in
-            let task = Task {
-                do {
-                    for try await chunk in stream where !chunk.samples.isEmpty {
-                        let outChunk = forces24k && chunk.sampleRate != SpeechRequest.defaultSampleRate
-                            ? chunk.resampled(to: SpeechRequest.defaultSampleRate)
-                            : chunk
-                        var buffer = ByteBuffer()
-                        buffer.writeBytes(outChunk.encodePCM16LE())
-                        continuation.yield(buffer)
-                    }
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
         var headers: HTTPFields = [
             .contentType: SpeechAudioFormat.pcm.contentType,
             modelHeader: decision.selected.model,
@@ -262,7 +244,17 @@ extension AudioSpeechController {
             sampleRateHeader: String(declaredRate),
         ]
         if let fallback = decision.fallbackFrom { headers[fallbackHeader] = fallback }
-        return Response(status: .ok, headers: headers, body: ResponseBody(asyncSequence: body))
+        return SSEStream.throwingResponse(headers: headers) { continuation in
+            for try await chunk in stream where !chunk.samples.isEmpty {
+                guard !Task.isCancelled else { return }
+                let outChunk = forces24k && chunk.sampleRate != SpeechRequest.defaultSampleRate
+                    ? chunk.resampled(to: SpeechRequest.defaultSampleRate)
+                    : chunk
+                var buffer = ByteBuffer()
+                buffer.writeBytes(outChunk.encodePCM16LE())
+                guard SSEStream.yield(buffer, to: continuation) else { return }
+            }
+        }
     }
 
     private static func sseResponse(
@@ -272,14 +264,30 @@ extension AudioSpeechController {
         started: ContinuousClock.Instant
     ) -> Response {
         let forces24k = request.responseFormat == .pcm24k
-        let body = AsyncStream<ByteBuffer> { continuation in
-            let task = Task {
-                await streamSSE(stream: stream, forces24k: forces24k, decision: decision, started: started, continuation: continuation)
-            }
-            continuation.onTermination = { _ in task.cancel() }
-        }
         let headers: HTTPFields = [.contentType: "text/event-stream", .cacheControl: "no-cache", .connection: "keep-alive"]
-        return Response(status: .ok, headers: headers, body: ResponseBody(asyncSequence: body))
+        return SSEStream.response(headers: headers) { continuation in
+            await streamSSE(stream: stream, forces24k: forces24k, decision: decision, started: started, continuation: continuation)
+        }
+    }
+
+    private static func normalizedChunk(_ rawChunk: AudioChunk, forces24k: Bool) -> AudioChunk {
+        guard forces24k, rawChunk.sampleRate != SpeechRequest.defaultSampleRate, !rawChunk.samples.isEmpty else {
+            return rawChunk
+        }
+        return rawChunk.resampled(to: SpeechRequest.defaultSampleRate)
+    }
+
+    private static func doneEvent(
+        totalSamples: Int,
+        rate: Int,
+        ttfaMs: Double?,
+        decision: SpeechRouteDecision,
+        started: ContinuousClock.Instant
+    ) -> AudioDoneEvent {
+        let elapsedMs = milliseconds(from: started, to: .now)
+        let audioMs = Double(totalSamples) / Double(max(1, rate)) * 1_000
+        let receipt = decision.receipt(ttfaMs: ttfaMs ?? elapsedMs, audioMs: audioMs, rtf: audioMs > 0 ? elapsedMs / audioMs : 0)
+        return AudioDoneEvent(sampleRate: rate, durationSeconds: audioMs / 1_000, receipt: receipt)
     }
 
     private static func streamSSE(
@@ -296,33 +304,31 @@ extension AudioSpeechController {
         var ttfaMs: Double?
         do {
             for try await rawChunk in stream {
-                let chunk = forces24k && rawChunk.sampleRate != SpeechRequest.defaultSampleRate && !rawChunk.samples.isEmpty
-                    ? rawChunk.resampled(to: SpeechRequest.defaultSampleRate)
-                    : rawChunk
+                guard !Task.isCancelled else { return }
+                let chunk = normalizedChunk(rawChunk, forces24k: forces24k)
                 if chunk.sampleRate > 0 { rate = chunk.sampleRate }
                 guard !chunk.samples.isEmpty else { continue }
-                if ttfaMs == nil { ttfaMs = milliseconds(from: started, to: .now) }
+                ttfaMs = ttfaMs ?? milliseconds(from: started, to: .now)
                 totalSamples += chunk.samples.count
                 let encoded = chunk.encodePCM16LE().base64EncodedString()
                 let delta = AudioDeltaEvent(audio: encoded, delta: encoded, sampleRate: rate)
-                if let json = try? encoder.encode(delta) {
-                    continuation.yield(ByteBuffer(string: "event: audio.delta\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                if let json = try? encoder.encode(delta),
+                   !SSEStream.yieldEvent("audio.delta", data: String(decoding: json, as: UTF8.self), to: continuation) {
+                    return
                 }
             }
-            let elapsedMs = milliseconds(from: started, to: .now)
-            let audioMs = Double(totalSamples) / Double(max(1, rate)) * 1_000
-            let receipt = decision.receipt(ttfaMs: ttfaMs ?? elapsedMs, audioMs: audioMs, rtf: audioMs > 0 ? elapsedMs / audioMs : 0)
-            let done = AudioDoneEvent(sampleRate: rate, durationSeconds: audioMs / 1_000, receipt: receipt)
+            guard !Task.isCancelled else { return }
+            let done = doneEvent(totalSamples: totalSamples, rate: rate, ttfaMs: ttfaMs, decision: decision, started: started)
             if let json = try? encoder.encode(done) {
-                continuation.yield(ByteBuffer(string: "event: audio.done\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                SSEStream.yieldEvent("audio.done", data: String(decoding: json, as: UTF8.self), to: continuation)
             }
         } catch {
+            guard !SSEStream.isCancellation(error) else { return }
             let message = ModelsController.publicMessage(for: error)
             if let json = try? JSONSerialization.data(withJSONObject: ["type": "error", "error": ["message": message]]) {
-                continuation.yield(ByteBuffer(string: "event: error\ndata: \(String(decoding: json, as: UTF8.self))\n\n"))
+                SSEStream.yieldEvent("error", data: String(decoding: json, as: UTF8.self), to: continuation)
             }
         }
-        continuation.finish()
     }
 
     private static func audioHeaders(contentType: String, rate: Int, receipt: SpeechReceipt) -> HTTPFields {

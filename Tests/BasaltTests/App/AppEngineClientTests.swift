@@ -97,5 +97,9 @@ struct AppEngineClientTests {
 }
 
 extension URLSession {
-    static var isolated: URLSession { URLSession(configuration: .ephemeral) }
+    static var isolated: URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpAdditionalHeaders = ["Connection": "close"]
+        return URLSession(configuration: config)
+    }
 }

@@ -166,37 +166,31 @@ struct ModelsConvertController: Sendable {
     ) -> Response {
         let coordinator = operations.conversionCoordinator
         let cacheRoot = operations.cacheRoot
-        let body = AsyncStream<ByteBuffer> { continuation in
-            let task = Task {
-                defer {
-                    await withTaskCancellationShield {
-                        await coordinator.finish(jobId)
-                    }
+        return SSEStream.response { continuation in
+            defer {
+                await withTaskCancellationShield {
+                    await coordinator.finish(jobId)
                 }
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.withoutEscapingSlashes]
-                do {
-                    let result = try await converter.convert(req, cacheRoot: cacheRoot) { progress in
-                        if let payload = try? encoder.encode(progress) {
-                            continuation.yield(ByteBuffer(string: "event: progress\ndata: \(String(decoding: payload, as: UTF8.self))\n\n"))
-                        }
-                    }
-                    if let doneData = try? encoder.encode(result) {
-                        continuation.yield(ByteBuffer(string: "event: done\ndata: \(String(decoding: doneData, as: UTF8.self))\n\n"))
-                    }
-                } catch {
-                    let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    let errObj: [String: Any] = ["message": msg, "error": ["message": msg]]
-                    let errData = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data()
-                    continuation.yield(ByteBuffer(string: "event: error\ndata: \(String(decoding: errData, as: UTF8.self))\n\n"))
-                }
-                continuation.finish()
             }
-            continuation.onTermination = { _ in task.cancel() }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            do {
+                let result = try await converter.convert(req, cacheRoot: cacheRoot) { progress in
+                    if let payload = try? encoder.encode(progress) {
+                        SSEStream.yieldEvent("progress", data: String(decoding: payload, as: UTF8.self), to: continuation)
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                if let doneData = try? encoder.encode(result) {
+                    SSEStream.yieldEvent("done", data: String(decoding: doneData, as: UTF8.self), to: continuation)
+                }
+            } catch {
+                guard !SSEStream.isCancellation(error) else { return }
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                let errObj: [String: Any] = ["message": msg, "error": ["message": msg]]
+                let errData = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data()
+                SSEStream.yieldEvent("error", data: String(decoding: errData, as: UTF8.self), to: continuation)
+            }
         }
-        return Response(
-            status: .ok,
-            headers: [.contentType: "text/event-stream", .cacheControl: "no-cache"],
-            body: ResponseBody(asyncSequence: body))
     }
 }

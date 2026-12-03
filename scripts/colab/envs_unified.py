@@ -6,7 +6,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
-import chess
+try:
+    import chess
+except ImportError:
+    chess = None
 import numpy as np
 
 OBS_LENGTH = 160
@@ -607,6 +610,8 @@ def _chess_canonical_action(board: chess.Board, move: chess.Move) -> int:
 
 class ChessEnv:
     def __init__(self, board: chess.Board | None = None, chess960: bool = False, scharnagl: int = 518) -> None:
+        if chess is None:
+            raise ModuleNotFoundError("No module named 'chess'")
         self.chess960 = chess960
         self.scharnagl = scharnagl
         if board is not None:
@@ -729,6 +734,8 @@ class ChessEnv:
 
 
 def solve_chess(env: ChessEnv, depth: int = 3) -> tuple[int | None, float]:
+    if chess is None:
+        raise ModuleNotFoundError("No module named 'chess'")
     amap = env.legal_action_map()
     if not amap:
         return None, -1000.0 if env.board.is_checkmate() else 0.0
@@ -798,6 +805,8 @@ def generate_chess_puzzle(
     rng: random.Random,
     search_depth: int | None = None,
 ) -> tuple[ChessEnv, int, float, float]:
+    if chess is None:
+        raise ModuleNotFoundError("No module named 'chess'")
     # difficulty: 1=mate-in-1, 2=forced mate-in-2 (excluding mate-in-1), 3=rapid tactical with Black defenders
     scharnagl = rng.randint(0, 959) if chess960 else 518
     edge_squares = [0, 1, 2, 3, 4, 5, 6, 7, 56, 57, 58, 59, 60, 61, 62, 63, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55]
