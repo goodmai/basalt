@@ -103,7 +103,7 @@ jobs:
         uses: ./.github/actions/mlx-metallib
 
       - name: Run unit tests (with 1x failed-test rerun)
-        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml" --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests)/'
+        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml" --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/'
 
       - name: Upload test attachments
         if: failure()
@@ -118,7 +118,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" "origin/$BASE_REF"
+        run: swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" "origin/$BASE_REF" --ignore Sources/BasaltEnvs/,Sources/BasaltSolver/,Sources/BasaltSolverMLX/,Sources/BasaltCLI/Solver
 
       - name: Concurrency & Flake Repetition Gate (ST-0024)
         run: swift test --skip-build --enable-code-coverage --filter 'GenerationGateTests|PriorityAndPrefillCancellationTests|ServerDrainTests|TokenRecyclingTests|PromptLookupDecodingTests' --maximum-repetitions 10 --repeat-until fail

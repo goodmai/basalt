@@ -12,7 +12,9 @@ extension PuzzleCorpusBuilder {
                         _ = try? pos.step(action)
                     }
                 }
-                if pos.outcome == .ongoing { candidates.append(pos) }
+                if pos.outcome == .ongoing, pos.activeCaptureSquare < 0, let clean = try? Draughts100(pdn: pos.pdn) {
+                    candidates.append(clean)
+                }
             } else if let sparse = randomSparseDraughts100(using: &rng) {
                 candidates.append(sparse)
             }
@@ -62,7 +64,8 @@ extension PuzzleCorpusBuilder {
     }
 
     public static func solveDraughts100Puzzle(from pos: Draughts100, id: String, maxTurns: Int = 5) -> VerifiedDraughts100Puzzle? {
-        guard let actions = Draughts100ForcedWinSolver.forcedWinActions(from: pos, maxTurns: maxTurns) else { return nil }
+        guard pos.activeCaptureSquare < 0,
+              let actions = Draughts100ForcedWinSolver.forcedWinActions(from: pos, maxTurns: maxTurns) else { return nil }
         var cursor = pos
         var hops: [String] = []
         hops.reserveCapacity(actions.count)
@@ -70,12 +73,14 @@ extension PuzzleCorpusBuilder {
             guard let hop = cursor.pdnMove(forAction: action), (try? cursor.step(action)) != nil else { return nil }
             hops.append(hop)
         }
-        guard cursor.outcome == .sideToMoveLost, !hops.isEmpty else { return nil }
+        let pdn = pos.pdn
+        guard cursor.outcome == .sideToMoveLost, !hops.isEmpty,
+              VerifiedDraughts100Puzzle.verify(pdn: pdn, solutionPDN: hops) else { return nil }
         return VerifiedDraughts100Puzzle(
             id: id,
             sideToMove: pos.firstPlayerToMove ? "white" : "black",
             winInPlies: hops.count,
-            pdn: pos.pdn,
+            pdn: pdn,
             solutionPDN: hops
         )
     }

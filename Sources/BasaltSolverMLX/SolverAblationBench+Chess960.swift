@@ -97,7 +97,7 @@ extension SolverAblationRunner {
             avgTotalFLOPsPerEpisode: flopsTotal.reduce(0, +) / Double(max(1, flopsTotal.count)),
             avgSearchOnlyFLOPsPerEpisode: flopsSearch.reduce(0, +) / Double(max(1, flopsSearch.count)),
             avgEnvStepsPerEpisode: envSteps.reduce(0, +) / Double(max(1, envSteps.count)),
-            avgMsPerEpisode: ms, rawPValue: 1.0, perDepthHolmP: 1.0, outcomes: pairScores)
+            avgMsPerEpisode: ms, rawPValue: 1.0, perDepthHolmP: 1.0, outcomes: pairScores, extended: nil)
     }
 
     private static func playRapidChess960Game(

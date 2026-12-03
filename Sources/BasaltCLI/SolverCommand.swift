@@ -10,7 +10,7 @@ struct SolverCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "solver",
         abstract: "Train and evaluate TS-LAJEPA-MoE world models",
-        subcommands: [Train.self, Bench.self, Ablate.self]
+        subcommands: [Train.self, Bench.self, Ablate.self, Eval.self, HFVerify.self]
     )
 
     struct Train: AsyncParsableCommand {
@@ -109,38 +109,53 @@ struct SolverCommand: AsyncParsableCommand {
         ) -> [Trajectory] {
             let lower = env.lowercased()
             if lower == "chess" || lower == "chess960" || lower == "chess960_rapid" {
-                let is960 = lower != "chess"
-                let loaded = loadChessPuzzleTrajectories(path: puzzlesPath, offset: offset, limit: count / 2, default960: is960)
-                let indices = is960 ? DatasetSplit.fischerRandomIndices(for: .train) : []
-                let mixed = loaded + (0 ..< max(1, count - loaded.count)).map { idx in
-                    let start: Chess = is960 && !indices.isEmpty
-                        ? ((try? Chess(fischerRandomIndex: indices[(idx + offset) % indices.count])) ?? Chess())
-                        : Chess()
-                    return TrajectoryGenerator.play(from: start, maxSteps: 48, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
-                }
-                return mixed
+                return sampleChessFamily(env: lower, count: count, puzzlesPath: puzzlesPath, offset: offset, rng: &rng)
             }
             let endgames = lower == "checkers" ? CheckersEndgames.positions(maxPieces: 3) : []
             let draughtsEndgames = lower == "draughts100" ? Draughts100Endgames.positions(maxPieces: 2) : []
             return (0 ..< count).map { idx in
-                switch lower {
-                case "rubik":
-                    return TrajectoryGenerator.cubeSolution(depth: 1 + ((idx + offset) % 12), using: &rng)
-                case "checkers":
-                    if !endgames.isEmpty, idx % 3 == 0 {
-                        let pos = endgames[(idx + offset) % endgames.count]
-                        return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
-                    }
-                    return TrajectoryGenerator.play(from: Checkers(), maxSteps: 64, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
-                case "draughts100":
-                    if !draughtsEndgames.isEmpty, idx % 3 == 0 {
-                        let pos = draughtsEndgames[(idx + offset) % draughtsEndgames.count]
-                        return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
-                    }
-                    return TrajectoryGenerator.play(from: Draughts100(), maxSteps: 64, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
-                default:
-                    return TrajectoryGenerator.play(from: Chess(), maxSteps: 48, tacticalProbability: 0.25, using: &rng)
+                sampleBoardOrCubeTrajectory(
+                    env: lower, idx: idx, offset: offset,
+                    endgames: endgames, draughtsEndgames: draughtsEndgames, rng: &rng)
+            }
+        }
+
+        private static func sampleChessFamily(
+            env: String, count: Int, puzzlesPath: String, offset: Int, rng: inout EnvRNG
+        ) -> [Trajectory] {
+            let is960 = env != "chess"
+            let loaded = loadChessPuzzleTrajectories(path: puzzlesPath, offset: offset, limit: count / 2, default960: is960)
+            let indices = is960 ? DatasetSplit.fischerRandomIndices(for: .train) : []
+            return loaded + (0 ..< max(1, count - loaded.count)).map { idx in
+                let start: Chess = is960 && !indices.isEmpty
+                    ? ((try? Chess(fischerRandomIndex: indices[(idx + offset) % indices.count])) ?? Chess())
+                    : Chess()
+                return TrajectoryGenerator.play(from: start, maxSteps: 48, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
+            }
+        }
+
+        private static func sampleBoardOrCubeTrajectory(
+            env: String, idx: Int, offset: Int,
+            endgames: [Checkers], draughtsEndgames: [Draughts100], rng: inout EnvRNG
+        ) -> Trajectory {
+            let tacProb: Double = idx % 2 == 0 ? 0.5 : 0.0
+            switch env {
+            case "rubik":
+                return TrajectoryGenerator.cubeSolution(depth: 1 + ((idx + offset) % 12), using: &rng)
+            case "checkers":
+                if !endgames.isEmpty, idx % 3 == 0 {
+                    let pos = endgames[(idx + offset) % endgames.count]
+                    return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
                 }
+                return TrajectoryGenerator.play(from: Checkers(), maxSteps: 64, tacticalProbability: tacProb, using: &rng)
+            case "draughts100":
+                if !draughtsEndgames.isEmpty, idx % 3 == 0 {
+                    let pos = draughtsEndgames[(idx + offset) % draughtsEndgames.count]
+                    return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
+                }
+                return TrajectoryGenerator.play(from: Draughts100(), maxSteps: 64, tacticalProbability: tacProb, using: &rng)
+            default:
+                return TrajectoryGenerator.play(from: Chess(), maxSteps: 48, tacticalProbability: 0.25, using: &rng)
             }
         }
 

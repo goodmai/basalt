@@ -56,8 +56,9 @@ extension SolverCommand {
                 let rows = try await Self.runUnderLock(request)
                 for r in rows {
                     print(String(
-                        format: "ENV=%@ TEACHER=%@ VAR=%@ metric=%.3f elo=%.1f totalFLOPs=%.1f searchFLOPs=%.1f envSteps=%.1f ms=%.2f",
+                        format: "ENV=%@ TEACHER=%@ VAR=%@ metric=%.3f elo=%.1f p=%.4f holm=%.4f totalFLOPs=%.1f searchFLOPs=%.1f envSteps=%.1f ms=%.2f",
                         r.environment, teacherMode.rawValue, r.variant.rawValue, r.primaryMetric, r.smoothedElo,
+                        r.rawPValue, r.perDepthHolmP,
                         r.avgTotalFLOPsPerEpisode, r.avgSearchOnlyFLOPsPerEpisode, r.avgEnvStepsPerEpisode, r.avgMsPerEpisode))
                 }
             }
@@ -125,10 +126,10 @@ extension SolverCommand {
                     rows.append(try await SolverAblationRunner.evaluateRubik(actor: actorA, variant: v, positions: positions))
                 }
             }
-            return rows
+            return SolverAblationRunner.applySignificance(rows)
         }
 
-        private static func warmupActor(
+        static func warmupActor(
             actor: SolverLatentActor, pool: TrajectoryPool, modelCfg: SolverModelConfig,
             goalTokens: [UInt8], mode: SolverTeacherMode, steps: Int
         ) async {
@@ -155,7 +156,7 @@ extension SolverCommand {
             await actor.runPhaseTwoWarmup(batch: batch, mode: mode, steps: steps)
         }
 
-        private static func loadChessPositions(path: String, limit: Int, isChess960: Bool = false) -> [Chess] {
+        static func loadChessPositions(path: String, limit: Int, isChess960: Bool = false) -> [Chess] {
             guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else {
                 return isChess960 ? (DatasetSplit.fischerRandomIndices(for: .test).prefix(limit).compactMap { try? Chess(fischerRandomIndex: $0) }) : [Chess()]
             }

@@ -103,15 +103,23 @@ func ranges(_ lines: [Int]) -> String {
 }
 
 struct Usage: Error, CustomStringConvertible {
-    var description: String { "usage: check_changed_coverage.swift <codecov.json> [base, default origin/main] [--min percent, default 60]" }
+    var description: String {
+        "usage: check_changed_coverage.swift <codecov.json> [base, default origin/main] [--min percent, default 60] [--ignore prefix1,prefix2]"
+    }
 }
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var minimum = 60.0
+var ignoredPrefixes: [String] = []
 do {
     if let flag = arguments.firstIndex(of: "--min") {
         guard flag + 1 < arguments.count, let value = Double(arguments[flag + 1]) else { throw Usage() }
         minimum = value
+        arguments.removeSubrange(flag ... flag + 1)
+    }
+    while let flag = arguments.firstIndex(where: { $0 == "--ignore" || $0 == "--ignore-prefixes" || $0 == "--exclude-prefix" }) {
+        guard flag + 1 < arguments.count else { throw Usage() }
+        ignoredPrefixes.append(contentsOf: arguments[flag + 1].split(separator: ",").map(String.init).filter { !$0.isEmpty })
         arguments.removeSubrange(flag ... flag + 1)
     }
     guard (1 ... 2).contains(arguments.count) else { throw Usage() }
@@ -120,6 +128,10 @@ do {
         .data.flatMap(\.files).filter { !$0.filename.contains("/.build/") }
     var covered = 0, executable = 0
     for path in try changedSources(base: base) {
+        if ignoredPrefixes.contains(where: { path.hasPrefix($0) }) {
+            print("\(path): ignored, not counted")
+            continue
+        }
         guard let file = files.first(where: { $0.filename.hasSuffix("/" + path) }) else {
             print("\(path): not in the coverage report (no test target builds it), not counted")
             continue

@@ -20,7 +20,7 @@ extension SolverLatentActor {
         sims: Int,
         input: TreeSearchInput,
         rng: inout EnvRNG
-    ) -> (action: Int, pruned: Int, envSteps: Int, envCopies: Int, visits: [Int: Int], timedOut: Bool) {
+    ) -> (action: Int, pruned: Int, envSteps: Int, envCopies: Int, visits: [Int: Int], predictionError: Float, timedOut: Bool) {
         var tree = ProtocolTree(rootState: state, config: ProtocolTreeConfig(vPrune: input.options.vPrune))
         let curSub = self.subgoalVector ?? input.zSub
         var slotMap: [Int: MLXArray] = [0: rootEval.zRoot]
@@ -30,14 +30,19 @@ extension SolverLatentActor {
         let motVec = MLXArray([input.motivation.focus, input.motivation.curiosity, input.motivation.shift]).reshaped(1, 3)
         let ctx = EvalContext(model: input.model, bankS: input.bankS, bankO: input.bankO, zSub: curSub, globalRaw: input.globalRaw)
         var timedOut = false
+        var predErrSum: Float = 0
+        var predErrCount = 0
         for _ in 0 ..< sims where !tree.allRootChildrenDead {
             if let deadline = input.options.moveDeadline, ContinuousClock.now >= deadline {
                 timedOut = true
                 break
             }
-            expandSingleSimulation(
+            if let err = expandSingleSimulation(
                 tree: &tree, slotMap: &slotMap, ctx: ctx, focus: input.motivation.focus, motVec: motVec,
-                useEncoderInsteadOfPredictor: input.options.useEncoderInsteadOfPredictor)
+                options: input.options) {
+                predErrSum += err
+                predErrCount += 1
+            }
         }
         let bestAction = tree.bestRootAction(temperature: input.options.temperature, using: &rng)
             ?? (state.legalMask.action(atRank: 0) ?? 0)
@@ -45,6 +50,7 @@ extension SolverLatentActor {
         for cIdx in tree.nodes[0].childIndices {
             visits[tree.nodes[cIdx].action] = tree.nodes[cIdx].visits
         }
-        return (bestAction, tree.prunedLeavesCount, tree.envStepCount, tree.envCopyCount, visits, timedOut)
+        let meanPredErr = predErrCount > 0 ? predErrSum / Float(predErrCount) : 0
+        return (bestAction, tree.prunedLeavesCount, tree.envStepCount, tree.envCopyCount, visits, meanPredErr, timedOut)
     }
 }

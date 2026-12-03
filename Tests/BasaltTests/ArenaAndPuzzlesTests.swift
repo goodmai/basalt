@@ -1,6 +1,8 @@
 import AppKit
+import ArgumentParser
 import BasaltAppCore
 @testable import BasaltArena
+@testable import BasaltCLI
 import BasaltCore
 import BasaltEnvs
 import BasaltHarness
@@ -282,5 +284,125 @@ extension ArenaAndPuzzlesTests {
            let png = NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:]) {
             try png.write(to: dirURL.appending(path: "arena_chess960_rendered.png"))
         }
+    }
+}
+
+extension ArenaAndPuzzlesTests {
+    @Test("Chess960 notation parser, rapid clock HUD, store castling, and ArenaRootView variants render cleanly")
+    @MainActor
+    func chess960ArenaAndRapidClockCoverage() async throws {
+        let pos960 = try Chess(fen: "r3k2r/8/8/8/8/8/8/R3K2R w HAha - 0 1", isChess960: true)
+        let prompt = ArenaNotationParser.chess960MovePrompt(
+            chess: pos960, scharnaglIndex: 518, recentMoves: ["a2a3"], clockSummary: "W 03:00 | B 03:00")
+        #expect(prompt.user.contains("Chess960 #518") && prompt.user.contains("Clock:"))
+        let puzzle960 = try #require(ArenaCorpusLoader.sampleChess960Puzzles.first)
+        #expect(ArenaNotationParser.chess960PuzzlePrompt(puzzle: puzzle960).user.contains("Scharnagl"))
+        #expect(ArenaNotationParser.extractChess960Move(from: "Move: e1g1", chess: pos960)?.uci == "e1h1")
+        #expect(ArenaNotationParser.extractChess960Move(from: "Move: e1c1", chess: pos960)?.uci == "e1a1")
+        #expect(ArenaNotationParser.extractChess960Move(from: "e1h1", chess: pos960)?.uci == "e1h1")
+        #expect(ArenaNotationParser.extractChess960Move(from: "nonsense", chess: pos960) == nil)
+        #expect(ArenaNotationParser.verifyChess960PuzzleResponse("d1g1#", puzzle: puzzle960).solved)
+        #expect(!ArenaNotationParser.verifyChess960PuzzleResponse("a1a2", puzzle: puzzle960).solved)
+
+        let emptyPuzzleDir = FileManager.default.temporaryDirectory.appending(path: "arena-960-\(UUID().uuidString)")
+        let store = ArenaStore(gateway: StubGateway(replies: ["e8a8"]), puzzleDirectory: emptyPuzzleDir)
+        store.selectScharnaglIndex(284)
+        store.selectRandomScharnaglIndex()
+        store.selectRapidPreset(.rapid3p2)
+        store.toggleRapidClock(false)
+        store.toggleRapidClock(true)
+        store.chess = pos960
+        #expect(store.legalChessDestinations(from: 4).isSuperset(of: [2, 6]))
+        store.tapChessSquare(4)
+        store.tapChessSquare(6)
+        #expect(store.moveHistory.first?.notation == "e1h1")
+        await store.requestModelMove()
+        #expect(store.moveHistory.last?.notation == "e8a8")
+        try assertRendersNonEmpty(ArenaRootView(store: store).frame(width: 960, height: 680))
+
+        let puzzleStore = ArenaStore(gateway: StubGateway(replies: ["d1h1", "14x7"]), puzzleDirectory: emptyPuzzleDir)
+        for mode in [ArenaMode.chess960MatePuzzles, .checkersWinPuzzles, .draughts100WinPuzzles] {
+            puzzleStore.selectMode(mode)
+            puzzleStore.selectCorpus(.builtIn)
+            puzzleStore.replayExpectedSolution()
+            try assertRendersNonEmpty(ArenaRootView(store: puzzleStore).frame(width: 960, height: 640))
+        }
+        puzzleStore.selectMode(.chess960MatePuzzles)
+        puzzleStore.selectCorpus(.builtIn)
+        await puzzleStore.solveCurrentPuzzleWithModel()
+        #expect(puzzleStore.lastPuzzleVerdict == true)
+        puzzleStore.selectMode(.checkersWinPuzzles)
+        puzzleStore.selectCorpus(.builtIn)
+        puzzleStore.selectPuzzle(at: 1)
+        await puzzleStore.solveCurrentPuzzleWithModel()
+        #expect(puzzleStore.lastPuzzleVerdict == true)
+        puzzleStore.selectMode(.playModelVsModel)
+        for game in ArenaGame.allCases { puzzleStore.selectGame(game) }
+    }
+
+    @Test("Puzzles CLI generate and verify subcommands write corpora and validate counts and flags")
+    func puzzlesCLIGenerateAndVerify() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appending(path: "puzzles-cli-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let chessCSV = tmpDir.appending(path: "chess.csv")
+        let chessLines = ChessPuzzleFixture.lichessForcedMates.split(separator: "\n").prefix(40).joined(separator: "\n")
+        try chessLines.write(to: chessCSV, atomically: true, encoding: .utf8)
+
+        let c960CSV = tmpDir.appending(path: "chess960.csv")
+        let c960Lines = [
+            "p960_a,6k1/4rppp/r1p5/p1n2P2/8/2P2N1P/2P3P1/3R2K1 b - - 0 1,e7e5 d1d8 e5e8 d8e8,1200,80,90,10,mate mateIn2 chess960",
+            "p960_b,4r1k1/5ppp/1Q6/8/8/8/5PPP/3R2K1 b - - 0 1,e8e7 d1d8 e7e8 d8e8,1200,80,90,10,mate mateIn2 chess960",
+        ].joined(separator: "\n")
+        try c960Lines.write(to: c960CSV, atomically: true, encoding: .utf8)
+
+        var genAll = try #require(try BasaltCLI.parseAsRoot([
+            "puzzles", "generate", "--game", "all",
+            "--lichess-csv", chessCSV.path, "--chess960-csv", c960CSV.path,
+            "--checkers-total", "2", "--draughts100-total", "2", "--output-dir", tmpDir.path,
+        ]) as? PuzzlesCommand.Generate)
+        try await genAll.run()
+
+        for rel in [
+            "chess/chess_mate2to5_1k.jsonl",
+            "chess960/chess960_mate2to5_1k.jsonl",
+            "checkers/checkers_win_1k.jsonl",
+            "draughts100/draughts100_win_1k.jsonl",
+        ] {
+            #expect(FileManager.default.fileExists(atPath: tmpDir.appending(path: rel).path))
+        }
+
+        for single in [
+            ["puzzles", "generate", "--game", "chess", "--lichess-csv", chessCSV.path, "--output-dir", tmpDir.path],
+            ["puzzles", "generate", "--game", "chess960", "--chess960-csv", c960CSV.path, "--output-dir", tmpDir.path],
+            ["puzzles", "generate", "--game", "checkers", "--checkers-total", "1", "--output-dir", tmpDir.path],
+            ["puzzles", "generate", "--game", "draughts100", "--draughts100-total", "1", "--output-dir", tmpDir.path],
+        ] {
+            var sub = try #require(try BasaltCLI.parseAsRoot(single) as? PuzzlesCommand.Generate)
+            try await sub.run()
+        }
+
+        for bad in [
+            ["puzzles", "generate", "--game", "chess960", "--output-dir", tmpDir.path],
+            ["puzzles", "generate", "--game", "unknown", "--output-dir", tmpDir.path],
+        ] {
+            var badCmd = try #require(try BasaltCLI.parseAsRoot(bad) as? PuzzlesCommand.Generate)
+            await #expect(throws: ValidationError.self) { try await badCmd.run() }
+        }
+
+        for g in ["all", "chess", "chess960", "checkers", "draughts100", "unknown"] {
+            var ver = try #require(try BasaltCLI.parseAsRoot(["puzzles", "verify", "--game", g, "--dir", tmpDir.path]) as? PuzzlesCommand.Verify)
+            #expect(throws: ValidationError.self) { try ver.run() }
+        }
+    }
+
+    @MainActor
+    private func assertRendersNonEmpty<V: View>(_ view: V) throws {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        let cg = try #require(renderer.cgImage)
+        let png = try #require(NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]))
+        #expect(png.count > 10_000)
     }
 }

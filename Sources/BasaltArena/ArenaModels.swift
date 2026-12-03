@@ -61,27 +61,26 @@ public enum ArenaCorpusKind: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public func fileURL(game: ArenaGame, directory: URL? = nil) -> URL? {
-        let base = directory ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".basalt/puzzles")
-        switch (game, self) {
-        case (_, .builtIn): return nil
-        case (.chess, .corpus1k): return base.appending(path: "chess/chess_mate2to5_1k.jsonl")
-        case (.chess, .corpus10k): return base.appending(path: "chess/chess_mate2to5_10k.jsonl")
-        case (.chess, .corpus100k): return base.appending(path: "chess/chess_mate2to5_100k.jsonl")
-        case (.chess, .eval1k): return base.appending(path: "chess/chess_mate2to5_eval_1k.jsonl")
-        case (.chess960, .corpus1k): return base.appending(path: "chess960/chess960_mate2to5_1k.jsonl")
-        case (.chess960, .corpus10k): return base.appending(path: "chess960/chess960_mate2to5_10k.jsonl")
-        case (.chess960, .corpus100k): return base.appending(path: "chess960/chess960_mate2to5_100k.jsonl")
-        case (.chess960, .eval1k): return base.appending(path: "chess960/chess960_mate2to5_eval_1k.jsonl")
-        case (.checkers, .corpus1k): return base.appending(path: "checkers/checkers_win_1k.jsonl")
-        case (.checkers, .corpus10k): return base.appending(path: "checkers/checkers_win_10k.jsonl")
-        case (.checkers, .corpus100k): return base.appending(path: "checkers/checkers_win_100k.jsonl")
-        case (.checkers, .eval1k): return base.appending(path: "checkers/checkers_win_eval_1k.jsonl")
-        case (.draughts100, .corpus1k): return base.appending(path: "draughts100/draughts100_win_1k.jsonl")
-        case (.draughts100, .corpus10k): return base.appending(path: "draughts100/draughts100_win_10k.jsonl")
-        case (.draughts100, .corpus100k): return base.appending(path: "draughts100/draughts100_win_100k.jsonl")
-        case (.draughts100, .eval1k): return base.appending(path: "draughts100/draughts100_win_eval_1k.jsonl")
+    private var fileSuffix: String? {
+        switch self {
+        case .builtIn: nil
+        case .corpus1k: "1k"
+        case .corpus10k: "10k"
+        case .corpus100k: "100k"
+        case .eval1k: "eval_1k"
         }
+    }
+
+    public func fileURL(game: ArenaGame, directory: URL? = nil) -> URL? {
+        guard let suffix = fileSuffix else { return nil }
+        let base = directory ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".basalt/puzzles")
+        let prefix = switch game {
+        case .chess: "chess/chess_mate2to5"
+        case .chess960: "chess960/chess960_mate2to5"
+        case .checkers: "checkers/checkers_win"
+        case .draughts100: "draughts100/draughts100_win"
+        }
+        return base.appending(path: "\(prefix)_\(suffix).jsonl")
     }
 }
 

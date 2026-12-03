@@ -119,4 +119,20 @@ expect(result.status == 0 && result.output.contains("No changed executable lines
 result = check(base: [:], head: [:], report: libReport, flags: ["--min"])
 expect(result.status == 1 && result.output.contains("usage:"), "a bad flag prints usage", result.output)
 
+let zeroSegments = """
+[[1,1,0,true,true,false],[2,1,0,true,true,false]]
+"""
+let mixedReport = export([("/w/Sources/Lib/Lib.swift", libSegments), ("/w/Sources/Skip/Skipped.swift", zeroSegments)])
+result = check(
+    base: [:],
+    head: ["Sources/Lib/Lib.swift": lib, "Sources/Skip/Skipped.swift": "let a = 1\nlet b = 2\n"],
+    report: mixedReport,
+    flags: ["--min", "40", "--ignore", "Sources/Skip/"])
+expect(result.status == 0 && result.output.contains("Sources/Skip/Skipped.swift: ignored, not counted")
+    && result.output.contains("Changed-line coverage: 41.7% (5/12)"),
+    "--ignore excludes matching prefixes from coverage totals", result.output)
+
+result = check(base: [:], head: [:], report: libReport, flags: ["--ignore"])
+expect(result.status == 1 && result.output.contains("usage:"), "a trailing --ignore without value prints usage", result.output)
+
 exit(failures == 0 ? 0 : 1)
