@@ -136,14 +136,20 @@ extension MLXInferenceEngine {
 
     func checkImages(_ request: inout GenerationRequest, container: ModelContainer) async throws(BasaltError) -> [String: CIImage] {
         guard let messages = request.messages, messages.contains(where: { !$0.images.isEmpty }) else { return [:] }
-        try ImageInput.checkLimits(messages.flatMap(\.images))
+        let allImages = messages.flatMap(\.images)
+        try ImageInput.checkLimits(allImages)
         let (name, takesImages, takesBudget) = await container.perform {
             ($0.configuration.name, $0.model is any VLMModel, $0.processor is Gemma4Processor || $0.processor is Gemma4UnifiedProcessor)
         }
         let model = ModelCache.canonicalRepoId(from: modelFacts.description.isEmpty ? name : modelFacts.description)
         guard takesImages else { throw .invalidRequestStructure(details: "\(model) does not take images") }
-        request.imageTokenBudget = try ImageTokenBudget.resolve(
+        let resolved = try ImageTokenBudget.resolve(
             request, serveDefault: configuration.imageTokenBudget, takesBudget: takesBudget, model: model)
+        request.imageTokenBudget = resolved
+        if takesBudget, let wiredLimit = wiredLimitBytes {
+            request.imageTokenBudget = try fittedGemma4VisionBudget(
+                resolved, wiredLimit: wiredLimit, imageCount: allImages.count)
+        }
         return try Self.decodedImages(messages)
     }
 
@@ -201,6 +207,23 @@ extension MLXInferenceEngine {
         let dropped = promptCaches.makeRoom(promptCaches.byteBudget)
         Memory.clearCache()
         logger.info("Long prefill of \(promptTokens) tokens: dropped \(dropped.rawValue >> 20) MB of unpinned prompt cache and the MLX buffer cache for prefill scratch (#741)")
+    }
+
+    func fittedGemma4VisionBudget(
+        _ resolved: Int?, wiredLimit: Int, imageCount: Int
+    ) throws(BasaltError) -> Int? {
+        let requested = resolved ?? ImageTokenBudget.defaultBudget
+        let needed = ImageTokenBudget.estimatedScratchBytes(forBudget: requested, imageCount: imageCount)
+        var headroom = Int64(wiredLimit) - Int64(Memory.activeMemory)
+        if headroom < needed, Memory.cacheMemory > 0 || promptCaches.byteCount > 0 {
+            clearForLongPrefill(0)
+            headroom = Int64(wiredLimit) - Int64(Memory.activeMemory)
+        }
+        let fitted = try ImageTokenBudget.fit(resolved, headroomBytes: headroom, imageCount: imageCount)
+        if let fitted, fitted < requested {
+            logger.warn("Gemma 4 vision headroom under wired cap (\(headroom >> 20) MB free) is below \(needed >> 20) MB for \(requested) soft tokens; capping to \(fitted) (#1014)")
+        }
+        return fitted
     }
 }
 

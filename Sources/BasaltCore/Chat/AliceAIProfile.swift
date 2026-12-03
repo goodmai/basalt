@@ -4,6 +4,7 @@ public enum TextToolCallStyle: Sendable, Equatable {
     case none
     case nemotron
     case aliceAI
+    case gigaChat
 }
 
 public struct AliceAIProfile: ModelProfile {
@@ -106,7 +107,7 @@ public struct AliceAIToolCallScanner: Sendable {
         if !text.isEmpty { chunks.append(.text(text)) }
     }
 
-    private static func balancedJSONEnd(in text: String, from start: String.Index) -> String.Index? {
+    static func balancedJSONEnd(in text: String, from start: String.Index) -> String.Index? {
         var depth = 0
         var inString = false
         var escaped = false
@@ -130,7 +131,7 @@ public struct AliceAIToolCallScanner: Sendable {
         return nil
     }
 
-    private static func normalizedArguments(_ body: String) -> String? {
+    static func normalizedArguments(_ body: String) -> String? {
         guard let object = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any],
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
         else { return nil }
@@ -141,13 +142,21 @@ public struct AliceAIToolCallScanner: Sendable {
 public enum TextToolCallScanner: Sendable {
     case nemotron(NemotronToolCallScanner)
     case aliceAI(AliceAIToolCallScanner)
+    case gigaChat(GigaChatToolCallScanner)
 
     public init?(style: TextToolCallStyle) {
         switch style {
         case .none: return nil
         case .nemotron: self = .nemotron(NemotronToolCallScanner())
         case .aliceAI: self = .aliceAI(AliceAIToolCallScanner())
+        case .gigaChat: self = .gigaChat(GigaChatToolCallScanner())
         }
+    }
+
+    public mutating func discardPendingToolCallMarker() {
+        guard case .gigaChat(var scanner) = self else { return }
+        scanner.discardPendingMarker()
+        self = .gigaChat(scanner)
     }
 
     public mutating func feed(_ text: String) -> [StreamChunk] {
@@ -159,6 +168,10 @@ public enum TextToolCallScanner: Sendable {
         case .aliceAI(var scanner):
             let chunks = scanner.feed(text)
             self = .aliceAI(scanner)
+            return chunks
+        case .gigaChat(var scanner):
+            let chunks = scanner.feed(text)
+            self = .gigaChat(scanner)
             return chunks
         }
     }
@@ -172,6 +185,10 @@ public enum TextToolCallScanner: Sendable {
         case .aliceAI(var scanner):
             let chunks = scanner.finish()
             self = .aliceAI(scanner)
+            return chunks
+        case .gigaChat(var scanner):
+            let chunks = scanner.finish()
+            self = .gigaChat(scanner)
             return chunks
         }
     }

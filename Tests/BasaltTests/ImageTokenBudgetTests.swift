@@ -115,6 +115,21 @@ struct ImageTokenBudgetEngineTests {
         #expect(error?.httpStatus == 400)
         #expect(error?.localizedDescription.contains("image_token_budget applies to Gemma 4 vision models only") == true, "\(String(describing: error))")
     }
+
+    @Test("Gemma 4 vision headroom fit leaves 12B/26B-QAT at 1120, caps 26B-PV-MACaQ from 1120 to 280, and returns 503 below 600 MB (#1014)")
+    func wiredHeadroomFitting() throws {
+        #expect(try ImageTokenBudget.fit(1120, headroomBytes: 3000 << 20) == 1120)
+        #expect(try ImageTokenBudget.fit(nil, headroomBytes: 3000 << 20) == nil)
+        #expect(try ImageTokenBudget.fit(1120, headroomBytes: 1439 << 20) == 280)
+        #expect(try ImageTokenBudget.fit(560, headroomBytes: 1439 << 20) == 280)
+        #expect(try ImageTokenBudget.fit(280, headroomBytes: 1439 << 20) == 280)
+        #expect(try ImageTokenBudget.fit(1120, headroomBytes: 800 << 20) == 140)
+        #expect(try ImageTokenBudget.fit(nil, headroomBytes: 700 << 20) == 70)
+        let error = #expect(throws: BasaltError.self) {
+            try ImageTokenBudget.fit(1120, headroomBytes: 400 << 20)
+        }
+        #expect(error?.httpStatus == 503)
+    }
 }
 
 @Suite("Gemma 4 processors expand an image to the soft-token count of the budget the engine's UserInput carries (#942)")
