@@ -4,6 +4,10 @@ import argparse
 import math
 import multiprocessing as mp
 import os
+
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.20")
+
 import random
 import shutil
 import subprocess
@@ -54,6 +58,16 @@ V5_QUOTAS: dict[str, tuple[int, int]] = {
     "draughts100": (10_000, 40_000),
     "chess": (10_000, 80_000),
     "chess960": (10_000, 80_000),
+}
+
+V5_30K_QUOTAS: dict[str, tuple[int, int]] = {
+    "rubik_2x2": (3_500, 28_000),
+    "rubik_3x3": (5_000, 48_000),
+    "rubik_4x4": (4_500, 44_000),
+    "rubik_5x5": (4_500, 44_000),
+    "draughts100": (3_500, 20_000),
+    "chess": (4_500, 42_000),
+    "chess960": (4_500, 38_000),
 }
 
 RUBIK_V5_DEPTHS: dict[int, tuple[int, int]] = {
@@ -707,18 +721,178 @@ def _v5_draughts_worker(args: tuple[int, int, int, str]) -> str:
     return shard_str
 
 
+def _split_counts(total: int, splits: int) -> list[int]:
+    if splits <= 0 or total <= 0:
+        return []
+    base = total // splits
+    rem = total % splits
+    return [base + (1 if i < rem else 0) for i in range(splits)]
+
+
+def _generate_pgx_chess_gpu_p1(
+    n_p1_target: int,
+    seed: int,
+    shard_path: Path,
+) -> dict[str, torch.Tensor] | None:
+    if n_p1_target <= 0:
+        return None
+    if shard_path.exists():
+        return torch.load(str(shard_path), map_location="cpu", weights_only=True)
+
+    from pgx_ludax_adapter import (
+        PgxBatchAdapter,
+        detect_backends,
+        jax_to_torch_dlpack,
+        torch_to_jax_dlpack,
+    )
+
+    backends = detect_backends()
+    if not (backends.get("pgx") and backends.get("jax")):
+        return None
+
+    t0 = time.perf_counter()
+    bsz = min(64, max(8, n_p1_target))
+    dev_str = "cuda" if (torch.cuda.is_available() and backends.get("jax_gpu")) else "cpu"
+    adapter = PgxBatchAdapter("chess", batch_size=bsz, seed=seed, output_backend="torch", device=dev_str)
+    b_id = BUCKET_TO_ID["chess"]
+    p1 = _alloc_p1_arrays(n_p1_target, b_id)
+    p1["p1_2p"].fill(1.0)
+    rng_np = np.random.default_rng(seed)
+
+    # Verify zero-copy DLPack bridge roundtrip cleanly once
+    cur_step = adapter._format_step(adapter.state, solver_to_move=True)
+    obs_probe = cur_step.obs.to(torch.int32).contiguous()
+    if obs_probe.device.type == "cpu" or backends.get("jax_gpu"):
+        roundtrip_obs = jax_to_torch_dlpack(torch_to_jax_dlpack(obs_probe))
+        assert tuple(roundtrip_obs.shape) == (bsz, OBS_LENGTH)
+
+    p1_i = 0
+    while p1_i < n_p1_target:
+        adapter.reset()
+        # Diversify opening depth on Pgx GPU before recording 8-step JEPA trajectory
+        warmup_plies = int(rng_np.integers(2, 12))
+        cur_step = adapter._format_step(adapter.state, solver_to_move=True)
+        for _ in range(warmup_plies):
+            lmask_cpu = cur_step.legal_mask.detach().cpu().numpy()
+            acts_w = np.zeros((bsz,), dtype=np.int64)
+            for r in range(bsz):
+                valid_a = np.flatnonzero(lmask_cpu[r])
+                acts_w[r] = int(valid_a[int(rng_np.integers(0, len(valid_a)))]) if len(valid_a) > 0 else 0
+            cur_step = adapter.step(acts_w, solver_to_move=True)
+
+        obs_seq = np.zeros((bsz, MAX_P1_LEN + 1, OBS_LENGTH), dtype=np.uint8)
+        act_seq = np.zeros((bsz, MAX_P1_LEN), dtype=np.int16)
+        vtrans_seq = np.zeros((bsz, MAX_P1_LEN), dtype=np.float32)
+        tchg_seq = np.zeros((bsz, MAX_P1_LEN), dtype=np.uint8)
+        alive = np.ones((bsz,), dtype=bool)
+        decisive = np.zeros((bsz,), dtype=bool)
+        term_step = np.full((bsz,), MAX_P1_LEN, dtype=np.int16)
+        winner_first = np.ones((bsz,), dtype=bool)
+
+        obs_seq[:, 0] = np.clip(cur_step.obs.detach().cpu().numpy(), 0, 255).astype(np.uint8)
+        goal_0 = np.clip(cur_step.goal.detach().cpu().numpy(), 0, 255).astype(np.uint8)
+        term_0 = cur_step.metadata["terminated"] | cur_step.metadata["truncated"]
+        alive &= ~term_0
+
+        for off in range(MAX_P1_LEN):
+            lmask_cpu = cur_step.legal_mask.detach().cpu().numpy()
+            acts_step = np.zeros((bsz,), dtype=np.int64)
+            for r in range(bsz):
+                if not alive[r]:
+                    continue
+                valid_a = np.flatnonzero(lmask_cpu[r])
+                if len(valid_a) == 0:
+                    alive[r] = False
+                    continue
+                acts_step[r] = int(valid_a[int(rng_np.integers(0, len(valid_a)))])
+                act_seq[r, off] = acts_step[r]
+                vtrans_seq[r, off] = 1.0
+                tchg_seq[r, off] = 1
+            next_step = adapter.step(acts_step, solver_to_move=((off + 1) % 2 == 0))
+            next_obs = np.clip(next_step.obs.detach().cpu().numpy(), 0, 255).astype(np.uint8)
+            next_term = next_step.metadata["terminated"]
+            next_trunc = next_step.metadata["truncated"]
+            rew_np = next_step.reward.detach().cpu().numpy()
+            for r in range(bsz):
+                if not alive[r]:
+                    continue
+                obs_seq[r, off + 1] = next_obs[r]
+                if next_term[r] or next_trunc[r]:
+                    alive[r] = False
+                    term_step[r] = off + 1
+                    if next_term[r] and abs(float(rew_np[r])) > 0.5:
+                        decisive[r] = True
+                        # Side at off made the mating move -> off % 2 == 0 means first player won
+                        winner_first[r] = (off % 2) == 0
+            cur_step = next_step
+
+        for r in range(bsz):
+            if p1_i >= n_p1_target:
+                break
+            sc = int(np.sum(vtrans_seq[r] > 0.5))
+            if sc < 1:
+                continue
+            p1["p1_obs"][p1_i] = obs_seq[r]
+            p1["p1_goal"][p1_i] = goal_0[r]
+            p1["p1_act"][p1_i] = act_seq[r]
+            p1["p1_vtrans"][p1_i] = vtrans_seq[r]
+            p1["p1_tchg"][p1_i] = tchg_seq[r]
+            p1["p1_stg"][p1_i] = 2 if sc > 4 else 1
+            for off in range(sc + 1):
+                if off > sc:
+                    break
+                is_first_turn = (off % 2) == 0
+                w_m = 1.0 if (is_first_turn == winner_first[r]) else 0.0
+                p1["p1_win"][p1_i, off] = w_m
+                p1["p1_lose"][p1_i, off] = 1.0 - w_m
+            for off in range(sc + 1, MAX_P1_LEN + 1):
+                p1["p1_obs"][p1_i, off] = obs_seq[r, sc]
+                p1["p1_win"][p1_i, off] = p1["p1_win"][p1_i, sc]
+                p1["p1_lose"][p1_i, off] = p1["p1_lose"][p1_i, sc]
+            for slot, m in enumerate((2, 3, 4)):
+                if sc >= m:
+                    p1["p1_vmacro"][p1_i, slot] = 1.0
+            if decisive[r]:
+                p1["p1_vterm"][p1_i] = 1.0
+                p1["p1_tidx"][p1_i] = sc
+            p1_i += 1
+
+    # Add dummy empty P2 dict so schema matches shard merger cleanly (all P2 chess comes from Stockfish shards)
+    p2_empty = _alloc_p2_arrays(0, b_id, is_two_player=True)
+    merged = {**p1, **p2_empty}
+    _save_shard_atomic(shard_path, merged)
+    print(
+        f"[corpus_v5] Pgx JAX-{dev_str.upper()} generated {n_p1_target} chess P1 trajectories in {time.perf_counter()-t0:.1f}s -> {shard_path.name}",
+        flush=True,
+    )
+    return {k: torch.from_numpy(v) for k, v in merged.items()}
+
+
 def build_or_load_corpus_v5_mastery(
     cache_dir: str | Path,
     quotas: dict[str, tuple[int, int]] | None = None,
+    corpus_profile: str = "default",
     seed: int = V5_SEED,
     workers: int | None = None,
     sf_depth: int = 6,
     auto_install_stockfish: bool = True,
-    output_filename: str = "corpus_v5_mastery.pt",
+    use_pgx: bool | None = None,
+    output_filename: str = "",
 ) -> dict[str, torch.Tensor]:
     cdir = Path(cache_dir)
+    if quotas is not None:
+        q_map = quotas
+        prof_tag = corpus_profile
+    elif corpus_profile == "30k":
+        q_map = V5_30K_QUOTAS
+        prof_tag = "30k"
+    else:
+        q_map = V5_QUOTAS
+        prof_tag = "default"
+
+    if not output_filename:
+        output_filename = "corpus_v5_pgx_30k.pt" if prof_tag == "30k" else "corpus_v5_mastery.pt"
     out_path = cdir / output_filename
-    q_map = quotas or V5_QUOTAS
     exp_p1 = sum(v[0] for v in q_map.values())
     exp_p2 = sum(v[1] for v in q_map.values())
 
@@ -726,18 +900,28 @@ def build_or_load_corpus_v5_mastery(
         data = torch.load(str(out_path), map_location="cpu", weights_only=True)
         if data["p1_obs"].shape[0] >= exp_p1 and data["p2_obs"].shape[0] >= exp_p2:
             print(
-                f"[corpus_v5] Loaded cached mastery corpus: P1={data['p1_obs'].shape[0]}, P2={data['p2_obs'].shape[0]}",
+                f"[corpus_v5] Loaded cached mastery corpus ({prof_tag}): P1={data['p1_obs'].shape[0]}, P2={data['p2_obs'].shape[0]}",
                 flush=True,
             )
             return data
 
     t0 = time.perf_counter()
-    shard_dir = cdir / "v5_shards"
+    shard_dir = cdir / (f"v5_shards_{prof_tag}" if prof_tag != "default" else "v5_shards")
     shard_dir.mkdir(parents=True, exist_ok=True)
     n_workers = workers or max(1, min(os.cpu_count() or 2, 16))
     sf_path = ensure_stockfish(auto_install=auto_install_stockfish)
+
+    from pgx_ludax_adapter import detect_backends
+
+    backends = detect_backends()
+    pgx_active = (
+        bool(backends.get("pgx") and backends.get("jax"))
+        if use_pgx is True
+        else (bool(backends.get("pgx") and backends.get("jax_gpu")) if use_pgx is None else False)
+    )
     print(
-        f"[corpus_v5] Stockfish={'found: ' + sf_path if sf_path else 'not found (using rank_chess_top_moves fallback)'}, workers={n_workers}",
+        f"[corpus_v5] Profile={prof_tag} (target P1={exp_p1}, P2={exp_p2}) | Stockfish={'found: ' + sf_path if sf_path else 'fallback'} | "
+        f"Pgx={'ON (jax_gpu=' + str(backends.get('jax_gpu')) + ')' if pgx_active else 'OFF'} | workers={n_workers}",
         flush=True,
     )
 
@@ -760,10 +944,21 @@ def build_or_load_corpus_v5_mastery(
         p1_tot, p2_tot = q_map[bname]
         if p1_tot <= 0 and p2_tot <= 0:
             continue
-        splits = min(splits_map[bname], max(1, min(p1_tot, p2_tot)))
-        p1_c = (p1_tot + splits - 1) // splits
-        p2_c = (p2_tot + splits - 1) // splits
+        rem_p1 = p1_tot
+        if bname == "chess" and pgx_active and p1_tot >= 100:
+            pgx_p1_n = min(p1_tot // 3, 1200)
+            pgx_sp = shard_dir / "chess_pgx_s00.pt"
+            _generate_pgx_chess_gpu_p1(pgx_p1_n, seed + 88_888, pgx_sp)
+            if pgx_sp.exists():
+                expected_shards.append(pgx_sp)
+                rem_p1 -= pgx_p1_n
+
+        splits = min(splits_map[bname], max(1, min(max(1, rem_p1), max(1, p2_tot))))
+        p1_parts = _split_counts(rem_p1, splits) if rem_p1 > 0 else [0] * splits
+        p2_parts = _split_counts(p2_tot, splits) if p2_tot > 0 else [0] * splits
         for s_i in range(splits):
+            p1_c = p1_parts[s_i]
+            p2_c = p2_parts[s_i]
             w_seed = seed + b_idx * 100_000 + s_i * 977
             sp = shard_dir / f"{bname}_s{s_i:02d}.pt"
             expected_shards.append(sp)
@@ -819,7 +1014,7 @@ def build_or_load_corpus_v5_mastery(
     os.replace(tmp_out, out_path)
     dt = time.perf_counter() - t0
     print(
-        f"[corpus_v5] Built mastery corpus in {dt:.1f}s -> P1={merged['p1_obs'].shape[0]}, P2={merged['p2_obs'].shape[0]}, saved {out_path}",
+        f"[corpus_v5] Built mastery corpus ({prof_tag}) in {dt:.1f}s -> P1={merged['p1_obs'].shape[0]}, P2={merged['p2_obs'].shape[0]}, saved {out_path}",
         flush=True,
     )
     return merged
@@ -830,9 +1025,12 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="TS-15/17 v5 Resumable Multi-Domain Mastery Corpus Builder")
     parser.add_argument("--cache-dir", default="/content/ts17_cache")
+    parser.add_argument("--corpus-profile", choices=["default", "30k"], default="default")
+    parser.add_argument("--output-filename", default="")
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--sf-depth", type=int, default=6)
     parser.add_argument("--no-auto-stockfish", action="store_true")
+    parser.add_argument("--use-pgx", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
 
@@ -841,9 +1039,11 @@ if __name__ == "__main__":
         corp = _self_mod.build_or_load_corpus_v5_mastery(
             cache_dir=args.cache_dir,
             quotas=smoke_q,
+            corpus_profile="smoke",
             workers=max(1, args.workers) if args.workers > 0 else 2,
             sf_depth=max(3, min(4, args.sf_depth)),
             auto_install_stockfish=False,
+            use_pgx=(True if args.use_pgx else False),
             output_filename="corpus_v5_smoke.pt",
         )
         assert corp["p1_obs"].shape[0] >= 84
@@ -862,8 +1062,11 @@ if __name__ == "__main__":
     else:
         corp = _self_mod.build_or_load_corpus_v5_mastery(
             cache_dir=args.cache_dir,
+            corpus_profile=args.corpus_profile,
             workers=args.workers if args.workers > 0 else None,
             sf_depth=args.sf_depth,
             auto_install_stockfish=(not args.no_auto_stockfish),
+            use_pgx=(True if args.use_pgx else None),
+            output_filename=args.output_filename,
         )
         print("Full v5 corpus OK:", corp["p1_obs"].shape, corp["p2_obs"].shape, flush=True)

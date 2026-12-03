@@ -1059,6 +1059,7 @@ def _search_board_puct_gpu(
     top_acts: int = 24,
     wave_size: int = 8,
     v_prune: float = -0.9,
+    use_gumbel_muzero: bool = False,
 ) -> dict[str, Any]:
     device = z0_goal.device
     obs_t = torch.tensor([state.encode_obs()], dtype=torch.long, device=device)
@@ -1094,7 +1095,8 @@ def _search_board_puct_gpu(
 
     lmask = torch.zeros(1, ACTION_COUNT, dtype=torch.bool, device=device)
     lmask[0, legal] = True
-    _, probs_t = model.decode_policy(root_out["operator_vector"], lmask)
+    r_logits_t, probs_t = model.decode_policy(root_out["operator_vector"], lmask)
+    r_logits_np = r_logits_t[0].cpu().numpy()
     probs = probs_t[0].cpu().numpy()
     priors = {a: float(probs[a]) for a in legal}
 
@@ -1295,10 +1297,38 @@ def _search_board_puct_gpu(
     if not pool:
         pool = list(nodes[0].children)
 
-    def _completed_q(ci: int) -> float:
-        nd = nodes[ci]
-        tac_bonus = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
-        return math.log(max(1e-8, nd.prior)) + c_scale * nd.q_edge + tac_bonus
+    def _score_root_candidates(cands_idx: list[int]) -> dict[int, float]:
+        if use_gumbel_muzero and cands_idx:
+            from gumbel_muzero_adapter import GumbelMuZeroConfig, compute_completed_q, sigma_transform
+
+            k_len = len(cands_idx)
+            v_arr = np.asarray([[max(0, nodes[ci].visits) for ci in cands_idx]], dtype=np.int64)
+            p_arr = np.asarray([[nodes[ci].prior for ci in cands_idx]], dtype=np.float64)
+            q_arr = np.asarray([[nodes[ci].q_edge for ci in cands_idx]], dtype=np.float64)
+            l_arr = np.asarray([[float(r_logits_np[nodes[ci].action]) for ci in cands_idx]], dtype=np.float64)
+            m_arr = np.ones((1, k_len), dtype=bool)
+            rv_arr = np.asarray([r_val], dtype=np.float64)
+            gmz_cfg = GumbelMuZeroConfig(
+                max_considered_actions=8,
+                num_simulations=sims,
+                c_visit=50.0,
+                c_scale=1.0,
+                gumbel_scale=0.0,
+            )
+            comp = compute_completed_q(rv_arr, v_arr, p_arr, q_arr, legal_mask=m_arr, normalize=True)
+            sig = sigma_transform(comp, np.max(v_arr, axis=-1), gmz_cfg)[0]
+            out_scores: dict[int, float] = {}
+            for pos, ci in enumerate(cands_idx):
+                nd = nodes[ci]
+                tac_b = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
+                out_scores[ci] = float(l_arr[0, pos] + sig[pos]) + tac_b
+            return out_scores
+        out_scores = {}
+        for ci in cands_idx:
+            nd = nodes[ci]
+            tac_bonus = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
+            out_scores[ci] = math.log(max(1e-8, nd.prior)) + c_scale * nd.q_edge + tac_bonus
+        return out_scores
 
     while len(pool) > 1 and rem_budget > 0:
         rounds_left = max(1, math.ceil(math.log2(len(pool))))
@@ -1395,7 +1425,8 @@ def _search_board_puct_gpu(
 
         alive_pool = [ci for ci in pool if nodes[ci].status != "dead"]
         rank_pool = alive_pool if alive_pool else pool
-        rank_pool.sort(key=_completed_q, reverse=True)
+        round_scores = _score_root_candidates(rank_pool)
+        rank_pool.sort(key=lambda ci: round_scores.get(ci, -1e9), reverse=True)
         pool = rank_pool[: max(1, len(rank_pool) // 2)]
 
     root_children = nodes[0].children
@@ -1404,7 +1435,8 @@ def _search_board_puct_gpu(
         alive_final = [ci for ci in root_children if nodes[ci].status != "dead"]
     final_pool = alive_final if alive_final else root_children
     if final_pool:
-        best_child = max(final_pool, key=_completed_q)
+        final_scores = _score_root_candidates(final_pool)
+        best_child = max(final_pool, key=lambda ci: final_scores.get(ci, -1e9))
         chosen_act = nodes[best_child].action
     else:
         chosen_act = max(legal, key=lambda a: priors[a])
@@ -1446,6 +1478,7 @@ def evaluate_v3_checkpoint(
     rubik_max_eval_nodes: int = 256,
     board_max_sims: int = 48,
     verify_rubik_complete: bool = False,
+    use_gumbel_muzero: bool = False,
 ) -> dict[str, Any]:
     from rubik_complete_solver import solve_rubik_complete
 
@@ -1538,6 +1571,7 @@ def evaluate_v3_checkpoint(
                         curiosity=cur,
                         shift=shift,
                         max_sims_cap=board_max_sims,
+                        use_gumbel_muzero=use_gumbel_muzero,
                     )
                     if steps == 0:
                         root_val = float(res["value"])

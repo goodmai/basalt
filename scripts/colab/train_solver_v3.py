@@ -10,6 +10,9 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.20")
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -29,8 +32,11 @@ from corpus_v3 import (
 )
 from envs_unified import (
     ACTION_COUNT,
+    ENV_CHESS,
     GOAL_LENGTH,
     OBS_LENGTH,
+    VAR_CHESS_STD,
+    ChessEnv,
     RubikEnv,
     generate_chess_puzzle,
     rubik_inverse_action,
@@ -60,7 +66,7 @@ from solver_model import (
     smooth_delta_norm,
 )
 
-MILESTONES = [0.50, 0.60, 0.70, 0.80, 0.85, 0.90, 0.95]
+MILESTONES = [0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95]
 
 
 def _masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -621,6 +627,7 @@ def _run_dev_probe_and_dagger(
     dev_suite: list[Any],
     dagger_buf: DAggerBuffer,
     max_dagger_per_probe: int = 320,
+    use_gumbel_muzero: bool = False,
 ) -> dict[str, float]:
     # Run lightweight dev evaluation + collect oracle corrections on failed dev episodes (STRICTLY disjoint from heldout_280!)
     dev_res = evaluate_v3_checkpoint(
@@ -634,6 +641,7 @@ def _run_dev_probe_and_dagger(
         rubik_max_eval_nodes=192,
         board_max_sims=16,
         verify_rubik_complete=False,
+        use_gumbel_muzero=use_gumbel_muzero,
     )
     added = 0
     for ep in dev_suite:
@@ -714,6 +722,7 @@ def _run_hard_mining_dagger(
     depth_reg: DepthRegulatorModule,
     eval_idx: int,
     dagger_buf: DAggerBuffer,
+    use_gumbel_muzero: bool = False,
 ) -> int:
     hm_seed = 777000 + eval_idx * 1009
     hm_rng = random.Random(hm_seed)
@@ -766,6 +775,7 @@ def _run_hard_mining_dagger(
                         curiosity=cur,
                         shift=shift,
                         max_sims_cap=16,
+                        use_gumbel_muzero=use_gumbel_muzero,
                     )
                     root_val = float(res["value"])
                     root_dwin = float(res["d_win"])
@@ -975,6 +985,402 @@ def _write_v3_readme(
     (output_dir / "README.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+class PgxGumbelSelfPlayRunner:
+    def __init__(
+        self,
+        batch_size: int,
+        gumbel_sims: int,
+        use_pgx: bool,
+        seed: int,
+        device: torch.device,
+    ) -> None:
+        self.batch_size = max(2, int(batch_size))
+        self.gumbel_sims = max(4, int(gumbel_sims))
+        self.use_pgx = bool(use_pgx)
+        self.device = device
+        self.rng = random.Random(seed)
+        self.rng_np = np.random.default_rng(seed)
+
+        from gumbel_muzero_adapter import GumbelMuZeroConfig
+        from pgx_ludax_adapter import detect_backends
+
+        self.gmz_cfg = GumbelMuZeroConfig(
+            max_considered_actions=8,
+            num_simulations=self.gumbel_sims,
+            c_visit=50.0,
+            c_scale=1.0,
+            gumbel_scale=1.0,
+        )
+        self.backends = detect_backends()
+        self.pgx_adapter: Any = None
+        self.pgx_jax: Any = None
+        self.pgx_takes_basalt_actions = False
+        self.backend_name = "native-chess-fallback"
+        self.total_updates = 0
+        self.total_dlpack_bridges = 0
+        self.last_kl = 0.0
+
+        c_init = ChessEnv()
+        self._chess_goal_true = np.asarray(c_init.encode_goal(solver_to_move=True), dtype=np.int64)
+        self._chess_goal_false = np.asarray(c_init.encode_goal(solver_to_move=False), dtype=np.int64)
+
+        if self.use_pgx and self.backends.get("pgx") and self.backends.get("jax"):
+            import jax
+            from pgx_ludax_adapter import PgxBatchAdapter, basalt_chess_action_to_pgx
+
+            pgx_dev = "cuda" if (device.type == "cuda" and self.backends.get("jax_gpu")) else "cpu"
+            self.pgx_jax = jax
+            self.pgx_adapter = PgxBatchAdapter(
+                "chess",
+                batch_size=self.batch_size,
+                seed=seed,
+                output_backend="torch",
+                device=pgx_dev,
+            )
+            self.pgx_adapter.reset()
+            snap = self.pgx_adapter.state
+            _, _, lmask_t = self._pgx_extract(snap, solver_to_move=True)
+            row0_leg = torch.nonzero(lmask_t[0], as_tuple=False).squeeze(-1).tolist()
+            b_probe = next(
+                (int(a) for a in row0_leg if int(basalt_chess_action_to_pgx(int(a))) != int(a)),
+                int(row0_leg[0]),
+            )
+            test_step = self.pgx_adapter.step(np.full((self.batch_size,), b_probe, dtype=np.int32))
+            obs_before = np.asarray(snap.observation[0])
+            obs_after = np.asarray(self.pgx_adapter.state.observation[0])
+            term0 = bool(
+                test_step.terminated[0].item()
+                if hasattr(test_step.terminated, "item") or hasattr(test_step.terminated, "cpu")
+                else test_step.terminated[0]
+            )
+            self.pgx_takes_basalt_actions = (not term0) and (not np.array_equal(obs_before, obs_after))
+            self.pgx_adapter.state = snap
+            self._randomize_pgx_roots(min_plies=2, max_plies=8)
+            self.backend_name = f"pgx-{pgx_dev}"
+
+    def _pgx_extract(
+        self, jax_state: Any, solver_to_move: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from pgx_ludax_adapter import encode_pgx_chess_obs_batch, jax_to_torch_dlpack, pgx_chess_legal_mask_to_basalt
+
+        obs_dl = jax_to_torch_dlpack(jax_state.observation)
+        mask_dl = jax_to_torch_dlpack(jax_state.legal_action_mask)
+        self.total_dlpack_bridges += 2
+        obs_np = encode_pgx_chess_obs_batch(obs_dl.detach().cpu().numpy())
+        lmask_np = pgx_chess_legal_mask_to_basalt(mask_dl.detach().cpu().numpy())
+        goal_row = self._chess_goal_true if solver_to_move else self._chess_goal_false
+        goal_np = np.broadcast_to(goal_row, (obs_np.shape[0], GOAL_LENGTH)).copy()
+        return (
+            torch.from_numpy(obs_np).long().to(self.device, non_blocking=True),
+            torch.from_numpy(goal_np).long().to(self.device, non_blocking=True),
+            torch.from_numpy(lmask_np).bool().to(self.device, non_blocking=True),
+        )
+
+    def _pgx_step_basalt(self, basalt_actions: np.ndarray) -> Any:
+        from pgx_ludax_adapter import basalt_chess_action_to_pgx, torch_to_jax_dlpack
+
+        acts = np.asarray(basalt_actions, dtype=np.int64).reshape(self.batch_size)
+        if not self.pgx_takes_basalt_actions:
+            acts = np.asarray(basalt_chess_action_to_pgx(acts), dtype=np.int64)
+            acts = np.where(acts >= 0, acts, 0)
+        if self.device.type == "cuda" and self.backends.get("jax_gpu"):
+            act_jax = torch_to_jax_dlpack(torch.as_tensor(acts, dtype=torch.int32, device=self.device))
+            self.total_dlpack_bridges += 1
+            return self.pgx_adapter.step(act_jax)
+        return self.pgx_adapter.step(acts.astype(np.int32))
+
+    def _randomize_pgx_roots(self, min_plies: int = 2, max_plies: int = 8) -> None:
+        plies = self.rng.randint(min_plies, max_plies)
+        for _ in range(plies):
+            _, _, lmask_t = self._pgx_extract(self.pgx_adapter.state, solver_to_move=True)
+            lmask_np = lmask_t.detach().cpu().numpy()
+            chosen = np.zeros((self.batch_size,), dtype=np.int64)
+            for row in range(self.batch_size):
+                leg = np.flatnonzero(lmask_np[row])
+                chosen[row] = int(self.rng_np.choice(leg)) if len(leg) > 0 else 0
+            self._pgx_step_basalt(chosen)
+
+    def _sample_native_batch(self) -> tuple[list[ChessEnv], torch.Tensor, torch.Tensor, torch.Tensor]:
+        envs: list[ChessEnv] = []
+        for i in range(self.batch_size):
+            is960 = bool(i % 2 == 1)
+            if i < self.batch_size // 2:
+                env, _, _, _ = generate_chess_puzzle(is960, 2, self.rng, search_depth=2)
+                envs.append(env)
+            else:
+                sch = self.rng.randint(0, 959) if is960 else 518
+                env = ChessEnv(chess960=is960, scharnagl=sch)
+                plies = self.rng.randint(2, 10)
+                for _ in range(plies):
+                    if env.outcome != "ongoing":
+                        break
+                    leg = env.legal_actions()
+                    if not leg:
+                        break
+                    tac = [a for a in leg if env.is_tactical(a)]
+                    act = self.rng.choice(tac) if (tac and self.rng.random() < 0.35) else self.rng.choice(leg)
+                    env.step(act)
+                if env.outcome != "ongoing" or not env.legal_actions():
+                    env, _, _, _ = generate_chess_puzzle(is960, 2, self.rng, search_depth=2)
+                envs.append(env)
+
+        obs_t = torch.tensor([e.encode_obs() for e in envs], dtype=torch.long, device=self.device)
+        goal_t = torch.tensor([e.encode_goal(solver_to_move=True) for e in envs], dtype=torch.long, device=self.device)
+        lmask_t = torch.zeros((self.batch_size, ACTION_COUNT), dtype=torch.bool, device=self.device)
+        for row, e in enumerate(envs):
+            leg = e.legal_actions()
+            if leg:
+                lmask_t[row, leg] = True
+            else:
+                lmask_t[row, 0] = True
+        return envs, obs_t, goal_t, lmask_t
+
+    @torch.no_grad()
+    def _eval_model_batch(
+        self,
+        model: SolverSystemTwoModel,
+        bank_s: OnlineSphericalEMeansBank,
+        bank_o: OnlineSphericalEMeansBank,
+        obs_t: torch.Tensor,
+        goal_t: torch.Tensor,
+        lmask_t: torch.Tensor,
+        mot_t: torch.Tensor,
+        use_ema_enc: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        enc = model.phase1.ema_cond_encoder if use_ema_enc else model.phase1.cond_encoder
+        z_cond = enc(obs_t)
+        h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+        z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+        z_sub = model.project_goal_to_condition_space(z0_goal)
+        out = model.forward_step(z_cond, z_sub, z0_goal, mot_t, bank_s, bank_o, subgoal_active=False)
+        r_logits, _ = model.decode_policy(out["operator_vector"], lmask_t)
+        return r_logits.float(), out["value"].float(), out["d_win"].float()
+
+    def step(
+        self,
+        model: SolverSystemTwoModel,
+        optimizer: torch.optim.Optimizer,
+        scaler: torch.amp.GradScaler | None,
+        amp_dtype: torch.dtype,
+        use_amp: bool,
+        bank_s: OnlineSphericalEMeansBank,
+        bank_o: OnlineSphericalEMeansBank,
+        dagger_buf: DAggerBuffer,
+    ) -> dict[str, Any]:
+        from gumbel_muzero_adapter import gumbel_muzero_root_search, gumbel_policy_kl_loss
+
+        b = self.batch_size
+        mot_root = torch.tensor([0.75, 0.25, 0.0], dtype=torch.float32, device=self.device).unsqueeze(0).expand(b, 3)
+
+        if self.pgx_adapter is not None:
+            root_jax_state = self.pgx_adapter.state
+            obs_t, goal_t, lmask_t = self._pgx_extract(root_jax_state, solver_to_move=True)
+            native_envs: list[ChessEnv] | None = None
+        else:
+            root_jax_state = None
+            native_envs, obs_t, goal_t, lmask_t = self._sample_native_batch()
+
+        model.eval()
+        with torch.no_grad():
+            r_logits, r_val, r_dwin = self._eval_model_batch(
+                model, bank_s, bank_o, obs_t, goal_t, lmask_t, mot_root, use_ema_enc=True
+            )
+
+        logits_np = r_logits.detach().cpu().numpy().astype(np.float64)
+        lmask_np = lmask_t.detach().cpu().numpy().astype(bool)
+        r_val_np = r_val.detach().cpu().numpy().astype(np.float64)
+        r_dwin_np = r_dwin.detach().cpu().numpy().astype(np.float64)
+        obs_np = obs_t.detach().cpu().numpy().astype(np.uint8)
+        goal_np = goal_t.detach().cpu().numpy().astype(np.uint8)
+
+        gumbels_np = self.rng_np.gumbel(loc=0.0, scale=1.0, size=logits_np.shape)
+        k_cands = self.gmz_cfg.max_considered_actions
+        cand_acts = np.zeros((b, k_cands), dtype=np.int64)
+        for row in range(b):
+            leg = np.flatnonzero(lmask_np[row])
+            if len(leg) == 0:
+                continue
+            scores = logits_np[row, leg] + self.gmz_cfg.gumbel_scale * gumbels_np[row, leg]
+            order = np.argsort(-scores)[:k_cands]
+            picked = leg[order]
+            cand_acts[row, : len(picked)] = picked
+            if len(picked) < k_cands:
+                cand_acts[row, len(picked) :] = picked[0]
+
+        q_lookup: list[dict[int, float]] = [{} for _ in range(b)]
+        with torch.no_grad():
+            if self.pgx_adapter is not None and root_jax_state is not None:
+                c_goal_np = np.broadcast_to(self._chess_goal_false, (b, GOAL_LENGTH)).copy()
+                c_goal_t = torch.from_numpy(c_goal_np).long().to(self.device, non_blocking=True)
+                for slot in range(k_cands):
+                    self.pgx_adapter.state = root_jax_state
+                    step_out = self._pgx_step_basalt(cand_acts[:, slot])
+                    done_t = (step_out.terminated | step_out.truncated).bool().to(self.device)
+                    rew_t = step_out.reward.float().to(self.device)
+                    _, c_val, _ = self._eval_model_batch(
+                        model,
+                        bank_s,
+                        bank_o,
+                        step_out.obs.long().to(self.device),
+                        c_goal_t,
+                        step_out.legal_mask.bool().to(self.device),
+                        mot_root,
+                        use_ema_enc=True,
+                    )
+                    q_col = torch.where(done_t, (torch.abs(rew_t) > 1e-4).float(), -c_val)
+                    q_col_np = q_col.detach().cpu().numpy().astype(np.float64)
+                    for row in range(b):
+                        act_id = int(cand_acts[row, slot])
+                        if act_id not in q_lookup[row]:
+                            q_lookup[row][act_id] = float(q_col_np[row])
+            elif native_envs is not None:
+                nonterm_obs: list[list[int]] = []
+                nonterm_goal: list[list[int]] = []
+                nonterm_leg: list[list[int]] = []
+                nonterm_refs: list[tuple[int, int]] = []
+                seen_pairs: set[tuple[int, int]] = set()
+                for row in range(b):
+                    for slot in range(k_cands):
+                        act_id = int(cand_acts[row, slot])
+                        if (row, act_id) in seen_pairs:
+                            continue
+                        seen_pairs.add((row, act_id))
+                        nxt = native_envs[row].clone(fast=True)
+                        nxt.step(act_id)
+                        if nxt.outcome == "side_to_move_lost":
+                            q_lookup[row][act_id] = 1.0
+                        elif nxt.outcome == "draw":
+                            q_lookup[row][act_id] = 0.0
+                        else:
+                            nonterm_refs.append((row, act_id))
+                            nonterm_obs.append(nxt.encode_obs())
+                            nonterm_goal.append(nxt.encode_goal(solver_to_move=False))
+                            nonterm_leg.append(nxt.legal_actions())
+                if nonterm_obs:
+                    nb = len(nonterm_obs)
+                    no_t = torch.tensor(nonterm_obs, dtype=torch.long, device=self.device)
+                    ng_t = torch.tensor(nonterm_goal, dtype=torch.long, device=self.device)
+                    nl_t = torch.zeros((nb, ACTION_COUNT), dtype=torch.bool, device=self.device)
+                    for r_i, lg in enumerate(nonterm_leg):
+                        if lg:
+                            nl_t[r_i, lg] = True
+                        else:
+                            nl_t[r_i, 0] = True
+                    nm_t = torch.tensor([0.75, 0.25, 0.0], dtype=torch.float32, device=self.device).unsqueeze(0).expand(nb, 3)
+                    _, nc_val, _ = self._eval_model_batch(
+                        model, bank_s, bank_o, no_t, ng_t, nl_t, nm_t, use_ema_enc=True
+                    )
+                    nc_val_np = nc_val.detach().cpu().numpy().astype(np.float64)
+                    for idx_r, (row, act_id) in enumerate(nonterm_refs):
+                        q_lookup[row][act_id] = float(-nc_val_np[idx_r])
+
+        improved_list: list[np.ndarray] = []
+        chosen_acts = np.zeros((b,), dtype=np.int64)
+        mixed_vals = np.zeros((b,), dtype=np.float64)
+        for row in range(b):
+            leg = np.flatnonzero(lmask_np[row])
+            if len(leg) == 0:
+                imp = np.zeros((ACTION_COUNT,), dtype=np.float32)
+                imp[0] = 1.0
+                improved_list.append(imp)
+                continue
+            def _row_q_fn(_b_idx: Any, act_idx: Any, rr: int = row) -> np.ndarray | float:
+                arr = np.asarray(act_idx, dtype=np.int64)
+                if arr.ndim == 0:
+                    return q_lookup[rr].get(int(arr.item()), float(r_val_np[rr]))
+                return np.asarray(
+                    [q_lookup[rr].get(int(ai), float(r_val_np[rr])) for ai in arr.reshape(-1)],
+                    dtype=np.float64,
+                ).reshape(arr.shape)
+
+            res = gumbel_muzero_root_search(
+                logits_np[row],
+                root_value=float(r_val_np[row]),
+                legal_mask=lmask_np[row],
+                q_fn=_row_q_fn,
+                config=self.gmz_cfg,
+                rng=self.rng_np,
+                gumbels=gumbels_np[row],
+            )
+            improved_list.append(np.asarray(res["improved_policy"], dtype=np.float32))
+            chosen_acts[row] = int(res["selected_action"])
+            mixed_vals[row] = float(res["mixed_value"])
+
+        # Advance persistent Pgx state along selected self-play moves (auto-resets terminal boards)
+        if self.pgx_adapter is not None and root_jax_state is not None:
+            self.pgx_adapter.state = root_jax_state
+            self._pgx_step_basalt(chosen_acts)
+            if self.total_updates % 8 == 7:
+                self._randomize_pgx_roots(min_plies=1, max_plies=3)
+
+        # Direct Gumbel policy-improvement KL gradient update
+        model.train()
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+            z_c = model.phase1.cond_encoder(obs_t)
+            h_g = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+            z0_g = rms_norm0(torch.mean(h_g, dim=1))
+            z_s = model.project_goal_to_condition_space(z0_g)
+            out_tr = model.forward_step(z_c, z_s, z0_g, mot_root, bank_s, bank_o, subgoal_active=False)
+            raw_logits = model.phase1.action_classifier(out_tr["operator_vector"]).float()
+        imp_t = torch.from_numpy(np.stack(improved_list, axis=0)).to(device=self.device, dtype=torch.float32)
+        kl_loss = gumbel_policy_kl_loss(raw_logits, imp_t, legal_mask=lmask_t)
+        kl_val = 0.0
+        if torch.isfinite(kl_loss):
+            kl_val = float(kl_loss.item())
+            loss_sp = 0.25 * kl_loss
+            optimizer.zero_grad(set_to_none=True)
+            if scaler is not None:
+                scaler.scale(loss_sp).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss_sp.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                optimizer.step()
+            model.phase1.update_ema(0.992)
+
+        added = 0
+        for row in range(b):
+            if added >= min(8, b):
+                break
+            imp_row = improved_list[row]
+            max_p = float(np.max(imp_row))
+            if max_p < 0.22:
+                continue
+            top_idx = np.argsort(-imp_row)[:MAX_ALT_TARGETS]
+            top_pairs = [(int(a), float(imp_row[a])) for a in top_idx if imp_row[a] > 1e-4]
+            if not top_pairs:
+                continue
+            p_sum = max(1e-6, sum(p for _, p in top_pairs))
+            scored = [(a, 0.95 * p / p_sum) for a, p in top_pairs]
+            leg_list = np.flatnonzero(lmask_np[row]).tolist()
+            dagger_buf.add(
+                obs=obs_np[row].tolist(),
+                hs=[0] * OBS_LENGTH,
+                goal=goal_np[row].tolist(),
+                legal=leg_list,
+                oracle_act=scored[0][0],
+                alts=[a for a, _ in scored],
+                scored_alts=scored,
+                val=float(np.clip(mixed_vals[row], -0.95, 0.95)),
+                dist=float(np.clip(r_dwin_np[row], 1.0, 20.0)),
+                is_2p=True,
+                is_tac=(max_p >= 0.35),
+            )
+            added += 1
+
+        self.total_updates += 1
+        self.last_kl = kl_val
+        return {
+            "kl": kl_val,
+            "added": added,
+            "backend": self.backend_name,
+            "dlpack_bridges": self.total_dlpack_bridges,
+        }
+
+
 def train_v3(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     accelerator = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -991,12 +1397,15 @@ def train_v3(args: argparse.Namespace) -> None:
     scaler = torch.amp.GradScaler("cuda") if (use_amp and not use_bf16) else None
 
     if args.resume_from:
-        model, bank_s, bank_o, depth_reg, _ = load_checkpoint(args.resume_from, device=device)
+        resume_dir = Path(args.resume_from)
+        if resume_dir.is_file():
+            resume_dir = resume_dir.parent
+        model, bank_s, bank_o, depth_reg, _ = load_checkpoint(resume_dir, device=device)
         cfg = model.config
         bank_s.total_steps = max(int(bank_s.step.item()) + 1000, args.max_steps // 2)
         bank_o.total_steps = max(int(bank_o.step.item()) + 1000, args.max_steps // 2)
         print(
-            f"[ts17] Resumed model from {args.resume_from} (D={cfg.latent_dimensions}, bank_s.step={int(bank_s.step.item())}, bank_o.step={int(bank_o.step.item())})",
+            f"[ts17] Resumed model from {resume_dir} (D={cfg.latent_dimensions}, bank_s.step={int(bank_s.step.item())}, bank_o.step={int(bank_o.step.item())})",
             flush=True,
         )
     else:
@@ -1057,12 +1466,18 @@ def train_v3(args: argparse.Namespace) -> None:
 
     if args.corpus_v5:
         v5_path = Path(args.corpus_v5)
-        if v5_path.exists():
+        if v5_path.is_file():
             v5_data = torch.load(str(v5_path), map_location="cpu", weights_only=True)
         else:
             from corpus_v5_mastery import build_or_load_corpus_v5_mastery
 
-            v5_data = build_or_load_corpus_v5_mastery(v5_path.parent, output_filename=v5_path.name)
+            prof = args.corpus_profile or ("30k" if "30k" in v5_path.name else "default")
+            v5_data = build_or_load_corpus_v5_mastery(
+                v5_path.parent,
+                corpus_profile=prof,
+                use_pgx=(True if args.use_pgx_selfplay else None),
+                output_filename=v5_path.name,
+            )
         for k, vv in v5_data.items():
             if k in corpus:
                 corpus[k] = torch.cat([corpus[k], vv], dim=0)
@@ -1257,11 +1672,15 @@ def train_v3(args: argparse.Namespace) -> None:
 
     bucket_probs = np.full((len(BUCKETS),), 1.0 / float(len(BUCKETS)), dtype=np.float64)
     best_bucket_solve: dict[str, float] = {b: 0.0 for b in BUCKETS}
-    reached_milestones: set[float] = {0.50, 0.60} if (args.resume_from and not args.reexport_all_milestones) else set()
     hf_root_floor = (
         args.best_hf_root_floor
         if args.best_hf_root_floor >= 0.0
         else (0.6464 if args.resume_from else 0.0)
+    )
+    reached_milestones: set[float] = (
+        {m for m in MILESTONES if m < hf_root_floor}
+        if (args.resume_from and not args.reexport_all_milestones)
+        else set()
     )
     history: list[dict[str, Any]] = []
     best_solve = -1.0
@@ -1269,10 +1688,28 @@ def train_v3(args: argparse.Namespace) -> None:
     eval_idx = 0
     t_run_start = time.perf_counter()
     polyak_shadow: dict[str, torch.Tensor] = {}
+    last_dev_rates: dict[str, float] = {b: 0.5 for b in BUCKETS}
+
+    pgx_gumbel_runner: PgxGumbelSelfPlayRunner | None = None
+    if args.use_gumbel_muzero or args.use_pgx_selfplay:
+        pgx_gumbel_runner = PgxGumbelSelfPlayRunner(
+            batch_size=args.pgx_batch_size,
+            gumbel_sims=args.gumbel_sims,
+            use_pgx=args.use_pgx_selfplay,
+            seed=args.seed + 5050,
+            device=device,
+        )
+        print(
+            f"[ts17] Self-play active: backend={pgx_gumbel_runner.backend_name} "
+            f"gumbel_eval={args.use_gumbel_muzero} sims={args.gumbel_sims} sp_bs={args.pgx_batch_size} "
+            f"detect_backends={pgx_gumbel_runner.backends}",
+            flush=True,
+        )
 
     p1_losses_buf: list[dict[str, float]] = []
     p2_losses_buf: list[dict[str, float]] = []
     p3_losses_buf: list[float] = []
+    gumbel_kl_buf: list[float] = []
 
     for step in range(1, args.max_steps + 1):
         # Progressive curriculum stage unlocking
@@ -1370,21 +1807,58 @@ def train_v3(args: argparse.Namespace) -> None:
         if step % 5 == 0:
             p3_losses_buf.append(_phase3_depth_step(depth_reg, depth_opt, batch_size, rng, device))
 
+        if pgx_gumbel_runner is not None and (step % 32 == 0 or (args.max_steps < 32 and step == args.max_steps)):
+            sp_rep = pgx_gumbel_runner.step(
+                model=model,
+                optimizer=optimizer,
+                scaler=scaler,
+                amp_dtype=amp_dtype,
+                use_amp=use_amp,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                dagger_buf=dagger_buf,
+            )
+            gumbel_kl_buf.append(float(sp_rep["kl"]))
+
         if step % 100 == 0:
             p2_last = p2_losses_buf[-1]
             lr_now = scheduler.get_last_lr()[0]
+            gmz_msg = f" gmz_kl={pgx_gumbel_runner.last_kl:.3f}" if pgx_gumbel_runner is not None else ""
             print(
                 f"[step {step:5d}/{args.max_steps}] stg={max_stage} lr={lr_now:.2e} "
                 f"p2_tot={p2_last['p2_total']:.3f} pi={p2_last['p2_pi']:.3f} val={p2_last['p2_val']:.3f} "
-                f"dist={p2_last['p2_dist']:.3f} elapsed={time.perf_counter()-t_run_start:.1f}s",
+                f"dist={p2_last['p2_dist']:.3f}{gmz_msg} elapsed={time.perf_counter()-t_run_start:.1f}s",
                 flush=True,
             )
 
         if step % args.eval_interval == 0 or step == args.max_steps:
             eval_idx += 1
+            run_heavy_aux = (eval_idx == 1) or (step == args.max_steps) or (eval_idx % 2 == 0)
+
             # 1. Disjoint dev probe + fresh-seed multi-ply hard-mining -> DAgger (STRICTLY disjoint from heldout_280!)
-            dev_rates = _run_dev_probe_and_dagger(model, bank_s, bank_o, depth_reg, dev_suite, dagger_buf)
-            hm_added = _run_hard_mining_dagger(model, bank_s, bank_o, depth_reg, eval_idx, dagger_buf)
+            if run_heavy_aux:
+                dev_rates = _run_dev_probe_and_dagger(
+                    model,
+                    bank_s,
+                    bank_o,
+                    depth_reg,
+                    dev_suite,
+                    dagger_buf,
+                    use_gumbel_muzero=args.use_gumbel_muzero,
+                )
+                last_dev_rates = dict(dev_rates)
+                hm_added = _run_hard_mining_dagger(
+                    model,
+                    bank_s,
+                    bank_o,
+                    depth_reg,
+                    eval_idx,
+                    dagger_buf,
+                    use_gumbel_muzero=args.use_gumbel_muzero,
+                )
+            else:
+                dev_rates = dict(last_dev_rates)
+                hm_added = 0
 
             # 2. Evaluate raw weights on FIXED 280-episode held-out benchmark
             raw_res = evaluate_v3_checkpoint(
@@ -1399,13 +1873,14 @@ def train_v3(args: argparse.Namespace) -> None:
                 rubik_max_eval_nodes=args.eval_rubik_nodes,
                 board_max_sims=args.eval_board_sims,
                 verify_rubik_complete=False,
+                use_gumbel_muzero=args.use_gumbel_muzero,
             )
             eval_res = raw_res
             using_ema = False
             raw_backup: dict[str, torch.Tensor] | None = None
 
-            # 3. Evaluate Polyak EMA shadow once active and keep whichever yields higher OVERALL solve rate
-            if polyak_shadow and step > args.polyak_start:
+            # 3. Evaluate Polyak EMA shadow at 1000-step cadences & final step and keep whichever yields higher OVERALL solve rate
+            if polyak_shadow and step > args.polyak_start and run_heavy_aux:
                 raw_backup = {
                     n: p.detach().clone()
                     for n, p in model.named_parameters()
@@ -1427,6 +1902,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     rubik_max_eval_nodes=args.eval_rubik_nodes,
                     board_max_sims=args.eval_board_sims,
                     verify_rubik_complete=False,
+                    use_gumbel_muzero=args.use_gumbel_muzero,
                 )
                 r_s = float(raw_res["overall"]["solve_rate"])
                 e_s = float(ema_res["overall"]["solve_rate"])
@@ -1482,10 +1958,12 @@ def train_v3(args: argparse.Namespace) -> None:
                 "p2_pi": float(np.mean([x["p2_pi"] for x in p2_losses_buf])) if p2_losses_buf else 0.0,
                 "p2_sub": float(np.mean([x["p2_sub"] for x in p2_losses_buf])) if p2_losses_buf else 0.0,
                 "p3_depth": float(np.mean(p3_losses_buf)) if p3_losses_buf else 0.0,
+                "gumbel_sp_kl": float(np.mean(gumbel_kl_buf)) if gumbel_kl_buf else 0.0,
             }
             p1_losses_buf.clear()
             p2_losses_buf.clear()
             p3_losses_buf.clear()
+            gumbel_kl_buf.clear()
 
             eval_res["global_step"] = step
             eval_res["max_stage"] = max_stage
@@ -1494,6 +1972,9 @@ def train_v3(args: argparse.Namespace) -> None:
             eval_res["parameter_count"] = param_count
             eval_res["dagger_size"] = len(dagger_buf)
             eval_res["used_polyak_ema"] = using_ema
+            if pgx_gumbel_runner is not None:
+                eval_res["pgx_gumbel_backend"] = pgx_gumbel_runner.backend_name
+                eval_res["pgx_dlpack_bridges"] = pgx_gumbel_runner.total_dlpack_bridges
             eval_res["training_losses"] = mean_losses
             eval_res["mastery_sampling_probs"] = {b: round(float(bucket_probs[i]), 4) for i, b in enumerate(BUCKETS)}
 
@@ -1595,8 +2076,8 @@ def train_v3(args: argparse.Namespace) -> None:
     _write_v3_readme(out_dir, root_metrics["history"], stress_100, accelerator, cfg, param_count, args.hf_repo)
 
     if hf_api is not None:
-        promote_root = best_solve >= hf_root_floor
-        repo_prefix = "" if promote_root else "runs/10k-v3.1/"
+        promote_root = (best_solve > hf_root_floor) if hf_root_floor >= 0.70 else (best_solve >= hf_root_floor)
+        repo_prefix = "" if promote_root else ("runs/30k-v5/" if args.corpus_v5 else "runs/10k-v3.1/")
         print(
             f"[ts17] HF export target prefix='{repo_prefix or '<root>'}' (best_solve={best_solve*100:.2f}% vs floor={hf_root_floor*100:.2f}%)",
             flush=True,
@@ -1635,6 +2116,11 @@ def main() -> None:
     parser.add_argument("--boost-chess-total", type=int, default=50000)
     parser.add_argument("--boost-rubik-total", type=int, default=70000)
     parser.add_argument("--corpus-v5", default="")
+    parser.add_argument("--corpus-profile", default="")
+    parser.add_argument("--use-gumbel-muzero", action="store_true")
+    parser.add_argument("--use-pgx-selfplay", action="store_true")
+    parser.add_argument("--gumbel-sims", type=int, default=16)
+    parser.add_argument("--pgx-batch-size", type=int, default=16)
     parser.add_argument("--full-reductions", type=int, default=120)
     parser.add_argument("--eval-per-bucket", type=int, default=40)
     parser.add_argument("--dev-per-bucket", type=int, default=12)
