@@ -16,6 +16,7 @@ extension ComposeSpec {
         public var imageTokenBudget: Int?
         public var telemetryConfidenceEvery: Int?
         public var adaptiveThinkingBudget = false
+        public var reasoningLoopThreshold: Double?
         public var samplers = false
         public var mtpDraftHead = false
         public var expertStreaming = false
@@ -51,6 +52,10 @@ extension ComposeSpec {
         }
         if let every = experimental.telemetryConfidenceEvery, every < 0 {
             issues.append(Issue("experimental.telemetry_confidence_every", "must be 0 or a positive integer"))
+        }
+        if let threshold = experimental.reasoningLoopThreshold,
+           !ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) {
+            issues.append(Issue("experimental.reasoning_loop_threshold", "must lie in (0, 1]"))
         }
         if let tower = experimental.aneVisionTower, !Self.isVisionTowerBundle(tower) {
             issues.append(Issue("experimental.ane_vision_tower", "\(tower) is not a Core AI vision tower bundle (metadata.json and tower.aimodel)"))
@@ -134,6 +139,9 @@ extension ComposeSpec {
         if let tower = experimental.aneVisionTower { arguments += ["--experimental-ane-vision-tower", (tower as NSString).expandingTildeInPath] }
         if let budget = experimental.imageTokenBudget { arguments += ["--image-token-budget", String(budget)] }
         if let every = experimental.telemetryConfidenceEvery { arguments += ["--telemetry-confidence-every", String(every)] }
+        if let threshold = experimental.reasoningLoopThreshold {
+            arguments += ["--experimental-reasoning-loop-threshold", String(threshold)]
+        }
         if let cacheGB = experimental.expertCacheGB { arguments += ["--expert-cache-gb", String(cacheGB)] }
         if let split = experimental.kvHeadSplit { arguments += ["--kv-head-split", String(split)] }
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
@@ -172,6 +180,7 @@ extension ComposeSpec {
             (experimental.imageTokenBudget != next.experimental.imageTokenBudget, "experimental.image_token_budget is bound to the engine configuration at start"),
             (experimental.samplers != next.experimental.samplers, "experimental.samplers is bound to the engine configuration at start"),
             (experimental.mtpDraftHead != next.experimental.mtpDraftHead, "experimental.mtp_draft_head is bound to the engine configuration at start"),
+            (experimental.reasoningLoopThreshold != next.experimental.reasoningLoopThreshold, "experimental.reasoning_loop_threshold is bound to the engine configuration at start"),
             (experimental.expertStreaming != next.experimental.expertStreaming || experimental.expertCacheGB != next.experimental.expertCacheGB,
              "experimental.expert_streaming is bound to the engine configuration at start"),
             (experimental.expertRoutingTelemetry != next.experimental.expertRoutingTelemetry,

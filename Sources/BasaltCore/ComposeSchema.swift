@@ -43,6 +43,7 @@ public enum ComposeSchema {
             Field("zero_copy_body", .boolean), Field("ple_on_disk", .boolean), Field("smallm_kernel", .boolean), Field("q3_kernel", .boolean), Field("learned_levels_kernel", .boolean), Field("kv_shared_row", .boolean), Field("kv_unrotated_key", .boolean), Field("speech_analyzer", .boolean),
             Field("image_fallback", .choice(["ocr"])), Field("image_token_budget", .integer), Field("ane_vision_tower", .string),
             Field("telemetry_confidence_every", .integer), Field("adaptive_thinking_budget", .boolean),
+            Field("reasoning_loop_threshold", .number),
             Field("samplers", .boolean), Field("mtp_draft_head", .boolean),
             Field("expert_streaming", .boolean), Field("expert_cache_gb", .number),
             Field("expert_routing_telemetry", .boolean),
