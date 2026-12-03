@@ -91,7 +91,7 @@ extension ProtocolTree {
         return chosen.map { nodes[$0].action }
     }
 
-    private func bestPUCTChild(parent: Int, candidates: [Int], focus: Float) -> Int? {
+    func bestPUCTChild(parent: Int, candidates: [Int], focus: Float) -> Int? {
         guard !candidates.isEmpty else { return nil }
         let pNode = nodes[parent]
         let cpuct = config.cPuct(focus: focus)
