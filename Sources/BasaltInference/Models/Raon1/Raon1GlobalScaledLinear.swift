@@ -106,8 +106,6 @@ package final class Raon1GlobalScaledLinear: Linear, Quantized {
             BasaltLogger(module: "Raon1GlobalScaledLinear")
                 .warn("Unmatched raon_global_scaled_linears path(s): \(missing.joined(separator: ", "))")
         }
-        if !updates.isEmpty {
-            root.update(modules: ModuleChildren.unflattened(updates))
-        }
+        FlintModel.applyLeafModuleUpdates(updates, in: root)
     }
 }

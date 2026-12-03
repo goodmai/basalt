@@ -375,4 +375,112 @@ extension Raon1QuantizationTests {
         #expect(cfg.continuousWindowStride == 2)
         #expect(cfg.withMaxContinuousSwitchExperts(64).maxContinuousSwitchExperts == 64)
     }
+
+    @Test("Raon1MiniModel.sanitize upgrades MoE SwitchLinear and lm_head cleanly when layer 0 has no remaining non-quantized linears")
+    func sparseLayerQuantizationUpdateDoesNotTrap() throws {
+        let json = """
+        {
+            "model_type": "raon1_mini",
+            "vocab_size": 64,
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "head_dim": 16,
+            "intermediate_size": 128,
+            "hidden_act": "situ",
+            "activation_situ_beta": 4.0,
+            "activation_situ_linear_beta": 25.0,
+            "rms_norm_eps": 1e-5,
+            "mla_latent_norm_eps": 1e-6,
+            "first_k_dense_replace": 1,
+            "moe_layer_freq": 1,
+            "num_experts": 2,
+            "num_experts_per_token": 1,
+            "moe_intermediate_size": 32,
+            "num_shared_experts": 1,
+            "moe_router_activation_func": "sigmoid",
+            "moe_renormalize": true,
+            "routed_scaling_factor": 1.0,
+            "q_lora_rank": 32,
+            "kv_lora_rank": 16,
+            "qk_nope_head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "mla_use_nope": true,
+            "mla_use_output_gate": true,
+            "raon_mhc_streams": 4,
+            "rda_decay_rank": 16,
+            "tie_word_embeddings": false,
+            "rda_config": {
+                "num_heads": 2,
+                "head_dim": 32,
+                "conv_kernel_size": 4,
+                "full_rank_gate": true,
+                "gate_lower_bound": -5.0,
+                "rda_layers": [1],
+                "mla_layers": [2]
+            },
+            "raon_global_scaled_linears": [
+                "model.layers.0.mlp.gate_proj",
+                "model.layers.0.mlp.up_proj",
+                "model.layers.0.mlp.down_proj",
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.self_attn.k_proj",
+                "model.layers.0.self_attn.v_proj",
+                "model.layers.0.self_attn.g_proj",
+                "model.layers.0.self_attn.o_proj",
+                "model.layers.0.self_attn.b_proj",
+                "model.layers.0.self_attn.rda_w_proj",
+                "model.layers.0.self_attn.f_a_proj",
+                "model.layers.0.self_attn.f_b_proj"
+            ]
+        }
+        """
+        let model = try Raon1MiniModel(configurationData: Data(json.utf8))
+        var weights = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        weights.removeValue(forKey: "model.layers.1.moe.experts.gate_up.weight")
+        weights.removeValue(forKey: "model.layers.1.moe.experts.down_proj.weight")
+
+        let expScale = MLXArray([Float(0.5), 0.75])
+        for name in ["up_proj", "gate_proj"] {
+            let sw = SwitchLinear(inputDims: 64, outputDims: 32, numExperts: 2, bias: false)
+            let qsw = QuantizedSwitchLinear(sw, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: expScale)
+            let qp = Dictionary(uniqueKeysWithValues: qsw.parameters().flattened())
+            let w = try #require(qp["weight"])
+            let s = try #require(qp["scales"])
+            weights["model.layers.1.moe.switch_mlp.\(name).weight"] = w
+            weights["model.layers.1.moe.switch_mlp.\(name).scales"] = s
+            weights["model.layers.1.moe.switch_mlp.\(name).global_scale"] = expScale
+        }
+        let downQ = QuantizedSwitchLinear(
+            SwitchLinear(inputDims: 32, outputDims: 64, numExperts: 2, bias: false),
+            groupSize: 16, bits: 4, mode: .nvfp4, globalScale: expScale
+        )
+        let downP = Dictionary(uniqueKeysWithValues: downQ.parameters().flattened())
+        let downW = try #require(downP["weight"])
+        let downS = try #require(downP["scales"])
+        weights["model.layers.1.moe.switch_mlp.down_proj.weight"] = downW
+        weights["model.layers.1.moe.switch_mlp.down_proj.scales"] = downS
+        weights["model.layers.1.moe.switch_mlp.down_proj.global_scale"] = expScale
+
+        let lmDense = withRandomState(MLXRandom.RandomState(seed: 10614)) { MLXRandom.normal([64, 64], dtype: .float32) * 0.1 }
+        let (qlm, slm, _) = MLX.quantized(lmDense, groupSize: 32, bits: 8, mode: .mxfp8)
+        weights["lm_head.weight"] = qlm
+        weights["lm_head.scales"] = slm
+
+        let sanitized = model.sanitize(weights: weights)
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .noUnusedKeys)
+        let leaves = Dictionary(uniqueKeysWithValues: model.leafModules().flattened())
+        #expect(leaves["model.layers.0.mlp.gate_proj"] is Raon1GlobalScaledLinear)
+        let gateUp = try #require(leaves["model.layers.1.moe.experts.gate_up"] as? QuantizedSwitchLinear)
+        let downProj = try #require(leaves["model.layers.1.moe.experts.down_proj"] as? QuantizedSwitchLinear)
+        let lmHead = try #require(leaves["lm_head"] as? QuantizedLinear)
+        #expect(gateUp.mode == .nvfp4 && gateUp.globalScale != nil)
+        #expect(downProj.mode == .nvfp4 && downProj.globalScale != nil)
+        #expect(lmHead.mode == .mxfp8)
+
+        let logits = model(MLXArray([Int32(1), 2, 3])[.newAxis], cache: nil)
+        eval(logits)
+        #expect(logits.shape == [1, 3, 64] && logits.asArray(Float.self).allSatisfy(\.isFinite))
+    }
 }

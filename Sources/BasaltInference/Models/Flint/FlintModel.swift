@@ -265,6 +265,20 @@ extension FlintModel {
         }
     }
 
+    package static func applyLeafModuleUpdates(_ updates: [(String, Module)], in root: Module) {
+        guard !updates.isEmpty else { return }
+        let named = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
+        for (path, replacement) in updates {
+            var parts = path.split(separator: ".").map(String.init)
+            guard let leafKey = parts.popLast() else { continue }
+            let parentPath = parts.joined(separator: ".")
+            let parent = parentPath.isEmpty ? root : named[parentPath]
+            guard let parent else { continue }
+            parent.update(modules: ModuleChildren.unflattened([(leafKey, replacement)]))
+        }
+        root.invalidateCompiledTraces()
+    }
+
     static func quantizeModulesMatchingPackedWeights(in root: Module, weights: [String: MLXArray]) {
         var updates: [(String, Module)] = []
         for (path, module) in root.leafModules().flattened() {
@@ -275,7 +289,7 @@ extension FlintModel {
             else { continue }
             updates.append((path, quantized))
         }
-        if !updates.isEmpty { root.update(modules: ModuleChildren.unflattened(updates)) }
+        applyLeafModuleUpdates(updates, in: root)
     }
 
     private static func packedQuantSpec(
