@@ -53,8 +53,9 @@ extension SolverCommand {
                     teacherMode: teacherMode, episodes: epCount, trainSteps: warmup, puzzlesPath: chessPath)
                 for r in rows {
                     print(String(
-                        format: "ENV=%@ TEACHER=%@ VAR=%@ metric=%.3f elo=%.1f totalFLOPs=%.1f searchFLOPs=%.1f envSteps=%.1f ms=%.2f",
+                        format: "ENV=%@ TEACHER=%@ VAR=%@ metric=%.3f elo=%.1f p=%.4f holm=%.4f totalFLOPs=%.1f searchFLOPs=%.1f envSteps=%.1f ms=%.2f",
                         r.environment, teacherMode.rawValue, r.variant.rawValue, r.primaryMetric, r.smoothedElo,
+                        r.rawPValue, r.perDepthHolmP,
                         r.avgTotalFLOPsPerEpisode, r.avgSearchOnlyFLOPsPerEpisode, r.avgEnvStepsPerEpisode, r.avgMsPerEpisode))
                 }
             }
@@ -96,10 +97,10 @@ extension SolverCommand {
             }
             await actorA.releaseResources()
             await actorB.releaseResources()
-            return rows
+            return SolverAblationRunner.applySignificance(rows)
         }
 
-        private static func warmupActor(
+        static func warmupActor(
             actor: SolverLatentActor, pool: TrajectoryPool, modelCfg: SolverModelConfig,
             goalTokens: [UInt8], mode: SolverTeacherMode, steps: Int
         ) async {
@@ -126,7 +127,7 @@ extension SolverCommand {
             await actor.runPhaseTwoWarmup(batch: batch, mode: mode, steps: steps)
         }
 
-        private static func loadChessPositions(path: String, limit: Int) -> [Chess] {
+        static func loadChessPositions(path: String, limit: Int) -> [Chess] {
             guard let raw = try? String(contentsOfFile: path, encoding: .utf8) else { return [Chess()] }
             struct Row: Decodable { let fen: String }
             let dec = JSONDecoder()

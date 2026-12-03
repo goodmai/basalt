@@ -8,12 +8,20 @@ public struct SearchStepOptions: Sendable, Equatable {
     public var useEncoderInsteadOfPredictor: Bool = false
     public var temperature: Float = 0
     public var vPrune: Float = -0.9
+    public var evalDiagnostics: Bool = false
 
-    public init(sampleDepth: Bool = false, useEncoderInsteadOfPredictor: Bool = false, temperature: Float = 0, vPrune: Float = -0.9) {
+    public init(
+        sampleDepth: Bool = false,
+        useEncoderInsteadOfPredictor: Bool = false,
+        temperature: Float = 0,
+        vPrune: Float = -0.9,
+        evalDiagnostics: Bool = false
+    ) {
         self.sampleDepth = sampleDepth
         self.useEncoderInsteadOfPredictor = useEncoderInsteadOfPredictor
         self.temperature = temperature
         self.vPrune = vPrune
+        self.evalDiagnostics = evalDiagnostics
     }
 }
 
@@ -34,6 +42,9 @@ public struct SearchStepSummary: Sendable {
     public let envSteps: Int
     public let envCopies: Int
     public let visitCounts: [Int: Int]
+    public let priors: [Int: Float]
+    public let tacticalExpertShare: Float
+    public let latentNorm: Float
 }
 
 public actor SolverLatentActor {
@@ -95,7 +106,7 @@ public actor SolverLatentActor {
         guard budget.canRunRoot else { throw SolverDecodeError.emptyLegalMask }
 
         let rootCtx = EvalContext(model: model, bankS: bankS, bankO: bankO, zSub: zSub, globalRaw: globalRaw)
-        let rootEval = try evaluateRootNode(state: state, motivation: motivation, ctx: rootCtx)
+        let rootEval = try evaluateRootNode(state: state, motivation: motivation, ctx: rootCtx, evalDiagnostics: options.evalDiagnostics)
         let obsHash = ProtocolNode<Environment>.hashObservation(state.observation)
         var localRNG = EnvRNG(seed: epoch ^ obsHash ^ (UInt64(budget.ledger.steps) &* 0x9E37_79B9_7F4A_7C15))
         let depthDist = DepthRegulator.evaluate(
@@ -116,7 +127,9 @@ public actor SolverLatentActor {
                 entropy: rootEval.normEntropy, depthChosen: depthDist.selectedDepth, depthBin: depthDist.selectedBin,
                 depthLogProb: depthDist.selectedLogProb, expectedCostRatio: depthDist.expectedCostRatio,
                 prunedLeaves: 0, predictionError: 0, novelty: rootEval.novelty,
-                flopsSpent: flopsSpent, envSteps: 0, envCopies: 0, visitCounts: [:])
+                flopsSpent: flopsSpent, envSteps: 0, envCopies: 0, visitCounts: [:],
+                priors: options.evalDiagnostics ? rootEval.priors : [:],
+                tacticalExpertShare: rootEval.tacticalExpertShare, latentNorm: rootEval.latentNorm)
         }
 
         let input = TreeSearchInput(
@@ -127,8 +140,10 @@ public actor SolverLatentActor {
             chosenAction: treeOut.action, value: rootEval.value, dWin: rootEval.dWin, dLoss: rootEval.dLoss,
             entropy: rootEval.normEntropy, depthChosen: depthDist.selectedDepth, depthBin: depthDist.selectedBin,
             depthLogProb: depthDist.selectedLogProb, expectedCostRatio: depthDist.expectedCostRatio,
-            prunedLeaves: treeOut.pruned, predictionError: 0, novelty: rootEval.novelty,
-            flopsSpent: flopsSpent, envSteps: treeOut.envSteps, envCopies: treeOut.envCopies, visitCounts: treeOut.visits)
+            prunedLeaves: treeOut.pruned, predictionError: treeOut.predictionError, novelty: rootEval.novelty,
+            flopsSpent: flopsSpent, envSteps: treeOut.envSteps, envCopies: treeOut.envCopies, visitCounts: treeOut.visits,
+            priors: options.evalDiagnostics ? rootEval.priors : [:],
+            tacticalExpertShare: rootEval.tacticalExpertShare, latentNorm: rootEval.latentNorm)
     }
 
     public consuming func releaseResources() {

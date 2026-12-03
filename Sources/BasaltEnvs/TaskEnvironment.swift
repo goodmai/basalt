@@ -56,10 +56,12 @@ public protocol TaskEnvironment: Sendable {
     func goalTokens(solverToMove: Bool) -> [UInt8]
     mutating func step(_ action: Int) throws(EnvError) -> StepResult
     func isTactical(_ action: Int) -> Bool
+    static func isCanonicalRootAction(_ action: Int, after previous: Int?) -> Bool
 }
 
 extension TaskEnvironment {
     public func isTactical(_ action: Int) -> Bool { false }
+    public static func isCanonicalRootAction(_ action: Int, after previous: Int?) -> Bool { true }
 
     public var observation: [UInt8] {
         var tokens = [UInt8](repeating: 0, count: Self.spec.observationLength)

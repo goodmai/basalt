@@ -42,6 +42,12 @@ struct EnvContractTests {
         #expect(RubikCube.spec.actionCount == 18)
         #expect(RubikCube.spec.maskWords == 1)
         #expect(!RubikCube.spec.isTwoPlayer)
+        #expect(RubikCube2x2.spec.actionCount == 9)
+        #expect(RubikCube2x2.spec.observationLength == 24)
+        #expect(RubikCube4x4.spec.actionCount == 36)
+        #expect(RubikCube4x4.spec.observationLength == 96)
+        #expect(RubikCube5x5.spec.actionCount == 36)
+        #expect(RubikCube5x5.spec.observationLength == 150)
         #expect(Checkers.spec.actionCount == 128)
         #expect(Checkers.spec.maskWords == 2)
         #expect(Checkers.spec.isTwoPlayer)
@@ -59,7 +65,10 @@ struct EnvContractTests {
     func goalsAreTokenSequences() {
         for solverToMove in [true, false] {
             let goals = [
+                (RubikCube2x2().goalTokens(solverToMove: solverToMove), RubikCube2x2.spec),
                 (RubikCube().goalTokens(solverToMove: solverToMove), RubikCube.spec),
+                (RubikCube4x4().goalTokens(solverToMove: solverToMove), RubikCube4x4.spec),
+                (RubikCube5x5().goalTokens(solverToMove: solverToMove), RubikCube5x5.spec),
                 (Checkers().goalTokens(solverToMove: solverToMove), Checkers.spec),
                 (Chess().goalTokens(solverToMove: solverToMove), Chess.spec),
             ]
@@ -75,8 +84,14 @@ struct EnvContractTests {
     @Test("A random playout only ever takes masked-in actions and reports the outcome the state holds", arguments: [1, 2, 3] as [UInt64])
     func playoutsStayLegal(seed: UInt64) throws {
         var cubeRng = EnvRNG(seed: seed)
+        let scrambled2 = RubikCube2x2.scramble(depth: 8, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled2, seed: seed, limit: 30).actions.count == 30)
         let scrambled = RubikCube.scramble(depth: 10, using: &cubeRng).cube
         #expect(try Self.playout(scrambled, seed: seed, limit: 60).actions.count == 60)
+        let scrambled4 = RubikCube4x4.scramble(depth: 10, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled4, seed: seed, limit: 40).actions.count == 40)
+        let scrambled5 = RubikCube5x5.scramble(depth: 10, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled5, seed: seed, limit: 40).actions.count == 40)
         let checkers = try Self.playout(Checkers(), seed: seed, limit: 600)
         #expect(checkers.outcome != .ongoing)
         #expect(checkers.turnChanges < checkers.actions.count)
@@ -95,8 +110,11 @@ struct EnvContractTests {
     @Test("Stepping an action outside the mask is refused in every environment")
     func maskedActionsAreRefused() throws {
         var rng = EnvRNG(seed: 5)
+        #expect(Self.rejectsEveryMaskedAction(RubikCube2x2()))
         #expect(Self.rejectsEveryMaskedAction(RubikCube()))
         #expect(Self.rejectsEveryMaskedAction(RubikCube.scramble(depth: 3, using: &rng).cube))
+        #expect(Self.rejectsEveryMaskedAction(RubikCube4x4()))
+        #expect(Self.rejectsEveryMaskedAction(RubikCube5x5()))
         var checkers = Checkers()
         var chess = Chess()
         for _ in 0 ..< 12 {

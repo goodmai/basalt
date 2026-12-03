@@ -12,6 +12,8 @@ extension SolverLatentActor {
         let normEntropy: Float
         let novelty: Float
         let priors: [Int: Float]
+        let tacticalExpertShare: Float
+        let latentNorm: Float
     }
 
     struct EvalContext {
@@ -25,7 +27,8 @@ extension SolverLatentActor {
     func evaluateRootNode<Environment: TaskEnvironment>(
         state: Environment,
         motivation: MotivationOutput,
-        ctx: EvalContext
+        ctx: EvalContext,
+        evalDiagnostics: Bool = false
     ) throws -> RootNodeEval {
         let rootTokens = MLXArray(state.observation.map(Int32.init)).reshaped(1, Environment.spec.observationLength)
         let zRoot = stopGradient(ctx.model.phase1.emaCondEncoder(rootTokens))
@@ -45,10 +48,24 @@ extension SolverLatentActor {
         let normEnt = Float(rootOut.router.entropy[0].item(Double.self))
             / max(1e-6, Float(log(Double(max(2, ctx.model.router.expertCount)))))
         let novelty = ctx.bankS.assign(stopGradient(rootOut.delta)).novelty[0].item(Float.self)
+        let tacticalShare: Float
+        let zNorm: Float
+        if evalDiagnostics {
+            let tCount = ctx.model.router.tacticalCount
+            tacticalShare = tCount > 0
+                ? MLX.sum(rootOut.router.cleanScores[0, 0 ..< tCount]).item(Float.self)
+                : 0
+            let zf = zRoot.asType(.float32)
+            zNorm = MLX.sqrt(MLX.mean(zf * zf)).item(Float.self)
+        } else {
+            tacticalShare = 0
+            zNorm = 1
+        }
         return RootNodeEval(
             zRoot: zRoot, value: rootOut.value[0].item(Float.self),
             dWin: rootOut.dWin[0].item(Float.self), dLoss: rootOut.dLoss[0].item(Float.self),
-            normEntropy: normEnt, novelty: novelty, priors: priors)
+            normEntropy: normEnt, novelty: novelty, priors: priors,
+            tacticalExpertShare: tacticalShare, latentNorm: zNorm)
     }
 
     func expandSingleSimulation<Environment: TaskEnvironment>(
@@ -57,24 +74,31 @@ extension SolverLatentActor {
         ctx: EvalContext,
         focus: Float,
         motVec: MLXArray,
-        useEncoderInsteadOfPredictor: Bool
-    ) {
+        options: SearchStepOptions
+    ) -> Float? {
         let path = tree.selectLeafPath(focus: focus)
-        guard let leafIdx = path.last else { return }
+        guard let leafIdx = path.last else { return nil }
         let leaf = tree.nodes[leafIdx]
         if leaf.status == .terminal {
             tree.stepSelectedPath(path: path, evaluation: .init(value: leaf.value, dWin: 0, dLoss: 0, curiosity: 0, priors: [:]))
-            return
+            return nil
         }
         let zParent = slotMap[leaf.parentIndex] ?? (slotMap[0] ?? ctx.zSub)
         let actArr = MLXArray([Int32(leaf.action)])
         let zLeaf: MLXArray
-        if useEncoderInsteadOfPredictor {
+        var predError: Float?
+        if options.useEncoderInsteadOfPredictor {
             let obsArr = MLXArray(leaf.state.observation.map(Int32.init)).reshaped(1, Environment.spec.observationLength)
             zLeaf = stopGradient(ctx.model.phase1.emaCondEncoder(obsArr))
         } else {
             let uHat = stopGradient(ctx.model.phase1.actionEncoder.encodeSingle(z: zParent, actions: actArr))
             zLeaf = stopGradient(ctx.model.phase1.predictor.step(z: zParent, operatorVector: uHat))
+            if options.evalDiagnostics {
+                let obsArr = MLXArray(leaf.state.observation.map(Int32.init)).reshaped(1, Environment.spec.observationLength)
+                let zTrue = stopGradient(ctx.model.phase1.emaCondEncoder(obsArr))
+                let diff = zLeaf.asType(.float32) - zTrue.asType(.float32)
+                predError = MLX.sqrt(MLX.mean(diff * diff)).item(Float.self)
+            }
         }
         slotMap[leafIdx] = zLeaf
         let leafOut = ctx.model.forwardStep(
@@ -92,6 +116,7 @@ extension SolverLatentActor {
             dLoss: leafOut.dLoss[0].item(Float.self),
             curiosity: leafNov,
             priors: priors))
+        return predError
     }
 
     func selectActionFromPriors(
