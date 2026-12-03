@@ -4,7 +4,7 @@ import BasaltCore
 extension TrainingOptimizerKind: ExpressibleByArgument {}
 
 struct AdapterTrainingOptions: ParsableArguments {
-    @Option(name: .long, help: "Adapter method: lora, phm or oft")
+    @Option(name: [.long, .customLong("adapter-type")], help: "Adapter method: lora, dora, adalora, phm or oft")
     var adapterMethod: String?
 
     @Option(name: .long, help: "OFT diagonal block size (default 16; must divide adapted input feature dimensions)")
@@ -22,15 +22,40 @@ struct AdapterTrainingOptions: ParsableArguments {
     @Flag(name: .long, help: "Give each adapted PHM projection an independent hypercomplex basis instead of sharing")
     var phmIndependentBasis = false
 
-    func resolveMethod(fallbackRank: Int) throws -> AdapterMethod? {
-        let impliedOFT = adapterMethod == nil && (oftBlockShared || oftBlockSize != 16 || oftParameterization != OrthogonalParameterization.cayley.rawValue)
-        let impliedPHM = adapterMethod == nil && (phmIndependentBasis || phmDim != 8)
-        guard let raw = adapterMethod ?? (impliedOFT ? "oft" : (impliedPHM ? "phm" : nil)) else {
+    var hasImpliedOFT: Bool {
+        oftBlockShared || oftBlockSize != 16 || oftParameterization != OrthogonalParameterization.cayley.rawValue
+    }
+
+    var hasImpliedPHM: Bool {
+        phmIndependentBasis || phmDim != 8
+    }
+
+    func resolveMethod(fallbackRank: Int, adaLoRATargetRank: Int? = nil) throws -> AdapterMethod? {
+        if let adaLoRATargetRank {
+            if let adapterMethod, adapterMethod != "lora", adapterMethod != "adalora" {
+                throw ValidationError("--adalora-target-rank requires lora or adalora adapter method")
+            }
+            if adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
+                throw ValidationError("--adalora-target-rank cannot be combined with PHM or OFT options")
+            }
+            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: adaLoRATargetRank, scale: 10.0)
+            try validate(method)
+            return method
+        }
+        guard let raw = adapterMethod ?? (hasImpliedOFT ? "oft" : (hasImpliedPHM ? "phm" : nil)) else {
             return nil
         }
         switch raw {
         case "lora":
             let method = AdapterMethod.lora(rank: fallbackRank, scale: 10.0)
+            try validate(method)
+            return method
+        case "dora":
+            let method = AdapterMethod.dora(rank: fallbackRank, scale: 10.0)
+            try validate(method)
+            return method
+        case "adalora":
+            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: max(1, fallbackRank / 2), scale: 10.0)
             try validate(method)
             return method
         case "phm":
@@ -53,7 +78,7 @@ struct AdapterTrainingOptions: ParsableArguments {
             try validate(method)
             return method
         default:
-            throw ValidationError("--adapter-method must be lora, phm or oft")
+            throw ValidationError("--adapter-method must be lora, dora, adalora, phm or oft")
         }
     }
 

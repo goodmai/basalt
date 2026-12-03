@@ -135,8 +135,8 @@ public enum ComposeSchema {
             Field("endpoint", .string), Field("subset", .string), Field("split", .string),
         ],
         "compose_adapter": [
-            Field("base", .string), Field("method", .choice(["lora", "phm", "oft"])),
-            Field("rank", .integer), Field("scale", .number),
+            Field("base", .string), Field("method", .choice(["lora", "dora", "adalora", "phm", "oft"])),
+            Field("rank", .integer), Field("target_rank", .integer), Field("scale", .number),
             Field("hypercomplex_dim", .integer), Field("factor_rank", .integer), Field("shared_basis", .boolean),
             Field("block_size", .integer), Field("parameterization", .choice(OrthogonalParameterization.allCases.map(\.rawValue))),
             Field("block_shared", .boolean), Field("corpus", .section("adapter_corpus")),

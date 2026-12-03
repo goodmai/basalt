@@ -76,7 +76,21 @@ struct AdaLoRAAndShortcutAuditTests {
         #expect(cmd.quantizedBaseBits == 4)
         let dpoCmd = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--dpo-pairs", "pairs.jsonl"])
         #expect(dpoCmd.dpoPairs == "pairs.jsonl")
-        #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--adalora-target-rank", "8"]) }
+        let adaCmd = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--adalora-target-rank", "8"])
+        #expect(adaCmd.adaLoRATargetRank == 8)
+        let explicitAdaCmd = try TrainSubcommand.parse(["org/model", "--dataset", "local.jsonl", "--adapter-method", "adalora", "--rank", "12", "--adalora-target-rank", "6"])
+        #expect(explicitAdaCmd.adaLoRATargetRank == 6)
+        for invalidArgs in [
+            ["org/model", "--dataset", "local.jsonl", "--adalora-target-rank", "0"],
+            ["org/model", "--dataset", "local.jsonl", "--rank", "4", "--adalora-target-rank", "8"],
+            ["org/model", "--dpo-pairs", "pairs.jsonl", "--adalora-target-rank", "8"],
+            ["org/model", "--grpo", "--adalora-target-rank", "8"],
+            ["org/model", "--dataset", "local.jsonl", "--adalora-target-rank", "8", "--adapter-method", "oft"],
+        ] {
+            #expect(throws: (any Error).self) {
+                _ = try TrainSubcommand.parse(invalidArgs)
+            }
+        }
 
         var req = CorpusTrainRequest(corpus: CorpusSourceSpec(source: "local.jsonl"))
         req.learningRate = 4e-4

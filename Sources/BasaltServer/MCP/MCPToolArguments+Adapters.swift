@@ -1,6 +1,7 @@
 import BasaltCore
 
 private struct MCPAdapterOptions {
+    let adaLoRATargetRank: Int?
     let oftBlock: Int?
     let oftParamText: String?
     let oftShared: Bool?
@@ -12,6 +13,7 @@ extension AdapterMethod {
     static func fromMCP(_ args: [String: Any]?, fallbackRank: Int) throws(MCPFailure) -> AdapterMethod? {
         let methodText = try MCPArguments.string("adapterMethod", in: args)
         let options = MCPAdapterOptions(
+            adaLoRATargetRank: try MCPArguments.integer("adaloraTargetRank", in: args, Self.allowedRanks),
             oftBlock: try MCPArguments.integer("oftBlockSize", in: args, Self.allowedBlockSizes),
             oftParamText: try MCPArguments.string("oftParameterization", in: args),
             oftShared: try MCPArguments.optionalBoolean("oftBlockShared", in: args),
@@ -20,6 +22,7 @@ extension AdapterMethod {
         )
         guard let chosen = resolvedMethodName(
             explicit: methodText,
+            hasAdaLoRA: options.adaLoRATargetRank != nil,
             hasOFT: options.oftBlock != nil || options.oftParamText != nil || options.oftShared != nil,
             hasPHM: options.phmDim != nil || options.phmShared != nil
         ) else {
@@ -34,8 +37,9 @@ extension AdapterMethod {
         return method
     }
 
-    private static func resolvedMethodName(explicit: String?, hasOFT: Bool, hasPHM: Bool) -> String? {
+    private static func resolvedMethodName(explicit: String?, hasAdaLoRA: Bool, hasOFT: Bool, hasPHM: Bool) -> String? {
         if let explicit { return explicit }
+        if hasAdaLoRA { return "adalora" }
         if hasOFT { return "oft" }
         if hasPHM { return "phm" }
         return nil
@@ -49,6 +53,14 @@ extension AdapterMethod {
         switch chosen {
         case "lora":
             return .lora(rank: fallbackRank, scale: 10.0)
+        case "dora":
+            return .dora(rank: fallbackRank, scale: 10.0)
+        case "adalora":
+            return .adalora(
+                initRank: fallbackRank,
+                targetAverageRank: options.adaLoRATargetRank ?? max(1, fallbackRank / 2),
+                scale: 10.0
+            )
         case "phm":
             return .phm(
                 hypercomplexDim: options.phmDim ?? 8,
@@ -63,7 +75,7 @@ extension AdapterMethod {
                 blockShared: options.oftShared ?? false
             )
         default:
-            throw .invalidParams("adapterMethod must be lora, phm or oft")
+            throw .invalidParams("adapterMethod must be lora, dora, adalora, phm or oft")
         }
     }
 
@@ -107,7 +119,13 @@ extension TrainRequest {
 extension ResearchTool {
     static var adapterMethodProperties: [String: Any] {
         [
-            "adapterMethod": ["type": "string", "enum": ["lora", "phm", "oft"], "description": "Adapter parameterization (default lora)"],
+            "adapterMethod": ["type": "string", "enum": ["lora", "dora", "adalora", "phm", "oft"], "description": "Adapter parameterization (default lora)"],
+            "adaloraTargetRank": [
+                "type": "integer",
+                "minimum": AdapterMethod.allowedRanks.lowerBound,
+                "maximum": AdapterMethod.allowedRanks.upperBound,
+                "description": "adalora: target average rank after importance pruning (default rank / 2)",
+            ],
             "oftBlockSize": [
                 "type": "integer",
                 "minimum": AdapterMethod.allowedBlockSizes.lowerBound,

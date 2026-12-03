@@ -436,45 +436,6 @@ struct SourceLayout {
     }
 }
 
-struct LoRAUpdate {
-    let scale: Float
-    let pairs: [String: (a: MLXArray, b: MLXArray)]
-
-    init(directory: URL, keys: [String: URL]) throws {
-        if PEFTLoRAReader.isPEFT(directory) {
-            self = try LoRAUpdate(peftDirectory: directory, keys: keys)
-            return
-        }
-        let configuration = try JSONDecoder().decode(
-            LoRAConfiguration.self, from: Data(contentsOf: directory.appending(component: "adapter_config.json")))
-        guard configuration.fineTuneType == .lora else {
-            throw WeightConverter.Failure.malformed("only LoRA adapters merge; \(directory.path) is \(configuration.fineTuneType.rawValue)")
-        }
-        let arrays = try loadArrays(url: directory.appending(component: "adapters.safetensors"))
-        var pairs: [String: (a: MLXArray, b: MLXArray)] = [:]
-        for (key, a) in arrays where key.hasSuffix(".lora_a") {
-            let base = String(key.dropLast(".lora_a".count))
-            guard let b = arrays[base + ".lora_b"], keys[base + ".weight"] != nil else {
-                throw WeightConverter.Failure.malformed("adapter layer \(base) has no lora_b or is not in the model")
-            }
-            pairs[base] = (a, b)
-        }
-        guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no lora_a/lora_b pairs") }
-        scale = configuration.loraParameters.scale
-        self.pairs = pairs
-    }
-
-    static func merged(_ weight: MLXArray, _ pair: (a: MLXArray, b: MLXArray), scale: Float, layer: String) throws -> MLXArray {
-        let a = pair.a.asType(.float32)
-        let b = pair.b.asType(.float32)
-        let delta = a.ndim == 3 ? matmul(b, a) : matmul(a, b).T
-        guard delta.shape == weight.shape else {
-            throw WeightConverter.Failure.malformed("adapter \(layer): update \(delta.shape) does not fit weight \(weight.shape)")
-        }
-        return (weight.asType(.float32) + scale * delta).asType(weight.dtype)
-    }
-}
-
 struct ShardWriter {
     let directory: URL
     let maxBytes: Int

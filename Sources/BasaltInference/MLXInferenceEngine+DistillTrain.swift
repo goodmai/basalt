@@ -28,6 +28,7 @@ extension MLXInferenceEngine {
                 let stepOut = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
                     try distillStepMonitored(rows.train, index: progress.step, batchSize: request.batchSize, optimizer: optimizer, model: context.model, monitor: monitor)
                 }
+                try AdaLoRAMath.advanceScheduleIfNeeded(&state, completedStep: progress.step + 1, sensitivities: stepOut.adaLoRASensitivities)
                 return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
             }
             if let stepTelemetry { stability.record(stepTelemetry) }
@@ -57,12 +58,29 @@ extension MLXInferenceEngine {
         if request.resume {
             let progress = try AdapterCheckpoint.progress(in: directory, as: identity, iterations: request.iterations)
             try await steps.section(&state) { context, state in try steps.restore(&state, from: directory, context: context) }
+            if progress.adaLoRAConfig != nil && state.adaLoRA == nil {
+                throw .invalidRequestStructure(details: "distill: checkpoint is missing \(AdapterCheckpoint.adaLoRAFile)")
+            }
             return progress
         }
-        if request.checkpointEvery > 0 {
-            try await steps.section(&state) { context, state in try steps.withAdapter(&state, context: context) { _, _, _ in } }
+        let needsAdaLoRA: Bool = if case .adalora = steps.method { true } else { false }
+        if request.checkpointEvery > 0 || needsAdaLoRA {
+            try await steps.section(&state) { context, state in
+                let modulePaths = try steps.withAdapter(&state, context: context) { context, _, _ in
+                    AdaLoRAMath.modulePaths(in: context.model)
+                }
+                try AdaLoRAMath.initializeScheduleIfNeeded(
+                    &state,
+                    method: steps.method,
+                    scheduleOverride: nil,
+                    totalSteps: request.iterations,
+                    modulePaths: modulePaths
+                )
+            }
             try await steps.confirm()
-            try checkpoint(state, identity, to: directory)
+            if request.checkpointEvery > 0 {
+                try checkpoint(state, identity, to: directory)
+            }
         }
         return identity
     }
@@ -137,6 +155,13 @@ extension MLXInferenceEngine {
     }
 }
 
+struct DistillStepOutput {
+    let loss: Float
+    let telemetry: TrainingStepTelemetry?
+    let qkClip: QKClipStats?
+    let adaLoRASensitivities: [String: [Float]]
+}
+
 extension MLXInferenceEngine {
     static func distillStep(_ rows: [DistillRow], index: Int, batchSize: Int, optimizer: TrainingOptimizer, model: any LanguageModel) throws -> Float {
         try distillStepMonitored(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model, monitor: TrainingStabilityMonitor()).loss
@@ -144,33 +169,40 @@ extension MLXInferenceEngine {
 
     static func distillStepMonitored(
         _ rows: [DistillRow], index: Int, batchSize: Int, optimizer: TrainingOptimizer, model: any LanguageModel, monitor: TrainingStabilityMonitor
-    ) throws -> (loss: Float, telemetry: TrainingStepTelemetry?, qkClip: QKClipStats?) {
+    ) throws -> DistillStepOutput {
         try Task.checkCancellation()
         let sample = monitor.shouldSample(step: index)
         let before = sample ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
+        let isAdaLoRA = !AdaLoRAMath.modulePaths(in: model).isEmpty
         if optimizer.usesQKClip {
-            let (loss, qkClip) = try distillStepWithQKClip(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model)
+            let (loss, qkClip, sens) = try distillStepWithQKClip(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model, isAdaLoRA: isAdaLoRA)
             let telemetry = sample ? TrainingStabilityMonitor.computeStepTelemetry(step: index, before: before, after: model.trainableParameters(), topK: monitor.topK) : nil
-            return (loss, telemetry, qkClip)
+            return DistillStepOutput(loss: loss, telemetry: telemetry, qkClip: qkClip, adaLoRASensitivities: sens)
         }
         let step = valueAndGrad(model: model as Module) { _, arrays in
             let logits = model(arrays[0], cache: nil).asType(.float32)
-            let loss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
-            return sample ? [loss, stopGradient(logits)] : [loss]
+            let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+            let objective = isAdaLoRA ? (taskLoss + MLXArray(AdaLoRAMath.defaultOrthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
+            var out = [objective, stopGradient(taskLoss)]
+            if sample { out.append(stopGradient(logits)) }
+            return out
         }
         let size = min(batchSize, rows.count)
         let (inputs, targets, mask) = distillBatch((0 ..< size).map { rows[(index * size + $0) % rows.count] })
         let (values, gradients) = step(model as Module, [inputs, targets, mask])
         optimizer.update(model: model as Module, gradients: gradients)
-        eval(model as Module, optimizer, values)
+        let rawSens = isAdaLoRA ? AdaLoRAMath.gradientSensitivities(in: model, gradients: gradients) : [:]
+        eval(model as Module, optimizer, values + Array(rawSens.values))
+        let sensitivities = isAdaLoRA ? AdaLoRAMath.evaluateSensitivities(rawSens) : [:]
         let telemetry = sample
             ? TrainingStabilityMonitor.computeStepTelemetry(
                 step: index, before: before, after: model.trainableParameters(),
                 gradients: gradients,
-                logitObservation: values.count > 1 ? .init(logits: values[1], mask: mask) : nil,
+                logitObservation: values.count > 2 ? .init(logits: values[2], mask: mask) : nil,
                 topK: monitor.topK)
             : nil
-        return (values[0].item(Float.self), telemetry, nil)
+        let reportedLoss = values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
+        return DistillStepOutput(loss: reportedLoss, telemetry: telemetry, qkClip: nil, adaLoRASensitivities: sensitivities)
     }
 
     private static func distillStepWithQKClip(
@@ -178,8 +210,9 @@ extension MLXInferenceEngine {
         index: Int,
         batchSize: Int,
         optimizer: TrainingOptimizer,
-        model: any LanguageModel
-    ) throws -> (loss: Float, qkClip: QKClipStats) {
+        model: any LanguageModel,
+        isAdaLoRA: Bool
+    ) throws -> (loss: Float, qkClip: QKClipStats, sensitivities: [String: [Float]]) {
         try QKClipController.validateTrainableSupport(for: model, prefix: "train")
         let layers = QKClipController.attentionLayers(of: model)
         let probe = QKResidualProbe()
@@ -189,27 +222,31 @@ extension MLXInferenceEngine {
         let step = valueAndGrad(model: model as Module) { _, arrays in
             probe.reset()
             let logits = QKClipController.forward(model, inputs: arrays[0], probe: probe).asType(.float32)
-            let loss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+            let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+            let objective = isAdaLoRA ? (taskLoss + MLXArray(AdaLoRAMath.defaultOrthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
             let maxLogits = QKClipController.layerMaxLogits(
                 model: model, layers: layers, inputs: arrays[0], probe: probe, isCausal: true, validLengths: lengths
             )
             probe.reset()
-            return [loss] + maxLogits
+            return [objective, stopGradient(taskLoss)] + maxLogits
         }
         let (inputs, targets, mask) = distillBatch(batchRows)
         let (values, gradients) = step(model as Module, [inputs, targets, mask])
         optimizer.update(model: model as Module, gradients: gradients)
-        eval(model as Module, optimizer, values)
+        let rawSens = isAdaLoRA ? AdaLoRAMath.gradientSensitivities(in: model, gradients: gradients) : [:]
+        eval(model as Module, optimizer, values + Array(rawSens.values))
+        let sensitivities = isAdaLoRA ? AdaLoRAMath.evaluateSensitivities(rawSens) : [:]
         let stats = QKClipController.applyClip(
             model: model,
             layers: layers,
-            layerMaxLogitArrays: Array(values.dropFirst()),
+            layerMaxLogitArrays: Array(values.dropFirst(2)),
             tau: optimizer.options.qkClipTau,
             alpha: optimizer.options.qkClipAlpha
         )
         BasaltLogger(module: "MuonClip").info(
             "step=\(index) maxLogit=\(String(format: "%.3f", stats.maxObservedLogit)) tau=\(optimizer.options.qkClipTau) clippedLayers=\(stats.clippedLayers) clippedHeads=\(stats.clippedHeads)"
         )
-        return (values[0].item(Float.self), stats)
+        let reportedLoss = values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
+        return (reportedLoss, stats, sensitivities)
     }
 }

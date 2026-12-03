@@ -202,9 +202,20 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
     public var dpoPairsPath: String?
     public var quantizedBaseBits: Int?
     public var adaLoRATargetRank: Int?
+    public var adaLoRASchedule: AdaLoRARankScheduleConfig?
     public var stabilityTelemetryEvery: Int?
 
-    public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
+    public var effectiveMethod: AdapterMethod {
+        if let adaLoRATargetRank {
+            if case .lora(let r, let s) = method {
+                return .adalora(initRank: r, targetAverageRank: adaLoRATargetRank, scale: s)
+            }
+            if method == nil {
+                return .adalora(initRank: rank, targetAverageRank: adaLoRATargetRank)
+            }
+        }
+        return method ?? .lora(rank: rank)
+    }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {
         var resolved = optimizerOptions ?? TrainingOptimizerOptions(kind: optimizer)
         resolved.kind = optimizer
@@ -249,6 +260,7 @@ public struct AdapterProvenance: Sendable, Codable, Equatable {
     public var gatePassed: Bool?
     public var stabilitySummary: TrainingStabilitySummary?
     public var qkClipCurve: [QKClipStepRecord]?
+    public var adaLoRARanks: [String: Int]?
 
     public init(
         corpus: CorpusSourceSpec,
@@ -272,6 +284,7 @@ public struct AdapterProvenance: Sendable, Codable, Equatable {
         self.gatePassed = nil
         self.stabilitySummary = nil
         self.qkClipCurve = nil
+        self.adaLoRARanks = nil
     }
 }
 

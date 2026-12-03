@@ -13,6 +13,7 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     var layerCount: Int
     var rank: Int
     var method: AdapterMethod?
+    var adaLoRAConfig: AdaLoRARankScheduleConfig?
     var optimizer: TrainingOptimizerKind?
     var optimizerOptions: TrainingOptimizerOptions?
     var batchSize: Int
@@ -31,6 +32,13 @@ struct AdapterProgress: Sendable, Codable, Equatable {
         (rank, method, optimizer, optimizerOptions, batchSize, learningRate) = (
             request.rank, request.method, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
         )
+        if case .adalora(let initRank, let targetAvg, _) = request.effectiveMethod {
+            adaLoRAConfig = AdaLoRARankScheduler.defaultConfig(
+                initRank: initRank,
+                targetAverageRank: targetAvg,
+                totalSteps: request.iterations
+            )
+        }
     }
 
     static func digest(_ rows: [DistillRow]) -> String {
@@ -84,6 +92,7 @@ struct AdapterProgress: Sendable, Codable, Equatable {
 }
 
 enum AdapterCheckpoint {
+    static let adaLoRAFile = "adalora.json"
     static func directory(in adapter: URL) -> URL { adapter.appending(component: "checkpoint") }
     static func staging(in adapter: URL) -> URL { adapter.appending(component: "checkpoint.next") }
 
@@ -96,10 +105,16 @@ enum AdapterCheckpoint {
             var written = [next.appending(component: "adapter.safetensors"), next.appending(component: "progress.json")]
             try MLX.save(arrays: Dictionary(uniqueKeysWithValues: state.weights), url: written[0])
             try JSONEncoder().encode(progress).write(to: written[1])
+            if let adaLoRA = state.adaLoRA {
+                let adaURL = next.appending(component: adaLoRAFile)
+                try JSONEncoder().encode(adaLoRA).write(to: adaURL)
+                written.append(adaURL)
+            }
             let optimizer = Dictionary(uniqueKeysWithValues: state.optimizer.state().flattened())
             if !optimizer.isEmpty {
-                written.append(next.appending(component: "optimizer.safetensors"))
-                try MLX.save(arrays: optimizer, url: written[2])
+                let optURL = next.appending(component: "optimizer.safetensors")
+                written.append(optURL)
+                try MLX.save(arrays: optimizer, url: optURL)
             }
             try (written + [next]).forEach(fullSync)
             let current = directory(in: adapter)
@@ -147,6 +162,10 @@ enum AdapterCheckpoint {
             throw BasaltError.invalidRequestStructure(details: "distill: the checkpoint in \(directory.path) does not fit this adapter: \(problem)")
         }
         state.weights = weights.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        let adaFile = directory.appending(component: adaLoRAFile)
+        if FileManager.default.fileExists(atPath: adaFile.path) {
+            state.adaLoRA = try JSONDecoder().decode(AdaLoRAScheduleState.self, from: Data(contentsOf: adaFile))
+        }
         if !optimizer.isEmpty { state.optimizer.update(parameters: .unflattened(optimizer)) }
         eval(state.weights.map(\.1), state.optimizer)
     }

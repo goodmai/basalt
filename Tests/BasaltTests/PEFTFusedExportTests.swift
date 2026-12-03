@@ -172,7 +172,7 @@ extension PEFTFusedExportTests {
         #expect(argMax(fusedF32(tokens, cache: nil), axis: -1).asArray(Int32.self) == argMax(unfusedF32(tokens, cache: nil), axis: -1).asArray(Int32.self))
     }
 
-    @Test("LoRAUpdate PEFT reader honors rsLoRA scale and refuses DoRA, modules_to_save, rank_pattern, unmatched key, and lone lora_A")
+    @Test("LoRAUpdate PEFT reader honors rsLoRA scale and refuses DoRA without magnitude, unexpected magnitude, modules_to_save, rank_pattern, unmatched key, and lone lora_A")
     func peftLoRAUpdateRefusalsAndRsLoRA() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "peft-refuse-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -198,6 +198,10 @@ extension PEFTFusedExportTests {
             defer { try? FileManager.default.removeItem(at: dir) }
             #expect(throws: WeightConverter.Failure.self) { _ = try LoRAUpdate(directory: dir, keys: keys) }
         }
+
+        let unexpectedMagDir = try PEFTAdapterTests.doraDirectory(pairs, magnitudes: PEFTAdapterTests.doraMagnitudes(model, pairs: pairs), config: PEFTAdapterTests.config())
+        defer { try? FileManager.default.removeItem(at: unexpectedMagDir) }
+        #expect(throws: WeightConverter.Failure.self) { _ = try LoRAUpdate(directory: unexpectedMagDir, keys: keys) }
 
         let badKeyDir = root.appending(component: "unmatched")
         try FileManager.default.createDirectory(at: badKeyDir, withIntermediateDirectories: true)
@@ -278,6 +282,101 @@ extension PEFTFusedExportTests {
             if let outDir {
                 try bmp.png.write(to: outDir.appending(component: "convert-sheet-adapter-\(name).png"))
             }
+        }
+    }
+}
+
+extension PEFTFusedExportTests {
+    static func writeMLXDoraAdapter(pairs: [PEFTAdapterTests.Pair], magnitudes: [String: MLXArray], to dir: URL, scale: Float = 2.0) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let keys = Set(pairs.compactMap { PEFTLoRAReader.layerRelative($0.path) }).sorted()
+        let encodedKeys = String(decoding: try JSONEncoder().encode(keys), as: UTF8.self)
+        let cfg = #"{"fine_tune_type":"dora","num_layers":1024,"lora_parameters":{"rank":\#(PEFTAdapterTests.rank),"scale":\#(scale),"keys":\#(encodedKeys)}}"#
+        try Data(cfg.utf8).write(to: dir.appending(component: "adapter_config.json"))
+        var arrays: [String: MLXArray] = [:]
+        for pair in pairs {
+            arrays["\(pair.path).lora_a"] = pair.a.T
+            arrays["\(pair.path).lora_b"] = pair.b.T
+            arrays["\(pair.path).m"] = magnitudes[pair.path]!
+        }
+        try save(arrays: arrays, url: dir.appending(component: "adapters.safetensors"))
+    }
+
+    @Test("Fused bf16 DoRA export matches m·(W + s·B·A)/||W + s·B·A|| and equals mlx-lm fused DoRA export (#1075, #228)",
+          arguments: [TinyModel.Family.qwen35, .lfm2Moe])
+    func fusedDoRABF16Parity(family: TinyModel.Family) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "peft-dora-bf16-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let srcDir = root.appending(component: "base")
+        let model = try Self.writeTinyCheckpoint(family, to: srcDir)
+        let pairs = PEFTAdapterTests.pairs(model, family: family)
+        let magnitudes = PEFTAdapterTests.doraMagnitudes(model, pairs: pairs)
+        let peftCfg = PEFTAdapterTests.config().replacingOccurrences(of: #""use_dora": false"#, with: #""use_dora": true"#)
+        let peftDir = try PEFTAdapterTests.doraDirectory(pairs, magnitudes: magnitudes, config: peftCfg)
+        defer { try? FileManager.default.removeItem(at: peftDir) }
+        let mlxDir = root.appending(component: "mlx-dora")
+        try Self.writeMLXDoraAdapter(pairs: pairs, magnitudes: magnitudes, to: mlxDir)
+
+        let cacheRoot = root.appending(component: "hf-cache")
+        let snapDir = cacheRoot.appending(path: "models--harness-hub--tiny-dora/snapshots/main")
+        try FileManager.default.createDirectory(at: snapDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: peftDir, to: snapDir)
+
+        let fusedPEFTDir = root.appending(component: "fused-peft-dora")
+        var denseReq = ModelConversionRequest(source: srcDir.path, outputId: "local/fused-dora", target: .denseBF16, stream: false)
+        denseReq.adapter = "hf:harness-hub/tiny-dora"
+        _ = try await UniversalModelConverter.convertToDirectory(request: denseReq, sourceURL: srcDir, outputURL: fusedPEFTDir, cacheRoot: cacheRoot) { _ in }
+        let fusedMLXDir = root.appending(component: "fused-mlx-dora")
+        _ = try WeightConverter(precision: .dense(.bfloat16), adapter: mlxDir).run(source: srcDir, output: fusedMLXDir)
+
+        let baseWeights = try loadArrays(url: srcDir.appending(component: "model.safetensors"))
+        let peftWeights = try WeightConverterTests.weights(fusedPEFTDir)
+        let mlxWeights = try WeightConverterTests.weights(fusedMLXDir)
+        for pair in pairs {
+            let adapted = baseWeights["\(pair.path).weight"]!.asType(.float32) + 2.0 * matmul(pair.b.asType(.float32), pair.a.asType(.float32))
+            let denom = MLX.maximum(MLXLinalg.norm(adapted, axis: 1), MLXArray(Float(1e-8)))
+            let expected = (adapted * (magnitudes[pair.path]!.asType(.float32) / denom).reshaped([-1, 1])).asType(.bfloat16)
+            let actualPEFT = try #require(peftWeights["\(pair.path).weight"])
+            let actualMLX = try #require(mlxWeights["\(pair.path).weight"])
+            #expect(abs(actualPEFT.asType(.float32) - expected.asType(.float32)).max().item(Float.self) == 0)
+            #expect(abs(actualPEFT.asType(.float32) - actualMLX.asType(.float32)).max().item(Float.self) == 0)
+        }
+    }
+
+    @Test("Fused float32 DoRA export matches unfused DoRALinear logits within 1e-4 and DoRALinear.fused weights (#1075, #228)",
+          arguments: [TinyModel.Family.qwen35, .lfm2Moe])
+    func fusedDoRAFloat32ExactParity(family: TinyModel.Family) throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "peft-dora-f32-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = try TinyModel.make(family)
+        let pairs = PEFTAdapterTests.pairs(model, family: family)
+        let magnitudes = PEFTAdapterTests.doraMagnitudes(model, pairs: pairs)
+        let peftCfg = PEFTAdapterTests.config().replacingOccurrences(of: #""use_dora": false"#, with: #""use_dora": true"#)
+        let peftDir = try PEFTAdapterTests.doraDirectory(pairs, magnitudes: magnitudes, config: peftCfg)
+        defer { try? FileManager.default.removeItem(at: peftDir) }
+
+        let f32Dir = root.appending(component: "base-f32")
+        try FileManager.default.createDirectory(at: f32Dir, withIntermediateDirectories: true)
+        var f32Flat: [String: MLXArray] = [:]
+        for (k, v) in model.parameters().flattened() { f32Flat[k] = v.asType(.float32) }
+        try save(arrays: f32Flat, metadata: ["format": "mlx"], url: f32Dir.appending(component: "model.safetensors"))
+        try Data(family.config.utf8).write(to: f32Dir.appending(component: "config.json"))
+
+        let fusedDir = root.appending(component: "fused-dora-f32")
+        _ = try WeightConverter(precision: .source, adapter: peftDir).run(source: f32Dir, output: fusedDir)
+        let unfused = try TinyModel.make(family)
+        _ = try MLXInferenceEngine.attachAnyAdapterDirectory(peftDir, to: unfused)
+        let fused = try Self.loadFusedModel(family, from: fusedDir)
+        let tokens = PEFTAdapterTests.tokens
+        let diff = abs(fused(tokens, cache: nil) - unfused(tokens, cache: nil)).max().item(Float.self)
+        #expect(diff < 1e-4)
+        #expect(argMax(fused(tokens, cache: nil), axis: -1).asArray(Int32.self) == argMax(unfused(tokens, cache: nil), axis: -1).asArray(Int32.self))
+        let fusedWeights = try WeightConverterTests.weights(fusedDir)
+        for (path, module) in unfused.namedModules() {
+            guard let dora = module as? DoRALinear else { continue }
+            let layerFused = try #require(dora.fused() as? Linear)
+            let exported = try #require(fusedWeights["\(path).weight"])
+            #expect(abs(layerFused.weight.asType(.float32) - exported.asType(.float32)).max().item(Float.self) < 1e-5)
         }
     }
 }

@@ -180,6 +180,12 @@ extension PHMAdapterApplicator {
             return targets.map { target in
                 (target.fullPath, LoRALinear.from(linear: target.linear, rank: rank, scale: scale))
             }
+        case .dora(let rank, let scale):
+            return targets.map { target in
+                (target.fullPath, DoRALinear.from(linear: target.linear, rank: rank, scale: scale))
+            }
+        case .adalora(let initRank, _, let scale):
+            return try buildAdaLoRAReplacements(for: targets, defaultRank: initRank, scale: scale, allocatedRanks: nil, skipRandomInit: false)
         case .phm(let hypercomplexDim, let factorRank, let sharedBasis, let scale):
             let sharedBank = sharedBasis ? PHMBasisBank(hypercomplexDim: hypercomplexDim) : nil
             var replacements: [(String, Module)] = []
@@ -214,5 +220,57 @@ extension PHMAdapterApplicator {
             }
             return replacements
         }
+    }
+}
+
+extension PHMAdapterApplicator {
+    static func applyAdaLoRA(
+        to model: Module,
+        spec: AdapterSpec,
+        allocatedRanks: [String: Int]? = nil,
+        targetSuffixes: [String]? = nil,
+        skipRandomInit: Bool = false
+    ) throws(BasaltError) -> [String] {
+        try spec.validate(prefix: "adapter")
+        guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
+            throw .invalidRequestStructure(details: "adapter: an adapter is already applied; revert it before applying another")
+        }
+        guard case .adalora(let initRank, _, let scale) = spec.method else {
+            throw .invalidRequestStructure(details: "adapter: applyAdaLoRA requires .adalora method")
+        }
+        let targets = try resolveTargets(in: model, spec: spec, targetSuffixes: targetSuffixes)
+        model.freeze()
+        let replacements = try buildAdaLoRAReplacements(
+            for: targets,
+            defaultRank: initRank,
+            scale: scale,
+            allocatedRanks: allocatedRanks,
+            skipRandomInit: skipRandomInit
+        )
+        updateLeafModules(in: model, updates: replacements)
+        MLXInferenceEngine.settle(model)
+        return replacements.map(\.0)
+    }
+
+    private static func buildAdaLoRAReplacements(
+        for targets: [TargetProjection],
+        defaultRank: Int,
+        scale: Float,
+        allocatedRanks: [String: Int]?,
+        skipRandomInit: Bool
+    ) throws(BasaltError) -> [(String, Module)] {
+        var replacements: [(String, Module)] = []
+        replacements.reserveCapacity(targets.count)
+        for target in targets {
+            let rank = allocatedRanks?[target.fullPath] ?? defaultRank
+            let adapted = try AdaLoRALinear.from(
+                linear: target.linear,
+                rank: rank,
+                scale: scale,
+                skipRandomInit: skipRandomInit
+            )
+            replacements.append((target.fullPath, adapted))
+        }
+        return replacements
     }
 }

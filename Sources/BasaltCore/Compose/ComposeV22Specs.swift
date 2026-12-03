@@ -141,7 +141,7 @@ public struct VideoComposeSpec: Sendable, Codable, Equatable {
 }
 
 public struct ComposeTrainSpec: Sendable, Codable, Equatable {
-    public static let validMethods: Set<String> = ["lora", "phm", "oft", "adpo", "cadpo"]
+    public static let validMethods: Set<String> = ["lora", "dora", "adalora", "phm", "oft", "adpo", "cadpo"]
 
     public var method: String
     public var segments: Int?

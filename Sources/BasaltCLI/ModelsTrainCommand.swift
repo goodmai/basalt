@@ -7,7 +7,7 @@ import Foundation
 struct TrainSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "train",
-        abstract: "Train a LoRA, PHM or OFT adapter with SFT (--dataset), offline DPO (--dpo-pairs), or GRPO (--grpo) (#510, #822)"
+        abstract: "Train a LoRA, DoRA, AdaLoRA, PHM or OFT adapter with SFT (--dataset), offline DPO (--dpo-pairs), or GRPO (--grpo) (#510, #822)"
     )
 
     @Argument(help: "Model repo id from the local cache, or a local model directory")
@@ -109,17 +109,17 @@ struct TrainSubcommand: AsyncParsableCommand {
     var stabilityTelemetryEvery: Int = 0
 
     func validate() throws {
-        if adaLoRATargetRank != nil { throw ValidationError("--adalora-target-rank is not wired to corpus training yet (#617): the run would keep a fixed rank") }
         try optimizerOptions.validate()
         try validateModes()
         try validatePostTrainingOptions()
+        try validateAdaLoRAOptions()
     }
 
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
         }
-        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)
+        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank)
         if grpo {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
         } else if let dataset, let pairsPath = dpoPairs {
@@ -158,6 +158,20 @@ extension TrainSubcommand {
 
     private func requireValid(_ condition: Bool, _ message: String) throws {
         guard condition else { throw ValidationError(message) }
+    }
+
+    private func validateAdaLoRAOptions() throws {
+        if let targetRank = adaLoRATargetRank {
+            guard dataset != nil else {
+                throw ValidationError("--adalora-target-rank requires --dataset")
+            }
+            _ = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: targetRank)
+        } else if adapter.adapterMethod == "adalora" {
+            guard dataset != nil else {
+                throw ValidationError("--adapter-method adalora requires --dataset")
+            }
+            _ = try adapter.resolveMethod(fallbackRank: rank)
+        }
     }
 
     func buildCorpusRequest(
@@ -313,6 +327,11 @@ extension TrainSubcommand {
             let peak = curve.map(\.maxLogit).max() ?? 0
             let clipped = curve.filter { $0.clippedLayers > 0 }.count
             print("qk-clip: steps=\(curve.count) maxLogit=\(String(format: "%.2f", first.maxLogit))->\(String(format: "%.2f", last.maxLogit)) peak=\(String(format: "%.2f", peak)) clippedSteps=\(clipped)")
+        }
+        if let ranks = report.provenance?.adaLoRARanks, !ranks.isEmpty {
+            let values = Array(ranks.values)
+            let avg = Double(values.reduce(0, +)) / Double(values.count)
+            print("adalora ranks: matrices=\(values.count) avg=\(String(format: "%.2f", avg)) range=\(values.min() ?? 0)...\(values.max() ?? 0)")
         }
         print("adapter: \(report.adapterDirectory ?? "-")")
     }

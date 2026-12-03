@@ -302,7 +302,7 @@ extension MLXInferenceEngine {
                     throw refused("\(key) belongs to no linear layer of this model")
                 }
                 let (outputs, inputs) = linear.shape
-                let expected = key.hasSuffix(".lora_a") ? [inputs, rank] : key.hasSuffix(".lora_b") ? [rank, outputs] : value.shape
+                let expected = key.hasSuffix(".lora_a") ? [inputs, rank] : key.hasSuffix(".lora_b") ? [rank, outputs] : [outputs]
                 guard value.shape == expected else { throw refused("\(key) has shape \(value.shape), the layer needs \(expected)") }
             } else {
                 guard allowedBase.contains(key), let existing = params[key], let owner = modules[ownerPath], !(owner is Quantized),

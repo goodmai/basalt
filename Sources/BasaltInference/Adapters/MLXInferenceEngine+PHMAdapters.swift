@@ -6,6 +6,7 @@ import BasaltCore
 
 enum ConfiguredAdapter: Sendable {
     case lora(LoRAConfiguration)
+    case adalora(AdaLoRAAdapterConfiguration)
     case phm(PHMAdapterConfiguration)
     case oft(OFTAdapterConfiguration)
 }
@@ -27,14 +28,22 @@ extension MLXInferenceEngine {
         to model: Module,
         layers: [Int]?,
         method: AdapterMethod,
-        keys: [String]? = nil
+        keys: [String]? = nil,
+        skipRandomInit: Bool = false
     ) throws(BasaltError) -> ConfiguredAdapter {
         switch method {
         case .lora(let rank, let scale):
-            if scale == 10.0 {
-                return .lora(try attachLoRA(to: model, layers: layers, rank: rank, keys: keys))
-            }
-            return .lora(try attachScaledLoRA(to: model, layers: layers, rank: rank, scale: scale, keys: keys))
+            return .lora(try attachLoRA(to: model, layers: layers, rank: rank, scale: scale, fineTuneType: .lora, keys: keys))
+        case .dora(let rank, let scale):
+            return .lora(try attachLoRA(to: model, layers: layers, rank: rank, scale: scale, fineTuneType: .dora, keys: keys))
+        case .adalora(let initRank, let targetAverageRank, let scale):
+            return try attachAdaLoRAConfig(
+                to: model,
+                layers: layers,
+                method: .adalora(initRank: initRank, targetAverageRank: targetAverageRank, scale: scale),
+                keys: keys,
+                skipRandomInit: skipRandomInit
+            )
         case .phm(let hypercomplexDim, let factorRank, let sharedBasis, let scale):
             let sel = try resolveAdapterSelection(in: model, layers: layers, keys: keys)
             let spec = AdapterSpec(
@@ -71,6 +80,36 @@ extension MLXInferenceEngine {
         }
     }
 
+    private static func attachAdaLoRAConfig(
+        to model: Module,
+        layers: [Int]?,
+        method: AdapterMethod,
+        keys: [String]?,
+        skipRandomInit: Bool
+    ) throws(BasaltError) -> ConfiguredAdapter {
+        guard case .adalora(let initRank, let targetAverageRank, let scale) = method else {
+            throw .invalidRequestStructure(details: "adapter: expected .adalora method")
+        }
+        let sel = try resolveAdapterSelection(in: model, layers: layers, keys: keys)
+        let spec = AdapterSpec(method: method, layers: sel.chosen, targetSuffixes: sel.targetKeys)
+        _ = try PHMAdapterApplicator.applyAdaLoRA(
+            to: model,
+            spec: spec,
+            allocatedRanks: nil,
+            targetSuffixes: sel.targetKeys,
+            skipRandomInit: skipRandomInit
+        )
+        let params = AdaLoRAAdapterConfiguration.Parameters(
+            initRank: initRank,
+            targetAverageRank: targetAverageRank,
+            scale: scale,
+            allocatedRanks: nil,
+            layers: sel.chosen.sorted(),
+            keys: sel.targetKeys
+        )
+        return .adalora(AdaLoRAAdapterConfiguration(numLayers: sel.blocks.count - sel.first, adaloraParameters: params))
+    }
+
     private static func resolveAdapterSelection(
         in model: Module,
         layers: [Int]?,
@@ -91,25 +130,6 @@ extension MLXInferenceEngine {
             ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { $0.1 is Linear ? $0.0 : nil }))
         return (blocks, chosen, first, (keys ?? defaultKeys).sorted())
     }
-
-    private static func attachScaledLoRA(
-        to model: Module,
-        layers: [Int]?,
-        rank: Int,
-        scale: Float,
-        keys: [String]?
-    ) throws(BasaltError) -> LoRAConfiguration {
-        let sel = try resolveAdapterSelection(in: model, layers: layers, keys: keys)
-        let parameters = LoRAConfiguration.LoRAParameters(rank: rank, scale: scale, keys: sel.targetKeys)
-        model.freeze()
-        replaceLoRA(in: sel.blocks, indices: Set(sel.chosen), parameters: parameters)
-        model.invalidateCompiledTraces()
-        guard !model.trainableParameters().flattened().isEmpty else {
-            detachLoRA(from: model, blocks: sel.blocks)
-            throw .invalidRequestStructure(details: "train: the chosen layers have no plain or quantized linear projection to adapt")
-        }
-        return LoRAConfiguration(numLayers: sel.blocks.count - sel.first, loraParameters: parameters)
-    }
 }
 
 extension MLXInferenceEngine {
@@ -118,6 +138,8 @@ extension MLXInferenceEngine {
             switch configuration {
             case .lora(let loraConfig):
                 try saveAdapter(loraConfig, model: model, to: directory)
+            case .adalora(let adaConfig):
+                try AdaLoRAAdapterContainer.save(configuration: adaConfig, model: model, to: directory)
             case .phm(let phmConfig):
                 try PHMAdapterContainer.save(configuration: phmConfig, model: model, to: directory)
             case .oft(let oftConfig):
@@ -160,6 +182,12 @@ extension MLXInferenceEngine {
             return adapter
         }
         switch probeFineTuneType(directory) {
+        case "adalora":
+            do {
+                return try AdaLoRAAdapterContainer.from(directory: directory)
+            } catch {
+                throw refused("invalid AdaLoRA adapter directory: \(briefly(error))")
+            }
         case "phm":
             do {
                 return try PHMAdapterContainer.from(directory: directory)
