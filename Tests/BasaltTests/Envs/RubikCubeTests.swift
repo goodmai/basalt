@@ -96,4 +96,22 @@ struct RubikCubeTests {
         #expect(RubikCube.scramble(depth: -1, using: &rng).moves.isEmpty)
         #expect(RubikCube.exactDistances(maxDepth: -1).count == 1)
     }
+
+    @Test("Meet-in-the-middle 4+3 BFS solves scrambles up to depth 7 within bounded table")
+    func meetInTheMiddleSolvesDepthSeven() throws {
+        let back = RubikCube.backwardTableDepthThree()
+        #expect(back.count == 1 + 18 + 243 + 3_240)
+        #expect(RubikCube().shortestPath(maxDepth: 7) == [])
+        var rng = EnvRNG(seed: 2026)
+        for depth in 1 ... 7 {
+            let cube = RubikCube.scramble(depth: depth, using: &rng).cube
+            let path = try #require(cube.shortestPath(maxDepth: 7))
+            #expect(path.count <= depth)
+            var cursor = cube
+            for action in path { cursor.apply(action) }
+            #expect(cursor.isSolved)
+        }
+        let deep = RubikCube.scramble(depth: 6, using: &rng).cube
+        #expect(deep.shortestPath(maxDepth: 3) == nil)
+    }
 }

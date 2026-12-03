@@ -47,4 +47,33 @@ public struct EnvBatch<Environment: TaskEnvironment>: Sendable {
     public mutating func replace(at index: Int, with environment: Environment) {
         environments[index] = environment
     }
+
+    public static func measureTransitionsPerSecond(
+        initial: Environment,
+        batchSize: Int = 1024,
+        rounds: Int = 200
+    ) -> (transitions: Int, elapsedSeconds: Double, transitionsPerSecond: Double) {
+        var batch = EnvBatch([Environment](repeating: initial, count: batchSize))
+        var obs: [UInt8] = []
+        var masks: [UInt64] = []
+        var actions = [Int](repeating: 0, count: batchSize)
+        var results: [StepResult] = []
+        var rng = EnvRNG(seed: 12345)
+        let start = ContinuousClock.now
+        for _ in 0 ..< rounds {
+            for index in 0 ..< batchSize where batch.environments[index].outcome != .ongoing {
+                batch.replace(at: index, with: initial)
+            }
+            batch.writeObservations(into: &obs)
+            batch.writeMasks(into: &masks)
+            for index in 0 ..< batchSize {
+                actions[index] = batch.environments[index].legalMask.randomAction(using: &rng) ?? 0
+            }
+            _ = try? batch.step(actions, results: &results)
+        }
+        let elapsed = start.duration(to: .now)
+        let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) * 1e-18
+        let total = batchSize * rounds
+        return (total, seconds, Double(total) / max(seconds, 1e-9))
+    }
 }
