@@ -18,6 +18,7 @@ extension ComposeSpec {
         public var adaptiveThinkingBudget = false
         public var samplers = false
         public var mtpDraftHead = false
+        public var mtpDraftExperts: Int?
         public var expertStreaming = false
         public var expertCacheGB: Double?
         public var expertRoutingTelemetry = false
@@ -76,6 +77,9 @@ extension ComposeSpec {
             if experimental.kvHeadSplit != nil {
                 issues.append(Issue("experimental.quest_top_k", "does not combine with experimental.kv_head_split"))
             }
+        }
+        if let k = experimental.mtpDraftExperts, k < 1 {
+            issues.append(Issue("experimental.mtp_draft_experts", "must be at least 1"))
         }
         return issues
     }
@@ -139,6 +143,7 @@ extension ComposeSpec {
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
         if let factor = experimental.ropeYarn { arguments += ["--rope-yarn", String(factor)] }
         if let shards = experimental.ringAttention { arguments += ["--experimental-ring-attention", String(shards)] }
+        if let draftExperts = experimental.mtpDraftExperts { arguments += ["--experimental-mtp-draft-experts", String(draftExperts)] }
         arguments += mcp.enable.flatMap { ["--mcp-enable", $0] }
         arguments += mcp.disable.flatMap { ["--mcp-disable", $0] }
         arguments += mcp.imageDirs.flatMap { ["--image-dir", ($0 as NSString).expandingTildeInPath] }
@@ -172,6 +177,7 @@ extension ComposeSpec {
             (experimental.imageTokenBudget != next.experimental.imageTokenBudget, "experimental.image_token_budget is bound to the engine configuration at start"),
             (experimental.samplers != next.experimental.samplers, "experimental.samplers is bound to the engine configuration at start"),
             (experimental.mtpDraftHead != next.experimental.mtpDraftHead, "experimental.mtp_draft_head is bound to the engine configuration at start"),
+            (experimental.mtpDraftExperts != next.experimental.mtpDraftExperts, "experimental.mtp_draft_experts is bound to the engine configuration at start"),
             (experimental.expertStreaming != next.experimental.expertStreaming || experimental.expertCacheGB != next.experimental.expertCacheGB,
              "experimental.expert_streaming is bound to the engine configuration at start"),
             (experimental.expertRoutingTelemetry != next.experimental.expertRoutingTelemetry,

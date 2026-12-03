@@ -27,6 +27,7 @@ let usage = """
       --image      image file; adds image-low and image-high cases
       --log        log file, appended (default: logs/merge-gate-<date>.log)
       --out        artifact directory (default: logs/merge-gate/<label>-<timestamp>/)
+      --soak-rounds  number of sequential non-prefix soak requests (default: 25, 0 skips)
       -h, --help   show this help
     """
 
@@ -39,6 +40,7 @@ struct Options {
     var image: String?
     var log: String?
     var out: String?
+    var soakRounds = 25
 }
 
 func parse(_ arguments: [String]) -> Options? {
@@ -56,6 +58,7 @@ func parse(_ arguments: [String]) -> Options? {
         case "--image": options.image = value
         case "--log": options.log = value
         case "--out": options.out = value
+        case "--soak-rounds": guard let rounds = Int(value), rounds >= 0 else { return nil }; options.soakRounds = rounds
         default: return nil
         }
     }
@@ -538,6 +541,41 @@ func saveTelemetry() async {
     log("telemetry", telemetrySummary(snapshots["stats"] ?? [:], snapshots["frontier"] ?? [:]))
 }
 
+func serverRSSMB() -> Double? {
+    guard let pid = state.server.withLock({ $0?.processIdentifier }),
+          let kb = Double(trimmed(run("/bin/ps", ["-o", "rss=", "-p", "\(pid)"], keepErrors: false).output)), kb > 0 else { return nil }
+    return kb / 1024.0
+}
+
+func soakCase(rounds: Int) async -> [String] {
+    guard rounds > 0 else { return [] }
+    var findings: [String] = [], logs: [[String: Any]] = [], walls: [Double] = []
+    var baselineRSS: Double?, lastRSS: Double?
+    for round in 1 ... rounds {
+        let prompt = "Soak round \(round) id=\(stamp)-\(round): reply with the integer \(100 + round) only."
+        guard let outcome = await runCase("soak-\(round)", request(user(prompt), thinking: false, maxTokens: 32)) else {
+            findings.append("soak:round-\(round)-failed"); break
+        }
+        walls.append(outcome.wall)
+        let rss = serverRSSMB()
+        if round >= min(5, rounds), baselineRSS == nil { baselineRSS = rss }
+        if let rss { lastRSS = rss }
+        logs.append(["round": round, "wall_s": outcome.wall, "rss_mb": rss as Any, "completion_tokens": outcome.completionTokens])
+    }
+    let rssDelta = baselineRSS.flatMap { base in lastRSS.map { $0 - base } } ?? 0
+    let head = Array(walls.prefix(5)).sorted(), tail = Array(walls.suffix(5)).sorted()
+    let headMed = head.isEmpty ? 0 : head[head.count / 2], tailMed = tail.isEmpty ? 0 : tail[tail.count / 2]
+    let slowdown = headMed > 1e-6 ? (tailMed / headMed) : 1.0
+    if rssDelta > 50.0 { findings.append("soak:rss-growth") }
+    if rounds >= 10, slowdown > 2.5 { findings.append("soak:slowdown") }
+    let summary: [String: Any] = ["rounds": rounds, "completed": logs.count, "baseline_rss_mb": baselineRSS as Any, "final_rss_mb": lastRSS as Any, "rss_delta_mb": rssDelta, "head_median_s": headMed, "tail_median_s": tailMed, "slowdown_ratio": slowdown, "samples": logs]
+    if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]) {
+        try? data.write(to: URL(fileURLWithPath: "\(outDir)/soak.json"))
+    }
+    log("soak", String(format: "rounds=%d completed=%d rss_delta=%.1fMB slowdown=%.2fx", rounds, logs.count, rssDelta, slowdown))
+    return findings
+}
+
 let revision = inspect()
 header(revision: revision ?? "unknown")
 guard revision != nil else { finish() }
@@ -547,6 +585,7 @@ var findings = await reasoningCases()
 findings += await codeCase()
 findings += await twoTurnCase()
 if let image = options.image { findings += await imageCases(image) }
+findings += await soakCase(rounds: options.soakRounds)
 await saveTelemetry()
 log("verdict", findings.isEmpty ? "ok" : "attention \(findings.joined(separator: " "))")
 finish()
