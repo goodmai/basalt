@@ -233,10 +233,19 @@ struct EvalRunner {
         return true
     }
 
+    func releaseProductCommand(_ product: String) -> (String, [String]) {
+        let binary = repo + "/.build/release/" + product
+        if FileManager.default.isExecutableFile(atPath: binary) {
+            return (binary, [])
+        }
+        return ("/usr/bin/swift", ["run", "-c", "release", product])
+    }
+
     func inspectSnapshot() -> (ok: Bool, revision: String) {
+        let (exe, prefix) = releaseProductCommand("Basalt")
         let res = runProcess(
-            executable: "/usr/bin/swift",
-            arguments: ["run", "-c", "release", "Basalt", "models", "inspect", options.model, "--json"],
+            executable: exe,
+            arguments: prefix + ["models", "inspect", options.model, "--json"],
             logPath: runDir + "/inspect.json"
         )
         guard res.status == 0,
@@ -255,10 +264,10 @@ struct EvalRunner {
     }
 
     func runFaeScaling() -> Bool {
+        let (exe, prefix) = releaseProductCommand("PerformanceBenchmark")
         let res = runProcess(
             executable: "/usr/bin/caffeinate",
-            arguments: [
-                "-dims", "swift", "run", "-c", "release", "PerformanceBenchmark",
+            arguments: ["-dims", exe] + prefix + [
                 "-m", options.model, "--suite", "fae-scaling",
                 "--max-context", "\(options.maxContext)",
                 "--reasoning-effort", options.reasoningEffort,
@@ -306,10 +315,11 @@ extension EvalRunner {
             log("FAIL ladder", "cannot create \(serveLog)")
             return false
         }
+        let (exe, prefix) = releaseProductCommand("Basalt")
         let server = Process()
         server.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        server.arguments = [
-            "-dims", "swift", "run", "-c", "release", "Basalt", "serve",
+        server.arguments = ["-dims", exe] + prefix + [
+            "serve",
             "--model", options.model, "--rest", "--port", "\(options.port)",
             "--reasoning-effort", options.reasoningEffort,
         ]
@@ -467,8 +477,8 @@ func runEvaluation(options: EvalOptions) async throws -> Int32 {
     runner.log("snapshot", "revision=\(inspected.revision) effort=\(options.reasoningEffort)")
 
     let faeOK = runner.runFaeScaling()
-    let passkeyOK = runner.runPasskey()
     let ladderOK = await runner.runLadderAndTelemetry()
+    let passkeyOK = runner.runPasskey()
     let allPassed = faeOK && passkeyOK && ladderOK
     runner.log("summary", "fae=\(faeOK) passkey=\(passkeyOK) ladder=\(ladderOK) passed=\(allPassed)")
     return allPassed ? 0 : 1

@@ -8,7 +8,10 @@ import MLXNN
 
 enum Raon1ParitySupport {
     static let env = ProcessInfo.processInfo.environment
-    static var modelPath: String? { env["BASALT_E2E"] == "1" ? env["BASALT_E2E_RAON1_MODEL_PATH"] : nil }
+    static var modelPath: String? {
+        guard env["BASALT_E2E"] == "1", let raw = env["BASALT_E2E_RAON1_MODEL_PATH"], !raw.isEmpty else { return nil }
+        return raw.hasPrefix("/") ? raw : ModelCache.cacheDir(for: raw).path
+    }
     static var parityDir: String? { env["BASALT_E2E"] == "1" ? env["BASALT_RAON1_PARITY_DIR"] : nil }
     static var parityModelPath: String? {
         if let modelPath { return modelPath }
