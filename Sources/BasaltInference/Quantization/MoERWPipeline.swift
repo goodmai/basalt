@@ -29,24 +29,22 @@ enum MoERWPipeline {
     }
 
     static func collectCandidateTargets(
-        _ root: Module, blocks: Set<Int>, mode: MACaQTargetMode? = nil
+        _ root: Module, blocks: Set<Int>
     ) -> (linears: [MACaQRefiner.LinearEntry], switches: [MACaQRefiner.SwitchEntry]) {
         var (linears, switches) = ([MACaQRefiner.LinearEntry](), [MACaQRefiner.SwitchEntry]())
-        let minOut = mode.map { max(32, $0.groupSize) } ?? 32
         for (path, mod) in root.namedModules() {
             guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !MACaQRefiner.isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
                 let (outF, inF) = (ql.weight.dim(0), (ql.weight.dim(1) * 32) / ql.bits)
-                guard outF >= max(minOut, ql.groupSize), inF >= 32, inF.isMultiple(of: 32) else { continue }
+                guard inF >= 32, inF.isMultiple(of: 32) else { continue }
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
                 linears.append(MACaQRefiner.LinearEntry(path: path, groupKey: gKey, module: ql, outFeatures: outF, inFeatures: inF))
-            } else if type(of: mod) == Linear.self, let lin = mod as? Linear, lin.shape.0 >= minOut, lin.shape.1 >= 32, lin.shape.1.isMultiple(of: 32) {
+            } else if type(of: mod) == Linear.self, let lin = mod as? Linear, lin.shape.1 >= 32, lin.shape.1.isMultiple(of: 32) {
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: lin.shape.1, sharedMoERHT: false)
                 linears.append(MACaQRefiner.LinearEntry(path: path, groupKey: gKey, module: lin, outFeatures: lin.shape.0, inFeatures: lin.shape.1))
             } else if let sw = mod as? SwitchLinear, !(mod is MACaQSwitchLinear) {
                 let p = Dictionary(uniqueKeysWithValues: sw.parameters().flattened())
-                let switchMinOut = (mod as? QuantizedSwitchLinear).map { max(minOut, $0.groupSize) } ?? minOut
-                guard let w = p["weight"], w.ndim == 3, w.dim(1) >= switchMinOut else { continue }
+                guard let w = p["weight"], w.ndim == 3 else { continue }
                 let inF = (mod as? QuantizedSwitchLinear).map { (w.dim(2) * 32) / $0.bits } ?? w.dim(2)
                 guard inF >= 32, inF.isMultiple(of: 32) else { continue }
                 switches.append(MACaQRefiner.SwitchEntry(
@@ -301,7 +299,7 @@ extension MoERWPipeline {
         let ctx = ExecutionContext(
             model: model, root: root, routers: routers, batches: batches, estimator: estimator, config: config)
         let encoded = try applyAllocatedMACaQ(
-            ctx, mode: targetMode, modeForPath: { _, inF in
+            ctx, modeForPath: { _, inF in
                 switch targetMode {
                 case .mxfp4: return .mxfp4
                 case .affine(let b, let g): return .affine(bits: b, groupSize: inF.isMultiple(of: g) ? g : 32)
@@ -319,7 +317,6 @@ extension MoERWPipeline {
 
     private static func applyAllocatedMACaQ(
         _ ctx: ExecutionContext,
-        mode: MACaQTargetMode? = nil,
         modeForPath: (String, Int) -> MACaQTargetMode,
         onStep: ((String) -> Void)?
     ) throws -> (manifest: [String: MACaQLayerSpec], count: Int, flips: Int, meanRatio: Float) {
@@ -329,7 +326,7 @@ extension MoERWPipeline {
         var (quantCount, totalFlips, ratioAccum) = (0, 0, Float(0))
         for (gIdx, group) in blockGroups.enumerated() {
             try Task.checkCancellation()
-            let targets = collectCandidateTargets(ctx.root, blocks: Set(group), mode: mode)
+            let targets = collectCandidateTargets(ctx.root, blocks: Set(group))
             guard !targets.linears.isEmpty || !targets.switches.isEmpty else { continue }
             let captured = try captureMoEGroup(
                 model: ctx.model, root: ctx.root,

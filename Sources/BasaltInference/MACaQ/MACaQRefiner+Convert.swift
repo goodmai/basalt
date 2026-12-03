@@ -68,19 +68,17 @@ extension MACaQRefiner {
             guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
             if let nf4 = mod as? NF4Linear {
                 let (outF, inF) = nf4.shape
-                guard outF >= max(32, nf4.groupSize) else { continue }
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
                 linears.append(LinearEntry(path: path, groupKey: gKey, module: nf4, outFeatures: outF, inFeatures: inF))
             } else if let ql = mod as? QuantizedLinear, type(of: ql) == QuantizedLinear.self, ql.globalScale == nil,
                       ([2, 3, 4].contains(ql.bits) && ql.mode == .affine) || (ql.bits == 4 && ql.mode == .mxfp4) {
                 let (outF, inF) = (ql.weight.dim(0), (ql.weight.dim(1) * 32) / ql.bits)
-                guard outF >= max(32, ql.groupSize) else { continue }
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
                 linears.append(LinearEntry(path: path, groupKey: gKey, module: ql, outFeatures: outF, inFeatures: inF))
             } else if let qsw = mod as? QuantizedSwitchLinear,
                       ([2, 3, 4].contains(qsw.bits) && qsw.mode == .affine) || (qsw.bits == 4 && qsw.mode == .mxfp4) {
                 let p = Dictionary(uniqueKeysWithValues: qsw.parameters().flattened())
-                if let w = p["weight"], w.ndim == 3, w.dim(1) >= max(32, qsw.groupSize) {
+                if let w = p["weight"], w.ndim == 3 {
                     let inF = (w.dim(2) * 32) / qsw.bits
                     switches.append(SwitchEntry(
                         path: path, routerPath: path, module: qsw,
@@ -288,21 +286,20 @@ extension MACaQRefiner {
     ) -> (linears: [LinearEntry], switches: [SwitchEntry]) {
         var (linears, switches) = ([LinearEntry](), [SwitchEntry]())
         let align = max(blockSize, mode.groupSize)
-        let minOut = max(32, mode.groupSize)
         for (path, mod) in root.namedModules() {
             guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
                 let outF = ql.weight.dim(0)
                 let inF = (ql.weight.dim(1) * 32) / ql.bits
-                guard inF.isMultiple(of: align), outF >= minOut else { continue }
+                guard inF.isMultiple(of: align) else { continue }
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
                 linears.append(LinearEntry(path: path, groupKey: gKey, module: ql, outFeatures: outF, inFeatures: inF))
-            } else if type(of: mod) == Linear.self, let lin = mod as? Linear, lin.shape.1.isMultiple(of: align), lin.shape.0 >= minOut {
+            } else if type(of: mod) == Linear.self, let lin = mod as? Linear, lin.shape.1.isMultiple(of: align) {
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: lin.shape.1, sharedMoERHT: false)
                 linears.append(LinearEntry(path: path, groupKey: gKey, module: lin, outFeatures: lin.shape.0, inFeatures: lin.shape.1))
             } else if let sw = mod as? SwitchLinear, !(mod is MACaQSwitchLinear) {
                 let p = Dictionary(uniqueKeysWithValues: sw.parameters().flattened())
-                guard let w = p["weight"], w.ndim == 3, w.dim(1) >= minOut else { continue }
+                guard let w = p["weight"], w.ndim == 3 else { continue }
                 let inF: Int
                 if let qsw = mod as? QuantizedSwitchLinear {
                     inF = (w.dim(2) * 32) / qsw.bits

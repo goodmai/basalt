@@ -326,11 +326,11 @@ package enum MACaQRefiner {
         var candidates: [String] = []
         if let blockIdx = parts.lastIndex(where: { ["mlp", "moe", "feed_forward", "mixer"].contains($0) }) {
             let prefix = parts[0 ... blockIdx].joined(separator: ".")
-            candidates.append(contentsOf: ["\(prefix).gate", "\(prefix).router", "\(prefix).router.proj"])
+            candidates.append(contentsOf: ["\(prefix).gate", "\(prefix).router"])
         }
         if let expIdx = parts.lastIndex(where: { $0 == "experts" }) {
             let parentPrefix = expIdx > 0 ? parts[0 ..< expIdx].joined(separator: ".") + "." : ""
-            candidates.append(contentsOf: ["\(parentPrefix)router.proj", "\(parentPrefix)router", "\(parentPrefix)gate"])
+            candidates.append(contentsOf: ["\(parentPrefix)router", "\(parentPrefix)gate"])
         }
         guard !candidates.isEmpty else { return nil }
         let named = Dictionary(root.namedModules(), uniquingKeysWith: { a, _ in a })

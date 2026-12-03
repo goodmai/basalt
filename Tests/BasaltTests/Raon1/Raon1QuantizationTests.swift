@@ -299,7 +299,7 @@ extension Raon1QuantizationTests {
 }
 
 extension Raon1QuantizationTests {
-    @Test("MoERWPipeline.isRouterPath, MACaQRefiner exclusions/routerWeight, and candidate outF>=max(32,groupSize)")
+    @Test("MoERWPipeline.isRouterPath, MACaQRefiner exclusions/routerWeight, and candidate input-alignment selection")
     func routerExclusionsAndTargetThresholds() {
         #expect(MoERWPipeline.isRouterPath("model.layers.0.moe.gate"))
         #expect(MoERWPipeline.isRouterPath("model.layers.0.mixer.gate"))
@@ -317,21 +317,22 @@ extension Raon1QuantizationTests {
         let host = MockInstallHost()
         #expect(MACaQRefiner.routerWeight(in: host, for: "model.layers.0.moe.experts")?.shape == [4, 64])
         #expect(MACaQRefiner.routerWeight(in: host, for: "model.layers.0.mixer.experts")?.shape == [4, 64])
-        #expect(MACaQRefiner.routerWeight(in: host, for: "model.layers.0.experts")?.shape == [4, 64])
+        #expect(MACaQRefiner.routerWeight(in: host, for: "model.layers.0.experts") == nil)
 
-        let targets = MoERWPipeline.collectCandidateTargets(host, blocks: [0], mode: .affine(bits: 4, groupSize: 64))
+        let targets = MoERWPipeline.collectCandidateTargets(host, blocks: [0])
         let linearPaths = Set(targets.linears.map(\.path))
         let switchPaths = Set(targets.switches.map(\.path))
         #expect(linearPaths.contains("model.layers.0.self_attn.q_proj"))
         #expect(linearPaths.contains("model.layers.0.self_attn.q_b_proj"))
         #expect(linearPaths.contains("model.layers.0.self_attn.kv_b_proj"))
         #expect(linearPaths.contains("model.layers.0.q_ok"))
-        #expect(!linearPaths.contains("model.layers.0.small_lin"))
-        #expect(!linearPaths.contains("model.layers.0.q_small"))
+        #expect(linearPaths.contains("model.layers.0.small_lin"))
+        #expect(linearPaths.contains("model.layers.0.q_small"))
         #expect(!linearPaths.contains("model.layers.0.self_attn.b_proj"))
         #expect(!linearPaths.contains("model.layers.0.self_attn.rda_w_proj"))
         #expect(!linearPaths.contains("model.layers.0.mixer.gate"))
-        #expect(switchPaths == Set(["model.layers.0.moe.experts"]))
+        #expect(!linearPaths.contains("model.layers.0.router.proj"))
+        #expect(switchPaths == Set(["model.layers.0.moe.experts", "model.layers.0.small_switch"]))
     }
 
     @Test("UniversalModelConverter.assessConversionReadiness and PVTuneConfig enforce >=50 GB and MoE limits")

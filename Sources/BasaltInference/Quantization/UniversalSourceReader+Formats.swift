@@ -192,7 +192,7 @@ extension UniversalSourceReader {
         quantization: BaseConfiguration.Quantization,
         dtype: DType? = nil
     ) -> MLXArray {
-        let outDType = dtype ?? (scales.dtype.isFloatingPoint ? scales.dtype : .float16)
+        let outDType = dtype ?? (scales.dtype.isFloatingPoint ? scales.dtype : .float32)
         if let gs = globalScale, weight.ndim >= 2, isPerLeadingSliceGlobalScale(gs, count: weight.dim(0)) {
             let count = weight.dim(0)
             let deq = dequantized(
