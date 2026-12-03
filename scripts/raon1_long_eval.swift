@@ -236,7 +236,7 @@ struct EvalRunner {
     func inspectSnapshot() -> (ok: Bool, revision: String) {
         let res = runProcess(
             executable: "/usr/bin/swift",
-            arguments: ["run", "-c", "release", "basalt", "models", "inspect", options.model, "--json"],
+            arguments: ["run", "-c", "release", "Basalt", "models", "inspect", options.model, "--json"],
             logPath: runDir + "/inspect.json"
         )
         guard res.status == 0,
@@ -309,7 +309,7 @@ extension EvalRunner {
         let server = Process()
         server.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
         server.arguments = [
-            "-dims", "swift", "run", "-c", "release", "basalt", "serve",
+            "-dims", "swift", "run", "-c", "release", "Basalt", "serve",
             "--model", options.model, "--rest", "--port", "\(options.port)",
             "--reasoning-effort", options.reasoningEffort,
         ]
