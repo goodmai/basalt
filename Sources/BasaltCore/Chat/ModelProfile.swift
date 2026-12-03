@@ -341,6 +341,9 @@ public enum ModelProfileRegistry {
         if ["nemotron_h", "nemotron_lightning", "nemotron-lightning"].contains(t) {
             return NemotronProfile(switchesThinkingInConversation: chatTemplate?.contains("/no_think") == true)
         }
+        if chatTemplate?.contains(GigaChatProfile.toolCallMarker) == true {
+            return GigaChatProfile()
+        }
         return GenericProfile()
     }
 
