@@ -1,47 +1,13 @@
 extension Chess {
     public var fen: String {
-        let mirror = whiteToMove ? 0 : 56
-        var rows: [String] = []
-        rows.reserveCapacity(8)
-        for rank in stride(from: 7, through: 0, by: -1) {
-            var line = ""
-            var empty = 0
-            for file in 0 ..< 8 {
-                let piece = board[(rank * 8 + file) ^ mirror]
-                if piece == 0 {
-                    empty += 1
-                    continue
-                }
-                if empty > 0 {
-                    line += String(empty)
-                    empty = 0
-                }
-                line.append(Self.fenCharacter(for: piece, whitePerspective: whiteToMove))
-            }
-            if empty > 0 { line += String(empty) }
-            rows.append(line)
-        }
-        let side = whiteToMove ? "w" : "b"
-        let rights = Self.fenCastling(castling: castling, whitePerspective: whiteToMove)
-        let ep: String
-        if enPassantSquare >= 0 {
-            ep = Self.squareName(Int(enPassantSquare) ^ mirror)
-        } else {
-            ep = "-"
-        }
-        return "\(rows.joined(separator: "/")) \(side) \(rights) \(ep) \(halfmoveClock) 1"
+        formatFEN(shredder: isChess960)
     }
 
     public func uci(forAction action: Int) -> String? {
         let moves = legalMoves()
         let mirror = whiteToMove ? 0 : 56
         for index in 0 ..< moves.count where moves[index].action == action {
-            let move = moves[index]
-            var result = Self.squareName(Int(move.from) ^ mirror) + Self.squareName(Int(move.to) ^ mirror)
-            if move.promotion > 0 {
-                result.append(Self.fenCharacter(for: move.promotion, whitePerspective: false))
-            }
-            return result
+            return uciString(for: moves[index], mirror: mirror)
         }
         return nil
     }
@@ -53,11 +19,21 @@ extension Chess {
         result.reserveCapacity(moves.count)
         for index in 0 ..< moves.count {
             let move = moves[index]
-            var uci = Self.squareName(Int(move.from) ^ mirror) + Self.squareName(Int(move.to) ^ mirror)
-            if move.promotion > 0 {
-                uci.append(Self.fenCharacter(for: move.promotion, whitePerspective: false))
-            }
-            result.append((move.action, uci))
+            result.append((move.action, uciString(for: move, mirror: mirror)))
+        }
+        return result
+    }
+
+    private func uciString(for move: ChessMove, mirror: Int) -> String {
+        let targetSquare: Int
+        if !isChess960 && (move.kind == .castleKingSide || move.kind == .castleQueenSide) {
+            targetSquare = move.kind == .castleKingSide ? 6 : 2
+        } else {
+            targetSquare = Int(move.to)
+        }
+        var result = Self.squareName(Int(move.from) ^ mirror) + Self.squareName(targetSquare ^ mirror)
+        if move.promotion > 0 {
+            result.append(Self.fenCharacter(for: move.promotion, whitePerspective: false))
         }
         return result
     }
@@ -73,7 +49,7 @@ extension Chess {
         return (kind, isWhite)
     }
 
-    private static func fenCharacter(for rawPiece: UInt8, whitePerspective: Bool) -> Character {
+    static func fenCharacter(for rawPiece: UInt8, whitePerspective: Bool) -> Character {
         let isOwn = rawPiece <= ChessPiece.king
         let kind = isOwn ? rawPiece : rawPiece - ChessPiece.opponent
         let isUpper = whitePerspective ? isOwn : !isOwn
@@ -89,26 +65,15 @@ extension Chess {
         return isUpper ? Character(base.uppercased()) : base
     }
 
-    private static func fenCastling(castling: UInt8, whitePerspective: Bool) -> String {
-        let whiteBits = whitePerspective ? (castling & 3) : ((castling >> 2) & 3)
-        let blackBits = whitePerspective ? ((castling >> 2) & 3) : (castling & 3)
-        var text = ""
-        if whiteBits & 1 != 0 { text.append("K") }
-        if whiteBits & 2 != 0 { text.append("Q") }
-        if blackBits & 1 != 0 { text.append("k") }
-        if blackBits & 2 != 0 { text.append("q") }
-        return text.isEmpty ? "-" : text
-    }
-
     public static func squareName(_ square: Int) -> String {
-        let file = Character(UnicodeScalar(97 + (square % 8))!)
-        let rank = Character(UnicodeScalar(49 + (square / 8))!)
+        let file = Character(UnicodeScalar(UInt8(97 + (square % 8))))
+        let rank = Character(UnicodeScalar(UInt8(49 + (square / 8))))
         return "\(file)\(rank)"
     }
 
-    public static func verifyMateLine(fen: String, solutionUCI: [String]) -> Int? {
+    public static func verifyMateLine(fen: String, solutionUCI: [String], isChess960: Bool? = nil) -> Int? {
         guard !solutionUCI.isEmpty, solutionUCI.count % 2 == 1 else { return nil }
-        guard var position = try? Chess(fen: fen) else { return nil }
+        guard var position = try? Chess(fen: fen, isChess960: isChess960) else { return nil }
         var lastOutcome = EnvOutcome.ongoing
         for uci in solutionUCI {
             guard let action = try? position.action(uci: Substring(uci)),
@@ -129,6 +94,11 @@ public struct VerifiedChessPuzzle: Sendable, Codable, Equatable {
     public let fen: String
     public let solutionUCI: [String]
     public let solutionNotation: String
+    public let fischerRandomIndex: Int?
+
+    public var isChess960: Bool {
+        game == "chess960" || fischerRandomIndex != nil
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, game, fen, rating
@@ -136,16 +106,44 @@ public struct VerifiedChessPuzzle: Sendable, Codable, Equatable {
         case mateIn = "mate_in"
         case solutionUCI = "solution_uci"
         case solutionNotation = "solution_notation"
+        case fischerRandomIndex = "fischer_random_index"
     }
 
-    public init(id: String, mateIn: Int, rating: Int, fen: String, solutionUCI: [String]) {
+    public init(
+        id: String,
+        mateIn: Int,
+        rating: Int,
+        fen: String,
+        solutionUCI: [String],
+        game: String = "chess"
+    ) {
         self.id = id
-        self.game = "chess"
+        self.game = game
         self.sideToMove = "white"
         self.mateIn = mateIn
         self.rating = rating
         self.fen = fen
         self.solutionUCI = solutionUCI
         self.solutionNotation = solutionUCI.joined(separator: " ")
+        self.fischerRandomIndex = nil
+    }
+
+    public init(
+        id: String,
+        mateIn: Int,
+        rating: Int,
+        fen: String,
+        solutionUCI: [String],
+        fischerRandomIndex: Int
+    ) {
+        self.id = id
+        self.game = "chess960"
+        self.sideToMove = "white"
+        self.mateIn = mateIn
+        self.rating = rating
+        self.fen = fen
+        self.solutionUCI = solutionUCI
+        self.solutionNotation = solutionUCI.joined(separator: " ")
+        self.fischerRandomIndex = fischerRandomIndex
     }
 }

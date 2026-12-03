@@ -161,7 +161,7 @@ let package = Package(
         ),
         .target(
             name: "BasaltArena",
-            dependencies: ["BasaltCore", "BasaltAppCore", "BasaltEnvs"],
+            dependencies: ["BasaltCore", "BasaltAppCore", "BasaltEnvs", "BasaltSolver"],
             path: "Sources/BasaltArena",
             swiftSettings: swiftSettings
         ),

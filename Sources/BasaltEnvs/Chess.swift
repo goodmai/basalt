@@ -119,8 +119,17 @@ public struct Chess: TaskEnvironment {
     public internal(set) var halfmoveClock: UInt8
     public internal(set) var whiteToMove: Bool
     public internal(set) var outcome: EnvOutcome = .ongoing
+    public internal(set) var isChess960: Bool
+    public internal(set) var castlingFiles: InlineArray<4, UInt8>
     var history: InlineArray<101, UInt64>
     var historyCount = 0
+
+    struct InitOptions {
+        var whiteToMove: Bool = true
+        var ready: Bool = true
+        var isChess960: Bool = false
+        var castlingFiles: InlineArray<4, UInt8> = [7, 0, 7, 0]
+    }
 
     public init() {
         let backRank: [UInt8] = [4, 2, 3, 5, 6, 3, 2, 4]
@@ -131,20 +140,27 @@ public struct Chess: TaskEnvironment {
             squares[48 + file] = ChessPiece.pawn + ChessPiece.opponent
             squares[56 + file] = backRank[file] + ChessPiece.opponent
         }
-        self.init(board: squares, castling: 15, enPassantSquare: -1, halfmoveClock: 0, whiteToMove: true)
+        self.init(
+            board: squares, castling: 15, enPassantSquare: -1,
+            halfmoveClock: 0, options: InitOptions())
     }
 
     init(
-        board: InlineArray<64, UInt8>, castling: UInt8, enPassantSquare: Int8, halfmoveClock: UInt8,
-        whiteToMove: Bool, ready: Bool = true
+        board: InlineArray<64, UInt8>,
+        castling: UInt8,
+        enPassantSquare: Int8,
+        halfmoveClock: UInt8,
+        options: InitOptions = InitOptions()
     ) {
         self.board = board
         self.castling = castling
+        self.castlingFiles = options.castlingFiles
         self.enPassantSquare = enPassantSquare
         self.halfmoveClock = halfmoveClock
-        self.whiteToMove = whiteToMove
+        self.whiteToMove = options.whiteToMove
+        self.isChess960 = options.isChess960
         history = InlineArray(repeating: 0)
-        if ready {
+        if options.ready {
             recordPosition()
             outcome = evaluateOutcome()
         }

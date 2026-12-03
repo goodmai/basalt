@@ -14,7 +14,7 @@ extension ProtocolTree {
         var fallback: [(action: Int, state: Environment, res: StepResult, hash: UInt64)] = []
 
         for action in rawActions {
-            if parent == 0, !Environment.spec.isTwoPlayer, let prev = lastRootAction, !RubikCube.isCanonical(action, after: prev) {
+            if parent == 0, !Environment.spec.isTwoPlayer, let prev = lastRootAction, !Environment.isCanonicalRootAction(action, after: prev) {
                 continue
             }
             var childState = nodes[parent].state

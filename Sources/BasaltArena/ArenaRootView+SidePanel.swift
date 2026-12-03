@@ -65,18 +65,32 @@ extension ArenaRootView {
                 Text("Score: \(store.puzzlesSolved)/\(store.puzzlesAttempted)")
                     .font(.caption.monospacedDigit().bold())
             }
-            if store.game == .chess, let puzzle = store.currentChessPuzzle() {
-                Text("White to move • Mate in \(puzzle.mateIn) • #\(store.currentPuzzleIndex + 1)/\(store.chessPuzzles.count)")
-                    .font(.subheadline.bold())
-                Text(puzzle.fen)
-                    .font(.system(.caption2, design: .monospaced))
-                    .textSelection(.enabled)
-            } else if store.game == .checkers, let puzzle = store.currentCheckersPuzzle() {
-                Text("Side \(puzzle.sideToMove) • Win in \(puzzle.winInPlies) hops • #\(store.currentPuzzleIndex + 1)/\(store.checkersPuzzles.count)")
-                    .font(.subheadline.bold())
-                Text(puzzle.pdn)
-                    .font(.system(.caption2, design: .monospaced))
-                    .textSelection(.enabled)
+            switch store.game {
+            case .chess, .chess960:
+                if let puzzle = store.currentChessPuzzle() {
+                    let count = store.game == .chess960 ? store.chess960Puzzles.count : store.chessPuzzles.count
+                    Text("White to move • Mate in \(puzzle.mateIn) • #\(store.currentPuzzleIndex + 1)/\(count)")
+                        .font(.subheadline.bold())
+                    Text(puzzle.fen)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            case .checkers:
+                if let puzzle = store.currentCheckersPuzzle() {
+                    Text("Side \(puzzle.sideToMove) • Win in \(puzzle.winInPlies) hops • #\(store.currentPuzzleIndex + 1)/\(store.checkersPuzzles.count)")
+                        .font(.subheadline.bold())
+                    Text(puzzle.pdn)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            case .draughts100:
+                if let puzzle = store.currentDraughts100Puzzle() {
+                    Text("Side \(puzzle.sideToMove) • Win in \(puzzle.winInPlies) hops • #\(store.currentPuzzleIndex + 1)/\(store.draughts100Puzzles.count)")
+                        .font(.subheadline.bold())
+                    Text(puzzle.pdn)
+                        .font(.system(.caption2, design: .monospaced))
+                        .textSelection(.enabled)
+                }
             }
         }
         .padding(10)
@@ -85,13 +99,32 @@ extension ArenaRootView {
     }
 
     private var positionNotationCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(store.game == .chess ? "FEN" : "PDN")
+        let notationTitle: String
+        let notationBody: String
+        switch store.game {
+        case .chess, .chess960:
+            notationTitle = "FEN"
+            notationBody = store.chess.fen
+        case .checkers:
+            notationTitle = "PDN"
+            notationBody = store.checkers.pdn
+        case .draughts100:
+            notationTitle = "PDN"
+            notationBody = store.draughts100.pdn
+        }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(notationTitle)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            Text(store.game == .chess ? store.chess.fen : store.checkers.pdn)
+            Text(notationBody)
                 .font(.system(.caption2, design: .monospaced))
                 .textSelection(.enabled)
+            if store.game == .chess960 {
+                Text("XFEN: \(store.chess.xfen)")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)

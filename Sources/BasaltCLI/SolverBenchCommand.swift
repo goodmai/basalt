@@ -10,7 +10,7 @@ extension SolverCommand {
     struct Bench: AsyncParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Run TS-02 / TS-03 acceptance benchmarks on an environment")
 
-        @Option(name: .long, help: "Environment: rubik | checkers | chess.")
+        @Option(name: .long, help: "Environment: rubik | checkers | chess | chess960.")
         var env: String = "rubik"
 
         @Option(name: .long, help: "Latent dimension.")
@@ -128,7 +128,8 @@ extension SolverCommand {
             let rubik = EnvBatch.measureTransitionsPerSecond(initial: RubikCube(), batchSize: 1024, rounds: 300)
             let checkers = EnvBatch.measureTransitionsPerSecond(initial: Checkers(), batchSize: 1024, rounds: 300)
             let chess = EnvBatch.measureTransitionsPerSecond(initial: Chess(), batchSize: 1024, rounds: 100)
-            for (name, res) in [("rubik", rubik), ("checkers", checkers), ("chess", chess)] {
+            let chess960 = EnvBatch.measureTransitionsPerSecond(initial: (try? Chess(fischerRandomIndex: 0)) ?? Chess(), batchSize: 1024, rounds: 100)
+            for (name, res) in [("rubik", rubik), ("checkers", checkers), ("chess", chess), ("chess960", chess960)] {
                 print(String(
                     format: "ENV_SPEED env=%@ batch=1024 transitions=%d elapsed=%.3fs transitionsPerSec=%.0f",
                     name, res.transitions, res.elapsedSeconds, res.transitionsPerSecond))

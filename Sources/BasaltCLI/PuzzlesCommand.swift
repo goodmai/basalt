@@ -16,6 +16,9 @@ struct PuzzlesCommand: AsyncParsableCommand {
         var lichessCSV: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles/raw/lichess_mate2to5_w.csv").path
 
+        @Option(name: .long, help: "Optional Chess960 Lichess CSV file.")
+        var chess960CSV: String?
+
         @Option(name: .long, help: "Output directory for JSONL corpora.")
         var outputDir: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles").path
@@ -23,10 +26,36 @@ struct PuzzlesCommand: AsyncParsableCommand {
         @Option(name: .long, help: "Total unique Checkers puzzles to generate (train 100K + eval 1K).")
         var checkersTotal: Int = 101_000
 
+        @Option(name: .long, help: "Total unique Draughts100 puzzles to generate (train 100K + eval 1K).")
+        var draughts100Total: Int = 101_000
+
+        @Option(name: .long, help: "Game corpus: all | chess | checkers | draughts100.")
+        var game: String = "all"
+
         mutating func run() async throws {
             let outURL = URL(fileURLWithPath: outputDir)
-            try await runChess(outURL: outURL)
-            try await runCheckers(outURL: outURL)
+            switch game.lowercased() {
+            case "all":
+                try await runChess(outURL: outURL)
+                if let chess960CSV, !chess960CSV.isEmpty {
+                    try runChess960(csvPath: chess960CSV, outURL: outURL)
+                }
+                try await runCheckers(outURL: outURL)
+                try await runDraughts100(outURL: outURL)
+            case "chess":
+                try await runChess(outURL: outURL)
+            case "chess960":
+                guard let chess960CSV, !chess960CSV.isEmpty else {
+                    throw ValidationError("--chess960-csv is required for --game chess960")
+                }
+                try runChess960(csvPath: chess960CSV, outURL: outURL)
+            case "checkers":
+                try await runCheckers(outURL: outURL)
+            case "draughts100":
+                try await runDraughts100(outURL: outURL)
+            default:
+                throw ValidationError("Unknown --game '\(game)'; expected all | chess | chess960 | checkers | draughts100")
+            }
         }
 
         private func runChess(outURL: URL) async throws {
@@ -34,13 +63,23 @@ struct PuzzlesCommand: AsyncParsableCommand {
             let data = try String(contentsOf: csvURL, encoding: .utf8)
             let lines = data.split(whereSeparator: \.isNewline).map(String.init)
             let split = PuzzleCorpusBuilder.buildChessSplit(csvLines: lines)
-            let chessDir = outURL.appending(path: "chess")
-            try FileManager.default.createDirectory(at: chessDir, withIntermediateDirectories: true)
-            try writeJSONL(split.train1k, to: chessDir.appending(path: "chess_mate2to5_1k.jsonl"))
-            try writeJSONL(split.train10k, to: chessDir.appending(path: "chess_mate2to5_10k.jsonl"))
-            try writeJSONL(split.train100k, to: chessDir.appending(path: "chess_mate2to5_100k.jsonl"))
-            try writeJSONL(split.eval1k, to: chessDir.appending(path: "chess_mate2to5_eval_1k.jsonl"))
-            print("Chess corpora written: 1k=\(split.train1k.count) 10k=\(split.train10k.count) 100k=\(split.train100k.count) eval=\(split.eval1k.count)")
+            try writeChessCorpus(split, to: outURL.appending(path: "chess"), prefix: "chess_mate2to5", label: "Chess")
+        }
+
+        private func runChess960(csvPath: String, outURL: URL) throws {
+            let data = try String(contentsOf: URL(fileURLWithPath: csvPath), encoding: .utf8)
+            let lines = data.split(whereSeparator: \.isNewline).map(String.init)
+            let split = PuzzleCorpusBuilder.buildChess960Split(csvLines: lines)
+            try writeChessCorpus(split, to: outURL.appending(path: "chess960"), prefix: "chess960_mate2to5", label: "Chess960")
+        }
+
+        private func writeChessCorpus(_ split: CorpusSplit<VerifiedChessPuzzle>, to dir: URL, prefix: String, label: String) throws {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try writeJSONL(split.train1k, to: dir.appending(path: "\(prefix)_1k.jsonl"))
+            try writeJSONL(split.train10k, to: dir.appending(path: "\(prefix)_10k.jsonl"))
+            try writeJSONL(split.train100k, to: dir.appending(path: "\(prefix)_100k.jsonl"))
+            try writeJSONL(split.eval1k, to: dir.appending(path: "\(prefix)_eval_1k.jsonl"))
+            print("\(label) corpora written: 1k=\(split.train1k.count) 10k=\(split.train10k.count) 100k=\(split.train100k.count) eval=\(split.eval1k.count)")
         }
 
         private func runCheckers(outURL: URL) async throws {
@@ -99,7 +138,7 @@ struct PuzzlesCommand: AsyncParsableCommand {
             print("Checkers corpora written: 1k=\(train1k.count) 10k=\(train10k.count) 100k=\(train100k.count) eval=\(eval1k.count)")
         }
 
-        private func writeJSONL<T: Encodable>(_ items: [T], to url: URL) throws {
+        func writeJSONL<T: Encodable>(_ items: [T], to url: URL) throws {
             let encoder = JSONEncoder()
             var output = Data()
             output.reserveCapacity(items.count * 180)
@@ -112,69 +151,37 @@ struct PuzzlesCommand: AsyncParsableCommand {
     }
 
     struct Verify: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Verify all Chess and Checkers JSONL corpora and disjointness")
+        static let configuration = CommandConfiguration(abstract: "Verify all Chess, Checkers, and Draughts100 JSONL corpora and disjointness")
 
-        @Option(name: .long, help: "Directory containing chess/ and checkers/ JSONL files.")
+        @Option(name: .long, help: "Directory containing chess/, checkers/, and draughts100/ JSONL files.")
         var dir: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles").path
 
+        @Option(name: .long, help: "Game corpus: all | chess | checkers | draughts100.")
+        var game: String = "all"
+
         mutating func run() throws {
             let base = URL(fileURLWithPath: dir)
-            let chessFiles = [
-                ("1k", "chess/chess_mate2to5_1k.jsonl", 1000),
-                ("10k", "chess/chess_mate2to5_10k.jsonl", 10_000),
-                ("100k", "chess/chess_mate2to5_100k.jsonl", 100_000),
-                ("eval", "chess/chess_mate2to5_eval_1k.jsonl", 1000),
-            ]
-            var chessTrainFENs: Set<String> = []
-            for (tag, rel, expected) in chessFiles {
-                let items = try decode(VerifiedChessPuzzle.self, at: base.appending(path: rel))
-                guard items.count == expected else {
-                    throw ValidationError("\(rel): expected \(expected) rows, got \(items.count)")
+            switch game.lowercased() {
+            case "all":
+                try verifyChessFiles(base: base, prefix: "chess/chess_mate2to5", default960: false)
+                if FileManager.default.fileExists(atPath: base.appending(path: "chess960/chess960_mate2to5_1k.jsonl").path) {
+                    try verifyChessFiles(base: base, prefix: "chess960/chess960_mate2to5", default960: true)
                 }
-                for item in items {
-                    guard item.sideToMove == "white", (2 ... 5).contains(item.mateIn),
-                          Chess.verifyMateLine(fen: item.fen, solutionUCI: item.solutionUCI) == item.mateIn else {
-                        throw ValidationError("Invalid chess puzzle \(item.id) in \(rel)")
-                    }
-                    if tag == "eval" && chessTrainFENs.contains(item.fen) {
-                        throw ValidationError("Overlap detected between eval and train FEN: \(item.fen)")
-                    }
-                    if tag != "eval" { chessTrainFENs.insert(item.fen) }
+                try verifyCheckersFiles(base: base)
+                if FileManager.default.fileExists(atPath: base.appending(path: "draughts100").path) {
+                    try verifyDraughts100(base: base)
                 }
-                print("Verified \(rel): \(items.count) valid White mate-in-2..5 puzzles")
-            }
-
-            let checkersFiles = [
-                ("1k", "checkers/checkers_win_1k.jsonl", 1000),
-                ("10k", "checkers/checkers_win_10k.jsonl", 10_000),
-                ("100k", "checkers/checkers_win_100k.jsonl", 100_000),
-                ("eval", "checkers/checkers_win_eval_1k.jsonl", 1000),
-            ]
-            var checkersTrainPDNs: Set<String> = []
-            for (tag, rel, expected) in checkersFiles {
-                let items = try decode(VerifiedCheckersPuzzle.self, at: base.appending(path: rel))
-                guard items.count == expected else {
-                    throw ValidationError("\(rel): expected \(expected) rows, got \(items.count)")
-                }
-                for item in items {
-                    guard VerifiedCheckersPuzzle.verify(pdn: item.pdn, solutionPDN: item.solutionPDN) else {
-                        throw ValidationError("Invalid checkers puzzle \(item.id) in \(rel)")
-                    }
-                    if tag == "eval" && checkersTrainPDNs.contains(item.pdn) {
-                        throw ValidationError("Overlap detected between checkers eval and train PDN: \(item.pdn)")
-                    }
-                    if tag != "eval" { checkersTrainPDNs.insert(item.pdn) }
-                }
-                print("Verified \(rel): \(items.count) valid forced-win Checkers puzzles")
-            }
-        }
-
-        private func decode<T: Decodable>(_ type: T.Type, at url: URL) throws -> [T] {
-            let content = try String(contentsOf: url, encoding: .utf8)
-            let decoder = JSONDecoder()
-            return try content.split(whereSeparator: \.isNewline).map {
-                try decoder.decode(T.self, from: Data($0.utf8))
+            case "chess":
+                try verifyChessFiles(base: base, prefix: "chess/chess_mate2to5", default960: false)
+            case "chess960":
+                try verifyChessFiles(base: base, prefix: "chess960/chess960_mate2to5", default960: true)
+            case "checkers":
+                try verifyCheckersFiles(base: base)
+            case "draughts100":
+                try verifyDraughts100(base: base)
+            default:
+                throw ValidationError("Unknown --game '\(game)'; expected all | chess | chess960 | checkers | draughts100")
             }
         }
     }

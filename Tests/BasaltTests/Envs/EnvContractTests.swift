@@ -42,9 +42,20 @@ struct EnvContractTests {
         #expect(RubikCube.spec.actionCount == 18)
         #expect(RubikCube.spec.maskWords == 1)
         #expect(!RubikCube.spec.isTwoPlayer)
+        #expect(RubikCube2x2.spec.actionCount == 9)
+        #expect(RubikCube2x2.spec.observationLength == 24)
+        #expect(RubikCube4x4.spec.actionCount == 36)
+        #expect(RubikCube4x4.spec.observationLength == 96)
+        #expect(RubikCube5x5.spec.actionCount == 36)
+        #expect(RubikCube5x5.spec.observationLength == 150)
         #expect(Checkers.spec.actionCount == 128)
         #expect(Checkers.spec.maskWords == 2)
         #expect(Checkers.spec.isTwoPlayer)
+        #expect(Draughts100.spec.actionCount == 570)
+        #expect(Draughts100.spec.maskWords == 9)
+        #expect(Draughts100.spec.observationLength == 53)
+        #expect(Draughts100.spec.vocabSize == 67)
+        #expect(Draughts100.spec.isTwoPlayer)
         #expect(Chess.spec.actionCount == 4672)
         #expect(Chess.spec.maskWords == ActionMask.wordCount)
         #expect(Chess.spec.observationLength == 71)
@@ -59,8 +70,12 @@ struct EnvContractTests {
     func goalsAreTokenSequences() {
         for solverToMove in [true, false] {
             let goals = [
+                (RubikCube2x2().goalTokens(solverToMove: solverToMove), RubikCube2x2.spec),
                 (RubikCube().goalTokens(solverToMove: solverToMove), RubikCube.spec),
+                (RubikCube4x4().goalTokens(solverToMove: solverToMove), RubikCube4x4.spec),
+                (RubikCube5x5().goalTokens(solverToMove: solverToMove), RubikCube5x5.spec),
                 (Checkers().goalTokens(solverToMove: solverToMove), Checkers.spec),
+                (Draughts100().goalTokens(solverToMove: solverToMove), Draughts100.spec),
                 (Chess().goalTokens(solverToMove: solverToMove), Chess.spec),
             ]
             for (tokens, spec) in goals {
@@ -75,11 +90,19 @@ struct EnvContractTests {
     @Test("A random playout only ever takes masked-in actions and reports the outcome the state holds", arguments: [1, 2, 3] as [UInt64])
     func playoutsStayLegal(seed: UInt64) throws {
         var cubeRng = EnvRNG(seed: seed)
+        let scrambled2 = RubikCube2x2.scramble(depth: 8, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled2, seed: seed, limit: 30).actions.count == 30)
         let scrambled = RubikCube.scramble(depth: 10, using: &cubeRng).cube
         #expect(try Self.playout(scrambled, seed: seed, limit: 60).actions.count == 60)
+        let scrambled4 = RubikCube4x4.scramble(depth: 10, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled4, seed: seed, limit: 40).actions.count == 40)
+        let scrambled5 = RubikCube5x5.scramble(depth: 10, using: &cubeRng).cube
+        #expect(try Self.playout(scrambled5, seed: seed, limit: 40).actions.count == 40)
         let checkers = try Self.playout(Checkers(), seed: seed, limit: 600)
         #expect(checkers.outcome != .ongoing)
         #expect(checkers.turnChanges < checkers.actions.count)
+        let draughts = try Self.playout(Draughts100(), seed: seed, limit: 1200)
+        #expect(draughts.outcome != .ongoing)
         let chess = try Self.playout(Chess(), seed: seed, limit: 1200)
         #expect(chess.outcome != .ongoing)
         #expect(chess.turnChanges == chess.actions.count)
@@ -89,22 +112,30 @@ struct EnvContractTests {
     func seedsAreDeterministic(seed: UInt64) throws {
         #expect(try Self.playout(Chess(), seed: seed, limit: 80) == Self.playout(Chess(), seed: seed, limit: 80))
         #expect(try Self.playout(Checkers(), seed: seed, limit: 80) == Self.playout(Checkers(), seed: seed, limit: 80))
+        #expect(try Self.playout(Draughts100(), seed: seed, limit: 80) == Self.playout(Draughts100(), seed: seed, limit: 80))
         #expect(try Self.playout(Chess(), seed: seed, limit: 80) != Self.playout(Chess(), seed: seed + 1, limit: 80))
     }
 
     @Test("Stepping an action outside the mask is refused in every environment")
     func maskedActionsAreRefused() throws {
         var rng = EnvRNG(seed: 5)
+        #expect(Self.rejectsEveryMaskedAction(RubikCube2x2()))
         #expect(Self.rejectsEveryMaskedAction(RubikCube()))
         #expect(Self.rejectsEveryMaskedAction(RubikCube.scramble(depth: 3, using: &rng).cube))
+        #expect(Self.rejectsEveryMaskedAction(RubikCube4x4()))
+        #expect(Self.rejectsEveryMaskedAction(RubikCube5x5()))
         var checkers = Checkers()
+        var draughts = Draughts100()
         var chess = Chess()
         for _ in 0 ..< 12 {
             #expect(Self.rejectsEveryMaskedAction(checkers))
+            #expect(Self.rejectsEveryMaskedAction(draughts))
             #expect(Self.rejectsEveryMaskedAction(chess))
             _ = try checkers.step(try #require(checkers.legalMask.randomAction(using: &rng)))
+            _ = try draughts.step(try #require(draughts.legalMask.randomAction(using: &rng)))
             _ = try chess.step(try #require(chess.legalMask.randomAction(using: &rng)))
         }
+        #expect(throws: EnvError.illegalAction(570)) { try draughts.step(570) }
         #expect(throws: EnvError.illegalAction(4672)) { try chess.step(4672) }
     }
 
@@ -116,6 +147,9 @@ struct EnvContractTests {
         var lostCheckers = Checkers(ownMen: 1, ownKings: 0, opponentMen: 0x210, opponentKings: 0)
         #expect(lostCheckers.legalMask.isEmpty)
         #expect(throws: EnvError.episodeOver) { try lostCheckers.step(0) }
+        var lostDraughts = try Draughts100(pdn: "B:W11,17:B6")
+        #expect(lostDraughts.legalMask.isEmpty)
+        #expect(throws: EnvError.episodeOver) { try lostDraughts.step(0) }
         var mated = try Chess(fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
         let result = try mated.step(mated.action(uci: "f7g7"))
         #expect(result.outcome == .sideToMoveLost)
@@ -158,10 +192,13 @@ struct EnvContractTests {
         batch.replace(at: 1, with: Checkers())
         #expect(batch.environments[1].observation == Checkers().observation)
     }
+}
 
+extension EnvContractTests {
     @Test("Board tokens and each kind of meta token use separate id ranges, so one embedding table can serve them all")
     func tokenRangesDoNotOverlap() throws {
         var checkers = Checkers()
+        var draughts100 = Draughts100()
         var chess = Chess()
         var rng = EnvRNG(seed: 21)
         for _ in 0 ..< 60 {
@@ -170,6 +207,11 @@ struct EnvContractTests {
             #expect((5 ... 37).contains(draughts[32]))
             #expect((38 ... 46).contains(draughts[33]))
             #expect((47 ... 49).contains(draughts[34]))
+            let d100 = draughts100.observation
+            #expect(d100[0 ..< 50].allSatisfy { $0 <= 6 })
+            #expect((7 ... 57).contains(d100[50]))
+            #expect((58 ... 63).contains(d100[51]))
+            #expect((64 ... 66).contains(d100[52]))
             let board = chess.observation
             #expect(board[0 ..< 64].allSatisfy { $0 <= 12 })
             #expect(board[64 ..< 68].allSatisfy { $0 == 13 || $0 == 14 })
@@ -180,6 +222,9 @@ struct EnvContractTests {
                 let second = chess.legalMask.randomAction(using: &rng)
             else { break }
             _ = try checkers.step(first)
+            if let third = draughts100.legalMask.randomAction(using: &rng) {
+                _ = try draughts100.step(third)
+            }
             _ = try chess.step(second)
         }
     }

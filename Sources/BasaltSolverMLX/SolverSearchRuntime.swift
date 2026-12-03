@@ -8,12 +8,23 @@ public struct SearchStepOptions: Sendable, Equatable {
     public var useEncoderInsteadOfPredictor: Bool = false
     public var temperature: Float = 0
     public var vPrune: Float = -0.9
+    public var moveDeadline: ContinuousClock.Instant? = nil
+    public var evalDiagnostics: Bool = false
 
-    public init(sampleDepth: Bool = false, useEncoderInsteadOfPredictor: Bool = false, temperature: Float = 0, vPrune: Float = -0.9) {
+    public init(
+        sampleDepth: Bool = false,
+        useEncoderInsteadOfPredictor: Bool = false,
+        temperature: Float = 0,
+        vPrune: Float = -0.9,
+        moveDeadline: ContinuousClock.Instant? = nil,
+        evalDiagnostics: Bool = false
+    ) {
         self.sampleDepth = sampleDepth
         self.useEncoderInsteadOfPredictor = useEncoderInsteadOfPredictor
         self.temperature = temperature
         self.vPrune = vPrune
+        self.moveDeadline = moveDeadline
+        self.evalDiagnostics = evalDiagnostics
     }
 }
 
@@ -34,6 +45,10 @@ public struct SearchStepSummary: Sendable {
     public let envSteps: Int
     public let envCopies: Int
     public let visitCounts: [Int: Int]
+    public let timedOut: Bool
+    public let priors: [Int: Float]
+    public let tacticalExpertShare: Float
+    public let latentNorm: Float
 }
 
 public actor SolverLatentActor {
@@ -55,8 +70,18 @@ public actor SolverLatentActor {
         self.bankO = bankO
     }
 
-    public init(modelConfig: SolverModelConfig, ksClusters: Int = 64, koClusters: Int = 32, seed: UInt64 = 1) {
-        let p1 = SolverDualLatentModel(config: modelConfig, condLayers: 2, goalLayers: 1, seed: seed)
+    public init(checkpointDirectory directory: URL) throws {
+        let raw = try SolverCheckpointLoader.loadRaw(from: directory)
+        self.model = raw.model
+        self.bankS = raw.bankS
+        self.bankO = raw.bankO
+    }
+
+    public init(
+        modelConfig: SolverModelConfig, ksClusters: Int = 64, koClusters: Int = 32,
+        condLayers: Int = 2, goalLayers: Int = 1, seed: UInt64 = 1
+    ) {
+        let p1 = SolverDualLatentModel(config: modelConfig, condLayers: condLayers, goalLayers: goalLayers, seed: seed)
         let bS = OnlineSphericalEMeansBank(config: SphericalEMeansConfig(clusters: ksClusters, dimensions: modelConfig.latentDimensions, totalSteps: 100))
         let bO = OnlineSphericalEMeansBank(config: SphericalEMeansConfig(clusters: koClusters, dimensions: modelConfig.operatorDimensions, totalSteps: 100))
         bS.update(MLXRandom.normal([128, modelConfig.latentDimensions], dtype: .float32, key: MLXRandom.key(seed)))
@@ -95,7 +120,7 @@ public actor SolverLatentActor {
         guard budget.canRunRoot else { throw SolverDecodeError.emptyLegalMask }
 
         let rootCtx = EvalContext(model: model, bankS: bankS, bankO: bankO, zSub: zSub, globalRaw: globalRaw)
-        let rootEval = try evaluateRootNode(state: state, motivation: motivation, ctx: rootCtx)
+        let rootEval = try evaluateRootNode(state: state, motivation: motivation, ctx: rootCtx, evalDiagnostics: options.evalDiagnostics)
         let obsHash = ProtocolNode<Environment>.hashObservation(state.observation)
         var localRNG = EnvRNG(seed: epoch ^ obsHash ^ (UInt64(budget.ledger.steps) &* 0x9E37_79B9_7F4A_7C15))
         let depthDist = DepthRegulator.evaluate(
@@ -105,18 +130,29 @@ public actor SolverLatentActor {
                 signals: DepthSignals(focus: motivation.focus, curiosity: motivation.curiosity, normalizedEntropy: rootEval.normEntropy),
                 budget: budget),
             sample: options.sampleDepth, rng: &localRNG)
-        _ = budget.consume(depthIndex: depthDist.selectedBin)
-        let sims = depthDist.selectedBin == 0 ? 0 : depthDist.selectedDepth
-        let flopsSpent = budget.flopsBase + budget.additionalCost(forDepthIndex: depthDist.selectedBin)
-        guard sims > 0 else {
+        var chosenBin = depthDist.selectedBin
+        var chosenDepth = depthDist.selectedDepth
+        if !budget.consume(depthIndex: chosenBin) {
+            guard chosenBin != 0, budget.consume(depthIndex: 0) else {
+                throw SolverDecodeError.emptyLegalMask
+            }
+            chosenBin = 0
+            chosenDepth = DepthRegulator.depthValues[0]
+        }
+        let sims = chosenBin == 0 ? 0 : chosenDepth
+        let flopsSpent = budget.stepCost(forDepthIndex: chosenBin)
+        let deadlineExceeded = options.moveDeadline.map { ContinuousClock.now >= $0 } ?? false
+        guard sims > 0, !deadlineExceeded else {
             let greedyAction = selectActionFromPriors(
                 rootEval.priors, legalMask: state.legalMask, temperature: options.temperature, using: &localRNG)
             return SearchStepSummary(
                 chosenAction: greedyAction, value: rootEval.value, dWin: rootEval.dWin, dLoss: rootEval.dLoss,
-                entropy: rootEval.normEntropy, depthChosen: depthDist.selectedDepth, depthBin: depthDist.selectedBin,
+                entropy: rootEval.normEntropy, depthChosen: chosenDepth, depthBin: chosenBin,
                 depthLogProb: depthDist.selectedLogProb, expectedCostRatio: depthDist.expectedCostRatio,
                 prunedLeaves: 0, predictionError: 0, novelty: rootEval.novelty,
-                flopsSpent: flopsSpent, envSteps: 0, envCopies: 0, visitCounts: [:])
+                flopsSpent: flopsSpent, envSteps: 0, envCopies: 0, visitCounts: [:], timedOut: deadlineExceeded,
+                priors: options.evalDiagnostics ? rootEval.priors : [:],
+                tacticalExpertShare: rootEval.tacticalExpertShare, latentNorm: rootEval.latentNorm)
         }
 
         let input = TreeSearchInput(
@@ -125,10 +161,13 @@ public actor SolverLatentActor {
         let treeOut = executeTreeSearch(state: state, rootEval: rootEval, sims: sims, input: input, rng: &localRNG)
         return SearchStepSummary(
             chosenAction: treeOut.action, value: rootEval.value, dWin: rootEval.dWin, dLoss: rootEval.dLoss,
-            entropy: rootEval.normEntropy, depthChosen: depthDist.selectedDepth, depthBin: depthDist.selectedBin,
+            entropy: rootEval.normEntropy, depthChosen: chosenDepth, depthBin: chosenBin,
             depthLogProb: depthDist.selectedLogProb, expectedCostRatio: depthDist.expectedCostRatio,
-            prunedLeaves: treeOut.pruned, predictionError: 0, novelty: rootEval.novelty,
-            flopsSpent: flopsSpent, envSteps: treeOut.envSteps, envCopies: treeOut.envCopies, visitCounts: treeOut.visits)
+            prunedLeaves: treeOut.pruned, predictionError: treeOut.predictionError, novelty: rootEval.novelty,
+            flopsSpent: flopsSpent, envSteps: treeOut.envSteps, envCopies: treeOut.envCopies, visitCounts: treeOut.visits,
+            timedOut: treeOut.timedOut,
+            priors: options.evalDiagnostics ? rootEval.priors : [:],
+            tacticalExpertShare: rootEval.tacticalExpertShare, latentNorm: rootEval.latentNorm)
     }
 
     public consuming func releaseResources() {

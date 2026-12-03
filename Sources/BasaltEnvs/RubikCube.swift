@@ -4,67 +4,6 @@ public struct CubeKey: Hashable, Sendable {
     public let high: UInt64
 }
 
-enum CubeGeometry {
-    struct Sticker: Equatable {
-        var position: [Int]
-        var normal: [Int]
-    }
-
-    static let stickers: [Sticker] = {
-        var all: [Sticker] = []
-        for face in 0 ..< 6 {
-            let axis = face / 2
-            let sign = face % 2 == 0 ? 1 : -1
-            for first in -1 ... 1 {
-                for second in -1 ... 1 where first != 0 || second != 0 {
-                    var position = [0, 0, 0]
-                    position[axis] = sign
-                    position[(axis + 1) % 3] = first
-                    position[(axis + 2) % 3] = second
-                    var normal = [0, 0, 0]
-                    normal[axis] = sign
-                    all.append(Sticker(position: position, normal: normal))
-                }
-            }
-        }
-        return all
-    }()
-
-    static let moves: [UInt8] = {
-        var table: [UInt8] = []
-        for face in 0 ..< 6 {
-            let quarter = quarterTurn(face: face)
-            let half = quarter.map { quarter[Int($0)] }
-            let threeQuarters = half.map { quarter[Int($0)] }
-            table += quarter + half + threeQuarters
-        }
-        return table
-    }()
-
-    static func rotated(_ vector: [Int], around axis: Int) -> [Int] {
-        var result = vector
-        let first = (axis + 1) % 3
-        let second = (axis + 2) % 3
-        result[first] = -vector[second]
-        result[second] = vector[first]
-        return result
-    }
-
-    static func quarterTurn(face: Int) -> [UInt8] {
-        let axis = face / 2
-        let sign = face % 2 == 0 ? 1 : -1
-        var source = (0 ..< 48).map { UInt8($0) }
-        for (index, sticker) in stickers.enumerated() where sticker.position[axis] == sign {
-            let moved = Sticker(
-                position: rotated(sticker.position, around: axis),
-                normal: rotated(sticker.normal, around: axis))
-            guard let destination = stickers.firstIndex(of: moved) else { continue }
-            source[destination] = UInt8(index)
-        }
-        return source
-    }
-}
-
 public struct RubikCube: TaskEnvironment {
     public static let spec = EnvSpec(
         actionCount: 18, observationLength: 48, vocabSize: 6,
@@ -74,6 +13,13 @@ public struct RubikCube: TaskEnvironment {
 
     public init() {
         stickers = InlineArray { UInt8($0 / 8) }
+    }
+
+    public init(stickers: [UInt8]) throws(CubeSearchError) {
+        guard stickers.count == 48 else {
+            throw .invalidState("expected 48 stickers, got \(stickers.count)")
+        }
+        self.stickers = InlineArray { stickers[$0] }
     }
 
     public var isSolved: Bool {
@@ -115,12 +61,16 @@ public struct RubikCube: TaskEnvironment {
         let previous = stickers
         let base = action * 48
         for index in 0 ..< 48 {
-            stickers[index] = previous[Int(CubeGeometry.moves[base + index])]
+            stickers[index] = previous[Int(CubeGeometry.moves3x3[base + index])]
         }
     }
 }
 
 extension RubikCube {
+    public static func isCanonicalRootAction(_ action: Int, after previous: Int?) -> Bool {
+        isCanonical(action, after: previous)
+    }
+
     public static func inverse(_ action: Int) -> Int {
         guard action >= 0, action < 18 else { return -1 }
         return action / 3 * 3 + (2 - action % 3)
