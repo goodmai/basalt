@@ -26,7 +26,7 @@ public struct ArenaRootView: View {
         HStack(spacing: 8) {
             HStack(spacing: 4) {
                 ForEach(ArenaMode.allCases) { item in
-                    Button(item.rawValue) { store.selectMode(item) }
+                    Button(LocalizedStringKey(item.rawValue)) { store.selectMode(item) }
                         .buttonStyle(.bordered)
                         .tint(store.mode == item ? .accentColor : .secondary)
                         .controlSize(.small)
@@ -35,7 +35,7 @@ public struct ArenaRootView: View {
             Spacer()
             HStack(spacing: 4) {
                 ForEach(ArenaGame.allCases) { item in
-                    Button(item.rawValue) { store.selectGame(item) }
+                    Button(LocalizedStringKey(item.rawValue)) { store.selectGame(item) }
                         .buttonStyle(.bordered)
                         .tint(store.game == item ? .accentColor : .secondary)
                         .controlSize(.small)
@@ -68,7 +68,8 @@ public struct ArenaRootView: View {
     private var boardColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
             Group {
-                if store.game == .chess {
+                switch store.game {
+                case .chess:
                     ChessBoardView(
                         chess: store.chess,
                         selectedSquare: store.selectedSquare,
@@ -76,13 +77,21 @@ public struct ArenaRootView: View {
                         lastMoveSquares: store.lastMoveSquares,
                         onTapSquare: { store.tapChessSquare($0) }
                     )
-                } else {
+                case .checkers:
                     CheckersBoardView(
                         checkers: store.checkers,
                         selectedPDN: store.selectedSquare,
                         legalTargets: store.selectedSquare.map { store.legalCheckersDestinations(from: $0) } ?? [],
                         lastMoveSquares: store.lastMoveSquares,
                         onTapPDN: { store.tapCheckersSquare($0) }
+                    )
+                case .draughts100:
+                    Draughts100BoardView(
+                        draughts: store.draughts100,
+                        selectedPDN: store.selectedSquare,
+                        legalTargets: store.selectedSquare.map { store.legalDraughts100Destinations(from: $0) } ?? [],
+                        lastMoveSquares: store.lastMoveSquares,
+                        onTapPDN: { store.tapDraughts100Square($0) }
                     )
                 }
             }

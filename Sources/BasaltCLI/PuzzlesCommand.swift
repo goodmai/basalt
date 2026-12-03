@@ -23,10 +23,28 @@ struct PuzzlesCommand: AsyncParsableCommand {
         @Option(name: .long, help: "Total unique Checkers puzzles to generate (train 100K + eval 1K).")
         var checkersTotal: Int = 101_000
 
+        @Option(name: .long, help: "Total unique Draughts100 puzzles to generate (train 100K + eval 1K).")
+        var draughts100Total: Int = 101_000
+
+        @Option(name: .long, help: "Game corpus: all | chess | checkers | draughts100.")
+        var game: String = "all"
+
         mutating func run() async throws {
             let outURL = URL(fileURLWithPath: outputDir)
-            try await runChess(outURL: outURL)
-            try await runCheckers(outURL: outURL)
+            switch game.lowercased() {
+            case "all":
+                try await runChess(outURL: outURL)
+                try await runCheckers(outURL: outURL)
+                try await runDraughts100(outURL: outURL)
+            case "chess":
+                try await runChess(outURL: outURL)
+            case "checkers":
+                try await runCheckers(outURL: outURL)
+            case "draughts100":
+                try await runDraughts100(outURL: outURL)
+            default:
+                throw ValidationError("Unknown --game '\(game)'; expected all | chess | checkers | draughts100")
+            }
         }
 
         private func runChess(outURL: URL) async throws {
@@ -99,7 +117,7 @@ struct PuzzlesCommand: AsyncParsableCommand {
             print("Checkers corpora written: 1k=\(train1k.count) 10k=\(train10k.count) 100k=\(train100k.count) eval=\(eval1k.count)")
         }
 
-        private func writeJSONL<T: Encodable>(_ items: [T], to url: URL) throws {
+        func writeJSONL<T: Encodable>(_ items: [T], to url: URL) throws {
             let encoder = JSONEncoder()
             var output = Data()
             output.reserveCapacity(items.count * 180)
@@ -112,14 +130,36 @@ struct PuzzlesCommand: AsyncParsableCommand {
     }
 
     struct Verify: ParsableCommand {
-        static let configuration = CommandConfiguration(abstract: "Verify all Chess and Checkers JSONL corpora and disjointness")
+        static let configuration = CommandConfiguration(abstract: "Verify all Chess, Checkers, and Draughts100 JSONL corpora and disjointness")
 
-        @Option(name: .long, help: "Directory containing chess/ and checkers/ JSONL files.")
+        @Option(name: .long, help: "Directory containing chess/, checkers/, and draughts100/ JSONL files.")
         var dir: String = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: ".basalt/puzzles").path
 
+        @Option(name: .long, help: "Game corpus: all | chess | checkers | draughts100.")
+        var game: String = "all"
+
         mutating func run() throws {
             let base = URL(fileURLWithPath: dir)
+            switch game.lowercased() {
+            case "all":
+                try verifyChess(base: base)
+                try verifyCheckers(base: base)
+                if FileManager.default.fileExists(atPath: base.appending(path: "draughts100").path) {
+                    try verifyDraughts100(base: base)
+                }
+            case "chess":
+                try verifyChess(base: base)
+            case "checkers":
+                try verifyCheckers(base: base)
+            case "draughts100":
+                try verifyDraughts100(base: base)
+            default:
+                throw ValidationError("Unknown --game '\(game)'; expected all | chess | checkers | draughts100")
+            }
+        }
+
+        private func verifyChess(base: URL) throws {
             let chessFiles = [
                 ("1k", "chess/chess_mate2to5_1k.jsonl", 1000),
                 ("10k", "chess/chess_mate2to5_10k.jsonl", 10_000),
@@ -144,7 +184,9 @@ struct PuzzlesCommand: AsyncParsableCommand {
                 }
                 print("Verified \(rel): \(items.count) valid White mate-in-2..5 puzzles")
             }
+        }
 
+        private func verifyCheckers(base: URL) throws {
             let checkersFiles = [
                 ("1k", "checkers/checkers_win_1k.jsonl", 1000),
                 ("10k", "checkers/checkers_win_10k.jsonl", 10_000),
@@ -170,7 +212,7 @@ struct PuzzlesCommand: AsyncParsableCommand {
             }
         }
 
-        private func decode<T: Decodable>(_ type: T.Type, at url: URL) throws -> [T] {
+        func decode<T: Decodable>(_ type: T.Type, at url: URL) throws -> [T] {
             let content = try String(contentsOf: url, encoding: .utf8)
             let decoder = JSONDecoder()
             return try content.split(whereSeparator: \.isNewline).map {

@@ -14,6 +14,7 @@ public final class ArenaStore {
     public var selectedModel: String = ""
     public var chess = Chess()
     public var checkers = Checkers()
+    public var draughts100 = Draughts100()
     public var selectedSquare: Int?
     public var lastMoveSquares: Set<Int> = []
     public var moveHistory: [ArenaMoveRecord] = []
@@ -23,6 +24,7 @@ public final class ArenaStore {
     public var isAutoPlaying = false
     public var chessPuzzles: [VerifiedChessPuzzle] = ArenaCorpusLoader.sampleChessPuzzles
     public var checkersPuzzles: [VerifiedCheckersPuzzle] = ArenaCorpusLoader.sampleCheckersPuzzles
+    public var draughts100Puzzles: [VerifiedDraughts100Puzzle] = ArenaCorpusLoader.sampleDraughts100Puzzles
     public var currentPuzzleIndex = 0
     public var puzzlesSolved = 0
     public var puzzlesAttempted = 0
@@ -64,10 +66,12 @@ public final class ArenaStore {
     public func selectGame(_ newGame: ArenaGame) {
         stopAutoPlay()
         game = newGame
-        if mode == .chessMatePuzzles && newGame == .checkers {
-            mode = .checkersWinPuzzles
-        } else if mode == .checkersWinPuzzles && newGame == .chess {
-            mode = .chessMatePuzzles
+        if mode.isPuzzleMode {
+            switch newGame {
+            case .chess: mode = .chessMatePuzzles
+            case .checkers: mode = .checkersWinPuzzles
+            case .draughts100: mode = .draughts100WinPuzzles
+            }
         }
         resetSelectionAndTranscript()
         if mode.isPuzzleMode {
@@ -87,12 +91,18 @@ public final class ArenaStore {
     public func reloadPuzzles() {
         chessPuzzles = ArenaCorpusLoader.loadChessPuzzles(kind: corpusKind, directory: puzzleDirectory)
         checkersPuzzles = ArenaCorpusLoader.loadCheckersPuzzles(kind: corpusKind, directory: puzzleDirectory)
+        draughts100Puzzles = ArenaCorpusLoader.loadDraughts100Puzzles(kind: corpusKind, directory: puzzleDirectory)
         currentPuzzleIndex = 0
         if mode.isPuzzleMode { applyCurrentPuzzlePosition() }
     }
 
     public func selectPuzzle(at index: Int) {
-        let count = game == .chess ? chessPuzzles.count : checkersPuzzles.count
+        let count: Int
+        switch game {
+        case .chess: count = chessPuzzles.count
+        case .checkers: count = checkersPuzzles.count
+        case .draughts100: count = draughts100Puzzles.count
+        }
         guard count > 0 else { return }
         currentPuzzleIndex = ((index % count) + count) % count
         applyCurrentPuzzlePosition()
@@ -103,12 +113,22 @@ public final class ArenaStore {
         lastMoveSquares = []
         moveHistory = []
         lastPuzzleVerdict = nil
-        if game == .chess, let puzzle = currentChessPuzzle(), let pos = try? Chess(fen: puzzle.fen) {
-            chess = pos
-            statusText = "Chess Mate-in-\(puzzle.mateIn) (\(puzzle.id))"
-        } else if game == .checkers, let puzzle = currentCheckersPuzzle(), let pos = try? Checkers(pdn: puzzle.pdn) {
-            checkers = pos
-            statusText = "Checkers Win-in-\(puzzle.winInPlies) (\(puzzle.id))"
+        switch game {
+        case .chess:
+            if let puzzle = currentChessPuzzle(), let pos = try? Chess(fen: puzzle.fen) {
+                chess = pos
+                statusText = "Chess Mate-in-\(puzzle.mateIn) (\(puzzle.id))"
+            }
+        case .checkers:
+            if let puzzle = currentCheckersPuzzle(), let pos = try? Checkers(pdn: puzzle.pdn) {
+                checkers = pos
+                statusText = "Checkers Win-in-\(puzzle.winInPlies) (\(puzzle.id))"
+            }
+        case .draughts100:
+            if let puzzle = currentDraughts100Puzzle(), let pos = try? Draughts100(pdn: puzzle.pdn) {
+                draughts100 = pos
+                statusText = "Draughts 100 Win-in-\(puzzle.winInPlies) (\(puzzle.id))"
+            }
         }
     }
 
@@ -116,6 +136,7 @@ public final class ArenaStore {
         stopAutoPlay()
         chess = Chess()
         checkers = Checkers()
+        draughts100 = Draughts100()
         resetSelectionAndTranscript()
         moveHistory = []
         statusText = "\(game.rawValue) Ready"

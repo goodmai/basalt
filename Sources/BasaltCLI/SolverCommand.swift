@@ -19,7 +19,7 @@ struct SolverCommand: AsyncParsableCommand {
         @Option(name: .long, help: "Training phase (1).")
         var phase: Int = 1
 
-        @Option(name: .long, help: "Environment: rubik | checkers | chess.")
+        @Option(name: .long, help: "Environment: rubik | checkers | draughts100 | chess.")
         var env: String = "rubik"
 
         @Option(name: .long, help: "Latent dimension.")
@@ -97,8 +97,9 @@ struct SolverCommand: AsyncParsableCommand {
             switch env.lowercased() {
             case "rubik": return EnvSetup(spec: RubikCube.spec, goalTokens: RubikCube().goalTokens(solverToMove: true))
             case "checkers": return EnvSetup(spec: Checkers.spec, goalTokens: Checkers().goalTokens(solverToMove: true))
+            case "draughts100": return EnvSetup(spec: Draughts100.spec, goalTokens: Draughts100().goalTokens(solverToMove: true))
             case "chess": return EnvSetup(spec: Chess.spec, goalTokens: Chess().goalTokens(solverToMove: true))
-            default: throw ValidationError("Unknown env '\(env)'; expected rubik | checkers | chess")
+            default: throw ValidationError("Unknown env '\(env)'; expected rubik | checkers | draughts100 | chess")
             }
         }
 
@@ -113,6 +114,7 @@ struct SolverCommand: AsyncParsableCommand {
                 return mixed
             }
             let endgames = env.lowercased() == "checkers" ? CheckersEndgames.positions(maxPieces: 3) : []
+            let draughtsEndgames = env.lowercased() == "draughts100" ? Draughts100Endgames.positions(maxPieces: 2) : []
             return (0 ..< count).map { idx in
                 switch env.lowercased() {
                 case "rubik":
@@ -123,6 +125,12 @@ struct SolverCommand: AsyncParsableCommand {
                         return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
                     }
                     return TrajectoryGenerator.play(from: Checkers(), maxSteps: 64, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
+                case "draughts100":
+                    if !draughtsEndgames.isEmpty, idx % 3 == 0 {
+                        let pos = draughtsEndgames[(idx + offset) % draughtsEndgames.count]
+                        return TrajectoryGenerator.play(from: pos, maxSteps: 40, tacticalProbability: 0.5, using: &rng)
+                    }
+                    return TrajectoryGenerator.play(from: Draughts100(), maxSteps: 64, tacticalProbability: idx % 2 == 0 ? 0.5 : 0.0, using: &rng)
                 default:
                     return TrajectoryGenerator.play(from: Chess(), maxSteps: 48, tacticalProbability: 0.25, using: &rng)
                 }

@@ -7,33 +7,53 @@ extension ArenaStore {
         isThinking = true
         defer { isThinking = false }
         puzzlesAttempted += 1
-        if game == .chess, let puzzle = currentChessPuzzle() {
+        switch game {
+        case .chess:
+            guard let puzzle = currentChessPuzzle() else { return }
             let prompts = ArenaNotationParser.chessPuzzlePrompt(puzzle: puzzle)
             await runPuzzleQuery(gateway: gateway, system: prompts.system, user: prompts.user) { reply in
                 let check = ArenaNotationParser.verifyChessPuzzleResponse(reply, puzzle: puzzle)
                 applyChessVerification(puzzle: puzzle, ucis: check.ucis, solved: check.solved)
             }
-        } else if game == .checkers, let puzzle = currentCheckersPuzzle() {
+        case .checkers:
+            guard let puzzle = currentCheckersPuzzle() else { return }
             let prompts = ArenaNotationParser.checkersPuzzlePrompt(puzzle: puzzle)
             await runPuzzleQuery(gateway: gateway, system: prompts.system, user: prompts.user) { reply in
                 let check = ArenaNotationParser.verifyCheckersPuzzleResponse(reply, puzzle: puzzle)
                 applyCheckersVerification(puzzle: puzzle, hops: check.hops, solved: check.solved)
+            }
+        case .draughts100:
+            guard let puzzle = currentDraughts100Puzzle() else { return }
+            let prompts = ArenaNotationParser.draughts100PuzzlePrompt(puzzle: puzzle)
+            await runPuzzleQuery(gateway: gateway, system: prompts.system, user: prompts.user) { reply in
+                let check = ArenaNotationParser.verifyDraughts100PuzzleResponse(reply, puzzle: puzzle)
+                applyDraughts100Verification(puzzle: puzzle, hops: check.hops, solved: check.solved)
             }
         }
     }
 
     public func replayExpectedSolution() {
         applyCurrentPuzzlePosition()
-        if game == .chess, let puzzle = currentChessPuzzle() {
+        switch game {
+        case .chess:
+            guard let puzzle = currentChessPuzzle() else { return }
             for uci in puzzle.solutionUCI {
                 if let action = try? chess.action(uci: Substring(uci)) {
                     performChessMove(action: action, uci: uci, actor: chess.whiteToMove ? "Solution (W)" : "Solution (B)")
                 }
             }
-        } else if game == .checkers, let puzzle = currentCheckersPuzzle() {
+        case .checkers:
+            guard let puzzle = currentCheckersPuzzle() else { return }
             for hop in puzzle.solutionPDN {
                 if let action = try? checkers.action(pdnHop: Substring(hop)) {
                     performCheckersHop(action: action, notation: hop, actor: "Solution")
+                }
+            }
+        case .draughts100:
+            guard let puzzle = currentDraughts100Puzzle() else { return }
+            for hop in puzzle.solutionPDN {
+                if let action = try? draughts100.action(pdnHop: Substring(hop)) {
+                    performDraughts100Hop(action: action, notation: hop, actor: "Solution")
                 }
             }
         }

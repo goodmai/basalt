@@ -200,3 +200,58 @@ struct ArenaAndPuzzlesTests {
         }
     }
 }
+
+extension ArenaAndPuzzlesTests {
+    @Test("Draughts100 notation parser, ArenaStore gameplay, puzzle solving, and 10x10 board snapshot work")
+    @MainActor
+    func draughts100ArenaAndParser() async throws {
+        let sample = try #require(ArenaCorpusLoader.sampleDraughts100Puzzles.first)
+        let bad = ArenaNotationParser.verifyDraughts100PuzzleResponse("32x23", puzzle: sample)
+        #expect(!bad.solved)
+        let good = ArenaNotationParser.verifyDraughts100PuzzleResponse("Play 32x23x12", puzzle: sample)
+        #expect(good.solved)
+        #expect(good.hops == ["32x23", "23x12"])
+
+        let gateway = StubGateway(replies: ["17-21", "32x23 23x12"])
+        let store = ArenaStore(
+            gateway: gateway,
+            puzzleDirectory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        )
+        store.selectMode(.playHumanVsModel)
+        store.selectGame(.draughts100)
+        store.tapDraughts100Square(31)
+        #expect(store.legalDraughts100Destinations(from: 31) == [26, 27])
+        store.tapDraughts100Square(27)
+        #expect(store.moveHistory.first?.notation == "31-27")
+        await store.requestModelMove()
+        #expect(store.moveHistory.last?.notation == "17-21")
+
+        store.selectMode(.draughts100WinPuzzles)
+        store.selectCorpus(.builtIn)
+        await store.solveCurrentPuzzleWithModel()
+        #expect(store.lastPuzzleVerdict == true)
+        #expect(store.puzzlesSolved == 1)
+
+        var midTurn = try Draughts100(pdn: "W:WK47:B38,23,22,43")
+        _ = try midTurn.step(try midTurn.action(pdnHop: "47x29"))
+        let boardRenderer = ImageRenderer(
+            content: Draughts100BoardView(
+                draughts: midTurn,
+                selectedPDN: 29,
+                legalTargets: [18],
+                lastMoveSquares: [47, 29],
+                onTapPDN: { _ in }
+            ).frame(width: 440, height: 440)
+        )
+        boardRenderer.scale = 2
+        let cgImage = try #require(boardRenderer.cgImage)
+        let png = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
+        #expect(png.count > 10_000)
+
+        let rootRenderer = ImageRenderer(content: ArenaRootView(store: store).frame(width: 960, height: 640))
+        rootRenderer.scale = 2
+        let rootCG = try #require(rootRenderer.cgImage)
+        let rootPNG = try #require(NSBitmapImageRep(cgImage: rootCG).representation(using: .png, properties: [:]))
+        #expect(rootPNG.count > 15_000)
+    }
+}

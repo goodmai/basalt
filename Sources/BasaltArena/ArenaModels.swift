@@ -4,6 +4,7 @@ import Foundation
 public enum ArenaGame: String, CaseIterable, Identifiable, Sendable {
     case chess = "Chess"
     case checkers = "Checkers"
+    case draughts100 = "Draughts 100"
 
     public var id: String { rawValue }
 }
@@ -13,15 +14,23 @@ public enum ArenaMode: String, CaseIterable, Identifiable, Sendable {
     case playModelVsModel = "Model vs Model"
     case chessMatePuzzles = "Chess Mate 2-5 Puzzles"
     case checkersWinPuzzles = "Checkers Win Puzzles"
+    case draughts100WinPuzzles = "Draughts 100 Win Puzzles"
 
     public var id: String { rawValue }
 
     public var isPuzzleMode: Bool {
-        self == .chessMatePuzzles || self == .checkersWinPuzzles
+        switch self {
+        case .playHumanVsModel, .playModelVsModel: false
+        case .chessMatePuzzles, .checkersWinPuzzles, .draughts100WinPuzzles: true
+        }
     }
 
     public var game: ArenaGame {
-        self == .checkersWinPuzzles ? .checkers : .chess
+        switch self {
+        case .playHumanVsModel, .playModelVsModel, .chessMatePuzzles: .chess
+        case .checkersWinPuzzles: .checkers
+        case .draughts100WinPuzzles: .draughts100
+        }
     }
 }
 
@@ -60,6 +69,10 @@ public enum ArenaCorpusKind: String, CaseIterable, Identifiable, Sendable {
         case (.checkers, .corpus10k): return base.appending(path: "checkers/checkers_win_10k.jsonl")
         case (.checkers, .corpus100k): return base.appending(path: "checkers/checkers_win_100k.jsonl")
         case (.checkers, .eval1k): return base.appending(path: "checkers/checkers_win_eval_1k.jsonl")
+        case (.draughts100, .corpus1k): return base.appending(path: "draughts100/draughts100_win_1k.jsonl")
+        case (.draughts100, .corpus10k): return base.appending(path: "draughts100/draughts100_win_10k.jsonl")
+        case (.draughts100, .corpus100k): return base.appending(path: "draughts100/draughts100_win_100k.jsonl")
+        case (.draughts100, .eval1k): return base.appending(path: "draughts100/draughts100_win_eval_1k.jsonl")
         }
     }
 }
@@ -106,6 +119,23 @@ public enum ArenaCorpusLoader {
         ),
     ]
 
+    public static let sampleDraughts100Puzzles: [VerifiedDraughts100Puzzle] = [
+        VerifiedDraughts100Puzzle(
+            id: "sample_draughts100_doublejump",
+            sideToMove: "white",
+            winInPlies: 2,
+            pdn: "W:W32:B18,28",
+            solutionPDN: ["32x23", "23x12"]
+        ),
+        VerifiedDraughts100Puzzle(
+            id: "sample_draughts100_kingwin1",
+            sideToMove: "white",
+            winInPlies: 1,
+            pdn: "W:WK19:B10",
+            solutionPDN: ["19x5"]
+        ),
+    ]
+
     public static func loadChessPuzzles(kind: ArenaCorpusKind, directory: URL? = nil, limit: Int = 200) -> [VerifiedChessPuzzle] {
         guard let url = kind.fileURL(game: .chess, directory: directory),
               let content = try? String(contentsOf: url, encoding: .utf8) else {
@@ -120,6 +150,14 @@ public enum ArenaCorpusLoader {
             return sampleCheckersPuzzles
         }
         return decodeLines(content, as: VerifiedCheckersPuzzle.self, limit: limit)
+    }
+
+    public static func loadDraughts100Puzzles(kind: ArenaCorpusKind, directory: URL? = nil, limit: Int = 200) -> [VerifiedDraughts100Puzzle] {
+        guard let url = kind.fileURL(game: .draughts100, directory: directory),
+              let content = try? String(contentsOf: url, encoding: .utf8) else {
+            return sampleDraughts100Puzzles
+        }
+        return decodeLines(content, as: VerifiedDraughts100Puzzle.self, limit: limit)
     }
 
     private static func decodeLines<T: Decodable>(_ content: String, as type: T.Type, limit: Int) -> [T] {

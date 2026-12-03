@@ -110,7 +110,7 @@ public enum ArenaNotationParser {
         }.map(String.init)
     }
 
-    private static func tokenizeCheckers(_ text: String) -> [String] {
+    static func tokenizeCheckers(_ text: String) -> [String] {
         var expanded: [String] = []
         let rawTokens = text.lowercased().split { character in
             !character.isASCII || (!character.isNumber && character != "-" && character != "x")

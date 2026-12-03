@@ -98,10 +98,10 @@ extension ArenaStore {
         guard !isThinking, let gateway = makeGateway() else { return }
         isThinking = true
         defer { isThinking = false }
-        if game == .chess {
-            await playChessModelTurn(gateway: gateway)
-        } else {
-            await playCheckersModelTurn(gateway: gateway)
+        switch game {
+        case .chess: await playChessModelTurn(gateway: gateway)
+        case .checkers: await playCheckersModelTurn(gateway: gateway)
+        case .draughts100: await playDraughts100ModelTurn(gateway: gateway)
         }
     }
 
@@ -113,7 +113,12 @@ extension ArenaStore {
         isAutoPlaying = true
         autoPlayTask = Task {
             while !Task.isCancelled && isAutoPlaying {
-                let ongoing = game == .chess ? chess.outcome == .ongoing : checkers.outcome == .ongoing
+                let ongoing: Bool
+                switch game {
+                case .chess: ongoing = chess.outcome == .ongoing
+                case .checkers: ongoing = checkers.outcome == .ongoing
+                case .draughts100: ongoing = draughts100.outcome == .ongoing
+                }
                 if !ongoing { break }
                 await requestModelMove()
                 if moveHistory.count >= 160 { break }
