@@ -314,19 +314,10 @@ private enum Raon1RDAMetal {
 
     private static let kvMemSource = """
             float kv_mem = 0.0f;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              float kv_comp = 0.0f;
-              for (int i = 0; i < n_per_t; ++i) {
-                int s_idx = n_per_t * int(dk_idx) + i;
-                state[i] = state[i] * static_cast<float>(g_ptr[s_idx]);
-                float product = state[i] * static_cast<float>(k_ptr[s_idx]);
-                float corrected = product - kv_comp;
-                float next_sum = kv_mem + corrected;
-                kv_comp = isfinite(next_sum) ? ((next_sum - kv_mem) - corrected) : 0.0f;
-                kv_mem = next_sum;
-              }
+            for (int i = 0; i < n_per_t; ++i) {
+              int s_idx = n_per_t * int(dk_idx) + i;
+              state[i] = state[i] * static_cast<float>(g_ptr[s_idx]);
+              kv_mem += state[i] * static_cast<float>(k_ptr[s_idx]);
             }
             kv_mem = simd_sum(kv_mem);
             float delta = (static_cast<float>(v_ptr[dv_idx]) - kv_mem) * static_cast<float>(b_ptr[0]);
@@ -334,19 +325,10 @@ private enum Raon1RDAMetal {
 
     private static let outputStepSource = """
             float out_val = 0.0f;
-            {
-              #pragma clang fp reassociate(off)
-              #pragma clang fp contract(off)
-              float out_comp = 0.0f;
-              for (int i = 0; i < n_per_t; ++i) {
-                int s_idx = n_per_t * int(dk_idx) + i;
-                state[i] = state[i] + static_cast<float>(k_ptr[s_idx]) * delta;
-                float product = state[i] * static_cast<float>(q_ptr[s_idx]);
-                float corrected = product - out_comp;
-                float next_sum = out_val + corrected;
-                out_comp = isfinite(next_sum) ? ((next_sum - out_val) - corrected) : 0.0f;
-                out_val = next_sum;
-              }
+            for (int i = 0; i < n_per_t; ++i) {
+              int s_idx = n_per_t * int(dk_idx) + i;
+              state[i] = state[i] + static_cast<float>(k_ptr[s_idx]) * delta;
+              out_val += state[i] * static_cast<float>(q_ptr[s_idx]);
             }
             out_val = simd_sum(out_val);
             if (thread_index_in_simdgroup == 0) {

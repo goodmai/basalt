@@ -52,11 +52,11 @@ package final class Raon1DenseMLP: Module, UnaryLayer {
     }
 }
 
-package final class Raon1MergedSwitchGLU: Module {
-    package let hiddenDims: Int
+package final class Raon1SwitchGLU: Module {
     package let situ: Raon1SiTU
 
-    @ModuleInfo(key: "gate_up") var gateUp: SwitchLinear
+    @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
+    @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
     @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
 
     package init(
@@ -66,11 +66,16 @@ package final class Raon1MergedSwitchGLU: Module {
         situ: Raon1SiTU = Raon1SiTU(),
         bias: Bool = false
     ) {
-        self.hiddenDims = hiddenDims
         self.situ = situ
-        self._gateUp.wrappedValue = SwitchLinear(
+        self._upProj.wrappedValue = SwitchLinear(
             inputDims: inputDims,
-            outputDims: 2 * hiddenDims,
+            outputDims: hiddenDims,
+            numExperts: numExperts,
+            bias: bias
+        )
+        self._gateProj.wrappedValue = SwitchLinear(
+            inputDims: inputDims,
+            outputDims: hiddenDims,
             numExperts: numExperts,
             bias: bias
         )
@@ -90,9 +95,8 @@ package final class Raon1MergedSwitchGLU: Module {
         if doSort {
             (expanded, idx, inverseOrder) = gatherSort(x: expanded, indices: indices)
         }
-        let merged = gateUp(expanded, idx, sortedIndices: doSort)
-        let up = merged[.ellipsis, ..<hiddenDims]
-        let gate = merged[.ellipsis, hiddenDims ..< (2 * hiddenDims)]
+        let up = upProj(expanded, idx, sortedIndices: doSort)
+        let gate = gateProj(expanded, idx, sortedIndices: doSort)
         var out = downProj(situ(up: up, gate: gate), idx, sortedIndices: doSort)
         if doSort {
             out = scatterUnsort(x: out, invOrder: inverseOrder, shape: indices.shape)
@@ -199,7 +203,7 @@ package final class Raon1MoEBlock: Module, UnaryLayer {
     package let layerIdx: Int
 
     @ModuleInfo(key: "gate") var gate: Raon1SigmoidRouter
-    @ModuleInfo(key: "experts") var experts: Raon1MergedSwitchGLU
+    @ModuleInfo(key: "experts") var experts: Raon1SwitchGLU
     @ModuleInfo(key: "shared_experts") var sharedExperts: Raon1DenseMLP?
     @ParameterInfo(key: "reasoning_effort_steering") var steering: MLXArray?
 
@@ -212,7 +216,7 @@ package final class Raon1MoEBlock: Module, UnaryLayer {
             renormalize: spec.renormalize,
             routedScalingFactor: spec.routedScalingFactor
         )
-        self._experts.wrappedValue = Raon1MergedSwitchGLU(
+        self._experts.wrappedValue = Raon1SwitchGLU(
             inputDims: spec.hiddenSize,
             hiddenDims: spec.moeIntermediateSize,
             numExperts: spec.numExperts,

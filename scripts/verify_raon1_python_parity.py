@@ -4,6 +4,7 @@
 import argparse
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -379,6 +380,7 @@ def parse_args():
     p.add_argument("--local-only", action="store_true", help="Fail instead of downloading from HF Hub")
     p.add_argument("--synthetic-tiny", action="store_true", help="Build tiny synthetic model from raon_mlx_model.py")
     p.add_argument("--dump-hidden", action="store_true", help="Export per-layer prefill and decode1 hidden states")
+    p.add_argument("--ops-reference", action="store_true", help="Disable custom fused decode kernels and merged decode projections to capture canonical MLX-ops reference")
     p.add_argument("--seed", type=int, default=42, help="PRNG seed for --synthetic-tiny")
     return p.parse_args()
 
@@ -403,12 +405,23 @@ def resolve_prompt_tokens(args, snapshot_dir: Path, vocab_size: int) -> list[int
 def main() -> int:
     warn_if_legacy_mlx()
     args = parse_args()
+    if args.ops_reference:
+        os.environ["RAON_EXACT_KERNELS"] = "0"
     snapshot_dir = resolve_snapshot(args.model, args.local_only)
     mod = import_raon_module(snapshot_dir)
     if args.synthetic_tiny:
         model, config = load_synthetic_model(snapshot_dir, mod, args.seed)
     else:
         model, config = load_real_model(snapshot_dir, mod)
+
+    if args.ops_reference:
+        if hasattr(model, "args") and hasattr(model.args, "raon_fused_mhc_decode"):
+            model.args.raon_fused_mhc_decode = False
+        mod_globals = type(model).__init__.__globals__
+        if "_DECODE_ROWS" in mod_globals:
+            mod_globals["_DECODE_ROWS"] = 0
+        if isinstance(mod_globals.get("_EXACT"), dict):
+            mod_globals["_EXACT"]["on"] = False
 
     prompt_ids = resolve_prompt_tokens(args, snapshot_dir, int(config["vocab_size"]))
     inputs_dict, expected_dict, greedy = run_capture(
@@ -424,6 +437,7 @@ def main() -> int:
         "model_type": str(config.get("model_type", "")),
         "num_hidden_layers": str(config["num_hidden_layers"]),
         "mlx_version": mx.__version__,
+        "ops_reference": "true" if args.ops_reference else "false",
     }
     mx.save_safetensors(str(inputs_path), inputs_dict, metadata=meta)
     mx.save_safetensors(str(expected_path), expected_dict, metadata=meta)

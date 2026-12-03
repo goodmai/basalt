@@ -7,13 +7,6 @@ private struct Raon1QuantSpec {
     let mode: QuantizationMode
 }
 
-private struct Raon1ExpertProjection {
-    let weight: MLXArray
-    let scales: MLXArray
-    let biases: MLXArray?
-    let globalScale: MLXArray?
-}
-
 extension Raon1Configuration {
     package func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var out = canonicalizeAndFilter(weights)
@@ -29,7 +22,7 @@ extension Raon1Configuration {
             if isMoELayer(layerIdx) {
                 remapSwitchMLP(&out, prefix: "\(prefix).moe")
                 stackMoEExperts(&out, prefix: "\(prefix).moe.experts", denseDType: denseDType)
-                mergeMoEGateUp(&out, prefix: "\(prefix).moe.experts")
+                splitMergedGateUp(&out, prefix: "\(prefix).moe.experts")
             }
         }
         dequantizeRemainingMXFP8(&out, dtype: denseDType)
@@ -300,95 +293,30 @@ extension Raon1Configuration {
         out["\(prefix).\(proj).weight"] = MLX.stacked(slices)
     }
 
-    private func mergeMoEGateUp(_ out: inout [String: MLXArray], prefix: String) {
-        guard out["\(prefix).gate_up.weight"] == nil,
-              out["\(prefix).up_proj.weight"] != nil,
-              out["\(prefix).gate_proj.weight"] != nil,
-              let upW = out.removeValue(forKey: "\(prefix).up_proj.weight"),
-              let gateW = out.removeValue(forKey: "\(prefix).gate_proj.weight")
+    private func splitMergedGateUp(_ out: inout [String: MLXArray], prefix: String) {
+        guard out["\(prefix).up_proj.weight"] == nil,
+              out["\(prefix).gate_proj.weight"] == nil,
+              let mergedW = out.removeValue(forKey: "\(prefix).gate_up.weight"),
+              mergedW.ndim == 3,
+              mergedW.dim(1) >= 2
         else {
             return
         }
-        let upS = out.removeValue(forKey: "\(prefix).up_proj.scales")
-        let gateS = out.removeValue(forKey: "\(prefix).gate_proj.scales")
-        let upB = out.removeValue(forKey: "\(prefix).up_proj.biases")
-        let gateB = out.removeValue(forKey: "\(prefix).gate_proj.biases")
-        let upGS = out.removeValue(forKey: "\(prefix).up_proj.global_scale")
-        let gateGS = out.removeValue(forKey: "\(prefix).gate_proj.global_scale")
-        guard let upS, let gateS else {
-            let denseUp = upS.map {
-                dequantizeExpert(upW, scales: $0, biases: upB, globalScale: upGS).asType(gateW.dtype)
-            } ?? upW
-            let denseGate = gateS.map {
-                dequantizeExpert(gateW, scales: $0, biases: gateB, globalScale: gateGS).asType(upW.dtype)
-            } ?? gateW
-            out["\(prefix).gate_up.weight"] = concatenated([denseUp, denseGate], axis: 1)
-            return
+        let half = mergedW.dim(1) / 2
+        out["\(prefix).up_proj.weight"] = contiguous(mergedW[0..., ..<half, 0...])
+        out["\(prefix).gate_proj.weight"] = contiguous(mergedW[0..., half..., 0...])
+        for part in ["scales", "biases"] {
+            guard let merged = out.removeValue(forKey: "\(prefix).gate_up.\(part)"),
+                  merged.ndim == 3,
+                  merged.dim(1) >= 2
+            else { continue }
+            let partHalf = merged.dim(1) / 2
+            out["\(prefix).up_proj.\(part)"] = contiguous(merged[0..., ..<partHalf, 0...])
+            out["\(prefix).gate_proj.\(part)"] = contiguous(merged[0..., partHalf..., 0...])
         }
-        if (upGS == nil) == (gateGS == nil),
-           (upGS.flatMap { gsU in gateGS.map { Self.arraysEqual(gsU, $0) } } ?? true),
-           (upB == nil) == (gateB == nil)
-        {
-            out["\(prefix).gate_up.weight"] = concatenated([upW, gateW], axis: 1)
-            out["\(prefix).gate_up.scales"] = concatenated([upS, gateS], axis: 1)
-            if let upB, let gateB { out["\(prefix).gate_up.biases"] = concatenated([upB, gateB], axis: 1) }
-            if let upGS { out["\(prefix).gate_up.global_scale"] = upGS }
-            return
+        if let mergedGS = out.removeValue(forKey: "\(prefix).gate_up.global_scale") {
+            out["\(prefix).up_proj.global_scale"] = mergedGS
+            out["\(prefix).gate_proj.global_scale"] = mergedGS
         }
-        reconcileMismatchedGateUp(
-            &out,
-            prefix: prefix,
-            up: Raon1ExpertProjection(weight: upW, scales: upS, biases: upB, globalScale: upGS),
-            gate: Raon1ExpertProjection(weight: gateW, scales: gateS, biases: gateB, globalScale: gateGS)
-        )
-    }
-}
-
-extension Raon1Configuration {
-    private func reconcileMismatchedGateUp(
-        _ out: inout [String: MLXArray],
-        prefix: String,
-        up: Raon1ExpertProjection,
-        gate: Raon1ExpertProjection
-    ) {
-        let spec = inferQuantSpec(
-            packedWeight: up.weight, scales: up.scales, hasBiases: up.biases != nil, inDim: hiddenSize
-        )
-        let denseUp = dequantizeExpert(up.weight, scales: up.scales, biases: up.biases, globalScale: up.globalScale)
-        let denseGate = dequantizeExpert(gate.weight, scales: gate.scales, biases: gate.biases, globalScale: gate.globalScale)
-        let merged = concatenated([denseUp, denseGate], axis: 1)
-        if spec.mode == .nvfp4 || up.globalScale != nil || gate.globalScale != nil {
-            let (qW, qS, qGS) = WeightConverter.quantizedNVFP4(merged)
-            out["\(prefix).gate_up.weight"] = qW
-            out["\(prefix).gate_up.scales"] = qS
-            out["\(prefix).gate_up.global_scale"] = qGS
-            return
-        }
-        let (qW, qS, qB) = MLX.quantized(merged, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
-        out["\(prefix).gate_up.weight"] = qW
-        out["\(prefix).gate_up.scales"] = qS
-        if let qB { out["\(prefix).gate_up.biases"] = qB }
-    }
-
-    private func dequantizeExpert(
-        _ weight: MLXArray, scales: MLXArray, biases: MLXArray?, globalScale: MLXArray?
-    ) -> MLXArray {
-        let spec = inferQuantSpec(packedWeight: weight, scales: scales, hasBiases: biases != nil, inDim: hiddenSize)
-        let outDType: DType = scales.dtype.isFloatingPoint ? scales.dtype : .float32
-        let deq = dequantized(
-            weight, scales: scales, biases: biases,
-            groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, dtype: outDType
-        )
-        guard let globalScale else { return deq }
-        let scaled = globalScale.asType(.float32) / Float(448 * 6)
-        let factor = (scaled.ndim == 1 && scaled.dim(0) == deq.dim(0))
-            ? scaled.reshaped([-1, 1, 1])
-            : scaled
-        return (deq.asType(.float32) * factor).asType(deq.dtype)
-    }
-
-    private static func arraysEqual(_ lhs: MLXArray, _ rhs: MLXArray) -> Bool {
-        guard lhs.shape == rhs.shape else { return false }
-        return MLX.arrayEqual(lhs.asType(.float32), rhs.asType(.float32)).item(Bool.self)
     }
 }

@@ -159,6 +159,7 @@ public final class Raon1MiniInnerModel: Module {
 
 public final class Raon1MiniModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = Raon1Configuration.miniModelType
+    private static let maxPrefillChunkSize = 128
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -200,7 +201,51 @@ public final class Raon1MiniModel: Module, LLMModel, KVCacheDimensionProvider, L
     }
 
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        let hidden = model(inputs, cache: cache, probe: probe)
+        projectLogits(model(inputs, cache: cache, probe: probe))
+    }
+
+    public func prepare(
+        _ input: LMInput,
+        cache: [KVCache],
+        state _: LMOutput.State? = nil,
+        prefill: PrefillParameters = .init()
+    ) throws -> PrepareResult {
+        let text = input.text
+        let total = text.tokens.size
+        guard total > 0 else { return .tokens(text) }
+        let activeCache: [KVCache]? = cache.isEmpty ? nil : cache
+        let stepSize = prefill.resolvedStepSize(
+            defaultStepSize: Self.maxPrefillChunkSize,
+            maximumStepSize: Self.maxPrefillChunkSize
+        )
+        var processed = 0
+        if total > stepSize, !cache.isEmpty {
+            processed = try withPreparedCache(cache, lengths: text.sequenceLengths) {
+                try prefill.forEachChunk(
+                    total: total,
+                    reserving: prefill.chunking == .remainder ? stepSize : 1,
+                    defaultStepSize: Self.maxPrefillChunkSize,
+                    maximumStepSize: Self.maxPrefillChunkSize
+                ) { range in
+                    _ = model(text[.newAxis, range].tokens, cache: activeCache)
+                    eval(cache.flatMap { $0.innerState() })
+                }
+            }
+        }
+        let tail = text[processed...]
+        guard prefill.lastRowLogitsOnly, tail.tokens.size > 1 else {
+            return .tokens(tail)
+        }
+        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            let tailBatch = tail.tokens.ndim == 1 ? tail.tokens[.newAxis] : tail.tokens
+            let hidden = model(tailBatch, cache: activeCache)
+            return projectLogits(hidden[.ellipsis, (-1)..., 0...])
+        }
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: logits))
+    }
+
+    private func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }

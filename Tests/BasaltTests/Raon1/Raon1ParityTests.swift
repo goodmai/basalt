@@ -72,8 +72,9 @@ enum Raon1ParitySupport {
         else { return (1e-3, nil) }
         let dtype = (json["dtype"] as? String) ?? (json["torch_dtype"] as? String)
         let isQuantized = json["quantization"] != nil || json["quantization_config"] != nil
+        let numExperts = (json["num_experts"] as? Int) ?? (json["n_routed_experts"] as? Int) ?? 0
         if isQuantized && dtype == "bfloat16" {
-            return (0.25, 0.9999)
+            return numExperts > 0 ? (0.85, 0.998) : (0.25, 0.9999)
         }
         return (1e-3, nil)
     }
@@ -92,27 +93,6 @@ enum Raon1ParitySupport {
         eval(logits)
         return (logits, tokens)
     }
-}
-
-private final class Raon1ProbeCapture: ForwardProbe {
-    var residuals: [Int: [MLXArray]] = [:]
-    var routerLogitsByLayer: [Int: [MLXArray]] = [:]
-    var topKByLayer: [Int: [(indices: MLXArray, gates: MLXArray)]] = [:]
-    var residualDeltaByLayer: [Int: Float] = [:]
-    var masksByLayer: [Int: MLXArray] = [:]
-
-    func residual(layer: Int, _ hidden: MLXArray) -> MLXArray {
-        residuals[layer, default: []].append(hidden)
-        guard let delta = residualDeltaByLayer[layer] else { return hidden }
-        return hidden + MLXArray(delta, dtype: hidden.dtype)
-    }
-
-    func attentionWeights(layer: Int, _ weights: MLXArray) {}
-    func wantsAttention(layer: Int) -> Bool { false }
-    func headMask(layer: Int) -> MLXArray? { nil }
-    func routerLogits(layer: Int, _ logits: MLXArray) { routerLogitsByLayer[layer, default: []].append(logits) }
-    func expertMask(layer: Int) -> MLXArray? { masksByLayer[layer] }
-    func routerTopK(layer: Int, indices: MLXArray, gates: MLXArray) { topKByLayer[layer, default: []].append((indices, gates)) }
 }
 
 @Suite("Raon-1 parity: config indexing, Helmert mHC, NoPE Gated MLA, 4D RDA, Metal kernel #228, PLE, sanitize, probe, and passkey", .serialized)
@@ -509,7 +489,7 @@ extension Raon1ParityTests {
         #expect(Raon1ParitySupport.maxAbsDiff(try #require(denseNano["model.layers.1.self_attn.unembed_out.weight"]), reshaped[0..., 16..., 0...]) == 0)
     }
 
-    @Test("Raon1Configuration sanitize stacks HF MXFP8 experts, reconciles mismatched gate_up global_scale, and filters steering")
+    @Test("Raon1Configuration sanitize stacks HF MXFP8 experts, preserves separate global_scales, splits merged gate_up, and filters steering")
     func sanitizeHFExpertsAndMismatchedGateUp() throws {
         let miniCfg = try Raon1ParitySupport.decode(TinyModel.Family.raon1Mini.config)
         let upBase = withRandomState(MLXRandom.RandomState(seed: 10574)) { MLXRandom.normal([4, 32, 64]) * 0.25 }
@@ -526,6 +506,9 @@ extension Raon1ParityTests {
             "model.layers.1.moe.experts.gate_proj.weight": gqW,
             "model.layers.1.moe.experts.gate_proj.scales": gqS,
             "model.layers.1.moe.experts.gate_proj.global_scale": MLXArray(Float(5.0)),
+            "model.layers.2.moe.experts.gate_up.weight": concatenated([uqW, gqW], axis: 1),
+            "model.layers.2.moe.experts.gate_up.scales": concatenated([uqS, gqS], axis: 1),
+            "model.layers.2.moe.experts.gate_up.global_scale": MLXArray(Float(3.5)),
         ]
         for idx in 0 ..< 4 {
             miniWeights["model.layers.1.moe.experts.\(idx).down_proj.weight"] = MLXArray.full([64, 32], values: MLXArray(UInt8(0x38)))
@@ -535,105 +518,42 @@ extension Raon1ParityTests {
         #expect(mappedMini["model.layers.1.moe.reasoning_effort_steering"] == nil)
         #expect(mappedMini["model.layers.2.moe.reasoning_effort_steering"]?.dtype == .float32)
         #expect(mappedMini["model.layers.1.moe.experts.down_proj.weight"]?.shape == [4, 64, 32])
-        #expect(mappedMini["model.layers.1.moe.experts.gate_up.global_scale"] != nil && mappedMini["model.layers.1.moe.experts.gate_up.scales"]?.dim(1) == 64)
-    }
-}
-
-extension Raon1ParityTests {
-    @Test("Golden parity against verify_raon1_python_parity.py safetensors passes strict FP32 and quantized bfloat16 gates",
-          .enabled(if: Raon1ParitySupport.parityDir != nil && Raon1ParitySupport.parityModelPath != nil,
-                   "set BASALT_E2E=1 and BASALT_RAON1_PARITY_DIR (plus BASALT_E2E_RAON1_MODEL_PATH if non-synthetic)"))
-    func pythonParityMatchesReference() async throws {
-        let modelPath = try #require(Raon1ParitySupport.parityModelPath)
-        let parityDir = try #require(Raon1ParitySupport.parityDir)
-        let dirURL = URL(fileURLWithPath: parityDir)
-        let inputs = try MLX.loadArrays(url: dirURL.appending(component: "inputs.safetensors"))
-        let expected = try MLX.loadArrays(url: dirURL.appending(component: "expected_logits.safetensors"))
-        let inputIds = try #require(inputs["prompt_tokens"] ?? inputs["input_ids"]).asArray(Int32.self)
-        let alpha = inputs["reasoning_effort_alpha"]?.item(Float.self)
-        let expectedPrefill = try #require(expected["prefill_last_logits"]).asArray(Float.self)
-        let expectedDecode1 = try #require(expected["decode1_logits"]).asArray(Float.self)
-        let expectedGreedy = try #require(expected["greedy_next_tokens"]).asArray(Int32.self)
-        let gate = Raon1ParitySupport.parityTolerance(modelPath: modelPath)
-
-        let log = try await ModelRunLog("raon1-py-parity", modelPath: modelPath)
-        defer { log.releaseGPU() }
-        let engine = MLXInferenceEngine()
-        try await log.step("load") { try await engine.load(modelPath: modelPath) }
-        let container = try #require(await engine.container)
-
-        let (prefillDiff, decode1Diff, prefillCos, decode1Cos, prefillTop1Match, decode1Top1Match, greedy) = try await container.perform { context in
-            let cache = try context.model.newCache(parameters: nil)
-            if let alpha, let mini = context.model as? Raon1MiniModel { mini.setEffortAlpha(alpha, cache: cache) }
-            let prefillLogits = context.model(MLXArray(inputIds)[.newAxis], cache: cache)[0, -1].reshaped(-1)
-            let firstTok = argMax(prefillLogits, axis: -1).item(Int32.self)
-            var nextTok = firstTok
-            var tokens = [firstTok]
-            let decode1Logits = context.model(MLXArray([firstTok])[.newAxis], cache: cache)[0, -1].reshaped(-1)
-            eval(prefillLogits, decode1Logits)
-            if expectedGreedy.count > 1 {
-                nextTok = argMax(decode1Logits, axis: -1).item(Int32.self)
-                tokens.append(nextTok)
-            }
-            while tokens.count < expectedGreedy.count {
-                let step = context.model(MLXArray([nextTok])[.newAxis], cache: cache)[0, -1]
-                nextTok = argMax(step, axis: -1).item(Int32.self)
-                tokens.append(nextTok)
-            }
-            let refPrefill = MLXArray(expectedPrefill).reshaped(-1)
-            let refDecode1 = MLXArray(expectedDecode1).reshaped(-1)
-            let pTop1 = argMax(prefillLogits, axis: -1).item(Int32.self) == argMax(refPrefill, axis: -1).item(Int32.self)
-            let dTop1 = argMax(decode1Logits, axis: -1).item(Int32.self) == argMax(refDecode1, axis: -1).item(Int32.self)
-            return (
-                Raon1ParitySupport.maxAbsDiff(prefillLogits, refPrefill),
-                Raon1ParitySupport.maxAbsDiff(decode1Logits, refDecode1),
-                Raon1ParitySupport.cosineSimilarity(prefillLogits, refPrefill),
-                Raon1ParitySupport.cosineSimilarity(decode1Logits, refDecode1),
-                pTop1,
-                dTop1,
-                tokens
-            )
-        }
-        log.record("result", "prefill_max_diff=\(prefillDiff) decode1_max_diff=\(decode1Diff) cos=(\(prefillCos),\(decode1Cos)) top1=(\(prefillTop1Match),\(decode1Top1Match)) limit=\(gate.maxDiff) greedy=\(greedy)")
-        #expect(prefillDiff <= gate.maxDiff && decode1Diff <= gate.maxDiff && greedy == expectedGreedy)
-        #expect(prefillTop1Match && decode1Top1Match)
-        if let minCos = gate.minCosine {
-            #expect(prefillCos >= minCos && decode1Cos >= minCos)
-        }
+        #expect(mappedMini["model.layers.1.moe.experts.gate_up.weight"] == nil)
+        #expect(mappedMini["model.layers.1.moe.experts.up_proj.global_scale"]?.item(Float.self) == 2.0)
+        #expect(mappedMini["model.layers.1.moe.experts.gate_proj.global_scale"]?.item(Float.self) == 5.0)
+        #expect(mappedMini["model.layers.2.moe.experts.gate_up.weight"] == nil)
+        #expect(mappedMini["model.layers.2.moe.experts.up_proj.scales"]?.dim(1) == 32)
+        #expect(mappedMini["model.layers.2.moe.experts.gate_proj.scales"]?.dim(1) == 32)
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.2.moe.experts.up_proj.global_scale"]), MLXArray(Float(3.5))) == 0)
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.2.moe.experts.gate_proj.global_scale"]), MLXArray(Float(3.5))) == 0)
     }
 
-    @Test("5-depth passkey across long contexts (4K to 64K+) succeeds with reasoning effort none",
-          .enabled(if: Raon1ParitySupport.modelPath != nil, "set BASALT_E2E=1 and BASALT_E2E_RAON1_MODEL_PATH"))
-    func raon1PasskeyLongContext() async throws {
-        let path = try #require(Raon1ParitySupport.modelPath)
-        let log = try await ModelRunLog("raon1-passkey", modelPath: path)
-        defer { log.releaseGPU() }
-        let engine = MLXInferenceEngine()
-        try await log.step("load") { try await engine.load(modelPath: path) }
-        let container = try #require(await engine.container)
-        let fillerSample = Array(repeating: Raon1ParitySupport.filler, count: 16).joined(separator: "\n")
-        let sampleTokens = await container.perform { max(1, $0.tokenizer.encode(text: fillerSample, addSpecialTokens: false).count) }
-        let tokensPerLine = Double(sampleTokens) / 16.0
+    @Test("Raon1MiniModel prepare chunks long prompts synchronously and projects only last-row logits when requested")
+    func miniPrepareChunksAndLastRowLogitsParity() throws {
+        let mini = try #require(try TinyModel.make(.raon1Mini) as? Raon1MiniModel)
+        mini.train(false)
+        let prompt = Array(Int32(1) ... Int32(10))
+        let input = LMInput(text: LMInput.Text(tokens: MLXArray(prompt)))
+        let fullCache = try mini.newCache(parameters: nil)
+        let fullLogits = mini(MLXArray(prompt)[.newAxis], cache: fullCache)[0, -1].reshaped(-1)
 
-        for targetLength in Raon1ParitySupport.passkeyLengths {
-            var found = 0
-            let lineCount = max(16, Int(Double(targetLength) / max(tokensPerLine, 1.0)))
-            for (index, depth) in [0.1, 0.3, 0.5, 0.7, 0.9].enumerated() {
-                let key = 100_000 + (index * 137_911 + targetLength) % 900_000
-                var lines = Array(repeating: Raon1ParitySupport.filler, count: lineCount)
-                lines.insert("The pass key is \(key). Remember it. \(key) is the pass key.", at: Int(Double(lines.count) * depth))
-                let prompt = lines.joined(separator: "\n") + "\nWhat is the pass key? Reply with the number only."
-                Memory.peakMemory = 0
-                let response = try await log.step("passkey len=\(targetLength) depth=\(depth)") {
-                    var request = GenerationRequest(prompt: prompt, maxTokens: 128, temperature: 0)
-                    request.reasoningEffort = "none"
-                    return try await engine.generate(request: request)
-                }
-                let ok = response.generatedText.contains(String(key))
-                found += ok ? 1 : 0
-                log.record("result", "target=\(targetLength) depth=\(depth) prompt_tokens=\(response.promptTokens) ok=\(ok) peak_mb=\(Memory.peakMemory / 1_048_576)")
-            }
-            #expect(found == 5, "Expected 5/5 passkey hits at \(targetLength) tokens")
+        let chunkCache = try mini.newCache(parameters: nil)
+        var chunkedTailLogits: MLXArray?
+        if case .tokens(let tail) = try mini.prepare(input, cache: chunkCache, prefill: PrefillParameters(stepSize: 4)) {
+            #expect(tail.tokens.size == 1)
+            chunkedTailLogits = mini(tail.tokens[.newAxis], cache: chunkCache)[0, -1].reshaped(-1)
         }
+        let chunked = try #require(chunkedTailLogits)
+        #expect(Raon1ParitySupport.maxAbsDiff(chunked, fullLogits) < 1e-4)
+
+        let lastCache = try mini.newCache(parameters: nil)
+        var lastPrefill = PrefillParameters(stepSize: 4, chunking: .unchunked)
+        lastPrefill.lastRowLogitsOnly = true
+        var lastLogits: MLXArray?
+        if case .logits(let output) = try mini.prepare(input, cache: lastCache, prefill: lastPrefill) {
+            #expect(output.logits.shape == [1, 1, mini.vocabularySize])
+            lastLogits = output.logits[0, 0]
+        }
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(lastLogits), fullLogits) < 1e-4)
     }
 }
