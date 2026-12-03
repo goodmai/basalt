@@ -102,6 +102,13 @@ public enum BasaltFoundationSchemaAdapter {
                 parsed.append(call)
             }
         }
+        if parsed.isEmpty, trimmed.contains(DRTuluProfile.callToolOpenPrefix) {
+            return DRTuluXMLParser.parseTranscript(trimmed).compactMap { segment in
+                guard case .toolCall(let call) = segment else { return nil }
+                if let declaredTools, !declaredTools.contains(call.name) { return nil }
+                return call
+            }
+        }
         return parsed
     }
 

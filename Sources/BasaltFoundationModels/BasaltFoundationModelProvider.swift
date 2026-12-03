@@ -69,15 +69,45 @@ public struct BasaltFoundationModelProvider: Sendable {
         return BasaltFoundationSchemaAdapter.stripMarkdownFence(response.text)
     }
 
+    public struct ToolLoopBudget: Sendable, Equatable {
+        public let maxRounds: Int
+        public let maxToolCalls: Int
+
+        public init(maxRounds: Int, maxToolCalls: Int = .max) {
+            self.maxRounds = max(1, maxRounds)
+            self.maxToolCalls = max(1, maxToolCalls)
+        }
+
+        public static let standard = ToolLoopBudget(maxRounds: 4)
+        public static let deepResearch = ToolLoopBudget(
+            maxRounds: DRTuluProfile.defaultMaxToolRounds,
+            maxToolCalls: DRTuluProfile.defaultMaxToolRounds
+        )
+    }
+
     public func executeToolLoop(
         messages: [ChatMessageInput],
         tools: [ToolDefinition],
         maxRounds: Int = 4,
         handler: @Sendable (ToolCallOutput) async throws -> String
     ) async throws -> BasaltFoundationResponse {
+        try await executeToolLoop(
+            messages: messages,
+            tools: tools,
+            budget: ToolLoopBudget(maxRounds: maxRounds),
+            handler: handler
+        )
+    }
+
+    public func executeToolLoop(
+        messages: [ChatMessageInput],
+        tools: [ToolDefinition],
+        budget: ToolLoopBudget,
+        handler: @Sendable (ToolCallOutput) async throws -> String
+    ) async throws -> BasaltFoundationResponse {
         var history = messages
-        let rounds = max(1, maxRounds)
-        for _ in 0 ..< rounds {
+        var toolCallsExecuted = 0
+        for _ in 0 ..< budget.maxRounds {
             try Task.checkCancellation()
             var turnRequest = BasaltFoundationRequest(messages: history, model: modelID)
             turnRequest.tools = tools
@@ -87,7 +117,13 @@ public struct BasaltFoundationModelProvider: Sendable {
                 ChatMessageInput(role: .assistant, text: reply.text, toolCalls: reply.toolCalls)
             )
             for call in reply.toolCalls {
-                let output = try await handler(call)
+                let output: String
+                if toolCallsExecuted < budget.maxToolCalls {
+                    toolCallsExecuted += 1
+                    output = try await handler(call)
+                } else {
+                    output = "tool call budget (\(budget.maxToolCalls)) reached; synthesize final answer"
+                }
                 history.append(
                     ChatMessageInput(
                         role: .tool,
@@ -97,6 +133,7 @@ public struct BasaltFoundationModelProvider: Sendable {
                     )
                 )
             }
+            if toolCallsExecuted >= budget.maxToolCalls { break }
         }
         var finalRequest = BasaltFoundationRequest(messages: history, model: modelID)
         finalRequest.toolChoice = ToolChoice(callsDisabled: true)
