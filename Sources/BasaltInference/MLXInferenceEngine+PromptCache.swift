@@ -39,13 +39,15 @@ extension MLXInferenceEngine {
     }
 
     func cacheIsHybrid(_ container: ModelContainer, epoch: ModelEpoch) async -> Bool {
-        if let known = modelIsHybrid { return known }
+        if epoch == modelEpoch, let known = modelIsHybrid { return known }
         let kinds = (try? await container.perform { context -> (hybrid: Bool, recurrent: Bool) in
             let cache = try context.model.newCache(parameters: nil)
             let recurrent = cache.contains { $0 is MambaCache || $0 is RWKV7LayerCache || $0 is XLSTMLayerCache || $0 is FastWeightLayerCache }
                 || context.model is BailingHybridModel
                 || context.model is Mamba3Model
                 || context.model is GatedDeltaNet2Model
+                || context.model is Raon1NanoModel
+                || context.model is Raon1MiniModel
             return (PromptCache(cache).isHybrid, recurrent)
         }) ?? (hybrid: false, recurrent: false)
         record(.learned(epoch) { ($0.isHybrid, $0.hasRecurrentState) = (kinds.hybrid, kinds.recurrent) })
@@ -54,18 +56,20 @@ extension MLXInferenceEngine {
 
     func snapshotBoundary(
         _ count: Int, container: ModelContainer, epoch: ModelEpoch, template: String?,
+        policy: ReasoningPolicy = .modelDefault,
         _ makeInput: @Sendable (String) -> UserInput
     ) async -> Int {
         guard await cacheIsHybrid(container, epoch: epoch) else { return count - 1 }
-        if let template, let suffix = templateSuffixes[template] {
+        let suffixKey = template.map { "\($0)|\(policy)" }
+        if let suffixKey, let suffix = templateSuffixes[suffixKey] {
             return count - suffix
         }
         let suffix = await HybridPrefixSnapshot.templateSuffixLength(container, makeInput)
-        if let template, epoch == modelEpoch {
+        if let suffixKey, epoch == modelEpoch {
             if templateSuffixes.count >= 64 {
                 templateSuffixes.removeAll()
             }
-            templateSuffixes[template] = suffix
+            templateSuffixes[suffixKey] = suffix
         }
         return count - suffix
     }

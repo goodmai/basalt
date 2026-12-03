@@ -280,7 +280,9 @@ extension MLXInferenceEngine {
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
             capabilities: modelFacts.capabilities, adapter: adapterNamespace, polarRotated: modelFacts.polarRotated,
-            kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed)
+            kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed,
+            reasoningEffortSteering: modelFacts.reasoningEffortSteering,
+            defaultReasoningEffort: configuration.reasoningEffort)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (
@@ -300,7 +302,7 @@ extension MLXInferenceEngine {
     func boundary(_ namespace: String?, _ prompt: PromptInput, _ rendered: RenderedPrompt, container: ModelContainer, epoch: ModelEpoch) async throws -> Int {
         try faults.check(.snapshotBoundary)
         guard namespace != nil else { return prompt.tokens.count - 1 }
-        return await snapshotBoundary(prompt.renderedCount, container: container, epoch: epoch, template: rendered.template, rendered.makeInput)
+        return await snapshotBoundary(prompt.renderedCount, container: container, epoch: epoch, template: rendered.template, policy: rendered.policy, rendered.makeInput)
     }
 
     func relayStream(

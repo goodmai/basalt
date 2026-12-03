@@ -235,16 +235,14 @@ extension WeightConverter {
 
     static func dense(_ tensor: MLXArray, _ packed: PackedWeight?) -> MLXArray {
         guard let packed else { return tensor }
-        if let globalScale = packed.globalScale, tensor.ndim == 3, globalScale.ndim == 1 {
-            let deq = MLX.dequantized(
+        if packed.directGlobalScale, let globalScale = packed.globalScale {
+            return UniversalSourceReader.dequantizeDirectGlobalScale(
                 tensor, scales: packed.scales, biases: packed.biases,
-                groupSize: packed.quantization.groupSize, bits: packed.quantization.bits, mode: packed.quantization.mode)
-            return (deq * (globalScale / (448 * 6)).reshaped([-1, 1, 1])).asType(deq.dtype)
+                globalScale: globalScale, quantization: packed.quantization)
         }
-        return MLX.dequantized(
+        return UniversalSourceReader.dequantizeWithGlobalScale(
             tensor, scales: packed.scales, biases: packed.biases,
-            groupSize: packed.quantization.groupSize, bits: packed.quantization.bits, mode: packed.quantization.mode,
-            globalScale: packed.globalScale)
+            globalScale: packed.globalScale, quantization: packed.quantization)
     }
 
     static func isLinearLike(_ key: String, _ tensor: MLXArray, allowBareExperts: Bool = false) -> Bool {
@@ -344,6 +342,7 @@ extension WeightConverter {
             config["quantization"] = block
             config["quantization_config"] = block
         }
+        if precision != .source { config["raon_global_scaled_linears"] = nil }
         try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appending(component: "config.json"))
     }
@@ -371,6 +370,7 @@ struct PackedWeight {
     var scales: MLXArray
     var biases: MLXArray?
     var globalScale: MLXArray? = nil
+    var directGlobalScale: Bool = false
     var quantization: BaseConfiguration.Quantization
 
     func arrays(_ base: String, weight: MLXArray) -> [String: MLXArray] {
@@ -386,6 +386,7 @@ struct SourceLayout {
     let shardOf: [String: URL]
     let quantization: BaseConfiguration.PerLayerQuantization?
     let allowsBareStackedExperts: Bool
+    let globalScaledLinears: Set<String>
 
     init(directory: URL, config: [String: Any], configData: Data) throws {
         let index = (try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")))
@@ -402,6 +403,7 @@ struct SourceLayout {
         let modelType = (config["model_type"] as? String)
             ?? ((config["text_config"] as? [String: Any])?["model_type"] as? String)
         allowsBareStackedExperts = modelType.map { AliceAIModel.supportedModelTypes.contains($0.lowercased()) } ?? false
+        globalScaledLinears = Self.directGlobalScaledLayers(in: config)
         quantization = (config["quantization"] == nil && config["quantization_config"] == nil)
             ? nil : try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData).perLayerQuantization
         for key in shardOf.keys where key.hasSuffix(".scales") {
@@ -410,6 +412,16 @@ struct SourceLayout {
                 throw WeightConverter.Failure.malformed("\(base) is quantized but config.json has no quantization for it")
             }
         }
+    }
+
+    static func directGlobalScaledLayers(in config: [String: Any]) -> Set<String> {
+        let entries = (config["raon_global_scaled_linears"] as? [String]) ?? []
+        var out: Set<String> = []
+        for entry in entries {
+            out.insert(entry)
+            out.insert(entry.hasPrefix("model.") ? String(entry.dropFirst("model.".count)) : "model.\(entry)")
+        }
+        return out
     }
 
     func isCompanion(_ key: String) -> Bool {
@@ -432,7 +444,9 @@ struct SourceLayout {
         guard let scales = try take(base + ".scales") else { return nil }
         return PackedWeight(
             scales: scales, biases: try take(base + ".biases"),
-            globalScale: try take(base + ".global_scale"), quantization: quantization)
+            globalScale: try take(base + ".global_scale"),
+            directGlobalScale: globalScaledLinears.contains(base),
+            quantization: quantization)
     }
 }
 
@@ -528,7 +542,7 @@ struct ShardWriter {
 }
 
 extension WeightConverter {
-    static func quantizedNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+    package static func quantizedNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         guard weight.ndim == 3 else {
             let global = maximum(abs(weight.asType(.float32)).max(), MLXArray(Float(1e-12)))
             let (wq, scales, _) = MLX.quantized(weight, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: global)

@@ -312,6 +312,12 @@ extension FlintModel {
         if let linear = module as? Linear, hasGlobalScale {
             return QuantizedLinear(weight: linear.weight, bias: linear.bias, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: MLXArray(Float(1)))
         }
+        if let multi = module as? Raon1MultiLinear {
+            let placeholder = hasGlobalScale ? MLXArray.ones([multi.numHeads], dtype: .float32) : nil
+            return Raon1QuantizedMultiLinear(
+                weight: multi.weight, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: placeholder
+            )
+        }
         return quantizeSingle(layer: module, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
     }
 }

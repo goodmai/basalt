@@ -317,6 +317,9 @@ public enum ModelProfileRegistry {
         "muse-glimmer": MuseGlimmerProfile(),
         "gpt_oss": GPTOSSProfile(),
         "bailing_hybrid": BailingHybridProfile(),
+        "raon1_nano": RaonProfile(),
+        "raon1_mini": RaonProfile(),
+        "raon1": RaonProfile(),
     ]
 
     private static let prefixProfiles: [(String, any ModelProfile)] = [
