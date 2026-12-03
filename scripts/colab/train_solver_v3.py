@@ -1684,6 +1684,7 @@ def train_v3(args: argparse.Namespace) -> None:
     )
     history: list[dict[str, Any]] = []
     best_solve = -1.0
+    best_hf_root = hf_root_floor
     best_ckpt_summary: dict[str, Any] = {}
     eval_idx = 0
     t_run_start = time.perf_counter()
@@ -2041,6 +2042,27 @@ def train_v3(args: argparse.Namespace) -> None:
                 )
                 save_eval_metrics(out_dir / "eval_metrics.json", ckpt_payload)
                 export_parity_fixture(out_dir / "parity_fixture.safetensors", model, bank_s, bank_o, depth_reg, obs_p, goal_p, mot_p, mask_p)
+                generate_plots(history, out_dir)
+                _write_v3_readme(out_dir, history, None, accelerator, cfg, param_count, args.hf_repo)
+                if hf_api is not None and solve_now > best_hf_root:
+                    best_hf_root = solve_now
+                    hf_api.upload_folder(
+                        folder_path=str(out_dir),
+                        path_in_repo="",
+                        repo_id=args.hf_repo,
+                        repo_type="model",
+                        allow_patterns=[
+                            "model.safetensors",
+                            "config.json",
+                            "eval_metrics.json",
+                            "parity_fixture.safetensors",
+                            "learning_curves.png",
+                            "checkpoint_matrix.png",
+                            "README.md",
+                        ],
+                        commit_message=f"Promote live best at step {step} ({solve_now*100:.2f}% > {hf_root_floor*100:.2f}%)",
+                    )
+                    print(f"[ts17] Promoted live <root> on HF at step={step} (best={solve_now*100:.2f}%)", flush=True)
 
             # Restore raw training weights if EMA was temporarily swapped into model for eval/export
             if raw_backup is not None:
@@ -2050,6 +2072,28 @@ def train_v3(args: argparse.Namespace) -> None:
                             p.data.copy_(raw_backup[n])
 
             generate_plots(history, out_dir)
+            if hf_api is not None and step % 5000 == 0:
+                backup_payload = dict(best_ckpt_summary or ckpt_payload)
+                backup_payload["history"] = history
+                save_eval_metrics(out_dir / "eval_metrics.json", backup_payload)
+                _write_v3_readme(out_dir, history, None, accelerator, cfg, param_count, args.hf_repo)
+                hf_api.upload_folder(
+                    folder_path=str(out_dir),
+                    path_in_repo="runs/30k-v5",
+                    repo_id=args.hf_repo,
+                    repo_type="model",
+                    allow_patterns=[
+                        "model.safetensors",
+                        "config.json",
+                        "eval_metrics.json",
+                        "parity_fixture.safetensors",
+                        "learning_curves.png",
+                        "checkpoint_matrix.png",
+                        "README.md",
+                    ],
+                    commit_message=f"Periodic backup runs/30k-v5 at step {step} (best={best_solve*100:.2f}%)",
+                )
+                print(f"[ts17] Backed up runs/30k-v5 at step={step} (best={best_solve*100:.2f}%)", flush=True)
             if 0.95 in reached_milestones and max_stage >= 4 and step >= args.min_steps_before_early_stop:
                 print("[ts17] Reached 95%+ overall mastery at full curriculum stage 4; stopping early!", flush=True)
                 break
