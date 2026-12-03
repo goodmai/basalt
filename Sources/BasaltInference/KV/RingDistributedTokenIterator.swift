@@ -18,6 +18,8 @@ struct RingDistributedTokenIterator: TokenIteratorProtocol {
     var promptPrefillTime: TimeInterval = 0
     private var pendingToken: Int?
     private var lastEmitted: Int?
+    private let hasDecodeHook: Bool
+    private let activeProbe: (any ForwardProbe)?
 
     init(
         input: LMInput,
@@ -31,9 +33,12 @@ struct RingDistributedTokenIterator: TokenIteratorProtocol {
         self.model = model
         self.session = session
         self.failure = failure
-        self.processor = components.logitProcessor(parameters: parameters)
+        let resolvedProcessor = components.makeProcessor(parameters: parameters)
+        self.processor = resolvedProcessor
         self.sampler = parameters.sampler()
         self.maxTokens = parameters.maxTokens
+        self.hasDecodeHook = DecodeHookPipeline.hasHooks(resolvedProcessor)
+        self.activeProbe = DecodeHookPipeline.makeProbe(base: currentBasaltForwardProbe, processor: resolvedProcessor)
 
         let resetStep = try session.sendCommand(.reset)
         self.cache = ShardedKVCache.replacingFullAttention(
@@ -50,6 +55,9 @@ struct RingDistributedTokenIterator: TokenIteratorProtocol {
 
     private mutating func prefill(input: LMInput, prefill: PrefillParameters) throws {
         processor?.prompt(input.text.tokens)
+        if hasDecodeHook {
+            DecodeHookPipeline.prefetchPrompt(&processor, promptTokens: input.text.tokens)
+        }
         let tokenIds = input.text.tokens.asType(.int32).asArray(Int32.self)
         guard !tokenIds.isEmpty else { return }
 
@@ -66,7 +74,9 @@ struct RingDistributedTokenIterator: TokenIteratorProtocol {
             let step = try session.sendCommand(.prefill, tokens: chunk)
             session.beginForwardStep(step)
             try autoreleasepool {
-                let output = model(LMInput.Text(tokens: MLXArray(chunk).reshaped(1, chunk.count)), cache: cache, state: state)
+                let output = withBasaltForwardProbe(activeProbe) {
+                    model(LMInput.Text(tokens: MLXArray(chunk).reshaped(1, chunk.count)), cache: cache, state: state)
+                }
                 state = output.state
                 if isLast {
                     let tail = output.logits[0..., -1, 0...]
@@ -144,7 +154,12 @@ struct RingDistributedTokenIterator: TokenIteratorProtocol {
             do {
                 let step = try session.sendCommand(.decode, tokens: [Int32(previous)])
                 session.beginForwardStep(step)
-                let output = model(LMInput.Text(tokens: MLXArray([Int32(previous)]).reshaped(1, 1)), cache: cache, state: state)
+                if hasDecodeHook {
+                    DecodeHookPipeline.prefetchSingle(&processor, token: previous)
+                }
+                let output = withBasaltForwardProbe(activeProbe) {
+                    model(LMInput.Text(tokens: MLXArray([Int32(previous)]).reshaped(1, 1)), cache: cache, state: state)
+                }
                 state = output.state
                 let tail = output.logits[0..., -1, 0...]
                 try evaluateForward(tail)

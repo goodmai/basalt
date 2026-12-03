@@ -214,10 +214,10 @@ extension MLXInferenceEngine {
         cache: [KVCache],
         state: inout LMOutput.State?
     ) -> MLXArray {
-        if let probe, let probable = context.model as? any BasaltProbableModel {
+        if let probe, state == nil, let probable = context.model as? any BasaltProbableModel {
             return probable.forwardWithProbe(MLXArray(tokens)[.newAxis], cache: cache, probe: probe)
         }
-        return withForwardProbe(probe) {
+        return withBasaltForwardProbe(probe) {
             let out = context.model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: cache, state: state)
             state = out.state
             return out.logits

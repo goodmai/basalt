@@ -184,11 +184,11 @@ public final class AliceAIModel: Module, LLMModel, KVCacheDimensionProvider, LoR
     public var loraLayers: [Module] { model.layers }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forwardWithProbe(inputs, cache: cache, probe: nil)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
     }
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
-        let hidden = model(input.tokens, cache: cache, probe: nil, useKernel: nil)
+        let hidden = model(input.tokens, cache: cache, probe: currentBasaltForwardProbe, useKernel: nil)
         let logits = projectLogits(hidden)
         guard state?[mtpEmitFlagKey] ?? false else { return LMOutput(logits: logits) }
         var outState = state ?? LMOutput.State()
@@ -200,7 +200,7 @@ public final class AliceAIModel: Module, LLMModel, KVCacheDimensionProvider, LoR
     }
 
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        projectLogits(model(inputs, cache: cache, probe: probe, useKernel: nil))
+        projectLogits(model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe, useKernel: nil))
     }
 
     package func forward(_ inputs: MLXArray, cache: [KVCache]?, useKernel: Bool) -> MLXArray {

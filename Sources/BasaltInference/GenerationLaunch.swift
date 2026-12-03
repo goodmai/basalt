@@ -164,36 +164,36 @@ struct GenerationLauncher {
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = mask.replacingFullAttention(try model.newCache(parameters: exact), zoning: zoning)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: exact.lastRowPrefill)
         case .quest(let topK):
             let cache = QuestKVCache.replacingFullAttention(try model.newCache(parameters: params), topK: topK)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: params.lastRowPrefill)
         case .sageMX(let mode):
             let cache = SageMXKVCache.replacingFullAttention(try model.newCache(parameters: params), mode: mode)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: params.lastRowPrefill)
         case .kvarn(let useQJL):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exact), useQJL: useQJL)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: exact.lastRowPrefill)
         case .gaugeRoPE(let layout):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exact), layout: layout, codecs: gaugeRoPECodecs)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: exact.lastRowPrefill)
         case .zoned(let zones, let precision):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = ZonedKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones, precision: precision)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: exact.lastRowPrefill)
         case .evicting(let zones):
             var exact = params
             (exact.kvBits, exact.kvScheme) = (nil, nil)
             let cache = EvictingKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: exact.lastRowPrefill)
         case .kEqVRow(let layout):
             let cache = QuantizedKEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout, parameters: params)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
+            return try probed(input, cache: cache, parameters: params.lastRowPrefill)
         case .stock:
             return try stock(batch: batch, lookup: lookup)
         }
@@ -211,19 +211,25 @@ struct GenerationLauncher {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
                 input: input, model: model, layers: layers,
-                decoding: DecodingSettings(processor: components.logitProcessor(parameters: launchParams), parameters: launchParams.lastRowPrefill),
+                decoding: DecodingSettings(
+                    processor: components.makeProcessor(parameters: launchParams),
+                    parameters: launchParams.lastRowPrefill,
+                    forwardProbe: context.probe),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         guard lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
               PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
-            return uncached(try TokenIterator(input: input, model: model, cache: fresh, parameters: launchParams.lastRowPrefill, components: components), layers: fresh)
+            return try probed(input, cache: fresh, parameters: launchParams.lastRowPrefill, layers: fresh)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
         quantizing.kvQuantization = launchParams.kvBits == nil && launchParams.kvScheme == nil ? nil : launchParams
         return uncached(try PromptLookupTokenIterator(
             prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: fresh,
-            decoding: DecodingSettings(processor: components.makeProcessor(parameters: launchParams), parameters: launchParams),
+            decoding: DecodingSettings(
+                processor: components.makeProcessor(parameters: launchParams),
+                parameters: launchParams,
+                forwardProbe: context.probe),
             lookup: quantizing), layers: fresh)
     }
 
@@ -321,18 +327,35 @@ struct GenerationLauncher {
         }
         if let batch, head.state == nil, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
+            let decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
             return launching(try BatchedTokenIterator(
-                input: tail, model: context.model, layers: layers, decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
+                input: tail, model: context.model, layers: layers, decoding: decoding,
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
         }
         if lookup.requested, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(
                 prompt: PromptLookupTokenIterator.Prompt(input: tail, history: input.text.tokens.asArray(Int.self)), model: context.model,
-                cache: cache.layers, state: head.state, decoding: DecodingSettings(processor: processor, parameters: launchParams),
+                cache: cache.layers, state: head.state,
+                decoding: DecodingSettings(processor: processor, parameters: launchParams, forwardProbe: context.probe),
                 lookup: lookup))
         }
-        return launching(try TokenIterator(
+        return launching(try ProbedTokenIterator(
             input: tail, model: context.model, cache: cache.layers, state: head.state,
-            processor: processor, sampler: launchParams.sampler(), prefill: launchParams.lastRowPrefill.prefill, maxTokens: launchParams.maxTokens))
+            decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)))
+    }
+}
+
+extension GenerationLauncher {
+    func probed(
+        _ input: LMInput,
+        cache: [any KVCache]?,
+        parameters: GenerateParameters,
+        layers: [any KVCache]? = nil
+    ) throws -> MLXInferenceEngine.GenerationLaunch {
+        uncached(
+            try ProbedTokenIterator(
+                input: input, model: context.model, cache: cache,
+                parameters: parameters, components: components, forwardProbe: context.probe),
+            layers: layers)
     }
 }

@@ -139,11 +139,11 @@ public final class BailingHybridModel: Module, LLMModel, KVCacheDimensionProvide
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forwardWithProbe(inputs, cache: cache, probe: nil)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
     }
 
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        let hidden = model(inputs, cache: cache, probe: probe)
+        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         if let lmHead {
             return lmHead(hidden)
         }

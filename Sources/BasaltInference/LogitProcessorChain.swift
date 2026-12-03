@@ -66,11 +66,14 @@ enum LogitStage {
     case dynamicTemperature(EntropyDynamicTemperature)
     case nonFiniteGuard(NonFiniteLogitGuard)
     case reasoningLoop(ReasoningLoopTransitionProcessor)
+    case decodeHook(any DecodeLogitHook)
     case other(any LogitProcessor)
 
     init(_ processor: any LogitProcessor) {
         if let stage = (processor as? any LogitStageConvertible)?.logitStage {
             self = stage
+        } else if let hook = processor as? any DecodeLogitHook, !(processor is PromptAnchoredProcessor) {
+            self = .decodeHook(hook)
         } else {
             self = .other(processor)
         }
@@ -79,6 +82,7 @@ enum LogitStage {
     var carriesForcedTokens: Bool {
         switch self {
         case .jsonConstraint: true
+        case .decodeHook(let value): value is any ForcedTokenSource
         case .other(let value): value is any ForcedTokenSource
         case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard, .reasoningLoop:
             false
@@ -99,6 +103,7 @@ enum LogitStage {
         case .dynamicTemperature(let value): value
         case .nonFiniteGuard(let value): value
         case .reasoningLoop(let value): value
+        case .decodeHook(let value): value
         case .other(let value): value
         }
     }
@@ -107,6 +112,7 @@ enum LogitStage {
         switch self {
         case .dry(let value): .dry(value.copy())
         case .noRepeatNGram(let value): .noRepeatNGram(value.copy())
+        case .decodeHook(let value): .decodeHook(value.copy())
         case .other(let value): .other(value.copy())
         case .penalty, .repetition, .presence, .logitProbe, .confidence, .jsonConstraint, .excludeTopChoices, .dynamicTemperature, .nonFiniteGuard, .reasoningLoop:
             self
@@ -130,6 +136,9 @@ enum LogitStage {
         case .reasoningLoop(var value):
             value.prompt(tokens)
             self = .reasoningLoop(value)
+        case .decodeHook(var value):
+            value.prompt(tokens)
+            self = .decodeHook(value)
         case .other(var value):
             value.prompt(tokens)
             self = .other(value)
@@ -152,6 +161,7 @@ enum LogitStage {
         case .dynamicTemperature(let value): value.process(logits: logits)
         case .nonFiniteGuard(let value): value.process(logits: logits)
         case .reasoningLoop(let value): value.process(logits: logits)
+        case .decodeHook(let value): value.process(logits: logits)
         case .other(let value): value.process(logits: logits)
         }
     }
@@ -188,6 +198,9 @@ enum LogitStage {
         case .reasoningLoop(var value):
             value.didSample(token: token)
             self = .reasoningLoop(value)
+        case .decodeHook(var value):
+            value.didSample(token: token)
+            self = .decodeHook(value)
         case .other(var value):
             value.didSample(token: token)
             self = .other(value)
@@ -195,12 +208,60 @@ enum LogitStage {
             break
         }
     }
+}
+
+extension LogitStage {
+    var orderRank: Int {
+        switch self {
+        case .decodeHook(let hook):
+            switch hook.hookPlacement {
+            case .rawLogits: 0
+            case .postPenalty: 2
+            }
+        case .penalty, .repetition, .presence, .dry, .noRepeatNGram:
+            1
+        case .jsonConstraint:
+            3
+        case .logitProbe, .confidence:
+            4
+        case .reasoningLoop, .other:
+            5
+        case .excludeTopChoices, .dynamicTemperature:
+            6
+        case .nonFiniteGuard:
+            7
+        }
+    }
+
+    var isStochasticFilter: Bool {
+        switch self {
+        case .excludeTopChoices, .dynamicTemperature: true
+        case .penalty, .repetition, .presence, .dry, .logitProbe, .noRepeatNGram, .confidence, .jsonConstraint, .nonFiniteGuard, .reasoningLoop, .decodeHook, .other:
+            false
+        }
+    }
+
+    var isDecodeHook: Bool {
+        if case .decodeHook = self { return true }
+        return false
+    }
+
+    mutating func prefetchTokens(_ tokens: Span<UInt32>) {
+        guard case .decodeHook(var value) = self else { return }
+        value.prefetchTokens(tokens)
+        self = .decodeHook(value)
+    }
 
     mutating func takeForcedTokens(limit: Int) -> [Int] {
         switch self {
         case .jsonConstraint(var value):
             let tokens = value.takeForcedTokens(limit: limit)
             self = .jsonConstraint(value)
+            return tokens
+        case .decodeHook(let value):
+            guard var source = value as? any ForcedTokenSource else { return [] }
+            let tokens = source.takeForcedTokens(limit: limit)
+            if let updated = source as? any DecodeLogitHook { self = .decodeHook(updated) }
             return tokens
         case .other(let value):
             guard var source = value as? any ForcedTokenSource else { return [] }
@@ -217,6 +278,15 @@ enum LogitStage {
         case .jsonConstraint(var value):
             value.didSampleForced(token)
             self = .jsonConstraint(value)
+        case .decodeHook(let value):
+            if var source = value as? any ForcedTokenSource {
+                source.didSampleForced(token)
+                if let updated = source as? any DecodeLogitHook { self = .decodeHook(updated) }
+            } else {
+                var copy = value
+                copy.didSample(token: token)
+                self = .decodeHook(copy)
+            }
         case .other(let value):
             if var source = value as? any ForcedTokenSource {
                 source.didSampleForced(token)
@@ -237,9 +307,29 @@ typealias BasaltChainedLogitProcessor = LogitProcessorChain
 struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
     var stages: ContiguousArray<LogitStage>
     var hasForcedSource = false
+    var hasDecodeHook = false
 
     var processors: [any LogitProcessor] {
         stages.map(\.erased)
+    }
+
+    var hiddenObservers: [any DecodeHiddenObserver] {
+        guard hasDecodeHook else { return [] }
+        var observers: [any DecodeHiddenObserver] = []
+        for stage in stages {
+            if case .decodeHook(let hook) = stage, let observer = hook.hiddenObserver {
+                observers.append(observer)
+            }
+        }
+        return observers
+    }
+
+    var bypassesStochasticFilters: Bool {
+        guard hasDecodeHook else { return false }
+        return stages.contains {
+            if case .decodeHook(let hook) = $0 { return hook.bypassesStochasticFilters }
+            return false
+        }
     }
 
     init(capacity: Int = 0) {
@@ -259,15 +349,21 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
         for processor in processors { append(processor) }
     }
 
-    mutating func appendStage(_ stage: LogitStage) {
-        stages.append(stage)
+    private mutating func insertStage(_ stage: LogitStage, atFront: Bool) {
+        let rank = stage.orderRank
+        let index = stages.firstIndex { atFront ? $0.orderRank >= rank : $0.orderRank > rank } ?? stages.endIndex
+        stages.insert(stage, at: index)
         hasForcedSource = hasForcedSource || stage.carriesForcedTokens
+        hasDecodeHook = hasDecodeHook || stage.isDecodeHook
+    }
+
+    mutating func appendStage(_ stage: LogitStage) {
+        insertStage(stage, atFront: false)
     }
 
     mutating func append(_ processor: any LogitProcessor) {
         if let nested = processor as? LogitProcessorChain {
-            stages.append(contentsOf: nested.stages)
-            hasForcedSource = hasForcedSource || nested.hasForcedSource
+            for stage in nested.stages { appendStage(stage) }
         } else {
             appendStage(LogitStage(processor))
         }
@@ -275,14 +371,9 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
 
     mutating func prepend(_ processor: any LogitProcessor) {
         if let nested = processor as? LogitProcessorChain {
-            var combined = nested.stages
-            combined.append(contentsOf: stages)
-            stages = combined
-            hasForcedSource = hasForcedSource || nested.hasForcedSource
+            for stage in nested.stages.reversed() { insertStage(stage, atFront: true) }
         } else {
-            let stage = LogitStage(processor)
-            stages.insert(stage, at: 0)
-            hasForcedSource = hasForcedSource || stage.carriesForcedTokens
+            insertStage(LogitStage(processor), atFront: true)
         }
     }
 
@@ -290,6 +381,7 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
         var duplicate = LogitProcessorChain(capacity: stages.count)
         for stage in stages { duplicate.stages.append(stage.copied()) }
         duplicate.hasForcedSource = hasForcedSource
+        duplicate.hasDecodeHook = hasDecodeHook
         return duplicate
     }
 
@@ -297,9 +389,22 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
         for index in stages.indices { stages[index].prompt(prompt) }
     }
 
+    mutating func prefetchTokens(_ tokens: Span<UInt32>) {
+        guard hasDecodeHook else { return }
+        for index in stages.indices { stages[index].prefetchTokens(tokens) }
+    }
+
     func process(logits: MLXArray) -> MLXArray {
         var current = logits
-        for index in stages.indices { current = stages[index].process(logits: current) }
+        var bypassStochastic = false
+        for index in stages.indices {
+            let stage = stages[index]
+            if bypassStochastic && stage.isStochasticFilter { continue }
+            current = stage.process(logits: current)
+            if case .decodeHook(let hook) = stage, hook.bypassesStochasticFilters {
+                bypassStochastic = true
+            }
+        }
         return current
     }
 
