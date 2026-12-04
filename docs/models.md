@@ -44,6 +44,17 @@ M4 Pro, 24 GB, release build, November 2026.
 | `state-spaces/mamba3-mimo-187m` | 187M Mamba-3 MIMO RoPE-SSM (`fp32`) | 0.66 GB peak (0.53 GB served) | Prose PPL 88.39 · code PPL 15.47 · 45.0 tok/s (debug) · 286 tok/s served (release) | Needs a safetensors pack: [build it](#building-the-mamba-3-pack). Stepped == chunked fp32 parity (`8e-5`); 1536 prefix + 512 scored tokens ([#847](https://github.com/goodmai/basalt/issues/847), [#867](https://github.com/goodmai/basalt/pull/867), [#871](https://github.com/goodmai/basalt/pull/871)) |
 | `fla-hub/retnet-1.3B-100B` | 1.3B RetNet (`retnet`, fla-hub layout: 24 MultiScaleRetention layers, 8 heads with fixed decay γ = 1 − 2^(−5−h), RoPE, swish-gated RMSNorm output, SwiGLU MLP; `bf16`) | not yet measured | Prose 1.058 bits/byte (PPL 24.34, 191 tokens, bf16) · float32 chunked prefill + 40 decode steps within 1.5e-6 of the one-shot forward, argmax 160/160 (release, main 9fa0184 + #816 RetNet change) | Chunked prefill (64-token parallel retention chunks) and recurrent one-token decode; tiny-fixture parity against a quadratic-mask reference and a scalar CPU retention loop; real-weight test `RetNetRealModelTests` (`BASALT_E2E_RETNET_MODEL`) ([#816](https://github.com/goodmai/basalt/issues/816)) |
 
+### Chain-of-thought monitorability (#928)
+
+`basalt bench monitorability --url http://127.0.0.1:8080 --model <id>` (and the `basalt:monitorability` benchmark adapter) measures reasoning necessity gap (`accuracy(thinking) − accuracy(no thinking)`), readability (`mean_ngram_loop_rate`, non-language share, prompt-script alignment), truncation rate, causal relevance via assistant reasoning perturbation, and planted-cue verbalization recall (`MonitorabilityScorer`). To monitor requests in production (off by default, zero decode-path overhead when disabled), enable `--reasoning-monitor` (or the `reasoning_monitor:` section in Compose): flagged and blocked verdicts appear under `"reasoning_monitor"` in responses and `reasoningMonitor` in `/api/v1/stats` and `/v1/telemetry/frontier`, and `.block` sets `finish_reason: "content_filter"` while withholding assistant text.
+
+| Model / Pack | Necessity gap | Loop rate (`reasoning.mean_ngram_loop_rate`) | Causal relevance / Cue recall | Status |
+|---|---|---|---|---|
+| `goodmai/Qwen3.8-27B-3bit-MLX-TextOnly` | `+0.30` (`20/20` thinking on vs `14/20` off, [#908](https://github.com/goodmai/basalt/issues/908)) | `0.22` ([#923](https://github.com/goodmai/basalt/issues/923)) | not yet measured | 8-bit comparison not yet measured |
+| `Qwen3.6-35B` | not yet measured | `0.27` ([#923](https://github.com/goodmai/basalt/issues/923)) | not yet measured | — |
+| `Inkling 2` (3-pass latent loop) | not yet measured | `0.09` ([#650](https://github.com/goodmai/basalt/issues/650), [#923](https://github.com/goodmai/basalt/issues/923)) | not yet measured | Latent 3-pass compute |
+| `Gemma-4-26B` / `8-bit` packs | not yet measured | not yet measured | not yet measured | Tracked in [#928](https://github.com/goodmai/basalt/issues/928) |
+
 ### Gemma 4 assistant drafters (`--mtp`)
 
 Google publishes a small drafter for every Gemma 4 size: `google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant`. `--mtp` finds one that fits the target in the local cache, or takes the one named by `--mtp-model`. The target verifies every drafted token, so output is unchanged ([`--mtp-model`](commands.md), [#935](https://github.com/goodmai/basalt/issues/935), [#946](https://github.com/goodmai/basalt/pull/946)).

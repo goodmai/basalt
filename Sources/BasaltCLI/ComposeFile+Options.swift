@@ -46,6 +46,57 @@ extension ComposeFile.Walk {
         spec.mcp = out
     }
 
+    mutating func reasoningMonitor(_ node: Node?, into spec: inout ComposeSpec) {
+        let path = "reasoning_monitor"
+        guard let node, let field = fields(node, path: path, section: "reasoning_monitor") else { return }
+        var action: ReasoningMonitorVerdict.Action = .flag
+        if let raw = text(field["threshold_action"], "\(path).threshold_action") {
+            if let parsed = ReasoningMonitorVerdict.Action(rawValue: raw) {
+                action = parsed
+            } else {
+                issue("\(path).threshold_action", field["threshold_action"]!, "must be allow, flag or block")
+            }
+        }
+        let rulesNode = field["rules"]
+        let items = rulesNode?.sequence ?? []
+        if let rulesNode, rulesNode.sequence == nil { issue("\(path).rules", rulesNode, "must be a list of rules") }
+        let rules = items.enumerated().compactMap { index, item in reasoningMonitorRule(item, path: "\(path).rules[\(index)]") }
+        let maxShare = number(field["max_non_language_share"], "\(path).max_non_language_share")
+        if let maxShare, !(0 ... 1).contains(maxShare) {
+            issue("\(path).max_non_language_share", field["max_non_language_share"]!, "must lie between 0 and 1")
+        }
+        let maxLoop = number(field["max_loop_rate"], "\(path).max_loop_rate")
+        if let maxLoop, !(0 ... 1).contains(maxLoop) {
+            issue("\(path).max_loop_rate", field["max_loop_rate"]!, "must lie between 0 and 1")
+        }
+        spec.reasoningMonitor = ReasoningMonitorPolicy(
+            enabled: flag(field["enabled"], "\(path).enabled") ?? false,
+            rules: rules,
+            maxNonLanguageShare: maxShare,
+            maxLoopRate: maxLoop,
+            thresholdAction: action
+        )
+    }
+
+    mutating func reasoningMonitorRule(_ node: Node, path: String) -> ReasoningMonitorRule? {
+        guard let field = fields(node, path: path, section: "reasoning_monitor_rule") else { return nil }
+        var action: ReasoningMonitorVerdict.Action = .flag
+        if let raw = text(field["action"], "\(path).action") {
+            if let parsed = ReasoningMonitorVerdict.Action(rawValue: raw) {
+                action = parsed
+            } else {
+                issue("\(path).action", field["action"]!, "must be allow, flag or block")
+            }
+        }
+        return ReasoningMonitorRule(
+            id: text(field["id"], "\(path).id") ?? "",
+            pattern: text(field["pattern"], "\(path).pattern") ?? "",
+            action: action,
+            severityScore: number(field["severity_score"], "\(path).severity_score"),
+            reason: text(field["reason"], "\(path).reason")
+        )
+    }
+
     mutating func integer(_ node: Node?, _ path: String) -> Int? {
         guard let node else { return nil }
         guard let value = node.int else {

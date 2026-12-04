@@ -30,6 +30,7 @@ public protocol ModelOrchestrating: Actor {
     func setFreeMemoryProbe(_ probe: @escaping @Sendable () -> Int64)
     func setModelId(_ id: String)
     func setAdaptiveThinkingBudget(_ enabled: Bool)
+    func setReasoningMonitorPolicy(_ policy: ReasoningMonitorPolicy)
     func setDocumentTranscriber(_ transcriber: (any DocumentTranscriber)?, imageFallback: Bool)
     func setSpeechFallback(_ fallback: (any AudioTranscriber)?)
     func loadModel(path: String) async throws(BasaltError)
@@ -90,6 +91,8 @@ extension ModelOrchestrating {
     public func setDocumentTranscriber(_ transcriber: (any DocumentTranscriber)?) {
         setDocumentTranscriber(transcriber, imageFallback: false)
     }
+
+    public func setReasoningMonitorPolicy(_ policy: ReasoningMonitorPolicy) {}
 
     public func shutdown() async {
         await shutdown(deadline: .seconds(5))
