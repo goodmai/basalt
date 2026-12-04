@@ -152,12 +152,14 @@ public enum Gemma4SessionInspector {
         scope: EditTargetScope = .textBackboneOnly
     ) throws -> EditTensorInspection {
         let report = try MLXInferenceEngine.report(TensorRequest(name: name, maxValues: 0), model: model)
+        let absMedian: Float? = report.percentiles.count > 2 ? report.percentiles[2] : nil
         let stats = TensorStatsSummary(
             mean: report.mean,
             std: report.std,
             minValue: report.min,
             maxValue: report.max,
-            l2Norm: report.l2
+            l2Norm: report.l2,
+            absMedian: absMedian
         )
         return EditTensorInspection(
             info: report.info,

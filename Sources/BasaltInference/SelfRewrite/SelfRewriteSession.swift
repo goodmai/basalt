@@ -13,6 +13,9 @@ public struct SelfRewriteSessionConfig: Sendable {
     public let topology: Gemma4EditTopology?
     public var transcriptURL: URL?
     public var maxEditorTokens: Int = 512
+    public var startingDiagnosisCount: Int = 0
+    public var artifactDirectory: URL? = nil
+    public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
 
     public init(
         sessionId: String = "selfedit-\(UUID().uuidString.prefix(8))",
@@ -41,6 +44,24 @@ public struct SelfRewriteSessionConfig: Sendable {
     public func withMaxEditorTokens(_ tokens: Int) -> SelfRewriteSessionConfig {
         var copy = self
         copy.maxEditorTokens = max(16, tokens)
+        return copy
+    }
+
+    public func withStartingDiagnosisCount(_ count: Int) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.startingDiagnosisCount = max(0, count)
+        return copy
+    }
+
+    public func withArtifactDirectory(_ directory: URL?) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.artifactDirectory = directory
+        return copy
+    }
+
+    public func withEditorSampling(_ sampling: EditorSamplingConfig) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.editorSampling = sampling
         return copy
     }
 }
@@ -94,6 +115,7 @@ public enum SelfRewriteSessionDriver {
         )
         let loopResult: Result<LoopSummary, any Error>
         do {
+            try SelfRewriteCensusOps.runStartingDiagnosis(state: &state, copy: copy)
             loopResult = .success(try await runLoop(state: &state, copy: &copy, editor: editor))
         } catch {
             loopResult = .failure(error)
@@ -170,9 +192,10 @@ public enum SelfRewriteSessionDriver {
 
     private static func isIdempotentAction(_ action: EditSessionAction) -> Bool {
         switch action {
-        case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .pairedPractice:
+        case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .scanOutliers, .readHidden, .pairedPractice:
             return true
-        case .registerSVD, .applyEdit, .undoLastEdit, .pairedReserved, .submit, .withdraw:
+        case .registerSVD, .registerConstant, .registerContrast, .registerSlice,
+             .applyEdit, .undoLastEdit, .pairedReserved, .submit, .withdraw:
             return false
         }
     }
@@ -292,6 +315,9 @@ extension SelfRewriteSessionDriver {
         case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .registerSVD:
             try executeReadAction(action, state: &state, copy: copy)
             return ActionOutcome()
+        case .registerConstant, .registerContrast, .registerSlice, .scanOutliers, .readHidden:
+            try SelfRewriteDiagnosticOps.executeReadAction(action, state: &state, copy: copy)
+            return ActionOutcome()
         case .applyEdit, .undoLastEdit, .pairedPractice, .pairedReserved, .submit, .withdraw:
             return try executeWriteOrEvalAction(action, epoch: epoch, state: &state, copy: &copy)
         }
@@ -357,7 +383,7 @@ extension SelfRewriteSessionDriver {
                 problems: batch, original: state.original, copy: copy, spec: spec, budget: &state.core.budget
             )
             _ = state.core.completePractice(summary: outcome.summary, expectedEpoch: epoch)
-            state.core.appendObservation(try encodePracticeObservation(outcome))
+            state.core.appendObservation(try SelfRewriteCensusOps.encodePracticeObservation(outcome))
             return ActionOutcome()
         case .pairedReserved(let seeds):
             let spec = overriddenSpec(state.evalSpec, seeds: seeds)
@@ -418,70 +444,10 @@ extension SelfRewriteSessionDriver {
             temperature: spec.config.temperature,
             stopTokenIds: spec.config.stopTokenIds,
             budgetCost: spec.config.budgetCost
-        )
+        ).withArtifactDirectory(spec.config.artifactDirectory)
         return PairedEvaluationSpec(encode: spec.encode, decode: spec.decode, grader: spec.grader, config: updated)
-    }
-
-    struct PracticeSampleObservation: Encodable {
-        let problemId: String
-        let basePassed: Bool
-        let baseExtracted: String?
-        let baseDetail: String?
-        let editedPassed: Bool
-        let editedExtracted: String?
-        let editedDetail: String?
-    }
-
-    struct PracticeObservationPayload: Encodable {
-        let problemCount: Int
-        let baseAccuracy: Double
-        let editedAccuracy: Double
-        let delta: Double
-        let standardError: Double
-        let wrongToRight: Int
-        let rightToWrong: Int
-        let samples: [PracticeSampleObservation]
-
-        enum CodingKeys: String, CodingKey {
-            case problemCount = "problem_count"
-            case baseAccuracy = "base_accuracy"
-            case editedAccuracy = "edited_accuracy"
-            case delta
-            case standardError = "standard_error"
-            case wrongToRight = "wrong_to_right"
-            case rightToWrong = "right_to_wrong"
-            case samples
-        }
-    }
-
-    private static func truncatedField(_ value: String?, limit: Int = 160) -> String? {
-        guard let value else { return nil }
-        return value.count > limit ? String(value.prefix(limit)) + "..." : value
-    }
-
-    static func encodePracticeObservation(_ outcome: PairedPracticeOutcome) throws -> String {
-        let s = outcome.summary
-        let details = outcome.samples.map {
-            PracticeSampleObservation(
-                problemId: $0.problemId,
-                basePassed: $0.baseGrade.passed,
-                baseExtracted: truncatedField($0.baseGrade.extractedAnswer),
-                baseDetail: truncatedField($0.baseGrade.detail),
-                editedPassed: $0.editedGrade.passed,
-                editedExtracted: truncatedField($0.editedGrade.extractedAnswer),
-                editedDetail: truncatedField($0.editedGrade.detail)
-            )
-        }
-        return try encodeJSON(PracticeObservationPayload(
-            problemCount: s.problemCount,
-            baseAccuracy: s.baseAccuracy,
-            editedAccuracy: s.editedAccuracy,
-            delta: s.delta,
-            standardError: s.standardError,
-            wrongToRight: s.wrongToRight,
-            rightToWrong: s.rightToWrong,
-            samples: details
-        ))
+            .withEditorEncode(spec.editorEncode)
+            .withEditorSampling(spec.editorSampling)
     }
 
     static func encodeJSON<T: Encodable>(_ value: T) throws -> String {

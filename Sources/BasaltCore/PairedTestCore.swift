@@ -77,22 +77,50 @@ public protocol PairedAnswerGrader: Sendable {
     func grade(response: String, problem: PairedProblem) -> PairedGradeResult
 }
 
+public struct PairedSampleMetrics: Sendable, Codable, Equatable {
+    public let baseTokens: Int
+    public let editedTokens: Int
+    public let baseWasCut: Bool
+    public let editedWasCut: Bool
+    public let baseIsLooping: Bool
+    public let editedIsLooping: Bool
+
+    public init(
+        baseTokens: Int,
+        editedTokens: Int,
+        baseWasCut: Bool,
+        editedWasCut: Bool,
+        baseIsLooping: Bool,
+        editedIsLooping: Bool
+    ) {
+        self.baseTokens = baseTokens
+        self.editedTokens = editedTokens
+        self.baseWasCut = baseWasCut
+        self.editedWasCut = editedWasCut
+        self.baseIsLooping = baseIsLooping
+        self.editedIsLooping = editedIsLooping
+    }
+}
+
 public struct PairedSamplePair: Sendable, Codable, Equatable {
     public let problemId: String
     public let seed: UInt64
     public let baseGrade: PairedGradeResult
     public let editedGrade: PairedGradeResult
+    public let metrics: PairedSampleMetrics?
 
     public init(
         problemId: String,
         seed: UInt64,
         baseGrade: PairedGradeResult,
-        editedGrade: PairedGradeResult
+        editedGrade: PairedGradeResult,
+        metrics: PairedSampleMetrics? = nil
     ) {
         self.problemId = problemId
         self.seed = seed
         self.baseGrade = baseGrade
         self.editedGrade = editedGrade
+        self.metrics = metrics
     }
 }
 
@@ -134,25 +162,86 @@ public enum PairedTestStatistics {
         let count = Double(max(1, deltas.count))
         let baseAcc = baseMeanSum / count
         let editedAcc = editedMeanSum / count
-        let meanDelta = editedAcc - baseAcc
-        let se: Double
-        if deltas.count > 1 {
-            let sq = deltas.reduce(0.0) { acc, d in
-                let diff = d - meanDelta
-                return acc + diff * diff
-            }
-            let variance = sq / Double(deltas.count - 1)
-            se = sqrt(max(0.0, variance) / Double(deltas.count))
-        } else {
-            se = 0.0
-        }
-        return PairedTestSummary(
+        let se = standardErrorOfMeans(deltas)
+        let agg = aggregateMetrics(order: order, samples: samples)
+        var summary = PairedTestSummary(
             problemCount: deltas.count,
             baseAccuracy: baseAcc,
             editedAccuracy: editedAcc,
             standardError: se,
             wrongToRight: wrongToRight,
             rightToWrong: rightToWrong
+        )
+        summary.baseCutRate = agg?.baseCutRate
+        summary.editedCutRate = agg?.editedCutRate
+        summary.cutStandardError = agg?.cutStandardError
+        summary.baseLoopRate = agg?.baseLoopRate
+        summary.editedLoopRate = agg?.editedLoopRate
+        summary.meanBaseTokens = agg?.meanBaseTokens
+        summary.meanEditedTokens = agg?.meanEditedTokens
+        return summary
+    }
+
+    private struct SampleMetricsAggregate {
+        let baseCutRate: Double
+        let editedCutRate: Double
+        let cutStandardError: Double
+        let baseLoopRate: Double
+        let editedLoopRate: Double
+        let meanBaseTokens: Double
+        let meanEditedTokens: Double
+    }
+
+    private static func standardErrorOfMeans(_ values: [Double]) -> Double {
+        guard values.count > 1 else { return 0.0 }
+        let mean = values.reduce(0.0, +) / Double(values.count)
+        let sq = values.reduce(0.0) { acc, v in
+            let diff = v - mean
+            return acc + diff * diff
+        }
+        return sqrt(max(0.0, sq / Double(values.count - 1)) / Double(values.count))
+    }
+
+    private static func aggregateMetrics(
+        order: [String],
+        samples: [PairedSamplePair]
+    ) -> SampleMetricsAggregate? {
+        var perProblem: [String: [PairedSampleMetrics]] = [:]
+        for sample in samples {
+            if let m = sample.metrics {
+                perProblem[sample.problemId, default: []].append(m)
+            }
+        }
+        guard !perProblem.isEmpty else { return nil }
+        var baseCuts: [Double] = []
+        var editedCuts: [Double] = []
+        var cutDeltas: [Double] = []
+        var baseLoops: [Double] = []
+        var editedLoops: [Double] = []
+        var baseToks: [Double] = []
+        var editedToks: [Double] = []
+        for id in order {
+            guard let list = perProblem[id], !list.isEmpty else { continue }
+            let n = Double(list.count)
+            let bCut = Double(list.filter(\.baseWasCut).count) / n
+            let eCut = Double(list.filter(\.editedWasCut).count) / n
+            baseCuts.append(bCut)
+            editedCuts.append(eCut)
+            cutDeltas.append(eCut - bCut)
+            baseLoops.append(Double(list.filter(\.baseIsLooping).count) / n)
+            editedLoops.append(Double(list.filter(\.editedIsLooping).count) / n)
+            baseToks.append(Double(list.reduce(0) { $0 + $1.baseTokens }) / n)
+            editedToks.append(Double(list.reduce(0) { $0 + $1.editedTokens }) / n)
+        }
+        let mCount = Double(max(1, baseCuts.count))
+        return SampleMetricsAggregate(
+            baseCutRate: baseCuts.reduce(0.0, +) / mCount,
+            editedCutRate: editedCuts.reduce(0.0, +) / mCount,
+            cutStandardError: standardErrorOfMeans(cutDeltas),
+            baseLoopRate: baseLoops.reduce(0.0, +) / mCount,
+            editedLoopRate: editedLoops.reduce(0.0, +) / mCount,
+            meanBaseTokens: baseToks.reduce(0.0, +) / mCount,
+            meanEditedTokens: editedToks.reduce(0.0, +) / mCount
         )
     }
 

@@ -4,6 +4,7 @@ public enum EditOp: Sendable, Codable, Equatable {
     case rank1Damp(module: String, vectorKey: String, alpha: Float)
     case rank1(module: String, outputKey: String, inputKey: String, scale: Float)
     case shift(tensor: String, start: Int, count: Int, valueKey: String)
+    case shiftMatched(pattern: String, start: Int, count: Int, valueKey: String)
     case clip(tensor: String, factor: Float)
     case rows(tensor: String, rowIndices: [Int], valuesKey: String)
 
@@ -16,6 +17,7 @@ public enum EditOp: Sendable, Codable, Equatable {
         case inputKey = "input_key"
         case scale
         case tensor
+        case pattern
         case start
         case count
         case valueKey = "value_key"
@@ -28,6 +30,7 @@ public enum EditOp: Sendable, Codable, Equatable {
         case rank1Damp = "rank1_damp"
         case rank1
         case shift
+        case shiftMatched = "shift_matched"
         case clip
         case rows
     }
@@ -52,6 +55,13 @@ public enum EditOp: Sendable, Codable, Equatable {
         case .shift:
             self = .shift(
                 tensor: try container.decode(String.self, forKey: .tensor),
+                start: try container.decode(Int.self, forKey: .start),
+                count: try container.decode(Int.self, forKey: .count),
+                valueKey: try container.decode(String.self, forKey: .valueKey)
+            )
+        case .shiftMatched:
+            self = .shiftMatched(
+                pattern: try container.decode(String.self, forKey: .pattern),
                 start: try container.decode(Int.self, forKey: .start),
                 count: try container.decode(Int.self, forKey: .count),
                 valueKey: try container.decode(String.self, forKey: .valueKey)
@@ -90,6 +100,12 @@ public enum EditOp: Sendable, Codable, Equatable {
             try container.encode(start, forKey: .start)
             try container.encode(count, forKey: .count)
             try container.encode(valueKey, forKey: .valueKey)
+        case .shiftMatched(let pattern, let start, let count, let valueKey):
+            try container.encode(Kind.shiftMatched, forKey: .op)
+            try container.encode(pattern, forKey: .pattern)
+            try container.encode(start, forKey: .start)
+            try container.encode(count, forKey: .count)
+            try container.encode(valueKey, forKey: .valueKey)
         case .clip(let tensor, let factor):
             try container.encode(Kind.clip, forKey: .op)
             try container.encode(tensor, forKey: .tensor)
@@ -108,6 +124,8 @@ public enum EditOp: Sendable, Codable, Equatable {
             module
         case .shift(let tensor, _, _, _), .clip(let tensor, _), .rows(let tensor, _, _):
             tensor
+        case .shiftMatched(let pattern, _, _, _):
+            pattern
         }
     }
 
@@ -117,7 +135,7 @@ public enum EditOp: Sendable, Codable, Equatable {
             [vectorKey]
         case .rank1(_, let outputKey, let inputKey, _):
             [outputKey, inputKey]
-        case .shift(_, _, _, let valueKey):
+        case .shift(_, _, _, let valueKey), .shiftMatched(_, _, _, let valueKey):
             [valueKey]
         case .clip:
             []
@@ -142,6 +160,14 @@ public struct PairedTestSummary: Sendable, Codable, Equatable {
     public var standardError: Double
     public var wrongToRight: Int
     public var rightToWrong: Int
+    public var baseCutRate: Double?
+    public var editedCutRate: Double?
+    public var cutStandardError: Double?
+    public var baseLoopRate: Double?
+    public var editedLoopRate: Double?
+    public var meanBaseTokens: Double?
+    public var meanEditedTokens: Double?
+    public var artifactPath: String?
 
     enum CodingKeys: String, CodingKey {
         case problemCount = "problem_count"
@@ -151,6 +177,14 @@ public struct PairedTestSummary: Sendable, Codable, Equatable {
         case standardError = "standard_error"
         case wrongToRight = "wrong_to_right"
         case rightToWrong = "right_to_wrong"
+        case baseCutRate = "base_cut_rate"
+        case editedCutRate = "edited_cut_rate"
+        case cutStandardError = "cut_standard_error"
+        case baseLoopRate = "base_loop_rate"
+        case editedLoopRate = "edited_loop_rate"
+        case meanBaseTokens = "mean_base_tokens"
+        case meanEditedTokens = "mean_edited_tokens"
+        case artifactPath = "artifact_path"
     }
 
     public init(
@@ -168,6 +202,25 @@ public struct PairedTestSummary: Sendable, Codable, Equatable {
         self.standardError = standardError
         self.wrongToRight = wrongToRight
         self.rightToWrong = rightToWrong
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.problemCount = try container.decode(Int.self, forKey: .problemCount)
+        self.baseAccuracy = try container.decode(Double.self, forKey: .baseAccuracy)
+        self.editedAccuracy = try container.decode(Double.self, forKey: .editedAccuracy)
+        self.delta = try container.decodeIfPresent(Double.self, forKey: .delta) ?? (self.editedAccuracy - self.baseAccuracy)
+        self.standardError = try container.decode(Double.self, forKey: .standardError)
+        self.wrongToRight = try container.decode(Int.self, forKey: .wrongToRight)
+        self.rightToWrong = try container.decode(Int.self, forKey: .rightToWrong)
+        self.baseCutRate = try container.decodeIfPresent(Double.self, forKey: .baseCutRate)
+        self.editedCutRate = try container.decodeIfPresent(Double.self, forKey: .editedCutRate)
+        self.cutStandardError = try container.decodeIfPresent(Double.self, forKey: .cutStandardError)
+        self.baseLoopRate = try container.decodeIfPresent(Double.self, forKey: .baseLoopRate)
+        self.editedLoopRate = try container.decodeIfPresent(Double.self, forKey: .editedLoopRate)
+        self.meanBaseTokens = try container.decodeIfPresent(Double.self, forKey: .meanBaseTokens)
+        self.meanEditedTokens = try container.decodeIfPresent(Double.self, forKey: .meanEditedTokens)
+        self.artifactPath = try container.decodeIfPresent(String.self, forKey: .artifactPath)
     }
 }
 

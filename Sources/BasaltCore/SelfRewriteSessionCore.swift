@@ -49,6 +49,17 @@ public enum EditSessionAction: Sendable, Codable, Equatable {
     case measureRoundTrip(tensor: String)
     case summarizeMoERouter(text: String, layers: [Int]?)
     case registerSVD(key: String, tensor: String, iterations: Int?)
+    case registerConstant(key: String, values: [Float], shape: [Int]?)
+    case registerContrast(
+        key: String,
+        positiveTexts: [String],
+        negativeTexts: [String],
+        layer: Int,
+        aggregation: ContrastAggregation?
+    )
+    case registerSlice(key: String, tensor: String, slice: EditTensorSlice)
+    case scanOutliers(filter: String?, topK: Int?)
+    case readHidden(texts: [String], layers: [Int]?, mode: HiddenReadMode?)
     case applyEdit(EditProgram)
     case undoLastEdit
     case pairedPractice(problemIds: [String], seeds: [UInt64]?)
@@ -63,6 +74,12 @@ public enum EditSessionAction: Sendable, Codable, Equatable {
         case .measureRoundTrip(let tensor): "measureRoundTrip(\(tensor))"
         case .summarizeMoERouter(_, let layers): "summarizeMoERouter(layers:\(layers?.count ?? 0))"
         case .registerSVD(let key, let tensor, _): "registerSVD(\(key)<-\(tensor))"
+        case .registerConstant(let key, let values, _): "registerConstant(\(key):\(values.count))"
+        case .registerContrast(let key, let pos, let neg, let layer, _):
+            "registerContrast(\(key) L\(layer) +\(pos.count)/-\(neg.count))"
+        case .registerSlice(let key, let tensor, _): "registerSlice(\(key)<-\(tensor))"
+        case .scanOutliers(let filter, _): "scanOutliers(\(filter ?? "*"))"
+        case .readHidden(let texts, let layers, _): "readHidden(\(texts.count)x\(layers?.count ?? 0))"
         case .applyEdit(let program): "applyEdit(\(program.ops.count) ops)"
         case .undoLastEdit: "undoLastEdit"
         case .pairedPractice(let ids, _): "pairedPractice(\(ids.count))"
@@ -98,7 +115,8 @@ public struct EditEditorTurn: Sendable, Codable, Equatable {
     }
 
     public static let readOnlyActionKeys: [String] = [
-        "pairedPractice", "registerSVD", "summarizeMoERouter", "measureRoundTrip",
+        "pairedPractice", "registerSVD", "registerConstant", "registerContrast", "registerSlice",
+        "scanOutliers", "readHidden", "summarizeMoERouter", "measureRoundTrip",
         "inspectTensor", "describeModel",
     ]
 
@@ -122,6 +140,20 @@ public struct EditEditorTurn: Sendable, Codable, Equatable {
                     result.removeSubrange(start.lowerBound ..< result.endIndex)
                 }
             }
+        }
+        let unmatchedClosers = ["</think>", "</thought>", "<channel|>"]
+        var latestCloseEnd: String.Index?
+        for closer in unmatchedClosers {
+            if let range = result.range(of: closer, options: .backwards) {
+                if let current = latestCloseEnd {
+                    if range.upperBound > current { latestCloseEnd = range.upperBound }
+                } else {
+                    latestCloseEnd = range.upperBound
+                }
+            }
+        }
+        if let cutEnd = latestCloseEnd {
+            result.removeSubrange(result.startIndex ..< cutEnd)
         }
         return result
     }
@@ -218,13 +250,18 @@ public enum SelfRewritePromptFormatter {
         - {"measureRoundTrip":{"tensor":"<tensor>"}}
         - {"summarizeMoERouter":{"text":"<probe>","layers":[0]}}
         - {"registerSVD":{"key":"<k>","tensor":"<tensor>","iterations":6}}
+        - {"registerConstant":{"key":"<k>","values":[0.5],"shape":[1]}}
+        - {"registerContrast":{"key":"<k>","positiveTexts":["..."],"negativeTexts":["..."],"layer":0,"aggregation":"lastToken"}}
+        - {"registerSlice":{"key":"<k>","tensor":"<tensor>","slice":{"start":0,"count":4}}}
+        - {"scanOutliers":{"filter":"norm","topK":10}}
+        - {"readHidden":{"texts":["..."],"layers":[0,1],"mode":{"periodicityLag":{"lastK":32,"maxLag":16}}}}
         - {"applyEdit":{"_0":{"format_version":1,"session_id":"s","base_model_fingerprint":"","approval":"pending","ops":[{"op":"clip","tensor":"<t>","factor":1.5}]}}}
         - {"undoLastEdit":{}}
         - {"pairedPractice":{"problemIds":["id1"],"seeds":[42]}}
         - {"pairedReserved":{"seeds":[42]}}
         - {"submit":{"rationale":"why"}}
         - {"withdraw":{"rationale":"why"}}
-        Supported EditOp kinds: clip(tensor,factor), rank1_damp(module,vector_key,alpha) [uses 1 registered SVD key on module path without '.weight'], rank1(module,output_key,input_key,scale) [needs 2 registered keys], shift(tensor,start,count,value_key), rows(tensor,row_indices,values_key).
+        Supported EditOp kinds: clip(tensor,factor), rank1_damp(module,vector_key,alpha) [uses 1 registered SVD or contrast key on module path without '.weight'], rank1(module,output_key,input_key,scale) [needs 2 registered keys], shift(tensor,start,count,value_key), shift_matched(pattern,start,count,value_key), rows(tensor,row_indices,values_key).
         Rules: call describeModel at most once; never repeat an already completed action; use exact '.weight' tensor names for inspectTensor/measureRoundTrip/registerSVD/clip and module path (no '.weight') with a registered SVD key for rank1_damp; run pairedPractice before submitting or withdrawing.
         Remaining budget: forwardPasses=\(budget.remainingForwardPasses), toolCalls=\(budget.remainingToolCalls), reservedTests=\(budget.remainingReservedTests).
         """
