@@ -80,7 +80,7 @@ extension ComposeScalar: ExpressibleByStringLiteral, ExpressibleByIntegerLiteral
 public enum BenchmarkAdapterID {
     public static let tierANative: Set<String> = [
         "basalt:throughput", "basalt:perplexity", "basalt:system-one",
-        "basalt:passkey", "basalt:mom", "basalt:harness",
+        "basalt:passkey", "basalt:mom", "basalt:harness", "basalt:monitorability",
     ]
 
     public static let pureSwift: Set<String> = [
