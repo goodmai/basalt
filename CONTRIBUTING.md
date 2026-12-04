@@ -125,6 +125,7 @@ Anything that loads a real model — a benchmark, a quality or memory measuremen
 
 The runner:
 
+- downloads models through the authenticated Hugging Face CLI (`HF_XET_HIGH_PERFORMANCE=1 hf download <repo>`, after `hf auth login` or with `HF_TOKEN`) rather than slow single-connection or unauthenticated transfers;
 - checks the model snapshot is complete before loading it (`basalt models inspect <model>`), and fails instead of measuring a half-downloaded model;
 - writes one timestamped line per step — model, mode, parameters, result — to a log file under `logs/` and to stdout;
 - logs every failure (a thrown error, a failed precondition, running out of memory, a missing snapshot) with the step it happened in, and exits non-zero when any step failed; a run that skips a step says so in the log;
