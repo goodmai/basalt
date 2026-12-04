@@ -320,6 +320,10 @@ public enum ModelProfileRegistry {
         "raon1_nano": RaonProfile(),
         "raon1_mini": RaonProfile(),
         "raon1": RaonProfile(),
+        "dr_tulu": DRTuluProfile(),
+        "dr-tulu": DRTuluProfile(),
+        "dr_tulu2": DRTuluProfile(),
+        "dr-tulu2": DRTuluProfile(),
     ]
 
     private static let prefixProfiles: [(String, any ModelProfile)] = [
@@ -347,18 +351,33 @@ public enum ModelProfileRegistry {
         if chatTemplate?.contains(GigaChatProfile.toolCallMarker) == true {
             return GigaChatProfile()
         }
+        if isDRTuluTemplate(chatTemplate) {
+            return DRTuluProfile()
+        }
         return GenericProfile()
     }
 
     private static func qwenProfile(_ modelType: String, chatTemplate: String?) -> any ModelProfile {
+        if isDRTuluTemplate(chatTemplate) { return DRTuluProfile() }
         guard modelType == "qwen3_next", chatTemplate?.contains("<think>") != true else { return QwenProfile() }
         return QwenInstructProfile()
+    }
+
+    private static func isDRTuluTemplate(_ chatTemplate: String?) -> Bool {
+        guard let chatTemplate else { return false }
+        return chatTemplate.contains(DRTuluProfile.callToolOpenPrefix)
+            || chatTemplate.contains(DRTuluProfile.toolOutputOpenTag)
     }
 
     public static func profile(forModelAt path: String) -> any ModelProfile {
         let directory = URL(fileURLWithPath: path)
         guard let json = ModelCache.config(at: directory) else { return GenericProfile() }
-        return profile(forModelType: json["model_type"] as? String, chatTemplate: chatTemplate(at: directory))
+        let modelType = json["model_type"] as? String
+        let lowerPath = path.lowercased()
+        if lowerPath.contains("dr-tulu") || lowerPath.contains("dr_tulu") {
+            return DRTuluProfile()
+        }
+        return profile(forModelType: modelType, chatTemplate: chatTemplate(at: directory))
     }
 
     static func chatTemplate(at directory: URL) -> String? {
