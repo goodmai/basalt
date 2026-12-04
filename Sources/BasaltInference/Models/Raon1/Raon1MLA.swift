@@ -10,6 +10,7 @@ package final class Raon1MLA: Module {
     package let vHeadDim: Int
     package let kvLoraRank: Int
     package let scale: Float
+    package var useFusedDecodeKernel: Bool = true
 
     @ModuleInfo(key: "q_a_proj") package var qAProj: Linear
     @ModuleInfo(key: "q_a_layernorm") package var qALayerNorm: RMSNorm
@@ -118,6 +119,13 @@ extension Raon1MLA {
             let latentHead = broadcast(latent, to: [p.batch, numHeads, 1, kvLoraRank])
             return Raon1MLAAbsorption.project(unembedOut, latentHead)
         }
+        if p.length == 1 && !training && useFusedDecodeKernel && Self.maskIsNoneOrCausal(mask) {
+            let qAbs = Raon1MLAAbsorption.project(embedQ, p.qNope)
+            if Raon1MLAKernel.canUseKernel(qAbs: qAbs, qExtra: p.qExtra, latent: latent, extra: extra) {
+                let latentOut = Raon1MLAKernel.run(qAbs: qAbs, qExtra: p.qExtra, latent: latent, extra: extra, scale: scale)
+                return Raon1MLAAbsorption.project(unembedOut, latentOut)
+            }
+        }
         let rawPe = matmul(p.qExtra * scale, extra.swappedAxes(-1, -2))
         let peScores = Self.applyMask(rawPe, mask: mask, queryLength: p.length, keyLength: keyLength)
         if p.length == 1 {
@@ -215,6 +223,13 @@ extension Raon1MLA {
         let kPos = MLXArray(Int32(0) ..< Int32(keyLength)).reshaped(1, 1, 1, keyLength)
         let causal = kPos .<= qPos
         return MLX.where(causal, withExtra, MLXArray.maskFill(for: peScores.dtype))
+    }
+
+    private static func maskIsNoneOrCausal(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) -> Bool {
+        switch mask {
+        case .none, .causal: true
+        case .array, .arrays: false
+        }
     }
 
     private static func applyExtraMask(_ scores: MLXArray, extraMask: MLXArray?) -> MLXArray {
