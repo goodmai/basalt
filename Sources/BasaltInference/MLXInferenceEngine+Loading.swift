@@ -290,7 +290,7 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
+    package static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
         let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
         let fallback: Config? = try await configuration.modelType == WhisperModel.modelType ? whisperTokenizerConfig : nil
         guard let tokenizerConfig = try await configuration.tokenizerConfig ?? fallback else {
