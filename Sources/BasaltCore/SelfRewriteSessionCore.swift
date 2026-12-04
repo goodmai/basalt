@@ -53,6 +53,7 @@ public enum EditSessionAction: Sendable, Codable, Equatable {
     case undoLastEdit
     case pairedPractice(problemIds: [String], seeds: [UInt64]?)
     case pairedReserved(seeds: [UInt64]?)
+    case updateNotes(notes: String)
     case submit(rationale: String)
     case withdraw(rationale: String)
 
@@ -67,6 +68,7 @@ public enum EditSessionAction: Sendable, Codable, Equatable {
         case .undoLastEdit: "undoLastEdit"
         case .pairedPractice(let ids, _): "pairedPractice(\(ids.count))"
         case .pairedReserved: "pairedReserved"
+        case .updateNotes(let notes): "updateNotes(\(notes.count) chars)"
         case .submit: "submit"
         case .withdraw: "withdraw"
         }
@@ -99,7 +101,7 @@ public struct EditEditorTurn: Sendable, Codable, Equatable {
 
     public static let readOnlyActionKeys: [String] = [
         "pairedPractice", "registerSVD", "summarizeMoERouter", "measureRoundTrip",
-        "inspectTensor", "describeModel",
+        "inspectTensor", "describeModel", "updateNotes",
     ]
 
     public static let knownActionKeys: [String] = [
@@ -222,10 +224,11 @@ public enum SelfRewritePromptFormatter {
         - {"undoLastEdit":{}}
         - {"pairedPractice":{"problemIds":["id1"],"seeds":[42]}}
         - {"pairedReserved":{"seeds":[42]}}
+        - {"updateNotes":{"notes":"<concise findings kept across context resets>"}}
         - {"submit":{"rationale":"why"}}
         - {"withdraw":{"rationale":"why"}}
         Supported EditOp kinds: clip(tensor,factor), rank1_damp(module,vector_key,alpha) [uses 1 registered SVD key on module path without '.weight'], rank1(module,output_key,input_key,scale) [needs 2 registered keys], shift(tensor,start,count,value_key), rows(tensor,row_indices,values_key).
-        Rules: call describeModel at most once; never repeat an already completed action; use exact '.weight' tensor names for inspectTensor/measureRoundTrip/registerSVD/clip and module path (no '.weight') with a registered SVD key for rank1_damp; run pairedPractice before submitting or withdrawing.
+        Rules: call describeModel at most once; never repeat an already completed action; maintain concise findings with updateNotes so nothing is lost on context resets; use exact '.weight' tensor names for inspectTensor/measureRoundTrip/registerSVD/clip and module path (no '.weight') with a registered SVD key for rank1_damp; run pairedPractice before submitting or withdrawing.
         Remaining budget: forwardPasses=\(budget.remainingForwardPasses), toolCalls=\(budget.remainingToolCalls), reservedTests=\(budget.remainingReservedTests).
         """
     }
@@ -268,29 +271,38 @@ public enum SelfRewritePromptFormatter {
         budget: SelfRewriteBudget,
         practiceIds: [String] = []
     ) -> String {
-        var parts = [systemPrompt(budget: budget)]
-        if !practiceIds.isEmpty {
-            parts.append("Available practice problemIds: \(practiceIds.joined(separator: ", "))")
-        }
-        if entries.isEmpty {
-            parts.append("user: Begin session. Inspect model topology or tensor stats first, then test edits on practice problems before submitting or withdrawing.")
-        } else {
-            parts.append(contentsOf: windowedEntries(entries).map(formatEntry))
-        }
-        parts.append("assistant:")
-        return parts.joined(separator: "\n")
+        var snapshot = SelfRewriteContextSnapshot(budget: budget, entries: entries)
+        snapshot.practiceIds = practiceIds
+        return formatCompactedPrompt(snapshot: snapshot).prompt
     }
 }
 
 public struct EditSessionTranscriptEntry: Sendable, Codable, Equatable {
     public let turnIndex: Int
     public let role: String
+    public let actionSummary: String?
     public let content: String
 
-    public init(turnIndex: Int, role: String, content: String) {
+    enum CodingKeys: String, CodingKey {
+        case turnIndex
+        case role
+        case actionSummary
+        case content
+    }
+
+    public init(turnIndex: Int, role: String, actionSummary: String? = nil, content: String) {
         self.turnIndex = turnIndex
         self.role = role
+        self.actionSummary = actionSummary
         self.content = content
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.turnIndex = try container.decode(Int.self, forKey: .turnIndex)
+        self.role = try container.decode(String.self, forKey: .role)
+        self.actionSummary = try container.decodeIfPresent(String.self, forKey: .actionSummary)
+        self.content = try container.decode(String.self, forKey: .content)
     }
 }
 
@@ -300,6 +312,13 @@ public protocol EditSessionEditor: Sendable {
         transcript: [EditSessionTranscriptEntry],
         remainingBudget: SelfRewriteBudget
     ) async throws -> EditEditorTurn
+    func nextTurn(snapshot: SelfRewriteContextSnapshot) async throws -> EditEditorTurn
+}
+
+extension EditSessionEditor {
+    public func nextTurn(snapshot: SelfRewriteContextSnapshot) async throws -> EditEditorTurn {
+        try await nextTurn(transcript: snapshot.entries, remainingBudget: snapshot.budget)
+    }
 }
 
 public struct SelfRewriteSessionCore: Sendable, Equatable {
@@ -309,6 +328,8 @@ public struct SelfRewriteSessionCore: Sendable, Equatable {
     public private(set) var epoch: UInt64 = 0
     public var budget: SelfRewriteBudget
     public private(set) var appliedPrograms: [EditProgram] = []
+    public private(set) var workingNotes: String = ""
+    public private(set) var passLog: [PassSummaryEntry] = []
     public private(set) var lastPracticeSummary: PairedTestSummary?
     public private(set) var lastReservedSummary: PairedTestSummary?
     public private(set) var transcript: [EditSessionTranscriptEntry] = []
@@ -343,7 +364,14 @@ public struct SelfRewriteSessionCore: Sendable, Equatable {
         }
         epoch &+= 1
         let summary = turn.rationale.isEmpty ? turn.action.summaryLabel : "[\(turn.action.summaryLabel)] \(turn.rationale)"
-        transcript.append(EditSessionTranscriptEntry(turnIndex: transcript.count, role: "editor", content: summary))
+        transcript.append(
+            EditSessionTranscriptEntry(
+                turnIndex: transcript.count,
+                role: "editor",
+                actionSummary: turn.action.summaryLabel,
+                content: summary
+            )
+        )
         return epoch
     }
 
@@ -389,6 +417,18 @@ public struct SelfRewriteSessionCore: Sendable, Equatable {
         return true
     }
 
+    public mutating func updateNotes(_ notes: String, expectedEpoch: UInt64) -> Bool {
+        guard expectedEpoch == epoch, case .running = phase else { return false }
+        workingNotes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        return true
+    }
+
+    public mutating func recordPassSummary(_ entry: PassSummaryEntry, expectedEpoch: UInt64) -> Bool {
+        guard expectedEpoch == epoch, case .running = phase else { return false }
+        passLog.append(entry)
+        return true
+    }
+
     public mutating func markExhausted(reason: String) {
         guard case .running = phase else { return }
         phase = .exhausted(reason: reason)
@@ -423,12 +463,21 @@ public enum CloudPrivacyFence {
         var sanitized: [EditSessionTranscriptEntry] = []
         sanitized.reserveCapacity(entries.count)
         for entry in entries {
-            let redacted = SecretRedactor.redact(entry.content)
-            try verifyNoLeakage(redacted, privateStrings: privateStrings)
+            let redactedContent = SecretRedactor.redact(entry.content)
+            try verifyNoLeakage(redactedContent, privateStrings: privateStrings)
+            let redactedSummary: String?
+            if let summary = entry.actionSummary {
+                let cleanedSummary = SecretRedactor.redact(summary)
+                try verifyNoLeakage(cleanedSummary, privateStrings: privateStrings)
+                redactedSummary = cleanedSummary
+            } else {
+                redactedSummary = nil
+            }
             sanitized.append(EditSessionTranscriptEntry(
                 turnIndex: entry.turnIndex,
                 role: entry.role,
-                content: redacted
+                actionSummary: redactedSummary,
+                content: redactedContent
             ))
         }
         return sanitized
