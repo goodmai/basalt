@@ -11,8 +11,7 @@ import Testing
 
 private enum CoDesignTestSupport {
     static func randomArray(_ shape: [Int], scale: Float = 0.2, seed: UInt64) -> MLXArray {
-        MLXRandom.seed(seed)
-        return MLXRandom.normal(shape, dtype: .float32) * scale
+        MLXRandom.normal(shape, dtype: .float32, key: MLXRandom.key(seed)) * scale
     }
 
     static func argmaxLastToken(_ logits: MLXArray) -> Int32 {
