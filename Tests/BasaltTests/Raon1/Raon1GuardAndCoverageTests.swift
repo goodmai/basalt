@@ -77,8 +77,8 @@ struct Raon1GuardAndCoverageTests {
         try verifyCausalSweepWithGlobalScaledHead()
     }
 
-    @Test("WeightConverter NVFP4 preserves quantized affine embeddings and requantizes 16-aligned direct global_scale")
-    func weightConverterNVFP4PreservesEmbeddingsAnd16AlignedGlobalScale() throws {
+    @Test("WeightConverter NVFP4 preserves quantized affine embeddings and requantizes 32-aligned direct global_scale")
+    func weightConverterNVFP4PreservesEmbeddingsAnd32AlignedGlobalScale() throws {
         let dir = try makeTempDir("wc-nvfp4")
         defer { try? FileManager.default.removeItem(at: dir) }
         let src = dir.appending(component: "src")
@@ -87,7 +87,7 @@ struct Raon1GuardAndCoverageTests {
 
         let embedDense = withRandomState(MLXRandom.RandomState(seed: 10964)) { MLXRandom.normal([64, 64]).asType(.float32) * 0.25 }
         let (ew, es, eb) = MLX.quantized(embedDense, groupSize: 32, bits: 4, mode: .affine)
-        let downDense = withRandomState(MLXRandom.RandomState(seed: 10965)) { MLXRandom.normal([64, 48]).asType(.float32) * 0.25 }
+        let downDense = withRandomState(MLXRandom.RandomState(seed: 10965)) { MLXRandom.normal([64, 64]).asType(.float32) * 0.25 }
         let encodeGS = maximum(abs(downDense).max(), MLXArray(Float(1e-12)))
         let directGS = encodeGS / Float(448 * 6)
         let (dw, ds, _) = MLX.quantized(downDense, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: encodeGS)
@@ -103,7 +103,7 @@ struct Raon1GuardAndCoverageTests {
         try MLX.save(arrays: arrays, url: src.appending(component: "model.safetensors"))
 
         let cfg: [String: Any] = [
-            "model_type": "raon1_mini", "hidden_size": 64, "intermediate_size": 48, "num_hidden_layers": 1,
+            "model_type": "raon1_mini", "hidden_size": 64, "intermediate_size": 64, "num_hidden_layers": 1,
             "num_attention_heads": 2, "head_dim": 32, "vocab_size": 64, "tie_word_embeddings": false,
             "rda_config": ["num_heads": 2, "head_dim": 32, "conv_kernel_size": 4, "rda_layers": [], "mla_layers": [1]],
             "raon_global_scaled_linears": ["model.layers.0.mlp.down_proj"],
@@ -122,6 +122,7 @@ struct Raon1GuardAndCoverageTests {
         let outW = try #require(outWeights["model.layers.0.mlp.down_proj.weight"])
         let outS = try #require(outWeights["model.layers.0.mlp.down_proj.scales"])
         let outGS = try #require(outWeights["model.layers.0.mlp.down_proj.global_scale"])
+        #expect(outS.dim(-1).isMultiple(of: 2))
         let reqDense = UniversalSourceReader.dequantizeWithGlobalScale(
             outW, scales: outS, biases: nil, globalScale: outGS,
             quantization: BaseConfiguration.Quantization(groupSize: 16, bits: 4, mode: .nvfp4), dtype: .float32)

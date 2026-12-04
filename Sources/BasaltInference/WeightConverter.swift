@@ -196,8 +196,10 @@ extension WeightConverter {
         switch precision {
         case .dense:
             return nil
-        case .source, .nf4, .mxfp4, .nvfp4:
+        case .source, .nf4, .mxfp4:
             return packed?.quantization
+        case .nvfp4:
+            return packed?.directGlobalScale == true ? nil : packed?.quantization
         case .affine(let bits, let groupSize):
             guard let group = Self.fittingGroup(key, tensor, packed: packed, sourceQuantized: sourceQuantized, requested: groupSize, allowBareExperts: allowsBareStackedExperts) else { return nil }
             return BaseConfiguration.Quantization(groupSize: group, bits: bits)

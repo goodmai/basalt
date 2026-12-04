@@ -68,7 +68,7 @@ extension WeightConverter {
             return .mxfp4
         case .nvfp4
             where Self.isLinearPath(key, allowBareExperts: allowsBareStackedExperts)
-                && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 16, allowBareExperts: allowsBareStackedExperts):
+                && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts):
             return .nvfp4
         default:
             return nil
