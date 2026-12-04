@@ -1,0 +1,286 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+extension UniversalSourceReader {
+    static func parseWeightBlockSize(_ raw: Any?) -> (Int, Int) {
+        if let arr = raw as? [Int], arr.count >= 2 {
+            return (max(1, arr[0]), max(1, arr[1]))
+        }
+        if let arr = raw as? [NSNumber], arr.count >= 2 {
+            return (max(1, arr[0].intValue), max(1, arr[1].intValue))
+        }
+        return (1, 32)
+    }
+
+    static func hfMXFP8BlockSize(at source: URL) -> (Int, Int) {
+        let cfg = ModelCache.config(at: source)
+        let quant = (cfg?["quantization_config"] as? [String: Any])
+            ?? (cfg?["quantization"] as? [String: Any])
+            ?? ((cfg?["text_config"] as? [String: Any])?["quantization_config"] as? [String: Any])
+        return parseWeightBlockSize(quant?["weight_block_size"])
+    }
+
+    static func hasGlobalScale(in directory: URL, quant: [String: Any]) -> Bool {
+        if quant["global_scale"] as? Bool == true { return true }
+        for value in quant.values {
+            if let dict = value as? [String: Any], dict["global_scale"] as? Bool == true { return true }
+        }
+        return hasTensorSuffix(".global_scale", in: directory)
+    }
+
+    static func hasWeightScaleInv(in directory: URL) -> Bool {
+        hasTensorSuffix(".weight_scale_inv", in: directory)
+    }
+
+    private static func indexWeightMap(in directory: URL) -> [String: String]? {
+        guard let data = try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")),
+              let index = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let weightMap = index["weight_map"] as? [String: String],
+              !weightMap.isEmpty else {
+            return nil
+        }
+        return weightMap
+    }
+
+    private static func shardNames(in directory: URL) -> [String] {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
+        let present = Set(files.filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") })
+        if let weightMap = indexWeightMap(in: directory) {
+            let indexed = Set(weightMap.values).sorted()
+            if indexed.allSatisfy(present.contains) {
+                return indexed
+            }
+        }
+        return present.sorted()
+    }
+
+    private static func hasTensorSuffix(_ suffix: String, in directory: URL) -> Bool {
+        let fm = FileManager.default
+        if let weightMap = indexWeightMap(in: directory) {
+            let files = Set((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
+            if Set(weightMap.values).allSatisfy(files.contains) {
+                return weightMap.keys.contains { $0.hasSuffix(suffix) }
+            }
+        }
+        for name in shardNames(in: directory) {
+            let url = directory.appending(component: name)
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            if case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size),
+               header.tensors.keys.contains(where: { $0.hasSuffix(suffix) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    package static func dequantizeHFMXFP8(
+        _ weight: MLXArray,
+        scaleInv: MLXArray,
+        blockSize: (Int, Int) = (1, 32),
+        dtype: DType = .bfloat16
+    ) throws(BasaltError) -> MLXArray {
+        let vals = weight.dtype == .uint8 ? fromFP8(weight, dtype: .float32) : weight.asType(.float32)
+        let factor: MLXArray
+        if scaleInv.dtype == .uint8 {
+            let rawExp = scaleInv.asType(.float32)
+            factor = MLX.where(
+                rawExp .== Float(255),
+                MLXArray(Float.nan),
+                pow(Float(2.0), rawExp - Float(127.0))
+            )
+        } else {
+            factor = scaleInv.asType(.float32)
+        }
+        return try blockwiseMultiply(vals, factor: factor, blockSize: blockSize).asType(dtype)
+    }
+
+    private static func blockwiseMultiply(
+        _ values: MLXArray,
+        factor: MLXArray,
+        blockSize: (Int, Int)
+    ) throws(BasaltError) -> MLXArray {
+        guard values.ndim >= 2, factor.ndim >= 2 else {
+            throw .modelConfigurationInvalid(
+                path: "weight_scale_inv",
+                reason: "HF MXFP8 requires >= 2D weight \(values.shape) and scale_inv \(factor.shape)")
+        }
+        let (m, n) = (values.dim(-2), values.dim(-1))
+        let (br, bc) = (max(1, blockSize.0), max(1, blockSize.1))
+        let (sm, sn) = (factor.dim(-2), factor.dim(-1))
+        let leadV = Array(values.shape.dropLast(2))
+        let leadF = Array(factor.shape.dropLast(2))
+        guard leadV == leadF else {
+            throw .modelConfigurationInvalid(
+                path: "weight_scale_inv",
+                reason: "HF MXFP8 leading shape mismatch: weight \(values.shape) vs scale_inv \(factor.shape)")
+        }
+        guard sm * br >= m, sn * bc >= n else {
+            throw .modelConfigurationInvalid(
+                path: "weight_scale_inv",
+                reason: "HF MXFP8 scale_inv \(factor.shape) too small for weight \(values.shape) with blockSize (\(br), \(bc))")
+        }
+        if br == 1, m == sm, n == sn * bc {
+            return (values.reshaped(leadV + [m, sn, bc]) * factor.reshaped(leadF + [m, sn, 1]))
+                .reshaped(values.shape)
+        }
+        let (padM, padN) = (sm * br - m, sn * bc - n)
+        var paddedValues = values
+        if padM > 0 || padN > 0 {
+            let widths = Array(repeating: IntOrPair(0), count: values.ndim - 2)
+                + [IntOrPair((0, padM)), IntOrPair((0, padN))]
+            paddedValues = padded(values, widths: widths)
+        }
+        let scaled = (paddedValues.reshaped(leadV + [sm, br, sn, bc])
+            * factor.reshaped(leadF + [sm, 1, sn, 1]))
+            .reshaped(leadV + [sm * br, sn * bc])
+        return (padM > 0 || padN > 0) ? scaled[.ellipsis, 0 ..< m, 0 ..< n] : scaled
+    }
+}
+
+extension UniversalSourceReader {
+    static func exportHFMXFP8Shards(
+        from source: URL,
+        to output: URL,
+        blockSize: (Int, Int),
+        dtype: DType
+    ) throws -> WeightConverter.Summary {
+        try prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
+        let shardNames = shardNames(in: source)
+        var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
+        var summary = WeightConverter.Summary()
+        summary.bytesBefore = Int(directoryWeightBytes(source))
+        var companions = ShardCompanions(shards: shardNames.map { source.appending(component: $0) })
+        for name in shardNames {
+            let shard = source.appending(component: name)
+            let arrays = try loadArrays(url: shard)
+            for key in arrays.keys.sorted() where !key.hasSuffix(".weight_scale_inv") {
+                guard let tensor = arrays[key] else { continue }
+                let outTensor: MLXArray
+                if key.hasSuffix(".weight"),
+                   let scaleInv = try companions.tensor(String(key.dropLast(".weight".count)) + ".weight_scale_inv", in: arrays, shard: shard) {
+                    outTensor = try dequantizeHFMXFP8(tensor, scaleInv: scaleInv, blockSize: blockSize, dtype: dtype)
+                    summary.tensors += 2
+                } else {
+                    outTensor = tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor
+                    summary.tensors += 1
+                }
+                eval(outTensor)
+                summary.outputTensors += 1
+                summary.bytesAfter += outTensor.nbytes
+                try writer.add([key: outTensor])
+            }
+        }
+        summary.shards = try writer.finish()
+        return summary
+    }
+}
+
+extension UniversalSourceReader {
+    package static func isPerLeadingSliceGlobalScale(_ globalScale: MLXArray, count: Int) -> Bool {
+        count > 1 && globalScale.ndim >= 1 && globalScale.dim(0) == count && globalScale.shape.dropFirst().allSatisfy { $0 == 1 }
+    }
+
+    package static func dequantizeWithGlobalScale(
+        _ weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray?,
+        globalScale: MLXArray?,
+        quantization: BaseConfiguration.Quantization,
+        dtype: DType? = nil
+    ) -> MLXArray {
+        let outDType = dtype ?? (scales.dtype.isFloatingPoint ? scales.dtype : .float32)
+        if let gs = globalScale, weight.ndim >= 2, isPerLeadingSliceGlobalScale(gs, count: weight.dim(0)) {
+            let count = weight.dim(0)
+            let deq = dequantized(
+                weight, scales: scales, biases: biases,
+                groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode,
+                dtype: .float32)
+            let sliceShape = [count] + Array(repeating: 1, count: deq.ndim - 1)
+            let factor = (gs.reshaped([count]).asType(.float32) / Float(448 * 6)).reshaped(sliceShape)
+            return (deq * factor).asType(outDType)
+        }
+        let scalarGS = globalScale.flatMap { $0.size == 1 ? ($0.ndim == 0 ? $0 : $0.reshaped([])) : nil }
+        return dequantized(
+            weight, scales: scales, biases: biases,
+            groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode,
+            globalScale: scalarGS, dtype: dtype)
+    }
+
+    private static let defaultNVFP4Quantization = BaseConfiguration.Quantization(groupSize: 16, bits: 4, mode: .nvfp4)
+
+    package static func dequantizeDirectGlobalScale(
+        _ weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray? = nil,
+        globalScale: MLXArray?,
+        quantization: BaseConfiguration.Quantization? = nil,
+        dtype: DType = .float32
+    ) -> MLXArray {
+        let q = quantization ?? defaultNVFP4Quantization
+        var dense = dequantized(
+            weight, scales: scales, biases: biases,
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode,
+            dtype: .float32)
+        if let globalScale {
+            let scale: MLXArray
+            if dense.ndim >= 2, isPerLeadingSliceGlobalScale(globalScale, count: dense.dim(0)) {
+                let shape = [dense.dim(0)] + Array(repeating: 1, count: dense.ndim - 1)
+                scale = globalScale.reshaped(shape).asType(.float32)
+            } else if globalScale.size == 1 {
+                scale = globalScale.asType(.float32).reshaped([])
+            } else {
+                scale = globalScale.asType(.float32)
+            }
+            dense = dense * scale
+        }
+        return dense.dtype == dtype ? dense : dense.asType(dtype)
+    }
+
+    static func dequantizeSwitchLinear(
+        _ qsw: QuantizedSwitchLinear,
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray?,
+        dtype: DType
+    ) -> MLXArray {
+        let q = BaseConfiguration.Quantization(groupSize: qsw.groupSize, bits: qsw.bits, mode: qsw.mode)
+        return dequantizeWithGlobalScale(
+            weight, scales: scales, biases: biases, globalScale: qsw.globalScale, quantization: q, dtype: dtype)
+    }
+
+    static func decodeRaonGlobalScaledLinear(
+        _ rgs: Raon1GlobalScaledLinear,
+        prefix: String,
+        dtype: DType,
+        handledKeys: inout Set<String>
+    ) -> [String: MLXArray] {
+        markAllParameters(of: rgs, prefix: prefix, into: &handledKeys)
+        let quant = BaseConfiguration.Quantization(groupSize: rgs.groupSize, bits: rgs.bits, mode: rgs.mode)
+        let dense = dequantizeDirectGlobalScale(
+            rgs.weight, scales: rgs.scales, biases: nil, globalScale: rgs.globalScale, quantization: quant, dtype: .float32)
+        return weightBiasDict(prefix: prefix, weight: dense, bias: rgs.bias, dtype: dtype)
+    }
+
+    static func decodeRaonMultiLinear(
+        _ rm: Raon1QuantizedMultiLinear,
+        prefix: String,
+        dtype: DType
+    ) -> [String: MLXArray] {
+        var w = dequantized(
+            rm.weight, scales: rm.scales, biases: rm.biases,
+            groupSize: rm.groupSize, bits: rm.bits, mode: rm.mode, dtype: .float32)
+        if let gs = rm.globalScale {
+            let h = w.dim(0)
+            let factor = gs.asType(.float32) / Float(448 * 6)
+            let shaped = (h > 0 && gs.size == h)
+                ? factor.reshaped([h, 1, 1])
+                : (gs.size == 1 ? factor.reshaped([]) : factor)
+            w = w * shaped
+        }
+        return weightBiasDict(prefix: prefix, weight: w, bias: nil, dtype: dtype)
+    }
+}

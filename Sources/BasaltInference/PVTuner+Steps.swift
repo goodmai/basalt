@@ -30,10 +30,11 @@ extension PVTuner {
     }
 
     static func collectTargets(_ root: Module, blocks: Set<Int>, maxSwitchExperts: Int) -> [PVQuantTarget] {
+        let expertCap = max(1, maxSwitchExperts)
         var targets: [PVQuantTarget] = []
         for (path, mod) in root.namedModules() {
-            guard let idx = textBlockIndex(path), blocks.contains(idx), !path.contains("router") else { continue }
-            if let item = target(path: path, module: mod, maxSwitchExperts: maxSwitchExperts) {
+            guard let idx = textBlockIndex(path), blocks.contains(idx), !MACaQRefiner.isExcludedTargetPath(path) else { continue }
+            if let item = target(path: path, module: mod, maxSwitchExperts: expertCap) {
                 targets.append(item)
             }
         }
@@ -217,7 +218,9 @@ extension PVTuner {
         totalFlipped += try runQTIPDiscreteGroup(model, blocks: blocks, train: train, val: val, stepSeed: stepSeed, config: config)
         return totalFlipped
     }
+}
 
+extension PVTuner {
     private static func unfreezeContinuousTarget(
         path: String,
         mod: Module,
@@ -251,10 +254,11 @@ extension PVTuner {
         var nf4Swaps: [(String, PVScaleLinear)] = []
         var qtipSwaps: [(String, PVQTIPLinear)] = []
         var affineSwaps: [(String, PVAffineLinear)] = []
+        let expertCap = max(1, maxSwitchExperts)
         for (path, mod) in root.namedModules() {
-            guard let idx = textBlockIndex(path), blocks.contains(idx), !path.contains("router") else { continue }
+            guard let idx = textBlockIndex(path), blocks.contains(idx), !MACaQRefiner.isExcludedTargetPath(path) else { continue }
             try unfreezeContinuousTarget(
-                path: path, mod: mod, maxSwitchExperts: maxSwitchExperts,
+                path: path, mod: mod, maxSwitchExperts: expertCap,
                 nf4Swaps: &nf4Swaps, qtipSwaps: &qtipSwaps, affineSwaps: &affineSwaps)
         }
         for (path, wrapper) in nf4Swaps { try swapModule(path, with: wrapper, in: root) }
@@ -266,7 +270,25 @@ extension PVTuner {
     static func runContinuousGroup(
         _ model: any LanguageModel, blocks: Set<Int>, train: [PVTeacherBatch], val: [PVTeacherBatch], stepSeed: Int, config: PVTuneConfig
     ) throws {
-        guard config.continuousStepsPerGroup > 0, !train.isEmpty else { return }
+        guard config.continuousStepsPerGroup > 0, !train.isEmpty, !blocks.isEmpty else { return }
+        let root = model as Module
+        let plan = continuousExecutionPlan(root: root, blocks: blocks, config: config)
+        var winConfig = config
+        winConfig.maxContinuousSwitchExperts = plan.switchExpertCap
+        if plan.windows.count > 1 {
+            winConfig.continuousStepsPerGroup = max(2, config.continuousStepsPerGroup / plan.windows.count)
+        }
+        for (idx, window) in plan.windows.enumerated() {
+            try Task.checkCancellation()
+            try runContinuousWindow(
+                model, blocks: window, train: train, val: val, stepSeed: stepSeed + idx, config: winConfig)
+            if plan.windows.count > 1 { Memory.clearCache() }
+        }
+    }
+
+    private static func runContinuousWindow(
+        _ model: any LanguageModel, blocks: Set<Int>, train: [PVTeacherBatch], val: [PVTeacherBatch], stepSeed: Int, config: PVTuneConfig
+    ) throws {
         let root = model as Module
         let swaps = try prepareContinuousUnfreeze(root, blocks: blocks, maxSwitchExperts: config.maxContinuousSwitchExperts)
         defer {
@@ -278,7 +300,6 @@ extension PVTuner {
         }
         let flatInit = root.trainableParameters().flattened()
         guard !flatInit.isEmpty else { return }
-        let origDTypes = Dictionary(uniqueKeysWithValues: flatInit.map { ($0.0, $0.1.dtype) })
         let saved = Dictionary(uniqueKeysWithValues: flatInit.map { ($0.0, ($0.1 + MLXArray(0, dtype: $0.1.dtype)).asType($0.1.dtype)) })
         eval(Array(saved.values))
         var accepted = false
@@ -292,33 +313,132 @@ extension PVTuner {
         let evalTrain = Array(train.prefix(min(4, train.count)))
         let gateVal = val.isEmpty ? evalTrain : val
         let (beforeTrainKL, beforeValKL) = (meanKL(model, evalTrain), meanKL(model, gateVal))
+        try applyAdamContinuousSteps(
+            model, flatInit: flatInit, blocks: blocks, train: train, stepSeed: stepSeed, config: config)
+        let (afterTrainKL, afterValKL) = (meanKL(model, evalTrain), meanKL(model, gateVal))
+        if afterValKL.isFinite && afterTrainKL.isFinite && afterValKL <= beforeValKL && afterTrainKL <= beforeTrainKL {
+            accepted = true
+        }
+    }
+}
+
+extension PVTuner {
+    private static func applyAdamContinuousSteps(
+        _ model: any LanguageModel,
+        flatInit: [(String, MLXArray)],
+        blocks: Set<Int>,
+        train: [PVTeacherBatch],
+        stepSeed: Int,
+        config: PVTuneConfig
+    ) throws {
+        let root = model as Module
+        let origDTypes = Dictionary(uniqueKeysWithValues: flatInit.map { ($0.0, $0.1.dtype) })
         var master = Dictionary(uniqueKeysWithValues: flatInit.map { ($0.0, $0.1.asType(.float32)) })
         var mState = Dictionary(uniqueKeysWithValues: flatInit.map { ($0.0, MLXArray.zeros($0.1.shape, dtype: .float32)) })
         var vState = Dictionary(uniqueKeysWithValues: flatInit.map { ($0.0, MLXArray.zeros($0.1.shape, dtype: .float32)) })
         eval(Array(master.values) + Array(mState.values) + Array(vState.values))
         setTrainingSuffix(root, from: blocks.min() ?? 0)
-        let stepFn = valueAndGrad(model: root) { _, arrays in [klLossArrays(model, inputs: arrays[0], ids: arrays[1], tLogp: arrays[2])] }
+        let stepFn = valueAndGrad(model: root) { _, arrays in
+            [klLossArrays(model, inputs: arrays[0], ids: arrays[1], tLogp: arrays[2])]
+        }
         for s in 0 ..< config.continuousStepsPerGroup {
             try Task.checkCancellation()
             let batch = train[(stepSeed * config.continuousStepsPerGroup + s) % train.count]
-            let (vals, grads) = stepFn(root, [MLXArray(batch.tokens)[.newAxis], MLXArray(batch.topIDs).reshaped(batch.seqLen, batch.topK), MLXArray(batch.topLogprobs).reshaped(batch.seqLen, batch.topK)])
+            let (vals, grads) = stepFn(root, [
+                MLXArray(batch.tokens)[.newAxis],
+                MLXArray(batch.topIDs).reshaped(batch.seqLen, batch.topK),
+                MLXArray(batch.topLogprobs).reshaped(batch.seqLen, batch.topK),
+            ])
             let lrCorr = config.continuousLR * sqrt(1.0 - pow(Float(0.999), Float(s + 1))) / (1.0 - pow(Float(0.9), Float(s + 1)))
             var castedUpdates: [(String, MLXArray)] = []
             for (k, gRaw) in grads.flattened() {
                 guard let p = master[k], let mOld = mState[k], let vOld = vState[k], let dt = origDTypes[k] else { continue }
                 let g = gRaw.asType(.float32)
                 let (mNew, vNew) = (Float(0.9) * mOld + Float(0.1) * g, Float(0.999) * vOld + Float(0.001) * (g * g))
-                let pNew = clampContinuousUpdate(
-                    key: k, value: p - lrCorr * mNew / (sqrt(vNew) + Float(1e-8)))
+                let pNew = clampContinuousUpdate(key: k, value: p - lrCorr * mNew / (sqrt(vNew) + Float(1e-8)))
                 (master[k], mState[k], vState[k]) = (pNew, mNew, vNew)
                 castedUpdates.append((k, pNew.asType(dt)))
             }
             root.update(parameters: ModuleParameters.unflattened(castedUpdates))
             eval(Array(master.values) + Array(mState.values) + Array(vState.values) + castedUpdates.map(\.1) + vals)
         }
-        let (afterTrainKL, afterValKL) = (meanKL(model, evalTrain), meanKL(model, gateVal))
-        if afterValKL.isFinite && afterTrainKL.isFinite && afterValKL <= beforeValKL && afterTrainKL <= beforeTrainKL {
-            accepted = true
+    }
+
+    static func continuousExecutionPlan(
+        root: Module, blocks: Set<Int>, config: PVTuneConfig
+    ) -> (windows: [Set<Int>], switchExpertCap: Int) {
+        var maxExperts = 0
+        var switchElemsByBlock: [Int: Int64] = [:]
+        var allElemsByBlock: [Int: Int64] = [:]
+        for (path, mod) in root.namedModules() {
+            guard let bIdx = textBlockIndex(path), blocks.contains(bIdx), !MACaQRefiner.isExcludedTargetPath(path) else { continue }
+            let stats = continuousBlockModuleStats(mod)
+            if stats.switchExperts > maxExperts { maxExperts = stats.switchExperts }
+            allElemsByBlock[bIdx, default: 0] += stats.trainableElements
+            if stats.switchExperts > PVTuneConfig.defaultMaxContinuousSwitchExperts {
+                switchElemsByBlock[bIdx, default: 0] += stats.trainableElements
+            }
         }
+        guard maxExperts > PVTuneConfig.defaultMaxContinuousSwitchExperts,
+              config.maxContinuousSwitchExperts > PVTuneConfig.defaultMaxContinuousSwitchExperts else {
+            return ([blocks], config.maxContinuousSwitchExperts)
+        }
+        let strideCap = max(1, min(PVTuneConfig.largeMoEContinuousWindowStride, config.continuousWindowStride))
+        let totalRAM = Int64(ProcessInfo.processInfo.physicalMemory)
+        let activeMem = Int64(Memory.activeMemory)
+        let headroomBytes = max(Int64(0), Int64(Double(totalRAM) * 0.80) - activeMem)
+        let elemBudget = min(Int64(max(1, config.maxActiveElements)), headroomBytes / 24)
+        let maxSwitchBlock = switchElemsByBlock.values.max() ?? 0
+        let allowLargeSwitch = maxSwitchBlock <= elemBudget
+        let cap = allowLargeSwitch ? config.maxContinuousSwitchExperts : PVTuneConfig.defaultMaxContinuousSwitchExperts
+        let ordered = blocks.sorted(by: >)
+        if !allowLargeSwitch {
+            let chunks = stride(from: 0, to: ordered.count, by: strideCap).map {
+                Set(ordered[$0 ..< min(ordered.count, $0 + strideCap)])
+            }
+            return (chunks, cap)
+        }
+        var windows: [Set<Int>] = []
+        var cur: [Int] = []
+        var curElems: Int64 = 0
+        for b in ordered {
+            let cost = allElemsByBlock[b] ?? 0
+            if !cur.isEmpty, cur.count >= strideCap || curElems + cost > elemBudget {
+                windows.append(Set(cur))
+                cur = []
+                curElems = 0
+            }
+            cur.append(b)
+            curElems += cost
+        }
+        if !cur.isEmpty { windows.append(Set(cur)) }
+        return (windows, cap)
+    }
+
+    private static func continuousBlockModuleStats(_ mod: Module) -> (switchExperts: Int, trainableElements: Int64) {
+        if let macs = mod as? MACaQSwitchLinear {
+            let p = Dictionary(uniqueKeysWithValues: macs.parameters().flattened())
+            let nExp = p["weight"]?.dim(0) ?? 0
+            let elems = macs.mode == .affine
+                ? Int64(macs.scales.size + (macs.biases?.size ?? 0) + macs.preScale.size)
+                : Int64(macs.preScale.size)
+            return (nExp, elems)
+        }
+        if let qs = mod as? QuantizedSwitchLinear, qs.mode == .affine {
+            let p = Dictionary(uniqueKeysWithValues: qs.parameters().flattened())
+            let nExp = p["weight"]?.dim(0) ?? 0
+            let elems = Int64((p["scales"]?.size ?? 0) + (p["biases"]?.size ?? 0))
+            return (nExp, elems)
+        }
+        if let mac = mod as? MACaQQuantizedLinear {
+            let elems = mac.mode == .affine
+                ? Int64(mac.scales.size + (mac.biases?.size ?? 0) + mac.preScale.size)
+                : Int64(mac.preScale.size)
+            return (0, elems)
+        }
+        if let ql = mod as? QuantizedLinear, type(of: ql) == QuantizedLinear.self, ql.globalScale == nil, ql.mode == .affine {
+            return (0, Int64(ql.scales.size + (ql.biases?.size ?? 0)))
+        }
+        return (0, 0)
     }
 }

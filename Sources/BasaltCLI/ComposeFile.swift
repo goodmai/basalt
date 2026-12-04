@@ -93,6 +93,7 @@ enum ComposeFile {
             imagine(pipeline["imagine"], into: &spec)
             experimental(top["experimental"], into: &spec)
             mcp(top["mcp"], into: &spec)
+            reasoningMonitor(top["reasoning_monitor"], into: &spec)
             adapters(top["adapters"], answerNode: pipeline["answer"], into: &spec)
             benchmarks(top["benchmarks"], into: &spec)
             parseRootV22(top, into: &spec)

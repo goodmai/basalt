@@ -49,6 +49,7 @@ public struct EngineConfiguration: Sendable {
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?
     public var reasoningLoopThreshold: Double? = nil
+    public var peftKVCoDesign = PEFTKVCoDesignConfig()
 }
 
 extension EngineConfiguration {

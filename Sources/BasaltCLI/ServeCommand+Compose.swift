@@ -55,6 +55,9 @@ extension ServeCommand {
         if experimental.imageTokenBudget == nil, let budget = exp.imageTokenBudget { experimental.imageTokenBudget = budget }
         if experimental.telemetryConfidenceEvery == 0, let every = exp.telemetryConfidenceEvery { experimental.telemetryConfidenceEvery = every }
         if exp.adaptiveThinkingBudget { thinking.experimentalAdaptiveThinkingBudget = true }
+        if experimental.reasoningLoopThreshold == nil, let threshold = exp.reasoningLoopThreshold {
+            experimental.reasoningLoopThreshold = threshold
+        }
         if exp.samplers { sampling.experimentalSamplers = true }
         if exp.mtpDraftHead { speculative.mtpDraftHead = true }
         if speculative.mtpDraftExperts == nil, let k = exp.mtpDraftExperts { speculative.mtpDraftExperts = k }

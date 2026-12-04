@@ -104,6 +104,9 @@ public final class OFTLinear: Linear, OFTAdapterLayer {
                 blockShared: blockShared
             )
         }
+        if linear is any Quantized {
+            throw .invalidRequestStructure(details: "oft: unsupported quantized linear layer \(type(of: linear))")
+        }
         return try OFTLinear(
             linear: linear,
             blockSize: blockSize,

@@ -26,9 +26,12 @@ struct PromptCacheOptions: ParsableArguments {
     )
     var cacheBlendRatio: Float = 0.3
 
+    @OptionGroup var coDesign: KVCoDesignServeOptions
+
     func configure(_ configuration: inout EngineConfiguration) {
         configuration.promptCacheBytes = promptCacheMB.map { min(max(0, $0), 1 << 30) << 20 }
         configuration.cacheBlendRatio = cacheBlend ? min(max(0, cacheBlendRatio), 1) : nil
         configuration.hybridAnchors = max(0, hybridAnchors)
+        coDesign.configure(&configuration)
     }
 }
