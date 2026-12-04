@@ -272,11 +272,21 @@ package enum MACaQRefiner {
         var inFeatures: Int
     }
 
+    static func isExcludedTargetPath(_ path: String) -> Bool {
+        MoERWPipeline.isRouterPath(path)
+            || path.hasSuffix("in_proj_b")
+            || path.hasSuffix("in_proj_a")
+            || path.hasSuffix(".b_proj")
+            || path == "b_proj"
+            || path.hasSuffix(".rda_w_proj")
+            || path == "rda_w_proj"
+    }
+
     static func groupedBlocks(in root: Module, stepSize: Int, maxHessianBytes: Int = 3_600_000_000) -> [[Int]] {
         var widthsByBlock: [Int: Set<String>] = [:]
         var bytesByBlock: [Int: Int] = [:]
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), !path.contains("router") else { continue }
+            guard let bIdx = PVTuner.textBlockIndex(path), !isExcludedTargetPath(path) else { continue }
             let inF: Int
             if let ql = mod as? QuantizedLinear {
                 inF = (ql.weight.dim(1) * 32) / max(1, ql.bits)
@@ -313,14 +323,30 @@ package enum MACaQRefiner {
 
     static func routerWeight(in root: Module, for switchPath: String) -> MLXArray? {
         let parts = switchPath.split(separator: ".")
-        guard let mlpIdx = parts.lastIndex(of: "mlp") else { return nil }
-        let prefix = parts[0 ... mlpIdx].joined(separator: ".")
+        var candidates: [String] = []
+        if let blockIdx = parts.lastIndex(where: { ["mlp", "moe", "feed_forward", "mixer"].contains($0) }) {
+            let prefix = parts[0 ... blockIdx].joined(separator: ".")
+            candidates.append(contentsOf: ["\(prefix).gate", "\(prefix).router"])
+        }
+        if let expIdx = parts.lastIndex(where: { $0 == "experts" }) {
+            let parentPrefix = expIdx > 0 ? parts[0 ..< expIdx].joined(separator: ".") + "." : ""
+            candidates.append(contentsOf: ["\(parentPrefix)router", "\(parentPrefix)gate"])
+        }
+        guard !candidates.isEmpty else { return nil }
         let named = Dictionary(root.namedModules(), uniquingKeysWith: { a, _ in a })
-        for cand in ["\(prefix).gate", "\(prefix).router"] {
-            if let mod = named[cand] {
-                if let lin = mod as? Linear, !(mod is QuantizedLinear) { return lin.weight }
-                if let ql = mod as? QuantizedLinear { return QTIPQuantizer.extractDenseWeight(ql).weight }
+        for cand in candidates {
+            guard let mod = named[cand] else { continue }
+            if let nf4 = mod as? NF4Linear {
+                return NF4Metal.dequantized(nf4.weight, scales: nf4.scales, groupSize: nf4.groupSize)
             }
+            if let ql = mod as? QuantizedLinear {
+                return QTIPQuantizer.extractDenseWeight(ql).weight
+            }
+            if type(of: mod) == Linear.self, let lin = mod as? Linear {
+                return lin.weight
+            }
+            let flat = Dictionary(uniqueKeysWithValues: mod.parameters().flattened())
+            if let w = flat["weight"], w.ndim == 2 { return w }
         }
         return nil
     }

@@ -100,6 +100,25 @@ extension ComposeSpec {
         return issues
     }
 
+    var reasoningMonitorIssues: [Issue] {
+        var issues: [Issue] = []
+        if let share = reasoningMonitor.maxNonLanguageShare, !(0 ... 1).contains(share) {
+            issues.append(Issue("reasoning_monitor.max_non_language_share", "must lie between 0 and 1"))
+        }
+        if let rate = reasoningMonitor.maxLoopRate, !(0 ... 1).contains(rate) {
+            issues.append(Issue("reasoning_monitor.max_loop_rate", "must lie between 0 and 1"))
+        }
+        for (index, rule) in reasoningMonitor.rules.enumerated() {
+            if rule.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                issues.append(Issue("reasoning_monitor.rules[\(index)].id", "must not be empty"))
+            }
+            if rule.pattern.isEmpty {
+                issues.append(Issue("reasoning_monitor.rules[\(index)].pattern", "must not be empty"))
+            }
+        }
+        return issues
+    }
+
     static func isVisionTowerBundle(_ path: String) -> Bool {
         let directory = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         return FileManager.default.fileExists(atPath: directory.appending(component: "metadata.json").path)
@@ -154,6 +173,9 @@ extension ComposeSpec {
         }
         if experimental.adaptiveThinkingBudget != next.experimental.adaptiveThinkingBudget {
             changed.append("adaptive_thinking_budget")
+        }
+        if reasoningMonitor != next.reasoningMonitor {
+            changed.append("reasoning_monitor")
         }
         return changed
     }

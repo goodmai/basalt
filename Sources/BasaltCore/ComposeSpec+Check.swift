@@ -30,7 +30,7 @@ extension ComposeSpec {
                 Issue(issue.path.hasPrefix("pipeline.") ? prefix + issue.path.dropFirst("pipeline".count) : issue.path, issue.message)
             }
         }
-        issues += pipelineIssues + experimentalIssues + imageTokenBudgetIssues + mcpIssues + adapterIssues + benchmarkIssues + v22Issues + models.sorted { $0.key < $1.key }.flatMap { modelIssues($0.key, $0.value) }
+        issues += pipelineIssues + experimentalIssues + imageTokenBudgetIssues + mcpIssues + reasoningMonitorIssues + adapterIssues + benchmarkIssues + v22Issues + models.sorted { $0.key < $1.key }.flatMap { modelIssues($0.key, $0.value) }
         issues += ringAttentionIssues
         let v22Used = v22ReferencedModels
         for (name, _) in models.sorted(by: { $0.key < $1.key }) where !roles.keys.contains(name) && !benchmarkModels.contains(name) && !adapterBaseModels.contains(name) && !v22Used.contains(name) {

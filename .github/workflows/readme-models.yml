@@ -2,6 +2,7 @@ name: README Models
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'README.md'
       - 'README.ru.md'
@@ -21,6 +22,7 @@ permissions:
 jobs:
   readme-models:
     name: README lists only golden-tested models
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     container: swift:6.1-noble
     timeout-minutes: 10
