@@ -11,6 +11,7 @@ public struct GeminiCloudEditorConfig: Sendable {
     public let allowCloudEditor: Bool
     public let maxSessionUSD: Double
     public let maxTokensPerTurn: Int
+    public var maxContextTokens: Int
 
     public init(
         model: String,
@@ -26,6 +27,13 @@ public struct GeminiCloudEditorConfig: Sendable {
         self.allowCloudEditor = allowCloudEditor
         self.maxSessionUSD = max(0, maxSessionUSD)
         self.maxTokensPerTurn = max(128, maxTokensPerTurn)
+        self.maxContextTokens = SelfRewritePromptFormatter.defaultCloudMaxContextTokens
+    }
+
+    public func withMaxContextTokens(_ limit: Int) -> GeminiCloudEditorConfig {
+        var copy = self
+        copy.maxContextTokens = max(256, limit)
+        return copy
     }
 }
 
@@ -69,14 +77,20 @@ public actor GeminiCloudEditor: EditSessionEditor {
         transcript: [EditSessionTranscriptEntry],
         remainingBudget: SelfRewriteBudget
     ) async throws -> EditEditorTurn {
+        var snapshot = SelfRewriteContextSnapshot(budget: remainingBudget, entries: transcript)
+        snapshot.practiceIds = practiceIds
+        return try await nextTurn(snapshot: snapshot)
+    }
+
+    public func nextTurn(snapshot: SelfRewriteContextSnapshot) async throws -> EditEditorTurn {
         if let cloudGate, let refusal = await cloudGate.refusal(config.model) {
             throw BasaltError.invalidRequestStructure(details: "cloud gate refused \(config.model): \(refusal.reason)")
         }
         guard sessionSpentUSD < config.maxSessionUSD else {
             throw SelfRewriteBudgetError.cloudCostBudgetExceeded(requested: 0.01, remaining: 0)
         }
-        let cleanEntries = try CloudPrivacyFence.sanitizeAndValidate(transcript, privateStrings: privateStrings)
-        let messages = Self.buildMessages(entries: cleanEntries, budget: remainingBudget, practiceIds: practiceIds)
+        let cleanCompacted = try prepareCleanCompactedContext(from: snapshot)
+        let messages = Self.buildMessages(from: cleanCompacted)
         var chatRequest = OpenRouterClient.ChatRequest(
             model: config.model,
             messages: messages,
@@ -121,6 +135,20 @@ public actor GeminiCloudEditor: EditSessionEditor {
         }
     }
 
+    private func prepareCleanCompactedContext(
+        from snapshot: SelfRewriteContextSnapshot
+    ) throws(SelfRewriteSessionError) -> SelfRewriteCompactedContext {
+        var normalized = try CloudPrivacyFence.sanitizeSnapshot(snapshot, privateStrings: privateStrings)
+        if normalized.practiceIds.isEmpty, !practiceIds.isEmpty {
+            normalized.practiceIds = practiceIds
+        }
+        let compacted = SelfRewritePromptFormatter.compactContextIfNeeded(
+            snapshot: normalized,
+            maxContextTokens: config.maxContextTokens
+        )
+        return try CloudPrivacyFence.sanitizeCompactedContext(compacted, privateStrings: privateStrings)
+    }
+
     public func spentUSD() -> Double { sessionSpentUSD }
 
     private static func resolvedCostUSD(_ usage: OpenRouterClient.ChatResponse.Usage?) -> Double {
@@ -133,26 +161,34 @@ public actor GeminiCloudEditor: EditSessionEditor {
         return inputUSD + outputUSD
     }
 
-    static func buildMessages(
-        entries: [EditSessionTranscriptEntry],
-        budget: SelfRewriteBudget,
-        practiceIds: [String] = []
-    ) -> [OpenRouterClient.ChatRequest.Message] {
-        var system = SelfRewritePromptFormatter.systemPrompt(budget: budget)
-        if !practiceIds.isEmpty {
-            system += "\nAvailable practice problemIds: \(practiceIds.joined(separator: ", "))"
-        }
-        var messages = [OpenRouterClient.ChatRequest.Message(role: "system", content: system)]
-        for entry in SelfRewritePromptFormatter.windowedEntries(entries) {
+    static func buildMessages(from context: SelfRewriteCompactedContext) -> [OpenRouterClient.ChatRequest.Message] {
+        var messages = [OpenRouterClient.ChatRequest.Message(role: "system", content: context.systemPrompt)]
+        for entry in context.entries {
             let role = entry.role == "editor" ? "assistant" : "user"
-            let content = entry.role == "tool"
+            let label = entry.actionSummary.map { "[\($0)] " } ?? ""
+            let body = entry.role == "tool"
                 ? SelfRewritePromptFormatter.compactObservation(entry.content, limit: 6000)
                 : entry.content
-            messages.append(OpenRouterClient.ChatRequest.Message(role: role, content: content))
+            messages.append(OpenRouterClient.ChatRequest.Message(role: role, content: "\(label)\(body)"))
         }
-        if entries.isEmpty {
+        if context.entries.isEmpty {
             messages.append(OpenRouterClient.ChatRequest.Message(role: "user", content: "Begin session. Inspect model topology or tensor stats first."))
         }
         return messages
+    }
+
+    static func buildMessages(
+        entries: [EditSessionTranscriptEntry],
+        budget: SelfRewriteBudget,
+        practiceIds: [String] = [],
+        maxContextTokens: Int = SelfRewritePromptFormatter.defaultCloudMaxContextTokens
+    ) -> [OpenRouterClient.ChatRequest.Message] {
+        var snapshot = SelfRewriteContextSnapshot(budget: budget, entries: entries)
+        snapshot.practiceIds = practiceIds
+        let compacted = SelfRewritePromptFormatter.compactContextIfNeeded(
+            snapshot: snapshot,
+            maxContextTokens: maxContextTokens
+        )
+        return buildMessages(from: compacted)
     }
 }

@@ -1,0 +1,213 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+package struct Raon1RDAInitSpec: Sendable, Equatable {
+    package var hiddenSize: Int
+    package var numHeads: Int
+    package var headDim: Int
+    package var decayRank: Int
+    package var convKernel: Int
+    package var rmsNormEps: Float
+    package var lowerBound: Float?
+
+    package init(
+        hiddenSize: Int,
+        numHeads: Int,
+        headDim: Int,
+        decayRank: Int = 128,
+        convKernel: Int = 4,
+        rmsNormEps: Float = 1e-6
+    ) {
+        self.hiddenSize = hiddenSize
+        self.numHeads = numHeads
+        self.headDim = headDim
+        self.decayRank = decayRank
+        self.convKernel = convKernel
+        self.rmsNormEps = rmsNormEps
+        self.lowerBound = -5.0
+    }
+
+    package init(_ config: Raon1Configuration) {
+        self.hiddenSize = config.hiddenSize
+        self.numHeads = config.rdaNumHeads
+        self.headDim = config.rdaHeadDim
+        self.decayRank = config.rdaDecayRank
+        self.convKernel = config.rdaConfig.convKernelSize
+        self.rmsNormEps = config.rmsNormEps
+        self.lowerBound = config.rdaConfig.gateLowerBound
+    }
+}
+
+package final class Raon1ShortConv: Module {
+    package let channels: Int
+    package let kernelSize: Int
+
+    @ParameterInfo(key: "weight") var weight: MLXArray
+
+    package init(channels: Int, kernelSize: Int) {
+        self.channels = channels
+        self.kernelSize = kernelSize
+        self._weight.wrappedValue = MLXArray.zeros([channels, kernelSize, 1], dtype: .float32)
+    }
+
+    package func callAsFunction(
+        _ x: MLXArray,
+        state: MLXArray?,
+        mask: MLXArray? = nil,
+        lengths: MLXArray? = nil
+    ) -> (MLXArray, MLXArray) {
+        let batch = x.dim(0)
+        let steps = x.dim(1)
+        let keep = max(kernelSize - 1, 0)
+        let prevState = state?.asType(x.dtype) ?? MLXArray.zeros([batch, keep, channels], dtype: x.dtype)
+        guard steps > 0 else {
+            return (MLXArray.zeros([batch, 0, channels], dtype: x.dtype), prevState)
+        }
+        var masked = x
+        if let mask {
+            let boolMask = mask.asType(.bool).expandedDimensions(axis: -1)
+            masked = MLX.where(boolMask, masked, MLXArray.zeros(like: masked))
+        }
+        let signal = keep > 0 ? concatenated([prevState, masked], axis: 1) : masked
+        let out = silu(MLX.conv1d(signal.asType(.float32), weight.asType(.float32), groups: channels)).asType(x.dtype)
+        let nextState = extractState(signal: signal, steps: steps, keep: keep, lengths: lengths, dtype: x.dtype)
+        return (out, nextState)
+    }
+
+    private func extractState(
+        signal: MLXArray,
+        steps: Int,
+        keep: Int,
+        lengths: MLXArray?,
+        dtype: DType
+    ) -> MLXArray {
+        guard keep > 0 else {
+            return MLXArray.zeros([signal.dim(0), 0, channels], dtype: dtype)
+        }
+        if let lengths {
+            let ends = MLX.clip(lengths.asType(.int32), min: Int32(0), max: Int32(steps))
+            let offsets = MLXArray(0 ..< keep).asType(.int32)
+            let indices = (ends.reshaped([-1, 1]) + offsets.reshaped([1, -1])).expandedDimensions(axis: -1)
+            return takeAlong(signal, indices, axis: 1)
+        }
+        let total = signal.dim(1)
+        return contiguous(signal[0..., (total - keep)..., 0...])
+    }
+}
+
+package final class Raon1RDA: Module {
+    package let hiddenSize: Int
+    package let numHeads: Int
+    package let headDim: Int
+    package let projSize: Int
+    package let lowerBound: Float?
+    package let invSqrtD: Float
+
+    @ModuleInfo(key: "q_proj") var qProj: Linear
+    @ModuleInfo(key: "k_proj") var kProj: Linear
+    @ModuleInfo(key: "v_proj") var vProj: Linear
+    @ModuleInfo(key: "g_proj") var gProj: Linear
+    @ModuleInfo(key: "qkv_conv1d") var qkvConv1d: Raon1ShortConv
+    @ModuleInfo(key: "f_a_proj") var fAProj: Linear
+    @ModuleInfo(key: "f_b_proj") var fBProj: Linear
+    @ModuleInfo(key: "b_proj") var bProj: Linear
+    @ModuleInfo(key: "rda_w_proj") var rdaWProj: Linear
+    @ParameterInfo(key: "A_log") var aLog: MLXArray
+    @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
+    @ModuleInfo(key: "o_norm") var oNorm: RMSNorm
+    @ModuleInfo(key: "o_proj") var oProj: Linear
+
+    package init(_ spec: Raon1RDAInitSpec) {
+        self.hiddenSize = spec.hiddenSize
+        self.numHeads = spec.numHeads
+        self.headDim = spec.headDim
+        self.projSize = spec.numHeads * spec.headDim
+        self.lowerBound = spec.lowerBound
+        self.invSqrtD = pow(Float(spec.headDim), -0.5)
+
+        let h = spec.hiddenSize
+        let p = self.projSize
+        self._qProj.wrappedValue = Linear(h, p, bias: false)
+        self._kProj.wrappedValue = Linear(h, p, bias: false)
+        self._vProj.wrappedValue = Linear(h, p, bias: false)
+        self._gProj.wrappedValue = Linear(h, p, bias: false)
+        self._qkvConv1d.wrappedValue = Raon1ShortConv(channels: 3 * p, kernelSize: spec.convKernel)
+        self._fAProj.wrappedValue = Linear(h, spec.decayRank, bias: false)
+        self._fBProj.wrappedValue = Linear(spec.decayRank, p, bias: false)
+        self._bProj.wrappedValue = Linear(h, spec.numHeads, bias: false)
+        self._rdaWProj.wrappedValue = Linear(h, spec.numHeads, bias: false)
+        self._aLog.wrappedValue = MLXArray.zeros([spec.numHeads], dtype: .float32)
+        self._dtBias.wrappedValue = MLXArray.zeros([p], dtype: .float32)
+        self._oNorm.wrappedValue = RMSNorm(dimensions: spec.headDim, eps: spec.rmsNormEps)
+        self._oProj.wrappedValue = Linear(p, h, bias: false)
+    }
+
+    package func callAsFunction(
+        _ x: MLXArray,
+        mask: MLXArray? = nil,
+        cache: ArraysCache? = nil
+    ) -> MLXArray {
+        let batch = x.dim(0)
+        let steps = x.dim(1)
+        let dtype = x.dtype
+        guard steps > 0 else {
+            return MLXArray.zeros([batch, 0, hiddenSize], dtype: dtype)
+        }
+        let resolvedMask = mask ?? cache?.makeMask(N: steps)
+        var hidden = x
+        if let resolvedMask {
+            let boolMask = resolvedMask.asType(.bool).expandedDimensions(axis: -1)
+            hidden = MLX.where(boolMask, hidden, MLXArray.zeros(like: hidden))
+        }
+        let qkvIn = concatenated([qProj(hidden), kProj(hidden), vProj(hidden)], axis: -1)
+        let (qkv, convState) = qkvConv1d(qkvIn, state: cache?[0], mask: resolvedMask, lengths: cache?.currentLengths)
+        let parts = MLX.split(qkv, parts: 3, axis: -1)
+        let shape = [batch, steps, numHeads, headDim]
+        let updateDType: DType = dtype == .float16 ? .float32 : dtype
+        let q = (Self.l2Normalize(parts[0].reshaped(shape)) * invSqrtD).asType(updateDType)
+        let k = Self.l2Normalize(parts[1].reshaped(shape)).asType(updateDType)
+        let vRaw = parts[2].reshaped(shape).asType(updateDType)
+        let (v, g, beta) = computeGates(hidden: hidden, v: vRaw, batch: batch, steps: steps, updateDType: updateDType)
+        let inputs = Raon1RDAInputs(q: q, k: k, v: v, g: g, beta: beta)
+        let (out, nextState) = Raon1RDAKernel.run(inputs, state: cache?[1], mask: resolvedMask, isTraining: training)
+        if let cache {
+            cache[0] = convState
+            cache[1] = nextState
+            cache.offset += steps
+            cache.advance(steps)
+        }
+        let gateRaw = gProj(hidden).reshaped(shape)
+        let normed = MLXFast.rmsNorm(out.asType(.float32), weight: oNorm.weight.asType(.float32), eps: oNorm.eps)
+        let gated = (normed * sigmoid(gateRaw.asType(.float32))).asType(dtype)
+        return oProj(gated.reshaped(batch, steps, projSize))
+    }
+
+    package static func l2Normalize(_ x: MLXArray) -> MLXArray {
+        let xf = x.asType(.float32)
+        let norm = MLX.sqrt((xf * xf).sum(axis: -1, keepDims: true))
+        let clamped = MLX.maximum(norm, MLXArray(Float(1e-6), dtype: .float32))
+        return (xf / clamped).asType(x.dtype)
+    }
+
+    private func computeGates(
+        hidden: MLXArray,
+        v: MLXArray,
+        batch: Int,
+        steps: Int,
+        updateDType: DType
+    ) -> (v: MLXArray, g: MLXArray, beta: MLXArray) {
+        let betaRaw = bProj(hidden).asType(.float32)
+        let delta = rdaWProj(hidden).asType(.float32)
+        let ratio = exp(-softplus(-betaRaw - delta) + softplus(-betaRaw))
+        let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(updateDType)
+        let dt32 = dtBias.asType(.float32).reshaped(numHeads, headDim)
+        let aExp = exp(aLog.asType(.float32)).expandedDimensions(axis: -1)
+        let decay = (fBProj(fAProj(hidden)).reshaped(batch, steps, numHeads, headDim).asType(.float32) + dt32) * aExp
+        let logDecay = lowerBound.map { MLXArray($0, dtype: .float32) * sigmoid(decay) } ?? -softplus(decay)
+        let g = exp(logDecay)
+        let beta = sigmoid(betaRaw).asType(updateDType)
+        return (gatedV, g, beta)
+    }
+}

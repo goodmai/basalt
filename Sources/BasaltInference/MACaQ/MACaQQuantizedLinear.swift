@@ -407,14 +407,14 @@ package enum MACaQNativeLoader {
             }
             let replacement: Module
             switch named[path] {
-            case let linear as Linear where !(linear is QuantizedLinear):
+            case let linear as Linear where !(linear is any Quantized):
                 guard linear.shape.1.isMultiple(of: spec.hadamardBlock),
                       linear.shape.1.isMultiple(of: spec.groupSize)
                 else {
                     throw .modelConfigurationInvalid(path: path, reason: "width \(linear.shape.1) incompatible with block \(spec.hadamardBlock) / group \(spec.groupSize)")
                 }
                 replacement = MACaQQuantizedLinear(replacing: linear, spec: spec)
-            case let sw as SwitchLinear where !(sw is QuantizedSwitchLinear):
+            case let sw as SwitchLinear where !(sw is any Quantized):
                 let inDim = sw.parameters().flattened().first(where: { $0.0 == "weight" })?.1.dim(-1) ?? 0
                 guard inDim > 0, inDim.isMultiple(of: spec.hadamardBlock), inDim.isMultiple(of: spec.groupSize) else {
                     throw .modelConfigurationInvalid(path: path, reason: "SwitchLinear width \(inDim) incompatible with block \(spec.hadamardBlock) / group \(spec.groupSize)")

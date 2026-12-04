@@ -69,53 +69,44 @@ public actor MLXInferenceEngine: InferenceEngine {
         guard let container else {
             throw .inferenceHardwareFailure(reason: "MLX engine not initialized — call load() first")
         }
-        var request = request
-        if request.logprobs == true, request.logitProbe == nil {
-            request.logitProbe = LogitProbe(topK: max(64, request.topLogprobs ?? 5))
-        }
+        var request = Self.withDefaultLogitProbe(request)
         try checkAdapter(request.adapter)
-        let epoch = modelEpoch
+        let guardState = GenerationGuard(
+            epoch: modelEpoch, container: container, expectedFence: modelFacts.cacheFence, adapter: request.adapter)
         let (sampledParams, unbudgeted, shaping, exclusion, confidenceProbe) = try await checkedSampling(request)
-        let settings = planSettings
         let toolSpecs = Self.toolSpecs(request.tools)
         let images = try await checkImages(&request, container: container)
         do {
             let rendered = try await render(request, tools: toolSpecs, images: images, container: container)
-            let prompt = try await promptInput(rendered, request: request, container: container, epoch: epoch)
-            let (components, closesThinking, params) = try await budgeted(unbudgeted, request, rendered.policy, endsWithThinking: prompt.endsWithThinking, params: sampledParams, container: container)
+            let prompt = try await promptInput(rendered, request: request, container: container, epoch: guardState.epoch)
+            let (components, closesThinking, params) = try await budgeted(
+                unbudgeted, request, rendered.policy, endsWithThinking: prompt.endsWithThinking, params: sampledParams, container: container)
+            try checkGenerationState(guardState)
+            let settings = planSettings
             let namespace = GenerationPlan.cacheNamespace(
                 request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
-                media: prompt.media, sameEpoch: epoch == modelEpoch)
+                media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
             let constraint = try await checkedConstraint(request, settings, prompt, container: container)
-            let boundary = max(prompt.media.end, try await boundary(namespace, prompt, rendered, container: container, epoch: epoch))
-            let plan = GenerationPlan.make(request, settings, GenerationPlan.Facts(
-                namespace: namespace, promptTokens: prompt.tokens.count, carriesMoreThanTokens: prompt.carriesMoreThanTokens,
-                constrained: constraint != nil, jumpsForward: constraint?.fastForward == true, hasMTPDrafter: hasMTPDrafter, drafterKeepsState: modelFacts.mtpDrafterKeepsState,
-                penalized: penalizes(request), blendAvailable: cacheBlend != nil,
-                modelIsHybrid: modelIsHybrid, modelHasRecurrentState: modelHasRecurrentState, quantizedKVStart: configuration.quantizedKVStart))
-            try await restoreIfNeeded(namespace, drafts: plan.drafts, tokens: prompt.tokens, container: container, epoch: epoch)
+            let boundary = max(prompt.media.end, try await boundary(namespace, prompt, rendered, container: container, epoch: guardState.epoch))
+            let plan = makeGenerationPlan(request, settings, namespace: namespace, prompt: prompt, constraint: constraint)
+            try await restoreIfNeeded(namespace, drafts: plan.drafts, tokens: prompt.tokens, container: container, epoch: guardState.epoch)
+            try checkGenerationState(guardState)
             let claim = try claimCache(namespace, drafts: plan.drafts, tokens: prompt.tokens, mediaEnd: prompt.media.end)
             let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: configuration.hybridAnchors)
-            let anchors = plan.findsAnchors
-                ? await anchorOffsets(rendered, search, container: container, tools: toolSpecs) : []
+            let anchors = plan.findsAnchors ? await anchorOffsets(rendered, search, container: container, tools: toolSpecs) : []
             let (constrained, alarm) = NonFiniteLogitGuard.guarding(
                 Self.shaped(components, constraint, rendered.policy, prompt, shaping: shaping, exclusion: exclusion),
                 temperature: params.temperature)
             var options = LaunchOptions(
-                params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil, keepsCache: namespace != nil)
-            await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: epoch)
-            let blend = plan.blends && epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
+                params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil,
+                keepsCache: namespace != nil, reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
+            await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
+            let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
             let cached = CachedPrompt(reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend)
-            let launch: GenerationLaunch
-            do {
-                launch = try await launching(prompt.input, cached, options: options, container: container)
-            } catch {
-                await keep(tokens: prompt.tokens, namespace: namespace, releasing: claim.leaseID, epoch: epoch)
-                throw error
-            }
+            let launch = try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID)
             launches[claim.leaseID] = launch
             let route = RelayRoute(
-                namespace: namespace, leaseID: claim.leaseID, epoch: epoch, container: container, alarm: alarm,
+                namespace: namespace, leaseID: claim.leaseID, epoch: guardState.epoch, container: container, alarm: alarm,
                 startsThinking: Self.relayStartsThinking(prompt, constrained: constraint != nil, policy: rendered.policy),
                 confidenceProbe: confidenceProbe, closesThinking: closesThinking)
             return relayStream(launch, request, prompt, constraint, plan, route: route)
@@ -269,6 +260,71 @@ extension MLXInferenceEngine {
         }
         if let telemetry, let stateHealth, !stateHealth.layers.isEmpty {
             await telemetry.recordStateHealth(stateHealth)
+        }
+    }
+}
+
+struct GenerationGuard: Sendable {
+    let epoch: ModelEpoch
+    let container: ModelContainer
+    let expectedFence: Int
+    let adapter: String?
+}
+
+extension MLXInferenceEngine {
+    static func withDefaultLogitProbe(_ request: GenerationRequest) -> GenerationRequest {
+        guard request.logprobs == true, request.logitProbe == nil else { return request }
+        var copy = request
+        copy.logitProbe = LogitProbe(topK: max(64, request.topLogprobs ?? 5))
+        return copy
+    }
+
+    func checkGenerationState(_ guardState: GenerationGuard) throws(BasaltError) {
+        guard guardState.epoch == modelEpoch, self.container === guardState.container else {
+            throw .inferenceError("the model changed while the request was prepared; retry")
+        }
+        try checkAdapter(guardState.adapter)
+        guard modelFacts.cacheFence == guardState.expectedFence else {
+            throw .inferenceError("the model weights changed while the request was prepared; retry")
+        }
+    }
+
+    func makeGenerationPlan(
+        _ request: GenerationRequest,
+        _ settings: GenerationPlan.Settings,
+        namespace: String?,
+        prompt: PromptInput,
+        constraint: OutputConstraint?
+    ) -> GenerationPlan {
+        GenerationPlan.make(request, settings, GenerationPlan.Facts(
+            namespace: namespace, promptTokens: prompt.tokens.count, carriesMoreThanTokens: prompt.carriesMoreThanTokens,
+            constrained: constraint != nil, jumpsForward: constraint?.fastForward == true,
+            hasMTPDrafter: hasMTPDrafter, drafterKeepsState: modelFacts.mtpDrafterKeepsState,
+            penalized: penalizes(request), blendAvailable: cacheBlend != nil,
+            modelIsHybrid: modelIsHybrid, modelHasRecurrentState: modelHasRecurrentState,
+            quantizedKVStart: configuration.quantizedKVStart))
+    }
+
+    func startLaunch(
+        _ guardState: GenerationGuard,
+        prompt: PromptInput,
+        cached: CachedPrompt,
+        options: LaunchOptions,
+        leaseID: Int
+    ) async throws -> GenerationLaunch {
+        do {
+            try checkGenerationState(guardState)
+            let launch = try await launching(prompt.input, cached, options: options, container: guardState.container)
+            do {
+                try checkGenerationState(guardState)
+            } catch {
+                await Self.settle(launch.task, cancelled: true)
+                throw error
+            }
+            return launch
+        } catch {
+            await keep(tokens: prompt.tokens, namespace: nil, releasing: leaseID, epoch: guardState.epoch)
+            throw error
         }
     }
 }

@@ -87,11 +87,14 @@ extension SelfRewriteSessionDriver {
         state: SessionRunState,
         turnIndex: Int
     ) throws -> EditEditorTurn {
-        let prompt = SelfRewritePromptFormatter.formatSinglePrompt(
-            entries: state.core.transcript,
-            budget: state.core.budget,
+        let snapshot = SelfRewriteContextSnapshot(
+            from: state.core,
             practiceIds: state.split.practice.map(\.id)
         )
+        let prompt = SelfRewritePromptFormatter.formatCompactedPrompt(
+            snapshot: snapshot,
+            maxContextTokens: state.config.maxContextTokens
+        ).prompt
         let promptIds = (state.evalSpec.editorEncode ?? state.evalSpec.encode)(prompt)
         let seed = UInt64(676 &+ turnIndex)
         let raw = try PairedTestRunner.generateWithMetrics(
@@ -249,5 +252,95 @@ extension MLXInferenceEngine {
             throw .inferenceError("the model changed during self-rewrite")
         }
         return report
+    }
+}
+
+extension SelfRewriteSessionDriver {
+    struct PracticeSampleObservation: Encodable {
+        let problemId: String
+        let basePassed: Bool
+        let baseExtracted: String?
+        let baseDetail: String?
+        let editedPassed: Bool
+        let editedExtracted: String?
+        let editedDetail: String?
+    }
+
+    struct PracticeObservationPayload: Encodable {
+        let problemCount: Int
+        let baseAccuracy: Double
+        let editedAccuracy: Double
+        let delta: Double
+        let standardError: Double
+        let wrongToRight: Int
+        let rightToWrong: Int
+        let samples: [PracticeSampleObservation]
+
+        enum CodingKeys: String, CodingKey {
+            case problemCount = "problem_count"
+            case baseAccuracy = "base_accuracy"
+            case editedAccuracy = "edited_accuracy"
+            case delta
+            case standardError = "standard_error"
+            case wrongToRight = "wrong_to_right"
+            case rightToWrong = "right_to_wrong"
+            case samples
+        }
+    }
+
+    private static func truncatedField(_ value: String?, limit: Int = 160) -> String? {
+        guard let value else { return nil }
+        return value.count > limit ? String(value.prefix(limit)) + "..." : value
+    }
+
+    static func encodePracticeObservation(_ outcome: PairedPracticeOutcome) throws -> String {
+        let s = outcome.summary
+        let details = outcome.samples.map {
+            PracticeSampleObservation(
+                problemId: $0.problemId,
+                basePassed: $0.baseGrade.passed,
+                baseExtracted: truncatedField($0.baseGrade.extractedAnswer),
+                baseDetail: truncatedField($0.baseGrade.detail),
+                editedPassed: $0.editedGrade.passed,
+                editedExtracted: truncatedField($0.editedGrade.extractedAnswer),
+                editedDetail: truncatedField($0.editedGrade.detail)
+            )
+        }
+        return try encodeJSON(PracticeObservationPayload(
+            problemCount: s.problemCount,
+            baseAccuracy: s.baseAccuracy,
+            editedAccuracy: s.editedAccuracy,
+            delta: s.delta,
+            standardError: s.standardError,
+            wrongToRight: s.wrongToRight,
+            rightToWrong: s.rightToWrong,
+            samples: details
+        ))
+    }
+
+    static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(value)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func persistTranscript(_ entries: [EditSessionTranscriptEntry], to url: URL) throws {
+        try withTaskCancellationShield {
+            let files = FileManager.default
+            let dir = url.deletingLastPathComponent()
+            try files.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            var lines: [String] = []
+            lines.reserveCapacity(entries.count)
+            for entry in entries {
+                let data = try encoder.encode(entry)
+                lines.append(String(decoding: data, as: UTF8.self))
+            }
+            let payload = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+            try Data(payload.utf8).write(to: url, options: .atomic)
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
     }
 }

@@ -4,7 +4,21 @@ import MLXLMCommon
 import MLXNN
 
 extension MoERWPipeline {
-    static let routerSuffixes = [".mlp.gate", ".mlp.router", ".feed_forward.gate", ".feed_forward.router", ".router.proj"]
+    static let routerSuffixes = [
+        ".mlp.gate",
+        ".mlp.router",
+        ".moe.gate",
+        ".moe.router",
+        ".feed_forward.gate",
+        ".feed_forward.router",
+        ".mixer.gate",
+        ".mixer.router",
+        ".router.proj",
+    ]
+
+    static func isRouterPath(_ path: String) -> Bool {
+        path.contains("router") || routerSuffixes.contains(where: path.hasSuffix)
+    }
 
     static func discoverRouters(in root: Module) -> [Int: RouterSite] {
         var out: [Int: RouterSite] = [:]

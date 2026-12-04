@@ -156,6 +156,7 @@ public struct BenchmarkAdapterRegistry: Sendable {
         BasaltPasskeyAdapter(),
         BasaltMoMAdapter(),
         BasaltHarnessAdapter(),
+        BasaltMonitorabilityAdapter(),
         TranslationBenchmarkAdapter(),
         ARCAGIAdapter(id: "arc-agi", summary: "Pure-Swift ARC-AGI-1 2-attempt grid reasoner and exact-match scorer"),
         ARCAGIAdapter(id: "arc-agi-2", summary: "Pure-Swift ARC-AGI-2 2-attempt grid reasoner and exact-match scorer"),

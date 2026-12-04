@@ -9,6 +9,7 @@ final class MACaQShardTeacherReader {
     let shardOf: [String: URL]
     let isNF4: Bool
     let quantization: BaseConfiguration.PerLayerQuantization?
+    let directGlobalScaledLinears: Set<String>
     var cachedShard: URL?
     var cachedArrays: [String: MLXArray] = [:]
 
@@ -18,6 +19,7 @@ final class MACaQShardTeacherReader {
         let cfgData = try Data(contentsOf: cfgURL)
         let cfgJSON = (try JSONSerialization.jsonObject(with: cfgData) as? [String: Any]) ?? [:]
         self.isNF4 = NF4NativeLoader.isNF4Config(cfgJSON)
+        self.directGlobalScaledLinears = SourceLayout.directGlobalScaledLayers(in: cfgJSON)
         let index = (try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")))
             .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
         let files = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
@@ -37,21 +39,11 @@ final class MACaQShardTeacherReader {
 
     func denseWeight(for modulePath: String) throws -> MLXArray? {
         for base in candidateBases(for: modulePath) {
-            if let tensor = try fetch(base + ".weight") {
-                return try decode(base: base, weight: tensor)
+            if let weight = try resolveWeight(base: base, modulePath: modulePath) {
+                return weight
             }
         }
-        return nil
-    }
-
-    private func candidateBases(for path: String) -> [String] {
-        var out = [path]
-        if path.hasPrefix("language_model.") {
-            out.append(String(path.dropFirst("language_model.".count)))
-        } else {
-            out.append("language_model." + path)
-        }
-        return out
+        return try remappedGateUpWeight(for: modulePath)
     }
 
     private func fetch(_ key: String) throws -> MLXArray? {
@@ -63,32 +55,131 @@ final class MACaQShardTeacherReader {
         return cachedArrays[key]
     }
 
-    private func decode(base: String, weight: MLXArray) throws -> MLXArray {
+    private func decode(base: String, modulePath: String, weight: MLXArray) throws -> MLXArray {
+        if let scaleInv = try fetch(base + ".weight_scale_inv") {
+            let block = UniversalSourceReader.hfMXFP8BlockSize(at: directory)
+            let deq = try UniversalSourceReader.dequantizeHFMXFP8(weight, scaleInv: scaleInv, blockSize: block, dtype: .float32)
+            eval(deq)
+            return deq
+        }
         guard let scales = try fetch(base + ".scales") else {
             return weight.asType(.float32)
         }
         let biases = try fetch(base + ".biases")
+        let globalScale = try fetch(base + ".global_scale")
         if isNF4, biases == nil {
             let groupSize = (weight.dim(-1) * 8) / max(1, scales.dim(-1))
             let deq = NF4Metal.dequantized(weight, scales: scales, groupSize: groupSize).asType(.float32)
             eval(deq)
             return deq
         }
-        if scales.dtype == .uint8, biases == nil {
-            let deq = MLX.dequantized(weight, scales: scales, biases: nil, groupSize: 32, bits: 4, mode: .mxfp4, dtype: .float32)
+        let qSpec = quantization?.quantization(layer: base) ?? quantization?.quantization(layer: modulePath)
+        if directGlobalScaledLinears.contains(base) || directGlobalScaledLinears.contains(modulePath) {
+            let q = qSpec ?? BaseConfiguration.Quantization(groupSize: 16, bits: 4, mode: .nvfp4)
+            let deq = UniversalSourceReader.dequantizeDirectGlobalScale(
+                weight, scales: scales, biases: biases, globalScale: globalScale, quantization: q, dtype: .float32)
             eval(deq)
             return deq
         }
-        if let q = quantization?.quantization(layer: base) {
-            let deq = MLX.dequantized(
-                weight, scales: scales, biases: biases,
-                groupSize: q.groupSize, bits: q.bits, mode: q.mode, dtype: .float32)
+        if let q = qSpec {
+            let deq = UniversalSourceReader.dequantizeWithGlobalScale(
+                weight, scales: scales, biases: biases, globalScale: globalScale, quantization: q, dtype: .float32)
+            eval(deq)
+            return deq
+        }
+        if scales.dtype == .uint8, biases == nil {
+            let fallbackQ = globalScale != nil
+                ? BaseConfiguration.Quantization(groupSize: 16, bits: 4, mode: .nvfp4)
+                : BaseConfiguration.Quantization(groupSize: 32, bits: 4, mode: .mxfp4)
+            let deq = UniversalSourceReader.dequantizeWithGlobalScale(
+                weight, scales: scales, biases: nil, globalScale: globalScale, quantization: fallbackQ, dtype: .float32)
             eval(deq)
             return deq
         }
         throw BasaltError.invalidRequestStructure(
             details: "MACaQShardTeacherReader: quantized tensor \(base).weight has scales but no matching quantization spec in config.json"
         )
+    }
+}
+
+extension MACaQShardTeacherReader {
+    private func candidateBases(for path: String) -> [String] {
+        var bases = [path]
+        if path.hasPrefix("language_model.") {
+            bases.append(String(path.dropFirst("language_model.".count)))
+        } else {
+            bases.append("language_model." + path)
+        }
+        var out: [String] = []
+        var seen: Set<String> = []
+        func add(_ candidate: String) {
+            if seen.insert(candidate).inserted { out.append(candidate) }
+        }
+        for base in bases {
+            add(base)
+            if base.contains(".experts.") {
+                add(base.replacingOccurrences(of: ".experts.", with: ".switch_mlp."))
+            } else if base.hasSuffix(".experts") {
+                add(String(base.dropLast(".experts".count)) + ".switch_mlp")
+            }
+            if base.contains(".switch_mlp.") {
+                add(base.replacingOccurrences(of: ".switch_mlp.", with: ".experts."))
+            } else if base.hasSuffix(".switch_mlp") {
+                add(String(base.dropLast(".switch_mlp".count)) + ".experts")
+            }
+        }
+        return out
+    }
+
+    private func resolveWeight(base: String, modulePath: String) throws -> MLXArray? {
+        if let tensor = try fetch(base + ".weight") {
+            return try decode(base: base, modulePath: modulePath, weight: tensor)
+        }
+        return try stackedExpertWeight(base: base, modulePath: modulePath)
+    }
+
+    private func stackedExpertWeight(base: String, modulePath: String) throws -> MLXArray? {
+        let parts = base.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts[parts.count - 2] == "experts", let proj = parts.last else { return nil }
+        let prefix = parts.dropLast(2).joined(separator: ".")
+        guard shardOf["\(prefix).experts.0.\(proj).weight"] != nil else { return nil }
+        var slices: [MLXArray] = []
+        var idx = 0
+        while let raw = try fetch("\(prefix).experts.\(idx).\(proj).weight") {
+            slices.append(try decode(base: "\(prefix).experts.\(idx).\(proj)", modulePath: modulePath, weight: raw))
+            idx += 1
+        }
+        guard !slices.isEmpty else { return nil }
+        let stackedWeight = stacked(slices, axis: 0)
+        eval(stackedWeight)
+        return stackedWeight
+    }
+
+    private func remappedGateUpWeight(for modulePath: String) throws -> MLXArray? {
+        if modulePath.hasSuffix(".gate_up") {
+            let stem = String(modulePath.dropLast(".gate_up".count))
+            for candStem in candidateBases(for: stem) {
+                if let up = try resolveWeight(base: candStem + ".up_proj", modulePath: modulePath),
+                   let gate = try resolveWeight(base: candStem + ".gate_proj", modulePath: modulePath) {
+                    let merged = concatenated([up, gate], axis: 1)
+                    eval(merged)
+                    return merged
+                }
+            }
+        }
+        if modulePath.hasSuffix(".up_proj") || modulePath.hasSuffix(".gate_proj") {
+            let isUp = modulePath.hasSuffix(".up_proj")
+            let stem = String(modulePath.dropLast(isUp ? ".up_proj".count : ".gate_proj".count))
+            for candStem in candidateBases(for: stem) {
+                if let merged = try resolveWeight(base: candStem + ".gate_up", modulePath: modulePath) {
+                    let half = merged.dim(1) / 2
+                    let sliced = contiguous(isUp ? merged[0..., ..<half, 0...] : merged[0..., half..., 0...])
+                    eval(sliced)
+                    return sliced
+                }
+            }
+        }
+        return nil
     }
 }
 
