@@ -2,8 +2,39 @@
 
 ## Unreleased
 
-### Fixes
-- **Gemma sampling & reasoning loop window (#993).** `GemmaProfile.defaultMinP` no longer forces `0.9` (default Gemma sampling at `T > 0` now follows `generation_config.json`, `--min-p`, or per-request `min_p` across all Gemma packs), and opt-in `ReasoningLoopTransitionProcessor.defaultWindowSize` widens from `128` to `512` (catching repeating cycles up to ~380 tokens at threshold `0.25`).
+## 0.15.0 — 2026-12-04
+
+Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
+
+### New model families & real-weight checkpoints
+- **KRAFTON Raon-1 (`raon1_nano`, `raon1_mini`, #1096).** NoPE Gated MLA with absorbed decode, custom 4D RDA Metal kernel (`Raon1RDAKernel`), Helmert mHC, per-layer embeddings (PLE), SiTU MoE, reasoning effort steering (`none`/`low`/`medium`/`high`), NVFP4 and PV-MACaQ support, plus `TinyModel.Family` parity fixtures. Verified on Release M4 Pro 24 GB (`-i 2 -t 64 --temperature 0 --seed 1`):
+  - `KRAFTON/Raon-1-nano-mlx` (`affine:4:64`, 1.68 GB): `63.39` (`none`) / `63.13` (`low`) tok/s, TTFT `0.055–0.057 s`, active `1722 MB`.
+  - `KRAFTON/Raon-1-mini-mlx` (`nvfp4:4:16`, 16.53 GB): `38.86` (`none`) / `39.64` (`low`) tok/s, TTFT `0.143–0.145 s`, active `16727 MB`.
+  - `goodmai/Raon-1-mini-PV-MACaQ-3bit-Affine-MLX` (`MACaQ 3-bit g64` 233 modules + `8-bit` 77 modules, 12.79 GB): **`43.11`** (`none`) / **`42.84`** (`low`) tok/s (**+8.1–10.9%** vs stock NVFP4), TTFT `0.138–0.141 s`, active **`13104 MB`** (`−3.62 GB`), prompt cache budget `2540 MB`.
+  - `goodmai/Raon-1-mini-PV-MACaQ-4bit-Affine-MLX` (`MACaQ 4-bit g64` 233 modules + `8-bit` 77 modules, 15.95 GB): **`38.24`** (`none`) / **`40.02`** (`low`) tok/s, TTFT `0.134–0.146 s`, active **`16335 MB`** (`−392 MB`), prompt cache budget `925 MB`.
+- **RetNet (`retnet`, #1002).** `fla-hub` `MultiScaleRetention` layout (`fla-hub/retnet-1.3B-100B`), capability row and parity tests.
+- **DR-Tulu2-4B Deep Research (#1079, #1083).** XML tool-call scanner, 150-step research budget, and `ModelDatabase` catalog entry.
+
+### Fine-tuning, PEFT & preference alignment (Monograph 2, #1075)
+- **Monograph 2 in 6 UN languages (#1076, #1078).** *Evolution of Fine-Tuning (2018–2027)* with Appendix C capability matrix in `en`, `ru`, `fr`, `es`, `zh`, and `ar`, pinned across all READMEs.
+- **End-to-end PEFT adapters & training (#1088, #1094, #1098, #1104).** Wired **DoRA** and **AdaLoRA** (importance-scheduled rank pruning + PEFT import/export), **PiSSA / OLoRA** spectral/QR init, **VeRA** frozen random basis, **LoRA+** asymmetric LR, **DARE-TIES** merging, **CAT LoRA Soups** layerwise calibration, **MoE-LoRA / HydraLoRA** routing (`basalt models compose`), **LongLoRA S2-Attn**, **PatchKV** analytical patching, and **Multi-LoRA Shared-A KV** caching, plus **MuonClip QK-Clip** through Q/K-trainable adapters (#998, #1003).
+- **Post-training RL & reference-free alignment (#1091, #1092).** **DAPO** (`--dapo`, Clip-Higher, dynamic sampling, token-level loss, zero KL, overlong shaping) and reference-free **ORPO**, **SimPO**, and unpaired **KTO** (`--kto-data`) on `basalt models train`.
+
+### KV cache, MoE streaming, speculative decoding & safety
+- **Paged KV pool & Ring Attention (#999, #1000, #1004, #1007, #1016).** Experimental paged KV pool (`--experimental-paged-kv`) with hybrid prefix-cache reuse fix, and distributed MLX Ring Attention phases 1 & 2 (`--experimental-ring-attention`, loopback + worker runner + peer-failure guard).
+- **Gemma 4 KV & PLE-on-disk (#940, #994, #995, #1008, #1011–#1015, #1042).** Bounded LRU row cache and OS page-cache reads for `--experimental-ple-on-disk` on MACaQ/read-only shards; Quest, KVarN, SageMX/MoBA/NSA, Zoned, and HeadSplit enabled on non-KV-shared Gemma 4 (`maxHeadDim` raised to 512) with safety refusals for `--kv-evict` on uniform-`k_norm` models and dense `sagemx` above `head_dim=256`.
+- **MoE expert arena & MTP expert pruning (#925, #959, #1087, #1099).** Derived streaming scratch, post-load arena capacity reconciliation, KV byte accounting, fresh speculative slot preservation, and `--experimental-mtp-draft-experts` (`mtp_draft_experts` in Compose) with 25-round merge gate soak.
+- **CoT reasoning monitor & loop guard (#923, #928, #1090, #1093).** Opt-in reasoning safety monitor (`--reasoning-monitor`, REST/SSE/telemetry verdicts, Compose v2 hot-reload, M0–M2 monitorability adapter) and `reasoning_loop_threshold` wired through Compose + 20-prompt sweep harness.
+- **DKE & WSC engines (#1030, #1031, #1032, #1034, #1089, #1095, #1100, #1107).** `DecodeLogitHook` + `ProbedTokenIterator`, ZCA whitening calibrator (`.dke-calib`) + EVT threshold engine (`basalt dke calibrate`), streaming `AhoCorasickGate` + `FactFSM`, and `BasaltWSC` 3-pass external Modified Kneser-Ney corpus compiler + MPHF (`.bwst`, `basalt wsc compile`).
+- **Self-rewrite compaction & diagnostics (#1071, #1073, #1097, #1102).** Context-budgeted prompt compaction, persistent `updateNotes`, failure diagnosis hints, wildcard `shift_matched`, zlib repetition/loop metrics, hidden-state periodicity, starting diagnosis census, and think-guard JSON parsing.
+
+### Solver, environments & BasaltArena (`EPIC-01..03`)
+- **`BasaltEnvs`, `BasaltSolver`, `BasaltSolverMLX`, `BasaltArena` (#1021–#1028, #1039, #1044–#1049, #1052, #1053, #1062, #1077, #1080, #1082, #1085, #1106).** Unified task environments (Rubik 2x2–5x5, Checkers, Draughts100, Chess, Chess960), Dual-Latent LA-JEPA, `OnlineSphericalEMeansBank`, cognitive router + protocol tree, Pgx/Ludax DLPack + Gumbel MuZero self-play, `corpus_v6_state_model` + 2x2 BFS oracle, SwiftUI `BasaltArena` client, and external benchmark harness.
+
+### Fixes & engineering hygiene
+- **Gemma sampling & reasoning loop window (#993, #1006).** `GemmaProfile.defaultMinP` no longer forces `0.9`, and opt-in `ReasoningLoopTransitionProcessor.defaultWindowSize` widens from `128` to `512`.
+- **Stability & runtime hardening (#672, #991, #996, #1014, #1041, #1043, #1054, #1081).** Hardened `ControlTokenGuard`, `ToolCallRepairer`, MACaQ scale lookup, `PromptCacheTree` zero-copy lease, GigaChat `function_call` stripping, Gemma 4 vision wired headroom, SSE stream cancellation, live test socket teardown, and HITL pre-cancelled awaits.
+- **CI & contributor docs (#1108, #1109, #1110).** Fast-checks-only PR CI (max 3 active PRs, draft-skip, local unit/e2e runs) and `CONTRIBUTING.md` guidance recommending native `basalt models download <repo>` (Xet) or authenticated `HF_XET_HIGH_PERFORMANCE=1 hf download <repo>`.
 
 ## 0.14.0 — 2026-11-30
 
