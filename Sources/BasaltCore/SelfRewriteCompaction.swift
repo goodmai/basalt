@@ -296,6 +296,7 @@ private enum SelfRewriteCompactionSupport {
             case .rank1(let module, _, _, let scale): "rank1(\(module), \(scale))"
             case .rank1Damp(let module, _, let alpha): "rank1_damp(\(module), \(alpha))"
             case .shift(let tensor, let start, let count, _): "shift(\(tensor), \(start):\(count))"
+            case .shiftMatched(let pattern, let start, let count, _): "shift_matched(\(pattern), \(start):\(count))"
             case .rows(let tensor, let indices, _): "rows(\(tensor), \(indices.count) rows)"
             }
         }

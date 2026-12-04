@@ -95,15 +95,16 @@ extension SelfRewriteSessionDriver {
             snapshot: snapshot,
             maxContextTokens: state.config.maxContextTokens
         ).prompt
-        let promptIds = state.evalSpec.encode(prompt)
+        let promptIds = (state.evalSpec.editorEncode ?? state.evalSpec.encode)(prompt)
         let seed = UInt64(676 &+ turnIndex)
-        let raw = try PairedTestRunner.generate(
+        let raw = try PairedTestRunner.generateWithMetrics(
             promptIds: promptIds,
             model: state.original,
             seed: seed,
             spec: state.evalSpec,
-            maxTokensOverride: state.config.maxEditorTokens
-        )
+            maxTokensOverride: state.config.maxEditorTokens,
+            editorSampling: state.config.editorSampling
+        ).text
         return try EditEditorTurn.parseJSON(from: raw)
     }
 
@@ -189,10 +190,14 @@ extension MLXInferenceEngine {
         return Gemma4EditTopology(config: root)
     }
 
-    static func encodeChatPrompt(_ text: String, tokenizer: any Tokenizer) -> [Int] {
+    static func encodeChatPrompt(
+        _ text: String,
+        tokenizer: any Tokenizer,
+        enableThinking: Bool = false
+    ) -> [Int] {
         let messages: [[String: any Sendable]] = [["role": "user", "content": text]]
         if let ids = try? tokenizer.applyChatTemplate(
-            messages: messages, tools: nil, additionalContext: ["enable_thinking": false]
+            messages: messages, tools: nil, additionalContext: ["enable_thinking": enableThinking]
         ), !ids.isEmpty {
             return ids
         }
@@ -219,14 +224,19 @@ extension MLXInferenceEngine {
                     temperature: config.evalConfig.temperature,
                     stopTokenIds: stops.union(config.evalConfig.stopTokenIds),
                     budgetCost: config.evalConfig.budgetCost
+                ).withArtifactDirectory(
+                    config.evalConfig.artifactDirectory ?? config.session.artifactDirectory ?? config.session.outputDirectory
                 )
                 let tokenizer = context.tokenizer
+                let thinking = config.session.editorSampling.enableThinking
                 let evalSpec = PairedEvaluationSpec(
-                    encode: { text in Self.encodeChatPrompt(text, tokenizer: tokenizer) },
+                    encode: { text in Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: false) },
                     decode: { ids in tokenizer.decode(tokenIds: ids, skipSpecialTokens: true) },
                     grader: grader,
                     config: evalConfig
-                )
+                ).withEditorEncode { text in
+                    Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: thinking)
+                }.withEditorSampling(config.session.editorSampling)
                 return try await SelfRewriteSessionDriver.runLive(
                     config: config,
                     split: split,

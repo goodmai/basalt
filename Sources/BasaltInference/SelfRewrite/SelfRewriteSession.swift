@@ -13,6 +13,9 @@ public struct SelfRewriteSessionConfig: Sendable {
     public let topology: Gemma4EditTopology?
     public var transcriptURL: URL?
     public var maxEditorTokens: Int = 512
+    public var startingDiagnosisCount: Int = 0
+    public var artifactDirectory: URL? = nil
+    public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
     public var maxContextTokens: Int = SelfRewritePromptFormatter.defaultLocalMaxContextTokens
 
     public init(
@@ -43,6 +46,24 @@ public struct SelfRewriteSessionConfig: Sendable {
     public func withMaxEditorTokens(_ tokens: Int) -> SelfRewriteSessionConfig {
         var copy = self
         copy.maxEditorTokens = max(16, tokens)
+        return copy
+    }
+
+    public func withStartingDiagnosisCount(_ count: Int) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.startingDiagnosisCount = max(0, count)
+        return copy
+    }
+
+    public func withArtifactDirectory(_ directory: URL?) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.artifactDirectory = directory
+        return copy
+    }
+
+    public func withEditorSampling(_ sampling: EditorSamplingConfig) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.editorSampling = sampling
         return copy
     }
 
@@ -102,6 +123,7 @@ public enum SelfRewriteSessionDriver {
         )
         let loopResult: Result<LoopSummary, any Error>
         do {
+            try SelfRewriteCensusOps.runStartingDiagnosis(state: &state, copy: copy)
             loopResult = .success(try await runLoop(state: &state, copy: &copy, editor: editor))
         } catch {
             loopResult = .failure(error)
@@ -179,9 +201,10 @@ public enum SelfRewriteSessionDriver {
 
     private static func isIdempotentAction(_ action: EditSessionAction) -> Bool {
         switch action {
-        case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .pairedPractice:
+        case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .scanOutliers, .readHidden, .pairedPractice:
             return true
-        case .registerSVD, .applyEdit, .undoLastEdit, .pairedReserved, .updateNotes, .submit, .withdraw:
+        case .registerSVD, .registerConstant, .registerContrast, .registerSlice,
+             .applyEdit, .undoLastEdit, .pairedReserved, .updateNotes, .submit, .withdraw:
             return false
         }
     }
@@ -300,6 +323,9 @@ extension SelfRewriteSessionDriver {
         switch action {
         case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .registerSVD:
             try executeReadAction(action, state: &state, copy: copy)
+            return ActionOutcome()
+        case .registerConstant, .registerContrast, .registerSlice, .scanOutliers, .readHidden:
+            try SelfRewriteDiagnosticOps.executeReadAction(action, state: &state, copy: copy)
             return ActionOutcome()
         case .applyEdit, .undoLastEdit, .pairedPractice, .pairedReserved, .updateNotes, .submit, .withdraw:
             return try executeWriteOrEvalAction(action, epoch: epoch, state: &state, copy: &copy)
@@ -423,7 +449,7 @@ extension SelfRewriteSessionDriver {
         if state.core.completePractice(summary: outcome.summary, expectedEpoch: epoch) {
             recordTestPass(summary: outcome.summary, kind: "practice", epoch: epoch, core: &state.core)
         }
-        state.core.appendObservation(try encodePracticeObservation(outcome))
+        state.core.appendObservation(try SelfRewriteCensusOps.encodePracticeObservation(outcome))
     }
 
     static func executePairedReserved(
@@ -506,7 +532,9 @@ extension SelfRewriteSessionDriver {
             temperature: spec.config.temperature,
             stopTokenIds: spec.config.stopTokenIds,
             budgetCost: spec.config.budgetCost
-        )
+        ).withArtifactDirectory(spec.config.artifactDirectory)
         return PairedEvaluationSpec(encode: spec.encode, decode: spec.decode, grader: spec.grader, config: updated)
+            .withEditorEncode(spec.editorEncode)
+            .withEditorSampling(spec.editorSampling)
     }
 }

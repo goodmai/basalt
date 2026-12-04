@@ -162,6 +162,10 @@ public enum WeightCopyBudgetPlanner {
                 if let group = info.fusedGroupKey { acc.brokenGroups.insert(group) }
             case .shift(let tensor, _, _, _):
                 if state.footprints[tensor] != nil { acc.shiftTensors.insert(tensor) }
+            case .shiftMatched(let pattern, _, _, _):
+                for key in state.footprints.keys where EditProgramValidator.matchesPattern(key, pattern: pattern) {
+                    acc.shiftTensors.insert(key)
+                }
             case .clip(let tensor, _), .rows(let tensor, _, _):
                 if state.footprints[tensor] != nil { acc.layerTensors.insert(tensor) }
             }

@@ -206,6 +206,9 @@ extension EditOpExecutor {
         case .shift(let tensor, let start, let count, let valueKey):
             let spec = ShiftSpec(tensorName: tensor, start: start, count: count, values: try requireTensor(valueKey, in: tensors), index: index)
             return try applyShift(spec, on: model, context: context)
+        case .shiftMatched(let pattern, let start, let count, let valueKey):
+            let spec = ShiftMatchedSpec(pattern: pattern, start: start, count: count, values: try requireTensor(valueKey, in: tensors), index: index)
+            return try applyShiftMatched(spec, on: model, context: &context)
         case .clip(let tensor, let factor):
             return try applyClip(tensorName: tensor, factor: factor, index: index, on: model, context: &context)
         case .rows(let tensor, let rowIndices, let valuesKey):
