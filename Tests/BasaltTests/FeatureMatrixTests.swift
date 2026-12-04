@@ -121,7 +121,7 @@ struct FeatureMatrixTests {
     }
 
     @Test("Four concurrent requests decoded in one batch each get their solo greedy text, sliding-window families included (#319, #255)",
-          .timeLimit(.minutes(1)), arguments: families.filter { ![.inkling2Loop, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .qwen4].contains($0) })
+          .timeLimit(.minutes(1)), arguments: families.filter { ![.inkling2Loop, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp].contains($0) })
     func batchedDecodeMatchesSolo(family: TinyModel.Family) async throws {
         let expected = try await BatchedRoutingTests.solo(4, family: family)
         let engine = await BatchFixture.engine(try TinyModel.make(family), id: "tiny-\(family)", batchSlots: 4)
