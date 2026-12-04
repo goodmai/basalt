@@ -60,6 +60,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var adapter: AdapterTrainingOptions
 
+    @OptionGroup
+    var spectral: SpectralVeRATrainingOptions
+
     @Option(name: .long, help: "Output adapter directory (default ~/.basalt/adapters/<model fingerprint>/<timestamp>)")
     var output: String?
 
@@ -113,11 +116,16 @@ struct TrainSubcommand: AsyncParsableCommand {
         try optimizerOptions.validate()
         try validateModes()
         try validatePostTrainingOptions()
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: dpoPairs != nil || grpo)
     }
 
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
+        }
+        if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank), let dataset {
+            try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
+            return
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)
         if grpo {

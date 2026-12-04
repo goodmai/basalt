@@ -24,6 +24,9 @@ extension MLXInferenceEngine {
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await Self.labRun(container, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
+        if request.veraConfig != nil || (request.adapterInit ?? .standard) != .standard {
+            return try await trainSpectralOrVeRA(request, container: container)
+        }
         if let adpo = request.adpo { return try await trainADPO(request, adpo: adpo, container: container) }
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))

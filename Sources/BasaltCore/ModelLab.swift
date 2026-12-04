@@ -329,6 +329,8 @@ public struct TrainRequest: Sendable, Codable, Equatable {
     public var gate: GateRequest
     public var output: String?
     public var stabilityTelemetryEvery: Int?
+    public var adapterInit: AdapterInitMethod?
+    public var veraConfig: VeRAConfig?
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {

@@ -172,6 +172,12 @@ extension MLXInferenceEngine {
             } catch {
                 throw refused("invalid OFT adapter directory: \(briefly(error))")
             }
+        case "vera":
+            do {
+                return try VeRAAdapterContainer.from(directory: directory)
+            } catch {
+                throw refused("invalid VeRA adapter directory: \(briefly(error))")
+            }
         default:
             return nil
         }
