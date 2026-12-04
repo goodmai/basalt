@@ -157,18 +157,21 @@ package struct TrainingStabilityMonitor: Sendable, Equatable {
         logPolicy: MLXArray,
         logOld: MLXArray,
         advantage: Float,
-        clipEpsilon: Float
+        clipEpsilon: Float,
+        clipEpsilonHigh: Float? = nil
     ) -> (clipped: MLXArray, total: Int) {
         let total = logPolicy.size
+        let high = clipEpsilonHigh ?? clipEpsilon
         guard total > 0, logOld.size == total,
               advantage.isFinite, advantage != 0.0,
-              clipEpsilon.isFinite, clipEpsilon > 0.0 else {
+              clipEpsilon.isFinite, clipEpsilon > 0.0,
+              high.isFinite, high > 0.0 else {
             return (MLXArray(Int32(0)), total)
         }
         let diff = stopGradient(logPolicy).asType(.float32) - stopGradient(logOld).asType(.float32)
         let ratio = MLX.exp(MLX.clip(diff, min: Float(-20.0), max: Float(20.0)))
         let mask = advantage > 0.0
-            ? (ratio .> MLXArray(Float(1.0) + clipEpsilon))
+            ? (ratio .> MLXArray(Float(1.0) + high))
             : (ratio .< MLXArray(Float(1.0) - clipEpsilon))
         return (mask.asType(.int32).sum(), total)
     }

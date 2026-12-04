@@ -74,6 +74,7 @@ package struct ModelProbe: Codable, Sendable {
     static let perplexityCeiling: Float = 40
     static let familyPerplexityCeilings: [String: Float] = [
         "qwen3_5": 30, "prism_hadamard_qwen35": 5, "gemma4": 24, "gemma4_unified": 99, "lfm2_moe": 8,
+        Raon1NanoModel.modelType: perplexityCeiling, Raon1MiniModel.modelType: perplexityCeiling,
     ]
 
     package var findings: [Finding]
@@ -136,7 +137,7 @@ package struct ModelProbe: Codable, Sendable {
     }
 
     static func perplexityCeiling(family: String?) -> Float {
-        family.flatMap { familyPerplexityCeilings[$0] } ?? perplexityCeiling
+        family.flatMap { familyPerplexityCeilings[$0.lowercased()] ?? familyPerplexityCeilings[$0] } ?? perplexityCeiling
     }
 
     static func perplexity(_ value: Float, family: String?) -> Finding? {

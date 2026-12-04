@@ -3,6 +3,28 @@ import BasaltSolver
 import Foundation
 import MLX
 
+public enum SolverSearchAlgorithm: Sendable, Equatable {
+    case puct
+    case gumbelRoot(GumbelMuZeroConfig)
+    case auto
+
+    public func resolved(isTwoPlayer: Bool, sims: Int, legalCount: Int) -> SolverSearchAlgorithm {
+        switch self {
+        case .puct:
+            return .puct
+        case .gumbelRoot(var cfg):
+            cfg.numSimulations = max(1, sims)
+            cfg.maxConsideredActions = max(1, min(cfg.maxConsideredActions, legalCount))
+            return .gumbelRoot(cfg)
+        case .auto:
+            guard isTwoPlayer, sims > 0, sims <= 32 else { return .puct }
+            return .gumbelRoot(GumbelMuZeroConfig(
+                maxConsideredActions: max(1, min(16, legalCount)),
+                numSimulations: sims))
+        }
+    }
+}
+
 public struct SearchStepOptions: Sendable, Equatable {
     public var sampleDepth: Bool = false
     public var useEncoderInsteadOfPredictor: Bool = false
@@ -10,6 +32,7 @@ public struct SearchStepOptions: Sendable, Equatable {
     public var vPrune: Float = -0.9
     public var moveDeadline: ContinuousClock.Instant? = nil
     public var evalDiagnostics: Bool = false
+    public var searchAlgorithm: SolverSearchAlgorithm = .auto
 
     public init(
         sampleDepth: Bool = false,
