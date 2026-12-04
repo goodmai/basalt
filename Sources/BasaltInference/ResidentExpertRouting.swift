@@ -227,7 +227,7 @@ package enum ActiveWeightEstimator {
 
     package static func resolveExpertsPerToken(from json: [String: Any]) -> Int? {
         let text = json["text_config"] as? [String: Any]
-        for key in ["num_experts_per_tok", "top_k_experts", "moe_topk", "num_selected_experts"] {
+        for key in ["num_experts_per_tok", "num_experts_per_token", "top_k_experts", "moe_topk", "num_selected_experts"] {
             if let value = text?[key] as? Int ?? json[key] as? Int, value > 0 {
                 return value
             }

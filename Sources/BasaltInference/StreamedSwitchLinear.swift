@@ -237,7 +237,7 @@ final class ExpertStore {
     var stats = ExpertCacheStats()
     var placement: ExpertPlacement?
     private(set) var routing = ExpertRouting()
-    let capacity: ByteCount
+    private(set) var capacity: ByteCount
 
     init(files urls: [URL], layouts: [ExpertLayout], capacity: ByteCount) throws {
         files = try urls.map { url in
@@ -247,13 +247,23 @@ final class ExpertStore {
         }
         self.layouts = layouts
         self.capacity = capacity
+        modules = try Self.makeModules(layouts: layouts, capacity: capacity)
+        (groups, groupOfModule) = LayerState.partition(layouts)
+    }
+
+    func configureSlots(capacity newCapacity: ByteCount) throws(BasaltError) {
+        drainAllInFlight()
+        capacity = newCapacity
+        modules = try Self.makeModules(layouts: layouts, capacity: newCapacity)
+    }
+
+    private static func makeModules(layouts: [ExpertLayout], capacity: ByteCount) throws(BasaltError) -> UniqueArray<ModuleSlots> {
         let perExpert = layouts.reduce(ByteCount.zero) { $0 + $1.expertBytes }
         let slots = perExpert > .zero ? min(layouts.map(\.numExperts).min() ?? 0, Int(capacity.rawValue / perExpert.rawValue)) : 0
         var builtModules = UniqueArray<ModuleSlots>()
         builtModules.reserveCapacity(layouts.count)
         for layout in layouts { builtModules.append(try ModuleSlots(layout: layout, slots: slots)) }
-        modules = builtModules
-        (groups, groupOfModule) = LayerState.partition(layouts)
+        return builtModules
     }
 
     deinit {

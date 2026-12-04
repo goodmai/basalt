@@ -92,6 +92,66 @@
         "hybrid-anchor-resume",
         "tool-call-json"
       ]
+    },
+    {
+      "architectureClass" : "Hybrid RDA + NoPE Gated MLA + Helmert mHC + PLE v2, dense",
+      "fixturePath" : "Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-nano-mlx.json",
+      "hfURL" : "https://huggingface.co/KRAFTON/Raon-1-nano-mlx",
+      "klTolerance" : 0.001,
+      "publishedMeasurements" : {
+
+      },
+      "repoId" : "KRAFTON/Raon-1-nano-mlx",
+      "revision" : "c9631d8119519004fe72f66a3414df0765c44f78",
+      "verifiedGreedySteps" : 234,
+      "verifiedPaths" : [
+        "single-turn chat",
+        "multilingual",
+        "code generation",
+        "JSON tool calling",
+        "8k multi-turn agent trace",
+        "prefix-cache anchor resume"
+      ],
+      "verifiedPrompts" : [
+        "agent-trace-8k",
+        "chat-capital",
+        "chat-commits",
+        "chat-russian",
+        "chat-sky",
+        "code-fibonacci",
+        "hybrid-anchor-resume",
+        "tool-call-json"
+      ]
+    },
+    {
+      "architectureClass" : "Hybrid RDA + NoPE Gated MLA + Helmert mHC + SiTU + effort steering, MoE (128 experts, top-6)",
+      "fixturePath" : "Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-mini-mlx.json",
+      "hfURL" : "https://huggingface.co/KRAFTON/Raon-1-mini-mlx",
+      "klTolerance" : 0.001,
+      "publishedMeasurements" : {
+
+      },
+      "repoId" : "KRAFTON/Raon-1-mini-mlx",
+      "revision" : "4e2d0b0856bdd35aa400b588cc556458c300ccfd",
+      "verifiedGreedySteps" : 253,
+      "verifiedPaths" : [
+        "single-turn chat",
+        "multilingual",
+        "code generation",
+        "JSON tool calling",
+        "8k multi-turn agent trace",
+        "prefix-cache anchor resume"
+      ],
+      "verifiedPrompts" : [
+        "agent-trace-8k",
+        "chat-capital",
+        "chat-commits",
+        "chat-russian",
+        "chat-sky",
+        "code-fibonacci",
+        "hybrid-anchor-resume",
+        "tool-call-json"
+      ]
     }
   ],
   "publish" : false,

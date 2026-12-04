@@ -126,10 +126,12 @@ extension OpenAIController {
         let choices: [Choice]
         let usage: Usage
         var basaltReceipt: PipelineReceipt? = nil
+        var reasoningMonitor: ReasoningMonitorVerdict? = nil
 
         enum CodingKeys: String, CodingKey {
             case id, object, created, model, choices, usage
             case basaltReceipt = "basalt_receipt"
+            case reasoningMonitor = "reasoning_monitor"
         }
 
         struct ChoiceLogprobs: Codable, Sendable {
@@ -167,12 +169,13 @@ extension OpenAIController {
 
 extension OpenAIController.ChatCompletionResponse {
     init(result: GenerationResponse, model: String, basaltReceipt: PipelineReceipt? = nil) {
-        let calls = result.toolCalls ?? []
+        let blocked = result.reasoningMonitor?.action == .block
+        let calls = blocked ? [] : (result.toolCalls ?? [])
         let onlyCalls = !calls.isEmpty && result.generatedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let message = OpenAIController.ChatMessage(
-            role: "assistant", content: onlyCalls ? nil : .text(result.generatedText),
+            role: "assistant", content: (blocked || onlyCalls) ? nil : .text(result.generatedText),
             toolCalls: calls.isEmpty ? nil : calls.map { OpenAIController.ChatToolCall($0) }, reasoning: result.reasoningText)
-        let finishReason = OpenAIController.finishReason(result.finishReason, calledTools: !calls.isEmpty)
+        let finishReason = blocked ? "content_filter" : OpenAIController.finishReason(result.finishReason, calledTools: !calls.isEmpty)
         let choiceLogprobs = result.tokenTelemetry.map { ChoiceLogprobs(content: $0) }
         self = Self(
             id: "chatcmpl-\(UUID().uuidString)", object: "chat.completion", created: Int(Date().timeIntervalSince1970),
@@ -184,7 +187,8 @@ extension OpenAIController.ChatCompletionResponse {
                 totalTokens: result.promptTokens + result.completionTokens,
                 completionTokensDetails: OpenAIController.ReasoningTokens(
                     reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)),
-            basaltReceipt: basaltReceipt)
+            basaltReceipt: basaltReceipt,
+            reasoningMonitor: result.reasoningMonitor)
     }
 }
 
@@ -249,7 +253,8 @@ struct OpenAIChatStream: EventStreamEncoder {
             yield(SSEFastWriter.errorFrame(message: ModelsController.generationFailed))
             return
         }
-        let finishReason = OpenAIController.finishReason(final?.finishReason, calledTools: toolCallCount > 0)
+        let blocked = final?.reasoningMonitor?.action == .block
+        let finishReason = blocked ? "content_filter" : OpenAIController.finishReason(final?.finishReason, calledTools: toolCallCount > 0)
         let receipt = final.flatMap { receiptContext?.build(for: $0) }
         if let telemetry = final?.tokenTelemetry {
             yield(XrayTokensController.streamingLogprobsFinishFrame(
@@ -265,6 +270,7 @@ struct OpenAIChatStream: EventStreamEncoder {
         } else {
             yield(writer.finish(finishReason, receipt: receipt))
         }
+        if let monitor = final?.reasoningMonitor { yield(writer.monitorFrame(monitor)) }
         yield(SSEFastWriter.doneFrame())
     }
 

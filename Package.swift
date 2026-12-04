@@ -100,6 +100,7 @@ let package = Package(
             name: "BasaltInference",
             dependencies: [
                 "BasaltCore",
+                "BasaltDKECore",
                 .product(name: "MLX",           package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift"),
                 .product(name: "MLXLLM",        package: "mlx-swift-lm"),
@@ -114,6 +115,7 @@ let package = Package(
                 .product(name: "Jinja",         package: "swift-jinja"),
             ],
             path: "Sources/BasaltInference",
+            cSettings: [.define("ACCELERATE_NEW_LAPACK")],
             swiftSettings: swiftSettings
         ),
         .target(
@@ -189,7 +191,7 @@ let package = Package(
         .target(
             name: "BasaltCLI",
             dependencies: [
-                "BasaltCore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltSolverMLX",
+                "BasaltCore", "BasaltDKECore", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltSolverMLX",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Yams", package: "Yams"),
             ],

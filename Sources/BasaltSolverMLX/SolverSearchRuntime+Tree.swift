@@ -21,6 +21,11 @@ extension SolverLatentActor {
         input: TreeSearchInput,
         rng: inout EnvRNG
     ) -> (action: Int, pruned: Int, envSteps: Int, envCopies: Int, visits: [Int: Int], predictionError: Float, timedOut: Bool) {
+        if case .gumbelRoot(let gumbelCfg) = input.options.searchAlgorithm.resolved(
+            isTwoPlayer: Environment.spec.isTwoPlayer, sims: sims, legalCount: state.legalMask.count
+        ) {
+            return executeGumbelTreeSearch(state: state, rootEval: rootEval, gumbelConfig: gumbelCfg, input: input, rng: &rng)
+        }
         var tree = ProtocolTree(rootState: state, config: ProtocolTreeConfig(vPrune: input.options.vPrune))
         let curSub = self.subgoalVector ?? input.zSub
         var slotMap: [Int: MLXArray] = [0: rootEval.zRoot]

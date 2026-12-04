@@ -24,6 +24,7 @@ struct ModelsCommand: AsyncParsableCommand {
             QualitySubcommand.self,
             AuditVocabSubcommand.self,
             HealVocabSubcommand.self,
+            ComposeAdaptersSubcommand.self,
         ],
         defaultSubcommand: ListSubcommand.self
     )
