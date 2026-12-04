@@ -31,6 +31,9 @@ struct ServeConfigFileTests {
         },
         Group(yaml: "serve: { experimental_adaptive_thinking_budget: true }", flags: ["--experimental-adaptive-thinking-budget"]) { "\($0.thinking.experimentalAdaptiveThinkingBudget)" },
         Group(yaml: "serve: { experimental_reasoning_loop_threshold: 0.3 }", flags: ["--experimental-reasoning-loop-threshold", "0.3"]) { "\($0.experimental.reasoningLoopThreshold ?? 0)" },
+        Group(yaml: "serve: { reasoning_monitor: true, reasoning_monitor_max_loop_rate: 0.4, reasoning_monitor_action: block }", flags: ["--reasoning-monitor", "--reasoning-monitor-max-loop-rate", "0.4", "--reasoning-monitor-action", "block"]) {
+            "\($0.reasoningMonitor.enabled) \($0.reasoningMonitor.maxLoopRate ?? 0) \($0.reasoningMonitor.thresholdAction.rawValue)"
+        },
         Group(yaml: "serve: { image_fallback: ocr }", flags: ["--image-fallback", "ocr"]) { "\(String(describing: $0.experimental.imageFallback))" },
         Group(yaml: "serve: { image_token_budget: 1120 }", flags: ["--image-token-budget", "1120"]) { "\($0.experimental.imageTokenBudget ?? 0)" },
         Group(yaml: "serve: { expert_streaming: { enabled: true, cache_gb: 2.5 } }", flags: ["--experimental-expert-streaming", "--expert-cache-gb", "2.5"]) {

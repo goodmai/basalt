@@ -10,6 +10,7 @@ public struct FrontierTelemetryResponse: Sendable, Codable {
     public var experts: ExpertTelemetry?
     public var stateHealth: RecurrentStateHealthSnapshot?
     public var reasoning: ReasoningTelemetrySnapshot?
+    public var reasoningMonitor: ReasoningMonitorTelemetry?
 
     public init(
         loaded: Bool,
@@ -25,6 +26,12 @@ public struct FrontierTelemetryResponse: Sendable, Codable {
         self.experts = experts
         self.stateHealth = stateHealth
         self.reasoning = reasoning
+    }
+
+    public func withReasoningMonitor(_ monitor: ReasoningMonitorTelemetry?) -> FrontierTelemetryResponse {
+        var copy = self
+        copy.reasoningMonitor = monitor
+        return copy
     }
 }
 
@@ -99,7 +106,7 @@ struct XrayController: Sendable {
             experts: snapshot.experts,
             stateHealth: snapshot.stateHealth,
             reasoning: snapshot.reasoning
-        )
+        ).withReasoningMonitor(snapshot.reasoningMonitor)
         return Self.jsonResponse(try JSONEncoder().encode(payload))
     }
 

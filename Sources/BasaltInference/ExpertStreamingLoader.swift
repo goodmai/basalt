@@ -156,12 +156,13 @@ public enum ExpertStreamingLoader {
     static func loadContainer(
         from directory: URL,
         streaming: ExpertStreaming,
-        kvBytes: ByteCount = .zero,
+        kvBytes: ByteCount? = nil,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
-        let budget = LoadBudget(streaming: streaming, kvBytes: kvBytes)
+        let resolvedKV = kvBytes ?? ModelFitAnalyzer.estimatedKVBytes(directory: directory)
+        let budget = LoadBudget(streaming: streaming, kvBytes: resolvedKV)
         var failure: (any Error)?
         for family in families where await family.types.contains(base.modelType) {
             do {
@@ -175,16 +176,6 @@ public enum ExpertStreamingLoader {
         throw failure ?? BasaltError.inferenceError("expert streaming: no model factory knows model_type \(base.modelType)")
     }
 
-    static func automaticCache(
-        streaming: ExpertStreaming = ExpertStreaming(),
-        denseWeights: ByteCount,
-        expertBytes: ByteCount,
-        kvBytes: ByteCount = .zero,
-        host: ExpertArenaHost = .current()
-    ) -> ByteCount {
-        streaming.resolvedCacheBytes(denseWeights: denseWeights, expertBytes: expertBytes, kvBytes: kvBytes, host: host)
-    }
-
     static func load(
         _ directory: URL, family: Family, base: BaseConfiguration, configuration: Data, budget: LoadBudget,
         tokenizerLoader: any TokenizerLoader
@@ -196,29 +187,36 @@ public enum ExpertStreamingLoader {
         let totalShardBytes = ByteCount(shards.reduce(Int64(0)) { $0 + $1.fileSize })
         let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory)
         let denseWeights = max(.zero, totalShardBytes - plan.expertBytes - ssdResident)
-        let capacity: ByteCount = if let explicit = budget.streaming.cacheBytes {
-            explicit
-        } else if ssdResident == .zero {
-            Self.automaticCache(
-                streaming: budget.streaming, denseWeights: denseWeights,
-                expertBytes: plan.expertBytes, kvBytes: budget.kvBytes)
-        } else {
-            ExpertArenaPlanner.planForCurrentHost(
-                workload: ExpertArenaWorkload(
-                    denseWeightsBytes: denseWeights,
-                    kvCacheBytes: budget.kvBytes,
-                    expertBytesTotal: plan.expertBytes,
-                    ngramRowCacheBytes: ssdResident > .zero ? ModelFitAnalyzer.defaultNGramRowCacheBytes : .zero
-                )
-            ).arenaBytes
-        }
-        let store = try ExpertStore(files: shards.map(\.url), layouts: plan.layouts, capacity: capacity)
+        let maxLayerExpertBytes = plan.layouts.map(\.totalBytes).max() ?? .zero
+        let capacityInputs = CapacityInputs(
+            denseWeights: denseWeights,
+            expertBytes: plan.expertBytes,
+            kvBytes: budget.kvBytes,
+            ssdResident: ssdResident,
+            maxLayerExpertBytes: maxLayerExpertBytes
+        )
+        Memory.clearCache()
+        let baselineActive = Int64(Memory.activeMemory)
+        let store = try ExpertStore(files: shards.map(\.url), layouts: plan.layouts, capacity: .zero)
         try install(store, in: model)
         let view = try residentView(of: directory, shards: shards, plan: plan)
         defer { try? FileManager.default.removeItem(at: view) }
         let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
         let container = try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
-        await container.perform { Self.store(in: $0.model)?.attachRouters(in: $0.model) }
+        Memory.clearCache()
+        let postHost = ExpertArenaHost.current()
+        let activeDelta = Int64(Memory.activeMemory) - baselineActive
+        let finalCapacity = reconcilePostLoadCapacity(
+            inputs: capacityInputs,
+            streaming: budget.streaming,
+            postLoadHost: postHost,
+            activeDeltaBytes: activeDelta
+        )
+        try await container.perform {
+            guard let installed = Self.store(in: $0.model) else { return }
+            try installed.configureSlots(capacity: finalCapacity)
+            installed.attachRouters(in: $0.model)
+        }
         return container
     }
 
@@ -277,5 +275,77 @@ public enum ExpertStreamingLoader {
             try handle.write(contentsOf: header)
             try handle.close()
         }
+    }
+}
+
+extension ExpertStreamingLoader {
+    struct CapacityInputs: Sendable, Equatable {
+        let denseWeights: ByteCount
+        let expertBytes: ByteCount
+        let kvBytes: ByteCount
+        let ssdResident: ByteCount
+        let maxLayerExpertBytes: ByteCount
+    }
+
+    static func automaticCache(
+        streaming: ExpertStreaming = ExpertStreaming(),
+        denseWeights: ByteCount,
+        expertBytes: ByteCount,
+        kvBytes: ByteCount = .zero,
+        host: ExpertArenaHost = .current()
+    ) -> ByteCount {
+        streaming.resolvedCacheBytes(denseWeights: denseWeights, expertBytes: expertBytes, kvBytes: kvBytes, host: host)
+    }
+
+    static func resolveCapacity(
+        inputs: CapacityInputs,
+        streaming: ExpertStreaming,
+        host: ExpertArenaHost = .current()
+    ) -> ByteCount {
+        if let explicit = streaming.cacheBytes { return explicit }
+        let scratch = ExpertStreaming.derivedScratchBytes(
+            denseWeights: inputs.denseWeights,
+            expertBytes: inputs.expertBytes,
+            host: host,
+            maxLayerExpertBytes: inputs.maxLayerExpertBytes
+        )
+        let ngramBytes = inputs.ssdResident > .zero ? ModelFitAnalyzer.defaultNGramRowCacheBytes : .zero
+        let workload = ExpertArenaWorkload(
+            denseWeightsBytes: max(.zero, inputs.denseWeights),
+            kvCacheBytes: max(.zero, inputs.kvBytes),
+            scratchOverheadBytes: scratch,
+            expertBytesTotal: max(.zero, inputs.expertBytes),
+            ngramRowCacheBytes: ngramBytes
+        )
+        return streaming.resolvedCacheBytes(workload: workload, host: host)
+    }
+
+    static func reconcilePostLoadCapacity(
+        inputs: CapacityInputs,
+        streaming: ExpertStreaming,
+        postLoadHost: ExpertArenaHost,
+        activeDeltaBytes: Int64
+    ) -> ByteCount {
+        if let explicit = streaming.cacheBytes { return explicit }
+        let boundedDelta = ByteCount(min(max(0, activeDeltaBytes), max(0, inputs.denseWeights.rawValue) * 2))
+        let adjustedDense = max(inputs.denseWeights, boundedDelta)
+        let equivalentAvail = min(
+            postLoadHost.totalRAMBytes,
+            ByteCount(postLoadHost.availableMemoryBytes.rawValue.addingReportingOverflow(boundedDelta.rawValue).partialValue)
+        )
+        let safeAvail = equivalentAvail.rawValue < 0 ? postLoadHost.totalRAMBytes : equivalentAvail
+        let adjustedHost = ExpertArenaHost(
+            totalRAMBytes: postLoadHost.totalRAMBytes,
+            availableMemoryBytes: safeAvail,
+            metalWorkingSetBytes: postLoadHost.metalWorkingSetBytes
+        )
+        let adjustedInputs = CapacityInputs(
+            denseWeights: adjustedDense,
+            expertBytes: inputs.expertBytes,
+            kvBytes: inputs.kvBytes,
+            ssdResident: inputs.ssdResident,
+            maxLayerExpertBytes: inputs.maxLayerExpertBytes
+        )
+        return resolveCapacity(inputs: adjustedInputs, streaming: streaming, host: adjustedHost)
     }
 }
