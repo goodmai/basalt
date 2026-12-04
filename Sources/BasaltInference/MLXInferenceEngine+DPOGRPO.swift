@@ -5,20 +5,29 @@ import BasaltCore
 extension MLXInferenceEngine {
     public func trainOfflineDPO(_ config: OfflineDPOConfig) async throws(BasaltError) -> OfflineDPOReport {
         guard let container else { throw .modelNotLoaded }
+        let prefix = config.algorithm.rawValue
         guard !modelModified else {
-            throw .invalidRequestStructure(details: "dpo: an overlay or weights delta changes the live model; undo it before training on the base weights")
+            throw .invalidRequestStructure(details: "\(prefix): an overlay or weights delta changes the live model; undo it before training on the base weights")
         }
-        try config.validate(prefix: "dpo")
+        try config.validate(prefix: prefix)
         if let gate = config.gate { try Self.validate(gate) }
-        let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
         let directory = try adapterDirectory(config.output)
         let epoch = modelEpoch
         let family = trainingModelFamily()
-        var report = try await Self.labRun(container, "offline DPO training") { context in
-            try OfflineDPOTrainer.train(pairs: pairs, config: config, directory: directory, family: family, context: context)
+        var report: OfflineDPOReport
+        if config.algorithm == .kto {
+            let examples = try BinaryFeedbackLoader.load(from: config.pairsPath)
+            report = try await Self.labRun(container, "KTO training") { context in
+                try KTOTrainer.train(examples: examples, config: config, directory: directory, family: family, context: context)
+            }
+        } else {
+            let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
+            report = try await Self.labRun(container, "offline \(prefix.uppercased()) training") { context in
+                try OfflineDPOTrainer.train(pairs: pairs, config: config, directory: directory, family: family, context: context)
+            }
         }
         guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("dpo: the model changed during training; the adapter in \(directory.path) was not applied")
+            throw .inferenceError("\(prefix): the model changed during training; the adapter in \(directory.path) was not applied")
         }
         if config.applyOverlay {
             let verdict = try await applyAdapter(.directory(directory.path), gate: config.gate)

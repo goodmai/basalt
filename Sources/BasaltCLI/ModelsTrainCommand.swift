@@ -84,6 +84,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("min-entropy"), help: "Minimum policy entropy floor in nats allowed during DPO before aborting (>= 0, default 0.05)")
     var minEntropy: Float = 0.05
 
+    @OptionGroup
+    var preference: PreferenceTrainingOptions
+
     @Flag(name: .customLong("grpo"), help: "Train a LoRA adapter with DeepSeekMath GRPO on verifiable tasks (#822)")
     var grpo = false
 
@@ -115,6 +118,8 @@ struct TrainSubcommand: AsyncParsableCommand {
         try validatePostTrainingOptions()
     }
 
+    private var preferencePath: String? { dpoPairs ?? preference.ktoData }
+
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
@@ -122,9 +127,9 @@ struct TrainSubcommand: AsyncParsableCommand {
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)
         if grpo {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
-        } else if let dataset, let pairsPath = dpoPairs {
+        } else if let dataset, let pairsPath = preferencePath {
             try await runTwoStageSFTDPO(modelPath: modelPath, dataset: dataset, pairsPath: pairsPath, method: resolvedMethod)
-        } else if let pairsPath = dpoPairs {
+        } else if let pairsPath = preferencePath {
             try await runOfflineDPO(modelPath: modelPath, pairsPath: pairsPath, method: resolvedMethod)
         } else if let dataset {
             try await runCorpusSFT(modelPath: modelPath, dataset: dataset, method: resolvedMethod)
@@ -134,11 +139,12 @@ struct TrainSubcommand: AsyncParsableCommand {
 
 extension TrainSubcommand {
     private func validateModes() throws {
-        if dataset == nil && dpoPairs == nil && !grpo {
-            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, or --grpo")
+        let hasPreference = preferencePath != nil
+        if dataset == nil && !hasPreference && !grpo {
+            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, or --grpo")
         }
-        if grpo && (dataset != nil || dpoPairs != nil) {
-            throw ValidationError("--grpo cannot be combined with --dataset or --dpo-pairs")
+        if grpo && (dataset != nil || hasPreference) {
+            throw ValidationError("--grpo cannot be combined with --dataset, --dpo-pairs, or --kto-data")
         }
         if resume && dataset == nil {
             throw ValidationError("--resume requires --dataset")
@@ -154,6 +160,7 @@ extension TrainSubcommand {
         try requireValid((1 ... 10_000).contains(grpoRounds), "--grpo-rounds must be in 1...10000")
         try requireValid((2 ... 10_000).contains(grpoTasks), "--grpo-tasks must be in 2...10000")
         try requireValid(stabilityTelemetryEvery >= 0, "--stability-telemetry-every must be 0 or positive")
+        try preference.validate(dpoPairs: dpoPairs)
     }
 
     private func requireValid(_ condition: Bool, _ message: String) throws {
@@ -177,7 +184,7 @@ extension TrainSubcommand {
         request.optimizerOptions = optimizerOptions.buildOptions()
         (request.iterations, request.batchSize, request.learningRate, request.maxSeqLen) = (iterations, batchSize, effectiveLR, maxSeqLen)
         (request.output, request.checkpointEvery, request.resume, request.applyOverlay) = (outputPath, checkpointEvery, resume, applyOverlay)
-        request.dpoPairsPath = dpoPairs
+        request.dpoPairsPath = preferencePath
         request.quantizedBaseBits = quantizedBaseBits
         request.adaLoRATargetRank = adaLoRATargetRank
         request.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
@@ -191,14 +198,20 @@ extension TrainSubcommand {
         outputPath: String?,
         initialAdapterPath: String?
     ) -> OfflineDPOConfig {
+        let algorithm = (try? preference.resolvedAlgorithm()) ?? (preference.ktoData != nil ? .kto : .dpo)
         var config = OfflineDPOConfig(
             pairsPath: pairsPath,
-            beta: dpoBeta,
+            beta: preference.resolvedBeta(defaultBeta: dpoBeta, algorithm: algorithm),
             iterations: iterations,
             learningRate: effectiveLR,
             batchSize: batchSize,
             maxSeqLen: maxSeqLen
         )
+        config.algorithm = algorithm
+        config.referenceFree = algorithm.isReferenceFree
+        config.simpoGamma = preference.simpoGamma
+        config.ktoDesirableWeight = preference.ktoDesirableWeight
+        config.ktoUndesirableWeight = preference.ktoUndesirableWeight
         config.rank = rank
         config.method = method
         config.optimizer = optimizer
@@ -318,9 +331,10 @@ extension TrainSubcommand {
     }
 
     private func printDPOSummary(_ report: OfflineDPOReport) {
-        print("dpo margin: \(String(format: "%.3f", report.meanMarginBefore)) -> \(String(format: "%.3f", report.meanMarginAfter)), accuracy: \(String(format: "%.3f", report.preferenceAccuracyBefore)) -> \(String(format: "%.3f", report.preferenceAccuracyAfter)), KL: \(String(format: "%.4f", report.klDivergence))")
+        let label = ((try? preference.resolvedAlgorithm()) ?? (preference.ktoData != nil ? .kto : .dpo)).rawValue
+        print("\(label) margin: \(String(format: "%.3f", report.meanMarginBefore)) -> \(String(format: "%.3f", report.meanMarginAfter)), accuracy: \(String(format: "%.3f", report.preferenceAccuracyBefore)) -> \(String(format: "%.3f", report.preferenceAccuracyAfter)), KL: \(String(format: "%.4f", report.klDivergence))")
         if let before = report.entropyBefore, let after = report.entropyAfter, let tax = report.sharpeningTax {
-            print("dpo entropy: \(String(format: "%.3f", before)) -> \(String(format: "%.3f", after)), sharpening tax: \(String(format: "%.3f", tax))")
+            print("\(label) entropy: \(String(format: "%.3f", before)) -> \(String(format: "%.3f", after)), sharpening tax: \(String(format: "%.3f", tax))")
         }
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")

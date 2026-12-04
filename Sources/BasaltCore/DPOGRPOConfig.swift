@@ -60,7 +60,7 @@ public enum PreferencePairsLoader {
         return PreferencePair(prompt: prompt, chosen: chosen, rejected: rejected)
     }
 
-    private static func extractPrompt(from object: [String: Any]) -> String? {
+    static func extractPrompt(from object: [String: Any]) -> String? {
         if let direct = object["prompt"] as? String,
            !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return direct
@@ -87,7 +87,7 @@ public enum PreferencePairsLoader {
         return parts.map { $0.role.isEmpty ? $0.content : "\($0.role): \($0.content)" }.joined(separator: "\n")
     }
 
-    private static func extractText(from value: Any?) -> String? {
+    static func extractText(from value: Any?) -> String? {
         if let text = value as? String {
             return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }
@@ -105,12 +105,16 @@ public enum PreferencePairsLoader {
 
 public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var pairsPath: String
+    public var algorithm: OfflinePreferenceAlgorithm = .dpo
     public var beta: Float = 0.1
     public var iterations: Int = 50
     public var learningRate: Float = 5e-5
     public var batchSize: Int = 2
     public var maxSeqLen: Int = 1024
     public var labelSmoothing: Float = 0.0
+    public var simpoGamma: Float = 0.5
+    public var ktoDesirableWeight: Float = 1.0
+    public var ktoUndesirableWeight: Float = 1.0
     public var referenceFree: Bool = false
     public var rank: Int = 16
     public var layers: [Int]?
@@ -128,6 +132,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var maxSharpeningTax: Float = 0.8
     public var minEntropy: Float = 0.05
 
+    public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {
         var resolved = optimizerOptions ?? TrainingOptimizerOptions(kind: optimizer, weightDecay: weightDecay)
@@ -159,9 +164,64 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         self.maxSeqLen = maxSeqLen
     }
 
+    public static func orpo(
+        pairsPath: String,
+        lambda: Float = 0.1,
+        iterations: Int = 50,
+        learningRate: Float = 5e-5,
+        batchSize: Int = 2,
+        maxSeqLen: Int = 1024
+    ) -> OfflineDPOConfig {
+        var config = OfflineDPOConfig(
+            pairsPath: pairsPath, beta: lambda, iterations: iterations,
+            learningRate: learningRate, batchSize: batchSize, maxSeqLen: maxSeqLen
+        )
+        config.algorithm = .orpo
+        config.referenceFree = true
+        return config
+    }
+
+    public static func simpo(
+        pairsPath: String,
+        beta: Float = 2.0,
+        gamma: Float = 0.5,
+        iterations: Int = 50,
+        learningRate: Float = 5e-5,
+        batchSize: Int = 2
+    ) -> OfflineDPOConfig {
+        var config = OfflineDPOConfig(
+            pairsPath: pairsPath, beta: beta, iterations: iterations,
+            learningRate: learningRate, batchSize: batchSize
+        )
+        config.algorithm = .simpo
+        config.simpoGamma = gamma
+        config.referenceFree = true
+        return config
+    }
+
+    public static func kto(
+        dataPath: String,
+        beta: Float = 0.1,
+        desirableWeight: Float = 1.0,
+        undesirableWeight: Float = 1.0,
+        iterations: Int = 50,
+        learningRate: Float = 5e-5
+    ) -> OfflineDPOConfig {
+        var config = OfflineDPOConfig(
+            pairsPath: dataPath, beta: beta, iterations: iterations, learningRate: learningRate
+        )
+        config.algorithm = .kto
+        config.ktoDesirableWeight = desirableWeight
+        config.ktoUndesirableWeight = undesirableWeight
+        return config
+    }
+
     public func validate(prefix: String = "dpo") throws(BasaltError) {
         guard !pairsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw .invalidRequestStructure(details: "\(prefix): pairsPath cannot be empty")
+        }
+        if algorithm == .kto && referenceFree {
+            throw .invalidRequestStructure(details: "\(prefix): kto requires reference log-probabilities and cannot set referenceFree")
         }
         try ConfigBounds.requirePositive(beta, max: 100, name: "beta", prefix: prefix)
         try ConfigBounds.requireInt(iterations, in: 1 ... 10_000, name: "iterations", prefix: prefix)
@@ -169,6 +229,9 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         try ConfigBounds.requireInt(batchSize, in: 1 ... 64, name: "batchSize", prefix: prefix)
         try ConfigBounds.requireInt(maxSeqLen, in: 16 ... 32_768, name: "maxSeqLen", prefix: prefix)
         try ConfigBounds.requireHalfOpen(labelSmoothing, in: 0.0 ..< 0.5, name: "labelSmoothing", prefix: prefix)
+        try ConfigBounds.requireNonNegative(simpoGamma, max: 100, name: "simpoGamma", prefix: prefix)
+        try ConfigBounds.requirePositive(ktoDesirableWeight, max: 100, name: "ktoDesirableWeight", prefix: prefix)
+        try ConfigBounds.requirePositive(ktoUndesirableWeight, max: 100, name: "ktoUndesirableWeight", prefix: prefix)
         try ConfigBounds.requirePositive(maxGradNorm, max: Float.greatestFiniteMagnitude, name: "maxGradNorm", prefix: prefix)
         try ConfigBounds.requireNonNegative(weightDecay, max: Float.greatestFiniteMagnitude, name: "weightDecay", prefix: prefix)
         try ConfigBounds.requirePositive(maxSharpeningTax, max: 1, name: "maxSharpeningTax", prefix: prefix)
