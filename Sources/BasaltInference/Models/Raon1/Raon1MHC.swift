@@ -80,6 +80,8 @@ package final class Raon1HelmertMHC: Module {
     private let basis: Raon1HelmertBasis
     private var cachedPhiT: MLXArray?
     private var cachedPhiDType: DType?
+    private var cachedRouteParams: MLXArray?
+    package var useFusedMHCKernel: Bool = true
 
     package init(_ config: Raon1Configuration) {
         let streams = config.raonMhcStreams
@@ -108,12 +110,14 @@ package final class Raon1HelmertMHC: Module {
     ) throws -> Self {
         cachedPhiT = nil
         cachedPhiDType = nil
+        cachedRouteParams = nil
         return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
         cachedPhiT = nil
         cachedPhiDType = nil
+        cachedRouteParams = nil
         try super.updateModule(key: key, value)
     }
 
@@ -125,6 +129,26 @@ package final class Raon1HelmertMHC: Module {
         if !training {
             cachedPhiT = built
             cachedPhiDType = dtype
+        }
+        return built
+    }
+
+    private func resolvedRouteParams() -> MLXArray {
+        if !training, let cachedRouteParams {
+            return cachedRouteParams
+        }
+        let built = concatenated([
+            alphaPre.asType(.float32).reshaped([1]),
+            bPre.asType(.float32).reshaped([4]),
+            alphaPost.asType(.float32).reshaped([1]),
+            bPost.asType(.float32).reshaped([4]),
+            res.alphaZ.asType(.float32).reshaped([1]),
+            res.bZ.asType(.float32).reshaped([9]),
+            res.eta.asType(.float32).reshaped([1]),
+            MLXArray([postFactor, eps]),
+        ], axis: 0)
+        if !training {
+            cachedRouteParams = built
         }
         return built
     }
@@ -141,9 +165,27 @@ package final class Raon1HelmertMHC: Module {
         let rows = streams.reshaped(-1, numStreams, hiddenSize)
         let flat = streams.reshaped(-1, numStreams * hiddenSize)
         let phiT = resolvedPhiT(dtype: flat.dtype)
+        let canUseKernel = useFusedMHCKernel
+            && numStreams == 4
+            && !training
+            && Device.defaultDevice() == .gpu
+            && (flat.dtype == .float32 || flat.dtype == .float16 || flat.dtype == .bfloat16)
+        if canUseKernel {
+            let zRaw = matmul(flat, phiT)
+            let (normInput, hRes, hPost) = Raon1MHCKernel.routePre(
+                rows: rows,
+                zRaw: zRaw,
+                params: resolvedRouteParams()
+            )
+            return (
+                normInput.reshaped(leading + [hiddenSize]),
+                hRes.reshaped(leading + [numStreams, numStreams]),
+                hPost.reshaped(leading + [numStreams])
+            )
+        }
         let useCompiled = Device.defaultDevice() == .gpu && flat.dtype != .float64 && !training
         let z = useCompiled
-            ? compiledMHCRoute(flat, phiT, MLXArray(eps, dtype: .float32))
+            ? compiledMHCRoute(flat, phiT, MLXArray([eps]))
             : matmul(flat, phiT).asType(.float32) * rsqrt(square(flat.asType(.float32)).mean(axis: -1, keepDims: true) + eps)
         let (hPre, hPostRows, hResRows) = routeTail(z)
         let normRows = useCompiled
@@ -158,6 +200,19 @@ package final class Raon1HelmertMHC: Module {
 
     package func combine(_ streams: MLXArray, update: MLXArray, hRes: MLXArray, hPost: MLXArray) -> MLXArray {
         guard streams.size > 0 else { return streams }
+        let canUseKernel = useFusedMHCKernel
+            && numStreams == 4
+            && !training
+            && Device.defaultDevice() == .gpu
+            && (streams.dtype == .float32 || streams.dtype == .float16 || streams.dtype == .bfloat16)
+        if canUseKernel {
+            let rows = streams.reshaped(-1, numStreams, hiddenSize)
+            let branch = update.reshaped(-1, hiddenSize)
+            let resRows = hRes.reshaped(-1, numStreams, numStreams)
+            let postRows = hPost.reshaped(-1, numStreams)
+            return Raon1MHCKernel.combine(rows: rows, update: branch, hRes: resRows, hPost: postRows)
+                .reshaped(streams.shape)
+        }
         if Device.defaultDevice() == .gpu && streams.dtype != .float64 && !training {
             let rows = streams.reshaped(-1, numStreams, hiddenSize)
             let branch = update.reshaped(-1, 1, hiddenSize).asType(.float32)

@@ -143,9 +143,12 @@ package final class Raon1SigmoidRouter: Module {
     package let topK: Int
     package let renormalize: Bool
     package let routedScalingFactor: Float
+    package var useFusedRouterKernel: Bool = true
 
     @ParameterInfo(key: "weight") var weight: MLXArray
     @ParameterInfo(key: "e_score_correction_bias") var bias: MLXArray
+    private var cachedWeightT: MLXArray?
+    private var cachedBiasF32: MLXArray?
 
     package init(
         hiddenSize: Int,
@@ -161,14 +164,72 @@ package final class Raon1SigmoidRouter: Module {
         self._bias.wrappedValue = MLXArray.zeros([numExperts], dtype: .float32)
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        cachedWeightT = nil
+        cachedBiasF32 = nil
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        cachedWeightT = nil
+        cachedBiasF32 = nil
+        try super.updateModule(key: key, value)
+    }
+
+    private func resolvedParameters() -> (weightT: MLXArray, biasF32: MLXArray) {
+        if !training, let cachedWeightT, let cachedBiasF32 {
+            return (cachedWeightT, cachedBiasF32)
+        }
+        let weightT = weight.asType(.float32).T
+        let biasF32 = bias.asType(.float32)
+        if !training {
+            cachedWeightT = weightT
+            cachedBiasF32 = biasF32
+        }
+        return (weightT, biasF32)
+    }
+
     package func callAsFunction(
         _ x: MLXArray,
         layerIdx: Int = 0,
         probe: (any ForwardProbe)? = nil
     ) -> (indices: MLXArray, weights: MLXArray) {
-        let logits = matmul(x.asType(.float32), weight.asType(.float32).T)
+        let (weightT, biasF32) = resolvedParameters()
+        let logits = matmul(x.asType(.float32), weightT)
+        let numExperts = biasF32.dim(0)
+        let k = min(topK, numExperts)
+        let canUseKernel = useFusedRouterKernel
+            && probe == nil
+            && !training
+            && Device.defaultDevice() == .gpu
+            && x.size > 0
+            && numExperts > 0
+            && numExperts <= 256
+            && k > 0
+            && k <= 16
+        if canUseKernel {
+            let leading = Array(logits.shape.dropLast())
+            let nTokens = logits.size / numExperts
+            let out = Raon1MoERouterKernel.run(
+                logits: logits.reshaped(nTokens, numExperts),
+                bias: biasF32,
+                topK: k,
+                renormalize: renormalize,
+                routedScalingFactor: routedScalingFactor
+            )
+            return (
+                out.indices.reshaped(leading + [k]),
+                out.weights.reshaped(leading + [k])
+            )
+        }
         var scores = sigmoid(logits)
-        var ranked = scores + bias.asType(.float32)
+        var ranked = scores + biasF32
         if let probe {
             probe.routerLogits(layer: layerIdx, logits)
             if let mask = probe.expertMask(layer: layerIdx) {
@@ -177,7 +238,6 @@ package final class Raon1SigmoidRouter: Module {
                 ranked = MLX.where(active, ranked, MLXArray(-Float.infinity, dtype: .float32))
             }
         }
-        let k = min(topK, ranked.dim(-1))
         let indices = stopGradient(argSort(-ranked, axis: -1)[.ellipsis, ..<k]).asType(.int32)
         var selected = takeAlong(scores, indices, axis: -1)
         if renormalize {
@@ -188,6 +248,110 @@ package final class Raon1SigmoidRouter: Module {
         probe?.routerTopK(layer: layerIdx, indices: indices, gates: weights)
         return (indices, weights)
     }
+}
+
+private enum Raon1MoERouterKernel {
+    private static let topKKernel = MLXFast.metalKernel(
+        name: "raon1_sigmoid_topk",
+        inputNames: ["logits", "bias", "scale_arr"],
+        outputNames: ["indices", "weights"],
+        source: Raon1MoEMetal.topKSource
+    )
+
+    static func run(
+        logits: MLXArray,
+        bias: MLXArray,
+        topK: Int,
+        renormalize: Bool,
+        routedScalingFactor: Float
+    ) -> (indices: MLXArray, weights: MLXArray) {
+        let nTokens = logits.dim(0)
+        let numExperts = logits.dim(1)
+        let out = topKKernel(
+            [contiguous(logits), contiguous(bias), MLXArray([routedScalingFactor])],
+            template: [
+                ("E", numExperts),
+                ("K", topK),
+                ("Renorm", renormalize ? 1 : 0),
+            ],
+            grid: (32, nTokens, 1),
+            threadGroup: (32, 1, 1),
+            outputShapes: [[nTokens, topK], [nTokens, topK]],
+            outputDTypes: [.int32, .float32]
+        )
+        return (out[0], out[1])
+    }
+}
+
+private enum Raon1MoEMetal {
+    static let topKSource = """
+        const uint lane = uint(thread_index_in_simdgroup);
+        const uint tok = uint(thread_position_in_grid.y);
+        auto lp = logits + size_t(tok) * size_t(E);
+
+        float my_score[8];
+        float my_rank[8];
+        uint my_idx[8];
+        for (int s = 0; s < 8; ++s) {
+          uint e = lane + uint(s) * 32u;
+          if (e < uint(E)) {
+            float x = lp[e];
+            float sc = (x >= 0.0f) ? (1.0f / (1.0f + metal::exp(-x))) : (metal::exp(x) / (1.0f + metal::exp(x)));
+            my_score[s] = sc;
+            my_rank[s] = sc + bias[e];
+            my_idx[s] = e;
+          } else {
+            my_score[s] = 0.0f;
+            my_rank[s] = -INFINITY;
+            my_idx[s] = 0xFFFFFFFFu;
+          }
+        }
+
+        float chosen_score[16];
+        int chosen_idx[16];
+        for (int sel = 0; sel < K; ++sel) {
+          float best_val = -INFINITY;
+          uint best_i = 0xFFFFFFFFu;
+          for (int s = 0; s < 8; ++s) {
+            if (my_rank[s] > best_val) {
+              best_val = my_rank[s];
+              best_i = my_idx[s];
+            }
+          }
+          const float g_max = simd_max(best_val);
+          const uint g_idx = simd_min((best_val == g_max) ? best_i : 0xFFFFFFFFu);
+          float hit_score = 0.0f;
+          for (int s = 0; s < 8; ++s) {
+            if (my_idx[s] == g_idx) {
+              hit_score = my_score[s];
+              my_rank[s] = -INFINITY;
+            }
+          }
+          const float g_score = simd_sum(hit_score);
+          if (lane == 0) {
+            chosen_idx[sel] = int(g_idx);
+            chosen_score[sel] = g_score;
+          }
+        }
+
+        if (lane == 0) {
+          float inv_sum = 1.0f;
+          if (Renorm != 0) {
+            float denom = 1e-20f;
+            for (int sel = 0; sel < K; ++sel) {
+              denom += chosen_score[sel];
+            }
+            inv_sum = 1.0f / denom;
+          }
+          const float r_scale = scale_arr[0];
+          device int* oi = indices + size_t(tok) * size_t(K);
+          device float* ow = weights + size_t(tok) * size_t(K);
+          for (int sel = 0; sel < K; ++sel) {
+            oi[sel] = chosen_idx[sel];
+            ow[sel] = chosen_score[sel] * inv_sum * r_scale;
+          }
+        }
+        """
 }
 
 package struct Raon1MoESpec: Sendable, Equatable {
