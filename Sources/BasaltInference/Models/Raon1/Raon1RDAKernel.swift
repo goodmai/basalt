@@ -61,6 +61,12 @@ package enum Raon1RDAKernel {
     package static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
     private static let unmaskedKernel = makeKernel(hasMask: false)
     private static let maskedKernel = makeKernel(hasMask: true)
+    private static let decode1Vec4Kernel = MLXFast.metalKernel(
+        name: "raon1_rda_decode1_vec4",
+        inputNames: ["q", "k", "v", "g", "beta", "state_in"],
+        outputNames: ["y", "state_out"],
+        source: Raon1RDAMetal.decode1Vec4Source
+    )
     private static let metalCustomFunction = CustomFunction {
         Forward { arrays in
             metalDispatch(arrays: arrays, inDType: arrays[0].dtype, dk: arrays[0].dim(3))
@@ -240,6 +246,17 @@ extension Raon1RDAKernel {
         let beta = contiguous(arrays[4].asType(.float32))
         let stateIn = contiguous(arrays[5].asType(.float32))
 
+        if steps == 1 && arrays.count == 6 && dk == 128 {
+            return decode1Vec4Kernel(
+                [q, k, v, g, beta, stateIn],
+                template: [("InT", inDType)],
+                grid: (32, dv, batch * hv),
+                threadGroup: (32, min(8, dv), 1),
+                outputShapes: [[batch, 1, hv, dv], [batch, hv, dv, 128]],
+                outputDTypes: [inDType, .float32]
+            )
+        }
+
         let selected: MLXFast.MLXFastKernel
         var kernelInputs: [MLXArray] = [q, k, v, g, beta, stateIn]
         if arrays.count > 6 {
@@ -279,6 +296,53 @@ extension Raon1RDAKernel {
 }
 
 private enum Raon1RDAMetal {
+    static let decode1Vec4Source = """
+        const size_t Hk = size_t(q_shape[2]);
+        const size_t Hv = size_t(v_shape[2]);
+        const size_t Dv = size_t(v_shape[3]);
+        const size_t n = size_t(thread_position_in_grid.z);
+        const size_t b_idx = n / Hv;
+        const size_t hv_idx = n % Hv;
+        const size_t hk_idx = hv_idx / (Hv / Hk);
+        const size_t dk_idx = size_t(thread_position_in_threadgroup.x);
+        const size_t dv_idx = size_t(thread_position_in_grid.y);
+        if (dv_idx >= Dv) { return; }
+
+        auto qp = q + (b_idx * Hk + hk_idx) * size_t(128) + dk_idx * 4u;
+        auto kp = k + (b_idx * Hk + hk_idx) * size_t(128) + dk_idx * 4u;
+        auto gp = g + (b_idx * Hv + hv_idx) * size_t(128) + dk_idx * 4u;
+        auto si = state_in + (n * Dv + dv_idx) * size_t(128) + dk_idx * 4u;
+        device float4* so = reinterpret_cast<device float4*>(
+          state_out + (n * Dv + dv_idx) * size_t(128)
+        );
+
+        const float4 st_vec = float4(si[0], si[1], si[2], si[3]);
+        const float4 g_vec = float4(gp[0], gp[1], gp[2], gp[3]);
+        const float4 st_decayed = st_vec * g_vec;
+        const float4 kv = float4(
+          static_cast<float>(kp[0]),
+          static_cast<float>(kp[1]),
+          static_cast<float>(kp[2]),
+          static_cast<float>(kp[3])
+        );
+        const float kv_mem = simd_sum(metal::dot(st_decayed, kv));
+        const size_t v_off = (b_idx * Hv + hv_idx) * Dv + dv_idx;
+        const float delta = (static_cast<float>(v[v_off]) - kv_mem) * beta[b_idx * Hv + hv_idx];
+        const float4 st_next = fma(kv, float4(delta), st_decayed);
+        so[dk_idx] = st_next;
+
+        const float4 qv = float4(
+          static_cast<float>(qp[0]),
+          static_cast<float>(qp[1]),
+          static_cast<float>(qp[2]),
+          static_cast<float>(qp[3])
+        );
+        const float out_val = simd_sum(metal::dot(st_next, qv));
+        if (thread_index_in_simdgroup == 0) {
+          y[v_off] = static_cast<InT>(out_val);
+        }
+        """
+
     static let setupSource = """
         const size_t steps = size_t(q_shape[1]);
         const size_t Hk = size_t(q_shape[2]);

@@ -10,6 +10,20 @@ private let compiledShortConvStep: @Sendable (MLXArray, MLXArray) -> MLXArray = 
     return silu(acc).asType(signal.dtype)
 }
 
+private let compiledRDAPrepareQK: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (qRaw, kRaw, invSqrtDArr, epsArr) = (args[0], args[1], args[2], args[3])
+    let qf = qRaw.asType(.float32)
+    let kf = kRaw.asType(.float32)
+    let qNorm = MLX.maximum(MLX.sqrt((qf * qf).sum(axis: -1, keepDims: true)), epsArr)
+    let kNorm = MLX.maximum(MLX.sqrt((kf * kf).sum(axis: -1, keepDims: true)), epsArr)
+    return [
+        ((qf / qNorm) * invSqrtDArr).asType(qRaw.dtype),
+        (kf / kNorm).asType(kRaw.dtype),
+    ]
+}
+
 private let compiledRDAL2Normalize: @Sendable (MLXArray) -> MLXArray = MLX.compile(
     shapeless: true
 ) { x in
@@ -31,12 +45,15 @@ private let compiledRDAOEpilogue: @Sendable (MLXArray, MLXArray, MLXArray, MLXAr
 private let compiledRDAGateBounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
     shapeless: true
 ) { args in
-    let (v, betaRaw, delta, decay, lb) = (args[0], args[1], args[2], args[3], args[4])
+    let (v, betaRaw, delta, fBReshaped, dt32, aExp, lb) = (
+        args[0], args[1], args[2], args[3], args[4], args[5], args[6]
+    )
     let betaF32 = betaRaw.asType(.float32)
     let deltaF32 = delta.asType(.float32)
     let ratio = exp(-softplus(-betaF32 - deltaF32) + softplus(-betaF32))
     let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(v.dtype)
-    let g = exp(lb * sigmoid(decay.asType(.float32)))
+    let decay = (fBReshaped.asType(.float32) + dt32) * aExp
+    let g = exp(lb * sigmoid(decay))
     let beta = sigmoid(betaF32).asType(v.dtype)
     return [gatedV, g, beta]
 }
@@ -44,12 +61,15 @@ private let compiledRDAGateBounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.c
 private let compiledRDAGateUnbounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
     shapeless: true
 ) { args in
-    let (v, betaRaw, delta, decay) = (args[0], args[1], args[2], args[3])
+    let (v, betaRaw, delta, fBReshaped, dt32, aExp) = (
+        args[0], args[1], args[2], args[3], args[4], args[5]
+    )
     let betaF32 = betaRaw.asType(.float32)
     let deltaF32 = delta.asType(.float32)
     let ratio = exp(-softplus(-betaF32 - deltaF32) + softplus(-betaF32))
     let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(v.dtype)
-    let g = exp(-softplus(decay.asType(.float32)))
+    let decay = (fBReshaped.asType(.float32) + dt32) * aExp
+    let g = exp(-softplus(decay))
     let beta = sigmoid(betaF32).asType(v.dtype)
     return [gatedV, g, beta]
 }
@@ -176,6 +196,8 @@ package final class Raon1RDA: Module {
     @ParameterInfo(key: "dt_bias") var dtBias: MLXArray
     @ModuleInfo(key: "o_norm") var oNorm: RMSNorm
     @ModuleInfo(key: "o_proj") var oProj: Linear
+    private var cachedAExp: MLXArray?
+    private var cachedDt32: MLXArray?
 
     package init(_ spec: Raon1RDAInitSpec) {
         self.hiddenSize = spec.hiddenSize
@@ -202,6 +224,37 @@ package final class Raon1RDA: Module {
         self._oProj.wrappedValue = Linear(p, h, bias: false)
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        cachedAExp = nil
+        cachedDt32 = nil
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        cachedAExp = nil
+        cachedDt32 = nil
+        try super.updateModule(key: key, value)
+    }
+
+    private func resolvedDecayConstants() -> (aExp: MLXArray, dt32: MLXArray) {
+        if !training, let cachedAExp, let cachedDt32 {
+            return (cachedAExp, cachedDt32)
+        }
+        let aExp = exp(aLog.asType(.float32)).expandedDimensions(axis: -1)
+        let dt32 = dtBias.asType(.float32).reshaped(numHeads, headDim)
+        if !training {
+            cachedAExp = aExp
+            cachedDt32 = dt32
+        }
+        return (aExp, dt32)
+    }
+
     package func callAsFunction(
         _ x: MLXArray,
         mask: MLXArray? = nil,
@@ -224,8 +277,21 @@ package final class Raon1RDA: Module {
         let parts = MLX.split(qkv, parts: 3, axis: -1)
         let shape = [batch, steps, numHeads, headDim]
         let updateDType: DType = dtype == .float16 ? .float32 : dtype
-        let q = (Self.l2Normalize(parts[0].reshaped(shape)) * invSqrtD).asType(updateDType)
-        let k = Self.l2Normalize(parts[1].reshaped(shape)).asType(updateDType)
+        let q: MLXArray
+        let k: MLXArray
+        if Device.defaultDevice() == .gpu && updateDType != .float64 && !training {
+            let prepared = compiledRDAPrepareQK([
+                parts[0].reshaped(shape).asType(updateDType),
+                parts[1].reshaped(shape).asType(updateDType),
+                MLXArray(invSqrtD, dtype: .float32),
+                MLXArray(Float(1e-6), dtype: .float32),
+            ])
+            q = prepared[0]
+            k = prepared[1]
+        } else {
+            q = (Self.l2Normalize(parts[0].reshaped(shape)) * invSqrtD).asType(updateDType)
+            k = Self.l2Normalize(parts[1].reshaped(shape)).asType(updateDType)
+        }
         let vRaw = parts[2].reshaped(shape).asType(updateDType)
         let (v, g, beta) = computeGates(hidden: hidden, v: vRaw, batch: batch, steps: steps, updateDType: updateDType)
         let inputs = Raon1RDAInputs(q: q, k: k, v: v, g: g, beta: beta)
@@ -266,18 +332,18 @@ package final class Raon1RDA: Module {
     ) -> (v: MLXArray, g: MLXArray, beta: MLXArray) {
         let betaRaw = bProj(hidden)
         let delta = rdaWProj(hidden)
-        let dt32 = dtBias.asType(.float32).reshaped(numHeads, headDim)
-        let aExp = exp(aLog.asType(.float32)).expandedDimensions(axis: -1)
-        let decay = (fBProj(fAProj(hidden)).reshaped(batch, steps, numHeads, headDim).asType(.float32) + dt32) * aExp
+        let fBReshaped = fBProj(fAProj(hidden)).reshaped(batch, steps, numHeads, headDim)
+        let (aExp, dt32) = resolvedDecayConstants()
         if Device.defaultDevice() == .gpu && updateDType != .float64 && !training {
             if let lowerBound {
                 let lb = MLXArray(lowerBound, dtype: .float32)
-                let res = compiledRDAGateBounded([v, betaRaw, delta, decay, lb])
+                let res = compiledRDAGateBounded([v, betaRaw, delta, fBReshaped, dt32, aExp, lb])
                 return (res[0], res[1], res[2])
             }
-            let res = compiledRDAGateUnbounded([v, betaRaw, delta, decay])
+            let res = compiledRDAGateUnbounded([v, betaRaw, delta, fBReshaped, dt32, aExp])
             return (res[0], res[1], res[2])
         }
+        let decay = (fBReshaped.asType(.float32) + dt32) * aExp
         let beta32 = betaRaw.asType(.float32)
         let ratio = exp(-softplus(-beta32 - delta.asType(.float32)) + softplus(-beta32))
         let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(updateDType)
