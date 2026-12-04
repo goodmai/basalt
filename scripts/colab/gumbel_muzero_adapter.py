@@ -26,7 +26,7 @@ class GumbelMuZeroConfig:
     max_considered_actions: int = 16
     num_simulations: int = 16
     c_visit: float = 50.0
-    c_scale: float = 1.0
+    c_scale: float = 0.1
     gumbel_scale: float = 1.0
     max_value: float = 1.0
     min_value: float = -1.0
@@ -121,6 +121,7 @@ def normalize_q_values(
     min_q: Any | None = None,
     max_q: Any | None = None,
     mask: Any | None = None,
+    min_spread: float = 0.25,
 ) -> Any:
     if _is_torch_tensor(q_values):
         torch = importlib.import_module("torch")
@@ -142,7 +143,8 @@ def normalize_q_values(
                 lo = lo.unsqueeze(-1)
                 hi = hi.unsqueeze(-1)
         spread = hi - lo
-        scaled = ((q - lo) / spread.clamp(min=1e-6)).clamp(0.0, 1.0)
+        denom = spread.clamp(min=max(1e-6, float(min_spread)))
+        scaled = ((q - lo) / denom).clamp(0.0, 1.0)
         fallback = (0.5 * (q + 1.0)).clamp(0.0, 1.0)
         return torch.where(spread > 1e-6, scaled, fallback)
 
@@ -162,7 +164,8 @@ def normalize_q_values(
             lo = lo[..., None]
             hi = hi[..., None]
     spread = hi - lo
-    scaled = np.clip((q_np - lo) / np.maximum(spread, 1e-6), 0.0, 1.0)
+    denom = np.maximum(spread, max(1e-6, float(min_spread)))
+    scaled = np.clip((q_np - lo) / denom, 0.0, 1.0)
     fallback = np.clip(0.5 * (q_np + 1.0), 0.0, 1.0)
     return np.where(spread > 1e-6, scaled, fallback)
 

@@ -1312,7 +1312,7 @@ def _search_board_puct_gpu(
                 max_considered_actions=8,
                 num_simulations=sims,
                 c_visit=50.0,
-                c_scale=1.0,
+                c_scale=0.1,
                 gumbel_scale=0.0,
             )
             comp = compute_completed_q(rv_arr, v_arr, p_arr, q_arr, legal_mask=m_arr, normalize=True)
