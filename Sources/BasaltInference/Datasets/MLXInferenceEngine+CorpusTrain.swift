@@ -11,13 +11,20 @@ extension AdapterProgress {
         layers = request.layers ?? Array(0 ..< layerCount)
         let resolved = request.effectiveMethod
         let effectiveRank: Int = switch resolved {
-        case .lora(let r, _): r
+        case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _): r
         case .phm(_, let r, _, _): r
         case .oft(let b, _, _): b
         }
         (rank, method, optimizer, optimizerOptions, batchSize, learningRate) = (
             effectiveRank, resolved, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
         )
+        if case .adalora(let initRank, let targetAvg, _) = resolved {
+            adaLoRAConfig = request.adaLoRASchedule ?? AdaLoRARankScheduler.defaultConfig(
+                initRank: initRank,
+                targetAverageRank: targetAvg,
+                totalSteps: request.iterations
+            )
+        }
     }
 }
 
@@ -40,7 +47,7 @@ extension MLXInferenceEngine {
         lease: StepLease? = nil
     ) async throws(BasaltError) -> CorpusTrainReport {
         try Self.validateCorpusRequest(request)
-        let resolvedMethod = Self.configuredMethod(explicit: request.method, fallbackRank: request.rank)
+        let resolvedMethod = request.effectiveMethod
         let steps = try adapterSteps(layers: request.layers, method: resolvedMethod, lease: lease, what: "corpus training")
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await steps.read { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
@@ -63,12 +70,12 @@ extension MLXInferenceEngine {
         directory: URL,
         steps: AdapterSteps
     ) async throws(BasaltError) -> CorpusTrainReport {
-        let resolvedMethod = Self.configuredMethod(explicit: request.method, fallbackRank: request.rank)
+        let resolvedMethod = request.effectiveMethod
         var report = CorpusTrainReport()
         (report.fetchedRows, report.keptRows, report.heldOutRows, report.rejected) = (fetched.rowCount, split.train.count, split.heldOut.count, split.rejected)
         report.cacheFile = fetched.cacheFile?.path
         let markers = profile.thinkingMarkers
-        let (run, digest) = try await reserving(directory, resume: request.resume) { () async throws(BasaltError) in
+        let (run, digest, adaLoRARanks) = try await reserving(directory, resume: request.resume) { () async throws(BasaltError) in
             try await CorpusAdapterRunner.train(split: split, markers: markers, request: request, directory: directory, steps: steps)
         }
         (report.losses, report.nllBefore, report.nllAfter, report.resumedAt) = (run.losses, run.nllBefore, run.nllAfter, run.resumedAt)
@@ -85,6 +92,7 @@ extension MLXInferenceEngine {
         (provenance.iterations, provenance.nllBefore, provenance.nllAfter) = (request.iterations, run.nllBefore, run.nllAfter)
         provenance.stabilitySummary = run.stabilitySummary
         provenance.qkClipCurve = run.qkClipCurve
+        provenance.adaLoRARanks = adaLoRARanks
         if request.applyOverlay {
             let verdict = try await applyDistilled(directory, gate: request.gate, steps: steps)
             report.verdict = verdict
@@ -100,6 +108,14 @@ extension MLXInferenceEngine {
         try request.corpus.validate(prefix: "train")
         guard request.heldOutFraction.isFinite, request.heldOutFraction > 0, request.heldOutFraction < 1 else {
             throw refused("heldOutFraction must lie in (0, 1)")
+        }
+        if request.adaLoRATargetRank != nil {
+            guard case .adalora = request.effectiveMethod else {
+                throw refused("adaLoRATargetRank cannot be combined with \(request.effectiveMethod)")
+            }
+        }
+        if let schedule = request.adaLoRASchedule {
+            try schedule.validate()
         }
         try request.effectiveMethod.validate(prefix: "train")
         guard trainingIterations.contains(request.iterations) else { throw refused("iterations must be in \(trainingIterations)") }
@@ -118,7 +134,7 @@ enum CorpusAdapterRunner {
         request: CorpusTrainRequest,
         directory: URL,
         steps: AdapterSteps
-    ) async throws(BasaltError) -> (DistillRun, String) {
+    ) async throws(BasaltError) -> (DistillRun, String, [String: Int]?) {
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
         let (rows, layerCount) = try await steps.read { context in
             let prepared = try prepareRows(split: split, markers: markers, request: request, context: context)
@@ -139,6 +155,7 @@ enum CorpusAdapterRunner {
                 let stepOut = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
                     try MLXInferenceEngine.distillStepMonitored(rows.train, index: progress.step, batchSize: request.batchSize, optimizer: optimizer, model: context.model, monitor: monitor)
                 }
+                try AdaLoRAMath.advanceScheduleIfNeeded(&state, completedStep: progress.step + 1, sensitivities: stepOut.adaLoRASensitivities)
                 return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
             }
             if let stepTelemetry { stability.record(stepTelemetry) }
@@ -163,7 +180,7 @@ enum CorpusAdapterRunner {
         AdapterCheckpoint.discard(in: directory)
         let denom = Float(max(1, rows.heldOut.count))
         let summary = monitor.isEnabled ? stability.finalize() : nil
-        return (DistillRun(losses: MLXInferenceEngine.reported(progress.losses), nllBefore: before / denom, nllAfter: after / denom, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary, qkClipCurve: qkClipCurve.isEmpty ? nil : qkClipCurve), digest)
+        return (DistillRun(losses: MLXInferenceEngine.reported(progress.losses), nllBefore: before / denom, nllAfter: after / denom, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary, qkClipCurve: qkClipCurve.isEmpty ? nil : qkClipCurve), digest, state.adaLoRA?.allocatedRanks)
     }
 
     private static func startState(
@@ -176,12 +193,29 @@ enum CorpusAdapterRunner {
         if request.resume {
             let progress = try AdapterCheckpoint.progress(in: directory, as: identity, iterations: request.iterations)
             try await steps.section(&state) { context, state in try steps.restore(&state, from: directory, context: context) }
+            if progress.adaLoRAConfig != nil && state.adaLoRA == nil {
+                throw .invalidRequestStructure(details: "train: checkpoint is missing \(AdapterCheckpoint.adaLoRAFile)")
+            }
             return progress
         }
-        if request.checkpointEvery > 0 {
-            try await steps.section(&state) { context, state in try steps.withAdapter(&state, context: context) { _, _, _ in } }
+        let needsAdaLoRA: Bool = if case .adalora = steps.method { true } else { false }
+        if request.checkpointEvery > 0 || needsAdaLoRA {
+            try await steps.section(&state) { context, state in
+                let modulePaths = try steps.withAdapter(&state, context: context) { context, _, _ in
+                    AdaLoRAMath.modulePaths(in: context.model)
+                }
+                try AdaLoRAMath.initializeScheduleIfNeeded(
+                    &state,
+                    method: steps.method,
+                    scheduleOverride: request.adaLoRASchedule,
+                    totalSteps: request.iterations,
+                    modulePaths: modulePaths
+                )
+            }
             try await steps.confirm()
-            try MLXInferenceEngine.checkpoint(state, identity, to: directory)
+            if request.checkpointEvery > 0 {
+                try MLXInferenceEngine.checkpoint(state, identity, to: directory)
+            }
         }
         return identity
     }

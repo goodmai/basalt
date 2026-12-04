@@ -180,9 +180,10 @@ extension MLXInferenceEngine {
     }
 
     static func attachLoRA(
-        to model: Module, blocks: [Module]? = nil, layers: [Int]? = nil, rank: Int, keys: [String]? = nil
+        to model: Module, layers: [Int]? = nil, rank: Int, scale: Float = 10.0,
+        fineTuneType: LoRAConfiguration.FineTuneType = .lora, keys: [String]? = nil
     ) throws(BasaltError) -> LoRAConfiguration {
-        let blocks = blocks ?? loraBlocks(of: model)
+        let blocks = loraBlocks(of: model)
         guard !blocks.isEmpty else { throw .invalidRequestStructure(details: "train: this architecture has no LoRA layers in the fork") }
         guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
             throw .invalidRequestStructure(details: "train: an adapter is applied; undo it before training another")
@@ -194,15 +195,15 @@ extension MLXInferenceEngine {
         let defaultKeys = (model as? LoRAModel)?.loraDefaultKeys
             ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { ($0.1 is Linear && restorable($0.1)) ? $0.0 : nil }))
         let targetKeys = (keys ?? defaultKeys).sorted()
-        let parameters = LoRAConfiguration.LoRAParameters(rank: rank, keys: targetKeys)
+        let parameters = LoRAConfiguration.LoRAParameters(rank: rank, scale: scale, keys: targetKeys)
         model.freeze()
-        replaceLoRA(in: blocks, indices: Set(chosen), parameters: parameters)
+        replaceLoRA(in: blocks, indices: Set(chosen), parameters: parameters, fineTuneType: fineTuneType)
         model.invalidateCompiledTraces()
         guard !model.trainableParameters().flattened().isEmpty else {
             detachLoRA(from: model, blocks: blocks)
             throw .invalidRequestStructure(details: "train: the chosen layers have no plain or quantized linear projection to adapt")
         }
-        return LoRAConfiguration(numLayers: blocks.count - first, loraParameters: parameters)
+        return LoRAConfiguration(numLayers: blocks.count - first, fineTuneType: fineTuneType, loraParameters: parameters)
     }
 
     static func replaceLoRA(

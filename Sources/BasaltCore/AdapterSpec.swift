@@ -7,12 +7,16 @@ public enum OrthogonalParameterization: String, Sendable, Codable, CaseIterable,
 
 public enum AdapterFamily: Sendable, Equatable {
     case lora(scale: Float = 20.0)
+    case dora(scale: Float = 20.0)
+    case adalora(targetAverageRank: Int, scale: Float = 10.0)
     case phm(hypercomplexDim: Int, sharedBasis: Bool = true, scale: Float = 20.0)
     case oft(parameterization: OrthogonalParameterization = .cayley, blockShared: Bool = false)
 }
 
 public enum AdapterMethod: Sendable, Codable, Equatable {
     case lora(rank: Int, scale: Float = 20.0)
+    case dora(rank: Int, scale: Float = 20.0)
+    case adalora(initRank: Int, targetAverageRank: Int, scale: Float = 10.0)
     case phm(hypercomplexDim: Int, factorRank: Int = 1, sharedBasis: Bool = true, scale: Float = 20.0)
     case oft(blockSize: Int, parameterization: OrthogonalParameterization = .cayley, blockShared: Bool = false)
 
@@ -22,7 +26,7 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
 
     public var scale: Float {
         switch self {
-        case .lora(_, let scale), .phm(_, _, _, let scale):
+        case .lora(_, let scale), .dora(_, let scale), .adalora(_, _, let scale), .phm(_, _, _, let scale):
             scale
         case .oft:
             1.0
@@ -42,6 +46,12 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
         case .lora(let rank, _):
             guard rank > 0 else { return 0 }
             return layerCount * rank * (inputDim + outputDim)
+        case .dora(let rank, _):
+            guard rank > 0 else { return 0 }
+            return layerCount * (rank * (inputDim + outputDim) + outputDim)
+        case .adalora(let initRank, _, _):
+            guard initRank > 0 else { return 0 }
+            return layerCount * initRank * (inputDim + outputDim + 1)
         case .phm(let hypercomplexDim, let factorRank, let sharedBasis, _):
             guard hypercomplexDim > 0, factorRank > 0 else { return 0 }
             let basisCube = hypercomplexDim * hypercomplexDim * hypercomplexDim
@@ -63,6 +73,12 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
         case .lora(let rank, _):
             guard rank > 0 else { return 0 }
             return valid.reduce(0) { $0 + rank * ($1.inputDim + $1.outputDim) }
+        case .dora(let rank, _):
+            guard rank > 0 else { return 0 }
+            return valid.reduce(0) { $0 + rank * ($1.inputDim + $1.outputDim) + $1.outputDim }
+        case .adalora(let initRank, _, _):
+            guard initRank > 0 else { return 0 }
+            return valid.reduce(0) { $0 + initRank * ($1.inputDim + $1.outputDim + 1) }
         case .phm(let hypercomplexDim, let factorRank, let sharedBasis, _):
             guard hypercomplexDim > 0, factorRank > 0 else { return 0 }
             let basisCube = hypercomplexDim * hypercomplexDim * hypercomplexDim
@@ -81,10 +97,15 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
 
     public func validate(prefix: String = "adapter") throws(BasaltError) {
         switch self {
-        case .lora(let rank, let scale):
+        case .lora(let rank, let scale), .dora(let rank, let scale):
             guard Self.allowedRanks.contains(rank) else {
                 throw .invalidRequestStructure(details: "\(prefix): rank must be in \(Self.allowedRanks)")
             }
+            guard scale.isFinite else {
+                throw .invalidRequestStructure(details: "\(prefix): scale must be finite")
+            }
+        case .adalora(let initRank, let targetAverageRank, let scale):
+            try AdaLoRARankScheduleConfig(initRank: initRank, targetAverageRank: targetAverageRank).validate()
             guard scale.isFinite else {
                 throw .invalidRequestStructure(details: "\(prefix): scale must be finite")
             }
@@ -111,7 +132,7 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
             throw .invalidRequestStructure(details: "\(prefix): inputDim (\(inputDim)) and outputDim (\(outputDim)) must be positive")
         }
         switch self {
-        case .lora:
+        case .lora, .dora, .adalora:
             return
         case .phm(let hypercomplexDim, _, _, _):
             guard inputDim % hypercomplexDim == 0, outputDim % hypercomplexDim == 0 else {
@@ -230,6 +251,10 @@ extension AdapterMethod {
         switch family {
         case .lora(let targetScale):
             return try matchingLoRA(scale: targetScale, projections: projections)
+        case .dora(let targetScale):
+            return try matchingDoRA(scale: targetScale, projections: projections)
+        case .adalora(let targetAverageRank, let targetScale):
+            return try matchingAdaLoRA(targetAverageRank: targetAverageRank, scale: targetScale, projections: projections)
         case .phm(let hypercomplexDim, let sharedBasis, let targetScale):
             return try matchingPHM(hypercomplexDim: hypercomplexDim, sharedBasis: sharedBasis, scale: targetScale, projections: projections)
         case .oft(let parameterization, let blockShared):
@@ -257,6 +282,44 @@ extension AdapterMethod {
             throw .invalidRequestStructure(details: "adapter: projections must be non-empty with positive dimensions")
         }
         return projections
+    }
+}
+
+extension AdapterMethod {
+    public func matchingDoRA(
+        scale targetScale: Float? = nil,
+        projections: [(inputDim: Int, outputDim: Int)]
+    ) throws(BasaltError) -> AdapterMethod {
+        try validate(prefix: "adapter")
+        let valid = try Self.validatedProjections(projections)
+        let budget = parameterCount(projections: valid)
+        let magnitudeCost = valid.reduce(0) { $0 + $1.outputDim }
+        let perRankCost = max(1, valid.reduce(0) { $0 + $1.inputDim + $1.outputDim })
+        let remaining = max(0, budget - magnitudeCost)
+        let matchedRank = min(Self.allowedRanks.upperBound, max(1, (remaining + perRankCost / 2) / perRankCost))
+        let candidate = AdapterMethod.dora(rank: matchedRank, scale: targetScale ?? scale)
+        try candidate.validate(prefix: "adapter")
+        return candidate
+    }
+
+    public func matchingAdaLoRA(
+        targetAverageRank: Int,
+        scale targetScale: Float? = nil,
+        projections: [(inputDim: Int, outputDim: Int)]
+    ) throws(BasaltError) -> AdapterMethod {
+        try validate(prefix: "adapter")
+        let valid = try Self.validatedProjections(projections)
+        let budget = parameterCount(projections: valid)
+        let perRankCost = max(1, valid.reduce(0) { $0 + $1.inputDim + $1.outputDim + 1 })
+        let lowerBound = max(1, targetAverageRank)
+        let matchedInitRank = min(Self.allowedRanks.upperBound, max(lowerBound, (budget + perRankCost / 2) / perRankCost))
+        let candidate = AdapterMethod.adalora(
+            initRank: matchedInitRank,
+            targetAverageRank: targetAverageRank,
+            scale: targetScale ?? scale
+        )
+        try candidate.validate(prefix: "adapter")
+        return candidate
     }
 }
 

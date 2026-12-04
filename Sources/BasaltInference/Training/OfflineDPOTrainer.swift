@@ -193,6 +193,10 @@ extension OfflineDPOTrainer {
             .invalidRequestStructure(details: "dpo: initial adapter \(directory.path): \(reason)")
         }
         switch MLXInferenceEngine.probeFineTuneType(directory) {
+        case "adalora":
+            let container = try AdaLoRAAdapterContainer.from(directory: directory)
+            try container.load(into: model)
+            return .adalora(container.configuration)
         case "phm":
             let container = try PHMAdapterContainer.from(directory: directory)
             try container.load(into: model)

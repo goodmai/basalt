@@ -64,6 +64,11 @@ extension ComposeFile.Walk {
         switch methodName {
         case "lora":
             return .lora(rank: rank, scale: scale)
+        case "dora":
+            return .dora(rank: rank, scale: scale)
+        case "adalora":
+            let targetRank = integer(field["target_rank"], "\(path).target_rank") ?? max(1, rank / 2)
+            return .adalora(initRank: rank, targetAverageRank: targetRank, scale: scale)
         case "phm":
             let dim = integer(field["hypercomplex_dim"], "\(path).hypercomplex_dim") ?? 8
             let factorRank = integer(field["factor_rank"], "\(path).factor_rank") ?? 1
@@ -79,7 +84,7 @@ extension ComposeFile.Walk {
             let blockShared = flag(field["block_shared"], "\(path).block_shared") ?? false
             return .oft(blockSize: blockSize, parameterization: param, blockShared: blockShared)
         default:
-            issue("\(path).method", field["method"] ?? node, "must be lora, phm or oft")
+            issue("\(path).method", field["method"] ?? node, "must be lora, dora, adalora, phm or oft")
             return nil
         }
     }

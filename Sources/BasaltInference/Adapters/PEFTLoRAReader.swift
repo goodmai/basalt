@@ -37,7 +37,6 @@ struct PEFTLoRAConfiguration: Decodable, Equatable {
 
     var refusal: String? {
         if peftType.uppercased() != "LORA" { return "peft_type \(peftType) is not LORA" }
-        if dora { return "use_dora is set; DoRA adapters are not supported" }
         if !(modulesToSave ?? []).isEmpty { return "modules_to_save \(modulesToSave ?? []) would replace whole modules, which a LoRA adapter cannot carry" }
         if !(rankPattern ?? [:]).isEmpty || !(alphaPattern ?? [:]).isEmpty { return "rank_pattern or alpha_pattern gives layers their own rank or alpha, which is not supported" }
         if let initialization, Self.baseChangingInitializations.contains(where: initialization.lowercased().hasPrefix) {
@@ -45,6 +44,12 @@ struct PEFTLoRAConfiguration: Decodable, Equatable {
         }
         return rank > 0 && alpha > 0 && alpha.isFinite ? nil : "r \(rank) and lora_alpha \(alpha) must be positive and finite"
     }
+}
+
+enum PEFTWeightKind {
+    case loraA
+    case loraB
+    case doraMagnitude
 }
 
 enum PEFTLoRAReader {
@@ -76,32 +81,76 @@ enum PEFTLoRAReader {
         if let refusal = configuration.refusal { throw Refused(reason: refusal) }
         guard let lora = model as? LoRAModel else { throw Refused(reason: "the \(type(of: model)) architecture takes no LoRA adapter") }
         let linears = Dictionary(model.namedModules().compactMap { path, module in (module as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? (path, $0) : nil } }, uniquingKeysWith: { first, _ in first })
-        let (parameters, keys) = try mapped(raw, linears: linears)
+        let (parameters, keys) = try mapped(raw, linears: linears, dora: configuration.dora)
+        let fineTuneType: LoRAConfiguration.FineTuneType = configuration.dora ? .dora : .lora
         let loraConfiguration = LoRAConfiguration(
-            numLayers: lora.loraLayers.count, fineTuneType: .lora,
+            numLayers: lora.loraLayers.count, fineTuneType: fineTuneType,
             loraParameters: .init(rank: configuration.rank, scale: configuration.scale, keys: keys))
         return LoRAContainer(configuration: loraConfiguration, parameters: ModuleParameters.unflattened(parameters))
     }
 
-    static func mapped(_ raw: [String: MLXArray], linears: [String: Linear]) throws(Refused) -> ([String: MLXArray], [String]) {
+    static func parseWeightKey(_ key: String) -> (peftPath: String, kind: PEFTWeightKind)? {
+        let suffixes: [(String, PEFTWeightKind)] = [
+            (".lora_A.weight", .loraA),
+            (".lora_B.weight", .loraB),
+            (".lora_magnitude_vector.default.weight", .doraMagnitude),
+            (".lora_magnitude_vector.weight", .doraMagnitude),
+            (".lora_magnitude_vector.default", .doraMagnitude),
+            (".lora_magnitude_vector", .doraMagnitude),
+        ]
+        for (suffix, kind) in suffixes where key.hasSuffix(suffix) {
+            let trimmed = String(key.dropLast(suffix.count).trimmingPrefix("base_model.model."))
+            return (trimmed, kind)
+        }
+        return nil
+    }
+
+    static func normalizedMagnitude(_ tensor: MLXArray, expectedOutputs: Int? = nil) -> MLXArray? {
+        if tensor.ndim == 1 {
+            if let expectedOutputs, tensor.dim(0) != expectedOutputs { return nil }
+            return tensor
+        }
+        if tensor.ndim == 2, tensor.dim(0) == 1 || tensor.dim(1) == 1 {
+            let count = tensor.size
+            if let expectedOutputs, count != expectedOutputs { return nil }
+            return tensor.reshaped([count])
+        }
+        return nil
+    }
+
+    static func mapped(_ raw: [String: MLXArray], linears: [String: Linear], dora: Bool = false) throws(Refused) -> ([String: MLXArray], [String]) {
         var parameters = [String: MLXArray]()
         var keys = Set<String>()
         for (key, tensor) in raw {
-            let side: (suffix: String, name: String)
-            if key.hasSuffix(".lora_A.weight") { side = (".lora_A.weight", "lora_a") }
-            else if key.hasSuffix(".lora_B.weight") { side = (".lora_B.weight", "lora_b") }
-            else { throw Refused(reason: "\(key) is neither a lora_A nor a lora_B weight") }
-            let peftPath = String(key.dropLast(side.suffix.count).trimmingPrefix("base_model.model."))
-            guard let path = modulePath(peftPath, in: linears), let linear = linears[path], let relative = layerRelative(path) else {
+            guard let parsed = parseWeightKey(key) else {
+                throw Refused(reason: "\(key) is not a lora_A, lora_B, or lora_magnitude_vector weight")
+            }
+            if parsed.kind == .doraMagnitude && !dora {
+                throw Refused(reason: "\(key) requires use_dora: true")
+            }
+            guard let path = modulePath(parsed.peftPath, in: linears), let linear = linears[path], let relative = layerRelative(path) else {
                 throw Refused(reason: "\(key) belongs to no linear layer of this model")
             }
             let dtype = computeType(of: linear)
-            parameters["\(path).\(side.name)"] = tensor.transposed().asType(dtype)
+            switch parsed.kind {
+            case .loraA:
+                parameters["\(path).lora_a"] = tensor.transposed().asType(dtype)
+            case .loraB:
+                parameters["\(path).lora_b"] = tensor.transposed().asType(dtype)
+            case .doraMagnitude:
+                guard let normalized = normalizedMagnitude(tensor, expectedOutputs: linear.shape.0) else {
+                    throw Refused(reason: "\(key) has shape \(tensor.shape), expected [\(linear.shape.0)]")
+                }
+                parameters["\(path).m"] = normalized.asType(dtype)
+            }
             keys.insert(relative)
         }
         let paths = Set(parameters.keys.map { $0.split(separator: ".").dropLast().joined(separator: ".") })
         if let unpaired = paths.first(where: { parameters["\($0).lora_a"] == nil || parameters["\($0).lora_b"] == nil }) {
             throw Refused(reason: "\(unpaired) has only one of lora_A and lora_B")
+        }
+        if dora, let missingMag = paths.first(where: { parameters["\($0).m"] == nil }) {
+            throw Refused(reason: "\(missingMag) has use_dora enabled but is missing lora_magnitude_vector")
         }
         guard !parameters.isEmpty else { throw Refused(reason: "\(weightsFile) holds no LoRA weights") }
         return (parameters, keys.sorted())

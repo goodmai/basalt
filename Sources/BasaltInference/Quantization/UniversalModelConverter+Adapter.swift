@@ -66,7 +66,7 @@ extension UniversalModelConverter {
         } else {
             mergeSource = sourceURL
         }
-        onProgress(.init(phase: "fusing", completed: 1, total: 2, message: "Merging LoRA adapter \(adapterURL.lastPathComponent)"))
+        onProgress(.init(phase: "fusing", completed: 1, total: 2, message: "Merging adapter \(adapterURL.lastPathComponent)"))
         let converter = WeightConverter(precision: .dense(dtype), adapter: adapterURL)
         return try converter.run(source: mergeSource, output: outputURL)
     }

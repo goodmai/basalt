@@ -7,6 +7,7 @@ import BasaltCore
 struct AdapterState {
     var weights: [(String, MLXArray)] = []
     let optimizer: TrainingOptimizer
+    var adaLoRA: AdaLoRAScheduleState? = nil
 }
 
 struct AdapterSteps: Sendable {
@@ -107,7 +108,8 @@ struct AdapterSteps: Sendable {
 
     func withAdapter<R>(_ state: inout AdapterState, context: ModelContext, _ body: (ModelContext, TrainingOptimizer, ConfiguredAdapter) throws -> R) throws -> R {
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
-        let configuration = try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: layers, method: method, keys: keys)
+        let configuration = try MLXInferenceEngine.attachConfiguredAdapter(
+            to: context.model, layers: layers, method: method, keys: keys, skipRandomInit: !state.weights.isEmpty)
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
@@ -121,6 +123,9 @@ struct AdapterSteps: Sendable {
             state.weights = state.optimizer.usesQKClip ? QKClipController.cloneParameters(flat) : flat
         } else {
             context.model.update(parameters: .unflattened(state.weights))
+        }
+        if let adaLoRA = state.adaLoRA {
+            AdaLoRAMath.applyMasks(adaLoRA.activeMasks, to: context.model)
         }
         let result = try body(context, state.optimizer, configuration)
         let updated = context.model.trainableParameters().flattened()
@@ -148,7 +153,7 @@ extension MLXInferenceEngine {
             throw .invalidRequestStructure(details: "\(what): an overlay or weights delta changes the live model; undo it before training on the base weights")
         }
         let rankValue: Int = switch method {
-        case .lora(let r, _): r
+        case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _): r
         case .phm(_, let r, _, _): r
         case .oft(let b, _, _): b
         }
