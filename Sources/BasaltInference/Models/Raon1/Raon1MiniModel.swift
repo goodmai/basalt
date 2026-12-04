@@ -210,39 +210,13 @@ public final class Raon1MiniModel: Module, LLMModel, KVCacheDimensionProvider, L
         state _: LMOutput.State? = nil,
         prefill: PrefillParameters = .init()
     ) throws -> PrepareResult {
-        let text = input.text
-        let total = text.tokens.size
-        guard total > 0 else { return .tokens(text) }
-        let activeCache: [KVCache]? = cache.isEmpty ? nil : cache
-        let stepSize = prefill.resolvedStepSize(
-            defaultStepSize: Self.maxPrefillChunkSize,
-            maximumStepSize: Self.maxPrefillChunkSize
+        try Self.prepareChunked(
+            input,
+            cache: cache,
+            prefill: prefill,
+            forwardHidden: { model($0, cache: $1) },
+            projectLogits: projectLogits
         )
-        var processed = 0
-        if total > stepSize, !cache.isEmpty {
-            processed = try withPreparedCache(cache, lengths: text.sequenceLengths) {
-                try prefill.forEachChunk(
-                    total: total,
-                    reserving: prefill.chunking == .remainder ? stepSize : 1,
-                    defaultStepSize: Self.maxPrefillChunkSize,
-                    maximumStepSize: Self.maxPrefillChunkSize
-                ) { range in
-                    _ = model(text[.newAxis, range].tokens, cache: activeCache)
-                    eval(cache.flatMap { $0.innerState() })
-                }
-            }
-        }
-        let tail = text[processed...]
-        guard prefill.lastRowLogitsOnly, tail.tokens.size > 1 else {
-            return .tokens(tail)
-        }
-        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
-            let tailBatch = tail.tokens.ndim == 1 ? tail.tokens[.newAxis] : tail.tokens
-            let hidden = model(tailBatch, cache: activeCache)
-            return projectLogits(hidden[.ellipsis, (-1)..., 0...])
-        }
-        prefill.progress?(total, total)
-        return .logits(LMOutput(logits: logits))
     }
 
     private func projectLogits(_ hidden: MLXArray) -> MLXArray {
@@ -301,8 +275,16 @@ public final class Raon1MiniModel: Module, LLMModel, KVCacheDimensionProvider, L
             }
         }
         let vector = MLXArray([alpha])
-        if existingSlot2 != nil {
+        if current.count >= 3 {
             rdaCache[2] = vector
+        } else if existingSlot2 != nil {
+            if rdaCache[0] != nil {
+                rdaCache[0] = vector
+            } else if rdaCache[1] != nil {
+                rdaCache[1] = vector
+            } else {
+                rdaCache[2] = vector
+            }
         } else if current.count == 2 && current[0].ndim >= 3 {
             rdaCache.state = current + [vector]
         }
@@ -321,5 +303,52 @@ public final class Raon1MiniModel: Module, LLMModel, KVCacheDimensionProvider, L
         steeringMissing = missingSteering
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: out)
         return out
+    }
+}
+
+extension Raon1MiniModel {
+    package static func prepareChunked(
+        _ input: LMInput,
+        cache: [KVCache],
+        prefill: PrefillParameters,
+        forwardHidden: (MLXArray, [KVCache]?) -> MLXArray,
+        projectLogits: (MLXArray) -> MLXArray
+    ) throws -> PrepareResult {
+        let text = input.text
+        let total = text.tokens.ndim > 0 ? text.tokens.dim(-1) : 0
+        guard total > 0 else { return .tokens(text) }
+        let activeCache: [KVCache]? = cache.isEmpty ? nil : cache
+        let stepSize = prefill.resolvedStepSize(
+            defaultStepSize: maxPrefillChunkSize,
+            maximumStepSize: maxPrefillChunkSize
+        )
+        var processed = 0
+        if total > stepSize, !cache.isEmpty {
+            processed = try withPreparedCache(cache, lengths: text.sequenceLengths) {
+                try prefill.forEachChunk(
+                    total: total,
+                    reserving: prefill.chunking == .remainder ? stepSize : 1,
+                    defaultStepSize: maxPrefillChunkSize,
+                    maximumStepSize: maxPrefillChunkSize
+                ) { range in
+                    let chunk = text[.ellipsis, range].tokens
+                    let chunkBatch = chunk.ndim == 1 ? chunk[.newAxis] : chunk
+                    _ = forwardHidden(chunkBatch, activeCache)
+                    eval(cache.flatMap { $0.innerState() })
+                }
+            }
+        }
+        let tail = text[.ellipsis, processed...]
+        let tailLength = tail.tokens.ndim > 0 ? tail.tokens.dim(-1) : 0
+        guard prefill.lastRowLogitsOnly, tailLength > 1 else {
+            return .tokens(tail)
+        }
+        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            let tailBatch = tail.tokens.ndim == 1 ? tail.tokens[.newAxis] : tail.tokens
+            let hidden = forwardHidden(tailBatch, activeCache)
+            return projectLogits(hidden[.ellipsis, (-1)..., 0...])
+        }
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: logits))
     }
 }

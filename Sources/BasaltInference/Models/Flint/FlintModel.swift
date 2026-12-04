@@ -285,7 +285,7 @@ extension FlintModel {
             guard !(module is any Quantized),
                   case .value(let unquantizedWeight) = module.parameters()["weight"],
                   let spec = packedQuantSpec(path: path, unquantizedWeight: unquantizedWeight, weights: weights),
-                  let quantized = quantizedReplacement(module, unquantizedWeight: unquantizedWeight, spec: spec, hasGlobalScale: weights["\(path).global_scale"] != nil)
+                  let quantized = quantizedReplacement(module, unquantizedWeight: unquantizedWeight, spec: spec, globalScale: weights["\(path).global_scale"])
             else { continue }
             updates.append((path, quantized))
         }
@@ -316,18 +316,18 @@ extension FlintModel {
 
     private static func quantizedReplacement(
         _ module: Module, unquantizedWeight: MLXArray,
-        spec: (groupSize: Int, bits: Int, mode: QuantizationMode), hasGlobalScale: Bool
+        spec: (groupSize: Int, bits: Int, mode: QuantizationMode), globalScale: MLXArray?
     ) -> Module? {
-        if hasGlobalScale && spec.mode != .nvfp4 { return nil }
+        if globalScale != nil && spec.mode != .nvfp4 { return nil }
         if let switchLayer = module as? SwitchLinear {
-            let placeholder = hasGlobalScale ? MLXArray.ones([unquantizedWeight.dim(0)], dtype: .float32) : nil
+            let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
             return QuantizedSwitchLinear(switchLayer, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: placeholder)
         }
-        if let linear = module as? Linear, hasGlobalScale {
+        if let linear = module as? Linear, globalScale != nil {
             return QuantizedLinear(weight: linear.weight, bias: linear.bias, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: MLXArray(Float(1)))
         }
         if let multi = module as? Raon1MultiLinear {
-            let placeholder = hasGlobalScale ? MLXArray.ones([multi.numHeads], dtype: .float32) : nil
+            let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
             return Raon1QuantizedMultiLinear(
                 weight: multi.weight, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: placeholder
             )

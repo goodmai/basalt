@@ -110,7 +110,13 @@ package struct WeightConverter: Sendable {
         let configURL = source.appending(component: "config.json")
         guard let sourceConfig = ModelCache.config(at: source) else { throw Failure.malformed("\(configURL.path) is missing or unreadable") }
         let layout = try SourceLayout(directory: source, config: sourceConfig, configData: Data(contentsOf: configURL))
-        let config = if case .nf4 = precision { Self.recordingNF4Passthrough(sourceConfig, layout) } else { sourceConfig }
+        let config = if case .nf4 = precision {
+            Self.recordingNF4Passthrough(sourceConfig, layout)
+        } else if precision == .nvfp4 {
+            Self.recordingNonLinearPassthrough(sourceConfig, layout)
+        } else {
+            sourceConfig
+        }
         try checkNF4Source(layout, source: source)
         let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf) }
         var converter = self
@@ -171,29 +177,14 @@ extension WeightConverter {
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let pair = isWeight ? lora?.pairs[base] : nil
-        let nf4: Int? = if case .nf4(let groupSize) = precision,
-            Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize, allowBareExperts: allowsBareStackedExperts) { groupSize } else { nil }
-        let useMXFP4 = precision == .mxfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts)
-        let useNVFP4 = precision == .nvfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts)
+        let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
-        if nf4 == nil, !useMXFP4, !useNVFP4, pair == nil, let packed, let target, packed.quantization.asTuple == target.asTuple {
-            return packed.arrays(base, weight: tensor)
+        if pair == nil, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
+            return unchanged
         }
-        if nf4 == nil, !useMXFP4, !useNVFP4, pair == nil, packed == nil, target == nil { return [key: cast(tensor)] }
         var weight = Self.dense(tensor, packed)
         if let pair, let lora { weight = try LoRAUpdate.merged(weight, pair, scale: lora.scale, layer: base) }
-        if let nf4 {
-            let (codes, scales) = NF4Metal.quantized(weight, groupSize: nf4)
-            return [base + ".weight": codes, base + ".scales": scales]
-        }
-        if useMXFP4 {
-            let (wq, scales, _) = MLX.quantized(weight, groupSize: 32, bits: 4, mode: .mxfp4)
-            return [base + ".weight": wq, base + ".scales": scales]
-        }
-        if useNVFP4 {
-            let (wq, scales, global) = Self.quantizedNVFP4(weight)
-            return [base + ".weight": wq, base + ".scales": scales, base + ".global_scale": global]
-        }
+        if let special { return encodedSpecial(special, weight: weight, base: base) }
         guard let target else { return [key: cast(weight)] }
         let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
         return PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq)
@@ -339,9 +330,11 @@ extension WeightConverter {
             config["quantization"] = block
             config["quantization_config"] = block
         case .nvfp4:
-            let block = Self.mergingDisabled(disabledLayers, into: ["bits": 4, "group_size": 16, "mode": "nvfp4"])
-            config["quantization"] = block
-            config["quantization_config"] = block
+            var block: [String: Any] = ["bits": 4, "group_size": 16, "mode": "nvfp4"]
+            for (k, v) in Self.nonLinearQuantizationEntries(in: config) where block[k] == nil { block[k] = v }
+            let merged = Self.mergingDisabled(disabledLayers, into: block)
+            config["quantization"] = merged
+            config["quantization_config"] = merged
         }
         if precision != .source { config["raon_global_scaled_linears"] = nil }
         try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])

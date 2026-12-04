@@ -61,6 +61,19 @@ package enum Raon1RDAKernel {
     package static let supportedDTypes: Set<DType> = [.float32, .float16, .bfloat16]
     private static let unmaskedKernel = makeKernel(hasMask: false)
     private static let maskedKernel = makeKernel(hasMask: true)
+    private static let metalCustomFunction = CustomFunction {
+        Forward { arrays in
+            metalDispatch(arrays: arrays, inDType: arrays[0].dtype, dk: arrays[0].dim(3))
+        }
+        VJP { primals, cotangents in
+            vjp({ p in
+                let inp = Raon1RDAInputs(q: p[0], k: p[1], v: p[2], g: p[3], beta: p[4])
+                let stepMask = p.count > 6 ? stopGradient(p[6]) : nil
+                let (out, next) = recurrentStepReference(inp, state: p[5], mask: stepMask)
+                return [out, next]
+            }, primals: primals, cotangents: cotangents).1
+        }
+    }
 
     package static func canUseKernel(
         _ inputs: Raon1RDAInputs,
@@ -90,26 +103,12 @@ package enum Raon1RDAKernel {
         let dk = inputs.q.dim(3)
         let hv = inputs.v.dim(2)
         let dv = inputs.v.dim(3)
-        let inDType = inputs.q.dtype
         let stateIn = contiguous(
             (state ?? MLXArray.zeros([batch, hv, dv, dk], dtype: .float32)).asType(.float32)
         )
         var args = [inputs.q, inputs.k, inputs.v, inputs.g, inputs.beta, stateIn]
         if let mask { args.append(mask) }
-        let fn = CustomFunction {
-            Forward { arrays in
-                metalDispatch(arrays: arrays, inDType: inDType, dk: dk)
-            }
-            VJP { primals, cotangents in
-                vjp({ p in
-                    let inp = Raon1RDAInputs(q: p[0], k: p[1], v: p[2], g: p[3], beta: p[4])
-                    let stepMask = p.count > 6 ? stopGradient(p[6]) : nil
-                    let (out, next) = recurrentStepReference(inp, state: p[5], mask: stepMask)
-                    return [out, next]
-                }, primals: primals, cotangents: cotangents).1
-            }
-        }
-        let outputs = fn(args)
+        let outputs = metalCustomFunction(args)
         return (outputs[0], outputs[1])
     }
 

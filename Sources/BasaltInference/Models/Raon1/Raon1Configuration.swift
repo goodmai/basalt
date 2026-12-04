@@ -92,6 +92,9 @@ public struct Raon1SteeringConfiguration: Codable, Sendable, Equatable {
         if let explicit = alpha[effort] {
             return explicit
         }
+        if effort == "high", let maxAlpha = alpha["max"] {
+            return maxAlpha
+        }
         return alpha[defaultEffort] ?? 0.05
     }
 }

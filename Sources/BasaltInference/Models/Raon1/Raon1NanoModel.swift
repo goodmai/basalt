@@ -172,7 +172,10 @@ public final class Raon1NanoModel: Module, LLMModel, KVCacheDimensionProvider, L
     }
 
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        let hidden = model(inputs, cache: cache, probe: probe)
+        projectLogits(model(inputs, cache: cache, probe: probe))
+    }
+
+    private func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }
@@ -190,5 +193,22 @@ public final class Raon1NanoModel: Module, LLMModel, KVCacheDimensionProvider, L
         let mapped = configuration.sanitize(weights: weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
+    }
+}
+
+extension Raon1NanoModel {
+    public func prepare(
+        _ input: LMInput,
+        cache: [KVCache],
+        state _: LMOutput.State? = nil,
+        prefill: PrefillParameters = .init()
+    ) throws -> PrepareResult {
+        try Raon1MiniModel.prepareChunked(
+            input,
+            cache: cache,
+            prefill: prefill,
+            forwardHidden: { model($0, cache: $1) },
+            projectLogits: projectLogits
+        )
     }
 }

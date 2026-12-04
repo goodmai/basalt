@@ -287,9 +287,11 @@ extension Raon1Configuration {
             else {
                 return
             }
+            slices.append(decoded)
+        }
+        for idx in 0 ..< count {
             out.removeValue(forKey: wKeys[idx])
             out.removeValue(forKey: sKeys[idx])
-            slices.append(decoded)
         }
         out["\(prefix).\(proj).weight"] = MLX.stacked(slices)
     }
