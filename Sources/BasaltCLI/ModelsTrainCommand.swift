@@ -56,6 +56,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Maximum tokenized sequence length (16...32768)")
     var maxSeqLen: Int = 2048
 
+    @OptionGroup
+    var longLoRA: LongLoRACoDesignOptions
+
     @Option(name: .long, help: "LoRA rank (or PHM factor rank)")
     var rank: Int = 16
 
@@ -131,6 +134,10 @@ struct TrainSubcommand: AsyncParsableCommand {
     func validate() throws {
         if adaLoRATargetRank != nil { throw ValidationError("--adalora-target-rank is not wired to corpus training yet (#617): the run would keep a fixed rank") }
         try optimizerOptions.validate()
+        try longLoRA.validate()
+        if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpo) {
+            throw ValidationError("--longlora-group-size requires --dataset without --dpo-pairs or --grpo")
+        }
         try validateModes()
         try validatePostTrainingOptions()
         try validateDAPOOptions()
@@ -139,6 +146,10 @@ struct TrainSubcommand: AsyncParsableCommand {
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
+        }
+        if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
+            try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig)
+            return
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)
         if grpo || dapo {
