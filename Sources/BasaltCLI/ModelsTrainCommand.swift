@@ -65,6 +65,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var adapter: AdapterTrainingOptions
 
+    @OptionGroup
+    var spectral: SpectralVeRATrainingOptions
+
     @Option(name: .long, help: "Output adapter directory (default ~/.basalt/adapters/<model fingerprint>/<timestamp>)")
     var output: String?
 
@@ -144,6 +147,7 @@ struct TrainSubcommand: AsyncParsableCommand {
         try validateModes()
         try validatePostTrainingOptions()
         try validateDAPOOptions()
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpo || dapo)
     }
 
     private var preferencePath: String? { dpoPairs ?? preference.ktoData }
@@ -154,6 +158,10 @@ struct TrainSubcommand: AsyncParsableCommand {
         }
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
             try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig)
+            return
+        }
+        if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank), let dataset {
+            try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
             return
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)

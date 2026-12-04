@@ -20,6 +20,9 @@ struct OptimizerTrainingOptions: ParsableArguments {
     @Option(name: .customLong("soap-shampoo-beta"), help: "SOAP preconditioner EMA decay in [0, 1) (default 0.95)")
     var soapShampooBeta: Float?
 
+    @Option(name: .customLong("lora-plus-ratio"), help: "LoRA+ asymmetric learning-rate multiplier lambda for B/output vectors (eta_B = lambda * eta_A, in (0, 256])")
+    var loraPlusRatio: Float?
+
     func buildOptions(weightDecay: Float = TrainingOptimizerOptions.defaultWeightDecay) -> TrainingOptimizerOptions {
         var options = TrainingOptimizerOptions(kind: optimizer, weightDecay: weightDecay)
         if let qkClipTau { options.qkClipTau = qkClipTau }
@@ -27,6 +30,7 @@ struct OptimizerTrainingOptions: ParsableArguments {
         if let soapPrecondFreq { options.soapPrecondFreq = soapPrecondFreq }
         if let soapMaxPrecondDim { options.soapMaxPrecondDim = soapMaxPrecondDim }
         if let soapShampooBeta { options.soapShampooBeta = soapShampooBeta }
+        if let loraPlusRatio { options.loraPlusRatio = loraPlusRatio }
         return options
     }
 

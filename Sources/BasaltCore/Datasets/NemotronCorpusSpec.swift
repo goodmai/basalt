@@ -203,6 +203,8 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
     public var quantizedBaseBits: Int?
     public var adaLoRATargetRank: Int?
     public var stabilityTelemetryEvery: Int?
+    public var adapterInit: AdapterInitMethod?
+    public var veraConfig: VeRAConfig?
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {

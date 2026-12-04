@@ -9,6 +9,7 @@ public final class TrainingOptimizer: Optimizer {
         case adamw(AdamW)
         case muon(composite: MultiOptimizer, matrix: MatchedRMSMuonOptimizer, fallback: AdamW)
         case soap(composite: MultiOptimizer, matrix: SOAPOptimizer, fallback: AdamW)
+        case loraPlus(composite: MultiOptimizer, fast: TrainingOptimizer, slow: TrainingOptimizer, ratio: Float)
     }
 
     public let kind: TrainingOptimizerKind
@@ -17,6 +18,15 @@ public final class TrainingOptimizer: Optimizer {
     private let backing: Backing
 
     public var usesQKClip: Bool { kind == .muonclip }
+
+    public var effectiveLearningRates: (slow: Float, fast: Float) {
+        switch backing {
+        case .loraPlus(_, _, _, let ratio):
+            (learningRate, LoRAPlusMath.fastLearningRate(baseLR: learningRate, ratio: ratio))
+        case .adamw, .muon, .soap:
+            (learningRate, learningRate)
+        }
+    }
 
     public var learningRate: Float {
         didSet {
@@ -29,6 +39,9 @@ public final class TrainingOptimizer: Optimizer {
             case .soap(_, let matrix, let fallback):
                 matrix.learningRate = learningRate
                 fallback.learningRate = learningRate
+            case .loraPlus(_, let fast, let slow, let ratio):
+                fast.learningRate = LoRAPlusMath.fastLearningRate(baseLR: learningRate, ratio: ratio)
+                slow.learningRate = learningRate
             }
         }
     }
@@ -52,7 +65,7 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.update(model: model, gradients: gradients)
-        case .muon(let composite, _, _), .soap(let composite, _, _):
+        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
             composite.update(model: model, gradients: gradients)
         }
     }
@@ -61,7 +74,7 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.innerState()
-        case .muon(let composite, _, _), .soap(let composite, _, _):
+        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
             composite.innerState()
         }
     }
@@ -70,7 +83,7 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.state()
-        case .muon(let composite, _, _), .soap(let composite, _, _):
+        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
             composite.state()
         }
     }
@@ -79,7 +92,7 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.update(parameters: parameters)
-        case .muon(let composite, _, _), .soap(let composite, _, _):
+        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
             composite.update(parameters: parameters)
         }
     }
@@ -115,6 +128,34 @@ public enum TrainingOptimizerFactory {
         options: TrainingOptimizerOptions,
         learningRate: Float,
         muonLRMultiplier: Float = defaultMuonLRMultiplier
+    ) -> sending TrainingOptimizer {
+        let ratio = options.loraPlusRatio
+        if ratio != LoRAPlusMath.defaultRatio, ratio.isFinite, ratio > 0 {
+            let slow = makeSingle(options: options, learningRate: learningRate, muonLRMultiplier: muonLRMultiplier)
+            let fast = makeSingle(
+                options: options,
+                learningRate: LoRAPlusMath.fastLearningRate(baseLR: learningRate, ratio: ratio),
+                muonLRMultiplier: muonLRMultiplier
+            )
+            let composite = MultiOptimizer(
+                optimizers: [fast, slow],
+                filters: [{ key, _ in LoRAPlusMath.isFastGroupParameter(key: key) }]
+            )
+            return TrainingOptimizer(
+                kind: options.kind,
+                options: options,
+                learningRate: learningRate,
+                muonLRMultiplier: muonLRMultiplier,
+                backing: .loraPlus(composite: composite, fast: fast, slow: slow, ratio: ratio)
+            )
+        }
+        return makeSingle(options: options, learningRate: learningRate, muonLRMultiplier: muonLRMultiplier)
+    }
+
+    private static func makeSingle(
+        options: TrainingOptimizerOptions,
+        learningRate: Float,
+        muonLRMultiplier: Float
     ) -> sending TrainingOptimizer {
         switch options.kind {
         case .adamw:

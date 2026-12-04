@@ -24,6 +24,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
     public static let defaultSOAPBeta1: Float = 0.95
     public static let defaultSOAPBeta2: Float = 0.95
     public static let defaultSOAPEps: Float = 1e-8
+    public static let defaultLoRAPlusRatio: Float = 1.0
 
     public static let precondFreqRange = 1 ... 10_000
     public static let maxPrecondDimRange = 1 ... 4_096
@@ -38,6 +39,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
     public var soapBeta1: Float
     public var soapBeta2: Float
     public var soapEps: Float
+    public var loraPlusRatio: Float
 
     public init(
         kind: TrainingOptimizerKind = .adamw,
@@ -53,6 +55,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
         self.soapBeta1 = Self.defaultSOAPBeta1
         self.soapBeta2 = Self.defaultSOAPBeta2
         self.soapEps = Self.defaultSOAPEps
+        self.loraPlusRatio = Self.defaultLoRAPlusRatio
     }
 
     public init(from decoder: any Decoder) throws {
@@ -67,6 +70,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
         self.soapBeta1 = try c.decodeIfPresent(Float.self, forKey: .soapBeta1) ?? Self.defaultSOAPBeta1
         self.soapBeta2 = try c.decodeIfPresent(Float.self, forKey: .soapBeta2) ?? Self.defaultSOAPBeta2
         self.soapEps = try c.decodeIfPresent(Float.self, forKey: .soapEps) ?? Self.defaultSOAPEps
+        self.loraPlusRatio = try c.decodeIfPresent(Float.self, forKey: .loraPlusRatio) ?? Self.defaultLoRAPlusRatio
     }
 
     public func validate(prefix: String = "optimizer") throws(BasaltError) {
@@ -79,6 +83,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
         try requireDecay(soapBeta1, name: "soapBeta1", prefix: prefix)
         try requireDecay(soapBeta2, name: "soapBeta2", prefix: prefix)
         try requirePositive(soapEps, name: "soapEps", prefix: prefix)
+        try LoRAPlusMath.validate(ratio: loraPlusRatio, prefix: prefix)
     }
 
     public func validateAdapterCompatible(prefix: String = "optimizer") throws(BasaltError) {
