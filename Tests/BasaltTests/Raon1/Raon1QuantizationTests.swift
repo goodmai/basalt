@@ -376,7 +376,9 @@ extension Raon1QuantizationTests {
         #expect(cfg.continuousWindowStride == 2)
         #expect(cfg.withMaxContinuousSwitchExperts(64).maxContinuousSwitchExperts == 64)
     }
+}
 
+extension Raon1QuantizationTests {
     private func sparseLayerMiniConfigJSON() -> String {
         """
         {
