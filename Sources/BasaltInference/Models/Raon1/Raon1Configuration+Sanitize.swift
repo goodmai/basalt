@@ -23,6 +23,7 @@ extension Raon1Configuration {
                 remapSwitchMLP(&out, prefix: "\(prefix).moe")
                 stackMoEExperts(&out, prefix: "\(prefix).moe.experts", denseDType: denseDType)
                 splitMergedGateUp(&out, prefix: "\(prefix).moe.experts")
+                normalizeMoEGlobalScale(&out, prefix: "\(prefix).moe.experts")
             }
         }
         dequantizeRemainingMXFP8(&out, dtype: denseDType)
@@ -315,8 +316,20 @@ extension Raon1Configuration {
             out["\(prefix).gate_proj.\(part)"] = contiguous(merged[0..., partHalf..., 0...])
         }
         if let mergedGS = out.removeValue(forKey: "\(prefix).gate_up.global_scale") {
-            out["\(prefix).up_proj.global_scale"] = mergedGS
-            out["\(prefix).gate_proj.global_scale"] = mergedGS
+            let expertGS = mergedGS.size == 1 ? MLX.broadcast(mergedGS.reshaped([1]), to: [mergedW.dim(0)]) : mergedGS
+            out["\(prefix).up_proj.global_scale"] = expertGS
+            out["\(prefix).gate_proj.global_scale"] = expertGS
+        }
+    }
+
+    private func normalizeMoEGlobalScale(_ out: inout [String: MLXArray], prefix: String) {
+        for proj in ["up_proj", "gate_proj", "down_proj"] {
+            guard let weight = out["\(prefix).\(proj).weight"],
+                  weight.ndim == 3,
+                  let scale = out["\(prefix).\(proj).global_scale"],
+                  scale.size == 1
+            else { continue }
+            out["\(prefix).\(proj).global_scale"] = MLX.broadcast(scale.reshaped([1]), to: [weight.dim(0)])
         }
     }
 }

@@ -154,7 +154,7 @@ extension ModelDeepCheck {
                 updates.append((path, quantized))
             }
         }
-        model.update(modules: ModuleChildren.unflattened(updates))
+        FlintModel.applyLeafModuleUpdates(updates, in: model)
     }
 
     static func dtype(_ safetensors: String) -> DType {

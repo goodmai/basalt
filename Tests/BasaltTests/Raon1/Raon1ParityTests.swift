@@ -119,6 +119,13 @@ struct Raon1ParityTests {
         custom.reasoningEffortSteering?.alpha["none"] = 0.25
         #expect(custom.resolveEffortAlpha(reasoningEffort: "none") == 0.25)
 
+        let legacySteeringJSON = TinyModel.Family.raon1Mini.config.replacingOccurrences(
+            of: #""alpha": {"none": 0, "low": 0.3, "medium": 0.1, "high": 0.05, "xhigh": 0.02, "max": 0}"#,
+            with: #""alpha": {"low": 0.1, "medium": 0.05, "high": 0.0}"#
+        )
+        let legacyDecoded = try Raon1ParitySupport.decode(legacySteeringJSON)
+        #expect(legacyDecoded.reasoningEffortSteering?.defaultEffort == "max" && legacyDecoded.resolveEffortAlpha() == 0.0)
+
         let invalid = TinyModel.Family.raon1Nano.config.replacingOccurrences(
             of: "\"rda_layers\": [1], \"mla_layers\": [2]",
             with: "\"rda_layers\": [0], \"mla_layers\": [1]"
@@ -519,13 +526,17 @@ extension Raon1ParityTests {
         #expect(mappedMini["model.layers.2.moe.reasoning_effort_steering"]?.dtype == .float32)
         #expect(mappedMini["model.layers.1.moe.experts.down_proj.weight"]?.shape == [4, 64, 32])
         #expect(mappedMini["model.layers.1.moe.experts.gate_up.weight"] == nil)
-        #expect(mappedMini["model.layers.1.moe.experts.up_proj.global_scale"]?.item(Float.self) == 2.0)
-        #expect(mappedMini["model.layers.1.moe.experts.gate_proj.global_scale"]?.item(Float.self) == 5.0)
+        #expect(mappedMini["model.layers.1.moe.experts.up_proj.global_scale"]?.shape == [4])
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.1.moe.experts.up_proj.global_scale"]), MLXArray.full([4], values: MLXArray(Float(2.0)))) == 0)
+        #expect(mappedMini["model.layers.1.moe.experts.gate_proj.global_scale"]?.shape == [4])
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.1.moe.experts.gate_proj.global_scale"]), MLXArray.full([4], values: MLXArray(Float(5.0)))) == 0)
         #expect(mappedMini["model.layers.2.moe.experts.gate_up.weight"] == nil)
         #expect(mappedMini["model.layers.2.moe.experts.up_proj.scales"]?.dim(1) == 32)
         #expect(mappedMini["model.layers.2.moe.experts.gate_proj.scales"]?.dim(1) == 32)
-        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.2.moe.experts.up_proj.global_scale"]), MLXArray(Float(3.5))) == 0)
-        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.2.moe.experts.gate_proj.global_scale"]), MLXArray(Float(3.5))) == 0)
+        #expect(mappedMini["model.layers.2.moe.experts.up_proj.global_scale"]?.shape == [4])
+        #expect(mappedMini["model.layers.2.moe.experts.gate_proj.global_scale"]?.shape == [4])
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.2.moe.experts.up_proj.global_scale"]), MLXArray.full([4], values: MLXArray(Float(3.5)))) == 0)
+        #expect(Raon1ParitySupport.maxAbsDiff(try #require(mappedMini["model.layers.2.moe.experts.gate_proj.global_scale"]), MLXArray.full([4], values: MLXArray(Float(3.5)))) == 0)
     }
 
     @Test("Raon1MiniModel prepare chunks long prompts synchronously and projects only last-row logits when requested")

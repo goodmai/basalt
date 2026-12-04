@@ -255,7 +255,8 @@ extension WeightConverter {
         guard path.last == "weight" || bareExpert else { return false }
         let parents = bareExpert ? path[...] : path.dropLast()
         return !parents.contains { part in
-            part == "gate" || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
+            part == "gate" || part == "per_layer_inputs"
+                || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
         }
     }
 

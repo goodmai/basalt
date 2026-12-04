@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import MLX
+import MLXLLM
 import MLXLMCommon
 import MLXNN
 @testable import BasaltCore
@@ -428,20 +429,83 @@ extension Raon1QuantizationTests {
         try injectPackedMoEAndHeadWeights(into: &weights)
 
         let sanitized = model.sanitize(weights: weights)
-        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .noUnusedKeys)
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
         let leaves = Dictionary(uniqueKeysWithValues: model.leafModules().flattened())
         #expect(leaves["model.layers.0.mlp.gate_proj"] is Raon1GlobalScaledLinear)
         let upProj = try #require(leaves["model.layers.1.moe.experts.up_proj"] as? QuantizedSwitchLinear)
         let gateProj = try #require(leaves["model.layers.1.moe.experts.gate_proj"] as? QuantizedSwitchLinear)
         let downProj = try #require(leaves["model.layers.1.moe.experts.down_proj"] as? QuantizedSwitchLinear)
         let lmHead = try #require(leaves["lm_head"] as? QuantizedLinear)
-        #expect(upProj.mode == .nvfp4 && upProj.globalScale != nil)
-        #expect(gateProj.mode == .nvfp4 && gateProj.globalScale != nil)
-        #expect(downProj.mode == .nvfp4 && downProj.globalScale != nil)
+        #expect(upProj.mode == .nvfp4 && upProj.globalScale?.shape == [2])
+        #expect(gateProj.mode == .nvfp4 && gateProj.globalScale?.shape == [2])
+        #expect(downProj.mode == .nvfp4 && downProj.globalScale?.shape == [2])
         #expect(lmHead.mode == .mxfp8)
+
+        let mergedModel = try Raon1MiniModel(configurationData: Data(sparseLayerMiniConfigJSON().utf8))
+        var mergedWeights = Dictionary(uniqueKeysWithValues: mergedModel.parameters().flattened())
+        try injectPackedMoEAndHeadWeights(into: &mergedWeights)
+        let upWRaw = mergedWeights.removeValue(forKey: "model.layers.1.moe.switch_mlp.up_proj.weight")
+        let upSRaw = mergedWeights.removeValue(forKey: "model.layers.1.moe.switch_mlp.up_proj.scales")
+        let gateWRaw = mergedWeights.removeValue(forKey: "model.layers.1.moe.switch_mlp.gate_proj.weight")
+        let gateSRaw = mergedWeights.removeValue(forKey: "model.layers.1.moe.switch_mlp.gate_proj.scales")
+        let upW = try #require(upWRaw)
+        let upS = try #require(upSRaw)
+        let gateW = try #require(gateWRaw)
+        let gateS = try #require(gateSRaw)
+        mergedWeights.removeValue(forKey: "model.layers.1.moe.switch_mlp.up_proj.global_scale")
+        mergedWeights.removeValue(forKey: "model.layers.1.moe.switch_mlp.gate_proj.global_scale")
+        mergedWeights["model.layers.1.moe.switch_mlp.gate_up.weight"] = concatenated([upW, gateW], axis: 1)
+        mergedWeights["model.layers.1.moe.switch_mlp.gate_up.scales"] = concatenated([upS, gateS], axis: 1)
+        mergedWeights["model.layers.1.moe.switch_mlp.gate_up.global_scale"] = MLXArray(Float(0.6))
+        mergedWeights["model.layers.1.moe.switch_mlp.down_proj.global_scale"] = MLXArray(Float(0.6))
+        let mergedSanitized = mergedModel.sanitize(weights: mergedWeights)
+        try mergedModel.update(parameters: ModuleParameters.unflattened(mergedSanitized), verify: .all)
+        let mergedLogits = mergedModel(MLXArray([Int32(1), 2, 3])[.newAxis], cache: nil)
+        eval(mergedLogits)
+        #expect(mergedLogits.shape == [1, 3, 64] && mergedLogits.asArray(Float.self).allSatisfy(\.isFinite))
 
         let logits = model(MLXArray([Int32(1), 2, 3])[.newAxis], cache: nil)
         eval(logits)
         #expect(logits.shape == [1, 3, 64] && logits.asArray(Float.self).allSatisfy(\.isFinite))
+    }
+
+    @Test("NVFP4 conversion excludes PLE embedding table, reloads Raon1Nano with verify .all, and adapter paths reject Raon1GlobalScaledLinear")
+    func nvfp4PLENanoRoundTripAndAdapterGuards() async throws {
+        #expect(!WeightConverter.isLinearPath("model.per_layer_inputs.table.weight"))
+        #expect(WeightConverter.isLinearPath("model.layers.0.per_layer_input_gate.projection.weight"))
+
+        let root = try Raon1QuantFixtures.tempDir("nano-nvfp4")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let src = root.appending(component: "src")
+        let dst = root.appending(component: "nvfp4")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        let nano = try TinyModel.make(.raon1Nano)
+        let flat = Dictionary(uniqueKeysWithValues: nano.parameters().flattened())
+        try MLX.save(arrays: flat, url: src.appending(component: "model.safetensors"))
+        try Data(TinyModel.Family.raon1Nano.config.utf8).write(to: src.appending(component: "config.json"))
+
+        let req = ModelConversionRequest(source: src.path, outputId: "local/raon1-nano-nvfp4", target: .nvfp4, stream: false)
+        _ = try await UniversalModelConverter.convertToDirectory(request: req, sourceURL: src, outputURL: dst) { _ in }
+        let converted = try ModelOptImporter.loadShards(in: dst)
+        #expect(converted["model.per_layer_inputs.table.global_scale"] == nil)
+        let cfgData = try Data(contentsOf: dst.appending(component: "config.json"))
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: cfgData)
+        await MLXInferenceEngine.registerAliases()
+        let reloaded = try await LLMTypeRegistry.shared.createModel(configuration: cfgData, modelType: base.modelType)
+        let sanitized = reloaded.sanitize(weights: converted)
+        if let q = base.perLayerQuantization {
+            ModelDeepCheck.quantizeLikeLoader(reloaded, weights: sanitized, quantization: q)
+        }
+        try reloaded.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+        let out = reloaded(MLXArray([Int32(1), 2, 3])[.newAxis], cache: nil)
+        eval(out)
+        #expect(out.shape == [1, 3, 256] && out.asArray(Float.self).allSatisfy(\.isFinite))
+
+        let dense = MLXArray.ones([16, 16], dtype: .float32) * 0.25
+        let (wq, scales, gs) = WeightConverter.quantizedNVFP4(dense)
+        let rgs = Raon1GlobalScaledLinear(weight: wq, scales: scales, globalScale: gs, bias: nil)
+        #expect(!MLXInferenceEngine.restorable(rgs))
+        #expect(throws: BasaltError.self) { _ = try PHMLinear.from(linear: rgs, hypercomplexDim: 4) }
+        #expect(throws: BasaltError.self) { _ = try OFTLinear.from(linear: rgs, blockSize: 4) }
     }
 }

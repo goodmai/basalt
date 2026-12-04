@@ -71,7 +71,7 @@ public struct Raon1SteeringConfiguration: Codable, Sendable, Equatable {
                 mapped[key == "high" ? "max" : key] = value
             }
             alpha = mapped
-            defaultEffort = rawDefault ?? "max"
+            defaultEffort = (rawDefault == "high" ? "max" : rawDefault) ?? "max"
         } else {
             alpha = rawAlpha
             defaultEffort = rawDefault ?? "high"
