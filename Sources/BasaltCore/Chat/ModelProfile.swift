@@ -343,7 +343,7 @@ public enum ModelProfileRegistry {
     public static func profile(forModelType modelType: String?, chatTemplate: String? = nil) -> any ModelProfile {
         guard let t = modelType?.lowercased() else { return GenericProfile() }
         if let exact = exactProfiles[t] { return exact }
-        if t.hasPrefix("qwen3") { return qwenProfile(t, chatTemplate: chatTemplate) }
+        if t.hasPrefix("qwen3") || t.hasPrefix("qwen4") { return qwenProfile(t, chatTemplate: chatTemplate) }
         if let match = prefixProfiles.first(where: { t.hasPrefix($0.0) }) { return match.1 }
         if ["nemotron_h", "nemotron_lightning", "nemotron-lightning"].contains(t) {
             return NemotronProfile(switchesThinkingInConversation: chatTemplate?.contains("/no_think") == true)

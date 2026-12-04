@@ -128,6 +128,7 @@ extension MLXInferenceEngine {
         await registerGatedDeltaNet2Aliases()
         await registerAliceAIAliases()
         await registerRaonAliases()
+        await registerQwen4Aliases()
     }
 
     private static func registerRaonAliases() async {

@@ -197,6 +197,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], bailingHybrid),
             ([Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon),
+            (Qwen4Model.supportedModelTypes, raon),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),
