@@ -3,11 +3,13 @@ import Foundation
 public struct IntrospectRequest: Sendable, Codable, Equatable {
     public static let steps = 1...32
     public static let budgets = 200...20_000
+    public static let contextBudgets = 256...128_000
 
     public var goal: String
     public var maxSteps = 8
     public var allowInterventions = false
     public var resultBudget = 2_000
+    public var maxContextTokens = 20_480
 
     public init(goal: String, maxSteps: Int = 8, allowInterventions: Bool = false) {
         self.goal = goal
@@ -70,6 +72,8 @@ public struct IntrospectReport: Sendable, Codable, Equatable {
     public var goal: String
     public var steps: [IntrospectStep] = []
     public var hypotheses: [Hypothesis] = []
+    public var workingNotes: String = ""
+    public var compactionCount: Int = 0
     public var answer: String?
     public var stop = Stop.maxSteps
     public var undone: [OverlayID] = []
@@ -78,6 +82,24 @@ public struct IntrospectReport: Sendable, Codable, Equatable {
 
     public init(goal: String) {
         self.goal = goal
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.goal = try container.decode(String.self, forKey: .goal)
+        self.steps = try container.decodeIfPresent([IntrospectStep].self, forKey: .steps) ?? []
+        self.hypotheses = try container.decodeIfPresent([Hypothesis].self, forKey: .hypotheses) ?? []
+        self.workingNotes = try container.decodeIfPresent(String.self, forKey: .workingNotes) ?? ""
+        self.compactionCount = try container.decodeIfPresent(Int.self, forKey: .compactionCount) ?? 0
+        self.answer = try container.decodeIfPresent(String.self, forKey: .answer)
+        self.stop = try container.decodeIfPresent(Stop.self, forKey: .stop) ?? .maxSteps
+        self.undone = try container.decodeIfPresent([OverlayID].self, forKey: .undone) ?? []
+        self.failure = try container.decodeIfPresent(String.self, forKey: .failure)
+        self.cleanupFailure = try container.decodeIfPresent(String.self, forKey: .cleanupFailure)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case goal, steps, hypotheses, workingNotes, compactionCount, answer, stop, undone, failure, cleanupFailure
     }
 
     public static func reduceHypotheses(_ reports: [IntrospectReport]) -> [Hypothesis] {
@@ -97,6 +119,7 @@ public struct Introspector: Sendable {
         Test: <the tool call and what result would confirm or refute it>
         Outcome: <confirmed, refuted or open, with the numbers that decide it>
         Restate a hypothesis with its outcome once a result decides it. Never repeat a call you already made. \
+        Write concise takeaways after Notes: <summary> so working memory persists if history compacts. \
         When you can answer the goal, reply without a tool call: list every hypothesis with its outcome, then the answer.
         """
 
@@ -130,8 +153,18 @@ public struct Introspector: Sendable {
         var report = IntrospectReport(goal: request.goal)
         var messages = [ChatMessageInput(role: .system, text: Self.instructions), ChatMessageInput(role: .user, text: request.goal)]
         var made: Set<String> = []
-        for _ in 0 ..< request.maxSteps {
+        for stepIndex in 0 ..< request.maxSteps {
             guard !Task.isCancelled else { throw .cancelled }
+            let compacted = Self.compactMessagesIfNeeded(
+                messages: messages,
+                report: report,
+                request: request,
+                stepIndex: stepIndex
+            )
+            if compacted.didCompact {
+                messages = compacted.messages
+                report.compactionCount += 1
+            }
             let response: GenerationResponse
             do throws(BasaltError) {
                 response = try await orchestrator.generate(request: generation(request.goal, messages))
@@ -141,6 +174,7 @@ public struct Introspector: Sendable {
                 return report
             }
             Hypothesis.merge(Hypothesis.parse(response.generatedText), into: &report.hypotheses)
+            Self.updateWorkingNotes(from: response.generatedText, into: &report.workingNotes)
             guard let call = response.toolCalls?.first else {
                 let step = IntrospectStep(text: response.generatedText)
                 report.steps.append(step)
@@ -151,7 +185,7 @@ public struct Introspector: Sendable {
             }
             var step = IntrospectStep(text: response.generatedText, tool: call.name, arguments: call.arguments)
             let repeated = !made.insert(Self.key(call)).inserted
-            if !repeated { step.result = Self.truncated(try await execute(call, protected: protected), to: request.resultBudget) }
+            if !repeated { step.result = Self.compactToolResult(try await execute(call, protected: protected), to: request.resultBudget) }
             report.steps.append(step)
             await record(report.steps.count, step)
             if repeated {
@@ -241,8 +275,7 @@ public struct Introspector: Sendable {
     }
 
     static func truncated(_ text: String, to budget: Int) -> String {
-        guard text.count > budget else { return text }
-        return "\(text.prefix(budget))… [truncated \(text.count - budget) characters]"
+        compactToolResult(text, to: budget)
     }
 }
 

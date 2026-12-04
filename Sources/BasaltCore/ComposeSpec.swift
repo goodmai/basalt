@@ -105,6 +105,7 @@ public struct ComposeSpec: Sendable, Equatable {
     public var pipelines: [String: PipelineSpec] = [:]
     public var experimental = Experimental()
     public var mcp = MCP()
+    public var reasoningMonitor = ReasoningMonitorPolicy()
     public var adapters: [String: ComposeAdapterSpec] = [:]
     public var benchmarks: ComposeBenchmarksSpec?
     public var voice: VoiceDuplexSpec?

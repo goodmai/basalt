@@ -1,4 +1,4 @@
-public struct EnvSpec: Sendable, Equatable {
+public struct EnvSpec: Sendable, Equatable, Codable {
     public let actionCount: Int
     public let observationLength: Int
     public let vocabSize: Int

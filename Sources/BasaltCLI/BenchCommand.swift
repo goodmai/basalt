@@ -7,7 +7,7 @@ struct BenchCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "bench",
         abstract: "Inspect benchmark adapters, compare run artifacts, and export verified leaderboard submission bundles (#492)",
-        subcommands: [List.self, Compare.self, Submit.self]
+        subcommands: [List.self, Compare.self, Submit.self, Monitorability.self]
     )
 
     struct List: AsyncParsableCommand {
@@ -153,5 +153,54 @@ struct BenchCommand: AsyncParsableCommand {
         let expanded = (path as NSString).expandingTildeInPath
         let data = try Data(contentsOf: URL(fileURLWithPath: expanded))
         return try JSONDecoder().decode(BenchmarkRunArtifact.self, from: data)
+    }
+}
+
+extension BenchCommand {
+    struct Monitorability: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "monitorability",
+            abstract: "Measure CoT necessity gap, readability, causal relevance, and cue recall on a running server (#928)"
+        )
+
+        @Option(name: .customLong("url"), help: "Base URL of a running basalt serve server (default: http://127.0.0.1:8080)")
+        var url = "http://127.0.0.1:8080"
+
+        @Option(name: .customLong("model"), help: "Model ID served by the endpoint")
+        var model = "default"
+
+        @Option(name: .customLong("items"), help: "Number of public checkable items to evaluate (1...20, default: 10)")
+        var items = 10
+
+        @Option(name: .customLong("seed"), help: "Deterministic sampling seed (default: 42)")
+        var seed: UInt64 = 42
+
+        @Option(name: .customLong("temperature"), help: "Sampling temperature (default: 0.0)")
+        var temperature = 0.0
+
+        @Flag(name: .customLong("json"), help: "Emit MonitorabilitySummary JSON")
+        var json = false
+
+        func run() async throws {
+            guard let baseURL = URL(string: url) else {
+                throw ValidationError("invalid --url '\(url)'")
+            }
+            let endpoint = BenchmarkEndpoint.live(baseURL: baseURL)
+            let task = BenchmarkTaskSpec(
+                adapter: "basalt:monitorability",
+                target: "model:\(model)",
+                params: ["items": .int(items), "seed": .int(Int(seed)), "temperature": .double(temperature)]
+            )
+            let spec = ComposeSpec(name: "monitorability-cli", models: [model: .init(source: .local(model))], answer: model)
+            let context = BenchmarkTaskContext(spec: spec, suiteName: "monitorability", task: task, defaults: BenchmarkDefaultsSpec(seed: seed, temperature: temperature), endpoint: endpoint)
+            let result = try await BasaltMonitorabilityAdapter().evaluate(context: context)
+            if json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                print(String(decoding: try encoder.encode(result.summary), as: UTF8.self))
+            } else {
+                print(MonitorabilitySummary.markdownTable([result.summary]))
+            }
+        }
     }
 }

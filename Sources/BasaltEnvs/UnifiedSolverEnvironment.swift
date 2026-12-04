@@ -10,6 +10,8 @@ public enum UnifiedSolverToken {
     public static let envRubik: UInt8 = 112
     public static let envDraughts100: UInt8 = 113
     public static let envChess: UInt8 = 114
+    public static let envExternalPgx: UInt8 = 115
+    public static let envExternalLudax: UInt8 = 116
 
     public static let varRubikBase: UInt8 = 120
     public static let varDraughts100: UInt8 = 124

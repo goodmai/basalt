@@ -66,13 +66,18 @@ extension ServeCommand {
         let resources = await SystemProfiler().detectResources()
         let budget = resources.gpuMemory
         let host = ExpertArenaHost(resources: resources)
+        let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
+            directory: chatDirectory,
+            kvPrecision: kvCache.bits?.budgetPrecision,
+            kvZones: kvCache.zones
+        )
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
-            directory: chatDirectory, workingSetBudget: ByteCount(budget),
+            directory: chatDirectory, workingSetBudget: ByteCount(budget), kvBytes: kvBytes,
             explicit: expertStreaming.setting, disabled: expertStreaming.disabled)
         let resident: ByteCount = if let resolvedStreaming {
             if let stacked = ModelFitAnalyzer.stackedExperts(in: chatDirectory),
                let footprint = ExpertStreamingFootprint(
-                   residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: .zero, host: host, streaming: resolvedStreaming) {
+                   residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: kvBytes, host: host, streaming: resolvedStreaming) {
                 footprint.residentWeights + footprint.expertCache
             } else {
                 resolvedStreaming.residentBytes(weights: weights, modelId: targetModel)

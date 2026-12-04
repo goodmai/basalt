@@ -132,23 +132,29 @@ package struct ModelDeepCheck: Codable, Sendable {
             return problems
         }
     }
+}
 
+extension ModelDeepCheck {
     static func quantizeLikeLoader(_ model: LanguageModel, weights: [String: MLXArray], quantization: BaseConfiguration.PerLayerQuantization) {
         var updates: [(String, Module)] = []
         for (path, module) in model.leafModules().flattened() where !(module is Quantized) {
             guard weights["\(path).scales"] != nil, let (groupSize, bits, mode) = quantization.quantization(layer: path)?.asTuple else { continue }
             let globalScale = weights["\(path).global_scale"]
             let global = globalScale != nil
+            if global && mode != .nvfp4 { continue }
             if let switchLayer = module as? SwitchLinear {
                 let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
                 updates.append((path, QuantizedSwitchLinear(switchLayer, groupSize: groupSize, bits: bits, mode: mode, globalScale: placeholder)))
             } else if let linear = module as? Linear, global {
                 updates.append((path, QuantizedLinear(weight: linear.weight, bias: linear.bias, groupSize: groupSize, bits: bits, mode: mode, globalScale: MLXArray(Float(1)))))
+            } else if let multi = module as? Raon1MultiLinear {
+                let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
+                updates.append((path, Raon1QuantizedMultiLinear(weight: multi.weight, groupSize: groupSize, bits: bits, mode: mode, globalScale: placeholder)))
             } else if let quantized = quantizeSingle(layer: module, groupSize: groupSize, bits: bits, mode: mode) {
                 updates.append((path, quantized))
             }
         }
-        model.update(modules: ModuleChildren.unflattened(updates))
+        FlintModel.applyLeafModuleUpdates(updates, in: model)
     }
 
     static func dtype(_ safetensors: String) -> DType {

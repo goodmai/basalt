@@ -2,6 +2,7 @@ name: No Comments
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -9,6 +10,7 @@ permissions:
 jobs:
   no-comments:
     name: No new code comments
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     container: swift:6.1-noble
     timeout-minutes: 10

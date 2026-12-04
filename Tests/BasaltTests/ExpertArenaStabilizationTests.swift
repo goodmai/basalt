@@ -86,4 +86,91 @@ struct ExpertArenaStabilizationTests {
         #expect(loaderCache == footprint.expertCache)
         #expect(loaderCache + gib(2.34) + kvBytes <= gib(14.0))
     }
+
+    @Test("Derived scratch scales proportionally for small models, matches 0.75 GiB at 24 GiB streaming, and doubles for 96 GiB+ 4096-token chunks")
+    func derivedScratchAndSSDResidentClamping() {
+        let host24 = ExpertArenaHost(totalRAMBytes: gib(24), availableMemoryBytes: gib(18), metalWorkingSetBytes: gib(18))
+        let host96 = ExpertArenaHost(totalRAMBytes: gib(96), availableMemoryBytes: gib(80), metalWorkingSetBytes: gib(72))
+
+        let tinyScratch = ExpertStreaming.derivedScratchBytes(denseWeights: ByteCount(32 << 20), expertBytes: ByteCount(64 << 20), host: host24)
+        #expect(tinyScratch == ByteCount(24 << 20) && tinyScratch < ExpertStreaming.defaultStreamingScratchBytes)
+
+        let hyScratch = ExpertStreaming.derivedScratchBytes(denseWeights: gib(2.34), expertBytes: gib(14.9), host: host24)
+        #expect(hyScratch == ExpertStreaming.defaultStreamingScratchBytes)
+
+        let largeChunkScratch = ExpertStreaming.derivedScratchBytes(denseWeights: gib(6.0), expertBytes: gib(40.0), host: host96)
+        #expect(largeChunkScratch == ByteCount(Int64(Double(ExpertArenaPlanner.gib) * 1.5)))
+
+        let ssdTight = ExpertStreamingLoader.CapacityInputs(
+            denseWeights: gib(12.25),
+            expertBytes: gib(40.0),
+            kvBytes: .zero,
+            ssdResident: gib(1.0),
+            maxLayerExpertBytes: ByteCount(64 << 20)
+        )
+        let resolvedSSD = ExpertStreamingLoader.resolveCapacity(inputs: ssdTight, streaming: ExpertStreaming(), host: host24)
+        let maxPossibleHeadroom = gib(14.0) - gib(12.25) - ExpertStreaming.defaultStreamingScratchBytes
+        #expect(resolvedSSD > .zero && resolvedSSD <= maxPossibleHeadroom)
+    }
+
+    @Test("Post-load reconciliation recovers reclaimed file-cache headroom and shrinks when dense allocations expand")
+    func postLoadReconciliationAdaptsToActualFootprint() {
+        let inputs = ExpertStreamingLoader.CapacityInputs(
+            denseWeights: gib(2.34),
+            expertBytes: gib(14.9),
+            kvBytes: gib(0.4),
+            ssdResident: .zero,
+            maxLayerExpertBytes: ByteCount(128 << 20)
+        )
+        let reclaimedHost = ExpertArenaHost(totalRAMBytes: gib(24), availableMemoryBytes: gib(15.66), metalWorkingSetBytes: gib(18))
+        let reconciledNormal = ExpertStreamingLoader.reconcilePostLoadCapacity(
+            inputs: inputs,
+            streaming: ExpertStreaming(),
+            postLoadHost: reclaimedHost,
+            activeDeltaBytes: gib(2.34).rawValue
+        )
+        #expect(reconciledNormal == gib(10.5))
+
+        let inflatedHost = ExpertArenaHost(totalRAMBytes: gib(24), availableMemoryBytes: gib(13.5), metalWorkingSetBytes: gib(18))
+        let reconciledInflated = ExpertStreamingLoader.reconcilePostLoadCapacity(
+            inputs: inputs,
+            streaming: ExpertStreaming(),
+            postLoadHost: inflatedHost,
+            activeDeltaBytes: gib(4.5).rawValue
+        )
+        #expect(reconciledInflated < reconciledNormal)
+
+        let explicitOverride = ExpertStreamingLoader.reconcilePostLoadCapacity(
+            inputs: inputs,
+            streaming: ExpertStreaming(cacheBytes: gib(6.0)),
+            postLoadHost: inflatedHost,
+            activeDeltaBytes: gib(4.5).rawValue
+        )
+        #expect(explicitOverride == gib(6.0))
+    }
+
+    @Test("Speculative prefetch slots are preserved ahead of cold decayed demand slots on 512-expert flat routing (#925)")
+    func speculativeSlotsOutliveDecayedColdDemandSlots() throws {
+        var table = ExpertSlotTable(slots: 4)
+        let coldOpt = table.place([1, 2])
+        let coldPlace = try #require(coldOpt)
+        #expect(coldPlace.misses == 2)
+        for step in 0 ..< 20 {
+            let hotId = 100 + (step % 2)
+            _ = table.place([hotId])
+        }
+        let specOpt = table.place([401], prefetch: true, speculative: true)
+        let specPlace = try #require(specOpt)
+        #expect(specPlace.loads.count == 1 && table.slot(of: 401) != nil)
+
+        let missOpt = table.place([450])
+        let nextMiss = try #require(missOpt)
+        #expect(nextMiss.evictions == 1)
+        #expect(table.slot(of: 401) != nil)
+        #expect(table.slot(of: 100) != nil && table.slot(of: 101) != nil)
+
+        let hitOpt = table.place([401])
+        let specHit = try #require(hitOpt)
+        #expect(specHit.misses == 0 && specHit.prefetchHits == 1)
+    }
 }
