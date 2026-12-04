@@ -2,6 +2,12 @@ import BasaltCore
 import MLX
 import MLXNN
 
+private let compiledApplyGlobalScale: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+    shapeless: true
+) { y, globalScale in
+    (y.asType(.float32) * globalScale.asType(.float32)).asType(y.dtype)
+}
+
 package final class Raon1GlobalScaledLinear: Linear, Quantized {
     public var groupSize: Int { 16 }
     public var bits: Int { 4 }
@@ -78,7 +84,9 @@ package final class Raon1GlobalScaledLinear: Linear, Quantized {
             bits: bits,
             mode: mode
         )
-        let scaled = (y.asType(.float32) * globalScale.asType(.float32)).asType(y.dtype)
+        let scaled = (Device.defaultDevice() == .gpu && y.dtype != .float64)
+            ? compiledApplyGlobalScale(y, globalScale)
+            : (y.asType(.float32) * globalScale.asType(.float32)).asType(y.dtype)
         guard let bias else { return scaled }
         return scaled + bias
     }

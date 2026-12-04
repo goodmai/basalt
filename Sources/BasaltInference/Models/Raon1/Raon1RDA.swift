@@ -3,6 +3,57 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+private let compiledShortConvStep: @Sendable (MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { signal, weightT in
+    let acc = (signal.asType(.float32) * weightT.asType(.float32)).sum(axis: 1, keepDims: true)
+    return silu(acc).asType(signal.dtype)
+}
+
+private let compiledRDAL2Normalize: @Sendable (MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { x in
+    let xf = x.asType(.float32)
+    let norm = MLX.sqrt((xf * xf).sum(axis: -1, keepDims: true))
+    let clamped = MLX.maximum(norm, MLXArray(Float(1e-6), dtype: .float32))
+    return (xf / clamped).asType(x.dtype)
+}
+
+private let compiledRDAOEpilogue: @Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { out, weight, gateRaw, epsArr in
+    let o32 = out.asType(.float32)
+    let inv = rsqrt((o32 * o32).mean(axis: -1, keepDims: true) + epsArr)
+    let normed = o32 * inv * weight.asType(.float32)
+    return (normed * sigmoid(gateRaw.asType(.float32))).asType(gateRaw.dtype)
+}
+
+private let compiledRDAGateBounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (v, betaRaw, delta, decay, lb) = (args[0], args[1], args[2], args[3], args[4])
+    let betaF32 = betaRaw.asType(.float32)
+    let deltaF32 = delta.asType(.float32)
+    let ratio = exp(-softplus(-betaF32 - deltaF32) + softplus(-betaF32))
+    let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(v.dtype)
+    let g = exp(lb * sigmoid(decay.asType(.float32)))
+    let beta = sigmoid(betaF32).asType(v.dtype)
+    return [gatedV, g, beta]
+}
+
+private let compiledRDAGateUnbounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (v, betaRaw, delta, decay) = (args[0], args[1], args[2], args[3])
+    let betaF32 = betaRaw.asType(.float32)
+    let deltaF32 = delta.asType(.float32)
+    let ratio = exp(-softplus(-betaF32 - deltaF32) + softplus(-betaF32))
+    let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(v.dtype)
+    let g = exp(-softplus(decay.asType(.float32)))
+    let beta = sigmoid(betaF32).asType(v.dtype)
+    return [gatedV, g, beta]
+}
+
 package struct Raon1RDAInitSpec: Sendable, Equatable {
     package var hiddenSize: Int
     package var numHeads: Int
@@ -64,6 +115,13 @@ package final class Raon1ShortConv: Module {
         let prevState = state?.asType(x.dtype) ?? MLXArray.zeros([batch, keep, channels], dtype: x.dtype)
         guard steps > 0 else {
             return (MLXArray.zeros([batch, 0, channels], dtype: x.dtype), prevState)
+        }
+        if steps == 1 && keep > 0 && mask == nil && lengths == nil
+            && x.dtype != .float64 && Device.defaultDevice() == .gpu {
+            let signal = concatenated([prevState, x], axis: 1)
+            let out = compiledShortConvStep(signal, weight.squeezed(axis: -1).T)
+            let nextState = contiguous(signal[0..., 1..., 0...])
+            return (out, nextState)
         }
         var masked = x
         if let mask {
@@ -179,12 +237,20 @@ package final class Raon1RDA: Module {
             cache.advance(steps)
         }
         let gateRaw = gProj(hidden).reshaped(shape)
-        let normed = MLXFast.rmsNorm(out.asType(.float32), weight: oNorm.weight.asType(.float32), eps: oNorm.eps)
-        let gated = (normed * sigmoid(gateRaw.asType(.float32))).asType(dtype)
+        let gated: MLXArray
+        if Device.defaultDevice() == .gpu && dtype != .float64 && !training {
+            gated = compiledRDAOEpilogue(out, oNorm.weight, gateRaw, MLXArray(oNorm.eps, dtype: .float32))
+        } else {
+            let normed = MLXFast.rmsNorm(out.asType(.float32), weight: oNorm.weight.asType(.float32), eps: oNorm.eps)
+            gated = (normed * sigmoid(gateRaw.asType(.float32))).asType(dtype)
+        }
         return oProj(gated.reshaped(batch, steps, projSize))
     }
 
     package static func l2Normalize(_ x: MLXArray) -> MLXArray {
+        if Device.defaultDevice() == .gpu && x.dtype != .float64 {
+            return compiledRDAL2Normalize(x)
+        }
         let xf = x.asType(.float32)
         let norm = MLX.sqrt((xf * xf).sum(axis: -1, keepDims: true))
         let clamped = MLX.maximum(norm, MLXArray(Float(1e-6), dtype: .float32))
@@ -198,16 +264,26 @@ package final class Raon1RDA: Module {
         steps: Int,
         updateDType: DType
     ) -> (v: MLXArray, g: MLXArray, beta: MLXArray) {
-        let betaRaw = bProj(hidden).asType(.float32)
-        let delta = rdaWProj(hidden).asType(.float32)
-        let ratio = exp(-softplus(-betaRaw - delta) + softplus(-betaRaw))
-        let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(updateDType)
+        let betaRaw = bProj(hidden)
+        let delta = rdaWProj(hidden)
         let dt32 = dtBias.asType(.float32).reshaped(numHeads, headDim)
         let aExp = exp(aLog.asType(.float32)).expandedDimensions(axis: -1)
         let decay = (fBProj(fAProj(hidden)).reshaped(batch, steps, numHeads, headDim).asType(.float32) + dt32) * aExp
+        if Device.defaultDevice() == .gpu && updateDType != .float64 && !training {
+            if let lowerBound {
+                let lb = MLXArray(lowerBound, dtype: .float32)
+                let res = compiledRDAGateBounded([v, betaRaw, delta, decay, lb])
+                return (res[0], res[1], res[2])
+            }
+            let res = compiledRDAGateUnbounded([v, betaRaw, delta, decay])
+            return (res[0], res[1], res[2])
+        }
+        let beta32 = betaRaw.asType(.float32)
+        let ratio = exp(-softplus(-beta32 - delta.asType(.float32)) + softplus(-beta32))
+        let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(updateDType)
         let logDecay = lowerBound.map { MLXArray($0, dtype: .float32) * sigmoid(decay) } ?? -softplus(decay)
         let g = exp(logDecay)
-        let beta = sigmoid(betaRaw).asType(updateDType)
+        let beta = sigmoid(beta32).asType(updateDType)
         return (gatedV, g, beta)
     }
 }

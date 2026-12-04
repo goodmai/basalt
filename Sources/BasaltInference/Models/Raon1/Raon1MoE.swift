@@ -2,6 +2,33 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+private let compiledSiTUWithUp: @Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { up, gate, gateBeta, upBeta in
+    let g = gate.asType(.float32)
+    let u = up.asType(.float32)
+    let activatedGate = gateBeta * tanh(g / gateBeta) * sigmoid(g)
+    let boundedUp = upBeta * tanh(u / upBeta)
+    return (activatedGate * boundedUp).asType(up.dtype)
+}
+
+private let compiledSiTUNoUp: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { up, gate, gateBeta in
+    let g = gate.asType(.float32)
+    let u = up.asType(.float32)
+    let activatedGate = gateBeta * tanh(g / gateBeta) * sigmoid(g)
+    return (activatedGate * u).asType(up.dtype)
+}
+
+private let compiledWeightedMoESum: @Sendable (MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { routed, weights in
+    (routed.asType(.float32) * weights.expandedDimensions(axis: -1))
+        .sum(axis: -2)
+        .asType(routed.dtype)
+}
+
 package struct Raon1SiTU: Sendable, Equatable {
     package let gateBeta: Float
     package let upBeta: Float?
@@ -12,6 +39,13 @@ package struct Raon1SiTU: Sendable, Equatable {
     }
 
     package func callAsFunction(up: MLXArray, gate: MLXArray) -> MLXArray {
+        if Device.defaultDevice() == .gpu && up.dtype != .float64 && gate.dtype != .float64 {
+            let gb = MLXArray(gateBeta, dtype: .float32)
+            if let upBeta {
+                return compiledSiTUWithUp(up, gate, gb, MLXArray(upBeta, dtype: .float32))
+            }
+            return compiledSiTUNoUp(up, gate, gb)
+        }
         let dtype = up.dtype
         let g = gate.asType(.float32)
         var u = up.asType(.float32)
@@ -247,9 +281,9 @@ package final class Raon1MoEBlock: Module, UnaryLayer {
     ) -> MLXArray {
         let (indices, weights) = gate(x, layerIdx: layerIdx, probe: probe)
         let routed = experts(x, indices)
-        var out = (routed.asType(.float32) * weights.expandedDimensions(axis: -1))
-            .sum(axis: -2)
-            .asType(x.dtype)
+        var out = (Device.defaultDevice() == .gpu && routed.dtype != .float64)
+            ? compiledWeightedMoESum(routed, weights)
+            : (routed.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
         if let sharedExperts {
             out = out + sharedExperts(x)
         }

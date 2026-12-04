@@ -313,10 +313,12 @@ private enum Raon1RDAMetal {
 
     private static let kvMemSource = """
             float kv_mem = 0.0f;
+            float kv[n_per_t];
             for (int i = 0; i < n_per_t; ++i) {
               int s_idx = n_per_t * int(dk_idx) + i;
               state[i] = state[i] * static_cast<float>(g_ptr[s_idx]);
-              kv_mem += state[i] * static_cast<float>(k_ptr[s_idx]);
+              kv[i] = static_cast<float>(k_ptr[s_idx]);
+              kv_mem = fma(state[i], kv[i], kv_mem);
             }
             kv_mem = simd_sum(kv_mem);
             float delta = (static_cast<float>(v_ptr[dv_idx]) - kv_mem) * static_cast<float>(b_ptr[0]);
@@ -326,8 +328,8 @@ private enum Raon1RDAMetal {
             float out_val = 0.0f;
             for (int i = 0; i < n_per_t; ++i) {
               int s_idx = n_per_t * int(dk_idx) + i;
-              state[i] = state[i] + static_cast<float>(k_ptr[s_idx]) * delta;
-              out_val += state[i] * static_cast<float>(q_ptr[s_idx]);
+              state[i] = fma(kv[i], delta, state[i]);
+              out_val = fma(state[i], static_cast<float>(q_ptr[s_idx]), out_val);
             }
             out_val = simd_sum(out_val);
             if (thread_index_in_simdgroup == 0) {
