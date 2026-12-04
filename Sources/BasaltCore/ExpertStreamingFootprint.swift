@@ -21,6 +21,31 @@ public struct ExpertStreaming: Sendable, Equatable {
 
     public static let defaultStreamingScratchBytes = ByteCount(3 * (1 << 28))
 
+    public static func derivedScratchBytes(
+        denseWeights: ByteCount,
+        expertBytes: ByteCount,
+        host: ExpertArenaHost = .current(),
+        maxLayerExpertBytes: ByteCount = .zero
+    ) -> ByteCount {
+        let chunkTokens = ExpertArenaPlanner.recommendedPromptChunkTokens(mode: .streaming, totalRAM: host.totalRAMBytes)
+        let chunkReserve = chunkTokens > ExpertArenaPlanner.streamingChunkBelow96GB
+            ? ByteCount(ExpertArenaPlanner.gib * 3 / 2)
+            : defaultStreamingScratchBytes
+        let dense = max(.zero, denseWeights)
+        let experts = max(.zero, expertBytes)
+        let combined = ByteCount(dense.rawValue.addingReportingOverflow(experts.rawValue).partialValue)
+        let modelWeightTotal = combined.rawValue < 0 ? ByteCount(Int64.max) : combined
+        let threshold = ByteCount(4 * defaultStreamingScratchBytes.rawValue)
+        let baseScratch: ByteCount
+        if modelWeightTotal < threshold {
+            let scaled = max(ByteCount(16 << 20), ByteCount(modelWeightTotal.rawValue / 4))
+            baseScratch = min(chunkReserve, scaled)
+        } else {
+            baseScratch = chunkReserve
+        }
+        return max(baseScratch, min(chunkReserve, max(.zero, maxLayerExpertBytes)))
+    }
+
     public func cache(forExperts experts: ByteCount) -> ByteCount {
         cacheBytes ?? ByteCount(Int64(Double(experts.rawValue) * ExpertStreamingFootprint.expertCacheShare))
     }
@@ -31,14 +56,19 @@ public struct ExpertStreaming: Sendable, Equatable {
         kvBytes: ByteCount = .zero,
         host: ExpertArenaHost = .current()
     ) -> ByteCount {
-        if let cacheBytes { return cacheBytes }
-        let share = cache(forExperts: expertBytes)
+        let scratch = Self.derivedScratchBytes(denseWeights: denseWeights, expertBytes: expertBytes, host: host)
         let workload = ExpertArenaWorkload(
             denseWeightsBytes: max(.zero, denseWeights),
             kvCacheBytes: max(.zero, kvBytes),
-            scratchOverheadBytes: Self.defaultStreamingScratchBytes,
+            scratchOverheadBytes: scratch,
             expertBytesTotal: max(.zero, expertBytes)
         )
+        return resolvedCacheBytes(workload: workload, host: host)
+    }
+
+    public func resolvedCacheBytes(workload: ExpertArenaWorkload, host: ExpertArenaHost = .current()) -> ByteCount {
+        if let cacheBytes { return cacheBytes }
+        let share = cache(forExperts: workload.expertBytesTotal)
         let plan = arenaPlan(workload: workload, host: host)
         if plan.arenaBytes > .zero {
             return plan.mode == .streaming ? plan.arenaBytes : min(share, plan.arenaBytes)
@@ -46,7 +76,7 @@ public struct ExpertStreaming: Sendable, Equatable {
         let remaining = plan.workingSetCapBytes > plan.fixedFootprintBytes
             ? plan.workingSetCapBytes - plan.fixedFootprintBytes
             : .zero
-        return min(share, min(remaining, max(.zero, expertBytes)))
+        return min(share, min(remaining, max(.zero, workload.expertBytesTotal)))
     }
 
     public func arenaPlan(workload: ExpertArenaWorkload, host: ExpertArenaHost) -> ExpertArenaPlan {
