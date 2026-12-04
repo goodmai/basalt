@@ -116,11 +116,39 @@ package final class Raon1ShortConv: Module {
     package let kernelSize: Int
 
     @ParameterInfo(key: "weight") var weight: MLXArray
+    private var cachedFlatWeight: MLXArray?
 
     package init(channels: Int, kernelSize: Int) {
         self.channels = channels
         self.kernelSize = kernelSize
         self._weight.wrappedValue = MLXArray.zeros([channels, kernelSize, 1], dtype: .float32)
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        cachedFlatWeight = nil
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        cachedFlatWeight = nil
+        try super.updateModule(key: key, value)
+    }
+
+    package func flatWeightF32() -> MLXArray {
+        if !training, let cachedFlatWeight {
+            return cachedFlatWeight
+        }
+        let flat = weight.squeezed(axis: -1).asType(.float32)
+        if !training {
+            cachedFlatWeight = flat
+        }
+        return flat
     }
 
     package func callAsFunction(
@@ -176,12 +204,17 @@ package final class Raon1ShortConv: Module {
 }
 
 package final class Raon1RDA: Module {
+    package let unitScale = Raon1ScalarOne()
+
     package let hiddenSize: Int
     package let numHeads: Int
     package let headDim: Int
     package let projSize: Int
+    package let decayRank: Int
     package let lowerBound: Float?
     package let invSqrtD: Float
+    package var useFusedProjections: Bool = true
+    package var useFusedDecodePreKernel: Bool = true
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -198,12 +231,18 @@ package final class Raon1RDA: Module {
     @ModuleInfo(key: "o_proj") var oProj: Linear
     private var cachedAExp: MLXArray?
     private var cachedDt32: MLXArray?
+    private var cachedQKVG: Raon1FusedLinear?
+    private var qkvgChecked = false
+    private var cachedBWF: Raon1FusedLinear?
+    private var bwfChecked = false
+    var cachedDecodePreParams: MLXArray?
 
     package init(_ spec: Raon1RDAInitSpec) {
         self.hiddenSize = spec.hiddenSize
         self.numHeads = spec.numHeads
         self.headDim = spec.headDim
         self.projSize = spec.numHeads * spec.headDim
+        self.decayRank = spec.decayRank
         self.lowerBound = spec.lowerBound
         self.invSqrtD = pow(Float(spec.headDim), -0.5)
 
@@ -231,18 +270,42 @@ package final class Raon1RDA: Module {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        cachedAExp = nil
-        cachedDt32 = nil
+        invalidateCaches()
         return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
-        cachedAExp = nil
-        cachedDt32 = nil
+        invalidateCaches()
         try super.updateModule(key: key, value)
     }
 
-    private func resolvedDecayConstants() -> (aExp: MLXArray, dt32: MLXArray) {
+    private func invalidateCaches() {
+        cachedAExp = nil
+        cachedDt32 = nil
+        cachedQKVG = nil
+        qkvgChecked = false
+        cachedBWF = nil
+        bwfChecked = false
+        cachedDecodePreParams = nil
+    }
+
+    package func resolvedQKVG() -> Raon1FusedLinear? {
+        guard useFusedProjections, !training else { return nil }
+        if qkvgChecked { return cachedQKVG }
+        cachedQKVG = Raon1FusedLinear.build([qProj, kProj, vProj, gProj])
+        qkvgChecked = true
+        return cachedQKVG
+    }
+
+    package func resolvedBWF() -> Raon1FusedLinear? {
+        guard useFusedProjections, !training else { return nil }
+        if bwfChecked { return cachedBWF }
+        cachedBWF = Raon1FusedLinear.build([bProj, rdaWProj, fAProj])
+        bwfChecked = true
+        return cachedBWF
+    }
+
+    package func resolvedDecayConstants() -> (aExp: MLXArray, dt32: MLXArray) {
         if !training, let cachedAExp, let cachedDt32 {
             return (cachedAExp, cachedDt32)
         }
@@ -272,7 +335,43 @@ package final class Raon1RDA: Module {
             let boolMask = resolvedMask.asType(.bool).expandedDimensions(axis: -1)
             hidden = MLX.where(boolMask, hidden, MLXArray.zeros(like: hidden))
         }
-        let qkvIn = concatenated([qProj(hidden), kProj(hidden), vProj(hidden)], axis: -1)
+        if canRunDecodeStepFast(steps: steps, resolvedMask: resolvedMask, cache: cache, dtype: dtype) {
+            return decodeStepFast(hidden: hidden, cache: cache)
+        }
+        return forwardGeneral(
+            hidden: hidden,
+            batch: batch,
+            steps: steps,
+            dtype: dtype,
+            resolvedMask: resolvedMask,
+            cache: cache
+        )
+    }
+
+    package static func l2Normalize(_ x: MLXArray) -> MLXArray {
+        if Device.defaultDevice() == .gpu && x.dtype != .float64 {
+            return compiledRDAL2Normalize(x)
+        }
+        let xf = x.asType(.float32)
+        let norm = MLX.sqrt((xf * xf).sum(axis: -1, keepDims: true))
+        let clamped = MLX.maximum(norm, MLXArray(Float(1e-6), dtype: .float32))
+        return (xf / clamped).asType(x.dtype)
+    }
+}
+
+extension Raon1RDA {
+    private func forwardGeneral(
+        hidden: MLXArray,
+        batch: Int,
+        steps: Int,
+        dtype: DType,
+        resolvedMask: MLXArray?,
+        cache: ArraysCache?
+    ) -> MLXArray {
+        let qkvgFused = (Device.defaultDevice() == .gpu && dtype != .float64) ? resolvedQKVG() : nil
+        let qkvgUnscaled = qkvgFused.flatMap { !$0.hasAnyGlobalScale ? $0.callUnscaled(hidden) : nil }
+        let qkvIn = qkvgUnscaled?[0..., 0..., ..<(3 * projSize)]
+            ?? concatenated([qProj(hidden), kProj(hidden), vProj(hidden)], axis: -1)
         let (qkv, convState) = qkvConv1d(qkvIn, state: cache?[0], mask: resolvedMask, lengths: cache?.currentLengths)
         let parts = MLX.split(qkv, parts: 3, axis: -1)
         let shape = [batch, steps, numHeads, headDim]
@@ -302,7 +401,7 @@ package final class Raon1RDA: Module {
             cache.offset += steps
             cache.advance(steps)
         }
-        let gateRaw = gProj(hidden).reshaped(shape)
+        let gateRaw = (qkvgUnscaled?[0..., 0..., (3 * projSize)...] ?? gProj(hidden)).reshaped(shape)
         let gated: MLXArray
         if Device.defaultDevice() == .gpu && dtype != .float64 && !training {
             gated = compiledRDAOEpilogue(out, oNorm.weight, gateRaw, MLXArray(oNorm.eps, dtype: .float32))
@@ -312,17 +411,9 @@ package final class Raon1RDA: Module {
         }
         return oProj(gated.reshaped(batch, steps, projSize))
     }
+}
 
-    package static func l2Normalize(_ x: MLXArray) -> MLXArray {
-        if Device.defaultDevice() == .gpu && x.dtype != .float64 {
-            return compiledRDAL2Normalize(x)
-        }
-        let xf = x.asType(.float32)
-        let norm = MLX.sqrt((xf * xf).sum(axis: -1, keepDims: true))
-        let clamped = MLX.maximum(norm, MLXArray(Float(1e-6), dtype: .float32))
-        return (xf / clamped).asType(x.dtype)
-    }
-
+extension Raon1RDA {
     private func computeGates(
         hidden: MLXArray,
         v: MLXArray,

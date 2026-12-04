@@ -2,6 +2,10 @@ import BasaltCore
 import MLX
 import MLXNN
 
+package struct Raon1ScalarOne {
+    package let array = MLXArray(Float(1.0), dtype: .float32)
+}
+
 private let compiledApplyGlobalScale: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
     shapeless: true
 ) { y, globalScale in
@@ -67,14 +71,21 @@ package final class Raon1GlobalScaledLinear: Linear, Quantized {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let scaled = (Device.defaultDevice() == .gpu && x.dtype != .float64)
+            ? compiledApplyGlobalScale(callUnscaled(x), globalScale)
+            : (callUnscaled(x).asType(.float32) * globalScale.asType(.float32)).asType(x.dtype)
+        guard let bias else { return scaled }
+        return scaled + bias
+    }
+
+    package func callUnscaled(_ x: MLXArray) -> MLXArray {
         let inputs = x.ndim > 0 ? x.dim(-1) : 0
         let outputs = weight.ndim > 0 ? weight.dim(0) : 0
         guard inputs > 0, outputs > 0, x.size > 0 else {
             let outShape = (x.ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
-            let empty = MLXArray.zeros(outShape, dtype: x.dtype)
-            return bias.map { empty + $0 } ?? empty
+            return MLXArray.zeros(outShape, dtype: x.dtype)
         }
-        let y = quantizedMM(
+        return quantizedMM(
             x,
             weight,
             scales: scales,
@@ -84,11 +95,25 @@ package final class Raon1GlobalScaledLinear: Linear, Quantized {
             bits: bits,
             mode: mode
         )
-        let scaled = (Device.defaultDevice() == .gpu && y.dtype != .float64)
-            ? compiledApplyGlobalScale(y, globalScale)
-            : (y.asType(.float32) * globalScale.asType(.float32)).asType(y.dtype)
-        guard let bias else { return scaled }
-        return scaled + bias
+    }
+
+    package static func globalScaleArray(for linear: Linear) -> MLXArray? {
+        if let rgs = linear as? Raon1GlobalScaledLinear {
+            return rgs.globalScale.asType(.float32).reshaped([])
+        }
+        if let ql = linear as? QuantizedLinear, let gs = ql.globalScale, gs.size == 1 {
+            return (gs.asType(.float32) / Float(448 * 6)).reshaped([])
+        }
+        return nil
+    }
+
+    package static func canFoldOutputScale(_ linear: Linear, dtype: DType) -> Bool {
+        guard ObjectIdentifier(type(of: linear)) == ObjectIdentifier(Raon1GlobalScaledLinear.self),
+              linear.bias == nil
+        else {
+            return false
+        }
+        return dtype == .bfloat16 || dtype == .float32
     }
 
     package static func install(in root: Module, paths: [String]) {
