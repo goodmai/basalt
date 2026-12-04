@@ -17,6 +17,7 @@ extension EditOpExecutor {
     }
 
     static func computeType(of linear: Linear) -> DType {
+        if linear is Raon1GlobalScaledLinear { return .bfloat16 }
         if let nf4 = linear as? NF4Linear {
             return nf4.scales.dtype.isFloatingPoint ? nf4.scales.dtype : .bfloat16
         }
@@ -49,6 +50,10 @@ extension EditOpExecutor {
         if let nf4 = linear as? NF4Linear {
             let dense = TensorPacker.dense(nf4).asType(.float32)
             return matmul(uRow.asType(.float32), dense).squeezed(axis: 0).asType(computeType(of: nf4))
+        }
+        if let rgs = linear as? Raon1GlobalScaledLinear {
+            let dense = TensorPacker.dense(rgs).asType(.float32)
+            return matmul(uRow.asType(.float32), dense).squeezed(axis: 0).asType(computeType(of: rgs))
         }
         if let quantized = linear as? QuantizedLinear {
             let computeDType = computeType(of: quantized)

@@ -177,13 +177,12 @@ public struct ExpertSlotTable: Sendable, Equatable {
 
     private func selectDemandVictim(excluding pinned: Set<Int>) -> Int {
         var bestSlot = 0
-        var bestKey = (Int.max, Int.max, Int.max)
+        var bestKey = (Int.max, Int.max)
         for slot in 0 ..< capacity {
             guard let old = expertIn[slot] else { return slot }
             if pinned.contains(old) { continue }
-            let tier = speculative.contains(old) ? 0 : 1
-            let freqBucket = tier == 0 ? 0 : min(Self.maxFrequencyBucket, Int(decayedScore(of: old).rounded(.down)))
-            let key = (tier, freqBucket, lastUse[slot])
+            let freqBucket = min(Self.maxFrequencyBucket, Int(decayedScore(of: old).rounded(.down)))
+            let key = (freqBucket, lastUse[slot])
             if key < bestKey {
                 bestKey = key
                 bestSlot = slot
@@ -194,18 +193,15 @@ public struct ExpertSlotTable: Sendable, Equatable {
 
     private func selectSpeculativeVictim(excluding pinned: Set<Int>) -> Int? {
         var bestSlot: Int?
-        var bestKey = (Int.max, Int.max, Int.max)
+        var bestKey = (Int.max, Int.max)
         for slot in 0 ..< capacity {
             guard let old = expertIn[slot] else { return slot }
             if pinned.contains(old) { continue }
-            if speculative.contains(old) {
-                let key = (0, 0, lastUse[slot])
-                if key < bestKey { (bestKey, bestSlot) = (key, slot) }
+            if !speculative.contains(old), demandSteps - lastDemandStep[slot] < Self.prefetchProtectSteps {
                 continue
             }
-            guard demandSteps - lastDemandStep[slot] >= Self.prefetchProtectSteps else { continue }
             let freqBucket = min(Self.maxFrequencyBucket, Int(decayedScore(of: old).rounded(.down)))
-            let key = (1, freqBucket, lastUse[slot])
+            let key = (freqBucket, lastUse[slot])
             if key < bestKey { (bestKey, bestSlot) = (key, slot) }
         }
         return bestSlot

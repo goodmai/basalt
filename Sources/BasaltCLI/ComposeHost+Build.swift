@@ -120,5 +120,6 @@ extension ComposeHost {
         await chat.setDocumentTranscriber(VisionDocumentTranscriber(), imageFallback: spec.experimental.imageFallback == "ocr")
         await chat.telemetry.sampleConfidence(every: spec.experimental.telemetryConfidenceEvery ?? 0)
         await chat.setAdaptiveThinkingBudget(spec.experimental.adaptiveThinkingBudget)
+        await chat.setReasoningMonitorPolicy(spec.reasoningMonitor)
     }
 }

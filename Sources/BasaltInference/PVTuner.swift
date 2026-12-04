@@ -226,6 +226,10 @@ package struct PVTeacherBatch: Sendable {
 }
 
 package struct PVTuneConfig: Sendable {
+    package static let defaultMaxContinuousSwitchExperts = 16
+    package static let largeMoEMaxContinuousSwitchExperts = 128
+    package static let largeMoEContinuousWindowStride = 2
+
     package var calibrationBatches = 40
     package var globalContinuousSteps = 24
     package var continuousStepsPerGroup = 8
@@ -235,14 +239,28 @@ package struct PVTuneConfig: Sendable {
     package var groupSizeBlocks = 4
     package var maxLayerGroups: Int? = 3
     package var maxActiveElements = 150_000_000
-    package var maxContinuousSwitchExperts = 16
+    package var maxContinuousSwitchExperts = defaultMaxContinuousSwitchExperts
+    package var continuousWindowStride = largeMoEContinuousWindowStride
 
     package init() {}
 
-    package init(preset: PVTunePreset) {
+    package init(maxContinuousSwitchExperts: Int) {
+        self.maxContinuousSwitchExperts = max(1, maxContinuousSwitchExperts)
+    }
+
+    package init(preset: PVTunePreset, maxContinuousSwitchExperts: Int? = nil) {
         self.calibrationBatches = preset.calibrationBatches
         self.globalContinuousSteps = preset.globalContinuousSteps
         self.maxLayerGroups = preset.maxLayerGroups
+        if let maxContinuousSwitchExperts {
+            self.maxContinuousSwitchExperts = max(1, maxContinuousSwitchExperts)
+        }
+    }
+
+    package func withMaxContinuousSwitchExperts(_ limit: Int) -> PVTuneConfig {
+        var copy = self
+        copy.maxContinuousSwitchExperts = max(1, limit)
+        return copy
     }
 }
 
@@ -328,7 +346,7 @@ package enum PVTuner {
         let entries = model.namedModules()
         var replaced = 0
         for (path, mod) in entries {
-            guard textBlockIndex(path) != nil, !path.contains("router") else { continue }
+            guard textBlockIndex(path) != nil, !MACaQRefiner.isExcludedTargetPath(path) else { continue }
             if let mac = mod as? MACaQQuantizedLinear, mac.bits <= 4 {
                 guard let repacked = requantizeMACaQLinear(mac, bits: bits, groupSize: groupSize, mode: mode) else { continue }
                 eval(repacked)
@@ -347,7 +365,9 @@ package enum PVTuner {
                 guard let w = p["weight"], let s = p["scales"] else { continue }
                 let cols = w.dim(-1) * 32 / qs.bits
                 guard cols.isMultiple(of: groupSize) else { continue }
-                let dense = dequantized(w, scales: s, biases: p["biases"], groupSize: qs.groupSize, bits: qs.bits, mode: qs.mode)
+                let dense = UniversalSourceReader.dequantizeSwitchLinear(
+                    qs, weight: w, scales: s, biases: p["biases"],
+                    dtype: s.dtype.isFloatingPoint ? s.dtype : .bfloat16)
                 let sw = SwitchLinear(inputDims: dense.dim(-1), outputDims: dense.dim(-2), numExperts: dense.dim(0), weight: dense, bias: p["bias"])
                 let repacked = QuantizedSwitchLinear(sw, groupSize: groupSize, bits: bits, mode: mode)
                 eval(repacked)

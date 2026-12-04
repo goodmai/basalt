@@ -38,6 +38,7 @@ public struct ServerTelemetrySnapshot: Codable, Sendable, Equatable {
     public var servingSLO: ServingSLOSnapshot?
     public var stateHealth: RecurrentStateHealthSnapshot?
     public var reasoning: ReasoningTelemetrySnapshot?
+    public var reasoningMonitor: ReasoningMonitorTelemetry?
 
     public init() {}
 

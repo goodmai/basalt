@@ -4,12 +4,11 @@ on:
   push:
     branches: [ main ]
     paths: [ 'benchmarks/arc-agi/**', '.github/workflows/arc-sandbox.yml' ]
-  pull_request:
-    paths: [ 'benchmarks/arc-agi/**', '.github/workflows/arc-sandbox.yml' ]
+  workflow_dispatch:
 
 concurrency:
   group: arc-sandbox-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -18,7 +17,6 @@ jobs:
   sandbox:
     name: Sandbox tests
     runs-on: [self-hosted, macOS, ARM64]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 10
     steps:
       - name: Checkout repository

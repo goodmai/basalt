@@ -40,6 +40,8 @@ struct GenerationPlan: Equatable, Sendable {
         var kEqVRow: KEqVRowLayout?
         var ringShards: Int?
         var ringDistributed = false
+        var reasoningEffortSteering: Raon1SteeringConfiguration? = nil
+        var defaultReasoningEffort: String? = nil
     }
 
     struct Facts: Sendable {
@@ -72,8 +74,28 @@ struct GenerationPlan: Equatable, Sendable {
     var kEqVRow: KEqVRowLayout?
     var ringShards: Int?
 
+    static func resolvedEffortAlpha(
+        _ request: GenerationRequest,
+        steering: Raon1SteeringConfiguration?,
+        defaultReasoningEffort: String? = nil,
+        policy: ReasoningPolicy? = nil
+    ) -> Float? {
+        guard let steering else { return nil }
+        let resolved = policy ?? MLXInferenceEngine.reasoningPolicy(
+            request: request, defaultReasoningEffort: defaultReasoningEffort)
+        switch resolved {
+        case .disabled:
+            return steering.resolveAlpha(enableThinking: false, reasoningEffort: "none")
+        case .effort(let level):
+            return steering.resolveAlpha(enableThinking: level == "none" ? false : true, reasoningEffort: level)
+        case .modelDefault:
+            return steering.resolveAlpha(enableThinking: nil, reasoningEffort: nil)
+        }
+    }
+
     static func cacheNamespace(
-        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool
+        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
+        reasoningPolicy: ReasoningPolicy? = nil
     ) -> String? {
         guard sameEpoch, cacheEnabled, !settings.ringDistributed, settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
@@ -83,7 +105,18 @@ struct GenerationPlan: Equatable, Sendable {
         case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))\(budget)" }
         case .uncacheable: nil
         }
-        return key.map { key in settings.adapter.map { "\(key)|adapter:\($0)" } ?? key }
+        return key.map { appendEffortDiscriminator(to: $0, request: request, settings: settings, policy: reasoningPolicy) }
+    }
+
+    private static func appendEffortDiscriminator(
+        to key: String, request: GenerationRequest, settings: Settings, policy: ReasoningPolicy?
+    ) -> String {
+        let adapted = settings.adapter.map { "\(key)|adapter:\($0)" } ?? key
+        guard let alpha = resolvedEffortAlpha(
+            request, steering: settings.reasoningEffortSteering,
+            defaultReasoningEffort: settings.defaultReasoningEffort, policy: policy)
+        else { return adapted }
+        return "\(adapted)|effort:\(alpha)"
     }
 
     static func plainPrompt(_ request: GenerationRequest, _ settings: Settings, carriesMoreThanTokens: Bool) -> Bool {

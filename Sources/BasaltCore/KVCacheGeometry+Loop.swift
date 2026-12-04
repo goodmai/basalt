@@ -11,7 +11,7 @@ extension KVCacheGeometry {
         c["sliding_window"] as? Int ?? c["sliding_window_size"] as? Int ?? c["window_size"] as? Int ?? 0
     }
 
-    static func localLayerKinds(_ c: [String: Any], layers: Int) -> [LayerKind]? {
+    static func localLayerKinds(_ c: [String: Any], root: [String: Any]? = nil, layers: Int) -> [LayerKind]? {
         if let modelType = (c["model_type"] as? String)?.lowercased() {
             if FastWeightFootprint.tttModelTypes.contains(modelType) {
                 return Array(repeating: .linear, count: layers)
@@ -23,6 +23,9 @@ extension KVCacheGeometry {
         if let local = c["local_layer_ids"] as? [Int], c["sliding_window_size"] is Int {
             let windowed = Set(local)
             return (0 ..< layers).map { windowed.contains($0) ? .windowed : .full }
+        }
+        if isRaonConfig(c, root: root), let raon = raonLayerKinds(c, root: root, layers: layers) {
+            return raon
         }
         if let group = c["layer_group_size"] as? Int, group > 0, c["kv_lora_rank"] is Int {
             let full = (layers / group) * group
