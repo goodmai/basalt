@@ -198,6 +198,14 @@ extension MLXInferenceEngine {
                 try Qwen4Model(configurationData: data)
             }
         }
+        for type in Qwen4ExpModel.supportedModelTypes {
+            await LLMTypeRegistry.shared.registerModelType(type) { data in
+                try Qwen4ExpModel(configurationData: data)
+            }
+            await VLMTypeRegistry.shared.registerModelType(type) { data in
+                try Qwen4ExpModel(configurationData: data)
+            }
+        }
         await VLMTypeRegistry.shared.registerModelType(Qwen4Model.modelType) { data in
             let config = try JSONDecoder.json5().decode(Qwen4Configuration.self, from: data).validated()
             return config.visionConfig != nil ? Qwen4VLModel(config) : Qwen4Model(config)

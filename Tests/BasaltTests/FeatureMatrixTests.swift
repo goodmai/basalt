@@ -12,12 +12,12 @@ struct FeatureMatrixTests {
 
         func applies(to family: TinyModel.Family) -> Bool {
             switch self {
-            case .lookup: ![.qwen35Moe, .qwen3Next, .lfm2Moe, .sigmoidMoe, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .aliceAI, .raon1Nano, .raon1Mini, .qwen4].contains(family)
+            case .lookup: ![.qwen35Moe, .qwen3Next, .lfm2Moe, .sigmoidMoe, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp].contains(family)
             case .mtp: [.qwen35, .prism, .gemma4Unified].contains(family)
             case .cacheBlend: [.qwen3, .qwen3HeadDim32].contains(family)
             case .kvZones: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense, .gemma4KEqV, .gemma4KEqV512].contains(family)
             case .headSplit, .headSplitZoned: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense].contains(family)
-            case .quest: ![.gemma4, .gemma4Moe, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .gigachatAudio, .raon1Nano, .raon1Mini, .qwen4].contains(family)
+            case .quest: ![.gemma4, .gemma4Moe, .gemma4Unified, .flint, .inkling2Loop, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .gigachatAudio, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp].contains(family)
             case .kvSharedRow: [.gemma4KEqV, .gemma4KEqV512].contains(family)
             }
         }

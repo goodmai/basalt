@@ -73,7 +73,7 @@ package struct ModelProbe: Codable, Sendable {
     static let uniformEntropyShare: Float = 0.9
     static let perplexityCeiling: Float = 40
     static let familyPerplexityCeilings: [String: Float] = [
-        "qwen3_5": 30, "qwen4": 30, "qwen4_text": 30, "prism_hadamard_qwen35": 5, "gemma4": 24, "gemma4_unified": 99, "lfm2_moe": 8,
+        "qwen3_5": 30, "qwen4": 30, "qwen4_text": 30, "qwen4_exp": 30, "prism_hadamard_qwen35": 5, "gemma4": 24, "gemma4_unified": 99, "lfm2_moe": 8,
         Raon1NanoModel.modelType: perplexityCeiling, Raon1MiniModel.modelType: perplexityCeiling,
     ]
 
