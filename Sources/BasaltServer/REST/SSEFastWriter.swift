@@ -394,4 +394,14 @@ extension SSEFastWriter {
         buffer.writeStaticString("}\n\n")
         return buffer
     }
+
+    func monitorFrame(_ verdict: ReasoningMonitorVerdict) -> ByteBuffer {
+        let encoded = (try? JSONEncoder().encode(verdict)) ?? Data("{}".utf8)
+        var buffer = Self.allocator.buffer(capacity: prefix.count + encoded.count + 64)
+        writePrefix(into: &buffer)
+        buffer.writeStaticString("\"choices\":[],\"reasoning_monitor\":")
+        buffer.writeBytes(encoded)
+        buffer.writeStaticString("}\n\n")
+        return buffer
+    }
 }

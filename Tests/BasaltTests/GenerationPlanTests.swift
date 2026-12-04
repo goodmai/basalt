@@ -170,6 +170,8 @@ struct GenerationPlanTests {
               (.ricursive, RicursiveModel.modelType),
               (.museGlimmer, MuseGlimmerTextModel.multimodalModelType),
               (.museGlimmerText, MuseGlimmerTextModel.modelType),
+              (.raon1Nano, Raon1NanoModel.modelType),
+              (.raon1Mini, Raon1MiniModel.modelType),
           ])
     func exclusionsMatchTheRuntime(family: TinyModel.Family, modelType: String) throws {
         let capabilities = try #require(ModelCapabilities.of(modelType: modelType))
@@ -177,8 +179,17 @@ struct GenerationPlanTests {
         let cache = try model.newCache(parameters: nil)
         if !capabilities.allows(.mtp) { #expect(!(model is MLXLLM.Qwen35Model || model is MLXLLM.Qwen35TextModel)) }
         if !capabilities.allows(.cacheBlend) { #expect(PromptCache(cache).isHybrid) }
-        if !capabilities.allows(.batchedDecode), family != .gemma3 { #expect(BatchedTokenIterator.batchableLayers(cache) == nil) }
+        if !capabilities.allows(.batchedDecode), ![TinyModel.Family.gemma3, .raon1Nano, .raon1Mini].contains(family) {
+            #expect(BatchedTokenIterator.batchableLayers(cache) == nil)
+        }
         if !capabilities.allows(.quest) { #expect(try !QuestKVCache.modelAttendsThroughCache(model)) }
+        if family == .raon1Nano || family == .raon1Mini {
+            #expect(!PromptLookupTokenIterator.supports(cache, routesExperts: false))
+            #expect(try !ZonedKVCache.modelAttendsThroughCache(model))
+            #expect(throws: BasaltError.self) {
+                try ModelCapabilities.refuseUnverifiedKVBits(.q4, modelType: modelType, path: modelType)
+            }
+        }
     }
 
     @Test("An unknown model_type gets the conservative plan and one warning naming it and every feature that stays off")

@@ -128,6 +128,7 @@ extension MLXInferenceEngine {
         case is MistralProfile:  mistralReasoning
         case is InklingProfile:  inklingReasoning
         case is BailingHybridProfile: QwenReasoningProtocol.qwen3
+        case is RaonProfile:          QwenReasoningProtocol.qwen3
         case is AliceAIProfile:  aliceAIReasoning
         default:                 nil
         }

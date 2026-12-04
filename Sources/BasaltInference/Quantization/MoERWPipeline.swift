@@ -33,24 +33,21 @@ enum MoERWPipeline {
     ) -> (linears: [MACaQRefiner.LinearEntry], switches: [MACaQRefiner.SwitchEntry]) {
         var (linears, switches) = ([MACaQRefiner.LinearEntry](), [MACaQRefiner.SwitchEntry]())
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx),
-                  !path.contains("router"), !path.hasSuffix(".mlp.gate"), !path.hasSuffix(".feed_forward.gate"),
-                  !path.hasSuffix("in_proj_b"), !path.hasSuffix("in_proj_a")
-            else { continue }
+            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !MACaQRefiner.isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
-                let inF = (ql.weight.dim(1) * 32) / ql.bits
+                let (outF, inF) = (ql.weight.dim(0), (ql.weight.dim(1) * 32) / ql.bits)
                 guard inF >= 32, inF.isMultiple(of: 32) else { continue }
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
-                linears.append(.init(path: path, groupKey: gKey, module: ql, outFeatures: ql.weight.dim(0), inFeatures: inF))
+                linears.append(MACaQRefiner.LinearEntry(path: path, groupKey: gKey, module: ql, outFeatures: outF, inFeatures: inF))
             } else if type(of: mod) == Linear.self, let lin = mod as? Linear, lin.shape.1 >= 32, lin.shape.1.isMultiple(of: 32) {
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: lin.shape.1, sharedMoERHT: false)
-                linears.append(.init(path: path, groupKey: gKey, module: lin, outFeatures: lin.shape.0, inFeatures: lin.shape.1))
+                linears.append(MACaQRefiner.LinearEntry(path: path, groupKey: gKey, module: lin, outFeatures: lin.shape.0, inFeatures: lin.shape.1))
             } else if let sw = mod as? SwitchLinear, !(mod is MACaQSwitchLinear) {
                 let p = Dictionary(uniqueKeysWithValues: sw.parameters().flattened())
                 guard let w = p["weight"], w.ndim == 3 else { continue }
                 let inF = (mod as? QuantizedSwitchLinear).map { (w.dim(2) * 32) / $0.bits } ?? w.dim(2)
                 guard inF >= 32, inF.isMultiple(of: 32) else { continue }
-                switches.append(.init(
+                switches.append(MACaQRefiner.SwitchEntry(
                     path: path, routerPath: path, module: sw,
                     numExperts: w.dim(0), outFeatures: w.dim(1), inFeatures: inF))
             }
@@ -247,7 +244,7 @@ extension MoERWPipeline {
         let p = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
         guard let rawW = p["weight"] else { return MLXArray.zeros([1, 1, 32], dtype: .float32) }
         if let qsw = module as? QuantizedSwitchLinear, let s = p["scales"] {
-            return dequantized(rawW, scales: s, biases: p["biases"], groupSize: qsw.groupSize, bits: qsw.bits, mode: qsw.mode, dtype: .float32)
+            return UniversalSourceReader.dequantizeSwitchLinear(qsw, weight: rawW, scales: s, biases: p["biases"], dtype: .float32)
         }
         return rawW.asType(.float32)
     }

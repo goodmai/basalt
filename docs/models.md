@@ -13,6 +13,15 @@ basalt models download goodmai/gemma-4-12B-it-qat-4bit
 basalt models download goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native
 ```
 
+### Measured for 0.15
+
+M4 Pro, 24 GB, release build, December 2026.
+
+| Model / Kernel | Role / Architecture | Active memory | Throughput / Quality | Notes |
+|---|---|---|---|---|
+| `KRAFTON/Raon-1-nano-mlx` | Hybrid dense LM (`raon1_nano`: 18 RDA + 6 NoPE Gated MLA, Helmert 4-stream mHC, PLE v2; `affine:4:64`, `1.68 GB`) | `1722 MB` active (stock 4-bit); `2.03 GB` peak at 9.7K (`fit 2.10 GB`, `0` swap-outs) · BF16 `5971 MB` · PV-MACaQ 4-bit `4472 MB` (`4.37 GB` disk) | Stock **58.55 tok/s**, TTFT `0.066 s`, Ladder `0/5` · BF16 `43.95 tok/s` (`0.080 s`), Ladder `1/5` · PV-MACaQ `52.42 tok/s` (`0.066 s`, `valKL 0.0071 → 0.0069`) | Matches `raon_mlx_model.py` (`mlx 0.32.4`) short (`maxDiff 0.125`, `cos 0.99996/0.99998`, `8/8` greedy) and 8K (`maxDiff 0.141/0.188`, `cos 0.99996/0.99993`, `16/16` greedy); Golden `max KL 0.0`; FAE `1K–64K` `1379→158` prefill / `51.2→44.0` decode tok/s (peak `2462→3588 MB`); Passkey **20/20** across `4K–64K` (peak `2764–3608 MB`) |
+| `KRAFTON/Raon-1-mini-mlx` | Hybrid sparse MoE (`raon1_mini`: 18 RDA + 7 NoPE Gated MLA, 128-expert top-6 SiTU MoE, Helmert 4-stream mHC, 5-level reasoning-effort steering; `nvfp4:4:16`, `16.53 GB`, 5 shards) | `16727 MB` active (stock release); `16.77 GB` cold / `16.82 GB` post-`prepare` peak at 9.7K (`fit 19.14 GB`, `fits true`, `85605–152028` swap-outs on 24 GB) | Stock **39.67 tok/s**, TTFT `0.128 s` (`--reasoning-effort none`), default `serve` Ladder **3/5** (`warmup 3/3`, `lunar PASS` `6242 tok`, `flight FAIL`) | Matches `raon_mlx_model.py` (`mlx 0.32.4`) across all 6 configs (`none/low/high/xhigh/max` + `real-default`: `cos 0.99833–0.99996`, `8/8` greedy, zero timeouts); Golden `max KL 0.0`; FAE `1K–32K` (`tier Streaming`) `477→130` prefill / `38.0→30.6` decode tok/s (peak `17888→17989 MB`); Passkey **15/15** across `4K / 16K / 32K` (`peak 17976 / 17606 / 18002 MB`) |
+
 ### Measured for 0.14
 
 M4 Pro, 24 GB, release build, November 2026.
@@ -43,6 +52,17 @@ M4 Pro, 24 GB, release build, November 2026.
 | `NX-AI/xLSTM-7b` | 7B mLSTM/sLSTM recurrent LLM (`affine:4:64`) | 5.8 GB peak (4.65 GB weights) | Prose PPL 20.55 · code PPL 1.89 · 24.0 tok/s (debug) | `force_bos_token_insert` lowered prose PPL from 44 to 20.55; 1536 prefix + 512 scored tokens ([#843](https://github.com/goodmai/basalt/issues/843), [#864](https://github.com/goodmai/basalt/pull/864), [#871](https://github.com/goodmai/basalt/pull/871)) |
 | `state-spaces/mamba3-mimo-187m` | 187M Mamba-3 MIMO RoPE-SSM (`fp32`) | 0.66 GB peak (0.53 GB served) | Prose PPL 88.39 · code PPL 15.47 · 45.0 tok/s (debug) · 286 tok/s served (release) | Needs a safetensors pack: [build it](#building-the-mamba-3-pack). Stepped == chunked fp32 parity (`8e-5`); 1536 prefix + 512 scored tokens ([#847](https://github.com/goodmai/basalt/issues/847), [#867](https://github.com/goodmai/basalt/pull/867), [#871](https://github.com/goodmai/basalt/pull/871)) |
 | `fla-hub/retnet-1.3B-100B` | 1.3B RetNet (`retnet`, fla-hub layout: 24 MultiScaleRetention layers, 8 heads with fixed decay γ = 1 − 2^(−5−h), RoPE, swish-gated RMSNorm output, SwiGLU MLP; `bf16`) | not yet measured | Prose 1.058 bits/byte (PPL 24.34, 191 tokens, bf16) · float32 chunked prefill + 40 decode steps within 1.5e-6 of the one-shot forward, argmax 160/160 (release, main 9fa0184 + #816 RetNet change) | Chunked prefill (64-token parallel retention chunks) and recurrent one-token decode; tiny-fixture parity against a quadratic-mask reference and a scalar CPU retention loop; real-weight test `RetNetRealModelTests` (`BASALT_E2E_RETNET_MODEL`) ([#816](https://github.com/goodmai/basalt/issues/816)) |
+
+### Chain-of-thought monitorability (#928)
+
+`basalt bench monitorability --url http://127.0.0.1:8080 --model <id>` (and the `basalt:monitorability` benchmark adapter) measures reasoning necessity gap (`accuracy(thinking) − accuracy(no thinking)`), readability (`mean_ngram_loop_rate`, non-language share, prompt-script alignment), truncation rate, causal relevance via assistant reasoning perturbation, and planted-cue verbalization recall (`MonitorabilityScorer`). To monitor requests in production (off by default, zero decode-path overhead when disabled), enable `--reasoning-monitor` (or the `reasoning_monitor:` section in Compose): flagged and blocked verdicts appear under `"reasoning_monitor"` in responses and `reasoningMonitor` in `/api/v1/stats` and `/v1/telemetry/frontier`, and `.block` sets `finish_reason: "content_filter"` while withholding assistant text.
+
+| Model / Pack | Necessity gap | Loop rate (`reasoning.mean_ngram_loop_rate`) | Causal relevance / Cue recall | Status |
+|---|---|---|---|---|
+| `goodmai/Qwen3.8-27B-3bit-MLX-TextOnly` | `+0.30` (`20/20` thinking on vs `14/20` off, [#908](https://github.com/goodmai/basalt/issues/908)) | `0.22` ([#923](https://github.com/goodmai/basalt/issues/923)) | not yet measured | 8-bit comparison not yet measured |
+| `Qwen3.6-35B` | not yet measured | `0.27` ([#923](https://github.com/goodmai/basalt/issues/923)) | not yet measured | — |
+| `Inkling 2` (3-pass latent loop) | not yet measured | `0.09` ([#650](https://github.com/goodmai/basalt/issues/650), [#923](https://github.com/goodmai/basalt/issues/923)) | not yet measured | Latent 3-pass compute |
+| `Gemma-4-26B` / `8-bit` packs | not yet measured | not yet measured | not yet measured | Tracked in [#928](https://github.com/goodmai/basalt/issues/928) |
 
 ### Gemma 4 assistant drafters (`--mtp`)
 

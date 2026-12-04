@@ -20,8 +20,10 @@ struct PrefillAttentionScratch: Sendable, Equatable {
         guard let heads = text["num_attention_heads"] as? Int, heads > 0 else { return nil }
         let fused = nax ? fusedHeadDims.union([512]) : fusedHeadDims
         var dims = ["head_dim", "global_head_dim"].compactMap { text[$0] as? Int }
+        let modelType = (text["model_type"] as? String ?? config?["model_type"] as? String)?.lowercased() ?? ""
         if let rank = text["kv_lora_rank"] as? Int, let rope = text["qk_rope_head_dim"] as? Int,
-           (text["model_type"] as? String) == BailingHybridModel.modelType || text["layer_group_size"] is Int
+           [BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType].contains(modelType)
+               || text["layer_group_size"] is Int
         {
             if rope > 0 && !(rank + rope == 192 && rank == 128) { return Self(heads: heads) }
             dims.append(rank + rope)

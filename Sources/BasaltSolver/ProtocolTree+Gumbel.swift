@@ -1,6 +1,11 @@
 import BasaltEnvs
 import Foundation
 
+public struct GumbelLeafQuery<Environment: TaskEnvironment>: Sendable {
+    public let leaf: ProtocolNode<Environment>
+    public let parent: ProtocolNode<Environment>?
+}
+
 extension ProtocolTree {
     public mutating func runGumbelRootSearch(
         config: GumbelMuZeroConfig = GumbelMuZeroConfig(),
@@ -9,6 +14,19 @@ extension ProtocolTree {
         focus: Float = 0.5,
         using rng: inout some RandomNumberGenerator,
         evaluateLeaf: (ProtocolNode<Environment>) -> LeafEvaluation
+    ) -> GumbelSearchResult? {
+        runGumbelRootSearchWithParent(
+            config: config, rootLogits: rootLogits, rootEvaluation: rootEvaluation,
+            focus: focus, using: &rng) { query in evaluateLeaf(query.leaf) }
+    }
+
+    public mutating func runGumbelRootSearchWithParent(
+        config: GumbelMuZeroConfig = GumbelMuZeroConfig(),
+        rootLogits: [Int: Float],
+        rootEvaluation: LeafEvaluation,
+        focus: Float = 0.5,
+        using rng: inout some RandomNumberGenerator,
+        evaluateLeaf: (GumbelLeafQuery<Environment>) -> LeafEvaluation
     ) -> GumbelSearchResult? {
         if nodes[0].status == .unexpanded { stepSelectedPath(path: [0], evaluation: rootEvaluation) }
         let alive = nodes[0].childIndices.filter { nodes[$0].status != .dead }
@@ -73,7 +91,7 @@ extension ProtocolTree {
 
     private mutating func runGumbelSimulations(
         for childIndices: [Int], visitsPerAction: Int, focus: Float,
-        fallbackEvaluation: LeafEvaluation, evaluateLeaf: (ProtocolNode<Environment>) -> LeafEvaluation
+        fallbackEvaluation: LeafEvaluation, evaluateLeaf: (GumbelLeafQuery<Environment>) -> LeafEvaluation
     ) {
         for childIndex in childIndices {
             for _ in 0 ..< visitsPerAction {
@@ -84,7 +102,10 @@ extension ProtocolTree {
                 case .dead: break
                 case .terminal: stepSelectedPath(path: path, evaluation: fallbackEvaluation)
                 case .expanded: backpropagate(path: path, leafValue: nodes[leaf].value)
-                case .unexpanded: stepSelectedPath(path: path, evaluation: evaluateLeaf(nodes[leaf]))
+                case .unexpanded:
+                    let parentNode = nodes[leaf].parentIndex >= 0 ? nodes[nodes[leaf].parentIndex] : nil
+                    let query = GumbelLeafQuery(leaf: nodes[leaf], parent: parentNode)
+                    stepSelectedPath(path: path, evaluation: evaluateLeaf(query))
                 }
             }
         }

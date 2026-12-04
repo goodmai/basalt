@@ -12,6 +12,7 @@ extension SolverLatentActor {
         let normEntropy: Float
         let novelty: Float
         let priors: [Int: Float]
+        let logits: [Int: Float]
         let tacticalExpertShare: Float
         let latentNorm: Float
     }
@@ -42,9 +43,14 @@ extension SolverLatentActor {
             self.subgoalVector = globalGoalCond
         }
         let decoded = try ctx.model.decodePolicy(operatorVector: rootOut.operatorVector, legalMasks: [state.legalMask])
+        let logitsArr = decoded.logits[0].asArray(Float.self)
         let probs = decoded.probs[0].asArray(Float.self)
         var priors: [Int: Float] = [:]
-        state.legalMask.forEach { a in priors[a] = probs[a] }
+        var logits: [Int: Float] = [:]
+        state.legalMask.forEach { a in
+            priors[a] = probs[a]
+            logits[a] = logitsArr[a]
+        }
         let normEnt = Float(rootOut.router.entropy[0].item(Double.self))
             / max(1e-6, Float(log(Double(max(2, ctx.model.router.expertCount)))))
         let novelty = ctx.bankS.assign(stopGradient(rootOut.delta)).novelty[0].item(Float.self)
@@ -64,7 +70,7 @@ extension SolverLatentActor {
         return RootNodeEval(
             zRoot: zRoot, value: rootOut.value[0].item(Float.self),
             dWin: rootOut.dWin[0].item(Float.self), dLoss: rootOut.dLoss[0].item(Float.self),
-            normEntropy: normEnt, novelty: novelty, priors: priors,
+            normEntropy: normEnt, novelty: novelty, priors: priors, logits: logits,
             tacticalExpertShare: tacticalShare, latentNorm: zNorm)
     }
 
