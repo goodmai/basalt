@@ -110,7 +110,13 @@ package struct WeightConverter: Sendable {
         let configURL = source.appending(component: "config.json")
         guard let sourceConfig = ModelCache.config(at: source) else { throw Failure.malformed("\(configURL.path) is missing or unreadable") }
         let layout = try SourceLayout(directory: source, config: sourceConfig, configData: Data(contentsOf: configURL))
-        let config = if case .nf4 = precision { Self.recordingNF4Passthrough(sourceConfig, layout) } else { sourceConfig }
+        let config = if case .nf4 = precision {
+            Self.recordingNF4Passthrough(sourceConfig, layout)
+        } else if precision == .nvfp4 {
+            Self.recordingNonLinearPassthrough(sourceConfig, layout)
+        } else {
+            sourceConfig
+        }
         try checkNF4Source(layout, source: source)
         let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf) }
         var converter = self
@@ -171,29 +177,14 @@ extension WeightConverter {
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let pair = isWeight ? lora?.pairs[base] : nil
-        let nf4: Int? = if case .nf4(let groupSize) = precision,
-            Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize, allowBareExperts: allowsBareStackedExperts) { groupSize } else { nil }
-        let useMXFP4 = precision == .mxfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts)
-        let useNVFP4 = precision == .nvfp4 && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts)
+        let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
-        if nf4 == nil, !useMXFP4, !useNVFP4, pair == nil, let packed, let target, packed.quantization.asTuple == target.asTuple {
-            return packed.arrays(base, weight: tensor)
+        if pair == nil, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
+            return unchanged
         }
-        if nf4 == nil, !useMXFP4, !useNVFP4, pair == nil, packed == nil, target == nil { return [key: cast(tensor)] }
         var weight = Self.dense(tensor, packed)
         if let pair, let lora { weight = try LoRAUpdate.merged(weight, pair, scale: lora.scale, layer: base) }
-        if let nf4 {
-            let (codes, scales) = NF4Metal.quantized(weight, groupSize: nf4)
-            return [base + ".weight": codes, base + ".scales": scales]
-        }
-        if useMXFP4 {
-            let (wq, scales, _) = MLX.quantized(weight, groupSize: 32, bits: 4, mode: .mxfp4)
-            return [base + ".weight": wq, base + ".scales": scales]
-        }
-        if useNVFP4 {
-            let (wq, scales, global) = Self.quantizedNVFP4(weight)
-            return [base + ".weight": wq, base + ".scales": scales, base + ".global_scale": global]
-        }
+        if let special { return encodedSpecial(special, weight: weight, base: base) }
         guard let target else { return [key: cast(weight)] }
         let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
         return PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq)
@@ -235,16 +226,14 @@ extension WeightConverter {
 
     static func dense(_ tensor: MLXArray, _ packed: PackedWeight?) -> MLXArray {
         guard let packed else { return tensor }
-        if let globalScale = packed.globalScale, tensor.ndim == 3, globalScale.ndim == 1 {
-            let deq = MLX.dequantized(
+        if packed.directGlobalScale, let globalScale = packed.globalScale {
+            return UniversalSourceReader.dequantizeDirectGlobalScale(
                 tensor, scales: packed.scales, biases: packed.biases,
-                groupSize: packed.quantization.groupSize, bits: packed.quantization.bits, mode: packed.quantization.mode)
-            return (deq * (globalScale / (448 * 6)).reshaped([-1, 1, 1])).asType(deq.dtype)
+                globalScale: globalScale, quantization: packed.quantization)
         }
-        return MLX.dequantized(
+        return UniversalSourceReader.dequantizeWithGlobalScale(
             tensor, scales: packed.scales, biases: packed.biases,
-            groupSize: packed.quantization.groupSize, bits: packed.quantization.bits, mode: packed.quantization.mode,
-            globalScale: packed.globalScale)
+            globalScale: packed.globalScale, quantization: packed.quantization)
     }
 
     static func isLinearLike(_ key: String, _ tensor: MLXArray, allowBareExperts: Bool = false) -> Bool {
@@ -257,7 +246,8 @@ extension WeightConverter {
         guard path.last == "weight" || bareExpert else { return false }
         let parents = bareExpert ? path[...] : path.dropLast()
         return !parents.contains { part in
-            part == "gate" || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
+            part == "gate" || part == "per_layer_inputs"
+                || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }
         }
     }
 
@@ -340,10 +330,13 @@ extension WeightConverter {
             config["quantization"] = block
             config["quantization_config"] = block
         case .nvfp4:
-            let block = Self.mergingDisabled(disabledLayers, into: ["bits": 4, "group_size": 16, "mode": "nvfp4"])
-            config["quantization"] = block
-            config["quantization_config"] = block
+            var block: [String: Any] = ["bits": 4, "group_size": 16, "mode": "nvfp4"]
+            for (k, v) in Self.nonLinearQuantizationEntries(in: config) where block[k] == nil { block[k] = v }
+            let merged = Self.mergingDisabled(disabledLayers, into: block)
+            config["quantization"] = merged
+            config["quantization_config"] = merged
         }
+        if precision != .source { config["raon_global_scaled_linears"] = nil }
         try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
             .write(to: output.appending(component: "config.json"))
     }
@@ -371,6 +364,7 @@ struct PackedWeight {
     var scales: MLXArray
     var biases: MLXArray?
     var globalScale: MLXArray? = nil
+    var directGlobalScale: Bool = false
     var quantization: BaseConfiguration.Quantization
 
     func arrays(_ base: String, weight: MLXArray) -> [String: MLXArray] {
@@ -386,6 +380,7 @@ struct SourceLayout {
     let shardOf: [String: URL]
     let quantization: BaseConfiguration.PerLayerQuantization?
     let allowsBareStackedExperts: Bool
+    let globalScaledLinears: Set<String>
 
     init(directory: URL, config: [String: Any], configData: Data) throws {
         let index = (try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")))
@@ -402,6 +397,7 @@ struct SourceLayout {
         let modelType = (config["model_type"] as? String)
             ?? ((config["text_config"] as? [String: Any])?["model_type"] as? String)
         allowsBareStackedExperts = modelType.map { AliceAIModel.supportedModelTypes.contains($0.lowercased()) } ?? false
+        globalScaledLinears = Self.directGlobalScaledLayers(in: config)
         quantization = (config["quantization"] == nil && config["quantization_config"] == nil)
             ? nil : try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData).perLayerQuantization
         for key in shardOf.keys where key.hasSuffix(".scales") {
@@ -410,6 +406,16 @@ struct SourceLayout {
                 throw WeightConverter.Failure.malformed("\(base) is quantized but config.json has no quantization for it")
             }
         }
+    }
+
+    static func directGlobalScaledLayers(in config: [String: Any]) -> Set<String> {
+        let entries = (config["raon_global_scaled_linears"] as? [String]) ?? []
+        var out: Set<String> = []
+        for entry in entries {
+            out.insert(entry)
+            out.insert(entry.hasPrefix("model.") ? String(entry.dropFirst("model.".count)) : "model.\(entry)")
+        }
+        return out
     }
 
     func isCompanion(_ key: String) -> Bool {
@@ -432,7 +438,9 @@ struct SourceLayout {
         guard let scales = try take(base + ".scales") else { return nil }
         return PackedWeight(
             scales: scales, biases: try take(base + ".biases"),
-            globalScale: try take(base + ".global_scale"), quantization: quantization)
+            globalScale: try take(base + ".global_scale"),
+            directGlobalScale: globalScaledLinears.contains(base),
+            quantization: quantization)
     }
 }
 
@@ -489,7 +497,7 @@ struct ShardWriter {
 }
 
 extension WeightConverter {
-    static func quantizedNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+    package static func quantizedNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         guard weight.ndim == 3 else {
             let global = maximum(abs(weight.asType(.float32)).max(), MLXArray(Float(1e-12)))
             let (wq, scales, _) = MLX.quantized(weight, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: global)

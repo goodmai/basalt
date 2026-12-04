@@ -204,6 +204,8 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
     public var adaLoRATargetRank: Int?
     public var adaLoRASchedule: AdaLoRARankScheduleConfig?
     public var stabilityTelemetryEvery: Int?
+    public var adapterInit: AdapterInitMethod?
+    public var veraConfig: VeRAConfig?
 
     public var effectiveMethod: AdapterMethod {
         if let adaLoRATargetRank {

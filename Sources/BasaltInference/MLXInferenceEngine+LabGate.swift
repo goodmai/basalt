@@ -298,7 +298,7 @@ extension MLXInferenceEngine {
         for (key, value) in adapter.parameters.flattened() {
             let ownerPath = key.split(separator: ".").dropLast().joined(separator: ".")
             if key.hasSuffix(".lora_a") || key.hasSuffix(".lora_b") || key.hasSuffix(".m") {
-                guard let linear = modules[ownerPath] as? Linear else {
+                guard let linear = modules[ownerPath] as? Linear, Self.restorable(linear) else {
                     throw refused("\(key) belongs to no linear layer of this model")
                 }
                 let (outputs, inputs) = linear.shape

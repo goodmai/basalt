@@ -129,20 +129,99 @@ public enum EditProgramValidator {
     }
 
     public static func validateIdentifier(_ value: String, field: String) throws(EditValidationError) {
-        guard !value.isEmpty, value.count <= 512 else {
+        try validateIdentifierChars(value, field: field, allowWildcard: false)
+    }
+
+    public static func validatePatternIdentifier(_ value: String, field: String) throws(EditValidationError) {
+        try validateIdentifierChars(value, field: field, allowWildcard: true)
+    }
+
+    public static func matchesPattern(_ name: String, pattern: String) -> Bool {
+        let nameParts = name.split(separator: ".", omittingEmptySubsequences: false)
+        let patParts = pattern.split(separator: ".", omittingEmptySubsequences: false)
+        if matchSegments(nameParts, patternParts: patParts) {
+            return true
+        }
+        if let firstPat = patParts.first, !wrapperPrefixes.contains(firstPat.lowercased()) {
+            var stripped = nameParts[...]
+            while let first = stripped.first, wrapperPrefixes.contains(first.lowercased()), stripped.count > 1 {
+                stripped = stripped.dropFirst()
+                if matchSegments(Array(stripped), patternParts: patParts) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func matchSegments(_ nameParts: [Substring], patternParts: [Substring]) -> Bool {
+        guard nameParts.count == patternParts.count else { return false }
+        for (segment, pat) in zip(nameParts, patternParts) {
+            if !matchSegment(segment, pattern: pat) { return false }
+        }
+        return true
+    }
+
+    private static func matchSegment(_ text: Substring, pattern: Substring) -> Bool {
+        if pattern == "*" { return !text.isEmpty }
+        var ti = text.startIndex
+        var pi = pattern.startIndex
+        var starIdx: String.Index?
+        var matchTi = ti
+        while ti < text.endIndex {
+            if pi < pattern.endIndex, pattern[pi] == text[ti] {
+                ti = text.index(after: ti)
+                pi = pattern.index(after: pi)
+            } else if pi < pattern.endIndex, pattern[pi] == "*" {
+                starIdx = pi
+                matchTi = ti
+                pi = pattern.index(after: pi)
+            } else if let s = starIdx {
+                matchTi = text.index(after: matchTi)
+                ti = matchTi
+                pi = pattern.index(after: s)
+            } else {
+                return false
+            }
+        }
+        while pi < pattern.endIndex, pattern[pi] == "*" {
+            pi = pattern.index(after: pi)
+        }
+        return pi == pattern.endIndex
+    }
+
+    private static func isIdentifierScalar(_ scalar: UnicodeScalar, allowWildcard: Bool) -> Bool {
+        switch scalar.value {
+        case 0x30 ... 0x39, 0x41 ... 0x5A, 0x61 ... 0x7A, 0x2E, 0x5F, 0x2D:
+            return true
+        case 0x2A:
+            return allowWildcard
+        default:
+            return false
+        }
+    }
+
+    private static func validateIdentifierChars(
+        _ value: String,
+        field: String,
+        allowWildcard: Bool
+    ) throws(EditValidationError) {
+        guard !value.isEmpty, value.count <= 512,
+              !value.contains(".."), !value.hasPrefix("."), !value.hasSuffix(".") else {
             throw .invalidIdentifier(field: field, value: value)
         }
-        guard !value.contains(".."), !value.hasPrefix("."), !value.hasSuffix(".") else {
-            throw .invalidIdentifier(field: field, value: value)
-        }
+        var hasAlnum = false
         for scalar in value.unicodeScalars {
-            let allowed = (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                || scalar == "." || scalar == "_" || scalar == "-"
-            guard allowed else {
+            guard isIdentifierScalar(scalar, allowWildcard: allowWildcard) else {
                 throw .invalidIdentifier(field: field, value: value)
             }
+            if scalar.value >= 0x30 {
+                let code = scalar.value
+                if code != 0x5F { hasAlnum = true }
+            }
+        }
+        if allowWildcard, !hasAlnum {
+            throw .invalidIdentifier(field: field, value: value)
         }
     }
 
@@ -231,6 +310,8 @@ extension EditProgramValidator {
             }
         case .shift(let tensor, let start, let count, _):
             try validateShift(tensor: tensor, start: start, count: count, shape: policy.tensorShapes?[tensor])
+        case .shiftMatched(let pattern, let start, let count, _):
+            try validateShiftMatched(pattern: pattern, start: start, count: count, policy: policy)
         case .clip(let tensor, let factor):
             guard factor.isFinite, factor > 0 else {
                 throw .invalidClipFactor(tensor: tensor, factor: factor)
@@ -244,7 +325,11 @@ extension EditProgramValidator {
         _ op: EditOp,
         policy: OpValidationPolicy
     ) throws(EditValidationError) {
-        try validateIdentifier(op.targetName, field: "target")
+        if case .shiftMatched = op {
+            try validatePatternIdentifier(op.targetName, field: "target")
+        } else {
+            try validateIdentifier(op.targetName, field: "target")
+        }
         for key in op.tensorKeys {
             try validateIdentifier(key, field: "tensor_key")
         }
@@ -260,6 +345,35 @@ extension EditProgramValidator {
             guard values.allSatisfy(\.isFinite) else {
                 throw .nonFiniteValue(target: op.targetName, detail: "operand '\(key)' contains NaN or Inf")
             }
+        }
+    }
+
+    private static func validateShiftMatched(
+        pattern: String,
+        start: Int,
+        count: Int,
+        policy: OpValidationPolicy
+    ) throws(EditValidationError) {
+        guard start >= 0, count > 0, start <= Int.max - count else {
+            throw .invalidSlice(tensor: pattern, start: start, count: count, limit: nil)
+        }
+        guard let shapes = policy.tensorShapes else { return }
+        let matches = shapes.keys.filter { matchesPattern($0, pattern: pattern) }.sorted()
+        guard !matches.isEmpty else {
+            throw .missingTensor(key: pattern)
+        }
+        for matched in matches {
+            if let forbidden = forbiddenTargetKind(for: matched, scope: policy.scope) {
+                throw .forbiddenTarget(target: matched, kind: forbidden)
+            }
+            let partial = isPartialExpertScaleShift(
+                .shift(tensor: matched, start: start, count: count, valueKey: ""),
+                shape: shapes[matched]
+            )
+            if isScaleTensor(matched), !partial {
+                throw .wholeTensorRescale(target: matched, reason: "mutating scale parameters rescales the tensor")
+            }
+            try validateShift(tensor: matched, start: start, count: count, shape: shapes[matched])
         }
     }
 

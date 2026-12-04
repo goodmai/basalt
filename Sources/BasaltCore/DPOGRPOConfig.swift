@@ -60,7 +60,7 @@ public enum PreferencePairsLoader {
         return PreferencePair(prompt: prompt, chosen: chosen, rejected: rejected)
     }
 
-    private static func extractPrompt(from object: [String: Any]) -> String? {
+    static func extractPrompt(from object: [String: Any]) -> String? {
         if let direct = object["prompt"] as? String,
            !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return direct
@@ -87,7 +87,7 @@ public enum PreferencePairsLoader {
         return parts.map { $0.role.isEmpty ? $0.content : "\($0.role): \($0.content)" }.joined(separator: "\n")
     }
 
-    private static func extractText(from value: Any?) -> String? {
+    static func extractText(from value: Any?) -> String? {
         if let text = value as? String {
             return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }
@@ -105,12 +105,16 @@ public enum PreferencePairsLoader {
 
 public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var pairsPath: String
+    public var algorithm: OfflinePreferenceAlgorithm = .dpo
     public var beta: Float = 0.1
     public var iterations: Int = 50
     public var learningRate: Float = 5e-5
     public var batchSize: Int = 2
     public var maxSeqLen: Int = 1024
     public var labelSmoothing: Float = 0.0
+    public var simpoGamma: Float = 0.5
+    public var ktoDesirableWeight: Float = 1.0
+    public var ktoUndesirableWeight: Float = 1.0
     public var referenceFree: Bool = false
     public var rank: Int = 16
     public var layers: [Int]?
@@ -128,6 +132,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var maxSharpeningTax: Float = 0.8
     public var minEntropy: Float = 0.05
 
+    public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {
         var resolved = optimizerOptions ?? TrainingOptimizerOptions(kind: optimizer, weightDecay: weightDecay)
@@ -159,9 +164,64 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         self.maxSeqLen = maxSeqLen
     }
 
+    public static func orpo(
+        pairsPath: String,
+        lambda: Float = 0.1,
+        iterations: Int = 50,
+        learningRate: Float = 5e-5,
+        batchSize: Int = 2,
+        maxSeqLen: Int = 1024
+    ) -> OfflineDPOConfig {
+        var config = OfflineDPOConfig(
+            pairsPath: pairsPath, beta: lambda, iterations: iterations,
+            learningRate: learningRate, batchSize: batchSize, maxSeqLen: maxSeqLen
+        )
+        config.algorithm = .orpo
+        config.referenceFree = true
+        return config
+    }
+
+    public static func simpo(
+        pairsPath: String,
+        beta: Float = 2.0,
+        gamma: Float = 0.5,
+        iterations: Int = 50,
+        learningRate: Float = 5e-5,
+        batchSize: Int = 2
+    ) -> OfflineDPOConfig {
+        var config = OfflineDPOConfig(
+            pairsPath: pairsPath, beta: beta, iterations: iterations,
+            learningRate: learningRate, batchSize: batchSize
+        )
+        config.algorithm = .simpo
+        config.simpoGamma = gamma
+        config.referenceFree = true
+        return config
+    }
+
+    public static func kto(
+        dataPath: String,
+        beta: Float = 0.1,
+        desirableWeight: Float = 1.0,
+        undesirableWeight: Float = 1.0,
+        iterations: Int = 50,
+        learningRate: Float = 5e-5
+    ) -> OfflineDPOConfig {
+        var config = OfflineDPOConfig(
+            pairsPath: dataPath, beta: beta, iterations: iterations, learningRate: learningRate
+        )
+        config.algorithm = .kto
+        config.ktoDesirableWeight = desirableWeight
+        config.ktoUndesirableWeight = undesirableWeight
+        return config
+    }
+
     public func validate(prefix: String = "dpo") throws(BasaltError) {
         guard !pairsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw .invalidRequestStructure(details: "\(prefix): pairsPath cannot be empty")
+        }
+        if algorithm == .kto && referenceFree {
+            throw .invalidRequestStructure(details: "\(prefix): kto requires reference log-probabilities and cannot set referenceFree")
         }
         try ConfigBounds.requirePositive(beta, max: 100, name: "beta", prefix: prefix)
         try ConfigBounds.requireInt(iterations, in: 1 ... 10_000, name: "iterations", prefix: prefix)
@@ -169,6 +229,9 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         try ConfigBounds.requireInt(batchSize, in: 1 ... 64, name: "batchSize", prefix: prefix)
         try ConfigBounds.requireInt(maxSeqLen, in: 16 ... 32_768, name: "maxSeqLen", prefix: prefix)
         try ConfigBounds.requireHalfOpen(labelSmoothing, in: 0.0 ..< 0.5, name: "labelSmoothing", prefix: prefix)
+        try ConfigBounds.requireNonNegative(simpoGamma, max: 100, name: "simpoGamma", prefix: prefix)
+        try ConfigBounds.requirePositive(ktoDesirableWeight, max: 100, name: "ktoDesirableWeight", prefix: prefix)
+        try ConfigBounds.requirePositive(ktoUndesirableWeight, max: 100, name: "ktoUndesirableWeight", prefix: prefix)
         try ConfigBounds.requirePositive(maxGradNorm, max: Float.greatestFiniteMagnitude, name: "maxGradNorm", prefix: prefix)
         try ConfigBounds.requireNonNegative(weightDecay, max: Float.greatestFiniteMagnitude, name: "weightDecay", prefix: prefix)
         try ConfigBounds.requirePositive(maxSharpeningTax, max: 1, name: "maxSharpeningTax", prefix: prefix)
@@ -197,10 +260,31 @@ public struct OfflineDPOReport: Sendable, Equatable, Codable {
     }
 }
 
+public enum GRPOLossType: String, Sendable, Equatable, Codable, CaseIterable {
+    case grpo
+    case dapo
+}
+
+public struct GRPOClipBounds: Sendable, Equatable, Codable {
+    public var low: Float
+    public var high: Float
+
+    public init(low: Float, high: Float) {
+        self.low = low
+        self.high = high
+    }
+}
+
 public struct GRPOConfig: Sendable, Equatable, Codable {
     public var groupSize: Int = 4
     public var betaKL: Float = 0.04
     public var clipEpsilon: Float = 0.2
+    public var clipEpsilonHigh: Float?
+    public var lossType: GRPOLossType = .grpo
+    public var dynamicSampling: Bool = false
+    public var maxDynamicResampleAttempts: Int = 3
+    public var overlongCacheLength: Int = 0
+    public var overlongMaxLength: Int?
     public var rounds: Int = 8
     public var ppoEpochs: Int = 2
     public var maxTokens: Int = 64
@@ -220,6 +304,13 @@ public struct GRPOConfig: Sendable, Equatable, Codable {
     public var applyOverlay: Bool = false
     public var stabilityTelemetryEvery: Int?
 
+    public var effectiveClipEpsilonHigh: Float {
+        clipEpsilonHigh ?? (lossType == .dapo ? max(clipEpsilon, 0.28) : clipEpsilon)
+    }
+    public var clipBounds: GRPOClipBounds {
+        GRPOClipBounds(low: clipEpsilon, high: effectiveClipEpsilonHigh)
+    }
+    public var effectiveOverlongMaxLength: Int { overlongMaxLength ?? maxTokens }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {
         var resolved = optimizerOptions ?? TrainingOptimizerOptions(kind: optimizer, weightDecay: weightDecay)
@@ -244,6 +335,31 @@ public struct GRPOConfig: Sendable, Equatable, Codable {
         self.seed = seed
     }
 
+    public static func dapo(
+        groupSize: Int = 8,
+        rounds: Int = 8,
+        maxTokens: Int = 64,
+        learningRate: Float = 5e-5,
+        overlongCacheLength: Int? = nil,
+        seed: UInt64 = 42
+    ) -> GRPOConfig {
+        var config = GRPOConfig(
+            groupSize: groupSize,
+            betaKL: 0.0,
+            clipEpsilon: 0.2,
+            rounds: rounds,
+            learningRate: learningRate,
+            seed: seed
+        )
+        config.maxTokens = maxTokens
+        config.lossType = .dapo
+        config.clipEpsilonHigh = 0.28
+        config.dynamicSampling = true
+        config.maxDynamicResampleAttempts = 3
+        config.overlongCacheLength = overlongCacheLength ?? max(1, maxTokens / 4)
+        return config
+    }
+
     public func validate(prefix: String = "grpo") throws(BasaltError) {
         try ConfigBounds.requireInt(groupSize, in: 2 ... 64, name: "groupSize", prefix: prefix)
         try ConfigBounds.requireNonNegative(betaKL, max: 100, name: "betaKL", prefix: prefix)
@@ -255,8 +371,24 @@ public struct GRPOConfig: Sendable, Equatable, Codable {
         try ConfigBounds.requirePositive(learningRate, max: 1, name: "learningRate", prefix: prefix)
         try ConfigBounds.requirePositive(maxGradNorm, max: Float.greatestFiniteMagnitude, name: "maxGradNorm", prefix: prefix)
         try ConfigBounds.requireNonNegative(weightDecay, max: Float.greatestFiniteMagnitude, name: "weightDecay", prefix: prefix)
+        try validateDAPOOptions(prefix: prefix)
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
+    }
+
+    private func validateDAPOOptions(prefix: String) throws(BasaltError) {
+        if let high = clipEpsilonHigh {
+            try ConfigBounds.requireOpenUnit(high, name: "clipEpsilonHigh", prefix: prefix)
+            guard high >= clipEpsilon else {
+                throw .invalidRequestStructure(details: "\(prefix): clipEpsilonHigh (\(high)) must be >= clipEpsilon (\(clipEpsilon))")
+            }
+        }
+        try ConfigBounds.requireInt(maxDynamicResampleAttempts, in: 0 ... 16, name: "maxDynamicResampleAttempts", prefix: prefix)
+        try ConfigBounds.requireInt(overlongCacheLength, in: 0 ... maxTokens, name: "overlongCacheLength", prefix: prefix)
+        if let maxLen = overlongMaxLength {
+            let lower = max(1, overlongCacheLength)
+            try ConfigBounds.requireInt(maxLen, in: lower ... maxTokens, name: "overlongMaxLength", prefix: prefix)
+        }
     }
 }
 
@@ -300,6 +432,7 @@ public struct GRPOReport: Sendable, Equatable, Codable {
     public var meanKL: Float = 0
     public var updatesApplied: Int = 0
     public var skippedGroups: Int = 0
+    public var dynamicResamples: Int = 0
     public var gatePassed: Bool = false
     public var outputPath: String = ""
     public var stabilitySummary: TrainingStabilitySummary?
@@ -327,6 +460,30 @@ public enum GRPOAdvantage {
         }
         let denom = max(variance.squareRoot(), floor)
         return rewards.map { ($0 - mean) / denom }
+    }
+
+    public static func hasNonZeroVariance(rewards: [Float], eps: Float = 1e-6) -> Bool {
+        normalize(rewards: rewards, eps: eps).contains { $0 != 0 }
+    }
+
+    public static func overlongPenalty(length: Int, maxLength: Int, cacheLength: Int) -> Float {
+        guard cacheLength > 0, maxLength > 0 else { return 0 }
+        let softStart = max(0, maxLength - cacheLength)
+        if length <= softStart { return 0 }
+        if length > maxLength { return -1 }
+        return Float(softStart - length) / Float(cacheLength)
+    }
+
+    public static func applyOverlongShaping(
+        rewards: [Float],
+        lengths: [Int],
+        maxLength: Int,
+        cacheLength: Int
+    ) -> [Float] {
+        guard cacheLength > 0, rewards.count == lengths.count else { return rewards }
+        return zip(rewards, lengths).map { reward, length in
+            reward + overlongPenalty(length: length, maxLength: maxLength, cacheLength: cacheLength)
+        }
     }
 }
 

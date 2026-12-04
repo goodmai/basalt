@@ -65,17 +65,14 @@ extension MACaQRefiner {
         var linears: [LinearEntry] = []
         var switches: [SwitchEntry] = []
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx),
-                  !path.contains("router"), !path.hasSuffix("in_proj_b"), !path.hasSuffix("in_proj_a")
-            else { continue }
+            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
             if let nf4 = mod as? NF4Linear {
                 let (outF, inF) = nf4.shape
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
                 linears.append(LinearEntry(path: path, groupKey: gKey, module: nf4, outFeatures: outF, inFeatures: inF))
             } else if let ql = mod as? QuantizedLinear, type(of: ql) == QuantizedLinear.self, ql.globalScale == nil,
                       ([2, 3, 4].contains(ql.bits) && ql.mode == .affine) || (ql.bits == 4 && ql.mode == .mxfp4) {
-                let outF = ql.weight.dim(0)
-                let inF = (ql.weight.dim(1) * 32) / ql.bits
+                let (outF, inF) = (ql.weight.dim(0), (ql.weight.dim(1) * 32) / ql.bits)
                 let gKey = QTIPQuantizer.sharedInputGroupKey(path: path, inFeatures: inF, sharedMoERHT: false)
                 linears.append(LinearEntry(path: path, groupKey: gKey, module: ql, outFeatures: outF, inFeatures: inF))
             } else if let qsw = mod as? QuantizedSwitchLinear,
@@ -290,9 +287,7 @@ extension MACaQRefiner {
         var (linears, switches) = ([LinearEntry](), [SwitchEntry]())
         let align = max(blockSize, mode.groupSize)
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx),
-                  !path.contains("router"), !path.hasSuffix("in_proj_b"), !path.hasSuffix("in_proj_a")
-            else { continue }
+            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
                 let outF = ql.weight.dim(0)
                 let inF = (ql.weight.dim(1) * 32) / ql.bits
@@ -391,7 +386,7 @@ private enum MACaQSwitchBuilder {
         guard let rawW = p["weight"] else { return nil }
         let denseAll: MLXArray
         if let qsw = item.module as? QuantizedSwitchLinear, let s = p["scales"] {
-            denseAll = dequantized(rawW, scales: s, biases: p["biases"], groupSize: qsw.groupSize, bits: qsw.bits, mode: qsw.mode)
+            denseAll = UniversalSourceReader.dequantizeSwitchLinear(qsw, weight: rawW, scales: s, biases: p["biases"], dtype: .float32)
         } else {
             denseAll = rawW
         }

@@ -43,6 +43,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
     private var verifyCalls = 0
     private(set) var replayRounds = 0
     private var evalTargets: [MLXArray] = []
+    private let forwardProbe: (any ForwardProbe)?
 
     struct Prompt {
         let input: LMInput
@@ -66,6 +67,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
         self.sampler = decoding.sampler
         self.maxTokens = decoding.maxTokens
         self.history = prompt.history
+        self.forwardProbe = decoding.forwardProbe
         let start = Date()
         try prepare(input: prompt.input, prefill: decoding.prefill)
         promptPrefillTime = Date().timeIntervalSince(start)
@@ -78,34 +80,12 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
             targetVerifiedTokenCount: verified, emittedTokenCount: tokenCount)
     }
 
-    private mutating func takeForcedTokens(limit: Int) -> [Int] {
-        guard grammarJumpForward, limit > 0 else { return [] }
-        if !queuedForced.isEmpty {
-            defer { queuedForced.removeAll(keepingCapacity: true) }
-            return Array(queuedForced.prefix(limit))
-        }
-        if var source = processor as? ForcedTokenSource {
-            let tokens = source.takeForcedTokens(limit: limit)
-            processor = source
-            return tokens
-        }
-        return []
-    }
-
-    private mutating func didSampleForced(_ token: Int) {
-        let arr = MLXArray([Int32(token)])
-        if var source = processor as? ForcedTokenSource {
-            source.didSampleForced(arr)
-            processor = source
-        } else {
-            processor?.didSample(token: arr)
-        }
-    }
-
     private mutating func prepare(input: LMInput, prefill: PrefillParameters) throws {
         processor?.prompt(input.text.tokens)
+        DecodeHookPipeline.prefetchPrompt(&processor, promptTokens: input.text.tokens)
+        let probe = activeDecodeProbe
         let logits: MLXArray
-        switch try model.prepare(input, cache: cache, state: state, prefill: prefill) {
+        switch try withBasaltForwardProbe(probe, { try model.prepare(input, cache: cache, state: state, prefill: prefill) }) {
         case .tokens(let rest):
             let output = forward(rest)
             logits = output.logits
@@ -143,6 +123,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
         }
         verifyCalls += 1
         verified += fed.count
+        DecodeHookPipeline.prefetchTokens(&processor, tokens: fed)
         let logits = forward(LMInput.Text(tokens: MLXArray(fed.map(Int32.init))))
             .logits[0, 0..., 0...]
         let nextToken = sample(logits[fed.count - 1 ..< fed.count]).item(Int.self)
@@ -166,8 +147,11 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
 
     private mutating func forward(_ input: LMInput.Text, through round: [KVCache]? = nil) -> LMOutput {
         let layers = round ?? cache
+        let probe = activeDecodeProbe
         let output = withPreparedCache(layers, lengths: input.sequenceLengths) {
-            model(input[text: .newAxis], cache: layers, state: state)
+            withBasaltForwardProbe(probe) {
+                model(input[text: .newAxis], cache: layers, state: state)
+            }
         }
         state = output.state
         if round == nil { quantizeCache() }
@@ -242,6 +226,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
             ? recycling.chain(from: history[history.count - 1], limit: Swift.min(Self.recycledDraftLimit, remaining - 1, draftRoom))
             : []
         if recycled.isEmpty {
+            DecodeHookPipeline.prefetchSingle(&processor, token: history[history.count - 1])
             emit(step(MLXArray([Int32(history[history.count - 1])])), lookingAhead: remaining > 1)
         } else {
             speculate(recycled, recycled: true)
@@ -256,7 +241,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
     }
 
     private mutating func emit(_ current: DecodedStep, lookingAhead: Bool) {
-        if lookingAhead && !grammarJumpForward {
+        if lookingAhead && !grammarJumpForward && !DecodeHookPipeline.hasHooks(processor) {
             let next = step(current.token)
             evalTargets.removeAll(keepingCapacity: true)
             evalTargets.append(next.token)
@@ -276,7 +261,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
     }
 
     private mutating func speculate(_ draft: [Int], recycled: Bool) {
-        let fed = [history[history.count - 1]] + draft
+        let fed = DecodeHookPipeline.prefetchDraft(&processor, last: history[history.count - 1], draft: draft)
         let savedState = state
         let recurrent = cache.compactMap { $0 as? MambaCache }
         let checkpoints = recurrent.map { (conv: $0[0], state: $0[1], offset: $0.offset) }
@@ -571,8 +556,35 @@ struct DraftBackoff {
 }
 
 private extension PromptLookupTokenIterator {
+    var activeDecodeProbe: (any ForwardProbe)? { DecodeHookPipeline.makeProbe(base: forwardProbe, processor: processor) }
+
+    mutating func takeForcedTokens(limit: Int) -> [Int] {
+        guard grammarJumpForward, limit > 0 else { return [] }
+        if !queuedForced.isEmpty {
+            defer { queuedForced.removeAll(keepingCapacity: true) }
+            return Array(queuedForced.prefix(limit))
+        }
+        if var source = processor as? ForcedTokenSource {
+            let tokens = source.takeForcedTokens(limit: limit)
+            processor = source
+            return tokens
+        }
+        return []
+    }
+
+    mutating func didSampleForced(_ token: Int) {
+        let arr = MLXArray([Int32(token)])
+        if var source = processor as? ForcedTokenSource {
+            source.didSampleForced(arr)
+            processor = source
+        } else {
+            processor?.didSample(token: arr)
+        }
+    }
+
     mutating func emitFallbackStep() {
         let remaining = maxTokens.map { $0 - tokenCount } ?? Int.max
+        DecodeHookPipeline.prefetchSingle(&processor, token: history[history.count - 1])
         emit(step(MLXArray([Int32(history[history.count - 1])])), lookingAhead: remaining > 1)
     }
 }

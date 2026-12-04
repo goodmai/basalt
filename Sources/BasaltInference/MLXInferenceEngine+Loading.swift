@@ -127,6 +127,22 @@ extension MLXInferenceEngine {
         await registerMamba3Aliases()
         await registerGatedDeltaNet2Aliases()
         await registerAliceAIAliases()
+        await registerRaonAliases()
+    }
+
+    private static func registerRaonAliases() async {
+        await LLMTypeRegistry.shared.registerModelType(Raon1NanoModel.modelType) { data in
+            try Raon1NanoModel(configurationData: data)
+        }
+        await VLMTypeRegistry.shared.registerModelType(Raon1NanoModel.modelType) { data in
+            try Raon1NanoModel(configurationData: data)
+        }
+        await LLMTypeRegistry.shared.registerModelType(Raon1MiniModel.modelType) { data in
+            try Raon1MiniModel(configurationData: data)
+        }
+        await VLMTypeRegistry.shared.registerModelType(Raon1MiniModel.modelType) { data in
+            try Raon1MiniModel(configurationData: data)
+        }
     }
 
     public static func registerAliases() async {
@@ -173,21 +189,7 @@ extension MLXInferenceEngine {
     public func load(modelPath: String) async throws(BasaltError) {
         logger.trace("Loading model from path: \(modelPath)")
         await Self.registerAliases()
-        guard modelPath.hasPrefix("/") || modelPath.hasPrefix(".") else {
-            throw .modelNotFound(
-                identifier: "'\(modelPath)' not found in local cache. Run: basalt models download \(modelPath)"
-            )
-        }
-
-        let directory = URL(fileURLWithPath: modelPath)
-        guard ModelCache.hasUsableConfig(at: directory) else {
-            logger.error("Refusing to load \(modelPath): no readable config.json; the current model stays loaded")
-            throw .modelNotFound(identifier: modelPath)
-        }
-        let modelType = ModelCache.config(at: directory)?["model_type"] as? String
-        try refuseUnloadable(directory, modelType: modelType, modelPath: modelPath)
-        let gaugeRoPE = try gaugeRoPEPlan(directory, modelPath: modelPath)
-
+        let (directory, modelType, gaugeRoPE) = try resolveLoadTarget(modelPath)
         if container != nil { await unloadCurrentModel() }
         do { try faults.check(.unload) } catch { throw await Self.loadFailure(error, modelPath: modelPath) }
         record(.loadStarted(path: modelPath))
@@ -205,6 +207,7 @@ extension MLXInferenceEngine {
             let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
+            let steering = await Self.reasoningEffortSteering(in: loaded)
             let facts = ModelFacts(
                 profile: ModelProfileRegistry.profile(forModelAt: modelPath),
                 samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
@@ -213,16 +216,17 @@ extension MLXInferenceEngine {
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
-                ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs)
+                ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
+                reasoningEffortSteering: steering)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
             recurrentBaselineNorms.removeAll()
             loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan.assistants))
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
             await warmUp(loaded, directory: directory, epoch: epoch)
+            guard epoch == modelEpoch else { return }
             try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
-            logger.info("Sampling defaults from generation_config.json: \(samplingDefaults)")
-            for line in ModelCache.config(at: directory).map(architectureLines(config:)) ?? [] { logger.info(line) }
-            logger.info("Model loaded and initialized successfully.")
+            guard epoch == modelEpoch else { return }
+            logLoadedSummary(directory: directory)
         } catch {
             let failure = await Self.loadFailure(error, modelPath: modelPath)
             record(.loadFailed(epoch, failure))
@@ -275,16 +279,18 @@ extension MLXInferenceEngine {
         _ container: ModelContainer, profile: any ModelProfile = GenericProfile(),
         samplingDefaults: SamplingDefaults = SamplingDefaults(), controlTokens: ControlTokenGuard = .none,
         fingerprint: String? = nil, modelDescription: String = ""
-    ) {
+    ) async {
         record(.loadStarted(path: modelDescription))
+        let steering = await Self.reasoningEffortSteering(in: container)
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
-            fingerprint: fingerprint, description: modelDescription), epoch: modelEpoch)
+            fingerprint: fingerprint, description: modelDescription,
+            reasoningEffortSteering: steering), epoch: modelEpoch)
     }
 }
 
 extension MLXInferenceEngine {
-    static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
+    package static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
         let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
         let fallback: Config? = try await configuration.modelType == WhisperModel.modelType ? whisperTokenizerConfig : nil
         guard let tokenizerConfig = try await configuration.tokenizerConfig ?? fallback else {
@@ -515,8 +521,9 @@ extension MLXInferenceEngine {
     }
 
     func cacheLayout(_ container: ModelContainer, epoch: ModelEpoch) async -> [String]? {
-        if let known = modelFacts.cacheLayout { return known }
+        if epoch == modelEpoch, let known = modelFacts.cacheLayout { return known }
         let layout = try? await container.perform { try $0.model.newCache(parameters: nil).map(PromptCacheDiskStore.layoutName) }
+        guard epoch == modelEpoch else { return nil }
         record(.learned(epoch) { $0.cacheLayout = layout })
         return layout
     }
@@ -548,4 +555,35 @@ extension MLXInferenceEngine {
     }
 
     var wiredLimitBytes: Int? { wiredTicket?.size }
+
+    private func resolveLoadTarget(
+        _ modelPath: String
+    ) throws(BasaltError) -> (directory: URL, modelType: String?, gaugeRoPE: (layout: GaugeRoPELayout?, codecs: [Int: GaugeRoPECodec])) {
+        guard modelPath.hasPrefix("/") || modelPath.hasPrefix(".") else {
+            throw .modelNotFound(
+                identifier: "'\(modelPath)' not found in local cache. Run: basalt models download \(modelPath)"
+            )
+        }
+        let directory = URL(fileURLWithPath: modelPath)
+        guard ModelCache.hasUsableConfig(at: directory) else {
+            logger.error("Refusing to load \(modelPath): no readable config.json; the current model stays loaded")
+            throw .modelNotFound(identifier: modelPath)
+        }
+        let modelType = ModelCache.config(at: directory)?["model_type"] as? String
+        try refuseUnloadable(directory, modelType: modelType, modelPath: modelPath)
+        return (directory, modelType, try gaugeRoPEPlan(directory, modelPath: modelPath))
+    }
+
+    private static func reasoningEffortSteering(in container: ModelContainer) async -> Raon1SteeringConfiguration? {
+        await container.perform {
+            guard let mini = $0.model as? Raon1MiniModel, mini.reasoningEffortEnabled else { return nil }
+            return mini.configuration.reasoningEffortSteering
+        }
+    }
+
+    private func logLoadedSummary(directory: URL) {
+        logger.info("Sampling defaults from generation_config.json: \(samplingDefaults)")
+        for line in ModelCache.config(at: directory).map(architectureLines(config:)) ?? [] { logger.info(line) }
+        logger.info("Model loaded and initialized successfully.")
+    }
 }

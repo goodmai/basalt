@@ -9,6 +9,7 @@ public struct PairedTestRunConfig: Sendable, Equatable {
     public let temperature: Float
     public let stopTokenIds: Set<Int>
     public let budgetCost: Int
+    public var artifactDirectory: URL? = nil
 
     public init(
         seeds: [UInt64] = [42],
@@ -23,6 +24,12 @@ public struct PairedTestRunConfig: Sendable, Equatable {
         self.stopTokenIds = stopTokenIds
         self.budgetCost = max(1, budgetCost)
     }
+
+    public func withArtifactDirectory(_ directory: URL?) -> PairedTestRunConfig {
+        var copy = self
+        copy.artifactDirectory = directory
+        return copy
+    }
 }
 
 public struct PairedEvaluationSpec: Sendable {
@@ -30,6 +37,8 @@ public struct PairedEvaluationSpec: Sendable {
     public let decode: @Sendable ([Int]) -> String
     public let grader: any PairedAnswerGrader
     public let config: PairedTestRunConfig
+    public var editorEncode: (@Sendable (String) -> [Int])? = nil
+    public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
 
     public init(
         encode: @escaping @Sendable (String) -> [Int],
@@ -41,6 +50,18 @@ public struct PairedEvaluationSpec: Sendable {
         self.decode = decode
         self.grader = grader
         self.config = config
+    }
+
+    public func withEditorEncode(_ fn: (@Sendable (String) -> [Int])?) -> PairedEvaluationSpec {
+        var copy = self
+        copy.editorEncode = fn
+        return copy
+    }
+
+    public func withEditorSampling(_ sampling: EditorSamplingConfig) -> PairedEvaluationSpec {
+        var copy = self
+        copy.editorSampling = sampling
+        return copy
     }
 }
 
@@ -55,6 +76,13 @@ public struct PairedPracticeOutcome: Sendable, Equatable {
 }
 
 public enum PairedTestRunner {
+    struct GeneratedCompletion {
+        let text: String
+        let tokenCount: Int
+        let wasCut: Bool
+        let isLooping: Bool
+    }
+
     public static func evaluatePractice(
         problems: [PairedProblem],
         original: any LanguageModel,
@@ -65,10 +93,16 @@ public enum PairedTestRunner {
         guard !problems.isEmpty else { throw SelfRewriteBudgetError.emptyProblemSet }
         var nextBudget = budget
         try nextBudget.consumeForwardPasses(spec.config.budgetCost)
-        let samples = try runPaired(problems: problems, original: original, copy: copy, spec: spec)
+        let (samples, records) = try runPaired(problems: problems, original: original, copy: copy, spec: spec)
         try copy.verifyOriginal(original)
         budget = nextBudget
-        return PairedPracticeOutcome(summary: PairedTestStatistics.summarize(samples), samples: samples)
+        var summary = PairedTestStatistics.summarize(samples)
+        if let dir = spec.config.artifactDirectory {
+            let fileURL = dir.appending(component: "gen_\(UUID().uuidString.prefix(8)).jsonl")
+            try SelfRewriteSessionDriver.writeCensusRecords(records, to: fileURL)
+            summary.artifactPath = fileURL.path
+        }
+        return PairedPracticeOutcome(summary: summary, samples: samples)
     }
 
     public static func evaluateReserved(
@@ -80,11 +114,19 @@ public enum PairedTestRunner {
     ) throws -> PairedTestSummary {
         var nextBudget = budget
         try nextBudget.consumeForwardPasses(spec.config.budgetCost)
-        let summary = try split.evaluateReserved(budget: &nextBudget) { reservedProblems in
-            try runPaired(problems: reservedProblems, original: original, copy: copy, spec: spec)
+        var capturedRecords: [SelfRewriteCensusRecord] = []
+        var summary = try split.evaluateReserved(budget: &nextBudget) { reservedProblems in
+            let (samples, records) = try runPaired(problems: reservedProblems, original: original, copy: copy, spec: spec)
+            capturedRecords = records
+            return samples
         }
         try copy.verifyOriginal(original)
         budget = nextBudget
+        if let dir = spec.config.artifactDirectory {
+            let fileURL = dir.appending(component: "reserved_gen_\(UUID().uuidString.prefix(8)).jsonl")
+            try SelfRewriteSessionDriver.writeCensusRecords(capturedRecords, to: fileURL)
+            summary.artifactPath = fileURL.path
+        }
         return summary
     }
 
@@ -93,26 +135,54 @@ public enum PairedTestRunner {
         original: any LanguageModel,
         copy: borrowing WeightCopy,
         spec: PairedEvaluationSpec
-    ) throws -> [PairedSamplePair] {
+    ) throws -> (samples: [PairedSamplePair], records: [SelfRewriteCensusRecord]) {
         let copyModel = try copy.model
         var samples: [PairedSamplePair] = []
+        var records: [SelfRewriteCensusRecord] = []
         samples.reserveCapacity(problems.count * spec.config.seeds.count)
+        records.reserveCapacity(problems.count * spec.config.seeds.count)
         for problem in problems {
             let promptIds = spec.encode(problem.prompt)
             for seed in spec.config.seeds {
-                let baseText = try generate(promptIds: promptIds, model: original, seed: seed, spec: spec)
-                let editedText = try generate(promptIds: promptIds, model: copyModel, seed: seed, spec: spec)
-                let baseGrade = spec.grader.grade(response: baseText, problem: problem)
-                let editedGrade = spec.grader.grade(response: editedText, problem: problem)
+                let base = try generateWithMetrics(promptIds: promptIds, model: original, seed: seed, spec: spec)
+                let edited = try generateWithMetrics(promptIds: promptIds, model: copyModel, seed: seed, spec: spec)
+                let baseGrade = spec.grader.grade(response: base.text, problem: problem)
+                let editedGrade = spec.grader.grade(response: edited.text, problem: problem)
+                let metrics = PairedSampleMetrics(
+                    baseTokens: base.tokenCount,
+                    editedTokens: edited.tokenCount,
+                    baseWasCut: base.wasCut,
+                    editedWasCut: edited.wasCut,
+                    baseIsLooping: base.isLooping,
+                    editedIsLooping: edited.isLooping
+                )
                 samples.append(PairedSamplePair(
                     problemId: problem.id,
                     seed: seed,
                     baseGrade: baseGrade,
-                    editedGrade: editedGrade
+                    editedGrade: editedGrade,
+                    metrics: metrics
+                ))
+                records.append(SelfRewriteCensusRecord(
+                    problemId: problem.id,
+                    seed: seed,
+                    base: SelfRewriteRunMetrics(
+                        passed: baseGrade.passed,
+                        tokens: base.tokenCount,
+                        wasCut: base.wasCut,
+                        isLooping: base.isLooping
+                    ),
+                    edited: SelfRewriteRunMetrics(
+                        passed: editedGrade.passed,
+                        tokens: edited.tokenCount,
+                        wasCut: edited.wasCut,
+                        isLooping: edited.isLooping
+                    ),
+                    tailPreview: String(edited.text.suffix(240))
                 ))
             }
         }
-        return samples
+        return (samples, records)
     }
 
     static func generate(
@@ -122,24 +192,55 @@ public enum PairedTestRunner {
         spec: PairedEvaluationSpec,
         maxTokensOverride: Int? = nil
     ) throws -> String {
+        try generateWithMetrics(
+            promptIds: promptIds,
+            model: model,
+            seed: seed,
+            spec: spec,
+            maxTokensOverride: maxTokensOverride
+        ).text
+    }
+
+    static func generateWithMetrics(
+        promptIds: [Int],
+        model: any LanguageModel,
+        seed: UInt64,
+        spec: PairedEvaluationSpec,
+        maxTokensOverride: Int? = nil,
+        editorSampling: EditorSamplingConfig? = nil
+    ) throws -> GeneratedCompletion {
         let tokenLimit = max(1, maxTokensOverride ?? spec.config.maxTokens)
-        let parameters = GenerateParameters(
+        var parameters = GenerateParameters(
             maxTokens: tokenLimit,
-            temperature: spec.config.temperature,
+            temperature: editorSampling?.temperature ?? spec.config.temperature,
+            topP: editorSampling?.topP ?? 1.0,
             seed: seed
         )
+        if let topK = editorSampling?.topK, topK > 0 {
+            parameters.topK = topK
+        }
         let input = LMInput(tokens: MLXArray(promptIds.map(Int32.init)))
         defer { Memory.clearCache() }
+        var stoppedByStopToken = false
         let generated = try withRandomState(MLXRandom.RandomState(seed: seed)) {
             var iterator = try TokenIterator(input: input, model: model, parameters: parameters)
             var out: [Int] = []
             out.reserveCapacity(tokenLimit)
             while let token = iterator.next() {
-                if spec.config.stopTokenIds.contains(token) { break }
+                if spec.config.stopTokenIds.contains(token) {
+                    stoppedByStopToken = true
+                    break
+                }
                 out.append(token)
             }
             return out
         }
-        return spec.decode(generated)
+        let text = spec.decode(generated)
+        return GeneratedCompletion(
+            text: text,
+            tokenCount: generated.count,
+            wasCut: !stoppedByStopToken && generated.count >= tokenLimit,
+            isLooping: RepetitionCompression.isLooping(text)
+        )
     }
 }

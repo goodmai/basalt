@@ -121,11 +121,11 @@ public final class Inkling2Model: Module, LLMModel, LoRAModel, BasaltProbableMod
     public var toolCallFormat: ToolCallFormat? { .inkling }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        logits(model.languageModel(inputs, cache: cache))
+        logits(model.languageModel.forward(inputs, cache: cache, probe: currentBasaltForwardProbe).hidden)
     }
 
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        logits(model.languageModel.forward(inputs, cache: cache, probe: probe).hidden)
+        logits(model.languageModel.forward(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe).hidden)
     }
 
     public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {

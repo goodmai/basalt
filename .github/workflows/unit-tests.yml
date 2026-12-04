@@ -1,38 +1,15 @@
 name: Unit Tests
 
 on:
-  # Every merge to main is a squash of a PR that just passed Unit Tests; run main on a
-  # nightly schedule (plus manual dispatch) instead of duplicating every PR run (#950).
+  # Every merge to main is a squash of a PR that passed local unit, TSan, coverage, and real-model gates;
+  # CI runs only fast checks on non-draft PRs, while Unit Tests runs nightly on main and on manual dispatch.
   schedule:
     - cron: '0 3 * * *'
   workflow_dispatch:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.claude/**'
-      - '.agents/**'
-      - 'scripts/check_*'
-      - '.github/workflows/no-comments.yml'
-      - '.github/workflows/size-limits.yml'
-      - '.github/workflows/concurrency-hatches.yml'
-      - '.github/workflows/changed-coverage.yml'
-      - '.github/workflows/quality-metrics.yml'
-      - '.github/workflows/ts-epic.yml'
-      - 'scripts/concurrency-hatches.allow'
-      - 'Sources/BasaltEnvs/**'
-      - 'Sources/BasaltSolver/**'
-      - 'Sources/BasaltSolverMLX/**'
-      - 'Sources/BasaltCLI/Solver*'
-      - 'Sources/BasaltCore/PairedTestCore*Significance.swift'
-      - 'Tests/BasaltTests/Envs/**'
-      - 'Tests/BasaltTests/Solver/**'
 
-# One self-hosted runner: a second push to the same PR cancels the earlier run.
 concurrency:
-  group: unit-tests-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: unit-tests-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: false
 
 # Dependency code runs here (build plugins, tests): it gets a read-only token.
 permissions:
@@ -103,7 +80,7 @@ jobs:
         uses: ./.github/actions/mlx-metallib
 
       - name: Run unit tests (with 1x failed-test rerun)
-        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml" --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/'
+        run: swift scripts/ci_run_tests_with_rerun.swift "$RUNNER_TEMP/test-attachments" "$RUNNER_TEMP/xunit.xml" --skip '^BasaltTests\.(CheckersTests|ChessTests|ChessPuzzleTests|Chess960Tests|Draughts100Tests|EnvContractTests|EnvPrimitiveTests|RubikCubeTests|RubikCubeMultiTests|PhaseOneDataTests|TrajectoryPoolAndReplayTests|PhaseOneScheduleTests|PhaseOneMLXAndBankTests|PhaseOneAcceptanceTests|PhaseOneBankAcceptanceTests|SystemTwoExpertsAndRouterTests|ProtocolTreeAndMotivationTests|GumbelMuZeroTests|ExternalBenchmarkHarnessTests|TSv4ModelUpgradesTests|SearchRuntimeTests|RapidChessTests|OraclesAndSignificanceTests|PhaseTwoThreeAndActorTests|SolverExtendedMetricsTests|SolverCheckpointLoaderTests)/'
 
       - name: Upload test attachments
         if: failure()

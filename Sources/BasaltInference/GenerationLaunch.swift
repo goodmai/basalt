@@ -96,6 +96,8 @@ struct LaunchOptions {
     var prefillScratch: PrefillAttentionScratch?
     var diffusion: BlockDiffusionConfig?
     var ringShards: Int?
+    var reasoningPolicy: ReasoningPolicy? = nil
+    var defaultReasoningEffort: String? = nil
 }
 
 struct MTPRequest {
@@ -145,6 +147,7 @@ struct GenerationLauncher {
     let context: ModelContext
     let started: ContinuousClock.Instant
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
+    var effortSteering: ReasoningPolicy? = nil
 
     func handing(_ iterator: some TokenIteratorProtocol, promptTokens: Int) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
         MLXInferenceEngine.handOffWithOnyx(
@@ -161,39 +164,21 @@ struct GenerationLauncher {
         let model = context.model
         switch plan {
         case .headSplit(let mask, let zoning):
-            var exact = params
-            (exact.kvBits, exact.kvScheme) = (nil, nil)
-            let cache = mask.replacingFullAttention(try model.newCache(parameters: exact), zoning: zoning)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try launchFresh(mask.replacingFullAttention(try model.newCache(parameters: exactParams), zoning: zoning), parameters: exactParams)
         case .quest(let topK):
-            let cache = QuestKVCache.replacingFullAttention(try model.newCache(parameters: params), topK: topK)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
+            return try launchFresh(QuestKVCache.replacingFullAttention(try model.newCache(parameters: params), topK: topK), parameters: params)
         case .sageMX(let mode):
-            let cache = SageMXKVCache.replacingFullAttention(try model.newCache(parameters: params), mode: mode)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
+            return try launchFresh(SageMXKVCache.replacingFullAttention(try model.newCache(parameters: params), mode: mode), parameters: params)
         case .kvarn(let useQJL):
-            var exact = params
-            (exact.kvBits, exact.kvScheme) = (nil, nil)
-            let cache = KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exact), useQJL: useQJL)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try launchFresh(KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), useQJL: useQJL), parameters: exactParams)
         case .gaugeRoPE(let layout):
-            var exact = params
-            (exact.kvBits, exact.kvScheme) = (nil, nil)
-            let cache = GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exact), layout: layout, codecs: gaugeRoPECodecs)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try launchFresh(GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), layout: layout, codecs: gaugeRoPECodecs), parameters: exactParams)
         case .zoned(let zones, let precision):
-            var exact = params
-            (exact.kvBits, exact.kvScheme) = (nil, nil)
-            let cache = ZonedKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones, precision: precision)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try launchFresh(ZonedKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), zones: zones, precision: precision), parameters: exactParams)
         case .evicting(let zones):
-            var exact = params
-            (exact.kvBits, exact.kvScheme) = (nil, nil)
-            let cache = EvictingKVCache.replacingFullAttention(try model.newCache(parameters: exact), zones: zones)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: exact.lastRowPrefill, components: components))
+            return try launchFresh(EvictingKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), zones: zones), parameters: exactParams)
         case .kEqVRow(let layout):
-            let cache = QuantizedKEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout, parameters: params)
-            return uncached(try TokenIterator(input: input, model: model, cache: cache, parameters: params.lastRowPrefill, components: components))
+            return try launchFresh(QuantizedKEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: params), model: model, layout: layout, parameters: params), parameters: params)
         case .stock:
             return try stock(batch: batch, lookup: lookup)
         }
@@ -202,6 +187,7 @@ struct GenerationLauncher {
     func stock(batch: BatchedDecoder?, lookup: LookupOptions) throws -> MLXInferenceEngine.GenerationLaunch {
         let model = context.model
         let fresh = try model.newCache(parameters: params)
+        applyEffortSteering(to: fresh)
         let plan = prefillKVPlan(layers: fresh)
         plan.apply(to: fresh)
         defer { plan.restore(fresh) }
@@ -211,19 +197,25 @@ struct GenerationLauncher {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
                 input: input, model: model, layers: layers,
-                decoding: DecodingSettings(processor: components.logitProcessor(parameters: launchParams), parameters: launchParams.lastRowPrefill),
+                decoding: DecodingSettings(
+                    processor: components.makeProcessor(parameters: launchParams),
+                    parameters: launchParams.lastRowPrefill,
+                    forwardProbe: context.probe),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         guard lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
               PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
-            return uncached(try TokenIterator(input: input, model: model, cache: fresh, parameters: launchParams.lastRowPrefill, components: components), layers: fresh)
+            return try probed(input, cache: fresh, parameters: launchParams.lastRowPrefill, layers: fresh)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
         quantizing.kvQuantization = launchParams.kvBits == nil && launchParams.kvScheme == nil ? nil : launchParams
         return uncached(try PromptLookupTokenIterator(
             prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: fresh,
-            decoding: DecodingSettings(processor: components.makeProcessor(parameters: launchParams), parameters: launchParams),
+            decoding: DecodingSettings(
+                processor: components.makeProcessor(parameters: launchParams),
+                parameters: launchParams,
+                forwardProbe: context.probe),
             lookup: quantizing), layers: fresh)
     }
 
@@ -231,15 +223,16 @@ struct GenerationLauncher {
         try components.validate(parameters: params)
         let drafter = MTPSidecar.probing(request.drafter, processor: components.makeProcessor(parameters: params))
         guard let stateful = drafter as? any StatefulMTPDrafterModel else { return try sharedKVMTP(drafter, request: request, prompt: prompt, keepsCache: keepsCache) }
-        let (reuse, boundary) = (prompt.reuse, prompt.boundary)
-        let reused = reuse?.reusedTokens ?? 0
+        let reusable = usableReuse(prompt.reuse)
+        let (reused, boundary) = (reusable?.reusedTokens ?? 0, prompt.boundary)
         let staged = keepsCache && boundary >= reused && boundary < input.text.tokens.dim(-1)
         var cache: PromptCache?
         var drafterState: MTPDrafterState?
         var kept: (cache: PromptCache, prefix: MTPPrefix)?
         if staged {
-            let layers = try reuse?.cache ?? PromptCache(context.model.newCache(parameters: params))
-            var state = request.prefix?.state ?? stateful.makeState(parameters: params)
+            let layers = try reusable?.cache ?? PromptCache(freshSteeredLayers())
+            if reused == 0 { applyEffortSteering(to: layers.layers) }
+            var state = (reusable != nil ? request.prefix?.state : nil) ?? stateful.makeState(parameters: params)
             if boundary > reused {
                 kept = stage(layers, drafter: stateful, state: &state, tokens: reused ..< boundary)
             }
@@ -248,9 +241,10 @@ struct GenerationLauncher {
         }
         try Task.checkCancellation()
         let start = staged ? boundary : 0
+        let mainCache = try cache?.layers ?? freshSteeredLayers()
         let iterator = try MTPSpeculativeTokenIterator(
             input: LMInput(tokens: input.text.tokens[.ellipsis, start...]), mainModel: context.model,
-            drafter: drafter, mainCache: cache?.layers, drafterState: drafterState, parameters: params,
+            drafter: drafter, mainCache: mainCache, drafterState: drafterState, parameters: params,
             blockSize: request.blockSize, components: components)
         let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1) - (staged ? reused : 0))
         return MLXInferenceEngine.GenerationLaunch(
@@ -280,11 +274,10 @@ struct GenerationLauncher {
     }
 
     func cached(_ prompt: CachedPrompt, batch: BatchedDecoder?, lookup: LookupOptions, rows: KEqVRowLayout? = nil) throws -> MLXInferenceEngine.GenerationLaunch {
-        let (reuse, blend) = (prompt.reuse, prompt.blend)
         try components.validate(parameters: params)
-        var cache = try reuse?.cache ?? PromptCache(freshLayers(rows: rows))
-        let reused = reuse?.reusedTokens ?? 0
-        let blended = cache.isHybrid ? nil : blend.flatMap {
+        let resolved = try resolvedPromptCache(prompt, rows: rows)
+        var (cache, reused) = (resolved.cache, resolved.reused)
+        let blended = cache.isHybrid ? nil : resolved.prompt.blend.flatMap {
             $0.store.extend(
                 cache, prompt: input.text.tokens.asArray(Int.self), from: reused, namespace: $0.namespace,
                 model: context.model, tokenizer: context.tokenizer, prefill: params.prefill)
@@ -303,7 +296,7 @@ struct GenerationLauncher {
         let launchParams = parameters(for: plan)
         let head = try blended.map { (anchors: [PromptCache](), kept: $0.cache as PromptCache?, start: reused + $0.tokens, state: $0.cache.state) }
             ?? HybridPrefixSnapshot.prefillHead(
-                input.text.tokens, into: cache, plan: prompt, model: context.model, prefill: launchParams.prefill, media: input)
+                input.text.tokens, into: cache, plan: resolved.prompt, model: context.model, prefill: launchParams.prefill, media: input)
         let first = head.start == 0
         let tail = LMInput(
             text: LMInput.Text(tokens: input.text.tokens[.ellipsis, head.start...]), image: first ? input.image : nil, audio: first ? input.audio : nil)
@@ -321,18 +314,116 @@ struct GenerationLauncher {
         }
         if let batch, head.state == nil, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
+            let decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
             return launching(try BatchedTokenIterator(
-                input: tail, model: context.model, layers: layers, decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
+                input: tail, model: context.model, layers: layers, decoding: decoding,
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
         }
         if lookup.requested, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(
                 prompt: PromptLookupTokenIterator.Prompt(input: tail, history: input.text.tokens.asArray(Int.self)), model: context.model,
-                cache: cache.layers, state: head.state, decoding: DecodingSettings(processor: processor, parameters: launchParams),
+                cache: cache.layers, state: head.state,
+                decoding: DecodingSettings(processor: processor, parameters: launchParams, forwardProbe: context.probe),
                 lookup: lookup))
         }
-        return launching(try TokenIterator(
+        return launching(try ProbedTokenIterator(
             input: tail, model: context.model, cache: cache.layers, state: head.state,
-            processor: processor, sampler: launchParams.sampler(), prefill: launchParams.lastRowPrefill.prefill, maxTokens: launchParams.maxTokens))
+            decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)))
+    }
+}
+
+extension GenerationLauncher {
+    func probed(
+        _ input: LMInput,
+        cache: [any KVCache]?,
+        parameters: GenerateParameters,
+        layers: [any KVCache]? = nil
+    ) throws -> MLXInferenceEngine.GenerationLaunch {
+        uncached(
+            try ProbedTokenIterator(
+                input: input, model: context.model, cache: cache,
+                parameters: parameters, components: components, forwardProbe: context.probe),
+            layers: layers)
+    }
+}
+
+extension GenerationLauncher {
+    private var exactParams: GenerateParameters {
+        var exact = params
+        (exact.kvBits, exact.kvScheme) = (nil, nil)
+        return exact
+    }
+
+    func launchFresh(_ cache: [any KVCache], parameters: GenerateParameters) throws -> MLXInferenceEngine.GenerationLaunch {
+        applyEffortSteering(to: cache)
+        return try probed(input, cache: cache, parameters: parameters.lastRowPrefill)
+    }
+
+    func freshSteeredLayers() throws -> [any KVCache] {
+        let layers = try context.model.newCache(parameters: params)
+        applyEffortSteering(to: layers)
+        return layers
+    }
+
+    func usableReuse(_ reuse: (cache: PromptCache, reusedTokens: Int)?) -> (cache: PromptCache, reusedTokens: Int)? {
+        guard let reuse else { return nil }
+        let populated = reuse.reusedTokens > 0 || reuse.cache.layers.contains(where: { $0.offset > 0 })
+        guard !populated || effortMatches(reuse.cache.layers) else { return nil }
+        return reuse
+    }
+
+    func resolvedPromptCache(_ prompt: CachedPrompt, rows: KEqVRowLayout? = nil) throws -> (prompt: CachedPrompt, cache: PromptCache, reused: Int) {
+        let reusable = usableReuse(prompt.reuse)
+        var resolved = prompt
+        resolved.reuse = reusable
+        let cache = try reusable?.cache ?? PromptCache(freshLayers(rows: rows))
+        let reused = reusable?.reusedTokens ?? 0
+        if reused == 0 { applyEffortSteering(to: cache.layers) }
+        return (resolved, cache, reused)
+    }
+
+    func effortSteeringAlpha() -> Float? {
+        guard let mini = context.model as? Raon1MiniModel,
+              mini.reasoningEffortEnabled,
+              let steering = mini.configuration.reasoningEffortSteering
+        else { return nil }
+        switch effortSteering ?? .modelDefault {
+        case .disabled:
+            return steering.resolveAlpha(enableThinking: false, reasoningEffort: "none")
+        case .effort(let level):
+            return steering.resolveAlpha(enableThinking: level == "none" ? false : true, reasoningEffort: level)
+        case .modelDefault:
+            return steering.resolveAlpha(enableThinking: nil, reasoningEffort: nil)
+        }
+    }
+
+    func effortMatches(_ layers: [any KVCache]) -> Bool {
+        guard let expected = effortSteeringAlpha(),
+              let mini = context.model as? Raon1MiniModel,
+              let linearIndex = mini.model.firstLinearIndex
+        else { return true }
+        guard linearIndex < layers.count,
+              let rdaCache = layers[linearIndex] as? ArraysCache,
+              let tail = rdaCache.state.last,
+              tail.ndim == 1,
+              tail.size == 1
+        else { return false }
+        return abs(tail.item(Float.self) - expected) <= 1e-6
+    }
+
+    func applyEffortSteering(to layers: [any KVCache]) {
+        guard let effortSteering,
+              let mini = context.model as? Raon1MiniModel,
+              mini.reasoningEffortEnabled,
+              layers.allSatisfy({ $0.offset == 0 })
+        else { return }
+        switch effortSteering {
+        case .disabled:
+            mini.setReasoningEffort("none", enableThinking: false, cache: layers)
+        case .effort(let level):
+            mini.setReasoningEffort(level, enableThinking: level == "none" ? false : true, cache: layers)
+        case .modelDefault:
+            mini.setReasoningEffort(nil, enableThinking: nil, cache: layers)
+        }
     }
 }

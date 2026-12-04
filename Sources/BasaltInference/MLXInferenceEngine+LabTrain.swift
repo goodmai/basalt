@@ -24,6 +24,9 @@ extension MLXInferenceEngine {
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await Self.labRun(container, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
+        if request.veraConfig != nil || (request.adapterInit ?? .standard) != .standard {
+            return try await trainSpectralOrVeRA(request, container: container)
+        }
         if let adpo = request.adpo { return try await trainADPO(request, adpo: adpo, container: container) }
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
@@ -190,7 +193,7 @@ extension MLXInferenceEngine {
             throw .invalidRequestStructure(details: "train: layers must be a non-empty subset of 0..<\(blocks.count)")
         }
         let defaultKeys = (model as? LoRAModel)?.loraDefaultKeys
-            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { $0.1 is Linear ? $0.0 : nil }))
+            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { ($0.1 is Linear && restorable($0.1)) ? $0.0 : nil }))
         let targetKeys = (keys ?? defaultKeys).sorted()
         let parameters = LoRAConfiguration.LoRAParameters(rank: rank, scale: scale, keys: targetKeys)
         model.freeze()

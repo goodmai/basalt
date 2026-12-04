@@ -85,6 +85,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var thinking: ThinkingOptions
 
+    @OptionGroup var reasoningMonitor: ReasoningMonitorOptions
+
     @OptionGroup var network: ServeNetworkOptions
 
     @OptionGroup var pipeline: PipelineOptions
@@ -198,7 +200,8 @@ struct ServeCommand: AsyncParsableCommand {
 
         let telemetry = TelemetryTracker()
         let engine = try makeEngine(telemetry: telemetry)
-        let orchestrator = try await makeOrchestrator(engine: engine, maxTokens: config.maxTokens, telemetry: telemetry)
+        let orchestrator = try await makeOrchestrator(
+            engine: engine, maxTokens: config.maxTokens, telemetry: telemetry, composeMonitor: spec?.reasoningMonitor)
         if let spec, !mcp { return try await runComposed(spec, ComposeBoot(config: config, engine: engine, orchestrator: orchestrator, chatPath: resolvedPath)) }
         try await runDirect(
             spec,
@@ -235,7 +238,9 @@ extension ServeCommand {
         .withImageSynthesizer(imageSynthesizer)
     }
 
-    private func makeOrchestrator(engine: MLXInferenceEngine, maxTokens: Int, telemetry: TelemetryTracker) async throws -> ModelOrchestratorActor<MLXInferenceEngine> {
+    private func makeOrchestrator(
+        engine: MLXInferenceEngine, maxTokens: Int, telemetry: TelemetryTracker, composeMonitor: ReasoningMonitorPolicy? = nil
+    ) async throws -> ModelOrchestratorActor<MLXInferenceEngine> {
         if batchSlots > 1, maxConcurrent < 2 {
             log("\(yellow("[warn]")) --batch-slots \(batchSlots) has no effect with --max-concurrent \(maxConcurrent): only one generation runs at a time")
         }
@@ -247,6 +252,7 @@ extension ServeCommand {
             engine: engine, maxTokens: maxTokens, kv: .init(precision: kvCache.bits?.fixedPrecision, adaptive: kvCache.bits == .auto, zones: kvCache.zones),
             telemetry: telemetry, gate: GenerationGate(maxConcurrent: maxConcurrent, maxQueue: maxQueue), sessionLog: sessionLogWriter)
         await orchestrator.setAdaptiveThinkingBudget(thinking.experimentalAdaptiveThinkingBudget)
+        await orchestrator.setReasoningMonitorPolicy(try reasoningMonitor.resolvedPolicy(fallback: composeMonitor))
         await orchestrator.setPinsModel(pinModel)
         return orchestrator
     }

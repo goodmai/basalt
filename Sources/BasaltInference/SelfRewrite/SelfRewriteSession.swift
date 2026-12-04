@@ -13,6 +13,10 @@ public struct SelfRewriteSessionConfig: Sendable {
     public let topology: Gemma4EditTopology?
     public var transcriptURL: URL?
     public var maxEditorTokens: Int = 512
+    public var startingDiagnosisCount: Int = 0
+    public var artifactDirectory: URL? = nil
+    public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
+    public var maxContextTokens: Int = SelfRewritePromptFormatter.defaultLocalMaxContextTokens
 
     public init(
         sessionId: String = "selfedit-\(UUID().uuidString.prefix(8))",
@@ -30,6 +34,7 @@ public struct SelfRewriteSessionConfig: Sendable {
         self.topology = topology
         self.transcriptURL = nil
         self.maxEditorTokens = 512
+        self.maxContextTokens = SelfRewritePromptFormatter.defaultLocalMaxContextTokens
     }
 
     public func withTranscriptURL(_ url: URL) -> SelfRewriteSessionConfig {
@@ -41,6 +46,30 @@ public struct SelfRewriteSessionConfig: Sendable {
     public func withMaxEditorTokens(_ tokens: Int) -> SelfRewriteSessionConfig {
         var copy = self
         copy.maxEditorTokens = max(16, tokens)
+        return copy
+    }
+
+    public func withStartingDiagnosisCount(_ count: Int) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.startingDiagnosisCount = max(0, count)
+        return copy
+    }
+
+    public func withArtifactDirectory(_ directory: URL?) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.artifactDirectory = directory
+        return copy
+    }
+
+    public func withEditorSampling(_ sampling: EditorSamplingConfig) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.editorSampling = sampling
+        return copy
+    }
+
+    public func withMaxContextTokens(_ tokens: Int) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.maxContextTokens = max(256, tokens)
         return copy
     }
 }
@@ -94,6 +123,7 @@ public enum SelfRewriteSessionDriver {
         )
         let loopResult: Result<LoopSummary, any Error>
         do {
+            try SelfRewriteCensusOps.runStartingDiagnosis(state: &state, copy: copy)
             loopResult = .success(try await runLoop(state: &state, copy: &copy, editor: editor))
         } catch {
             loopResult = .failure(error)
@@ -146,7 +176,8 @@ public enum SelfRewriteSessionDriver {
         editor: (any EditSessionEditor)?
     ) async throws -> EditEditorTurn {
         if let editor {
-            return try await editor.nextTurn(transcript: state.core.transcript, remainingBudget: state.core.budget)
+            let snapshot = SelfRewriteContextSnapshot(from: state.core, practiceIds: state.split.practice.map(\.id))
+            return try await editor.nextTurn(snapshot: snapshot)
         }
         return try generateLocalTurn(state: state, turnIndex: turnCount)
     }
@@ -170,9 +201,10 @@ public enum SelfRewriteSessionDriver {
 
     private static func isIdempotentAction(_ action: EditSessionAction) -> Bool {
         switch action {
-        case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .pairedPractice:
+        case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .scanOutliers, .readHidden, .pairedPractice:
             return true
-        case .registerSVD, .applyEdit, .undoLastEdit, .pairedReserved, .submit, .withdraw:
+        case .registerSVD, .registerConstant, .registerContrast, .registerSlice,
+             .applyEdit, .undoLastEdit, .pairedReserved, .updateNotes, .submit, .withdraw:
             return false
         }
     }
@@ -292,7 +324,10 @@ extension SelfRewriteSessionDriver {
         case .describeModel, .inspectTensor, .measureRoundTrip, .summarizeMoERouter, .registerSVD:
             try executeReadAction(action, state: &state, copy: copy)
             return ActionOutcome()
-        case .applyEdit, .undoLastEdit, .pairedPractice, .pairedReserved, .submit, .withdraw:
+        case .registerConstant, .registerContrast, .registerSlice, .scanOutliers, .readHidden:
+            try SelfRewriteDiagnosticOps.executeReadAction(action, state: &state, copy: copy)
+            return ActionOutcome()
+        case .applyEdit, .undoLastEdit, .pairedPractice, .pairedReserved, .updateNotes, .submit, .withdraw:
             return try executeWriteOrEvalAction(action, epoch: epoch, state: &state, copy: &copy)
         }
     }
@@ -339,56 +374,135 @@ extension SelfRewriteSessionDriver {
     ) throws -> ActionOutcome {
         switch action {
         case .applyEdit(let rawProgram):
-            let program = rawProgram.withPolicy(targetScope: state.config.targetScope, maxAlpha: state.config.maxAlpha)
-            let operands = try state.registry.resolveOperands(for: program)
-            let metrics = try copy.apply(program, tensors: operands, verifying: state.original)
-            _ = try state.core.completeEdit(program: program, expectedEpoch: epoch)
-            state.core.appendObservation(try encodeJSON(metrics))
+            try executeApplyEdit(rawProgram, epoch: epoch, state: &state, copy: &copy)
             return ActionOutcome()
         case .undoLastEdit:
-            try copy.undoLast(verifying: state.original)
-            _ = state.core.completeUndo(expectedEpoch: epoch)
-            state.core.appendObservation("{\"undone\":true}")
+            try executeUndo(epoch: epoch, state: &state, copy: &copy)
             return ActionOutcome()
         case .pairedPractice(let problemIds, let seeds):
-            let batch = try state.split.practiceBatch(ids: problemIds)
-            let spec = overriddenSpec(state.evalSpec, seeds: seeds)
-            let outcome = try PairedTestRunner.evaluatePractice(
-                problems: batch, original: state.original, copy: copy, spec: spec, budget: &state.core.budget
-            )
-            _ = state.core.completePractice(summary: outcome.summary, expectedEpoch: epoch)
-            state.core.appendObservation(try encodePracticeObservation(outcome))
+            try executePairedPractice(problemIds: problemIds, seeds: seeds, epoch: epoch, state: &state, copy: copy)
             return ActionOutcome()
         case .pairedReserved(let seeds):
-            let spec = overriddenSpec(state.evalSpec, seeds: seeds)
-            let summary = try PairedTestRunner.evaluateReserved(
-                split: state.split, original: state.original, copy: copy, spec: spec, budget: &state.core.budget
-            )
-            _ = state.core.completeReserved(summary: summary, expectedEpoch: epoch)
-            state.core.appendObservation(try encodeJSON(summary))
+            try executePairedReserved(seeds: seeds, epoch: epoch, state: &state, copy: copy)
+            return ActionOutcome()
+        case .updateNotes(let notes):
+            _ = state.core.updateNotes(notes, expectedEpoch: epoch)
+            state.core.appendObservation("{\"notes_updated\":true,\"length\":\(state.core.workingNotes.count)}")
             return ActionOutcome()
         case .submit(let rationale):
-            guard epoch == state.core.epoch, case .running = state.core.phase else {
-                return ActionOutcome()
-            }
-            guard let candidate = state.core.mergedCandidateProgram() else {
-                throw SelfRewriteSessionError.noCandidateEdit
-            }
-            let operands = try state.registry.resolveOperands(for: candidate)
-            let adapter = try EditAdapter(program: candidate, tensors: operands)
-            guard let merged = try state.core.completeSubmit(rationale: rationale, expectedEpoch: epoch) else {
-                return ActionOutcome()
-            }
-            if let dir = state.config.outputDirectory {
-                try adapter.save(to: dir)
-            }
-            return ActionOutcome(submitted: merged, savedURL: state.config.outputDirectory)
+            return try executeSubmit(rationale: rationale, epoch: epoch, state: &state)
         case .withdraw(let rationale):
             _ = state.core.completeWithdraw(rationale: rationale, expectedEpoch: epoch)
             return ActionOutcome()
         default:
             return ActionOutcome()
         }
+    }
+
+    private static func executeApplyEdit(
+        _ rawProgram: EditProgram,
+        epoch: UInt64,
+        state: inout SessionRunState,
+        copy: inout WeightCopy
+    ) throws {
+        let program = rawProgram.withPolicy(targetScope: state.config.targetScope, maxAlpha: state.config.maxAlpha)
+        let operands = try state.registry.resolveOperands(for: program)
+        let metrics = try copy.apply(program, tensors: operands, verifying: state.original)
+        if try state.core.completeEdit(program: program, expectedEpoch: epoch) {
+            _ = state.core.recordPassSummary(
+                PassSummaryEntry(turnIndex: state.core.transcript.count, kind: "edit", note: "\(program.ops.count) op(s)"),
+                expectedEpoch: epoch
+            )
+        }
+        state.core.appendObservation(try encodeJSON(metrics))
+    }
+
+    private static func executeUndo(
+        epoch: UInt64,
+        state: inout SessionRunState,
+        copy: inout WeightCopy
+    ) throws {
+        try copy.undoLast(verifying: state.original)
+        if state.core.completeUndo(expectedEpoch: epoch) {
+            _ = state.core.recordPassSummary(
+                PassSummaryEntry(turnIndex: state.core.transcript.count, kind: "undo", note: "reverted last edit"),
+                expectedEpoch: epoch
+            )
+        }
+        state.core.appendObservation("{\"undone\":true}")
+    }
+}
+
+extension SelfRewriteSessionDriver {
+    static func executePairedPractice(
+        problemIds: [String],
+        seeds: [UInt64]?,
+        epoch: UInt64,
+        state: inout SessionRunState,
+        copy: borrowing WeightCopy
+    ) throws {
+        let batch = try state.split.practiceBatch(ids: problemIds)
+        let spec = overriddenSpec(state.evalSpec, seeds: seeds)
+        let outcome = try PairedTestRunner.evaluatePractice(
+            problems: batch, original: state.original, copy: copy, spec: spec, budget: &state.core.budget
+        )
+        if state.core.completePractice(summary: outcome.summary, expectedEpoch: epoch) {
+            recordTestPass(summary: outcome.summary, kind: "practice", epoch: epoch, core: &state.core)
+        }
+        state.core.appendObservation(try SelfRewriteCensusOps.encodePracticeObservation(outcome))
+    }
+
+    static func executePairedReserved(
+        seeds: [UInt64]?,
+        epoch: UInt64,
+        state: inout SessionRunState,
+        copy: borrowing WeightCopy
+    ) throws {
+        let spec = overriddenSpec(state.evalSpec, seeds: seeds)
+        let summary = try PairedTestRunner.evaluateReserved(
+            split: state.split, original: state.original, copy: copy, spec: spec, budget: &state.core.budget
+        )
+        if state.core.completeReserved(summary: summary, expectedEpoch: epoch) {
+            recordTestPass(summary: summary, kind: "reserved", epoch: epoch, core: &state.core)
+        }
+        state.core.appendObservation(try encodeJSON(summary))
+    }
+
+    static func recordTestPass(
+        summary: PairedTestSummary,
+        kind: String,
+        epoch: UInt64,
+        core: inout SelfRewriteSessionCore
+    ) {
+        let entry = PassSummaryEntry(
+            turnIndex: core.transcript.count,
+            kind: kind,
+            summary: summary,
+            note: "\(summary.problemCount) \(kind)"
+        )
+        _ = core.recordPassSummary(entry, expectedEpoch: epoch)
+    }
+
+    static func executeSubmit(
+        rationale: String,
+        epoch: UInt64,
+        state: inout SessionRunState
+    ) throws -> ActionOutcome {
+        guard epoch == state.core.epoch, case .running = state.core.phase else {
+            return ActionOutcome()
+        }
+        guard let candidate = state.core.mergedCandidateProgram() else {
+            throw SelfRewriteSessionError.noCandidateEdit
+        }
+        let operands = try state.registry.resolveOperands(for: candidate)
+        let adapter = try EditAdapter(program: candidate, tensors: operands)
+        guard let merged = try state.core.completeSubmit(rationale: rationale, expectedEpoch: epoch) else {
+            return ActionOutcome()
+        }
+        if let dir = state.config.outputDirectory {
+            try adapter.save(to: dir)
+        }
+        return ActionOutcome(submitted: merged, savedURL: state.config.outputDirectory)
     }
 }
 
@@ -418,95 +532,9 @@ extension SelfRewriteSessionDriver {
             temperature: spec.config.temperature,
             stopTokenIds: spec.config.stopTokenIds,
             budgetCost: spec.config.budgetCost
-        )
+        ).withArtifactDirectory(spec.config.artifactDirectory)
         return PairedEvaluationSpec(encode: spec.encode, decode: spec.decode, grader: spec.grader, config: updated)
-    }
-
-    struct PracticeSampleObservation: Encodable {
-        let problemId: String
-        let basePassed: Bool
-        let baseExtracted: String?
-        let baseDetail: String?
-        let editedPassed: Bool
-        let editedExtracted: String?
-        let editedDetail: String?
-    }
-
-    struct PracticeObservationPayload: Encodable {
-        let problemCount: Int
-        let baseAccuracy: Double
-        let editedAccuracy: Double
-        let delta: Double
-        let standardError: Double
-        let wrongToRight: Int
-        let rightToWrong: Int
-        let samples: [PracticeSampleObservation]
-
-        enum CodingKeys: String, CodingKey {
-            case problemCount = "problem_count"
-            case baseAccuracy = "base_accuracy"
-            case editedAccuracy = "edited_accuracy"
-            case delta
-            case standardError = "standard_error"
-            case wrongToRight = "wrong_to_right"
-            case rightToWrong = "right_to_wrong"
-            case samples
-        }
-    }
-
-    private static func truncatedField(_ value: String?, limit: Int = 160) -> String? {
-        guard let value else { return nil }
-        return value.count > limit ? String(value.prefix(limit)) + "..." : value
-    }
-
-    static func encodePracticeObservation(_ outcome: PairedPracticeOutcome) throws -> String {
-        let s = outcome.summary
-        let details = outcome.samples.map {
-            PracticeSampleObservation(
-                problemId: $0.problemId,
-                basePassed: $0.baseGrade.passed,
-                baseExtracted: truncatedField($0.baseGrade.extractedAnswer),
-                baseDetail: truncatedField($0.baseGrade.detail),
-                editedPassed: $0.editedGrade.passed,
-                editedExtracted: truncatedField($0.editedGrade.extractedAnswer),
-                editedDetail: truncatedField($0.editedGrade.detail)
-            )
-        }
-        return try encodeJSON(PracticeObservationPayload(
-            problemCount: s.problemCount,
-            baseAccuracy: s.baseAccuracy,
-            editedAccuracy: s.editedAccuracy,
-            delta: s.delta,
-            standardError: s.standardError,
-            wrongToRight: s.wrongToRight,
-            rightToWrong: s.rightToWrong,
-            samples: details
-        ))
-    }
-
-    static func encodeJSON<T: Encodable>(_ value: T) throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(value)
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    static func persistTranscript(_ entries: [EditSessionTranscriptEntry], to url: URL) throws {
-        try withTaskCancellationShield {
-            let files = FileManager.default
-            let dir = url.deletingLastPathComponent()
-            try files.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
-            var lines: [String] = []
-            lines.reserveCapacity(entries.count)
-            for entry in entries {
-                let data = try encoder.encode(entry)
-                lines.append(String(decoding: data, as: UTF8.self))
-            }
-            let payload = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
-            try Data(payload.utf8).write(to: url, options: .atomic)
-            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        }
+            .withEditorEncode(spec.editorEncode)
+            .withEditorSampling(spec.editorSampling)
     }
 }

@@ -139,11 +139,11 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        forwardWithProbe(inputs, cache: cache, probe: nil)
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
     }
 
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        let hidden = model(inputs, cache: cache, probe: probe)
+        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
         if let lmHead {
             return lmHead(hidden)
         }
@@ -183,7 +183,7 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
             defaultStepSize: min(Self.defaultPrefillChunkSize, maxChunk),
             maximumStepSize: maxChunk
         ) { range in
-            _ = model(tokens[.newAxis, range].tokens, mask: nil, cache: cache)
+            _ = model(tokens[.newAxis, range].tokens, mask: nil, cache: cache, probe: currentBasaltForwardProbe)
             asyncEval(cache)
         }
         return .tokens(tokens[processed...])
@@ -265,17 +265,31 @@ extension FlintModel {
         }
     }
 
+    package static func applyLeafModuleUpdates(_ updates: [(String, Module)], in root: Module) {
+        guard !updates.isEmpty else { return }
+        let named = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
+        for (path, replacement) in updates {
+            var parts = path.split(separator: ".").map(String.init)
+            guard let leafKey = parts.popLast() else { continue }
+            let parentPath = parts.joined(separator: ".")
+            let parent = parentPath.isEmpty ? root : named[parentPath]
+            guard let parent else { continue }
+            parent.update(modules: ModuleChildren.unflattened([(leafKey, replacement)]))
+        }
+        root.invalidateCompiledTraces()
+    }
+
     static func quantizeModulesMatchingPackedWeights(in root: Module, weights: [String: MLXArray]) {
         var updates: [(String, Module)] = []
         for (path, module) in root.leafModules().flattened() {
             guard !(module is any Quantized),
                   case .value(let unquantizedWeight) = module.parameters()["weight"],
                   let spec = packedQuantSpec(path: path, unquantizedWeight: unquantizedWeight, weights: weights),
-                  let quantized = quantizedReplacement(module, unquantizedWeight: unquantizedWeight, spec: spec, hasGlobalScale: weights["\(path).global_scale"] != nil)
+                  let quantized = quantizedReplacement(module, unquantizedWeight: unquantizedWeight, spec: spec, globalScale: weights["\(path).global_scale"])
             else { continue }
             updates.append((path, quantized))
         }
-        if !updates.isEmpty { root.update(modules: ModuleChildren.unflattened(updates)) }
+        applyLeafModuleUpdates(updates, in: root)
     }
 
     private static func packedQuantSpec(
@@ -302,15 +316,21 @@ extension FlintModel {
 
     private static func quantizedReplacement(
         _ module: Module, unquantizedWeight: MLXArray,
-        spec: (groupSize: Int, bits: Int, mode: QuantizationMode), hasGlobalScale: Bool
+        spec: (groupSize: Int, bits: Int, mode: QuantizationMode), globalScale: MLXArray?
     ) -> Module? {
-        if hasGlobalScale && spec.mode != .nvfp4 { return nil }
+        if globalScale != nil && spec.mode != .nvfp4 { return nil }
         if let switchLayer = module as? SwitchLinear {
-            let placeholder = hasGlobalScale ? MLXArray.ones([unquantizedWeight.dim(0)], dtype: .float32) : nil
+            let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
             return QuantizedSwitchLinear(switchLayer, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: placeholder)
         }
-        if let linear = module as? Linear, hasGlobalScale {
+        if let linear = module as? Linear, globalScale != nil {
             return QuantizedLinear(weight: linear.weight, bias: linear.bias, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: MLXArray(Float(1)))
+        }
+        if let multi = module as? Raon1MultiLinear {
+            let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
+            return Raon1QuantizedMultiLinear(
+                weight: multi.weight, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, globalScale: placeholder
+            )
         }
         return quantizeSingle(layer: module, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
     }

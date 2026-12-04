@@ -80,7 +80,7 @@ enum PEFTLoRAReader {
         }
         if let refusal = configuration.refusal { throw Refused(reason: refusal) }
         guard let lora = model as? LoRAModel else { throw Refused(reason: "the \(type(of: model)) architecture takes no LoRA adapter") }
-        let linears = Dictionary(model.namedModules().compactMap { path, module in (module as? Linear).map { (path, $0) } }, uniquingKeysWith: { first, _ in first })
+        let linears = Dictionary(model.namedModules().compactMap { path, module in (module as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? (path, $0) : nil } }, uniquingKeysWith: { first, _ in first })
         let (parameters, keys) = try mapped(raw, linears: linears, dora: configuration.dora)
         let fineTuneType: LoRAConfiguration.FineTuneType = configuration.dora ? .dora : .lora
         let loraConfiguration = LoRAConfiguration(

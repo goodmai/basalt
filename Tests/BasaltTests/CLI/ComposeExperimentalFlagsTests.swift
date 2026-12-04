@@ -7,7 +7,7 @@ import Testing
 @testable import BasaltCLI
 @testable import BasaltCloud
 @testable import BasaltCore
-import BasaltInference
+@testable import BasaltInference
 @testable import BasaltServer
 
 @Suite("compose experimental and mcp sections: YAML parsing, relative paths, line-numbered refusals, and ServeCommand lowering (#485)")
@@ -102,10 +102,21 @@ struct ComposeExperimentalParsingTests {
         #expect(cmd.kvCache.questTopK == 64 && cmd.kvCache.headSplit == nil)
     }
 
+    @Test("reasoning_loop_threshold parses, lowers to ServeCommand, and populates EngineConfiguration")
+    func reasoningLoopThresholdRoundTrip() async throws {
+        let spec = try ComposeFile.parse(Self.base + "\nexperimental:\n  reasoning_loop_threshold: 0.3\n", file: "loop.yaml")
+        let cmd = try ServeCommand.parse(spec.serveArguments)
+        #expect(cmd.experimental.reasoningLoopThreshold == 0.3)
+        let engine = try cmd.makeEngine()
+        #expect(await engine.configuration.reasoningLoopThreshold == 0.3)
+    }
+
     @Test("Invalid experimental and mcp fields fail with exact file, line number, path, and reason", arguments: [
         ("experimental:\n  unknown_flag: true\n", "experimental.unknown_flag", "unknown key", 9),
         ("experimental:\n  telemetry_confidence_every: -1\n", "experimental.telemetry_confidence_every", "0 or a positive integer", 9),
         ("experimental:\n  telemetry_confidence_every: fast\n", "experimental.telemetry_confidence_every", "must be an integer", 9),
+        ("experimental:\n  reasoning_loop_threshold: 0\n", "experimental.reasoning_loop_threshold", "must lie in (0, 1]", 9),
+        ("experimental:\n  reasoning_loop_threshold: 1.5\n", "experimental.reasoning_loop_threshold", "must lie in (0, 1]", 9),
         ("experimental:\n  image_fallback: caption\n", "experimental.image_fallback", "must be ocr", 9),
         ("experimental:\n  image_token_budget: 300\n", "experimental.image_token_budget", "must be one of 70, 140, 280, 560, 1120", 9),
         ("experimental:\n  ane_vision_tower: /nonexistent/tower\n", "experimental.ane_vision_tower", "not a Core AI vision tower bundle", 9),
@@ -197,6 +208,7 @@ struct ComposeExperimentalLiveReloadTests {
         ("experimental:\n  ple_on_disk: true\n", "experimental.ple_on_disk"),
         ("experimental:\n  samplers: true\n", "experimental.samplers"),
         ("experimental:\n  mtp_draft_head: true\n", "experimental.mtp_draft_head"),
+        ("experimental:\n  reasoning_loop_threshold: 0.3\n", "experimental.reasoning_loop_threshold"),
         ("experimental:\n  expert_streaming: true\n", "experimental.expert_streaming"),
         ("experimental:\n  kv_head_split: 0.5\n", "experimental.kv_head_split"),
         ("experimental:\n  quest_top_k: 64\n", "experimental.quest_top_k"),
