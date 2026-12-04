@@ -33,6 +33,12 @@ struct SpeculativeOptions: ParsableArguments {
     var mtpDraftHead = false
 
     @Option(
+        name: .customLong("experimental-mtp-draft-experts"),
+        help: "With --mtp on MoE models (e.g. Qwen3.6-35B-A3B, AliceAI), prune the MTP draft layer's active routed experts per token to this count (typically 5 or 6); target verification stays exact"
+    )
+    var mtpDraftExperts: Int?
+
+    @Option(
         name: .customLong("mtp-model"),
         help: "With --mtp on a Gemma 4 target, the drafter checkpoint: a repo id in the local cache or a directory (Google's google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant, model_type gemma4_assistant or gemma4_unified_assistant). Without it basalt scans the local cache (config.json only) for an assistant whose backbone width, head dims and counts, vocab and sliding window fit the target, preferring <target repo>-assistant, then google/gemma-4-*-it-assistant, moves to the next when one fails to load, and decodes plainly, with a warning naming the repo to download, when none fits. The drafter's weights count in the memory fit. Gemma 4 targets loaded as VLMs (gemma4, gemma4_unified) only; other targets ignore it with a warning. Greedy drafts, so output is unchanged"
     )
@@ -44,9 +50,16 @@ struct SpeculativeOptions: ParsableArguments {
     )
     var grammarJumpForward = false
 
+    mutating func validate() throws {
+        if let experts = mtpDraftExperts, experts < 1 {
+            throw ValidationError("--experimental-mtp-draft-experts must be at least 1")
+        }
+    }
+
     func configure(_ configuration: inout EngineConfiguration) {
         (configuration.speculativeLookup, configuration.speculativeRecycling) = (speculativeLookup, speculativeRecycling)
         (configuration.mtp, configuration.mtpBlockSize, configuration.mtpDraftHead) = (mtp, mtpBlock, mtpDraftHead)
+        configuration.mtpDraftExperts = mtpDraftExperts
         configuration.mtpModel = mtpModel
         configuration.grammarJumpForward = grammarJumpForward
     }

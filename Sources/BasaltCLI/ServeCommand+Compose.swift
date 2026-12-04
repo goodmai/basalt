@@ -58,8 +58,13 @@ extension ServeCommand {
         if experimental.reasoningLoopThreshold == nil, let threshold = exp.reasoningLoopThreshold {
             experimental.reasoningLoopThreshold = threshold
         }
+        applyComposeInferenceExperimental(exp)
+    }
+
+    private mutating func applyComposeInferenceExperimental(_ exp: ComposeSpec.Experimental) {
         if exp.samplers { sampling.experimentalSamplers = true }
         if exp.mtpDraftHead { speculative.mtpDraftHead = true }
+        if speculative.mtpDraftExperts == nil, let k = exp.mtpDraftExperts { speculative.mtpDraftExperts = k }
         if exp.expertStreaming { expertStreaming.enabled = true }
         if expertStreaming.cacheGB == nil, let cacheGB = exp.expertCacheGB { expertStreaming.cacheGB = cacheGB }
         if kvCache.headSplit == nil, let split = exp.kvHeadSplit { kvCache.headSplit = split }

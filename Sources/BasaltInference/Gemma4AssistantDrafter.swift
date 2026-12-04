@@ -161,10 +161,10 @@ enum Gemma4AssistantDrafter {
 
 extension MTPSidecar {
     static func drafter(
-        directory: URL, assistants: [URL], strict: Bool, target: any LanguageModel, draftHead: Bool
+        directory: URL, assistants: [URL], strict: Bool, target: any LanguageModel, draftHead: Bool, draftExperts: Int? = nil
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         guard Gemma4AssistantDrafter.drafts(for: target) else {
-            return try loadWithSource(directory: directory, target: target, draftHead: draftHead)
+            return try loadWithSource(directory: directory, target: target, draftHead: draftHead, draftExperts: draftExperts)
         }
         return try Gemma4AssistantDrafter.load(from: assistants, strict: strict, target: target)
     }

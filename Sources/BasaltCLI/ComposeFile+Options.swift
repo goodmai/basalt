@@ -24,6 +24,7 @@ extension ComposeFile.Walk {
         out.reasoningLoopThreshold = number(field["reasoning_loop_threshold"], "\(path).reasoning_loop_threshold")
         out.samplers = flag(field["samplers"], "\(path).samplers") ?? false
         out.mtpDraftHead = flag(field["mtp_draft_head"], "\(path).mtp_draft_head") ?? false
+        out.mtpDraftExperts = integer(field["mtp_draft_experts"], "\(path).mtp_draft_experts")
         out.expertStreaming = flag(field["expert_streaming"], "\(path).expert_streaming") ?? false
         out.expertCacheGB = number(field["expert_cache_gb"], "\(path).expert_cache_gb")
         out.expertRoutingTelemetry = flag(field["expert_routing_telemetry"], "\(path).expert_routing_telemetry") ?? false

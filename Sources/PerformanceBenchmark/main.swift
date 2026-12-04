@@ -94,6 +94,9 @@ struct Benchmark: AsyncParsableCommand {
     @Flag(name: .customLong("experimental-mtp-draft-head"), help: "With --mtp, draft through a 4-bit copy of a target head wider than 4 bits (#209)")
     var mtpDraftHead: Bool = false
 
+    @Option(name: .customLong("experimental-mtp-draft-experts"), help: "With --mtp on MoE models, prune the MTP draft layer's active experts per token (#781)")
+    var mtpDraftExperts: Int?
+
     @Flag(name: .customLong("grammar-jump-forward"), help: "Feed XGrammar-forced spans in one forward pass during constrained decoding")
     var grammarJumpForward: Bool = false
 
@@ -311,6 +314,7 @@ extension Benchmark {
         (configuration.topK, configuration.minP, configuration.seed) = (topK, minP, seed)
         (configuration.speculativeLookup, configuration.speculativeRecycling) = (speculativeLookup, speculativeRecycling)
         (configuration.mtp, configuration.mtpBlockSize, configuration.mtpDraftHead) = (mtp, mtpBlock, mtpDraftHead)
+        configuration.mtpDraftExperts = mtpDraftExperts
         configuration.experimentalSamplers = dryMultiplier != nil
         configuration.grammarJumpForward = grammarJumpForward
         configuration.reasoningLoopThreshold = reasoningLoopThreshold

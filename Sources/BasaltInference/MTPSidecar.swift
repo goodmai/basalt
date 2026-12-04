@@ -154,12 +154,14 @@ enum MTPSidecar {
         return norm.asType(.float32).mean().item(Float.self) > 0.5
     }
 
-    static func load(directory: URL, target: any LanguageModel, draftHead: Bool = false) throws -> (any MTPDrafterModel)? {
-        try loadWithSource(directory: directory, target: target, draftHead: draftHead)?.drafter
+    static func load(
+        directory: URL, target: any LanguageModel, draftHead: Bool = false, draftExperts: Int? = nil
+    ) throws -> (any MTPDrafterModel)? {
+        try loadWithSource(directory: directory, target: target, draftHead: draftHead, draftExperts: draftExperts)?.drafter
     }
 
     static func loadWithSource(
-        directory: URL, target: any LanguageModel, draftHead: Bool = false
+        directory: URL, target: any LanguageModel, draftHead: Bool = false, draftExperts: Int? = nil
     ) throws -> (drafter: any MTPDrafterModel, source: URL)? {
         if let url = file(in: directory) {
             if let nemotron = target as? NemotronLightningModel {
@@ -170,29 +172,31 @@ enum MTPSidecar {
             }
             if let alice = target as? AliceAIModel {
                 let weights = normalizeMTPWeights(try loadArrays(url: url))
-                return (try loadAliceAI(weights: weights, target: alice), url)
+                return (try loadAliceAI(weights: weights, target: alice, draftExperts: draftExperts), url)
             }
             guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
             let weights = normalizeMTPWeights(try loadArrays(url: url))
-            return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead), url)
+            return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead, draftExperts: draftExperts), url)
         }
         if let alice = target as? AliceAIModel {
             guard let inShard = try inShardWeights(in: directory) else { return nil }
-            return (try loadAliceAI(weights: inShard.weights, target: alice), inShard.source)
+            return (try loadAliceAI(weights: inShard.weights, target: alice, draftExperts: draftExperts), inShard.source)
         }
         guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
         guard let inShard = try inShardWeights(in: directory) else { return nil }
         let drafter = try loadQwen35(
             directory: directory, weights: inShard.weights, sourceLabel: inShard.source.lastPathComponent,
-            target: target, draftHead: draftHead)
+            target: target, draftHead: draftHead, draftExperts: draftExperts)
         return (drafter, inShard.source)
     }
 
     private static func loadQwen35(
         directory: URL, weights rawWeights: [String: MLXArray], sourceLabel: String,
-        target: any LanguageModel, draftHead: Bool
+        target: any LanguageModel, draftHead: Bool, draftExperts: Int?
     ) throws -> any MTPDrafterModel {
-        let data = try Data(contentsOf: directory.appending(component: "config.json"))
+        let rawData = try Data(contentsOf: directory.appending(component: "config.json"))
+        let pruned = prunedMoEConfigData(rawData, draftExperts: draftExperts)
+        let data = pruned?.data ?? rawData
         let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let textConfig = root?["text_config"] as? [String: Any] ?? root
         guard textConfig?["hidden_size"] is Int else { throw MTPSidecarError.malformed("config.json has no hidden_size") }
@@ -205,6 +209,10 @@ enum MTPSidecar {
         FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         eval(model)
+        if let pruned {
+            BasaltLogger(module: "MTPSidecar").info(
+                "--experimental-mtp-draft-experts: pruned MTP router active experts from \(pruned.original) to \(pruned.pruned)")
+        }
         if draftHead, !model.useDraftHead(of: target) {
             BasaltLogger(module: "MTPSidecar").warn("--experimental-mtp-draft-head: the target head is already 4-bit or narrower, or its width is not a multiple of 64, so the MTP head drafts through it unchanged")
         }
@@ -221,8 +229,17 @@ enum MTPSidecar {
         return GreedyDraftingMTPDrafter(model)
     }
 
-    private static func loadAliceAI(weights rawWeights: [String: MLXArray], target: AliceAIModel) throws -> any MTPDrafterModel {
-        let model = AliceAIMTPDraftModel(target.configuration)
+    private static func loadAliceAI(
+        weights rawWeights: [String: MLXArray], target: AliceAIModel, draftExperts: Int?
+    ) throws -> any MTPDrafterModel {
+        var config = target.configuration
+        if let draftExperts, config.numExperts > 0, config.numExpertsPerTok > draftExperts {
+            let clamped = max(1, min(config.numExperts, draftExperts))
+            BasaltLogger(module: "MTPSidecar").info(
+                "--experimental-mtp-draft-experts: pruned AliceAI MTP router active experts from \(config.numExpertsPerTok) to \(clamped)")
+            config.numExpertsPerTok = clamped
+        }
+        let model = AliceAIMTPDraftModel(config)
         let weights = model.sanitize(weights: rawWeights)
         try validateQuantizedWeights(in: model, weights: weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
@@ -233,6 +250,33 @@ enum MTPSidecar {
 }
 
 extension MTPSidecar {
+    static func prunedMoEConfigData(
+        _ rawData: Data, draftExperts: Int?
+    ) -> (data: Data, original: Int, pruned: Int)? {
+        guard let draftExperts,
+              var root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else { return nil }
+        if var textConfig = root["text_config"] as? [String: Any] {
+            guard let pair = updatedMoETopK(&textConfig, target: draftExperts) else { return nil }
+            root["text_config"] = textConfig
+            guard let updated = try? JSONSerialization.data(withJSONObject: root) else { return nil }
+            return (updated, pair.original, pair.pruned)
+        }
+        guard let pair = updatedMoETopK(&root, target: draftExperts),
+              let updated = try? JSONSerialization.data(withJSONObject: root) else { return nil }
+        return (updated, pair.original, pair.pruned)
+    }
+
+    private static func updatedMoETopK(
+        _ dict: inout [String: Any], target: Int
+    ) -> (original: Int, pruned: Int)? {
+        guard let experts = dict["num_experts"] as? Int, experts > 0,
+              let current = dict["num_experts_per_tok"] as? Int else { return nil }
+        let clamped = max(1, min(experts, target))
+        guard current > clamped else { return nil }
+        dict["num_experts_per_tok"] = clamped
+        return (current, clamped)
+    }
+
     static func normalizedMTPKey(_ key: String) -> String? {
         if key.hasPrefix("mtp.") { return key }
         if key.hasPrefix("language_model.mtp.") {

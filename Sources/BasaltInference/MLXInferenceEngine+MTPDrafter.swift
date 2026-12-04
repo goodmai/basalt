@@ -172,7 +172,7 @@ extension MLXInferenceEngine {
     func loadMTPDrafter(
         for loaded: ModelContainer, directory: URL, modelPath: String, capabilities: ModelCapabilities?, assistants: [URL]
     ) async -> Bool {
-        let logger = self.logger, speculativeLookup = configuration.speculativeLookup, draftHead = configuration.mtpDraftHead, named = configuration.mtpModel
+        let logger = self.logger, speculativeLookup = configuration.speculativeLookup, draftHead = configuration.mtpDraftHead, draftExperts = configuration.mtpDraftExperts, named = configuration.mtpModel
         guard capabilities?.allows(.mtp) == true else {
             logger.warn("--mtp: \(modelPath) is not a model family with a verified MTP path; decoding stays plain")
             return false
@@ -186,7 +186,7 @@ extension MLXInferenceEngine {
             }
             do {
                 guard let found = try MTPSidecar.drafter(
-                    directory: directory, assistants: assistants, strict: named != nil, target: context.model, draftHead: draftHead) else {
+                    directory: directory, assistants: assistants, strict: named != nil, target: context.model, draftHead: draftHead, draftExperts: draftExperts) else {
                     logger.warn(Gemma4AssistantDrafter.drafts(for: context.model)
                         ? Gemma4AssistantDrafter.refusal(named: named, targetPath: modelPath, target: context.model)
                         : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")

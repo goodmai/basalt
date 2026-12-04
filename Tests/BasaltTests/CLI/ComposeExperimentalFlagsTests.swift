@@ -102,6 +102,18 @@ struct ComposeExperimentalParsingTests {
         #expect(cmd.kvCache.questTopK == 64 && cmd.kvCache.headSplit == nil)
     }
 
+    @Test("mtp_draft_experts parses, lowers to ServeCommand, and populates EngineConfiguration")
+    func mtpDraftExpertsRoundTrip() throws {
+        let spec = try ComposeFile.parse(Self.base + "\nexperimental:\n  mtp_draft_experts: 5\n", file: "m.yaml")
+        let cmd = try ServeCommand.parse(spec.serveArguments)
+        #expect(cmd.speculative.mtpDraftExperts == 5)
+        var engineConfig = EngineConfiguration.standard
+        cmd.speculative.configure(&engineConfig)
+        #expect(engineConfig.mtpDraftExperts == 5)
+        let thrown = #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--experimental-mtp-draft-experts", "0"]) }
+        #expect(thrown.map { ServeCommand.message(for: $0) }?.contains("--experimental-mtp-draft-experts must be at least 1") == true)
+    }
+
     @Test("reasoning_loop_threshold parses, lowers to ServeCommand, and populates EngineConfiguration")
     func reasoningLoopThresholdRoundTrip() async throws {
         let spec = try ComposeFile.parse(Self.base + "\nexperimental:\n  reasoning_loop_threshold: 0.3\n", file: "loop.yaml")
@@ -125,6 +137,7 @@ struct ComposeExperimentalParsingTests {
         ("experimental:\n  kv_head_split: 0.01\n", "experimental.kv_head_split", "between 0.05 and 1", 9),
         ("experimental:\n  quest_top_k: 0\n", "experimental.quest_top_k", "between 1 and 4096", 9),
         ("experimental:\n  kv_head_split: 0.5\n  quest_top_k: 32\n", "experimental.quest_top_k", "does not combine", 10),
+        ("experimental:\n  mtp_draft_experts: 0\n", "experimental.mtp_draft_experts", "must be at least 1", 9),
         ("mcp:\n  enable: [not_a_tool]\n", "mcp.enable", "unknown MCP tool or group: not_a_tool", 9),
         ("mcp:\n  disable: [bogus_group]\n", "mcp.disable", "unknown MCP tool or group: bogus_group", 9),
         ("mcp:\n  extra: true\n", "mcp.extra", "unknown key", 9),
@@ -208,6 +221,7 @@ struct ComposeExperimentalLiveReloadTests {
         ("experimental:\n  ple_on_disk: true\n", "experimental.ple_on_disk"),
         ("experimental:\n  samplers: true\n", "experimental.samplers"),
         ("experimental:\n  mtp_draft_head: true\n", "experimental.mtp_draft_head"),
+        ("experimental:\n  mtp_draft_experts: 5\n", "experimental.mtp_draft_experts"),
         ("experimental:\n  reasoning_loop_threshold: 0.3\n", "experimental.reasoning_loop_threshold"),
         ("experimental:\n  expert_streaming: true\n", "experimental.expert_streaming"),
         ("experimental:\n  kv_head_split: 0.5\n", "experimental.kv_head_split"),
