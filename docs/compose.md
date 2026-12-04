@@ -339,8 +339,9 @@ A `version: 2` file may declare `adapters:` trained on Hugging Face NVIDIA Nemot
 adapters:
   code_oft:
     base: chat
-    method: oft              # lora | phm | oft
+    method: oft              # lora | dora | adalora | phm | oft
     rank: 16
+    target_rank: 8
     scale: 10.0
     hypercomplex_dim: 8
     factor_rank: 1
