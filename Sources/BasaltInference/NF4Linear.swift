@@ -171,7 +171,7 @@ package enum NF4NativeLoader {
     package static func quantize(model: Module, groupSize: Int = 32, filter: (String, Module) -> Bool) {
         var updates: [(String, Module)] = []
         for (path, mod) in model.namedModules() where filter(path, mod) {
-            if let linear = mod as? Linear, !(mod is QuantizedLinear), !(mod is NF4Linear), linear.shape.1 % groupSize == 0 {
+            if let linear = mod as? Linear, !(mod is any Quantized), !(mod is NF4Linear), linear.shape.1 % groupSize == 0 {
                 updates.append((path, NF4Linear(dense: linear.weight, bias: linear.bias, groupSize: groupSize)))
             } else if let sw = mod as? SwitchLinear, !(mod is QuantizedSwitchLinear), !(mod is NF4SwitchLinear) {
                 let inDims = sw.parameters().flattened().first(where: { $0.0 == "weight" })?.1.dim(2) ?? 0
@@ -217,9 +217,9 @@ extension NF4NativeLoader {
             guard let w = weights["\(path).weight"], let s = weights["\(path).scales"] else { continue }
             let b = weights["\(path).biases"]
             let bias = weights["\(path).bias"]
-            if let linear = module as? Linear, !(module is QuantizedLinear), !(module is NF4Linear) {
+            if let linear = module as? Linear, !(module is any Quantized), !(module is NF4Linear) {
                 updates.append((path, try replacementLinear(linear, weight: w, scales: s, biases: b, bias: bias)))
-            } else if let sw = module as? SwitchLinear, !(module is QuantizedSwitchLinear), !(module is NF4SwitchLinear) {
+            } else if let sw = module as? SwitchLinear, !(module is any Quantized), !(module is NF4SwitchLinear) {
                 updates.append((path, try replacementSwitch(sw, weight: w, scales: s, biases: b, bias: bias)))
             } else if let embedding = module as? Embedding, !(module is QuantizedEmbedding), let b {
                 updates.append((path, affineEmbedding(embedding, weight: w, scales: s, biases: b)))

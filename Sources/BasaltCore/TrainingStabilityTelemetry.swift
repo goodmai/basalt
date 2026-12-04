@@ -294,14 +294,17 @@ public enum TrainingStabilityMath: Sendable {
         logPolicy: [Double],
         logOld: [Double],
         advantage: Double,
-        clipEpsilon: Double
+        clipEpsilon: Double,
+        clipEpsilonHigh: Double? = nil
     ) -> Int {
+        let high = clipEpsilonHigh ?? clipEpsilon
         guard !logPolicy.isEmpty, logPolicy.count == logOld.count,
               advantage.isFinite, advantage != 0.0,
-              clipEpsilon.isFinite, clipEpsilon > 0.0 else {
+              clipEpsilon.isFinite, clipEpsilon > 0.0,
+              high.isFinite, high > 0.0 else {
             return 0
         }
-        let (upper, lower) = (1.0 + clipEpsilon, 1.0 - clipEpsilon)
+        let (upper, lower) = (1.0 + high, 1.0 - clipEpsilon)
         var clipped = 0
         for index in logPolicy.indices {
             let ratio = Foundation.exp(min(max(logPolicy[index] - logOld[index], -20.0), 20.0))

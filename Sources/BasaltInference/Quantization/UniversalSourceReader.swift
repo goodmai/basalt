@@ -21,6 +21,7 @@ package enum UniversalSourceReader {
         "qtip_quantization",
         "gguf_quantization",
         "prism_hadamard",
+        "raon_global_scaled_linears",
     ]
 
     package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
@@ -60,9 +61,18 @@ package enum UniversalSourceReader {
         if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
             return detectStandardQuant(quant, at: directory, bytes: bytes)
         }
-        let dtype = ((json["torch_dtype"] as? String) ?? "bfloat16").lowercased()
-        let label = dtype.contains("float16") && !dtype.contains("bfloat") ? "dense:f16" : "dense:bf16"
-        return DetectedSourceCheckpoint(format: label, effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+        return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+    }
+
+    private static func detectDenseDType(_ json: [String: Any]) -> String {
+        let textCfg = json["text_config"] as? [String: Any]
+        let rawDType = (json["torch_dtype"] as? String)
+            ?? (json["dtype"] as? String)
+            ?? (textCfg?["torch_dtype"] as? String)
+            ?? (textCfg?["dtype"] as? String)
+        let dtype = (rawDType ?? "bfloat16").lowercased()
+        let isF16 = dtype == "f16" || dtype == "fp16" || (dtype.contains("float16") && !dtype.contains("bfloat"))
+        return isF16 ? "dense:f16" : "dense:bf16"
     }
 
     private static func detectBasisManifest(_ json: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
@@ -107,9 +117,18 @@ package enum UniversalSourceReader {
     }
 
     private static func detectStandardQuant(_ quant: [String: Any], at directory: URL, bytes: Int64) -> DetectedSourceCheckpoint {
+        let quantMethod = ((quant["quant_method"] as? String) ?? "").lowercased()
         let mode = ((quant["mode"] as? String) ?? "affine").lowercased()
         let bits = (quant["bits"] as? Int) ?? 4
         let group = (quant["group_size"] as? Int) ?? 64
+        if quantMethod == "mxfp8" || mode == "mxfp8" {
+            let isHF = hasWeightScaleInv(in: directory) || (quantMethod == "mxfp8" && quant["mode"] == nil)
+            return DetectedSourceCheckpoint(
+                format: isHF ? "hf:mxfp8" : "mxfp8",
+                effectiveBPW: 8.25,
+                totalBytes: bytes,
+                requiresCanonicalDecode: true)
+        }
         if mode == "mxfp4" {
             return DetectedSourceCheckpoint(format: "mxfp4", effectiveBPW: 4.25, totalBytes: bytes, requiresCanonicalDecode: true)
         }
@@ -127,24 +146,6 @@ package enum UniversalSourceReader {
             effectiveBPW: Double(bits) + 32.0 / Double(max(1, group)),
             totalBytes: bytes,
             requiresCanonicalDecode: false)
-    }
-
-    private static func hasGlobalScale(in directory: URL, quant: [String: Any]) -> Bool {
-        if quant["global_scale"] as? Bool == true { return true }
-        for value in quant.values {
-            if let dict = value as? [String: Any], dict["global_scale"] as? Bool == true { return true }
-        }
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return false }
-        for name in names where name.hasSuffix(".safetensors") {
-            let url = directory.appending(component: name)
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-            if case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size),
-               header.tensors.keys.contains(where: { $0.hasSuffix(".global_scale") }) {
-                return true
-            }
-        }
-        return false
     }
 
     static func directoryWeightBytes(_ directory: URL) -> Int64 {
@@ -177,7 +178,12 @@ extension UniversalSourceReader {
         if detected.format.hasPrefix("modelopt:") {
             return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
-        if detected.format.hasPrefix("affine:") || detected.format == "mxfp4" || detected.format.hasPrefix("nvfp4") || detected.format.hasPrefix("dense:") {
+        if detected.format == "hf:mxfp8" {
+            let summary = try exportHFMXFP8Shards(from: source, to: output, blockSize: hfMXFP8BlockSize(at: source), dtype: dtype)
+            onStep?("canonical HF MXFP8 decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+            return summary
+        }
+        if detected.format.hasPrefix("affine:") || detected.format == "mxfp4" || detected.format == "mxfp8" || detected.format.hasPrefix("nvfp4") || detected.format.hasPrefix("dense:") {
             let summary = try WeightConverter(precision: .dense(dtype)).run(source: source, output: output)
             onStep?("canonical decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
@@ -249,7 +255,7 @@ extension UniversalSourceReader {
         return summary
     }
 
-    fileprivate static func prepareCleanDenseConfigAndSidecars(from source: URL, to output: URL, dtype: DType) throws {
+    static func prepareCleanDenseConfigAndSidecars(from source: URL, to output: URL, dtype: DType) throws {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let cfgURL = source.appending(component: "config.json")
         let rawCfg = try Data(contentsOf: cfgURL)
@@ -340,7 +346,7 @@ extension UniversalSourceReader {
         return decodePackedModule(prefix: prefix, module: module, dtype: dtype, handledKeys: &handledKeys)
     }
 
-    private static func weightBiasDict(prefix: String, weight: MLXArray, bias: MLXArray?, dtype: DType) -> [String: MLXArray] {
+    static func weightBiasDict(prefix: String, weight: MLXArray, bias: MLXArray?, dtype: DType) -> [String: MLXArray] {
         var out: [String: MLXArray] = ["\(prefix)weight": weight.asType(dtype)]
         if let bias { out["\(prefix)bias"] = bias.asType(dtype) }
         eval(Array(out.values))
@@ -414,6 +420,13 @@ extension UniversalSourceReader {
             let w = GGUFKernels.dequantize(gemb.weight, type: gemb.type, columns: gemb.dimensions, dtype: dtype)
             return weightBiasDict(prefix: prefix, weight: w, bias: nil, dtype: dtype)
         }
+        if let rgs = module as? Raon1GlobalScaledLinear {
+            return decodeRaonGlobalScaledLinear(rgs, prefix: prefix, dtype: dtype, handledKeys: &handledKeys)
+        }
+        if let rm = module as? Raon1QuantizedMultiLinear {
+            markAllParameters(of: rm, prefix: prefix, into: &handledKeys)
+            return decodeRaonMultiLinear(rm, prefix: prefix, dtype: dtype)
+        }
         if let ql = module as? QuantizedLinear {
             markAllParameters(of: ql, prefix: prefix, into: &handledKeys)
             let w = dequantized(
@@ -426,9 +439,7 @@ extension UniversalSourceReader {
             markAllParameters(of: qsw, prefix: prefix, into: &handledKeys)
             let p = Dictionary(uniqueKeysWithValues: qsw.parameters().flattened())
             guard let wPack = p["weight"], let sPack = p["scales"] else { return nil }
-            let w = dequantized(
-                wPack, scales: sPack, biases: p["biases"],
-                groupSize: qsw.groupSize, bits: qsw.bits, mode: qsw.mode, dtype: dtype)
+            let w = dequantizeSwitchLinear(qsw, weight: wPack, scales: sPack, biases: p["biases"], dtype: dtype)
             return weightBiasDict(prefix: prefix, weight: w, bias: p["bias"], dtype: dtype)
         }
         if let qemb = module as? QuantizedEmbedding {
@@ -444,7 +455,7 @@ extension UniversalSourceReader {
 }
 
 extension UniversalSourceReader {
-    fileprivate static func markAllParameters(of module: Module, prefix: String, into set: inout Set<String>) {
+    static func markAllParameters(of module: Module, prefix: String, into set: inout Set<String>) {
         for (k, _) in module.parameters().flattened() {
             set.insert("\(prefix)\(k)")
         }

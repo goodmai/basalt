@@ -214,11 +214,11 @@ public struct KVCacheGeometry: Sendable, Equatable {
               (1 ... Self.maxDimension).contains(headDim), (1 ... Self.maxDimension).contains(kvHeads) else { return nil }
 
         let shared = min(layers, max(0, c["num_kv_shared_layers"] as? Int ?? 0))
-        let kinds = Self.visits(Array(Self.layerKinds(c, layers: layers).prefix(layers - shared)), c)
+        let kinds = Self.visits(Array(Self.layerKinds(c, root: root, layers: layers).prefix(layers - shared)), c)
         let full = kinds.filter { $0 == .full }.count
         let windowedLayers = kinds.filter { $0 == .windowed }.count
         let linear = kinds.filter { $0 == .linear }.count
-        let global = Self.fullAttentionShape(c, heads: heads, kvHeads: kvHeads, headDim: headDim)
+        let global = Self.fullAttentionShape(c, root: root, heads: heads, kvHeads: kvHeads, headDim: headDim)
 
         elementsPerToken = Double(full * global.heads * (global.keyDim + global.valueDim))
         keyElementsPerToken = Double(full * global.heads * global.keyDim)
@@ -226,7 +226,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
             layers: windowedLayers, kvHeads: kvHeads, headDim: headDim, bytesPerElement: 1
         )
         window = Self.slidingWindow(c)
-        fixedStateBytes = Int64(linear) * Self.linearStateBytes(c)
+        fixedStateBytes = Int64(linear) * Self.linearStateBytes(c, root: root)
             + Self.shortConvStateBytes(c, visits: kinds.count, kvHeads: kvHeads, headDim: headDim)
             + FastWeightFootprint.configFixedStateBytes(c)
         quantizedGroupSize = Self.quantizedGroupSize(keyDim: global.keyDim, valueDim: global.valueDim)
@@ -241,10 +241,12 @@ public struct KVCacheGeometry: Sendable, Equatable {
     }
 
     static func fullAttentionShape(
-        _ c: [String: Any], heads: Int, kvHeads: Int, headDim: Int
+        _ c: [String: Any], root: [String: Any]? = nil, heads: Int, kvHeads: Int, headDim: Int
     ) -> (heads: Int, keyDim: Int, valueDim: Int) {
         if let rank = c["kv_lora_rank"] as? Int, let rope = c["qk_rope_head_dim"] as? Int {
-            if ["bailing_hybrid", "deepseek_v3", "deepseek-v3"].contains(c["model_type"] as? String ?? "") || c["layer_group_size"] is Int {
+            let modelType = (c["model_type"] as? String ?? root?["model_type"] as? String ?? "").lowercased()
+            if ["bailing_hybrid", "deepseek_v3", "deepseek-v3"].contains(modelType)
+                || modelType.hasPrefix("raon1") || c["layer_group_size"] is Int {
                 return (1, rank, rope)
             }
             if let nope = c["qk_nope_head_dim"] as? Int {
@@ -351,8 +353,8 @@ extension KVCacheGeometry {
         return .full
     }
 
-    static func layerKinds(_ c: [String: Any], layers: Int) -> [LayerKind] {
-        if let local = localLayerKinds(c, layers: layers) { return local }
+    static func layerKinds(_ c: [String: Any], root: [String: Any]? = nil, layers: Int) -> [LayerKind] {
+        if let local = localLayerKinds(c, root: root, layers: layers) { return local }
         if let blockTypes = c["layers_block_type"] as? [String], !blockTypes.isEmpty {
             return blockTypes.map(kind(of:)) + Array(repeating: .cacheless, count: max(0, layers - blockTypes.count))
         }
@@ -376,7 +378,7 @@ extension KVCacheGeometry {
         return Array(repeating: .full, count: layers)
     }
 
-    static func linearStateBytes(_ c: [String: Any]) -> Int64 {
+    static func linearStateBytes(_ c: [String: Any], root: [String: Any]? = nil) -> Int64 {
         if let mambaHeads = c["mamba_num_heads"] as? Int,
            let mambaDim = c["mamba_head_dim"] as? Int,
            let ssmState = c["ssm_state_size"] as? Int
@@ -389,15 +391,85 @@ extension KVCacheGeometry {
             let recurrent = Double(inner * ssmState) * recurrentStateBytes
             return Int64(conv + recurrent)
         }
-        guard let keyHeads = c["linear_num_key_heads"] as? Int,
-              let valueHeads = c["linear_num_value_heads"] as? Int,
-              let keyDim = c["linear_key_head_dim"] as? Int,
-              let valueDim = c["linear_value_head_dim"] as? Int else { return bailingLinearStateBytes(c) }
-        let kernel = c["linear_conv_kernel_dim"] as? Int ?? 4
-        let convChannels = 2 * keyHeads * keyDim + valueHeads * valueDim
+        if let keyHeads = c["linear_num_key_heads"] as? Int,
+           let valueHeads = c["linear_num_value_heads"] as? Int,
+           let keyDim = c["linear_key_head_dim"] as? Int,
+           let valueDim = c["linear_value_head_dim"] as? Int
+        {
+            let kernel = c["linear_conv_kernel_dim"] as? Int ?? 4
+            let convChannels = 2 * keyHeads * keyDim + valueHeads * valueDim
+            let conv = Double(max(0, kernel - 1) * convChannels) * activationBytes
+            let recurrent = Double(valueHeads * valueDim * keyDim) * recurrentStateBytes
+            return Int64(conv + recurrent)
+        }
+        return raonLinearStateBytes(c, root: root) ?? bailingLinearStateBytes(c)
+    }
+
+    public static func raonLayerCounts(_ root: [String: Any]) -> (linear: Int, full: Int)? {
+        let c = root["text_config"] as? [String: Any] ?? root
+        guard let layers = c["num_hidden_layers"] as? Int, (1 ... maxDimension).contains(layers),
+              let kinds = raonLayerKinds(c, root: root, layers: layers) else { return nil }
+        return (kinds.count { $0 == .linear }, kinds.count { $0 == .full })
+    }
+
+    static func isRaonConfig(_ c: [String: Any], root: [String: Any]?) -> Bool {
+        let modelType = (c["model_type"] as? String ?? root?["model_type"] as? String)?.lowercased()
+        return modelType?.hasPrefix("raon1") == true || c["rda_config"] != nil || root?["rda_config"] != nil
+    }
+
+    static func raonLayerKinds(_ c: [String: Any], root: [String: Any]? = nil, layers: Int) -> [LayerKind]? {
+        let rda = c["rda_config"] as? [String: Any] ?? root?["rda_config"] as? [String: Any]
+        let mla = rda?["mla_layers"] as? [Int] ?? c["mla_layers"] as? [Int] ?? root?["mla_layers"] as? [Int]
+        let linear = rda?["rda_layers"] as? [Int] ?? c["rda_layers"] as? [Int] ?? root?["rda_layers"] as? [Int]
+        guard mla?.isEmpty == false || linear?.isEmpty == false else { return nil }
+        let mlaSet = Set(mla ?? [])
+        let linearSet = Set(linear ?? [])
+        let fallback: LayerKind = mla?.isEmpty == false ? .linear : .full
+        return (0 ..< layers).map { index in
+            let oneBased = index + 1
+            if mlaSet.contains(oneBased) { return .full }
+            if linearSet.contains(oneBased) { return .linear }
+            return fallback
+        }
+    }
+
+    static func raonLinearStateBytes(_ c: [String: Any], root: [String: Any]? = nil) -> Int64? {
+        guard isRaonConfig(c, root: root) else { return nil }
+        let rda = c["rda_config"] as? [String: Any] ?? root?["rda_config"] as? [String: Any]
+        guard let heads = firstPositiveInt(["rda_num_heads", "num_heads"], in: [rda])
+            ?? firstPositiveInt(["rda_num_heads", "num_attention_heads"], in: [c, root])
+        else { return nil }
+        let fallbackDim = firstPositiveInt(["head_dim"], in: [c, root]) ?? (c["hidden_size"] as? Int).map { $0 / heads }
+        guard let qkDim = firstPositiveInt(["rda_qk_head_dim", "head_dim"], in: [rda])
+            ?? firstPositiveInt(["rda_qk_head_dim"], in: [c, root]) ?? fallbackDim, qkDim > 0,
+              let vDim = firstPositiveInt(["rda_v_head_dim", "head_dim"], in: [rda])
+            ?? firstPositiveInt(["rda_v_head_dim"], in: [c, root]) ?? fallbackDim, vDim > 0
+        else { return nil }
+        let kernel = raonConvKernel(rda: rda, root: c)
+        let convChannels = heads * (2 * qkDim + vDim)
         let conv = Double(max(0, kernel - 1) * convChannels) * activationBytes
-        let recurrent = Double(valueHeads * valueDim * keyDim) * recurrentStateBytes
+        let recurrent = Double(heads * qkDim * vDim) * recurrentStateBytes
         return Int64(conv + recurrent)
+    }
+
+    private static func firstPositiveInt(_ keys: [String], in dicts: [[String: Any]?]) -> Int? {
+        for dict in dicts {
+            for key in keys {
+                if let value = dict?[key] as? Int, value > 0 { return value }
+            }
+        }
+        return nil
+    }
+
+    private static func raonConvKernel(rda: [String: Any]?, root: [String: Any]) -> Int {
+        for key in ["use_short_conv", "short_conv"] {
+            if (rda?[key] as? Bool ?? root[key] as? Bool) == false { return 0 }
+        }
+        if let nested = (rda?["short_conv"] as? [String: Any])?["kernel_size"] as? Int { return nested }
+        for key in ["short_conv_kernel_size", "conv_kernel_size", "conv_kernel", "short_conv_kernel", "kernel_size", "conv_size", "linear_conv_kernel_dim"] {
+            if let value = rda?[key] as? Int ?? root[key] as? Int { return value }
+        }
+        return 4
     }
 }
 

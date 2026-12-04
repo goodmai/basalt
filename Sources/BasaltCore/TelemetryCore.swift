@@ -184,6 +184,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var servingSLO = ServingSLOReducer()
     public private(set) var stateHealth: RecurrentStateHealthSnapshot?
     public private(set) var reasoning = ThinkingTelemetryReducer()
+    public private(set) var reasoningMonitor = ReasoningMonitorTelemetry()
     private var confidenceEvery = 0
     private var confidenceCounter = 0
 
@@ -227,6 +228,7 @@ public struct TelemetryCore: Sendable, Equatable {
         if let cacheDelta = response.cacheTelemetry { cache.record(cacheDelta) }
         servingSLO.record(sloRecord(for: response, queueWaitSeconds: queueWaitSeconds))
         recordReasoningIfPresent(from: response)
+        if let verdict = response.reasoningMonitor { reasoningMonitor.record(verdict) }
         return warnings
     }
 
@@ -317,6 +319,7 @@ public struct TelemetryCore: Sendable, Equatable {
         }
         snapshot.stateHealth = stateHealth
         snapshot.reasoning = reasoning.isEmpty ? nil : reasoning.snapshot()
+        snapshot.reasoningMonitor = reasoningMonitor.isEmpty ? nil : reasoningMonitor
         return snapshot
     }
 }

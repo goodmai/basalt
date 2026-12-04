@@ -57,6 +57,12 @@ let package = Package(
             swiftSettings: swiftSettings
         ),
         .target(
+            name: "BasaltDKECore",
+            dependencies: ["BasaltCore"],
+            path: "Sources/BasaltDKECore",
+            swiftSettings: swiftSettings
+        ),
+        .target(
             name: "BasaltWSC",
             dependencies: ["BasaltCore"],
             path: "Sources/BasaltWSC",
@@ -100,6 +106,7 @@ let package = Package(
             name: "BasaltInference",
             dependencies: [
                 "BasaltCore",
+                "BasaltDKECore",
                 .product(name: "MLX",           package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift"),
                 .product(name: "MLXLLM",        package: "mlx-swift-lm"),
@@ -114,6 +121,7 @@ let package = Package(
                 .product(name: "Jinja",         package: "swift-jinja"),
             ],
             path: "Sources/BasaltInference",
+            cSettings: [.define("ACCELERATE_NEW_LAPACK")],
             swiftSettings: swiftSettings
         ),
         .target(
@@ -189,7 +197,7 @@ let package = Package(
         .target(
             name: "BasaltCLI",
             dependencies: [
-                "BasaltCore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltSolverMLX",
+                "BasaltCore", "BasaltDKECore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltSolverMLX",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Yams", package: "Yams"),
             ],
@@ -209,7 +217,7 @@ let package = Package(
             name: "BasaltTests",
             dependencies: [
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
-                "BasaltCore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltArena", "BasaltSolverMLX",
+                "BasaltCore", "BasaltDKECore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltArena", "BasaltSolverMLX",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
                 .product(name: "CoreMetrics", package: "swift-metrics"),
                 .product(name: "MetricsTestKit", package: "swift-metrics"),
