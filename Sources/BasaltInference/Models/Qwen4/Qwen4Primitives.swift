@@ -110,11 +110,15 @@ package final class Qwen4MLP: Module, UnaryLayer {
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
 
-    package init(_ config: Qwen4Configuration) {
-        self._gateProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
-        self._upProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
-        self._downProj.wrappedValue = Linear(config.intermediateSize, config.hiddenSize, bias: false)
+    package init(hiddenSize: Int, intermediateSize: Int) {
+        self._gateProj.wrappedValue = Linear(hiddenSize, intermediateSize, bias: false)
+        self._upProj.wrappedValue = Linear(hiddenSize, intermediateSize, bias: false)
+        self._downProj.wrappedValue = Linear(intermediateSize, hiddenSize, bias: false)
         super.init()
+    }
+
+    package convenience init(_ config: Qwen4Configuration) {
+        self.init(hiddenSize: config.hiddenSize, intermediateSize: config.intermediateSize)
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {

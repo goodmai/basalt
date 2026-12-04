@@ -198,6 +198,7 @@ struct ModelCapabilities: Equatable, Sendable {
             ([BailingHybridModel.modelType], bailingHybrid),
             ([Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon),
             (Qwen4Model.supportedModelTypes, raon),
+            (Qwen4ExpModel.supportedModelTypes, raon),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),
