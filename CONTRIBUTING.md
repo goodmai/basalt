@@ -137,7 +137,7 @@ Measure more than one model family. A claim about speed or quality names the mod
 
 ## Coverage
 
-- **Changed lines are tested.** The Unit Tests job builds and runs the tests with `--enable-code-coverage`, then `scripts/check_changed_coverage.swift` compares the `llvm-cov export` JSON with the diff against the PR base. It lists, per changed file in `Sources/`, the added executable lines no test ran, and fails when fewer than 60% of them ran (#316). 60% leaves room for lines a unit test cannot reach (CLI and UI glue, Metal-only and real-model-only branches); it rises as PRs show the usual numbers. Locally:
+- **Changed lines are tested.** Build and run tests locally with `--enable-code-coverage`, then run `scripts/check_changed_coverage.swift` to compare the `llvm-cov export` JSON with the diff against the PR base. It lists, per changed file in `Sources/`, the added executable lines no test ran, and fails when fewer than 60% of them ran (#316). 60% leaves room for lines a unit test cannot reach (CLI and UI glue, Metal-only and real-model-only branches); it rises as PRs show the usual numbers:
 
   ```bash
   swift test --enable-code-coverage
@@ -153,16 +153,28 @@ Measure more than one model family. A claim about speed or quality names the mod
 
   `muter init` writes `muter.conf.yml` (keep it local; check that it runs `swift test`). A surviving mutant is a missing assertion: name it in the PR or add the test.
 
+## CI policy & PR queue
+
+- **Draft PRs skip CI completely.** Open work-in-progress changes as Draft pull requests (`gh pr create --draft`). Draft PRs never trigger self-hosted runners or fast-check jobs.
+- **PR CI runs fast checks only.** For active (non-draft) PRs (`opened`, `synchronize`, `reopened`, or `ready_for_review`), GitHub Actions runs only fast hygiene checks (`No Comments`, `Size Limits`, `Concurrency Hatches`, `Quality Metrics`, `README Models`, `Changed Coverage Checker`, `Security Audit`, and `Homebrew Formula` when touched).
+- **Unit, TSan, coverage, E2E, and real-model tests run locally.** `Unit Tests`, `TS Epic Tests`, `Model Compatibility Tests`, `Acceptance Gate`, `Parity Script`, and `ARC-AGI Sandbox` do not run automatically on PRs (`workflow_dispatch`, push to `main`, or nightly `schedule` only). Run and attach local verification before moving a PR out of Draft:
+  1. `swift build -Xswiftc -warnings-as-errors` and `swift build -c release -Xswiftc -warnings-as-errors`
+  2. `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=6 swift test --enable-code-coverage` and `swift scripts/check_changed_coverage.swift "$(swift test --show-codecov-path)" origin/main`
+  3. ST-0024 repetition (`swift test --maximum-repetitions 10 --repeat-until fail --filter <SuiteName>`) and `--sanitize=thread` triage for concurrency/async changes
+  4. Real-model zero-regression verification on cached models (`PerformanceBenchmark`, `BASALT_E2E=1`, or `scripts/parity.swift` across at least two families plus Gemma 4) for inference, model, KV-cache, or quantization changes.
+- **At most 3 active (non-draft) PRs at a time.** Keep remaining PRs in Draft until the active PRs are reviewed, verified on real models for zero regressions, and merged into `main`.
+
 ## Pull requests
 
+- Keep active non-draft PRs `≤ 3`; keep additional PRs in Draft until active PRs land.
 - One issue per PR; link it with `Closes #N`.
 - No function or file over the limits in "Size and complexity", and none already over them grown.
-- `swift build --build-tests` and `swift test` pass locally with no new warnings (run `./scripts/build_metal.swift --skip-unsupported` once if MLX reports a missing metallib). Run the full suite with `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH` set to half the cores, as CI does: MLX evaluates under one mutex, and more parallel tests only park cooperative threads on it until live-server tests hit their time limits (#427).
+- `swift build --build-tests`, `swift build -c release -Xswiftc -warnings-as-errors`, `swift test`, changed-line coverage (`>= 60%`), and TSan triage pass locally before moving a PR out of Draft (run `./scripts/build_metal.swift --skip-unsupported` once if MLX reports a missing metallib). Run the full suite with `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH` set to half the cores: MLX evaluates under one mutex, and more parallel tests only park cooperative threads on it until live-server tests hit their time limits (#427).
 - A test that guards against nondeterminism (sampling parity, speculative exactness, concurrency) runs with repetitions (ST-0024: `swift test --maximum-repetitions 10 --repeat-until fail --filter <SuiteName>`) before it is trusted.
-- Behaviour changes come with a test that fails without the change; the changed-line coverage step (see Coverage) checks the tests run it.
+- Behaviour changes come with a test that fails without the change; check changed-line coverage locally before marking Ready.
 - No new concurrency hatch outside `scripts/concurrency-hatches.allow`, and no stale line left in it.
 - Fast-check quality metrics (`swift scripts/check_quality_metrics.swift`, CI: `.github/workflows/quality-metrics.yml`) pass on Ubuntu: 0 `XCTestCase` / global `MLXRandom.seed(`, all `Sources/` files ≤ 600 lines (matching `check_size_limits.swift`'s newline count), 1:1 EN/RU `Localizable.strings` parity, 40-char SHA-pinned external GitHub Actions + OSV scan, and the `Sources/` crash-trap ratchet (`fatalError(`, `try!`, `as!` ≤ `maxCrashTraps` in `scripts/check_quality_metrics.swift`; lower the default when removing a site, or raise `--max-crash-traps` in `.github/workflows/quality-metrics.yml` only with a written reason in the PR).
-- Claims that need a real model (speed, output quality) are marked as unverified in the PR unless they were measured; measured ones name the models and link the runner's log (see Real-model runs).
+- Claims that need a real model (speed, output quality, zero regression) are verified on cached real models before merge and link the runner's log (see Real-model runs); unmeasured claims are explicitly marked unverified.
 
 ## Documentation translations
 
