@@ -22,6 +22,7 @@ def generate_plots(
 
     ckpts = [h["checkpoint_index"] for h in history]
     labels = [h["checkpoint"] for h in history]
+    is_v3 = "by_bucket" in history[-1]
 
     plt.rcParams.update(
         {
@@ -38,29 +39,52 @@ def generate_plots(
     )
 
     # 1. 2x3 Learning Curves Dashboard
-    fig, axes = plt.subplots(2, 3, figsize=(17, 9.5), dpi=200)
+    fig, axes = plt.subplots(2, 3, figsize=(17.5, 9.8), dpi=200)
+    title_str = (
+        "TS-LAJEPA-MoE v3 (goodmai/basalt-ts-v3-solver) — 7-Bucket Mastery-Gated Dashboard"
+        if is_v3
+        else "TS-LAJEPA-MoE v2 (goodmai/basalt-ts-v2-solver) — 12-Checkpoint Curriculum Dashboard"
+    )
     fig.suptitle(
-        "TS-LAJEPA-MoE v2 (goodmai/basalt-ts-v2-solver) — 12-Checkpoint Curriculum Dashboard",
+        title_str,
         fontsize=14,
         fontweight="bold",
         y=0.98,
     )
 
-    # Panel (0, 0): Solve % by Env & Overall
+    # Panel (0, 0): Solve % by Bucket/Env & Overall
     ax = axes[0, 0]
     overall_solve = [h["overall"]["solve_rate"] * 100.0 for h in history]
-    ax.plot(ckpts, overall_solve, "o-", lw=2.3, color="#111827", label="Overall")
-    env_styles = [
-        ("rubik", "s--", "#2563eb", "Rubik 2x2..5x5"),
-        ("draughts100", "^--", "#16a34a", "Draughts100"),
-        ("chess", "d--", "#dc2626", "Chess"),
-        ("chess960", "v--", "#9333ea", "Chess960"),
-    ]
-    for ename, fmt, color, disp in env_styles:
-        vals = [h["by_env"].get(ename, {}).get("solve_rate", 0.0) * 100.0 for h in history]
-        ax.plot(ckpts, vals, fmt, lw=1.5, ms=4.5, color=color, label=disp)
-    ax.set_title("Curriculum Solve Rate (%)")
-    ax.set_xlabel("Checkpoint")
+    ax.plot(ckpts, overall_solve, "o-", lw=2.5, color="#111827", label="Overall")
+    if is_v3:
+        bucket_styles = [
+            ("rubik_2x2", "s-", "#2563eb", "Rubik 2x2"),
+            ("rubik_3x3", "o--", "#3b82f6", "Rubik 3x3"),
+            ("rubik_4x4", "^:", "#0284c7", "Rubik 4x4"),
+            ("rubik_5x5", "v:", "#0ea5e9", "Rubik 5x5"),
+            ("draughts100", "^-", "#16a34a", "Draughts100"),
+            ("chess", "d-", "#dc2626", "Chess"),
+            ("chess960", "P--", "#9333ea", "Chess960"),
+        ]
+        for bname, fmt, color, disp in bucket_styles:
+            vals = [h["by_bucket"].get(bname, {}).get("solve_rate", 0.0) * 100.0 for h in history]
+            ax.plot(ckpts, vals, fmt, lw=1.45, ms=4.2, color=color, label=disp)
+        for m_pct in (50, 60, 70, 80, 85, 90, 95):
+            ax.axhline(m_pct, ls=":", lw=0.75, color="#94a3b8", alpha=0.6)
+        ax.set_title("Held-Out 7-Bucket Solve Rate (%)")
+        ax.set_xlabel("Evaluation Step Index")
+    else:
+        env_styles = [
+            ("rubik", "s--", "#2563eb", "Rubik 2x2..5x5"),
+            ("draughts100", "^--", "#16a34a", "Draughts100"),
+            ("chess", "d--", "#dc2626", "Chess"),
+            ("chess960", "v--", "#9333ea", "Chess960"),
+        ]
+        for ename, fmt, color, disp in env_styles:
+            vals = [h["by_env"].get(ename, {}).get("solve_rate", 0.0) * 100.0 for h in history]
+            ax.plot(ckpts, vals, fmt, lw=1.5, ms=4.5, color=color, label=disp)
+        ax.set_title("Curriculum Solve Rate (%)")
+        ax.set_xlabel("Checkpoint")
     ax.set_ylabel("Solve %")
     ax.set_ylim(-2, 105)
     ax.set_xticks(ckpts)
@@ -156,44 +180,79 @@ def generate_plots(
     fig.savefig(lc_path, dpi=200)
     plt.close(fig)
 
-    # 2. 12 Checkpoints x Env/Difficulty Heatmap Matrix
-    col_names = [
-        "Overall",
-        "Rubik",
-        "Draughts100",
-        "Chess",
-        "Chess960",
-        "Easy",
-        "Medium",
-        "Hard",
-        "Speed\n(sol/s)",
-    ]
-    mat = np.zeros((len(history), len(col_names)), dtype=np.float64)
-    solve_mat = np.zeros((len(history), len(col_names)), dtype=np.float64)
-    for r_idx, h in enumerate(history):
-        solve_mat[r_idx, 0] = h["overall"]["solve_rate"] * 100.0
-        solve_mat[r_idx, 1] = h["by_env"].get("rubik", {}).get("solve_rate", 0.0) * 100.0
-        solve_mat[r_idx, 2] = h["by_env"].get("draughts100", {}).get("solve_rate", 0.0) * 100.0
-        solve_mat[r_idx, 3] = h["by_env"].get("chess", {}).get("solve_rate", 0.0) * 100.0
-        solve_mat[r_idx, 4] = h["by_env"].get("chess960", {}).get("solve_rate", 0.0) * 100.0
-        solve_mat[r_idx, 5] = h["by_difficulty"].get("easy", {}).get("solve_rate", 0.0) * 100.0
-        solve_mat[r_idx, 6] = h["by_difficulty"].get("medium", {}).get("solve_rate", 0.0) * 100.0
-        solve_mat[r_idx, 7] = h["by_difficulty"].get("hard", {}).get("solve_rate", 0.0) * 100.0
-        sps_val = h["overall"]["solutions_per_second"]
-        solve_mat[r_idx, 8] = sps_val
-        mat[r_idx, :8] = solve_mat[r_idx, :8]
-        # Normalize speed column for colormap visualization
-    max_sps = max(1e-6, float(solve_mat[:, 8].max()))
-    mat[:, 8] = (solve_mat[:, 8] / max_sps) * 100.0
+    # 2. Checkpoints x Bucket/Env Heatmap Matrix
+    if is_v3:
+        col_names = [
+            "Overall",
+            "Rubik\n2x2",
+            "Rubik\n3x3",
+            "Rubik\n4x4",
+            "Rubik\n5x5",
+            "Draughts\n100",
+            "Chess",
+            "Chess960",
+            "Rubik\nComplete",
+            "Speed\n(sol/s)",
+        ]
+        mat = np.zeros((len(history), len(col_names)), dtype=np.float64)
+        solve_mat = np.zeros((len(history), len(col_names)), dtype=np.float64)
+        for r_idx, h in enumerate(history):
+            bb = h.get("by_bucket", {})
+            solve_mat[r_idx, 0] = h["overall"]["solve_rate"] * 100.0
+            solve_mat[r_idx, 1] = bb.get("rubik_2x2", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 2] = bb.get("rubik_3x3", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 3] = bb.get("rubik_4x4", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 4] = bb.get("rubik_5x5", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 5] = bb.get("draughts100", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 6] = bb.get("chess", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 7] = bb.get("chess960", {}).get("solve_rate", 0.0) * 100.0
+            rc = h.get("rubik_complete_solve_rate", bb.get("rubik_complete", {}).get("solve_rate", 1.0))
+            solve_mat[r_idx, 8] = float(rc) * 100.0
+            solve_mat[r_idx, 9] = h["overall"]["solutions_per_second"]
+            mat[r_idx, :9] = solve_mat[r_idx, :9]
+        speed_col = 9
+        max_sps = max(1e-6, float(solve_mat[:, speed_col].max()))
+        mat[:, speed_col] = (solve_mat[:, speed_col] / max_sps) * 100.0
+        matrix_title = "TS-LAJEPA-MoE v3 — 7-Bucket Mastery Matrix + Rubik Complete & Speed"
+    else:
+        col_names = [
+            "Overall",
+            "Rubik",
+            "Draughts100",
+            "Chess",
+            "Chess960",
+            "Easy",
+            "Medium",
+            "Hard",
+            "Speed\n(sol/s)",
+        ]
+        mat = np.zeros((len(history), len(col_names)), dtype=np.float64)
+        solve_mat = np.zeros((len(history), len(col_names)), dtype=np.float64)
+        for r_idx, h in enumerate(history):
+            solve_mat[r_idx, 0] = h["overall"]["solve_rate"] * 100.0
+            solve_mat[r_idx, 1] = h["by_env"].get("rubik", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 2] = h["by_env"].get("draughts100", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 3] = h["by_env"].get("chess", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 4] = h["by_env"].get("chess960", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 5] = h["by_difficulty"].get("easy", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 6] = h["by_difficulty"].get("medium", {}).get("solve_rate", 0.0) * 100.0
+            solve_mat[r_idx, 7] = h["by_difficulty"].get("hard", {}).get("solve_rate", 0.0) * 100.0
+            sps_val = h["overall"]["solutions_per_second"]
+            solve_mat[r_idx, 8] = sps_val
+            mat[r_idx, :8] = solve_mat[r_idx, :8]
+        speed_col = 8
+        max_sps = max(1e-6, float(solve_mat[:, speed_col].max()))
+        mat[:, speed_col] = (solve_mat[:, speed_col] / max_sps) * 100.0
+        matrix_title = "TS-LAJEPA-MoE v2 — Checkpoint Matrix (Solve % by Env & Difficulty + Speed)"
 
-    fig2, ax2 = plt.subplots(figsize=(13.5, 7.8), dpi=200)
+    fig2, ax2 = plt.subplots(figsize=(14.5, max(5.5, 0.72 * len(history) + 2.2)), dpi=200)
     im = ax2.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=100.0, aspect="auto")
     ax2.set_xticks(range(len(col_names)))
     ax2.set_xticklabels(col_names, fontweight="bold")
     ax2.set_yticks(range(len(labels)))
     ax2.set_yticklabels(labels, fontweight="bold")
     ax2.set_title(
-        "TS-LAJEPA-MoE v2 — Checkpoint Matrix (Solve % by Env & Difficulty + Speed)",
+        matrix_title,
         fontsize=13,
         fontweight="bold",
         pad=14,
@@ -203,7 +262,7 @@ def generate_plots(
     for r in range(mat.shape[0]):
         for c in range(mat.shape[1]):
             val = solve_mat[r, c]
-            txt = f"{val:.1f}%" if c < 8 else f"{val:.2f}/s"
+            txt = f"{val:.1f}%" if c < speed_col else f"{val:.2f}/s"
             color = "#ffffff" if mat[r, c] > 58.0 else "#111827"
             ax2.text(c, r, txt, ha="center", va="center", color=color, fontsize=8.8, fontweight="bold")
 

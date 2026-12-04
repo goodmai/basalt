@@ -49,7 +49,7 @@ public enum SuperAdapterComposer: Sendable {
             throw .invalidRequestStructure(details: "super-adapter: the \(type(of: model)) architecture takes no LoRA adapter")
         }
         let linears = Dictionary(
-            model.namedModules().compactMap { path, module in (module as? Linear).map { (path, $0) } },
+            model.namedModules().compactMap { path, module in (module as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? (path, $0) : nil } },
             uniquingKeysWith: { first, _ in first }
         )
         var loaded: [LoadedSource] = []

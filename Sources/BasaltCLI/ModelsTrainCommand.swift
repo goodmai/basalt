@@ -4,6 +4,8 @@ import BasaltCore
 import BasaltInference
 import Foundation
 
+extension GRPOLossType: ExpressibleByArgument {}
+
 struct TrainSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "train",
@@ -99,6 +101,24 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("grpo-tasks"), help: "Number of verifiable arithmetic tasks for GRPO (2...10000, default 8)")
     var grpoTasks: Int = 8
 
+    @Flag(name: .customLong("dapo"), help: "Enable DAPO RLVR upgrades (Clip-Higher 0.28, dynamic sampling, token-level loss, beta-kl 0, overlong shaping) (#1075)")
+    var dapo = false
+
+    @Option(name: .customLong("grpo-loss-type"), help: "Policy loss formulation for GRPO: grpo or dapo")
+    var grpoLossType: GRPOLossType?
+
+    @Option(name: .customLong("grpo-clip-low"), help: "Lower PPO clip epsilon for GRPO/DAPO in (0, 1) (default 0.2)")
+    var grpoClipLow: Float = 0.2
+
+    @Option(name: .customLong("grpo-clip-high"), help: "Upper PPO clip epsilon for Clip-Higher in (0, 1) (defaults to 0.28 under DAPO)")
+    var grpoClipHigh: Float?
+
+    @Flag(name: .customLong("grpo-dynamic-sampling"), help: "Resample zero-variance reward groups during GRPO/DAPO")
+    var grpoDynamicSampling = false
+
+    @Option(name: .customLong("grpo-overlong-cache"), help: "Soft overlong reward shaping buffer tokens (0 disables)")
+    var grpoOverlongCache: Int?
+
     @Option(name: .customLong("quantized-base-bits"), help: "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy (#617)")
     var quantizedBaseBits: Int?
 
@@ -113,6 +133,7 @@ struct TrainSubcommand: AsyncParsableCommand {
         try optimizerOptions.validate()
         try validateModes()
         try validatePostTrainingOptions()
+        try validateDAPOOptions()
     }
 
     mutating func run() async throws {
@@ -120,7 +141,7 @@ struct TrainSubcommand: AsyncParsableCommand {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)
-        if grpo {
+        if grpo || dapo {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
         } else if let dataset, let pairsPath = dpoPairs {
             try await runTwoStageSFTDPO(modelPath: modelPath, dataset: dataset, pairsPath: pairsPath, method: resolvedMethod)
@@ -134,11 +155,12 @@ struct TrainSubcommand: AsyncParsableCommand {
 
 extension TrainSubcommand {
     private func validateModes() throws {
-        if dataset == nil && dpoPairs == nil && !grpo {
-            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, or --grpo")
+        let useGRPO = grpo || dapo
+        if dataset == nil && dpoPairs == nil && !useGRPO {
+            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --grpo, or --dapo")
         }
-        if grpo && (dataset != nil || dpoPairs != nil) {
-            throw ValidationError("--grpo cannot be combined with --dataset or --dpo-pairs")
+        if useGRPO && (dataset != nil || dpoPairs != nil) {
+            throw ValidationError("--grpo/--dapo cannot be combined with --dataset or --dpo-pairs")
         }
         if resume && dataset == nil {
             throw ValidationError("--resume requires --dataset")
@@ -158,6 +180,17 @@ extension TrainSubcommand {
 
     private func requireValid(_ condition: Bool, _ message: String) throws {
         guard condition else { throw ValidationError(message) }
+    }
+
+    private func validateDAPOOptions() throws {
+        try requireValid(grpoClipLow.isFinite && grpoClipLow > 0 && grpoClipLow < 1, "--grpo-clip-low must be in (0, 1)")
+        if let high = grpoClipHigh {
+            try requireValid(high.isFinite && high > 0 && high < 1, "--grpo-clip-high must be in (0, 1)")
+            try requireValid(high >= grpoClipLow, "--grpo-clip-high must be >= --grpo-clip-low")
+        }
+        if let cache = grpoOverlongCache {
+            try requireValid((0 ... 64).contains(cache), "--grpo-overlong-cache must be in 0...64")
+        }
     }
 
     func buildCorpusRequest(
@@ -215,14 +248,21 @@ extension TrainSubcommand {
     }
 
     func buildGRPOConfig(method: AdapterMethod?, effectiveLR: Float) -> GRPOConfig {
+        let resolvedLossType: GRPOLossType = grpoLossType ?? (dapo ? .dapo : .grpo)
+        let isDAPO = dapo || resolvedLossType == .dapo
+        let resolvedBetaKL = (dapo && grpoBetaKL == 0.04) ? Float(0.0) : grpoBetaKL
         var config = GRPOConfig(
             groupSize: grpoGroupSize,
-            betaKL: grpoBetaKL,
-            clipEpsilon: 0.2,
+            betaKL: resolvedBetaKL,
+            clipEpsilon: grpoClipLow,
             rounds: grpoRounds,
             learningRate: effectiveLR,
             seed: seed
         )
+        config.lossType = resolvedLossType
+        config.clipEpsilonHigh = grpoClipHigh ?? (isDAPO ? max(grpoClipLow, 0.28) : nil)
+        config.dynamicSampling = grpoDynamicSampling || dapo
+        config.overlongCacheLength = grpoOverlongCache ?? (isDAPO ? 16 : 0)
         config.optimizer = optimizer
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
         config.tasks = .arithmetic(count: grpoTasks, seed: seed)
@@ -299,7 +339,7 @@ extension TrainSubcommand {
             try await orchestrator.loadModel(path: modelPath)
             return try await engine.trainGRPO(config)
         }
-        print("grpo accuracy: \(String(format: "%.3f", report.accuracyBefore)) -> \(String(format: "%.3f", report.accuracyAfter)), updates: \(report.updatesApplied), skipped: \(report.skippedGroups), mean KL: \(String(format: "%.4f", report.meanKL)), gate: \(report.gatePassed ? "passed" : "failed")")
+        print("grpo accuracy: \(String(format: "%.3f", report.accuracyBefore)) -> \(String(format: "%.3f", report.accuracyAfter)), updates: \(report.updatesApplied), skipped: \(report.skippedGroups), resamples: \(report.dynamicResamples), mean KL: \(String(format: "%.4f", report.meanKL)), gate: \(report.gatePassed ? "passed" : "failed")")
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")
     }

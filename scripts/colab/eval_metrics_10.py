@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import random
@@ -771,3 +772,1084 @@ def save_eval_metrics(path: str | Path, payload: dict[str, Any]) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return p
+
+
+@torch.no_grad()
+def _batched_eval_states(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    obs_list: list[list[int]],
+    legal_lists: list[list[int]],
+    z_sub: torch.Tensor,
+    z0_goal: torch.Tensor,
+    focus: float,
+    curiosity: float,
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    b = len(obs_list)
+    obs_t = torch.tensor(obs_list, dtype=torch.long, device=device)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    with torch.amp.autocast("cuda", enabled=use_bf16, dtype=torch.bfloat16):
+        z_leaf = model.phase1.ema_cond_encoder(obs_t)
+        mot = torch.tensor([[focus, curiosity, 0.0]], dtype=torch.float32, device=device).expand(b, 3)
+        out = model.forward_step(
+            z_cond=z_leaf,
+            z_sub=z_sub[:1],
+            z0_goal=z0_goal[:1],
+            motivation=mot,
+            bank_s=bank_s,
+            bank_o=bank_o,
+            subgoal_active=False,
+        )
+        lmask = torch.zeros(b, ACTION_COUNT, dtype=torch.bool, device=device)
+        for row, leg in enumerate(legal_lists):
+            if leg:
+                lmask[row, leg] = True
+            else:
+                lmask[row, 0] = True
+        _, probs_t = model.decode_policy(out["operator_vector"], lmask)
+        _, _, nov_t = bank_s.assign(out["delta"])
+    return (
+        out["value"].detach().float().cpu().numpy(),
+        out["d_win"].detach().float().cpu().numpy(),
+        out["d_loss"].detach().float().cpu().numpy(),
+        nov_t.detach().float().cpu().numpy(),
+        probs_t.detach().float().cpu().numpy(),
+    )
+
+
+@torch.no_grad()
+def _solve_rubik_weighted_astar_gpu(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    depth_reg: DepthRegulatorModule,
+    state: Any,
+    max_steps: int,
+    max_eval_nodes: int = 256,
+    wave_size: int = 8,
+    top_acts: int | None = None,
+    w_heur: float = 1.35,
+    v_prune: float = -0.9,
+) -> dict[str, Any]:
+    device = next(model.parameters()).device
+    goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
+    h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+    z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+    z_sub = model.project_goal_to_condition_space(z0_goal)
+
+    obs_t = torch.tensor([state.encode_obs()], dtype=torch.long, device=device)
+    z_root = model.phase1.ema_cond_encoder(obs_t)
+    mot = torch.tensor([[0.75, 0.20, 0.0]], dtype=torch.float32, device=device)
+    root_out = model.forward_step(
+        z_cond=z_root,
+        z_sub=z_sub,
+        z0_goal=z0_goal,
+        motivation=mot,
+        bank_s=bank_s,
+        bank_o=bank_o,
+        subgoal_active=False,
+    )
+    legal = state.legal_actions()
+    r_val = float(root_out["value"][0].item())
+    r_dwin = float(root_out["d_win"][0].item())
+    r_dloss = float(root_out["d_loss"][0].item())
+    r_scores = root_out["router"]["clean_scores"][0].cpu().tolist()
+    norm_ent = float(root_out["router"]["entropy"][0].item()) / max(
+        1e-6, math.log(max(2, model.router.expert_count))
+    )
+    depth_info = depth_reg.evaluate_single(
+        d_win=r_dwin,
+        d_loss=r_dloss,
+        is_two_player=False,
+        focus=0.75,
+        curiosity=0.20,
+        normalized_entropy=norm_ent,
+    )
+    r_depth = int(depth_info["selected_depth"])
+    r_psi = float(depth_info["psi"])
+
+    if state.is_solved:
+        return {
+            "solved": True,
+            "path": [],
+            "steps": 0,
+            "value": r_val,
+            "d_win": r_dwin,
+            "depth": r_depth,
+            "psi": r_psi,
+            "router_scores": r_scores,
+            "kl_gain": 0.0,
+            "pruned": 0,
+            "expansions": 0,
+            "visited_states": [],
+        }
+
+    lmask = torch.zeros(1, ACTION_COUNT, dtype=torch.bool, device=device)
+    lmask[0, legal] = True
+    _, r_probs_t = model.decode_policy(root_out["operator_vector"], lmask)
+    r_probs = r_probs_t[0].cpu().numpy()
+    root_priors = {a: float(r_probs[a]) for a in legal}
+
+    # Immediate 1-ply exact win check
+    for a in sorted(legal, key=lambda x: root_priors[x], reverse=True):
+        ch = state.clone()
+        ch.step(a)
+        if ch.is_solved:
+            return {
+                "solved": True,
+                "path": [a],
+                "steps": 1,
+                "value": r_val,
+                "d_win": r_dwin,
+                "depth": r_depth,
+                "psi": r_psi,
+                "router_scores": r_scores,
+                "kl_gain": max(0.0, -math.log(max(1e-8, root_priors.get(a, 1e-8)))),
+                "pruned": 0,
+                "expansions": 1,
+                "visited_states": [(state, [])],
+            }
+
+    # Weighted A* + Transposition Table with Batched GPU Leaf Expansion
+    visited_g: dict[bytes, int] = {bytes(state.stickers): 0}
+    tie = 0
+    # heap entry: (f_score, g, tie, state_obj, path_list, probs_dict)
+    heap: list[tuple[float, int, int, Any, list[int], dict[int, float]]] = []
+    heapq.heappush(heap, (w_heur * r_dwin, 0, tie, state, [], root_priors))
+    root_visits: dict[int, int] = {a: 0 for a in legal}
+    expansions = 0
+    pruned = 0
+    best_partial_path: list[int] = []
+    visited_states_log: list[tuple[Any, list[int]]] = [(state, [])]
+
+    while heap and expansions < max_eval_nodes:
+        popped = []
+        for _ in range(wave_size):
+            if not heap:
+                break
+            popped.append(heapq.heappop(heap))
+
+        batch_obs: list[list[int]] = []
+        batch_legals: list[list[int]] = []
+        batch_meta: list[tuple[Any, list[int], int, float]] = []
+
+        for _, g, _, cur_st, cur_path, cur_priors in popped:
+            if cur_path:
+                root_visits[cur_path[0]] = root_visits.get(cur_path[0], 0) + 1
+            if g >= max_steps:
+                continue
+            acts = cur_st.legal_actions()
+            last_a = cur_path[-1] if cur_path else None
+            inv_last = rubik_inverse_action(last_a) if last_a is not None else None
+            cand_acts = [a for a in acts if a != inv_last] if inv_last is not None else list(acts)
+            cand_acts.sort(key=lambda a: cur_priors.get(a, 0.0), reverse=True)
+            branch_k = top_acts if top_acts is not None else (12 if len(acts) > 24 else 18)
+            for act in cand_acts[:branch_k]:
+                ch = cur_st.clone()
+                ch.step(act)
+                if ch.is_solved:
+                    sol_path = cur_path + [act]
+                    root_visits[sol_path[0]] = root_visits.get(sol_path[0], 0) + 1
+                    tot_v = sum(root_visits.values())
+                    kl_g = 0.0
+                    if tot_v > 0:
+                        for ra, vc in root_visits.items():
+                            if vc > 0:
+                                ps = vc / float(tot_v)
+                                p0 = max(1e-8, root_priors.get(ra, 1e-8))
+                                kl_g += ps * math.log(ps / p0)
+                    return {
+                        "solved": True,
+                        "path": sol_path,
+                        "steps": len(sol_path),
+                        "value": r_val,
+                        "d_win": r_dwin,
+                        "depth": r_depth,
+                        "psi": r_psi,
+                        "router_scores": r_scores,
+                        "kl_gain": max(0.0, kl_g),
+                        "pruned": pruned,
+                        "expansions": expansions + 1,
+                        "visited_states": visited_states_log,
+                    }
+                key = bytes(ch.stickers)
+                ng = g + 1
+                prev_best = visited_g.get(key)
+                if prev_best is not None and prev_best <= ng:
+                    continue
+                visited_g[key] = ng
+                npath = cur_path + [act]
+                p_act = cur_priors.get(act, 1e-4)
+                batch_obs.append(ch.encode_obs())
+                batch_legals.append(ch.legal_actions())
+                batch_meta.append((ch, npath, ng, p_act))
+                if len(visited_states_log) < 16:
+                    visited_states_log.append((ch, npath))
+                if expansions + len(batch_meta) >= max_eval_nodes:
+                    break
+            if expansions + len(batch_meta) >= max_eval_nodes:
+                break
+
+        if not batch_obs:
+            continue
+
+        # Evaluate entire leaf wave on GPU in sub-batches of up to 64
+        chunk_sz = 64
+        for off in range(0, len(batch_obs), chunk_sz):
+            sub_obs = batch_obs[off : off + chunk_sz]
+            sub_leg = batch_legals[off : off + chunk_sz]
+            sub_meta = batch_meta[off : off + chunk_sz]
+            vals, dwins, _, _, probs_mat = _batched_eval_states(
+                model, bank_s, bank_o, sub_obs, sub_leg, z_sub, z0_goal, 0.75, 0.20, device
+            )
+            expansions += len(sub_obs)
+            for idx, (ch_st, npath, ng, p_act) in enumerate(sub_meta):
+                lv = float(vals[idx])
+                ld = float(dwins[idx])
+                if lv < v_prune and ng > 1:
+                    pruned += 1
+                    continue
+                l_leg = sub_leg[idx]
+                l_probs = {a: float(probs_mat[idx, a]) for a in l_leg}
+                f_score = float(ng) + w_heur * ld - 0.35 * math.log(max(1e-6, p_act)) - 0.15 * lv
+                tie += 1
+                heapq.heappush(heap, (f_score, ng, tie, ch_st, npath, l_probs))
+                if not best_partial_path:
+                    best_partial_path = npath
+
+    tot_v = sum(root_visits.values())
+    kl_g = 0.0
+    if tot_v > 0:
+        for ra, vc in root_visits.items():
+            if vc > 0:
+                ps = vc / float(tot_v)
+                p0 = max(1e-8, root_priors.get(ra, 1e-8))
+                kl_g += ps * math.log(ps / p0)
+    return {
+        "solved": False,
+        "path": best_partial_path,
+        "steps": max_steps,
+        "value": r_val,
+        "d_win": r_dwin,
+        "depth": r_depth,
+        "psi": r_psi,
+        "router_scores": r_scores,
+        "kl_gain": max(0.0, kl_g),
+        "pruned": pruned,
+        "expansions": expansions,
+        "visited_states": visited_states_log,
+    }
+
+
+@torch.no_grad()
+def _search_board_puct_gpu(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    depth_reg: DepthRegulatorModule,
+    state: Any,
+    z_sub: torch.Tensor,
+    z0_goal: torch.Tensor,
+    focus: float,
+    curiosity: float,
+    shift: float,
+    max_sims_cap: int = 48,
+    top_acts: int = 24,
+    wave_size: int = 8,
+    v_prune: float = -0.9,
+    use_gumbel_muzero: bool = False,
+) -> dict[str, Any]:
+    device = z0_goal.device
+    obs_t = torch.tensor([state.encode_obs()], dtype=torch.long, device=device)
+    z_root = model.phase1.ema_cond_encoder(obs_t)
+    mot = torch.tensor([[focus, curiosity, shift]], dtype=torch.float32, device=device)
+    root_out = model.forward_step(
+        z_cond=z_root,
+        z_sub=z_sub,
+        z0_goal=z0_goal,
+        motivation=mot,
+        bank_s=bank_s,
+        bank_o=bank_o,
+        subgoal_active=(shift > 0.5),
+    )
+    updated_sub = root_out["updated_subgoal"] if shift > 0.5 else z_sub
+
+    legal = state.legal_actions()
+    if not legal:
+        return {
+            "action": 0,
+            "value": 0.0,
+            "d_win": 0.0,
+            "d_loss": 0.0,
+            "updated_subgoal": updated_sub,
+            "depth": 1,
+            "psi": 0.5,
+            "pruned": 0,
+            "expansions": 0,
+            "kl_gain": 0.0,
+            "novelty": 0.0,
+            "router_scores": root_out["router"]["clean_scores"][0].cpu().tolist(),
+        }
+
+    lmask = torch.zeros(1, ACTION_COUNT, dtype=torch.bool, device=device)
+    lmask[0, legal] = True
+    r_logits_t, probs_t = model.decode_policy(root_out["operator_vector"], lmask)
+    r_logits_np = r_logits_t[0].cpu().numpy()
+    probs = probs_t[0].cpu().numpy()
+    priors = {a: float(probs[a]) for a in legal}
+
+    norm_ent = float(root_out["router"]["entropy"][0].item()) / max(
+        1e-6, math.log(max(2, model.router.expert_count))
+    )
+    _, _, nov_t = bank_s.assign(root_out["delta"])
+    novelty = float(nov_t[0].item())
+    r_val = float(root_out["value"][0].item())
+    r_dwin = float(root_out["d_win"][0].item())
+    r_dloss = float(root_out["d_loss"][0].item())
+    r_scores = root_out["router"]["clean_scores"][0].cpu().tolist()
+    depth_info = depth_reg.evaluate_single(
+        d_win=r_dwin,
+        d_loss=r_dloss,
+        is_two_player=True,
+        focus=focus,
+        curiosity=curiosity,
+        normalized_entropy=norm_ent,
+    )
+    chosen_depth = int(depth_info["selected_depth"])
+    depth_psi = float(depth_info["psi"])
+
+    # 1-ply immediate win / terminal check across all legal moves!
+    is_fast_chess = hasattr(state, "_amap_cache")
+    for act in sorted(legal, key=lambda a: priors[a], reverse=True):
+        ch = state.clone(fast=True) if is_fast_chess else state.clone()
+        out, chg = ch.step(act)
+        if out == "side_to_move_lost" and chg:
+            return {
+                "action": act,
+                "value": r_val,
+                "d_win": r_dwin,
+                "d_loss": r_dloss,
+                "updated_subgoal": updated_sub,
+                "depth": chosen_depth,
+                "psi": depth_psi,
+                "pruned": 0,
+                "expansions": 1,
+                "kl_gain": max(0.0, -math.log(max(1e-8, priors.get(act, 1e-8)))),
+                "novelty": novelty,
+                "router_scores": r_scores,
+            }
+
+    if len(legal) == 1:
+        chosen_only = legal[0]
+        return {
+            "action": chosen_only,
+            "value": r_val,
+            "d_win": r_dwin,
+            "d_loss": r_dloss,
+            "updated_subgoal": updated_sub,
+            "depth": chosen_depth,
+            "psi": depth_psi,
+            "pruned": 0,
+            "expansions": 0,
+            "kl_gain": 0.0,
+            "novelty": novelty,
+            "router_scores": r_scores,
+        }
+
+    # Gumbel Top-k (deterministic log-prior + tactical tiebreak) + Sequential Halving
+    m_root = min(8, len(legal))
+    root_scores = {
+        a: math.log(max(1e-8, priors[a])) + (0.35 if state.is_tactical(a) else 0.0)
+        for a in legal
+    }
+    cand_acts = sorted(legal, key=lambda a: root_scores[a], reverse=True)[:m_root]
+
+    sims = max(m_root, int(max_sims_cap))
+    root_hash = hash(tuple(state.encode_obs()))
+    nodes = [
+        TreeNode(
+            action=-1,
+            parent_idx=-1,
+            prior=1.0,
+            depth=0,
+            side_changed=True,
+            state=state,
+            state_hash=root_hash,
+            visits=1,
+            value=r_val,
+            d_win=r_dwin,
+            d_loss=r_dloss,
+            curiosity=curiosity,
+        )
+    ]
+
+    def expand_node(parent_idx: int, node_priors: dict[int, float], forced_acts: list[int] | None = None) -> None:
+        pnode = nodes[parent_idx]
+        pnode.status = "expanded"
+        acts = forced_acts if forced_acts is not None else pnode.state.legal_actions()
+        if not acts:
+            pnode.status = "dead"
+            return
+        if forced_acts is not None:
+            ordered = list(forced_acts)
+        else:
+            ordered = sorted(
+                acts,
+                key=lambda a: (
+                    math.log(max(1e-8, node_priors.get(a, 1e-6)))
+                    + (0.35 if pnode.state.is_tactical(a) else 0.0)
+                ),
+                reverse=True,
+            )[:top_acts]
+        children_idx: list[int] = []
+        fast_c = hasattr(pnode.state, "_amap_cache")
+        found_mate = False
+        for act in ordered:
+            ch_state = pnode.state.clone(fast=True) if fast_c else pnode.state.clone()
+            out, chg = ch_state.step(act)
+            tv = _terminal_value(out)
+            ch_hash = hash(tuple(ch_state.encode_obs()))
+            node = TreeNode(
+                action=act,
+                parent_idx=parent_idx,
+                prior=node_priors.get(act, 1.0 / len(ordered)),
+                depth=pnode.depth + 1,
+                side_changed=chg,
+                state=ch_state,
+                state_hash=ch_hash,
+                status="terminal" if tv is not None else "unexpanded",
+                value=tv if tv is not None else 0.0,
+            )
+            children_idx.append(len(nodes))
+            nodes.append(node)
+            if tv is not None and tv <= -0.99 and chg:
+                found_mate = True
+        pnode.children = children_idx
+        if found_mate and parent_idx != 0:
+            pnode.value = 1.0
+            pnode.status = "terminal"
+            if pnode.parent_idx == 0:
+                persp = -1.0 if pnode.side_changed else 1.0
+                pnode.q_edge = persp
+                if persp <= -0.99:
+                    pnode.status = "dead"
+
+    def backprop(path: list[int], leaf_val: float) -> None:
+        running = leaf_val
+        nodes[path[-1]].visits += 1
+        for i in range(len(path) - 2, -1, -1):
+            p_idx = path[i]
+            c_idx = path[i + 1]
+            nodes[p_idx].visits += 1
+            sign = -1.0 if nodes[c_idx].side_changed else 1.0
+            edge_v = sign * running
+            cv = max(1, nodes[c_idx].visits)
+            nodes[c_idx].q_edge += (edge_v - nodes[c_idx].q_edge) / float(cv)
+            running = edge_v
+
+    expand_node(0, priors, forced_acts=cand_acts)
+    pruned = 0
+    expansions = 0
+    c_puct = 1.25 * (1.5 - max(0.0, min(1.0, focus)))
+    c_fpu = 0.25
+    beta_cur = 0.10
+    c_scale = 2.5
+
+    # Step 1: evaluate all m_root candidates in 1 batched GPU call
+    init_nonterm = [ci for ci in nodes[0].children if nodes[ci].status == "unexpanded"]
+    for ci in nodes[0].children:
+        if nodes[ci].status == "terminal":
+            nodes[ci].visits = 1
+            nodes[ci].q_edge = (-1.0 if nodes[ci].side_changed else 1.0) * nodes[ci].value
+            nodes[0].visits += 1
+
+    if init_nonterm:
+        obs_init = [nodes[ci].state.encode_obs() for ci in init_nonterm]
+        leg_init = [nodes[ci].state.legal_actions() for ci in init_nonterm]
+        vals, dwins, dlosses, novs, probs_mat = _batched_eval_states(
+            model, bank_s, bank_o, obs_init, leg_init, updated_sub, z0_goal, focus, curiosity, device
+        )
+        expansions += len(init_nonterm)
+        for row, ci in enumerate(init_nonterm):
+            cnode = nodes[ci]
+            lv = float(vals[row])
+            cnode.value = lv
+            cnode.d_win = float(dwins[row])
+            cnode.d_loss = float(dlosses[row])
+            cnode.curiosity = float(novs[row])
+            sign = -1.0 if cnode.side_changed else 1.0
+            cnode.visits = 1
+            cnode.q_edge = sign * lv
+            nodes[0].visits += 1
+            if cnode.q_edge < v_prune:
+                cnode.status = "dead"
+                pruned += 1
+                continue
+            l_leg = leg_init[row]
+            l_priors = {a: float(probs_mat[row, a]) for a in l_leg}
+            expand_node(ci, l_priors)
+
+    # Step 2: Sequential Halving (8 -> 4 -> 2 -> 1) over remaining simulation budget
+    rem_budget = max(0, sims - len(init_nonterm))
+    pool = [ci for ci in nodes[0].children if nodes[ci].status != "dead"]
+    if not pool:
+        pool = list(nodes[0].children)
+
+    def _score_root_candidates(cands_idx: list[int]) -> dict[int, float]:
+        if use_gumbel_muzero and cands_idx:
+            from gumbel_muzero_adapter import GumbelMuZeroConfig, compute_completed_q, sigma_transform
+
+            k_len = len(cands_idx)
+            v_arr = np.asarray([[max(0, nodes[ci].visits) for ci in cands_idx]], dtype=np.int64)
+            p_arr = np.asarray([[nodes[ci].prior for ci in cands_idx]], dtype=np.float64)
+            q_arr = np.asarray([[nodes[ci].q_edge for ci in cands_idx]], dtype=np.float64)
+            l_arr = np.asarray([[float(r_logits_np[nodes[ci].action]) for ci in cands_idx]], dtype=np.float64)
+            m_arr = np.ones((1, k_len), dtype=bool)
+            rv_arr = np.asarray([r_val], dtype=np.float64)
+            gmz_cfg = GumbelMuZeroConfig(
+                max_considered_actions=8,
+                num_simulations=sims,
+                c_visit=50.0,
+                c_scale=0.1,
+                gumbel_scale=0.0,
+            )
+            comp = compute_completed_q(rv_arr, v_arr, p_arr, q_arr, legal_mask=m_arr, normalize=True)
+            sig = sigma_transform(comp, np.max(v_arr, axis=-1), gmz_cfg)[0]
+            out_scores: dict[int, float] = {}
+            for pos, ci in enumerate(cands_idx):
+                nd = nodes[ci]
+                tac_b = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
+                out_scores[ci] = float(l_arr[0, pos] + sig[pos]) + tac_b
+            return out_scores
+        out_scores = {}
+        for ci in cands_idx:
+            nd = nodes[ci]
+            tac_bonus = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
+            out_scores[ci] = math.log(max(1e-8, nd.prior)) + c_scale * nd.q_edge + tac_bonus
+        return out_scores
+
+    while len(pool) > 1 and rem_budget > 0:
+        rounds_left = max(1, math.ceil(math.log2(len(pool))))
+        per_cand = max(1, (rem_budget // rounds_left) // len(pool))
+        for _ in range(per_cand):
+            if rem_budget <= 0:
+                break
+            pending_paths: list[list[int]] = []
+            selected_leaf_ids: set[int] = set()
+            for root_ci in pool:
+                if rem_budget <= 0:
+                    break
+                if nodes[root_ci].status == "dead":
+                    continue
+                if nodes[root_ci].status == "terminal":
+                    backprop([0, root_ci], nodes[root_ci].value)
+                    rem_budget -= 1
+                    continue
+                path = [0, root_ci]
+                cur = root_ci
+                path_hashes = {nodes[0].state_hash, nodes[root_ci].state_hash}
+                while nodes[cur].status == "expanded":
+                    cands = [ci for ci in nodes[cur].children if nodes[ci].status != "dead"]
+                    if not cands:
+                        break
+                    pnode = nodes[cur]
+                    sqrt_n = math.sqrt(max(1, pnode.visits))
+                    best_c = max(
+                        cands,
+                        key=lambda ci: (
+                            (pnode.value - c_fpu if nodes[ci].visits == 0 else nodes[ci].q_edge)
+                            + c_puct * nodes[ci].prior * sqrt_n / float(1 + nodes[ci].visits)
+                            + beta_cur * nodes[ci].curiosity
+                        ),
+                    )
+                    path.append(best_c)
+                    cur = best_c
+                    if nodes[cur].state_hash in path_hashes and nodes[cur].status != "terminal":
+                        nodes[cur].status = "dead"
+                        break
+                    path_hashes.add(nodes[cur].state_hash)
+
+                leaf = nodes[cur]
+                if leaf.status == "terminal":
+                    backprop(path, leaf.value)
+                    rem_budget -= 1
+                    continue
+                if leaf.status == "expanded":
+                    leaf.status = "dead"
+                    rem_budget -= 1
+                    continue
+                if leaf.status == "dead" or cur in selected_leaf_ids:
+                    rem_budget -= 1
+                    continue
+                selected_leaf_ids.add(cur)
+                for ni in path:
+                    nodes[ni].visits += 1
+                pending_paths.append(path)
+                rem_budget -= 1
+
+            if not pending_paths:
+                continue
+
+            for path in pending_paths:
+                for ni in path:
+                    nodes[ni].visits = max(0, nodes[ni].visits - 1)
+
+            obs_batch = [nodes[p[-1]].state.encode_obs() for p in pending_paths]
+            leg_batch = [nodes[p[-1]].state.legal_actions() for p in pending_paths]
+            vals, dwins, dlosses, novs, probs_mat = _batched_eval_states(
+                model, bank_s, bank_o, obs_batch, leg_batch, updated_sub, z0_goal, focus, curiosity, device
+            )
+            expansions += len(pending_paths)
+            for row, path in enumerate(pending_paths):
+                cur = path[-1]
+                leaf = nodes[cur]
+                lv = float(vals[row])
+                leaf.value = lv
+                leaf.d_win = float(dwins[row])
+                leaf.d_loss = float(dlosses[row])
+                leaf.curiosity = float(novs[row])
+                sign = -1.0 if leaf.side_changed else 1.0
+                parent_persp = sign * lv
+                if parent_persp < v_prune and leaf.parent_idx != 0:
+                    leaf.status = "dead"
+                    leaf.visits += 1
+                    pruned += 1
+                    backprop(path, lv)
+                    continue
+                l_leg = leg_batch[row]
+                l_priors = {a: float(probs_mat[row, a]) for a in l_leg}
+                expand_node(cur, l_priors)
+                backprop(path, lv)
+
+        alive_pool = [ci for ci in pool if nodes[ci].status != "dead"]
+        rank_pool = alive_pool if alive_pool else pool
+        round_scores = _score_root_candidates(rank_pool)
+        rank_pool.sort(key=lambda ci: round_scores.get(ci, -1e9), reverse=True)
+        pool = rank_pool[: max(1, len(rank_pool) // 2)]
+
+    root_children = nodes[0].children
+    alive_final = [ci for ci in pool if nodes[ci].status != "dead"]
+    if not alive_final:
+        alive_final = [ci for ci in root_children if nodes[ci].status != "dead"]
+    final_pool = alive_final if alive_final else root_children
+    if final_pool:
+        final_scores = _score_root_candidates(final_pool)
+        best_child = max(final_pool, key=lambda ci: final_scores.get(ci, -1e9))
+        chosen_act = nodes[best_child].action
+    else:
+        chosen_act = max(legal, key=lambda a: priors[a])
+
+    total_visits = sum(max(0, nodes[ci].visits) for ci in root_children)
+    kl_gain = 0.0
+    if total_visits > 0:
+        for ci in root_children:
+            p_s = max(1e-8, float(nodes[ci].visits) / float(total_visits))
+            p_0 = max(1e-8, priors.get(nodes[ci].action, 1e-8))
+            kl_gain += p_s * math.log(p_s / p_0)
+
+    return {
+        "action": chosen_act,
+        "value": r_val,
+        "d_win": r_dwin,
+        "d_loss": r_dloss,
+        "updated_subgoal": updated_sub,
+        "depth": chosen_depth,
+        "psi": depth_psi,
+        "pruned": pruned,
+        "expansions": expansions,
+        "kl_gain": max(0.0, kl_gain),
+        "novelty": novelty,
+        "router_scores": r_scores,
+    }
+
+
+@torch.no_grad()
+def evaluate_v3_checkpoint(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    depth_reg: DepthRegulatorModule,
+    heldout_suite: list[Any],
+    checkpoint_label: str,
+    checkpoint_index: int,
+    drift_p1_batch: dict[str, torch.Tensor] | None = None,
+    rubik_max_eval_nodes: int = 256,
+    board_max_sims: int = 48,
+    verify_rubik_complete: bool = False,
+    use_gumbel_muzero: bool = False,
+) -> dict[str, Any]:
+    from rubik_complete_solver import solve_rubik_complete
+
+    model.eval()
+    device = next(model.parameters()).device
+    records: list[dict[str, Any]] = []
+    tac_probs: list[float] = []
+    struct_probs: list[float] = []
+    shift_recoveries: list[float] = []
+    rubik_complete_hits: dict[str, list[float]] = {
+        f"rubik_{sz}x{sz}": [] for sz in (2, 3, 4, 5)
+    }
+
+    t_start = time.perf_counter()
+    for ep in heldout_suite:
+        ep_t0 = time.perf_counter()
+        if ep.bucket.startswith("rubik_"):
+            res = _solve_rubik_weighted_astar_gpu(
+                model=model,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                depth_reg=depth_reg,
+                state=ep.env,
+                max_steps=ep.max_steps,
+                max_eval_nodes=rubik_max_eval_nodes,
+            )
+            solved = bool(res["solved"])
+            steps = int(res["steps"])
+            root_val = float(res["value"])
+            root_dwin = float(res["d_win"])
+            root_depth = float(res["depth"])
+            root_psi = float(res["psi"])
+            kl_g = float(res["kl_gain"])
+            pruned_tot = int(res["pruned"])
+            exp_tot = int(res["expansions"])
+            r_scores = res.get("router_scores")
+            if r_scores is not None:
+                struct_probs.append(float(sum(r_scores[: model.router.tactical_count])))
+            if verify_rubik_complete:
+                if solved:
+                    rubik_complete_hits[ep.bucket].append(1.0)
+                else:
+                    sol_c = solve_rubik_complete(ep.env.size, ep.env.stickers)
+                    chk = ep.env.clone()
+                    for a in sol_c:
+                        chk.step(a)
+                    rubik_complete_hits[ep.bucket].append(1.0 if chk.is_solved else 0.0)
+        else:
+            state = ep.env.clone()
+            goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
+            h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+            z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+            z_sub = model.project_goal_to_condition_space(z0_goal)
+            mot_state = MotivationState()
+            steps = 0
+            solver_turn = True
+            pruned_tot = 0
+            exp_tot = 0
+            kl_list: list[float] = []
+            root_val = 0.0
+            root_dwin = 0.0
+            root_depth = 1.0
+            root_psi = 0.5
+            prev_pruned = 0
+            prev_depth = 1
+            prev_novelty = 0.0
+            shift_triggered = False
+
+            while state.outcome == "ongoing" and steps < ep.max_steps:
+                if solver_turn:
+                    focus, cur, shift, reset_g = mot_state.step(
+                        d_rem=ep.oracle_distance if steps == 0 else root_dwin,
+                        value_now=root_val,
+                        is_two_player=True,
+                        pruned_leaves=prev_pruned,
+                        chosen_depth=prev_depth,
+                        novelty=prev_novelty,
+                    )
+                    if reset_g:
+                        z_sub = model.project_goal_to_condition_space(z0_goal)
+                    res = _search_board_puct_gpu(
+                        model=model,
+                        bank_s=bank_s,
+                        bank_o=bank_o,
+                        depth_reg=depth_reg,
+                        state=state,
+                        z_sub=z_sub,
+                        z0_goal=z0_goal,
+                        focus=focus,
+                        curiosity=cur,
+                        shift=shift,
+                        max_sims_cap=board_max_sims,
+                        use_gumbel_muzero=use_gumbel_muzero,
+                    )
+                    if steps == 0:
+                        root_val = float(res["value"])
+                        root_dwin = float(res["d_win"])
+                        root_depth = float(res["depth"])
+                        root_psi = float(res["psi"])
+                        r_scores = res.get("router_scores")
+                        if r_scores is not None:
+                            tac_mass = float(sum(r_scores[: model.router.tactical_count]))
+                            if ep.is_tactical:
+                                tac_probs.append(tac_mass)
+                            else:
+                                struct_probs.append(tac_mass)
+                    if shift > 0.5:
+                        shift_triggered = True
+                    z_sub = res["updated_subgoal"]
+                    prev_pruned = int(res["pruned"])
+                    prev_depth = int(res["depth"])
+                    prev_novelty = float(res["novelty"])
+                    pruned_tot += prev_pruned
+                    exp_tot += int(res["expansions"])
+                    if res["kl_gain"] > 0:
+                        kl_list.append(float(res["kl_gain"]))
+                    _, changed = state.step(int(res["action"]))
+                    if changed:
+                        solver_turn = False
+                    steps += 1
+                else:
+                    opp_act, _ = (
+                        solve_draughts100(state, depth=1)
+                        if ep.bucket == "draughts100"
+                        else solve_chess(state, depth=1)
+                    )
+                    if opp_act is None:
+                        break
+                    _, changed = state.step(opp_act)
+                    if changed:
+                        solver_turn = True
+
+            solved = (state.outcome == "side_to_move_lost") and (not solver_turn)
+            if shift_triggered:
+                shift_recoveries.append(1.0 if solved else 0.0)
+            kl_g = float(np.mean(kl_list)) if kl_list else 0.0
+
+        ep_ms = (time.perf_counter() - ep_t0) * 1000.0
+        opt_ratio = min(1.0, float(ep.oracle_distance) / float(max(1, steps))) if solved else 0.0
+        records.append(
+            {
+                "bucket": ep.bucket,
+                "env_name": ep.env_name,
+                "difficulty": ep.difficulty,
+                "solved": 1.0 if solved else 0.0,
+                "ms": ep_ms,
+                "steps": steps,
+                "oracle_dist": ep.oracle_distance,
+                "pred_dist": root_dwin,
+                "oracle_val": ep.oracle_value,
+                "pred_val": root_val,
+                "depth": root_depth,
+                "psi": root_psi,
+                "opt_ratio": opt_ratio,
+                "kl_gain": kl_g,
+                "pruned": pruned_tot,
+                "expansions": exp_tot,
+            }
+        )
+
+    total_sec = max(1e-6, time.perf_counter() - t_start)
+
+    # Measure open-loop latent tree drift separately on held-out/probe P1 trajectories
+    drift_ratio = 0.0
+    if drift_p1_batch is not None:
+        tok = drift_p1_batch["tokens"].to(device)
+        acts = drift_p1_batch["actions"].to(device)
+        vmask = drift_p1_batch["valid_transition"].to(device)
+        goals = drift_p1_batch["goals"].to(device)
+        b_d, t_len, l_obs = tok.shape
+        z_bars = model.phase1.ema_cond_encoder(tok.reshape(b_d * t_len, l_obs)).reshape(b_d, t_len, -1)
+        z_roll = z_bars[:, 0, :]
+        drifts = []
+        k_lim = min(6, t_len - 1)
+        for k in range(k_lim):
+            u_hat = model.phase1.action_encoder.encode_single(z_roll, acts[:, k])
+            z_roll = model.phase1.predictor.step(z_roll, u_hat)
+            tgt = z_bars[:, k + 1, :]
+            num = torch.linalg.norm(z_roll - tgt, dim=-1)
+            den = torch.clamp(torch.linalg.norm(tgt, dim=-1), min=1e-8)
+            valid = vmask[:, k] > 0.5
+            if valid.any():
+                drifts.append(float((num[valid] / den[valid]).mean().item()))
+        if drifts:
+            drift_ratio = float(np.mean(drifts))
+
+        # Subgoal shift probe on batch
+        z0_g = rms_norm0(torch.mean(model.phase1.goal_encoder.encode_goal_tokens(goals), dim=1))
+        z_sub0 = model.project_goal_to_condition_space(z0_g)
+        z_fut = z_bars[:, min(3, t_len - 1), :]
+        cos_before = F.cosine_similarity(z_sub0, z_fut, dim=-1)
+        z_next_sub = model.subgoal_expert(z_bars[:, 0, :], z_sub0, z_sub0)
+        cos_after = F.cosine_similarity(z_next_sub, z_fut, dim=-1)
+        shift_recoveries.extend((cos_after >= cos_before).float().cpu().tolist())
+
+    def _agg(recs: list[dict[str, Any]]) -> dict[str, float]:
+        if not recs:
+            return {
+                "solve_rate": 0.0,
+                "avg_ms_per_episode": 0.0,
+                "solutions_per_second": 0.0,
+                "route_optimality_ratio": 0.0,
+                "verifier_distance_mae": 0.0,
+                "verifier_value_brier": 0.0,
+                "search_policy_gain_kl": 0.0,
+                "depth_difficulty_correlation": 0.0,
+                "dead_branch_prune_yield": 0.0,
+                "episodes": 0,
+            }
+        n = len(recs)
+        n_solved = sum(int(r["solved"]) for r in recs)
+        tot_ms = sum(r["ms"] for r in recs)
+        solved_opts = [r["opt_ratio"] for r in recs if r["solved"] > 0.5]
+        dist_errs = [abs(r["pred_dist"] - r["oracle_dist"]) for r in recs]
+        briers = [
+            (((r["pred_val"] + 1.0) * 0.5) - ((r["oracle_val"] + 1.0) * 0.5)) ** 2
+            for r in recs
+        ]
+        kls = [r["kl_gain"] for r in recs if r["kl_gain"] > 0]
+        tot_pruned = sum(r["pruned"] for r in recs)
+        tot_exp = sum(r["expansions"] for r in recs)
+        d_corr = _pearson_corr([r["depth"] for r in recs], [r["oracle_dist"] for r in recs])
+        if d_corr == 0.0:
+            d_corr = _pearson_corr([r["psi"] for r in recs], [r["oracle_dist"] for r in recs])
+        return {
+            "solve_rate": float(n_solved) / float(n),
+            "avg_ms_per_episode": float(tot_ms) / float(n),
+            "solutions_per_second": float(n_solved) / max(1e-6, tot_ms / 1000.0),
+            "route_optimality_ratio": float(np.mean(solved_opts)) if solved_opts else 0.0,
+            "verifier_distance_mae": float(np.mean(dist_errs)),
+            "verifier_value_brier": float(np.mean(briers)),
+            "search_policy_gain_kl": float(np.mean(kls)) if kls else 0.0,
+            "depth_difficulty_correlation": d_corr,
+            "dead_branch_prune_yield": float(tot_pruned) / float(max(1, tot_exp)),
+            "episodes": n,
+        }
+
+    overall = _agg(records)
+    overall["solutions_per_second"] = float(sum(int(r["solved"]) for r in records)) / total_sec
+    overall["latent_tree_drift_ratio"] = drift_ratio
+    overall["moe_family_specialization_gap"] = (
+        (float(np.mean(tac_probs)) if tac_probs else 0.5)
+        - (float(np.mean(struct_probs)) if struct_probs else 0.5)
+    )
+    overall["subgoal_shift_recovery_rate"] = float(np.mean(shift_recoveries)) if shift_recoveries else 0.0
+
+    by_bucket: dict[str, Any] = {}
+    for bname in [
+        "rubik_2x2",
+        "rubik_3x3",
+        "rubik_4x4",
+        "rubik_5x5",
+        "draughts100",
+        "chess",
+        "chess960",
+    ]:
+        agg_b = _agg([r for r in records if r["bucket"] == bname])
+        if bname.startswith("rubik_"):
+            agg_b["neural_only_solve_rate"] = agg_b["solve_rate"]
+            if verify_rubik_complete and rubik_complete_hits[bname]:
+                agg_b["rubik_complete_solve_rate"] = float(np.mean(rubik_complete_hits[bname]))
+        by_bucket[bname] = agg_b
+
+    by_env: dict[str, Any] = {}
+    for ename in ["rubik", "draughts100", "chess", "chess960"]:
+        by_env[ename] = _agg([r for r in records if r["env_name"] == ename])
+
+    by_diff: dict[str, Any] = {}
+    for dname in ["easy", "medium", "hard"]:
+        sub = [r for r in records if r["difficulty"] == dname]
+        if sub:
+            by_diff[dname] = _agg(sub)
+
+    payload: dict[str, Any] = {
+        "schema_version": 3,
+        "checkpoint": checkpoint_label,
+        "checkpoint_index": checkpoint_index,
+        "overall": overall,
+        "neural_only_solve_rate": overall["solve_rate"],
+        "by_bucket": by_bucket,
+        "by_env": by_env,
+        "by_difficulty": by_diff,
+        "bank_health": {
+            "bank_s_utilization": bank_s.utilization(),
+            "bank_o_utilization": bank_o.utilization(),
+            "router_load_bias": [float(x) for x in model.router.load_bias],
+        },
+    }
+    if verify_rubik_complete:
+        all_rc = [v for vals in rubik_complete_hits.values() for v in vals]
+        payload["rubik_complete_solve_rate"] = float(np.mean(all_rc)) if all_rc else 0.0
+    return payload
+
+
+@torch.no_grad()
+def evaluate_100_cube_stress_v3(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    depth_reg: DepthRegulatorModule,
+    seed: int = 20261203 + 777,
+    max_eval_nodes: int = 384,
+) -> dict[str, Any]:
+    from envs_unified import RubikEnv
+    from rubik_complete_solver import solve_rubik_complete
+
+    model.eval()
+    rng = random.Random(seed)
+    configs = [(2, 30, 25), (3, 50, 25), (4, 80, 25), (5, 100, 25)]
+    max_steps_map = {2: 40, 3: 60, 4: 110, 5: 160}
+    by_size: dict[str, Any] = {}
+    neural_tot = 0
+    complete_tot = 0
+    cubes_tot = 0
+
+    for sz, depth, count in configs:
+        bname = f"rubik_{sz}x{sz}"
+        neural_hits = 0
+        complete_hits = 0
+        complete_lens: list[int] = []
+        t0 = time.perf_counter()
+        for _ in range(count):
+            env, _ = RubikEnv.scramble(size=sz, depth=depth, rng=rng)
+            n_res = _solve_rubik_weighted_astar_gpu(
+                model=model,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                depth_reg=depth_reg,
+                state=env,
+                max_steps=max_steps_map[sz],
+                max_eval_nodes=max_eval_nodes,
+            )
+            if n_res["solved"]:
+                chk_n = env.clone()
+                for a in n_res["path"]:
+                    chk_n.step(a)
+                if chk_n.is_solved:
+                    neural_hits += 1
+                    complete_hits += 1
+                    complete_lens.append(len(n_res["path"]))
+                    continue
+
+            # Hybrid guaranteed fallback from start or neural progress state via complete staged solver
+            sol_c = solve_rubik_complete(sz, env.stickers)
+            chk_c = env.clone()
+            for a in sol_c:
+                chk_c.step(a)
+            assert chk_c.is_solved, f"Complete solver failed replay on {bname}"
+            complete_hits += 1
+            complete_lens.append(len(sol_c))
+
+        dt = time.perf_counter() - t0
+        neural_tot += neural_hits
+        complete_tot += complete_hits
+        cubes_tot += count
+        by_size[bname] = {
+            "scramble_depth": depth,
+            "count": count,
+            "neural_only_solved": neural_hits,
+            "neural_only_solve_rate": float(neural_hits) / float(count),
+            "rubik_complete_solved": complete_hits,
+            "rubik_complete_solve_rate": float(complete_hits) / float(count),
+            "avg_complete_solution_len": float(np.mean(complete_lens)),
+            "avg_ms_per_cube": (dt * 1000.0) / float(count),
+        }
+
+    return {
+        "total_cubes": cubes_tot,
+        "neural_only_solved": neural_tot,
+        "neural_only_solve_rate": float(neural_tot) / float(max(1, cubes_tot)),
+        "rubik_complete_solved": complete_tot,
+        "rubik_complete_solve_rate": float(complete_tot) / float(max(1, cubes_tot)),
+        "by_bucket": by_size,
+    }

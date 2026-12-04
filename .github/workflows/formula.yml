@@ -6,6 +6,7 @@ on:
     branches: [ main ]
     paths: [ 'Formula/**', '.github/workflows/formula.yml' ]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: [ 'Formula/**', '.github/workflows/formula.yml' ]
   workflow_dispatch:
 
@@ -19,6 +20,7 @@ concurrency:
 jobs:
   audit:
     name: brew style + audit
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: xcode-27
     timeout-minutes: 15
 
