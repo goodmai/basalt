@@ -195,6 +195,7 @@ extension ServeConfigFile {
         "serve.experimental_ring_hostfile": .text("--experimental-ring-hostfile"),
         "serve.speculative.experimental_mtp_draft_head": .flag(on: "--experimental-mtp-draft-head", off: nil),
         "serve.experimental_adaptive_thinking_budget": .flag(on: "--experimental-adaptive-thinking-budget", off: nil),
+        "serve.experimental_reasoning_loop_threshold": .number("--experimental-reasoning-loop-threshold"),
         "serve.reasoning_monitor": .flag(on: "--reasoning-monitor", off: nil),
         "serve.reasoning_monitor_policy": .text("--reasoning-monitor-policy"),
         "serve.reasoning_monitor_max_loop_rate": .number("--reasoning-monitor-max-loop-rate"),

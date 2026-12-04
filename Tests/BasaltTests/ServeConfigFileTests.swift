@@ -30,6 +30,7 @@ struct ServeConfigFileTests {
             "\($0.sampling.topK ?? 0) \($0.sampling.minP ?? 0) \($0.sampling.seed ?? 0) \($0.sampling.reasoningEffort ?? "")"
         },
         Group(yaml: "serve: { experimental_adaptive_thinking_budget: true }", flags: ["--experimental-adaptive-thinking-budget"]) { "\($0.thinking.experimentalAdaptiveThinkingBudget)" },
+        Group(yaml: "serve: { experimental_reasoning_loop_threshold: 0.3 }", flags: ["--experimental-reasoning-loop-threshold", "0.3"]) { "\($0.experimental.reasoningLoopThreshold ?? 0)" },
         Group(yaml: "serve: { reasoning_monitor: true, reasoning_monitor_max_loop_rate: 0.4, reasoning_monitor_action: block }", flags: ["--reasoning-monitor", "--reasoning-monitor-max-loop-rate", "0.4", "--reasoning-monitor-action", "block"]) {
             "\($0.reasoningMonitor.enabled) \($0.reasoningMonitor.maxLoopRate ?? 0) \($0.reasoningMonitor.thresholdAction.rawValue)"
         },

@@ -21,6 +21,7 @@ extension ComposeFile.Walk {
         out.imageTokenBudget = integer(field["image_token_budget"], "\(path).image_token_budget")
         out.telemetryConfidenceEvery = integer(field["telemetry_confidence_every"], "\(path).telemetry_confidence_every")
         out.adaptiveThinkingBudget = flag(field["adaptive_thinking_budget"], "\(path).adaptive_thinking_budget") ?? false
+        out.reasoningLoopThreshold = number(field["reasoning_loop_threshold"], "\(path).reasoning_loop_threshold")
         out.samplers = flag(field["samplers"], "\(path).samplers") ?? false
         out.mtpDraftHead = flag(field["mtp_draft_head"], "\(path).mtp_draft_head") ?? false
         out.expertStreaming = flag(field["expert_streaming"], "\(path).expert_streaming") ?? false
