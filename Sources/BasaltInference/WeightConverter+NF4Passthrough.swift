@@ -17,6 +17,89 @@ extension WeightConverter {
         next["quantization"] = block
         return next
     }
+
+    static func recordingNonLinearPassthrough(_ config: [String: Any], _ layout: SourceLayout) -> [String: Any] {
+        guard let quantization = layout.quantization else { return config }
+        var block = config["quantization"] as? [String: Any] ?? [:]
+        for key in layout.shardOf.keys where key.hasSuffix(".scales") {
+            let base = String(key.dropLast(".scales".count))
+            guard !isLinearPath(base + ".weight"),
+                  let layer = quantization.quantization(layer: base) else { continue }
+            for name in MixedBits.loaderNames(base) {
+                block[name] = ["bits": layer.bits, "group_size": layer.groupSize, "mode": layer.mode.rawValue]
+            }
+        }
+        var next = config
+        next["quantization"] = block
+        return next
+    }
+
+    static func nonLinearQuantizationEntries(in config: [String: Any]) -> [String: Any] {
+        var entries: [String: Any] = [:]
+        let reserved: Set<String> = ["bits", "group_size", "mode", "quant_method"]
+        for section in [config["quantization"] as? [String: Any], config["quantization_config"] as? [String: Any]].compactMap({ $0 }) {
+            for (key, value) in section where !reserved.contains(key) {
+                guard let dict = value as? [String: Any],
+                      dict["bits"] != nil,
+                      dict["group_size"] != nil,
+                      dict["mode"] != nil,
+                      !isLinearPath(key + ".weight") else { continue }
+                entries[key] = dict
+            }
+        }
+        return entries
+    }
+
+    enum SpecialFormat {
+        case nf4(Int)
+        case mxfp4
+        case nvfp4
+    }
+
+    func specialFormat(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, sourceQuantized: Bool
+    ) -> SpecialFormat? {
+        switch precision {
+        case .nf4(let groupSize)
+            where Self.takesNF4(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: groupSize, allowBareExperts: allowsBareStackedExperts):
+            return .nf4(groupSize)
+        case .mxfp4
+            where Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 32, allowBareExperts: allowsBareStackedExperts):
+            return .mxfp4
+        case .nvfp4
+            where Self.isLinearPath(key, allowBareExperts: allowsBareStackedExperts)
+                && Self.quantizable(key, tensor, packed: packed, sourceQuantized: sourceQuantized, groupSize: 16, allowBareExperts: allowsBareStackedExperts):
+            return .nvfp4
+        default:
+            return nil
+        }
+    }
+
+    func encodedSpecial(_ format: SpecialFormat, weight: MLXArray, base: String) -> [String: MLXArray] {
+        switch format {
+        case .nf4(let groupSize):
+            let (codes, scales) = NF4Metal.quantized(weight, groupSize: groupSize)
+            return [base + ".weight": codes, base + ".scales": scales]
+        case .mxfp4:
+            let (wq, scales, _) = MLX.quantized(weight, groupSize: 32, bits: 4, mode: .mxfp4)
+            return [base + ".weight": wq, base + ".scales": scales]
+        case .nvfp4:
+            let (wq, scales, global) = Self.quantizedNVFP4(weight)
+            return [base + ".weight": wq, base + ".scales": scales, base + ".global_scale": global]
+        }
+    }
+
+    func unchangedOutput(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, special: SpecialFormat?, target: BaseConfiguration.Quantization?
+    ) -> [String: MLXArray]? {
+        guard special == nil else { return nil }
+        if let packed, let target, packed.quantization.asTuple == target.asTuple,
+           !packed.directGlobalScale || precision == .source {
+            return packed.arrays(Self.layerBase(key), weight: tensor)
+        }
+        if packed == nil, target == nil { return [key: cast(tensor)] }
+        return nil
+    }
 }
 
 enum NF4Passthrough {
