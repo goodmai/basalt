@@ -39,6 +39,46 @@ class UnifiedSolverConfig:
     architecture: str = "TS-LAJEPA-MoE-v2"
     schema_version: int = 2
 
+    @classmethod
+    def v3_384(cls) -> "UnifiedSolverConfig":
+        return cls(
+            latent_dimensions=384,
+            operator_dimensions=96,
+            attention_heads=8,
+            cond_layers=6,
+            goal_layers=3,
+            rollout_horizon=8,
+            ks_clusters=96,
+            ko_clusters=48,
+            tactical_count=6,
+            structural_count=4,
+            top_k=2,
+            reflection_count=3,
+            model_type="basalt-ts-v3-solver",
+            architecture="TS-LAJEPA-MoE-v3",
+            schema_version=3,
+        )
+
+    @classmethod
+    def v3_512(cls) -> "UnifiedSolverConfig":
+        return cls(
+            latent_dimensions=512,
+            operator_dimensions=128,
+            attention_heads=8,
+            cond_layers=6,
+            goal_layers=3,
+            rollout_horizon=8,
+            ks_clusters=96,
+            ko_clusters=48,
+            tactical_count=6,
+            structural_count=4,
+            top_k=2,
+            reflection_count=3,
+            model_type="basalt-ts-v3-solver",
+            architecture="TS-LAJEPA-MoE-v3",
+            schema_version=3,
+        )
+
     def to_config_dict(self, router_load_bias: list[float] | None = None) -> dict[str, Any]:
         d = asdict(self)
         total_experts = self.tactical_count + self.structural_count
@@ -47,6 +87,8 @@ class UnifiedSolverConfig:
             if router_load_bias is not None
             else [0.0] * total_experts
         )
+        d["depth_regulator_sigma_d"] = float(self.depth_sigma_d)
+        d["depth_regulator_d_cap"] = float(self.depth_d_cap)
         d["horizons"] = [1, 2, 3, 4]
         d["macro_horizons"] = [2, 3, 4]
         d["token_ranges"] = {
@@ -998,7 +1040,7 @@ def load_checkpoint(
         tactical_count=cfg_data["tactical_count"],
         structural_count=cfg_data["structural_count"],
         top_k=cfg_data["top_k"],
-        reflection_count=cfg_data["reflection_count"],
+        reflection_count=cfg_data.get("reflection_count", 3),
         bias_inside_softmax=cfg_data.get("bias_inside_softmax", False),
         depth_sigma_d=cfg_data.get("depth_regulator_sigma_d", 0.68),
         depth_d_cap=cfg_data.get("depth_regulator_d_cap", 32.0),

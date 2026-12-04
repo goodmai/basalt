@@ -223,6 +223,10 @@ enum TensorPacker {
     }
 
     static func dense(_ layer: Linear) -> MLXArray {
+        if let rgs = layer as? Raon1GlobalScaledLinear {
+            return UniversalSourceReader.dequantizeDirectGlobalScale(
+                rgs.weight, scales: rgs.scales, globalScale: rgs.globalScale, dtype: .bfloat16)
+        }
         if let nf4 = layer as? NF4Linear {
             return NF4Metal.dequantized(nf4.weight, scales: nf4.scales, groupSize: nf4.groupSize)
         }
@@ -238,6 +242,7 @@ enum TensorPacker {
     static func bytes(_ layer: Module) -> Int { layer.parameters().flattened().reduce(0) { $0 + $1.1.nbytes } }
 
     static func describe(_ layer: Linear) -> String {
+        if let rgs = layer as? Raon1GlobalScaledLinear { return "\(rgs.bits)-bit nvfp4-global g\(rgs.groupSize)" }
         if let nf4 = layer as? NF4Linear { return "4-bit nf4 g\(nf4.groupSize)" }
         if let mac = layer as? MACaQQuantizedLinear { return "\(mac.bits)-bit macaq-\(mac.mode.rawValue) g\(mac.groupSize) h\(mac.hadamardBlock)" }
         if let smallM = layer as? SmallMQuantizedLinear { return "\(smallM.bits)-bit smallm-\(smallM.mode.rawValue) g\(smallM.groupSize)" }

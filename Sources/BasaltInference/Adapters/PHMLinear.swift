@@ -207,6 +207,9 @@ public final class PHMLinear: Linear, ParameterEfficientLayer {
                 basisMode: basisMode
             )
         }
+        if linear is any Quantized {
+            throw .invalidRequestStructure(details: "phm: unsupported quantized linear layer \(type(of: linear))")
+        }
         return try PHMLinear(
             linear: linear,
             hypercomplexDim: hypercomplexDim,

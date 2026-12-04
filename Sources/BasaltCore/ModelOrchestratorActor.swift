@@ -17,6 +17,7 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
     private var thermal = ThermalLevel.current
     private var pacesThermally = false
     private var adaptiveThinkingBudget = false
+    private var reasoningMonitorPolicy = ReasoningMonitorPolicy()
     private var pinsModel = false
     var media = MediaFallbacks()
 
@@ -79,6 +80,10 @@ public actor ModelOrchestratorActor<Engine: InferenceEngine>: ModelOrchestrating
 
     public func setAdaptiveThinkingBudget(_ enabled: Bool) {
         adaptiveThinkingBudget = enabled
+    }
+
+    public func setReasoningMonitorPolicy(_ policy: ReasoningMonitorPolicy) {
+        reasoningMonitorPolicy = policy
     }
 
     public func setPinsModel(_ pinned: Bool) {
@@ -485,7 +490,8 @@ extension ModelOrchestratorActor {
         await gate.onCancel(ticket) { work.cancel() }
         await telemetry.requestStarted()
         do {
-            let response = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            let rawResponse = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            let response = Self.applyingReasoningMonitor(rawResponse, prompt: validated.prompt, policy: reasoningMonitorPolicy)
             await telemetry.requestFinished(with: response, queueWaitSeconds: Self.durationSeconds(queueWait))
             await cloudFallback?.recordLocalOutcome(request, response: response, localModel: routingModelKey)
             return (response, queueWait)
@@ -532,13 +538,19 @@ extension ModelOrchestratorActor {
         let cloudFallback = self.cloudFallback
         let localModel = routingModelKey
         let queueWaitSeconds = Self.durationSeconds(queueWait)
+        let monitorPolicy = self.reasoningMonitorPolicy
         return AsyncStream<StreamChunk> { continuation in
             let task = Task { @concurrent in
                 var result: GenerationResponse?
+                var reasoningText = ""
+                var cachedVerdict: ReasoningMonitorVerdict?
                 for await chunk in stream {
                     if Task.isCancelled { break }
-                    if case .metadata(let metadata) = chunk { result = metadata }
-                    if case .terminated = continuation.yield(chunk) { break }
+                    guard let outgoing = Self.processMonitoredChunk(
+                        chunk, prompt: request.prompt, policy: monitorPolicy,
+                        reasoningText: &reasoningText, verdict: &cachedVerdict, finalResult: &result)
+                    else { continue }
+                    if case .terminated = continuation.yield(outgoing) { break }
                 }
                 await withTaskCancellationShield {
                     await self.finish(ticket)

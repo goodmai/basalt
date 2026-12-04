@@ -32,6 +32,14 @@ Reference for the live MCP tools and safety invariants: `docs/research-tools.md`
    - While any weight edit is live, `modelModified` is `true`, prompt-cache reuse (RAM and disk) is fenced and disabled, and `~/.basalt/experiments/<fingerprint>.jsonl` logs the lifecycle.
    - Never mutate source snapshots in the Hugging Face cache; write exported adapters or converted checkpoints to `~/.basalt/adapters/` (`0700`) or an explicit `--out` directory.
 
+## 2b. Copy-on-write `WeightCopy` self-rewriting (`selfedit` / `selfedit_start`) & context budget (`arXiv:2611.21885v3`)
+
+Autonomous diagnostic-to-surgery sessions (`basalt selfedit --experimental-self-rewrite`, or MCP `selfedit_start` / `selfedit_status`) run edits on an isolated `WeightCopy` while guaranteeing the original weights stay untouched (`ParameterFingerprint` verified on release) and reserved evaluation problems stay fenced behind `CloudPrivacyFence`.
+
+- **Diagnostic ladder:** `census (pairedPractice)` -> outlier/periodicity (`inspectTensor`, `FailureDiagnosisSummary`) -> contrast (`registerSVD` / `summarizeMoERouter`) -> `compareCandidates` / `applyEdit` -> `ablateCandidate` / `undoLastEdit` -> reserved gate (`pairedReserved`) -> human approval (`basalt selfedit --accept-edit <dir>`).
+- **Context reset & persistent notes (`workingNotes`):** Sessions enforce a deterministic context reset when estimated prompt tokens exceed `maxContextTokens` (`20,480` local on 24 GB unified memory; `90,000` for cloud Gemini editors). Reset preserves `Task`, `baseModelFingerprint`, `workingNotes` (`notes.md` via `updateNotes`), current `appliedPrograms`, recent `passLog`, budget line (`forward passes used b of B; turn t`), and the `lastObservation`.
+- **Reserved split isolation:** `CloudPrivacyFence` redacts credentials and rejects forbidden local filesystem paths, raw float arrays (`> 64` inline elements), and private reserved prompts across both transcript entries and compacted system/note summaries.
+
 ## 3. Five `mlx-swift` weight-surgery traps (mandatory when writing Swift code)
 
 1. **`MLXArray` in-place aliasing under `Module.update`.** In `mlx-swift`, `MLXArray` is a reference class and `Module.update(parameters:)` calls `p._updateInternal(newArray)`, mutating existing `MLXArray` handles **in place**. Saving `let saved = ql.weight` aliases the live parameter: the first candidate `root.update(...)` overwrites `saved` too, making rollback a silent no-op. Clone saved tensors explicitly (`materialize(w)` or `let copy = w + MLXArray(0, dtype: w.dtype); eval(copy)`).

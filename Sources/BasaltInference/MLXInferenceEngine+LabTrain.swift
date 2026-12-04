@@ -189,7 +189,7 @@ extension MLXInferenceEngine {
             throw .invalidRequestStructure(details: "train: layers must be a non-empty subset of 0..<\(blocks.count)")
         }
         let defaultKeys = (model as? LoRAModel)?.loraDefaultKeys
-            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { $0.1 is Linear ? $0.0 : nil }))
+            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { ($0.1 is Linear && restorable($0.1)) ? $0.0 : nil }))
         let targetKeys = (keys ?? defaultKeys).sorted()
         let parameters = LoRAConfiguration.LoRAParameters(rank: rank, keys: targetKeys)
         model.freeze()
