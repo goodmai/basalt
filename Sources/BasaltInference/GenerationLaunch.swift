@@ -197,19 +197,25 @@ struct GenerationLauncher {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
                 input: input, model: model, layers: layers,
-                decoding: DecodingSettings(processor: components.logitProcessor(parameters: launchParams), parameters: launchParams.lastRowPrefill),
+                decoding: DecodingSettings(
+                    processor: components.makeProcessor(parameters: launchParams),
+                    parameters: launchParams.lastRowPrefill,
+                    forwardProbe: context.probe),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         guard lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
               PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
-            return uncached(try TokenIterator(input: input, model: model, cache: fresh, parameters: launchParams.lastRowPrefill, components: components), layers: fresh)
+            return try probed(input, cache: fresh, parameters: launchParams.lastRowPrefill, layers: fresh)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
         quantizing.kvQuantization = launchParams.kvBits == nil && launchParams.kvScheme == nil ? nil : launchParams
         return uncached(try PromptLookupTokenIterator(
             prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: fresh,
-            decoding: DecodingSettings(processor: components.makeProcessor(parameters: launchParams), parameters: launchParams),
+            decoding: DecodingSettings(
+                processor: components.makeProcessor(parameters: launchParams),
+                parameters: launchParams,
+                forwardProbe: context.probe),
             lookup: quantizing), layers: fresh)
     }
 
@@ -308,19 +314,36 @@ struct GenerationLauncher {
         }
         if let batch, head.state == nil, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
+            let decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
             return launching(try BatchedTokenIterator(
-                input: tail, model: context.model, layers: layers, decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
+                input: tail, model: context.model, layers: layers, decoding: decoding,
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
         }
         if lookup.requested, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(
                 prompt: PromptLookupTokenIterator.Prompt(input: tail, history: input.text.tokens.asArray(Int.self)), model: context.model,
-                cache: cache.layers, state: head.state, decoding: DecodingSettings(processor: processor, parameters: launchParams),
+                cache: cache.layers, state: head.state,
+                decoding: DecodingSettings(processor: processor, parameters: launchParams, forwardProbe: context.probe),
                 lookup: lookup))
         }
-        return launching(try TokenIterator(
+        return launching(try ProbedTokenIterator(
             input: tail, model: context.model, cache: cache.layers, state: head.state,
-            processor: processor, sampler: launchParams.sampler(), prefill: launchParams.lastRowPrefill.prefill, maxTokens: launchParams.maxTokens))
+            decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)))
+    }
+}
+
+extension GenerationLauncher {
+    func probed(
+        _ input: LMInput,
+        cache: [any KVCache]?,
+        parameters: GenerateParameters,
+        layers: [any KVCache]? = nil
+    ) throws -> MLXInferenceEngine.GenerationLaunch {
+        uncached(
+            try ProbedTokenIterator(
+                input: input, model: context.model, cache: cache,
+                parameters: parameters, components: components, forwardProbe: context.probe),
+            layers: layers)
     }
 }
 
@@ -333,7 +356,7 @@ extension GenerationLauncher {
 
     func launchFresh(_ cache: [any KVCache], parameters: GenerateParameters) throws -> MLXInferenceEngine.GenerationLaunch {
         applyEffortSteering(to: cache)
-        return uncached(try TokenIterator(input: input, model: context.model, cache: cache, parameters: parameters.lastRowPrefill, components: components))
+        return try probed(input, cache: cache, parameters: parameters.lastRowPrefill)
     }
 
     func freshSteeredLayers() throws -> [any KVCache] {

@@ -143,16 +143,39 @@ final class BatchCore {
         if kept.count < rows.count { retain(kept) }
         if !arrivals.isEmpty { admit(arrivals) }
         guard let feed = pending else { return [] }
-        let logits = model(feed.reshaped(rows.count, 1), cache: layers)[0..., -1, 0...]
+        let prefetchedTokens: [Int]?
+        if rows.contains(where: \.hasDecodeHook) {
+            let resolved = feed.asArray(Int.self)
+            for (row, token) in zip(rows, resolved) where row.hasDecodeHook {
+                row.prefetchToken(token)
+            }
+            prefetchedTokens = resolved
+        } else {
+            prefetchedTokens = nil
+        }
+        let stepProbe = BatchDecodeForwardProbe.make(rows: rows.map(\.probeInput))
+        let logits = forwardStep(feed.reshaped(rows.count, 1), probe: stepProbe)[0..., -1, 0...]
         let next = rows.allSatisfy(\.isPlainGreedy)
             ? argMax(logits, axis: -1)
             : concatenated(rows.indices.map { rows[$0].sample(logits[$0 ..< $0 + 1]) })
         asyncEval([next] + typedLayers.flatMap { $0.innerState() })
-        let tokens = feed.asArray(Int.self)
+        let tokens = prefetchedTokens ?? feed.asArray(Int.self)
         pending = next
         steps += 1
         if steps % 256 == 0 { Memory.clearCache() }
         return zip(rows, tokens).map { ($0.id, $1, $0.deliver($1)) }
+    }
+
+    private func forwardStep(_ tokens: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
+        guard let probe else {
+            return model(tokens, cache: layers)
+        }
+        if let probable = model as? any BasaltProbableModel {
+            return probable.forwardWithProbe(tokens, cache: layers, probe: probe)
+        }
+        return withBasaltForwardProbe(probe) {
+            model(tokens, cache: layers)
+        }
     }
 
     private func retain(_ kept: [Int]) {
@@ -271,6 +294,9 @@ private final class BatchRow {
     let sampler: any LogitSampler
     let maxTokens: Int?
     let stopTokens: Set<Int>
+    let forwardProbe: (any ForwardProbe)?
+    let hasDecodeHook: Bool
+    let hiddenObservers: [any DecodeHiddenObserver]
     var produced = 0
     var finished = false
 
@@ -282,9 +308,20 @@ private final class BatchRow {
         sampler = decoding.sampler
         maxTokens = decoding.maxTokens
         self.stopTokens = stopTokens
+        forwardProbe = decoding.forwardProbe
+        hasDecodeHook = DecodeHookPipeline.hasHooks(decoding.processor)
+        hiddenObservers = DecodeHookPipeline.observers(in: decoding.processor)
     }
 
-    var isPlainGreedy: Bool { processor == nil && sampler is ArgMaxSampler }
+    var isPlainGreedy: Bool { processor == nil && !hasDecodeHook && sampler is ArgMaxSampler }
+
+    var probeInput: BatchRowProbeInput {
+        BatchRowProbeInput(base: forwardProbe, observers: hiddenObservers)
+    }
+
+    func prefetchToken(_ token: Int) {
+        DecodeHookPipeline.prefetchSingle(&processor, token: token)
+    }
 
     func sample(_ logits: MLXArray) -> MLXArray {
         let token = sampler.sample(logits: processor?.process(logits: logits) ?? logits)
@@ -299,20 +336,34 @@ private final class BatchRow {
     }
 }
 
-struct DecodingSettings {
-    var processor: (any LogitProcessor)?
-    let sampler: any LogitSampler
-    let prefill: PrefillParameters
-    let maxTokens: Int?
-    var kvBits: Int? = nil
-    var kvGroupSize: Int = 64
+package struct DecodingSettings {
+    package var processor: (any LogitProcessor)?
+    package let sampler: any LogitSampler
+    package let prefill: PrefillParameters
+    package let maxTokens: Int?
+    package var kvBits: Int? = nil
+    package var kvGroupSize: Int = 64
+    package var quantizedKVStart: Int = 0
+    package var kvScheme: String? = nil
+    package var forwardProbe: (any ForwardProbe)? = nil
 }
 
 extension DecodingSettings {
-    init(processor: (any LogitProcessor)?, parameters: GenerateParameters) {
+    package init(
+        processor: (any LogitProcessor)?,
+        parameters: GenerateParameters,
+        forwardProbe: (any ForwardProbe)? = nil
+    ) {
         self.init(
-            processor: processor, sampler: parameters.sampler(), prefill: parameters.prefill,
-            maxTokens: parameters.maxTokens, kvBits: parameters.kvBits, kvGroupSize: parameters.kvGroupSize)
+            processor: processor,
+            sampler: parameters.sampler(),
+            prefill: parameters.prefill,
+            maxTokens: parameters.maxTokens)
+        self.kvBits = parameters.kvBits
+        self.kvGroupSize = parameters.kvGroupSize
+        self.quantizedKVStart = parameters.quantizedKVStart
+        self.kvScheme = parameters.kvScheme
+        self.forwardProbe = forwardProbe
     }
 }
 
@@ -341,11 +392,11 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         var decoding = decoding
         var layers = layers
         decoding.processor?.prompt(input.text.tokens)
+        DecodeHookPipeline.prefetchPrompt(&decoding.processor, promptTokens: input.text.tokens)
+        let prefillProbe = DecodeHookPipeline.makeProbe(base: decoding.forwardProbe, processor: decoding.processor)
         let first = try seat.core.model.evaluating {
-            let logits = switch try model.prepare(input, cache: layers, state: nil, prefill: decoding.prefill) {
-            case .tokens(let rest): model(rest[text: .newAxis], cache: layers, state: nil).logits
-            case .logits(let output): output.logits
-            }
+            let logits = try Self.prefillLogits(
+                input: input, model: model, layers: layers, prefill: decoding.prefill, probe: prefillProbe)
             let last = logits[0..., -1, 0...]
             let first = decoding.sampler.sample(logits: decoding.processor?.process(logits: last) ?? last)
             if let kvBits = decoding.kvBits {
@@ -359,6 +410,22 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         self.seat = seat
         self.maxTokens = decoding.maxTokens
         promptPrefillTime = (ContinuousClock.now - started) / .seconds(1)
+    }
+
+    private static func prefillLogits(
+        input: LMInput, model: any LanguageModel, layers: [KVCache], prefill: PrefillParameters, probe: (any ForwardProbe)?
+    ) throws -> MLXArray {
+        let prepared = try withBasaltForwardProbe(probe) {
+            try model.prepare(input, cache: layers, state: nil, prefill: prefill)
+        }
+        switch prepared {
+        case .tokens(let rest):
+            var state: LMOutput.State?
+            return DecodeHookPipeline.forwardWithProbe(
+                model: model, tokens: rest[text: .newAxis].tokens, cache: layers, state: &state, probe: probe)
+        case .logits(let output):
+            return output.logits
+        }
     }
 
     mutating func next() -> Int? {

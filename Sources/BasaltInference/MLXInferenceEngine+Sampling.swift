@@ -260,9 +260,10 @@ struct ConfidenceProbeRecorder: LogitProcessor {
     mutating func didSample(token: MLXArray) {}
 }
 
-struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource {
+struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHook {
     var chain: LogitProcessorChain
     let prompt: MLXArray
+    private var promptPrefetched = false
 
     init(base: any LogitProcessor, prompt: MLXArray) {
         self.chain = (base as? LogitProcessorChain) ?? LogitProcessorChain(single: base)
@@ -274,12 +275,29 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource {
         self.prompt = prompt
     }
 
+    var hiddenObserver: (any DecodeHiddenObserver)? { chain.hiddenObservers.first }
+    var bypassesStochasticFilters: Bool { chain.bypassesStochasticFilters }
+
     func copy() -> PromptAnchoredProcessor {
-        PromptAnchoredProcessor(chain: chain.copy(), prompt: prompt)
+        var duplicate = PromptAnchoredProcessor(chain: chain.copy(), prompt: prompt)
+        duplicate.promptPrefetched = promptPrefetched
+        return duplicate
     }
 
     mutating func prompt(_ tail: MLXArray) {
+        promptPrefetched = false
         chain.prompt(prompt)
+    }
+
+    mutating func prefetchTokens(_ tokens: Span<UInt32>) {
+        guard chain.hasDecodeHook else { return }
+        if !promptPrefetched {
+            promptPrefetched = true
+            let full = prompt.asType(.uint32).asArray(UInt32.self)
+            chain.prefetchTokens(full.span)
+            return
+        }
+        chain.prefetchTokens(tokens)
     }
 
     func process(logits: MLXArray) -> MLXArray {
