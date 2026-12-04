@@ -283,7 +283,7 @@ struct Raon1BoostPhase3ModelParityTests {
           arguments: [TinyModel.Family.raon1Nano, .raon1Mini])
     func phase3EndToEndParity(family: TinyModel.Family) throws {
         let fusedModel = try TinyModel.make(family)
-        let paramKeys = (fusedModel as! Module).parameters().flattened().map(\.0)
+        let paramKeys = (fusedModel as Module).parameters().flattened().map(\.0)
         #expect(!paramKeys.contains { $0.contains("unitScale") })
         let stockModel = try TinyModel.make(family)
         for (_, mod) in stockModel.leafModules().flattened() {
