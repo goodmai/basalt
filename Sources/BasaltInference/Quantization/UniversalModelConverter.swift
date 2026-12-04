@@ -58,8 +58,15 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
         }
         let resources = await SystemProfiler().detectResources()
         let availBytes = resources.availableRAM
-        let working = Self.needsCanonicalStaging(detected: detected, target: target) ? Self.denseCopyBytes(detected) : detected.totalBytes
-        let peakRAM = max(estBytes, Int64(Double(max(working, estBytes)) * (pvTune ? 2.1 : 1.35)))
+        let readiness = Self.assessConversionReadiness(
+            detected: detected, target: target, calibrated: pvTune, totalRAMBytes: resources.totalRAM)
+        let resident = Self.isResidentConversion(detected: detected, target: target, calibrated: pvTune)
+        let working = readiness.mode == .streamingCanonicalDecode ? readiness.denseWorkingBytes : detected.totalBytes
+        let peakRAM: Int64 = if resident {
+            max(estBytes, Int64(Double(max(working, estBytes)) * (pvTune ? 2.1 : 1.35)))
+        } else {
+            min(max(working, estBytes), Int64(8_589_934_592))
+        }
         let fitsConv = peakRAM <= Int64(Double(resources.totalRAM) * 0.88)
         let fitsInf = estBytes <= Int64(Double(resources.totalRAM) * 0.80)
         var warnings: [String] = []
@@ -69,6 +76,8 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
         if !fitsConv {
             warnings.append("Peak conversion RAM exceeds safe Unified Memory headroom on this Mac")
         }
+        if let blocker = readiness.stagingBlocker { warnings.append(blocker) }
+        if let note = readiness.advisoryNote { warnings.append(note) }
         let footprint = ModelConversionPlan.MemoryFootprint(
             sourceBytes: detected.totalBytes,
             estimatedOutputBytes: estBytes,
@@ -217,9 +226,12 @@ extension UniversalModelConverter {
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) async throws -> ModelConversionResult {
         var activeRequest = request
+        let calibrated = request.pvTune || request.macaqRefine
+        let resident = Self.isResidentConversion(
+            detected: detected, target: request.target, recipe: request.recipe, calibrated: calibrated)
         let workingSource: URL
         if let adapterPath = request.adapter, needsAdapterPreFuse(target: request.target) {
-            try checkStaging(detected)
+            try checkStaging(detected, residentConversion: true)
             let tmp = FileManager.default.temporaryDirectory.appending(path: "basalt-fused-\(UUID().uuidString)")
             stagingURL = tmp
             _ = try await fuseAdapterIntoDense(
@@ -228,7 +240,7 @@ extension UniversalModelConverter {
             activeRequest.adapter = nil
             workingSource = tmp
         } else if needsCanonicalStaging(detected: detected, target: request.target) {
-            try checkStaging(detected)
+            try checkStaging(detected, residentConversion: resident)
             onProgress(.init(phase: "decoding", completed: 1, total: 4, message: "Unrotating & decoding \(detected.format) source"))
             let tmp = FileManager.default.temporaryDirectory.appending(path: "basalt-canon-\(UUID().uuidString)")
             stagingURL = tmp
@@ -276,7 +288,15 @@ extension UniversalModelConverter {
         }
         guard request.pvTune, request.target.supportsPVTune else { return nil }
         onProgress(.init(phase: "pv_tune", completed: 3, total: 4, message: "Running PV-Tuning (\(request.pvPreset.rawValue))"))
-        let pvCfg = PVTuneConfig(preset: request.pvPreset)
+        let expertCount = max(configExpertCount(at: outputURL), configExpertCount(at: teacherURL))
+        var pvCfg = PVTuneConfig(
+            preset: request.pvPreset,
+            maxContinuousSwitchExperts: expertCount > PVTuneConfig.defaultMaxContinuousSwitchExperts
+                ? PVTuneConfig.largeMoEMaxContinuousSwitchExperts
+                : nil)
+        if expertCount > PVTuneConfig.defaultMaxContinuousSwitchExperts {
+            pvCfg.groupSizeBlocks = min(pvCfg.groupSizeBlocks, PVTuneConfig.largeMoEContinuousWindowStride)
+        }
         let pv = try await PVTuner.tuneConvertedDirectory(
             output: outputURL, teacher: teacherURL, calibrationText: request.calibrationText, config: pvCfg
         ) { step in
@@ -286,6 +306,20 @@ extension UniversalModelConverter {
             valKLBefore: Double(pv.valKLBefore),
             valKLAfter: Double(pv.valKLAfter),
             updatedCodes: pv.totalUpdatedCodes)
+    }
+
+    private static func configExpertCount(at directory: URL) -> Int {
+        guard let cfg = ModelCache.config(at: directory) else { return 0 }
+        let text = cfg["text_config"] as? [String: Any]
+        let moe = cfg["moe_config"] as? [String: Any] ?? text?["moe_config"] as? [String: Any]
+        return cfg["num_experts"] as? Int
+            ?? text?["num_experts"] as? Int
+            ?? cfg["n_routed_experts"] as? Int
+            ?? text?["n_routed_experts"] as? Int
+            ?? cfg["num_local_experts"] as? Int
+            ?? text?["num_local_experts"] as? Int
+            ?? moe?["num_experts"] as? Int
+            ?? 0
     }
 }
 
@@ -299,7 +333,7 @@ extension UniversalModelConverter {
         }
     }
 
-    fileprivate static func needsCanonicalStaging(detected: DetectedSourceCheckpoint, target: QuantizationTarget) -> Bool {
+    package static func needsCanonicalStaging(detected: DetectedSourceCheckpoint, target: QuantizationTarget) -> Bool {
         if detected.requiresCanonicalDecode { return true }
         switch target {
         case .nf4:

@@ -57,9 +57,20 @@ Other tools on the same server, for when the question is about serving and not a
 ## Rules
 
 - Prefer the read-only tools. Experiment only when a read-only result leaves two explanations open.
-- Ask for small slices and a small `topK`; responses are bounded anyway, and large ones waste context.
+- Ask for small slices and a small `topK`; responses are bounded anyway (`compactToolResult` summarizes large JSON payloads within `resultBudget`, `Introspector` compacts long message histories when exceeding `maxContextTokens`), and large ones waste context.
+- Record concise findings after `Notes:` (in `introspect`) or via `updateNotes` (in `selfedit`) so conclusions survive context resets alongside active `Hypothesis` (`BelnapState`) joins.
 - Quote tool results (layer, head, values) in the issue or PR, not impressions. A change justified by X-ray still needs the usual parity run (`basalt-model-runs`).
-- This layer persists nothing. Turning a finding into a permanent change goes through the learning-loop layer (#328 layer 3) and its quality gates.
+- This layer persists nothing. Turning a finding into a permanent change goes through the copy-on-write `selfedit` flow (`--accept-edit`) or the learning-loop layer (#328 layer 3) and its quality gates.
+
+## Diagnostic ladder (`arXiv:2611.21885v3` / CoW `WeightCopy`)
+
+When diagnosing a failing model before attempting weight surgery (`FailureDiagnosisSummary`):
+
+1. **Census (`pairedPractice`) + model topology (`describeModel`)** — separate `loopingCutRate`, `nonLoopCutRate`, and `wrongFinishedRate`:
+   - High cut rate without answer corruption (`wrongFinishedRate < 0.40`) points to gating/routing (`dt_bias` in linear/SSM layers, `per_expert_scale` / router in MoE, or a residual contrast direction) rather than general capability loss.
+   - High `wrongFinishedRate` points to contrast/logit-lens localization (`registerSVD` + `rank1`) rather than blind clipping.
+2. **Outliers & periodicity (`inspectTensor` / `trace_run`)** — high `maxAbs/p50`, crest factor (`>= 10`), or excess kurtosis (`>= 15`) points to `clip`; periodic cosine lag (`>= 0.85` at lag `>= 2`) points to a loop subspace (`registerSVD` -> `rank1_damp`).
+3. **Verify causally (`intervene` / `experiment_compare`), then hand off to `model-surgery` (`selfedit`).**
 
 ## Related skills
 

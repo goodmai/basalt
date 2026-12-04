@@ -355,6 +355,12 @@ private extension CausalSweepExecutor {
             let row = NF4Metal.dequantized(nf4.weight[slice], scales: nf4.scales[slice], groupSize: nf4.groupSize)[0].asType(.float32)
             return (row, nf4.bias.map { $0[index].asType(.float32) })
         }
+        if let rgs = readout.head as? Raon1GlobalScaledLinear {
+            let slice = index ..< (index + 1)
+            let row = UniversalSourceReader.dequantizeDirectGlobalScale(
+                rgs.weight[slice], scales: rgs.scales[slice], globalScale: rgs.globalScale, dtype: .float32)[0]
+            return (row, rgs.bias.map { $0[index].asType(.float32) })
+        }
         if let linear = readout.head {
             return (linear.weight[index].asType(.float32), linear.bias.map { $0[index].asType(.float32) })
         }

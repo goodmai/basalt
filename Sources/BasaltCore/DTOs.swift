@@ -436,6 +436,7 @@ public struct GenerationResponse: Codable, Sendable {
     public private(set) var modelModified = false
     public private(set) var confidence: ResponseConfidence?
     public private(set) var tokenTelemetry: [OutputTokenTelemetry]?
+    public private(set) var reasoningMonitor: ReasoningMonitorVerdict?
     package var cacheTelemetry: CacheTelemetry?
     package var prefillSeconds: Double?
     package var itlSamplesSeconds: [Double]?
@@ -505,11 +506,17 @@ public struct GenerationResponse: Codable, Sendable {
         return copy
     }
 
+    public func withReasoningMonitor(_ verdict: ReasoningMonitorVerdict?) -> GenerationResponse {
+        var copy = self
+        copy.reasoningMonitor = verdict
+        return copy
+    }
+
     enum CodingKeys: String, CodingKey {
         case generatedText, reasoningText, promptTokens, cachedPromptTokens, completionTokens
         case tokensPerSecond, generationTime, timeToFirstToken, memory, finishReason, toolCalls, reasoningTokens
         case draftTokens, acceptedDraftTokens, forcedTokens, modelCalls, toolCallRepairs, toolCallRejections
-        case degenerate, draftSource, modelModified, confidence, tokenTelemetry
+        case degenerate, draftSource, modelModified, confidence, tokenTelemetry, reasoningMonitor
     }
 
     public init(from decoder: Decoder) throws {
@@ -537,6 +544,7 @@ public struct GenerationResponse: Codable, Sendable {
         modelModified = try c.decodeIfPresent(Bool.self, forKey: .modelModified) ?? false
         confidence = try c.decodeIfPresent(ResponseConfidence.self, forKey: .confidence)
         tokenTelemetry = try c.decodeIfPresent([OutputTokenTelemetry].self, forKey: .tokenTelemetry)
+        reasoningMonitor = try c.decodeIfPresent(ReasoningMonitorVerdict.self, forKey: .reasoningMonitor)
     }
 
     public struct MemoryUsage: Codable, Sendable {

@@ -33,7 +33,7 @@ extension QKClipController {
     }
 
     static func isPlainDenseProjection(_ module: any UnaryLayer) -> Bool {
-        !(module is QuantizedLinear)
+        !(module is any Quantized)
             && !(module is LoRALayer)
             && !(module is ParameterEfficientLayer)
             && !(module is OFTAdapterLayer)
@@ -48,7 +48,7 @@ extension QKClipController {
         let layers = attentionLayers(of: model)
         let denseNoNorm = layers.filter { $0.components.qNorm == nil && $0.components.kNorm == nil }
         guard !denseNoNorm.isEmpty,
-              denseNoNorm.allSatisfy({ !($0.components.qProj is QuantizedLinear) && !($0.components.kProj is QuantizedLinear) }) else {
+              denseNoNorm.allSatisfy({ !($0.components.qProj is any Quantized) && !($0.components.kProj is any Quantized) }) else {
             return defaultKeys
         }
         let filtered = defaultKeys.filter { key in
@@ -61,7 +61,9 @@ extension QKClipController {
         guard usesQKClip else { return nil }
         let blocks = MLXInferenceEngine.loraBlocks(of: model)
         let defaultKeys = (model as? LoRAModel)?.loraDefaultKeys
-            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { $0.1 is Linear ? $0.0 : nil }))
+            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { pair in
+                (pair.1 as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? pair.0 : nil }
+            }))
         return adapterTargetKeys(defaultKeys: defaultKeys, model: model, usesQKClip: true)
     }
 
@@ -127,7 +129,7 @@ extension QKClipController {
         if c.qNorm != nil || c.kNorm != nil {
             return hasWeightParameter(c.qNorm) || hasWeightParameter(c.kNorm)
         }
-        return !(c.qProj is QuantizedLinear) && !(c.kProj is QuantizedLinear)
+        return !(c.qProj is any Quantized) && !(c.kProj is any Quantized)
     }
 
     private static func trainableTargetModules(for layer: QKAttentionLayer) -> [Module]? {

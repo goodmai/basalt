@@ -117,6 +117,7 @@ extension IntrospectRequest {
         let allowInterventions = try MCPArguments.optionalBoolean("allowInterventions", in: args) ?? false
         self.init(goal: goal, maxSteps: maxSteps, allowInterventions: allowInterventions)
         resultBudget = try MCPArguments.integer("resultBudget", in: args, Self.budgets) ?? resultBudget
+        maxContextTokens = try MCPArguments.integer("maxContextTokens", in: args, Self.contextBudgets) ?? maxContextTokens
     }
 }
 
@@ -133,6 +134,7 @@ extension MCPToolCatalog {
                     "maxSteps": ["type": "integer", "minimum": IntrospectRequest.steps.lowerBound, "maximum": IntrospectRequest.steps.upperBound, "description": "Model turns before the loop stops (default 8)"],
                     "allowInterventions": ["type": "boolean", "description": "Also offer intervene, experiment_compare and overlay_undo (default false)"],
                     "resultBudget": ["type": "integer", "minimum": IntrospectRequest.budgets.lowerBound, "maximum": IntrospectRequest.budgets.upperBound, "description": "Characters of each tool result fed back to the model (default 2000)"],
+                    "maxContextTokens": ["type": "integer", "minimum": IntrospectRequest.contextBudgets.lowerBound, "maximum": IntrospectRequest.contextBudgets.upperBound, "description": "Estimated token threshold before compacting conversation history (default 20480)"],
                 ],
             ]))
     }

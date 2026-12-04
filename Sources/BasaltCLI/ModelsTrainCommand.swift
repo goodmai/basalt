@@ -4,6 +4,8 @@ import BasaltCore
 import BasaltInference
 import Foundation
 
+extension GRPOLossType: ExpressibleByArgument {}
+
 struct TrainSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "train",
@@ -54,6 +56,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Maximum tokenized sequence length (16...32768)")
     var maxSeqLen: Int = 2048
 
+    @OptionGroup
+    var longLoRA: LongLoRACoDesignOptions
+
     @Option(name: .long, help: "LoRA rank (or PHM factor rank)")
     var rank: Int = 16
 
@@ -87,6 +92,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("min-entropy"), help: "Minimum policy entropy floor in nats allowed during DPO before aborting (>= 0, default 0.05)")
     var minEntropy: Float = 0.05
 
+    @OptionGroup
+    var preference: PreferenceTrainingOptions
+
     @Flag(name: .customLong("grpo"), help: "Train a LoRA adapter with DeepSeekMath GRPO on verifiable tasks (#822)")
     var grpo = false
 
@@ -102,6 +110,24 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("grpo-tasks"), help: "Number of verifiable arithmetic tasks for GRPO (2...10000, default 8)")
     var grpoTasks: Int = 8
 
+    @Flag(name: .customLong("dapo"), help: "Enable DAPO RLVR upgrades (Clip-Higher 0.28, dynamic sampling, token-level loss, beta-kl 0, overlong shaping) (#1075)")
+    var dapo = false
+
+    @Option(name: .customLong("grpo-loss-type"), help: "Policy loss formulation for GRPO: grpo or dapo")
+    var grpoLossType: GRPOLossType?
+
+    @Option(name: .customLong("grpo-clip-low"), help: "Lower PPO clip epsilon for GRPO/DAPO in (0, 1) (default 0.2)")
+    var grpoClipLow: Float = 0.2
+
+    @Option(name: .customLong("grpo-clip-high"), help: "Upper PPO clip epsilon for Clip-Higher in (0, 1) (defaults to 0.28 under DAPO)")
+    var grpoClipHigh: Float?
+
+    @Flag(name: .customLong("grpo-dynamic-sampling"), help: "Resample zero-variance reward groups during GRPO/DAPO")
+    var grpoDynamicSampling = false
+
+    @Option(name: .customLong("grpo-overlong-cache"), help: "Soft overlong reward shaping buffer tokens (0 disables)")
+    var grpoOverlongCache: Int?
+
     @Option(name: .customLong("quantized-base-bits"), help: "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy (#617)")
     var quantizedBaseBits: Int?
 
@@ -114,25 +140,36 @@ struct TrainSubcommand: AsyncParsableCommand {
     func validate() throws {
         if adaLoRATargetRank != nil { throw ValidationError("--adalora-target-rank is not wired to corpus training yet (#617): the run would keep a fixed rank") }
         try optimizerOptions.validate()
+        try longLoRA.validate()
+        if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpo) {
+            throw ValidationError("--longlora-group-size requires --dataset without --dpo-pairs or --grpo")
+        }
         try validateModes()
         try validatePostTrainingOptions()
-        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: dpoPairs != nil || grpo)
+        try validateDAPOOptions()
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpo || dapo)
     }
+
+    private var preferencePath: String? { dpoPairs ?? preference.ktoData }
 
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
+        }
+        if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
+            try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig)
+            return
         }
         if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank), let dataset {
             try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
             return
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank)
-        if grpo {
+        if grpo || dapo {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
-        } else if let dataset, let pairsPath = dpoPairs {
+        } else if let dataset, let pairsPath = preferencePath {
             try await runTwoStageSFTDPO(modelPath: modelPath, dataset: dataset, pairsPath: pairsPath, method: resolvedMethod)
-        } else if let pairsPath = dpoPairs {
+        } else if let pairsPath = preferencePath {
             try await runOfflineDPO(modelPath: modelPath, pairsPath: pairsPath, method: resolvedMethod)
         } else if let dataset {
             try await runCorpusSFT(modelPath: modelPath, dataset: dataset, method: resolvedMethod)
@@ -142,11 +179,13 @@ struct TrainSubcommand: AsyncParsableCommand {
 
 extension TrainSubcommand {
     private func validateModes() throws {
-        if dataset == nil && dpoPairs == nil && !grpo {
-            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, or --grpo")
+        let hasPreference = preferencePath != nil
+        let useGRPO = grpo || dapo
+        if dataset == nil && !hasPreference && !useGRPO {
+            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, or --dapo")
         }
-        if grpo && (dataset != nil || dpoPairs != nil) {
-            throw ValidationError("--grpo cannot be combined with --dataset or --dpo-pairs")
+        if useGRPO && (dataset != nil || hasPreference) {
+            throw ValidationError("--grpo/--dapo cannot be combined with --dataset, --dpo-pairs, or --kto-data")
         }
         if resume && dataset == nil {
             throw ValidationError("--resume requires --dataset")
@@ -162,10 +201,22 @@ extension TrainSubcommand {
         try requireValid((1 ... 10_000).contains(grpoRounds), "--grpo-rounds must be in 1...10000")
         try requireValid((2 ... 10_000).contains(grpoTasks), "--grpo-tasks must be in 2...10000")
         try requireValid(stabilityTelemetryEvery >= 0, "--stability-telemetry-every must be 0 or positive")
+        try preference.validate(dpoPairs: dpoPairs)
     }
 
     private func requireValid(_ condition: Bool, _ message: String) throws {
         guard condition else { throw ValidationError(message) }
+    }
+
+    private func validateDAPOOptions() throws {
+        try requireValid(grpoClipLow.isFinite && grpoClipLow > 0 && grpoClipLow < 1, "--grpo-clip-low must be in (0, 1)")
+        if let high = grpoClipHigh {
+            try requireValid(high.isFinite && high > 0 && high < 1, "--grpo-clip-high must be in (0, 1)")
+            try requireValid(high >= grpoClipLow, "--grpo-clip-high must be >= --grpo-clip-low")
+        }
+        if let cache = grpoOverlongCache {
+            try requireValid((0 ... 64).contains(cache), "--grpo-overlong-cache must be in 0...64")
+        }
     }
 
     func buildCorpusRequest(
@@ -185,7 +236,7 @@ extension TrainSubcommand {
         request.optimizerOptions = optimizerOptions.buildOptions()
         (request.iterations, request.batchSize, request.learningRate, request.maxSeqLen) = (iterations, batchSize, effectiveLR, maxSeqLen)
         (request.output, request.checkpointEvery, request.resume, request.applyOverlay) = (outputPath, checkpointEvery, resume, applyOverlay)
-        request.dpoPairsPath = dpoPairs
+        request.dpoPairsPath = preferencePath
         request.quantizedBaseBits = quantizedBaseBits
         request.adaLoRATargetRank = adaLoRATargetRank
         request.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
@@ -199,14 +250,20 @@ extension TrainSubcommand {
         outputPath: String?,
         initialAdapterPath: String?
     ) -> OfflineDPOConfig {
+        let algorithm = (try? preference.resolvedAlgorithm()) ?? (preference.ktoData != nil ? .kto : .dpo)
         var config = OfflineDPOConfig(
             pairsPath: pairsPath,
-            beta: dpoBeta,
+            beta: preference.resolvedBeta(defaultBeta: dpoBeta, algorithm: algorithm),
             iterations: iterations,
             learningRate: effectiveLR,
             batchSize: batchSize,
             maxSeqLen: maxSeqLen
         )
+        config.algorithm = algorithm
+        config.referenceFree = algorithm.isReferenceFree
+        config.simpoGamma = preference.simpoGamma
+        config.ktoDesirableWeight = preference.ktoDesirableWeight
+        config.ktoUndesirableWeight = preference.ktoUndesirableWeight
         config.rank = rank
         config.method = method
         config.optimizer = optimizer
@@ -223,14 +280,21 @@ extension TrainSubcommand {
     }
 
     func buildGRPOConfig(method: AdapterMethod?, effectiveLR: Float) -> GRPOConfig {
+        let resolvedLossType: GRPOLossType = grpoLossType ?? (dapo ? .dapo : .grpo)
+        let isDAPO = dapo || resolvedLossType == .dapo
+        let resolvedBetaKL = (dapo && grpoBetaKL == 0.04) ? Float(0.0) : grpoBetaKL
         var config = GRPOConfig(
             groupSize: grpoGroupSize,
-            betaKL: grpoBetaKL,
-            clipEpsilon: 0.2,
+            betaKL: resolvedBetaKL,
+            clipEpsilon: grpoClipLow,
             rounds: grpoRounds,
             learningRate: effectiveLR,
             seed: seed
         )
+        config.lossType = resolvedLossType
+        config.clipEpsilonHigh = grpoClipHigh ?? (isDAPO ? max(grpoClipLow, 0.28) : nil)
+        config.dynamicSampling = grpoDynamicSampling || dapo
+        config.overlongCacheLength = grpoOverlongCache ?? (isDAPO ? 16 : 0)
         config.optimizer = optimizer
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
         config.tasks = .arithmetic(count: grpoTasks, seed: seed)
@@ -307,7 +371,7 @@ extension TrainSubcommand {
             try await orchestrator.loadModel(path: modelPath)
             return try await engine.trainGRPO(config)
         }
-        print("grpo accuracy: \(String(format: "%.3f", report.accuracyBefore)) -> \(String(format: "%.3f", report.accuracyAfter)), updates: \(report.updatesApplied), skipped: \(report.skippedGroups), mean KL: \(String(format: "%.4f", report.meanKL)), gate: \(report.gatePassed ? "passed" : "failed")")
+        print("grpo accuracy: \(String(format: "%.3f", report.accuracyBefore)) -> \(String(format: "%.3f", report.accuracyAfter)), updates: \(report.updatesApplied), skipped: \(report.skippedGroups), resamples: \(report.dynamicResamples), mean KL: \(String(format: "%.4f", report.meanKL)), gate: \(report.gatePassed ? "passed" : "failed")")
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")
     }
@@ -326,9 +390,10 @@ extension TrainSubcommand {
     }
 
     private func printDPOSummary(_ report: OfflineDPOReport) {
-        print("dpo margin: \(String(format: "%.3f", report.meanMarginBefore)) -> \(String(format: "%.3f", report.meanMarginAfter)), accuracy: \(String(format: "%.3f", report.preferenceAccuracyBefore)) -> \(String(format: "%.3f", report.preferenceAccuracyAfter)), KL: \(String(format: "%.4f", report.klDivergence))")
+        let label = ((try? preference.resolvedAlgorithm()) ?? (preference.ktoData != nil ? .kto : .dpo)).rawValue
+        print("\(label) margin: \(String(format: "%.3f", report.meanMarginBefore)) -> \(String(format: "%.3f", report.meanMarginAfter)), accuracy: \(String(format: "%.3f", report.preferenceAccuracyBefore)) -> \(String(format: "%.3f", report.preferenceAccuracyAfter)), KL: \(String(format: "%.4f", report.klDivergence))")
         if let before = report.entropyBefore, let after = report.entropyAfter, let tax = report.sharpeningTax {
-            print("dpo entropy: \(String(format: "%.3f", before)) -> \(String(format: "%.3f", after)), sharpening tax: \(String(format: "%.3f", tax))")
+            print("\(label) entropy: \(String(format: "%.3f", before)) -> \(String(format: "%.3f", after)), sharpening tax: \(String(format: "%.3f", tax))")
         }
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")

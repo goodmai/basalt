@@ -37,14 +37,46 @@ public enum OfflineDPOTrainer {
         let deltaW = chosenLogProbs.sum() - MLXArray(refChosenLogp)
         let deltaL = rejectedLogProbs.sum() - MLXArray(refRejectedLogp)
         let margin = MLXArray(beta) * (deltaW - deltaL)
+        return (smoothSigmoidLoss(margin: margin, labelSmoothing: labelSmoothing), margin)
+    }
+
+    public static func orpoLoss(
+        chosenLogProbs: MLXArray,
+        rejectedLogProbs: MLXArray,
+        lambda: Float
+    ) -> (loss: MLXArray, margin: MLXArray) {
+        let meanW = chosenLogProbs.mean()
+        let meanL = rejectedLogProbs.mean()
+        let logOR = orpoLogOdds(meanW) - orpoLogOdds(meanL)
+        let sftLoss = -meanW
+        let loss = sftLoss + MLXArray(lambda) * ADPOTrainer.negLogSigmoid(logOR)
+        return (loss, logOR)
+    }
+
+    public static func simpoLoss(
+        chosenLogProbs: MLXArray,
+        rejectedLogProbs: MLXArray,
+        beta: Float,
+        gamma: Float,
+        labelSmoothing: Float = 0.0
+    ) -> (loss: MLXArray, margin: MLXArray) {
+        let margin = MLXArray(beta) * (chosenLogProbs.mean() - rejectedLogProbs.mean())
+        let scaled = margin - MLXArray(gamma)
+        return (smoothSigmoidLoss(margin: scaled, labelSmoothing: labelSmoothing), margin)
+    }
+
+    private static func orpoLogOdds(_ meanLogProb: MLXArray) -> MLXArray {
+        let safeLogProb = minimum(meanLogProb, MLXArray(Float(-1e-6)))
+        let oneMinusP = maximum(MLXArray(Float(1)) - exp(safeLogProb), MLXArray(Float(1e-6)))
+        return meanLogProb - log(oneMinusP)
+    }
+
+    private static func smoothSigmoidLoss(margin: MLXArray, labelSmoothing: Float) -> MLXArray {
         let primary = ADPOTrainer.negLogSigmoid(margin)
-        if labelSmoothing > 0 {
-            let smooth = ADPOTrainer.negLogSigmoid(-margin)
-            let eps = MLXArray(labelSmoothing)
-            let loss = (MLXArray(Float(1)) - eps) * primary + eps * smooth
-            return (loss, margin)
-        }
-        return (primary, margin)
+        guard labelSmoothing > 0 else { return primary }
+        let smooth = ADPOTrainer.negLogSigmoid(-margin)
+        let eps = MLXArray(labelSmoothing)
+        return (MLXArray(Float(1)) - eps) * primary + eps * smooth
     }
 
     static func train(
@@ -54,25 +86,33 @@ public enum OfflineDPOTrainer {
         family: String?,
         context: ModelContext
     ) throws -> OfflineDPOReport {
-        try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "dpo")
+        let prefix = config.algorithm.rawValue
+        try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
         let tokenized = try tokenize(pairs, maxSeqLen: config.maxSeqLen, context: context)
         guard !tokenized.isEmpty else {
-            throw BasaltError.invalidRequestStructure(details: "dpo: no valid tokenized preference pairs within maxSeqLen \(config.maxSeqLen)")
+            throw BasaltError.invalidRequestStructure(details: "\(prefix): no valid tokenized preference pairs within maxSeqLen \(config.maxSeqLen)")
         }
         let usesQKClip = config.effectiveOptimizerOptions.kind == .muonclip
-        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "dpo") }
+        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: prefix) }
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
             _ = PHMAdapterApplicator.revert(in: context.model)
         }
         let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
-        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "dpo") }
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: prefix) }
         let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)))
         let entropyBefore = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
         let before = evaluate(model: context.model, cached: cached, config: config)
-        let (losses, stabilitySummary) = try runSteps(
-            model: context.model, cached: cached, evalSubset: evalSubset, entropyBefore: entropyBefore, config: config)
+        let (losses, stabilitySummary) = try optimizeLoop(
+            items: cached,
+            evalSubset: evalSubset,
+            entropyBefore: entropyBefore,
+            config: config,
+            model: context.model
+        ) { batch in
+            batchObjective(model: context.model, batch: batch, config: config)
+        }
         let entropyAfter = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
         let after = evaluate(model: context.model, cached: cached, config: config)
         var gatePassed: Bool?
@@ -123,7 +163,7 @@ extension OfflineDPOTrainer {
         return tokenized
     }
 
-    private static func isValidTokens(_ ids: [Int], vocab: Int) -> Bool {
+    static func isValidTokens(_ ids: [Int], vocab: Int) -> Bool {
         !ids.isEmpty && ids.allSatisfy { $0 >= 0 && $0 < vocab }
     }
 
@@ -132,13 +172,14 @@ extension OfflineDPOTrainer {
         config: OfflineDPOConfig,
         model: any LanguageModel
     ) throws -> (ConfiguredAdapter, [CachedDPOPair]) {
+        let skipRef = config.effectiveReferenceFree
         if let initPath = config.initialAdapterPath {
             let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
             let configuration = try attachInitialAdapter(at: initURL, to: model)
-            let cached = try cacheReference(tokenized, referenceFree: config.referenceFree, model: model)
+            let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model)
             return (configuration, cached)
         }
-        let cached = try cacheReference(tokenized, referenceFree: config.referenceFree, model: model)
+        let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model)
         let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
         let keys = QKClipController.targetKeysIfNeeded(for: model, usesQKClip: config.effectiveOptimizerOptions.kind == .muonclip)
         let configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
@@ -206,22 +247,10 @@ extension OfflineDPOTrainer {
             let cw = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.chosenIds).sum()
             let cl = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.rejectedIds).sum()
             eval(cw, cl)
-            let piW = cw.item(Float.self)
-            let piL = cl.item(Float.self)
-            let stats = DPOMath.loss(
-                policyChosenLogp: piW,
-                policyRejectedLogp: piL,
-                refChosenLogp: item.refChosenLogp,
-                refRejectedLogp: item.refRejectedLogp,
-                beta: config.beta,
-                labelSmoothing: config.labelSmoothing
-            )
-            marginSum += stats.margin
-            if stats.margin > 0 { correct += 1 }
-            if !config.referenceFree {
-                let n = Float(max(1, item.pair.chosenIds.count))
-                klSum += DPOMath.schulmanKL(logPolicy: piW / n, logReference: item.refChosenLogp / n)
-            }
+            let metrics = evaluatePair(item, piW: cw.item(Float.self), piL: cl.item(Float.self), config: config)
+            marginSum += metrics.margin
+            if metrics.margin > 0 { correct += 1 }
+            klSum += metrics.kl
         }
         let denom = Float(cached.count)
         return DPOEvalMetrics(
@@ -231,51 +260,33 @@ extension OfflineDPOTrainer {
         )
     }
 
-    static func runSteps(
-        model: any LanguageModel,
-        cached: [CachedDPOPair],
-        evalSubset: [TokenizedPreferencePair],
-        entropyBefore: Float,
+    private static func evaluatePair(
+        _ item: CachedDPOPair,
+        piW: Float,
+        piL: Float,
         config: OfflineDPOConfig
-    ) throws -> (losses: [Float], stabilitySummary: TrainingStabilitySummary?) {
-        let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
-        if optimizer.usesQKClip {
-            try QKClipController.validateTrainableSupport(for: model, prefix: "dpo")
+    ) -> (margin: Float, kl: Float) {
+        let nW = Float(max(1, item.pair.chosenIds.count))
+        let nL = Float(max(1, item.pair.rejectedIds.count))
+        switch config.algorithm {
+        case .orpo:
+            let stats = ORPOMath.loss(policyChosenMeanLogp: piW / nW, policyRejectedMeanLogp: piL / nL, lambda: config.beta)
+            return (stats.logOddsRatio, 0)
+        case .simpo:
+            let stats = SimPOMath.loss(
+                policyChosenMeanLogp: piW / nW, policyRejectedMeanLogp: piL / nL,
+                beta: config.beta, gamma: config.simpoGamma, labelSmoothing: config.labelSmoothing
+            )
+            return (stats.margin, 0)
+        case .dpo, .kto:
+            let stats = DPOMath.loss(
+                policyChosenLogp: piW, policyRejectedLogp: piL,
+                refChosenLogp: item.refChosenLogp, refRejectedLogp: item.refRejectedLogp,
+                beta: config.beta, labelSmoothing: config.labelSmoothing
+            )
+            let kl = config.effectiveReferenceFree ? 0 : DPOMath.schulmanKL(logPolicy: piW / nW, logReference: item.refChosenLogp / nW)
+            return (stats.margin, kl)
         }
-        let stepFn = valueAndGrad(model: model as Module) { _, batch in
-            batchObjective(model: model, batch: batch, config: config)
-        }
-        let monitor = TrainingStabilityMonitor(sampleEvery: config.stabilityTelemetryEvery ?? 0)
-        var stability = TrainingStabilityAccumulator()
-        var rng = SplitMix64(seed: config.seed)
-        var order: [Int] = []
-        var cursor = 0
-        var losses: [Float] = []
-        losses.reserveCapacity(config.iterations)
-        for step in 0 ..< config.iterations {
-            try Task.checkCancellation()
-            let batch = nextBatch(from: cached, batchSize: config.batchSize, order: &order, cursor: &cursor, rng: &rng)
-            let before = monitor.snapshotWeights(model.trainableParameters(), step: step)
-            let (values, gradients) = stepFn(model as Module, batch)
-            let (clipped, _) = clipGradNorm(gradients: gradients, maxNorm: config.maxGradNorm)
-            optimizer.update(model: model as Module, gradients: clipped)
-            eval(model as Module, optimizer, values)
-            let loss = values[0].item(Float.self)
-            guard loss.isFinite else {
-                throw BasaltError.inferenceError("dpo: loss became non-finite at step \(step)")
-            }
-            if optimizer.usesQKClip {
-                let seqs = batch.compactMap { item -> MLXArray? in
-                    let ids = item.pair.promptIds + item.pair.chosenIds
-                    return ids.count > 1 ? MLXArray(ids.dropLast().map(Int32.init)).reshaped([1, ids.count - 1]) : nil
-                }
-                QKClipController.measureAndClipSequences(model: model, sequences: seqs, options: optimizer.options)
-            }
-            monitor.recordStep(step: step, before: before, after: model.trainableParameters(), gradients: gradients, into: &stability)
-            losses.append(loss)
-            try checkEntropyGuard(model: model, evalSubset: evalSubset, entropyBefore: entropyBefore, step: step, config: config)
-        }
-        return (losses, monitor.isEnabled ? stability.finalize() : nil)
     }
 
     static func batchObjective(
@@ -288,36 +299,103 @@ extension OfflineDPOTrainer {
         for item in batch {
             let cw = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.chosenIds)
             let cl = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.rejectedIds)
-            let (loss, _) = pairLoss(
-                chosenLogProbs: cw,
-                rejectedLogProbs: cl,
-                refChosenLogp: item.refChosenLogp,
-                refRejectedLogp: item.refRejectedLogp,
-                beta: config.beta,
-                labelSmoothing: config.labelSmoothing
-            )
+            let (loss, _) = pairLossForAlgorithm(chosenLogProbs: cw, rejectedLogProbs: cl, item: item, config: config)
             pairLosses.append(loss)
         }
         return [stacked(pairLosses).mean()]
     }
 
-    static func nextBatch(
-        from cached: [CachedDPOPair],
+    private static func pairLossForAlgorithm(
+        chosenLogProbs: MLXArray,
+        rejectedLogProbs: MLXArray,
+        item: CachedDPOPair,
+        config: OfflineDPOConfig
+    ) -> (loss: MLXArray, margin: MLXArray) {
+        switch config.algorithm {
+        case .orpo:
+            return orpoLoss(chosenLogProbs: chosenLogProbs, rejectedLogProbs: rejectedLogProbs, lambda: config.beta)
+        case .simpo:
+            return simpoLoss(
+                chosenLogProbs: chosenLogProbs, rejectedLogProbs: rejectedLogProbs,
+                beta: config.beta, gamma: config.simpoGamma, labelSmoothing: config.labelSmoothing
+            )
+        case .dpo, .kto:
+            return pairLoss(
+                chosenLogProbs: chosenLogProbs, rejectedLogProbs: rejectedLogProbs,
+                refChosenLogp: item.refChosenLogp, refRejectedLogp: item.refRejectedLogp,
+                beta: config.beta, labelSmoothing: config.labelSmoothing
+            )
+        }
+    }
+}
+
+extension OfflineDPOTrainer {
+    static func optimizeLoop<Item: PreferenceSequenceSample>(
+        items: [Item],
+        evalSubset: [TokenizedPreferencePair],
+        entropyBefore: Float,
+        config: OfflineDPOConfig,
+        model: any LanguageModel,
+        batchObjective: @escaping ([Item]) -> [MLXArray]
+    ) throws -> (losses: [Float], stabilitySummary: TrainingStabilitySummary?) {
+        let prefix = config.algorithm.rawValue
+        let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
+        if optimizer.usesQKClip {
+            try QKClipController.validateTrainableSupport(for: model, prefix: prefix)
+        }
+        let stepFn = valueAndGrad(model: model as Module) { _, batch in
+            batchObjective(batch)
+        }
+        let monitor = TrainingStabilityMonitor(sampleEvery: config.stabilityTelemetryEvery ?? 0)
+        var stability = TrainingStabilityAccumulator()
+        var rng = SplitMix64(seed: config.seed)
+        var order: [Int] = []
+        var cursor = 0
+        var losses: [Float] = []
+        losses.reserveCapacity(config.iterations)
+        for step in 0 ..< config.iterations {
+            try Task.checkCancellation()
+            let batch = nextBatch(from: items, batchSize: config.batchSize, order: &order, cursor: &cursor, rng: &rng)
+            let before = monitor.snapshotWeights(model.trainableParameters(), step: step)
+            let (values, gradients) = stepFn(model as Module, batch)
+            let (clipped, _) = clipGradNorm(gradients: gradients, maxNorm: config.maxGradNorm)
+            optimizer.update(model: model as Module, gradients: clipped)
+            eval(model as Module, optimizer, values)
+            let loss = values[0].item(Float.self)
+            guard loss.isFinite else {
+                throw BasaltError.inferenceError("\(prefix): loss became non-finite at step \(step)")
+            }
+            if optimizer.usesQKClip {
+                let seqs = batch.compactMap { item -> MLXArray? in
+                    let ids = item.promptIds + item.primaryResponseIds
+                    return ids.count > 1 ? MLXArray(ids.dropLast().map(Int32.init)).reshaped([1, ids.count - 1]) : nil
+                }
+                QKClipController.measureAndClipSequences(model: model, sequences: seqs, options: optimizer.options)
+            }
+            monitor.recordStep(step: step, before: before, after: model.trainableParameters(), gradients: gradients, into: &stability)
+            losses.append(loss)
+            try checkEntropyGuard(model: model, evalSubset: evalSubset, entropyBefore: entropyBefore, step: step, config: config)
+        }
+        return (losses, monitor.isEnabled ? stability.finalize() : nil)
+    }
+
+    static func nextBatch<Item>(
+        from items: [Item],
         batchSize: Int,
         order: inout [Int],
         cursor: inout Int,
         rng: inout SplitMix64
-    ) -> [CachedDPOPair] {
-        let count = min(batchSize, cached.count)
-        var batch: [CachedDPOPair] = []
+    ) -> [Item] {
+        let count = min(batchSize, items.count)
+        var batch: [Item] = []
         batch.reserveCapacity(count)
         for _ in 0 ..< count {
             if cursor >= order.count {
-                order = Array(cached.indices)
+                order = Array(items.indices)
                 order.shuffle(using: &rng)
                 cursor = 0
             }
-            batch.append(cached[order[cursor]])
+            batch.append(items[order[cursor]])
             cursor += 1
         }
         return batch

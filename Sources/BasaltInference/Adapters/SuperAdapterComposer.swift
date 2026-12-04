@@ -18,30 +18,38 @@ public struct SuperAdapterSpec: Sendable, Equatable {
     }
 
     public let sources: [Source]
+    public let strategy: AdapterMergeStrategy
 
-    public init(sources: [Source]) {
+    public init(sources: [Source], strategy: AdapterMergeStrategy = .blockStack) {
         self.sources = sources
+        self.strategy = strategy
     }
 }
 
 public enum SuperAdapterComposer: Sendable {
-    fileprivate struct LoadedSource {
+    struct LoadedSource {
         let rank: Int
         let effectiveScale: Float
         let pairs: [String: (a: MLXArray, b: MLXArray)]
     }
 
     public static func compose(_ spec: SuperAdapterSpec, for model: Module) throws(BasaltError) -> LoRAContainer {
-        try compose(sources: spec.sources, for: model)
+        try spec.strategy.validate(prefix: "super-adapter")
+        return try compose(sources: spec.sources, strategy: spec.strategy, for: model)
     }
 
-    public static func compose(sources: [SuperAdapterSpec.Source], for model: Module) throws(BasaltError) -> LoRAContainer {
+    public static func compose(
+        sources: [SuperAdapterSpec.Source],
+        strategy: AdapterMergeStrategy = .blockStack,
+        for model: Module
+    ) throws(BasaltError) -> LoRAContainer {
+        try strategy.validate(prefix: "super-adapter")
         try validateSources(sources)
         guard let loraModel = model as? LoRAModel else {
             throw .invalidRequestStructure(details: "super-adapter: the \(type(of: model)) architecture takes no LoRA adapter")
         }
         let linears = Dictionary(
-            model.namedModules().compactMap { path, module in (module as? Linear).map { (path, $0) } },
+            model.namedModules().compactMap { path, module in (module as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? (path, $0) : nil } },
             uniquingKeysWith: { first, _ in first }
         )
         var loaded: [LoadedSource] = []
@@ -49,7 +57,6 @@ public enum SuperAdapterComposer: Sendable {
         for source in sources {
             loaded.append(try loadSource(source, linears: linears, for: model))
         }
-        let totalRank = try combinedRank(of: loaded)
         var moduleSet = Set<String>()
         for item in loaded {
             moduleSet.formUnion(item.pairs.keys)
@@ -58,6 +65,16 @@ public enum SuperAdapterComposer: Sendable {
         guard !allModules.isEmpty else {
             throw .invalidRequestStructure(details: "super-adapter: sources contain no LoRA weights")
         }
+        if strategy != .blockStack {
+            return try AdapterMergeComposer.composeMerged(
+                strategy: strategy,
+                loaded: loaded,
+                modules: allModules,
+                linears: linears,
+                numLayers: loraModel.loraLayers.count
+            )
+        }
+        let totalRank = try combinedRank(of: loaded)
         let (parameters, relativeKeys) = try composeParameters(loaded: loaded, modules: allModules, linears: linears)
         let configuration = LoRAConfiguration(
             numLayers: loraModel.loraLayers.count,
@@ -94,7 +111,7 @@ public enum SuperAdapterComposer: Sendable {
 }
 
 extension SuperAdapterComposer {
-    private static func validateSources(_ sources: [SuperAdapterSpec.Source]) throws(BasaltError) {
+    static func validateSources(_ sources: [SuperAdapterSpec.Source]) throws(BasaltError) {
         guard !sources.isEmpty else {
             throw .invalidRequestStructure(details: "super-adapter: at least one source adapter is required")
         }
@@ -113,7 +130,7 @@ extension SuperAdapterComposer {
         }
     }
 
-    private static func combinedRank(of loaded: [LoadedSource]) throws(BasaltError) -> Int {
+    static func combinedRank(of loaded: [LoadedSource]) throws(BasaltError) -> Int {
         var total = 0
         for item in loaded {
             let (next, overflow) = total.addingReportingOverflow(item.rank)
@@ -125,7 +142,7 @@ extension SuperAdapterComposer {
         return total
     }
 
-    private static func loadSource(
+    static func loadSource(
         _ source: SuperAdapterSpec.Source,
         linears: [String: Linear],
         for model: Module
