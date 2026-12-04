@@ -62,11 +62,11 @@ package final class Raon1MiniDecoderLayer: Module {
         effortAlpha: MLXArray?,
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
-        let attnStage = selfAttnMHC.pre(streams)
-        let attnOut = applyAttention(inputLayerNorm(attnStage.normInput), mask: mask, cache: cache)
+        let attnStage = selfAttnMHC.preNorm(streams, norm: inputLayerNorm)
+        let attnOut = applyAttention(attnStage.normInput, mask: mask, cache: cache)
         let afterAttn = selfAttnMHC.combine(streams, update: attnOut, hRes: attnStage.hRes, hPost: attnStage.hPost)
-        let mlpStage = mlpMHC.pre(afterAttn)
-        let mlpOut = applyMLP(postAttentionLayerNorm(mlpStage.normInput), effortAlpha: effortAlpha, probe: probe)
+        let mlpStage = mlpMHC.preNorm(afterAttn, norm: postAttentionLayerNorm)
+        let mlpOut = applyMLP(mlpStage.normInput, effortAlpha: effortAlpha, probe: probe)
         return mlpMHC.combine(afterAttn, update: mlpOut, hRes: mlpStage.hRes, hPost: mlpStage.hPost)
     }
 

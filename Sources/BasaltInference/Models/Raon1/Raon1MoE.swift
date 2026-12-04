@@ -29,6 +29,47 @@ private let compiledWeightedMoESum: @Sendable (MLXArray, MLXArray) -> MLXArray =
         .asType(routed.dtype)
 }
 
+private let compiledWeightedMoESumWithShared: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { routed, weights, shared in
+    let routedSum = (routed.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2)
+    return (routedSum + shared.asType(.float32)).asType(routed.dtype)
+}
+
+private let compiledSiTUWithUpScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (gate, up, gb, ub, gScale, uScale, oScale) = (
+        args[0], args[1], args[2], args[3], args[4], args[5], args[6]
+    )
+    let g = gate.asType(.float32) * gScale
+    let u = up.asType(.float32) * uScale
+    let activatedGate = gb * tanh(g / gb) * sigmoid(g)
+    let boundedUp = ub * tanh(u / ub)
+    return [(activatedGate * boundedUp * oScale).asType(up.dtype)]
+}
+
+private let compiledSiTUNoUpScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (gate, up, gb, gScale, uScale, oScale) = (
+        args[0], args[1], args[2], args[3], args[4], args[5]
+    )
+    let g = gate.asType(.float32) * gScale
+    let u = up.asType(.float32) * uScale
+    let activatedGate = gb * tanh(g / gb) * sigmoid(g)
+    return [(activatedGate * u * oScale).asType(up.dtype)]
+}
+
+private let compiledSwiGLUScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (gate, up, gScale, uScale, oScale) = (args[0], args[1], args[2], args[3], args[4])
+    let g = gate.asType(.float32) * gScale
+    let u = up.asType(.float32) * uScale
+    return [(silu(g) * u * oScale).asType(up.dtype)]
+}
+
 package struct Raon1SiTU: Sendable, Equatable {
     package let gateBeta: Float
     package let upBeta: Float?
@@ -58,12 +99,17 @@ package struct Raon1SiTU: Sendable, Equatable {
 }
 
 package final class Raon1DenseMLP: Module, UnaryLayer {
+    private let unitScale = Raon1ScalarOne()
+
     let useSiTU: Bool
     let situ: Raon1SiTU
+    package var useFusedProjections: Bool = true
 
     @ModuleInfo(key: "gate_proj") var gateProj: Linear
     @ModuleInfo(key: "up_proj") var upProj: Linear
     @ModuleInfo(key: "down_proj") var downProj: Linear
+    private var cachedGateUp: Raon1FusedLinear?
+    private var gateUpChecked = false
 
     package init(
         hiddenSize: Int,
@@ -78,11 +124,70 @@ package final class Raon1DenseMLP: Module, UnaryLayer {
         self._downProj.wrappedValue = Linear(intermediateSize, hiddenSize, bias: false)
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        cachedGateUp = nil
+        gateUpChecked = false
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        cachedGateUp = nil
+        gateUpChecked = false
+        try super.updateModule(key: key, value)
+    }
+
+    private func resolvedGateUp() -> Raon1FusedLinear? {
+        guard useFusedProjections, !training else { return nil }
+        if gateUpChecked { return cachedGateUp }
+        cachedGateUp = Raon1FusedLinear.build([gateProj, upProj])
+        gateUpChecked = true
+        return cachedGateUp
+    }
+
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
+        if Device.defaultDevice() == .gpu && x.dtype != .float64 && !training,
+           let fused = resolvedGateUp() {
+            let gateUp = fused.callUnscaled(x)
+            let parts = MLX.split(gateUp, parts: 2, axis: -1)
+            let (gate, up) = (parts[0], parts[1])
+            let foldDown = Raon1GlobalScaledLinear.canFoldOutputScale(downProj, dtype: x.dtype)
+            let outScale = foldDown ? (Raon1GlobalScaledLinear.globalScaleArray(for: downProj) ?? unitScale.array) : unitScale.array
+            let activated = applyScaledActivation(
+                gate: gate,
+                up: up,
+                gateScale: fused.scale(at: 0),
+                upScale: fused.scale(at: 1),
+                outScale: outScale
+            )
+            return foldDown ? (downProj as! Raon1GlobalScaledLinear).callUnscaled(activated) : downProj(activated)
+        }
         let gate = gateProj(x)
         let up = upProj(x)
         let activated = useSiTU ? situ(up: up, gate: gate) : (silu(gate) * up)
         return downProj(activated)
+    }
+
+    private func applyScaledActivation(
+        gate: MLXArray,
+        up: MLXArray,
+        gateScale: MLXArray,
+        upScale: MLXArray,
+        outScale: MLXArray
+    ) -> MLXArray {
+        guard useSiTU else {
+            return compiledSwiGLUScaled([gate, up, gateScale, upScale, outScale])[0]
+        }
+        let gb = MLXArray(situ.gateBeta, dtype: .float32)
+        if let upBeta = situ.upBeta {
+            return compiledSiTUWithUpScaled([gate, up, gb, MLXArray(upBeta, dtype: .float32), gateScale, upScale, outScale])[0]
+        }
+        return compiledSiTUNoUpScaled([gate, up, gb, gateScale, upScale, outScale])[0]
     }
 }
 
@@ -445,11 +550,17 @@ package final class Raon1MoEBlock: Module, UnaryLayer {
     ) -> MLXArray {
         let (indices, weights) = gate(x, layerIdx: layerIdx, probe: probe)
         let routed = experts(x, indices)
-        var out = (Device.defaultDevice() == .gpu && routed.dtype != .float64)
-            ? compiledWeightedMoESum(routed, weights)
-            : (routed.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
+        let useGPUCompiled = Device.defaultDevice() == .gpu && routed.dtype != .float64
+        var out: MLXArray
         if let sharedExperts {
-            out = out + sharedExperts(x)
+            let sharedOut = sharedExperts(x)
+            out = useGPUCompiled
+                ? compiledWeightedMoESumWithShared(routed, weights, sharedOut)
+                : ((routed.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2) + sharedOut.asType(.float32)).asType(x.dtype)
+        } else {
+            out = useGPUCompiled
+                ? compiledWeightedMoESum(routed, weights)
+                : (routed.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
         }
         guard let alpha, let steering else {
             return out

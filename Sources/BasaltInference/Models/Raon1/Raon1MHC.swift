@@ -81,6 +81,8 @@ package final class Raon1HelmertMHC: Module {
     private var cachedPhiT: MLXArray?
     private var cachedPhiDType: DType?
     private var cachedRouteParams: MLXArray?
+    private var cachedRouteParamsNorm: MLXArray?
+    private var cachedRouteParamsNormEps: Float?
     package var useFusedMHCKernel: Bool = true
 
     package init(_ config: Raon1Configuration) {
@@ -108,17 +110,21 @@ package final class Raon1HelmertMHC: Module {
         path: [String] = [],
         modulePath: [String] = []
     ) throws -> Self {
-        cachedPhiT = nil
-        cachedPhiDType = nil
-        cachedRouteParams = nil
+        invalidateCache()
         return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
     }
 
     public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCache()
+        try super.updateModule(key: key, value)
+    }
+
+    private func invalidateCache() {
         cachedPhiT = nil
         cachedPhiDType = nil
         cachedRouteParams = nil
-        try super.updateModule(key: key, value)
+        cachedRouteParamsNorm = nil
+        cachedRouteParamsNormEps = nil
     }
 
     private func resolvedPhiT(dtype: DType) -> MLXArray {
@@ -261,5 +267,56 @@ package final class Raon1HelmertMHC: Module {
         }
         let delta = (edited.asType(.float32) - collapsed.asType(.float32)).expandedDimensions(axis: 2)
         return (streams.asType(.float32) + delta).asType(streams.dtype)
+    }
+}
+
+extension Raon1HelmertMHC {
+    private func resolvedRouteParamsWithNorm(eps normEps: Float) -> MLXArray {
+        if !training, cachedRouteParamsNormEps == normEps, let cachedRouteParamsNorm {
+            return cachedRouteParamsNorm
+        }
+        let built = concatenated([resolvedRouteParams(), MLXArray([normEps])], axis: 0)
+        if !training {
+            cachedRouteParamsNorm = built
+            cachedRouteParamsNormEps = normEps
+        }
+        return built
+    }
+
+    package func preNorm(_ streams: MLXArray, norm: RMSNorm) -> (normInput: MLXArray, hRes: MLXArray, hPost: MLXArray) {
+        let leading = Array(streams.shape.dropLast(2))
+        guard streams.size > 0 else {
+            return (
+                MLXArray.zeros(leading + [hiddenSize], dtype: streams.dtype),
+                MLXArray.zeros(leading + [numStreams, numStreams], dtype: .float32),
+                MLXArray.zeros(leading + [numStreams], dtype: .float32)
+            )
+        }
+        let canUseKernel = useFusedMHCKernel
+            && numStreams == 4
+            && hiddenSize <= 4096
+            && !training
+            && Device.defaultDevice() == .gpu
+            && (streams.dtype == .float32 || streams.dtype == .float16 || streams.dtype == .bfloat16)
+            && (norm.weight.dtype == .float32 || norm.weight.dtype == .float16 || norm.weight.dtype == .bfloat16)
+        if canUseKernel {
+            let rows = streams.reshaped(-1, numStreams, hiddenSize)
+            let flat = streams.reshaped(-1, numStreams * hiddenSize)
+            let phiT = resolvedPhiT(dtype: flat.dtype)
+            let zRaw = matmul(flat, phiT)
+            let (normInput, hRes, hPost) = Raon1MHCKernel.routePreNorm(
+                rows: rows,
+                zRaw: zRaw,
+                params: resolvedRouteParamsWithNorm(eps: norm.eps),
+                normWeight: norm.weight
+            )
+            return (
+                normInput.reshaped(leading + [hiddenSize]),
+                hRes.reshaped(leading + [numStreams, numStreams]),
+                hPost.reshaped(leading + [numStreams])
+            )
+        }
+        let stage = pre(streams)
+        return (norm(stage.normInput), stage.hRes, stage.hPost)
     }
 }

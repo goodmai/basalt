@@ -48,11 +48,11 @@ package final class Raon1NanoDecoderLayer: Module {
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?
     ) -> MLXArray {
-        let attnStage = selfAttnMHC.pre(streams)
-        let attnOut = applyAttention(inputLayerNorm(attnStage.normInput), mask: mask, cache: cache)
+        let attnStage = selfAttnMHC.preNorm(streams, norm: inputLayerNorm)
+        let attnOut = applyAttention(attnStage.normInput, mask: mask, cache: cache)
         let afterAttn = selfAttnMHC.combine(streams, update: attnOut, hRes: attnStage.hRes, hPost: attnStage.hPost)
-        let mlpStage = mlpMHC.pre(afterAttn)
-        let mlpOut = mlp(postAttentionLayerNorm(mlpStage.normInput))
+        let mlpStage = mlpMHC.preNorm(afterAttn, norm: postAttentionLayerNorm)
+        let mlpOut = mlp(mlpStage.normInput)
         let afterMLP = mlpMHC.combine(afterAttn, update: mlpOut, hRes: mlpStage.hRes, hPost: mlpStage.hPost)
         guard let perLayerInputGate, let perLayerToken else {
             return afterMLP

@@ -11,6 +11,13 @@ package enum Raon1MHCKernel {
         source: Raon1MHCMetal.routePreSource
     )
 
+    private static let routePreNormKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
+        name: "raon1_mhc_route_pre_norm",
+        inputNames: ["rows", "z_raw", "params", "norm_w"],
+        outputNames: ["norm_out", "h_res", "h_post"],
+        source: Raon1MHCMetal.routePreNormSource
+    )
+
     private static let combineKernel: MLXFast.MLXFastKernel = MLXFast.metalKernel(
         name: "raon1_mhc_combine",
         inputNames: ["rows", "update", "h_res", "h_post"],
@@ -29,6 +36,37 @@ package enum Raon1MHCKernel {
         let h = rows.dim(2)
         let out = routePreKernel(
             [contiguous(rows), contiguous(zRaw.asType(dtype)), contiguous(params.asType(.float32))],
+            template: [
+                ("InT", dtype),
+                ("H", h),
+            ],
+            grid: (256, nRows, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[nRows, h], [nRows, 4, 4], [nRows, 4]],
+            outputDTypes: [dtype, .float32, .float32]
+        )
+        return (out[0], out[1], out[2])
+    }
+
+    package static func routePreNorm(
+        rows: MLXArray,
+        zRaw: MLXArray,
+        params: MLXArray,
+        normWeight: MLXArray
+    ) -> (normInput: MLXArray, hRes: MLXArray, hPost: MLXArray) {
+        let dtype = rows.dtype
+        precondition(supportedDTypes.contains(dtype), "Unsupported dtype \(dtype) for Raon1MHCKernel")
+        precondition(supportedDTypes.contains(normWeight.dtype), "Unsupported norm dtype \(normWeight.dtype)")
+        let nRows = rows.dim(0)
+        let h = rows.dim(2)
+        precondition(h <= 4096, "Raon1MHCKernel.routePreNorm supports hiddenSize <= 4096")
+        let out = routePreNormKernel(
+            [
+                contiguous(rows),
+                contiguous(zRaw.asType(dtype)),
+                contiguous(params.asType(.float32)),
+                contiguous(normWeight),
+            ],
             template: [
                 ("InT", dtype),
                 ("H", h),
@@ -71,7 +109,7 @@ package enum Raon1MHCKernel {
 }
 
 private enum Raon1MHCMetal {
-    static let routePreSource = """
+    private static let routeSetupHeader = """
         const uint tid = uint(thread_position_in_threadgroup.x);
         const uint n = uint(thread_position_in_grid.y);
         const uint total = uint(4 * H);
@@ -172,12 +210,46 @@ private enum Raon1MHCMetal {
         const float w2 = sh_pre[2];
         const float w3 = sh_pre[3];
         device InT* out_ptr = norm_out + size_t(n) * size_t(H);
+        """
+
+    static let routePreSource = routeSetupHeader + """
         for (uint d = tid; d < uint(H); d += 256) {
           float acc = w0 * static_cast<float>(row_ptr[d])
                     + w1 * static_cast<float>(row_ptr[size_t(H) + d])
                     + w2 * static_cast<float>(row_ptr[size_t(2 * H) + d])
                     + w3 * static_cast<float>(row_ptr[size_t(3 * H) + d]);
           out_ptr[d] = static_cast<InT>(acc);
+        }
+        """
+
+    static let routePreNormSource = routeSetupHeader + """
+        float local_acc[16];
+        float norm_sq = 0.0f;
+        uint k = 0;
+        for (uint d = tid; d < uint(H); d += 256, ++k) {
+          float acc = w0 * static_cast<float>(row_ptr[d])
+                    + w1 * static_cast<float>(row_ptr[size_t(H) + d])
+                    + w2 * static_cast<float>(row_ptr[size_t(2 * H) + d])
+                    + w3 * static_cast<float>(row_ptr[size_t(3 * H) + d]);
+          local_acc[k] = acc;
+          norm_sq = fma(acc, acc, norm_sq);
+        }
+        norm_sq = simd_sum(norm_sq);
+        if (lane == 0) {
+          sg_sums[sg_id] = norm_sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float total_norm_sq = 0.0f;
+        for (uint i = 0; i < 8; ++i) {
+          total_norm_sq += sg_sums[i];
+        }
+        const float inv_norm = rsqrt(total_norm_sq / float(H) + params[23]);
+
+        k = 0;
+        for (uint d = tid; d < uint(H); d += 256, ++k) {
+          float y = local_acc[k] * inv_norm * static_cast<float>(norm_w[d]);
+          out_ptr[d] = static_cast<InT>(y);
         }
         """
 
