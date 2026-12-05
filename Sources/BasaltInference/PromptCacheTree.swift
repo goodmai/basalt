@@ -26,16 +26,6 @@ final class PromptCache {
     }
 }
 
-enum PromptCacheBudget {
-    static func automatic(workingSet: ByteCount, weights: ByteCount) -> ByteCount {
-        max(0, workingSet - weights) / 2
-    }
-
-    static func gpuWorkingSet() -> ByteCount {
-        ByteCount(GPU.maxRecommendedWorkingSetBytes() ?? Int(ProcessInfo.processInfo.physicalMemory) / 4 * 3)
-    }
-}
-
 final class PromptCacheNode {
     var tokens: [Int]
     var layers: [[MLXArray]]
@@ -83,22 +73,29 @@ struct PromptCacheTree {
 
     private(set) var byteBudget: ByteCount
     let leafLimit: Int
-    let anchorLimit: Int
+    private(set) var anchorLimit: Int
+    private(set) var snapshotByteBudget: ByteCount?
     private(set) var roots: [String: PromptCacheNode] = [:]
     private(set) var byteCount: ByteCount = 0
+    private(set) var snapshotByteCount: ByteCount = 0
     private(set) var leafCount = 0
     private(set) var hits = 0
     private(set) var misses = 0
     private(set) var rowTemplates: [Int: KEqVRowKVCache] = [:]
     private(set) var evictions = 0
     private(set) var retokenizedMismatches = 0
-    private var reported = (hits: 0, misses: 0, evictions: 0, entries: 0, tokens: 0, bytes: Int64(0), retokenized: 0)
+    var reported = (hits: 0, misses: 0, evictions: 0, entries: 0, tokens: 0, bytes: Int64(0), retokenized: 0)
     private var clock = 0
     var tieredKV: TieredPromptCacheTracker
     var pagedKV = PagedKVUsage()
 
-    init(byteBudget: ByteCount, leafLimit: Int = PromptCacheTree.maxLeaves, anchorLimit: Int = 1) {
-        (self.byteBudget, self.leafLimit, self.anchorLimit) = (byteBudget, leafLimit, anchorLimit)
+    init(
+        byteBudget: ByteCount,
+        leafLimit: Int = PromptCacheTree.maxLeaves,
+        anchorLimit: Int = 1,
+        snapshotByteBudget: ByteCount? = nil
+    ) {
+        (self.byteBudget, self.leafLimit, self.anchorLimit, self.snapshotByteBudget) = (byteBudget, leafLimit, anchorLimit, snapshotByteBudget)
         self.tieredKV = TieredPromptCacheTracker(ramBudgetBytes: byteBudget.rawValue)
     }
 
@@ -172,7 +169,9 @@ struct PromptCacheTree {
     }
 
     private mutating func dropSnapshot(_ node: PromptCacheNode) {
-        byteCount -= node.snapshot?.bytes ?? 0
+        let dropped = node.snapshot?.bytes ?? 0
+        byteCount -= dropped
+        snapshotByteCount -= dropped
         node.snapshot = nil
         merge(node)
     }
@@ -183,8 +182,16 @@ struct PromptCacheTree {
         evict()
     }
 
+    mutating func rebudget(_ bytes: ByteCount, anchorLimit: Int, snapshotByteBudget: ByteCount?) {
+        byteBudget = max(0, bytes)
+        self.anchorLimit = max(1, anchorLimit)
+        self.snapshotByteBudget = snapshotByteBudget
+        tieredKV.reconfigure(ramBudgetBytes: byteBudget.rawValue)
+        evict()
+    }
+
     mutating func removeAll() {
-        (roots, byteCount, leafCount, rowTemplates) = ([:], 0, 0, [:])
+        (roots, byteCount, snapshotByteCount, leafCount, rowTemplates) = ([:], 0, 0, 0, [:])
         tieredKV.reset(ramBudgetBytes: byteBudget.rawValue)
     }
 
@@ -276,15 +283,23 @@ struct PromptCacheTree {
 }
 
 extension PromptCacheTree {
+    private var needsSnapshotEviction: Bool {
+        snapshotByteBudget.map { snapshotByteCount > $0 } ?? false
+    }
+
     private func evictionVictim() -> PromptCacheNode? {
+        let overBytes = byteCount > byteBudget
+        let overBudget = overBytes || leafCount > leafLimit
+        let overSnapshots = needsSnapshotEviction
         var victim: (node: PromptCacheNode, rank: (Int, Int, Int, Int))?
         var pending = roots.values.map { (node: $0, depth: 0) }
         while let (node, depth) = pending.popLast() {
             let reach = depth + node.tokens.count
             pending.append(contentsOf: node.children.values.map { ($0, reach) })
             let isLeaf = node.children.isEmpty
-            guard node.pins == 0, !node.tokens.isEmpty, isLeaf || (node.snapshot != nil && byteCount > byteBudget)
-            else { continue }
+            guard node.pins == 0, !node.tokens.isEmpty else { continue }
+            let eligible = (overBudget && isLeaf) || ((overBytes || overSnapshots) && node.snapshot != nil)
+            guard eligible else { continue }
             let rank = (node.orphanOffset == nil ? 1 : 0, node.lastUse, isLeaf ? 1 : 0, reach)
             if victim.map({ rank < $0.rank }) ?? true {
                 victim = (node, rank)
@@ -294,7 +309,7 @@ extension PromptCacheTree {
     }
 
     private mutating func evict() {
-        while byteCount > byteBudget || leafCount > leafLimit, let victim = evictionVictim() {
+        while byteCount > byteBudget || leafCount > leafLimit || needsSnapshotEviction, let victim = evictionVictim() {
             evictions += 1
             guard victim.children.isEmpty else {
                 dropSnapshot(victim)
@@ -313,6 +328,7 @@ extension PromptCacheTree {
             if let orphan = victim.orphanOffset, keep <= orphan { victim.orphanOffset = nil }
             byteCount += victim.bytes - before
         } else {
+            snapshotByteCount -= victim.snapshot?.bytes ?? 0
             remove(victim)
             byteCount -= before
         }
@@ -330,10 +346,19 @@ extension PromptCacheTree {
 extension PromptCacheTree {
     @discardableResult
     mutating func makeRoom(_ bytes: ByteCount) -> ByteCount {
-        let (budget, before) = (byteBudget, byteCount)
+        makeRoom(bytes, snapshotBytes: 0)
+    }
+
+    @discardableResult
+    mutating func makeRoom(_ bytes: ByteCount, snapshotBytes: ByteCount) -> ByteCount {
+        let (budget, snapshotBudget, before) = (byteBudget, snapshotByteBudget, byteCount)
         byteBudget = max(0, budget - bytes)
+        if let snapshotBudget, snapshotBytes > 0 {
+            snapshotByteBudget = max(0, snapshotBudget - snapshotBytes)
+        }
         evict()
         byteBudget = budget
+        snapshotByteBudget = snapshotBudget
         return before - byteCount
     }
 
@@ -354,11 +379,17 @@ extension PromptCacheTree {
         }
         guard admitsLeaf(after: path) else { return }
         let range = matched ..< tokens.count
-        let estimatedBytes = Self.slicedBytes(cache.layers, range: range) + (snapshot?.bytes ?? 0)
+        let snapshotBytes = snapshot?.bytes ?? 0
+        let estimatedBytes = Self.slicedBytes(cache.layers, range: range) + snapshotBytes
         if snapshot != nil, estimatedBytes > byteBudget { return }
+        if let snapshotByteBudget, snapshotBytes > snapshotByteBudget { return }
         let splitOrphan = detachOrphanSuffix(&path)
-        prepareRoom(for: estimatedBytes, preserving: path)
-        if snapshot != nil, path.isEmpty, byteCount + estimatedBytes > byteBudget { return }
+        prepareRoom(for: estimatedBytes, snapshotBytes: snapshotBytes, preserving: path)
+        if snapshot != nil, path.isEmpty {
+            let overBytes = byteCount + estimatedBytes > byteBudget
+            let overSnapshots = snapshotByteBudget.map { snapshotByteCount + snapshotBytes > $0 } ?? false
+            if overBytes || overSnapshots { return }
+        }
         let recordedBytes = cache.byteCount.rawValue
         roots[namespace] = root
         let leaf = PromptCacheNode(
@@ -378,14 +409,66 @@ extension PromptCacheTree {
         return true
     }
 
-    private mutating func prepareRoom(for incoming: ByteCount, preserving path: [Step]) {
-        guard byteCount + incoming > byteBudget else { return }
+    private mutating func prepareRoom(for incoming: ByteCount, snapshotBytes: ByteCount, preserving path: [Step]) {
+        let overBytes = byteCount + incoming > byteBudget
+        let overSnapshots = snapshotBytes > 0 && (snapshotByteBudget.map { snapshotByteCount + snapshotBytes > $0 } ?? false)
+        guard overBytes || overSnapshots else { return }
         for step in path { step.node.pins += 1 }
         defer { for step in path { step.node.pins -= 1 } }
-        _ = makeRoom(incoming)
+        _ = makeRoom(incoming, snapshotBytes: snapshotBytes)
     }
 
-    private static func slicedBytes(_ layers: [any KVCache], range: Range<Int>) -> ByteCount {
+    private mutating func keepSnapshot(_ snapshot: RecurrentSnapshot?, at last: Step) {
+        if let snapshot {
+            if snapshot.bytes > byteBudget { return }
+            if let snapshotByteBudget, snapshot.bytes > snapshotByteBudget { return }
+        }
+        let node = snapshot == nil || last.used == last.node.tokens.count ? last.node : split(last.node, at: last.used)
+        if node.snapshot == nil, let snapshot {
+            if let snapshotByteBudget, snapshotByteCount + snapshot.bytes > snapshotByteBudget {
+                node.pins += 1
+                defer { node.pins -= 1 }
+                _ = makeRoom(0, snapshotBytes: snapshot.bytes)
+                guard snapshotByteCount + snapshot.bytes <= snapshotByteBudget else { return }
+            }
+            node.snapshot = snapshot
+            byteCount += snapshot.bytes
+            snapshotByteCount += snapshot.bytes
+        }
+        settle(node)
+    }
+
+    private func admitsLeaf(after path: [Step]) -> Bool {
+        let addsLeaf = path.last.map { $0.used < $0.node.tokens.count || !$0.node.children.isEmpty } ?? true
+        return !addsLeaf || leafCount < leafLimit || leaves().contains(where: { $0.pins == 0 })
+    }
+
+    private mutating func insert(
+        _ leaf: PromptCacheNode, under root: PromptCacheNode, along path: [Step], mergeParent: Bool = false
+    ) {
+        var parent = root
+        for step in path {
+            parent = step.used < step.node.tokens.count ? split(step.node, at: step.used) : step.node
+        }
+        if parent === root || !parent.children.isEmpty {
+            leafCount += 1
+        }
+        attach(leaf, to: parent)
+        byteCount += leaf.bytes
+        snapshotByteCount += leaf.snapshot?.bytes ?? 0
+        if mergeParent, parent.children.count == 1 { merge(parent) }
+        settle(leaf)
+    }
+
+    private mutating func settle(_ node: PromptCacheNode) {
+        touch(node)
+        retireSnapshots(above: node)
+        evict()
+    }
+}
+
+extension PromptCacheTree {
+    static func slicedBytes(_ layers: [any KVCache], range: Range<Int>) -> ByteCount {
         var total: Int64 = 0
         for layer in layers where !layer.isSnapshotOnly {
             for part in layer.state {
@@ -410,7 +493,7 @@ extension PromptCacheTree {
         }
     }
 
-    private static func extractLayers(from cache: PromptCache, range: Range<Int>, drainSource: Bool) -> [[MLXArray]] {
+    static func extractLayers(from cache: PromptCache, range: Range<Int>, drainSource: Bool) -> [[MLXArray]] {
         cache.layers.map { layer in
             guard !layer.isSnapshotOnly else { return [] }
             return autoreleasepool {
@@ -432,132 +515,6 @@ extension PromptCacheTree {
         }
     }
 
-    private mutating func keepSnapshot(_ snapshot: RecurrentSnapshot?, at last: Step) {
-        let node = snapshot == nil || last.used == last.node.tokens.count ? last.node : split(last.node, at: last.used)
-        let before = node.bytes
-        node.snapshot = node.snapshot ?? snapshot
-        byteCount += node.bytes - before
-        settle(node)
-    }
-
-    private func admitsLeaf(after path: [Step]) -> Bool {
-        let addsLeaf = path.last.map { $0.used < $0.node.tokens.count || !$0.node.children.isEmpty } ?? true
-        return !addsLeaf || leafCount < leafLimit || leaves().contains(where: { $0.pins == 0 })
-    }
-
-    private mutating func insert(
-        _ leaf: PromptCacheNode, under root: PromptCacheNode, along path: [Step], mergeParent: Bool = false
-    ) {
-        var parent = root
-        for step in path {
-            parent = step.used < step.node.tokens.count ? split(step.node, at: step.used) : step.node
-        }
-        if parent === root || !parent.children.isEmpty {
-            leafCount += 1
-        }
-        attach(leaf, to: parent)
-        byteCount += leaf.bytes
-        if mergeParent, parent.children.count == 1 { merge(parent) }
-        settle(leaf)
-    }
-
-    private mutating func settle(_ node: PromptCacheNode) {
-        touch(node)
-        retireSnapshots(above: node)
-        evict()
-    }
-}
-
-extension PromptCacheTree {
-    func checkInvariants(leases: Int? = nil) -> [String] {
-        var problems: [String] = []
-        var (bytes, pins) = (ByteCount.zero, 0)
-        var pending = Array(roots.values)
-        while let node = pending.popLast() {
-            bytes += node.bytes
-            pins += node.pins
-            if node.pins < 0 { problems.append("a \(node.tokens.count)-token node has \(node.pins) pins") }
-            if let orphan = node.orphanOffset, orphan < 0 || orphan >= node.tokens.count {
-                problems.append("a \(node.tokens.count)-token node has orphanOffset \(orphan)")
-            }
-            pending.append(contentsOf: node.children.values)
-        }
-        if bytes != byteCount { problems.append("byteCount is \(byteCount.rawValue) but the nodes hold \(bytes.rawValue) bytes") }
-        if leafCount != leaves().count { problems.append("leafCount is \(leafCount) but the tree has \(leaves().count) leaves") }
-        if let leases, pins != leases { problems.append("\(pins) pins in the tree for \(leases) live leases: a pinned node left the tree") }
-        return problems
-    }
-}
-
-extension PromptCacheTree {
-    func report(namespace: String?) -> PromptCacheReport {
-        PromptCacheReport(
-            budget: byteBudget, bytes: byteCount, evictions: evictions,
-            namespaces: roots.filter { namespace == nil || $0.key == namespace }.sorted { $0.key < $1.key }.map(Self.namespaceReport))
-    }
-
-    private static func namespaceReport(_ entry: (key: String, value: PromptCacheNode)) -> NamespaceReport {
-        var report = NamespaceReport(name: entry.key, nodes: 0, leaves: 0, tokens: 0, bytes: 0)
-        var pending = Array(entry.value.children.values)
-        while let node = pending.popLast() {
-            report.nodes += 1
-            report.leaves += node.children.isEmpty ? 1 : 0
-            report.tokens += node.tokens.count
-            report.bytes += node.bytes
-            report.snapshots += node.snapshot == nil ? 0 : 1
-            report.pinned += node.pins > 0 ? 1 : 0
-            report.lastUse = max(report.lastUse, node.lastUse)
-            pending.append(contentsOf: node.children.values)
-        }
-        return report
-    }
-}
-
-extension PromptCacheTree {
-    func leaves() -> [PromptCacheNode] {
-        var found: [PromptCacheNode] = []
-        var pending = Array(roots.values)
-        while let node = pending.popLast() {
-            if node.children.isEmpty, !node.tokens.isEmpty {
-                found.append(node)
-            }
-            pending.append(contentsOf: node.children.values)
-        }
-        return found
-    }
-
-    func storedPathsByRecency() -> [(namespace: String, tokens: [Int])] {
-        var found: [(namespace: String, tokens: [Int], lastUse: Int)] = []
-        for (namespace, root) in roots {
-            var pending: [(node: PromptCacheNode, prefix: [Int])] = [(root, [])]
-            while let (node, prefix) = pending.popLast() {
-                let tokens = prefix + node.tokens
-                if node.children.isEmpty, !node.tokens.isEmpty {
-                    found.append((namespace, tokens, node.lastUse))
-                }
-                pending.append(contentsOf: node.children.values.map { ($0, tokens) })
-            }
-        }
-        return found.sorted { $0.lastUse > $1.lastUse }.map { ($0.namespace, $0.tokens) }
-    }
-
-    var cachedTokenCount: Int {
-        var total = 0
-        var pending = Array(roots.values)
-        while let node = pending.popLast() {
-            total += node.tokens.count
-            pending.append(contentsOf: node.children.values)
-        }
-        return total
-    }
-
-    var telemetry: CacheTelemetry {
-        CacheTelemetry(
-            hits: hits, misses: misses, evictions: evictions,
-            cachedEntries: leafCount, cachedTokens: cachedTokenCount, cachedBytes: byteCount.rawValue
-        ).withTiered(tieredKV.metrics).withRetokenizedPrefixMismatches(retokenizedMismatches)
-    }
-
     mutating func revokeHit() {
         guard hits > 0 else { return }
         hits -= 1
@@ -567,29 +524,27 @@ extension PromptCacheTree {
     mutating func recordRetokenizedMismatch() {
         retokenizedMismatches += 1
     }
+}
 
-    mutating func takeTelemetryDelta() -> CacheTelemetry? {
-        let tokens = cachedTokenCount
-        let bytes = byteCount.rawValue
-        let delta = CacheTelemetry(
-            hits: max(0, hits - reported.hits),
-            misses: max(0, misses - reported.misses),
-            evictions: max(0, evictions - reported.evictions),
-            cachedEntries: leafCount,
-            cachedTokens: tokens,
-            cachedBytes: bytes
-        ).withTiered(tieredKV.metrics).withRetokenizedPrefixMismatches(retokenizedMismatches - reported.retokenized)
-        let changed = delta.hits > 0 || delta.misses > 0 || delta.evictions > 0 || retokenizedMismatches > reported.retokenized
-            || reported.entries != leafCount || reported.tokens != tokens || reported.bytes != bytes
-        guard changed else { return nil }
-        reported = (
-            max(reported.hits, hits),
-            max(reported.misses, misses),
-            max(reported.evictions, evictions),
-            leafCount,
-            tokens,
-            bytes,
-            retokenizedMismatches)
-        return delta
+extension PromptCacheTree {
+    func checkInvariants(leases: Int? = nil) -> [String] {
+        var problems: [String] = []
+        var (bytes, snapshots, pins) = (ByteCount.zero, ByteCount.zero, 0)
+        var pending = Array(roots.values)
+        while let node = pending.popLast() {
+            bytes += node.bytes
+            snapshots += node.snapshot?.bytes ?? 0
+            pins += node.pins
+            if node.pins < 0 { problems.append("a \(node.tokens.count)-token node has \(node.pins) pins") }
+            if let orphan = node.orphanOffset, orphan < 0 || orphan >= node.tokens.count {
+                problems.append("a \(node.tokens.count)-token node has orphanOffset \(orphan)")
+            }
+            pending.append(contentsOf: node.children.values)
+        }
+        if bytes != byteCount { problems.append("byteCount is \(byteCount.rawValue) but the nodes hold \(bytes.rawValue) bytes") }
+        if snapshots != snapshotByteCount { problems.append("snapshotByteCount is \(snapshotByteCount.rawValue) but the snapshots hold \(snapshots.rawValue) bytes") }
+        if leafCount != leaves().count { problems.append("leafCount is \(leafCount) but the tree has \(leaves().count) leaves") }
+        if let leases, pins != leases { problems.append("\(pins) pins in the tree for \(leases) live leases: a pinned node left the tree") }
+        return problems
     }
 }

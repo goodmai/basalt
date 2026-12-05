@@ -31,8 +31,12 @@ public actor MLXInferenceEngine: InferenceEngine {
     var experiments = (epoch: ModelEpoch(0), registry: OverlayRegistry())
     private var leaseCount = 0
     private(set) var mtpPrefixes: [(namespace: String, tokens: [Int], prefix: MTPPrefix)] = []
-    private var promptCacheFullBudget: ByteCount
-    private(set) var appliedMemoryDirective = MemoryDirective.relaxed
+    var promptCacheFullBudget: ByteCount
+    var appliedMemoryDirective = MemoryDirective.relaxed
+    var coordinatorDirective = MemoryDirective.relaxed
+    var appliedCacheLimit: Int?
+    var observedSnapshotBytes = ByteCount.zero
+    var headroomProbe: (@Sendable () -> (workingSet: ByteCount, activeMemory: ByteCount))?
     private(set) var prefillPacer: PrefillPacer?
     private var kvBudget: ByteCount?
     var templateSuffixes: [String: Int] = [:]
@@ -82,6 +86,7 @@ public actor MLXInferenceEngine: InferenceEngine {
             let (components, closesThinking, params) = try await budgeted(
                 unbudgeted, request, rendered.policy, endsWithThinking: prompt.endsWithThinking, params: sampledParams, container: container)
             try checkGenerationState(guardState)
+            reconcileMemoryLimits()
             let settings = planSettings
             let namespace = GenerationPlan.cacheNamespace(
                 request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
@@ -91,8 +96,9 @@ public actor MLXInferenceEngine: InferenceEngine {
             let plan = makeGenerationPlan(request, settings, namespace: namespace, prompt: prompt, constraint: constraint)
             try await restoreIfNeeded(namespace, drafts: plan.drafts, tokens: prompt.tokens, container: container, epoch: guardState.epoch)
             try checkGenerationState(guardState)
+            reconcileMemoryLimits()
             let claim = try claimCache(namespace, drafts: plan.drafts, tokens: prompt.tokens, mediaEnd: prompt.media.end)
-            let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: configuration.hybridAnchors)
+            let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: effectiveSearchAnchorLimit())
             let anchors = plan.findsAnchors ? await anchorOffsets(rendered, search, container: container, tools: toolSpecs) : []
             let (constrained, alarm) = NonFiniteLogitGuard.guarding(
                 Self.shaped(components, constraint, rendered.policy, prompt, shaping: shaping, exclusion: exclusion),
@@ -141,14 +147,8 @@ extension MLXInferenceEngine {
     }
 
     public func apply(_ directive: MemoryDirective) async -> MemoryLimits? {
-        if directive != appliedMemoryDirective {
-            if let gpuCacheLimit = configuration.gpuCacheLimit { Memory.cacheLimit = Self.cacheLimit(gpuCacheLimit, under: directive) }
-            if directive > appliedMemoryDirective, directive.clearsCache { Memory.clearCache() }
-            let evictedBefore = promptCaches.evictions
-            promptCaches.rebudget(ByteCount(Int64(Double(promptCacheFullBudget.rawValue) * directive.promptCacheShare)))
-            logger.info("Memory directive \(appliedMemoryDirective) → \(directive): prompt cache \(promptCaches.byteBudget.rawValue >> 20) MB, \(promptCaches.evictions - evictedBefore) nodes evicted")
-            appliedMemoryDirective = directive
-        }
+        coordinatorDirective = directive
+        reconcileMemoryLimits()
         let limits = MemoryLimits(
             cacheLimitBytes: configuration.gpuCacheLimit.map { Self.cacheLimit($0, under: appliedMemoryDirective) },
             promptCacheBudgetBytes: Int(promptCaches.byteBudget.rawValue), promptCacheBytes: Int(promptCaches.byteCount.rawValue),
@@ -173,17 +173,24 @@ extension MLXInferenceEngine {
         grammarVocabulary = nil
         sequenceBreakers = nil
         grammarPool = GrammarPool()
-        let workingSet = PromptCacheBudget.gpuWorkingSet()
-        let weights = ByteCount(Memory.activeMemory) + facts.expertReserve
-        let budget = configuration.promptCacheBytes.map { ByteCount($0) } ?? PromptCacheBudget.automatic(workingSet: workingSet, weights: weights)
-        kvBudget = max(0, workingSet - weights - budget)
+        let (workingSet, activeMemory) = currentWorkingSetAndActive()
+        let weights = activeMemory + facts.expertReserve
+        let gpuCacheLimit = ByteCount(configuration.gpuCacheLimit ?? 0)
+        let budget = configuration.promptCacheBytes.map { ByteCount($0) }
+            ?? PromptCacheBudget.automatic(
+                workingSet: workingSet, weights: weights, gpuCacheLimit: gpuCacheLimit, wiresWorkingSet: configuration.wiresWorkingSet)
+        let reservedGPUCache = configuration.wiresWorkingSet || max(0, workingSet - weights) < HeadroomPolicy.tightMargin ? gpuCacheLimit : .zero
+        kvBudget = max(0, workingSet - weights - budget - reservedGPUCache)
         let blendBytes = configuration.cacheBlendRatio == nil ? 0 : budget / 2
-        promptCaches = PromptCacheTree(byteBudget: budget - blendBytes, anchorLimit: max(1, configuration.hybridAnchors))
-        mtpPrefixes.removeAll()
         promptCacheFullBudget = budget - blendBytes
+        coordinatorDirective = .relaxed
         appliedMemoryDirective = .relaxed
+        observedSnapshotBytes = .zero
+        promptCaches = PromptCacheTree(byteBudget: promptCacheFullBudget, anchorLimit: max(1, configuration.hybridAnchors))
+        mtpPrefixes.removeAll()
         cacheBlend = configuration.cacheBlendRatio.map { CacheBlendStore(ratio: $0, byteBudget: Int(blendBytes.rawValue)) }
         templateSuffixes = [:]
+        reconcileMemoryLimits(workingSet: workingSet, activeMemory: activeMemory)
         logger.info("Prompt cache budget: \(promptCaches.byteBudget.rawValue >> 20) MB")
         return true
     }
@@ -242,6 +249,12 @@ extension MLXInferenceEngine {
         }
         if let namespace {
             let (tokens, anchors) = (Array(prompt.prefix(launch.exactTokens.rawValue)), launch.anchors)
+            let snapshotBytes = launch.cache.flatMap(RecurrentSnapshot.init(of:))?.bytes
+                ?? anchors.first.flatMap(RecurrentSnapshot.init(of:))?.bytes
+            if let snapshotBytes, snapshotBytes > observedSnapshotBytes {
+                observedSnapshotBytes = snapshotBytes
+            }
+            reconcileMemoryLimits()
             for anchor in anchors {
                 promptCaches.store(namespace, tokens: Array(tokens.prefix(anchor.tokenCount)), cache: anchor)
             }

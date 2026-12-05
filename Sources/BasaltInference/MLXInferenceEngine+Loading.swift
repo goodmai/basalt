@@ -197,7 +197,10 @@ extension MLXInferenceEngine {
         let epoch = modelEpoch
         do {
             try faults.check(.load)
-            if let gpuCacheLimit = configuration.gpuCacheLimit { Memory.cacheLimit = gpuCacheLimit }
+            if let gpuCacheLimit = configuration.gpuCacheLimit {
+                Memory.cacheLimit = gpuCacheLimit
+                appliedCacheLimit = gpuCacheLimit
+            }
             let rope = ropeSourceWithStatus(directory, modelType: modelType, modelPath: modelPath)
             let (source, assistantPlan) = (rope.url, mtpAssistantPlan(target: directory, source: rope.url, modelPath: modelPath))
             let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
