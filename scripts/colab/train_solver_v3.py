@@ -1145,6 +1145,7 @@ def _generate_online_dagger_items(
     v7_mode: bool = False,
     max_alts: int = MAX_ALT_TARGETS,
     stop_event: threading.Event | None = None,
+    include_chess_heuristic: bool = True,
 ) -> list[dict[str, Any]]:
     from rubik2x2_bfs_oracle import build_or_load_2x2_bfs_table, query_canonical_coord_with_rotation, sample_2x2_stratified_coords
     from rubik_complete_solver import solve_rubik_3x3_complete
@@ -1232,81 +1233,82 @@ def _generate_online_dagger_items(
             )
 
     # 4..5: chess & chess960 tactical combinations + 1-ply opponent-to-move losing child (TS-25A / task-2091)
-    for is960_c, dom_id_c in ((False, 4), (True, 5)):
-        for _ in range(per_domain):
-            if stop_event is not None and stop_event.is_set():
-                return items
-            diff_c = rng.choice((1, 2, 3)) if v7_mode else rng.choice((2, 3))
-            env, act, val, dist = generate_chess_puzzle(is960_c, diff_c, rng, search_depth=2)
-            raw_best_sc = (1002.0 - min(2.0, float(dist))) if (val >= 0.999 and dist <= 4.0) else (float(val) * 10.0)
-            ranked = rank_chess_top_moves(env, search_depth=2, top_k=min(max_alts, 8), known_best=(act, raw_best_sc))
-            if not ranked:
-                continue
-            best_sc = ranked[0][1]
-            raw_w = [
-                0.004 if (best_sc >= 500.0 and sc < 500.0) else math.exp(max(-20.0, min(0.0, (sc - best_sc) / (0.8 if v7_mode else 1.5))))
-                for _, sc in ranked
-            ]
-            sw = max(1e-12, sum(raw_w))
-            prob_alts = [(a, w / sw) for (a, _), w in zip(ranked, raw_w)]
-            fut = env.clone(fast=True)
-            fut.step(ranked[0][0])
-            has_hs = fut.outcome == "ongoing"
-            is_mate = best_sc >= 500.0 and (not v7_mode or dist <= 4.0)
-            root_val = float(max(-1.0, min(1.0, val)))
-            items.append(
-                {
-                    "obs": env.encode_obs(),
-                    "hs": fut.encode_obs() if has_hs else ([0] * OBS_LENGTH),
-                    "goal": env.encode_goal(solver_to_move=True),
-                    "legal": env.legal_actions(),
-                    "oracle_act": ranked[0][0],
-                    "alts": [a for a, _ in prob_alts],
-                    "prob_alts": prob_alts,
-                    "has_hs": has_hs,
-                    "val": root_val,
-                    "dist": float(min(32.0, dist)),
-                    "is_2p": True,
-                    "is_tac": env.is_tactical(ranked[0][0]),
-                    "domain_id": dom_id_c,
-                    "has_dist": (True if (not v7_mode or is_mate) else False),
-                    "is_opponent_child": False,
-                }
-            )
-            if fut.outcome == "ongoing":
-                opp_legal = fut.legal_actions()
-                if opp_legal:
-                    opp_ranked = rank_chess_top_moves(fut, search_depth=1, top_k=min(max_alts, 6))
-                    if not opp_ranked:
-                        opp_ranked = [(opp_legal[0], 0.0)]
-                    opp_best_sc = opp_ranked[0][1]
-                    opp_temp = 0.8 if v7_mode else 1.5
-                    opp_raw_w = [
-                        math.exp(max(-20.0, min(0.0, (sc - opp_best_sc) / opp_temp)))
-                        for _, sc in opp_ranked
-                    ]
-                    opp_sw = max(1e-12, sum(opp_raw_w))
-                    opp_prob_alts = [(a, w / opp_sw) for (a, _), w in zip(opp_ranked, opp_raw_w)]
-                    opp_val = float(max(-1.0, min(1.0, -root_val)))
-                    items.append(
-                        {
-                            "obs": fut.encode_obs(),
-                            "hs": [0] * OBS_LENGTH,
-                            "goal": fut.encode_goal(solver_to_move=True),
-                            "legal": opp_legal,
-                            "oracle_act": opp_ranked[0][0],
-                            "alts": [a for a, _ in opp_prob_alts],
-                            "prob_alts": opp_prob_alts,
-                            "has_hs": False,
-                            "val": opp_val,
-                            "dist": float(min(32.0, max(1.0, float(dist) - 1.0))),
-                            "is_2p": True,
-                            "is_tac": True,
-                            "domain_id": dom_id_c,
-                            "has_dist": bool(is_mate),
-                            "is_opponent_child": True,
-                        }
-                    )
+    if include_chess_heuristic:
+        for is960_c, dom_id_c in ((False, 4), (True, 5)):
+            for _ in range(per_domain):
+                if stop_event is not None and stop_event.is_set():
+                    return items
+                diff_c = rng.choice((1, 2, 3)) if v7_mode else rng.choice((2, 3))
+                env, act, val, dist = generate_chess_puzzle(is960_c, diff_c, rng, search_depth=2)
+                raw_best_sc = (1002.0 - min(2.0, float(dist))) if (val >= 0.999 and dist <= 4.0) else (float(val) * 10.0)
+                ranked = rank_chess_top_moves(env, search_depth=2, top_k=min(max_alts, 8), known_best=(act, raw_best_sc))
+                if not ranked:
+                    continue
+                best_sc = ranked[0][1]
+                raw_w = [
+                    0.004 if (best_sc >= 500.0 and sc < 500.0) else math.exp(max(-20.0, min(0.0, (sc - best_sc) / (0.8 if v7_mode else 1.5))))
+                    for _, sc in ranked
+                ]
+                sw = max(1e-12, sum(raw_w))
+                prob_alts = [(a, w / sw) for (a, _), w in zip(ranked, raw_w)]
+                fut = env.clone(fast=True)
+                fut.step(ranked[0][0])
+                has_hs = fut.outcome == "ongoing"
+                is_mate = best_sc >= 500.0 and (not v7_mode or dist <= 4.0)
+                root_val = float(max(-1.0, min(1.0, val)))
+                items.append(
+                    {
+                        "obs": env.encode_obs(),
+                        "hs": fut.encode_obs() if has_hs else ([0] * OBS_LENGTH),
+                        "goal": env.encode_goal(solver_to_move=True),
+                        "legal": env.legal_actions(),
+                        "oracle_act": ranked[0][0],
+                        "alts": [a for a, _ in prob_alts],
+                        "prob_alts": prob_alts,
+                        "has_hs": has_hs,
+                        "val": root_val,
+                        "dist": float(min(32.0, dist)),
+                        "is_2p": True,
+                        "is_tac": env.is_tactical(ranked[0][0]),
+                        "domain_id": dom_id_c,
+                        "has_dist": (True if (not v7_mode or is_mate) else False),
+                        "is_opponent_child": False,
+                    }
+                )
+                if fut.outcome == "ongoing":
+                    opp_legal = fut.legal_actions()
+                    if opp_legal:
+                        opp_ranked = rank_chess_top_moves(fut, search_depth=2, top_k=min(max_alts, 6))
+                        if not opp_ranked:
+                            opp_ranked = [(opp_legal[0], 0.0)]
+                        opp_best_sc = opp_ranked[0][1]
+                        opp_temp = 0.8 if v7_mode else 1.5
+                        opp_raw_w = [
+                            math.exp(max(-20.0, min(0.0, (sc - opp_best_sc) / opp_temp)))
+                            for _, sc in opp_ranked
+                        ]
+                        opp_sw = max(1e-12, sum(opp_raw_w))
+                        opp_prob_alts = [(a, w / opp_sw) for (a, _), w in zip(opp_ranked, opp_raw_w)]
+                        opp_val = float(max(-1.0, min(1.0, -root_val)))
+                        items.append(
+                            {
+                                "obs": fut.encode_obs(),
+                                "hs": [0] * OBS_LENGTH,
+                                "goal": fut.encode_goal(solver_to_move=True),
+                                "legal": opp_legal,
+                                "oracle_act": opp_ranked[0][0],
+                                "alts": [a for a, _ in opp_prob_alts],
+                                "prob_alts": opp_prob_alts,
+                                "has_hs": False,
+                                "val": opp_val,
+                                "dist": float(min(32.0, max(1.0, float(dist) - 1.0))),
+                                "is_2p": True,
+                                "is_tac": True,
+                                "domain_id": dom_id_c,
+                                "has_dist": bool(is_mate),
+                                "is_opponent_child": True,
+                            }
+                        )
 
     # 6: draughts100 + 1-ply opponent-to-move losing child
     for _ in range(max(1, per_domain // 2)):
@@ -1394,6 +1396,7 @@ def _replenish_online_dagger(
     cache_dir: str | Path | None = None,
     per_domain: int = 3,
     v7_mode: bool = False,
+    include_chess_heuristic: bool = True,
 ) -> int:
     max_alts = int(getattr(dagger_buf, "max_alts", MAX_ALT_TARGETS))
     items = _generate_online_dagger_items(
@@ -1402,6 +1405,7 @@ def _replenish_online_dagger(
         per_domain=per_domain,
         v7_mode=v7_mode,
         max_alts=max_alts,
+        include_chess_heuristic=include_chess_heuristic,
     )
     for item in items:
         dagger_buf.add(**item)
@@ -1419,12 +1423,14 @@ class BackgroundDAggerProducer:
         max_alts: int = 8,
         seed: int = 1337,
         max_queue: int = 4,
+        include_chess_heuristic: bool = True,
     ) -> None:
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.per_domain = max(1, int(per_domain))
         self.v7_mode = bool(v7_mode)
         self.max_alts = max(1, int(max_alts))
         self.seed = int(seed)
+        self.include_chess_heuristic = bool(include_chess_heuristic)
         self._queue: queue.Queue[list[dict[str, Any]]] = queue.Queue(maxsize=max(1, int(max_queue)))
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1459,6 +1465,7 @@ class BackgroundDAggerProducer:
                     v7_mode=self.v7_mode,
                     max_alts=self.max_alts,
                     stop_event=self._stop_event,
+                    include_chess_heuristic=self.include_chess_heuristic,
                 )
                 if not batch or self._stop_event.is_set():
                     break
@@ -1533,6 +1540,10 @@ def _phase1_step_v3(
     tau_ema: float,
     return_scalars: bool = True,
     compiled_view: CompiledSolverView | None = None,
+    anchor_model: SolverSystemTwoModel | None = None,
+    policy_l2_anchor: float = 0.0,
+    backbone_l2_anchor: float = 0.0,
+    act_loss_weight: float = 0.25,
 ) -> dict[str, Any]:
     raw_model = _unwrap_compiled(model)
     p1 = raw_model.phase1
@@ -1668,12 +1679,16 @@ def _phase1_step_v3(
         total = (
             pred_loss
             + 0.04 * reg_loss
-            + 0.25 * act_loss
+            + float(act_loss_weight) * act_loss
             + 0.5 * prior_loss
             + 0.1 * turn_loss
             + 0.5 * goal_loss
             + 0.25 * cycle_loss
         )
+        if anchor_model is not None and (float(policy_l2_anchor) > 0.0 or float(backbone_l2_anchor) > 0.0):
+            total = total + _compute_policy_and_backbone_l2_anchor_loss(
+                raw_model, anchor_model, policy_l2_anchor, backbone_l2_anchor, tokens.device
+            )
 
     optimizer.zero_grad(set_to_none=True)
     if scaler is not None:
@@ -3608,7 +3623,7 @@ def train_v3(args: argparse.Namespace) -> None:
                 init_aw[BUCKET_TO_ID["draughts100"]] = ema_anchor_w * 2.5
             for cb in ("chess", "chess960"):
                 if cb in BUCKET_TO_ID:
-                    init_aw[BUCKET_TO_ID[cb]] = ema_anchor_w * 1.25
+                    init_aw[BUCKET_TO_ID[cb]] = ema_anchor_w * 2.5
         anchor_bucket_weights_t = torch.tensor(init_aw, dtype=torch.float32, device=device)
 
     router_bias_cadence_req = int(getattr(args, "router_bias_cadence", 0))
@@ -3776,11 +3791,23 @@ def train_v3(args: argparse.Namespace) -> None:
     p3_losses_buf: list[float | torch.Tensor] = []
     gumbel_kl_buf: list[float] = []
 
+    include_chess_heuristic = not (
+        bool(getattr(args, "no_chess_heuristic_dagger", False)) or (bool(args.resume_from) and corpus_ver == "v8")
+    )
     if (is_v6 or is_v7_like) and isinstance(dagger_buf, DomainStratifiedRingBuffer) and args.max_steps >= 20:
         seeded = _replenish_online_dagger(
-            dagger_buf, rng, cache_dir=cache_dir, per_domain=(240 if is_v7_like else 40), v7_mode=is_v7_like
+            dagger_buf,
+            rng,
+            cache_dir=cache_dir,
+            per_domain=(240 if is_v7_like else 40),
+            v7_mode=is_v7_like,
+            include_chess_heuristic=include_chess_heuristic,
         )
-        print(f"[ts17] Pre-seeded DomainStratifiedRingBuffer with {seeded} multi-domain tactical/frontier/opponent-child items", flush=True)
+        print(
+            f"[ts17] Pre-seeded DomainStratifiedRingBuffer with {seeded} multi-domain items "
+            f"(chess_heuristic={include_chess_heuristic})",
+            flush=True,
+        )
 
     use_async_dagger = (
         (is_v6 or is_v7_like or isinstance(dagger_buf, DomainStratifiedRingBuffer))
@@ -3797,6 +3824,7 @@ def train_v3(args: argparse.Namespace) -> None:
             max_alts=alt_width,
             seed=args.seed + 91337,
             max_queue=4,
+            include_chess_heuristic=include_chess_heuristic,
         )
 
     try:
@@ -3829,7 +3857,7 @@ def train_v3(args: argparse.Namespace) -> None:
             else:
                 tau_ema = 0.96 + 0.036 * 0.5 * (1.0 - math.cos(math.pi * prog))
 
-            p1_cadence = 8 if args.resume_from else (2 if (is_v6 or is_v7_like) else 4)
+            p1_cadence = 16 if args.resume_from else (2 if (is_v6 or is_v7_like) else 4)
             if is_v6 or is_v7_like:
                 if device.type == "cuda" and vram_gb >= 64.0:
                     p1_cap = 256
@@ -3873,6 +3901,10 @@ def train_v3(args: argparse.Namespace) -> None:
                     tau_ema,
                     return_scalars=need_sync_scalars,
                     compiled_view=compiled_view,
+                    anchor_model=anchor_model,
+                    policy_l2_anchor=(head_l2_anchor if args.resume_from else 0.0),
+                    backbone_l2_anchor=(0.25 * head_l2_anchor if args.resume_from else 0.0),
+                    act_loss_weight=(0.05 if args.resume_from else 0.25),
                 )
                 p1_losses_buf.append(rep1)
                 if step == 30 and not args.resume_from:
@@ -3884,8 +3916,14 @@ def train_v3(args: argparse.Namespace) -> None:
                         anchor_bank_s = copy.deepcopy(bank_s)
                         anchor_bank_o = copy.deepcopy(bank_o)
 
-            # Phase 2 step (mixing 50% DAgger in v7/v8 / 25% otherwise once len >= 256)
-            dag_cap = (batch_size // 2) if is_v7_like else (batch_size // 4)
+            # Phase 2 step (default 50% DAgger from scratch in v7/v8, 20% on v7/v8 warm-start unless --dagger-mix)
+            dagger_mix_req = float(getattr(args, "dagger_mix", -1.0))
+            if dagger_mix_req >= 0.0:
+                dag_cap = max(0, int(round(batch_size * min(0.75, dagger_mix_req))))
+            elif args.resume_from and is_v7_like:
+                dag_cap = max(1, batch_size // 5)
+            else:
+                dag_cap = (batch_size // 2) if is_v7_like else (batch_size // 4)
             n_dag = min(dag_cap, len(dagger_buf)) if len(dagger_buf) >= 256 else 0
             n_corp = batch_size - n_dag
             idxs2 = torch.from_numpy(p2_sampler.sample_indices(n_corp, bucket_probs, max_stage, rng_np)).to(c_dev)
@@ -4062,6 +4100,7 @@ def train_v3(args: argparse.Namespace) -> None:
                             cache_dir=cache_dir,
                             per_domain=dagger_per_domain,
                             v7_mode=is_v7_like,
+                            include_chess_heuristic=include_chess_heuristic,
                         )
                     else:
                         dagger_producer.drain_into(dagger_buf, max_batches=2)
@@ -4072,6 +4111,7 @@ def train_v3(args: argparse.Namespace) -> None:
                         cache_dir=cache_dir,
                         per_domain=dagger_per_domain,
                         v7_mode=is_v7_like,
+                        include_chess_heuristic=include_chess_heuristic,
                     )
 
             if step % 100 == 0:
@@ -4204,10 +4244,10 @@ def train_v3(args: argparse.Namespace) -> None:
                         lw_b = max(0.70, min(1.65, 0.75 + 1.15 * (1.0 - b_held) + 2.0 * max(0.0, drop)))
                         if b_held >= 0.95:
                             aw_b = ema_anchor_w * 2.5
-                        elif drop > 0.02:
-                            aw_b = ema_anchor_w * 2.5
+                        elif drop > 0.015:
+                            aw_b = ema_anchor_w * 3.0
                         elif b in ("chess", "chess960"):
-                            aw_b = ema_anchor_w * 1.0
+                            aw_b = ema_anchor_w * (2.0 if args.resume_from else 1.0)
                         else:
                             aw_b = ema_anchor_w * (0.60 if args.resume_from else 0.25)
                         loss_w_list.append(lw_b)
@@ -4564,6 +4604,8 @@ def main() -> None:
     parser.add_argument("--use-pgx-selfplay", action="store_true")
     parser.add_argument("--no-selfplay-updates", action="store_true")
     parser.add_argument("--no-async-dagger", action="store_true")
+    parser.add_argument("--no-chess-heuristic-dagger", action="store_true")
+    parser.add_argument("--dagger-mix", type=float, default=-1.0)
     parser.add_argument("--gumbel-sims", type=int, default=16)
     parser.add_argument("--pgx-batch-size", type=int, default=16)
     parser.add_argument("--full-reductions", type=int, default=120)

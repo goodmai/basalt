@@ -1011,3 +1011,89 @@ def test_warmstart_anchoring_best_solve_guard_aux_detach_and_dagger_pawn_scale(
     assert "Keeping anchor & best checkpoint at 99.00%" in out_log
     saved_meta = json.loads((out_ws / "ws_guard" / "eval_metrics.json").read_text(encoding="utf-8"))
     assert saved_meta.get("checkpoint") == "step-0000"
+
+
+def test_no_chess_heuristic_dagger_and_anchored_phase1_step(tmp_path: Path) -> None:
+    rng = random.Random(20261206)
+    items = _generate_online_dagger_items(
+        rng=rng,
+        cache_dir=tmp_path,
+        per_domain=3,
+        v7_mode=True,
+        max_alts=6,
+        include_chess_heuristic=False,
+    )
+    dom_counts: dict[int, int] = {}
+    for it in items:
+        d = int(it["domain_id"])
+        dom_counts[d] = dom_counts.get(d, 0) + 1
+    assert dom_counts.get(4, 0) == 0
+    assert dom_counts.get(5, 0) == 0
+    for r_dom in (0, 1, 2, 3, 6):
+        assert dom_counts.get(r_dom, 0) > 0
+
+    ring = DomainStratifiedRingBuffer(capacity=128, max_alts=6)
+    for it in items:
+        ring.add(**it)
+    sampled = ring.sample(16, np.random.default_rng(7), domain_weights=np.full((7,), 1.0 / 7.0))
+    assert int(sampled["obs"].shape[0]) == 16
+    assert bool(((sampled["domain_id"] != 4) & (sampled["domain_id"] != 5)).all())
+
+    cfg = UnifiedSolverConfig(latent_dimensions=32, operator_dimensions=16, cond_layers=1, goal_layers=1, ks_clusters=4, ko_clusters=4)
+    dev = torch.device("cpu")
+    torch.manual_seed(11)
+    m_free = SolverSystemTwoModel(cfg, seed=11).to(dev)
+    m_anc = copy.deepcopy(m_free).to(dev)
+    anc_ref = copy.deepcopy(m_free).to(dev).eval()
+    for p in anc_ref.parameters():
+        p.requires_grad_(False)
+
+    opt_free = _make_adamw([p for p in m_free.parameters() if p.requires_grad], device=dev, lr=5e-3)
+    opt_anc = _make_adamw([p for p in m_anc.parameters() if p.requires_grad], device=dev, lr=5e-3)
+    bs_free = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=3, device=dev)
+    bo_free = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=4, device=dev)
+    bs_anc = copy.deepcopy(bs_free)
+    bo_anc = copy.deepcopy(bo_free)
+
+    b_sz = 4
+    p1_batch = {
+        "tokens": torch.randint(1, 20, (b_sz, 5, OBS_LENGTH), dtype=torch.long),
+        "goals": torch.randint(1, 20, (b_sz, GOAL_LENGTH), dtype=torch.long),
+        "actions": torch.randint(0, 18, (b_sz, 4), dtype=torch.long),
+        "turn_changed": torch.zeros((b_sz, 4), dtype=torch.float32),
+        "valid_transition": torch.ones((b_sz, 4), dtype=torch.float32),
+        "valid_macro": torch.ones((b_sz, 3), dtype=torch.float32),
+        "valid_terminal": torch.zeros((b_sz,), dtype=torch.float32),
+        "terminal_index": torch.zeros((b_sz,), dtype=torch.long),
+        "winner_to_move": torch.ones((b_sz, 5), dtype=torch.float32),
+        "loser_to_move": torch.zeros((b_sz, 5), dtype=torch.float32),
+        "is_two_player": torch.zeros((b_sz,), dtype=torch.float32),
+    }
+
+    for _ in range(3):
+        _phase1_step_v3(m_free, opt_free, None, torch.float32, False, bs_free, bo_free, p1_batch, 4, 0.995)
+        _phase1_step_v3(
+            m_anc,
+            opt_anc,
+            None,
+            torch.float32,
+            False,
+            bs_anc,
+            bo_anc,
+            p1_batch,
+            4,
+            0.995,
+            anchor_model=anc_ref,
+            policy_l2_anchor=5.0,
+            backbone_l2_anchor=1.25,
+            act_loss_weight=0.05,
+        )
+
+    def _drift(live_m: SolverSystemTwoModel) -> float:
+        tot = 0.0
+        for p1, p0 in zip(live_m.parameters(), anc_ref.parameters()):
+            tot += float(((p1.detach() - p0.detach()) ** 2).sum().item())
+        return tot
+
+    assert _drift(m_anc) < _drift(m_free)
+    assert math.isfinite(_drift(m_anc))
