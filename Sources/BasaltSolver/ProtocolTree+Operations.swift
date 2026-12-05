@@ -45,7 +45,8 @@ extension ProtocolTree {
         nodes[leaf].dLoss = evaluation.dLoss
         nodes[leaf].curiosity = evaluation.curiosity
 
-        if leaf != 0 {
+        let allowPrune = !(config.zugzwangSafePruning && nodes[leaf].state.isZugzwangProne)
+        if leaf != 0, allowPrune {
             let sign: Float = nodes[leaf].sideToMoveChanged ? -1.0 : 1.0
             let parentPerspective = sign * evaluation.value
             if parentPerspective < config.vPrune {

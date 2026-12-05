@@ -221,6 +221,20 @@ public struct UnifiedBoardEnv: TaskEnvironment {
         }
     }
 
+    public var isZugzwangProne: Bool {
+        switch state {
+        case .draughts100: false
+        case .chess(let c): c.isZugzwangProne
+        }
+    }
+
+    public var stateCycleHash: UInt64 {
+        switch state {
+        case .chess(let c): c.zobristHash
+        case .draughts100: Self.fnv1aHash(observation)
+        }
+    }
+
     public var legalMask: ActionMask {
         switch state {
         case .draughts100(let d): d.legalMask

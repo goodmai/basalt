@@ -19,6 +19,19 @@ public enum SolverMath {
         let f = delta.asType(.float32)
         return MLX.sqrt(MLX.mean(f * f, axis: -1) + MLXArray(Float(1e-8)))
     }
+
+    public static func crelu(_ x: MLXArray, maxVal: Float = 1.0) -> MLXArray {
+        clip(x.asType(.float32), min: Float(0), max: maxVal)
+    }
+
+    public static func screlu(_ x: MLXArray, maxVal: Float = 1.0) -> MLXArray {
+        let c = crelu(x, maxVal: maxVal)
+        return c * c
+    }
+
+    public static func clampQuantizationAware(_ x: MLXArray, limit: Float = 1.98) -> MLXArray {
+        clip(x.asType(.float32), min: -limit, max: limit)
+    }
 }
 
 public final class SolverAttention: Module {

@@ -59,16 +59,11 @@ public struct ProtocolNode<Environment: TaskEnvironment>: Sendable {
         self.sideToMoveChanged = meta.sideToMoveChanged
         self.latentSlot = meta.latentSlot
         self.state = state
-        self.stateHash = Self.hashObservation(state.observation)
+        self.stateHash = state.stateCycleHash
     }
 
     public static func hashObservation(_ tokens: [UInt8]) -> UInt64 {
-        var h: UInt64 = 14_695_981_039_346_656_037
-        for byte in tokens {
-            h ^= UInt64(byte)
-            h &*= 1_099_511_628_211
-        }
-        return h
+        Environment.fnv1aHash(tokens)
     }
 
     public static func terminalValue(for outcome: EnvOutcome) -> Float? {
@@ -87,13 +82,18 @@ public struct ProtocolTreeConfig: Sendable, Equatable {
     public var betaCur: Float = 0.15
     public var vPrune: Float = -0.9
     public var maxNodes: Int = 256
+    public var zugzwangSafePruning: Bool = true
 
-    public init(cBase: Float = 1.25, cFPU: Float = 0.25, betaCur: Float = 0.15, vPrune: Float = -0.9, maxNodes: Int = 256) {
+    public init(
+        cBase: Float = 1.25, cFPU: Float = 0.25, betaCur: Float = 0.15,
+        vPrune: Float = -0.9, maxNodes: Int = 256, zugzwangSafePruning: Bool = true
+    ) {
         self.cBase = cBase
         self.cFPU = cFPU
         self.betaCur = betaCur
         self.vPrune = vPrune
         self.maxNodes = maxNodes
+        self.zugzwangSafePruning = zugzwangSafePruning
     }
 
     public func cPuct(focus: Float) -> Float {
