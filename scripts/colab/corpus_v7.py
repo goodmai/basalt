@@ -756,7 +756,12 @@ def _v7_chess_worker(args: tuple[str, int, int, int, str, str | None, int, set[i
                 if is_mate and abs(mate_n) >= 6 and ((mate_n > 0 and mat_cp < -100.0) or (mate_n < 0 and mat_cp > 100.0)):
                     break
 
-                is_quiet = (not cur_env.board.is_check()) and (not is_mate) and (abs(cp_eval - q_cp) <= V7_QUIET_THRESHOLD_CP)
+                is_quiet = (
+                    (not cur_env.board.is_check())
+                    and (not is_mate)
+                    and (abs(cp_eval) < 5000.0)
+                    and (abs(cp_eval - q_cp) <= V7_QUIET_THRESHOLD_CP)
+                )
                 if (not need_endgame) and (not is_quiet) and p2_i < n_p2:
                     best_act = int(res["scored"][0][0])
                     if len(acts) == 0 and settle_steps < 2:
