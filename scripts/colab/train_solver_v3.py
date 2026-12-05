@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.20")
+os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.12")
 
 import numpy as np
 import torch
@@ -2551,7 +2551,8 @@ def train_v3(args: argparse.Namespace) -> None:
                 aux_opt.step()
 
             if ws % 2 == 0:
-                idxs1 = torch.from_numpy(p1_sampler.sample_indices(min(batch_size, 64), uniform_p, 1, rng_np)).to(c_dev)
+                w_p1_bs = min(batch_size, 32 if (device.type == "cuda" and vram_gb < 20.0) else 64)
+                idxs1 = torch.from_numpy(p1_sampler.sample_indices(w_p1_bs, uniform_p, 1, rng_np)).to(c_dev)
                 b1 = {
                     "tokens": corpus["p1_obs"][idxs1].long().to(device, non_blocking=True),
                     "goals": corpus["p1_goal"][idxs1].long().to(device, non_blocking=True),
@@ -2704,6 +2705,8 @@ def train_v3(args: argparse.Namespace) -> None:
             f"mae={ov0['verifier_distance_mae']:.3f} brier={ov0['verifier_value_brier']:.3f}{sh0}",
             flush=True,
         )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     p1_losses_buf: list[dict[str, float]] = []
     p2_losses_buf: list[dict[str, float]] = []
@@ -2727,9 +2730,13 @@ def train_v3(args: argparse.Namespace) -> None:
         prog = min(1.0, frac)
         tau_ema = 0.96 + 0.036 * 0.5 * (1.0 - math.cos(math.pi * prog))
 
-        # Interleaved Phase-1 JEPA step (every 2 steps with p1_batch=128 on v6/v7; every 4 steps on legacy) + Phase-2
+        # Interleaved Phase-1 JEPA step (every 2 steps on v6/v7, VRAM-scaled p1_batch) + Phase-2
         p1_cadence = 2 if (is_v6 or is_v7) else 4
-        p1_batch = min(batch_size, 128) if (is_v6 or is_v7) else min(batch_size, 64)
+        if is_v6 or is_v7:
+            p1_cap = 32 if (device.type == "cuda" and vram_gb < 20.0) else (64 if (device.type == "cuda" and vram_gb < 26.0) else 128)
+            p1_batch = min(batch_size, p1_cap)
+        else:
+            p1_batch = min(batch_size, 32 if (device.type == "cuda" and vram_gb < 20.0) else 64)
         c_dev = corpus["p1_obs"].device
         if step % p1_cadence == 1:
             idxs1 = torch.from_numpy(p1_sampler.sample_indices(p1_batch, bucket_probs, max_stage, rng_np)).to(c_dev)
