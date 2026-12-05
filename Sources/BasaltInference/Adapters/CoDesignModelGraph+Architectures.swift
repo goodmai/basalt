@@ -41,21 +41,21 @@ package struct CoDesignModelHints: Sendable, Equatable {
         hiddenProbe: MLXArray,
         hints: CoDesignModelHints
     ) -> [Int] {
-        if let provided = (model as? KVCacheDimensionProvider)?.kvHeads, !provided.isEmpty {
-            return provided
-        }
+        let provided = (model as? KVCacheDimensionProvider)?.kvHeads ?? []
         var heads: [Int] = []
         var idx = 0
         while modules["\(modelPrefix).layers.\(idx).self_attn.q_proj"] != nil {
             let prefix = "\(modelPrefix).layers.\(idx)"
-            if let explicit = hints.numKeyValueHeads, explicit > 0 {
-                heads.append(explicit)
-            } else if let kProj = modules["\(prefix).self_attn.k_proj"] as? UnaryLayer,
-                      let normW = params["\(prefix).self_attn.q_norm.weight"] ?? params["\(prefix).self_attn.k_norm.weight"] {
+            if let kProj = modules["\(prefix).self_attn.k_proj"] as? UnaryLayer,
+               let normW = params["\(prefix).self_attn.q_norm.weight"] ?? params["\(prefix).self_attn.k_norm.weight"] {
                 let headDim = normW.dim(0)
                 let kOut = kProj(hiddenProbe).dim(-1)
                 guard headDim > 0, kOut % headDim == 0 else { return [] }
                 heads.append(kOut / headDim)
+            } else if provided.indices.contains(idx), provided[idx] > 0 {
+                heads.append(provided[idx])
+            } else if let explicit = hints.numKeyValueHeads, explicit > 0 {
+                heads.append(explicit)
             } else if let prior = heads.last {
                 heads.append(prior)
             } else {
@@ -150,7 +150,7 @@ private struct CoDesignLayerBuilder {
     ) -> CoDesignAttentionLayer? {
         let prefix = "\(modelPrefix).layers.\(index)"
         guard let parts = extractBaseParts(prefix: prefix, kvHeads: kvHeads) else { return nil }
-        let (attnHeads, headDim) = resolveDims(k: parts.k, qOutDim: parts.q(hiddenProbe).dim(-1), kvHeads: kvHeads, previousLayers: previousLayers)
+        let (attnHeads, headDim) = resolveDims(prefix: prefix, k: parts.k, qOutDim: parts.q(hiddenProbe).dim(-1), kvHeads: kvHeads, previousLayers: previousLayers)
         guard headDim > 0, attnHeads > 0 else { return nil }
         let isSliding = resolveIsSliding(index: index, headDim: headDim, previousLayers: previousLayers)
         let sourceIdx = parts.k == nil ? resolveKVSource(isSliding: isSliding, headDim: headDim, previousLayers: previousLayers) : nil
@@ -180,8 +180,13 @@ private struct CoDesignLayerBuilder {
     }
 
     private func resolveDims(
-        k: UnaryLayer?, qOutDim: Int, kvHeads: Int, previousLayers: [CoDesignAttentionLayer]
+        prefix: String, k: UnaryLayer?, qOutDim: Int, kvHeads: Int, previousLayers: [CoDesignAttentionLayer]
     ) -> (attentionHeads: Int, headDim: Int) {
+        if let normW = params["\(prefix).self_attn.q_norm.weight"] ?? params["\(prefix).self_attn.k_norm.weight"] {
+            let headDim = normW.dim(0)
+            guard headDim > 0, qOutDim % headDim == 0 else { return (0, 0) }
+            return (qOutDim / headDim, headDim)
+        }
         if let k {
             let headDim = k(hiddenProbe).dim(-1) / kvHeads
             guard headDim > 0, qOutDim % headDim == 0 else { return (0, 0) }
