@@ -158,10 +158,17 @@ extension ModelProbe {
     static let logger = BasaltLogger(module: "ModelProbe")
 
     static func facts(_ context: ModelContext) throws -> Facts {
-        let tokenizer = context.tokenizer
+        try facts(model: context.model, tokenizer: context.tokenizer, stopTokenIds: MLXInferenceEngine.stopTokenIds(context))
+    }
+
+    static func facts(
+        model: any LanguageModel,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        stopTokenIds: Set<Int>
+    ) throws -> Facts {
         let text = encoded(perplexityText, tokenizer)
         let input = LMInput.Text(tokens: MLXArray(text.map(Int32.init)).reshaped(1, -1))
-        let logits = context.model(input, cache: try context.model.newCache(parameters: nil), state: nil).logits[0].asType(.float32)
+        let logits = model(input, cache: try model.newCache(parameters: nil), state: nil).logits[0].asType(.float32)
         let logp = logits - logSumExp(logits, axis: -1, keepDims: true)
         let entropy = EntropyDynamicTemperature.entropy(logits).mean()
         let targets = MLXArray(text.dropFirst().map(Int32.init))[0..., .newAxis]
@@ -171,10 +178,10 @@ extension ModelProbe {
         return Facts(
             template: template(tokenizer),
             echoed: tokenizer.decode(tokenIds: tokenizer.encode(text: roundTripText, addSpecialTokens: false), skipSpecialTokens: true),
-            stopTokens: MLXInferenceEngine.stopTokenIds(context).sorted().map { StopToken(id: $0, name: tokenizer.convertIdToToken($0)) },
+            stopTokens: stopTokenIds.sorted().map { StopToken(id: $0, name: tokenizer.convertIdToToken($0)) },
             vocabularySize: logits.dim(-1), nonFiniteLogits: nonFinite.item(Int.self),
             meanEntropy: entropy.item(Float.self), perplexity: perplexity.item(Float.self),
-            answers: try knownAnswers.map { try known($0.prompt, expected: $0.expected, context: context) })
+            answers: try knownAnswers.map { try known($0.prompt, expected: $0.expected, model: model, tokenizer: tokenizer) })
     }
 
     static func encoded(_ text: String, _ tokenizer: any MLXLMCommon.Tokenizer) -> [Int] {
@@ -195,20 +202,35 @@ extension ModelProbe {
     }
 
     static func known(_ prompt: String, expected: String, context: ModelContext, tokens: Int = answerTokens) throws -> Answer {
-        let chat = try? context.tokenizer.applyChatTemplate(
+        try known(prompt, expected: expected, model: context.model, tokenizer: context.tokenizer, tokens: tokens)
+    }
+
+    static func known(
+        _ prompt: String,
+        expected: String,
+        model: any LanguageModel,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        tokens: Int = answerTokens
+    ) throws -> Answer {
+        let chat = try? tokenizer.applyChatTemplate(
             messages: [["role": "user", "content": prompt]], tools: nil, additionalContext: ["enable_thinking": false])
         var answer = Answer(expected: expected, got: "")
-        for ids in [chat, encoded(prompt, context.tokenizer)].compactMap({ $0 }) where Self.answer(answer) != nil {
-            answer = Answer(expected: expected, got: try greedy(ids, context: context, tokens: tokens))
+        for ids in [chat, encoded(prompt, tokenizer)].compactMap({ $0 }) where Self.answer(answer) != nil {
+            answer = Answer(expected: expected, got: try greedy(ids, model: model, tokenizer: tokenizer, tokens: tokens))
         }
         return answer
     }
 
-    static func greedy(_ ids: [Int], context: ModelContext, tokens: Int = answerTokens) throws -> String {
+    static func greedy(
+        _ ids: [Int],
+        model: any LanguageModel,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        tokens: Int = answerTokens
+    ) throws -> String {
         let generated = try TokenIterator(
-            input: LMInput(tokens: MLXArray(ids.map(Int32.init))), model: context.model,
+            input: LMInput(tokens: MLXArray(ids.map(Int32.init))), model: model,
             parameters: GenerateParameters(maxTokens: tokens, temperature: 0))
-        return context.tokenizer.decode(tokenIds: Array(generated), skipSpecialTokens: true)
+        return tokenizer.decode(tokenIds: Array(generated), skipSpecialTokens: true)
     }
 
     static func run(_ container: ModelContainer, family: String? = nil) async throws -> ModelProbe {

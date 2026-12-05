@@ -39,6 +39,7 @@ public struct PairedEvaluationSpec: Sendable {
     public let config: PairedTestRunConfig
     public var editorEncode: (@Sendable (String) -> [Int])? = nil
     public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
+    public var tokenizer: (any MLXLMCommon.Tokenizer)? = nil
 
     public init(
         encode: @escaping @Sendable (String) -> [Int],
@@ -61,6 +62,12 @@ public struct PairedEvaluationSpec: Sendable {
     public func withEditorSampling(_ sampling: EditorSamplingConfig) -> PairedEvaluationSpec {
         var copy = self
         copy.editorSampling = sampling
+        return copy
+    }
+
+    public func withTokenizer(_ tokenizer: (any MLXLMCommon.Tokenizer)?) -> PairedEvaluationSpec {
+        var copy = self
+        copy.tokenizer = tokenizer
         return copy
     }
 }
@@ -137,15 +144,76 @@ public enum PairedTestRunner {
         spec: PairedEvaluationSpec
     ) throws -> (samples: [PairedSamplePair], records: [SelfRewriteCensusRecord]) {
         let copyModel = try copy.model
-        var samples: [PairedSamplePair] = []
-        var records: [SelfRewriteCensusRecord] = []
-        samples.reserveCapacity(problems.count * spec.config.seeds.count)
-        records.reserveCapacity(problems.count * spec.config.seeds.count)
+        let baseCompletions = try generateCompletions(problems: problems, model: original, spec: spec)
+        let editedCompletions = try generateCompletions(problems: problems, model: copyModel, spec: spec)
+        return buildPairedOutcomes(
+            problems: problems,
+            baseCompletions: baseCompletions,
+            editedCompletions: editedCompletions,
+            spec: spec
+        )
+    }
+}
+
+extension PairedTestRunner {
+    static func generateCompletions(
+        problems: [PairedProblem],
+        model: any LanguageModel,
+        spec: PairedEvaluationSpec
+    ) throws -> [GeneratedCompletion] {
+        var pairPrompts: [[Int]] = []
+        var pairSeeds: [UInt64] = []
+        pairPrompts.reserveCapacity(problems.count * spec.config.seeds.count)
+        pairSeeds.reserveCapacity(problems.count * spec.config.seeds.count)
         for problem in problems {
             let promptIds = spec.encode(problem.prompt)
             for seed in spec.config.seeds {
-                let base = try generateWithMetrics(promptIds: promptIds, model: original, seed: seed, spec: spec)
-                let edited = try generateWithMetrics(promptIds: promptIds, model: copyModel, seed: seed, spec: spec)
+                pairPrompts.append(promptIds)
+                pairSeeds.append(seed)
+            }
+        }
+        if let batched = try BatchedDecoder.generateBatch(
+            prompts: pairPrompts,
+            model: model,
+            maxTokens: spec.config.maxTokens,
+            temperature: spec.config.temperature,
+            stopTokenIds: spec.config.stopTokenIds
+        ) {
+            return batched.map { out in
+                let text = spec.decode(out.tokens)
+                return GeneratedCompletion(
+                    text: text,
+                    tokenCount: out.tokens.count,
+                    wasCut: !out.stoppedByStopToken && out.tokens.count >= spec.config.maxTokens,
+                    isLooping: RepetitionCompression.isLooping(text)
+                )
+            }
+        }
+        var completions: [GeneratedCompletion] = []
+        completions.reserveCapacity(pairPrompts.count)
+        for (promptIds, seed) in zip(pairPrompts, pairSeeds) {
+            try Task.checkCancellation()
+            completions.append(try generateWithMetrics(promptIds: promptIds, model: model, seed: seed, spec: spec))
+        }
+        return completions
+    }
+
+    static func buildPairedOutcomes(
+        problems: [PairedProblem],
+        baseCompletions: [GeneratedCompletion],
+        editedCompletions: [GeneratedCompletion],
+        spec: PairedEvaluationSpec
+    ) -> (samples: [PairedSamplePair], records: [SelfRewriteCensusRecord]) {
+        var samples: [PairedSamplePair] = []
+        var records: [SelfRewriteCensusRecord] = []
+        samples.reserveCapacity(baseCompletions.count)
+        records.reserveCapacity(baseCompletions.count)
+        var cursor = 0
+        for problem in problems {
+            for seed in spec.config.seeds {
+                let base = baseCompletions[cursor]
+                let edited = editedCompletions[cursor]
+                cursor += 1
                 let baseGrade = spec.grader.grade(response: base.text, problem: problem)
                 let editedGrade = spec.grader.grade(response: edited.text, problem: problem)
                 let metrics = PairedSampleMetrics(
@@ -184,7 +252,9 @@ public enum PairedTestRunner {
         }
         return (samples, records)
     }
+}
 
+extension PairedTestRunner {
     static func generate(
         promptIds: [Int],
         model: any LanguageModel,
@@ -227,6 +297,7 @@ public enum PairedTestRunner {
             var out: [Int] = []
             out.reserveCapacity(tokenLimit)
             while let token = iterator.next() {
+                try Task.checkCancellation()
                 if spec.config.stopTokenIds.contains(token) {
                     stoppedByStopToken = true
                     break

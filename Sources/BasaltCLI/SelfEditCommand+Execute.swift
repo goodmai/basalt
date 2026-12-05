@@ -84,6 +84,9 @@ extension SelfEditCommand {
         )
         .withTranscriptURL(prepared.transcriptURL)
         .withMaxEditorTokens(maxEditorTokens ?? 1024)
+        .withBaseAdapterURLs(prepared.baseAdapterURLs)
+        .withGateRequest(prepared.gateRequest)
+        .withLineageURL(prepared.lineageURL)
 
         let evalConfig = PairedTestRunConfig(
             seeds: seedList,
@@ -132,5 +135,19 @@ extension SelfEditCommand {
                 editor: request.editor
             )
         }
+    }
+
+    public func validatedBaseAdapterURLs() throws -> [URL] {
+        var urls: [URL] = []
+        urls.reserveCapacity(baseAdapter.count)
+        for path in baseAdapter {
+            let url = URL(fileURLWithPath: path)
+            let adapter = try EditAdapter.from(directory: url)
+            guard adapter.program.approval == .approved else {
+                throw SelfRewriteSessionError.unapprovedBaseAdapter(path: url.path, status: adapter.program.approval)
+            }
+            urls.append(url)
+        }
+        return urls
     }
 }

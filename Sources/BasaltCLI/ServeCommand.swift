@@ -1,5 +1,6 @@
 import Foundation
 import ArgumentParser
+import BasaltBench
 import BasaltCore
 import BasaltInference
 import BasaltServer
@@ -239,6 +240,11 @@ extension ServeCommand {
         .withPipeline(stages)
         .withPipelines(pipelines)
         .withImageSynthesizer(imageSynthesizer)
+        .withSelfEditGPULock { operation in
+            try await GPULock.withLock(timeout: .seconds(300)) {
+                try await operation()
+            }
+        }
     }
 
     private func makeOrchestrator(

@@ -20,6 +20,8 @@ public final class MCPServer: Service, Sendable {
         var selfEditSessions = SelfEditSessionStore()
         var selfEditDirectory: URL = SelfEditSessionRecord.defaultDirectory()
         var containerOps = ContainerOperations.live()
+        var selfEditGPULock: (@Sendable (@escaping @Sendable () async throws -> SelfEditRunOutcome) async throws -> SelfEditRunOutcome)?
+        var selfEditEditor: (any EditSessionEditor)?
     }
 
     let orchestrator: any ModelOrchestrating
@@ -45,6 +47,10 @@ public final class MCPServer: Service, Sendable {
     var selfEditSessions: SelfEditSessionStore { options.selfEditSessions }
     var selfEditDirectory: URL { options.selfEditDirectory }
     var containerOps: ContainerOperations { options.containerOps }
+    var selfEditGPULock: (@Sendable (@escaping @Sendable () async throws -> SelfEditRunOutcome) async throws -> SelfEditRunOutcome)? {
+        options.selfEditGPULock
+    }
+    var selfEditEditor: (any EditSessionEditor)? { options.selfEditEditor }
 
     public init(
         orchestrator: any ModelOrchestrating,
@@ -121,6 +127,20 @@ public final class MCPServer: Service, Sendable {
         return MCPServer(self, options: next)
     }
 
+    public func withSelfEditGPULock(
+        _ lockRunner: @escaping @Sendable (@escaping @Sendable () async throws -> SelfEditRunOutcome) async throws -> SelfEditRunOutcome
+    ) -> MCPServer {
+        var next = options
+        next.selfEditGPULock = lockRunner
+        return MCPServer(self, options: next)
+    }
+
+    package func withSelfEditEditor(_ editor: (any EditSessionEditor)?) -> MCPServer {
+        var next = options
+        next.selfEditEditor = editor
+        return MCPServer(self, options: next)
+    }
+
     package func withPipelines(_ registry: PipelineRegistry?) -> MCPServer {
         var next = options
         next.pipelines = registry
@@ -177,6 +197,11 @@ extension MCPServer {
     }
 
     public func run() async {
+        defer {
+            await withTaskCancellationShield {
+                await selfEditSessions.cancelAll()
+            }
+        }
         for await line in makeInput().cancelOnGracefulShutdown() {
             guard !Task.isCancelled && !Task.isShuttingDownGracefully else { break }
             guard !line.isEmpty else { continue }

@@ -183,12 +183,28 @@ extension MLXInferenceEngine {
         return row
     }
 
-    static func greedy(_ ids: [Int], context: ModelContext, probe: (any ForwardProbe)?, maxTokens: Int, stops: Set<Int>) throws -> [Int] {
-        let cache = try context.model.newCache(parameters: nil)
+    static func greedy(
+        _ ids: [Int],
+        context: ModelContext,
+        probe: (any ForwardProbe)?,
+        maxTokens: Int,
+        stops: Set<Int>
+    ) throws -> [Int] {
+        try greedy(ids, model: context.model, probe: probe, maxTokens: maxTokens, stops: stops)
+    }
+
+    static func greedy(
+        _ ids: [Int],
+        model: any LanguageModel,
+        probe: (any ForwardProbe)?,
+        maxTokens: Int,
+        stops: Set<Int>
+    ) throws -> [Int] {
+        let cache = try model.newCache(parameters: nil)
         var input = ids
         var tokens: [Int] = []
         while tokens.count < maxTokens {
-            let next = argMax(forward(context, probe: probe, input, cache: cache)[0, -1], axis: -1).item(Int.self)
+            let next = argMax(forward(model, probe: probe, input, cache: cache)[0, -1], axis: -1).item(Int.self)
             tokens.append(next)
             if stops.contains(next) { break }
             input = [next]
@@ -196,15 +212,29 @@ extension MLXInferenceEngine {
         return tokens
     }
 
-    static func logProbabilities(_ path: [Int], from start: Int, context: ModelContext, probe: (any ForwardProbe)?) throws -> MLXArray {
-        let logits = forward(context, probe: probe, path, cache: try context.model.newCache(parameters: nil))[0, start ..< (path.count - 1)]
+    static func logProbabilities(
+        _ path: [Int],
+        from start: Int,
+        context: ModelContext,
+        probe: (any ForwardProbe)?
+    ) throws -> MLXArray {
+        try logProbabilities(path, from: start, model: context.model, probe: probe)
+    }
+
+    static func logProbabilities(
+        _ path: [Int],
+        from start: Int,
+        model: any LanguageModel,
+        probe: (any ForwardProbe)?
+    ) throws -> MLXArray {
+        let logits = forward(model, probe: probe, path, cache: try model.newCache(parameters: nil))[0, start ..< (path.count - 1)]
             .asType(.float32)
         return logits - logSumExp(logits, axis: -1, keepDims: true)
     }
 
     static func forward(_ context: ModelContext, probe: (any ForwardProbe)?, _ tokens: [Int], cache: [KVCache]) -> MLXArray {
         var state: LMOutput.State?
-        return forward(context, probe: probe, tokens, cache: cache, state: &state)
+        return forward(context.model, probe: probe, tokens, cache: cache, state: &state)
     }
 
     static func forward(
@@ -214,11 +244,26 @@ extension MLXInferenceEngine {
         cache: [KVCache],
         state: inout LMOutput.State?
     ) -> MLXArray {
-        if let probe, state == nil, let probable = context.model as? any BasaltProbableModel {
+        forward(context.model, probe: probe, tokens, cache: cache, state: &state)
+    }
+
+    static func forward(_ model: any LanguageModel, probe: (any ForwardProbe)?, _ tokens: [Int], cache: [KVCache]) -> MLXArray {
+        var state: LMOutput.State?
+        return forward(model, probe: probe, tokens, cache: cache, state: &state)
+    }
+
+    static func forward(
+        _ model: any LanguageModel,
+        probe: (any ForwardProbe)?,
+        _ tokens: [Int],
+        cache: [KVCache],
+        state: inout LMOutput.State?
+    ) -> MLXArray {
+        if let probe, state == nil, let probable = model as? any BasaltProbableModel {
             return probable.forwardWithProbe(MLXArray(tokens)[.newAxis], cache: cache, probe: probe)
         }
         return withBasaltForwardProbe(probe) {
-            let out = context.model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: cache, state: state)
+            let out = model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: cache, state: state)
             state = out.state
             return out.logits
         }
