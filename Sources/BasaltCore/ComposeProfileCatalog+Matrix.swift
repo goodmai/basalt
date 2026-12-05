@@ -297,4 +297,48 @@ extension ComposeProfileCatalog {
         }
         return list
     }
+
+    public static let edge0Profiles: [V22ComposeSpecialist] = [
+        V22ComposeSpecialist(
+            id: "24gb-edge0-120b-q3k",
+            tier: .gb24,
+            archetype: .moeFrontier,
+            primaryModel: "Edge0/Edge0-120B-q3k",
+            estimatedPeakGB: 14.0,
+            badges: ["Edge0-120B", "SSD Stream", "Group Latent"],
+            yaml: """
+                version: "2.2"
+                name: 24gb-edge0-120b-q3k
+                memory: auto
+                experimental:
+                  expert_streaming: true
+                  expert_cache_gb: 5.5
+                models:
+                  chat:
+                    source: Edge0/Edge0-120B-q3k
+                pipeline:
+                  answer: chat
+                """
+        ),
+        V22ComposeSpecialist(
+            id: "64gb-edge0-120b-q3k",
+            tier: .gb64,
+            archetype: .moeFrontier,
+            primaryModel: "Edge0/Edge0-120B-q3k",
+            estimatedPeakGB: 35.9,
+            badges: ["Edge0-120B", "Resident", "Group Latent"],
+            yaml: """
+                version: "2.2"
+                name: 64gb-edge0-120b-q3k
+                memory: auto
+                experimental:
+                  smallm_kernel: true
+                models:
+                  chat:
+                    source: Edge0/Edge0-120B-q3k
+                pipeline:
+                  answer: chat
+                """
+        ),
+    ]
 }

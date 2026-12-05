@@ -141,6 +141,114 @@ public struct GGUFFile: Sendable {
     }
 }
 
+public struct GGUFRawTensorInfo: Sendable, Equatable {
+    public let name: String
+    public let rawType: UInt32
+    public let dims: [Int]
+    public let relativeOffset: Int64
+    public let byteOffset: Int64
+
+    public var ggmlType: GGMLType? { GGMLType(rawValue: rawType) }
+}
+
+public struct GGUFHeaderInfo: Sendable, Equatable {
+    public let version: UInt32
+    public let metadata: [String: GGUFValue]
+    public let alignment: Int
+    public let dataStartOffset: Int64
+    public let tensors: [GGUFRawTensorInfo]
+
+    public func tensor(_ name: String) -> GGUFRawTensorInfo? {
+        tensors.first { $0.name == name }
+    }
+
+    public static func parse(from data: Data, fileSize: Int64? = nil, path: String = "<gguf>") throws(BasaltError) -> GGUFHeaderInfo {
+        var reader = GGUFReader(data: data, path: path)
+        guard try reader.u32() == GGUFFile.magic else {
+            throw .modelConfigurationInvalid(path: path, reason: "not a GGUF file (no GGUF magic)")
+        }
+        let version = try reader.u32()
+        guard version == 2 || version == 3 else {
+            throw .modelConfigurationInvalid(path: path, reason: "GGUF version \(version) is not supported (2 or 3)")
+        }
+        let (tensorCount, keyCount) = (try reader.count(), try reader.count())
+        var metadata: [String: GGUFValue] = [:]
+        for _ in 0 ..< keyCount { metadata[try reader.string()] = try reader.value(type: try reader.u32()) }
+        var rawInfos: [(name: String, rawType: UInt32, dims: [Int], offset: Int64)] = []
+        rawInfos.reserveCapacity(min(tensorCount, 4096))
+        for _ in 0 ..< tensorCount { rawInfos.append(try reader.rawTensorInfo()) }
+        let alignment = try GGUFFile.resolveAlignment(metadata["general.alignment"], path: path)
+        let (padded, padOverflow) = reader.position.addingReportingOverflow(alignment - 1)
+        guard !padOverflow else {
+            throw .modelConfigurationInvalid(path: path, reason: "GGUF header alignment overflows file bounds")
+        }
+        let dataStart = Int64((padded / alignment) * alignment)
+        var tensors: [GGUFRawTensorInfo] = []
+        tensors.reserveCapacity(rawInfos.count)
+        for info in rawInfos {
+            let (absOffset, ov) = dataStart.addingReportingOverflow(info.offset)
+            guard !ov, absOffset >= 0 else {
+                throw .modelConfigurationInvalid(path: path, reason: "tensor \(info.name) offset overflows bounds")
+            }
+            if let fileSize, absOffset > fileSize {
+                throw .modelConfigurationInvalid(path: path, reason: "tensor \(info.name) offset \(absOffset) exceeds file size \(fileSize)")
+            }
+            tensors.append(GGUFRawTensorInfo(
+                name: info.name,
+                rawType: info.rawType,
+                dims: info.dims,
+                relativeOffset: info.offset,
+                byteOffset: absOffset
+            ))
+        }
+        return GGUFHeaderInfo(
+            version: version,
+            metadata: metadata,
+            alignment: alignment,
+            dataStartOffset: dataStart,
+            tensors: tensors
+        )
+    }
+
+    public static func read(from url: URL, initialBytes: Int = 65_536) throws(BasaltError) -> (header: GGUFHeaderInfo, fileSize: Int64) {
+        let resolved = url.resolvingSymlinksInPath()
+        let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? -1
+        guard size >= 24 else {
+            throw .modelConfigurationInvalid(path: url.path, reason: "GGUF file is missing or too small")
+        }
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: resolved)
+        } catch {
+            throw .modelConfigurationInvalid(path: url.path, reason: "cannot open GGUF file: \(error.localizedDescription)")
+        }
+        defer { try? handle.close() }
+        var limit = min(Int(min(size, Int64(16_777_216))), max(4096, initialBytes))
+        while true {
+            try? handle.seek(toOffset: 0)
+            let prefix = (try? handle.read(upToCount: limit)) ?? Data()
+            do {
+                let header = try parse(from: prefix, fileSize: size, path: url.path)
+                return (header, size)
+            } catch {
+                if case .modelConfigurationInvalid(_, let reason) = error,
+                   reason.contains("truncated"),
+                   Int64(limit) < min(size, Int64(16_777_216)) {
+                    limit = min(Int(min(size, Int64(16_777_216))), limit * 4)
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+}
+
+extension GGUFFile {
+    static func resolveAlignment(_ raw: GGUFValue?, path: String) throws(BasaltError) -> Int {
+        try validatedAlignment(raw, path: path)
+    }
+}
+
 struct GGUFReader {
     let data: Data
     let path: String
@@ -208,19 +316,27 @@ struct GGUFReader {
         return .array(values)
     }
 
-    mutating func tensorInfo() throws(BasaltError) -> (name: String, type: GGMLType, dims: [Int], offset: Int) {
+    mutating func rawTensorInfo() throws(BasaltError) -> (name: String, rawType: UInt32, dims: [Int], offset: Int64) {
         let name = try string()
         let rank = Int(try u32())
         guard (1 ... 4).contains(rank) else { throw .modelConfigurationInvalid(path: path, reason: "tensor \(name) has \(rank) dimensions") }
         var dims: [Int] = []
         for _ in 0 ..< rank { dims.append(try count()) }
         let raw = try u32()
-        guard let type = GGMLType(rawValue: raw) else {
-            throw .modelConfigurationInvalid(path: path, reason: "tensor \(name) has GGML type \(raw), which basalt does not dequantize")
-        }
-        guard let offset = Int(exactly: try integer(UInt64.self)), offset >= 0 else {
+        guard let offset = Int64(exactly: try integer(UInt64.self)), offset >= 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "tensor \(name) has an invalid byte offset")
         }
-        return (name, type, dims, offset)
+        return (name, raw, dims, offset)
+    }
+
+    mutating func tensorInfo() throws(BasaltError) -> (name: String, type: GGMLType, dims: [Int], offset: Int) {
+        let raw = try rawTensorInfo()
+        guard let type = GGMLType(rawValue: raw.rawType) else {
+            throw .modelConfigurationInvalid(path: path, reason: "tensor \(raw.name) has GGML type \(raw.rawType), which basalt does not dequantize")
+        }
+        guard let offset = Int(exactly: raw.offset) else {
+            throw .modelConfigurationInvalid(path: path, reason: "tensor \(raw.name) has an invalid byte offset")
+        }
+        return (raw.name, type, raw.dims, offset)
     }
 }

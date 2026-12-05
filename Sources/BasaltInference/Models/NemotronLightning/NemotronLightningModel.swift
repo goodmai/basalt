@@ -161,11 +161,26 @@ package final class NemotronLatentMoEMixer: Module, UnaryLayer {
         let routed = gate(x)
         let latentIn = fc1LatentProj.map { $0(x) } ?? x
         let expertOut = switchMLP(latentIn, routed.indices)
-        var y = (expertOut.asType(.float32) * routed.weights.expandedDimensions(axis: -1))
-            .sum(axis: -2)
-            .asType(expertOut.dtype)
-        if let fc2LatentProj {
-            y = fc2LatentProj(y)
+        var y: MLXArray
+        if let fc2LatentProj, fc2LatentProj.bias == nil, !(fc2LatentProj is any Quantized) {
+            y = LatentMoEReduction.combineAndProjectUp(
+                expertOut: expertOut,
+                weights: routed.weights,
+                groupIndices: nil,
+                numGroups: 1,
+                upProjGroups: fc2LatentProj.weight.expandedDimensions(axis: 0),
+                outputDType: expertOut.dtype
+            )
+        } else {
+            y = LatentMoEReduction.combineGroupLatents(
+                expertOut: expertOut,
+                weights: routed.weights,
+                groupIndices: nil,
+                numGroups: 1
+            ).asType(expertOut.dtype)
+            if let fc2LatentProj {
+                y = fc2LatentProj(y)
+            }
         }
         if let sharedExperts {
             y = y + sharedExperts(residuals)

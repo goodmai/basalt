@@ -156,6 +156,9 @@ extension ModelFitAnalyzer {
         _ directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount = .zero, streaming: ExpertStreaming = ExpertStreaming(),
         host: ExpertArenaHost = .current()
     ) -> (fitLevel: FitLevel, streaming: ExpertStreamingFootprint?) {
+        if let edge0 = edge0PackSummary(in: directory) {
+            return classifyEdge0(edge0, directory: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, streaming: streaming, host: host)
+        }
         let shards = safetensorsShards(in: directory)
         let rawWeights = ByteCount(shards.reduce(Int64(0)) { $0 + resolvedFileSize(of: $1) })
         let weights = max(.zero, rawWeights - ssdResidentBytes(in: directory))

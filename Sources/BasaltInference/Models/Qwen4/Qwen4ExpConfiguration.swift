@@ -15,6 +15,9 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
     public var pleVocabSize: Int
     public var pleNGramSize: Int
     public var pleNumShards: Int
+    public var latentSize: Int?
+    public var latentGroups: Int
+    public var expertLabels: [Int]?
 
     enum OuterKeys: String, CodingKey {
         case textConfig = "text_config"
@@ -33,6 +36,9 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         case pleVocabSize = "ple_vocab_size"
         case pleNGramSize = "ple_ngram_size"
         case pleNumShards = "ple_num_shards"
+        case latentSize = "latent_size"
+        case latentGroups = "latent_groups"
+        case expertLabels = "expert_labels"
     }
 
     public init(from decoder: Decoder) throws {
@@ -60,6 +66,9 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         self.pleVocabSize = try c.decodeIfPresent(Int.self, forKey: .pleVocabSize) ?? 0
         self.pleNGramSize = try c.decodeIfPresent(Int.self, forKey: .pleNGramSize) ?? 2
         self.pleNumShards = try c.decodeIfPresent(Int.self, forKey: .pleNumShards) ?? 1
+        self.latentSize = try c.decodeIfPresent(Int.self, forKey: .latentSize)
+        self.latentGroups = try c.decodeIfPresent(Int.self, forKey: .latentGroups) ?? 1
+        self.expertLabels = try c.decodeIfPresent([Int].self, forKey: .expertLabels)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -77,6 +86,11 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         try c.encode(pleVocabSize, forKey: .pleVocabSize)
         try c.encode(pleNGramSize, forKey: .pleNGramSize)
         try c.encode(pleNumShards, forKey: .pleNumShards)
+        try c.encodeIfPresent(latentSize, forKey: .latentSize)
+        if latentSize != nil {
+            try c.encode(latentGroups, forKey: .latentGroups)
+            try c.encodeIfPresent(expertLabels, forKey: .expertLabels)
+        }
     }
 
     public func isMoELayer(_ layerIdx: Int) -> Bool {
@@ -112,6 +126,23 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
                 path: base.modelType,
                 reason: "qwen4_exp requires ple_layer_idx >= 0, ple_num_shards >= 1, and ple_ngram_size >= 1"
             )
+        }
+        if let latentSize {
+            guard latentSize > 0, latentGroups >= 1 else {
+                throw .modelConfigurationInvalid(
+                    path: base.modelType,
+                    reason: "qwen4_exp_latent requires latent_size > 0 and latent_groups >= 1"
+                )
+            }
+            if let expertLabels {
+                guard expertLabels.count == numExperts,
+                      expertLabels.allSatisfy({ $0 >= 0 && $0 < latentGroups }) else {
+                    throw .modelConfigurationInvalid(
+                        path: base.modelType,
+                        reason: "qwen4_exp_latent expert_labels must match num_experts in 0..<\(latentGroups)"
+                    )
+                }
+            }
         }
         return copy
     }
