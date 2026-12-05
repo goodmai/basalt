@@ -418,13 +418,37 @@ struct LongLoRAE2EServingAndConversionTests {
         #expect(CoDesignIntegrationSupport.maxAbsDiff(mergedWeights["model.layers.0.input_layernorm.weight"]!, trainedLayer0Norm) < 1e-5)
         #expect(CoDesignIntegrationSupport.maxAbsDiff(mergedWeights["model.embed_tokens.weight"]!, trainedEmbed) < 1e-5)
 
+        try verifySINQLongLoRAMerge(
+            adapterDir: adapterDir, sourceDir: sourceDir, root: root,
+            trainedFinalNorm: trainedFinalNorm, trainedLayer0Norm: trainedLayer0Norm, origLayer0Norm: origLayer0Norm)
+    }
+
+    private func verifySINQLongLoRAMerge(
+        adapterDir: URL, sourceDir: URL, root: URL,
+        trainedFinalNorm: MLXArray, trainedLayer0Norm: MLXArray, origLayer0Norm: MLXArray
+    ) throws {
         let sinqDir = root.appending(component: "merged-sinq")
         _ = try WeightConverter(
             precision: .affine(bits: 4, groupSize: 32), adapter: adapterDir, recipe: .sinq
         ).run(source: sourceDir, output: sinqDir)
         let sinqWeights = try MLX.loadArrays(url: sinqDir.appending(component: "model.safetensors"))
         #expect(CoDesignIntegrationSupport.maxAbsDiff(sinqWeights["model.norm.weight"]!, trainedFinalNorm) < 1e-4)
-        #expect(CoDesignIntegrationSupport.maxAbsDiff(sinqWeights["model.layers.0.input_layernorm.weight"]!, trainedLayer0Norm) < 1e-4)
+
+        let loraOnlyDir = root.appending(component: "adapter-lora-only")
+        try FileManager.default.createDirectory(at: loraOnlyDir, withIntermediateDirectories: true)
+        for file in ["adapter_config.json", "adapters.safetensors"] {
+            try FileManager.default.copyItem(at: adapterDir.appending(component: file), to: loraOnlyDir.appending(component: file))
+        }
+        let sinqNoExtraDir = root.appending(component: "merged-sinq-no-extra")
+        _ = try WeightConverter(
+            precision: .affine(bits: 4, groupSize: 32), adapter: loraOnlyDir, recipe: .sinq
+        ).run(source: sourceDir, output: sinqNoExtraDir)
+        let sinqNoExtra = try MLX.loadArrays(url: sinqNoExtraDir.appending(component: "model.safetensors"))
+        let actualNorm = sinqWeights["model.layers.0.input_layernorm.weight"]!.asType(.float32)
+        let noExtraNorm = sinqNoExtra["model.layers.0.input_layernorm.weight"]!.asType(.float32)
+        let expectedNorm = noExtraNorm * (trainedLayer0Norm.asType(.float32) / origLayer0Norm.asType(.float32))
+        #expect(CoDesignIntegrationSupport.maxAbsDiff(actualNorm, expectedNorm) < 1e-4)
+        #expect(CoDesignIntegrationSupport.maxAbsDiff(actualNorm, noExtraNorm) > 1e-3)
     }
 
     @Test("LongLoRA DoRA .m split, batching, checkpoint/resume, and hybrid refusal work deterministically")
