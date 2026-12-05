@@ -1166,7 +1166,7 @@ def _phase2_step_v3(
         per_dom_dw = torch.where(
             dom_ids <= 3,
             torch.full((b,), float(dist_loss_weight), dtype=torch.float32, device=device),
-            torch.full((b,), min(0.10, float(dist_loss_weight)), dtype=torch.float32, device=device),
+            torch.full((b,), min(0.02, float(dist_loss_weight)), dtype=torch.float32, device=device),
         )
         w_loss = _masked_mean(w_per_sample * w_weight * sample_w, w_mask)
         l_loss = _masked_mean(l_per_sample * sample_w, l_mask)
@@ -2645,8 +2645,12 @@ def train_v3(args: argparse.Namespace) -> None:
     anchor_bucket_weights_t: torch.Tensor | None = None
     if anchor_model is not None:
         init_aw = [ema_anchor_w * 0.25 for _ in BUCKETS]
-        if args.resume_from and "draughts100" in BUCKET_TO_ID:
-            init_aw[BUCKET_TO_ID["draughts100"]] = ema_anchor_w * 2.5
+        if args.resume_from:
+            if "draughts100" in BUCKET_TO_ID:
+                init_aw[BUCKET_TO_ID["draughts100"]] = ema_anchor_w * 2.5
+            for cb in ("chess", "chess960"):
+                if cb in BUCKET_TO_ID:
+                    init_aw[BUCKET_TO_ID[cb]] = ema_anchor_w * 0.50
         anchor_bucket_weights_t = torch.tensor(init_aw, dtype=torch.float32, device=device)
 
     best_bucket_solve: dict[str, float] = {b: 0.0 for b in BUCKETS}
