@@ -48,7 +48,7 @@ struct NNUEChessTrainingAndSearchTests {
                 tags: ChessPositionTags(isComposedMateStudy: false, naturalEndgameDistance: 8 + idx)))
         }
 
-        let cfg = QuietFilterConfig(maxEvalQSearchDiffCp: 65.0, maxEndgameMLHFraction: 0.15)
+        let cfg = QuietFilterConfig(tacticalQuotaFraction: 0.0, maxEvalQSearchDiffCp: 65.0, maxEndgameMLHFraction: 0.15)
         let result = NNUEChessDatasetFilter.filter(records, config: cfg)
         #expect(result.valueWDLCount == 85)
         #expect(result.rejectedNoisyCount == 10)
