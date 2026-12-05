@@ -1159,13 +1159,30 @@ def _phase2_step_v3(
         torch.full_like(t_dwin_eff, 0.70 if bellman_ema_model is not None else 0.50),
     )
     l_per_sample = F.huber_loss(out["d_loss"].float(), t_dloss, reduction="none", delta=1.0)
-    if eff_has_dist is not None:
-        w_loss = _masked_mean(w_per_sample * w_weight * sample_w, eff_has_dist)
-        l_loss = _masked_mean(l_per_sample * sample_w, is_2p * eff_has_dist)
+    if bellman_ema_model is not None:
+        base_hd_d = eff_has_dist if eff_has_dist is not None else torch.ones((b,), dtype=torch.float32, device=device)
+        w_mask = torch.where(is_2p > 0.5, base_hd_d * (t_val > 0.10).float(), base_hd_d)
+        l_mask = is_2p * base_hd_d * (t_val < -0.10).float()
+        per_dom_dw = torch.where(
+            dom_ids <= 3,
+            torch.full((b,), float(dist_loss_weight), dtype=torch.float32, device=device),
+            torch.full((b,), min(0.10, float(dist_loss_weight)), dtype=torch.float32, device=device),
+        )
+        w_loss = _masked_mean(w_per_sample * w_weight * sample_w, w_mask)
+        l_loss = _masked_mean(l_per_sample * sample_w, l_mask)
+        d_loss = w_loss + l_loss
+        d_loss_term = _masked_mean(per_dom_dw * w_per_sample * w_weight * sample_w, w_mask) + _masked_mean(
+            per_dom_dw * l_per_sample * sample_w, l_mask
+        )
     else:
-        w_loss = (w_per_sample * w_weight * sample_w).mean()
-        l_loss = _masked_mean(l_per_sample * sample_w, is_2p)
-    d_loss = w_loss + l_loss
+        if eff_has_dist is not None:
+            w_loss = _masked_mean(w_per_sample * w_weight * sample_w, eff_has_dist)
+            l_loss = _masked_mean(l_per_sample * sample_w, is_2p * eff_has_dist)
+        else:
+            w_loss = (w_per_sample * w_weight * sample_w).mean()
+            l_loss = _masked_mean(l_per_sample * sample_w, is_2p)
+        d_loss = w_loss + l_loss
+        d_loss_term = float(dist_loss_weight) * d_loss
 
     safe_logits = torch.where(legal_mask, masked_logits.float(), torch.full_like(masked_logits, -1e9, dtype=torch.float32))
     log_probs = F.log_softmax(safe_logits, dim=-1)
@@ -1266,7 +1283,7 @@ def _phase2_step_v3(
 
     total = (
         v_loss
-        + float(dist_loss_weight) * d_loss
+        + d_loss_term
         + 2.5 * pi_loss
         + 0.3 * sub_loss
         + 0.08 * route_aux
@@ -2707,6 +2724,73 @@ def train_v3(args: argparse.Namespace) -> None:
         )
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+    if args.resume_from and is_v7 and args.max_steps >= 20:
+        aux_align_params = [
+            p
+            for m in (aux_pi_head, aux_vd_head, aux_phase_head)
+            if m is not None
+            for p in m.parameters()
+            if p.requires_grad
+        ]
+        if aux_align_params:
+            align_opt = torch.optim.AdamW(aux_align_params, lr=8e-4, weight_decay=1e-5)
+            uniform_a = np.full((len(BUCKETS),), 1.0 / float(len(BUCKETS)), dtype=np.float64)
+            c_dev_a = corpus["p2_obs"].device
+            row_ga = torch.arange(batch_size, device=device).unsqueeze(1)
+            model.eval()
+            for _ in range(40):
+                ia = torch.from_numpy(p2_sampler.sample_indices(batch_size, uniform_a, 3, rng_np)).to(c_dev_a)
+                a_obs = corpus["p2_obs"][ia].long().to(device, non_blocking=True)
+                a_goal = corpus["p2_goal"][ia].long().to(device, non_blocking=True)
+                a_leg = corpus["p2_legal"][ia].long().to(device, non_blocking=True)
+                a_alts = corpus["p2_alts"][ia].long().to(device, non_blocking=True)
+                a_altp = corpus["p2_alt_p"][ia].float().to(device, non_blocking=True)
+                a_val = corpus["p2_val"][ia].float().to(device, non_blocking=True)
+                a_dist = corpus["p2_dist"][ia].float().to(device, non_blocking=True)
+                a_dom = corpus["p2_dom"][ia].long().to(device, non_blocking=True) if "p2_dom" in corpus else torch.zeros(batch_size, dtype=torch.long, device=device)
+
+                lm_a = torch.zeros(batch_size, ACTION_COUNT, dtype=torch.bool, device=device)
+                vla = a_leg >= 0
+                lm_a[row_ga.expand_as(a_leg)[vla], a_leg[vla]] = True
+                vaa = a_alts >= 0
+                lm_a[row_ga.expand_as(a_alts)[vaa], a_alts[vaa]] = True
+                n_la = lm_a.sum(dim=-1, keepdim=True).float()
+                n_aa = vaa.sum(dim=-1, keepdim=True).float()
+                rem_la = torch.clamp(n_la - n_aa, min=1.0)
+                asum = (a_altp * vaa.float()).sum(dim=-1, keepdim=True)
+                rmass = torch.where(asum > 0.96, torch.clamp(1.0 - asum, min=0.0), torch.full_like(asum, 0.05))
+                bgm = torch.where((n_la - n_aa) > 0, rmass / rem_la, torch.zeros_like(rem_la))
+                pta = torch.where(lm_a, bgm, torch.zeros(batch_size, ACTION_COUNT, dtype=torch.float32, device=device))
+                pta[row_ga.expand_as(a_alts)[vaa], a_alts[vaa]] = a_altp[vaa]
+                pta = pta / torch.clamp(pta.sum(dim=-1, keepdim=True), min=1e-6)
+
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                        za = model.phase1.cond_encoder(a_obs)
+                        hg_a = model.phase1.goal_encoder.encode_goal_tokens(a_goal)
+                        zg_a = rms_norm0(torch.mean(hg_a, dim=1))
+                        zs_a = model.project_goal_to_condition_space(zg_a)
+                        ztc_a, _, _ = model.phase1.cross_synth(za, zs_a.unsqueeze(1))
+
+                l_a = torch.zeros((), dtype=torch.float32, device=device)
+                a_pi_log = torch.where(lm_a, aux_pi_head(za).float(), torch.full((batch_size, ACTION_COUNT), -1e9, device=device))
+                l_a = l_a + (-(pta * torch.where(lm_a, F.log_softmax(a_pi_log, dim=-1), torch.zeros_like(a_pi_log))).sum(dim=-1).mean())
+                vd_a = aux_vd_head(za).float()
+                l_a = l_a + F.mse_loss(torch.tanh(vd_a[:, 0]), a_val)
+                is_c_a = (a_dom == 4) | (a_dom == 5)
+                if aux_phase_head is not None and is_c_a.any():
+                    _, pb_a, _ = compute_chess_piece_count_and_bucket(a_obs)
+                    sc_a, wdl_a = aux_phase_head(ztc_a, pb_a)
+                    tp_a = torch.clamp((a_val + 1.0) * 0.5, 1e-4, 1.0 - 1e-4)
+                    wz_a = corpus["p2_wdl_z"][ia].float().to(device) if "p2_wdl_z" in corpus else tp_a
+                    wc_a = torch.where(wz_a > 0.70, torch.full((batch_size,), 2, dtype=torch.long, device=device), torch.where(wz_a < 0.30, torch.zeros((batch_size,), dtype=torch.long, device=device), torch.ones((batch_size,), dtype=torch.long, device=device)))
+                    l_a = l_a + _masked_mean(F.binary_cross_entropy_with_logits(sc_a.float(), tp_a, reduction="none") + 0.5 * F.cross_entropy(wdl_a.float(), wc_a, reduction="none"), is_c_a.float())
+                align_opt.zero_grad(set_to_none=True)
+                l_a.backward()
+                align_opt.step()
+            del align_opt
+            print("[ts17] Pre-aligned aux heads (40 steps, backbone frozen)", flush=True)
 
     p1_losses_buf: list[dict[str, float]] = []
     p2_losses_buf: list[dict[str, float]] = []
