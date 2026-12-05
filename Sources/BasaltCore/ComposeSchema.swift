@@ -137,21 +137,7 @@ public enum ComposeSchema {
             Field("target", .choice(SubmissionTarget.allCases.map(\.rawValue))), Field("api_key_env", .string),
             Field("endpoint", .string), Field("subset", .string), Field("split", .string),
         ],
-        "compose_adapter": [
-            Field("base", .string), Field("method", .choice(["lora", "dora", "adalora", "phm", "oft"])),
-            Field("rank", .integer), Field("target_rank", .integer), Field("scale", .number),
-            Field("lora_alpha", .number), Field("use_rslora", .boolean),
-            Field("hypercomplex_dim", .integer), Field("factor_rank", .integer), Field("shared_basis", .boolean),
-            Field("block_size", .integer), Field("parameterization", .choice(OrthogonalParameterization.allCases.map(\.rawValue))),
-            Field("block_shared", .boolean), Field("corpus", .section("adapter_corpus")),
-            Field("output", .string), Field("layers", .integers),
-            Field("iterations", .integer), Field("batch_size", .integer),
-            Field("learning_rate", .number), Field("max_seq_len", .integer),
-            Field("optimizer", .choice(TrainingOptimizerKind.allCases.map(\.rawValue))),
-            Field("lora_plus_ratio", .number), Field("quantized_base_bits", .integer),
-            Field("checkpoint_every", .integer), Field("gate", .section("adapter_gate")),
-            Field("profiles", .names),
-        ],
+        "compose_adapter": adapterFields,
         "adapter_corpus": [
             Field("source", .string), Field("subset", .string), Field("split", .string),
             Field("max_rows", .integer), Field("min_pass_rate", .number),
@@ -210,6 +196,24 @@ public enum ComposeSchema {
 }
 
 extension ComposeSchema {
+    static let adapterFields: [Field] = [
+        Field("base", .string), Field("method", .choice(["lora", "dora", "adalora", "phm", "oft", "moe_lora"])),
+        Field("rank", .integer), Field("target_rank", .integer), Field("scale", .number),
+        Field("lora_alpha", .number), Field("use_rslora", .boolean),
+        Field("moe_experts", .integer), Field("moe_top_k", .integer),
+        Field("moe_shared_a", .boolean), Field("moe_load_balance_weight", .number),
+        Field("hypercomplex_dim", .integer), Field("factor_rank", .integer), Field("shared_basis", .boolean),
+        Field("block_size", .integer), Field("parameterization", .choice(OrthogonalParameterization.allCases.map(\.rawValue))),
+        Field("block_shared", .boolean), Field("corpus", .section("adapter_corpus")),
+        Field("output", .string), Field("layers", .integers),
+        Field("iterations", .integer), Field("batch_size", .integer),
+        Field("learning_rate", .number), Field("max_seq_len", .integer),
+        Field("optimizer", .choice(TrainingOptimizerKind.allCases.map(\.rawValue))),
+        Field("lora_plus_ratio", .number), Field("quantized_base_bits", .integer),
+        Field("checkpoint_every", .integer), Field("gate", .section("adapter_gate")),
+        Field("profiles", .names),
+    ]
+
     public static var jsonSchema: String {
         var definitions: [String: Any] = [:]
         for (name, fields) in sections {

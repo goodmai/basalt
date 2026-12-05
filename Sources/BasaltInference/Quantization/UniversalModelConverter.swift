@@ -176,7 +176,8 @@ extension UniversalModelConverter {
         let dt: DType = request.target == .denseFP16 ? .float16 : .bfloat16
         if let adapterPath = request.adapter {
             let summary = try await fuseAdapterIntoDense(
-                sourceURL: sourceURL, adapterURL: URL(fileURLWithPath: adapterPath),
+                sourceURL: sourceURL,
+                adapter: AdapterFuseInput(url: URL(fileURLWithPath: adapterPath), moeFuseMean: request.moeFuseMean),
                 outputURL: outputURL, dtype: dt, detected: detected, onProgress: onProgress)
             onProgress(.init(phase: "writing", completed: 2, total: 2, message: "Completed fused dense export"))
             return ModelConversionResult(
@@ -235,7 +236,8 @@ extension UniversalModelConverter {
             let tmp = FileManager.default.temporaryDirectory.appending(path: "basalt-fused-\(UUID().uuidString)")
             stagingURL = tmp
             _ = try await fuseAdapterIntoDense(
-                sourceURL: sourceURL, adapterURL: URL(fileURLWithPath: adapterPath),
+                sourceURL: sourceURL,
+                adapter: AdapterFuseInput(url: URL(fileURLWithPath: adapterPath), moeFuseMean: request.moeFuseMean),
                 outputURL: tmp, dtype: .bfloat16, detected: detected, onProgress: onProgress)
             activeRequest.adapter = nil
             workingSource = tmp
@@ -394,7 +396,7 @@ extension UniversalModelConverter {
         default:
             return (1, 0)
         }
-        let conv = WeightConverter(precision: prec, adapter: adapterURL, recipe: recipe)
+        let conv = WeightConverter(precision: prec, adapter: adapterURL, recipe: recipe, moeFuseMean: request.moeFuseMean)
         let sum = try await conv.runWithSINQ(source: sinqSource, output: outputURL, calibrationText: request.calibrationText)
         return (sum.shards, Int64(sum.bytesAfter))
     }

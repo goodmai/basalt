@@ -72,14 +72,15 @@ public struct MoELoRAConfig: Sendable, Codable, Equatable {
         numExperts: Int = 4,
         topK: Int? = 2,
         sharedA: Bool = true,
-        scale: Float = 10.0
+        scale: Float = 10.0,
+        loadBalanceWeight: Float = 0.01
     ) {
         self.rank = rank
         self.numExperts = numExperts
         self.topK = topK
         self.sharedA = sharedA
         self.scale = scale
-        self.loadBalanceWeight = 0.01
+        self.loadBalanceWeight = loadBalanceWeight
         self.layers = nil
         self.targetSuffixes = nil
     }
@@ -255,13 +256,156 @@ public enum AdapterMergeMath {
     }
 }
 
-public struct CalibrationTextPair: Sendable, Equatable {
+public struct CalibrationTextPair: Sendable, Equatable, Codable {
     public let prompt: String
     public let completion: String
 
     public init(prompt: String, completion: String) {
         self.prompt = prompt
         self.completion = completion
+    }
+}
+
+public enum MoEFusePolicy: String, Sendable, Codable, CaseIterable, Equatable {
+    case refuseDynamic = "refuse_dynamic"
+    case collapseMean = "collapse_mean"
+}
+
+public struct MoERouterCalibrationSpec: Sendable, Codable, Equatable {
+    public var iterations: Int
+    public var learningRate: Float
+    public var batchSize: Int
+    public var maxSeqLen: Int
+    public var loadBalanceWeight: Float
+    public var seed: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case iterations
+        case learningRate = "learning_rate"
+        case batchSize = "batch_size"
+        case maxSeqLen = "max_seq_len"
+        case loadBalanceWeight = "load_balance_weight"
+        case seed
+    }
+
+    public init(
+        iterations: Int = 20,
+        learningRate: Float = 5e-2,
+        batchSize: Int = 2,
+        maxSeqLen: Int = 256,
+        loadBalanceWeight: Float = 0.01,
+        seed: UInt64 = 42
+    ) {
+        self.iterations = iterations
+        self.learningRate = learningRate
+        self.batchSize = batchSize
+        self.maxSeqLen = maxSeqLen
+        self.loadBalanceWeight = loadBalanceWeight
+        self.seed = seed
+    }
+
+    public func validate(prefix: String = "moe_lora") throws(BasaltError) {
+        guard (1 ... 10_000).contains(iterations) else {
+            throw .invalidRequestStructure(details: "\(prefix): iterations must be in 1...10000")
+        }
+        guard learningRate.isFinite, learningRate > 0, learningRate <= 10.0 else {
+            throw .invalidRequestStructure(details: "\(prefix): learningRate must be finite and in (0, 10]")
+        }
+        guard (1 ... 64).contains(batchSize) else {
+            throw .invalidRequestStructure(details: "\(prefix): batchSize must be in 1...64")
+        }
+        guard (16 ... 32_768).contains(maxSeqLen) else {
+            throw .invalidRequestStructure(details: "\(prefix): maxSeqLen must be in 16...32768")
+        }
+        guard loadBalanceWeight.isFinite, loadBalanceWeight >= 0 else {
+            throw .invalidRequestStructure(details: "\(prefix): loadBalanceWeight must be finite and >= 0")
+        }
+    }
+}
+
+public struct MoERoutingSnapshot: Sendable, Codable, Equatable {
+    public var numExperts: Int
+    public var totalTokens: Int
+    public var expertFrequencies: [Float]
+    public var meanProbabilities: [Float]
+    public var normalizedEntropy: Float
+    public var loadBalanceScore: Float
+
+    enum CodingKeys: String, CodingKey {
+        case numExperts = "num_experts"
+        case totalTokens = "total_tokens"
+        case expertFrequencies = "expert_frequencies"
+        case meanProbabilities = "mean_probabilities"
+        case normalizedEntropy = "normalized_entropy"
+        case loadBalanceScore = "load_balance_score"
+    }
+
+    public init(
+        numExperts: Int,
+        totalTokens: Int,
+        expertFrequencies: [Float],
+        meanProbabilities: [Float],
+        normalizedEntropy: Float,
+        loadBalanceScore: Float
+    ) {
+        self.numExperts = numExperts
+        self.totalTokens = totalTokens
+        self.expertFrequencies = expertFrequencies
+        self.meanProbabilities = meanProbabilities
+        self.normalizedEntropy = normalizedEntropy
+        self.loadBalanceScore = loadBalanceScore
+    }
+
+    public static func compute(
+        expertCounts: [Int],
+        probabilitySums: [Double],
+        totalTokens: Int
+    ) -> MoERoutingSnapshot {
+        let count = expertCounts.count
+        guard count > 0, probabilitySums.count == count, totalTokens > 0 else {
+            return MoERoutingSnapshot(
+                numExperts: count,
+                totalTokens: 0,
+                expertFrequencies: Array(repeating: 0, count: count),
+                meanProbabilities: Array(repeating: 0, count: count),
+                normalizedEntropy: 0,
+                loadBalanceScore: 0
+            )
+        }
+        let totalActive = Double(max(1, expertCounts.reduce(0, +)))
+        let freqs = expertCounts.map { Double($0) / totalActive }
+        let probs = probabilitySums.map { $0 / Double(totalTokens) }
+        var entropy = 0.0
+        for p in freqs where p > 0 {
+            entropy -= p * log(p)
+        }
+        let maxEntropy = count > 1 ? log(Double(count)) : 1.0
+        let normalized = count > 1 ? min(1.0, max(0.0, entropy / maxEntropy)) : 1.0
+        let lbScore = Double(count) * zip(freqs, probs).reduce(0.0) { $0 + $1.0 * $1.1 }
+        return MoERoutingSnapshot(
+            numExperts: count,
+            totalTokens: totalTokens,
+            expertFrequencies: freqs.map(Float.init),
+            meanProbabilities: probs.map(Float.init),
+            normalizedEntropy: Float(normalized),
+            loadBalanceScore: Float(lbScore)
+        )
+    }
+
+    public static func from(routingRows: [[Float]]) -> MoERoutingSnapshot {
+        guard let numExperts = routingRows.first?.count, numExperts > 0 else {
+            return compute(expertCounts: [], probabilitySums: [], totalTokens: 0)
+        }
+        var counts = Array(repeating: 0, count: numExperts)
+        var probSums = Array(repeating: 0.0, count: numExperts)
+        for row in routingRows where row.count == numExperts {
+            for e in 0 ..< numExperts {
+                let value = Double(row[e])
+                if value > 0 { counts[e] += 1 }
+                probSums[e] += value
+            }
+        }
+        return compute(expertCounts: counts, probabilitySums: probSums, totalTokens: routingRows.count)
     }
 }
 

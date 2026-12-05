@@ -11,6 +11,7 @@ public enum AdapterFamily: Sendable, Equatable {
     case adalora(targetAverageRank: Int, scale: Float = 10.0)
     case phm(hypercomplexDim: Int, sharedBasis: Bool = true, scale: Float = 20.0)
     case oft(parameterization: OrthogonalParameterization = .cayley, blockShared: Bool = false)
+    case moeLoRA(numExperts: Int = 4, topK: Int? = 2, sharedA: Bool = true, scale: Float = 10.0, loadBalanceWeight: Float = 0.01)
 }
 
 public enum AdapterMethod: Sendable, Codable, Equatable {
@@ -19,6 +20,7 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
     case adalora(initRank: Int, targetAverageRank: Int, scale: Float = 10.0)
     case phm(hypercomplexDim: Int, factorRank: Int = 1, sharedBasis: Bool = true, scale: Float = 20.0)
     case oft(blockSize: Int, parameterization: OrthogonalParameterization = .cayley, blockShared: Bool = false)
+    case moeLoRA(MoELoRAConfig)
 
     public static let allowedRanks = 1...64
     public static let allowedHypercomplexDims = 1...64
@@ -30,6 +32,8 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
             scale
         case .oft:
             1.0
+        case .moeLoRA(let config):
+            config.scale
         }
     }
 
@@ -63,6 +67,8 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
                 blockSize: blockSize,
                 blockShared: blockShared
             )
+        case .moeLoRA(let config):
+            return layerCount * config.parameterCount(inputDim: inputDim, outputDim: outputDim)
         }
     }
 
@@ -92,6 +98,8 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
                     blockShared: blockShared
                 )
             }
+        case .moeLoRA(let config):
+            return valid.reduce(0) { $0 + config.parameterCount(inputDim: $1.inputDim, outputDim: $1.outputDim) }
         }
     }
 
@@ -123,6 +131,8 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
             guard Self.allowedBlockSizes.contains(blockSize) else {
                 throw .invalidRequestStructure(details: "\(prefix): blockSize must be in \(Self.allowedBlockSizes)")
             }
+        case .moeLoRA(let config):
+            try config.validate(prefix: prefix)
         }
     }
 
@@ -132,7 +142,7 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
             throw .invalidRequestStructure(details: "\(prefix): inputDim (\(inputDim)) and outputDim (\(outputDim)) must be positive")
         }
         switch self {
-        case .lora, .dora, .adalora:
+        case .lora, .dora, .adalora, .moeLoRA:
             return
         case .phm(let hypercomplexDim, _, _, _):
             guard inputDim % hypercomplexDim == 0, outputDim % hypercomplexDim == 0 else {
@@ -259,6 +269,16 @@ extension AdapterMethod {
             return try matchingPHM(hypercomplexDim: hypercomplexDim, sharedBasis: sharedBasis, scale: targetScale, projections: projections)
         case .oft(let parameterization, let blockShared):
             return try matchingOFT(parameterization: parameterization, blockShared: blockShared, projections: projections)
+        case .moeLoRA(let numExperts, let topK, let sharedA, let targetScale, let loadBalanceWeight):
+            let template = MoELoRAConfig(
+                rank: 1,
+                numExperts: numExperts,
+                topK: topK,
+                sharedA: sharedA,
+                scale: targetScale,
+                loadBalanceWeight: loadBalanceWeight
+            )
+            return try matchingMoELoRA(template: template, projections: projections)
         }
     }
 
@@ -275,7 +295,7 @@ extension AdapterMethod {
         return try matchingBudget(to: family, projections: projections)
     }
 
-    private static func validatedProjections(
+    static func validatedProjections(
         _ projections: [(inputDim: Int, outputDim: Int)]
     ) throws(BasaltError) -> [(inputDim: Int, outputDim: Int)] {
         guard !projections.isEmpty, projections.allSatisfy({ $0.inputDim > 0 && $0.outputDim > 0 }) else {

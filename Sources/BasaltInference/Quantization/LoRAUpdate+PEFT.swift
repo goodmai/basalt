@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -8,12 +9,14 @@ struct LoRAUpdate {
         let b: MLXArray
         let m: MLXArray?
         let e: MLXArray?
+        let moeConfig: MoELoRAConfig?
 
-        init(a: MLXArray, b: MLXArray, m: MLXArray? = nil, e: MLXArray? = nil) {
+        init(a: MLXArray, b: MLXArray, m: MLXArray? = nil, e: MLXArray? = nil, moeConfig: MoELoRAConfig? = nil) {
             self.a = a
             self.b = b
             self.m = m
             self.e = e
+            self.moeConfig = moeConfig
         }
     }
 
@@ -27,15 +30,25 @@ struct LoRAUpdate {
         self.extras = extras
     }
 
-    init(directory: URL, keys: [String: URL]) throws {
+    init(directory: URL, keys: [String: URL], moeFuseMean: Bool = false) throws {
         if PEFTLoRAReader.isPEFT(directory) {
             self = try LoRAUpdate(peftDirectory: directory, keys: keys)
             return
         }
         let configURL = directory.appending(component: "adapter_config.json")
         let configData = try Data(contentsOf: configURL)
-        if MLXInferenceEngine.probeFineTuneType(directory) == "adalora" {
+        let probed = MLXInferenceEngine.probeFineTuneType(directory)
+        if probed == "adalora" {
             self = try LoRAUpdate(adaLoRAData: configData, directory: directory, keys: keys)
+            return
+        }
+        if probed == "moe_lora" {
+            guard moeFuseMean else {
+                throw WeightConverter.Failure.refused(
+                    "adapter '\(directory.lastPathComponent)' is a dynamic token-routed MoE-LoRA adapter and cannot be statically folded without collapsing routing; pass --moe-fuse-mean (or moe_fuse_mean: true) to fold the uniform mean expert delta"
+                )
+            }
+            self = try LoRAUpdate(moeLoRAData: configData, directory: directory, keys: keys)
             return
         }
         self = try LoRAUpdate(mlxLoRAData: configData, directory: directory, keys: keys)
@@ -93,7 +106,43 @@ struct LoRAUpdate {
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
     }
 
+    private init(moeLoRAData: Data, directory: URL, keys: [String: URL]) throws {
+        let configuration = try JSONDecoder().decode(MoELoRAConfiguration.self, from: moeLoRAData)
+        let cfg = configuration.moeParameters
+        try cfg.validate(prefix: "moe_lora")
+        let arrays = try loadArrays(url: directory.appending(component: "adapters.safetensors"))
+        let expectedARows = cfg.sharedA ? 1 : cfg.numExperts
+        var pairs: [String: Pair] = [:]
+        for (key, b) in arrays where key.hasSuffix(".moe_b") {
+            let base = String(key.dropLast(".moe_b".count))
+            guard let a = arrays[base + ".moe_a"], keys[base + ".weight"] != nil else {
+                throw WeightConverter.Failure.malformed("MoE-LoRA layer \(base) is missing moe_a or matching base weight")
+            }
+            guard a.ndim == 3, b.ndim == 3, a.dim(0) == expectedARows, b.dim(0) == cfg.numExperts, a.dim(2) == b.dim(1) else {
+                throw WeightConverter.Failure.malformed("MoE-LoRA \(base): incompatible moe_a \(a.shape) and moe_b \(b.shape)")
+            }
+            pairs[base] = Pair(a: a, b: b, moeConfig: cfg)
+        }
+        for key in arrays.keys where key.hasSuffix(".moe_a") {
+            let base = String(key.dropLast(".moe_a".count))
+            guard pairs[base] != nil else {
+                throw WeightConverter.Failure.malformed("MoE-LoRA layer \(base) has moe_a without matching moe_b")
+            }
+        }
+        guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no MoE-LoRA weights") }
+        self.scale = 1.0
+        self.pairs = pairs
+        self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
+    }
+
     static func merged(_ weight: MLXArray, _ pair: Pair, scale: Float, layer: String) throws -> MLXArray {
+        if let moeConfig = pair.moeConfig {
+            let denseDelta = MoELoRAMath.materializeMeanDelta(loraA: pair.a, loraB: pair.b, config: moeConfig)
+            guard denseDelta.shape == weight.shape else {
+                throw WeightConverter.Failure.malformed("adapter \(layer): update \(denseDelta.shape) does not fit weight \(weight.shape)")
+            }
+            return (weight.asType(.float32) + MLXArray(scale) * denseDelta.asType(.float32)).asType(weight.dtype)
+        }
         let a = pair.a.asType(.float32)
         let b = pair.b.asType(.float32)
         let delta: MLXArray

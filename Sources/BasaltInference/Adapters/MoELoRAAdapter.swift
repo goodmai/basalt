@@ -5,6 +5,35 @@ import MLXNN
 import MLXOptimizers
 import BasaltCore
 
+public struct MoEComposeOptions: Sendable, Equatable {
+    public var topK: Int?
+    public var sharedA: Bool
+    public var loadBalanceWeight: Float
+    public var zeroInitGate: Bool
+    public var seed: UInt64
+
+    public init(
+        topK: Int? = nil,
+        sharedA: Bool = false,
+        loadBalanceWeight: Float = 0.0,
+        zeroInitGate: Bool = true,
+        seed: UInt64 = 42
+    ) {
+        self.topK = topK
+        self.sharedA = sharedA
+        self.loadBalanceWeight = loadBalanceWeight
+        self.zeroInitGate = zeroInitGate
+        self.seed = seed
+    }
+}
+
+public struct MoERouterCalibrationReport: Sendable {
+    public let losses: [Float]
+    public let routingBefore: MoERoutingSnapshot
+    public let routingAfter: MoERoutingSnapshot
+    public let container: MoELoRAAdapterContainer
+}
+
 public struct MoELoRAConfiguration: Sendable, Codable, Equatable {
     public var fineTuneType: String
     public var numLayers: Int
@@ -79,8 +108,11 @@ public struct MoELoRAAdapterContainer: ModelAdapter {
     public func load(into model: any LanguageModel) throws {
         _ = try MoELoRAApplicator.apply(to: model, config: configuration.moeParameters)
         let expected = Dictionary(uniqueKeysWithValues: model.trainableParameters().flattened().map { ($0.0, $0.1.shape) })
+        let allParams = Dictionary(model.parameters().flattened().map { ($0.0, $0.1.shape) }, uniquingKeysWith: { first, _ in first })
         let actual = tensors.mapValues(\.shape)
-        guard expected.allSatisfy({ actual[$0.key] == $0.value }) else {
+        let matchesExpected = expected.allSatisfy { actual[$0.key] == $0.value }
+        let extrasValid = actual.allSatisfy { expected[$0.key] != nil || allParams[$0.key] == $0.value }
+        guard matchesExpected, extrasValid else {
             _ = PHMAdapterApplicator.revert(in: model)
             throw BasaltError.invalidRequestStructure(details: "moe_lora: adapter weights do not match target model shapes")
         }
@@ -132,6 +164,15 @@ public enum MoELoRAApplicator {
         seed: UInt64 = 42,
         for model: Module
     ) throws(BasaltError) -> MoELoRAAdapterContainer {
+        let options = MoEComposeOptions(topK: topK, sharedA: false, loadBalanceWeight: 0.0, zeroInitGate: true, seed: seed)
+        return try composeFromSources(sources: sources, options: options, for: model)
+    }
+
+    public static func composeFromSources(
+        sources: [SuperAdapterSpec.Source],
+        options: MoEComposeOptions,
+        for model: Module
+    ) throws(BasaltError) -> MoELoRAAdapterContainer {
         try SuperAdapterComposer.validateSources(sources)
         guard sources.count >= 2 else {
             throw .invalidRequestStructure(details: "moe_lora: composeFromSources requires at least 2 source adapters")
@@ -140,7 +181,7 @@ public enum MoELoRAApplicator {
             throw .invalidRequestStructure(details: "moe_lora: the \(type(of: model)) architecture takes no LoRA adapter")
         }
         let linears = Dictionary(
-            model.namedModules().compactMap { path, module in (module as? Linear).map { (path, $0) } },
+            model.namedModules().compactMap { path, module in (module as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? (path, $0) : nil } },
             uniquingKeysWith: { first, _ in first }
         )
         var loaded: [SuperAdapterComposer.LoadedSource] = []
@@ -155,12 +196,18 @@ public enum MoELoRAApplicator {
         }
         let suffixKeys = Array(Set(allModules.compactMap { PEFTLoRAReader.layerRelative($0) })).sorted()
         let adaptedLayers = extractLayerIndices(from: allModules, totalLayers: loraModel.loraLayers.count)
-        var config = MoELoRAConfig(rank: maxRank, numExperts: loaded.count, topK: topK, sharedA: false, scale: 1.0)
-        config.loadBalanceWeight = 0.0
+        var config = MoELoRAConfig(
+            rank: maxRank,
+            numExperts: loaded.count,
+            topK: options.topK,
+            sharedA: options.sharedA,
+            scale: 1.0,
+            loadBalanceWeight: options.loadBalanceWeight
+        )
         config.layers = adaptedLayers
         config.targetSuffixes = suffixKeys
         try config.validate(prefix: "moe_lora")
-        let params = try buildExpertParameters(loaded: loaded, modules: allModules, linears: linears, config: config, seed: seed)
+        let params = try buildExpertParameters(loaded: loaded, modules: allModules, linears: linears, config: config, options: options)
         return MoELoRAAdapterContainer(
             configuration: MoELoRAConfiguration(numLayers: loraModel.loraLayers.count, moeParameters: config),
             weights: params
@@ -202,116 +249,5 @@ public enum MoELoRAApplicator {
             }
         }
         return (losses, container)
-    }
-}
-
-extension MoELoRAApplicator {
-    private static func runCalibrationSteps(
-        samples: [CATSoupTrainer.CalibrationSample],
-        optimization: CATSoupConfig,
-        for model: any LanguageModel
-    ) throws(BasaltError) -> [Float] {
-        let optimizer = AdamW(learningRate: optimization.learningRate)
-        let stepFn = valueAndGrad(model: model as Module) { (_, batch: [CATSoupTrainer.CalibrationSample]) in
-            let terms = batch.map { sample in
-                -ADPOTrainer.tokenLogProbs(model: model, promptIds: sample.promptIds, responseIds: sample.targetIds).mean()
-            }
-            return [stacked(terms).mean()]
-        }
-        var rng = SplitMix64(seed: optimization.seed)
-        var order: [Int] = []
-        var cursor = 0
-        var losses: [Float] = []
-        losses.reserveCapacity(optimization.iterations)
-        for step in 0 ..< optimization.iterations {
-            let batch = AdapterMergeMath.batchSlice(
-                from: samples, batchSize: optimization.batchSize, order: &order, cursor: &cursor, rng: &rng
-            )
-            let (values, gradients) = stepFn(model as Module, batch)
-            optimizer.update(model: model as Module, gradients: gradients)
-            eval(model as Module, optimizer, values)
-            let loss = values[0].item(Float.self)
-            guard loss.isFinite else {
-                throw .inferenceError("moe_lora: training loss became non-finite at step \(step)")
-            }
-            losses.append(loss)
-        }
-        return losses
-    }
-    private static func extractLayerIndices(from modules: [String], totalLayers: Int) -> [Int]? {
-        var indices = Set<Int>()
-        for path in modules {
-            let parts = path.split(separator: ".")
-            if let pos = parts.firstIndex(of: "layers"), pos + 1 < parts.count, let idx = Int(parts[pos + 1]) {
-                indices.insert(idx)
-            }
-        }
-        guard !indices.isEmpty, indices.count < totalLayers else { return nil }
-        return indices.sorted()
-    }
-
-    private static func buildExpertParameters(
-        loaded: [SuperAdapterComposer.LoadedSource],
-        modules: [String],
-        linears: [String: Linear],
-        config: MoELoRAConfig,
-        seed: UInt64
-    ) throws(BasaltError) -> [String: MLXArray] {
-        var params: [String: MLXArray] = [:]
-        for (modIdx, modulePath) in modules.enumerated() {
-            guard let linear = linears[modulePath] else {
-                throw .invalidRequestStructure(details: "moe_lora: \(modulePath) belongs to no linear layer of this model")
-            }
-            let (outputs, inputs) = linear.shape
-            let gate = withRandomState(MLXRandom.RandomState(seed: seed ^ UInt64(modIdx + 1))) {
-                MLXRandom.normal([inputs, config.numExperts]) * Float(0.02)
-            }
-            var aList: [MLXArray] = []
-            var bList: [MLXArray] = []
-            for source in loaded {
-                if let pair = source.pairs[modulePath] {
-                    aList.append(padColumns(pair.a.asType(.float32), inputs: inputs, rank: config.rank))
-                    bList.append(padRows(pair.b.asType(.float32) * MLXArray(source.effectiveScale), rank: config.rank, outputs: outputs))
-                } else {
-                    aList.append(MLXArray.zeros([inputs, config.rank], dtype: .float32))
-                    bList.append(MLXArray.zeros([config.rank, outputs], dtype: .float32))
-                }
-            }
-            params["\(modulePath).moe_gate"] = gate
-            params["\(modulePath).moe_a"] = stacked(aList, axis: 0)
-            params["\(modulePath).moe_b"] = stacked(bList, axis: 0)
-        }
-        return params
-    }
-
-    private static func padColumns(_ matrix: MLXArray, inputs: Int, rank: Int) -> MLXArray {
-        let extra = rank - matrix.dim(1)
-        guard extra > 0 else { return matrix }
-        return concatenated([matrix, MLXArray.zeros([inputs, extra], dtype: .float32)], axis: 1)
-    }
-
-    private static func padRows(_ matrix: MLXArray, rank: Int, outputs: Int) -> MLXArray {
-        let extra = rank - matrix.dim(0)
-        guard extra > 0 else { return matrix }
-        return concatenated([matrix, MLXArray.zeros([extra, outputs], dtype: .float32)], axis: 0)
-    }
-}
-
-extension MLXInferenceEngine {
-    public func composeMoELoRA(
-        sources: [SuperAdapterSpec.Source],
-        topK: Int? = nil,
-        seed: UInt64 = 42,
-        outputDirectory: URL
-    ) async throws(BasaltError) {
-        guard let container else { throw .modelNotLoaded }
-        try await Self.labRun(container, "MoE-LoRA composition") { context in
-            let moe = try MoELoRAApplicator.composeFromSources(sources: sources, topK: topK, seed: seed, for: context.model)
-            do {
-                try moe.save(to: outputDirectory)
-            } catch {
-                throw BasaltError.inferenceError("moe_lora: could not save to \(outputDirectory.path): \(error.localizedDescription)")
-            }
-        }
     }
 }

@@ -219,6 +219,14 @@ extension PHMAdapterApplicator {
                 replacements.append((target.fullPath, adapted))
             }
             return replacements
+        case .moeLoRA(let moeConfig):
+            var replacements: [(String, Module)] = []
+            replacements.reserveCapacity(targets.count)
+            for target in targets {
+                let adapted = try MoELoRALinear.wrappedModule(linear: target.linear, config: moeConfig)
+                replacements.append((target.fullPath, adapted))
+            }
+            return replacements
         }
     }
 }

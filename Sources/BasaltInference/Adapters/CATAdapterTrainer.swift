@@ -113,6 +113,7 @@ public final class QuantizedCATLoRALinear: QuantizedLinear, ParameterEfficientLa
     private let aBlocks: [MLXArray]
     private let bBlocks: [MLXArray]
     private let normalizeWeights: Bool
+    private let baseExtras: QuantizedAdapterExtras
     @ParameterInfo(key: "cat_alpha") public var alpha: MLXArray
     public var adapterScale: Float { 1.0 }
     public var loraEnabled: Bool = true
@@ -127,26 +128,9 @@ public final class QuantizedCATLoRALinear: QuantizedLinear, ParameterEfficientLa
         self.aBlocks = aBlocks.map { $0.asType(.float32) }
         self.bBlocks = bBlocks.map { $0.asType(.float32) }
         self.normalizeWeights = normalizeWeights
+        self.baseExtras = QuantizedAdapterExtras(bias: linear.bias, globalScale: linear.globalScale)
         self._alpha.wrappedValue = MLXArray(initialAlpha)
-        if linear.mode == .affine {
-            super.init(
-                weight: linear.weight,
-                bias: linear.bias,
-                scales: linear.scales,
-                biases: linear.biases,
-                groupSize: linear.groupSize,
-                bits: linear.bits
-            )
-        } else {
-            super.init(
-                weight: linear.weight,
-                scales: linear.scales,
-                biases: linear.biases,
-                groupSize: linear.groupSize,
-                bits: linear.bits,
-                mode: linear.mode
-            )
-        }
+        super.init(weight: linear.weight, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
         train(linear.training)
         freeze()
     }
@@ -166,25 +150,18 @@ public final class QuantizedCATLoRALinear: QuantizedLinear, ParameterEfficientLa
         )
     }
 
-    public func fused() -> Module { reverted() }
+    public func fused() -> Module {
+        baseExtras.fusedLinear(layer: self, delta: materializeDeltaWeight())
+    }
 
     public func reverted() -> Module {
-        QuantizedLinear(
-            weight: weight,
-            bias: bias,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
+        baseExtras.revertedLinear(layer: self)
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
         let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
         let baseInput = x.asType(targetDType)
-        let baseOut = super.callAsFunction(baseInput)
+        let baseOut = baseExtras.apply(to: super.callAsFunction(baseInput))
         guard loraEnabled else { return baseOut }
         let delta = CATLoRAMath.delta(
             x: baseInput,
@@ -227,7 +204,7 @@ public enum CATSoupTrainer: Sendable {
             throw .invalidRequestStructure(details: "cat: the \(type(of: model)) architecture takes no LoRA adapter")
         }
         let linears = Dictionary(
-            model.namedModules().compactMap { path, module in (module as? Linear).map { (path, $0) } },
+            model.namedModules().compactMap { path, module in (module as? Linear).flatMap { MLXInferenceEngine.restorable($0) ? (path, $0) : nil } },
             uniquingKeysWith: { first, _ in first }
         )
         var loaded: [SuperAdapterComposer.LoadedSource] = []
@@ -240,13 +217,14 @@ public enum CATSoupTrainer: Sendable {
         guard !allModules.isEmpty else {
             throw .invalidRequestStructure(details: "cat: sources contain no LoRA weights")
         }
+        let resolvedBlocks = try resolveCATBlocks(loaded: loaded, modules: allModules, linears: linears)
         defer { _ = PHMAdapterApplicator.revert(in: model) }
-        try attachCATLayers(loaded: loaded, modules: allModules, linears: linears, normalize: config.normalizeWeights, model: model)
+        try attachCATLayers(blocks: resolvedBlocks, modules: allModules, linears: linears, normalize: config.normalizeWeights, model: model)
         let beforeLoss = evaluateLoss(model: model, samples: samples)
         let losses = try optimizeAlphas(model: model, samples: samples, config: config)
         let afterLoss = evaluateLoss(model: model, samples: samples)
         let (container, alphas) = buildComposedContainer(
-            loaded: loaded, modules: allModules, linears: linears,
+            blocks: resolvedBlocks, modules: allModules, linears: linears,
             model: model, config: config, numLayers: loraModel.loraLayers.count
         )
         if let outputDirectory {
@@ -265,40 +243,62 @@ public enum CATSoupTrainer: Sendable {
 }
 
 extension CATSoupTrainer {
-    private static func attachCATLayers(
+    private static func resolveCATBlocks(
         loaded: [SuperAdapterComposer.LoadedSource],
         modules: [String],
-        linears: [String: Linear],
-        normalize: Bool,
-        model: Module
-    ) throws(BasaltError) {
-        let initialAlpha = Array(repeating: Float(1.0) / Float(max(1, loaded.count)), count: loaded.count)
-        var replacements: [(String, Module)] = []
-        replacements.reserveCapacity(modules.count)
-        for modulePath in modules {
+        linears: [String: Linear]
+    ) throws(BasaltError) -> [String: (a: [MLXArray], b: [MLXArray])] {
+        var resolved: [String: (a: [MLXArray], b: [MLXArray])] = [:]
+        for (modIdx, modulePath) in modules.enumerated() {
             guard let linear = linears[modulePath] else {
                 throw .invalidRequestStructure(details: "cat: \(modulePath) belongs to no linear layer of this model")
             }
             let (outputs, inputs) = linear.shape
             var aBlocks: [MLXArray] = []
             var bBlocks: [MLXArray] = []
-            for source in loaded {
+            for (srcIdx, source) in loaded.enumerated() {
                 if let pair = source.pairs[modulePath] {
-                    aBlocks.append(pair.a)
-                    bBlocks.append(pair.b.asType(.float32) * MLXArray(source.effectiveScale))
+                    let factors = try SuperAdapterComposer.resolvedFactors(
+                        pair: pair,
+                        source: source,
+                        linear: linear,
+                        seed: UInt64(modIdx * 31 + srcIdx + 1)
+                    )
+                    aBlocks.append(factors.a)
+                    bBlocks.append(factors.b)
                 } else {
                     aBlocks.append(MLXArray.zeros([inputs, source.rank], dtype: .float32))
                     bBlocks.append(MLXArray.zeros([source.rank, outputs], dtype: .float32))
                 }
             }
+            resolved[modulePath] = (aBlocks, bBlocks)
+        }
+        return resolved
+    }
+
+    private static func attachCATLayers(
+        blocks: [String: (a: [MLXArray], b: [MLXArray])],
+        modules: [String],
+        linears: [String: Linear],
+        normalize: Bool,
+        model: Module
+    ) throws(BasaltError) {
+        let count = blocks.values.first?.a.count ?? 1
+        let initialAlpha = Array(repeating: Float(1.0) / Float(max(1, count)), count: count)
+        var replacements: [(String, Module)] = []
+        replacements.reserveCapacity(modules.count)
+        for modulePath in modules {
+            guard let linear = linears[modulePath], let entry = blocks[modulePath] else {
+                throw .invalidRequestStructure(details: "cat: \(modulePath) belongs to no linear layer of this model")
+            }
             if let quantized = linear as? QuantizedLinear {
                 replacements.append((modulePath, QuantizedCATLoRALinear(
-                    linear: quantized, aBlocks: aBlocks, bBlocks: bBlocks,
+                    linear: quantized, aBlocks: entry.a, bBlocks: entry.b,
                     initialAlpha: initialAlpha, normalizeWeights: normalize
                 )))
             } else {
                 replacements.append((modulePath, CATLoRALinear(
-                    linear: linear, aBlocks: aBlocks, bBlocks: bBlocks,
+                    linear: linear, aBlocks: entry.a, bBlocks: entry.b,
                     initialAlpha: initialAlpha, normalizeWeights: normalize
                 )))
             }
@@ -323,6 +323,9 @@ extension CATSoupTrainer {
         var losses: [Float] = []
         losses.reserveCapacity(config.iterations)
         for step in 0 ..< config.iterations {
+            guard !Task.isCancelled else {
+                throw .inferenceError("cat: calibration cancelled at step \(step)")
+            }
             let batch = AdapterMergeMath.batchSlice(from: samples, batchSize: config.batchSize, order: &order, cursor: &cursor, rng: &rng)
             let (values, rawGradients) = stepFn(model as Module, batch)
             let gradients = config.perLayer ? tieLayerGradients(rawGradients) : rawGradients
@@ -378,14 +381,16 @@ extension CATSoupTrainer {
     }
 
     private static func buildComposedContainer(
-        loaded: [SuperAdapterComposer.LoadedSource],
+        blocks: [String: (a: [MLXArray], b: [MLXArray])],
         modules: [String],
         linears: [String: Linear],
         model: Module,
         config: CATSoupConfig,
         numLayers: Int
     ) -> (LoRAContainer, [[Float]]) {
-        let totalRank = loaded.reduce(0) { $0 + $1.rank }
+        let firstA = blocks.values.first?.a ?? []
+        let totalRank = firstA.reduce(0) { $0 + $1.dim(1) }
+        let sourceCount = max(1, firstA.count)
         let normalize = config.normalizeWeights
         let alphasByPath = Dictionary(
             uniqueKeysWithValues: model.namedModules().compactMap { path, mod -> (String, [Float])? in
@@ -406,22 +411,12 @@ extension CATSoupTrainer {
         var relativeKeys = Set<String>()
         var learnedAlphas: [[Float]] = []
         for modulePath in modules {
-            guard let linear = linears[modulePath], let relative = PEFTLoRAReader.layerRelative(modulePath) else { continue }
-            let (outputs, inputs) = linear.shape
+            guard let linear = linears[modulePath], let entry = blocks[modulePath], let relative = PEFTLoRAReader.layerRelative(modulePath) else { continue }
             let dtype = PEFTLoRAReader.computeType(of: linear)
-            let weights = alphasByPath[modulePath] ?? Array(repeating: Float(1.0) / Float(max(1, loaded.count)), count: loaded.count)
+            let weights = alphasByPath[modulePath] ?? Array(repeating: Float(1.0) / Float(sourceCount), count: sourceCount)
             learnedAlphas.append(weights)
-            var aBlocks: [MLXArray] = []
-            var bBlocks: [MLXArray] = []
-            for (idx, source) in loaded.enumerated() {
-                if let pair = source.pairs[modulePath] {
-                    aBlocks.append(pair.a.asType(dtype))
-                    bBlocks.append((weights[idx] * source.effectiveScale * pair.b.asType(.float32)).asType(dtype))
-                } else {
-                    aBlocks.append(MLXArray.zeros([inputs, source.rank], dtype: dtype))
-                    bBlocks.append(MLXArray.zeros([source.rank, outputs], dtype: dtype))
-                }
-            }
+            let aBlocks = entry.a.map { $0.asType(dtype) }
+            let bBlocks = zip(entry.b, weights).map { ($1 * $0.asType(.float32)).asType(dtype) }
             parameters["\(modulePath).lora_a"] = concatenated(aBlocks, axis: 1)
             parameters["\(modulePath).lora_b"] = concatenated(bBlocks, axis: 0)
             relativeKeys.insert(relative)

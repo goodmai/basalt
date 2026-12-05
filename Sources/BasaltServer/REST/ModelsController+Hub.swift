@@ -10,6 +10,7 @@ package struct ModelHubOperations: Sendable {
 
     package var cacheRoot: URL
     package var converter: (any ModelConversionService)?
+    package var composer: (any AdapterCompositionService)?
     package var conversionCoordinator: ConversionCoordinator
     package var search: SearchClosure = { query, limit in
         try await HuggingFaceHub().searchCatalog(query: query, limit: limit)
@@ -23,11 +24,13 @@ package struct ModelHubOperations: Sendable {
     package init(
         cacheRoot: URL = ModelCache.root,
         converter: (any ModelConversionService)? = nil,
+        composer: (any AdapterCompositionService)? = nil,
         conversionCoordinator: ConversionCoordinator = ConversionCoordinator(),
         download: @escaping @Sendable (String, @escaping HuggingFaceHub.Progress) async throws -> URL
     ) {
         self.cacheRoot = cacheRoot
         self.converter = converter
+        self.composer = composer
         self.conversionCoordinator = conversionCoordinator
         self.download = download
     }
@@ -45,9 +48,10 @@ package struct ModelHubOperations: Sendable {
     package static func live(
         hub: HuggingFaceHub = HuggingFaceHub(),
         cacheRoot: URL = ModelCache.root,
-        converter: (any ModelConversionService)? = nil
+        converter: (any ModelConversionService)? = nil,
+        composer: (any AdapterCompositionService)? = nil
     ) -> ModelHubOperations {
-        ModelHubOperations(cacheRoot: cacheRoot, converter: converter) { repoId, onFile in
+        ModelHubOperations(cacheRoot: cacheRoot, converter: converter, composer: composer) { repoId, onFile in
             try await hub.download(repoId: repoId, onFile: onFile)
         }
         .withCatalogAndPublish(

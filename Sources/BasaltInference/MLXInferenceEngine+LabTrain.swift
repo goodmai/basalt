@@ -242,10 +242,13 @@ extension MLXInferenceEngine {
     }
 
     static func labLoss(_ model: any LanguageModel, _ inputs: MLXArray, _ targets: MLXArray, _ lengths: MLXArray) -> (MLXArray, MLXArray) {
-        let logits = model(inputs, cache: nil).asType(.float32)
-        let mask = MLXArray(0 ..< inputs.dim(1))[.newAxis, 0...] .< lengths[0..., .newAxis]
-        let tokens = mask.sum()
-        return ((crossEntropy(logits: logits, targets: targets) * mask).sum() / tokens, tokens)
+        let ((loss, tokens), aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+            let logits = model(inputs, cache: nil).asType(.float32)
+            let mask = MLXArray(0 ..< inputs.dim(1))[.newAxis, 0...] .< lengths[0..., .newAxis]
+            let tokens = mask.sum()
+            return ((crossEntropy(logits: logits, targets: targets) * mask).sum() / tokens, tokens)
+        }
+        return (loss + aux, tokens)
     }
 
     static func labPrompt(_ prompt: String, _ context: ModelContext, thinking: Bool = false) throws -> [Int] {

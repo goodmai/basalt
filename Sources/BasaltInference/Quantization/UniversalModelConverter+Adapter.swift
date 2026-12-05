@@ -43,9 +43,14 @@ extension UniversalModelConverter {
         }
     }
 
+    struct AdapterFuseInput: Sendable {
+        let url: URL
+        let moeFuseMean: Bool
+    }
+
     static func fuseAdapterIntoDense(
         sourceURL: URL,
-        adapterURL: URL,
+        adapter: AdapterFuseInput,
         outputURL: URL,
         dtype: DType,
         detected: DetectedSourceCheckpoint,
@@ -66,8 +71,8 @@ extension UniversalModelConverter {
         } else {
             mergeSource = sourceURL
         }
-        onProgress(.init(phase: "fusing", completed: 1, total: 2, message: "Merging adapter \(adapterURL.lastPathComponent)"))
-        let converter = WeightConverter(precision: .dense(dtype), adapter: adapterURL)
+        onProgress(.init(phase: "fusing", completed: 1, total: 2, message: "Merging adapter \(adapter.url.lastPathComponent)"))
+        let converter = WeightConverter(precision: .dense(dtype), adapter: adapter.url, moeFuseMean: adapter.moeFuseMean)
         return try converter.run(source: mergeSource, output: outputURL)
     }
 }

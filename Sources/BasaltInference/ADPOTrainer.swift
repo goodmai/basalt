@@ -525,7 +525,13 @@ extension ADPOTrainer {
         }
         var ema = options.emaDecay.map { EMAWeightShadow(decay: $0, model: model) }
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
-            batchObjective(model: model, batch: batch, config: config)
+            let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                batchObjective(model: model, batch: batch, config: config)
+            }
+            guard !outputs.isEmpty else { return outputs }
+            var adjusted = outputs
+            adjusted[0] = adjusted[0] + aux
+            return adjusted
         }
         let monitor = TrainingStabilityMonitor(sampleEvery: options.stabilityTelemetryEvery)
         var stability = TrainingStabilityAccumulator()

@@ -247,7 +247,13 @@ extension GRPOTrainer {
         let epochs = max(1, config.ppoEpochs)
         let trackClip = monitor.isEnabled
         let singleStepFn = valueAndGrad(model: model as Module) { _, item in
-            rolloutObjective(model: model, item: item, config: config, trackClip: trackClip)
+            let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                rolloutObjective(model: model, item: item, config: config, trackClip: trackClip)
+            }
+            guard !outputs.isEmpty else { return outputs }
+            var adjusted = outputs
+            adjusted[0] = adjusted[0] + aux
+            return adjusted
         }
         var (lastLoss, lastKL, clippedTotal, tokenTotal) = (Float(0), Float(0), 0, 0)
         var stepTelemetry: TrainingStepTelemetry?

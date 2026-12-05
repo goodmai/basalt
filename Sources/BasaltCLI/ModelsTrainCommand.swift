@@ -64,6 +64,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     var adapter: AdapterTrainingOptions
 
     @OptionGroup
+    var moeOptions: MoELoRATrainingOptions
+
+    @OptionGroup
     var spectral: SpectralVeRATrainingOptions
 
     @Option(name: .long, help: "Output adapter directory (default ~/.basalt/adapters/<model fingerprint>/<timestamp>)")
@@ -126,6 +129,10 @@ struct TrainSubcommand: AsyncParsableCommand {
         try validateAdaLoRAOptions()
         try grpoOptions.validate()
         try ppoOptions.validate()
+        try moeOptions.validate(adapterMethod: adapter.adapterMethod)
+        if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
+            throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
+        }
         try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled)
     }
 
@@ -135,7 +142,7 @@ struct TrainSubcommand: AsyncParsableCommand {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
         }
-        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank)
+        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank, moeOptions: moeOptions)
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
             try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig, method: resolvedMethod)
             return

@@ -16,6 +16,7 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "overlay_undo",
         "overlay_import",
         "adapter_apply",
+        "adapter_compose",
         "tensor_pack",
         "steer_commit",
         "intervene",

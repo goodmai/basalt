@@ -115,7 +115,12 @@ extension MLXInferenceEngine {
         if optimizer.usesQKClip {
             return try onPolicyStepWithQKClip(batch, optimizer: optimizer, model: model)
         }
-        let step = valueAndGrad(model: model as Module) { _, _ in [onPolicyLoss(batch, model: model)] }
+        let step = valueAndGrad(model: model as Module) { _, _ in
+            let (kl, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                onPolicyLoss(batch, model: model)
+            }
+            return [kl + aux]
+        }
         let (values, gradients) = step(model as Module, [])
         optimizer.update(model: model as Module, gradients: gradients)
         eval(model as Module, optimizer, values)
@@ -134,13 +139,15 @@ extension MLXInferenceEngine {
         let (ids, logprobs) = teacherTensors(batch, width: inputs.dim(1))
         let step = valueAndGrad(model: model as Module) { _, _ in
             probe.reset()
-            let logits = QKClipController.forward(model, inputs: inputs, probe: probe).asType(.float32)
-            let kl = reverseKL(logits, teacherIds: ids, teacherLogprobs: logprobs, mask: mask)
+            let (kl, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                let logits = QKClipController.forward(model, inputs: inputs, probe: probe).asType(.float32)
+                return reverseKL(logits, teacherIds: ids, teacherLogprobs: logprobs, mask: mask)
+            }
             let maxLogits = QKClipController.layerMaxLogits(
                 model: model, layers: layers, inputs: inputs, probe: probe, isCausal: true, validLengths: lengths
             )
             probe.reset()
-            return [kl] + maxLogits
+            return [kl + aux] + maxLogits
         }
         let (values, gradients) = step(model as Module, [])
         optimizer.update(model: model as Module, gradients: gradients)

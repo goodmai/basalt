@@ -9,6 +9,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var alpha: Float? = nil
     public var budgetGB: Double? = nil
     public var adapter: String? = nil
+    public var moeFuseMean: Bool = false
     public var macaqRefine: Bool = false
     public var pvTune: Bool = false
     public var pvPreset: PVTunePreset = .balanced
@@ -43,6 +44,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case source
         case outputId = "output_id"
         case target, recipe, alpha, adapter, stream
+        case moeFuseMean = "moe_fuse_mean"
         case hadamardBlock = "hadamard_block"
         case budgetGB = "budget_gb"
         case macaqRefine = "macaq_refine"
@@ -65,6 +67,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         alpha = try c.decodeIfPresent(Float.self, forKey: .alpha)
         budgetGB = try c.decodeIfPresent(Double.self, forKey: .budgetGB)
         adapter = try c.decodeIfPresent(String.self, forKey: .adapter)
+        moeFuseMean = try c.decodeIfPresent(Bool.self, forKey: .moeFuseMean) ?? false
         macaqRefine = try c.decodeIfPresent(Bool.self, forKey: .macaqRefine) ?? false
         pvTune = try c.decodeIfPresent(Bool.self, forKey: .pvTune) ?? false
         pvPreset = try c.decodeIfPresent(PVTunePreset.self, forKey: .pvPreset) ?? .balanced

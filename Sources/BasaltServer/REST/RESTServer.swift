@@ -344,6 +344,7 @@ extension RESTServer {
         "/v1/models/current":      { "get":  { "summary": "Currently loaded model + status" } },
         "/v1/models/preview":      { "get":  { "summary": "Memory a model would need, without loading it (?model_id=&context=), or the compute plan of a pipeline preset (?pipeline_preset=document-qa|voice-agent|support-triage&pipeline_memory=auto|resident|sequential)" } },
         "/v1/models/load":         { "post": { "summary": "Hot-swap model at runtime" } },
+        "/v1/models/compose":      { "post": { "summary": "Compose cached LoRA/DoRA adapters (block-stack, task-arithmetic, ties, dare-linear, dare-ties, cat, moe)" } },
         "/v1/models/download":     { "post": { "summary": "Download a Hugging Face model into the server's cache, streaming SSE progress events" } },
         "/v1/models/{id}":         { "delete": { "summary": "Remove an unloaded cached Hugging Face model from the server's cache" } },
         "/v1/chat/completions":    { "post": { "summary": "OpenAI-compatible chat completions" } },

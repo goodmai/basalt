@@ -26,7 +26,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                 ["model_describe", "model_tensors", "model_tensor", "kv_inspect", "trace_run"]
             case .surgery:
                 [
-                    "weights_delta", "adapter_apply", "steer_search", "steer_commit",
+                    "weights_delta", "adapter_apply", "adapter_compose", "steer_search", "steer_commit",
                     "tensor_pack", "tensor_unpack", "gate_check", "overlays_list", "overlay_undo",
                     "overlay_export", "overlay_import",
                 ]

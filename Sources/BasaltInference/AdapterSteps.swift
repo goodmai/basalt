@@ -156,6 +156,7 @@ extension MLXInferenceEngine {
         case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _): r
         case .phm(_, let r, _, _): r
         case .oft(let b, _, _): b
+        case .moeLoRA(let cfg): cfg.rank
         }
         return AdapterSteps(engine: self, container: container, epoch: modelEpoch, fingerprint: modelFingerprint ?? modelDescription, layers: layers, rank: rankValue, method: method, lease: lease, what: what)
     }

@@ -350,9 +350,11 @@
 "QAT Fake-Quant Refinement (Domain STE)" = "QAT Fake-Quant дообучение (Domain STE)";
 "Not wired to the converter yet (#616)" = "Пока не подключено к конвертеру (#616)";
 "Post-Quantization Quality & Fairness Audit" = "Пост-квантизационный аудит качества и справедливости";
-"Merge Adapter (LoRA / DoRA / AdaLoRA, Optional)" = "Влить адаптер (LoRA / DoRA / AdaLoRA, необязательно)";
+"Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)" = "Влить адаптер (LoRA / DoRA / AdaLoRA / MoE-LoRA, необязательно)";
 "org/adapter-repo" = "org/adapter-repo";
-"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, or AdaLoRA) into the converted weights." = "Вливает PEFT- или mlx-lm-репозиторий адаптера (LoRA, DoRA или AdaLoRA) в конвертируемые веса.";
+"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights." = "Вливает PEFT- или mlx-lm-репозиторий адаптера (LoRA, DoRA, AdaLoRA или усреднённый MoE-LoRA) в конвертируемые веса.";
+"Collapse MoE-LoRA experts to static mean" = "Свернуть экспертов MoE-LoRA в статическое среднее";
+"Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding." = "По умолчанию выключено: динамические адаптеры MoE-LoRA отклоняются без явного выбора статического усреднения.";
 "Target Budget: %@ bpw" = "Целевой бюджет: %@ бит/вес";
 "%lld-bit" = "%lld бит";
 "Estimated Size: %@ → %@" = "Оценка размера: %@ → %@";
