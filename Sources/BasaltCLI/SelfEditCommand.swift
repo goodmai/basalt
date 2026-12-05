@@ -43,6 +43,21 @@ public struct SelfEditCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Explicitly approve a submitted EditAdapter directory for serving.")
     public var acceptEdit: String?
 
+    @Option(name: .long, help: "Repeatable approved EditAdapter directory to chain onto the session baseline.")
+    public var baseAdapter: [String] = []
+
+    @Flag(name: .long, help: "Run ModelProbe/KL gate_check during pairedReserved and before submit.")
+    public var gateCheck: Bool = false
+
+    @Option(name: .long, help: "Maximum held-out KL divergence allowed by --gate-check.")
+    public var maxKl: Float = 0.5
+
+    @Option(name: .long, help: "Maximum perplexity rise allowed by --gate-check.")
+    public var maxPerplexityRise: Float = 0.1
+
+    @Option(name: .long, help: "Optional JSONL lineage ledger path (defaults to ~/.basalt/selfedit/lineage.jsonl).")
+    public var lineage: String?
+
     @Option(name: .long, help: "Editor mode: 'local' or 'cloud:gemini/<model>'.")
     public var editor: String = "local"
 
@@ -110,6 +125,9 @@ public struct SelfEditCommand: AsyncParsableCommand {
         public let split: PairedDatasetSplit
         public let removedDuplicates: Int
         public let transcriptURL: URL
+        public let baseAdapterURLs: [URL]
+        public let gateRequest: GateRequest?
+        public let lineageURL: URL
     }
 
     public func validateConfiguration() throws -> (editorSpec: SelfEditEditorSpec, scope: EditTargetScope, budget: SelfRewriteBudget) {
@@ -128,6 +146,9 @@ public struct SelfEditCommand: AsyncParsableCommand {
         }
         if let maxAlpha, (!maxAlpha.isFinite || maxAlpha <= 0 || maxAlpha > EditProgramValidator.maxAllowedResearchAlpha) {
             throw ValidationError("--max-alpha must be finite in (0, \(EditProgramValidator.maxAllowedResearchAlpha)]")
+        }
+        guard maxKl.isFinite, maxKl >= 0, maxPerplexityRise.isFinite, maxPerplexityRise >= 0 else {
+            throw ValidationError("--max-kl and --max-perplexity-rise must be finite and non-negative")
         }
         let cloudLimit: Double? = if case .cloudGemini = spec { maxCloudUsd } else { nil }
         let budget = try SelfRewriteBudget(
@@ -153,6 +174,11 @@ public struct SelfEditCommand: AsyncParsableCommand {
         )
         let transcriptURL = transcript.map { URL(fileURLWithPath: $0) }
             ?? SelfEditSessionRecord.defaultTranscriptURL(sessionId: sessionId)
+        let baseAdapterURLs = try validatedBaseAdapterURLs()
+        let gateRequest: GateRequest? = gateCheck
+            ? GateRequest(heldOut: CorpusTrainRequest.defaultHeldOutPrompts, maxKL: maxKl, maxPerplexityRise: maxPerplexityRise)
+            : nil
+        let lineageURL = lineage.map { URL(fileURLWithPath: $0) } ?? SelfRewriteLineageLedger.defaultURL()
         return PreparedHarness(
             editorSpec: validated.editorSpec,
             scope: validated.scope,
@@ -160,7 +186,10 @@ public struct SelfEditCommand: AsyncParsableCommand {
             taskMode: taskMode,
             split: splitInfo.split,
             removedDuplicates: splitInfo.removedDuplicates,
-            transcriptURL: transcriptURL
+            transcriptURL: transcriptURL,
+            baseAdapterURLs: baseAdapterURLs,
+            gateRequest: gateRequest,
+            lineageURL: lineageURL
         )
     }
 
@@ -168,6 +197,16 @@ public struct SelfEditCommand: AsyncParsableCommand {
         if let acceptEdit {
             let dir = URL(fileURLWithPath: acceptEdit)
             let program = try EditAdapter.setApproval(.approved, at: dir)
+            let lineageURL = lineage.map { URL(fileURLWithPath: $0) } ?? SelfRewriteLineageLedger.defaultURL()
+            var entry = SelfRewriteLineageEntry(
+                sessionId: program.sessionId,
+                baseModelFingerprint: program.baseModelFingerprint,
+                phase: "approved",
+                opsCount: program.ops.count
+            )
+            entry.adapterPath = dir.path
+            entry.pairedTest = program.pairedTest
+            try SelfRewriteLineageLedger.append(entry, to: lineageURL)
             print("Approved edit adapter at \(dir.path) (session=\(program.sessionId), ops=\(program.ops.count))")
             return
         }

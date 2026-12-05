@@ -8,6 +8,7 @@ public enum SelfRewriteSessionError: Error, Sendable, Equatable, CustomStringCon
     case cloudEditorDisabled
     case privacyFenceViolation(String)
     case invalidEditorSpecifier(String)
+    case unapprovedBaseAdapter(path: String, status: EditApprovalStatus)
 
     public var description: String {
         switch self {
@@ -25,6 +26,8 @@ public enum SelfRewriteSessionError: Error, Sendable, Equatable, CustomStringCon
             return "blocked outbound cloud editor payload: \(detail)"
         case .invalidEditorSpecifier(let value):
             return "invalid editor specifier '\(value)' (expected 'local' or 'cloud:gemini/<model>')"
+        case .unapprovedBaseAdapter(let path, let status):
+            return "base adapter '\(path)' has approval '\(status.rawValue)'; only 'approved' adapters may be chained"
         }
     }
 }
@@ -64,6 +67,8 @@ public enum EditSessionAction: Sendable, Codable, Equatable {
     case undoLastEdit
     case pairedPractice(problemIds: [String], seeds: [UInt64]?)
     case pairedReserved(seeds: [UInt64]?)
+    case compareCandidates(candidates: [NamedEditProgram], problemIds: [String], seeds: [UInt64]?)
+    case ablateCandidate(program: EditProgram, mode: EditAblationMode?, problemIds: [String], seeds: [UInt64]?)
     case updateNotes(notes: String)
     case submit(rationale: String)
     case withdraw(rationale: String)
@@ -85,6 +90,9 @@ public enum EditSessionAction: Sendable, Codable, Equatable {
         case .undoLastEdit: "undoLastEdit"
         case .pairedPractice(let ids, _): "pairedPractice(\(ids.count))"
         case .pairedReserved: "pairedReserved"
+        case .compareCandidates(let candidates, let ids, _): "compareCandidates(\(candidates.count)x\(ids.count))"
+        case .ablateCandidate(let program, let mode, let ids, _):
+            "ablateCandidate(\(program.ops.count) \(mode?.rawValue ?? "leave_one_out") x\(ids.count))"
         case .updateNotes(let notes): "updateNotes(\(notes.count) chars)"
         case .submit: "submit"
         case .withdraw: "withdraw"
@@ -117,7 +125,7 @@ public struct EditEditorTurn: Sendable, Codable, Equatable {
     }
 
     public static let readOnlyActionKeys: [String] = [
-        "pairedPractice", "registerSVD", "registerConstant", "registerContrast", "registerSlice",
+        "pairedPractice", "compareCandidates", "ablateCandidate", "registerSVD", "registerConstant", "registerContrast", "registerSlice",
         "scanOutliers", "readHidden", "summarizeMoERouter", "measureRoundTrip",
         "inspectTensor", "describeModel", "updateNotes",
     ]
@@ -260,6 +268,8 @@ public enum SelfRewritePromptFormatter {
         - {"applyEdit":{"_0":{"format_version":1,"session_id":"s","base_model_fingerprint":"","approval":"pending","ops":[{"op":"clip","tensor":"<t>","factor":1.5}]}}}
         - {"undoLastEdit":{}}
         - {"pairedPractice":{"problemIds":["id1"],"seeds":[42]}}
+        - {"compareCandidates":{"candidates":[{"name":"c1","program":{...}}],"problemIds":["id1"],"seeds":[42]}}
+        - {"ablateCandidate":{"program":{...},"mode":"leave_one_out","problemIds":["id1"],"seeds":[42]}}
         - {"pairedReserved":{"seeds":[42]}}
         - {"updateNotes":{"notes":"<concise findings kept across context resets>"}}
         - {"submit":{"rationale":"why"}}

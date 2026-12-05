@@ -167,6 +167,8 @@ public struct SelfEditSessionRecord: Sendable, Codable, Equatable {
     public var reservedCount: Int
     public var removedDuplicates: Int
     public var turnCount: Int
+    public var budget: SelfRewriteBudget?
+    public var baseAdapterPaths: [String]
     public var savedAdapterPath: String?
 
     public init(
@@ -183,6 +185,8 @@ public struct SelfEditSessionRecord: Sendable, Codable, Equatable {
         self.reservedCount = reservedCount
         self.removedDuplicates = removedDuplicates
         self.turnCount = turnCount
+        self.budget = nil
+        self.baseAdapterPaths = []
         self.savedAdapterPath = nil
     }
 

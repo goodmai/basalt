@@ -62,6 +62,7 @@ public struct SelfRewriteLiveReport: Sendable, Codable, Equatable {
     public let taskMode: SelfRewriteTaskMode
     public let phase: EditSessionPhase
     public let turnCount: Int
+    public var budget: SelfRewriteBudget?
     public let integrity: SelfRewriteIntegritySummary
     public let artifacts: SelfRewriteArtifactsSummary
 
@@ -77,8 +78,15 @@ public struct SelfRewriteLiveReport: Sendable, Codable, Equatable {
         self.taskMode = taskMode
         self.phase = phase
         self.turnCount = turnCount
+        self.budget = nil
         self.integrity = integrity
         self.artifacts = artifacts
+    }
+
+    public func withBudget(_ budget: SelfRewriteBudget?) -> SelfRewriteLiveReport {
+        var copy = self
+        copy.budget = budget
+        return copy
     }
 }
 
@@ -113,7 +121,8 @@ extension SelfRewriteSessionDriver {
         split: PairedDatasetSplit,
         evalSpec: PairedEvaluationSpec,
         editor: (any EditSessionEditor)? = nil,
-        original: any LanguageModel
+        original: any LanguageModel,
+        onProgress: (@Sendable (SelfEditProgressUpdate) async -> Void)? = nil
     ) async throws -> SelfRewriteLiveReport {
         let start = ContinuousClock.now
         let pristineFP = ParameterFingerprint.capture(of: original)
@@ -128,7 +137,8 @@ extension SelfRewriteSessionDriver {
                 split: split,
                 evalSpec: evalSpec,
                 editor: editor,
-                original: original
+                original: original,
+                onProgress: onProgress
             ))
         } catch {
             sessionResult = .failure(error)
@@ -156,7 +166,7 @@ extension SelfRewriteSessionDriver {
                 submittedOpsCount: result.submittedProgram?.ops.count ?? 0,
                 pairedTest: result.submittedProgram?.pairedTest
             )
-        )
+        ).withBudget(result.budget)
         if let reportURL = config.reportURL {
             try persistReport(report, to: reportURL)
         }
@@ -211,7 +221,8 @@ extension MLXInferenceEngine {
         config: SelfRewriteLiveConfig,
         split: PairedDatasetSplit,
         grader: any PairedAnswerGrader,
-        editor: (any EditSessionEditor)? = nil
+        editor: (any EditSessionEditor)? = nil,
+        onProgress: (@Sendable (SelfEditProgressUpdate) async -> Void)? = nil
     ) async throws(BasaltError) -> SelfRewriteLiveReport {
         guard let container else { throw .modelNotLoaded }
         let report: SelfRewriteLiveReport
@@ -237,12 +248,14 @@ extension MLXInferenceEngine {
                 ).withEditorEncode { text in
                     Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: thinking)
                 }.withEditorSampling(config.session.editorSampling)
+                    .withTokenizer(tokenizer)
                 return try await SelfRewriteSessionDriver.runLive(
                     config: config,
                     split: split,
                     evalSpec: evalSpec,
                     editor: editor,
-                    original: context.model
+                    original: context.model,
+                    onProgress: onProgress
                 )
             }
         } catch {
@@ -252,6 +265,55 @@ extension MLXInferenceEngine {
             throw .inferenceError("the model changed during self-rewrite")
         }
         return report
+    }
+
+    public func runSelfEdit(
+        _ request: SelfEditRunRequest,
+        editor: (any EditSessionEditor)?,
+        onProgress: @escaping @Sendable (SelfEditProgressUpdate) async -> Void
+    ) async throws(BasaltError) -> SelfEditRunOutcome {
+        let topology = modelDescription.isEmpty
+            ? nil
+            : Self.loadGemma4Topology(fromModelDirectory: URL(fileURLWithPath: modelDescription))
+        let sessionConfig = SelfRewriteSessionConfig(
+            sessionId: request.sessionId,
+            targetScope: request.scope,
+            maxAlpha: request.maxAlpha,
+            budget: request.budget,
+            outputDirectory: request.outputDirectory,
+            topology: topology
+        )
+        .withTranscriptURL(request.transcriptURL)
+        .withBaseAdapterURLs(request.baseAdapterPaths.map { URL(fileURLWithPath: $0) })
+        .withGateRequest(request.gateRequest)
+        .withLineageURL(request.lineageURL)
+        let evalConfig = PairedTestRunConfig(
+            seeds: request.seeds,
+            maxTokens: max(16, request.maxEvalTokens),
+            temperature: 0.0
+        )
+        let liveConfig = SelfRewriteLiveConfig(
+            session: sessionConfig,
+            taskMode: request.taskMode,
+            evalConfig: evalConfig
+        )
+        let report = try await runSelfRewrite(
+            config: liveConfig,
+            split: request.split,
+            grader: MathAnswerGrader(),
+            editor: editor,
+            onProgress: onProgress
+        )
+        var outcome = SelfEditRunOutcome(
+            sessionId: report.sessionId,
+            phase: report.phase,
+            turnCount: report.turnCount,
+            budget: report.budget ?? request.budget,
+            originalFingerprintVerified: report.integrity.originalFingerprintVerified
+        )
+        outcome.savedAdapterPath = report.artifacts.savedAdapterPath
+        outcome.submittedOpsCount = report.artifacts.submittedOpsCount
+        return outcome
     }
 }
 

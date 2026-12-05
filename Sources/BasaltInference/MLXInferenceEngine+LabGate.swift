@@ -86,6 +86,81 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
+    static func gateCompare(
+        _ request: GateRequest,
+        baseline: any LanguageModel,
+        edited: any LanguageModel,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        stopTokenIds: Set<Int>,
+        family: String? = nil
+    ) throws -> GateReport {
+        let pristine = try ModelProbe.facts(model: baseline, tokenizer: tokenizer, stopTokenIds: stopTokenIds)
+        let current = try ModelProbe.facts(model: edited, tokenizer: tokenizer, stopTokenIds: stopTokenIds)
+        let rowSpec = CompareRowEvalSpec(
+            maxTokens: gateTokens,
+            stops: stopTokenIds,
+            decode: { tokens in tokenizer.decode(tokenIds: tokens.filter { !stopTokenIds.contains($0) }, skipSpecialTokens: true) }
+        )
+        let rows = try request.heldOut.map { prompt in
+            let ids = ModelProbe.encoded(prompt, tokenizer)
+            return try compareModelsRow(prompt: prompt, ids: ids, baseline: baseline, edited: edited, rowSpec: rowSpec)
+        }
+        let targets = try request.target.map { target in
+            let answer = try ModelProbe.known(target.prompt, expected: target.expected.lowercased(), model: edited, tokenizer: tokenizer, tokens: targetTokens)
+            let hit: Float = ModelProbe.answer(answer) == nil ? 1 : 0
+            return GateCheck(
+                name: "target \(target.prompt) -> \(target.expected)",
+                passed: hit == 1,
+                value: hit,
+                limit: 1,
+                satisfaction: Double(hit)
+            )
+        }
+        let checks = probeChecks(current, pristine: pristine, family: family, rise: request.maxPerplexityRise)
+            + heldOutChecks(rows, request)
+            + targets
+        let sanitizedRows = rows.map(finite)
+        return GateReport(checks: checks, compare: sanitizedRows.isEmpty ? nil : CompareReport(rows: sanitizedRows))
+    }
+
+    struct CompareRowEvalSpec {
+        let maxTokens: Int
+        let stops: Set<Int>
+        let decode: ([Int]) -> String
+    }
+
+    static func compareModelsRow(
+        prompt: String,
+        ids: [Int],
+        baseline: any LanguageModel,
+        edited: any LanguageModel,
+        rowSpec: CompareRowEvalSpec
+    ) throws -> CompareRow {
+        guard !ids.isEmpty else {
+            throw BasaltError.invalidRequestStructure(details: "an empty prompt has no next token to compare")
+        }
+        let baseTokens = try greedy(ids, model: baseline, probe: nil, maxTokens: rowSpec.maxTokens, stops: rowSpec.stops)
+        let baseLogP = try logProbabilities(ids + baseTokens, from: ids.count - 1, model: baseline, probe: nil)
+        let editedTokens = try greedy(ids, model: edited, probe: nil, maxTokens: rowSpec.maxTokens, stops: rowSpec.stops)
+        let editedLogP = try logProbabilities(ids + baseTokens, from: ids.count - 1, model: edited, probe: nil)
+        let (kl, meanFR, maxFR) = LogitDrift.tensors(logP: baseLogP, logQ: editedLogP)
+        let targets = MLXArray(baseTokens)[0..., .newAxis]
+        let basePerplexity = exp(-takeAlong(baseLogP, targets, axis: -1).mean())
+        let editedPerplexity = exp(-takeAlong(editedLogP, targets, axis: -1).mean())
+        eval(kl, meanFR, maxFR, basePerplexity, editedPerplexity)
+        var row = CompareRow(
+            prompt: prompt,
+            baselineText: rowSpec.decode(baseTokens),
+            overlayText: rowSpec.decode(editedTokens),
+            klDivergence: kl.item(Float.self),
+            baselinePerplexity: basePerplexity.item(Float.self),
+            overlayPerplexity: editedPerplexity.item(Float.self)
+        )
+        row.fisherRaoDistance = meanFR.item(Float.self)
+        row.maxFisherRaoDistance = maxFR.item(Float.self)
+        return row
+    }
+
     static func gate(_ request: GateRequest, context: ModelContext, live: [String: AppliedDelta], family: String?) throws -> GateReport {
         let pristine = try lifted(live, in: context.model) { try ModelProbe.facts(context) }
         let current = try ModelProbe.facts(context)
@@ -131,7 +206,9 @@ extension MLXInferenceEngine {
         }
         return [perplexity] + answers
     }
+}
 
+extension MLXInferenceEngine {
     static func heldOutChecks(_ rows: [CompareRow], _ request: GateRequest) -> [GateCheck] {
         guard !rows.isEmpty else { return [] }
         let count = Float(rows.count)

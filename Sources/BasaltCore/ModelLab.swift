@@ -20,6 +20,11 @@ public protocol ModelLab: ModelResearch {
     func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport
     func exportOverlay(_ id: OverlayID) async throws(BasaltError) -> OverlayManifest
     func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict
+    func runSelfEdit(
+        _ request: SelfEditRunRequest,
+        editor: (any EditSessionEditor)?,
+        onProgress: @escaping @Sendable (SelfEditProgressUpdate) async -> Void
+    ) async throws(BasaltError) -> SelfEditRunOutcome
 }
 
 extension ModelLab {
@@ -59,6 +64,13 @@ extension ModelLab {
     }
     public func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict {
         throw Self.unavailable("overlay import")
+    }
+    public func runSelfEdit(
+        _ request: SelfEditRunRequest,
+        editor: (any EditSessionEditor)?,
+        onProgress: @escaping @Sendable (SelfEditProgressUpdate) async -> Void
+    ) async throws(BasaltError) -> SelfEditRunOutcome {
+        throw Self.unavailable("self-rewrite")
     }
 
     static func unavailable(_ mode: String) -> BasaltError {

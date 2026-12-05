@@ -2,12 +2,95 @@ import BasaltCore
 import Foundation
 
 public actor SelfEditSessionStore {
-    private var records: [String: SelfEditSessionRecord] = [:]
+    private struct TrackedTask {
+        let epoch: UInt64
+        let task: Task<Void, Never>
+    }
+
+    private var core = SelfEditSessionStoreCore()
+    private var tasks: [String: TrackedTask] = [:]
 
     public init() {}
 
-    public func register(_ record: SelfEditSessionRecord) {
-        records[record.metadata.sessionId] = record
+    @discardableResult
+    public func register(_ record: SelfEditSessionRecord) -> UInt64 {
+        core.register(record)
+    }
+
+    public func attachTask(_ task: Task<Void, Never>, sessionId: String, epoch: UInt64) {
+        guard core.isCurrent(sessionId: sessionId, epoch: epoch) else {
+            task.cancel()
+            return
+        }
+        tasks[sessionId] = TrackedTask(epoch: epoch, task: task)
+    }
+
+    public func updateProgress(sessionId: String, epoch: UInt64, update: SelfEditProgressUpdate) {
+        _ = core.updateProgress(sessionId: sessionId, epoch: epoch, update: update)
+    }
+
+    public func finish(sessionId: String, epoch: UInt64, outcome: SelfEditRunOutcome) {
+        let updated = core.finish(
+            sessionId: sessionId,
+            epoch: epoch,
+            phase: outcome.phase,
+            turnCount: outcome.turnCount,
+            budget: outcome.budget,
+            savedAdapterPath: outcome.savedAdapterPath
+        )
+        if updated, tasks[sessionId]?.epoch == epoch {
+            tasks.removeValue(forKey: sessionId)
+        }
+    }
+
+    public func fail(sessionId: String, epoch: UInt64, reason: String) {
+        let updated = core.finish(
+            sessionId: sessionId,
+            epoch: epoch,
+            phase: .exhausted(reason: reason),
+            turnCount: core.record(for: sessionId)?.turnCount ?? 0,
+            budget: nil,
+            savedAdapterPath: nil
+        )
+        if updated, tasks[sessionId]?.epoch == epoch {
+            tasks.removeValue(forKey: sessionId)
+        }
+    }
+
+    public func clearTask(sessionId: String, epoch: UInt64) {
+        if tasks[sessionId]?.epoch == epoch {
+            tasks.removeValue(forKey: sessionId)
+        }
+    }
+
+    @discardableResult
+    public func cancel(sessionId: String) -> Bool {
+        let marked = core.markCancelled(sessionId: sessionId)
+        tasks[sessionId]?.task.cancel()
+        return marked
+    }
+
+    public func cancelAndWait(sessionId: String) async {
+        let task = tasks[sessionId]?.task
+        task?.cancel()
+        _ = core.markCancelled(sessionId: sessionId)
+        await task?.value
+    }
+
+    public func waitForCompletion(sessionId: String) async {
+        let task = tasks[sessionId]?.task
+        await task?.value
+    }
+
+    public func cancelAll() async {
+        let snapshot = Array(tasks)
+        for (sessionId, tracked) in snapshot {
+            tracked.task.cancel()
+            _ = core.markCancelled(sessionId: sessionId)
+        }
+        for (_, tracked) in snapshot {
+            await tracked.task.value
+        }
     }
 
     public func updatePhase(
@@ -16,19 +99,24 @@ public actor SelfEditSessionStore {
         turnCount: Int,
         savedAdapterPath: String?
     ) {
-        guard var existing = records[sessionId] else { return }
-        existing.phase = phase
-        existing.turnCount = turnCount
-        existing.savedAdapterPath = savedAdapterPath
-        records[sessionId] = existing
+        guard let existing = core.record(for: sessionId) else { return }
+        let nextEpoch = core.register(existing)
+        _ = core.finish(
+            sessionId: sessionId,
+            epoch: nextEpoch,
+            phase: phase,
+            turnCount: turnCount,
+            budget: existing.budget,
+            savedAdapterPath: savedAdapterPath
+        )
     }
 
     public func record(for sessionId: String) -> SelfEditSessionRecord? {
-        records[sessionId]
+        core.record(for: sessionId)
     }
 
     public func allRecords() -> [SelfEditSessionRecord] {
-        records.values.sorted { $0.metadata.startedAtISO8601 > $1.metadata.startedAtISO8601 }
+        core.allRecords()
     }
 }
 
@@ -46,7 +134,7 @@ struct SelfEditStatusOutput: Codable, Sendable {
 extension MCPToolCatalog {
     static let selfEditStartDescriptor = MCPToolDescriptor(
         name: "selfedit_start",
-        description: "Experiment: validate and register a copy-on-write self-rewriting session (#676, #770). Requires serve --research-tools and explicit experimentalSelfRewrite=true (plus allowCloudEditor=true for cloud:gemini/*).",
+        description: "Experiment: launch a copy-on-write self-rewriting session (#676, #770, #1072). Requires serve --research-tools and explicit experimentalSelfRewrite=true (plus allowCloudEditor=true for cloud:gemini/*).",
         inputSchema: ResearchTool.object(
             [
                 "experimentalSelfRewrite": ["type": "boolean", "description": "Must be true to opt into experimental self-rewriting"],
@@ -60,6 +148,10 @@ extension MCPToolCatalog {
                 "maxForwardPasses": ["type": "integer", "minimum": 1, "description": "Forward-pass budget (default 20)"],
                 "maxToolCalls": ["type": "integer", "minimum": 1, "description": "Tool-call budget (default 200)"],
                 "maxCloudUSD": ["type": "number", "minimum": 0, "description": "Maximum cloud spend in USD (default 2.0)"],
+                "baseAdapters": ["type": "array", "items": ["type": "string"], "description": "Optional list of approved EditAdapter directories to chain onto baseline"],
+                "gateCheck": ["type": "boolean", "description": "Run ModelProbe/KL gate_check during pairedReserved and before submit"],
+                "maxKL": ["type": "number", "minimum": 0, "description": "Maximum KL divergence allowed by gateCheck (default 0.5)"],
+                "maxPerplexityRise": ["type": "number", "minimum": 0, "description": "Maximum perplexity rise allowed by gateCheck (default 0.1)"],
             ],
             required: ["experimentalSelfRewrite", "practicePath"]
         )
@@ -67,14 +159,26 @@ extension MCPToolCatalog {
 
     static let selfEditStatusDescriptor = MCPToolDescriptor(
         name: "selfedit_status",
-        description: "Experiment: report status of registered copy-on-write self-rewriting sessions and persisted ~/.basalt/selfedit/*.jsonl transcripts (#676, #770).",
+        description: "Experiment: report status of copy-on-write self-rewriting sessions (live turn count, budget left, terminal phase, saved adapter path) and persisted ~/.basalt/selfedit/*.jsonl transcripts (#676, #770, #1072).",
         inputSchema: ResearchTool.object([
             "sessionId": ["type": "string", "description": "Optional session id filter"],
+            "cancel": ["type": "boolean", "description": "When true with sessionId, cancels the running session cleanly"],
         ])
     )
 }
 
 extension MCPServer {
+    private struct SelfEditStartParams {
+        let editor: String
+        let taskMode: SelfRewriteTaskMode
+        let scope: EditTargetScope
+        let budget: SelfRewriteBudget
+        let split: PairedDatasetSplit
+        let removedDuplicates: Int
+        let baseAdapterPaths: [String]
+        let gateRequest: GateRequest?
+    }
+
     func selfEdit(_ tool: MCPTool, _ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         switch tool {
         case .selfEditStart: try await selfEditStart(args)
@@ -85,6 +189,102 @@ extension MCPServer {
     private static let maxSelfEditDatasetBytes = 32 * 1024 * 1024
 
     func selfEditStart(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+        let params = try parseSelfEditStart(args)
+        guard await orchestrator.isLoaded else {
+            throw MCPFailure(BasaltError.modelNotLoaded)
+        }
+        let sessionId = "selfedit-\(UUID().uuidString.prefix(8))"
+        let loaded = await orchestrator.currentModelId
+        let transcriptURL = selfEditDirectory.appending(path: "\(sessionId).jsonl")
+        let adapterURL = selfEditDirectory.appending(path: "\(sessionId)-adapter")
+        let lineageURL = selfEditDirectory.appending(path: "lineage.jsonl")
+        let metadata = SelfEditSessionMetadata(
+            sessionId: sessionId,
+            modelPath: loaded.isEmpty ? (modelId ?? "unloaded") : loaded,
+            editor: params.editor,
+            taskMode: params.taskMode,
+            transcriptPath: transcriptURL.path,
+            startedAtISO8601: ISO8601DateFormatter().string(from: Date())
+        )
+        var record = SelfEditSessionRecord(
+            metadata: metadata,
+            phase: .running,
+            practiceCount: params.split.practice.count,
+            reservedCount: params.split.reservedCount,
+            removedDuplicates: params.removedDuplicates,
+            turnCount: 0
+        )
+        record.budget = params.budget
+        record.baseAdapterPaths = params.baseAdapterPaths
+        let epoch = await selfEditSessions.register(record)
+        var runRequest = SelfEditRunRequest(
+            sessionId: sessionId,
+            split: params.split,
+            taskMode: params.taskMode,
+            scope: params.scope,
+            budget: params.budget,
+            transcriptURL: transcriptURL
+        )
+        runRequest.outputDirectory = adapterURL
+        runRequest.lineageURL = lineageURL
+        runRequest.baseAdapterPaths = params.baseAdapterPaths
+        runRequest.gateRequest = params.gateRequest
+        let task = launchSelfEditTask(request: runRequest, epoch: epoch)
+        await selfEditSessions.attachTask(task, sessionId: sessionId, epoch: epoch)
+        return .json(record)
+    }
+
+    private func launchSelfEditTask(request: SelfEditRunRequest, epoch: UInt64) -> Task<Void, Never> {
+        let orchestrator = self.orchestrator
+        let sessions = self.selfEditSessions
+        let gpuLock = self.selfEditGPULock
+        let editor = self.selfEditEditor
+        return Task(priority: .background) {
+            defer {
+                await withTaskCancellationShield {
+                    await sessions.clearTask(sessionId: request.sessionId, epoch: epoch)
+                }
+            }
+            do {
+                let runBody: @Sendable () async throws -> SelfEditRunOutcome = {
+                    try await orchestrator.research { model throws(BasaltError) in
+                        try await ResearchCall.lab(model).runSelfEdit(request, editor: editor) { progress in
+                            await sessions.updateProgress(sessionId: request.sessionId, epoch: epoch, update: progress)
+                        }
+                    }
+                }
+                let outcome: SelfEditRunOutcome
+                if let gpuLock {
+                    outcome = try await gpuLock(runBody)
+                } else {
+                    outcome = try await runBody()
+                }
+                await sessions.finish(sessionId: request.sessionId, epoch: epoch, outcome: outcome)
+            } catch is CancellationError {
+                await withTaskCancellationShield {
+                    await sessions.fail(sessionId: request.sessionId, epoch: epoch, reason: "cancelled")
+                }
+            } catch let basaltError as BasaltError {
+                let reason: String
+                if case .inferenceError(let detail) = basaltError, detail.lowercased().contains("cancelled") {
+                    reason = "cancelled"
+                } else {
+                    reason = basaltError.localizedDescription
+                }
+                await withTaskCancellationShield {
+                    await sessions.fail(sessionId: request.sessionId, epoch: epoch, reason: reason)
+                }
+            } catch {
+                await withTaskCancellationShield {
+                    await sessions.fail(sessionId: request.sessionId, epoch: epoch, reason: "\(error)")
+                }
+            }
+        }
+    }
+}
+
+extension MCPServer {
+    private func parseSelfEditStart(_ args: [String: Any]?) throws(MCPFailure) -> SelfEditStartParams {
         guard (try MCPArguments.optionalBoolean("experimentalSelfRewrite", in: args)) == true else {
             throw .invalidParams("selfedit_start requires experimentalSelfRewrite=true")
         }
@@ -103,11 +303,11 @@ extension MCPServer {
         }
 
         try Self.validateSelfEditEditor(editor, allowCloud: allowCloud)
-        guard EditTargetScope(rawValue: scopeRaw) != nil else {
+        guard let scope = EditTargetScope(rawValue: scopeRaw) else {
             throw .invalidParams("invalid scope '\(scopeRaw)'")
         }
         let taskMode = try Self.parseSelfEditTask(taskRaw)
-        _ = try Self.validateSelfEditBudget(passes: maxPasses, tools: maxTools, editor: editor, maxCloudUSD: maxCloudUSD)
+        let budget = try Self.validateSelfEditBudget(passes: maxPasses, tools: maxTools, editor: editor, maxCloudUSD: maxCloudUSD)
         let allowedRoots = harnessRoots + [selfEditDirectory]
         let practiceURL = try Self.validatedSelfEditFile(practicePath, label: "practicePath", allowedRoots: allowedRoots)
         let decontamURL: URL? = if let decontamPath {
@@ -115,35 +315,34 @@ extension MCPServer {
         } else {
             nil
         }
+        let baseAdapters = try Self.parseBaseAdapters(args, allowedRoots: allowedRoots)
+        let gateRequest = try Self.parseGateRequest(args)
         let splitInfo = try Self.loadSelfEditSplit(
             practiceURL: practiceURL,
             decontamURL: decontamURL,
             practiceCount: practiceCount
         )
-        let sessionId = "selfedit-\(UUID().uuidString.prefix(8))"
-        let loaded = await orchestrator.currentModelId
-        let transcriptURL = selfEditDirectory.appending(path: "\(sessionId).jsonl")
-        let metadata = SelfEditSessionMetadata(
-            sessionId: sessionId,
-            modelPath: loaded.isEmpty ? (modelId ?? "unloaded") : loaded,
+        return SelfEditStartParams(
             editor: editor,
             taskMode: taskMode,
-            transcriptPath: transcriptURL.path,
-            startedAtISO8601: ISO8601DateFormatter().string(from: Date())
+            scope: scope,
+            budget: budget,
+            split: splitInfo.split,
+            removedDuplicates: splitInfo.removedDuplicates,
+            baseAdapterPaths: baseAdapters,
+            gateRequest: gateRequest
         )
-        let record = SelfEditSessionRecord(
-            metadata: metadata,
-            phase: .running,
-            practiceCount: splitInfo.split.practice.count,
-            reservedCount: splitInfo.split.reservedCount,
-            removedDuplicates: splitInfo.removedDuplicates
-        )
-        await selfEditSessions.register(record)
-        return .json(record)
     }
 
     func selfEditStatus(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         let filterId = try MCPArguments.string("sessionId", in: args)
+        let cancelRequested = (try MCPArguments.optionalBoolean("cancel", in: args)) ?? false
+        if cancelRequested {
+            guard let filterId, !filterId.isEmpty else {
+                throw .invalidParams("cancel=true requires a non-empty sessionId")
+            }
+            await selfEditSessions.cancelAndWait(sessionId: filterId)
+        }
         let sessions: [SelfEditSessionRecord]
         if let filterId, !filterId.isEmpty {
             sessions = await selfEditSessions.record(for: filterId).map { [$0] } ?? []
@@ -193,7 +392,70 @@ extension MCPServer {
 }
 
 extension MCPServer {
+    private static func parseBaseAdapters(_ args: [String: Any]?, allowedRoots: [URL]) throws(MCPFailure) -> [String] {
+        guard let raw = args?["baseAdapters"] else { return [] }
+        guard let paths = raw as? [String] else {
+            throw .invalidParams("baseAdapters must be an array of directory paths")
+        }
+        return try paths.map { rawPath throws(MCPFailure) in
+            let dir = try validatedSelfEditDirectory(rawPath, label: "baseAdapters", allowedRoots: allowedRoots)
+            let programURL = dir.appending(component: "edit.json")
+            guard let data = try? Data(contentsOf: programURL),
+                  let program = try? JSONDecoder().decode(EditProgram.self, from: data) else {
+                throw .invalidParams("baseAdapters entry '\(rawPath)' is missing a valid edit.json")
+            }
+            guard program.approval == .approved else {
+                throw .invalidParams(SelfRewriteSessionError.unapprovedBaseAdapter(path: dir.path, status: program.approval).description)
+            }
+            return dir.path
+        }
+    }
+
+    private static func parseGateRequest(_ args: [String: Any]?) throws(MCPFailure) -> GateRequest? {
+        let enabled = (try MCPArguments.optionalBoolean("gateCheck", in: args)) ?? false
+        guard enabled else { return nil }
+        let maxKL = (try MCPArguments.double("maxKL", in: args)) ?? 0.5
+        let maxPPL = (try MCPArguments.double("maxPerplexityRise", in: args)) ?? 0.1
+        guard maxKL.isFinite, maxKL >= 0, maxPPL.isFinite, maxPPL >= 0 else {
+            throw .invalidParams("maxKL and maxPerplexityRise must be finite and non-negative")
+        }
+        return GateRequest(
+            heldOut: CorpusTrainRequest.defaultHeldOutPrompts,
+            maxKL: Float(maxKL),
+            maxPerplexityRise: Float(maxPPL)
+        )
+    }
+
+    static func validatedSelfEditDirectory(
+        _ rawPath: String,
+        label: String,
+        allowedRoots: [URL]
+    ) throws(MCPFailure) -> URL {
+        let resolved = try resolveInsideAllowedRoots(rawPath, label: label, allowedRoots: allowedRoots)
+        guard let values = try? resolved.resourceValues(forKeys: [.isDirectoryKey]),
+              values.isDirectory == true else {
+            throw .invalidParams("\(label) must refer to a readable directory")
+        }
+        return resolved
+    }
+
     static func validatedSelfEditFile(
+        _ rawPath: String,
+        label: String,
+        allowedRoots: [URL]
+    ) throws(MCPFailure) -> URL {
+        let resolved = try resolveInsideAllowedRoots(rawPath, label: label, allowedRoots: allowedRoots)
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            throw .invalidParams("\(label) must refer to a readable regular file")
+        }
+        if let bytes = values.fileSize, bytes > maxSelfEditDatasetBytes {
+            throw .invalidParams("\(label) exceeds \(maxSelfEditDatasetBytes) byte limit")
+        }
+        return resolved
+    }
+
+    private static func resolveInsideAllowedRoots(
         _ rawPath: String,
         label: String,
         allowedRoots: [URL]
@@ -206,13 +468,6 @@ extension MCPServer {
         }
         guard insideAllowed else {
             throw .invalidParams("\(label) must reside inside an allowed root")
-        }
-        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true else {
-            throw .invalidParams("\(label) must refer to a readable regular file")
-        }
-        if let bytes = values.fileSize, bytes > maxSelfEditDatasetBytes {
-            throw .invalidParams("\(label) exceeds \(maxSelfEditDatasetBytes) byte limit")
         }
         return resolved
     }
@@ -245,7 +500,7 @@ extension MCPServer {
             return []
         }
         return urls
-            .filter { $0.pathExtension == "jsonl" }
+            .filter { $0.pathExtension == "jsonl" && $0.lastPathComponent != "lineage.jsonl" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
             .compactMap { url -> SelfEditStatusOutput.PersistedTranscript? in
                 let sessionId = url.deletingPathExtension().lastPathComponent
