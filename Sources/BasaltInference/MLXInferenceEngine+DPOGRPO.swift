@@ -1,4 +1,5 @@
 import Foundation
+import MLX
 import MLXLMCommon
 import BasaltCore
 
@@ -37,18 +38,39 @@ extension MLXInferenceEngine {
     }
 
     public func trainGRPO(_ config: GRPOConfig) async throws(BasaltError) -> GRPOReport {
+        try await trainGRPO(config, tasks: nil, scorer: nil, asyncScorer: nil)
+    }
+
+    public func trainGRPO(
+        _ config: GRPOConfig,
+        tasks explicitTasks: [RLVRTask]? = nil,
+        scorer: GRPOTrainer.RLVRScorer? = nil,
+        asyncScorer: GRPOTrainer.AsyncRLVRScorer? = nil
+    ) async throws(BasaltError) -> GRPOReport {
         guard let container else { throw .modelNotLoaded }
         guard !modelModified else {
             throw .invalidRequestStructure(details: "grpo: an overlay or weights delta changes the live model; undo it before training on the base weights")
         }
         try config.validate(prefix: "grpo")
         try Self.validate(config.gate)
-        let tasks = try TrainingTask.load(config.tasks)
+        let tasks: [RLVRTask] = if let explicitTasks {
+            explicitTasks
+        } else {
+            try RLVRTask.load(config.tasks)
+        }
+        guard RLVRTask.counts.contains(tasks.count) else {
+            throw .invalidRequestStructure(details: "train: \(tasks.count) tasks; give \(RLVRTask.counts.lowerBound)...\(RLVRTask.counts.upperBound)")
+        }
         let directory = try adapterDirectory(config.output)
         let epoch = modelEpoch
         let family = trainingModelFamily()
-        var report = try await Self.labRun(container, "GRPO training") { context in
-            try GRPOTrainer.train(tasks: tasks, config: config, directory: directory, family: family, context: context)
+        var report: GRPOReport
+        if let asyncScorer {
+            report = try await runAsyncGRPO(tasks: tasks, config: config, directory: directory, family: family, asyncScorer: asyncScorer)
+        } else {
+            report = try await Self.labRun(container, "GRPO training") { context in
+                try GRPOTrainer.trainRLVR(tasks: tasks, config: config, directory: directory, family: family, context: context, scorer: scorer)
+            }
         }
         guard self.container === container, modelEpoch == epoch else {
             throw .inferenceError("grpo: the model changed during training; the adapter in \(directory.path) was not applied")
@@ -63,5 +85,120 @@ extension MLXInferenceEngine {
     private func trainingModelFamily() -> String? {
         (modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription))
             .flatMap(ModelCache.config(at:))?["model_type"] as? String
+    }
+}
+
+extension MLXInferenceEngine {
+    private func runAsyncGRPO(
+        tasks: [RLVRTask],
+        config: GRPOConfig,
+        directory: URL,
+        family: String?,
+        asyncScorer: @escaping GRPOTrainer.AsyncRLVRScorer
+    ) async throws(BasaltError) -> GRPOReport {
+        try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "grpo")
+        let method = Self.configuredMethod(explicit: config.method, fallbackRank: config.rank)
+        let steps = try adapterSteps(layers: config.layers, method: method, lease: nil, what: "grpo")
+        let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
+        let practice = Array(tasks.dropLast(heldOut.count))
+        var state = AdapterState(optimizer: GRPOTrainer.makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate))
+        let setup = try await prepareAsyncGRPO(practice: practice, heldOut: heldOut, config: config, steps: steps)
+        let accuracyBefore = await Self.scoreHeldOutAsync(heldOut, texts: setup.heldOutBeforeTexts, scorer: asyncScorer)
+        try await steps.section(&state) { context, activeState in
+            try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
+                try steps.withAdapter(&activeState, context: context) { _, _, _ in }
+            }
+        }
+        let outcome = try await runAsyncGRPORounds(practice: practice, setup: setup, config: config, steps: steps, state: &state, asyncScorer: asyncScorer)
+        let (afterTexts, gatePassed) = try await steps.trainedAdapter(&state) { context, _, configuration in
+            let texts = try GRPOTrainer.generateHeldOutTexts(heldOut, config: config, context: context)
+            let gate = try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family)
+            try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
+            return (texts, gate.passed)
+        }
+        let accuracyAfter = await Self.scoreHeldOutAsync(heldOut, texts: afterTexts, scorer: asyncScorer)
+        return GRPOTrainer.buildReport(directory: directory, outcome: outcome, accuracyBefore: accuracyBefore, accuracyAfter: accuracyAfter, gatePassed: gatePassed)
+    }
+
+    private func prepareAsyncGRPO(
+        practice: [RLVRTask],
+        heldOut: [RLVRTask],
+        config: GRPOConfig,
+        steps: AdapterSteps
+    ) async throws(BasaltError) -> RLVRSamplingData {
+        try await steps.read { context in
+            if config.effectiveOptimizerOptions.kind == .muonclip {
+                try QKClipController.validateModelSupport(for: context.model, prefix: "grpo")
+            }
+            let stops = MLXInferenceEngine.stopTokenIds(context)
+            let vocab = MLXInferenceEngine.vocabularySize(context.model)
+            let promptCache = try practice.map { try MLXInferenceEngine.labPrompt($0.prompt, context, thinking: config.enableThinking) }
+            let beforeTexts = try GRPOTrainer.generateHeldOutTexts(heldOut, config: config, context: context)
+            return RLVRSamplingData(stops: stops, vocab: vocab, promptCache: promptCache, heldOutBeforeTexts: beforeTexts)
+        }
+    }
+
+    private func runAsyncGRPORounds(
+        practice: [RLVRTask],
+        setup: RLVRSamplingData,
+        config: GRPOConfig,
+        steps: AdapterSteps,
+        state: inout sending AdapterState,
+        asyncScorer: @escaping GRPOTrainer.AsyncRLVRScorer
+    ) async throws(BasaltError) -> GRPORoundsOutcome {
+        let monitor = TrainingStabilityMonitor(sampleEvery: config.stabilityTelemetryEvery ?? 0)
+        var pool = GRPOTrainer.makePromptPool(taskCount: practice.count, config: config)
+        var tracker = RLVRRoundTracker(rounds: config.rounds)
+        while let draw = pool.nextDraw() {
+            if Task.isCancelled { throw .inferenceError("grpo: training was cancelled; the model is unchanged") }
+            let promptIds = setup.promptCache[draw.taskIndex]
+            guard !promptIds.isEmpty, promptIds.allSatisfy({ $0 >= 0 && $0 < setup.vocab }) else {
+                pool.recordOutcome(draw: draw, hadVariance: false)
+                continue
+            }
+            let samples = try await steps.trainedAdapter(&state) { context, _, _ in
+                try GRPOTrainer.sampleRawGroup(promptIds: promptIds, draw: draw, config: config, stops: setup.stops, context: context)
+            }
+            let scores = await Self.scoreGroupAsync(task: practice[draw.taskIndex], samples: samples, scorer: asyncScorer)
+            let computed = GRPOTrainer.computeAdvantages(scores: scores, samples: samples, config: config)
+            tracker.recordRewards(computed.effectiveRewards, round: draw.round, trackAll: monitor.isEnabled)
+            let hasSignal = computed.advantages.contains { $0 != 0 } && samples.contains { !$0.tokenIds.isEmpty }
+            pool.recordOutcome(draw: draw, hadVariance: hasSignal)
+            guard hasSignal else { continue }
+            let batch = RLVRRolloutBatch(promptIds: promptIds, samples: samples, computed: computed)
+            let stepIndex = tracker.klCount
+            if let step = try await steps.trainedAdapter(&state, { context, optimizer, _ in
+                try GRPOTrainer.applyGroupStep(batch, config: config, optimizer: optimizer, context: context, monitor: monitor, stepIndex: stepIndex)
+            }) {
+                tracker.recordStep(loss: step.loss, kl: step.kl, updates: step.updates, clipped: step.clippedTokens, tokens: step.totalTokens, telemetry: step.telemetry)
+            }
+        }
+        return tracker.finalize(totalRounds: config.rounds, pool: pool, monitor: monitor)
+    }
+
+    private static func scoreGroupAsync(
+        task: RLVRTask,
+        samples: [RLVRRawSample],
+        scorer: GRPOTrainer.AsyncRLVRScorer
+    ) async -> [RLVRScore] {
+        var out: [RLVRScore] = []
+        out.reserveCapacity(samples.count)
+        for sample in samples {
+            out.append(await scorer(task, sample.text))
+        }
+        return out
+    }
+
+    private static func scoreHeldOutAsync(
+        _ tasks: [RLVRTask],
+        texts: [String],
+        scorer: GRPOTrainer.AsyncRLVRScorer
+    ) async -> Float {
+        guard !tasks.isEmpty else { return 0 }
+        var hits: Float = 0
+        for (task, text) in zip(tasks, texts) {
+            if await scorer(task, text).passed { hits += 1 }
+        }
+        return hits / Float(tasks.count)
     }
 }
