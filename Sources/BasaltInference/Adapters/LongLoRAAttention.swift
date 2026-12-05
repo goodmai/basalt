@@ -46,6 +46,7 @@ package struct CoDesignStepContext {
     package var sparseGroupSize: Int? = nil
     package var patchResidual: PatchKVLowRankResidual? = nil
     package var cache: KVCache? = nil
+    package var cacheMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil
     package var perLayerInput: MLXArray? = nil
     package var sharedKV: CoDesignLayerKVState? = nil
 
@@ -97,7 +98,7 @@ package struct CoDesignAttentionLayer {
         var queries = q(xNorm).reshaped(batch, seqLen, attentionHeads, headDim)
         if let qNorm { queries = qNorm(queries) }
         let ropeOffset = context.cache?.offset ?? context.offset
-        let cacheMask = context.cache.map {
+        let cacheMask = context.cacheMask ?? context.cache.map {
             $0.makeMask(n: seqLen, windowSize: isSliding ? slidingWindow : nil, returnArray: false)
         }
         queries = rope(queries.transposed(0, 2, 1, 3), offset: ropeOffset)
@@ -159,7 +160,7 @@ package struct CoDesignAttentionLayer {
     ) -> MLXArray {
         switch kvState {
         case .quantized(let qk, let qv, let groupSize, let bits, let mode):
-            let mask = cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: qk.0.dim(-2), cache: nil)
+            let mask = clipMask(cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: qk.0.dim(-2), cache: nil), keyLen: qk.0.dim(-2))
             return quantizedScaledDotProductAttention(
                 queries: queries, quantizedKeys: qk, quantizedValues: qv,
                 scale: attentionScale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
@@ -168,10 +169,15 @@ package struct CoDesignAttentionLayer {
                 return ShiftedSparseAttention.attend(
                     queries: queries, keys: allKeys, values: allValues, scale: attentionScale, groupSize: sparseGroupSize)
             }
-            let mask = cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: allKeys.dim(2), cache: nil)
+            let mask = clipMask(cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: allKeys.dim(2), cache: nil), keyLen: allKeys.dim(2))
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: allKeys, values: allValues, scale: attentionScale, mask: mask)
         }
+    }
+
+    private func clipMask(_ mask: MLXFast.ScaledDotProductAttentionMaskMode, keyLen: Int) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        guard case .array(let maskArray) = mask, maskArray.dim(-1) > keyLen else { return mask }
+        return .array(maskArray[.ellipsis, 0 ..< keyLen])
     }
 
     package func attentionMaskMode(
@@ -333,14 +339,29 @@ package struct CoDesignModelGraph {
         var hidden = embedInput(tokens)
         let perLayer = projectPerLayerInputs(tokens, hidden: hidden)
         var sharedKV: [Int: CoDesignLayerKVState] = [:]
+        var sharedOffsets: [Int: Int] = [:]
+        var sharedMasks: [Int: MLXFast.ScaledDotProductAttentionMaskMode] = [:]
+        let seqLen = tokens.dim(1)
         for idx in layers.indices {
             let layer = layers[idx]
             var stepCtx = CoDesignStepContext()
             stepCtx.sparseGroupSize = sparseGroupSize
             stepCtx.patchResidual = patchResiduals[layer.index]
-            stepCtx.cache = layer.cacheIndex.flatMap { cache != nil && $0 < cache!.count ? cache![$0] : nil }
+            let layerCache = layer.cacheIndex.flatMap { cache != nil && $0 < cache!.count ? cache![$0] : nil }
+            stepCtx.cache = layerCache
             stepCtx.perLayerInput = perLayer.map { $0[0..., 0..., idx, 0...] }
-            stepCtx.sharedKV = layer.kvSourceLayerIndex.flatMap { sharedKV[$0] }
+            if let srcIdx = layer.kvSourceLayerIndex {
+                stepCtx.sharedKV = sharedKV[srcIdx]
+                stepCtx.offset = sharedOffsets[srcIdx] ?? 0
+                stepCtx.cacheMask = sharedMasks[srcIdx]
+            } else if let layerCache {
+                let preOffset = layerCache.offset
+                let preMask = layerCache.makeMask(
+                    n: seqLen, windowSize: layer.isSliding ? layer.slidingWindow : nil, returnArray: false)
+                sharedOffsets[idx] = preOffset
+                sharedMasks[idx] = preMask
+                stepCtx.cacheMask = preMask
+            }
             let step = layer.causalLayerAttention(hidden: hidden, context: stepCtx)
             sharedKV[idx] = step.kvState
             hidden = step.hiddenOut
