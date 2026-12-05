@@ -228,6 +228,9 @@ struct MoELoRAMathAndTrainingTests {
             let out = layer(x)
             eval(out)
         }
+        let probSum = snapshot.meanProbabilities.reduce(0, +)
+        #expect(abs(probSum - 1.0) < 1e-4, "topK=1 full softmax meanProbabilities must sum to 1, got \(probSum)")
+        #expect(snapshot.loadBalanceScore >= 0.99, "Switch loadBalanceScore must be >= 1.0, got \(snapshot.loadBalanceScore)")
         return snapshot.normalizedEntropy
     }
 }

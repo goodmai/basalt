@@ -39,12 +39,14 @@ extension MoELoRAMath {
         }
         for layer in layers {
             layer.capturedRoutingWeights = []
+            layer.capturedRoutingProbs = []
             layer.captureRoutingStats = true
         }
         defer {
             for layer in layers {
                 layer.captureRoutingStats = false
                 layer.capturedRoutingWeights = []
+                layer.capturedRoutingProbs = []
             }
         }
         body()
@@ -52,18 +54,19 @@ extension MoELoRAMath {
         var probSums = Array(repeating: 0.0, count: numExperts)
         var totalTokens = 0
         for layer in layers where layer.moeConfig.numExperts == numExperts {
-            for tensor in layer.capturedRoutingWeights {
-                let flat = tensor.asType(.float32).reshaped([-1, numExperts])
-                eval(flat)
-                let rows = flat.dim(0)
-                let values = flat.asArray(Float.self)
+            for (weightTensor, probTensor) in zip(layer.capturedRoutingWeights, layer.capturedRoutingProbs) {
+                let flatW = weightTensor.asType(.float32).reshaped([-1, numExperts])
+                let flatP = probTensor.asType(.float32).reshaped([-1, numExperts])
+                eval(flatW, flatP)
+                let rows = flatW.dim(0)
+                let wVals = flatW.asArray(Float.self)
+                let pVals = flatP.asArray(Float.self)
                 totalTokens += rows
                 for r in 0 ..< rows {
                     let base = r * numExperts
                     for e in 0 ..< numExperts {
-                        let v = Double(values[base + e])
-                        if v > 0 { counts[e] += 1 }
-                        probSums[e] += v
+                        if wVals[base + e] > 0 { counts[e] += 1 }
+                        probSums[e] += Double(pVals[base + e])
                     }
                 }
             }

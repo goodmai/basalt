@@ -206,6 +206,7 @@ public protocol MoELoRAAdapterLayer: ParameterEfficientLayer {
     var capturedLoadBalanceLosses: [MLXArray] { get set }
     var captureRoutingStats: Bool { get set }
     var capturedRoutingWeights: [MLXArray] { get set }
+    var capturedRoutingProbs: [MLXArray] { get set }
     func routingWeights(for x: MLXArray) -> MLXArray
     func freezeExpertsKeepGateOnly() throws
 }
@@ -221,6 +222,7 @@ public final class MoELoRALinear: Linear, MoELoRAAdapterLayer {
     public var capturedLoadBalanceLosses: [MLXArray] = []
     public var captureRoutingStats: Bool = false
     public var capturedRoutingWeights: [MLXArray] = []
+    public var capturedRoutingProbs: [MLXArray] = []
 
     public init(linear: Linear, config: MoELoRAConfig) throws(BasaltError) {
         try config.validate(prefix: "moe_lora")
@@ -295,6 +297,7 @@ public final class MoELoRALinear: Linear, MoELoRAAdapterLayer {
         }
         if captureRoutingStats, let weights = out.weights {
             capturedRoutingWeights.append(stopGradient(weights))
+            capturedRoutingProbs.append(stopGradient(softmax(out.logits.asType(.float32), axis: -1)))
         }
         return baseOut + out.delta.asType(baseOut.dtype)
     }
@@ -350,6 +353,7 @@ public final class QuantizedMoELoRALinear: QuantizedLinear, MoELoRAAdapterLayer 
     public var capturedLoadBalanceLosses: [MLXArray] = []
     public var captureRoutingStats: Bool = false
     public var capturedRoutingWeights: [MLXArray] = []
+    public var capturedRoutingProbs: [MLXArray] = []
 
     public init(linear: QuantizedLinear, config: MoELoRAConfig) throws(BasaltError) {
         try config.validate(prefix: "moe_lora")
@@ -411,6 +415,7 @@ public final class QuantizedMoELoRALinear: QuantizedLinear, MoELoRAAdapterLayer 
         }
         if captureRoutingStats, let weights = out.weights {
             capturedRoutingWeights.append(stopGradient(weights))
+            capturedRoutingProbs.append(stopGradient(softmax(out.logits.asType(.float32), axis: -1)))
         }
         return baseOut + out.delta.asType(baseOut.dtype)
     }
