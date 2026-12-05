@@ -2242,11 +2242,19 @@ def train_v3(args: argparse.Namespace) -> None:
         if torch.cuda.is_available()
         else 0.0
     )
-    use_amp = device.type == "cuda"
-    if use_amp:
+    use_amp_req = getattr(args, "amp_dtype", "auto")
+    use_amp = device.type == "cuda" and use_amp_req != "fp32"
+    if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    use_bf16 = use_amp and torch.cuda.is_bf16_supported()
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    cap_major = torch.cuda.get_device_capability(0)[0] if device.type == "cuda" else 0
+    hw_bf16 = use_amp and (cap_major >= 8) and torch.cuda.is_bf16_supported()
+    if use_amp_req == "bf16":
+        use_bf16 = use_amp
+    elif use_amp_req == "fp16":
+        use_bf16 = False
+    else:
+        use_bf16 = hw_bf16
+    amp_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if use_amp else torch.float32)
     scaler = torch.amp.GradScaler("cuda") if (use_amp and not use_bf16) else None
 
     torch.manual_seed(args.seed)
@@ -3323,6 +3331,7 @@ def main() -> None:
     parser.add_argument("--min-steps-before-early-stop", type=int, default=4800)
     parser.add_argument("--eval-interval", type=int, default=500)
     parser.add_argument("--batch-size", type=int, default=0)
+    parser.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16", "fp32"], default="auto")
     parser.add_argument("--latent-dim", type=int, default=0)
     parser.add_argument("--lr", type=float, default=6e-4)
     parser.add_argument("--lr-schedule", choices=["cosine", "two_cycle", "single_cycle"], default="")

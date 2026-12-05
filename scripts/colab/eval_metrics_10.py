@@ -777,6 +777,16 @@ def save_eval_metrics(path: str | Path, payload: dict[str, Any]) -> Path:
 
 
 @torch.no_grad()
+def _cuda_amp_spec(device: torch.device) -> tuple[bool, torch.dtype]:
+    if device.type != "cuda":
+        return False, torch.float32
+    major = torch.cuda.get_device_capability(device)[0]
+    if major >= 8 and torch.cuda.is_bf16_supported():
+        return True, torch.bfloat16
+    return True, torch.float16
+
+
+@torch.no_grad()
 def _batched_eval_states(
     model: SolverSystemTwoModel,
     bank_s: OnlineSphericalEMeansBank,
@@ -791,8 +801,8 @@ def _batched_eval_states(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     b = len(obs_list)
     obs_t = torch.tensor(obs_list, dtype=torch.long, device=device)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    with torch.amp.autocast("cuda", enabled=use_bf16, dtype=torch.bfloat16):
+    use_eval_amp, eval_amp_dtype = _cuda_amp_spec(device)
+    with torch.amp.autocast("cuda", enabled=use_eval_amp, dtype=eval_amp_dtype):
         z_leaf = model.phase1.ema_cond_encoder(obs_t)
         mot = torch.tensor([[focus, curiosity, 0.0]], dtype=torch.float32, device=device).expand(b, 3)
         out = model.forward_step(
