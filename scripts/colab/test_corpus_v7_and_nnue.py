@@ -514,3 +514,10 @@ def test_draughts100_hard_shadow_and_train_v3_2step_cpu(tmp_path: Path) -> None:
     assert (out_dir / "aux_heads.safetensors").exists()
     assert (out_dir / "eval_metrics.json").exists()
     assert (out_dir / "parity_fixture.safetensors").exists()
+
+    loaded = load_corpus_v7_for_trainer(corpus_path)
+    for dom_id in (4, 5):
+        no_dist_mask = (loaded["p2_dom"] == dom_id) & (loaded["p2_has_dist"] < 0.5)
+        if int(no_dist_mask.sum().item()) >= 10:
+            stages_seen = set(loaded["p2_stg"][no_dist_mask].tolist())
+            assert len(stages_seen) == 5, f"Expected quiet domain {dom_id} spread across all 5 stages, got {stages_seen}"

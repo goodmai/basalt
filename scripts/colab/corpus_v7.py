@@ -1378,6 +1378,9 @@ def load_corpus_v7_for_trainer(path: str | Path) -> dict[str, torch.Tensor]:
     p2_stg[p2_has_dist & (p2_dist_raw >= 7) & (p2_dist_raw <= 10)] = 2
     p2_stg[p2_has_dist & (p2_dist_raw >= 11) & (p2_dist_raw <= 16)] = 3
     p2_stg[p2_has_dist & (p2_dist_raw > 16)] = 4
+    chess_no_dist = ((d2 == 4) | (d2 == 5)) & (~p2_has_dist)
+    if chess_no_dist.any():
+        p2_stg[chess_no_dist] = (torch.arange(n_p2, dtype=torch.long)[chess_no_dist] % 5).to(torch.uint8)
 
     legal_cache_path = p.with_suffix(".legal_cache.pt")
     p2_legal = None

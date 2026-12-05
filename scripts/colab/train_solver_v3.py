@@ -2653,7 +2653,7 @@ def train_v3(args: argparse.Namespace) -> None:
                 init_aw[BUCKET_TO_ID["draughts100"]] = ema_anchor_w * 2.5
             for cb in ("chess", "chess960"):
                 if cb in BUCKET_TO_ID:
-                    init_aw[BUCKET_TO_ID[cb]] = ema_anchor_w * 0.50
+                    init_aw[BUCKET_TO_ID[cb]] = ema_anchor_w * 1.25
         anchor_bucket_weights_t = torch.tensor(init_aw, dtype=torch.float32, device=device)
 
     best_bucket_solve: dict[str, float] = {b: 0.0 for b in BUCKETS}
@@ -2678,7 +2678,10 @@ def train_v3(args: argparse.Namespace) -> None:
     last_dev_rates: dict[str, float] = {b: 0.5 for b in BUCKETS}
 
     pgx_gumbel_runner: PgxGumbelSelfPlayRunner | None = None
-    if args.use_gumbel_muzero or args.use_pgx_selfplay:
+    run_selfplay_updates = (args.use_pgx_selfplay or (args.use_gumbel_muzero and not is_v7)) and (
+        not bool(getattr(args, "no_selfplay_updates", False))
+    )
+    if run_selfplay_updates:
         pgx_gumbel_runner = PgxGumbelSelfPlayRunner(
             batch_size=args.pgx_batch_size,
             gumbel_sims=args.gumbel_sims,
@@ -2690,6 +2693,11 @@ def train_v3(args: argparse.Namespace) -> None:
             f"[ts17] Self-play active: backend={pgx_gumbel_runner.backend_name} "
             f"gumbel_eval={args.use_gumbel_muzero} sims={args.gumbel_sims} sp_bs={args.pgx_batch_size} "
             f"detect_backends={pgx_gumbel_runner.backends}",
+            flush=True,
+        )
+    elif is_v7 and args.use_gumbel_muzero:
+        print(
+            "[ts17] Self-play KL/buffer updates disabled in v7 (using Gumbel MuZero for eval + Stockfish/tactical DAgger replenishment)",
             flush=True,
         )
 
@@ -2951,22 +2959,29 @@ def train_v3(args: argparse.Namespace) -> None:
         if step % 5 == 0:
             p3_losses_buf.append(_phase3_depth_step(depth_reg, depth_opt, batch_size, rng, device))
 
-        if pgx_gumbel_runner is not None and (step % 32 == 0 or (args.max_steps < 32 and step == args.max_steps)):
-            sp_rep = pgx_gumbel_runner.step(
-                model=model,
-                optimizer=optimizer,
-                scaler=scaler,
-                amp_dtype=amp_dtype,
-                use_amp=use_amp,
-                bank_s=bank_s,
-                bank_o=bank_o,
-                dagger_buf=dagger_buf,
-                kl_weight=(0.06 if is_v7 else 0.25),
-                clean_v7_targets=is_v7,
-            )
-            gumbel_kl_buf.append(float(sp_rep["kl"]))
+        if step % 32 == 0 or (args.max_steps < 32 and step == args.max_steps):
+            if pgx_gumbel_runner is not None:
+                sp_rep = pgx_gumbel_runner.step(
+                    model=model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                    bank_s=bank_s,
+                    bank_o=bank_o,
+                    dagger_buf=dagger_buf,
+                    kl_weight=(0.06 if is_v7 else 0.25),
+                    clean_v7_targets=is_v7,
+                )
+                gumbel_kl_buf.append(float(sp_rep["kl"]))
             if is_v6 or is_v7 or isinstance(dagger_buf, DomainStratifiedRingBuffer):
-                _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=3, v7_mode=is_v7)
+                _replenish_online_dagger(
+                    dagger_buf,
+                    rng,
+                    cache_dir=cache_dir,
+                    per_domain=(4 if (is_v7 and pgx_gumbel_runner is None) else 3),
+                    v7_mode=is_v7,
+                )
 
         if step % 100 == 0:
             p2_last = p2_losses_buf[-1]
@@ -3092,7 +3107,9 @@ def train_v3(args: argparse.Namespace) -> None:
                     if b_held >= 0.95:
                         aw_b = ema_anchor_w * 2.5
                     elif drop > 0.02:
-                        aw_b = ema_anchor_w * 2.0
+                        aw_b = ema_anchor_w * 2.5
+                    elif b in ("chess", "chess960"):
+                        aw_b = ema_anchor_w * 1.0
                     else:
                         aw_b = ema_anchor_w * 0.25
                     loss_w_list.append(lw_b)
@@ -3423,6 +3440,7 @@ def main() -> None:
     parser.add_argument("--shadow-eval", action="store_true")
     parser.add_argument("--use-gumbel-muzero", action="store_true")
     parser.add_argument("--use-pgx-selfplay", action="store_true")
+    parser.add_argument("--no-selfplay-updates", action="store_true")
     parser.add_argument("--gumbel-sims", type=int, default=16)
     parser.add_argument("--pgx-batch-size", type=int, default=16)
     parser.add_argument("--full-reductions", type=int, default=120)
