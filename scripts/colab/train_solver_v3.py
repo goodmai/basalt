@@ -522,7 +522,13 @@ class DAggerBuffer:
             self.domain_id[idx] = dom
             self.write_pos += 1
 
-    def sample(self, k: int, rng_np: np.random.Generator) -> dict[str, torch.Tensor]:
+    def sample(
+        self,
+        k: int,
+        rng_np: np.random.Generator,
+        domain_weights: np.ndarray | None = None,
+    ) -> dict[str, torch.Tensor]:
+        del domain_weights
         idxs = rng_np.integers(0, len(self.obs), size=k)
         return {
             "obs": torch.from_numpy(np.stack([self.obs[i] for i in idxs])).long(),
@@ -609,7 +615,12 @@ class DomainStratifiedRingBuffer:
             has_dist=has_dist,
         )
 
-    def sample(self, k: int, rng_np: np.random.Generator) -> dict[str, torch.Tensor]:
+    def sample(
+        self,
+        k: int,
+        rng_np: np.random.Generator,
+        domain_weights: np.ndarray | None = None,
+    ) -> dict[str, torch.Tensor]:
         avail = [d for d, buf in self.buckets.items() if len(buf) > 0]
         if not avail:
             raise ValueError("Cannot sample from empty DomainStratifiedRingBuffer")
@@ -619,14 +630,22 @@ class DomainStratifiedRingBuffer:
             return batch
 
         weights = np.asarray([self.quotas[d] for d in avail], dtype=np.float64)
-        # Keep chess share capped at <= self.quotas[4] (0.20) whenever non-chess buckets exist
+        if domain_weights is not None:
+            dw = np.asarray(
+                [max(0.0, float(domain_weights[d])) if d < len(domain_weights) else 0.0 for d in avail],
+                dtype=np.float64,
+            )
+            dw_sum = float(dw.sum())
+            q_sum = float(weights.sum())
+            if dw_sum > 0.0 and q_sum > 0.0:
+                weights = 0.5 * (weights / q_sum) + 0.5 * (dw / dw_sum)
         if 4 in avail:
             c_pos = avail.index(4)
             other_mask = np.arange(len(avail)) != c_pos
             other_sum = float(weights[other_mask].sum())
-            c_cap = self.quotas[4]
-            weights[c_pos] = c_cap
-            if other_sum > 0.0:
+            c_cap = self.quotas[4] if domain_weights is None else min(0.35, max(self.quotas[4], float(weights[c_pos])))
+            if (domain_weights is None or weights[c_pos] > c_cap) and other_sum > 0.0:
+                weights[c_pos] = c_cap
                 weights[other_mask] = weights[other_mask] * ((1.0 - c_cap) / other_sum)
         weights = weights / float(weights.sum())
         chosen_doms = rng_np.choice(avail, size=k, p=weights)
@@ -1009,6 +1028,8 @@ def _phase2_step_v3(
     nnue_gamma: float = 2.5,
     dist_loss_weight: float = 0.15,
     bellman_max_rows: int = 24,
+    anchor_bank_s: OnlineSphericalEMeansBank | None = None,
+    anchor_bank_o: OnlineSphericalEMeansBank | None = None,
 ) -> dict[str, float]:
     obs_t = batch["obs"]
     hs_t = batch["hs"]
@@ -1265,8 +1286,8 @@ def _phase2_step_v3(
                         z_sub=az_sub,
                         z0_goal=az0_g,
                         motivation=mot,
-                        bank_s=bank_s,
-                        bank_o=bank_o,
+                        bank_s=(anchor_bank_s if anchor_bank_s is not None else bank_s),
+                        bank_o=(anchor_bank_o if anchor_bank_o is not None else bank_o),
                         subgoal_active=True,
                     )
                     a_logits, _ = anchor_model.decode_policy(aout["operator_vector"], legal_mask)
@@ -2495,7 +2516,7 @@ def train_v3(args: argparse.Namespace) -> None:
         bb_mult = 0.80
         hd_mult = 1.20
     elif lr_schedule == "single_cycle":
-        bb_mult = 0.75 if args.resume_from else 0.65
+        bb_mult = 0.25 if args.resume_from else 0.65
         hd_mult = 1.00 if args.resume_from else 1.35
     else:
         bb_mult = 0.65
@@ -2630,14 +2651,21 @@ def train_v3(args: argparse.Namespace) -> None:
     if ema_anchor_w < 0.0:
         ema_anchor_w = 0.10 if is_v7 else 0.0
     anchor_model: SolverSystemTwoModel | None = None
+    anchor_bank_s: OnlineSphericalEMeansBank | None = None
+    anchor_bank_o: OnlineSphericalEMeansBank | None = None
     if ema_anchor_w > 0.0:
         anchor_model = copy.deepcopy(model).to(device).eval()
         for p_am in anchor_model.parameters():
             p_am.requires_grad_(False)
+        anchor_bank_s = copy.deepcopy(bank_s)
+        anchor_bank_o = copy.deepcopy(bank_o)
 
     dist_loss_weight = float(getattr(args, "bellman_weight", -1.0))
     if dist_loss_weight < 0.0:
-        dist_loss_weight = 0.55 if (is_v7 or bellman_vi_enabled) else 0.15
+        if args.resume_from:
+            dist_loss_weight = 0.20
+        else:
+            dist_loss_weight = 0.55 if (is_v7 or bellman_vi_enabled) else 0.15
     nnue_lambda = float(getattr(args, "nnue_lambda", 0.80))
     nnue_gamma = float(getattr(args, "nnue_gamma", 2.5))
     nnue_cp_scale = float(getattr(args, "nnue_cp_scale", 410.0))
@@ -2647,7 +2675,7 @@ def train_v3(args: argparse.Namespace) -> None:
     bucket_loss_weights_t: torch.Tensor | None = torch.ones((len(BUCKETS),), dtype=torch.float32, device=device) if is_v7 else None
     anchor_bucket_weights_t: torch.Tensor | None = None
     if anchor_model is not None:
-        init_aw = [ema_anchor_w * 0.25 for _ in BUCKETS]
+        init_aw = [ema_anchor_w * (0.60 if args.resume_from else 0.25) for _ in BUCKETS]
         if args.resume_from:
             if "draughts100" in BUCKET_TO_ID:
                 init_aw[BUCKET_TO_ID["draughts100"]] = ema_anchor_w * 2.5
@@ -2822,7 +2850,7 @@ def train_v3(args: argparse.Namespace) -> None:
         # Progressive curriculum stage unlocking
         frac = float(step) / float(max(1, args.max_steps))
         if args.resume_from:
-            max_stage = 3 if frac < 0.15 else 4
+            max_stage = 4
         elif frac < 0.14:
             max_stage = 1
         elif frac < 0.30:
@@ -2833,10 +2861,12 @@ def train_v3(args: argparse.Namespace) -> None:
             max_stage = 4
 
         prog = min(1.0, frac)
-        tau_ema = 0.96 + 0.036 * 0.5 * (1.0 - math.cos(math.pi * prog))
+        if args.resume_from:
+            tau_ema = 0.996 + 0.0025 * 0.5 * (1.0 - math.cos(math.pi * prog))
+        else:
+            tau_ema = 0.96 + 0.036 * 0.5 * (1.0 - math.cos(math.pi * prog))
 
-        # Interleaved Phase-1 JEPA step (every 2 steps on v6/v7, VRAM-scaled p1_batch) + Phase-2
-        p1_cadence = 2 if (is_v6 or is_v7) else 4
+        p1_cadence = 8 if args.resume_from else (2 if (is_v6 or is_v7) else 4)
         if is_v6 or is_v7:
             p1_cap = 32 if (device.type == "cuda" and vram_gb < 20.0) else (64 if (device.type == "cuda" and vram_gb < 26.0) else 128)
             p1_batch = min(batch_size, p1_cap)
@@ -2870,6 +2900,8 @@ def train_v3(args: argparse.Namespace) -> None:
                     update_ema_model_copy(bellman_ema_model, model, decay=0.0)
                 if anchor_model is not None:
                     update_ema_model_copy(anchor_model, model, decay=0.0)
+                    anchor_bank_s = copy.deepcopy(bank_s)
+                    anchor_bank_o = copy.deepcopy(bank_o)
 
         # Phase 2 step (mixing 37.5% DAgger in v7 / 25% otherwise once len >= 256)
         dag_cap = ((batch_size * 3) // 8) if is_v7 else (batch_size // 4)
@@ -2904,7 +2936,19 @@ def train_v3(args: argparse.Namespace) -> None:
             if src_k in corpus:
                 b2_dev[dst_k] = corpus[src_k][idxs2].to(device=device, dtype=tgt_dt, non_blocking=True)
         if n_dag > 0:
-            dag_b = dagger_buf.sample(n_dag, rng_np)
+            dag_domain_w = np.asarray(
+                [
+                    bucket_probs[0],
+                    bucket_probs[1],
+                    bucket_probs[2],
+                    bucket_probs[3],
+                    bucket_probs[5],
+                    bucket_probs[6],
+                    bucket_probs[4],
+                ],
+                dtype=np.float64,
+            )
+            dag_b = dagger_buf.sample(n_dag, rng_np, domain_weights=dag_domain_w)
             for k in list(b2_dev.keys()):
                 if k in dag_b:
                     b2_dev[k] = torch.cat([b2_dev[k], dag_b[k].to(device, non_blocking=True)], dim=0)
@@ -2941,6 +2985,8 @@ def train_v3(args: argparse.Namespace) -> None:
             nnue_gamma=nnue_gamma,
             dist_loss_weight=dist_loss_weight,
             bellman_max_rows=min(24, max(2, batch_size // 8)),
+            anchor_bank_s=anchor_bank_s,
+            anchor_bank_o=anchor_bank_o,
         )
         p2_losses_buf.append(rep2)
         scheduler.step()
@@ -3114,7 +3160,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     elif b in ("chess", "chess960"):
                         aw_b = ema_anchor_w * 1.0
                     else:
-                        aw_b = ema_anchor_w * 0.25
+                        aw_b = ema_anchor_w * (0.60 if args.resume_from else 0.25)
                     loss_w_list.append(lw_b)
                     anc_w_list.append(aw_b)
                 else:

@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import random
 import sys
 from pathlib import Path
 
 import chess
 import numpy as np
+import pytest
 import torch
 from safetensors.torch import load_file as load_safetensors
 
@@ -42,6 +44,7 @@ from solver_model import (
     save_aux_heads,
     save_checkpoint,
 )
+import train_solver_v3 as tv3
 from train_solver_v3 import (
     DAggerBuffer,
     DomainStratifiedRingBuffer,
@@ -521,3 +524,243 @@ def test_draughts100_hard_shadow_and_train_v3_2step_cpu(tmp_path: Path) -> None:
         if int(no_dist_mask.sum().item()) >= 10:
             stages_seen = set(loaded["p2_stg"][no_dist_mask].tolist())
             assert len(stages_seen) == 5, f"Expected quiet domain {dom_id} spread across all 5 stages, got {stages_seen}"
+
+
+def test_domain_stratified_ring_buffer_dynamic_domain_weights() -> None:
+    buf = DomainStratifiedRingBuffer(capacity=1000, max_alts=8)
+    samples = [
+        (0, RubikEnv(2), False),
+        (1, RubikEnv(3), False),
+        (4, ChessEnv(), True),
+        (5, ChessEnv(chess960=True, scharnagl=42), True),
+        (6, Draughts100Env(), True),
+    ]
+    for dom, env_i, is2p in samples:
+        act = env_i.valid_actions[0] if not is2p else env_i.legal_actions()[0]
+        for _ in range(80):
+            buf.add(
+                obs=env_i.encode_obs(),
+                hs=env_i.encode_obs(),
+                goal=env_i.encode_goal(),
+                legal=[act],
+                oracle_act=act,
+                alts=[act],
+                prob_alts=[(act, 1.0)],
+                val=0.1,
+                dist=4.0,
+                is_2p=is2p,
+                is_tac=False,
+                domain_id=dom,
+            )
+
+    rng_np = np.random.default_rng(17)
+    base_b = buf.sample(600, rng_np)
+    assert float((base_b["domain_id"] == 4).float().mean().item()) <= 0.25
+
+    boost_c960 = np.asarray([0.05, 0.05, 0.05, 0.05, 0.05, 0.70, 0.05], dtype=np.float64)
+    boosted_b = buf.sample(600, rng_np, domain_weights=boost_c960)
+    c960_frac = float((boosted_b["domain_id"] == 5).float().mean().item())
+    assert c960_frac >= 0.35, f"Expected boosted chess960 share >= 0.35, got {c960_frac:.3f}"
+
+
+def test_anchor_uses_frozen_banks_and_resume_anti_forgetting(tmp_path: Path) -> None:
+    cfg = UnifiedSolverConfig.v3_384()
+    ce = ChessEnv()
+    act = ce.legal_actions()[0]
+    batch = {
+        "obs": torch.tensor([ce.encode_obs()] * 4, dtype=torch.long),
+        "hs": torch.tensor([ce.encode_obs()] * 4, dtype=torch.long),
+        "has_hs": torch.ones((4,), dtype=torch.bool),
+        "has_dist": torch.ones((4,), dtype=torch.float32),
+        "dom": torch.full((4,), 4, dtype=torch.long),
+        "goal": torch.tensor([ce.encode_goal(True)] * 4, dtype=torch.long),
+        "legal": torch.tensor([([act] + [-1] * 31)] * 4, dtype=torch.long),
+        "alts": torch.tensor([([act] + [-1] * 7)] * 4, dtype=torch.long),
+        "alt_p": torch.tensor([([1.0] + [0.0] * 7)] * 4, dtype=torch.float32),
+        "val": torch.ones((4,), dtype=torch.float32),
+        "dist": torch.full((4,), 3.0, dtype=torch.float32),
+        "is_2p": torch.ones((4,), dtype=torch.float32),
+        "is_tac": torch.ones((4,), dtype=torch.float32),
+    }
+
+    m_a = SolverSystemTwoModel(cfg, seed=11)
+    anc_a = copy.deepcopy(m_a).eval()
+    for p in anc_a.parameters():
+        p.requires_grad_(False)
+    bs_live = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=11)
+    bo_live = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=12)
+    bs_live.update(torch.randn(16, cfg.latent_dimensions))
+    bo_live.update(torch.randn(16, cfg.operator_dimensions))
+    bs_anc = copy.deepcopy(bs_live)
+    bo_anc = copy.deepcopy(bo_live)
+    anc_s_before = bs_anc.centroids().clone()
+    anc_o_before = bo_anc.centroids().clone()
+    bs_live.update(torch.randn(16, cfg.latent_dimensions) + 3.0)
+    bo_live.update(torch.randn(16, cfg.operator_dimensions) + 3.0)
+
+    seen_anc_banks: list[tuple[object, object]] = []
+    orig_anc_fwd = anc_a.forward_step
+
+    def _spy_anc_fwd(*args_f, **kwargs_f):
+        seen_anc_banks.append((kwargs_f.get("bank_s"), kwargs_f.get("bank_o")))
+        return orig_anc_fwd(*args_f, **kwargs_f)
+
+    anc_a.forward_step = _spy_anc_fwd  # type: ignore[method-assign]
+    opt = torch.optim.AdamW(m_a.parameters(), lr=1e-4)
+    abw = torch.ones((len(BUCKETS),), dtype=torch.float32) * 0.5
+    rep = _phase2_step_v3(
+        m_a,
+        opt,
+        None,
+        torch.float32,
+        False,
+        bs_live,
+        bo_live,
+        copy.deepcopy(batch),
+        anchor_model=anc_a,
+        anchor_bucket_weights=abw,
+        anchor_bank_s=bs_anc,
+        anchor_bank_o=bo_anc,
+    )
+    assert np.isfinite(rep["p2_anchor"])
+    assert seen_anc_banks == [(bs_anc, bo_anc)]
+    assert torch.allclose(bs_anc.centroids(), anc_s_before)
+    assert torch.allclose(bo_anc.centroids(), anc_o_before)
+
+    heldout_path = tmp_path / "heldout_280.pkl"
+    build_or_load_heldout_280(heldout_path, episodes_per_bucket=1, seed=20261203)
+    smoke_cache = tmp_path / "smoke_shared"
+    smoke_cache.mkdir(parents=True, exist_ok=True)
+    _, corpus_path = build_or_load_corpus_v7(
+        cache_dir=smoke_cache,
+        profile="smoke",
+        workers=2,
+        sf_depth=6,
+        draughts_depth=3,
+        auto_install_stockfish=False,
+        output_filename="corpus_v7_smoke.pt",
+        heldout_cache_path=heldout_path,
+    )
+
+    resume_dir = tmp_path / "resume_ckpt"
+    m_r = SolverSystemTwoModel(cfg, seed=5)
+    bs_r = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=5)
+    bo_r = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=6)
+    dr_r = DepthRegulatorModule()
+    save_checkpoint(resume_dir, m_r, bs_r, bo_r, dr_r)
+    save_aux_heads(
+        resume_dir,
+        {
+            "aux_pi": torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT),
+            "aux_vd": torch.nn.Linear(cfg.latent_dimensions, 2),
+            "aux_phase": PieceCountPhaseValueHead(cfg.latent_dimensions),
+        },
+    )
+
+    out_dir = tmp_path / "resume_out"
+    p1_records: list[tuple[float, float]] = []
+    p2_records: list[dict[str, object]] = []
+    sampled_stages: list[int] = []
+    orig_p1 = tv3._phase1_step_v3
+    orig_p2 = tv3._phase2_step_v3
+    orig_sample = tv3.BucketIndexSampler.sample_indices
+
+    def _spy_p1(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, horizon, tau_ema):
+        p1_records.append((float(tau_ema), float(optimizer.param_groups[0]["initial_lr"])))
+        return orig_p1(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, horizon, tau_ema)
+
+    def _spy_p2(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, **kwargs):
+        p2_records.append(
+            {
+                "tau_ema": float(kwargs.get("tau_ema", 0.0)),
+                "dist_loss_weight": float(kwargs.get("dist_loss_weight", -1.0)),
+                "abw": kwargs["anchor_bucket_weights"].detach().cpu().clone() if kwargs.get("anchor_bucket_weights") is not None else None,
+                "anchor_bank_s_is_live": kwargs.get("anchor_bank_s") is bank_s,
+                "anchor_bank_o_is_live": kwargs.get("anchor_bank_o") is bank_o,
+                "bb_initial_lr": float(optimizer.param_groups[0]["initial_lr"]),
+            }
+        )
+        return orig_p2(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, **kwargs)
+
+    def _spy_sample(self, bs_arg, bprobs, max_stage, rng_np):
+        sampled_stages.append(int(max_stage))
+        return orig_sample(self, bs_arg, bprobs, max_stage, rng_np)
+
+    tv3._phase1_step_v3 = _spy_p1  # type: ignore[assignment]
+    tv3._phase2_step_v3 = _spy_p2  # type: ignore[assignment]
+    tv3.BucketIndexSampler.sample_indices = _spy_sample  # type: ignore[method-assign]
+    try:
+        args = argparse.Namespace(
+            cache_dir=str(tmp_path),
+            output_dir=str(out_dir),
+            resume_from=str(resume_dir),
+            hf_repo="goodmai/basalt-ts-v3-solver",
+            push_hf=False,
+            best_hf_root_floor=0.7679,
+            hf_run_prefix="",
+            hf_backup_interval=0,
+            reexport_all_milestones=False,
+            p1_total=100,
+            p2_total=100,
+            boost_corpus=False,
+            boost_chess_total=0,
+            boost_rubik_total=0,
+            corpus_v5="",
+            corpus_v6="",
+            corpus_v7=str(corpus_path),
+            corpus_profile="smoke",
+            bellman_vi=True,
+            no_bellman_vi=False,
+            bellman_weight=-1.0,
+            nnue_lambda=0.80,
+            nnue_cp_scale=410.0,
+            nnue_gamma=2.5,
+            ema_anchor_weight=0.45,
+            draughts_floor=0.95,
+            eval_step0=False,
+            shadow_eval=False,
+            use_gumbel_muzero=True,
+            use_pgx_selfplay=False,
+            no_selfplay_updates=True,
+            gumbel_sims=4,
+            pgx_batch_size=4,
+            full_reductions=4,
+            eval_per_bucket=1,
+            dev_per_bucket=1,
+            warm_steps=1,
+            max_steps=10,
+            min_steps_before_early_stop=100,
+            eval_interval=10,
+            batch_size=8,
+            latent_dim=384,
+            lr=2.5e-5,
+            lr_schedule="single_cycle",
+            polyak_start=100,
+            polyak_decay=0.992,
+            eval_rubik_nodes=16,
+            stress_rubik_nodes=16,
+            skip_final_stress=True,
+            eval_board_sims=8,
+            seed=42,
+        )
+        train_v3(args)
+    finally:
+        tv3._phase1_step_v3 = orig_p1  # type: ignore[assignment]
+        tv3._phase2_step_v3 = orig_p2  # type: ignore[assignment]
+        tv3.BucketIndexSampler.sample_indices = orig_sample  # type: ignore[method-assign]
+
+    assert len(p1_records) == 2, f"Expected p1_cadence=8 over 10 steps (steps 1, 9), got {len(p1_records)}"
+    assert all(tau >= 0.996 for tau, _ in p1_records), f"Expected resume tau_ema >= 0.996, got {p1_records}"
+    assert p2_records[0]["dist_loss_weight"] == pytest.approx(0.20)
+    assert p2_records[0]["anchor_bank_s_is_live"] is False
+    assert p2_records[0]["anchor_bank_o_is_live"] is False
+    assert p2_records[0]["bb_initial_lr"] == pytest.approx(2.5e-5 * 0.25)
+    assert sampled_stages and all(stg == 4 for stg in sampled_stages if stg != 3), f"Unexpected stage sequence: {sampled_stages}"
+    # Ignore stage=3 from the 40-step aux alignment pass; all training loop calls (last 12+) must use max_stage=4
+    assert all(stg == 4 for stg in sampled_stages[40:]), f"Expected stage 4 from step 1 on resume, got {sampled_stages[40:]}"
+    init_abw = p2_records[0]["abw"]
+    assert isinstance(init_abw, torch.Tensor)
+    assert float(init_abw[0].item()) == pytest.approx(0.45 * 0.60, abs=1e-5)
+    assert float(init_abw[4].item()) == pytest.approx(0.45 * 2.50, abs=1e-5)
+    assert float(init_abw[5].item()) == pytest.approx(0.45 * 1.25, abs=1e-5)
+    assert float(init_abw[6].item()) == pytest.approx(0.45 * 1.25, abs=1e-5)
