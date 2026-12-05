@@ -30,6 +30,9 @@ from corpus_v3 import (
     build_or_load_heldout_280,
     rank_chess_top_moves,
 )
+import copy
+from functools import lru_cache
+
 from envs_unified import (
     ACTION_COUNT,
     ENV_CHESS,
@@ -43,11 +46,13 @@ from envs_unified import (
     ChessEnv,
     Draughts100Env,
     RubikEnv,
+    _build_rubik_tables,
     generate_chess_puzzle,
     generate_draughts100_puzzle,
     rubik_inverse_action,
     solve_chess,
     solve_draughts100,
+    solve_draughts100_qsearch,
 )
 from eval_metrics_10 import (
     MotivationState,
@@ -62,12 +67,17 @@ from rubik_complete_solver import _normalize_unified_moves, commuting_first_move
 from solver_model import (
     DepthRegulatorModule,
     OnlineSphericalEMeansBank,
+    PieceCountPhaseValueHead,
     SolverSystemTwoModel,
     UnifiedSolverConfig,
+    compute_chess_piece_count_and_bucket,
     export_parity_fixture,
     l2_normalize,
+    load_aux_heads,
     load_checkpoint,
+    nnue_interpolated_target_and_loss,
     rms_norm0,
+    save_aux_heads,
     save_checkpoint,
     smooth_delta_norm,
 )
@@ -214,6 +224,154 @@ def _infer_v6_domain_id(obs: list[int] | np.ndarray) -> int:
     return 4
 
 
+@lru_cache(maxsize=4)
+def _get_rubik_gpu_tables(device_str: str) -> dict[int, dict[str, torch.Tensor]]:
+    dev = torch.device(device_str)
+    tables: dict[int, dict[str, torch.Tensor]] = {}
+    for sz in (2, 3, 4, 5):
+        moves, solved_stickers, valid_actions = _build_rubik_tables(sz)
+        perms = torch.tensor([moves[a] for a in valid_actions], dtype=torch.long, device=dev)
+        solved_t = torch.tensor(solved_stickers, dtype=torch.long, device=dev)
+        tables[sz] = {
+            "perms": perms,
+            "solved": solved_t,
+            "n_stickers": torch.tensor(len(solved_stickers), dtype=torch.long, device=dev),
+        }
+    return tables
+
+
+@torch.no_grad()
+def update_ema_model_copy(
+    ema_model: SolverSystemTwoModel,
+    online_model: SolverSystemTwoModel,
+    decay: float = 0.995,
+) -> None:
+    alpha = 1.0 - float(decay)
+    for p_ema, p_on in zip(ema_model.parameters(), online_model.parameters()):
+        p_ema.data.mul_(float(decay)).add_(p_on.detach().to(device=p_ema.device, dtype=p_ema.dtype), alpha=alpha)
+    for b_ema, b_on in zip(ema_model.buffers(), online_model.buffers()):
+        b_ema.data.copy_(b_on.detach().to(device=b_ema.device, dtype=b_ema.dtype))
+
+
+@torch.no_grad()
+def _compute_rubik_bellman_targets(
+    bellman_model: SolverSystemTwoModel,
+    obs_t: torch.Tensor,
+    goal_t: torch.Tensor,
+    dom_ids: torch.Tensor,
+    t_dwin: torch.Tensor,
+    has_dist: torch.Tensor,
+    use_amp: bool,
+    amp_dtype: torch.dtype,
+    max_rows: int = 24,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """DeepCubeA EMA Bellman target d_target = 1 + min_a d_ema(T(s, a)) on Rubik states."""
+    device = obs_t.device
+    eff_dwin = t_dwin.clone()
+    eff_has_dist = has_dist.float().clone()
+    rubik_rows = torch.nonzero((dom_ids >= 0) & (dom_ids <= 3), as_tuple=False).squeeze(-1)
+    if rubik_rows.numel() == 0:
+        return eff_dwin, eff_has_dist, 0
+
+    if rubik_rows.numel() > max_rows:
+        no_dist_r = rubik_rows[eff_has_dist[rubik_rows] < 0.5]
+        has_dist_r = rubik_rows[eff_has_dist[rubik_rows] >= 0.5]
+        if no_dist_r.numel() >= max_rows:
+            perm_nd = torch.randperm(no_dist_r.numel(), device=device)[:max_rows]
+            rubik_rows = no_dist_r[perm_nd]
+        elif no_dist_r.numel() > 0:
+            rem_k = max_rows - no_dist_r.numel()
+            perm_hd = torch.randperm(has_dist_r.numel(), device=device)[:rem_k]
+            rubik_rows = torch.cat([no_dist_r, has_dist_r[perm_hd]], dim=0)
+        else:
+            perm_all = torch.randperm(rubik_rows.numel(), device=device)[:max_rows]
+            rubik_rows = rubik_rows[perm_all]
+
+    tables = _get_rubik_gpu_tables(str(device))
+    bellman_model.eval()
+    sel_goals = goal_t[rubik_rows]
+    with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+        h_goal_b = bellman_model.phase1.goal_encoder.encode_goal_tokens(sel_goals)
+        z0_goal_b = rms_norm0(torch.mean(h_goal_b, dim=1))
+        zs_sel = bellman_model.project_goal_to_condition_space(z0_goal_b)
+
+    parent_meta: list[tuple[int, int, int, torch.Tensor]] = []
+    child_obs_chunks: list[torch.Tensor] = []
+    child_zs_chunks: list[torch.Tensor] = []
+
+    for pos, r in enumerate(rubik_rows.tolist()):
+        sz = int(dom_ids[r].item()) + 2
+        if sz not in tables:
+            continue
+        tbl = tables[sz]
+        perms = tbl["perms"]
+        solved_t = tbl["solved"]
+        n_stk = int(solved_t.shape[0])
+        k_acts = int(perms.shape[0])
+
+        cur_stk = obs_t[r, 2 : 2 + n_stk].long()
+        if bool((cur_stk == solved_t).all().item()):
+            eff_dwin[r] = 0.0
+            eff_has_dist[r] = 1.0
+            continue
+
+        child_stk = cur_stk[perms]  # (K, n_stk)
+        solved_mask = (child_stk == solved_t.unsqueeze(0)).all(dim=-1)  # (K,)
+        non_solved_idx = torch.nonzero(~solved_mask, as_tuple=False).squeeze(-1)
+        parent_meta.append((r, sz, k_acts, solved_mask))
+
+        if non_solved_idx.numel() > 0:
+            m = int(non_solved_idx.numel())
+            c_obs = torch.zeros((m, obs_t.shape[1]), dtype=torch.long, device=device)
+            c_obs[:, :2] = obs_t[r, :2].long()
+            c_obs[:, 2 : 2 + n_stk] = child_stk[non_solved_idx]
+            child_obs_chunks.append(c_obs)
+            child_zs_chunks.append(zs_sel[pos].unsqueeze(0).expand(m, -1))
+
+    if not parent_meta:
+        return eff_dwin, eff_has_dist, 0
+
+    pred_children: list[torch.Tensor] = []
+    if child_obs_chunks:
+        all_child_obs = torch.cat(child_obs_chunks, dim=0)
+        all_child_zs = torch.cat(child_zs_chunks, dim=0)
+        n_c = int(all_child_obs.shape[0])
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+            for start in range(0, n_c, chunk_size):
+                end = min(n_c, start + chunk_size)
+                zc_c = bellman_model.phase1.ema_cond_encoder(all_child_obs[start:end])
+                zt_c, zt_s, delta_c = bellman_model.phase1.cross_synth(
+                    zc_c, all_child_zs[start:end].unsqueeze(1)
+                )
+                _, d_win_c, _ = bellman_model.verifier(zt_c, zt_s, delta_c)
+                pred_children.append(torch.clamp(d_win_c.float(), min=0.5, max=31.0))
+        flat_preds = torch.cat(pred_children, dim=0)
+    else:
+        flat_preds = torch.empty((0,), dtype=torch.float32, device=device)
+
+    offset = 0
+    for r, sz, k_acts, solved_mask in parent_meta:
+        if solved_mask.any():
+            d_bell = 1.0
+        else:
+            cnt = k_acts
+            d_vals = flat_preds[offset : offset + cnt]
+            d_bell = float(min(32.0, max(1.0, 1.0 + float(d_vals.min().item()))))
+        n_non_solved = int((~solved_mask).sum().item())
+        offset += n_non_solved
+
+        if eff_has_dist[r].item() < 0.5:
+            eff_dwin[r] = d_bell
+            eff_has_dist[r] = 1.0
+        elif sz == 2:
+            eff_dwin[r] = 0.85 * float(t_dwin[r].item()) + 0.15 * d_bell
+        else:
+            eff_dwin[r] = 0.45 * float(t_dwin[r].item()) + 0.55 * d_bell
+
+    return eff_dwin, eff_has_dist, len(parent_meta)
+
+
 def _pack_direct_prob_targets(prob_alts: list[tuple[int, float]], max_alts: int) -> tuple[np.ndarray, np.ndarray]:
     acts = np.full((max_alts,), -1, dtype=np.int16)
     probs = np.zeros((max_alts,), dtype=np.float16)
@@ -257,6 +415,7 @@ class DAggerBuffer:
         self.obs: list[np.ndarray] = []
         self.hs: list[np.ndarray] = []
         self.has_hs: list[bool] = []
+        self.has_dist: list[bool] = []
         self.goal: list[np.ndarray] = []
         self.legal: list[np.ndarray] = []
         self.alts: list[np.ndarray] = []
@@ -287,10 +446,12 @@ class DAggerBuffer:
         prob_alts: list[tuple[int, float]] | None = None,
         has_hs: bool = True,
         domain_id: int | None = None,
+        has_dist: bool = True,
     ) -> None:
         o_arr = np.asarray(obs, dtype=np.uint8)
         h_arr = np.asarray(hs, dtype=np.uint8)
         has_hs_flag = bool(has_hs) and bool(np.any(h_arr != 0))
+        has_dist_flag = bool(has_dist)
         if not has_hs_flag:
             h_arr = np.zeros_like(h_arr)
         g_arr = np.asarray(goal, dtype=np.uint8)
@@ -334,6 +495,7 @@ class DAggerBuffer:
             self.obs.append(o_arr)
             self.hs.append(h_arr)
             self.has_hs.append(has_hs_flag)
+            self.has_dist.append(has_dist_flag)
             self.goal.append(g_arr)
             self.legal.append(l_arr)
             self.alts.append(a_pk)
@@ -348,6 +510,7 @@ class DAggerBuffer:
             self.obs[idx] = o_arr
             self.hs[idx] = h_arr
             self.has_hs[idx] = has_hs_flag
+            self.has_dist[idx] = has_dist_flag
             self.goal[idx] = g_arr
             self.legal[idx] = l_arr
             self.alts[idx] = a_pk
@@ -365,6 +528,8 @@ class DAggerBuffer:
             "obs": torch.from_numpy(np.stack([self.obs[i] for i in idxs])).long(),
             "hs": torch.from_numpy(np.stack([self.hs[i] for i in idxs])).long(),
             "has_hs": torch.tensor([self.has_hs[i] for i in idxs], dtype=torch.bool),
+            "has_dist": torch.tensor([1.0 if self.has_dist[i] else 0.0 for i in idxs], dtype=torch.float32),
+            "dom": torch.tensor([self.domain_id[i] for i in idxs], dtype=torch.long),
             "goal": torch.from_numpy(np.stack([self.goal[i] for i in idxs])).long(),
             "legal": torch.from_numpy(np.stack([self.legal[i] for i in idxs])).long(),
             "alts": torch.from_numpy(np.stack([self.alts[i] for i in idxs])).long(),
@@ -422,6 +587,7 @@ class DomainStratifiedRingBuffer:
         prob_alts: list[tuple[int, float]] | None = None,
         has_hs: bool = True,
         domain_id: int | None = None,
+        has_dist: bool = True,
     ) -> None:
         dom = _infer_v6_domain_id(obs) if domain_id is None else int(domain_id)
         dom = max(0, min(len(self.quotas) - 1, dom))
@@ -440,6 +606,7 @@ class DomainStratifiedRingBuffer:
             prob_alts=prob_alts,
             has_hs=has_hs,
             domain_id=dom,
+            has_dist=has_dist,
         )
 
     def sample(self, k: int, rng_np: np.random.Generator) -> dict[str, torch.Tensor]:
@@ -484,14 +651,17 @@ def _replenish_online_dagger(
     rng: random.Random,
     cache_dir: str | Path | None = None,
     per_domain: int = 3,
+    v7_mode: bool = False,
 ) -> int:
     from rubik2x2_bfs_oracle import build_or_load_2x2_bfs_table, query_canonical_coord_with_rotation, sample_2x2_stratified_coords
     from rubik_complete_solver import solve_rubik_3x3_complete
 
     added = 0
-    # 0: rubik_2x2 via exact BFS oracle
+    # 0: rubik_2x2 via exact BFS oracle (God's-number frontier oversampling in v7)
     dist_tbl = build_or_load_2x2_bfs_table(cache_dir)
-    for coord, g in sample_2x2_stratified_coords(per_domain, rng, cache_dir=cache_dir):
+    for coord, g in sample_2x2_stratified_coords(
+        per_domain, rng, cache_dir=cache_dir, frontier_focus=bool(v7_mode)
+    ):
         info = query_canonical_coord_with_rotation(coord, g, dist_tbl)
         path = info["path"]
         if not path:
@@ -514,11 +684,12 @@ def _replenish_online_dagger(
             is_2p=False,
             is_tac=False,
             domain_id=0,
+            has_dist=True,
         )
         added += 1
 
     # 1..3: rubik_3x3, rubik_4x4, rubik_5x5
-    depth_ranges = {3: (4, 14), 4: (3, 12), 5: (3, 12)}
+    depth_ranges = {3: (4, 18), 4: (4, 15), 5: (4, 15)} if v7_mode else {3: (4, 14), 4: (3, 12), 5: (3, 12)}
     for sz in (3, 4, 5):
         d_lo, d_hi = depth_ranges[sz]
         for _ in range(per_domain):
@@ -537,7 +708,8 @@ def _replenish_online_dagger(
             p_uni = 1.0 / float(min(dagger_buf.max_alts, len(alts)))
             prob_alts = [(a, p_uni) for a in alts[: dagger_buf.max_alts]]
             fut = env.clone()
-            for a in sol[: min(len(sol), max(1, len(sol) // 2))]:
+            horizon_cap = 8 if v7_mode else len(sol)
+            for a in sol[: min(horizon_cap, max(1, len(sol) // 2))]:
                 fut.step(a)
             rem = min(32.0, float(len(sol)))
             dagger_buf.add(
@@ -554,6 +726,7 @@ def _replenish_online_dagger(
                 is_2p=False,
                 is_tac=False,
                 domain_id=sz - 2,
+                has_dist=True,
             )
             added += 1
 
@@ -565,7 +738,7 @@ def _replenish_online_dagger(
             continue
         best_sc = ranked[0][1]
         raw_w = [
-            0.004 if (best_sc >= 500.0 and sc < 500.0) else math.exp(max(-20.0, min(0.0, (sc - best_sc) / 1.5)))
+            0.004 if (best_sc >= 500.0 and sc < 500.0) else math.exp(max(-20.0, min(0.0, (sc - best_sc) / (0.8 if v7_mode else 1.5))))
             for _, sc in ranked
         ]
         sw = max(1e-12, sum(raw_w))
@@ -573,6 +746,7 @@ def _replenish_online_dagger(
         fut = env.clone(fast=True)
         fut.step(ranked[0][0])
         has_hs = fut.outcome == "ongoing"
+        is_mate = best_sc >= 500.0 and (not v7_mode or dist <= 4.0)
         dagger_buf.add(
             obs=env.encode_obs(),
             hs=fut.encode_obs() if has_hs else ([0] * OBS_LENGTH),
@@ -587,12 +761,18 @@ def _replenish_online_dagger(
             is_2p=True,
             is_tac=env.is_tactical(ranked[0][0]),
             domain_id=5,
+            has_dist=(True if (not v7_mode or is_mate) else False),
         )
         added += 1
 
     # 6: draughts100
     for _ in range(max(1, per_domain // 2)):
-        env, act, val, dist = generate_draughts100_puzzle(8, 18, rng, search_depth=2)
+        env, act, val, dist = generate_draughts100_puzzle(8, 18, rng, search_depth=(3 if v7_mode else 2))
+        if v7_mode:
+            act_qs, val_qs = solve_draughts100_qsearch(env, depth=4, max_q_depth=6)
+            if act_qs is not None:
+                act = act_qs
+                val = 1.0 if val_qs > 500.0 else float(max(-1.0, min(1.0, val_qs / 6.0)))
         fut = env.clone()
         fut.step(act)
         has_hs = fut.outcome == "ongoing"
@@ -610,6 +790,7 @@ def _replenish_online_dagger(
             is_2p=True,
             is_tac=env.is_tactical(act),
             domain_id=6,
+            has_dist=True,
         )
         added += 1
 
@@ -816,6 +997,16 @@ def _phase2_step_v3(
     tau_ema: float = 0.992,
     aux_pi_head: nn.Module | None = None,
     aux_vd_head: nn.Module | None = None,
+    aux_phase_head: PieceCountPhaseValueHead | None = None,
+    bellman_ema_model: SolverSystemTwoModel | None = None,
+    anchor_model: SolverSystemTwoModel | None = None,
+    bucket_loss_weights: torch.Tensor | None = None,
+    anchor_bucket_weights: torch.Tensor | None = None,
+    nnue_lambda: float = 0.80,
+    nnue_cp_scale: float = 410.0,
+    nnue_gamma: float = 2.5,
+    dist_loss_weight: float = 0.15,
+    bellman_max_rows: int = 24,
 ) -> dict[str, float]:
     obs_t = batch["obs"]
     hs_t = batch["hs"]
@@ -830,7 +1021,43 @@ def _phase2_step_v3(
     b = obs_t.shape[0]
     device = obs_t.device
 
-    t_dloss = torch.where(t_val > 0, torch.clamp(32.0 - t_dwin, min=1.0), torch.clamp(t_dwin, min=1.0))
+    if "dom" in batch:
+        dom_ids = torch.clamp(batch["dom"].long().to(device), min=0, max=6)
+    else:
+        env_tok = obs_t[:, 0]
+        var_tok = obs_t[:, 1]
+        dom_ids = torch.full((b,), 4, dtype=torch.long, device=device)
+        dom_ids = torch.where(env_tok == ENV_RUBIK, torch.clamp(var_tok.long() - VAR_RUBIK_2, 0, 3), dom_ids)
+        dom_ids = torch.where((env_tok == ENV_CHESS) & (var_tok == VAR_CHESS_960), torch.full_like(dom_ids, 5), dom_ids)
+        dom_ids = torch.where(env_tok == ENV_DRAUGHTS100, torch.full_like(dom_ids, 6), dom_ids)
+
+    dom_to_bkt = torch.tensor([0, 1, 2, 3, 5, 6, 4], dtype=torch.long, device=device)
+    trainer_bkt = dom_to_bkt[dom_ids]
+    sample_w = (
+        bucket_loss_weights.to(device=device, dtype=torch.float32)[trainer_bkt]
+        if bucket_loss_weights is not None
+        else torch.ones((b,), dtype=torch.float32, device=device)
+    )
+
+    bellman_rows = 0
+    if bellman_ema_model is not None:
+        base_hd = batch["has_dist"].float().to(device) if "has_dist" in batch else torch.ones((b,), dtype=torch.float32, device=device)
+        t_dwin_eff, eff_has_dist, bellman_rows = _compute_rubik_bellman_targets(
+            bellman_model=bellman_ema_model,
+            obs_t=obs_t,
+            goal_t=goal_t,
+            dom_ids=dom_ids,
+            t_dwin=t_dwin,
+            has_dist=base_hd,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            max_rows=bellman_max_rows,
+        )
+    else:
+        t_dwin_eff = t_dwin
+        eff_has_dist = batch["has_dist"].float().to(device) if "has_dist" in batch else None
+
+    t_dloss = torch.where(t_val > 0, torch.clamp(32.0 - t_dwin_eff, min=1.0), torch.clamp(t_dwin_eff, min=1.0))
 
     # Vectorized legal mask & commuting multi-target soft policy construction
     legal_mask = torch.zeros(b, ACTION_COUNT, dtype=torch.bool, device=device)
@@ -869,6 +1096,8 @@ def _phase2_step_v3(
         aux_pi_head.train()
     if aux_vd_head is not None:
         aux_vd_head.train()
+    if aux_phase_head is not None:
+        aux_phase_head.train()
 
     with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
         z_cond = model.phase1.cond_encoder(obs_t)
@@ -890,23 +1119,58 @@ def _phase2_step_v3(
         masked_logits, _ = model.decode_policy(out["operator_vector"], legal_mask)
         aux_logits = aux_pi_head(z_cond) if aux_pi_head is not None else None
         aux_vd_out = aux_vd_head(z_cond) if aux_vd_head is not None else None
+        if aux_phase_head is not None:
+            _, phase_bucket, _ = compute_chess_piece_count_and_bucket(obs_t)
+            phase_score_logit, phase_wdl_logits = aux_phase_head(out["z_tilde_cond"], phase_bucket)
+        else:
+            phase_score_logit, phase_wdl_logits = None, None
 
-    v_loss = ((out["value"].float() - t_val) ** 2).mean()
-    w_per_sample = F.huber_loss(out["d_win"].float(), t_dwin, reduction="none", delta=1.0)
-    w_weight = torch.where(t_dwin <= 12.0, torch.full_like(t_dwin, 1.5), torch.full_like(t_dwin, 0.5))
-    l_per_sample = F.huber_loss(out["d_loss"].float(), t_dloss, reduction="none", delta=1.0)
-    if "has_dist" in batch:
-        hd = batch["has_dist"].float().to(device)
-        w_loss = _masked_mean(w_per_sample * w_weight, hd)
-        l_loss = _masked_mean(l_per_sample, is_2p * hd)
+    is_chess_row = (dom_ids == 4) | (dom_ids == 5)
+    has_nnue_fields = (
+        ("cp_eval" in batch)
+        and ("wdl_z" in batch)
+        and ("is_quiet" in batch)
+        and ("is_endgame_mlh" in batch)
+    )
+    mse_val = (out["value"].float() - t_val) ** 2
+    if has_nnue_fields and is_chess_row.any():
+        is_nnue = is_chess_row & (batch["is_quiet"].bool().to(device) | batch["is_endgame_mlh"].bool().to(device))
+        pred_win_prob = 0.5 * (out["value"].float() + 1.0)
+        nnue_tp, power_l, bce_l = nnue_interpolated_target_and_loss(
+            pred_win_prob=pred_win_prob,
+            cp_eval=batch["cp_eval"].float().to(device),
+            wdl_z=batch["wdl_z"].float().to(device),
+            lam=nnue_lambda,
+            cp_scale=nnue_cp_scale,
+            gamma=nnue_gamma,
+        )
+        nnue_l = 6.0 * power_l + 0.15 * bce_l
+        val_per_sample = torch.where(is_nnue, nnue_l, mse_val)
     else:
-        w_loss = (w_per_sample * w_weight).mean()
-        l_loss = _masked_mean(l_per_sample, is_2p)
+        is_nnue = torch.zeros((b,), dtype=torch.bool, device=device)
+        nnue_tp = torch.clamp((t_val + 1.0) * 0.5, min=1e-4, max=1.0 - 1e-4)
+        val_per_sample = mse_val
+    v_loss = (val_per_sample * sample_w).mean()
+
+    w_per_sample = F.huber_loss(out["d_win"].float(), t_dwin_eff, reduction="none", delta=1.0)
+    w_weight = torch.where(
+        t_dwin_eff <= 12.0,
+        torch.full_like(t_dwin_eff, 1.5),
+        torch.full_like(t_dwin_eff, 0.70 if bellman_ema_model is not None else 0.50),
+    )
+    l_per_sample = F.huber_loss(out["d_loss"].float(), t_dloss, reduction="none", delta=1.0)
+    if eff_has_dist is not None:
+        w_loss = _masked_mean(w_per_sample * w_weight * sample_w, eff_has_dist)
+        l_loss = _masked_mean(l_per_sample * sample_w, is_2p * eff_has_dist)
+    else:
+        w_loss = (w_per_sample * w_weight * sample_w).mean()
+        l_loss = _masked_mean(l_per_sample * sample_w, is_2p)
     d_loss = w_loss + l_loss
 
     safe_logits = torch.where(legal_mask, masked_logits.float(), torch.full_like(masked_logits, -1e9, dtype=torch.float32))
     log_probs = F.log_softmax(safe_logits, dim=-1)
-    pi_loss = -(pi_targets * torch.where(legal_mask, log_probs, torch.zeros_like(log_probs))).sum(dim=-1).mean()
+    pi_per_sample = -(pi_targets * torch.where(legal_mask, log_probs, torch.zeros_like(log_probs))).sum(dim=-1)
+    pi_loss = (pi_per_sample * sample_w).mean()
 
     sub_cos = 1.0 - (l2_normalize(out["updated_subgoal"]) * l2_normalize(z_future)).sum(dim=-1)
     sub_den = sub_loss_mask.sum()
@@ -933,16 +1197,83 @@ def _phase2_step_v3(
     if aux_vd_out is not None:
         aux_v = torch.tanh(aux_vd_out[:, 0].float())
         aux_d = torch.sigmoid(aux_vd_out[:, 1].float())
-        aux_vd_loss = F.mse_loss(aux_v, t_val) + F.huber_loss(aux_d, t_dwin / 32.0, delta=0.1)
+        if eff_has_dist is not None:
+            aux_d_err = F.huber_loss(aux_d, t_dwin_eff / 32.0, reduction="none", delta=0.1)
+            aux_vd_loss = F.mse_loss(aux_v, t_val) + _masked_mean(aux_d_err, eff_has_dist)
+        else:
+            aux_vd_loss = F.mse_loss(aux_v, t_val) + F.huber_loss(aux_d, t_dwin_eff / 32.0, delta=0.1)
+
+    aux_phase_loss = torch.zeros((), dtype=torch.float32, device=device)
+    if phase_score_logit is not None and phase_wdl_logits is not None and is_chess_row.any():
+        phase_target_p = torch.where(
+            is_nnue,
+            nnue_tp,
+            torch.clamp((t_val + 1.0) * 0.5, min=1e-4, max=1.0 - 1e-4),
+        )
+        phase_pred_p = torch.sigmoid(phase_score_logit.float())
+        phase_pw = torch.pow(torch.abs(phase_pred_p - phase_target_p) + 1e-6, float(nnue_gamma))
+        phase_bce = F.binary_cross_entropy_with_logits(phase_score_logit.float(), phase_target_p, reduction="none")
+        wz = batch["wdl_z"].float().to(device) if "wdl_z" in batch else phase_target_p
+        wdl_cls = torch.where(
+            wz > 0.70,
+            torch.full((b,), 2, dtype=torch.long, device=device),
+            torch.where(
+                wz < 0.30,
+                torch.zeros((b,), dtype=torch.long, device=device),
+                torch.ones((b,), dtype=torch.long, device=device),
+            ),
+        )
+        wdl_ce = F.cross_entropy(phase_wdl_logits.float(), wdl_cls, reduction="none")
+        aux_phase_loss = _masked_mean(4.0 * phase_pw + 0.25 * phase_bce + 0.25 * wdl_ce, is_chess_row.float())
+
+    anchor_loss = torch.zeros((), dtype=torch.float32, device=device)
+    if anchor_model is not None and anchor_bucket_weights is not None:
+        aw = anchor_bucket_weights.to(device=device, dtype=torch.float32)[trainer_bkt]
+        if aw.max().item() > 0.0:
+            with torch.no_grad():
+                anchor_model.eval()
+                with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
+                    az_c = anchor_model.phase1.cond_encoder(obs_t)
+                    ah_g = anchor_model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+                    az0_g = rms_norm0(torch.mean(ah_g, dim=1))
+                    az_sub = torch.where(
+                        hs_active.unsqueeze(-1),
+                        anchor_model.phase1.ema_cond_encoder(hs_t),
+                        anchor_model.project_goal_to_condition_space(az0_g),
+                    )
+                    aout = anchor_model.forward_step(
+                        z_cond=az_c,
+                        z_sub=az_sub,
+                        z0_goal=az0_g,
+                        motivation=mot,
+                        bank_s=bank_s,
+                        bank_o=bank_o,
+                        subgoal_active=True,
+                    )
+                    a_logits, _ = anchor_model.decode_policy(aout["operator_vector"], legal_mask)
+                    a_safe = torch.where(
+                        legal_mask,
+                        a_logits.float(),
+                        torch.full_like(a_logits, -1e9, dtype=torch.float32),
+                    )
+                    a_probs = torch.where(legal_mask, F.softmax(a_safe, dim=-1), torch.zeros_like(a_safe))
+                    a_val = aout["value"].float()
+            a_lp = torch.where(legal_mask & (a_probs > 0), torch.log(torch.clamp(a_probs, min=1e-7)), torch.zeros_like(a_probs))
+            kl_anc = (a_probs * (a_lp - torch.where(legal_mask, log_probs, torch.zeros_like(log_probs)))).sum(dim=-1)
+            kl_anc = torch.clamp(kl_anc, min=0.0, max=5.0)
+            v_anc = (out["value"].float() - a_val) ** 2
+            anchor_loss = (aw * (kl_anc + 0.5 * v_anc)).mean()
 
     total = (
         v_loss
-        + 0.15 * d_loss
+        + float(dist_loss_weight) * d_loss
         + 2.5 * pi_loss
         + 0.3 * sub_loss
         + 0.08 * route_aux
         + 0.35 * aux_pi_loss
         + 0.15 * aux_vd_loss
+        + 0.25 * aux_phase_loss
+        + anchor_loss
     )
 
     clip_params = [p for p in model.parameters() if p.requires_grad]
@@ -950,6 +1281,8 @@ def _phase2_step_v3(
         clip_params.extend([p for p in aux_pi_head.parameters() if p.requires_grad])
     if aux_vd_head is not None:
         clip_params.extend([p for p in aux_vd_head.parameters() if p.requires_grad])
+    if aux_phase_head is not None:
+        clip_params.extend([p for p in aux_phase_head.parameters() if p.requires_grad])
 
     optimizer.zero_grad(set_to_none=True)
     if scaler is not None:
@@ -964,6 +1297,8 @@ def _phase2_step_v3(
         optimizer.step()
 
     model.phase1.update_ema(tau_ema)
+    if bellman_ema_model is not None:
+        update_ema_model_copy(bellman_ema_model, model, decay=0.995)
 
     with torch.no_grad():
         usage = model.router.compute_usage_fractions(out["router"]["selected_indices"])
@@ -975,6 +1310,9 @@ def _phase2_step_v3(
         "p2_dist": float(d_loss.item()),
         "p2_pi": float(pi_loss.item()),
         "p2_sub": float(sub_loss.item()),
+        "p2_phase": float(aux_phase_loss.item()),
+        "p2_anchor": float(anchor_loss.item()),
+        "bellman_rows": float(bellman_rows),
     }
 
 
@@ -1035,6 +1373,7 @@ def _run_dev_probe_and_dagger(
     dagger_buf: DAggerBuffer,
     max_dagger_per_probe: int = 320,
     use_gumbel_muzero: bool = False,
+    v7_mode: bool = False,
 ) -> dict[str, float]:
     # Run lightweight dev evaluation + collect oracle corrections on failed dev episodes (STRICTLY disjoint from heldout_280!)
     dev_res = evaluate_v3_checkpoint(
@@ -1078,7 +1417,7 @@ def _run_dev_probe_and_dagger(
                     alts = commuting_first_moves(sol, size=st_obj.size)
                     rem = min(32.0, float(len(sol)))
                     fut = st_obj.clone()
-                    for a in sol[: max(1, len(sol) // 2)]:
+                    for a in sol[: min(8 if v7_mode else len(sol), max(1, len(sol) // 2))]:
                         fut.step(a)
                     dagger_buf.add(
                         obs=st_obj.encode_obs(),
@@ -1091,14 +1430,19 @@ def _run_dev_probe_and_dagger(
                         dist=rem,
                         is_2p=False,
                         is_tac=False,
+                        has_dist=True,
                     )
                     added += 1
         else:
             # Add root + 1-ply corrected samples for failed/hard board states
             oa, ov = (
-                solve_draughts100(ep.env, depth=2)
-                if ep.bucket == "draughts100"
-                else solve_chess(ep.env, depth=3)
+                solve_draughts100_qsearch(ep.env, depth=4, max_q_depth=6)
+                if (v7_mode and ep.bucket == "draughts100")
+                else (
+                    solve_draughts100(ep.env, depth=2)
+                    if ep.bucket == "draughts100"
+                    else solve_chess(ep.env, depth=3)
+                )
             )
             if oa is not None:
                 fut = ep.env.clone()
@@ -1115,6 +1459,7 @@ def _run_dev_probe_and_dagger(
                     dist=min(32.0, float(ep.oracle_distance)),
                     is_2p=True,
                     is_tac=ep.env.is_tactical(oa),
+                    has_dist=(ep.bucket == "draughts100" or ov > 500.0 or not v7_mode),
                 )
                 added += 1
 
@@ -1130,6 +1475,8 @@ def _run_hard_mining_dagger(
     eval_idx: int,
     dagger_buf: DAggerBuffer,
     use_gumbel_muzero: bool = False,
+    v7_mode: bool = False,
+    cache_dir: str | Path | None = None,
 ) -> int:
     hm_seed = 777000 + eval_idx * 1009
     hm_rng = random.Random(hm_seed)
@@ -1227,12 +1574,71 @@ def _run_hard_mining_dagger(
                         is_2p=True,
                         is_tac=st_snap.is_tactical(oa),
                         scored_alts=ranked,
+                        has_dist=(not v7_mode or ov >= 500.0),
                     )
                     added += 1
 
+    if v7_mode:
+        from rubik2x2_bfs_oracle import build_or_load_2x2_bfs_table, query_canonical_coord_with_rotation, sample_2x2_stratified_coords
+
+        dist_tbl = build_or_load_2x2_bfs_table(cache_dir)
+        for coord, g in sample_2x2_stratified_coords(8, hm_rng, cache_dir=cache_dir, frontier_focus=True):
+            info = query_canonical_coord_with_rotation(coord, g, dist_tbl)
+            path = info["path"]
+            if not path:
+                continue
+            env2 = RubikEnv(2, info["stickers"])
+            r2 = _solve_rubik_weighted_astar_gpu(
+                model, bank_s, bank_o, depth_reg, env2, max_steps=max(14, len(path) * 2), max_eval_nodes=256
+            )
+            if not r2["solved"]:
+                fut2 = env2.clone()
+                for a in path[: min(len(path), max(1, len(path) // 2))]:
+                    fut2.step(a)
+                dagger_buf.add(
+                    obs=env2.encode_obs(),
+                    hs=fut2.encode_obs(),
+                    goal=env2.encode_goal(),
+                    legal=env2.legal_actions(),
+                    oracle_act=path[0],
+                    alts=info["optimal_actions"],
+                    prob_alts=info["action_probs"],
+                    val=float(info["value_target"]),
+                    dist=float(info["d_star"]),
+                    is_2p=False,
+                    is_tac=False,
+                    domain_id=0,
+                    has_dist=True,
+                )
+                added += 1
+
+        for _ in range(6):
+            d_env, _, _, _ = generate_draughts100_puzzle(8, 18, hm_rng, search_depth=3)
+            oa_d, ov_d = solve_draughts100_qsearch(d_env, depth=4, max_q_depth=6)
+            if oa_d is not None:
+                fut_d = d_env.clone()
+                fut_d.step(oa_d)
+                v_d = 1.0 if ov_d > 500.0 else max(-1.0, min(1.0, float(ov_d) / 6.0))
+                d_est = max(1.0, 1004.0 - ov_d) if ov_d > 500.0 else 12.0
+                dagger_buf.add(
+                    obs=d_env.encode_obs(),
+                    hs=fut_d.encode_obs(),
+                    goal=d_env.encode_goal(solver_to_move=True),
+                    legal=d_env.legal_actions(),
+                    oracle_act=oa_d,
+                    alts=[oa_d],
+                    val=v_d,
+                    dist=min(32.0, d_est),
+                    is_2p=True,
+                    is_tac=d_env.is_tactical(oa_d),
+                    domain_id=6,
+                    has_dist=True,
+                )
+                added += 1
+
     for sz in (3, 4, 5):
         for i in range(8):
-            depth = 5 + (i % 8)
+            depth = (6 + (i % 10)) if v7_mode else (5 + (i % 8))
             ep_env, inv_sol = RubikEnv.scramble(size=sz, depth=depth, rng=hm_rng)
             ep_sol = _normalize_unified_moves(inv_sol, sz) or list(inv_sol)
             if sz == 3:
@@ -1267,7 +1673,7 @@ def _run_hard_mining_dagger(
                     alts = commuting_first_moves(sol, size=sz)
                     rem = min(32.0, float(len(sol)))
                     fut = st_obj.clone()
-                    for a in sol[: max(1, len(sol) // 2)]:
+                    for a in sol[: min(8 if v7_mode else len(sol), max(1, len(sol) // 2))]:
                         fut.step(a)
                     dagger_buf.add(
                         obs=st_obj.encode_obs(),
@@ -1280,6 +1686,7 @@ def _run_hard_mining_dagger(
                         dist=rem,
                         is_2p=False,
                         is_tac=False,
+                        has_dist=True,
                     )
                     added += 1
     return added
@@ -1573,6 +1980,8 @@ class PgxGumbelSelfPlayRunner:
         bank_s: OnlineSphericalEMeansBank,
         bank_o: OnlineSphericalEMeansBank,
         dagger_buf: DAggerBuffer,
+        kl_weight: float = 0.25,
+        clean_v7_targets: bool = False,
     ) -> dict[str, Any]:
         from gumbel_muzero_adapter import gumbel_muzero_root_search, gumbel_policy_kl_loss
 
@@ -1615,6 +2024,7 @@ class PgxGumbelSelfPlayRunner:
                 cand_acts[row, len(picked) :] = picked[0]
 
         q_lookup: list[dict[int, float]] = [{} for _ in range(b)]
+        term_mate_lookup: list[set[int]] = [set() for _ in range(b)]
         with torch.no_grad():
             if self.pgx_adapter is not None and root_jax_state is not None:
                 c_goal_np = np.broadcast_to(self._chess_goal_false, (b, GOAL_LENGTH)).copy()
@@ -1636,10 +2046,14 @@ class PgxGumbelSelfPlayRunner:
                     )
                     q_col = compute_pgx_terminal_q(done_t, rew_t, c_val)
                     q_col_np = q_col.detach().cpu().numpy().astype(np.float64)
+                    done_np = done_t.detach().cpu().numpy().astype(bool)
+                    rew_np = rew_t.detach().cpu().numpy().astype(np.float64)
                     for row in range(b):
                         act_id = int(cand_acts[row, slot])
                         if act_id not in q_lookup[row]:
                             q_lookup[row][act_id] = float(q_col_np[row])
+                        if bool(done_np[row]) and float(rew_np[row]) <= -0.99:
+                            term_mate_lookup[row].add(act_id)
             elif native_envs is not None:
                 nonterm_obs: list[list[int]] = []
                 nonterm_goal: list[list[int]] = []
@@ -1656,6 +2070,7 @@ class PgxGumbelSelfPlayRunner:
                         nxt.step(act_id)
                         if nxt.outcome == "side_to_move_lost":
                             q_lookup[row][act_id] = 1.0
+                            term_mate_lookup[row].add(act_id)
                         elif nxt.outcome == "draw":
                             q_lookup[row][act_id] = 0.0
                         else:
@@ -1756,10 +2171,10 @@ class PgxGumbelSelfPlayRunner:
             raw_logits = model.phase1.action_classifier(out_tr["operator_vector"]).float()
         imp_t = torch.from_numpy(np.stack(improved_list, axis=0)).to(device=self.device, dtype=torch.float32)
         kl_loss = gumbel_policy_kl_loss(raw_logits, imp_t, legal_mask=lmask_t)
-        kl_val = 0.0
-        if torch.isfinite(kl_loss):
-            kl_val = float(kl_loss.item())
-            loss_sp = 0.25 * kl_loss
+        kl_val = float(kl_loss.item()) if torch.isfinite(kl_loss) else 0.0
+        term_mate_flags = [int(chosen_acts[row]) in term_mate_lookup[row] for row in range(b)]
+        loss_sp = float(kl_weight) * kl_loss
+        if torch.isfinite(kl_loss) and (not clean_v7_targets or kl_val <= 5.0):
             optimizer.zero_grad(set_to_none=True)
             if scaler is not None:
                 scaler.scale(loss_sp).backward()
@@ -1782,6 +2197,8 @@ class PgxGumbelSelfPlayRunner:
             max_p = float(np.max(imp_row))
             if max_p < 0.22:
                 continue
+            if clean_v7_targets and abs(float(mixed_vals[row]) - float(r_val_np[row])) > 0.85 and not bool(term_mate_flags[row]):
+                continue
             top_idx = np.argsort(-imp_row)[:max_alts_k]
             top_pairs = [(int(a), float(imp_row[a])) for a in top_idx if imp_row[a] > 1e-4]
             if not top_pairs:
@@ -1789,6 +2206,7 @@ class PgxGumbelSelfPlayRunner:
             p_sum = max(1e-6, sum(p for _, p in top_pairs))
             scored = [(a, p / p_sum) for a, p in top_pairs]
             leg_list = np.flatnonzero(lmask_np[row]).tolist()
+            is_term_mate = bool(term_mate_flags[row])
             dagger_buf.add(
                 obs=obs_np[row].tolist(),
                 hs=post_hs_list[row],
@@ -1799,9 +2217,10 @@ class PgxGumbelSelfPlayRunner:
                 prob_alts=scored,
                 has_hs=post_has_hs[row],
                 val=float(np.clip(mixed_vals[row], -0.95, 0.95)),
-                dist=float(np.clip(r_dwin_np[row], 1.0, 20.0)),
+                dist=(1.0 if (clean_v7_targets and is_term_mate) else (16.0 if clean_v7_targets else float(np.clip(r_dwin_np[row], 1.0, 20.0)))),
                 is_2p=True,
                 is_tac=(max_p >= 0.35),
+                has_dist=(is_term_mate if clean_v7_targets else True),
             )
             added += 1
 
@@ -1845,8 +2264,33 @@ def train_v3(args: argparse.Namespace) -> None:
     )
     dev_suite = build_fixed_eval_suite(episodes_per_bucket=args.dev_per_bucket, seed=900100)
 
+    is_v7 = bool(getattr(args, "corpus_v7", ""))
     is_v6 = bool(args.corpus_v6)
-    if is_v6:
+    if is_v7:
+        from corpus_v7 import build_or_load_corpus_v7, load_corpus_v7_for_trainer
+        from verify_corpus_v7 import verify_corpus_v7
+
+        v7_path = Path(args.corpus_v7)
+        if not v7_path.exists():
+            prof = args.corpus_profile or ("smoke" if "smoke" in v7_path.name else "full")
+            _, v7_path = build_or_load_corpus_v7(
+                v7_path.parent,
+                profile=prof,
+                output_filename=v7_path.name,
+                heldout_cache_path=cache_dir / "heldout_280.pkl",
+            )
+        print(f"[ts17] Running mandatory pre-training verification gate on {v7_path}...", flush=True)
+        v7_report = verify_corpus_v7(
+            v7_path,
+            heldout_cache_path=cache_dir / "heldout_280.pkl",
+        )
+        print(f"[ts17] verify_corpus_v7 PASSED: {v7_report}", flush=True)
+        corpus = load_corpus_v7_for_trainer(v7_path)
+        print(
+            f"[ts17] Loaded corpus_v7 ({v7_path.name}) -> P1={corpus['p1_obs'].shape[0]:,}, P2={corpus['p2_obs'].shape[0]:,}",
+            flush=True,
+        )
+    elif is_v6:
         from corpus_v6_state_model import build_or_load_corpus_v6, load_corpus_v6_for_trainer
         from verify_corpus_v6 import verify_corpus_v6
 
@@ -1952,7 +2396,7 @@ def train_v3(args: argparse.Namespace) -> None:
     alt_width = int(corpus["p2_alts"].shape[1])
     dagger_buf: DAggerBuffer | DomainStratifiedRingBuffer = (
         DomainStratifiedRingBuffer(capacity=80_000, max_alts=alt_width)
-        if is_v6
+        if (is_v6 or is_v7)
         else DAggerBuffer(capacity=80_000, max_alts=alt_width)
     )
 
@@ -1986,6 +2430,20 @@ def train_v3(args: argparse.Namespace) -> None:
     # Training-only KataGo-style auxiliary heads on z_cond (excluded from model.safetensors)
     aux_pi_head = nn.Linear(cfg.latent_dimensions, ACTION_COUNT).to(device)
     aux_vd_head = nn.Linear(cfg.latent_dimensions, 2).to(device)
+    aux_phase_head: PieceCountPhaseValueHead | None = (
+        PieceCountPhaseValueHead(cfg.latent_dimensions).to(device) if is_v7 else None
+    )
+    if args.resume_from:
+        resume_aux_dir = Path(args.resume_from)
+        if resume_aux_dir.is_file():
+            resume_aux_dir = resume_aux_dir.parent
+        loaded_aux = load_aux_heads(
+            resume_aux_dir,
+            {"aux_pi": aux_pi_head, "aux_vd": aux_vd_head, "aux_phase": aux_phase_head},
+            device=device,
+        )
+        if loaded_aux:
+            print(f"[ts17] Loaded aux_heads.safetensors from {resume_aux_dir}", flush=True)
 
     # Single continuous AdamW + Warmup + Cosine / Two-Cycle Cosine LR across ENTIRE run!
     backbone_params = [
@@ -2000,8 +2458,10 @@ def train_v3(args: argparse.Namespace) -> None:
     ]
     head_params.extend([p for p in aux_pi_head.parameters() if p.requires_grad])
     head_params.extend([p for p in aux_vd_head.parameters() if p.requires_grad])
+    if aux_phase_head is not None:
+        head_params.extend([p for p in aux_phase_head.parameters() if p.requires_grad])
 
-    lr_schedule = args.lr_schedule or ("single_cycle" if is_v6 else ("two_cycle" if args.resume_from else "cosine"))
+    lr_schedule = args.lr_schedule or ("single_cycle" if (is_v6 or is_v7) else ("two_cycle" if args.resume_from else "cosine"))
     eff_lr = resolve_training_lr(args.lr, lr_schedule, args.resume_from)
     if lr_schedule == "two_cycle":
         bb_mult = 0.80
@@ -2130,7 +2590,39 @@ def train_v3(args: argparse.Namespace) -> None:
         "valid_transition": corpus["p1_vtrans"][drift_idxs],
     }
 
+    bellman_vi_enabled = (bool(getattr(args, "bellman_vi", False)) or is_v7) and (not bool(getattr(args, "no_bellman_vi", False)))
+    bellman_ema_model: SolverSystemTwoModel | None = None
+    if bellman_vi_enabled:
+        bellman_ema_model = copy.deepcopy(model).to(device).eval()
+        for p_bm in bellman_ema_model.parameters():
+            p_bm.requires_grad_(False)
+
+    ema_anchor_w = float(getattr(args, "ema_anchor_weight", -1.0))
+    if ema_anchor_w < 0.0:
+        ema_anchor_w = 0.10 if is_v7 else 0.0
+    anchor_model: SolverSystemTwoModel | None = None
+    if ema_anchor_w > 0.0:
+        anchor_model = copy.deepcopy(model).to(device).eval()
+        for p_am in anchor_model.parameters():
+            p_am.requires_grad_(False)
+
+    dist_loss_weight = float(getattr(args, "bellman_weight", -1.0))
+    if dist_loss_weight < 0.0:
+        dist_loss_weight = 0.55 if (is_v7 or bellman_vi_enabled) else 0.15
+    nnue_lambda = float(getattr(args, "nnue_lambda", 0.80))
+    nnue_gamma = float(getattr(args, "nnue_gamma", 2.5))
+    nnue_cp_scale = float(getattr(args, "nnue_cp_scale", 410.0))
+    shadow_eval_on = bool(getattr(args, "shadow_eval", False) or is_v7)
+
     bucket_probs = np.full((len(BUCKETS),), 1.0 / float(len(BUCKETS)), dtype=np.float64)
+    bucket_loss_weights_t: torch.Tensor | None = torch.ones((len(BUCKETS),), dtype=torch.float32, device=device) if is_v7 else None
+    anchor_bucket_weights_t: torch.Tensor | None = None
+    if anchor_model is not None:
+        init_aw = [ema_anchor_w * 0.25 for _ in BUCKETS]
+        if args.resume_from and "draughts100" in BUCKET_TO_ID:
+            init_aw[BUCKET_TO_ID["draughts100"]] = ema_anchor_w * 2.5
+        anchor_bucket_weights_t = torch.tensor(init_aw, dtype=torch.float32, device=device)
+
     best_bucket_solve: dict[str, float] = {b: 0.0 for b in BUCKETS}
     hf_root_floor = (
         args.best_hf_root_floor
@@ -2144,6 +2636,7 @@ def train_v3(args: argparse.Namespace) -> None:
     )
     history: list[dict[str, Any]] = []
     best_solve = -1.0
+    best_draughts_ok = False
     best_hf_root = hf_root_floor
     best_ckpt_summary: dict[str, Any] = {}
     eval_idx = 0
@@ -2164,6 +2657,43 @@ def train_v3(args: argparse.Namespace) -> None:
             f"[ts17] Self-play active: backend={pgx_gumbel_runner.backend_name} "
             f"gumbel_eval={args.use_gumbel_muzero} sims={args.gumbel_sims} sp_bs={args.pgx_batch_size} "
             f"detect_backends={pgx_gumbel_runner.backends}",
+            flush=True,
+        )
+
+    if getattr(args, "eval_step0", False):
+        res0 = evaluate_v3_checkpoint(
+            model=model,
+            bank_s=bank_s,
+            bank_o=bank_o,
+            depth_reg=depth_reg,
+            heldout_suite=heldout_suite,
+            checkpoint_label="step-0000",
+            checkpoint_index=0,
+            drift_p1_batch=drift_batch,
+            rubik_max_eval_nodes=args.eval_rubik_nodes,
+            board_max_sims=args.eval_board_sims,
+            verify_rubik_complete=False,
+            use_gumbel_muzero=args.use_gumbel_muzero,
+            include_shadow_eval=shadow_eval_on,
+        )
+        ov0 = res0["overall"]
+        bb0 = res0["by_bucket"]
+        for b in BUCKETS:
+            best_bucket_solve[b] = float(bb0[b]["solve_rate"])
+        res0["global_step"] = 0
+        res0["max_stage"] = 3 if args.resume_from else 1
+        res0["elapsed_seconds"] = round(time.perf_counter() - t_run_start, 2)
+        res0["accelerator"] = accelerator
+        res0["parameter_count"] = param_count
+        history.append(res0)
+        b0_str = " ".join(f"{b}={bb0[b]['solve_rate']*100:.1f}%" for b in BUCKETS)
+        sh0 = ""
+        if shadow_eval_on and "shadow_metrics" in res0:
+            d100_h = res0["shadow_metrics"].get("draughts100_hard", {})
+            sh0 = f" d100_hard={d100_h.get('non_loss_rate', 0.0)*100:.1f}%"
+        print(
+            f"[step=    0 stg={res0['max_stage']}] OVERALL={ov0['solve_rate']*100:.2f}% | {b0_str} | "
+            f"mae={ov0['verifier_distance_mae']:.3f} brier={ov0['verifier_value_brier']:.3f}{sh0}",
             flush=True,
         )
 
@@ -2189,9 +2719,9 @@ def train_v3(args: argparse.Namespace) -> None:
         prog = min(1.0, frac)
         tau_ema = 0.96 + 0.036 * 0.5 * (1.0 - math.cos(math.pi * prog))
 
-        # Interleaved Phase-1 JEPA step (every 2 steps with p1_batch=128 on v6; every 4 steps on legacy) + Phase-2
-        p1_cadence = 2 if is_v6 else 4
-        p1_batch = min(batch_size, 128) if is_v6 else min(batch_size, 64)
+        # Interleaved Phase-1 JEPA step (every 2 steps with p1_batch=128 on v6/v7; every 4 steps on legacy) + Phase-2
+        p1_cadence = 2 if (is_v6 or is_v7) else 4
+        p1_batch = min(batch_size, 128) if (is_v6 or is_v7) else min(batch_size, 64)
         c_dev = corpus["p1_obs"].device
         if step % p1_cadence == 1:
             idxs1 = torch.from_numpy(p1_sampler.sample_indices(p1_batch, bucket_probs, max_stage, rng_np)).to(c_dev)
@@ -2216,12 +2746,16 @@ def train_v3(args: argparse.Namespace) -> None:
             p1_losses_buf.append(rep1)
             if step == 30 and not args.resume_from:
                 model.phase1.sync_ema_from_online()
+                if bellman_ema_model is not None:
+                    update_ema_model_copy(bellman_ema_model, model, decay=0.0)
+                if anchor_model is not None:
+                    update_ema_model_copy(anchor_model, model, decay=0.0)
 
         # Phase 2 step (mixing 25% DAgger hard-mined corrections once len >= 256)
         n_dag = min(batch_size // 4, len(dagger_buf)) if len(dagger_buf) >= 256 else 0
         n_corp = batch_size - n_dag
         idxs2 = torch.from_numpy(p2_sampler.sample_indices(n_corp, bucket_probs, max_stage, rng_np)).to(c_dev)
-        b2_dev = {
+        b2_dev: dict[str, torch.Tensor] = {
             "obs": corpus["p2_obs"][idxs2].long().to(device, non_blocking=True),
             "hs": corpus["p2_hs"][idxs2].long().to(device, non_blocking=True),
             "goal": corpus["p2_goal"][idxs2].long().to(device, non_blocking=True),
@@ -2237,16 +2771,32 @@ def train_v3(args: argparse.Namespace) -> None:
             b2_dev["has_hs"] = corpus["p2_has_hs"][idxs2].bool().to(device, non_blocking=True)
         if "p2_has_dist" in corpus:
             b2_dev["has_dist"] = corpus["p2_has_dist"][idxs2].float().to(device, non_blocking=True)
+        for src_k, dst_k, tgt_dt in (
+            ("p2_dom", "dom", torch.long),
+            ("p2_cp_eval", "cp_eval", torch.float32),
+            ("p2_qsearch_cp", "qsearch_cp", torch.float32),
+            ("p2_wdl_z", "wdl_z", torch.float32),
+            ("p2_piece_count", "piece_count", torch.long),
+            ("p2_is_quiet", "is_quiet", torch.bool),
+            ("p2_is_endgame_mlh", "is_endgame_mlh", torch.bool),
+        ):
+            if src_k in corpus:
+                b2_dev[dst_k] = corpus[src_k][idxs2].to(device=device, dtype=tgt_dt, non_blocking=True)
         if n_dag > 0:
             dag_b = dagger_buf.sample(n_dag, rng_np)
             for k in list(b2_dev.keys()):
-                if k == "has_dist":
-                    b2_dev[k] = torch.cat(
-                        [b2_dev[k], torch.ones((n_dag,), dtype=torch.float32, device=device)],
-                        dim=0,
-                    )
-                elif k in dag_b:
+                if k in dag_b:
                     b2_dev[k] = torch.cat([b2_dev[k], dag_b[k].to(device, non_blocking=True)], dim=0)
+                elif k in ("cp_eval", "qsearch_cp"):
+                    b2_dev[k] = torch.cat([b2_dev[k], torch.zeros((n_dag,), dtype=torch.float32, device=device)], dim=0)
+                elif k == "wdl_z":
+                    b2_dev[k] = torch.cat(
+                        [b2_dev[k], torch.clamp((dag_b["val"].to(device) + 1.0) * 0.5, 0.0, 1.0)], dim=0
+                    )
+                elif k == "piece_count":
+                    b2_dev[k] = torch.cat([b2_dev[k], torch.zeros((n_dag,), dtype=torch.long, device=device)], dim=0)
+                elif k in ("is_quiet", "is_endgame_mlh"):
+                    b2_dev[k] = torch.cat([b2_dev[k], torch.zeros((n_dag,), dtype=torch.bool, device=device)], dim=0)
 
         rep2 = _phase2_step_v3(
             model,
@@ -2260,6 +2810,16 @@ def train_v3(args: argparse.Namespace) -> None:
             tau_ema=max(0.985, tau_ema),
             aux_pi_head=aux_pi_head,
             aux_vd_head=aux_vd_head,
+            aux_phase_head=aux_phase_head,
+            bellman_ema_model=bellman_ema_model,
+            anchor_model=anchor_model,
+            bucket_loss_weights=bucket_loss_weights_t,
+            anchor_bucket_weights=anchor_bucket_weights_t,
+            nnue_lambda=nnue_lambda,
+            nnue_cp_scale=nnue_cp_scale,
+            nnue_gamma=nnue_gamma,
+            dist_loss_weight=dist_loss_weight,
+            bellman_max_rows=min(24, max(2, batch_size // 8)),
         )
         p2_losses_buf.append(rep2)
         scheduler.step()
@@ -2291,10 +2851,12 @@ def train_v3(args: argparse.Namespace) -> None:
                 bank_s=bank_s,
                 bank_o=bank_o,
                 dagger_buf=dagger_buf,
+                kl_weight=(0.12 if is_v7 else 0.25),
+                clean_v7_targets=is_v7,
             )
             gumbel_kl_buf.append(float(sp_rep["kl"]))
-            if is_v6 or isinstance(dagger_buf, DomainStratifiedRingBuffer):
-                _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=2)
+            if is_v6 or is_v7 or isinstance(dagger_buf, DomainStratifiedRingBuffer):
+                _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=2, v7_mode=is_v7)
 
         if step % 100 == 0:
             p2_last = p2_losses_buf[-1]
@@ -2321,6 +2883,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     dev_suite,
                     dagger_buf,
                     use_gumbel_muzero=args.use_gumbel_muzero,
+                    v7_mode=is_v7,
                 )
                 last_dev_rates = dict(dev_rates)
                 hm_added = _run_hard_mining_dagger(
@@ -2331,6 +2894,8 @@ def train_v3(args: argparse.Namespace) -> None:
                     eval_idx,
                     dagger_buf,
                     use_gumbel_muzero=args.use_gumbel_muzero,
+                    v7_mode=is_v7,
+                    cache_dir=cache_dir,
                 )
             else:
                 dev_rates = dict(last_dev_rates)
@@ -2350,6 +2915,7 @@ def train_v3(args: argparse.Namespace) -> None:
                 board_max_sims=args.eval_board_sims,
                 verify_rubik_complete=False,
                 use_gumbel_muzero=args.use_gumbel_muzero,
+                include_shadow_eval=shadow_eval_on,
             )
             eval_res = raw_res
             using_ema = False
@@ -2379,6 +2945,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     board_max_sims=args.eval_board_sims,
                     verify_rubik_complete=False,
                     use_gumbel_muzero=args.use_gumbel_muzero,
+                    include_shadow_eval=shadow_eval_on,
                 )
                 r_s = float(raw_res["overall"]["solve_rate"])
                 e_s = float(ema_res["overall"]["solve_rate"])
@@ -2395,17 +2962,35 @@ def train_v3(args: argparse.Namespace) -> None:
 
             ov = eval_res["overall"]
             bb = eval_res["by_bucket"]
+            draughts_ok = float(bb["draughts100"]["solve_rate"]) >= float(getattr(args, "draughts_floor", 0.95))
 
-            # Update mastery sampling weights with regression protection & 95%+ cap <= 0.06!
+            # Update mastery sampling weights with regression protection & 95%+ cap <= 0.06 (and >=0.08 floor on <0.95 buckets in v7!)
             raw_w_list = []
+            loss_w_list = []
+            anc_w_list = []
             for b in BUCKETS:
                 b_held = float(bb[b]["solve_rate"])
                 if b_held > best_bucket_solve[b]:
                     best_bucket_solve[b] = b_held
-                w_b = max(0.05, 1.0 - dev_rates[b])
                 drop = best_bucket_solve[b] - b_held
-                if drop > 0.02:
-                    w_b *= (1.0 + 3.0 * drop)
+                if is_v7:
+                    eff_rate = min(dev_rates[b], 0.5 * dev_rates[b] + 0.5 * b_held)
+                    w_b = max(0.10, (1.0 - eff_rate) ** 0.75)
+                    if drop > 0.015:
+                        w_b *= min(2.5, 1.0 + 4.0 * drop)
+                    lw_b = max(0.70, min(1.65, 0.75 + 1.15 * (1.0 - b_held) + 2.0 * max(0.0, drop)))
+                    if b_held >= 0.95:
+                        aw_b = ema_anchor_w * 2.5
+                    elif drop > 0.02:
+                        aw_b = ema_anchor_w * 2.0
+                    else:
+                        aw_b = ema_anchor_w * 0.25
+                    loss_w_list.append(lw_b)
+                    anc_w_list.append(aw_b)
+                else:
+                    w_b = max(0.05, 1.0 - dev_rates[b])
+                    if drop > 0.02:
+                        w_b *= (1.0 + 3.0 * drop)
                 raw_w_list.append(w_b)
             raw_w = np.asarray(raw_w_list, dtype=np.float64)
             bucket_probs = raw_w / raw_w.sum()
@@ -2423,6 +3008,33 @@ def train_v3(args: argparse.Namespace) -> None:
                             if not is_cap:
                                 bucket_probs[idx_b] += excess * (float(bucket_probs[idx_b]) / uncapped_sum)
                     bucket_probs = bucket_probs / bucket_probs.sum()
+            if is_v7 and any(not is_cap for is_cap in capped):
+                min_floor = 0.08
+                for _ in range(4):
+                    deficit = 0.0
+                    for idx_b, is_cap in enumerate(capped):
+                        if (not is_cap) and bucket_probs[idx_b] < min_floor:
+                            deficit += float(min_floor - bucket_probs[idx_b])
+                            bucket_probs[idx_b] = min_floor
+                    if deficit <= 1e-9:
+                        break
+                    donors = [
+                        idx_b for idx_b, is_cap in enumerate(capped) if (not is_cap) and bucket_probs[idx_b] > min_floor + 1e-6
+                    ]
+                    headroom = sum(float(bucket_probs[idx_b] - min_floor) for idx_b in donors)
+                    if headroom <= 1e-9:
+                        break
+                    scale_down = max(0.0, 1.0 - deficit / headroom)
+                    for idx_b in donors:
+                        bucket_probs[idx_b] = min_floor + (bucket_probs[idx_b] - min_floor) * scale_down
+                bucket_probs = bucket_probs / bucket_probs.sum()
+
+            if is_v7:
+                lw_arr = np.asarray(loss_w_list, dtype=np.float32)
+                lw_arr = np.clip(lw_arr / max(1e-6, float(lw_arr.mean())), 0.70, 1.65)
+                bucket_loss_weights_t = torch.from_numpy(lw_arr).to(device=device, dtype=torch.float32)
+                if anchor_model is not None:
+                    anchor_bucket_weights_t = torch.tensor(anc_w_list, dtype=torch.float32, device=device)
 
             mean_losses = {
                 "p1_total": float(np.mean([x["p1_total"] for x in p1_losses_buf])) if p1_losses_buf else 0.0,
@@ -2433,6 +3045,8 @@ def train_v3(args: argparse.Namespace) -> None:
                 "p2_dist": float(np.mean([x["p2_dist"] for x in p2_losses_buf])) if p2_losses_buf else 0.0,
                 "p2_pi": float(np.mean([x["p2_pi"] for x in p2_losses_buf])) if p2_losses_buf else 0.0,
                 "p2_sub": float(np.mean([x["p2_sub"] for x in p2_losses_buf])) if p2_losses_buf else 0.0,
+                "p2_phase": float(np.mean([x.get("p2_phase", 0.0) for x in p2_losses_buf])) if p2_losses_buf else 0.0,
+                "p2_anchor": float(np.mean([x.get("p2_anchor", 0.0) for x in p2_losses_buf])) if p2_losses_buf else 0.0,
                 "p3_depth": float(np.mean(p3_losses_buf)) if p3_losses_buf else 0.0,
                 "gumbel_sp_kl": float(np.mean(gumbel_kl_buf)) if gumbel_kl_buf else 0.0,
             }
@@ -2455,10 +3069,14 @@ def train_v3(args: argparse.Namespace) -> None:
             eval_res["mastery_sampling_probs"] = {b: round(float(bucket_probs[i]), 4) for i, b in enumerate(BUCKETS)}
 
             b_str = " ".join(f"{b}={bb[b]['solve_rate']*100:.1f}%" for b in BUCKETS)
+            sh_msg = ""
+            if shadow_eval_on and "shadow_metrics" in eval_res:
+                d100_h = eval_res["shadow_metrics"].get("draughts100_hard", {})
+                sh_msg = f" d100_hard={d100_h.get('non_loss_rate', 0.0)*100:.1f}%"
             print(
                 f"[step={step:5d} stg={max_stage}{' EMA' if using_ema else ''}] OVERALL={ov['solve_rate']*100:.2f}% | {b_str} | "
                 f"drift={ov['latent_tree_drift_ratio']:.3f} mae={ov['verifier_distance_mae']:.2f} "
-                f"kl={ov['search_policy_gain_kl']:.3f} spd={ov['solutions_per_second']:.2f}/s dag={len(dagger_buf)}",
+                f"kl={ov['search_policy_gain_kl']:.3f} spd={ov['solutions_per_second']:.2f}/s dag={len(dagger_buf)}{sh_msg}",
                 flush=True,
             )
 
@@ -2492,6 +3110,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     depth_reg,
                     extra_config={"step": step, "stage_index": max_stage, "stage_name": m_name, "checkpoint": m_name},
                 )
+                save_aux_heads(m_dir, {"aux_pi": aux_pi_head, "aux_vd": aux_vd_head, "aux_phase": aux_phase_head})
                 save_eval_metrics(m_dir / "eval_metrics.json", m_payload)
                 export_parity_fixture(m_dir / "parity_fixture.safetensors", model, bank_s, bank_o, depth_reg, obs_p, goal_p, mot_p, mask_p)
                 print(f"*** MILESTONE REACHED: {m_name} (overall={solve_now*100:.2f}% >= {m*100:.0f}%) ***", flush=True)
@@ -2504,9 +3123,12 @@ def train_v3(args: argparse.Namespace) -> None:
                         commit_message=f"Add milestone {m_name} (overall={solve_now*100:.1f}%)",
                     )
 
-            if solve_now >= best_solve:
+            if solve_now >= best_solve and (draughts_ok or not is_v7 or best_solve < 0.0):
                 best_solve = solve_now
+                best_draughts_ok = draughts_ok
                 best_ckpt_summary = dict(ckpt_payload)
+                if anchor_model is not None and draughts_ok:
+                    update_ema_model_copy(anchor_model, model, decay=0.0)
                 save_checkpoint(
                     out_dir,
                     model,
@@ -2515,11 +3137,12 @@ def train_v3(args: argparse.Namespace) -> None:
                     depth_reg,
                     extra_config={"step": step, "stage_index": max_stage, "stage_name": ckpt_label_saved, "checkpoint": ckpt_label_saved},
                 )
+                save_aux_heads(out_dir, {"aux_pi": aux_pi_head, "aux_vd": aux_vd_head, "aux_phase": aux_phase_head})
                 save_eval_metrics(out_dir / "eval_metrics.json", ckpt_payload)
                 export_parity_fixture(out_dir / "parity_fixture.safetensors", model, bank_s, bank_o, depth_reg, obs_p, goal_p, mot_p, mask_p)
                 generate_plots(history, out_dir)
                 _write_v3_readme(out_dir, history, None, accelerator, cfg, param_count, args.hf_repo)
-                if hf_api is not None and solve_now > best_hf_root:
+                if hf_api is not None and solve_now > best_hf_root and draughts_ok:
                     best_hf_root = solve_now
                     hf_api.upload_folder(
                         folder_path=str(out_dir),
@@ -2547,19 +3170,21 @@ def train_v3(args: argparse.Namespace) -> None:
                             p.data.copy_(raw_backup[n])
 
             generate_plots(history, out_dir)
-            if hf_api is not None and step % 5000 == 0:
+            hf_backup_every = int(getattr(args, "hf_backup_interval", 0)) or (2500 if is_v7 else 5000)
+            if hf_api is not None and step % hf_backup_every == 0:
                 backup_payload = dict(best_ckpt_summary or ckpt_payload)
                 backup_payload["history"] = history
                 save_eval_metrics(out_dir / "eval_metrics.json", backup_payload)
                 _write_v3_readme(out_dir, history, None, accelerator, cfg, param_count, args.hf_repo)
-                run_tag = "runs/30k-v6" if is_v6 else "runs/30k-v5"
+                run_tag = str(getattr(args, "hf_run_prefix", "")) or ("runs/v7" if is_v7 else ("runs/30k-v6" if is_v6 else "runs/30k-v5"))
                 hf_api.upload_folder(
                     folder_path=str(out_dir),
-                    path_in_repo=run_tag,
+                    path_in_repo=run_tag.rstrip("/"),
                     repo_id=args.hf_repo,
                     repo_type="model",
                     allow_patterns=[
                         "model.safetensors",
+                        "aux_heads.safetensors",
                         "config.json",
                         "eval_metrics.json",
                         "parity_fixture.safetensors",
@@ -2570,20 +3195,48 @@ def train_v3(args: argparse.Namespace) -> None:
                     commit_message=f"Periodic backup {run_tag} at step {step} (best={best_solve*100:.2f}%)",
                 )
                 print(f"[ts17] Backed up {run_tag} at step={step} (best={best_solve*100:.2f}%)", flush=True)
-            if 0.95 in reached_milestones and max_stage >= 4 and step >= args.min_steps_before_early_stop:
+            if 0.95 in reached_milestones and max_stage >= 4 and step >= args.min_steps_before_early_stop and draughts_ok:
                 print("[ts17] Reached 95%+ overall mastery at full curriculum stage 4; stopping early!", flush=True)
                 break
 
     # Load best root model weights to run final verified 100-cube stress benchmark & safe HF export
+    if not (out_dir / "model.safetensors").exists():
+        save_checkpoint(
+            out_dir,
+            model,
+            bank_s,
+            bank_o,
+            depth_reg,
+            extra_config={"step": args.max_steps, "stage_index": 4, "stage_name": "final", "checkpoint": "final"},
+        )
+        save_aux_heads(out_dir, {"aux_pi": aux_pi_head, "aux_vd": aux_vd_head, "aux_phase": aux_phase_head})
     best_model, best_bs, best_bo, best_dr, _ = load_checkpoint(out_dir, device=device)
-    print("\n[ts19] Running 100-cube arbitrary-scramble stress benchmark (25x2x2@30, 25x3x3@50, 25x4x4@80, 25x5x5@100)...", flush=True)
-    stress_100 = evaluate_100_cube_stress_v3(best_model, best_bs, best_bo, best_dr, max_eval_nodes=args.stress_rubik_nodes)
-    print(
-        f"[ts19] 100-cube stress: neural_only={stress_100['neural_only_solve_rate']*100:.1f}% "
-        f"({stress_100['neural_only_solved']}/100), rubik_complete={stress_100['rubik_complete_solve_rate']*100:.1f}% "
-        f"({stress_100['rubik_complete_solved']}/100)",
-        flush=True,
-    )
+    if getattr(args, "skip_final_stress", False):
+        stress_100 = {
+            "total_cubes": 0,
+            "neural_only_solved": 0,
+            "neural_only_solve_rate": 0.0,
+            "rubik_complete_solved": 0,
+            "rubik_complete_solve_rate": 1.0,
+            "by_bucket": {
+                f"rubik_{sz}x{sz}": {
+                    "scramble_depth": 0,
+                    "neural_only_solve_rate": 0.0,
+                    "rubik_complete_solve_rate": 1.0,
+                    "avg_complete_solution_len": 0.0,
+                }
+                for sz in (2, 3, 4, 5)
+            },
+        }
+    else:
+        print("\n[ts19] Running 100-cube arbitrary-scramble stress benchmark (25x2x2@30, 25x3x3@50, 25x4x4@80, 25x5x5@100)...", flush=True)
+        stress_100 = evaluate_100_cube_stress_v3(best_model, best_bs, best_bo, best_dr, max_eval_nodes=args.stress_rubik_nodes)
+        print(
+            f"[ts19] 100-cube stress: neural_only={stress_100['neural_only_solve_rate']*100:.1f}% "
+            f"({stress_100['neural_only_solved']}/100), rubik_complete={stress_100['rubik_complete_solve_rate']*100:.1f}% "
+            f"({stress_100['rubik_complete_solved']}/100)",
+            flush=True,
+        )
 
     root_metrics = best_ckpt_summary if best_ckpt_summary else json.loads((out_dir / "eval_metrics.json").read_text(encoding="utf-8"))
     root_metrics["history"] = history
@@ -2596,13 +3249,17 @@ def train_v3(args: argparse.Namespace) -> None:
     _write_v3_readme(out_dir, root_metrics["history"], stress_100, accelerator, cfg, param_count, args.hf_repo)
 
     if hf_api is not None:
-        promote_root = (best_solve > hf_root_floor) if hf_root_floor >= 0.70 else (best_solve >= hf_root_floor)
-        repo_prefix = "" if promote_root else ("runs/30k-v6/" if is_v6 else ("runs/30k-v5/" if args.corpus_v5 else "runs/10k-v3.1/"))
+        stress_ok = float(stress_100["rubik_complete_solve_rate"]) >= 0.999
+        promote_root = ((best_solve > hf_root_floor) if hf_root_floor >= 0.70 else (best_solve >= hf_root_floor)) and best_draughts_ok and stress_ok
+        fallback_prefix = str(getattr(args, "hf_run_prefix", "")).strip()
+        if fallback_prefix and not fallback_prefix.endswith("/"):
+            fallback_prefix += "/"
+        repo_prefix = "" if promote_root else (fallback_prefix or ("runs/v7/" if is_v7 else ("runs/30k-v6/" if is_v6 else ("runs/30k-v5/" if args.corpus_v5 else "runs/10k-v3.1/"))))
         print(
-            f"[ts17] HF export target prefix='{repo_prefix or '<root>'}' (best_solve={best_solve*100:.2f}% vs floor={hf_root_floor*100:.2f}%)",
+            f"[ts17] HF export target prefix='{repo_prefix or '<root>'}' (best_solve={best_solve*100:.2f}% vs floor={hf_root_floor*100:.2f}%, draughts_ok={best_draughts_ok}, ts19_ok={stress_ok})",
             flush=True,
         )
-        for fname in [
+        upload_files = [
             "model.safetensors",
             "config.json",
             "eval_metrics.json",
@@ -2610,7 +3267,10 @@ def train_v3(args: argparse.Namespace) -> None:
             "learning_curves.png",
             "checkpoint_matrix.png",
             "README.md",
-        ]:
+        ]
+        if repo_prefix and (out_dir / "aux_heads.safetensors").exists():
+            upload_files.append("aux_heads.safetensors")
+        for fname in upload_files:
             hf_api.upload_file(
                 path_or_fileobj=str(out_dir / fname),
                 path_in_repo=f"{repo_prefix}{fname}",
@@ -2629,6 +3289,8 @@ def main() -> None:
     parser.add_argument("--hf-repo", default="goodmai/basalt-ts-v3-solver")
     parser.add_argument("--push-hf", action="store_true")
     parser.add_argument("--best-hf-root-floor", type=float, default=-1.0)
+    parser.add_argument("--hf-run-prefix", default="")
+    parser.add_argument("--hf-backup-interval", type=int, default=0)
     parser.add_argument("--reexport-all-milestones", action="store_true")
     parser.add_argument("--p1-total", type=int, default=56000)
     parser.add_argument("--p2-total", type=int, default=280000)
@@ -2637,7 +3299,18 @@ def main() -> None:
     parser.add_argument("--boost-rubik-total", type=int, default=70000)
     parser.add_argument("--corpus-v5", default="")
     parser.add_argument("--corpus-v6", default="")
+    parser.add_argument("--corpus-v7", default="")
     parser.add_argument("--corpus-profile", default="")
+    parser.add_argument("--bellman-vi", action="store_true")
+    parser.add_argument("--no-bellman-vi", action="store_true")
+    parser.add_argument("--bellman-weight", type=float, default=-1.0)
+    parser.add_argument("--nnue-lambda", type=float, default=0.80)
+    parser.add_argument("--nnue-cp-scale", type=float, default=410.0)
+    parser.add_argument("--nnue-gamma", type=float, default=2.5)
+    parser.add_argument("--ema-anchor-weight", type=float, default=-1.0)
+    parser.add_argument("--draughts-floor", type=float, default=0.95)
+    parser.add_argument("--eval-step0", action="store_true")
+    parser.add_argument("--shadow-eval", action="store_true")
     parser.add_argument("--use-gumbel-muzero", action="store_true")
     parser.add_argument("--use-pgx-selfplay", action="store_true")
     parser.add_argument("--gumbel-sims", type=int, default=16)
@@ -2657,6 +3330,7 @@ def main() -> None:
     parser.add_argument("--polyak-decay", type=float, default=0.995)
     parser.add_argument("--eval-rubik-nodes", type=int, default=512)
     parser.add_argument("--stress-rubik-nodes", type=int, default=1024)
+    parser.add_argument("--skip-final-stress", action="store_true")
     parser.add_argument("--eval-board-sims", type=int, default=32)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()

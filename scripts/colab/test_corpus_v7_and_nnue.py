@@ -1,0 +1,482 @@
+from __future__ import annotations
+
+import argparse
+import copy
+import random
+import sys
+from pathlib import Path
+
+import chess
+import numpy as np
+import torch
+from safetensors.torch import load_file as load_safetensors
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from corpus_v3 import BUCKETS, build_or_load_heldout_280
+from corpus_v7 import V7_QUIET_THRESHOLD_CP, build_or_load_corpus_v7, load_corpus_v7_for_trainer
+from envs_unified import (
+    ACTION_COUNT,
+    OBS_LENGTH,
+    ChessEnv,
+    Draughts100Env,
+    RubikEnv,
+    chess_phase_bucket,
+    chess_piece_count,
+    native_chess_qsearch,
+    rubik_inverse_action,
+    solve_draughts100_qsearch,
+)
+from eval_metrics_10 import evaluate_draughts100_hard_shadow, evaluate_v3_checkpoint
+from solver_model import (
+    DepthRegulatorModule,
+    OnlineSphericalEMeansBank,
+    PieceCountPhaseValueHead,
+    SolverSystemTwoModel,
+    UnifiedSolverConfig,
+    compute_chess_piece_count_and_bucket,
+    load_aux_heads,
+    load_checkpoint,
+    nnue_interpolated_target_and_loss,
+    save_aux_heads,
+    save_checkpoint,
+)
+from train_solver_v3 import (
+    DAggerBuffer,
+    DomainStratifiedRingBuffer,
+    _compute_rubik_bellman_targets,
+    _phase2_step_v3,
+    train_v3,
+)
+from verify_corpus_v7 import verify_corpus_v7
+
+
+def test_draughts100_qsearch_multi_jump_and_promotion() -> None:
+    # Forced double-jump: white man on row 5 col 4 -> captures black men via middle landing -> active_jump_square
+    from envs_unified import _draughts_coords
+
+    sq_to_rc, rc_to_sq = _draughts_coords()
+    board = [0] * 50
+    w_sq = rc_to_sq[(6, 3)]
+    b1_sq = rc_to_sq[(5, 4)]
+    b2_sq = rc_to_sq[(3, 6)]
+    board[w_sq] = 1
+    board[b1_sq] = 3
+    board[b2_sq] = 3
+    board[rc_to_sq[(0, 9)]] = 3
+
+    env = Draughts100Env(board=board)
+    legal = env.legal_actions()
+    assert len(legal) >= 1
+    act1, val1 = solve_draughts100_qsearch(env, depth=4, max_q_depth=6)
+    assert act1 in legal
+    assert val1 > 1.0
+
+    _, changed1 = env.step(act1)
+    assert changed1 is False
+    assert env.active_jump_square >= 0
+    legal2 = env.legal_actions()
+    assert len(legal2) == 1
+    act2, val2 = solve_draughts100_qsearch(env, depth=4, max_q_depth=6)
+    assert act2 == legal2[0]
+    _, changed2 = env.step(act2)
+    assert changed2 is True
+    assert env.active_jump_square == -1
+    assert val2 > 0.0
+
+    # Quiet ply draw limit (80 quiet plies = draw) respected without crash
+    draw_b = [0] * 50
+    draw_b[0] = 2
+    draw_b[49] = 4
+    d_env = Draughts100Env(board=draw_b, quiet_plies=80)
+    assert d_env.outcome == "draw"
+    a_draw, _ = solve_draughts100_qsearch(d_env, depth=3, max_q_depth=4)
+    assert a_draw is None
+
+
+def test_chess_piece_count_bucket_and_native_qsearch() -> None:
+    start_env = ChessEnv()
+    assert chess_piece_count(start_env.board) == 32
+    assert chess_phase_bucket(start_env.board) == 7
+
+    end_board = chess.Board("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1")
+    end_env = ChessEnv(board=end_board)
+    assert chess_piece_count(end_env.board) == 3
+    assert chess_phase_bucket(end_env.board) == 0
+
+    r_env, _ = RubikEnv.scramble(2, 2, random.Random(11))
+    obs_batch = torch.tensor(
+        [start_env.encode_obs(), end_env.encode_obs(), r_env.encode_obs()],
+        dtype=torch.long,
+    )
+    pc_t, bkt_t, is_c = compute_chess_piece_count_and_bucket(obs_batch)
+    assert pc_t.tolist() == [32, 3, 0]
+    assert bkt_t.tolist() == [7, 0, 0]
+    assert is_c.tolist() == [True, True, False]
+
+    # Quiet starting board vs hanging Queen position
+    q_start = native_chess_qsearch(start_env.board, max_q_depth=4)
+    assert abs(q_start) <= 50.0
+
+    hanging_q = chess.Board("4k3/8/8/3q4/4P3/8/8/3QK3 w - - 0 1")
+    q_hang = native_chess_qsearch(hanging_q, max_q_depth=4)
+    # White Pawn/Queen can capture Black Queen; QSearch sees tactical gain >> 65 cp over material equality
+    assert q_hang > 400.0
+
+
+def test_piece_count_phase_head_and_nnue_loss_calibration() -> None:
+    head = PieceCountPhaseValueHead(128, hidden_dimensions=64)
+    feats = torch.randn(16, 128)
+    buckets = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 1, 3, 5, 7], dtype=torch.long)
+    sc, wdl = head(feats, buckets)
+    assert sc.shape == (16,)
+    assert wdl.shape == (16, 3)
+
+    # Check exact NNUE interpolation + convergence to non-saturated calibrated win_prob
+    cp_eval = torch.tensor([0.0, 410.0, -410.0, 9900.0, -9900.0], dtype=torch.float32)
+    wdl_z = torch.tensor([0.5, 0.9, 0.1, 1.0, 0.0], dtype=torch.float32)
+    logit_p = torch.zeros(5, dtype=torch.float32, requires_grad=True)
+    opt = torch.optim.Adam([logit_p], lr=0.25)
+    for _ in range(180):
+        pred_p = torch.sigmoid(logit_p)
+        target_p, pwr_l, bce_l = nnue_interpolated_target_and_loss(
+            pred_p, cp_eval, wdl_z, lam=0.80, cp_scale=410.0, gamma=2.5
+        )
+        loss = (6.0 * pwr_l + 0.15 * bce_l).mean()
+        assert torch.isfinite(loss)
+        opt.zero_grad()
+        loss.backward()
+        assert torch.isfinite(logit_p.grad).all()
+        opt.step()
+
+    with torch.no_grad():
+        final_p = torch.sigmoid(logit_p)
+        expected_p = 0.80 * torch.sigmoid(torch.clamp(cp_eval / 410.0, -12.0, 12.0)) + 0.20 * wdl_z
+        assert torch.max(torch.abs(final_p - expected_p)).item() < 0.03
+        assert float(final_p[1].item()) < 0.99  # Calibrated, NOT collapsed to hard +1.0!
+
+
+def test_corpus_v7_smoke_and_negative_invariants(tmp_path: Path) -> None:
+    heldout_path = tmp_path / "heldout_280.pkl"
+    build_or_load_heldout_280(heldout_path, episodes_per_bucket=4, seed=20261203)
+
+    corpus_obj, corpus_path = build_or_load_corpus_v7(
+        cache_dir=tmp_path,
+        profile="smoke",
+        workers=2,
+        sf_depth=6,
+        draughts_depth=3,
+        auto_install_stockfish=False,
+        output_filename="corpus_v7_smoke.pt",
+        heldout_cache_path=heldout_path,
+    )
+    rep = verify_corpus_v7(corpus_path, heldout_cache_path=heldout_path, run_terminal_reward_check=True)
+    assert rep["n_p1"] == 700
+    assert rep["n_p2"] == 1400
+    assert rep["heldout_overlap"] == 0
+    for c_dom in ("chess", "chess960"):
+        st = rep["chess_nnue_stats"][c_dom]
+        assert 0.78 <= st["quiet_frac"] <= 0.95
+        assert 0.05 <= st["mlh_frac"] <= 0.22
+        assert st["win_frac"] >= 0.18 and st["loss_frac"] >= 0.18
+
+    # Negative 1: noisy chess position violating |cp - qsearch| <= 65 cp inside is_quiet=True
+    bad_noisy = copy.deepcopy(corpus_obj)
+    c_idx = int((bad_noisy["p2_policy_value"]["is_quiet"] & (bad_noisy["p2_policy_value"]["domain_id"] == 4)).nonzero(as_tuple=False)[0].item())
+    bad_noisy["p2_policy_value"]["qsearch_cp"][c_idx] = bad_noisy["p2_policy_value"]["cp_eval"][c_idx] + (V7_QUIET_THRESHOLD_CP + 40.0)
+    try:
+        verify_corpus_v7(bad_noisy, heldout_cache_path=heldout_path, run_terminal_reward_check=False)
+        raise AssertionError("Expected verify_corpus_v7 to reject noisy quiet chess row")
+    except RuntimeError:
+        pass
+
+    # Negative 2: composed mate #10 (>= 5000 cp) leaked into quiet value pool
+    bad_mate = copy.deepcopy(corpus_obj)
+    bad_mate["p2_policy_value"]["cp_eval"][c_idx] = 9500.0
+    bad_mate["p2_policy_value"]["qsearch_cp"][c_idx] = 9500.0
+    try:
+        verify_corpus_v7(bad_mate, heldout_cache_path=heldout_path, run_terminal_reward_check=False)
+        raise AssertionError("Expected verify_corpus_v7 to reject mate >= 5000 cp in quiet pool")
+    except RuntimeError:
+        pass
+
+    # Negative 3: Rubik subgoal horizon > 8
+    bad_hs = copy.deepcopy(corpus_obj)
+    r_idx = int(((bad_hs["p2_policy_value"]["domain_id"] <= 3) & bad_hs["p2_policy_value"]["has_hs"]).nonzero(as_tuple=False)[0].item())
+    bad_hs["p2_policy_value"]["hs_horizon"][r_idx] = 12
+    try:
+        verify_corpus_v7(bad_hs, heldout_cache_path=heldout_path, run_terminal_reward_check=False)
+        raise AssertionError("Expected verify_corpus_v7 to reject hs_horizon > 8")
+    except RuntimeError:
+        pass
+
+    # Negative 4: Rubik P1 adjacent inverse move pair
+    bad_inv = copy.deepcopy(corpus_obj)
+    p1_r_idx = int((bad_inv["p1_transitions"]["domain_id"] <= 3).nonzero(as_tuple=False)[0].item())
+    a0 = int(bad_inv["p1_transitions"]["action_seq"][p1_r_idx, 0].item())
+    bad_inv["p1_transitions"]["action_seq"][p1_r_idx, 1] = rubik_inverse_action(a0)
+    bad_inv["p1_transitions"]["step_mask"][p1_r_idx, 1] = True
+    try:
+        verify_corpus_v7(bad_inv, heldout_cache_path=heldout_path, run_terminal_reward_check=False)
+        raise AssertionError("Expected verify_corpus_v7 to reject adjacent inverse Rubik moves")
+    except RuntimeError:
+        pass
+
+
+def test_bellman_vi_targets_no_grad_and_terminal_exactness() -> None:
+    cfg = UnifiedSolverConfig.v3_384()
+    bellman_ema = SolverSystemTwoModel(cfg, seed=11).eval()
+    for p in bellman_ema.parameters():
+        p.requires_grad_(False)
+
+    # Row 0: Rubik 2x2 exactly 1 move from solved -> Bellman target MUST equal 1.0!
+    env1 = RubikEnv(2)
+    env1.step(0)
+    # Row 1: Rubik 3x3 depth 4 with has_dist=False -> Bellman VI assigns finite distance >= 1.5
+    env3, _ = RubikEnv.scramble(3, 4, random.Random(31))
+    # Row 2: Draughts100 -> untouched by Rubik Bellman VI
+    denv = Draughts100Env()
+
+    obs_t = torch.tensor([env1.encode_obs(), env3.encode_obs(), denv.encode_obs()], dtype=torch.long)
+    goal_t = torch.tensor([env1.encode_goal(), env3.encode_goal(), denv.encode_goal(True)], dtype=torch.long)
+    dom_ids = torch.tensor([0, 1, 6], dtype=torch.long)
+    t_dwin = torch.tensor([1.0, 16.0, 9.0], dtype=torch.float32)
+    has_dist = torch.tensor([1.0, 0.0, 1.0], dtype=torch.float32)
+
+    eff_d, eff_hd, cnt = _compute_rubik_bellman_targets(
+        bellman_model=bellman_ema,
+        obs_t=obs_t,
+        goal_t=goal_t,
+        dom_ids=dom_ids,
+        t_dwin=t_dwin,
+        has_dist=has_dist,
+        use_amp=False,
+        amp_dtype=torch.float32,
+        max_rows=16,
+    )
+    assert cnt == 2
+    assert abs(float(eff_d[0].item()) - 1.0) < 1e-5
+    assert float(eff_hd[1].item()) == 1.0
+    assert 1.5 <= float(eff_d[1].item()) <= 32.0
+    assert abs(float(eff_d[2].item()) - 9.0) < 1e-5
+    assert all(p.grad is None for p in bellman_ema.parameters())
+
+
+def test_swift_checkpoint_compatibility_and_aux_heads(tmp_path: Path) -> None:
+    cfg = UnifiedSolverConfig.v3_384()
+    model = SolverSystemTwoModel(cfg, seed=7)
+    bank_s = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=7)
+    bank_o = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=8)
+    depth_reg = DepthRegulatorModule()
+
+    # Baseline keys in model.safetensors without aux heads
+    base_dir = tmp_path / "base"
+    save_checkpoint(base_dir, model, bank_s, bank_o, depth_reg)
+    base_keys = set(load_safetensors(str(base_dir / "model.safetensors")).keys())
+
+    # v7 checkpoint MUST keep exact same model.safetensors keys (no aux_phase keys breaking Swift verify: .all!)
+    v7_dir = tmp_path / "v7"
+    save_checkpoint(v7_dir, model, bank_s, bank_o, depth_reg)
+    aux_pi = torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT)
+    aux_vd = torch.nn.Linear(cfg.latent_dimensions, 2)
+    aux_phase = PieceCountPhaseValueHead(cfg.latent_dimensions)
+    save_aux_heads(v7_dir, {"aux_pi": aux_pi, "aux_vd": aux_vd, "aux_phase": aux_phase})
+
+    v7_keys = set(load_safetensors(str(v7_dir / "model.safetensors")).keys())
+    assert v7_keys == base_keys
+    assert all(not k.startswith("aux_phase") for k in v7_keys)
+    assert (v7_dir / "aux_heads.safetensors").exists()
+
+    # Loading base checkpoint WITHOUT aux_heads.safetensors succeeds cleanly
+    reloaded_pi = torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT)
+    reloaded_phase = PieceCountPhaseValueHead(cfg.latent_dimensions)
+    assert load_aux_heads(base_dir, {"aux_pi": reloaded_pi, "aux_phase": reloaded_phase}) is False
+    assert load_aux_heads(v7_dir, {"aux_pi": reloaded_pi, "aux_phase": reloaded_phase}) is True
+    assert torch.allclose(aux_phase.fc1.weight, reloaded_phase.fc1.weight)
+    m_loaded, _, _, _, _ = load_checkpoint(v7_dir)
+    assert sum(p.numel() for p in m_loaded.parameters()) == sum(p.numel() for p in model.parameters())
+
+
+def test_dagger_has_dist_and_ema_anchor_step() -> None:
+    ring = DomainStratifiedRingBuffer(capacity=140, max_alts=8)
+    ce = ChessEnv()
+    re, rsol = RubikEnv.scramble(2, 2, random.Random(9))
+    ring.add(
+        obs=ce.encode_obs(),
+        hs=[0] * OBS_LENGTH,
+        goal=ce.encode_goal(True),
+        legal=ce.legal_actions(),
+        oracle_act=ce.legal_actions()[0],
+        alts=ce.legal_actions()[:2],
+        val=0.1,
+        dist=16.0,
+        is_2p=True,
+        is_tac=False,
+        has_hs=False,
+        domain_id=4,
+        has_dist=False,
+    )
+    ring.add(
+        obs=re.encode_obs(),
+        hs=re.encode_obs(),
+        goal=re.encode_goal(),
+        legal=re.legal_actions(),
+        oracle_act=rsol[0],
+        alts=rsol[:1],
+        val=0.8,
+        dist=2.0,
+        is_2p=False,
+        is_tac=False,
+        has_hs=True,
+        domain_id=0,
+        has_dist=True,
+    )
+    samp = ring.sample(32, np.random.default_rng(5))
+    assert "has_dist" in samp and "dom" in samp
+    chess_rows = samp["dom"] == 4
+    rubik_rows = samp["dom"] == 0
+    assert chess_rows.any() and rubik_rows.any()
+    assert bool((samp["has_dist"][chess_rows] == 0.0).all().item())
+    assert bool((samp["has_dist"][rubik_rows] == 1.0).all().item())
+
+    # Step _phase2_step_v3 with bellman_ema_model + anchor_model + aux_phase_head
+    cfg = UnifiedSolverConfig.v3_384()
+    model = SolverSystemTwoModel(cfg, seed=1)
+    bellman_ema = copy.deepcopy(model).eval()
+    anchor = copy.deepcopy(model).eval()
+    for p in list(bellman_ema.parameters()) + list(anchor.parameters()):
+        p.requires_grad_(False)
+    bank_s = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=1)
+    bank_o = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=2)
+    aux_pi = torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT)
+    aux_vd = torch.nn.Linear(cfg.latent_dimensions, 2)
+    aux_phase = PieceCountPhaseValueHead(cfg.latent_dimensions)
+    opt = torch.optim.AdamW(
+        list(model.parameters()) + list(aux_pi.parameters()) + list(aux_vd.parameters()) + list(aux_phase.parameters()),
+        lr=1e-4,
+    )
+    n_b = samp["obs"].shape[0]
+    samp["cp_eval"] = torch.zeros(n_b, dtype=torch.float32)
+    samp["qsearch_cp"] = torch.zeros(n_b, dtype=torch.float32)
+    samp["wdl_z"] = torch.full((n_b,), 0.5, dtype=torch.float32)
+    samp["is_quiet"] = chess_rows
+    samp["is_endgame_mlh"] = torch.zeros(n_b, dtype=torch.bool)
+    anc_before = anchor.verifier.fc1.weight.detach().clone()
+
+    rep = _phase2_step_v3(
+        model=model,
+        optimizer=opt,
+        scaler=None,
+        amp_dtype=torch.float32,
+        use_amp=False,
+        bank_s=bank_s,
+        bank_o=bank_o,
+        batch=samp,
+        aux_pi_head=aux_pi,
+        aux_vd_head=aux_vd,
+        aux_phase_head=aux_phase,
+        bellman_ema_model=bellman_ema,
+        anchor_model=anchor,
+        bucket_loss_weights=torch.ones(len(BUCKETS), dtype=torch.float32),
+        anchor_bucket_weights=torch.full((len(BUCKETS),), 0.15, dtype=torch.float32),
+        dist_loss_weight=0.55,
+        bellman_max_rows=4,
+    )
+    assert np.isfinite(rep["p2_total"])
+    assert np.isfinite(rep["p2_phase"])
+    assert np.isfinite(rep["p2_anchor"])
+    assert torch.allclose(anchor.verifier.fc1.weight, anc_before)
+
+
+def test_draughts100_hard_shadow_and_train_v3_2step_cpu(tmp_path: Path) -> None:
+    heldout_path = tmp_path / "heldout_280.pkl"
+    heldout = build_or_load_heldout_280(heldout_path, episodes_per_bucket=1, seed=20261203)
+    smoke_cache = tmp_path / "smoke_shared"
+    smoke_cache.mkdir(parents=True, exist_ok=True)
+    _, corpus_path = build_or_load_corpus_v7(
+        cache_dir=smoke_cache,
+        profile="smoke",
+        workers=2,
+        sf_depth=6,
+        draughts_depth=3,
+        auto_install_stockfish=False,
+        output_filename="corpus_v7_smoke.pt",
+        heldout_cache_path=heldout_path,
+    )
+
+    # Check shadow eval without altering fixed overall / by_bucket keys
+    cfg = UnifiedSolverConfig.v3_384()
+    m = SolverSystemTwoModel(cfg, seed=3)
+    bs = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=3)
+    bo = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=4)
+    dr = DepthRegulatorModule()
+    sh = evaluate_draughts100_hard_shadow(m, bs, bo, dr, episodes=4, board_max_sims=8)
+    assert sh["episodes"] == 4
+    assert sh["opponent_depth"] == 3 and sh["opponent_quiescence"] is True
+    assert 0.0 <= sh["non_loss_rate"] <= 1.0
+
+    res_no_sh = evaluate_v3_checkpoint(m, bs, bo, dr, heldout, "c0", 0, rubik_max_eval_nodes=16, board_max_sims=8, include_shadow_eval=False)
+    res_sh = evaluate_v3_checkpoint(m, bs, bo, dr, heldout, "c0", 0, rubik_max_eval_nodes=16, board_max_sims=8, include_shadow_eval=True, shadow_episodes=4)
+    assert "shadow_metrics" not in res_no_sh
+    assert "draughts100_hard" in res_sh["shadow_metrics"]
+    assert res_sh["overall"]["solve_rate"] == res_no_sh["overall"]["solve_rate"]
+
+    # End-to-end 2-step CPU train_v3 smoke run
+    out_dir = tmp_path / "train_out"
+    args = argparse.Namespace(
+        cache_dir=str(tmp_path),
+        output_dir=str(out_dir),
+        resume_from="",
+        hf_repo="goodmai/basalt-ts-v3-solver",
+        push_hf=False,
+        best_hf_root_floor=-1.0,
+        hf_run_prefix="",
+        hf_backup_interval=0,
+        reexport_all_milestones=False,
+        p1_total=100,
+        p2_total=100,
+        boost_corpus=False,
+        boost_chess_total=0,
+        boost_rubik_total=0,
+        corpus_v5="",
+        corpus_v6="",
+        corpus_v7=str(corpus_path),
+        corpus_profile="smoke",
+        bellman_vi=True,
+        no_bellman_vi=False,
+        bellman_weight=0.55,
+        nnue_lambda=0.80,
+        nnue_cp_scale=410.0,
+        nnue_gamma=2.5,
+        ema_anchor_weight=0.10,
+        draughts_floor=0.95,
+        eval_step0=True,
+        shadow_eval=True,
+        use_gumbel_muzero=True,
+        use_pgx_selfplay=False,
+        gumbel_sims=4,
+        pgx_batch_size=4,
+        full_reductions=4,
+        eval_per_bucket=1,
+        dev_per_bucket=1,
+        warm_steps=1,
+        max_steps=2,
+        min_steps_before_early_stop=100,
+        eval_interval=2,
+        batch_size=8,
+        latent_dim=384,
+        lr=1.0e-4,
+        lr_schedule="single_cycle",
+        polyak_start=10,
+        polyak_decay=0.99,
+        eval_rubik_nodes=16,
+        stress_rubik_nodes=16,
+        skip_final_stress=True,
+        eval_board_sims=8,
+        seed=42,
+    )
+    train_v3(args)
+    assert (out_dir / "model.safetensors").exists()
+    assert (out_dir / "aux_heads.safetensors").exists()
+    assert (out_dir / "eval_metrics.json").exists()
+    assert (out_dir / "parity_fixture.safetensors").exists()

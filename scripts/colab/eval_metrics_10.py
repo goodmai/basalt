@@ -15,11 +15,13 @@ import torch.nn.functional as F
 
 from envs_unified import (
     ACTION_COUNT,
+    Draughts100Env,
     EvalEpisodeSpec,
     generate_eval_suite,
     rubik_inverse_action,
     solve_chess,
     solve_draughts100,
+    solve_draughts100_qsearch,
 )
 from solver_model import (
     DepthRegulatorModule,
@@ -1466,6 +1468,162 @@ def _search_board_puct_gpu(
 
 
 @torch.no_grad()
+def evaluate_draughts100_hard_shadow(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    depth_reg: DepthRegulatorModule,
+    episodes: int = 24,
+    board_max_sims: int = 32,
+    use_gumbel_muzero: bool = True,
+    seed: int = 20270707,
+) -> dict[str, Any]:
+    """Shadow eval for Draughts100 against a depth-3 alpha-beta+quiescence opponent."""
+    model.eval()
+    device = next(model.parameters()).device
+    rng = random.Random(seed)
+    n_eps = max(2, int(episodes))
+    n_tactical = n_eps // 2
+
+    suite: list[tuple[Draughts100Env, int, float, str]] = []
+    for idx in range(n_eps):
+        is_tac = idx < n_tactical
+        chosen: tuple[Draughts100Env, int, float, str] | None = None
+        for _ in range(80):
+            total = rng.randint(6, 16) if is_tac else rng.randint(4, 10)
+            n_opp = min(5, max(1, total // 3))
+            n_own = max(1, total - n_opp)
+            squares = rng.sample(range(50), min(50, n_own + n_opp))
+            b = [0] * 50
+            for j, sq in enumerate(squares[:n_own]):
+                r = sq // 5
+                is_king = (r == 9) or (rng.random() < (0.35 if is_tac else 0.70)) or (not is_tac and j == 0)
+                b[sq] = 2 if is_king else 1
+            for j, sq in enumerate(squares[n_own:]):
+                r = sq // 5
+                is_king = (r == 0) or (rng.random() < (0.20 if is_tac else 0.65)) or (not is_tac and j == 0)
+                b[sq] = 4 if is_king else 3
+            cand = Draughts100Env(board=b)
+            if cand.outcome != "ongoing":
+                continue
+            act4, val4 = solve_draughts100_qsearch(cand, depth=4, max_q_depth=6)
+            if act4 is None:
+                continue
+            if is_tac and val4 >= 0.8:
+                chosen = (cand, act4, float(val4), "tactical")
+                break
+            if (not is_tac) and val4 >= 0.0:
+                chosen = (cand, act4, float(val4), "king_endgame")
+                break
+        if chosen is None:
+            fb = Draughts100Env()
+            for _ in range(rng.randint(2, 6)):
+                acts = fb.legal_actions()
+                if not acts or fb.outcome != "ongoing":
+                    break
+                fb.step(rng.choice(acts))
+            act3, val3 = solve_draughts100_qsearch(fb, depth=3, max_q_depth=4)
+            chosen = (fb, int(act3 if act3 is not None else fb.legal_actions()[0]), float(val3), "fallback")
+        suite.append(chosen)
+
+    wins = 0
+    non_losses = 0
+    agreements = 0
+    steps_sum = 0
+    t0 = time.perf_counter()
+
+    for env0, oracle_act, _oracle_v, _kind in suite:
+        state = env0.clone()
+        goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
+        h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+        z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+        z_sub = model.project_goal_to_condition_space(z0_goal)
+        mot_state = MotivationState()
+        solver_turn = True
+        steps = 0
+        max_steps = 28
+        prev_pruned = 0
+        prev_depth = 1
+        prev_novelty = 0.0
+        root_val = 0.0
+        root_dwin = 10.0
+
+        while state.outcome == "ongoing" and steps < max_steps:
+            if solver_turn:
+                focus, cur, shift, reset_g = mot_state.step(
+                    d_rem=root_dwin,
+                    value_now=root_val,
+                    is_two_player=True,
+                    pruned_leaves=prev_pruned,
+                    chosen_depth=prev_depth,
+                    novelty=prev_novelty,
+                )
+                if reset_g:
+                    z_sub = model.project_goal_to_condition_space(z0_goal)
+                res = _search_board_puct_gpu(
+                    model=model,
+                    bank_s=bank_s,
+                    bank_o=bank_o,
+                    depth_reg=depth_reg,
+                    state=state,
+                    z_sub=z_sub,
+                    z0_goal=z0_goal,
+                    focus=focus,
+                    curiosity=cur,
+                    shift=shift,
+                    max_sims_cap=board_max_sims,
+                    use_gumbel_muzero=use_gumbel_muzero,
+                )
+                act = int(res["action"])
+                if steps == 0:
+                    root_val = float(res["value"])
+                    root_dwin = float(res["d_win"])
+                    if act == int(oracle_act):
+                        agreements += 1
+                z_sub = res["updated_subgoal"]
+                prev_pruned = int(res["pruned"])
+                prev_depth = int(res["depth"])
+                prev_novelty = float(res["novelty"])
+                _, changed = state.step(act)
+                if changed:
+                    solver_turn = False
+                steps += 1
+            else:
+                opp_act, _ = solve_draughts100_qsearch(state, depth=3, max_q_depth=6)
+                if opp_act is None:
+                    break
+                _, changed = state.step(int(opp_act))
+                if changed:
+                    solver_turn = True
+
+        steps_sum += steps
+        won = (state.outcome == "side_to_move_lost") and (not solver_turn)
+        if won:
+            wins += 1
+            non_losses += 1
+        elif state.outcome == "draw":
+            non_losses += 1
+        elif state.outcome == "ongoing":
+            _, qv = solve_draughts100_qsearch(state, depth=2, max_q_depth=4)
+            solver_qv = qv if solver_turn else -qv
+            if solver_qv >= -1.0:
+                non_losses += 1
+
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    n = float(max(1, len(suite)))
+    return {
+        "episodes": len(suite),
+        "opponent_depth": 3,
+        "opponent_quiescence": True,
+        "win_rate": float(wins) / n,
+        "non_loss_rate": float(non_losses) / n,
+        "tactical_top1_agreement": float(agreements) / n,
+        "avg_steps": float(steps_sum) / n,
+        "avg_ms_per_episode": float(dt_ms) / n,
+    }
+
+
+@torch.no_grad()
 def evaluate_v3_checkpoint(
     model: SolverSystemTwoModel,
     bank_s: OnlineSphericalEMeansBank,
@@ -1479,6 +1637,8 @@ def evaluate_v3_checkpoint(
     board_max_sims: int = 48,
     verify_rubik_complete: bool = False,
     use_gumbel_muzero: bool = False,
+    include_shadow_eval: bool = False,
+    shadow_episodes: int = 24,
 ) -> dict[str, Any]:
     from rubik_complete_solver import solve_rubik_complete
 
@@ -1770,6 +1930,18 @@ def evaluate_v3_checkpoint(
     if verify_rubik_complete:
         all_rc = [v for vals in rubik_complete_hits.values() for v in vals]
         payload["rubik_complete_solve_rate"] = float(np.mean(all_rc)) if all_rc else 0.0
+    if include_shadow_eval:
+        payload["shadow_metrics"] = {
+            "draughts100_hard": evaluate_draughts100_hard_shadow(
+                model=model,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                depth_reg=depth_reg,
+                episodes=shadow_episodes,
+                board_max_sims=min(32, max(16, int(board_max_sims))),
+                use_gumbel_muzero=use_gumbel_muzero,
+            )
+        }
     return payload
 
 

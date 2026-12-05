@@ -708,6 +708,56 @@ class VerifierModule(nn.Module):
         return val, d_win, d_loss
 
 
+def compute_chess_piece_count_and_bucket(
+    obs_tokens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    is_chess = obs_tokens[:, 0] == 114
+    board_toks = obs_tokens[:, 2:66]
+    piece_count = ((board_toks >= 76) & (board_toks <= 87)).sum(dim=-1).long()
+    piece_count = torch.where(is_chess, piece_count, torch.zeros_like(piece_count))
+    raw_bucket = torch.clamp((piece_count - 1) // 4, min=0, max=7)
+    phase_bucket = torch.where(is_chess & (piece_count > 0), raw_bucket, torch.zeros_like(raw_bucket))
+    return piece_count, phase_bucket, is_chess
+
+
+class PieceCountPhaseValueHead(nn.Module):
+    NUM_BUCKETS = 8
+
+    def __init__(self, in_dimensions: int, hidden_dimensions: int | None = None) -> None:
+        super().__init__()
+        hidden = hidden_dimensions if hidden_dimensions is not None else max(64, in_dimensions)
+        self.fc1 = nn.Linear(in_dimensions, hidden)
+        self.bucket_heads = nn.Linear(hidden, self.NUM_BUCKETS * 4)
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        phase_bucket: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h = F.silu(self.fc1(features.float()))
+        all_out = self.bucket_heads(h).reshape(-1, self.NUM_BUCKETS, 4)
+        idx = torch.clamp(phase_bucket.long(), min=0, max=self.NUM_BUCKETS - 1).view(-1, 1, 1).expand(-1, 1, 4)
+        picked = torch.gather(all_out, dim=1, index=idx).squeeze(1)
+        return picked[:, 0], picked[:, 1:4]
+
+
+def nnue_interpolated_target_and_loss(
+    pred_win_prob: torch.Tensor,
+    cp_eval: torch.Tensor,
+    wdl_z: torch.Tensor,
+    lam: float = 0.80,
+    cp_scale: float = 410.0,
+    gamma: float = 2.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    p_cp = torch.sigmoid(torch.clamp(cp_eval.float() / max(1.0, float(cp_scale)), min=-12.0, max=12.0))
+    z = torch.clamp(wdl_z.float(), min=0.0, max=1.0)
+    target_p = torch.clamp(float(lam) * p_cp + (1.0 - float(lam)) * z, min=1e-4, max=1.0 - 1e-4)
+    pred_p = torch.clamp(pred_win_prob.float(), min=1e-5, max=1.0 - 1e-5)
+    power_loss = torch.pow(torch.abs(pred_p - target_p) + 1e-6, float(gamma))
+    bce_loss = -(target_p * torch.log(pred_p) + (1.0 - target_p) * torch.log(1.0 - pred_p))
+    return target_p, power_loss, bce_loss
+
+
 class CognitiveRouter(nn.Module):
     MAX_LOAD_BIAS = 0.25
     FAMILY_FLOOR = 0.05
@@ -1061,6 +1111,43 @@ def load_checkpoint(
     depth_reg.weights.data.copy_(tensors["depth_regulator.weights"].float().to(device))
     depth_reg.bias.data.copy_(tensors["depth_regulator.bias"].float().to(device))
     return model, bank_s, bank_o, depth_reg, cfg_data
+
+
+def save_aux_heads(output_dir: str | Path, aux_heads: dict[str, nn.Module]) -> Path:
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+    for prefix, mod in aux_heads.items():
+        if mod is None:
+            continue
+        for name, param in mod.named_parameters():
+            tensors[f"{prefix}.{name}"] = param.detach().cpu().float().contiguous()
+    path = out / "aux_heads.safetensors"
+    save_safetensors(tensors, str(path))
+    return path
+
+
+def load_aux_heads(
+    checkpoint_dir: str | Path,
+    aux_heads: dict[str, nn.Module],
+    device: torch.device | str = "cpu",
+) -> bool:
+    path = Path(checkpoint_dir) / "aux_heads.safetensors"
+    if not path.exists():
+        return False
+    tensors = load_safetensors(str(path))
+    for prefix, mod in aux_heads.items():
+        if mod is None:
+            continue
+        p_prefix = f"{prefix}."
+        sub = {
+            k[len(p_prefix) :]: v.to(device=device, dtype=torch.float32)
+            for k, v in tensors.items()
+            if k.startswith(p_prefix)
+        }
+        if sub:
+            mod.load_state_dict(sub, strict=False)
+    return True
 
 
 @torch.no_grad()

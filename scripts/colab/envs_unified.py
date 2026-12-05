@@ -240,19 +240,22 @@ class Draughts100Env:
         self.captured_mask = captured_mask
         self.quiet_plies = quiet_plies
         self.history: dict[tuple[tuple[int, ...], bool], int] = {}
+        self._cached_moves_key: tuple[tuple[int, ...], int, int] | None = None
+        self._cached_moves_val: dict[int, tuple[int, int, int, int, bool]] | None = None
         self._record_pos()
         self.outcome = self._evaluate_initial_outcome()
 
     def clone(self) -> "Draughts100Env":
-        env = Draughts100Env(
-            board=self.board,
-            first_player_to_move=self.first_player_to_move,
-            active_jump_square=self.active_jump_square,
-            captured_mask=self.captured_mask,
-            quiet_plies=self.quiet_plies,
-        )
+        env = Draughts100Env.__new__(Draughts100Env)
+        env.board = list(self.board)
+        env.first_player_to_move = self.first_player_to_move
+        env.active_jump_square = self.active_jump_square
+        env.captured_mask = self.captured_mask
+        env.quiet_plies = self.quiet_plies
         env.history = dict(self.history)
         env.outcome = self.outcome
+        env._cached_moves_key = self._cached_moves_key
+        env._cached_moves_val = self._cached_moves_val
         return env
 
     def _record_pos(self) -> int:
@@ -338,11 +341,16 @@ class Draughts100Env:
 
     def _legal_moves_internal(self) -> dict[int, tuple[int, int, int, int, bool]]:
         # Returns action_id -> (from_sq, land_sq, captured_sq_or_-1, is_quiet_man, is_turn_end)
+        c_key = (tuple(self.board), self.active_jump_square, self.captured_mask)
+        if getattr(self, "_cached_moves_key", None) == c_key and self._cached_moves_val is not None:
+            return self._cached_moves_val
         if self.active_jump_square >= 0:
             sq = self.active_jump_square
             piece = self.board[sq]
             chains = self._capture_chains_from(self.board, sq, piece, self.captured_mask)
             if not chains:
+                self._cached_moves_key = c_key
+                self._cached_moves_val = {}
                 return {}
             max_len = max(len(ch) for ch in chains)
             out: dict[int, tuple[int, int, int, int, bool]] = {}
@@ -351,6 +359,8 @@ class Draughts100Env:
                     fsq, d_idx, dist, lsq, csq = ch[0]
                     act = self.encode_action(fsq, d_idx, dist)
                     out[act] = (fsq, lsq, csq, 0, len(ch) == 1)
+            self._cached_moves_key = c_key
+            self._cached_moves_val = out
             return out
 
         all_chains: list[list[tuple[int, int, int, int, int]]] = []
@@ -365,6 +375,8 @@ class Draughts100Env:
                     fsq, d_idx, dist, lsq, csq = ch[0]
                     act = self.encode_action(fsq, d_idx, dist)
                     out[act] = (fsq, lsq, csq, 0, len(ch) == 1)
+            self._cached_moves_key = c_key
+            self._cached_moves_val = out
             return out
 
         sq_to_rc, rc_to_sq = _draughts_coords()
@@ -388,6 +400,8 @@ class Draughts100Env:
                             break
                         act = self.encode_action(sq, d_idx, dist)
                         quiet[act] = (sq, lsq, -1, 0, True)
+        self._cached_moves_key = c_key
+        self._cached_moves_val = quiet
         return quiet
 
     def legal_actions(self) -> list[int]:
@@ -492,7 +506,228 @@ class Draughts100Env:
         return score
 
 
-def solve_draughts100(env: Draughts100Env, depth: int = 3) -> tuple[int | None, float]:
+def draughts100_tactical_eval(env: Draughts100Env) -> float:
+    if env.outcome == "side_to_move_lost":
+        return -1000.0
+    if env.outcome == "draw":
+        return 0.0
+    score = 0.0
+    own_pieces = 0
+    opp_pieces = 0
+    own_kings = 0
+    opp_kings = 0
+    sq_to_rc, _ = _draughts_coords()
+    for sq, p in enumerate(env.board):
+        if p == 0:
+            continue
+        r, c = sq_to_rc[sq]
+        center_bonus = 0.03 * (4.5 - abs(c - 4.5))
+        if p == 1:
+            own_pieces += 1
+            promo_bonus = 0.35 if r == 8 else (0.12 if r == 7 else 0.0)
+            score += 1.0 + 0.04 * r + center_bonus + promo_bonus
+        elif p == 2:
+            own_pieces += 1
+            own_kings += 1
+            main_diag = 0.12 if (abs(r - c) <= 1 or abs((r + c) - 9) <= 1) else 0.0
+            score += 3.35 + center_bonus + main_diag
+        elif p == 3:
+            opp_pieces += 1
+            promo_bonus = 0.35 if r == 1 else (0.12 if r == 2 else 0.0)
+            score -= 1.0 + 0.04 * (9 - r) + center_bonus + promo_bonus
+        elif p == 4:
+            opp_pieces += 1
+            opp_kings += 1
+            main_diag = 0.12 if (abs(r - c) <= 1 or abs((r + c) - 9) <= 1) else 0.0
+            score -= 3.35 + center_bonus + main_diag
+    if own_pieces + opp_pieces <= 8 and own_kings != opp_kings:
+        score += 0.35 * float(own_kings - opp_kings)
+    return score
+
+
+def solve_draughts100_qsearch(
+    env: Draughts100Env,
+    depth: int = 4,
+    max_q_depth: int = 6,
+    max_nodes: int = 4500,
+) -> tuple[int | None, float]:
+    actions = env.legal_actions()
+    if not actions:
+        return None, -1000.0 if env.outcome == "side_to_move_lost" else 0.0
+    if depth <= 0:
+        return actions[0], draughts100_tactical_eval(env)
+
+    tt: dict[tuple[tuple[int, ...], bool, int, int], tuple[int, int, float, int | None]] = {}
+    tt_exact, tt_lower, tt_upper = 0, 1, 2
+    max_tt_entries = 40_000
+    nodes_used = 0
+    abort_search = False
+
+    def _ordered_moves(node: Draughts100Env, tt_move: int | None = None) -> list[int]:
+        raw = node._legal_moves_internal()
+        if not raw:
+            return []
+        acts = sorted(raw.keys())
+        acts.sort(
+            key=lambda a: (
+                0 if a == tt_move else 1,
+                0 if raw[a][2] >= 0 else (1 if (raw[a][3] == 1 and raw[a][1] >= 45) else 2),
+                -raw[a][1] if raw[a][3] == 1 else 0,
+            )
+        )
+        return acts
+
+    def _qsearch(node: Draughts100Env, q_rem: int, alpha: float, beta: float) -> float:
+        nonlocal nodes_used, abort_search
+        nodes_used += 1
+        if nodes_used >= max_nodes:
+            abort_search = True
+            return draughts100_tactical_eval(node)
+        if node.outcome == "side_to_move_lost":
+            return -1000.0 - float(q_rem)
+        if node.outcome == "draw":
+            return 0.0
+        raw = node._legal_moves_internal()
+        if not raw:
+            return -1000.0 - float(q_rem)
+        has_mandatory_capture = node.active_jump_square >= 0 or any(info[2] >= 0 for info in raw.values())
+        if not has_mandatory_capture:
+            stand = draughts100_tactical_eval(node)
+            if stand >= beta:
+                return beta
+            if stand > alpha:
+                alpha = stand
+            if q_rem <= 0:
+                return alpha
+            tactical_acts = [a for a, info in raw.items() if info[3] == 1 and info[1] >= 45]
+            if not tactical_acts:
+                return alpha
+            best = alpha
+            for a in sorted(tactical_acts)[:4]:
+                nxt = node.clone()
+                _, changed = nxt.step(a)
+                val = -_qsearch(nxt, q_rem - 1, -beta, -alpha) if changed else _qsearch(nxt, q_rem, alpha, beta)
+                if abort_search:
+                    return best
+                if val > best:
+                    best = val
+                if val > alpha:
+                    alpha = val
+                if alpha >= beta:
+                    break
+            return best
+
+        if q_rem <= -3:
+            return draughts100_tactical_eval(node)
+        cap_acts = sorted(raw.keys())[:8]
+        best = -1e9
+        for a in cap_acts:
+            nxt = node.clone()
+            _, changed = nxt.step(a)
+            next_q = q_rem - 1 if changed else q_rem
+            val = -_qsearch(nxt, next_q, -beta, -alpha) if changed else _qsearch(nxt, next_q, alpha, beta)
+            if abort_search:
+                return best if best > -1e8 else draughts100_tactical_eval(node)
+            if val > best:
+                best = val
+            if val > alpha:
+                alpha = val
+            if alpha >= beta:
+                break
+        return best
+
+    def ab(node: Draughts100Env, d: int, alpha: float, beta: float) -> float:
+        nonlocal nodes_used, abort_search
+        nodes_used += 1
+        if nodes_used >= max_nodes:
+            abort_search = True
+            return draughts100_tactical_eval(node)
+        if node.outcome == "side_to_move_lost":
+            return -1000.0 - float(d)
+        if node.outcome == "draw":
+            return 0.0
+        if d <= 0:
+            return _qsearch(node, max_q_depth, alpha, beta)
+
+        orig_alpha = alpha
+        key = (tuple(node.board), node.first_player_to_move, node.active_jump_square, node.captured_mask)
+        reps = node.history.get((tuple(node.board), node.first_player_to_move), 0)
+        tt_move: int | None = None
+        if reps < 2 and key in tt:
+            td, tflag, tval, tmv = tt[key]
+            tt_move = tmv
+            if td >= d:
+                if tflag == tt_exact:
+                    return tval
+                if tflag == tt_lower and tval > alpha:
+                    alpha = tval
+                elif tflag == tt_upper and tval < beta:
+                    beta = tval
+                if alpha >= beta:
+                    return tval
+
+        acts = _ordered_moves(node, tt_move=tt_move)
+        if not acts:
+            return -1000.0 - float(d)
+
+        best = -1e9
+        best_m: int | None = acts[0]
+        for a in acts[:16]:
+            nxt = node.clone()
+            _, changed = nxt.step(a)
+            if changed:
+                val = -ab(nxt, d - 1, -beta, -alpha)
+            else:
+                val = ab(nxt, d, alpha, beta)
+            if abort_search:
+                return best if best > -1e8 else draughts100_tactical_eval(node)
+            if val > best:
+                best = val
+                best_m = a
+            if val > alpha:
+                alpha = val
+            if alpha >= beta:
+                break
+
+        if not abort_search and reps < 2 and len(tt) < max_tt_entries:
+            flag = tt_upper if best <= orig_alpha else (tt_lower if best >= beta else tt_exact)
+            tt[key] = (d, flag, best, best_m)
+        return best
+
+    best_act = actions[0]
+    best_val = draughts100_tactical_eval(env)
+    start_d = 1 if depth >= 2 else depth
+    for cur_d in range(start_d, depth + 1):
+        abort_search = False
+        cur_best_act = best_act
+        cur_best_val = -1e9
+        alpha = -1e9
+        beta = 1e9
+        ordered = _ordered_moves(env, tt_move=best_act)
+        completed_root = True
+        for a in ordered[:18]:
+            nxt = env.clone()
+            _, changed = nxt.step(a)
+            val = -ab(nxt, cur_d - 1, -beta, -alpha) if changed else ab(nxt, cur_d, alpha, beta)
+            if abort_search:
+                completed_root = False
+                break
+            if val > cur_best_val:
+                cur_best_val = val
+                cur_best_act = a
+            if val > alpha:
+                alpha = val
+        if completed_root and cur_best_val > -1e8:
+            best_act = cur_best_act
+            best_val = cur_best_val
+        elif nodes_used >= max_nodes:
+            break
+    return best_act, best_val
+
+
+def solve_draughts100(env: Draughts100Env, depth: int = 3, quiescence: bool = False) -> tuple[int | None, float]:
+    if quiescence:
+        return solve_draughts100_qsearch(env, depth=depth)
     actions = env.legal_actions()
     if not actions:
         return None, -1000.0 if env.outcome == "side_to_move_lost" else 0.0
@@ -797,6 +1032,111 @@ def solve_chess(env: ChessEnv, depth: int = 3) -> tuple[int | None, float]:
         if val > alpha:
             alpha = val
     return best_act, best_val
+
+
+def chess_piece_count(board_or_obs: Any) -> int:
+    if chess is not None and isinstance(board_or_obs, chess.Board):
+        return int(len(board_or_obs.piece_map()))
+    if isinstance(board_or_obs, ChessEnv):
+        return int(len(board_or_obs.board.piece_map()))
+    arr = list(board_or_obs)
+    if len(arr) >= 66 and int(arr[0]) == ENV_CHESS:
+        return sum(1 for tok in arr[2:66] if 76 <= int(tok) <= 87)
+    return 0
+
+
+def chess_phase_bucket(piece_count_or_board: Any) -> int:
+    pc = int(piece_count_or_board) if isinstance(piece_count_or_board, (int, np.integer)) else chess_piece_count(piece_count_or_board)
+    if pc <= 0:
+        return 0
+    return max(0, min(7, (pc - 1) // 4))
+
+
+def chess_material_balance_cp(board: chess.Board) -> float:
+    if chess is None:
+        return 0.0
+    vals = {
+        chess.PAWN: 100.0,
+        chess.KNIGHT: 320.0,
+        chess.BISHOP: 330.0,
+        chess.ROOK: 500.0,
+        chess.QUEEN: 900.0,
+        chess.KING: 0.0,
+    }
+    score = 0.0
+    for _, p in board.piece_map().items():
+        v = vals[p.piece_type]
+        score += v if p.color == board.turn else -v
+    return score
+
+
+def native_chess_qsearch(board: chess.Board, max_q_depth: int = 4) -> float:
+    if chess is None:
+        return 0.0
+    vals = {
+        chess.PAWN: 100.0,
+        chess.KNIGHT: 320.0,
+        chess.BISHOP: 330.0,
+        chess.ROOK: 500.0,
+        chess.QUEEN: 900.0,
+        chess.KING: 0.0,
+    }
+
+    def _static_cp(b: chess.Board) -> float:
+        s = 0.0
+        for _, p in b.piece_map().items():
+            v = vals[p.piece_type]
+            s += v if p.color == b.turn else -v
+        return s
+
+    def _qs(b: chess.Board, d_rem: int, alpha: float, beta: float) -> float:
+        if b.is_checkmate():
+            return -10000.0 - float(d_rem)
+        if b.is_stalemate() or b.is_insufficient_material() or b.is_fifty_moves():
+            return 0.0
+        in_check = b.is_check()
+        if not in_check:
+            stand = _static_cp(b)
+            if stand >= beta:
+                return beta
+            if stand > alpha:
+                alpha = stand
+            if d_rem <= 0:
+                return alpha
+            cands = [
+                m
+                for m in b.legal_moves
+                if b.is_capture(m) or m.promotion is not None
+            ]
+        else:
+            if d_rem <= -2:
+                return _static_cp(b)
+            cands = list(b.legal_moves)
+
+        cands.sort(
+            key=lambda m: (
+                vals.get(b.piece_at(m.to_square).piece_type, 0.0)
+                if b.piece_at(m.to_square) is not None
+                else (100.0 if b.is_en_passant(m) else 0.0)
+            )
+            + (800.0 if m.promotion == chess.QUEEN else 0.0),
+            reverse=True,
+        )
+        best = -1e9 if in_check else alpha
+        for m in cands[:16]:
+            b.push(m)
+            val = -_qs(b, d_rem - 1, -beta, -alpha)
+            b.pop()
+            if val > best:
+                best = val
+            if val > alpha:
+                alpha = val
+            if alpha >= beta:
+                break
+        return best
+
+    b_copy = board.copy(stack=False)
+    return float(_qs(b_copy, max_q_depth, -1e9, 1e9))
 
 
 def generate_chess_puzzle(
