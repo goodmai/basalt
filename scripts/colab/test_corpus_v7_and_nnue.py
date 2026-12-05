@@ -665,9 +665,9 @@ def test_anchor_uses_frozen_banks_and_resume_anti_forgetting(tmp_path: Path) -> 
     orig_p2 = tv3._phase2_step_v3
     orig_sample = tv3.BucketIndexSampler.sample_indices
 
-    def _spy_p1(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, horizon, tau_ema):
+    def _spy_p1(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, horizon, tau_ema, **kwargs):
         p1_records.append((float(tau_ema), float(optimizer.param_groups[0]["initial_lr"])))
-        return orig_p1(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, horizon, tau_ema)
+        return orig_p1(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, horizon, tau_ema, **kwargs)
 
     def _spy_p2(model, optimizer, scaler, amp_dtype, use_amp, bank_s, bank_o, batch, **kwargs):
         p2_records.append(
