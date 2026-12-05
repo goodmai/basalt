@@ -37,6 +37,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-metrics.git",        exact: "2.13.1"),
         .package(url: "https://github.com/apple/swift-nio.git",            from: "2.104.0"),
         .package(url: "https://github.com/huggingface/swift-huggingface.git", from: "1.0.0", traits: ["Xet"]),
+        .package(url: "https://github.com/huggingface/swift-xet.git", from: "1.0.0"),
         .package(url: "https://github.com/huggingface/swift-transformers",  from: "1.3.5"),
         .package(url: "https://github.com/huggingface/swift-jinja.git",     from: "3.1.0"),
         .package(url: "https://github.com/onevcat/Rainbow.git", from: "4.2.2"),
@@ -50,6 +51,7 @@ let package = Package(
             name: "BasaltCore",
             dependencies: [
                 .product(name: "HuggingFace", package: "swift-huggingface"),
+                .product(name: "Xet", package: "swift-xet"),
                 .product(name: "ComplexModule", package: "swift-numerics"),
                 .product(name: "RealModule", package: "swift-numerics"),
             ],

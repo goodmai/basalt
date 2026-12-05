@@ -14,6 +14,9 @@ struct ServeCommand: AsyncParsableCommand {
         abstract: "Start the Basalt inference server (REST + optional MCP stdio)"
     )
 
+    @Argument(help: "Optional model repo ID, local path, or cr.hf.co/... container reference")
+    var target: String?
+
     @Option(
         name: .customLong("model"),
         help: "Model repo ID (e.g. mlx-community/gemma-4-e4b-it-4bit) or local path"

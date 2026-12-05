@@ -163,3 +163,13 @@ Telemetry holds counts, timings and histograms only: no prompt or answer text (#
 ## Swagger UI
 
 Visit `http://localhost:8080/swagger` for interactive API docs.
+
+
+## Hugging Face Container Repos (`/v1/containers/*`) & MCP Tools
+
+- **`GET /v1/containers?org=&scope=all|local|hub`** — Lists cached ModelPack containers, Hub repositories on `cr.hf.co`, and detected runtimes (`apple-container`, `docker`, `podman`).
+- **`GET /v1/containers/inspect?ref=...`** — Returns manifest digest, media types, platforms, layer descriptors, `diff_ids`, ModelPack metadata, and OCI referrers.
+- **`POST /v1/containers/pull`** — Pulls and SHA-256 verifies a `cr.hf.co/...` artifact (`{"ref": "...", "preserve_digests": false, "require_verified": false, "xet": "auto", "stream": true}` SSE progress stream). Admin route when API key auth is active.
+- **`POST /v1/containers/push`** — Packages and pushes a directory or cached checkpoint as an OCI ModelPack artifact (`{"source": "...", "ref": "...", "private": false, "preserve_digests": false, "stream": true}`). Admin route when API key auth is active.
+- **`DELETE /v1/containers?ref=...&repo=true|false`** — Deletes a manifest tag or Hub repository (`admin` route).
+- **MCP tools:** `containers_list`, `containers_inspect` (read-only), and HITL-gated `containers_pull`, `containers_push`.

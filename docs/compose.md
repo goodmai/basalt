@@ -471,3 +471,25 @@ Compose `version: "2.2"` (compatible with `version: 2`) adds declarative configu
 - Root `music` (`model`, `steps`, `duration_seconds`) and `video` (`model`, `vae_tiling`, `sta_sparse`, `fps`, `frames`).
 - Root `train` (`method`, `segments`, `ema_decay`) and `cluster` (`topology`, `peers`, `compression`).
 - Enterprise routing, caching & governance (`v0.12`): `BusinessOrchestratorCore` 5-component routing, `LANTERN` semantic cache (`SemanticCacheCore` / `SemanticCacheActor`, `#625`), `HITL` approval gate (`/v1/mcp/approvals`) + LAAS-CNRS `SymbolicKnowledgeGraph` (`#626`), and UMA-aware L0/L1/L2 `TieredKVHierarchyCore` + `AdaptiveHeterogeneousPlanner` (`#627`).
+
+
+## Sandboxed Container Services (`containers:` / `apple/container`)
+
+Compose `version: 2` supports declarative `containers:` services referencing `cr.hf.co/...` images (with `apple/container` auto-detected first on macOS 27, falling back to `docker` then `podman`):
+
+```yaml
+containers:
+  sandbox:
+    image: cr.hf.co/org/eval-sandbox@sha256:0123...
+    command: ["sh", "-c", "pytest"]
+    memory_gb: 2
+    cpus: 2
+    network: none
+    runtime: auto
+    environment:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+    read_only_mounts:
+      - ./dataset:/workspace/dataset
+```
+
+Container memory limits are clamped alongside `MemoryEvaluator.memoryBudget` so Linux micro-VMs cannot push MLX beyond Metal's wired working set, and containers default to `network: none` with cancellation-shielded teardown.

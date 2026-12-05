@@ -117,6 +117,7 @@ public struct ComposeSpec: Sendable, Equatable {
     }
     public var train: ComposeTrainSpec?
     public var cluster: ComposeClusterSpec?
+    public var containers: [String: ComposeContainerSpec] = [:]
     public var semanticCache: SemanticCacheConfig?
 
     public init(name: String, models: [String: Model], answer: String) {

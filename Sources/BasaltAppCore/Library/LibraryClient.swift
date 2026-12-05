@@ -23,6 +23,11 @@ public struct LibraryClient: Sendable {
     public var publish: @Sendable (HubPublishRequest, @escaping TelemetryHandler) async throws -> HubPublishResult = { req, _ in
         HubPublishResult(repoId: req.repoId, url: "https://huggingface.co/\(req.repoId)", uploadedFiles: 0, totalBytes: 0)
     }
+    public var listContainers: @Sendable () async throws -> ContainerListResult = {
+        ContainerListResult(local: [], hub: [], runtimes: [])
+    }
+    public var pullContainer: @Sendable (String, @escaping ContainerProgressHandler) async throws -> String = { _, _ in "" }
+    public var pushContainer: @Sendable (String, String, Bool, @escaping ContainerProgressHandler) async throws -> String = { _, _, _, _ in "" }
 
     public init(
         models: @escaping @Sendable () async throws -> [LibraryModel], fit: @escaping @Sendable (String) async throws -> ModelFit,
@@ -81,6 +86,17 @@ extension LibraryClient {
         client.publish = { req, onTelemetry in
             try await Self.livePublishModel(req, endpoint: endpoint, session: session, onTelemetry: onTelemetry)
         }
+        client.listContainers = {
+            try await Self.liveListContainers(endpoint: endpoint, session: session)
+        }
+        client.pullContainer = { ref, onProgress in
+            try await Self.livePullContainer(ref, endpoint: endpoint, session: session, onProgress: onProgress)
+        }
+        client.pushContainer = { src, ref, isPriv, onProgress in
+            try await Self.livePushContainer(
+                source: src, ref: ref, isPrivate: isPriv, endpoint: endpoint, session: session, onProgress: onProgress
+            )
+        }
         return client
     }
 
@@ -133,6 +149,8 @@ public enum LibraryEffects {
                 return .run(id: "publish:\(req.repoId)") { send in await runPublish(req, environment, send) }
             case .cancelPublish(let repoId):
                 return .cancel(id: "publish:\(repoId)")
+            case .listContainers, .pullContainer, .pushContainer, .cancelContainerTransfer:
+                return containerEffect(effect, environment)
             case .list, .fit, .load, .delete: return .run(id: Self.id(effect)) { send in await call(effect, environment, send) }
             }
         }

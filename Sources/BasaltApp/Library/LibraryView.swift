@@ -4,6 +4,7 @@ import SwiftUI
 public struct LibraryView: View {
     let store: LibraryStore
     @State private var repo = ""
+    @State private var containerRef = ""
     @State private var deleting: String?
     @Environment(\.glassSurfacePolicy) private var policy
 
@@ -11,40 +12,15 @@ public struct LibraryView: View {
 
     public var body: some View {
         List {
-            if !store.state.publishes.isEmpty {
-                Section("Publishing") {
-                    ForEach(store.state.publishes.keys.sorted(), id: \.self) { id in
-                        if let job = store.state.publishes[id] {
-                            PublishRow(job: job, store: store)
-                        }
-                    }
-                }
-            }
-            if !store.state.conversions.isEmpty {
-                Section("Converting") {
-                    ForEach(store.state.conversions.keys.sorted(), id: \.self) { id in
-                        if let job = store.state.conversions[id] {
-                            ConversionRow(job: job, store: store)
-                        }
-                    }
-                }
-            }
-            if !store.state.downloads.isEmpty {
-                Section("Downloading") {
-                    ForEach(store.state.downloads.keys.sorted(), id: \.self) { id in
-                        DownloadRow(id: id, download: store.state.downloads[id] ?? Download(), store: store)
-                    }
-                }
-            }
-            Section("On this Mac") {
-                ForEach(store.state.models) { model in
-                    ModelRow(model: model, fit: store.state.fits[model.id], store: store) { deleting = model.id }
-                }
+            if store.state.containers.selectedTab == .containers {
+                ContainersSectionList(store: store)
+            } else {
+                modelSections
             }
         }
         .scrollEdgeEffectStyle(policy.usesLiquidGlass ? .automatic : .hard, for: .top)
         .safeAreaBar(edge: .top) {
-            downloadBar
+            topBar
         }
         .frame(minWidth: 560, minHeight: 360)
         .sheet(
@@ -70,6 +46,67 @@ public struct LibraryView: View {
             Text("Its files are removed from the Hugging Face cache. It can be downloaded again.")
         }
         .task { store.send(.appeared) }
+    }
+
+    @ViewBuilder
+    private var modelSections: some View {
+        if !store.state.publishes.isEmpty {
+            Section("Publishing") {
+                ForEach(store.state.publishes.keys.sorted(), id: \.self) { id in
+                    if let job = store.state.publishes[id] {
+                        PublishRow(job: job, store: store)
+                    }
+                }
+            }
+        }
+        if !store.state.conversions.isEmpty {
+            Section("Converting") {
+                ForEach(store.state.conversions.keys.sorted(), id: \.self) { id in
+                    if let job = store.state.conversions[id] {
+                        ConversionRow(job: job, store: store)
+                    }
+                }
+            }
+        }
+        if !store.state.downloads.isEmpty {
+            Section("Downloading") {
+                ForEach(store.state.downloads.keys.sorted(), id: \.self) { id in
+                    DownloadRow(id: id, download: store.state.downloads[id] ?? Download(), store: store)
+                }
+            }
+        }
+        Section("On this Mac") {
+            ForEach(store.state.models) { model in
+                ModelRow(model: model, fit: store.state.fits[model.id], store: store) { deleting = model.id }
+            }
+        }
+    }
+
+    private var topBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker(
+                "Library Mode",
+                selection: Binding(
+                    get: { store.state.containers.selectedTab },
+                    set: { store.send(.selectTab($0)) }
+                )
+            ) {
+                Text("Models").tag(ContainerLibraryState.Tab.models)
+                Text("Containers").tag(ContainerLibraryState.Tab.containers)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            if store.state.containers.selectedTab == .containers {
+                ContainerPullBar(store: store, refInput: $containerRef)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+            } else {
+                downloadBar
+            }
+        }
     }
 
     private var downloadBar: some View {

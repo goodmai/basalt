@@ -52,7 +52,7 @@ public struct PublishModelSheet: View {
                 Text("Target Repository ID")
                     .font(.subheadline.weight(.semibold))
                 TextField(
-                    "owner/model-name",
+                    "owner/model-name or cr.hf.co/org/repo:tag",
                     text: Binding(
                         get: { draft.repoId },
                         set: { val in

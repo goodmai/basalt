@@ -37,6 +37,7 @@ public enum ComposeSchema {
             Field("music", .section("music_v22"), since: 2),
             Field("video", .section("video_v22"), since: 2),
             Field("train", .section("train_v22"), since: 2), Field("cluster", .section("cluster_v22"), since: 2), Field("reasoning_monitor", .section("reasoning_monitor"), since: 2),
+            Field("containers", .sections("compose_container"), since: 2),
         ],
         "experimental": [
             Field("zero_copy_body", .boolean), Field("ple_on_disk", .boolean), Field("smallm_kernel", .boolean), Field("q3_kernel", .boolean), Field("learned_levels_kernel", .boolean), Field("kv_shared_row", .boolean), Field("kv_unrotated_key", .boolean), Field("speech_analyzer", .boolean),
@@ -191,6 +192,7 @@ public enum ComposeSchema {
             Field("peers", .names),
             Field("compression", .choice(ComposeClusterSpec.validCompressions.sorted())),
         ],
+        "compose_container": containerFields,
     ]
 
     public static func keys(_ section: String, version: Int = versions.upperBound) -> Set<String> {

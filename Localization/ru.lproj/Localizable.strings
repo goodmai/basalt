@@ -377,3 +377,21 @@
 "5+0 Blitz" = "5+0 Блиц";
 "Fast Eval" = "Быстрая оценка";
 "Flagged" = "Флаг упал";
+
+"Containers" = "Контейнеры";
+"Library Mode" = "Режим библиотеки";
+"Paste cr.hf.co/org/repo:tag" = "Вставьте cr.hf.co/org/repo:tag";
+"Pull" = "Скачать";
+"Container Transfers" = "Передачи контейнеров";
+"Local ModelPack Cache" = "Локальный кэш ModelPack";
+"Serve" = "Запустить";
+"Serving…" = "Запуск…";
+"Hugging Face Container Repos" = "Контейнерные репозитории Hugging Face";
+"ModelPack" = "ModelPack";
+"Private" = "Приватный";
+"Public" = "Публичный";
+"No container runtime detected" = "Среда контейнеров не обнаружена";
+"No cached container checkpoints yet." = "Пока нет кэшированных чекпоинтов контейнеров.";
+"No Hugging Face container repositories found." = "Контейнерные репозитории Hugging Face не найдены.";
+"Runtime: %@" = "Среда: %@";
+"owner/model-name or cr.hf.co/org/repo:tag" = "owner/model-name или cr.hf.co/org/repo:tag";
