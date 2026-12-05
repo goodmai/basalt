@@ -4,8 +4,6 @@ import BasaltCore
 import BasaltInference
 import Foundation
 
-extension GRPOLossType: ExpressibleByArgument {}
-
 struct TrainSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "train",
@@ -95,38 +93,15 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var preference: PreferenceTrainingOptions
 
-    @Flag(name: .customLong("grpo"), help: "Train a LoRA adapter with DeepSeekMath GRPO on verifiable tasks (#822)")
-    var grpo = false
+    @OptionGroup
+    var grpoOptions: GRPOTrainingOptions
 
-    @Option(name: .customLong("grpo-group-size"), help: "Rollouts per prompt for GRPO (2...64, default 4)")
-    var grpoGroupSize: Int = 4
-
-    @Option(name: .customLong("grpo-beta-kl"), help: "Schulman KL penalty weight for GRPO (>= 0, default 0.04)")
-    var grpoBetaKL: Float = 0.04
-
-    @Option(name: .customLong("grpo-rounds"), help: "Number of GRPO rollout/update rounds (1...10000, default 8)")
-    var grpoRounds: Int = 8
-
-    @Option(name: .customLong("grpo-tasks"), help: "Number of verifiable arithmetic tasks for GRPO (2...10000, default 8)")
-    var grpoTasks: Int = 8
-
-    @Flag(name: .customLong("dapo"), help: "Enable DAPO RLVR upgrades (Clip-Higher 0.28, dynamic sampling, token-level loss, beta-kl 0, overlong shaping) (#1075)")
-    var dapo = false
-
-    @Option(name: .customLong("grpo-loss-type"), help: "Policy loss formulation for GRPO: grpo or dapo")
-    var grpoLossType: GRPOLossType?
-
-    @Option(name: .customLong("grpo-clip-low"), help: "Lower PPO clip epsilon for GRPO/DAPO in (0, 1) (default 0.2)")
-    var grpoClipLow: Float = 0.2
-
-    @Option(name: .customLong("grpo-clip-high"), help: "Upper PPO clip epsilon for Clip-Higher in (0, 1) (defaults to 0.28 under DAPO)")
-    var grpoClipHigh: Float?
-
-    @Flag(name: .customLong("grpo-dynamic-sampling"), help: "Resample zero-variance reward groups during GRPO/DAPO")
-    var grpoDynamicSampling = false
-
-    @Option(name: .customLong("grpo-overlong-cache"), help: "Soft overlong reward shaping buffer tokens (0 disables)")
-    var grpoOverlongCache: Int?
+    var grpo: Bool { grpoOptions.grpo }
+    var dapo: Bool { grpoOptions.dapo }
+    var grpoGroupSize: Int { grpoOptions.grpoGroupSize }
+    var grpoBetaKL: Float { grpoOptions.grpoBetaKL }
+    var grpoRounds: Int { grpoOptions.grpoRounds }
+    var grpoTasks: Int { grpoOptions.grpoTasks }
 
     @Option(name: .customLong("quantized-base-bits"), help: "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy (#617)")
     var quantizedBaseBits: Int?
@@ -140,14 +115,14 @@ struct TrainSubcommand: AsyncParsableCommand {
     func validate() throws {
         try optimizerOptions.validate()
         try longLoRA.validate()
-        if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpo) {
+        if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpoOptions.isEnabled) {
             throw ValidationError("--longlora-group-size requires --dataset without --dpo-pairs or --grpo")
         }
         try validateModes()
         try validatePostTrainingOptions()
         try validateAdaLoRAOptions()
-        try validateDAPOOptions()
-        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpo || dapo)
+        try grpoOptions.validate()
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled)
     }
 
     private var preferencePath: String? { dpoPairs ?? preference.ktoData }
@@ -180,7 +155,7 @@ struct TrainSubcommand: AsyncParsableCommand {
 extension TrainSubcommand {
     private func validateModes() throws {
         let hasPreference = preferencePath != nil
-        let useGRPO = grpo || dapo
+        let useGRPO = grpoOptions.isEnabled
         if dataset == nil && !hasPreference && !useGRPO {
             throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, or --dapo")
         }
@@ -196,10 +171,6 @@ extension TrainSubcommand {
         try requireValid(dpoBeta.isFinite && dpoBeta > 0 && dpoBeta <= 100, "--dpo-beta must be finite and in (0, 100]")
         try requireValid(maxSharpeningTax.isFinite && maxSharpeningTax > 0 && maxSharpeningTax <= 1, "--max-sharpening-tax must be finite and in (0, 1]")
         try requireValid(minEntropy.isFinite && minEntropy >= 0, "--min-entropy must be finite and >= 0")
-        try requireValid((2 ... 64).contains(grpoGroupSize), "--grpo-group-size must be in 2...64")
-        try requireValid(grpoBetaKL.isFinite && grpoBetaKL >= 0 && grpoBetaKL <= 100, "--grpo-beta-kl must be finite and in [0, 100]")
-        try requireValid((1 ... 10_000).contains(grpoRounds), "--grpo-rounds must be in 1...10000")
-        try requireValid((2 ... 10_000).contains(grpoTasks), "--grpo-tasks must be in 2...10000")
         try requireValid(stabilityTelemetryEvery >= 0, "--stability-telemetry-every must be 0 or positive")
         try preference.validate(dpoPairs: dpoPairs)
     }
@@ -219,17 +190,6 @@ extension TrainSubcommand {
                 throw ValidationError("--adapter-method adalora requires --dataset")
             }
             _ = try adapter.resolveMethod(fallbackRank: rank)
-        }
-    }
-
-    private func validateDAPOOptions() throws {
-        try requireValid(grpoClipLow.isFinite && grpoClipLow > 0 && grpoClipLow < 1, "--grpo-clip-low must be in (0, 1)")
-        if let high = grpoClipHigh {
-            try requireValid(high.isFinite && high > 0 && high < 1, "--grpo-clip-high must be in (0, 1)")
-            try requireValid(high >= grpoClipLow, "--grpo-clip-high must be >= --grpo-clip-low")
-        }
-        if let cache = grpoOverlongCache {
-            try requireValid((0 ... 64).contains(cache), "--grpo-overlong-cache must be in 0...64")
         }
     }
 
@@ -294,24 +254,9 @@ extension TrainSubcommand {
     }
 
     func buildGRPOConfig(method: AdapterMethod?, effectiveLR: Float) -> GRPOConfig {
-        let resolvedLossType: GRPOLossType = grpoLossType ?? (dapo ? .dapo : .grpo)
-        let isDAPO = dapo || resolvedLossType == .dapo
-        let resolvedBetaKL = (dapo && grpoBetaKL == 0.04) ? Float(0.0) : grpoBetaKL
-        var config = GRPOConfig(
-            groupSize: grpoGroupSize,
-            betaKL: resolvedBetaKL,
-            clipEpsilon: grpoClipLow,
-            rounds: grpoRounds,
-            learningRate: effectiveLR,
-            seed: seed
-        )
-        config.lossType = resolvedLossType
-        config.clipEpsilonHigh = grpoClipHigh ?? (isDAPO ? max(grpoClipLow, 0.28) : nil)
-        config.dynamicSampling = grpoDynamicSampling || dapo
-        config.overlongCacheLength = grpoOverlongCache ?? (isDAPO ? 16 : 0)
+        var config = grpoOptions.makeConfig(seed: seed, effectiveLR: effectiveLR)
         config.optimizer = optimizer
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
-        config.tasks = .arithmetic(count: grpoTasks, seed: seed)
         config.rank = rank
         config.method = method
         config.output = output
@@ -378,14 +323,16 @@ extension TrainSubcommand {
     private func runGRPO(modelPath: String, method: AdapterMethod?) async throws {
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         let config = buildGRPOConfig(method: method, effectiveLR: effectiveLR)
-        let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config] in
+        let tasks = try RLVRTask.load(config.tasks)
+        let scorers = try grpoOptions.makeScorers(tasks: tasks)
+        let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config, tasks, scorers] in
             let engine = MLXInferenceEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
             defer { await orchestrator.shutdown() }
             try await orchestrator.loadModel(path: modelPath)
-            return try await engine.trainGRPO(config)
+            return try await engine.trainGRPO(config, tasks: tasks, scorer: scorers.sync, asyncScorer: scorers.async)
         }
-        print("grpo accuracy: \(String(format: "%.3f", report.accuracyBefore)) -> \(String(format: "%.3f", report.accuracyAfter)), updates: \(report.updatesApplied), skipped: \(report.skippedGroups), resamples: \(report.dynamicResamples), mean KL: \(String(format: "%.4f", report.meanKL)), gate: \(report.gatePassed ? "passed" : "failed")")
+        print("grpo accuracy: \(String(format: "%.3f", report.accuracyBefore)) -> \(String(format: "%.3f", report.accuracyAfter)), updates: \(report.updatesApplied), skipped: \(report.skippedGroups), resamples: \(report.dynamicResamples), prompts: \(report.uniquePromptsEvaluated), mean KL: \(String(format: "%.4f", report.meanKL)), gate: \(report.gatePassed ? "passed" : "failed")")
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")
     }

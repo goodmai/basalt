@@ -302,11 +302,13 @@ extension ADPOTrainer {
         let rLen = responseIds.count
         let full = promptIds + responseIds
         let inputs = MLXArray(full.dropLast().map(Int32.init)).reshaped([1, pLen + rLen - 1])
-        let logits = model(inputs, cache: nil).asType(.float32)
-        let responseLogits = logits[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...].reshaped([rLen, logits.dim(-1)])
-        let logProbs = responseLogits - logSumExp(responseLogits, axis: -1, keepDims: true)
+        let logits = model(inputs, cache: nil)
+        let responseLogits = logits[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...]
+            .reshaped([rLen, logits.dim(-1)])
+            .asType(.float32)
         let targets = MLXArray(responseIds.map(Int32.init)).reshaped([rLen, 1])
-        return takeAlong(logProbs, targets, axis: -1).reshaped([rLen])
+        let targetLogits = takeAlong(responseLogits, targets, axis: -1).reshaped([rLen])
+        return targetLogits - logSumExp(responseLogits, axis: -1)
     }
 
     public static func policyEntropy(

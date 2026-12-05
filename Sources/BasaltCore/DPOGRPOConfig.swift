@@ -275,7 +275,7 @@ public struct GRPOClipBounds: Sendable, Equatable, Codable {
     }
 }
 
-public struct GRPOConfig: Sendable, Equatable, Codable {
+public struct GRPOConfig: Sendable, Equatable {
     public var groupSize: Int = 4
     public var betaKL: Float = 0.04
     public var clipEpsilon: Float = 0.2
@@ -283,8 +283,14 @@ public struct GRPOConfig: Sendable, Equatable, Codable {
     public var lossType: GRPOLossType = .grpo
     public var dynamicSampling: Bool = false
     public var maxDynamicResampleAttempts: Int = 3
+    public var samePromptRetries: Int = 1
     public var overlongCacheLength: Int = 0
     public var overlongMaxLength: Int?
+    public var advantageEstimator: GRPOAdvantageEstimator = .grpo
+    public var verifier: RLVRVerifierKind = .arithmetic
+    public var formatRewardWeight: Float = 0.0
+    public var enableThinking: Bool = false
+    public var sandboxImage: String?
     public var rounds: Int = 8
     public var ppoEpochs: Int = 2
     public var maxTokens: Int = 64
@@ -384,10 +390,21 @@ public struct GRPOConfig: Sendable, Equatable, Codable {
             }
         }
         try ConfigBounds.requireInt(maxDynamicResampleAttempts, in: 0 ... 16, name: "maxDynamicResampleAttempts", prefix: prefix)
+        try ConfigBounds.requireInt(samePromptRetries, in: 0 ... 16, name: "samePromptRetries", prefix: prefix)
+        try ConfigBounds.requireNonNegative(formatRewardWeight, max: 100, name: "formatRewardWeight", prefix: prefix)
         try ConfigBounds.requireInt(overlongCacheLength, in: 0 ... maxTokens, name: "overlongCacheLength", prefix: prefix)
         if let maxLen = overlongMaxLength {
             let lower = max(1, overlongCacheLength)
             try ConfigBounds.requireInt(maxLen, in: lower ... maxTokens, name: "overlongMaxLength", prefix: prefix)
+        }
+        if let image = sandboxImage {
+            let trimmed = image.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pathHead = trimmed.split(separator: "@", maxSplits: 1)[0]
+            let normalized = pathHead.contains("/") ? trimmed : "docker.io/library/\(trimmed)"
+            guard let ref = try? ContainerImageRef.parse(normalized, defaultRegistry: "docker.io"),
+                  ref.isPinnedDigest, ref.digest?.hasPrefix("sha256:") == true else {
+                throw .invalidRequestStructure(details: "\(prefix): sandboxImage must use an @sha256: pinned digest")
+            }
         }
     }
 }
@@ -424,7 +441,7 @@ private enum ConfigBounds {
     }
 }
 
-public struct GRPOReport: Sendable, Equatable, Codable {
+public struct GRPOReport: Sendable, Equatable {
     public var losses: [Float] = []
     public var meanRewards: [Float] = []
     public var accuracyBefore: Float = 0
@@ -433,6 +450,7 @@ public struct GRPOReport: Sendable, Equatable, Codable {
     public var updatesApplied: Int = 0
     public var skippedGroups: Int = 0
     public var dynamicResamples: Int = 0
+    public var uniquePromptsEvaluated: Int = 0
     public var gatePassed: Bool = false
     public var outputPath: String = ""
     public var stabilitySummary: TrainingStabilitySummary?

@@ -23,6 +23,12 @@ struct PreparedGRPOGroup: Sendable {
     let rollouts: [PreparedGRPORollout]
 }
 
+struct GRPORolloutInput {
+    let promptIds: [Int]
+    let rollout: PreparedGRPORollout
+    let weight: Float
+}
+
 struct GRPOTaskSlot: Sendable {
     let task: TrainingTask
     let promptIds: [Int]
@@ -37,6 +43,7 @@ struct GRPORoundsOutcome: Sendable {
     let updatesApplied: Int
     let skippedGroups: Int
     let dynamicResamples: Int
+    let uniquePromptsEvaluated: Int
     let stabilitySummary: TrainingStabilitySummary?
 }
 
@@ -104,41 +111,18 @@ public enum GRPOTrainer {
         context: ModelContext,
         scorer: Scorer? = nil
     ) throws -> GRPOReport {
-        let score = scorer ?? Self.defaultScore
-        try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "grpo")
-        let usesQKClip = config.effectiveOptimizerOptions.kind == .muonclip
-        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "grpo") }
-        let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
-        let practice = Array(tasks.dropLast(heldOut.count))
-        let accuracyBefore = try evaluateHeldOut(heldOut, context: context, score: score)
-        let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
-        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
-        let configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
-            try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: config.layers, method: method, keys: keys)
+        let rlvrTasks = tasks.map { RLVRTask(prompt: $0.prompt, answer: $0.answer) }
+        let rlvrScorer: SyncScorer? = scorer.map { scoreFn in
+            { task, output in
+                let value = scoreFn(TrainingTask(prompt: task.prompt, answer: task.answer), output)
+                return RLVRScore(
+                    scalar: value,
+                    channels: [RLVRRewardChannel(name: "correctness", value: value, weight: 1.0)],
+                    passed: value > 0
+                )
+            }
         }
-        var qkRestore: QKClipTrainableRestore?
-        defer {
-            qkRestore?.restore()
-            _ = PHMAdapterApplicator.revert(in: context.model)
-        }
-        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "grpo") }
-        let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
-        let outcome = try runRounds(practice: practice, config: config, optimizer: optimizer, context: context, score: score)
-        let accuracyAfter = try evaluateHeldOut(heldOut, context: context, score: score)
-        let gateReport = try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family)
-        try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
-        var report = GRPOReport(outputPath: directory.path)
-        report.losses = outcome.losses
-        report.meanRewards = outcome.meanRewards
-        report.accuracyBefore = accuracyBefore
-        report.accuracyAfter = accuracyAfter
-        report.meanKL = outcome.meanKL
-        report.updatesApplied = outcome.updatesApplied
-        report.skippedGroups = outcome.skippedGroups
-        report.dynamicResamples = outcome.dynamicResamples
-        report.gatePassed = gateReport.passed
-        report.stabilitySummary = outcome.stabilitySummary
-        return report
+        return try trainRLVR(tasks: rlvrTasks, config: config, directory: directory, family: family, context: context, scorer: rlvrScorer)
     }
 }
 
@@ -150,20 +134,6 @@ extension GRPOTrainer {
             ^ (UInt64(bitPattern: Int64(slot)) &* 0x94D0_49BB_1331_11EB)
         var rng = SplitMix64(seed: mixed)
         return rng.next()
-    }
-
-    static func evaluateHeldOut(
-        _ tasks: [TrainingTask],
-        context: ModelContext,
-        score: Scorer
-    ) throws -> Float {
-        guard !tasks.isEmpty else { return 0 }
-        var hits: Float = 0
-        for task in tasks {
-            let answer = try MLXInferenceEngine.labAnswer(task.prompt, context)
-            if score(task, answer) > 0 { hits += 1 }
-        }
-        return hits / Float(tasks.count)
     }
 
     static func sampleGroup(
@@ -233,14 +203,18 @@ extension GRPOTrainer {
         let oldList: [[Float]] = active.map { rollout, _ in
             let lp = ADPOTrainer.tokenLogProbs(model: model, promptIds: promptIds, responseIds: rollout.responseIds)
             eval(lp)
-            return lp.asArray(Float.self)
+            let vals = lp.asArray(Float.self)
+            Memory.clearCache()
+            return vals
         }
         let refList: [[Float]] = computeRef
             ? ADPOTrainer.withReferencePolicy(in: model) {
                 active.map { rollout, _ in
                     let lp = ADPOTrainer.tokenLogProbs(model: model, promptIds: promptIds, responseIds: rollout.responseIds)
                     eval(lp)
-                    return lp.asArray(Float.self)
+                    let vals = lp.asArray(Float.self)
+                    Memory.clearCache()
+                    return vals
                 }
             }
             : active.map { rollout, _ in Array(repeating: Float(0), count: rollout.responseIds.count) }
@@ -259,65 +233,6 @@ extension GRPOTrainer {
 }
 
 extension GRPOTrainer {
-    static func runRounds(
-        practice: [TrainingTask],
-        config: GRPOConfig,
-        optimizer: any Optimizer,
-        context: ModelContext,
-        score: Scorer
-    ) throws -> GRPORoundsOutcome {
-        let stops = MLXInferenceEngine.stopTokenIds(context)
-        let vocab = MLXInferenceEngine.vocabularySize(context.model)
-        let promptCache = try practice.map { try MLXInferenceEngine.labPrompt($0.prompt, context) }
-        var (losses, meanRewards) = ([Float](), [Float]())
-        meanRewards.reserveCapacity(config.rounds)
-        let monitor = TrainingStabilityMonitor(sampleEvery: config.stabilityTelemetryEvery ?? 0)
-        var stability = TrainingStabilityAccumulator()
-        var allRewards: [Double] = []
-        var (klSum, klCount, updatesApplied, skippedGroups, dynamicResamples, clippedTokens, totalTokens) = (Float(0), 0, 0, 0, 0, 0, 0)
-        for round in 0 ..< config.rounds {
-            try Task.checkCancellation()
-            var (roundRewardSum, roundRewardCount) = (Float(0), 0)
-            for (taskIndex, task) in practice.enumerated() {
-                let promptIds = promptCache[taskIndex]
-                guard !promptIds.isEmpty, promptIds.allSatisfy({ $0 >= 0 && $0 < vocab }) else { skippedGroups += 1; continue }
-                let slot = GRPOTaskSlot(task: task, promptIds: promptIds, round: round, taskIndex: taskIndex)
-                let sampled = try resolveGroupRollouts(slot, config: config, stops: stops, context: context, score: score)
-                dynamicResamples += sampled.resamples
-                let rewards = sampled.rewards
-                if monitor.isEnabled { allRewards.append(contentsOf: rewards.map(Double.init)) }
-                roundRewardSum += rewards.reduce(Float(0), +)
-                roundRewardCount += rewards.count
-                let advantages = GRPOAdvantage.normalize(rewards: rewards)
-                guard advantages.contains(where: { $0 != 0 }) else { skippedGroups += 1; continue }
-                let group = prepareGroup(
-                    promptIds: promptIds,
-                    rollouts: sampled.rollouts,
-                    advantages: advantages,
-                    model: context.model,
-                    computeRef: config.betaKL > 0
-                )
-                guard !group.rollouts.isEmpty else { skippedGroups += 1; continue }
-                let step = try stepGroup(group, config: config, optimizer: optimizer, model: context.model, monitor: monitor, stepIndex: klCount)
-                if let stepTelemetry = step.telemetry { stability.record(stepTelemetry) }
-                clippedTokens += step.clippedTokens; totalTokens += step.totalTokens
-                losses.append(step.loss); klSum += max(0, step.kl); klCount += 1; updatesApplied += step.updates
-            }
-            meanRewards.append(roundRewardCount > 0 ? roundRewardSum / Float(roundRewardCount) : 0)
-        }
-        let meanKL = klCount > 0 ? klSum / Float(klCount) : 0
-        if monitor.isEnabled {
-            stability.setGRPO(TrainingStabilityMath.grpoMetrics(
-                updatesApplied: klCount, skippedGroups: skippedGroups, clippedTokenCount: clippedTokens,
-                totalTokenCount: totalTokens, meanKL: Double(meanKL), rewards: allRewards))
-        }
-        return GRPORoundsOutcome(
-            losses: losses, meanRewards: meanRewards, meanKL: meanKL,
-            updatesApplied: updatesApplied, skippedGroups: skippedGroups, dynamicResamples: dynamicResamples,
-            stabilitySummary: monitor.isEnabled ? stability.finalize() : nil
-        )
-    }
-
     static func stepGroup(
         _ group: PreparedGRPOGroup,
         config: GRPOConfig,
@@ -331,8 +246,8 @@ extension GRPOTrainer {
         }
         let epochs = max(1, config.ppoEpochs)
         let trackClip = monitor.isEnabled
-        let stepFn = valueAndGrad(model: model as Module) { _, activeGroup in
-            groupObjective(model: model, group: activeGroup, config: config, trackClip: trackClip)
+        let singleStepFn = valueAndGrad(model: model as Module) { _, item in
+            rolloutObjective(model: model, item: item, config: config, trackClip: trackClip)
         }
         var (lastLoss, lastKL, clippedTotal, tokenTotal) = (Float(0), Float(0), 0, 0)
         var stepTelemetry: TrainingStepTelemetry?
@@ -341,16 +256,19 @@ extension GRPOTrainer {
             try Task.checkCancellation()
             let sampleNow = epoch == 0 && monitor.shouldSample(step: stepIndex)
             let before = sampleNow ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
-            let (values, gradients) = stepFn(model as Module, group)
-            let (clipped, _) = clipGradNorm(gradients: gradients, maxNorm: config.maxGradNorm)
+            let accum = try accumulateEpochGradients(
+                model: model,
+                group: group,
+                config: config,
+                singleStepFn: singleStepFn,
+                trackClip: trackClip
+            )
+            let (clipped, _) = clipGradNorm(gradients: accum.gradients, maxNorm: config.maxGradNorm)
             optimizer.update(model: model as Module, gradients: clipped)
-            eval(model as Module, optimizer, values)
-            let (loss, kl) = (values[0].item(Float.self), values[1].item(Float.self))
-            guard loss.isFinite, kl.isFinite else {
-                throw BasaltError.inferenceError("grpo: policy gradient loss or KL became non-finite")
-            }
-            if trackClip && values.count > 2 {
-                clippedTotal += Int(values[2].item(Float.self).rounded())
+            eval(model as Module, optimizer)
+            Memory.clearCache()
+            if trackClip {
+                clippedTotal += accum.clipped
                 tokenTotal += groupTokens
             }
             if let trainingOpt = optimizer as? TrainingOptimizer, trainingOpt.usesQKClip {
@@ -362,46 +280,79 @@ extension GRPOTrainer {
             }
             if sampleNow {
                 stepTelemetry = TrainingStabilityMonitor.computeStepTelemetry(
-                    step: stepIndex, before: before, after: model.trainableParameters(), gradients: gradients, topK: monitor.topK)
+                    step: stepIndex, before: before, after: model.trainableParameters(), gradients: accum.gradients, topK: monitor.topK)
             }
-            (lastLoss, lastKL) = (loss, kl)
+            (lastLoss, lastKL) = (accum.loss, accum.kl)
         }
         return (lastLoss, lastKL, epochs, clippedTotal, tokenTotal, stepTelemetry)
     }
 
-    static func groupObjective(
+    private static func accumulateEpochGradients(
         model: any LanguageModel,
         group: PreparedGRPOGroup,
+        config: GRPOConfig,
+        singleStepFn: (Module, GRPORolloutInput) -> ([MLXArray], ModuleParameters),
+        trackClip: Bool
+    ) throws -> (gradients: ModuleParameters, loss: Float, kl: Float, clipped: Int) {
+        var accum: [String: MLXArray] = [:]
+        var (lossSum, klSum, clippedSum) = (Float(0), Float(0), 0)
+        let totalTokens = max(1, group.rollouts.reduce(0) { $0 + $1.responseIds.count })
+        let groupCount = max(1, group.rollouts.count)
+        for item in group.rollouts {
+            try Task.checkCancellation()
+            let weight: Float = config.lossType == .dapo
+                ? (1.0 / Float(totalTokens))
+                : (1.0 / Float(groupCount * max(1, item.responseIds.count)))
+            let input = GRPORolloutInput(promptIds: group.promptIds, rollout: item, weight: weight)
+            let (values, grads) = singleStepFn(model as Module, input)
+            for (key, grad) in grads.flattened() {
+                accum[key] = accum[key].map { $0 + grad } ?? grad
+            }
+            eval(Array(accum.values) + values)
+            let (loss, kl) = (values[0].item(Float.self), values[1].item(Float.self))
+            guard loss.isFinite, kl.isFinite else {
+                throw BasaltError.inferenceError("grpo: policy gradient loss or KL became non-finite")
+            }
+            lossSum += loss
+            klSum += kl
+            if trackClip && values.count > 2 {
+                clippedSum += Int(values[2].item(Float.self).rounded())
+            }
+            Memory.clearCache()
+        }
+        return (ModuleParameters.unflattened(accum.map { ($0.key, $0.value) }), lossSum, klSum, clippedSum)
+    }
+
+    static func rolloutObjective(
+        model: any LanguageModel,
+        item: GRPORolloutInput,
         config: GRPOConfig,
         trackClip: Bool = false
     ) -> [MLXArray] {
         let clipBounds = config.clipBounds
-        var terms: [(loss: MLXArray, kl: MLXArray, count: Int)] = []
-        var clippedCounts: [MLXArray] = []
-        terms.reserveCapacity(group.rollouts.count)
-        for item in group.rollouts {
-            let logPi = ADPOTrainer.tokenLogProbs(model: model, promptIds: group.promptIds, responseIds: item.responseIds)
-            let logOld = MLXArray(item.oldLogProbs)
-            let itemTerms = surrogateTerms(
+        let logPi = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.promptIds, responseIds: item.rollout.responseIds)
+        let logOld = MLXArray(item.rollout.oldLogProbs)
+        let itemTerms = surrogateTerms(
+            logPolicy: logPi,
+            logOld: logOld,
+            logReference: config.betaKL > 0 ? MLXArray(item.rollout.refLogProbs) : nil,
+            advantage: item.rollout.advantage,
+            clipBounds: clipBounds,
+            betaKL: config.betaKL
+        )
+        let loss = itemTerms.unreducedLoss.sum() * item.weight
+        let kl = stopGradient(itemTerms.klPerToken.sum()) * item.weight
+        if trackClip {
+            let clipped = TrainingStabilityMonitor.grpoClippedTokenCount(
                 logPolicy: logPi,
                 logOld: logOld,
-                logReference: config.betaKL > 0 ? MLXArray(item.refLogProbs) : nil,
-                advantage: item.advantage,
-                clipBounds: clipBounds,
-                betaKL: config.betaKL
-            )
-            terms.append((loss: itemTerms.unreducedLoss, kl: itemTerms.klPerToken, count: item.responseIds.count))
-            if trackClip {
-                clippedCounts.append(TrainingStabilityMonitor.grpoClippedTokenCount(
-                    logPolicy: logPi,
-                    logOld: logOld,
-                    advantage: item.advantage,
-                    clipEpsilon: clipBounds.low,
-                    clipEpsilonHigh: clipBounds.high
-                ).clipped)
-            }
+                advantage: item.rollout.advantage,
+                clipEpsilon: clipBounds.low,
+                clipEpsilonHigh: clipBounds.high
+            ).clipped
+            return [loss, kl, clipped]
         }
-        return aggregateGroupObjective(terms: terms, lossType: config.lossType, clipped: clippedCounts, trackClip: trackClip)
+        return [loss, kl]
     }
 }
 
