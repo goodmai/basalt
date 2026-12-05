@@ -129,7 +129,6 @@ public enum ChessMateSearchHarness {
     }
 
     private static func makeRootNode(position: Chess) -> PNNode {
-        let isWon = false
         let isLost = position.outcome == .sideToMoveLost || position.outcome == .draw
         return PNNode(
             position: position,
@@ -137,7 +136,7 @@ public enum ChessMateSearchHarness {
             parent: -1,
             depth: 0,
             zobristHash: position.zobristHash,
-            proof: isWon ? 0 : (isLost ? inf : 1),
+            proof: isLost ? inf : 1,
             disproof: isLost ? 0 : 1
         )
     }
