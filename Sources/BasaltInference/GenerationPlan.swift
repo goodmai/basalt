@@ -36,6 +36,11 @@ struct GenerationPlan: Equatable, Sendable {
         var speculativeLookup = false
         var capabilities = ModelCapabilities.unrestricted
         var adapter: String?
+        var sharedALoRAKV = false
+        var sharedALoRAApprox = false
+        var sharedAFingerprint: String?
+        var sharedANonKVMatchesBase = false
+        var patchKV: PatchKVConfig?
         var polarRotated: Int?
         var kEqVRow: KEqVRowLayout?
         var ringShards: Int?
@@ -54,6 +59,7 @@ struct GenerationPlan: Equatable, Sendable {
         var drafterKeepsState = false
         var penalized = false
         var blendAvailable = false
+        var sharedAKVAvailable = false
         var modelIsHybrid: Bool?
         var modelHasRecurrentState: Bool?
         var quantizedKVStart = 0
@@ -70,6 +76,8 @@ struct GenerationPlan: Equatable, Sendable {
     var drafts = false
     var findsAnchors = false
     var blends = false
+    var usesSharedAKV = false
+    var usesPatchKV = false
     var batchable = false
     var kEqVRow: KEqVRowLayout?
     var ringShards: Int?
@@ -99,19 +107,35 @@ struct GenerationPlan: Equatable, Sendable {
     ) -> String? {
         guard sameEpoch, cacheEnabled, !settings.ringDistributed, settings.capabilities.allows(.promptCacheReuse),
               (request.kvPrecision ?? settings.kvPrecision) == nil else { return nil }
+        return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: true)
+    }
+
+    static func baseCacheNamespace(
+        _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
+        reasoningPolicy: ReasoningPolicy? = nil
+    ) -> String? {
+        guard sameEpoch, cacheEnabled, !settings.ringDistributed, settings.capabilities.allows(.promptCacheReuse),
+              ((request.kvPrecision ?? settings.kvPrecision) == nil || settings.sharedALoRAKV) else { return nil }
+        return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: false)
+    }
+
+    private static func rawNamespace(
+        _ request: GenerationRequest, _ settings: Settings, media: PromptMedia,
+        reasoningPolicy: ReasoningPolicy?, includeAdapter: Bool
+    ) -> String? {
         let budget = request.imageTokenBudget.map { "@\($0)" } ?? ""
         let key: String? = switch media {
         case .text: request.cacheKey
         case .images(let digests, _): request.cacheKey.map { "\($0)#images:\(digests.joined(separator: ","))\(budget)" }
         case .uncacheable: nil
         }
-        return key.map { appendEffortDiscriminator(to: $0, request: request, settings: settings, policy: reasoningPolicy) }
+        return key.map { appendEffortDiscriminator(to: $0, request: request, settings: settings, policy: reasoningPolicy, includeAdapter: includeAdapter) }
     }
 
     private static func appendEffortDiscriminator(
-        to key: String, request: GenerationRequest, settings: Settings, policy: ReasoningPolicy?
+        to key: String, request: GenerationRequest, settings: Settings, policy: ReasoningPolicy?, includeAdapter: Bool = true
     ) -> String {
-        let adapted = settings.adapter.map { "\(key)|adapter:\($0)" } ?? key
+        let adapted = includeAdapter ? (settings.adapter.map { "\(key)|adapter:\($0)" } ?? key) : key
         guard let alpha = resolvedEffortAlpha(
             request, steering: settings.reasoningEffortSteering,
             defaultReasoningEffort: settings.defaultReasoningEffort, policy: policy)
@@ -135,8 +159,20 @@ struct GenerationPlan: Equatable, Sendable {
         plan.drafts = tokensOnly && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, facts)
         plan.findsAnchors = tokensOnly && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
         plan.blends = tokensOnly && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
+        applyCoDesign(to: &plan, tokensOnly: tokensOnly, precision: precision, settings: settings, facts: facts)
         plan.batchable = capabilities.allows(.batchedDecode) && batchable(plan, request, precision: precision, facts)
         return plan
+    }
+
+    private static func applyCoDesign(
+        to plan: inout GenerationPlan, tokensOnly: Bool, precision: KVPrecision?, settings: Settings, facts: Facts
+    ) {
+        let shared = tokensOnly && settings.sharedALoRAKV && facts.sharedAKVAvailable
+            && settings.sharedAFingerprint != nil
+            && (settings.sharedANonKVMatchesBase || settings.sharedALoRAApprox)
+        plan.usesSharedAKV = shared
+        let compressedKV = precision != nil || plan.kvZones != nil
+        plan.usesPatchKV = tokensOnly && settings.patchKV != nil && (compressedKV || (shared && !settings.sharedANonKVMatchesBase))
     }
 
     private static func drafts(_ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ facts: Facts) -> Bool {
@@ -148,7 +184,7 @@ struct GenerationPlan: Equatable, Sendable {
         let batchableKV = precision == nil
             || (plan.kvZones == nil && precision?.isUniformAffine == true && (facts.quantizedKVStart == 0 || facts.promptTokens > facts.quantizedKVStart))
         return request.seed == nil && !facts.jumpsForward && !plan.speculativeLookup && !plan.drafts
-            && !plan.blends && batchableKV && !facts.carriesMoreThanTokens
+            && !plan.blends && !plan.usesPatchKV && batchableKV && !facts.carriesMoreThanTokens
     }
 
     static func cache(precision: KVPrecision?, _ settings: Settings) -> GenerationPlan {

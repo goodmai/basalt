@@ -12,6 +12,12 @@ struct KVCoDesignServeOptions: ParsableArguments {
     var sharedALoRAKV = false
 
     @Flag(
+        name: .customLong("shared-a-kv-approx"),
+        help: "Allow Shared-A prefix KV reuse even when Q/O/MLP projections differ across adapters (approximate)"
+    )
+    var sharedALoRAApprox = false
+
+    @Flag(
         name: .customLong("patch-kv"),
         help: "Enable analytical PatchKV weight-space compensation on KV compression or adapter prefill deltas"
     )
@@ -39,14 +45,14 @@ struct KVCoDesignServeOptions: ParsableArguments {
 
     func resolveConfig() throws(BasaltError) -> PEFTKVCoDesignConfig {
         let patchConfig = patchKV ? PatchKVConfig(ridgeLambda: patchKVLambda, patchRank: patchKVRank) : nil
-        let config = PEFTKVCoDesignConfig(sharedALoRAKV: sharedALoRAKV, patchKV: patchConfig)
+        let config = PEFTKVCoDesignConfig(sharedALoRAKV: sharedALoRAKV, sharedALoRAApprox: sharedALoRAApprox, patchKV: patchConfig)
         try config.validate(prefix: "serve")
         return config
     }
 
     func configure(_ configuration: inout EngineConfiguration) {
         let patchConfig = patchKV ? PatchKVConfig(ridgeLambda: patchKVLambda, patchRank: patchKVRank) : nil
-        configuration.peftKVCoDesign = PEFTKVCoDesignConfig(sharedALoRAKV: sharedALoRAKV, patchKV: patchConfig)
+        configuration.peftKVCoDesign = PEFTKVCoDesignConfig(sharedALoRAKV: sharedALoRAKV, sharedALoRAApprox: sharedALoRAApprox, patchKV: patchConfig)
     }
 }
 
@@ -91,7 +97,14 @@ struct LongLoRACoDesignOptions: ParsableArguments {
 }
 
 extension TrainSubcommand {
-    func runLongLoRACorpus(modelPath: String, dataset: String, longLoRA: LongLoRAConfig) async throws {
+    func runLongLoRACorpus(modelPath: String, dataset: String, longLoRA: LongLoRAConfig, method: AdapterMethod?) async throws {
+        let useDoRA: Bool
+        switch method {
+        case nil, .lora: useDoRA = false
+        case .dora: useDoRA = true
+        case .adalora, .phm, .oft:
+            throw ValidationError("--longlora-group-size supports --adapter-method lora or dora")
+        }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         var corpus = CorpusSourceSpec(source: dataset, subset: subset, split: split, maxRows: maxRows, includeReasoning: includeReasoning)
         corpus.minPassRate = minPassRate
@@ -100,7 +113,12 @@ extension TrainSubcommand {
         request.rank = rank
         request.learningRate = effectiveLR
         request.iterations = iterations
+        request.batchSize = batchSize
         request.maxSeqLen = maxSeqLen
+        request.optimizerOptions = optimizerOptions.buildOptions()
+        request.useDoRA = useDoRA
+        request.checkpointEvery = checkpointEvery
+        request.resume = resume
         request.output = output
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, request] in
             let engine = MLXInferenceEngine()

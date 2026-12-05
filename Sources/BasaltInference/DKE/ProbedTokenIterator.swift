@@ -19,6 +19,8 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
     private let kvScheme: String?
     private let hasDecodeHook: Bool
     private let activeProbe: (any ForwardProbe)?
+    private let patchGraph: CoDesignModelGraph?
+    private let patchResiduals: [Int: PatchKVLowRankResidual]
 
     package init(
         input: LMInput,
@@ -58,6 +60,8 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         self.kvScheme = decoding.kvScheme
         self.hasDecodeHook = DecodeHookPipeline.hasHooks(decoding.processor)
         self.activeProbe = DecodeHookPipeline.makeProbe(base: decoding.forwardProbe, processor: decoding.processor)
+        self.patchGraph = decoding.patchKV?.graph
+        self.patchResiduals = decoding.patchKV?.residuals ?? [:]
         let started = ContinuousClock.now
         try prepare(input: input, prefill: decoding.prefill)
         self.promptPrefillTime = (ContinuousClock.now - started).inSeconds
@@ -67,6 +71,10 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         processor?.prompt(input.text.tokens)
         if hasDecodeHook {
             DecodeHookPipeline.prefetchPrompt(&processor, promptTokens: input.text.tokens)
+        }
+        if let patchGraph, !patchResiduals.isEmpty {
+            try preparePatched(tokens: input.text.tokens, patchGraph: patchGraph, prefill: prefill)
+            return
         }
         let prepared = try withBasaltForwardProbe(activeProbe) {
             try model.prepare(input, cache: cache, state: state, prefill: prefill)
@@ -108,8 +116,37 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         return convertToToken(logits: logits)
     }
 
+    private mutating func preparePatched(
+        tokens: MLXArray, patchGraph: CoDesignModelGraph, prefill: PrefillParameters
+    ) throws {
+        let flat = tokens.ndim > 1 ? tokens : tokens.reshaped(1, tokens.dim(0))
+        let total = flat.dim(1)
+        let step = Swift.max(1, prefill.stepSize ?? 512)
+        var start = 0
+        var lastLogits: MLXArray?
+        let activeCache = cache.isEmpty ? nil : cache
+        while start < total {
+            try Task.checkCancellation()
+            let stop = Swift.min(total, start + step)
+            let chunk = flat[0..., start ..< stop]
+            lastLogits = patchGraph.forward(tokens: chunk, cache: activeCache, patchResiduals: patchResiduals)
+            eval(activeCache?.flatMap { $0.state } ?? [])
+            quantizeCache()
+            prefill.progress?(stop, total)
+            start = stop
+        }
+        if let lastLogits {
+            y = .init(tokens: convertToToken(logits: lastLogits))
+            asyncEval(y.tokens)
+        }
+    }
+
     private mutating func forward(_ input: LMInput.Text) -> MLXArray {
         let activeCache = cache.isEmpty ? nil : cache
+        if let patchGraph, !patchResiduals.isEmpty {
+            let chunk = input[text: .newAxis].tokens
+            return patchGraph.forward(tokens: chunk, cache: activeCache, patchResiduals: patchResiduals)
+        }
         if let probe = activeProbe {
             if state == nil, let probable = model as? any BasaltProbableModel {
                 return probable.forwardWithProbe(input[text: .newAxis].tokens, cache: activeCache, probe: probe)

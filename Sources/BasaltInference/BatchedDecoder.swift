@@ -337,6 +337,11 @@ private final class BatchRow {
     }
 }
 
+package struct PatchKVRuntime {
+    package let graph: CoDesignModelGraph
+    package let residuals: [Int: PatchKVLowRankResidual]
+}
+
 package struct DecodingSettings {
     package var processor: (any LogitProcessor)?
     package let sampler: any LogitSampler
@@ -347,6 +352,7 @@ package struct DecodingSettings {
     package var quantizedKVStart: Int = 0
     package var kvScheme: String? = nil
     package var forwardProbe: (any ForwardProbe)? = nil
+    package var patchKV: PatchKVRuntime? = nil
 }
 
 extension DecodingSettings {

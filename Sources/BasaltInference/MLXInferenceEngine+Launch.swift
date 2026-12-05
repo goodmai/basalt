@@ -64,7 +64,9 @@ extension MLXInferenceEngine {
             .withServingTiming(prefillSeconds: finalResponse.prefillSeconds, itlSamplesSeconds: finalResponse.itlSamplesSeconds)
             .withReasoningTurn(finalResponse.reasoningTurn)
     }
+}
 
+extension MLXInferenceEngine {
     struct GenerationLaunch {
         let stream: AsyncStream<Generation>
         let task: Task<Void, Never>?
@@ -78,12 +80,14 @@ extension MLXInferenceEngine {
         var stateLayers: [any KVCache]?
         var reasoningConfig: ReasoningConfig?
         var ringFailure: RingFailureAlarm? = nil
+        var sharedAPrefill: SharedAPrefillPayload? = nil
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
         let start = GenerationLauncher(
             input: input, params: options.params.reportingPrefill.paced(by: options.pacer).capped(for: context.model, promptTokens: input.text.tokens.dim(-1), scratch: options.prefillScratch), components: options.components, tools: options.tools, context: context, started: .now, gaugeRoPECodecs: options.gaugeRoPECodecs,
-            effortSteering: options.reasoningPolicy ?? options.defaultReasoningEffort.flatMap(ReasoningPolicy.init(rawValue:)))
+            effortSteering: options.reasoningPolicy ?? options.defaultReasoningEffort.flatMap(ReasoningPolicy.init(rawValue:)),
+            patchResiduals: options.patchResiduals, coDesignHints: options.coDesignHints)
         if let diffusion = options.diffusion, let model = context.model as? any DiffusionLanguageModel {
             return start.uncached(try DiffusionTokenIterator(
                 model: model, input: input, maxTokens: options.params.maxTokens, config: diffusion,
@@ -96,7 +100,7 @@ extension MLXInferenceEngine {
         }
         if let shards = options.ringShards, !carriesMoreThanTokens(input) { return try start.sharded(prompt, shards: shards, keepsCache: options.keepsCache) }
         guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
-        return try start.cached(prompt, batch: options.batch, lookup: options.lookup, rows: options.kEqVRow)
+        return try start.cached(prompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
     }
 
     static func carriesMoreThanTokens(_ input: LMInput) -> Bool {

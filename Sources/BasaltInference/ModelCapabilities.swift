@@ -94,6 +94,31 @@ struct ModelCapabilities: Equatable, Sendable {
 
     func kvScheme(_ precision: KVPrecision?) -> String? { allows(.kvQuantization) ? precision?.scheme : nil }
 
+    static let peftKVCoDesignModelTypes: Set<String> = [
+        "llama", "qwen3", "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense",
+        "gemma3", "gemma3_text", "gemma4", "gemma4_text", "gemma4_unified", "gemma4_unified_text",
+    ]
+
+    static func supportsPEFTKVCoDesign(modelType: String?) -> Bool {
+        modelType.map { peftKVCoDesignModelTypes.contains($0.lowercased()) } ?? false
+    }
+
+    static func refuseUnsupportedPEFTKVCoDesign(
+        _ coDesign: PEFTKVCoDesignConfig, config: [String: Any]?, modelType: String?, path: String
+    ) throws(BasaltError) {
+        guard coDesign.sharedALoRAKV || coDesign.patchKV != nil else { return }
+        let resolvedType = modelType?.lowercased() ?? "none"
+        let textCfg = (config?["text_config"] as? [String: Any]) ?? config
+        let isMoE = (textCfg?["enable_moe_block"] as? Bool == true)
+            || ((textCfg?["num_experts"] as? Int ?? 0) > 0)
+            || ((textCfg?["n_routed_experts"] as? Int ?? 0) > 0)
+        guard supportsPEFTKVCoDesign(modelType: modelType), !isMoE else {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "PEFT+KV co-design (--shared-a-kv / --patch-kv) requires dense attention layers and is refused on hybrid/SSM/MoE model_type '\(resolvedType)'")
+        }
+    }
+
     static func of(modelType: String?) -> ModelCapabilities? {
         modelType.flatMap { families[$0.lowercased()] }
     }

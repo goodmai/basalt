@@ -131,15 +131,15 @@ struct TrainSubcommand: AsyncParsableCommand {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
         }
+        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank)
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
-            try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig)
+            try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig, method: resolvedMethod)
             return
         }
         if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank), let dataset {
             try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
             return
         }
-        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank)
         if grpo || dapo {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
         } else if let dataset, let pairsPath = preferencePath {

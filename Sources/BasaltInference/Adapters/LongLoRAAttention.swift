@@ -4,82 +4,286 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
-import MLXOptimizers
+
+package enum CoDesignArchitectureKind {
+    case standard
+    case gemma3
+    case gemma4
+}
+
+package enum CoDesignLayerKVState {
+    case regular(keys: MLXArray, values: MLXArray)
+    case quantized(keys: (MLXArray, MLXArray, MLXArray?), values: (MLXArray, MLXArray, MLXArray?), groupSize: Int, bits: Int, mode: QuantizationMode)
+}
+
+package struct CoDesignPLEContext {
+    package let embedPerLayer: Embedding
+    package let modelProjection: UnaryLayer
+    package let projectionNorm: UnaryLayer
+    package let hiddenDim: Int
+    package let layerCount: Int
+    package let perLayerDim: Int
+
+    package func project(_ tokens: MLXArray, hidden: MLXArray) -> MLXArray {
+        let valid = logicalAnd(tokens .>= 0, tokens .< embedPerLayer.weight.dim(0))
+        let safeTokens = MLX.where(valid, tokens, MLXArray.zeros(like: tokens))
+        let tokScale = Float(perLayerDim).squareRoot()
+        let tokPLE = (embedPerLayer(safeTokens) * MLXArray(tokScale, dtype: .float32)).asType(hidden.dtype)
+            .reshaped(Array(tokens.shape) + [layerCount, perLayerDim])
+        let projScale = pow(Float(hiddenDim), -0.5)
+        let modPLE = (modelProjection(hidden) * MLXArray(projScale, dtype: .float32)).asType(hidden.dtype)
+            .reshaped(Array(tokens.shape) + [layerCount, perLayerDim])
+        let normed = projectionNorm(modPLE)
+        let scale = pow(Float(2.0), -0.5)
+        return ((normed + tokPLE) * MLXArray(scale, dtype: .float32)).asType(hidden.dtype)
+    }
+}
+
+package struct CoDesignStepContext {
+    package var prefixKeys: MLXArray? = nil
+    package var prefixValues: MLXArray? = nil
+    package var offset: Int = 0
+    package var sparseGroupSize: Int? = nil
+    package var patchResidual: PatchKVLowRankResidual? = nil
+    package var cache: KVCache? = nil
+    package var cacheMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil
+    package var perLayerInput: MLXArray? = nil
+    package var sharedKV: CoDesignLayerKVState? = nil
+
+    package init() {}
+}
 
 package struct CoDesignAttentionLayer {
     package let index: Int
+    package let cacheIndex: Int?
+    package let kvSourceLayerIndex: Int?
     package let prefix: String
+    package let architecture: CoDesignArchitectureKind
     package let inputNorm: UnaryLayer
     package let postNorm: UnaryLayer
+    package let preFeedforwardNorm: UnaryLayer?
+    package let postFeedforwardNorm: UnaryLayer?
     package let q: UnaryLayer
-    package let k: UnaryLayer
-    package let v: UnaryLayer
+    package let k: UnaryLayer?
+    package let v: UnaryLayer?
     package let o: UnaryLayer
     package let qNorm: UnaryLayer?
     package let kNorm: UnaryLayer?
-    package let mlp: UnaryLayer
+    package let vNorm: UnaryLayer?
+    package let hasVNorm: Bool
+    package let rmsNormEps: Float
+    package let kEqV: Bool
+    package let mlp: UnaryLayer?
     package let mlpGate: UnaryLayer?
     package let mlpUp: UnaryLayer?
     package let mlpDown: UnaryLayer?
+    package let perLayerGate: UnaryLayer?
+    package let perLayerProj: UnaryLayer?
+    package let postPerLayerNorm: UnaryLayer?
+    package let layerScalar: MLXArray?
     package let rope: any RoPELayer
     package let attentionHeads: Int
     package let kvHeads: Int
     package let headDim: Int
+    package let attentionScale: Float
+    package let isSliding: Bool
+    package let slidingWindow: Int?
 
     package func causalLayerAttention(
         hidden: MLXArray,
-        prefixKeys: MLXArray?,
-        prefixValues: MLXArray?,
-        offset: Int,
-        sparseGroupSize: Int? = nil
-    ) -> (hiddenOut: MLXArray, layerKeys: MLXArray, layerValues: MLXArray) {
-        let batch = hidden.dim(0)
-        let seqLen = hidden.dim(1)
+        context: CoDesignStepContext = CoDesignStepContext()
+    ) -> (hiddenOut: MLXArray, layerKeys: MLXArray, layerValues: MLXArray, kvState: CoDesignLayerKVState) {
+        let (batch, seqLen) = (hidden.dim(0), hidden.dim(1))
         let xNorm = inputNorm(hidden)
         var queries = q(xNorm).reshaped(batch, seqLen, attentionHeads, headDim)
-        var keys = k(xNorm).reshaped(batch, seqLen, kvHeads, headDim)
-        var values = v(xNorm).reshaped(batch, seqLen, kvHeads, headDim)
         if let qNorm { queries = qNorm(queries) }
-        if let kNorm { keys = kNorm(keys) }
-        queries = rope(queries.transposed(0, 2, 1, 3), offset: offset)
-        keys = rope(keys.transposed(0, 2, 1, 3), offset: offset)
-        values = values.transposed(0, 2, 1, 3)
-        let allKeys = prefixKeys.map { concatenated([$0, keys], axis: 2) } ?? keys
-        let allValues = prefixValues.map { concatenated([$0, values], axis: 2) } ?? values
-        let scale = pow(Float(headDim), -0.5)
-        let attended: MLXArray
-        if let sparseGroupSize, prefixKeys == nil {
-            attended = ShiftedSparseAttention.attend(
-                queries: queries, keys: allKeys, values: allValues, scale: scale, groupSize: sparseGroupSize)
-        } else {
-            let mask: MLXFast.ScaledDotProductAttentionMaskMode = seqLen == 1 ? .none : .causal
-            attended = MLXFast.scaledDotProductAttention(
-                queries: queries, keys: allKeys, values: allValues, scale: scale, mask: mask)
+        let ropeOffset = context.cache?.offset ?? context.offset
+        let cacheMask = context.cacheMask ?? context.cache.map {
+            $0.makeMask(n: seqLen, windowSize: isSliding ? slidingWindow : nil, returnArray: false)
         }
-        let projected = o(attended.transposed(0, 2, 1, 3).reshaped(batch, seqLen, -1))
-        let mid = hidden + projected
-        let out = mid + mlp(postNorm(mid))
-        return (out, keys, values)
+        queries = rope(queries.transposed(0, 2, 1, 3), offset: ropeOffset)
+        let (stepKeys, stepValues, kvState) = resolveKV(
+            xNorm: xNorm, prefixKeys: context.prefixKeys, prefixValues: context.prefixValues,
+            ropeOffset: ropeOffset, cache: context.cache, sharedKV: context.sharedKV)
+        let attended = attend(
+            queries: queries, kvState: kvState, seqLen: seqLen, cacheMask: cacheMask,
+            sparseGroupSize: isSliding ? nil : context.sparseGroupSize)
+        let attnOut = o(attended.transposed(0, 2, 1, 3).reshaped(batch, seqLen, -1))
+        let out = finishLayer(
+            hidden: hidden, attnOut: attnOut, patchResidual: context.patchResidual, perLayerInput: context.perLayerInput)
+        return (out, stepKeys, stepValues, kvState)
     }
 
-    package func prefillSnapshot(hidden: MLXArray, seqLen: Int) -> CoDesignLayerPrefillStep {
+    private func resolveKV(
+        xNorm: MLXArray, prefixKeys: MLXArray?, prefixValues: MLXArray?,
+        ropeOffset: Int, cache: KVCache?, sharedKV: CoDesignLayerKVState?
+    ) -> (MLXArray, MLXArray, CoDesignLayerKVState) {
+        if let sharedKV {
+            let empty = MLXArray.zeros([1, kvHeads, 0, headDim], dtype: xNorm.dtype)
+            return (empty, empty, sharedKV)
+        }
+        let (batch, seqLen) = (xNorm.dim(0), xNorm.dim(1))
+        guard let kProj = k else {
+            let empty = MLXArray.zeros([1, kvHeads, 0, headDim], dtype: xNorm.dtype)
+            return (empty, empty, .regular(keys: prefixKeys ?? empty, values: prefixValues ?? empty))
+        }
+        let kRaw = kProj(xNorm).reshaped(batch, seqLen, kvHeads, headDim)
+        let kNormed = (kNorm?(kRaw) ?? kRaw).transposed(0, 2, 1, 3)
+        let rotK = rope(kNormed, offset: ropeOffset)
+        let rawV: MLXArray
+        if kEqV {
+            rawV = applyVNorm(kRaw).transposed(0, 2, 1, 3)
+        } else if let vProj = v {
+            let vProjected = vProj(xNorm).reshaped(batch, seqLen, kvHeads, headDim)
+            rawV = applyVNorm(vProjected).transposed(0, 2, 1, 3)
+        } else {
+            rawV = rotK
+        }
+        let stepState: CoDesignLayerKVState
+        if let qCache = cache as? QuantizedKVCacheProtocol {
+            let (qk, qv) = qCache.updateQuantized(keys: rotK, values: rawV)
+            stepState = .quantized(keys: qk, values: qv, groupSize: qCache.groupSize, bits: qCache.bits, mode: qCache.mode)
+        } else if let cache {
+            let (updatedK, updatedV) = cache.update(keys: rotK, values: rawV)
+            stepState = .regular(keys: updatedK, values: updatedV)
+        } else {
+            let allK = prefixKeys.map { concatenated([$0, rotK], axis: 2) } ?? rotK
+            let allV = prefixValues.map { concatenated([$0, rawV], axis: 2) } ?? rawV
+            stepState = .regular(keys: allK, values: allV)
+        }
+        return (rotK, rawV, stepState)
+    }
+
+    private func attend(
+        queries: MLXArray, kvState: CoDesignLayerKVState, seqLen: Int,
+        cacheMask: MLXFast.ScaledDotProductAttentionMaskMode?, sparseGroupSize: Int?
+    ) -> MLXArray {
+        switch kvState {
+        case .quantized(let qk, let qv, let groupSize, let bits, let mode):
+            let mask = clipMask(cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: qk.0.dim(-2), cache: nil), keyLen: qk.0.dim(-2))
+            return quantizedScaledDotProductAttention(
+                queries: queries, quantizedKeys: qk, quantizedValues: qv,
+                scale: attentionScale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
+        case .regular(let allKeys, let allValues):
+            if let sparseGroupSize, cacheMask == nil {
+                return ShiftedSparseAttention.attend(
+                    queries: queries, keys: allKeys, values: allValues, scale: attentionScale, groupSize: sparseGroupSize)
+            }
+            let mask = clipMask(cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: allKeys.dim(2), cache: nil), keyLen: allKeys.dim(2))
+            return MLXFast.scaledDotProductAttention(
+                queries: queries, keys: allKeys, values: allValues, scale: attentionScale, mask: mask)
+        }
+    }
+
+    private func clipMask(_ mask: MLXFast.ScaledDotProductAttentionMaskMode, keyLen: Int) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        guard case .array(let maskArray) = mask, maskArray.dim(-1) > keyLen else { return mask }
+        return .array(maskArray[.ellipsis, 0 ..< keyLen])
+    }
+
+    package func attentionMaskMode(
+        seqLen: Int, keyLen: Int, cache: KVCache? = nil
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        guard seqLen > 1 else { return .none }
+        let window = isSliding ? slidingWindow : nil
+        if let cache {
+            return cache.makeMask(n: seqLen, windowSize: window, returnArray: false)
+        }
+        if let window, keyLen > window {
+            let offset = max(0, keyLen - seqLen)
+            let mask = createCausalMask(n: seqLen, offset: offset, windowSize: window)
+            return mask.dim(-1) > keyLen ? .array(mask[.ellipsis, (mask.dim(-1) - keyLen)...]) : .array(mask)
+        }
+        return .causal
+    }
+
+    package func finishLayer(
+        hidden: MLXArray, attnOut: MLXArray, patchResidual: PatchKVLowRankResidual?, perLayerInput: MLXArray?
+    ) -> MLXArray {
+        var mid: MLXArray
+        if architecture == .standard {
+            mid = hidden + attnOut
+            let postNormH = postNorm(mid)
+            var out = mid + applyMLP(postNormH, patchResidual: patchResidual)
+            if let layerScalar { out = out * layerScalar.asType(out.dtype) }
+            return out
+        }
+        mid = hidden + postNorm(attnOut)
+        let mlpInput = (preFeedforwardNorm ?? postNorm)(mid)
+        let mlpOut = applyMLP(mlpInput, patchResidual: patchResidual)
+        var out = mid + (postFeedforwardNorm?(mlpOut) ?? mlpOut)
+        if let gate = perLayerGate, let proj = perLayerProj, let norm = postPerLayerNorm, let perLayerInput {
+            let gated = geluApproximate(gate(out)) * perLayerInput
+            out = out + norm(proj(gated))
+        }
+        if let layerScalar { out = out * layerScalar.asType(out.dtype) }
+        return out
+    }
+
+    package func applyVNorm(_ tensor: MLXArray) -> MLXArray {
+        if let vNorm { return vNorm(tensor) }
+        if hasVNorm { return MLXFast.rmsNorm(tensor, weight: MLXArray.mlxNone, eps: rmsNormEps) }
+        return tensor
+    }
+
+    package func applyMLP(_ normH: MLXArray, patchResidual: PatchKVLowRankResidual?) -> MLXArray {
+        if let patchResidual, let z = mlpActivationInput(normH), let mlpDown {
+            return mlpDown(z) + patchResidual.apply(to: z)
+        }
+        if let mlp { return mlp(normH) }
+        if let z = mlpActivationInput(normH), let mlpDown { return mlpDown(z) }
+        return normH
+    }
+
+    package func mlpActivationInput(_ normH: MLXArray) -> MLXArray? {
+        guard let mlpGate, let mlpUp else { return nil }
+        let gated = architecture == .standard ? silu(mlpGate(normH)) : geluApproximate(mlpGate(normH))
+        return gated * mlpUp(normH)
+    }
+}
+
+extension CoDesignAttentionLayer {
+    package func prefillSnapshot(
+        hidden: MLXArray, seqLen: Int, perLayerInput: MLXArray? = nil, sharedKV: (keys: MLXArray, values: MLXArray)? = nil
+    ) -> CoDesignLayerPrefillStep {
         let xNorm = inputNorm(hidden)
-        let preNormK = k(xNorm).reshaped(1, seqLen, kvHeads, headDim).transposed(0, 2, 1, 3)
-        var rotK = preNormK
-        if let kNorm { rotK = kNorm(rotK.transposed(0, 2, 1, 3)).transposed(0, 2, 1, 3) }
-        rotK = rope(rotK, offset: 0)
-        let values = v(xNorm).reshaped(1, seqLen, kvHeads, headDim).transposed(0, 2, 1, 3)
         var queries = q(xNorm).reshaped(1, seqLen, attentionHeads, headDim)
         if let qNorm { queries = qNorm(queries) }
         queries = rope(queries.transposed(0, 2, 1, 3), offset: 0)
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode = seqLen == 1 ? .none : .causal
+        let preNormK: MLXArray
+        let rotK: MLXArray
+        let rawValues: MLXArray
+        let normedValues: MLXArray
+        if let kProj = k {
+            let kHeads = kProj(xNorm).reshaped(1, seqLen, kvHeads, headDim)
+            preNormK = kHeads.transposed(0, 2, 1, 3)
+            let kNormed = (kNorm?(kHeads) ?? kHeads).transposed(0, 2, 1, 3)
+            rotK = rope(kNormed, offset: 0)
+            if kEqV {
+                rawValues = preNormK
+                normedValues = applyVNorm(kHeads).transposed(0, 2, 1, 3)
+            } else if let vProj = v {
+                let vHeads = vProj(xNorm).reshaped(1, seqLen, kvHeads, headDim)
+                rawValues = vHeads.transposed(0, 2, 1, 3)
+                normedValues = applyVNorm(vHeads).transposed(0, 2, 1, 3)
+            } else {
+                rawValues = rotK
+                normedValues = rotK
+            }
+        } else {
+            let reused = sharedKV ?? (
+                MLXArray.zeros([1, kvHeads, seqLen, headDim], dtype: xNorm.dtype),
+                MLXArray.zeros([1, kvHeads, seqLen, headDim], dtype: xNorm.dtype))
+            (preNormK, rotK, rawValues, normedValues) = (reused.keys, reused.keys, reused.values, reused.values)
+        }
+        let mask = attentionMaskMode(seqLen: seqLen, keyLen: rotK.dim(2))
         let attended = MLXFast.scaledDotProductAttention(
-            queries: queries, keys: rotK, values: values, scale: pow(Float(headDim), -0.5), mask: mask)
-        let mid = hidden + o(attended.transposed(0, 2, 1, 3).reshaped(1, seqLen, -1))
-        let postNormH = postNorm(mid)
-        let hiddenOut = mid + mlp(postNormH)
+            queries: queries, keys: rotK, values: normedValues, scale: attentionScale, mask: mask)
+        let attnOut = o(attended.transposed(0, 2, 1, 3).reshaped(1, seqLen, -1))
+        let mid = architecture == .standard ? (hidden + attnOut) : (hidden + postNorm(attnOut))
+        let postNormH = architecture == .standard ? postNorm(mid) : (preFeedforwardNorm ?? postNorm)(mid)
+        let hiddenOut = finishLayer(hidden: hidden, attnOut: attnOut, patchResidual: nil, perLayerInput: perLayerInput)
         return CoDesignLayerPrefillStep(
-            hiddenOut: hiddenOut, xNorm: xNorm, preNormK: preNormK, values: values, postNormH: postNormH)
+            hiddenOut: hiddenOut, xNorm: xNorm, preNormK: preNormK, rotatedK: rotK, values: rawValues, postNormH: postNormH)
     }
 }
 
@@ -87,6 +291,7 @@ package struct CoDesignLayerPrefillStep {
     package let hiddenOut: MLXArray
     package let xNorm: MLXArray
     package let preNormK: MLXArray
+    package let rotatedK: MLXArray
     package let values: MLXArray
     package let postNormH: MLXArray
 }
@@ -97,71 +302,71 @@ package struct CoDesignModelGraph {
     package let norm: UnaryLayer
     package let lmHead: UnaryLayer?
     package let hiddenDim: Int
+    package let architecture: CoDesignArchitectureKind
+    package let embedScale: Float
+    package let finalLogitSoftcap: Float?
+    package let ple: CoDesignPLEContext?
 
-    package init?(_ model: any LanguageModel) {
-        guard let heads = (model as? KVCacheDimensionProvider)?.kvHeads, !heads.isEmpty else { return nil }
-        let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-        guard let embed = modules["model.embed_tokens"] as? Embedding,
-              let norm = modules["model.norm"] as? UnaryLayer else {
-            return nil
+    package func embedInput(_ tokens: MLXArray) -> MLXArray {
+        let embedded = embed(tokens)
+        guard embedScale != 1.0 else { return embedded }
+        if architecture == .gemma3 {
+            let scaled = MLXArray(embedScale, dtype: .bfloat16)
+            return embedded * scaled.asType(embedded.dtype)
         }
-        let hiddenProbe = embed(MLXArray([Int32(0)], [1, 1]))
-        let hiddenDim = hiddenProbe.dim(2)
-        var extracted: [CoDesignAttentionLayer] = []
-        for idx in heads.indices {
-            guard let layer = Self.buildLayer(modules: modules, index: idx, kvHeads: heads[idx], hiddenProbe: hiddenProbe) else {
-                return nil
-            }
-            extracted.append(layer)
-        }
-        self.embed = embed
-        self.layers = extracted
-        self.norm = norm
-        self.lmHead = modules["lm_head"] as? UnaryLayer
-        self.hiddenDim = hiddenDim
+        return (embedded * MLXArray(embedScale, dtype: .float32)).asType(embedded.dtype)
     }
 
-    private static func buildLayer(
-        modules: [String: Module], index: Int, kvHeads: Int, hiddenProbe: MLXArray
-    ) -> CoDesignAttentionLayer? {
-        let prefix = "model.layers.\(index)"
-        func unary(_ suffix: String) -> UnaryLayer? { modules["\(prefix).\(suffix)"] as? UnaryLayer }
-        guard kvHeads > 0,
-              let inputNorm = unary("input_layernorm"), let postNorm = unary("post_attention_layernorm"),
-              let q = unary("self_attn.q_proj"), let k = unary("self_attn.k_proj"),
-              let v = unary("self_attn.v_proj"), let o = unary("self_attn.o_proj"),
-              let mlp = unary("mlp"), let rope = modules["\(prefix).self_attn.rope"] as? any RoPELayer else {
-            return nil
-        }
-        let kOutDim = k(hiddenProbe).dim(-1)
-        let qOutDim = q(hiddenProbe).dim(-1)
-        let headDim = kOutDim / kvHeads
-        guard headDim > 0, qOutDim % headDim == 0 else { return nil }
-        return CoDesignAttentionLayer(
-            index: index,
-            prefix: prefix,
-            inputNorm: inputNorm,
-            postNorm: postNorm,
-            q: q,
-            k: k,
-            v: v,
-            o: o,
-            qNorm: unary("self_attn.q_norm"),
-            kNorm: unary("self_attn.k_norm"),
-            mlp: mlp,
-            mlpGate: unary("mlp.gate_proj"),
-            mlpUp: unary("mlp.up_proj"),
-            mlpDown: unary("mlp.down_proj"),
-            rope: rope,
-            attentionHeads: qOutDim / headDim,
-            kvHeads: kvHeads,
-            headDim: headDim
-        )
+    package func projectPerLayerInputs(_ tokens: MLXArray, hidden: MLXArray) -> MLXArray? {
+        ple?.project(tokens, hidden: hidden)
     }
 
     package func projectLogits(_ hidden: MLXArray) -> MLXArray {
         let normalized = norm(hidden)
-        return lmHead?(normalized) ?? embed.asLinear(normalized)
+        var logits = lmHead?(normalized) ?? embed.asLinear(normalized)
+        if let cap = finalLogitSoftcap, cap > 0 {
+            logits = tanh(logits / cap) * cap
+        }
+        return logits
+    }
+
+    package func forward(
+        tokens: MLXArray,
+        cache: [any KVCache]? = nil,
+        sparseGroupSize: Int? = nil,
+        patchResiduals: [Int: PatchKVLowRankResidual] = [:]
+    ) -> MLXArray {
+        var hidden = embedInput(tokens)
+        let perLayer = projectPerLayerInputs(tokens, hidden: hidden)
+        var sharedKV: [Int: CoDesignLayerKVState] = [:]
+        var sharedOffsets: [Int: Int] = [:]
+        var sharedMasks: [Int: MLXFast.ScaledDotProductAttentionMaskMode] = [:]
+        let seqLen = tokens.dim(1)
+        for idx in layers.indices {
+            let layer = layers[idx]
+            var stepCtx = CoDesignStepContext()
+            stepCtx.sparseGroupSize = sparseGroupSize
+            stepCtx.patchResidual = patchResiduals[layer.index]
+            let layerCache = layer.cacheIndex.flatMap { cache != nil && $0 < cache!.count ? cache![$0] : nil }
+            stepCtx.cache = layerCache
+            stepCtx.perLayerInput = perLayer.map { $0[0..., 0..., idx, 0...] }
+            if let srcIdx = layer.kvSourceLayerIndex {
+                stepCtx.sharedKV = sharedKV[srcIdx]
+                stepCtx.offset = sharedOffsets[srcIdx] ?? 0
+                stepCtx.cacheMask = sharedMasks[srcIdx]
+            } else if let layerCache {
+                let preOffset = layerCache.offset
+                let preMask = layerCache.makeMask(
+                    n: seqLen, windowSize: layer.isSliding ? layer.slidingWindow : nil, returnArray: false)
+                sharedOffsets[idx] = preOffset
+                sharedMasks[idx] = preMask
+                stepCtx.cacheMask = preMask
+            }
+            let step = layer.causalLayerAttention(hidden: hidden, context: stepCtx)
+            sharedKV[idx] = step.kvState
+            hidden = step.hiddenOut
+        }
+        return projectLogits(hidden)
     }
 }
 
@@ -267,88 +472,5 @@ public enum ShiftedSparseAttention {
         guard batch > 1 else { return additive }
         return broadcast(additive.expandedDimensions(axis: 0), to: [batch, groups, 1, spec.groupSize, spec.groupSize])
             .reshaped(batch * groups, 1, spec.groupSize, spec.groupSize)
-    }
-}
-
-public struct LongLoRATrainingOutcome: Sendable, Equatable {
-    public let losses: [Float]
-    public let normParamsUnfrozen: Int
-    public let embeddingParamsUnfrozen: Int
-    public let loraParams: Int
-}
-
-public enum LongLoRATrainer {
-    public static func configureTrainableParameters(in model: Module, config: LongLoRAConfig) -> LongLoRAParameterBudget {
-        var totalParams = 0
-        for (_, array) in model.parameters().flattened() {
-            totalParams += array.size
-        }
-        var loraParams = 0
-        var normParams = 0
-        var embeddingParams = 0
-        for (_, module) in model.namedModules() {
-            if module is LoRALayer {
-                for (_, param) in module.trainableParameters().flattened() { loraParams += param.size }
-            }
-            if module is RMSNorm || module is LayerNorm {
-                for (_, param) in module.parameters().flattened() { normParams += param.size }
-                if config.unfreezeNorms { module.unfreeze(recursive: false) }
-            }
-            if module is Embedding {
-                for (_, param) in module.parameters().flattened() { embeddingParams += param.size }
-                if config.unfreezeEmbeddings { module.unfreeze(recursive: false) }
-            }
-        }
-        model.invalidateCompiledTraces()
-        return config.parameterBudget(
-            totalParams: totalParams, loraParams: loraParams, normParams: normParams, embeddingParams: embeddingParams)
-    }
-
-    public static func forward(model: any LanguageModel, tokens: MLXArray, groupSize: Int?) -> MLXArray {
-        guard let graph = CoDesignModelGraph(model) else { return model(tokens, cache: nil) }
-        var hidden = graph.embed(tokens)
-        for layer in graph.layers {
-            hidden = layer.causalLayerAttention(
-                hidden: hidden, prefixKeys: nil, prefixValues: nil, offset: 0, sparseGroupSize: groupSize).hiddenOut
-        }
-        return graph.projectLogits(hidden)
-    }
-
-    public static func train(
-        model: any LanguageModel,
-        sequences: [MLXArray],
-        config: LongLoRAConfig,
-        learningRate: Float = 1e-3,
-        steps: Int = 6
-    ) throws(BasaltError) -> LongLoRATrainingOutcome {
-        try config.validate(prefix: "longlora")
-        let module: Module = model
-        guard !sequences.isEmpty, steps > 0 else {
-            throw .invalidRequestStructure(details: "longlora: sequences and steps must be non-empty")
-        }
-        let budget = configureTrainableParameters(in: module, config: config)
-        let optimizer = AdamW(learningRate: learningRate)
-        let lossAndGrad = valueAndGrad(model: module) { _, arrays -> [MLXArray] in
-            let input = arrays[0]
-            let logits = forward(model: model, tokens: input[0..., ..<(input.dim(1) - 1)], groupSize: config.groupSize).asType(.float32)
-            let targets = input[0..., 1...]
-            return [crossEntropy(logits: logits, targets: targets).mean()]
-        }
-        var losses: [Float] = []
-        for step in 0 ..< steps {
-            let seq = sequences[step % sequences.count]
-            guard seq.dim(1) >= 2 else { continue }
-            let (values, grads) = lossAndGrad(module, [seq])
-            optimizer.update(model: module, gradients: grads)
-            let loss = values[0]
-            eval(module, optimizer, loss)
-            losses.append(loss.item(Float.self))
-        }
-        return LongLoRATrainingOutcome(
-            losses: losses,
-            normParamsUnfrozen: budget.trainableNormParams,
-            embeddingParamsUnfrozen: budget.trainableEmbeddingParams,
-            loraParams: budget.trainableLoRAParams
-        )
     }
 }

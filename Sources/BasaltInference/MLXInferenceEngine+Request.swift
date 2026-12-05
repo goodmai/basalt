@@ -44,6 +44,8 @@ struct CacheClaim {
     var reuse: (cache: PromptCache, reusedTokens: Int)?
     var mtpPrefix: MTPPrefix?
     var fork: Int?
+    var sharedAHit: SharedAPrefillHit? = nil
+    var sharedACapture: SharedAPrefillCapture? = nil
 }
 
 extension MLXInferenceEngine {
@@ -167,34 +169,83 @@ extension MLXInferenceEngine {
         }
         return constraint
     }
+}
 
-    func claimCache(_ namespace: String?, drafts: Bool, tokens: [Int], mediaEnd: Int) throws -> CacheClaim {
-        var lease: PromptCacheLease? = if let namespace { promptCaches.lease(namespace, for: tokens, pagedBlockTokens: drafts ? nil : pagedKVBlockTokens) } else { nil }
-        let leased = switch lease {
-        case let held?: held.reusedTokens
-        case nil: 0
-        }
-        if leased < mediaEnd, lease != nil {
-            lease = nil
-            promptCaches.revokeHit()
-        }
-        var storedPrefix: MTPPrefix?
-        if drafts, modelFacts.mtpDrafterKeepsState, let namespace {
-            let prefix = Array(tokens.prefix(leased))
-            storedPrefix = mtpPrefixes.last { $0.namespace == namespace && $0.tokens == prefix }?.prefix
-            if leased > 0, storedPrefix == nil, lease != nil {
-                lease = nil
-                promptCaches.revokeHit()
-            }
-        }
-        let fork = mediaEnd > 0 ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
-        if Self.clearsBeforePrefill(newTokens: tokens.count - (lease?.reusedTokens ?? 0)) { clearForLongPrefill(tokens.count) }
+extension MLXInferenceEngine {
+    func claimCache(
+        _ namespace: String?, baseNamespace: String? = nil, plan: GenerationPlan, tokens: [Int], mediaEnd: Int
+    ) throws -> CacheClaim {
+        var lease = leaseIfValid(namespace: namespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd)
+        let (sharedHit, sharedCapture, effectiveLeased) = resolveSharedAClaim(
+            baseNamespace: baseNamespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd, exactLease: &lease)
+        let storedPrefix = resolveMTPPrefix(namespace: namespace, plan: plan, tokens: tokens, leasedCount: effectiveLeased, exactLease: &lease)
+        let fork = (mediaEnd > 0 || sharedHit != nil) ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
+        if Self.clearsBeforePrefill(newTokens: tokens.count - effectiveLeased) { clearForLongPrefill(tokens.count) }
+        try faults.check(.anchorOffsets)
         let reuse: (cache: PromptCache, reusedTokens: Int)? = switch lease {
         case let held?: (held.cache, held.reusedTokens)
         case nil: nil
         }
-        try faults.check(.anchorOffsets)
-        return CacheClaim(leaseID: hold(lease), reuse: reuse, mtpPrefix: storedPrefix, fork: fork)
+        return CacheClaim(
+            leaseID: hold(lease), reuse: reuse, mtpPrefix: storedPrefix, fork: fork,
+            sharedAHit: sharedHit, sharedACapture: sharedCapture)
+    }
+
+    private func leaseIfValid(namespace: String?, plan: GenerationPlan, tokens: [Int], mediaEnd: Int) -> PromptCacheLease? {
+        guard let namespace,
+              let held = promptCaches.lease(namespace, for: tokens, pagedBlockTokens: plan.drafts ? nil : pagedKVBlockTokens)
+        else { return nil }
+        guard held.reusedTokens >= mediaEnd else {
+            promptCaches.revokeHit()
+            return nil
+        }
+        return held
+    }
+
+    private func resolveMTPPrefix(
+        namespace: String?, plan: GenerationPlan, tokens: [Int], leasedCount: Int, exactLease: inout PromptCacheLease?
+    ) -> MTPPrefix? {
+        guard plan.drafts, modelFacts.mtpDrafterKeepsState, let namespace else { return nil }
+        let prefix = Array(tokens.prefix(leasedCount))
+        let stored = mtpPrefixes.last { $0.namespace == namespace && $0.tokens == prefix }?.prefix
+        if leasedCount > 0, stored == nil, exactLease != nil {
+            exactLease = nil
+            promptCaches.revokeHit()
+        }
+        return stored
+    }
+
+    private func resolveSharedAClaim(
+        baseNamespace: String?, plan: GenerationPlan, tokens: [Int], mediaEnd: Int, exactLease: inout PromptCacheLease?
+    ) -> (SharedAPrefillHit?, SharedAPrefillCapture?, Int) {
+        let exactReused = exactLease?.reusedTokens ?? 0
+        if configuration.peftKVCoDesign.sharedALoRAKV,
+           let served = activeServedAdapter,
+           case .exactSharedA(_, let nonKVMatches) = served.sharedALoRA?.compatibility,
+           !nonKVMatches && !configuration.peftKVCoDesign.sharedALoRAApprox {
+            promptCaches.recordSharedAMismatch()
+        }
+        guard plan.usesSharedAKV, let baseNamespace, let bundle = activeServedAdapter?.sharedALoRA, mediaEnd == 0 else {
+            return (nil, nil, exactReused)
+        }
+        if let hit = promptCaches.leaseSharedAPrefix(
+            baseNamespace: baseNamespace, fingerprint: bundle.basis.sharedAFingerprint,
+            tenantID: modelFacts.adapter ?? "", for: tokens),
+           hit.reusedTokens > exactReused {
+            if exactLease != nil {
+                exactLease = nil
+                promptCaches.revokeHit()
+            }
+            let payload = SharedAPrefillHit(
+                reusedTokens: hit.reusedTokens, layers: hit.layers, tenant: bundle.tenant, hints: modelFacts.coDesignHints)
+            return (payload, nil, hit.reusedTokens)
+        }
+        let capture = exactReused < max(0, tokens.count - 1)
+            ? SharedAPrefillCapture(
+                baseNamespace: baseNamespace, tenantID: modelFacts.adapter ?? "__base__",
+                basis: bundle.basis, hints: modelFacts.coDesignHints)
+            : nil
+        return (nil, capture, exactReused)
     }
 }
 
@@ -242,7 +293,7 @@ extension MLXInferenceEngine {
 
     func route(
         _ options: inout LaunchOptions, _ plan: GenerationPlan, jumpForward: Bool, mtpPrefix: MTPPrefix?, container: ModelContainer, epoch: ModelEpoch
-    ) async {
+    ) async throws {
         let expertRouting = (plan.speculativeLookup || jumpForward) ? await routesExperts(container, epoch: epoch) : true
         options.batch = plan.batchable ? await batchedDecoder(container, epoch: epoch) : nil
         options.lookup = LookupOptions(
@@ -254,6 +305,28 @@ extension MLXInferenceEngine {
         (options.pacer, options.prefillScratch) = (prefillPacer, modelFacts.prefillScratch)
         options.diffusion = configuration.dllm ? BlockDiffusionConfig.live() : nil
         options.ringShards = plan.ringShards
+        options.coDesignHints = modelFacts.coDesignHints
+        if plan.usesPatchKV {
+            options.patchResiduals = try await calibratedPatchResiduals(plan: plan, tokens: options.promptTokens, container: container, epoch: epoch)
+        }
+    }
+
+    private func calibratedPatchResiduals(
+        plan: GenerationPlan, tokens: [Int], container: ModelContainer, epoch: ModelEpoch
+    ) async throws -> [Int: PatchKVLowRankResidual] {
+        guard let patchConfig = configuration.peftKVCoDesign.patchKV, tokens.count >= 2 else { return [:] }
+        let cacheKey = "kv:\(plan.kvPrecision?.description ?? "dense")|z:\(plan.kvZones != nil)|a:\(modelFacts.adapter ?? "")"
+        if let existing = modelFacts.patchKVResiduals[cacheKey] { return existing }
+        let hints = modelFacts.coDesignHints
+        let bits = modelFacts.capabilities.kvBits(plan.kvPrecision) ?? 4
+        let computed = try await container.performEvaluating(nonSendable: ()) { context, _ in
+            try PatchKVEngine.calibrateCompressedKVPatch(
+                model: context.model, hints: hints, tokens: tokens, kvBits: bits, config: patchConfig)
+        }
+        if !computed.isEmpty {
+            record(.learned(epoch) { $0.patchKVResiduals[cacheKey] = computed })
+        }
+        return computed
     }
 
     func launching(_ input: LMInput, _ prompt: CachedPrompt, options: LaunchOptions, container: ModelContainer) async throws -> GenerationLaunch {
@@ -273,13 +346,20 @@ extension MLXInferenceEngine {
 
     var planSettings: GenerationPlan.Settings {
         let kvPrec = (effectiveKVPrecision?.isKVarN == true && !questApplies) ? nil : effectiveKVPrecision
+        let bundle = activeServedAdapter?.sharedALoRA
         return GenerationPlan.Settings(
             kvPrecision: kvPrec, kvZones: configuration.kvZones, attendsThroughZones: modelAttendsThroughZones, prefillsInChunks: modelPrefillsInChunks,
             evictsThroughUpdate: modelFacts.evictsThroughUpdate, kvHeadMask: kvHeadMask, questTopK: questApplies ? configuration.questTopK : nil,
             attentionBackend: questApplies ? configuration.attentionBackend : .standard, mobaTopK: configuration.mobaTopK,
             nsaWindow: configuration.nsaWindow,
             speculativeLookup: configuration.speculativeLookup,
-            capabilities: modelFacts.capabilities, adapter: adapterNamespace, polarRotated: modelFacts.polarRotated,
+            capabilities: modelFacts.capabilities, adapter: adapterNamespace,
+            sharedALoRAKV: configuration.peftKVCoDesign.sharedALoRAKV,
+            sharedALoRAApprox: configuration.peftKVCoDesign.sharedALoRAApprox,
+            sharedAFingerprint: bundle?.compatibility.fingerprint,
+            sharedANonKVMatchesBase: bundle?.compatibility.isCompatibleWithExactMode ?? false,
+            patchKV: configuration.peftKVCoDesign.patchKV,
+            polarRotated: modelFacts.polarRotated,
             kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed,
             reasoningEffortSteering: modelFacts.reasoningEffortSteering,
             defaultReasoningEffort: configuration.reasoningEffort)

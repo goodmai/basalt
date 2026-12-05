@@ -6,12 +6,14 @@ import BasaltCore
 struct ServedAdapter: Sendable {
     let weights: any ModelAdapter
     let namespace: String
+    let sharedALoRA: SharedALoRABundle?
 }
 
 extension MLXInferenceEngine {
     public var adapterNames: [String] { modelFacts.adapters.keys.sorted() }
     public var activeAdapter: String? { modelFacts.adapter }
     var adapterNamespace: String? { modelFacts.adapter.flatMap { modelFacts.adapters[$0]?.namespace } }
+    var activeServedAdapter: ServedAdapter? { modelFacts.adapter.flatMap { modelFacts.adapters[$0] } }
 
     public func loadAdapters(_ directories: [String: URL]) async throws(BasaltError) {
         guard let container else { throw .modelNotLoaded }
@@ -24,10 +26,17 @@ extension MLXInferenceEngine {
             let weights = try await Self.labRun(container, "checking adapter \(name)") { context in
                 try Self.loadServedAdapter(at: directory, into: context.model, refused: Self.adapterRefusal(name))
             }
-            served[name] = ServedAdapter(weights: weights, namespace: "\(name)@\(PromptCacheDiskStore.fingerprint(modelDirectory: directory))")
+            let bundle = SharedALoRAExtractor.extract(from: weights, name: name)
+            served[name] = ServedAdapter(
+                weights: weights,
+                namespace: "\(name)@\(PromptCacheDiskStore.fingerprint(modelDirectory: directory))",
+                sharedALoRA: bundle)
         }
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while the adapters were checked; none is registered") }
-        record(.learned(epoch) { [served] in $0.adapters = served })
+        record(.learned(epoch) { [served] in
+            $0.adapters = served
+            $0.patchKVResiduals.removeAll()
+        })
     }
 
     public func useAdapter(_ name: String?) async throws(BasaltError) {

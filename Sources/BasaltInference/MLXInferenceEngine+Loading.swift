@@ -171,6 +171,8 @@ extension MLXInferenceEngine {
         try ModelCapabilities.refuseUnverifiedKVBits(configuration.kvPrecision, modelType: modelType, path: modelPath)
         try ModelCapabilities.refuseDiffusionWithoutFlag(dllm: configuration.dllm, modelType: modelType, path: modelPath)
         try ModelCapabilities.refuseIncompleteCheckpoint(at: directory, modelType: modelType, path: modelPath)
+        try ModelCapabilities.refuseUnsupportedPEFTKVCoDesign(
+            configuration.peftKVCoDesign, config: ModelCache.config(at: directory), modelType: modelType, path: modelPath)
     }
 
     private func gaugeRoPEPlan(_ directory: URL, modelPath: String) throws(BasaltError) -> (layout: GaugeRoPELayout?, codecs: [Int: GaugeRoPECodec]) {
@@ -221,6 +223,7 @@ extension MLXInferenceEngine {
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
+                coDesignHints: CoDesignModelHints(configJSON: modelConfig),
                 reasoningEffortSteering: steering)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
             recurrentBaselineNorms.removeAll()
