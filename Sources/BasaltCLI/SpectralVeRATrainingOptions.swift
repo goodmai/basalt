@@ -48,6 +48,9 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
         if isPreferenceOrRL {
             throw ValidationError("--adapter-method vera is supported for SFT (--dataset) training only")
         }
+        if adapter.hasImpliedLoRA {
+            throw ValidationError("--lora-alpha and --rslora cannot be combined with --adapter-method vera")
+        }
         let config = resolvedVeRAConfig(fallbackRank: fallbackRank)
         do {
             try config.validate(prefix: "vera")
@@ -98,7 +101,8 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
             return .vera(config)
         }
         if adapterInit != .standard {
-            return .spectral(rank: fallbackRank, scale: 10.0, initMethod: adapterInit, layers: nil)
+            let scale = try adapter.resolvedLoRAScale(rank: fallbackRank)
+            return .spectral(rank: fallbackRank, scale: scale, initMethod: adapterInit, layers: nil)
         }
         return nil
     }

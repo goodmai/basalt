@@ -33,22 +33,32 @@ extension TrainingOptimizerOptions {
         to options: inout TrainingOptimizerOptions
     ) throws(MCPFailure) -> Bool {
         var qkSet = false
-        var soapSet = false
+        var loraPlusSet = false
         if let v = try MCPArguments.number("qkClipTau", in: args) { options.qkClipTau = v; qkSet = true }
         if let v = try MCPArguments.number("qkClipAlpha", in: args) { options.qkClipAlpha = v; qkSet = true }
+        if qkSet && options.kind != .muonclip {
+            throw .invalidParams("qkClipTau and qkClipAlpha require optimizer 'muonclip'")
+        }
+        let soapSet = try applySOAPOverrides(from: args, to: &options)
+        if let v = try MCPArguments.number("loraPlusRatio", in: args) { options.loraPlusRatio = v; loraPlusSet = true }
+        return qkSet || soapSet || loraPlusSet
+    }
+
+    private static func applySOAPOverrides(
+        from args: [String: Any]?,
+        to options: inout TrainingOptimizerOptions
+    ) throws(MCPFailure) -> Bool {
+        var soapSet = false
         if let v = try MCPArguments.integer("soapPrecondFreq", in: args, Self.precondFreqRange) { options.soapPrecondFreq = v; soapSet = true }
         if let v = try MCPArguments.integer("soapMaxPrecondDim", in: args, Self.maxPrecondDimRange) { options.soapMaxPrecondDim = v; soapSet = true }
         if let v = try MCPArguments.number("soapShampooBeta", in: args) { options.soapShampooBeta = v; soapSet = true }
         if let v = try MCPArguments.number("soapBeta1", in: args) { options.soapBeta1 = v; soapSet = true }
         if let v = try MCPArguments.number("soapBeta2", in: args) { options.soapBeta2 = v; soapSet = true }
         if let v = try MCPArguments.number("soapEps", in: args) { options.soapEps = v; soapSet = true }
-        if qkSet && options.kind != .muonclip {
-            throw .invalidParams("qkClipTau and qkClipAlpha require optimizer 'muonclip'")
-        }
         if soapSet && options.kind != .soap {
             throw .invalidParams("soap* parameters require optimizer 'soap'")
         }
-        return qkSet || soapSet
+        return soapSet
     }
 }
 
@@ -95,6 +105,10 @@ extension ResearchTool {
             "soapEps": [
                 "type": "number",
                 "description": "soap: numerical stability epsilon (> 0, default 1e-8)",
+            ],
+            "loraPlusRatio": [
+                "type": "number",
+                "description": "LoRA+ asymmetric LR multiplier lambda for B/output vectors (eta_B = lambda * eta_A, in (0, 256], default 1.0)",
             ],
         ]
     }

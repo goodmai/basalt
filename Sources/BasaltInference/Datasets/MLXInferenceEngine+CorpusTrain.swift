@@ -137,6 +137,12 @@ enum CorpusAdapterRunner {
     ) async throws(BasaltError) -> (DistillRun, String, [String: Int]?) {
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
         let (rows, layerCount) = try await steps.read { context in
+            TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+                model: context.model,
+                learningRate: request.learningRate,
+                loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+                explicitWeightBits: request.quantizedBaseBits
+            )
             let prepared = try prepareRows(split: split, markers: markers, request: request, context: context)
             return (prepared, MLXInferenceEngine.loraBlocks(of: context.model).count)
         }

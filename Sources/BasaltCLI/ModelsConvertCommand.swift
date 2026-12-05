@@ -11,7 +11,7 @@ extension PVTunePreset: ExpressibleByArgument {}
 struct ConvertSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "convert",
-        abstract: "Write a converted copy of an MLX model: requantize, dequantize, merge a LoRA adapter or export HF safetensors",
+        abstract: "Write a converted copy of an MLX model: requantize, dequantize, merge a LoRA/DoRA/AdaLoRA adapter or export HF safetensors",
         discussion: """
             Reads the source shard by shard and writes a new directory; the source is never written. \
             Tokenizer files and the chat template are copied, config.json gets the new quantization block \
@@ -60,7 +60,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Dequantize to dense weights: bf16 or f16")
     var dequantize: String?
 
-    @Option(name: .long, help: "Merge a PEFT or mlx-lm LoRA adapter directory or HF repo id (org/repo or hf:org/repo)")
+    @Option(name: .long, help: "Merge a PEFT or mlx-lm adapter directory (LoRA / DoRA / AdaLoRA) or HF repo id (org/repo or hf:org/repo)")
     var adapter: String?
 
     @Option(name: .long, help: "mlx (default) or hf: dense tensors, no .scales/.biases, config.json without quantization")

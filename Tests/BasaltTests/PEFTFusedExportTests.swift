@@ -380,3 +380,80 @@ extension PEFTFusedExportTests {
         }
     }
 }
+
+extension PEFTFusedExportTests {
+    static func doraPairs(_ model: any LanguageModel) -> [PEFTAdapterTests.Pair] {
+        let linears = model.namedModules().compactMap { path, module -> (String, Linear)? in
+            guard let linear = module as? Linear, !path.contains("lm_head"), !path.contains("embed"), !path.contains("gate") else {
+                return nil
+            }
+            let (outputs, inputs) = linear.shape
+            guard inputs % 64 == 0, outputs % 16 == 0 else { return nil }
+            return (path, linear)
+        }.prefix(4)
+        return withRandomState(MLXRandom.RandomState(seed: 1132)) {
+            linears.map { path, linear in
+                let (outputs, inputs) = linear.shape
+                return PEFTAdapterTests.Pair(
+                    path: path,
+                    a: MLXRandom.normal([PEFTAdapterTests.rank, inputs]) * 0.05,
+                    b: MLXRandom.normal([outputs, PEFTAdapterTests.rank]) * 0.05
+                )
+            }
+        }
+    }
+
+    @Test("DoRA merge parity holds across .qwen35, .gemma4, .lfm2Moe, and .raon1Mini into macaq:affine:4:64, mxfp4, and nvfp4 (#1132, #546, #228)",
+          arguments: [TinyModel.Family.qwen35, .gemma4, .lfm2Moe, .raon1Mini])
+    func doraMultiFamilyQuantizedMergeParity(family: TinyModel.Family) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "peft-dora-merge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let srcDir = root.appending(component: "base")
+        let model = try Self.writeTinyCheckpoint(family, to: srcDir)
+        try Data(#"{"tokenizer_class": "LlamaTokenizerFast", "legacy": false}"#.utf8)
+            .write(to: srcDir.appending(component: "tokenizer_config.json"))
+        try Data(#"{"model": {"type": "BPE", "vocab": {"<unk>": 0, "a": 1, "b": 2, "ab": 3, " ": 4}, "merges": ["a b"], "unk_token": "<unk>"}, "added_tokens": []}"#.utf8)
+            .write(to: srcDir.appending(component: "tokenizer.json"))
+        let pairs = Self.doraPairs(model)
+        #expect(!pairs.isEmpty)
+        let magnitudes = PEFTAdapterTests.doraMagnitudes(model, pairs: pairs)
+        let peftCfg = PEFTAdapterTests.config().replacingOccurrences(of: #""use_dora": false"#, with: #""use_dora": true"#)
+        let peftDir = try PEFTAdapterTests.doraDirectory(pairs, magnitudes: magnitudes, config: peftCfg)
+        defer { try? FileManager.default.removeItem(at: peftDir) }
+
+        let cacheRoot = root.appending(component: "hf-cache")
+        let snapDir = cacheRoot.appending(path: "models--harness-hub--tiny-dora-\(family.rawValue)/snapshots/main")
+        try FileManager.default.createDirectory(at: snapDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: peftDir, to: snapDir)
+
+        let denseDir = root.appending(component: "dense-ref")
+        var denseReq = ModelConversionRequest(source: srcDir.path, outputId: "local/dense-dora", target: .denseBF16, stream: false)
+        denseReq.adapter = "hf:harness-hub/tiny-dora-\(family.rawValue)"
+        _ = try await UniversalModelConverter.convertToDirectory(request: denseReq, sourceURL: srcDir, outputURL: denseDir, cacheRoot: cacheRoot) { _ in }
+        let denseWeights = try WeightConverterTests.weights(denseDir)
+
+        let targets: [(String, QuantizationTarget)] = [
+            ("macaq", .macaqAffine(bits: 4, groupSize: 64)),
+            ("mxfp4", .mxfp4),
+            ("nvfp4", .nvfp4),
+        ]
+        for (name, target) in targets {
+            let outDir = root.appending(component: "out-\(name)")
+            var req = ModelConversionRequest(source: srcDir.path, outputId: "local/dora-\(name)", target: target, stream: false)
+            req.adapter = "hf:harness-hub/tiny-dora-\(family.rawValue)"
+            _ = try await UniversalModelConverter.convertToDirectory(request: req, sourceURL: srcDir, outputURL: outDir, cacheRoot: cacheRoot) { _ in }
+            let outWeights = try WeightConverterTests.weights(outDir)
+            #expect(outWeights.keys.contains { $0.hasSuffix(".scales") })
+            if target == .nvfp4 { #expect(outWeights.keys.contains { $0.hasSuffix(".global_scale") }) }
+            let deqDir = root.appending(component: "deq-\(name)")
+            let deqReq = ModelConversionRequest(source: outDir.path, outputId: "local/deq-\(name)", target: .denseBF16, stream: false)
+            _ = try await UniversalModelConverter.convertToDirectory(request: deqReq, sourceURL: outDir, outputURL: deqDir, cacheRoot: cacheRoot) { _ in }
+            let deqWeights = try WeightConverterTests.weights(deqDir)
+            for pair in pairs {
+                let qW = try #require(deqWeights["\(pair.path).weight"]).asType(.float32)
+                let refW = try #require(denseWeights["\(pair.path).weight"]).asType(.float32)
+                #expect(abs(qW - refW).mean().item(Float.self) < 0.08)
+            }
+        }
+    }
+}

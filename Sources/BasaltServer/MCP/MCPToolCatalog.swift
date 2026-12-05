@@ -436,6 +436,7 @@ extension ResearchTool {
             "iterations": ["type": "integer", "minimum": 1, "maximum": 10_000, "description": "Training iterations (default 200)"],
             "batchSize": ["type": "integer", "minimum": 1, "maximum": 64, "description": "Examples per step (default 2)"],
             "learningRate": ["type": "number", "description": "Optimizer learning rate (default 1e-4)"],
+            "quantizedBaseBits": ["type": "integer", "minimum": 2, "maximum": 16, "description": "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy"],
             "maxSeqLen": ["type": "integer", "minimum": 16, "maximum": 32_768, "description": "Longer examples are dropped and counted (default 2048)"],
             "output": ["type": "string", "description": "Adapter directory (default ~/.basalt/adapters/<fingerprint>/<timestamp>); never inside the model directory"],
             "onPolicy": ["type": "boolean", "description": "On-policy distillation: the student samples, a basalt teacher (provider openai) scores its tokens on /v1/score, reverse KL over the teacher's top 20; no cache, budget or filter (default false)"],

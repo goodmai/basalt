@@ -80,7 +80,7 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     }
 
     private func optimizerSummary(_ options: TrainingOptimizerOptions) -> String {
-        switch options.kind {
+        let base = switch options.kind {
         case .adamw, .muon:
             options.kind.rawValue
         case .muonclip:
@@ -88,6 +88,9 @@ struct AdapterProgress: Sendable, Codable, Equatable {
         case .soap:
             "soap(freq=\(options.soapPrecondFreq), maxDim=\(options.soapMaxPrecondDim), shampooBeta=\(options.soapShampooBeta))"
         }
+        return options.loraPlusRatio == LoRAPlusMath.defaultRatio
+            ? base
+            : "\(base)[loraPlusRatio=\(options.loraPlusRatio)]"
     }
 }
 
@@ -157,7 +160,8 @@ enum AdapterCheckpoint {
             optimizer: optimizer.mapValues(\.shape),
             trainable: trainable,
             kind: state.optimizer.kind,
-            soapMaxPrecondDim: state.optimizer.options.soapMaxPrecondDim
+            soapMaxPrecondDim: state.optimizer.options.soapMaxPrecondDim,
+            loraPlusRatio: state.optimizer.options.loraPlusRatio
         ) {
             throw BasaltError.invalidRequestStructure(details: "distill: the checkpoint in \(directory.path) does not fit this adapter: \(problem)")
         }
@@ -168,105 +172,6 @@ enum AdapterCheckpoint {
         }
         if !optimizer.isEmpty { state.optimizer.update(parameters: .unflattened(optimizer)) }
         eval(state.weights.map(\.1), state.optimizer)
-    }
-
-    static func mismatch(
-        weights: [String: [Int]],
-        optimizer: [String: [Int]],
-        trainable: [String: [Int]],
-        kind: TrainingOptimizerKind = .adamw,
-        soapMaxPrecondDim: Int = TrainingOptimizerOptions.defaultSOAPMaxPrecondDim
-    ) -> String? {
-        guard weights == trainable else {
-            let foreign = Set(weights.keys).subtracting(trainable.keys).sorted().prefix(3)
-            return foreign.isEmpty ? "its LoRA weights miss keys or have other shapes" : "it holds keys that are not LoRA weights of this adapter: \(foreign.joined(separator: ", "))"
-        }
-        guard !optimizer.isEmpty else { return nil }
-        return switch kind {
-        case .adamw:
-            adamMismatch(optimizer: optimizer, trainable: trainable, prefix: "")
-        case .muon, .muonclip:
-            muonMismatch(optimizer: optimizer, trainable: trainable)
-        case .soap:
-            soapMismatch(optimizer: optimizer, trainable: trainable, maxPrecondDim: soapMaxPrecondDim)
-        }
-    }
-
-    private static func adamMismatch(
-        optimizer: [String: [Int]],
-        trainable: [String: [Int]],
-        prefix: String
-    ) -> String? {
-        let moments = Dictionary(uniqueKeysWithValues: trainable.flatMap { key, shape in [("\(prefix)\(key).m", shape), ("\(prefix)\(key).v", shape)] })
-        let steps = optimizer.filter { $0.key.hasSuffix(".step") }
-        let expectedSteps = Set(trainable.keys.map { "\(prefix)\($0).step" })
-        guard optimizer.filter({ !$0.key.hasSuffix(".step") }) == moments, Set(steps.keys) == expectedSteps,
-              steps.values.allSatisfy({ $0.reduce(1, *) == 1 }) else {
-            return "its optimizer state is not Adam's m, v and step for each LoRA weight"
-        }
-        return nil
-    }
-
-    private static func muonMismatch(optimizer: [String: [Int]], trainable: [String: [Int]]) -> String? {
-        var expectedMatrix: [String: [Int]] = [:]
-        var fallbackTrainable: [String: [Int]] = [:]
-        for (key, shape) in trainable {
-            if TrainingOptimizerFactory.isMatrixShape(shape) {
-                expectedMatrix["states.0.\(key)"] = shape
-            } else {
-                fallbackTrainable[key] = shape
-            }
-        }
-        let matrixState = optimizer.filter { $0.key.hasPrefix("states.0.") }
-        let fallbackState = optimizer.filter { $0.key.hasPrefix("states.1.") }
-        let message = "its optimizer state does not match Muon/AdamW buffers for each LoRA weight"
-        guard matrixState.count + fallbackState.count == optimizer.count, matrixState == expectedMatrix else {
-            return message
-        }
-        if fallbackTrainable.isEmpty {
-            return fallbackState.isEmpty ? nil : message
-        }
-        return adamMismatch(optimizer: fallbackState, trainable: fallbackTrainable, prefix: "states.1.") == nil ? nil : message
-    }
-
-    private static func soapMismatch(
-        optimizer: [String: [Int]],
-        trainable: [String: [Int]],
-        maxPrecondDim: Int
-    ) -> String? {
-        var expectedSOAP: [String: [Int]] = [:]
-        var expectedSteps: Set<String> = []
-        var fallbackTrainable: [String: [Int]] = [:]
-        for (key, shape) in trainable {
-            if MatrixOptimizerMath.isSOAPEligible(shape: shape, maxPrecondDim: maxPrecondDim) {
-                let plan = MatrixOptimizerMath.soapAxisPlan(rows: shape[0], cols: shape[1], maxPrecondDim: maxPrecondDim)
-                expectedSOAP["states.0.\(key).m"] = shape
-                expectedSOAP["states.0.\(key).v"] = shape
-                expectedSteps.insert("states.0.\(key).step")
-                if plan.useLeft {
-                    expectedSOAP["states.0.\(key).l"] = [shape[0], shape[0]]
-                    expectedSOAP["states.0.\(key).qL"] = [shape[0], shape[0]]
-                }
-                if plan.useRight {
-                    expectedSOAP["states.0.\(key).r"] = [shape[1], shape[1]]
-                    expectedSOAP["states.0.\(key).qR"] = [shape[1], shape[1]]
-                }
-            } else {
-                fallbackTrainable[key] = shape
-            }
-        }
-        let soapState = optimizer.filter { $0.key.hasPrefix("states.0.") }
-        let fallbackState = optimizer.filter { $0.key.hasPrefix("states.1.") }
-        let message = "its optimizer state does not match SOAP/AdamW buffers for each LoRA weight"
-        guard soapState.count + fallbackState.count == optimizer.count else { return message }
-        let soapSteps = soapState.filter { $0.key.hasSuffix(".step") }
-        guard soapState.filter({ !$0.key.hasSuffix(".step") }) == expectedSOAP,
-              Set(soapSteps.keys) == expectedSteps,
-              soapSteps.values.allSatisfy({ $0.reduce(1, *) == 1 }) else { return message }
-        if fallbackTrainable.isEmpty {
-            return fallbackState.isEmpty ? nil : message
-        }
-        return adamMismatch(optimizer: fallbackState, trainable: fallbackTrainable, prefix: "states.1.") == nil ? nil : message
     }
 
     static func withResumeHint(_ error: BasaltError, in adapter: URL) -> BasaltError {

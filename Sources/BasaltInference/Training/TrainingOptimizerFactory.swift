@@ -202,3 +202,33 @@ public enum TrainingOptimizerFactory {
         }
     }
 }
+
+extension TrainingOptimizerFactory {
+    static func detectedQuantizedBits(in model: Module) -> Int? {
+        var minBits: Int?
+        for (_, module) in model.namedModules() {
+            guard let quantized = module as? any Quantized else { continue }
+            minBits = minBits.map { min($0, quantized.bits) } ?? quantized.bits
+        }
+        return minBits
+    }
+
+    static func warnIfUnscaledQuantizedLoRAPlus(
+        model: Module,
+        learningRate: Float,
+        loraPlusRatio: Float,
+        explicitWeightBits: Int?
+    ) {
+        let detected = detectedQuantizedBits(in: model)
+        guard let warning = QuantizedLRPolicy.unscaledQuantizedLoRAPlusWarning(
+            learningRate: learningRate,
+            loraPlusRatio: loraPlusRatio,
+            explicitWeightBits: explicitWeightBits,
+            detectedWeightBits: detected
+        ) else {
+            return
+        }
+        BasaltLogger(module: "QuantizedLRPolicy").warn(warning)
+        fputs("warning: \(warning)\n", stderr)
+    }
+}

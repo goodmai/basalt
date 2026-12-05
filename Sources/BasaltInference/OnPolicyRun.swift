@@ -11,6 +11,14 @@ struct OnPolicyRun: Sendable {
     let steps: AdapterSteps
 
     func train(saving directory: URL) async throws(BasaltError) -> OnPolicyOutcome {
+        try await steps.read { context in
+            TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+                model: context.model,
+                learningRate: request.learningRate,
+                loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+                explicitWeightBits: request.quantizedBaseBits
+            )
+        }
         var state = AdapterState(optimizer: TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate))
         let heldOutRows = try await sampled(plan.heldOut, round: 0, &state)
         let heldOut = try await scored(plan.heldOut, heldOutRows)

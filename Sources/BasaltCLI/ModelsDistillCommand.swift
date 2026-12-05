@@ -50,6 +50,12 @@ struct DistillSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "LoRA rank")
     var rank: Int = 16
 
+    @Option(name: .long, help: "Optimizer learning rate")
+    var learningRate: Float = 1e-4
+
+    @Option(name: .customLong("quantized-base-bits"), help: "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy (#617)")
+    var quantizedBaseBits: Int?
+
     @OptionGroup
     var optimizerOptions: OptimizerTrainingOptions
 
@@ -70,6 +76,16 @@ struct DistillSubcommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Continue the interrupted run in --output from its checkpoint")
     var resume = false
 
+    func validate() throws {
+        try optimizerOptions.validate()
+        try adapter.validate()
+        do {
+            _ = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
+    }
+
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
@@ -81,6 +97,8 @@ struct DistillSubcommand: AsyncParsableCommand {
         (teacher.provider, teacher.inputPricePerMillion, teacher.outputPricePerMillion, teacher.reasoningEffort) = (provider, inputPrice, outputPrice, reasoningEffort)
         var request = DistillRequest(prompts: prompts, teacher: teacher, gate: GateRequest(heldOut: Self.generalPrompts))
         (request.filter, request.budgetUSD, request.iterations, request.rank, request.output, request.includeReasoning) = (filter, budgetUsd, iterations, rank, output, includeReasoning)
+        request.learningRate = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
+        request.quantizedBaseBits = quantizedBaseBits
         request.method = try adapter.resolveMethod(fallbackRank: rank)
         request.optimizer = optimizer
         request.optimizerOptions = try optimizerOptions.resolve()

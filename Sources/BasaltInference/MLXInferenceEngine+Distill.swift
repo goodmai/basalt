@@ -98,7 +98,15 @@ extension MLXInferenceEngine {
         guard trainingIterations.contains(request.iterations) else { throw refused("iterations must be in \(trainingIterations)") }
         guard (1 ... 64).contains(request.batchSize) else { throw refused("batchSize must be in 1...64") }
         guard (16 ... 32_768).contains(request.maxSeqLen) else { throw refused("maxSeqLen must be in 16...32768") }
+        try validateOptimization(request)
+    }
+
+    private static func validateOptimization(_ request: DistillRequest) throws(BasaltError) {
+        func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "distill: \(reason)") }
         guard request.learningRate.isFinite, request.learningRate > 0, request.learningRate <= 1 else { throw refused("learningRate must be in (0, 1]") }
+        if let bits = request.quantizedBaseBits {
+            _ = try QuantizedLRPolicy.effectiveLearningRate(baseLR: request.learningRate, weightBits: bits)
+        }
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "distill")
         guard request.checkpointEvery >= 0 else { throw refused("checkpointEvery must be 0 (off) or a positive number of steps") }
         guard !(request.onPolicy && request.resume) else { throw refused("resume continues offline distillation; an on-policy run starts over") }

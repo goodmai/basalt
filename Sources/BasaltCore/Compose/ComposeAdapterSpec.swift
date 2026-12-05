@@ -26,6 +26,9 @@ public struct ComposeAdapterSpec: Sendable, Codable, Equatable {
     public var iterations: Int = 200
     public var batchSize: Int = 2
     public var learningRate: Float = 1e-4
+    public var optimizer: TrainingOptimizerKind = .adamw
+    public var loraPlusRatio: Float = LoRAPlusMath.defaultRatio
+    public var quantizedBaseBits: Int?
     public var maxSeqLen: Int = 2048
     public var checkpointEvery: Int = 50
     public var gate: ComposeAdapterGateSpec?
@@ -58,7 +61,12 @@ public struct ComposeAdapterSpec: Sendable, Codable, Equatable {
         req.layers = layers
         req.iterations = iterations
         req.batchSize = batchSize
-        req.learningRate = learningRate
+        req.learningRate = (try? QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)) ?? learningRate
+        req.quantizedBaseBits = quantizedBaseBits
+        req.optimizer = optimizer
+        var optOptions = TrainingOptimizerOptions(kind: optimizer)
+        optOptions.loraPlusRatio = loraPlusRatio
+        req.optimizerOptions = optOptions
         req.maxSeqLen = maxSeqLen
         req.checkpointEvery = checkpointEvery
         req.resume = resume
@@ -162,6 +170,18 @@ extension ComposeSpec {
         }
         if !spec.learningRate.isFinite || spec.learningRate <= 0 || spec.learningRate > 1 {
             issues.append(Issue("\(path).learning_rate", "must lie in (0, 1]"))
+        }
+        do throws(BasaltError) {
+            try LoRAPlusMath.validate(ratio: spec.loraPlusRatio, prefix: "\(path).lora_plus_ratio")
+        } catch {
+            issues.append(Issue("\(path).lora_plus_ratio", error.localizedDescription))
+        }
+        if let bits = spec.quantizedBaseBits {
+            do throws(BasaltError) {
+                _ = try QuantizedLRPolicy.effectiveLearningRate(baseLR: spec.learningRate, weightBits: bits)
+            } catch {
+                issues.append(Issue("\(path).quantized_base_bits", error.localizedDescription))
+            }
         }
         if !(16 ... 32_768).contains(spec.maxSeqLen) {
             issues.append(Issue("\(path).max_seq_len", "must be between 16 and 32768"))
