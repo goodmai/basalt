@@ -66,4 +66,6 @@ extension Chess {
         let king = kingSquare
         return king >= 0 && Self.isAttacked(king, in: board)
     }
+
+    public var isChecked: Bool { isInCheck }
 }

@@ -52,6 +52,8 @@ public protocol TaskEnvironment: Sendable {
     static var spec: EnvSpec { get }
     var outcome: EnvOutcome { get }
     var legalMask: ActionMask { get }
+    var stateCycleHash: UInt64 { get }
+    var isZugzwangProne: Bool { get }
     func writeObservation(into tokens: inout [UInt8], at offset: Int)
     func goalTokens(solverToMove: Bool) -> [UInt8]
     mutating func step(_ action: Int) throws(EnvError) -> StepResult
@@ -62,6 +64,21 @@ public protocol TaskEnvironment: Sendable {
 extension TaskEnvironment {
     public func isTactical(_ action: Int) -> Bool { false }
     public static func isCanonicalRootAction(_ action: Int, after previous: Int?) -> Bool { true }
+
+    public static func fnv1aHash(_ bytes: [UInt8]) -> UInt64 {
+        var h: UInt64 = 14_695_981_039_346_656_037
+        for byte in bytes {
+            h ^= UInt64(byte)
+            h &*= 1_099_511_628_211
+        }
+        return h
+    }
+
+    public var stateCycleHash: UInt64 {
+        Self.fnv1aHash(observation)
+    }
+
+    public var isZugzwangProne: Bool { false }
 
     public var observation: [UInt8] {
         var tokens = [UInt8](repeating: 0, count: Self.spec.observationLength)

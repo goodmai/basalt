@@ -102,4 +102,52 @@ extension Chess {
             || hasInsufficientMaterial
         return drawn ? .draw : .ongoing
     }
+
+    public var zobristHash: UInt64 { positionHash }
+    public var stateCycleHash: UInt64 { positionHash }
+
+    public var pieceCount: Int {
+        var count = 0
+        for square in 0 ..< 64 where board[square] != 0 { count += 1 }
+        return count
+    }
+
+    public var hasNonPawnMaterialForSideToMove: Bool {
+        for square in 0 ..< 64 {
+            let p = board[square]
+            if p >= ChessPiece.knight && p <= ChessPiece.queen { return true }
+        }
+        return false
+    }
+
+    public var isZugzwangProne: Bool {
+        !hasNonPawnMaterialForSideToMove || pieceCount <= 8
+    }
+
+    public static func phaseBucket(pieceCount: Int) -> Int {
+        max(0, min(7, (max(1, pieceCount) - 1) / 4))
+    }
+
+    public var phaseBucket: Int {
+        Self.phaseBucket(pieceCount: pieceCount)
+    }
+
+    public static func pieceCentipawns(kind: UInt8) -> Int32 {
+        let values: [Int32] = [0, 100, 320, 330, 500, 900, 0]
+        return Int(kind) < values.count ? values[Int(kind)] : 0
+    }
+
+    public var materialCentipawns: Int32 {
+        var balance: Int32 = 0
+        for square in 0 ..< 64 {
+            let p = board[square]
+            guard p > 0 else { continue }
+            if p <= ChessPiece.king {
+                balance += Self.pieceCentipawns(kind: p)
+            } else {
+                balance -= Self.pieceCentipawns(kind: p - ChessPiece.opponent)
+            }
+        }
+        return balance
+    }
 }

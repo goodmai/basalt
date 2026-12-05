@@ -1,4 +1,5 @@
 import BasaltEnvs
+import BasaltSolver
 import Foundation
 import MLX
 import MLXNN
@@ -9,14 +10,31 @@ public final class SolverAuxiliaryHeads: Module {
     @ModuleInfo(key: "material_head") public var materialHead: Linear
     @ModuleInfo(key: "mobility_head") public var mobilityHead: Linear
     @ModuleInfo(key: "progress_head") public var progressHead: Linear
+    @ModuleInfo(key: "phase_buckets") public var phaseBuckets: [PhaseBucketHead]
 
     public init(latentDimensions: Int) {
         let hidden = max(32, latentDimensions)
+        let bucketHidden = max(16, hidden / 2)
         _proj.wrappedValue = Linear(3 * latentDimensions, hidden)
         _materialHead.wrappedValue = Linear(hidden, 1)
         _mobilityHead.wrappedValue = Linear(hidden, 1)
         _progressHead.wrappedValue = Linear(hidden, 1)
+        _phaseBuckets.wrappedValue = (0 ..< PhaseBucket.count).map { _ in
+            PhaseBucketHead(inputDimensions: hidden, hiddenDimensions: bucketHidden)
+        }
         super.init()
+    }
+
+    func baseProjectionAndHeads(
+        zTildeCond: MLXArray,
+        zTildeSub: MLXArray,
+        delta: MLXArray
+    ) -> (h: MLXArray, materialBalance: MLXArray, legalMobility: MLXArray, reductionProgress: MLXArray) {
+        let h = silu(proj(concatenated([zTildeCond, zTildeSub, delta], axis: -1).asType(.float32)))
+        let material = tanh(materialHead(h).squeezed(axis: -1))
+        let mobility = sigmoid(mobilityHead(h).squeezed(axis: -1))
+        let progress = sigmoid(progressHead(h).squeezed(axis: -1))
+        return (h, material, mobility, progress)
     }
 
     public func callAsFunction(
@@ -24,11 +42,8 @@ public final class SolverAuxiliaryHeads: Module {
         zTildeSub: MLXArray,
         delta: MLXArray
     ) -> (materialBalance: MLXArray, legalMobility: MLXArray, reductionProgress: MLXArray) {
-        let h = silu(proj(concatenated([zTildeCond, zTildeSub, delta], axis: -1).asType(.float32)))
-        let material = tanh(materialHead(h).squeezed(axis: -1))
-        let mobility = sigmoid(mobilityHead(h).squeezed(axis: -1))
-        let progress = sigmoid(progressHead(h).squeezed(axis: -1))
-        return (material, mobility, progress)
+        let base = baseProjectionAndHeads(zTildeCond: zTildeCond, zTildeSub: zTildeSub, delta: delta)
+        return (base.materialBalance, base.legalMobility, base.reductionProgress)
     }
 
     public static func loss(
