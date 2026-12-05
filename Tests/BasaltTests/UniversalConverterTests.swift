@@ -65,7 +65,7 @@ struct UniversalConverterTests {
     }
 
     struct StubConversionService: ModelConversionService {
-        func plan(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, cacheRoot: URL) async throws -> ModelConversionPlan {
+        func plan(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, qatRefine: Bool, cacheRoot: URL) async throws -> ModelConversionPlan {
             let fp = ModelConversionPlan.MemoryFootprint(
                 sourceBytes: 6_800_000_000, estimatedOutputBytes: 5_100_000_000,
                 peakConversionRAMBytes: 12_000_000_000, availableRAMBytes: 18_000_000_000)

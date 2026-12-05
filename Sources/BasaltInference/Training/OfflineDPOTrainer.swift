@@ -107,36 +107,33 @@ public enum OfflineDPOTrainer {
             }
         }
         let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
+        if let qat = config.qat {
+            _ = try QATAdapterApplicator.apply(
+                to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: configuration))
+        }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: prefix) }
         let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)))
-        let entropyBefore = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
-        let before = evaluate(model: context.model, cached: cached, config: config)
+        let (entropyBefore, before) = QATAdapterApplicator.withCachedInference(in: context.model) {
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: cached, config: config))
+        }
         let (losses, stabilitySummary) = try optimizeLoop(
             items: cached,
             evalContext: EntropyGuardContext(subset: evalSubset, entropyBefore: entropyBefore),
             config: config,
             model: context.model
-        ) { batch in
-            batchObjective(model: context.model, batch: batch, config: config)
+        ) { batch in batchObjective(model: context.model, batch: batch, config: config) }
+        let (entropyAfter, after) = QATAdapterApplicator.withCachedInference(in: context.model) {
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: cached, config: config))
         }
-        let entropyAfter = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
-        let after = evaluate(model: context.model, cached: cached, config: config)
-        var gatePassed: Bool?
-        if let gate = config.gate {
-            gatePassed = try MLXInferenceEngine.gate(gate, context: context, live: [:], family: family).passed
+        let gatePassed: Bool? = try config.gate.map { g in
+            try QATAdapterApplicator.withCachedInference(in: context.model) { try MLXInferenceEngine.gate(g, context: context, live: [:], family: family).passed }
         }
         try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
         var report = OfflineDPOReport(outputPath: directory.path)
-        report.losses = losses
-        report.meanMarginBefore = before.meanMargin
-        report.meanMarginAfter = after.meanMargin
-        report.preferenceAccuracyBefore = before.accuracy
-        report.preferenceAccuracyAfter = after.accuracy
-        report.klDivergence = after.klDivergence
-        report.gatePassed = gatePassed
-        report.stabilitySummary = stabilitySummary
-        report.entropyBefore = entropyBefore
-        report.entropyAfter = entropyAfter
+        (report.losses, report.meanMarginBefore, report.meanMarginAfter) = (losses, before.meanMargin, after.meanMargin)
+        (report.preferenceAccuracyBefore, report.preferenceAccuracyAfter, report.klDivergence) = (before.accuracy, after.accuracy, after.klDivergence)
+        (report.gatePassed, report.stabilitySummary) = (gatePassed, stabilitySummary)
+        (report.entropyBefore, report.entropyAfter) = (entropyBefore, entropyAfter)
         report.sharpeningTax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: entropyAfter)
         return report
     }

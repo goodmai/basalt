@@ -348,7 +348,13 @@
 "LTX-2 A/V" = "LTX-2 A/V";
 "AAC+HEVC" = "AAC+HEVC";
 "QAT Fake-Quant Refinement (Domain STE)" = "QAT Fake-Quant дообучение (Domain STE)";
-"Not wired to the converter yet (#616)" = "Пока не подключено к конвертеру (#616)";
+"QAD Loss" = "Функция потерь QAD";
+"Forward KL" = "Прямой KL";
+"Reverse KL" = "Обратный KL";
+"JSD" = "JSD";
+"QAT Steps: %lld" = "Шаги QAT: %lld";
+"QAT refinement applies to Affine, NF4, MXFP4, NVFP4, and MACaQ targets." = "Дообучение QAT применимо к форматам Affine, NF4, MXFP4, NVFP4 и MACaQ.";
+"Post-quantization audit runner not wired yet (#616)" = "Запуск пост-квантизационного аудита пока не подключён (#616)";
 "Post-Quantization Quality & Fairness Audit" = "Пост-квантизационный аудит качества и справедливости";
 "Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)" = "Влить адаптер (LoRA / DoRA / AdaLoRA / MoE-LoRA, необязательно)";
 "org/adapter-repo" = "org/adapter-repo";

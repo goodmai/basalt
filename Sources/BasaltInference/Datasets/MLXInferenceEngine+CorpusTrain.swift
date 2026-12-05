@@ -124,11 +124,20 @@ extension MLXInferenceEngine {
         guard (16 ... 32_768).contains(request.maxSeqLen) else { throw refused("maxSeqLen must be in 16...32768") }
         guard request.learningRate.isFinite, request.learningRate > 0, request.learningRate <= 1 else { throw refused("learningRate must lie in (0, 1]") }
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
+        try request.qat?.validate(prefix: "train")
         guard request.checkpointEvery >= 0 else { throw refused("checkpointEvery must be 0 or positive") }
     }
 }
 
 enum CorpusAdapterRunner {
+    private struct StepInput {
+        let stepIndex: Int
+        let rows: [DistillRow]
+        let qadExamples: [QADDistillExample]?
+        let request: CorpusTrainRequest
+        let monitor: TrainingStabilityMonitor
+    }
+
     static func train(
         split: PreparedCorpusSplit,
         markers: ThinkingMarkers,
@@ -147,40 +156,36 @@ enum CorpusAdapterRunner {
             let prepared = try prepareRows(split: split, markers: markers, request: request, context: context)
             return (prepared, MLXInferenceEngine.loraBlocks(of: context.model).count)
         }
+        let qadExamples: [QADDistillExample]? = if let qat = request.qat, qat.qadEnabled {
+            try await QATAdapterApplicator.collectQADExamples(rows: rows.train, teacherSpec: qat.qadTeacher, studentContainer: steps.container)
+        } else { nil }
         let digest = AdapterProgress.digest(rows.train + rows.heldOut)
         let identity = AdapterProgress(request, model: steps.fingerprint, data: digest, layerCount: layerCount)
         var state = AdapterState(optimizer: TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate))
         var progress = try await startState(&state, identity: identity, request: request, directory: directory, steps: steps)
         let resumedAt = request.resume ? progress.step : nil
-        var before: Float = 0
-        for row in rows.heldOut { before += try await steps.read { context in MLXInferenceEngine.nll([row], context.model) } }
+        let before = try await evaluateHeldOutBeforeNLL(rows.heldOut, steps: steps)
         let monitor = TrainingStabilityMonitor(sampleEvery: request.stabilityTelemetryEvery ?? 0)
         var stability = TrainingStabilityAccumulator()
         var qkClipCurve: [QKClipStepRecord] = []
         while progress.step < request.iterations {
-            let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, rows] context, state in
-                let stepOut = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
-                    try MLXInferenceEngine.distillStepMonitored(rows.train, index: progress.step, batchSize: request.batchSize, optimizer: optimizer, model: context.model, monitor: monitor)
-                }
+            let input = StepInput(stepIndex: progress.step, rows: rows.train, qadExamples: qadExamples, request: request, monitor: monitor)
+            let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, input] context, state in
+                let stepOut = try runStep(&state, context: context, steps: steps, input: input)
                 try AdaLoRAMath.advanceScheduleIfNeeded(&state, completedStep: progress.step + 1, sensitivities: stepOut.adaLoRASensitivities)
                 return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
             }
             if let stepTelemetry { stability.record(stepTelemetry) }
-            if let qkClip {
-                qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads))
-            }
+            if let qkClip { qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads)) }
             try await steps.confirm()
             guard next.losses.last?.isFinite != false else {
                 AdapterCheckpoint.discard(in: directory)
                 throw .inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
             }
-            if next.checkpointDue(every: request.checkpointEvery, of: request.iterations) {
-                try MLXInferenceEngine.checkpoint(state, next, to: directory)
-            }
+            if next.checkpointDue(every: request.checkpointEvery, of: request.iterations) { try MLXInferenceEngine.checkpoint(state, next, to: directory) }
             progress = next
         }
-        var after: Float = 0
-        for row in rows.heldOut { after += try await steps.trainedAdapter(&state) { context, _, _ in MLXInferenceEngine.nll([row], context.model) } }
+        let after = try await evaluateHeldOutAfterNLL(rows.heldOut, state: &state, qat: request.qat, steps: steps)
         try await steps.trainedAdapter(&state) { context, _, configuration in
             try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
         }
@@ -188,6 +193,28 @@ enum CorpusAdapterRunner {
         let denom = Float(max(1, rows.heldOut.count))
         let summary = monitor.isEnabled ? stability.finalize() : nil
         return (DistillRun(losses: MLXInferenceEngine.reported(progress.losses), nllBefore: before / denom, nllAfter: after / denom, tooLong: rows.tooLong, resumedAt: resumedAt, stabilitySummary: summary, qkClipCurve: qkClipCurve.isEmpty ? nil : qkClipCurve), digest, state.adaLoRA?.allocatedRanks)
+    }
+
+    private static func runStep(
+        _ state: inout AdapterState,
+        context: ModelContext,
+        steps: AdapterSteps,
+        input: StepInput
+    ) throws -> DistillStepOutput {
+        try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
+            if let qat = input.request.qat {
+                _ = try QATAdapterApplicator.apply(
+                    to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: cfg))
+            }
+            if let qat = input.request.qat, qat.qadEnabled, let qadExamples = input.qadExamples, !qadExamples.isEmpty {
+                let loss = try QATAdapterApplicator.qadDistillStep(
+                    qadExamples, index: input.stepIndex, optimizer: optimizer, model: context.model, qat: qat)
+                return DistillStepOutput(loss: loss, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:])
+            }
+            return try MLXInferenceEngine.distillStepMonitored(
+                input.rows, index: input.stepIndex, batchSize: input.request.batchSize,
+                optimizer: optimizer, model: context.model, monitor: input.monitor)
+        }
     }
 
     private static func startState(
@@ -282,5 +309,32 @@ enum CorpusAdapterRunner {
         } catch {
             throw .inferenceError("train: could not write adapter_provenance.json in \(directory.path): \(error.localizedDescription)")
         }
+    }
+}
+
+extension CorpusAdapterRunner {
+    private static func evaluateHeldOutBeforeNLL(_ heldOut: [DistillRow], steps: AdapterSteps) async throws(BasaltError) -> Float {
+        var total: Float = 0
+        for row in heldOut { total += try await steps.read { context in MLXInferenceEngine.nll([row], context.model) } }
+        return total
+    }
+
+    private static func evaluateHeldOutAfterNLL(
+        _ heldOut: [DistillRow],
+        state: inout sending AdapterState,
+        qat: QATTrainConfig?,
+        steps: AdapterSteps
+    ) async throws(BasaltError) -> Float {
+        var total: Float = 0
+        for row in heldOut {
+            total += try await steps.trainedAdapter(&state) { context, _, cfg in
+                if let qat {
+                    _ = try QATAdapterApplicator.apply(
+                        to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: cfg))
+                }
+                return MLXInferenceEngine.nll([row], context.model)
+            }
+        }
+        return total
     }
 }

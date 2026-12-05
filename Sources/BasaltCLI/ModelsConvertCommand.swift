@@ -42,8 +42,10 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("pv-preset"), help: "PV-Tuning budget preset (#546): fast, balanced (default) or thorough")
     var pvPreset: PVTunePreset = .balanced
 
-    @Flag(name: .customLong("qat-refine"), help: "Run domain-aware QAT fake-quant STE refinement before packing (#616)")
-    var qatRefine = false
+    @OptionGroup
+    var qat: QATConvertOptions
+
+    var qatRefine: Bool { qat.usesQAT }
 
     @Option(name: .customLong("audit"), help: "Path to post-quantization quality, fairness, and leakage audit JSON (#616)")
     var auditSuitePath: String?
@@ -158,6 +160,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
             return
         }
         let gsqBPW = try gsqRCOBits()
+        try qat.validateLegacyAbsent()
         _ = try resolvedSINQRecipe()
         try validatePVOptions(isGSQRCO: gsqBPW != nil)
         try validateUniformQTIP()
@@ -236,7 +239,7 @@ extension ConvertSubcommand {
         [
             usesPVTune, experimentalMacaqRefine, experimentalMacaq != nil,
             hasBasisTransformFlag, experimentalQtip != nil, experimentalQtipBudget != nil,
-            isGSQRCO, aSinq, quantRecipe == .asinq, quantRecipe == .moeRW,
+            isGSQRCO, aSinq, quantRecipe == .asinq, quantRecipe == .moeRW, qatRefine,
         ].contains(true)
     }
 

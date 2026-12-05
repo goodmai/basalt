@@ -22,6 +22,7 @@ package enum UniversalSourceReader {
         "gguf_quantization",
         "prism_hadamard",
         "raon_global_scaled_linears",
+        "qat_refined",
     ]
 
     package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
@@ -154,7 +155,7 @@ package enum UniversalSourceReader {
         for sub in [directory, directory.appending(component: "transformer")] {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
             for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") {
-                let path = sub.appending(component: name).path
+                let path = sub.appending(component: name).resolvingSymlinksInPath().path
                 total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
             }
         }

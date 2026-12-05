@@ -53,7 +53,7 @@ struct NeonConcurrencyAndSSERegressionTests {
     }
 
     private struct CancellingConverter: ModelConversionService {
-        func plan(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, cacheRoot: URL) async throws -> ModelConversionPlan {
+        func plan(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, qatRefine: Bool, cacheRoot: URL) async throws -> ModelConversionPlan {
             ModelConversionPlan(sourceId: source, sourceFormat: "mlx", target: target.specString, supportsPVTune: false)
         }
 

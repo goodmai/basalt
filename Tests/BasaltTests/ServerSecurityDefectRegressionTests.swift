@@ -20,6 +20,7 @@ struct ServerSecurityDefectRegressionTests {
             target: QuantizationTarget,
             budgetGB: Double?,
             pvTune: Bool,
+            qatRefine: Bool,
             cacheRoot: URL
         ) async throws -> ModelConversionPlan {
             ModelConversionPlan(sourceId: source, sourceFormat: "mlx", target: target.specString, supportsPVTune: false)

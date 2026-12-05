@@ -21,6 +21,7 @@ private actor RecordingConvertService: ModelConversionService {
         target: QuantizationTarget,
         budgetGB: Double?,
         pvTune: Bool,
+        qatRefine: Bool,
         cacheRoot: URL
     ) async throws -> BasaltCore::ModelConversionPlan {
         BasaltCore::ModelConversionPlan(

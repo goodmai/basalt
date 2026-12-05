@@ -15,6 +15,7 @@ public struct LibraryClient: Sendable {
     public var planConversion: ConversionPlanner = { source, target, _, pv in
         ModelConversionPlan(sourceId: source, sourceFormat: "affine:4:64", target: target.specString, supportsPVTune: pv && target.supportsPVTune)
     }
+    public var planConversionWithQAT: (@Sendable (String, QuantizationTarget, Double?, Bool, Bool) async throws -> ModelConversionPlan)? = nil
     public var convert: Converter = { req, _ in
         ModelConversionResult(outputId: req.outputId, bytesBefore: 0, bytesAfter: 0, shards: 1)
     }
@@ -71,8 +72,12 @@ extension LibraryClient {
                 try await engine.deleteModel(id)
             })
         client.planConversion = { source, target, budgetGB, pvTune in
-            try await Self.livePlanConversion(
-                source, target: target, budgetGB: budgetGB, pvTune: pvTune, endpoint: endpoint, session: session)
+            let q = ConversionPlanQuery(source: source, target: target, budgetGB: budgetGB, pvTune: pvTune, qatRefine: false)
+            return try await Self.livePlanConversion(q, endpoint: endpoint, session: session)
+        }
+        client.planConversionWithQAT = { source, target, budgetGB, pvTune, qatRefine in
+            let q = ConversionPlanQuery(source: source, target: target, budgetGB: budgetGB, pvTune: pvTune, qatRefine: qatRefine)
+            return try await Self.livePlanConversion(q, endpoint: endpoint, session: session)
         }
         client.convert = { req, onProgress in
             try await Self.liveConvertModel(req, endpoint: endpoint, session: session, onProgress: onProgress)
@@ -135,8 +140,11 @@ public enum LibraryEffects {
             case .savePending(let ids): return .run(id: "pending") { _ in environment.savePending(ids) }
             case .cancelDownload(let id): return .cancel(id: "download:\(id)")
             case .download(let id): return .run(id: "download:\(id)") { send in await download(id, environment, send) }
-            case .planConversion(let src, let tgt, let bgb, let pv):
-                return .run(id: "convert-plan") { send in await planConversion(src, tgt, bgb, pv, environment, send) }
+            case .planConversion(let src, let tgt, let bgb, let pv, let qat):
+                return .run(id: "convert-plan") { send in
+                    let q = ConversionPlanQuery(source: src, target: tgt, budgetGB: bgb, pvTune: pv, qatRefine: qat)
+                    await planConversion(q, environment, send)
+                }
             case .convert(let req):
                 return .run(id: "convert:\(req.outputId)") { send in await runConvert(req, environment, send) }
             case .cancelConversion(let id):
@@ -232,15 +240,17 @@ public enum LibraryEffects {
     }
 
     static func planConversion(
-        _ source: String,
-        _ target: QuantizationTarget,
-        _ budgetGB: Double?,
-        _ pvTune: Bool,
+        _ query: ConversionPlanQuery,
         _ environment: LibraryEnvironment,
         _ send: @escaping @Sendable (LibraryAction) async -> Void
     ) async {
         guard let client = await environment.client() else { return }
-        if let plan = try? await client.planConversion(source, target, budgetGB, pvTune), !Task.isCancelled {
+        let plan: ModelConversionPlan? = if let withQAT = client.planConversionWithQAT {
+            try? await withQAT(query.source, query.target, query.budgetGB, query.pvTune, query.qatRefine)
+        } else {
+            try? await client.planConversion(query.source, query.target, query.budgetGB, query.pvTune)
+        }
+        if let plan, !Task.isCancelled {
             await send(.conversionPlanned(plan))
         }
     }

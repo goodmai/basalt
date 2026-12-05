@@ -154,11 +154,18 @@ extension GRPOTrainer {
                 _ = PHMAdapterApplicator.revert(in: context.model)
             }
         }
+        if let qat = config.qat {
+            _ = try QATAdapterApplicator.apply(
+                to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: configuration))
+        }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "grpo") }
         let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
         let outcome = try runRoundsRLVR(practice: practice, config: config, optimizer: optimizer, context: context, score: score)
-        let accuracyAfter = try evaluateHeldOutRLVR(heldOut, config: config, context: context, score: score)
-        let gateReport = try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family)
+        let (accuracyAfter, gateReport) = try QATAdapterApplicator.withCachedInference(in: context.model) {
+            let acc = try evaluateHeldOutRLVR(heldOut, config: config, context: context, score: score)
+            let gate = try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family)
+            return (acc, gate)
+        }
         try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
         return buildReport(directory: directory, outcome: outcome, accuracyBefore: accuracyBefore, accuracyAfter: accuracyAfter, gatePassed: gateReport.passed)
     }
@@ -207,7 +214,7 @@ extension GRPOTrainer {
                 pool.recordOutcome(draw: draw, hadVariance: false)
                 continue
             }
-            let rawSamples = try sampleRawGroup(promptIds: promptIds, draw: draw, config: config, stops: stops, context: context)
+            let rawSamples = try QATAdapterApplicator.withCachedInference(in: context.model) { try sampleRawGroup(promptIds: promptIds, draw: draw, config: config, stops: stops, context: context) }
             let scores = rawSamples.map { score(practice[draw.taskIndex], $0.text) }
             let computed = computeAdvantages(scores: scores, samples: rawSamples, config: config)
             tracker.recordRewards(computed.effectiveRewards, round: draw.round, trackAll: monitor.isEnabled)
@@ -274,13 +281,9 @@ extension GRPOTrainer {
         let rollouts = zip(batch.samples, batch.computed.effectiveRewards).map { sample, reward in
             GRPORollout(responseIds: sample.tokenIds, text: sample.text, reward: reward)
         }
-        let group = prepareGroup(
-            promptIds: batch.promptIds,
-            rollouts: rollouts,
-            advantages: batch.computed.advantages,
-            model: context.model,
-            computeRef: config.betaKL > 0
-        )
+        let group = QATAdapterApplicator.withCachedInference(in: context.model) {
+            prepareGroup(promptIds: batch.promptIds, rollouts: rollouts, advantages: batch.computed.advantages, model: context.model, computeRef: config.betaKL > 0)
+        }
         guard !group.rollouts.isEmpty else { return nil }
         let step = try stepGroup(group, config: config, optimizer: optimizer, model: context.model, monitor: monitor, stepIndex: stepIndex)
         return RLVRStepResult(

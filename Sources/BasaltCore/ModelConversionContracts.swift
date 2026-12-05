@@ -17,11 +17,14 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var calibrationText: String? = nil
     public var clusterPeers: [String] = []
     public var qatRefine: Bool = false
+    public var qatSteps: Int? = nil
+    public var qatLoss: QADLossKind? = nil
+    public var qatActMode: QATActivationMode? = nil
     public var auditSuitePath: String? = nil
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
-        (qatRefine ? ["qat_refine"] : []) + (auditSuitePath != nil ? ["audit"] : [])
+        auditSuitePath != nil ? ["audit"] : []
     }
 
     public init(
@@ -54,6 +57,9 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case calibrationText = "calibration_text"
         case clusterPeers = "cluster_peers"
         case qatRefine = "qat_refine"
+        case qatSteps = "qat_steps"
+        case qatLoss = "qat_loss"
+        case qatActMode = "qat_act_mode"
         case auditSuitePath = "audit_suite_path"
     }
 
@@ -75,6 +81,9 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         calibrationText = try c.decodeIfPresent(String.self, forKey: .calibrationText)
         clusterPeers = try c.decodeIfPresent([String].self, forKey: .clusterPeers) ?? []
         qatRefine = try c.decodeIfPresent(Bool.self, forKey: .qatRefine) ?? false
+        qatSteps = try c.decodeIfPresent(Int.self, forKey: .qatSteps)
+        qatLoss = try c.decodeIfPresent(QADLossKind.self, forKey: .qatLoss)
+        qatActMode = try c.decodeIfPresent(QATActivationMode.self, forKey: .qatActMode)
         auditSuitePath = try c.decodeIfPresent(String.self, forKey: .auditSuitePath)
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
     }
@@ -116,6 +125,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
     public var fitsConversionOnThisMac: Bool
     public var outputFitsInference: Bool
     public var supportsPVTune: Bool
+    public var supportsQAT: Bool = false
     public var supportedTargets: [String]
     public var warnings: [String]
 
@@ -137,6 +147,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
         self.fitsConversionOnThisMac = footprint.fitsConversionOnThisMac
         self.outputFitsInference = footprint.outputFitsInference
         self.supportsPVTune = supportsPVTune
+        self.supportsQAT = (try? QuantizationTarget.parse(target).supportsQAT) ?? false
         self.supportedTargets = QuantizationTarget.standardCatalogSpecs
         self.warnings = warnings
     }
@@ -152,8 +163,26 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
         case fitsConversionOnThisMac = "fits_conversion_on_this_mac"
         case outputFitsInference = "output_fits_inference"
         case supportsPVTune = "supports_pv_tune"
+        case supportsQAT = "supports_qat"
         case supportedTargets = "supported_targets"
         case warnings
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sourceId = try c.decode(String.self, forKey: .sourceId)
+        sourceFormat = try c.decode(String.self, forKey: .sourceFormat)
+        sourceBytes = try c.decode(Int64.self, forKey: .sourceBytes)
+        target = try c.decode(String.self, forKey: .target)
+        estimatedOutputBytes = try c.decode(Int64.self, forKey: .estimatedOutputBytes)
+        peakConversionRAMBytes = try c.decode(Int64.self, forKey: .peakConversionRAMBytes)
+        availableRAMBytes = try c.decode(Int64.self, forKey: .availableRAMBytes)
+        fitsConversionOnThisMac = try c.decode(Bool.self, forKey: .fitsConversionOnThisMac)
+        outputFitsInference = try c.decode(Bool.self, forKey: .outputFitsInference)
+        supportsPVTune = try c.decode(Bool.self, forKey: .supportsPVTune)
+        supportsQAT = try c.decodeIfPresent(Bool.self, forKey: .supportsQAT) ?? ((try? QuantizationTarget.parse(target).supportsQAT) ?? false)
+        supportedTargets = try c.decodeIfPresent([String].self, forKey: .supportedTargets) ?? QuantizationTarget.standardCatalogSpecs
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
     }
 }
 
@@ -212,6 +241,7 @@ public struct ModelConversionResult: Sendable, Equatable, Codable {
     public var bytesAfter: Int64
     public var shards: Int
     public var pvTune: ModelConversionPVSummary?
+    public var qat: ModelConversionQATSummary? = nil
     public var audit: QuantizationAuditVerdict?
 
     public init(
@@ -234,7 +264,7 @@ public struct ModelConversionResult: Sendable, Equatable, Codable {
         case outputId = "output_id"
         case bytesBefore = "bytes_before"
         case bytesAfter = "bytes_after"
-        case shards, audit
+        case shards, qat, audit
         case pvTune = "pv_tune"
     }
 }
@@ -245,6 +275,7 @@ public protocol ModelConversionService: Sendable {
         target: QuantizationTarget,
         budgetGB: Double?,
         pvTune: Bool,
+        qatRefine: Bool,
         cacheRoot: URL
     ) async throws -> ModelConversionPlan
 
@@ -253,4 +284,16 @@ public protocol ModelConversionService: Sendable {
         cacheRoot: URL,
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) async throws -> ModelConversionResult
+}
+
+extension ModelConversionService {
+    public func plan(
+        source: String,
+        target: QuantizationTarget,
+        budgetGB: Double?,
+        pvTune: Bool,
+        cacheRoot: URL
+    ) async throws -> ModelConversionPlan {
+        try await plan(source: source, target: target, budgetGB: budgetGB, pvTune: pvTune, qatRefine: false, cacheRoot: cacheRoot)
+    }
 }

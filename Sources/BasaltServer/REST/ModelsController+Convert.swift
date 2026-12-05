@@ -39,6 +39,16 @@ struct ModelsConvertController: Sendable {
         return validRecipes.contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
+    private static func validateQATRequest(_ req: ModelConversionRequest) -> String? {
+        if req.qatRefine && !req.target.supportsQAT {
+            return "qat_refine is not supported for target '\(req.target.specString)'."
+        }
+        if let steps = req.qatSteps, !(1 ... 1000).contains(steps) {
+            return "qat_steps must be in 1...1000."
+        }
+        return nil
+    }
+
     @Sendable
     func planConversion(request: Request, context: BasicRequestContext) async throws -> Response {
         guard let converter = operations.converter else {
@@ -63,13 +73,15 @@ struct ModelsConvertController: Sendable {
         }
         let budgetGB = request.uri.queryParameters.get("budget_gb").flatMap { Double($0) }
         let pvTune = request.uri.queryParameters.get("pv_tune").map { $0 == "true" || $0 == "1" } ?? false
+        let qatRefine = request.uri.queryParameters.get("qat_refine").map { $0 == "true" || $0 == "1" } ?? false
         guard let sourceId = ModelsController.restModel(from: String(rawSource)).repoId else {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
         }
         do {
             let plan = try await converter.plan(
-                source: sourceId, target: target, budgetGB: budgetGB, pvTune: pvTune, cacheRoot: operations.cacheRoot)
+                source: sourceId, target: target, budgetGB: budgetGB, pvTune: pvTune,
+                qatRefine: qatRefine, cacheRoot: operations.cacheRoot)
             let data = try JSONEncoder().encode(plan)
             return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
         } catch let err as BasaltError {
@@ -103,32 +115,17 @@ struct ModelsConvertController: Sendable {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: "Unsupported recipe '\(req.recipe ?? "")'. Expected rtn, sinq, a-sinq, or moe-rw.", shape: .openAI)
         }
+        if let qatIssue = Self.validateQATRequest(req) {
+            return ProviderErrorResponse.response(status: .badRequest, message: qatIssue, shape: .openAI)
+        }
         guard let sourceId = ModelsController.restModel(from: req.source).repoId else {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
         }
         var normalized = req
         normalized.source = sourceId
-        if let rawTeacher = req.pvTeacher, !rawTeacher.isEmpty {
-            guard let teacherId = ModelsController.restModel(from: rawTeacher).repoId else {
-                return ProviderErrorResponse.response(
-                    status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
-            }
-            normalized.pvTeacher = teacherId
-        }
-        if let rawAdapter = req.adapter, !rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let trimmed = rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines)
-            let stripped = trimmed.hasPrefix(ServedAdapterSource.repositoryPrefix)
-                ? String(trimmed.dropFirst(ServedAdapterSource.repositoryPrefix.count))
-                : trimmed
-            guard let adapterId = ModelsController.restModel(from: stripped).repoId else {
-                return ProviderErrorResponse.response(
-                    status: .badRequest, message: "Local adapter paths are not permitted over REST; pass a Hugging Face repo id (org/repo) or use `basalt models convert --adapter`.", shape: .openAI)
-            }
-            normalized.adapter = ServedAdapterSource.repositoryPrefix + adapterId
-        } else if normalized.moeFuseMean {
-            return ProviderErrorResponse.response(
-                status: .badRequest, message: "moe_fuse_mean requires an adapter repository id.", shape: .openAI)
+        if let err = Self.normalizeConversionTargets(&normalized) {
+            return err
         }
         guard let jobId = await operations.conversionCoordinator.tryBegin() else {
             return ProviderErrorResponse.response(
@@ -195,5 +192,32 @@ struct ModelsConvertController: Sendable {
                 SSEStream.yieldEvent("error", data: String(decoding: errData, as: UTF8.self), to: continuation)
             }
         }
+    }
+}
+
+extension ModelsConvertController {
+    private static func normalizeConversionTargets(_ normalized: inout ModelConversionRequest) -> Response? {
+        if let rawTeacher = normalized.pvTeacher, !rawTeacher.isEmpty {
+            guard let teacherId = ModelsController.restModel(from: rawTeacher).repoId else {
+                return ProviderErrorResponse.response(
+                    status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
+            }
+            normalized.pvTeacher = teacherId
+        }
+        if let rawAdapter = normalized.adapter, !rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix(ServedAdapterSource.repositoryPrefix)
+                ? String(trimmed.dropFirst(ServedAdapterSource.repositoryPrefix.count))
+                : trimmed
+            guard let adapterId = ModelsController.restModel(from: stripped).repoId else {
+                return ProviderErrorResponse.response(
+                    status: .badRequest, message: "Local adapter paths are not permitted over REST; pass a Hugging Face repo id (org/repo) or use `basalt models convert --adapter`.", shape: .openAI)
+            }
+            normalized.adapter = ServedAdapterSource.repositoryPrefix + adapterId
+        } else if normalized.moeFuseMean {
+            return ProviderErrorResponse.response(
+                status: .badRequest, message: "moe_fuse_mean requires an adapter repository id.", shape: .openAI)
+        }
+        return nil
     }
 }

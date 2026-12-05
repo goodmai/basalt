@@ -118,6 +118,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("stability-telemetry-every"), help: "Sample training stability telemetry every N steps; 0 disables (#861)")
     var stabilityTelemetryEvery: Int = 0
 
+    @OptionGroup
+    var qatOptions: QATTrainingOptions
+
     func validate() throws {
         try optimizerOptions.validate()
         try longLoRA.validate()
@@ -133,6 +136,7 @@ struct TrainSubcommand: AsyncParsableCommand {
         if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
             throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
         }
+        try qatOptions.validate(isSFT: dataset != nil, isPrefOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled)
         try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled)
     }
 
@@ -151,7 +155,7 @@ struct TrainSubcommand: AsyncParsableCommand {
             try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
             return
         }
-        if grpo || dapo {
+        if grpoOptions.isEnabled {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
         } else if ppoOptions.isEnabled {
             try await runPPO(modelPath: modelPath, method: resolvedMethod)
@@ -231,6 +235,7 @@ extension TrainSubcommand {
         request.quantizedBaseBits = quantizedBaseBits
         request.adaLoRATargetRank = adaLoRATargetRank
         request.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
+        request.qat = try? qatOptions.buildConfig()
         return request
     }
 
@@ -268,6 +273,7 @@ extension TrainSubcommand {
         config.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
         config.maxSharpeningTax = maxSharpeningTax
         config.minEntropy = minEntropy
+        config.qat = try? qatOptions.buildConfig()
         return config
     }
 
@@ -280,16 +286,23 @@ extension TrainSubcommand {
         config.output = output
         config.applyOverlay = checkGate
         config.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
+        config.qat = try? qatOptions.buildConfig()
         return config
     }
 }
 
 extension TrainSubcommand {
+    private static func makeTrainingEngine() -> MLXInferenceEngine {
+        var config = EngineConfiguration.standard
+        config.promptCacheBytes = 0
+        return MLXInferenceEngine(config)
+    }
+
     private func runCorpusSFT(modelPath: String, dataset: String, method: AdapterMethod?) async throws {
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         let request = buildCorpusRequest(dataset: dataset, method: method, effectiveLR: effectiveLR, outputPath: output, applyOverlay: checkGate)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, request] in
-            let engine = MLXInferenceEngine()
+            let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
             defer { await orchestrator.shutdown() }
             try await orchestrator.loadModel(path: modelPath)
@@ -302,7 +315,7 @@ extension TrainSubcommand {
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         let config = buildDPOConfig(pairsPath: pairsPath, method: method, effectiveLR: effectiveLR, outputPath: output, initialAdapterPath: nil)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config] in
-            let engine = MLXInferenceEngine()
+            let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
             defer { await orchestrator.shutdown() }
             try await orchestrator.loadModel(path: modelPath)
@@ -333,7 +346,7 @@ extension TrainSubcommand {
         let sftRequest = buildCorpusRequest(dataset: dataset, method: method, effectiveLR: stages.sftLR, outputPath: sftOutput, applyOverlay: false)
         let dpoTemplate = buildDPOConfig(pairsPath: pairsPath, method: method, effectiveLR: stages.dpoLR, outputPath: output, initialAdapterPath: nil)
         let (sftReport, dpoReport) = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, sftRequest, dpoTemplate] in
-            let engine = MLXInferenceEngine()
+            let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
             defer { await orchestrator.shutdown() }
             try await orchestrator.loadModel(path: modelPath)
@@ -356,7 +369,7 @@ extension TrainSubcommand {
         let tasks = try RLVRTask.load(config.tasks)
         let scorers = try grpoOptions.makeScorers(tasks: tasks)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config, tasks, scorers] in
-            let engine = MLXInferenceEngine()
+            let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
             defer { await orchestrator.shutdown() }
             try await orchestrator.loadModel(path: modelPath)

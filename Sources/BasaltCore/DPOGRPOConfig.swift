@@ -133,6 +133,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var minEntropy: Float = 0.05
     public var entropyCheckEvery: Int = 5
     public var ktoZ0EMADecay: Float? = nil
+    public var qat: QATTrainConfig? = nil
 
     public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
@@ -244,6 +245,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         }
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
+        try qat?.validate(prefix: prefix)
     }
 }
 
@@ -315,6 +317,7 @@ public struct GRPOConfig: Sendable, Equatable {
     public var gate: GateRequest = GateRequest(heldOut: CorpusTrainRequest.defaultHeldOutPrompts)
     public var applyOverlay: Bool = false
     public var stabilityTelemetryEvery: Int?
+    public var qat: QATTrainConfig? = nil
 
     public var effectiveClipEpsilonHigh: Float {
         clipEpsilonHigh ?? (lossType == .dapo ? max(clipEpsilon, 0.28) : clipEpsilon)
@@ -386,6 +389,7 @@ public struct GRPOConfig: Sendable, Equatable {
         try validateDAPOOptions(prefix: prefix)
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
+        try qat?.validate(prefix: prefix)
     }
 
     private func validateDAPOOptions(prefix: String) throws(BasaltError) {
