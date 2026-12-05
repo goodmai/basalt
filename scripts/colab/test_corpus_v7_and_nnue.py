@@ -47,6 +47,7 @@ from train_solver_v3 import (
     DomainStratifiedRingBuffer,
     _compute_rubik_bellman_targets,
     _phase2_step_v3,
+    _replenish_online_dagger,
     train_v3,
 )
 from verify_corpus_v7 import verify_corpus_v7
@@ -324,7 +325,7 @@ def test_swift_checkpoint_compatibility_and_aux_heads(tmp_path: Path) -> None:
         torch.set_float32_matmul_precision(prev_prec)
 
 
-def test_dagger_has_dist_and_ema_anchor_step() -> None:
+def test_dagger_has_dist_and_ema_anchor_step(tmp_path: Path) -> None:
     ring = DomainStratifiedRingBuffer(capacity=140, max_alts=8)
     ce = ChessEnv()
     re, rsol = RubikEnv.scramble(2, 2, random.Random(9))
@@ -413,6 +414,12 @@ def test_dagger_has_dist_and_ema_anchor_step() -> None:
     assert np.isfinite(rep["p2_phase"])
     assert np.isfinite(rep["p2_anchor"])
     assert torch.allclose(anchor.verifier.fc1.weight, anc_before)
+
+    ring_rep = DomainStratifiedRingBuffer(capacity=200, max_alts=8)
+    _replenish_online_dagger(ring_rep, random.Random(19), cache_dir=tmp_path, per_domain=1, v7_mode=True)
+    rep_counts = ring_rep.domain_counts()
+    for d_req in range(len(BUCKETS)):
+        assert rep_counts[d_req] >= 1, f"Expected domain {d_req} replenished in v7_mode, got {rep_counts}"
 
 
 def test_draughts100_hard_shadow_and_train_v3_2step_cpu(tmp_path: Path) -> None:

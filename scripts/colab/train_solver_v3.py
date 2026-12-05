@@ -730,40 +730,42 @@ def _replenish_online_dagger(
             )
             added += 1
 
-    # 5: chess960
-    for _ in range(per_domain):
-        env, act, val, dist = generate_chess_puzzle(True, rng.choice((2, 3)), rng, search_depth=2)
-        ranked = rank_chess_top_moves(env, search_depth=2, top_k=min(dagger_buf.max_alts, 8), known_best=(act, val))
-        if not ranked:
-            continue
-        best_sc = ranked[0][1]
-        raw_w = [
-            0.004 if (best_sc >= 500.0 and sc < 500.0) else math.exp(max(-20.0, min(0.0, (sc - best_sc) / (0.8 if v7_mode else 1.5))))
-            for _, sc in ranked
-        ]
-        sw = max(1e-12, sum(raw_w))
-        prob_alts = [(a, w / sw) for (a, _), w in zip(ranked, raw_w)]
-        fut = env.clone(fast=True)
-        fut.step(ranked[0][0])
-        has_hs = fut.outcome == "ongoing"
-        is_mate = best_sc >= 500.0 and (not v7_mode or dist <= 4.0)
-        dagger_buf.add(
-            obs=env.encode_obs(),
-            hs=fut.encode_obs() if has_hs else ([0] * OBS_LENGTH),
-            goal=env.encode_goal(solver_to_move=True),
-            legal=env.legal_actions(),
-            oracle_act=ranked[0][0],
-            alts=[a for a, _ in prob_alts],
-            prob_alts=prob_alts,
-            has_hs=has_hs,
-            val=float(max(-1.0, min(1.0, val))),
-            dist=float(min(32.0, dist)),
-            is_2p=True,
-            is_tac=env.is_tactical(ranked[0][0]),
-            domain_id=5,
-            has_dist=(True if (not v7_mode or is_mate) else False),
-        )
-        added += 1
+    # 4..5: chess & chess960 tactical combinations
+    for is960_c, dom_id_c in ((False, 4), (True, 5)):
+        for _ in range(per_domain):
+            diff_c = rng.choice((1, 2, 3)) if v7_mode else rng.choice((2, 3))
+            env, act, val, dist = generate_chess_puzzle(is960_c, diff_c, rng, search_depth=2)
+            ranked = rank_chess_top_moves(env, search_depth=2, top_k=min(dagger_buf.max_alts, 8), known_best=(act, val))
+            if not ranked:
+                continue
+            best_sc = ranked[0][1]
+            raw_w = [
+                0.004 if (best_sc >= 500.0 and sc < 500.0) else math.exp(max(-20.0, min(0.0, (sc - best_sc) / (0.8 if v7_mode else 1.5))))
+                for _, sc in ranked
+            ]
+            sw = max(1e-12, sum(raw_w))
+            prob_alts = [(a, w / sw) for (a, _), w in zip(ranked, raw_w)]
+            fut = env.clone(fast=True)
+            fut.step(ranked[0][0])
+            has_hs = fut.outcome == "ongoing"
+            is_mate = best_sc >= 500.0 and (not v7_mode or dist <= 4.0)
+            dagger_buf.add(
+                obs=env.encode_obs(),
+                hs=fut.encode_obs() if has_hs else ([0] * OBS_LENGTH),
+                goal=env.encode_goal(solver_to_move=True),
+                legal=env.legal_actions(),
+                oracle_act=ranked[0][0],
+                alts=[a for a, _ in prob_alts],
+                prob_alts=prob_alts,
+                has_hs=has_hs,
+                val=float(max(-1.0, min(1.0, val))),
+                dist=float(min(32.0, dist)),
+                is_2p=True,
+                is_tac=env.is_tactical(ranked[0][0]),
+                domain_id=dom_id_c,
+                has_dist=(True if (not v7_mode or is_mate) else False),
+            )
+            added += 1
 
     # 6: draughts100
     for _ in range(max(1, per_domain // 2)):
@@ -1591,6 +1593,7 @@ def _run_hard_mining_dagger(
                         is_2p=True,
                         is_tac=st_snap.is_tactical(oa),
                         scored_alts=ranked,
+                        domain_id=(5 if is960 else 4),
                         has_dist=(not v7_mode or ov >= 500.0),
                     )
                     added += 1
@@ -2801,6 +2804,10 @@ def train_v3(args: argparse.Namespace) -> None:
     p3_losses_buf: list[float] = []
     gumbel_kl_buf: list[float] = []
 
+    if (is_v6 or is_v7) and isinstance(dagger_buf, DomainStratifiedRingBuffer) and args.max_steps >= 20:
+        seeded = _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=40, v7_mode=is_v7)
+        print(f"[ts17] Pre-seeded DomainStratifiedRingBuffer with {seeded} multi-domain tactical/frontier items", flush=True)
+
     for step in range(1, args.max_steps + 1):
         # Progressive curriculum stage unlocking
         frac = float(step) / float(max(1, args.max_steps))
@@ -2954,12 +2961,12 @@ def train_v3(args: argparse.Namespace) -> None:
                 bank_s=bank_s,
                 bank_o=bank_o,
                 dagger_buf=dagger_buf,
-                kl_weight=(0.12 if is_v7 else 0.25),
+                kl_weight=(0.06 if is_v7 else 0.25),
                 clean_v7_targets=is_v7,
             )
             gumbel_kl_buf.append(float(sp_rep["kl"]))
             if is_v6 or is_v7 or isinstance(dagger_buf, DomainStratifiedRingBuffer):
-                _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=2, v7_mode=is_v7)
+                _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=3, v7_mode=is_v7)
 
         if step % 100 == 0:
             p2_last = p2_losses_buf[-1]
