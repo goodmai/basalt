@@ -18,6 +18,23 @@ package enum GGUFDequant {
         floats(data.bytes, type: type, count: count)
     }
 
+    package static func q4_0Floats(_ raw: RawSpan, count: Int) -> [Float] {
+        precondition(count >= 0 && count.isMultiple(of: 32) && raw.byteCount == (count / 32) * 18)
+        return [Float](capacity: count) { out in
+            var block = InlineArray<32, Float>(repeating: 0)
+            for index in 0 ..< count / 32 {
+                let source = raw.extracting(index * 18 ..< (index + 1) * 18)
+                let d = half(source, 0)
+                for j in 0 ..< 16 {
+                    let q = Int(source[2 + j])
+                    block[j] = d * Float((q & 0xf) - 8)
+                    block[j + 16] = d * Float((q >> 4) - 8)
+                }
+                for offset in 0 ..< 32 { out.append(block[offset]) }
+            }
+        }
+    }
+
     static func decode(_ b: RawSpan, type: GGMLType, into y: inout MutableSpan<Float>) {
         switch type {
         case .f32: y[0] = Float(bitPattern: u32(b, 0))

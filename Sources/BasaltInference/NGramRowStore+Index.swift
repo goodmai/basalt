@@ -39,9 +39,10 @@ public struct NGramTableIndex: Sendable, Equatable {
     public let rowScalesBytes: Int
     public let rowBiasesBytes: Int
     public let shards: [NGramShardSpan]
+    public var fp8Scale: Float?
 
     public var rowTotalBytes: Int { rowWeightBytes + rowScalesBytes + rowBiasesBytes }
-    public var outputDType: DType { scalesDType ?? weightDType }
+    public var outputDType: DType { fp8Scale != nil ? .bfloat16 : (scalesDType ?? weightDType) }
 
     public func locate(row idx: Int) throws(BasaltError) -> NGramRowLocation {
         guard idx >= 0, idx < totalRows else {

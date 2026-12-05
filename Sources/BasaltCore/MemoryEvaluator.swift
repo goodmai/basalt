@@ -261,7 +261,9 @@ extension MemoryEvaluator {
     ) -> MemoryAssessment {
         let id = modelId ?? directory.lastPathComponent
         let localSize = OrchestratorPolicy.resolvedDirectorySize(at: directory)
-        let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory, perLayerTableOnDisk: perLayerTableOnDisk)
+        let edge0 = ModelFitAnalyzer.edge0PackSummary(in: directory)
+        let ssdResident = edge0?.ssdResidentPLEBytes
+            ?? ModelFitAnalyzer.ssdResidentBytes(in: directory, perLayerTableOnDisk: perLayerTableOnDisk)
         let workingSize = max(Int64(0), localSize - ssdResident.rawValue)
         let modelMB = Int(workingSize / (1024 * 1024))
         let total = ModelDefinition.inferTotalParameters(id: id, name: "", ramMB: Int64(modelMB))
@@ -270,7 +272,12 @@ extension MemoryEvaluator {
         let kvBytes = kv.bytes(tokens: TokenCount(contextLength), kvPrecision: kvPrecision, zones: kvZones)
         var footprint = Footprint(required: loaded + kvBytes, weights: ByteCount(workingSize), kv: kv, kvPrecision: kvPrecision, kvZones: kvZones)
         let selectedStreaming = expertStreaming ?? ExpertStreaming()
-        if let stacked = ModelFitAnalyzer.stackedExperts(in: directory) {
+        if let edge0 {
+            footprint.streaming = ExpertStreamingFootprint(
+                residentWeights: edge0.residentWeights, expertBytes: edge0.expertBytes, kv: kvBytes,
+                host: ExpertArenaHost(resources: resources), streaming: selectedStreaming)
+            footprint.admitsStreaming = expertStreaming != nil || (!disableExpertStreaming && !ExpertStreaming.isDisabledByEnvironment())
+        } else if let stacked = ModelFitAnalyzer.stackedExperts(in: directory) {
             footprint.streaming = ExpertStreamingFootprint(
                 residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: kvBytes,
                 host: ExpertArenaHost(resources: resources), streaming: selectedStreaming)

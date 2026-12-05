@@ -38,25 +38,17 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let scores = softmax(gate(x).asType(.float32), axis: -1, precise: true)
-        let k = min(topK, scores.dim(-1))
-        let indices = stopGradient(argSort(-scores, axis: -1)[.ellipsis, ..<k]).asType(.int32)
-        var weights = takeAlong(scores, indices, axis: -1)
-        if normTopkProb {
-            weights = weights / (weights.sum(axis: -1, keepDims: true) + MLXArray(Float(1e-20)))
-        }
-        let expertOut = switchMLP(x, indices)
-        var out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1))
+        let routed = LatentMoEReduction.routeSoftmax(logits: gate(x), topK: topK, normTopkProb: normTopkProb)
+        let expertOut = switchMLP(x, routed.indices)
+        let out = (expertOut.asType(.float32) * routed.weights.expandedDimensions(axis: -1))
             .sum(axis: -2)
             .asType(x.dtype)
-        if let sharedExpert {
-            var shared = sharedExpert(x)
-            if let sharedExpertGate {
-                shared = sigmoid(sharedExpertGate(x).asType(.float32)).asType(shared.dtype) * shared
-            }
-            out = out + shared
-        }
-        return out
+        return LatentMoEReduction.addSharedExpert(
+            x,
+            to: out,
+            sharedExpert: sharedExpert,
+            sharedExpertGate: sharedExpertGate
+        )
     }
 }
 
@@ -79,9 +71,31 @@ package final class Qwen4ExpDecoderLayer: Module {
         } else {
             self._selfAttn.wrappedValue = Qwen4Attention(config.base)
         }
-        self._mlp.wrappedValue = config.isMoELayer(layerIdx)
-            ? Qwen4ExpSparseMoeBlock(config)
-            : Qwen4MLP(config.base)
+        if config.isMoELayer(layerIdx) {
+            if let latentSize = config.latentSize {
+                self._mlp.wrappedValue = GroupLatentMoEMixer(
+                    config: GroupLatentMoEConfig(
+                        dimensions: .init(
+                            hiddenSize: config.base.hiddenSize,
+                            latentSize: latentSize,
+                            moeIntermediateSize: config.moeIntermediateSize,
+                            sharedExpertIntermediateSize: config.sharedExpertIntermediateSize
+                        ),
+                        routing: .init(
+                            numExperts: config.numExperts,
+                            numGroups: config.latentGroups,
+                            topK: config.numExpertsPerToken,
+                            normTopkProb: config.normTopkProb
+                        )
+                    ),
+                    expertLabels: config.expertLabels
+                )
+            } else {
+                self._mlp.wrappedValue = Qwen4ExpSparseMoeBlock(config)
+            }
+        } else {
+            self._mlp.wrappedValue = Qwen4MLP(config.base)
+        }
         self._attnHyperConnection.wrappedValue = Qwen4GatedResidual(config.base)
         self._mlpHyperConnection.wrappedValue = Qwen4GatedResidual(config.base)
         self._ple.wrappedValue = config.hasPLE(at: layerIdx) ? Qwen4ExpPLEBlock(config) : nil
@@ -182,7 +196,8 @@ public final class Qwen4ExpTextModel: Module {
 
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "qwen4_exp"
-    public static let supportedModelTypes = [modelType]
+    public static let latentModelType = "qwen4_exp_latent"
+    public static let supportedModelTypes = [modelType, latentModelType]
 
     public let vocabularySize: Int
     public let kvHeads: [Int]

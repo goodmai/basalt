@@ -117,30 +117,11 @@ public final class NGramRowStore {
     private var cache: NGramRowLRUCache
     private var isClosed = false
 
-    public convenience init(
-        directory: URL,
-        config: NGramRowStoreConfig = NGramRowStoreConfig()
+    internal init(
+        preindexed tableIndex: NGramTableIndex,
+        urls: [URL],
+        config: NGramRowStoreConfig
     ) throws(BasaltError) {
-        let urls = ModelFitAnalyzer.safetensorsShards(in: directory)
-        guard !urls.isEmpty else {
-            throw .inferenceError("ngram row store: no safetensors shards in \(directory.lastPathComponent)")
-        }
-        try self.init(shards: urls, config: config)
-    }
-
-    public init(
-        shards urls: [URL],
-        config: NGramRowStoreConfig = NGramRowStoreConfig()
-    ) throws(BasaltError) {
-        guard !urls.isEmpty else {
-            throw .inferenceError("ngram row store: shard list is empty")
-        }
-        var parsedShards: [SafetensorsShard] = []
-        parsedShards.reserveCapacity(urls.count)
-        for url in urls {
-            parsedShards.append(try SafetensorsShard(url: url))
-        }
-        let tableIndex = try Self.buildIndex(from: parsedShards, config: config)
         var opened = UniqueArray<OwnedFileDescriptor>()
         opened.reserveCapacity(urls.count)
         for url in urls {
@@ -477,6 +458,9 @@ extension NGramRowStore {
     }
 
     fileprivate static func decodeBatch(scratch: [UInt8], layout: BatchLayout, index: NGramTableIndex) -> MLXArray {
+        if let fp8Scale = index.fp8Scale {
+            return decodeFP8Batch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, fp8Scale: fp8Scale)
+        }
         let weights = MLXArray(Data(scratch[0 ..< layout.weightBytes]), [layout.uniqueCount, index.weightCols], dtype: index.weightDType)
         guard let quant = index.quantization, let scalesDType = index.scalesDType else { return weights }
         let scales = MLXArray(
