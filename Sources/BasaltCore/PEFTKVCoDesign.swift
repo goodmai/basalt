@@ -160,7 +160,22 @@ public struct SharedALoRATenantKey: Hashable, Sendable {
     }
 }
 
-public struct SharedALoRACacheMetrics: Sendable, Equatable {
+public enum SharedALoRACompatibility: Sendable, Equatable {
+    case exactSharedA(fingerprint: String, nonKVMatchesBase: Bool)
+    case incompatible(reason: String)
+
+    public var isCompatibleWithExactMode: Bool {
+        if case .exactSharedA(_, let matchesBase) = self { return matchesBase }
+        return false
+    }
+
+    public var fingerprint: String? {
+        if case .exactSharedA(let fp, _) = self { return fp }
+        return nil
+    }
+}
+
+public struct SharedALoRACacheMetrics: Sendable, Codable, Equatable {
     public var hits: Int = 0
     public var misses: Int = 0
     public var sharedEntries: Int = 0
@@ -168,6 +183,8 @@ public struct SharedALoRACacheMetrics: Sendable, Equatable {
     public var perTenantSavedBytes: Int = 0
     public var evictions: Int = 0
     public var rejectedMismatches: Int = 0
+
+    public init() {}
 }
 
 public struct SharedALoRACachePolicy: Sendable, Equatable {
@@ -178,13 +195,27 @@ public struct SharedALoRACachePolicy: Sendable, Equatable {
         var servedTenants: Set<String>
     }
 
-    public let byteBudget: Int
+    public private(set) var byteBudget: Int
     private var records: [SharedALoRASharedKey: Record] = [:]
     private var clock: Int = 0
     public private(set) var metrics = SharedALoRACacheMetrics()
 
     public init(byteBudget: Int = 512 << 20) {
         self.byteBudget = max(0, byteBudget)
+    }
+
+    @discardableResult
+    public mutating func rebudget(_ newBudget: Int) -> [SharedALoRASharedKey] {
+        byteBudget = max(0, newBudget)
+        return evictIfNeeded()
+    }
+
+    public mutating func recordMiss() {
+        metrics.misses += 1
+    }
+
+    public mutating func recordMismatch() {
+        metrics.rejectedMismatches += 1
     }
 
     @discardableResult
@@ -251,15 +282,18 @@ public struct SharedALoRACachePolicy: Sendable, Equatable {
 
 public struct PEFTKVCoDesignConfig: Sendable, Codable, Equatable {
     public var sharedALoRAKV: Bool
+    public var sharedALoRAApprox: Bool
     public var patchKV: PatchKVConfig?
     public var longLoRA: LongLoRAConfig?
 
     public init(
         sharedALoRAKV: Bool = false,
+        sharedALoRAApprox: Bool = false,
         patchKV: PatchKVConfig? = nil,
         longLoRA: LongLoRAConfig? = nil
     ) {
         self.sharedALoRAKV = sharedALoRAKV
+        self.sharedALoRAApprox = sharedALoRAApprox
         self.patchKV = patchKV
         self.longLoRA = longLoRA
     }

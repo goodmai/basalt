@@ -65,11 +65,35 @@ struct LookupOptions {
     var requested: Bool { speculative || jumpForward }
 }
 
+struct SharedAPrefillPayload: Sendable {
+    let baseNamespace: String
+    let fingerprint: String
+    let tenantID: String
+    let tokens: [Int]
+    let layers: [SharedALoRALayerPrefill]
+}
+
+struct SharedAPrefillHit: Sendable {
+    let reusedTokens: Int
+    let layers: [SharedALoRALayerPrefill]
+    let tenant: SharedALoRATenantAdapter
+    let hints: CoDesignModelHints?
+}
+
+struct SharedAPrefillCapture: Sendable {
+    let baseNamespace: String
+    let tenantID: String
+    let basis: SharedALoRASharedBasis
+    let hints: CoDesignModelHints?
+}
+
 struct CachedPrompt {
     var reuse: (cache: PromptCache, reusedTokens: Int)?
     var cuts: [Int] = []
     var boundary: Int
     var blend: (store: CacheBlendStore, namespace: String)?
+    var sharedAHit: SharedAPrefillHit? = nil
+    var sharedACapture: SharedAPrefillCapture? = nil
 }
 
 struct LaunchOptions {
@@ -96,6 +120,9 @@ struct LaunchOptions {
     var prefillScratch: PrefillAttentionScratch?
     var diffusion: BlockDiffusionConfig?
     var ringShards: Int?
+    var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
+    var coDesignHints: CoDesignModelHints? = nil
+    var promptTokens: [Int] = []
     var reasoningPolicy: ReasoningPolicy? = nil
     var defaultReasoningEffort: String? = nil
 }
@@ -148,6 +175,9 @@ struct GenerationLauncher {
     let started: ContinuousClock.Instant
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
     var effortSteering: ReasoningPolicy? = nil
+    var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
+    var coDesignHints: CoDesignModelHints? = nil
+    var promptTokens: [Int] = []
 
     func handing(_ iterator: some TokenIteratorProtocol, promptTokens: Int) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
         MLXInferenceEngine.handOffWithOnyx(
@@ -192,7 +222,7 @@ struct GenerationLauncher {
         plan.apply(to: fresh)
         defer { plan.restore(fresh) }
         let launchParams = parameters(for: plan)
-        if let batch, let layers = BatchedTokenIterator.batchableLayers(fresh),
+        if patchResiduals.isEmpty, let batch, let layers = BatchedTokenIterator.batchableLayers(fresh),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
@@ -203,7 +233,7 @@ struct GenerationLauncher {
                     forwardProbe: context.probe),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
-        guard lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
+        guard patchResiduals.isEmpty, lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
               PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
             return try probed(input, cache: fresh, parameters: launchParams.lastRowPrefill, layers: fresh)
         }
@@ -273,10 +303,15 @@ struct GenerationLauncher {
         return rows.map { KEqVRowKVCache.replacingFullAttention(layers, model: context.model, layout: $0) } ?? layers
     }
 
-    func cached(_ prompt: CachedPrompt, batch: BatchedDecoder?, lookup: LookupOptions, rows: KEqVRowLayout? = nil) throws -> MLXInferenceEngine.GenerationLaunch {
+    func cached(_ prompt: CachedPrompt, batch: BatchedDecoder?, lookup: LookupOptions, options: LaunchOptions? = nil, rows: KEqVRowLayout? = nil) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: params)
         let resolved = try resolvedPromptCache(prompt, rows: rows)
         var (cache, reused) = (resolved.cache, resolved.reused)
+        let capturedSharedA: SharedAPrefillPayload? = if let cap = prompt.sharedACapture, prompt.sharedAHit == nil, !MLXInferenceEngine.carriesMoreThanTokens(input) {
+            try Self.captureSharedPayload(cap, tokens: input.text.tokens.asArray(Int.self), model: context.model)
+        } else {
+            nil
+        }
         let blended = cache.isHybrid ? nil : resolved.prompt.blend.flatMap {
             $0.store.extend(
                 cache, prompt: input.text.tokens.asArray(Int.self), from: reused, namespace: $0.namespace,
@@ -310,39 +345,61 @@ struct GenerationLauncher {
             return MLXInferenceEngine.GenerationLaunch(
                 stream: stream, task: task, cache: keepable ? head.kept : nil, anchors: keepable ? head.anchors : [],
                 reusedTokens: TokenCount(reused), exactTokens: TokenCount(blended?.exactPrefix ?? Int.max), prefillSeconds: prefill,
-                onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil)
+                onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil, sharedAPrefill: capturedSharedA)
         }
-        if let batch, head.state == nil, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
+        let patchResiduals = options?.patchResiduals ?? [:]
+        if let batch, head.state == nil, patchResiduals.isEmpty, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             let decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
             return launching(try BatchedTokenIterator(
                 input: tail, model: context.model, layers: layers, decoding: decoding,
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
         }
-        if lookup.requested, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
+        if lookup.requested, patchResiduals.isEmpty, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(
                 prompt: PromptLookupTokenIterator.Prompt(input: tail, history: input.text.tokens.asArray(Int.self)), model: context.model,
                 cache: cache.layers, state: head.state,
                 decoding: DecodingSettings(processor: processor, parameters: launchParams, forwardProbe: context.probe),
                 lookup: lookup))
         }
+        let patchGraph = patchResiduals.isEmpty ? nil : CoDesignModelGraph(context.model, hints: options?.coDesignHints)
+        var decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
+        decoding.patchKV = patchGraph.map { PatchKVRuntime(graph: $0, residuals: patchResiduals) }
         return launching(try ProbedTokenIterator(
-            input: tail, model: context.model, cache: cache.layers, state: head.state,
-            decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)))
+            input: tail, model: context.model, cache: cache.layers, state: head.state, decoding: decoding))
     }
 }
 
 extension GenerationLauncher {
+    private static func captureSharedPayload(
+        _ cap: SharedAPrefillCapture, tokens: [Int], model: any LanguageModel
+    ) throws -> SharedAPrefillPayload? {
+        guard !tokens.isEmpty else { return nil }
+        let layers = try SharedALoRAExtractor.captureBasePrefix(
+            model: model, tokens: tokens, sharedBasis: cap.basis, hints: cap.hints)
+        return SharedAPrefillPayload(
+            baseNamespace: cap.baseNamespace, fingerprint: cap.basis.sharedAFingerprint,
+            tenantID: cap.tenantID, tokens: tokens, layers: layers)
+    }
+
     func probed(
         _ input: LMInput,
         cache: [any KVCache]?,
         parameters: GenerateParameters,
         layers: [any KVCache]? = nil
     ) throws -> MLXInferenceEngine.GenerationLaunch {
-        uncached(
+        try components.validate(parameters: parameters)
+        let resolvedCache = try cache ?? context.model.newCache(parameters: parameters)
+        var decoding = DecodingSettings(
+            processor: components.makeProcessor(parameters: parameters),
+            parameters: parameters,
+            forwardProbe: context.probe)
+        if !patchResiduals.isEmpty, let patchGraph = CoDesignModelGraph(context.model, hints: coDesignHints) {
+            decoding.patchKV = PatchKVRuntime(graph: patchGraph, residuals: patchResiduals)
+        }
+        return uncached(
             try ProbedTokenIterator(
-                input: input, model: context.model, cache: cache,
-                parameters: parameters, components: components, forwardProbe: context.probe),
+                input: input, model: context.model, cache: resolvedCache, state: nil, decoding: decoding),
             layers: layers)
     }
 }
@@ -373,6 +430,15 @@ extension GenerationLauncher {
     }
 
     func resolvedPromptCache(_ prompt: CachedPrompt, rows: KEqVRowLayout? = nil) throws -> (prompt: CachedPrompt, cache: PromptCache, reused: Int) {
+        if let hit = prompt.sharedAHit {
+            let layers = try SharedALoRAExtractor.materializeCaches(
+                prefill: hit.layers, seqLen: hit.reusedTokens, tenant: hit.tenant,
+                model: context.model, parameters: params, hints: hit.hints)
+            let materialized = PromptCache(layers)
+            var resolved = prompt
+            resolved.reuse = (materialized, hit.reusedTokens)
+            return (resolved, materialized, hit.reusedTokens)
+        }
         let reusable = usableReuse(prompt.reuse)
         var resolved = prompt
         resolved.reuse = reusable

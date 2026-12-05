@@ -27,6 +27,15 @@ struct QualitySubcommand: AsyncParsableCommand {
     @Flag(name: .customLong("allow-tokenizer-mismatch"), help: "Score even when the pack's tokenizer file differs from the reference's and the reference prompt tokens do not round-trip through it")
     var allowTokenizerMismatch = false
 
+    @Flag(name: .customLong("patch-kv"), help: "Enable analytical PatchKV compensation when scoring quantized KV caches")
+    var patchKV = false
+
+    @Option(name: .customLong("patch-kv-lambda"), help: "Ridge lambda for PatchKV in (0, 100]")
+    var patchKVLambda: Float = PatchKVConfig.defaultRidgeLambda
+
+    @Option(name: .customLong("patch-kv-rank"), help: "Low-rank cap (1...512) for analytical PatchKV patches")
+    var patchKVRank: Int?
+
     static func precision(_ setting: KVBitsSetting) -> KVPrecision? {
         setting.fixedPrecision.flatMap { $0.isUniformAffine || $0.turbo ? $0 : nil }
     }
@@ -35,6 +44,13 @@ struct QualitySubcommand: AsyncParsableCommand {
         if let limit, limit < 1 { throw ValidationError("--limit takes a positive number of prompts") }
         if let kvBits, Self.precision(kvBits) == nil {
             throw ValidationError("--kv-bits for quality takes a uniform width or turbo3, turbo4, turbo8v4; auto, zoned, KVarN and GaugeRoPE caches are not scored")
+        }
+        if patchKV {
+            do {
+                try PatchKVConfig(ridgeLambda: patchKVLambda, patchRank: patchKVRank).validate(prefix: "quality")
+            } catch {
+                throw ValidationError(error.localizedDescription)
+            }
         }
     }
 
@@ -50,6 +66,10 @@ struct QualitySubcommand: AsyncParsableCommand {
         var configuration = EngineConfiguration.standard
         configuration.promptCacheBytes = 0
         configuration.kvPrecision = precision
+        if patchKV {
+            configuration.peftKVCoDesign = PEFTKVCoDesignConfig(
+                patchKV: PatchKVConfig(ridgeLambda: patchKVLambda, patchRank: patchKVRank))
+        }
         let engine = MLXInferenceEngine(configuration)
         try await engine.load(modelPath: modelPath)
         let check = try await tokenizerCheck(rows, modelPath: modelPath, engine: engine)

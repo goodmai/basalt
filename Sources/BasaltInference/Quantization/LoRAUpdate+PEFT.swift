@@ -19,10 +19,12 @@ struct LoRAUpdate {
 
     let scale: Float
     let pairs: [String: Pair]
+    let extras: [String: MLXArray]
 
-    init(scale: Float, pairs: [String: Pair]) {
+    init(scale: Float, pairs: [String: Pair], extras: [String: MLXArray] = [:]) {
         self.scale = scale
         self.pairs = pairs
+        self.extras = extras
     }
 
     init(directory: URL, keys: [String: URL]) throws {
@@ -58,6 +60,7 @@ struct LoRAUpdate {
         }
         self.scale = configuration.loraParameters.scale
         self.pairs = pairs
+        self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
     }
 
     private static func resolveMagnitude(in arrays: [String: MLXArray], base: String, isDoRA: Bool) throws -> MLXArray? {
@@ -87,6 +90,7 @@ struct LoRAUpdate {
         guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no AdaLoRA weights") }
         self.scale = configuration.adaloraParameters.scale
         self.pairs = pairs
+        self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
     }
 
     static func merged(_ weight: MLXArray, _ pair: Pair, scale: Float, layer: String) throws -> MLXArray {
@@ -128,6 +132,7 @@ extension LoRAUpdate {
         let resolved = try Self.collectPEFTPairs(raw: raw, dora: configuration.dora, keys: keys, directory: directory)
         self.scale = configuration.scale
         self.pairs = resolved
+        self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
     }
 
     private static func loadPEFTConfig(at directory: URL) throws -> PEFTLoRAConfiguration {

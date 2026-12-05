@@ -181,6 +181,13 @@ extension MLXInferenceEngine {
             }
             return adapter
         }
+        if LongLoRAAdapterContainer.isLongLoRADirectory(directory) {
+            do {
+                return try LongLoRAAdapterContainer.from(directory: directory)
+            } catch {
+                throw refused("invalid LongLoRA adapter directory: \(briefly(error))")
+            }
+        }
         switch probeFineTuneType(directory) {
         case "adalora":
             do {

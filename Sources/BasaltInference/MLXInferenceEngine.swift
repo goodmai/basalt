@@ -91,13 +91,16 @@ public actor MLXInferenceEngine: InferenceEngine {
             let namespace = GenerationPlan.cacheNamespace(
                 request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
                 media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
+            let baseNamespace = GenerationPlan.baseCacheNamespace(
+                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
+                media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
             let constraint = try await checkedConstraint(request, settings, prompt, container: container)
             let boundary = max(prompt.media.end, try await boundary(namespace, prompt, rendered, container: container, epoch: guardState.epoch))
             let plan = makeGenerationPlan(request, settings, namespace: namespace, prompt: prompt, constraint: constraint)
             try await restoreIfNeeded(namespace, drafts: plan.drafts, tokens: prompt.tokens, container: container, epoch: guardState.epoch)
             try checkGenerationState(guardState)
             reconcileMemoryLimits()
-            let claim = try claimCache(namespace, drafts: plan.drafts, tokens: prompt.tokens, mediaEnd: prompt.media.end)
+            let claim = try claimCache(namespace, baseNamespace: baseNamespace, plan: plan, tokens: prompt.tokens, mediaEnd: prompt.media.end)
             let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: effectiveSearchAnchorLimit())
             let anchors = plan.findsAnchors ? await anchorOffsets(rendered, search, container: container, tools: toolSpecs) : []
             let (constrained, alarm) = NonFiniteLogitGuard.guarding(
@@ -105,10 +108,14 @@ public actor MLXInferenceEngine: InferenceEngine {
                 temperature: params.temperature)
             var options = LaunchOptions(
                 params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil,
-                keepsCache: namespace != nil, reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
-            await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
+                keepsCache: namespace != nil || claim.sharedAHit != nil || claim.sharedACapture != nil,
+                reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
+            options.promptTokens = prompt.tokens
+            try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
-            let cached = CachedPrompt(reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend)
+            let cached = CachedPrompt(
+                reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend,
+                sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
             let launch = try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID)
             launches[claim.leaseID] = launch
             let route = RelayRoute(
@@ -247,6 +254,11 @@ extension MLXInferenceEngine {
                 recurrentBaselineNorms[layer.layerIndex] = layer.frobeniusNorm
             }
         }
+        if let shared = launch.sharedAPrefill {
+            promptCaches.storeSharedAPrefix(
+                baseNamespace: shared.baseNamespace, fingerprint: shared.fingerprint,
+                tokens: shared.tokens, layers: shared.layers, tenantID: shared.tenantID)
+        }
         if let namespace {
             let (tokens, anchors) = (Array(prompt.prefix(launch.exactTokens.rawValue)), launch.anchors)
             let snapshotBytes = launch.cache.flatMap(RecurrentSnapshot.init(of:))?.bytes
@@ -314,6 +326,7 @@ extension MLXInferenceEngine {
             constrained: constraint != nil, jumpsForward: constraint?.fastForward == true,
             hasMTPDrafter: hasMTPDrafter, drafterKeepsState: modelFacts.mtpDrafterKeepsState,
             penalized: penalizes(request), blendAvailable: cacheBlend != nil,
+            sharedAKVAvailable: modelFacts.adapter != nil && activeServedAdapter?.sharedALoRA != nil,
             modelIsHybrid: modelIsHybrid, modelHasRecurrentState: modelHasRecurrentState,
             quantizedKVStart: configuration.quantizedKVStart))
     }

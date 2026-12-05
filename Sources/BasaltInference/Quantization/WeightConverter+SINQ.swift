@@ -68,7 +68,7 @@ extension WeightConverter {
         let groupByKey = Self.indexSINQGroups(groups)
         var evaluatedGroups: Set<Int> = []
         var stagedOutputs: [String: [String: MLXArray]] = [:]
-        var shardCache = SingleShardCache()
+        var shardCache = SingleShardCache(extras: inputs.lora?.extras ?? [:])
         var sinqAcc = SINQAccumulator(calibrationTokens: inputs.calibrationTokens)
         var writer = ShardWriter(directory: output, maxBytes: maxShardBytes, metadata: ["format": format == .hf ? "pt" : "mlx"])
         var summary = Summary()
@@ -149,10 +149,12 @@ struct SINQAccumulator {
 }
 
 struct SingleShardCache {
+    var extras: [String: MLXArray] = [:]
     var current: (url: URL, arrays: [String: MLXArray])?
     var extra: (url: URL, arrays: [String: MLXArray])?
 
     mutating func tensor(_ key: String, in layout: SourceLayout) throws -> MLXArray? {
+        if let override = extras[key] { return override }
         guard let url = layout.shardOf[key] else { return nil }
         if current?.url == url, let val = current?.arrays[key] { return val }
         if extra?.url == url, let val = extra?.arrays[key] { return val }

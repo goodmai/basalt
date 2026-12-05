@@ -88,6 +88,7 @@ struct PromptCacheTree {
     private var clock = 0
     var tieredKV: TieredPromptCacheTracker
     var pagedKV = PagedKVUsage()
+    var sharedA = SharedAPrefixTrie()
 
     init(
         byteBudget: ByteCount,
@@ -180,6 +181,7 @@ struct PromptCacheTree {
         byteBudget = max(0, bytes)
         tieredKV.reconfigure(ramBudgetBytes: byteBudget.rawValue)
         evict()
+        sharedA.trim(to: max(0, byteBudget - byteCount))
     }
 
     mutating func rebudget(_ bytes: ByteCount, anchorLimit: Int, snapshotByteBudget: ByteCount?) {
@@ -188,11 +190,13 @@ struct PromptCacheTree {
         self.snapshotByteBudget = snapshotByteBudget
         tieredKV.reconfigure(ramBudgetBytes: byteBudget.rawValue)
         evict()
+        sharedA.trim(to: max(0, byteBudget - byteCount))
     }
 
     mutating func removeAll() {
         (roots, byteCount, snapshotByteCount, leafCount, rowTemplates) = ([:], 0, 0, 0, [:])
         tieredKV.reset(ramBudgetBytes: byteBudget.rawValue)
+        sharedA.removeAll()
     }
 
     static func walk(from root: PromptCacheNode, along tokens: [Int]) -> [Step] {

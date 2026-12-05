@@ -143,7 +143,7 @@ struct LongLoRAS2AttnTests {
         let tiny = try TinyModel.make(.qwen3)
         let tokens = MLXArray((0 ..< 12).map { Int32($0 + 1) }).reshaped(1, 12)
         let stockLogits = tiny(tokens, cache: nil)
-        let s2ModelLogits = LongLoRATrainer.forward(model: tiny, tokens: tokens, groupSize: 16)
+        let s2ModelLogits = try LongLoRATrainer.forward(model: tiny, tokens: tokens, groupSize: 16)
         #expect(CoDesignTestSupport.maxAbsDiff(stockLogits, s2ModelLogits) < 1e-4)
         #expect(CoDesignTestSupport.argmaxLastToken(stockLogits) == CoDesignTestSupport.argmaxLastToken(s2ModelLogits))
     }
@@ -175,8 +175,8 @@ struct LongLoRAS2AttnTests {
         let tiny = try TinyModel.make(.qwen3)
         let tBase = MLXArray((0 ..< 16).map { Int32($0 + 1) }).reshaped(1, 16)
         let tTail = MLXArray((0 ..< 15).map { Int32($0 + 1) } + [Int32(99)]).reshaped(1, 16)
-        let outBase = LongLoRATrainer.forward(model: tiny, tokens: tBase, groupSize: 8)
-        let outTail = LongLoRATrainer.forward(model: tiny, tokens: tTail, groupSize: 8)
+        let outBase = try LongLoRATrainer.forward(model: tiny, tokens: tBase, groupSize: 8)
+        let outTail = try LongLoRATrainer.forward(model: tiny, tokens: tTail, groupSize: 8)
         #expect(CoDesignTestSupport.maxAbsDiff(outTail[0..., ..<15, 0...], outBase[0..., ..<15, 0...]) < 1e-6)
     }
 
@@ -236,14 +236,12 @@ struct PatchKVEngineTests {
         let kvDeltas: [Int: (k: PatchKVProjectionDelta?, v: PatchKVProjectionDelta?)] = [
             lastIdx: (PatchKVProjectionDelta(a: kA, b: kB, scale: 0.1), PatchKVProjectionDelta(a: vA, b: vB, scale: 0.1))
         ]
-        let kLinear = try #require(graph.layers[lastIdx].k as? Linear)
-        let vLinear = try #require(graph.layers[lastIdx].v as? Linear)
-        let appliedK = CoDesignRestorableWeight.apply(deltaWeight: (0.1 * matmul(kA, kB)).transposed(), to: kLinear)
-        let appliedV = CoDesignRestorableWeight.apply(deltaWeight: (0.1 * matmul(vA, vB)).transposed(), to: vLinear)
-        defer {
-            appliedK.restore()
-            appliedV.restore()
-        }
+        let deltaAdapter = SharedALoRATenantAdapter(
+            tenantID: "kv-delta", sharedAFingerprint: "fp",
+            layers: [lastIdx: SharedALoRATenantLayerHead(kB: kB, vB: vB, scale: 0.1)])
+        let deltaBasis = SharedALoRASharedBasis(layers: [lastIdx: SharedALoRALayerBasis(kA: kA, vA: vA)])
+        let appliedKV = deltaAdapter.applyIndependent(to: tiny, basis: deltaBasis)
+        defer { appliedKV.forEach { $0.restore() } }
         let (patchedLogits, recomputed) = try PatchKVEngine.evaluatePatchedSuffix(
             model: tiny, snapshot: snapshot, suffixTokens: suffix, kvDeltas: kvDeltas)
         #expect(recomputed == 0)
@@ -269,20 +267,18 @@ struct PatchKVEngineTests {
         eval(origWeightClone)
         let fullPostNorm = CoDesignTestSupport.randomArray([1, 12, 64], scale: 0.3, seed: 72)
         let compressedPostNorm = fullPostNorm + CoDesignTestSupport.randomArray([1, 12, 64], scale: 0.08, seed: 73)
-        let targetMLPOut = layer0.mlp(fullPostNorm)
-        let compressedMLPOut = layer0.mlp(compressedPostNorm)
+        let targetMLPOut = layer0.applyMLP(fullPostNorm, patchResidual: nil)
+        let compressedMLPOut = layer0.applyMLP(compressedPostNorm, patchResidual: nil)
         let mlpMid = silu(gate(compressedPostNorm)) * up(compressedPostNorm)
         let residual = (targetMLPOut - compressedMLPOut).reshaped(12, -1)
-        let patches = try PatchKVEngine.applyAnalyticalMLPCompensation(
-            to: tiny,
+        let patches = try PatchKVEngine.computeLowRankPatches(
             layerResiduals: [0: (inputs: mlpMid.reshaped(12, -1), targetDelta: residual)],
             config: PatchKVConfig(ridgeLambda: 1e-4)
         )
-        let compensatedMLPOut = layer0.mlp(compressedPostNorm)
+        let compensatedMLPOut = layer0.applyMLP(compressedPostNorm, patchResidual: patches[0])
         let beforeErr = CoDesignTestSupport.maxAbsDiff(compressedMLPOut, targetMLPOut)
         let afterErr = CoDesignTestSupport.maxAbsDiff(compensatedMLPOut, targetMLPOut)
         #expect(afterErr < beforeErr * 0.1)
-        for patch in patches { patch.restore() }
         #expect(CoDesignTestSupport.maxAbsDiff(downLinear.weight, origWeightClone) == 0)
     }
 }

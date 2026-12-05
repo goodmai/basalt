@@ -27,11 +27,39 @@ public struct PatchKVProjectionDelta {
     }
 }
 
+public struct PatchKVLowRankResidual: Sendable {
+    public let u: MaterializedArray
+    public let v: MaterializedArray
+
+    public init(u: MLXArray, v: MLXArray) {
+        self.u = MLX.materialize(contiguous(u.asType(.float32)))
+        self.v = MLX.materialize(contiguous(v.asType(.float32)))
+    }
+
+    public var rank: Int { u.dim(1) }
+
+    public var byteCount: Int { u.nbytes + v.nbytes }
+
+    public func apply(to inputs: MLXArray) -> MLXArray {
+        let z = inputs.asType(.float32)
+        let projected = matmul(matmul(z, v), u.transposed())
+        return projected.asType(inputs.dtype)
+    }
+
+    public func materializeDelta() -> MLXArray {
+        let delta = matmul(u, v.transposed())
+        eval(delta)
+        return delta
+    }
+}
+
+@available(*, deprecated, message: "Use non-mutating PatchKVLowRankResidual or LoRA overlays instead")
 public struct CoDesignRestorableWeight {
     let linear: Linear
     let originalWeight: MLXArray
 
     public static func apply(deltaWeight: MLXArray, to linear: Linear) -> CoDesignRestorableWeight {
+        precondition(!(linear is QuantizedLinear), "CoDesignRestorableWeight cannot mutate QuantizedLinear")
         let origClone = linear.weight + MLXArray(0, dtype: linear.weight.dtype)
         eval(origClone)
         let updated = (linear.weight.asType(.float32) + deltaWeight.asType(.float32)).asType(linear.weight.dtype)
@@ -78,32 +106,50 @@ public struct PatchKVComparison: Sendable, Equatable {
 }
 
 public enum PatchKVMath {
-    public static func solveRidgePatch(
+    public static func solveLowRankResidual(
         inputs: MLXArray, targetDelta: MLXArray, lambda: Float, rank: Int? = nil
-    ) -> MLXArray {
+    ) -> PatchKVLowRankResidual {
         let z = inputs.asType(.float32)
         let dy = targetDelta.asType(.float32)
         let n = z.dim(0)
         let dIn = z.dim(1)
         let reg = Float(max(lambda, 1e-7))
-        let deltaW: MLXArray
         if PatchKVConfig.strategy(sampleCount: n, inputDim: dIn) == .dualWoodbury {
             let gram = matmul(z, z.transposed()) + reg * MLXArray.eye(n, dtype: .float32)
             let coeff = MLXLinalg.solve(gram, dy, stream: .cpu)
-            deltaW = matmul(coeff.transposed(), z)
-        } else {
-            let cov = matmul(z.transposed(), z) + reg * MLXArray.eye(dIn, dtype: .float32)
-            let sol = MLXLinalg.solve(cov, matmul(z.transposed(), dy), stream: .cpu)
-            deltaW = sol.transposed()
+            return factorDualWoodbury(uBase: coeff.transposed(), vBase: z.transposed(), rank: rank)
         }
-        guard let rank, rank > 0, rank < min(deltaW.dim(0), deltaW.dim(1)) else {
-            eval(deltaW)
-            return deltaW
+        let cov = matmul(z.transposed(), z) + reg * MLXArray.eye(dIn, dtype: .float32)
+        let sol = MLXLinalg.solve(cov, matmul(z.transposed(), dy), stream: .cpu)
+        let deltaW = sol.transposed()
+        let maxRank = min(deltaW.dim(0), deltaW.dim(1))
+        if let rank, rank > 0, rank < maxRank {
+            let (u, s, vt) = MLXLinalg.svd(deltaW, stream: .cpu)
+            let scaledU = u[0..., ..<rank] * s[..<rank].expandedDimensions(axis: 0)
+            return PatchKVLowRankResidual(u: scaledU, v: vt[..<rank, 0...].transposed())
         }
-        let (u, s, vt) = MLXLinalg.svd(deltaW, stream: .cpu)
-        let truncated = matmul(u[0..., ..<rank] * s[..<rank].expandedDimensions(axis: 0), vt[..<rank, 0...])
-        eval(truncated)
-        return truncated
+        return PatchKVLowRankResidual(u: deltaW, v: MLXArray.eye(dIn, dtype: .float32))
+    }
+
+    private static func factorDualWoodbury(uBase: MLXArray, vBase: MLXArray, rank: Int?) -> PatchKVLowRankResidual {
+        let sampleRank = uBase.dim(1)
+        guard let rank, rank > 0, rank < sampleRank, rank < min(uBase.dim(0), vBase.dim(0)) else {
+            return PatchKVLowRankResidual(u: uBase, v: vBase)
+        }
+        let (qU, rU) = MLXLinalg.qr(uBase, stream: .cpu)
+        let (qV, rV) = MLXLinalg.qr(vBase, stream: .cpu)
+        let core = matmul(rU, rV.transposed())
+        let (uC, sC, vtC) = MLXLinalg.svd(core, stream: .cpu)
+        let keep = min(rank, min(uC.dim(1), vtC.dim(0)))
+        let uFact = matmul(qU, uC[0..., ..<keep] * sC[..<keep].expandedDimensions(axis: 0))
+        let vFact = matmul(qV, vtC[..<keep, 0...].transposed())
+        return PatchKVLowRankResidual(u: uFact, v: vFact)
+    }
+
+    public static func solveRidgePatch(
+        inputs: MLXArray, targetDelta: MLXArray, lambda: Float, rank: Int? = nil
+    ) -> MLXArray {
+        solveLowRankResidual(inputs: inputs, targetDelta: targetDelta, lambda: lambda, rank: rank).materializeDelta()
     }
 
     static func patchLayerKV(
@@ -144,10 +190,18 @@ public enum PatchKVEngine {
             throw .invalidRequestStructure(details: "patchkv: empty prefix or unsupported model architecture")
         }
         let tokenArray = MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count)
-        var hidden = graph.embed(tokenArray)
+        var hidden = graph.embedInput(tokenArray)
+        let perLayer = graph.projectPerLayerInputs(tokenArray, hidden: hidden)
         var snapshots: [PatchKVLayerSnapshot] = []
-        for layer in graph.layers {
-            let step = layer.prefillSnapshot(hidden: hidden, seqLen: tokens.count)
+        var sharedKV: [Int: (keys: MLXArray, values: MLXArray)] = [:]
+        for idx in graph.layers.indices {
+            let layer = graph.layers[idx]
+            let prev = layer.kvSourceLayerIndex.flatMap { sharedKV[$0] }
+            let step = layer.prefillSnapshot(
+                hidden: hidden, seqLen: tokens.count,
+                perLayerInput: perLayer.map { $0[0..., 0..., idx, 0...] },
+                sharedKV: prev)
+            sharedKV[idx] = (step.rotatedK, step.values)
             eval(step.xNorm, step.preNormK, step.values, step.postNormH, step.hiddenOut)
             snapshots.append(PatchKVLayerSnapshot(
                 layerIndex: layer.index, inputNormedH: step.xNorm, preNormK: step.preNormK,
@@ -157,11 +211,43 @@ public enum PatchKVEngine {
         return PatchKVPrefixSnapshot(prefixTokens: tokens, layers: snapshots)
     }
 
+    public static func computeLowRankPatches(
+        layerResiduals: [Int: (inputs: MLXArray, targetDelta: MLXArray)],
+        config: PatchKVConfig = PatchKVConfig()
+    ) throws(BasaltError) -> [Int: PatchKVLowRankResidual] {
+        try config.validate(prefix: "patchkv")
+        var patches: [Int: PatchKVLowRankResidual] = [:]
+        for idx in layerResiduals.keys.sorted() {
+            guard let pair = layerResiduals[idx], pair.inputs.dim(0) > 0 else { continue }
+            patches[idx] = PatchKVMath.solveLowRankResidual(
+                inputs: pair.inputs, targetDelta: pair.targetDelta,
+                lambda: config.ridgeLambda, rank: config.patchRank)
+        }
+        return patches
+    }
+
+    public static func evaluateWithPatches(
+        model: any LanguageModel,
+        tokens: [Int],
+        patchResiduals: [Int: PatchKVLowRankResidual] = [:],
+        config: PatchKVConfig = PatchKVConfig()
+    ) throws(BasaltError) -> MLXArray {
+        try config.validate(prefix: "patchkv")
+        guard !tokens.isEmpty, let graph = CoDesignModelGraph(model) else {
+            throw .invalidRequestStructure(details: "patchkv: empty tokens or unsupported model architecture")
+        }
+        let tokenArray = MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count)
+        let logits = graph.forward(tokens: tokenArray, cache: nil, patchResiduals: patchResiduals)
+        eval(logits)
+        return logits
+    }
+
     public static func evaluatePatchedSuffix(
         model: any LanguageModel,
         snapshot: PatchKVPrefixSnapshot,
         suffixTokens: [Int],
         kvDeltas: [Int: (k: PatchKVProjectionDelta?, v: PatchKVProjectionDelta?)],
+        patchResiduals: [Int: PatchKVLowRankResidual] = [:],
         config: PatchKVConfig = PatchKVConfig()
     ) throws(BasaltError) -> (logits: MLXArray, recomputedPrefixTokens: Int) {
         try config.validate(prefix: "patchkv")
@@ -169,40 +255,36 @@ public enum PatchKVEngine {
             throw .invalidRequestStructure(details: "patchkv: invalid suffix tokens or snapshot layer mismatch")
         }
         let prefixLen = snapshot.prefixTokens.count
-        var hidden = graph.embed(MLXArray(suffixTokens.map(Int32.init)).reshaped(1, suffixTokens.count))
-        for layer in graph.layers {
-            let pair = kvDeltas[layer.index]
-            let (prefixK, prefixV) = PatchKVMath.patchLayerKV(
-                cached: snapshot.layers[layer.index], kDelta: pair?.k, vDelta: pair?.v, layer: layer, prefixLen: prefixLen)
-            hidden = layer.causalLayerAttention(
-                hidden: hidden, prefixKeys: prefixK, prefixValues: prefixV, offset: prefixLen).hiddenOut
+        let suffixArray = MLXArray(suffixTokens.map(Int32.init)).reshaped(1, suffixTokens.count)
+        var hidden = graph.embedInput(suffixArray)
+        let perLayer = graph.projectPerLayerInputs(suffixArray, hidden: hidden)
+        var sharedKV: [Int: (keys: MLXArray, values: MLXArray)] = [:]
+        for idx in graph.layers.indices {
+            let layer = graph.layers[idx]
+            let (prefixK, prefixV): (MLXArray, MLXArray)
+            if let sourceIdx = layer.kvSourceLayerIndex, let prev = sharedKV[sourceIdx] {
+                (prefixK, prefixV) = prev
+            } else {
+                let pair = kvDeltas[layer.index]
+                (prefixK, prefixV) = PatchKVMath.patchLayerKV(
+                    cached: snapshot.layers[layer.index], kDelta: pair?.k, vDelta: pair?.v, layer: layer, prefixLen: prefixLen)
+            }
+            var stepCtx = CoDesignStepContext()
+            stepCtx.prefixKeys = prefixK
+            stepCtx.prefixValues = prefixV
+            stepCtx.offset = prefixLen
+            stepCtx.patchResidual = patchResiduals[layer.index]
+            stepCtx.perLayerInput = perLayer.map { $0[0..., 0..., idx, 0...] }
+            stepCtx.sharedKV = layer.kvSourceLayerIndex.flatMap { s in sharedKV[s].map { .regular(keys: $0.keys, values: $0.values) } }
+            let step = layer.causalLayerAttention(hidden: hidden, context: stepCtx)
+            hidden = step.hiddenOut
+            if layer.kvSourceLayerIndex == nil {
+                sharedKV[idx] = (concatenated([prefixK, step.layerKeys], axis: 2), concatenated([prefixV, step.layerValues], axis: 2))
+            }
         }
         let logits = graph.projectLogits(hidden)
         eval(logits)
         return (logits, 0)
-    }
-
-    public static func applyAnalyticalMLPCompensation(
-        to model: any LanguageModel,
-        layerResiduals: [Int: (inputs: MLXArray, targetDelta: MLXArray)],
-        config: PatchKVConfig = PatchKVConfig()
-    ) throws(BasaltError) -> [CoDesignRestorableWeight] {
-        try config.validate(prefix: "patchkv")
-        guard let graph = CoDesignModelGraph(model) else {
-            throw .invalidRequestStructure(details: "patchkv: unsupported model architecture")
-        }
-        var applied: [CoDesignRestorableWeight] = []
-        for idx in layerResiduals.keys.sorted() {
-            guard graph.layers.indices.contains(idx),
-                  let pair = layerResiduals[idx],
-                  let downLinear = graph.layers[idx].mlpDown as? Linear else {
-                continue
-            }
-            let deltaW = PatchKVMath.solveRidgePatch(
-                inputs: pair.inputs, targetDelta: pair.targetDelta, lambda: config.ridgeLambda, rank: config.patchRank)
-            applied.append(CoDesignRestorableWeight.apply(deltaWeight: deltaW, to: downLinear))
-        }
-        return applied
     }
 
     public static func compareLogits(

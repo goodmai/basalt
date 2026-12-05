@@ -174,6 +174,9 @@ extension WeightConverter {
     func convert(
         _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: LoRAUpdate?, sourceQuantized: Bool
     ) throws -> [String: MLXArray] {
+        if let overridden = try convertWithLongLoRAExtra(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
+            return overridden
+        }
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let pair = isWeight ? lora?.pairs[base] : nil

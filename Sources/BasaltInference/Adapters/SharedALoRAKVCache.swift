@@ -4,17 +4,17 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-public struct SharedALoRALayerBasis {
-    public let kA: MLXArray?
-    public let vA: MLXArray?
+public struct SharedALoRALayerBasis: Sendable {
+    public let kA: MaterializedArray?
+    public let vA: MaterializedArray?
 
     public init(kA: MLXArray? = nil, vA: MLXArray? = nil) {
-        self.kA = kA
-        self.vA = vA
+        self.kA = kA.map { MLX.materialize(contiguous($0)) }
+        self.vA = vA.map { MLX.materialize(contiguous($0)) }
     }
 }
 
-public struct SharedALoRASharedBasis {
+public struct SharedALoRASharedBasis: Sendable {
     public let layers: [Int: SharedALoRALayerBasis]
     public let sharedAFingerprint: String
 
@@ -50,19 +50,31 @@ public struct SharedALoRASharedBasis {
     }
 }
 
-public struct SharedALoRATenantLayerHead {
-    public let kB: MLXArray?
-    public let vB: MLXArray?
+public struct CoDesignRestorableProjection {
+    let path: String
+    let original: Module
+    weak var model: Module?
+
+    public func restore() {
+        guard let model else { return }
+        PHMAdapterApplicator.updateLeafModules(in: model, updates: [(path, original)])
+        model.invalidateCompiledTraces()
+    }
+}
+
+public struct SharedALoRATenantLayerHead: Sendable {
+    public let kB: MaterializedArray?
+    public let vB: MaterializedArray?
     public let scale: Float
 
     public init(kB: MLXArray? = nil, vB: MLXArray? = nil, scale: Float = 1.0) {
-        self.kB = kB
-        self.vB = vB
+        self.kB = kB.map { MLX.materialize(contiguous($0)) }
+        self.vB = vB.map { MLX.materialize(contiguous($0)) }
         self.scale = scale
     }
 }
 
-public struct SharedALoRATenantAdapter {
+public struct SharedALoRATenantAdapter: Sendable {
     public let tenantID: String
     public let sharedAFingerprint: String
     public let layers: [Int: SharedALoRATenantLayerHead]
@@ -77,34 +89,62 @@ public struct SharedALoRATenantAdapter {
         SharedALoRATenantKey(baseNamespace: baseNamespace, sharedAFingerprint: sharedAFingerprint, tenantID: tenantID)
     }
 
-    public func applyIndependent(to model: any LanguageModel, basis: SharedALoRASharedBasis) -> [CoDesignRestorableWeight] {
+    public func applyIndependent(to model: any LanguageModel, basis: SharedALoRASharedBasis) -> [CoDesignRestorableProjection] {
         guard let graph = CoDesignModelGraph(model) else { return [] }
-        var applied: [CoDesignRestorableWeight] = []
+        var applied: [CoDesignRestorableProjection] = []
+        var updates: [(String, Module)] = []
         for idx in layers.keys.sorted() {
             guard graph.layers.indices.contains(idx),
                   let head = layers[idx],
                   let shared = basis.layers[idx] else {
                 continue
             }
+            let prefix = graph.layers[idx].prefix
             if let kA = shared.kA, let kB = head.kB, let kLinear = graph.layers[idx].k as? Linear {
-                let deltaK = (head.scale * matmul(kA.asType(.float32), kB.asType(.float32))).transposed()
-                applied.append(CoDesignRestorableWeight.apply(deltaWeight: deltaK, to: kLinear))
+                let path = "\(prefix).self_attn.k_proj"
+                if let wrapped = wrapWithLoRA(linear: kLinear, a: kA, b: kB, scale: head.scale) {
+                    updates.append((path, wrapped))
+                    applied.append(CoDesignRestorableProjection(path: path, original: kLinear, model: model))
+                }
             }
             if let vA = shared.vA, let vB = head.vB, let vLinear = graph.layers[idx].v as? Linear {
-                let deltaV = (head.scale * matmul(vA.asType(.float32), vB.asType(.float32))).transposed()
-                applied.append(CoDesignRestorableWeight.apply(deltaWeight: deltaV, to: vLinear))
+                let path = "\(prefix).self_attn.v_proj"
+                if let wrapped = wrapWithLoRA(linear: vLinear, a: vA, b: vB, scale: head.scale) {
+                    updates.append((path, wrapped))
+                    applied.append(CoDesignRestorableProjection(path: path, original: vLinear, model: model))
+                }
             }
         }
+        guard !updates.isEmpty else { return [] }
+        PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
+        model.invalidateCompiledTraces()
         return applied
+    }
+
+    private func wrapWithLoRA(linear: Linear, a: MLXArray, b: MLXArray, scale: Float) -> Module? {
+        let rank = a.dim(1)
+        guard rank > 0, b.dim(0) == rank else { return nil }
+        let replacement = LoRALinear.from(linear: linear, rank: rank, scale: scale, dropout: 0.0)
+        replacement.update(parameters: ModuleParameters.unflattened(["lora_a": a, "lora_b": b]))
+        eval(replacement)
+        return replacement
     }
 }
 
-public struct SharedALoRALayerPrefill {
+public struct SharedALoRALayerPrefill: Sendable {
     public let layerIndex: Int
-    public let preNormK0: MLXArray
-    public let v0: MLXArray
-    public let uK: MLXArray?
-    public let uV: MLXArray?
+    public let preNormK0: MaterializedArray
+    public let v0: MaterializedArray
+    public let uK: MaterializedArray?
+    public let uV: MaterializedArray?
+
+    public init(layerIndex: Int, preNormK0: MLXArray, v0: MLXArray, uK: MLXArray?, uV: MLXArray?) {
+        self.layerIndex = layerIndex
+        self.preNormK0 = MLX.materialize(contiguous(preNormK0))
+        self.v0 = MLX.materialize(contiguous(v0))
+        self.uK = uK.map { MLX.materialize(contiguous($0)) }
+        self.uV = uV.map { MLX.materialize(contiguous($0)) }
+    }
 
     public var byteCount: Int {
         preNormK0.nbytes + v0.nbytes + (uK?.nbytes ?? 0) + (uV?.nbytes ?? 0)
@@ -115,7 +155,7 @@ public struct SharedALoRALayerPrefill {
     }
 }
 
-public struct SharedALoRAPrefillState {
+public struct SharedALoRAPrefillState: Sendable {
     public let prefixTokens: [Int]
     public let layers: [SharedALoRALayerPrefill]
 
@@ -179,13 +219,21 @@ public struct SharedALoRACacheStore {
         guard !tokens.isEmpty, let graph = CoDesignModelGraph(model) else {
             throw .invalidRequestStructure(details: "shared-a kv: empty prefix or unsupported model architecture")
         }
-        var hidden = graph.embed(MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count))
+        var hidden = graph.embedInput(MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count))
+        let perLayer = graph.projectPerLayerInputs(MLXArray(tokens.map(Int32.init)).reshaped(1, tokens.count), hidden: hidden)
         var layerStates: [SharedALoRALayerPrefill] = []
-        for layer in graph.layers {
-            let step = layer.prefillSnapshot(hidden: hidden, seqLen: tokens.count)
+        var sharedKV: [Int: (keys: MLXArray, values: MLXArray)] = [:]
+        for idx in graph.layers.indices {
+            let layer = graph.layers[idx]
+            let prev = layer.kvSourceLayerIndex.flatMap { sharedKV[$0] }
+            let step = layer.prefillSnapshot(
+                hidden: hidden, seqLen: tokens.count,
+                perLayerInput: perLayer.map { $0[0..., 0..., idx, 0...] },
+                sharedKV: prev)
             let basis = sharedBasis.layers[layer.index]
-            let uK = basis?.kA.map { matmul(step.xNorm.asType(.float32), $0.asType(.float32)).asType(step.xNorm.dtype) }
-            let uV = basis?.vA.map { matmul(step.xNorm.asType(.float32), $0.asType(.float32)).asType(step.xNorm.dtype) }
+            let uK = layer.k == nil ? nil : basis?.kA.map { matmul(step.xNorm.asType(.float32), $0.asType(.float32)).asType(step.xNorm.dtype) }
+            let uV = layer.v == nil ? nil : basis?.vA.map { matmul(step.xNorm.asType(.float32), $0.asType(.float32)).asType(step.xNorm.dtype) }
+            sharedKV[idx] = (step.rotatedK, step.values)
             hidden = step.hiddenOut
             let evalList: [MLXArray] = [step.preNormK, step.values, hidden] + [uK, uV].compactMap { $0 }
             eval(evalList)
@@ -216,9 +264,17 @@ public struct SharedALoRACacheStore {
               graph.layers.count == entry.layers.count else {
             throw .invalidRequestStructure(details: "shared-a kv: shared prefix entry missing or mismatched for tenant \(tenant.tenantID)")
         }
-        return entry.layers.indices.map { idx in
-            materializeLayer(prefill: entry.layers[idx], head: tenant.layers[idx], layer: graph.layers[idx], seqLen: tokens.count)
+        var materialized: [SharedALoRAKVSlice] = []
+        for idx in entry.layers.indices {
+            let layer = graph.layers[idx]
+            if let sourceIdx = layer.kvSourceLayerIndex, sourceIdx < materialized.count {
+                materialized.append(materialized[sourceIdx])
+            } else {
+                materialized.append(Self.materializeLayer(
+                    prefill: entry.layers[idx], head: tenant.layers[idx], layer: layer, seqLen: tokens.count))
+            }
         }
+        return materialized
     }
 
     public mutating func forwardWithSharedKV(
@@ -239,12 +295,18 @@ public struct SharedALoRACacheStore {
         let prefixKV = try materializePrefixKV(
             baseNamespace: query.baseNamespace, tokens: query.prefixTokens, tenant: query.tenant, model: model)
         let prefixLen = query.prefixTokens.count
-        var hidden = graph.embed(MLXArray(query.suffixTokens.map(Int32.init)).reshaped(1, query.suffixTokens.count))
+        let suffixArray = MLXArray(query.suffixTokens.map(Int32.init)).reshaped(1, query.suffixTokens.count)
+        var hidden = graph.embedInput(suffixArray)
+        let perLayer = graph.projectPerLayerInputs(suffixArray, hidden: hidden)
         var suffixStates: [SharedALoRAKVSlice] = []
-        for layer in graph.layers {
+        for idx in graph.layers.indices {
+            let layer = graph.layers[idx]
+            let prevSuffix = layer.kvSourceLayerIndex.map { suffixStates[$0] }
+            let suffixCtx = SharedALoRASuffixContext(
+                basis: query.sharedBasis.layers[layer.index], head: query.tenant.layers[layer.index],
+                perLayerInput: perLayer.map { $0[0..., 0..., idx, 0...] }, sharedSuffixKV: prevSuffix)
             let (out, slice) = forwardSuffixLayer(
-                layer: layer, hidden: hidden, prefixKV: prefixKV[layer.index], offset: prefixLen,
-                basis: query.sharedBasis.layers[layer.index], head: query.tenant.layers[layer.index])
+                layer: layer, hidden: hidden, prefixKV: prefixKV[layer.index], offset: prefixLen, context: suffixCtx)
             hidden = out
             suffixStates.append(slice)
         }
@@ -254,10 +316,10 @@ public struct SharedALoRACacheStore {
         return (logits, prefixKV)
     }
 
-    private func materializeLayer(
+    static func materializeLayer(
         prefill: SharedALoRALayerPrefill, head: SharedALoRATenantLayerHead?, layer: CoDesignAttentionLayer, seqLen: Int
     ) -> SharedALoRAKVSlice {
-        var rawK = prefill.preNormK0
+        var rawK: MLXArray = prefill.preNormK0
         if let uK = prefill.uK, let kB = head?.kB, let scale = head?.scale {
             let dk = (scale * matmul(uK.asType(.float32), kB.asType(.float32)))
                 .asType(rawK.dtype)
@@ -265,46 +327,78 @@ public struct SharedALoRACacheStore {
                 .transposed(0, 2, 1, 3)
             rawK = rawK + dk
         }
-        if let kNorm = layer.kNorm { rawK = kNorm(rawK.transposed(0, 2, 1, 3)).transposed(0, 2, 1, 3) }
-        let keys = layer.rope(rawK, offset: 0)
-        var values = prefill.v0
-        if let uV = prefill.uV, let vB = head?.vB, let scale = head?.scale {
-            let dv = (scale * matmul(uV.asType(.float32), vB.asType(.float32)))
-                .asType(values.dtype)
-                .reshaped(1, seqLen, layer.kvHeads, layer.headDim)
-                .transposed(0, 2, 1, 3)
-            values = values + dv
+        let preNormK = rawK.transposed(0, 2, 1, 3)
+        let normedK = (layer.kNorm?(preNormK) ?? preNormK).transposed(0, 2, 1, 3)
+        let keys = layer.rope(normedK, offset: 0)
+        let values: MLXArray
+        if layer.kEqV {
+            values = layer.applyVNorm(preNormK).transposed(0, 2, 1, 3)
+        } else {
+            var rawV: MLXArray = prefill.v0
+            if let uV = prefill.uV, let vB = head?.vB, let scale = head?.scale {
+                let dv = (scale * matmul(uV.asType(.float32), vB.asType(.float32)))
+                    .asType(rawV.dtype)
+                    .reshaped(1, seqLen, layer.kvHeads, layer.headDim)
+                    .transposed(0, 2, 1, 3)
+                rawV = rawV + dv
+            }
+            values = (layer.hasVNorm || layer.vNorm != nil)
+                ? layer.applyVNorm(rawV.transposed(0, 2, 1, 3)).transposed(0, 2, 1, 3)
+                : rawV
         }
         return SharedALoRAKVSlice(keys: keys, values: values)
     }
 
+    private struct SharedALoRASuffixContext {
+        let basis: SharedALoRALayerBasis?
+        let head: SharedALoRATenantLayerHead?
+        let perLayerInput: MLXArray?
+        let sharedSuffixKV: SharedALoRAKVSlice?
+    }
+
     private func forwardSuffixLayer(
         layer: CoDesignAttentionLayer, hidden: MLXArray, prefixKV: SharedALoRAKVSlice,
-        offset: Int, basis: SharedALoRALayerBasis?, head: SharedALoRATenantLayerHead?
+        offset: Int, context: SharedALoRASuffixContext
     ) -> (hiddenOut: MLXArray, suffixSlice: SharedALoRAKVSlice) {
         let suffixLen = hidden.dim(1)
         let xNorm = layer.inputNorm(hidden)
-        var rawK = layer.k(xNorm)
-        if let kA = basis?.kA, let kB = head?.kB, let scale = head?.scale {
-            rawK = rawK + (scale * matmul(matmul(xNorm.asType(.float32), kA.asType(.float32)), kB.asType(.float32))).asType(rawK.dtype)
+        let keys: MLXArray
+        let values: MLXArray
+        if let sharedSuffixKV = context.sharedSuffixKV {
+            (keys, values) = (sharedSuffixKV.keys, sharedSuffixKV.values)
+        } else if let kProj = layer.k {
+            var rawK = kProj(xNorm)
+            if let kA = context.basis?.kA, let kB = context.head?.kB, let scale = context.head?.scale {
+                rawK = rawK + (scale * matmul(matmul(xNorm.asType(.float32), kA.asType(.float32)), kB.asType(.float32))).asType(rawK.dtype)
+            }
+            let kHeads = rawK.reshaped(1, suffixLen, layer.kvHeads, layer.headDim)
+            let kNormed = layer.kNorm?(kHeads) ?? kHeads
+            keys = layer.rope(kNormed.transposed(0, 2, 1, 3), offset: offset)
+            if layer.kEqV {
+                values = layer.applyVNorm(kHeads).transposed(0, 2, 1, 3)
+            } else if let vProj = layer.v {
+                var rawV = vProj(xNorm)
+                if let vA = context.basis?.vA, let vB = context.head?.vB, let scale = context.head?.scale {
+                    rawV = rawV + (scale * matmul(matmul(xNorm.asType(.float32), vA.asType(.float32)), vB.asType(.float32))).asType(rawV.dtype)
+                }
+                let vHeads = rawV.reshaped(1, suffixLen, layer.kvHeads, layer.headDim)
+                values = layer.applyVNorm(vHeads).transposed(0, 2, 1, 3)
+            } else {
+                values = prefixKV.values[0..., 0..., ..<0, 0...]
+            }
+        } else {
+            (keys, values) = (prefixKV.keys[0..., 0..., ..<0, 0...], prefixKV.values[0..., 0..., ..<0, 0...])
         }
-        var keys = rawK.reshaped(1, suffixLen, layer.kvHeads, layer.headDim)
-        if let kNorm = layer.kNorm { keys = kNorm(keys) }
-        keys = layer.rope(keys.transposed(0, 2, 1, 3), offset: offset)
-        var rawV = layer.v(xNorm)
-        if let vA = basis?.vA, let vB = head?.vB, let scale = head?.scale {
-            rawV = rawV + (scale * matmul(matmul(xNorm.asType(.float32), vA.asType(.float32)), vB.asType(.float32))).asType(rawV.dtype)
-        }
-        let values = rawV.reshaped(1, suffixLen, layer.kvHeads, layer.headDim).transposed(0, 2, 1, 3)
         var queries = layer.q(xNorm).reshaped(1, suffixLen, layer.attentionHeads, layer.headDim)
         if let qNorm = layer.qNorm { queries = qNorm(queries) }
         queries = layer.rope(queries.transposed(0, 2, 1, 3), offset: offset)
-        let allK = concatenated([prefixKV.keys, keys], axis: 2)
-        let allV = concatenated([prefixKV.values, values], axis: 2)
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode = suffixLen == 1 ? .none : .causal
+        let (allK, allV) = (concatenated([prefixKV.keys, keys], axis: 2), concatenated([prefixKV.values, values], axis: 2))
+        let mask = layer.attentionMaskMode(seqLen: suffixLen, keyLen: allK.dim(2))
         let attended = MLXFast.scaledDotProductAttention(
-            queries: queries, keys: allK, values: allV, scale: pow(Float(layer.headDim), -0.5), mask: mask)
-        let mid = hidden + layer.o(attended.transposed(0, 2, 1, 3).reshaped(1, suffixLen, -1))
-        return (mid + layer.mlp(layer.postNorm(mid)), SharedALoRAKVSlice(keys: keys, values: values))
+            queries: queries, keys: allK, values: allV, scale: layer.attentionScale, mask: mask)
+        let hiddenOut = layer.finishLayer(
+            hidden: hidden, attnOut: layer.o(attended.transposed(0, 2, 1, 3).reshaped(1, suffixLen, -1)),
+            patchResidual: nil, perLayerInput: context.perLayerInput)
+        return (hiddenOut, SharedALoRAKVSlice(keys: keys, values: values))
     }
 }

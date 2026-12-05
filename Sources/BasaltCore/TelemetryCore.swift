@@ -9,6 +9,7 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
     public var cachedBytes: Int64
     public var tiered: TieredKVMetrics?
     public var retokenizedPrefixMismatches: Int?
+    public var sharedALoRA: SharedALoRACacheMetrics?
 
     public init(
         hits: Int = 0, misses: Int = 0, evictions: Int = 0,
@@ -22,6 +23,13 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
         self.cachedBytes = max(0, cachedBytes)
         self.tiered = nil
         self.retokenizedPrefixMismatches = 0
+        self.sharedALoRA = nil
+    }
+
+    public func withSharedALoRA(_ shared: SharedALoRACacheMetrics?) -> CacheTelemetry {
+        var copy = self
+        copy.sharedALoRA = shared
+        return copy
     }
 
     public func withRetokenizedPrefixMismatches(_ count: Int) -> CacheTelemetry {
@@ -55,12 +63,14 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
         cachedTokens = max(0, delta.cachedTokens)
         cachedBytes = max(0, delta.cachedBytes)
         if let tiered = delta.tiered { self.tiered = tiered }
+        if let sharedALoRA = delta.sharedALoRA { self.sharedALoRA = sharedALoRA }
     }
 
     enum CodingKeys: String, CodingKey {
         case hits, misses, evictions, tiered
         case cachedEntries = "cached_entries", cachedTokens = "cached_tokens", cachedBytes = "cached_bytes"
         case retokenizedPrefixMismatches = "retokenized_prefix_mismatches"
+        case sharedALoRA = "shared_a_lora"
     }
 }
 

@@ -66,13 +66,14 @@ extension PromptCacheTree {
     var telemetry: CacheTelemetry {
         CacheTelemetry(
             hits: hits, misses: misses, evictions: evictions,
-            cachedEntries: leafCount, cachedTokens: cachedTokenCount, cachedBytes: byteCount.rawValue
-        ).withTiered(tieredKV.metrics).withRetokenizedPrefixMismatches(retokenizedMismatches)
+            cachedEntries: leafCount, cachedTokens: cachedTokenCount, cachedBytes: byteCount.rawValue + sharedA.byteCount.rawValue
+        ).withTiered(tieredKV.metrics).withRetokenizedPrefixMismatches(retokenizedMismatches).withSharedALoRA(sharedA.byteCount > 0 || sharedA.hits > 0 || sharedA.misses > 0 || sharedA.policy.metrics.rejectedMismatches > 0 ? sharedA.metrics : nil)
     }
 
     mutating func takeTelemetryDelta() -> CacheTelemetry? {
         let tokens = cachedTokenCount
-        let bytes = byteCount.rawValue
+        let bytes = byteCount.rawValue + sharedA.byteCount.rawValue
+        let shared = (sharedA.byteCount > 0 || sharedA.hits > 0 || sharedA.misses > 0 || sharedA.policy.metrics.rejectedMismatches > 0) ? sharedA.metrics : nil
         let delta = CacheTelemetry(
             hits: max(0, hits - reported.hits),
             misses: max(0, misses - reported.misses),
@@ -80,9 +81,9 @@ extension PromptCacheTree {
             cachedEntries: leafCount,
             cachedTokens: tokens,
             cachedBytes: bytes
-        ).withTiered(tieredKV.metrics).withRetokenizedPrefixMismatches(retokenizedMismatches - reported.retokenized)
+        ).withTiered(tieredKV.metrics).withRetokenizedPrefixMismatches(retokenizedMismatches - reported.retokenized).withSharedALoRA(shared)
         let changed = delta.hits > 0 || delta.misses > 0 || delta.evictions > 0 || retokenizedMismatches > reported.retokenized
-            || reported.entries != leafCount || reported.tokens != tokens || reported.bytes != bytes
+            || reported.entries != leafCount || reported.tokens != tokens || reported.bytes != bytes || shared != nil
         guard changed else { return nil }
         reported = (
             max(reported.hits, hits),

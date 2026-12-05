@@ -13,10 +13,29 @@ extension MLXInferenceEngine {
         parameters.kvScheme = modelFacts.capabilities.kvScheme(configuration.kvPrecision)
         parameters.quantizedKVStart = configuration.quantizedKVStart
         let kv = parameters
+        let hints = modelFacts.coDesignHints
+        let patchConfig = configuration.peftKVCoDesign.patchKV
+        let cacheKey = "quality|\(kv.kvBits ?? 0)|\(kv.kvScheme ?? "")"
+        let cachedPatches = modelFacts.patchKVResiduals[cacheKey]
+        let epoch = modelEpoch
         do {
-            return try await container.performEvaluating(nonSendable: ()) { context, _ in
-                try Self.qualityPositions(row, context: context, parameters: kv)
+            let (positions, calibrated) = try await container.performEvaluating(nonSendable: ()) { context, _ in
+                var patches = cachedPatches ?? [:]
+                var newlyCalibrated: [Int: PatchKVLowRankResidual]? = nil
+                if patches.isEmpty, let patchConfig {
+                    patches = try PatchKVEngine.calibrateCompressedKVPatch(
+                        model: context.model, hints: hints, tokens: row.promptTokens,
+                        kvBits: kv.kvBits ?? 4, kvGroupSize: kv.kvGroupSize, config: patchConfig)
+                    newlyCalibrated = patches
+                }
+                let result = try Self.qualityPositions(
+                    row, context: context, parameters: kv, patchResiduals: patches, hints: hints)
+                return (result, newlyCalibrated)
             }
+            if let calibrated, !calibrated.isEmpty {
+                record(.learned(epoch) { $0.patchKVResiduals[cacheKey] = calibrated })
+            }
+            return positions
         } catch let error as BasaltError {
             throw error
         } catch is CancellationError {
@@ -36,7 +55,8 @@ extension MLXInferenceEngine {
     }
 
     static func qualityPositions(
-        _ row: QualityReferenceRow, context: ModelContext, parameters: GenerateParameters, chunk: Int = qualityChunk
+        _ row: QualityReferenceRow, context: ModelContext, parameters: GenerateParameters, chunk: Int = qualityChunk,
+        patchResiduals: [Int: PatchKVLowRankResidual] = [:], hints: CoDesignModelHints? = nil
     ) throws -> [QualityPosition] {
         let sequence = row.promptTokens + row.continuationTokens
         let first = row.promptTokens.count - 1
@@ -47,11 +67,19 @@ extension MLXInferenceEngine {
         var cache = try context.model.newCache(parameters: parameters)
         var state: LMOutput.State?
         var positions: [QualityPosition] = []
+        let patchGraph = patchResiduals.isEmpty ? nil : CoDesignModelGraph(context.model, hints: hints)
         var start = 0
         while start < sequence.count - 1 {
             try Task.checkCancellation()
             let stop = min(start + chunk, sequence.count - 1)
-            let logits = forward(context, probe: nil, Array(sequence[start ..< stop]), cache: cache, state: &state)
+            let tokenSlice = Array(sequence[start ..< stop])
+            let logits: MLXArray
+            if let patchGraph, !patchResiduals.isEmpty {
+                let tokArr = MLXArray(tokenSlice.map(Int32.init)).reshaped(1, tokenSlice.count)
+                logits = patchGraph.forward(tokens: tokArr, cache: cache, patchResiduals: patchResiduals)
+            } else {
+                logits = forward(context, probe: nil, tokenSlice, cache: cache, state: &state)
+            }
             guard row.maxTokenID < logits.dim(-1) else {
                 throw BasaltError.modelConfigurationInvalid(
                     path: row.model, reason: "the reference uses token id \(row.maxTokenID); this model's vocabulary has \(logits.dim(-1)) tokens, so it has another tokenizer")

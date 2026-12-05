@@ -298,11 +298,19 @@ extension MLXInferenceEngine {
     }
 
     static func snapshotDirectoryBaseTensors(_ directory: URL, in model: Module) -> [SavedBaseTensor] {
-        let weightsURL = directory.appending(component: "adapters.safetensors")
-        guard FileManager.default.fileExists(atPath: weightsURL.path),
-              let arrays = try? MLX.loadArrays(url: weightsURL) else { return [] }
-        let allowed = QKClipController.allowedAdapterBaseKeys(in: model)
-        return snapshotBaseTensors(keys: arrays.keys.filter { allowed.contains($0) }.sorted(), in: model)
+        var keys = Set<String>()
+        for filename in ["adapters.safetensors", LongLoRAAdapterContainer.extraWeightsFile] {
+            let fileURL = directory.appending(component: filename)
+            guard FileManager.default.fileExists(atPath: fileURL.path),
+                  let arrays = try? MLX.loadArrays(url: fileURL) else { continue }
+            let allowed = QKClipController.allowedAdapterBaseKeys(in: model)
+            if filename == LongLoRAAdapterContainer.extraWeightsFile {
+                keys.formUnion(arrays.keys)
+            } else {
+                keys.formUnion(arrays.keys.filter { allowed.contains($0) })
+            }
+        }
+        return snapshotBaseTensors(keys: keys.sorted(), in: model)
     }
 
     static func attach(_ source: AdapterSource, to model: any LanguageModel) throws(BasaltError) -> [String] {
