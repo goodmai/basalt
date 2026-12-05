@@ -1144,11 +1144,26 @@ def _phase2_step_v3(
         aux_vd_out = aux_vd_head(z_cond) if aux_vd_head is not None else None
         if aux_phase_head is not None:
             _, phase_bucket, _ = compute_chess_piece_count_and_bucket(obs_t)
-            phase_score_logit, phase_wdl_logits = aux_phase_head(out["z_tilde_cond"], phase_bucket)
+            phase_score_logit, phase_wdl_logits = aux_phase_head(out["z_tilde_cond"].detach(), phase_bucket)
         else:
             phase_score_logit, phase_wdl_logits = None, None
 
     is_chess_row = (dom_ids == 4) | (dom_ids == 5)
+    quiet_chess = (
+        is_chess_row & batch["is_quiet"].bool().to(device)
+        if ("is_quiet" in batch)
+        else torch.zeros((b,), dtype=torch.bool, device=device)
+    )
+    pi_shield_w = torch.where(
+        quiet_chess,
+        torch.full((b,), 0.10, dtype=torch.float32, device=device),
+        torch.ones((b,), dtype=torch.float32, device=device),
+    )
+    val_shield_w = torch.where(
+        quiet_chess,
+        torch.full((b,), 0.15, dtype=torch.float32, device=device),
+        torch.ones((b,), dtype=torch.float32, device=device),
+    )
     has_nnue_fields = (
         ("cp_eval" in batch)
         and ("wdl_z" in batch)
@@ -1173,7 +1188,7 @@ def _phase2_step_v3(
         is_nnue = torch.zeros((b,), dtype=torch.bool, device=device)
         nnue_tp = torch.clamp((t_val + 1.0) * 0.5, min=1e-4, max=1.0 - 1e-4)
         val_per_sample = mse_val
-    v_loss = (val_per_sample * sample_w).mean()
+    v_loss = (val_per_sample * val_shield_w * sample_w).mean()
 
     w_per_sample = F.huber_loss(out["d_win"].float(), t_dwin_eff, reduction="none", delta=1.0)
     w_weight = torch.where(
@@ -1210,7 +1225,7 @@ def _phase2_step_v3(
     safe_logits = torch.where(legal_mask, masked_logits.float(), torch.full_like(masked_logits, -1e9, dtype=torch.float32))
     log_probs = F.log_softmax(safe_logits, dim=-1)
     pi_per_sample = -(pi_targets * torch.where(legal_mask, log_probs, torch.zeros_like(log_probs))).sum(dim=-1)
-    pi_loss = (pi_per_sample * sample_w).mean()
+    pi_loss = (pi_per_sample * pi_shield_w * sample_w).mean()
 
     sub_cos = 1.0 - (l2_normalize(out["updated_subgoal"]) * l2_normalize(z_future)).sum(dim=-1)
     sub_den = sub_loss_mask.sum()
@@ -1231,17 +1246,20 @@ def _phase2_step_v3(
     if aux_logits is not None:
         aux_safe = torch.where(legal_mask, aux_logits.float(), torch.full_like(aux_logits, -1e9, dtype=torch.float32))
         aux_lp = F.log_softmax(aux_safe, dim=-1)
-        aux_pi_loss = -(pi_targets * torch.where(legal_mask, aux_lp, torch.zeros_like(aux_lp))).sum(dim=-1).mean()
+        aux_pi_per_sample = -(pi_targets * torch.where(legal_mask, aux_lp, torch.zeros_like(aux_lp))).sum(dim=-1)
+        aux_pi_loss = (aux_pi_per_sample * pi_shield_w).mean()
 
     aux_vd_loss = torch.zeros((), dtype=torch.float32, device=device)
     if aux_vd_out is not None:
         aux_v = torch.tanh(aux_vd_out[:, 0].float())
         aux_d = torch.sigmoid(aux_vd_out[:, 1].float())
+        aux_v_err = ((aux_v - t_val) ** 2) * val_shield_w
         if eff_has_dist is not None:
-            aux_d_err = F.huber_loss(aux_d, t_dwin_eff / 32.0, reduction="none", delta=0.1)
-            aux_vd_loss = F.mse_loss(aux_v, t_val) + _masked_mean(aux_d_err, eff_has_dist)
+            aux_d_err = F.huber_loss(aux_d, t_dwin_eff / 32.0, reduction="none", delta=0.1) * val_shield_w
+            aux_vd_loss = aux_v_err.mean() + _masked_mean(aux_d_err, eff_has_dist)
         else:
-            aux_vd_loss = F.mse_loss(aux_v, t_val) + F.huber_loss(aux_d, t_dwin_eff / 32.0, delta=0.1)
+            aux_d_err = F.huber_loss(aux_d, t_dwin_eff / 32.0, reduction="none", delta=0.1) * val_shield_w
+            aux_vd_loss = aux_v_err.mean() + aux_d_err.mean()
 
     aux_phase_loss = torch.zeros((), dtype=torch.float32, device=device)
     if phase_score_logit is not None and phase_wdl_logits is not None and is_chess_row.any():
@@ -2842,7 +2860,7 @@ def train_v3(args: argparse.Namespace) -> None:
 
     if (is_v6 or is_v7) and isinstance(dagger_buf, DomainStratifiedRingBuffer) and args.max_steps >= 20:
         seeded = _replenish_online_dagger(
-            dagger_buf, rng, cache_dir=cache_dir, per_domain=(120 if is_v7 else 40), v7_mode=is_v7
+            dagger_buf, rng, cache_dir=cache_dir, per_domain=(240 if is_v7 else 40), v7_mode=is_v7
         )
         print(f"[ts17] Pre-seeded DomainStratifiedRingBuffer with {seeded} multi-domain tactical/frontier items", flush=True)
 
@@ -2904,7 +2922,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     anchor_bank_o = copy.deepcopy(bank_o)
 
         # Phase 2 step (mixing 37.5% DAgger in v7 / 25% otherwise once len >= 256)
-        dag_cap = ((batch_size * 3) // 8) if is_v7 else (batch_size // 4)
+        dag_cap = (batch_size // 2) if is_v7 else (batch_size // 4)
         n_dag = min(dag_cap, len(dagger_buf)) if len(dagger_buf) >= 256 else 0
         n_corp = batch_size - n_dag
         idxs2 = torch.from_numpy(p2_sampler.sample_indices(n_corp, bucket_probs, max_stage, rng_np)).to(c_dev)
@@ -3023,12 +3041,14 @@ def train_v3(args: argparse.Namespace) -> None:
                     clean_v7_targets=is_v7,
                 )
                 gumbel_kl_buf.append(float(sp_rep["kl"]))
+        rep_cadence = 16 if is_v7 else 32
+        if step % rep_cadence == 0 or (args.max_steps < rep_cadence and step == args.max_steps):
             if is_v6 or is_v7 or isinstance(dagger_buf, DomainStratifiedRingBuffer):
                 _replenish_online_dagger(
                     dagger_buf,
                     rng,
                     cache_dir=cache_dir,
-                    per_domain=(6 if (is_v7 and pgx_gumbel_runner is None) else 3),
+                    per_domain=(8 if (is_v7 and pgx_gumbel_runner is None) else (6 if is_v7 else 3)),
                     v7_mode=is_v7,
                 )
 

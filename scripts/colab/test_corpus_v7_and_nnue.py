@@ -764,3 +764,84 @@ def test_anchor_uses_frozen_banks_and_resume_anti_forgetting(tmp_path: Path) -> 
     assert float(init_abw[4].item()) == pytest.approx(0.45 * 2.50, abs=1e-5)
     assert float(init_abw[5].item()) == pytest.approx(0.45 * 1.25, abs=1e-5)
     assert float(init_abw[6].item()) == pytest.approx(0.45 * 1.25, abs=1e-5)
+
+
+def test_quiet_chess_shielding_and_50pct_dagger() -> None:
+    cfg = UnifiedSolverConfig.v3_384()
+    ce = ChessEnv(chess960=True, scharnagl=42)
+    act = ce.legal_actions()[0]
+    base_batch = {
+        "obs": torch.tensor([ce.encode_obs()] * 4, dtype=torch.long),
+        "hs": torch.tensor([ce.encode_obs()] * 4, dtype=torch.long),
+        "has_hs": torch.ones((4,), dtype=torch.bool),
+        "has_dist": torch.zeros((4,), dtype=torch.float32),
+        "dom": torch.full((4,), 5, dtype=torch.long),
+        "goal": torch.tensor([ce.encode_goal(True)] * 4, dtype=torch.long),
+        "legal": torch.tensor([([act] + [-1] * 31)] * 4, dtype=torch.long),
+        "alts": torch.tensor([([act] + [-1] * 7)] * 4, dtype=torch.long),
+        "alt_p": torch.tensor([([1.0] + [0.0] * 7)] * 4, dtype=torch.float32),
+        "val": torch.full((4,), 0.4, dtype=torch.float32),
+        "dist": torch.full((4,), 4.0, dtype=torch.float32),
+        "is_2p": torch.ones((4,), dtype=torch.float32),
+        "is_tac": torch.zeros((4,), dtype=torch.float32),
+        "cp_eval": torch.full((4,), 120.0, dtype=torch.float32),
+        "wdl_z": torch.full((4,), 0.65, dtype=torch.float32),
+    }
+    quiet_b = copy.deepcopy(base_batch)
+    quiet_b["is_quiet"] = torch.ones((4,), dtype=torch.bool)
+    quiet_b["is_endgame_mlh"] = torch.zeros((4,), dtype=torch.bool)
+
+    endgame_b = copy.deepcopy(base_batch)
+    endgame_b["is_quiet"] = torch.zeros((4,), dtype=torch.bool)
+    endgame_b["is_endgame_mlh"] = torch.ones((4,), dtype=torch.bool)
+
+    m0 = SolverSystemTwoModel(cfg, seed=29)
+    bs0 = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=29)
+    bo0 = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=30)
+    api0 = torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT)
+    avd0 = torch.nn.Linear(cfg.latent_dimensions, 2)
+    aph0 = PieceCountPhaseValueHead(cfg.latent_dimensions)
+
+    def _run_shield(batch_in: dict[str, torch.Tensor]) -> tuple[dict[str, float], float, float, float]:
+        torch.manual_seed(99)
+        m = copy.deepcopy(m0)
+        bs = copy.deepcopy(bs0)
+        bo = copy.deepcopy(bo0)
+        api = copy.deepcopy(api0)
+        avd = copy.deepcopy(avd0)
+        aph = copy.deepcopy(aph0)
+        opt = torch.optim.AdamW(
+            list(m.parameters()) + list(api.parameters()) + list(avd.parameters()) + list(aph.parameters()),
+            lr=1e-4,
+        )
+        rep = _phase2_step_v3(
+            m,
+            opt,
+            None,
+            torch.float32,
+            False,
+            bs,
+            bo,
+            copy.deepcopy(batch_in),
+            aux_pi_head=api,
+            aux_vd_head=avd,
+            aux_phase_head=aph,
+        )
+        assert api.weight.grad is not None
+        assert avd.weight.grad is not None
+        assert aph.fc1.weight.grad is not None
+        return (
+            rep,
+            float(api.weight.grad.norm().item()),
+            float(avd.weight.grad.norm().item()),
+            float(aph.fc1.weight.grad.norm().item()),
+        )
+
+    rep_q, gpi_q, gvd_q, gph_q = _run_shield(quiet_b)
+    rep_e, gpi_e, gvd_e, gph_e = _run_shield(endgame_b)
+    assert rep_q["p2_pi"] == pytest.approx(0.10 * rep_e["p2_pi"], rel=1e-4)
+    assert rep_q["p2_val"] == pytest.approx(0.15 * rep_e["p2_val"], rel=1e-4)
+    assert rep_q["p2_phase"] == pytest.approx(rep_e["p2_phase"], rel=1e-4)
+    assert gph_q > 0.0 and gph_e > 0.0
+    assert (gpi_q / gph_q) == pytest.approx(0.10 * (gpi_e / gph_e), rel=1e-3)
+    assert (gvd_q / gph_q) == pytest.approx(0.15 * (gvd_e / gph_e), rel=1e-3)
