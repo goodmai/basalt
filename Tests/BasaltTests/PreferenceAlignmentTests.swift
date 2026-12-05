@@ -66,6 +66,11 @@ struct PreferenceAlignmentCoreTests {
         let badLower = KTOMath.exampleLoss(policyLogp: -3.0, refLogp: -2.0, desirable: false, beta: 0.5, z0: 0.0, weight: 1.0)
         let badHigher = KTOMath.exampleLoss(policyLogp: -1.0, refLogp: -2.0, desirable: false, beta: 0.5, z0: 0.0, weight: 1.0)
         #expect(badLower.loss < badHigher.loss)
+
+        let ema1 = KTOMath.emaKLBaseline(previousZ0: 0.0, logRatios: [2.0], decay: 0.9)
+        #expect(Swift.abs(ema1 - 0.2) < 1e-6)
+        let ema2 = KTOMath.emaKLBaseline(previousZ0: ema1, logRatios: [2.0], decay: 0.9)
+        #expect(Swift.abs(ema2 - 0.38) < 1e-6)
     }
 
     @Test("OfflineDPOConfig orpo, simpo, and kto presets encode cleanly and enforce bounds")
@@ -92,6 +97,14 @@ struct PreferenceAlignmentCoreTests {
         var badKtoRefFree = kto
         badKtoRefFree.referenceFree = true
         #expect(throws: BasaltError.self) { try badKtoRefFree.validate(prefix: "kto") }
+
+        var badThrottle = simpo
+        badThrottle.entropyCheckEvery = 0
+        #expect(throws: BasaltError.self) { try badThrottle.validate(prefix: "simpo") }
+
+        var badEMA = kto
+        badEMA.ktoZ0EMADecay = 1.0
+        #expect(throws: BasaltError.self) { try badEMA.validate(prefix: "kto") }
     }
 }
 
@@ -118,6 +131,18 @@ struct PreferenceAlignmentCLITests {
         let explicitSimPO = try TrainSubcommand.parse(["org/model", "--dpo-pairs", "p.jsonl", "--preference-loss", "simpo", "--dpo-beta", "1.5"])
         let explicitCfg = explicitSimPO.buildDPOConfig(pairsPath: "p.jsonl", method: nil, effectiveLR: 5e-5, outputPath: nil, initialAdapterPath: nil)
         #expect(explicitCfg.algorithm == .simpo && Swift.abs(explicitCfg.beta - 1.5) < 1e-6)
+
+        let twoStageSimPO = try TrainSubcommand.parse(["org/model", "--dataset", "sft.jsonl", "--dpo-pairs", "p.jsonl", "--simpo"])
+        let twoStageResolved = try twoStageSimPO.resolvedTwoStageParameters(pairsPath: "p.jsonl")
+        #expect(twoStageResolved.algorithm == .simpo && Swift.abs(twoStageResolved.stages.beta - 2.0) < 1e-6)
+        #expect(TrainSubcommand.twoStageOutputDirectory(sftDirectory: "/tmp/a-sft", algorithm: .simpo) == "/tmp/a-sft-simpo")
+        #expect(TrainSubcommand.twoStageOutputDirectory(sftDirectory: "/tmp/a-sft", algorithm: .orpo) == "/tmp/a-sft-orpo")
+        #expect(TrainSubcommand.twoStageOutputDirectory(sftDirectory: "/tmp/a-sft", algorithm: .kto) == "/tmp/a-sft-kto")
+        #expect(TrainSubcommand.twoStageOutputDirectory(sftDirectory: "/tmp/a-sft", algorithm: .dpo) == "/tmp/a-sft-dpo")
+
+        let ktoEMACmd = try TrainSubcommand.parse(["org/model", "--kto-data", "k.jsonl", "--kto-z0-ema-decay", "0.9"])
+        let ktoEMACfg = ktoEMACmd.buildDPOConfig(pairsPath: "k.jsonl", method: nil, effectiveLR: 5e-5, outputPath: nil, initialAdapterPath: nil)
+        #expect(ktoEMACfg.ktoZ0EMADecay == 0.9)
     }
 
     @Test("TrainSubcommand rejects conflicting alignment flags, incompatible --kto-data combinations, and out-of-range hyperparameters")
@@ -133,6 +158,8 @@ struct PreferenceAlignmentCLITests {
             ["org/model", "--dpo-pairs", "p.jsonl", "--orpo", "--orpo-lambda", "0"],
             ["org/model", "--kto-data", "k.jsonl", "--kto-desirable-weight", "0"],
             ["org/model", "--kto-data", "k.jsonl", "--kto-undesirable-weight", "0"],
+            ["org/model", "--kto-data", "k.jsonl", "--kto-z0-ema-decay", "1.0"],
+            ["org/model", "--dpo-pairs", "p.jsonl", "--simpo", "--kto-z0-ema-decay", "0.9"],
         ]
         for args in badInvocations {
             #expect(throws: (any Error).self, "\(args)") {
@@ -283,5 +310,69 @@ struct PreferenceAlignmentEngineTests {
 
         let loaded = try LoRAContainer.from(directory: outDir)
         try loaded.load(into: try TinyModel.make(.qwen3))
+    }
+
+    @Test("KTO with EMA z0 baseline at batchSize 1 converges and matches CPU EMA oracle, and throttled entropy guard catches collapse")
+    func ktoEMABatchSizeOneAndThrottledEntropyGuard() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "kto-ema-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let ktoFile = scratch.appending(component: "kto.jsonl")
+        let lines = [
+            #"{"prompt":"Greet kindly.","completion":"hello warm morning friend","label":true}"#,
+            #"{"prompt":"Describe sky.","completion":"bright clear azure blue","label":true}"#,
+            #"{"prompt":"Reply clearly.","completion":"zzzzz qqqqq xxxxx kkkkk","label":false}"#,
+            #"{"prompt":"Give an answer.","completion":"vvvvv jjjjj wwwww qqqqq","label":false}"#,
+        ].joined(separator: "\n")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try Data(lines.utf8).write(to: ktoFile)
+
+        var cfg = OfflineDPOConfig.kto(dataPath: ktoFile.path, beta: 0.25, desirableWeight: 1.0, undesirableWeight: 1.2, iterations: 8, learningRate: 1e-3)
+        cfg.batchSize = 1
+        cfg.ktoZ0EMADecay = 0.9
+        cfg.entropyCheckEvery = 4
+
+        let mlxEMA = KTOTrainer.batchLossWithMeanRatio(
+            policyLogProbs: [MLXArray([Float(-0.5), -0.5])],
+            refLogps: [-3.0],
+            desirable: [true],
+            config: cfg,
+            previousZ0: 0.0
+        )
+        eval(mlxEMA.loss, mlxEMA.meanLogRatio)
+        let cpuZ0 = KTOMath.emaKLBaseline(previousZ0: 0.0, logRatios: [2.0], decay: 0.9)
+        let cpuLoss = KTOMath.exampleLoss(policyLogp: -1.0, refLogp: -3.0, desirable: true, beta: 0.25, z0: cpuZ0, weight: 1.0).loss
+        #expect(Swift.abs(mlxEMA.loss.item(Float.self) - cpuLoss) < 1e-5)
+
+        let engine = try await TinyModel.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let beforeBits = await Self.parameterBits(container)
+
+        cfg.maxSeqLen = 128
+        cfg.rank = 4
+        cfg.layers = [2, 3]
+        cfg.seed = 1135
+        cfg.output = scratch.appending(component: "kto-bs1").path
+        let report = try await engine.trainOfflineDPO(cfg)
+        #expect(report.losses.count == 8 && report.losses.allSatisfy(\.isFinite))
+        #expect(report.meanMarginAfter > report.meanMarginBefore)
+        #expect(await Self.parameterBits(container) == beforeBits)
+
+        let collapseFile = scratch.appending(component: "collapse.jsonl")
+        let collapseLines = [
+            #"{"prompt":"Repeat a.","chosen":"aaaaaaaaaaaaaaaa","rejected":"bcdefghijklmnopq"}"#,
+            #"{"prompt":"Repeat a again.","chosen":"aaaaaaaaaaaaaaaa","rejected":"zyxwvutsrqponmlk"}"#,
+        ].joined(separator: "\n")
+        try Data(collapseLines.utf8).write(to: collapseFile)
+
+        var throttledSimpo = OfflineDPOConfig.simpo(pairsPath: collapseFile.path, beta: 2.0, gamma: 0.5, iterations: 10, learningRate: 2e-2, batchSize: 2)
+        (throttledSimpo.maxSeqLen, throttledSimpo.rank, throttledSimpo.layers) = (128, 4, [0, 1, 2, 3])
+        throttledSimpo.entropyCheckEvery = 5
+        throttledSimpo.maxSharpeningTax = 1e-4
+        throttledSimpo.output = scratch.appending(component: "simpo-throttled").path
+        let guardErr = await #expect(throws: BasaltError.self) {
+            _ = try await engine.trainOfflineDPO(throttledSimpo)
+        }
+        #expect(guardErr?.localizedDescription.contains("sharpening-tax/entropy guard") == true)
+        #expect(await Self.parameterBits(container) == beforeBits)
     }
 }

@@ -31,6 +31,9 @@ struct PreferenceTrainingOptions: ParsableArguments {
     @Option(name: .customLong("kto-undesirable-weight"), help: "KTO loss weight lambda_U for undesirable examples (> 0, default 1.0)")
     var ktoUndesirableWeight: Float = 1.0
 
+    @Option(name: .customLong("kto-z0-ema-decay"), help: "Optional EMA decay in (0, 1) for KTO z0 KL baseline (#1135)")
+    var ktoZ0EMADecay: Float?
+
     var hasCustomSelection: Bool { orpo || simpo || kto || preferenceLoss != nil }
 
     func resolvedAlgorithm() throws -> OfflinePreferenceAlgorithm {
@@ -62,6 +65,9 @@ struct PreferenceTrainingOptions: ParsableArguments {
         if ktoData != nil && algorithm != .kto {
             throw ValidationError("--kto-data requires KTO (--kto or --preference-loss kto)")
         }
+        if ktoZ0EMADecay != nil && algorithm != .kto {
+            throw ValidationError("--kto-z0-ema-decay requires KTO (--kto, --kto-data, or --preference-loss kto)")
+        }
         if dpoPairs == nil && ktoData == nil && hasCustomSelection {
             throw ValidationError("ORPO/SimPO require --dpo-pairs; KTO requires --kto-data or --dpo-pairs")
         }
@@ -74,6 +80,11 @@ struct PreferenceTrainingOptions: ParsableArguments {
         if let orpoLambda { try requirePositive(orpoLambda, flag: "--orpo-lambda") }
         try requirePositive(ktoDesirableWeight, flag: "--kto-desirable-weight")
         try requirePositive(ktoUndesirableWeight, flag: "--kto-undesirable-weight")
+        if let ktoZ0EMADecay {
+            guard ktoZ0EMADecay.isFinite && ktoZ0EMADecay > 0 && ktoZ0EMADecay < 1 else {
+                throw ValidationError("--kto-z0-ema-decay must be finite and in (0, 1)")
+            }
+        }
     }
 
     private func requirePositive(_ value: Float, flag: String) throws {

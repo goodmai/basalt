@@ -24,19 +24,39 @@ struct CachedKTOExample: Sendable, PreferenceSequenceSample {
     var primaryResponseIds: [Int] { completionIds }
 }
 
+private final class KTOZ0State {
+    var value: Float = 0
+}
+
+private struct KTOFinalizeInput {
+    let cached: [CachedKTOExample]
+    let evalSubset: [TokenizedPreferencePair]
+    let entropyBefore: Float
+    let before: DPOEvalMetrics
+    let losses: [Float]
+    let stabilitySummary: TrainingStabilitySummary?
+    let configuration: ConfiguredAdapter
+    let config: OfflineDPOConfig
+    let directory: URL
+    let family: String?
+}
+
 public enum KTOTrainer {
     public static func batchLoss(
         policyLogProbs: [MLXArray],
         refLogps: [Float],
         desirable: [Bool],
         beta: Float,
-        weights: KTOWeights = KTOWeights()
+        weights: KTOWeights = KTOWeights(),
+        z0Override: MLXArray? = nil
     ) -> MLXArray {
         let count = min(policyLogProbs.count, min(refLogps.count, desirable.count))
         guard count > 0 else { return MLXArray(Float(0)) }
         let logRatios = (0 ..< count).map { policyLogProbs[$0].sum() - MLXArray(refLogps[$0]) }
         let z0: MLXArray
-        if count >= 2 {
+        if let z0Override {
+            z0 = z0Override
+        } else if count >= 2 {
             z0 = maximum(MLXArray(Float(0)), stopGradient(stacked(logRatios).mean()))
         } else {
             z0 = MLXArray(Float(0))
@@ -52,6 +72,32 @@ public enum KTOTrainer {
             losses.append(MLXArray(weight) * sigmoid(-signed))
         }
         return stacked(losses).mean()
+    }
+
+    static func batchLossWithMeanRatio(
+        policyLogProbs: [MLXArray],
+        refLogps: [Float],
+        desirable: [Bool],
+        config: OfflineDPOConfig,
+        previousZ0: Float
+    ) -> (loss: MLXArray, meanLogRatio: MLXArray) {
+        let count = min(policyLogProbs.count, min(refLogps.count, desirable.count))
+        guard count > 0 else { return (MLXArray(Float(0)), MLXArray(Float(0))) }
+        let logRatios = (0 ..< count).map { policyLogProbs[$0].sum() - MLXArray(refLogps[$0]) }
+        let meanRatio = stopGradient(stacked(logRatios).mean())
+        let z0Override: MLXArray? = config.ktoZ0EMADecay.map { decay in
+            let current = maximum(MLXArray(Float(0)), meanRatio)
+            return MLXArray(decay * max(0, previousZ0)) + MLXArray(1.0 - decay) * current
+        }
+        let loss = batchLoss(
+            policyLogProbs: policyLogProbs,
+            refLogps: refLogps,
+            desirable: desirable,
+            beta: config.beta,
+            weights: KTOWeights(desirable: config.ktoDesirableWeight, undesirable: config.ktoUndesirableWeight),
+            z0Override: z0Override
+        )
+        return (loss, meanRatio)
     }
 
     static func train(
@@ -70,8 +116,10 @@ public enum KTOTrainer {
         if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "kto") }
         var qkRestore: QKClipTrainableRestore?
         defer {
-            qkRestore?.restore()
-            _ = PHMAdapterApplicator.revert(in: context.model)
+            withTaskCancellationShield {
+                qkRestore?.restore()
+                _ = PHMAdapterApplicator.revert(in: context.model)
+            }
         }
         let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "kto") }
@@ -80,34 +128,82 @@ public enum KTOTrainer {
         })
         let entropyBefore = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
         let before = evaluate(model: context.model, cached: cached)
-        let (losses, stabilitySummary) = try OfflineDPOTrainer.optimizeLoop(
+        let (losses, stabilitySummary) = try optimizeKTO(
+            cached: cached, evalSubset: evalSubset, entropyBefore: entropyBefore, config: config, model: context.model
+        )
+        return try finalizeReport(
+            context: context,
+            input: KTOFinalizeInput(
+                cached: cached,
+                evalSubset: evalSubset,
+                entropyBefore: entropyBefore,
+                before: before,
+                losses: losses,
+                stabilitySummary: stabilitySummary,
+                configuration: configuration,
+                config: config,
+                directory: directory,
+                family: family
+            )
+        )
+    }
+
+    private static func optimizeKTO(
+        cached: [CachedKTOExample],
+        evalSubset: [TokenizedPreferencePair],
+        entropyBefore: Float,
+        config: OfflineDPOConfig,
+        model: any LanguageModel
+    ) throws -> (losses: [Float], stabilitySummary: TrainingStabilitySummary?) {
+        let z0State = KTOZ0State()
+        return try OfflineDPOTrainer.optimizeLoop(
             items: cached,
-            evalSubset: evalSubset,
-            entropyBefore: entropyBefore,
+            evalContext: EntropyGuardContext(subset: evalSubset, entropyBefore: entropyBefore),
             config: config,
-            model: context.model
+            model: model,
+            onStepValues: { values in
+                guard let decay = config.ktoZ0EMADecay, values.count > 1 else { return }
+                z0State.value = KTOMath.emaKLBaseline(
+                    previousZ0: z0State.value,
+                    logRatios: [values[1].item(Float.self)],
+                    decay: decay
+                )
+            }
         ) { batch in
-            [batchObjective(model: context.model, batch: batch, config: config)]
+            let logProbs = batch.map { item in
+                ADPOTrainer.tokenLogProbs(model: model, promptIds: item.promptIds, responseIds: item.completionIds)
+            }
+            let out = batchLossWithMeanRatio(
+                policyLogProbs: logProbs,
+                refLogps: batch.map(\.refLogp),
+                desirable: batch.map(\.desirable),
+                config: config,
+                previousZ0: z0State.value
+            )
+            return [out.loss, out.meanLogRatio]
         }
-        let entropyAfter = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
-        let after = evaluate(model: context.model, cached: cached)
+    }
+
+    private static func finalizeReport(context: ModelContext, input: KTOFinalizeInput) throws -> OfflineDPOReport {
+        let entropyAfter = ADPOTrainer.policyEntropy(model: context.model, pairs: input.evalSubset)
+        let after = evaluate(model: context.model, cached: input.cached)
         var gatePassed: Bool?
-        if let gate = config.gate {
-            gatePassed = try MLXInferenceEngine.gate(gate, context: context, live: [:], family: family).passed
+        if let gate = input.config.gate {
+            gatePassed = try MLXInferenceEngine.gate(gate, context: context, live: [:], family: input.family).passed
         }
-        try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
-        var report = OfflineDPOReport(outputPath: directory.path)
-        report.losses = losses
-        report.meanMarginBefore = before.meanMargin
+        try MLXInferenceEngine.saveConfiguredAdapter(input.configuration, model: context.model, to: input.directory)
+        var report = OfflineDPOReport(outputPath: input.directory.path)
+        report.losses = input.losses
+        report.meanMarginBefore = input.before.meanMargin
         report.meanMarginAfter = after.meanMargin
-        report.preferenceAccuracyBefore = before.accuracy
+        report.preferenceAccuracyBefore = input.before.accuracy
         report.preferenceAccuracyAfter = after.accuracy
         report.klDivergence = after.klDivergence
         report.gatePassed = gatePassed
-        report.stabilitySummary = stabilitySummary
-        report.entropyBefore = entropyBefore
+        report.stabilitySummary = input.stabilitySummary
+        report.entropyBefore = input.entropyBefore
         report.entropyAfter = entropyAfter
-        report.sharpeningTax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: entropyAfter)
+        report.sharpeningTax = ADPOMetrics.sharpeningTax(before: input.entropyBefore, after: entropyAfter)
         return report
     }
 }
@@ -172,23 +268,6 @@ extension KTOTrainer {
             ))
         }
         return cached
-    }
-
-    private static func batchObjective(
-        model: any LanguageModel,
-        batch: [CachedKTOExample],
-        config: OfflineDPOConfig
-    ) -> MLXArray {
-        let logProbs = batch.map { item in
-            ADPOTrainer.tokenLogProbs(model: model, promptIds: item.promptIds, responseIds: item.completionIds)
-        }
-        return batchLoss(
-            policyLogProbs: logProbs,
-            refLogps: batch.map(\.refLogp),
-            desirable: batch.map(\.desirable),
-            beta: config.beta,
-            weights: KTOWeights(desirable: config.ktoDesirableWeight, undesirable: config.ktoUndesirableWeight)
-        )
     }
 
     static func evaluate(model: any LanguageModel, cached: [CachedKTOExample]) -> DPOEvalMetrics {

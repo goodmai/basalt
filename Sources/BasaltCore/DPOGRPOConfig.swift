@@ -60,7 +60,7 @@ public enum PreferencePairsLoader {
         return PreferencePair(prompt: prompt, chosen: chosen, rejected: rejected)
     }
 
-    static func extractPrompt(from object: [String: Any]) -> String? {
+    public static func extractPrompt(from object: [String: Any]) -> String? {
         if let direct = object["prompt"] as? String,
            !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return direct
@@ -131,6 +131,8 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var stabilityTelemetryEvery: Int?
     public var maxSharpeningTax: Float = 0.8
     public var minEntropy: Float = 0.05
+    public var entropyCheckEvery: Int = 5
+    public var ktoZ0EMADecay: Float? = nil
 
     public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
@@ -236,6 +238,10 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         try ConfigBounds.requireNonNegative(weightDecay, max: Float.greatestFiniteMagnitude, name: "weightDecay", prefix: prefix)
         try ConfigBounds.requirePositive(maxSharpeningTax, max: 1, name: "maxSharpeningTax", prefix: prefix)
         try ConfigBounds.requireNonNegative(minEntropy, max: Float.greatestFiniteMagnitude, name: "minEntropy", prefix: prefix)
+        try ConfigBounds.requireInt(entropyCheckEvery, in: 1 ... 10_000, name: "entropyCheckEvery", prefix: prefix)
+        if let ktoZ0EMADecay {
+            try ConfigBounds.requireOpenUnit(ktoZ0EMADecay, name: "ktoZ0EMADecay", prefix: prefix)
+        }
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
     }
@@ -409,32 +415,32 @@ public struct GRPOConfig: Sendable, Equatable {
     }
 }
 
-private enum ConfigBounds {
-    static func requireInt(_ value: Int, in range: ClosedRange<Int>, name: String, prefix: String) throws(BasaltError) {
+package enum ConfigBounds {
+    package static func requireInt(_ value: Int, in range: ClosedRange<Int>, name: String, prefix: String) throws(BasaltError) {
         guard range.contains(value) else {
             throw .invalidRequestStructure(details: "\(prefix): \(name) must be in \(range)")
         }
     }
 
-    static func requirePositive(_ value: Float, max upper: Float, name: String, prefix: String) throws(BasaltError) {
+    package static func requirePositive(_ value: Float, max upper: Float, name: String, prefix: String) throws(BasaltError) {
         guard value.isFinite, value > 0, value <= upper else {
             throw .invalidRequestStructure(details: "\(prefix): \(name) must be finite and in (0, \(upper)]")
         }
     }
 
-    static func requireNonNegative(_ value: Float, max upper: Float, name: String, prefix: String) throws(BasaltError) {
+    package static func requireNonNegative(_ value: Float, max upper: Float, name: String, prefix: String) throws(BasaltError) {
         guard value.isFinite, value >= 0, value <= upper else {
             throw .invalidRequestStructure(details: "\(prefix): \(name) must be finite and in [0, \(upper)]")
         }
     }
 
-    static func requireHalfOpen(_ value: Float, in range: Range<Float>, name: String, prefix: String) throws(BasaltError) {
+    package static func requireHalfOpen(_ value: Float, in range: Range<Float>, name: String, prefix: String) throws(BasaltError) {
         guard value.isFinite, range.contains(value) else {
             throw .invalidRequestStructure(details: "\(prefix): \(name) must be in [\(range.lowerBound), \(range.upperBound))")
         }
     }
 
-    static func requireOpenUnit(_ value: Float, name: String, prefix: String) throws(BasaltError) {
+    package static func requireOpenUnit(_ value: Float, name: String, prefix: String) throws(BasaltError) {
         guard value.isFinite, value > 0, value < 1 else {
             throw .invalidRequestStructure(details: "\(prefix): \(name) must be in (0, 1)")
         }
