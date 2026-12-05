@@ -1147,7 +1147,7 @@ def _phase2_step_v3(
             gamma=nnue_gamma,
         )
         nnue_l = 6.0 * power_l + 0.15 * bce_l
-        val_per_sample = torch.where(is_nnue, nnue_l, mse_val)
+        val_per_sample = torch.where(is_nnue, 0.35 * nnue_l + 0.65 * mse_val, mse_val)
     else:
         is_nnue = torch.zeros((b,), dtype=torch.bool, device=device)
         nnue_tp = torch.clamp((t_val + 1.0) * 0.5, min=1e-4, max=1.0 - 1e-4)
@@ -2813,7 +2813,9 @@ def train_v3(args: argparse.Namespace) -> None:
     gumbel_kl_buf: list[float] = []
 
     if (is_v6 or is_v7) and isinstance(dagger_buf, DomainStratifiedRingBuffer) and args.max_steps >= 20:
-        seeded = _replenish_online_dagger(dagger_buf, rng, cache_dir=cache_dir, per_domain=40, v7_mode=is_v7)
+        seeded = _replenish_online_dagger(
+            dagger_buf, rng, cache_dir=cache_dir, per_domain=(120 if is_v7 else 40), v7_mode=is_v7
+        )
         print(f"[ts17] Pre-seeded DomainStratifiedRingBuffer with {seeded} multi-domain tactical/frontier items", flush=True)
 
     for step in range(1, args.max_steps + 1):
@@ -2869,8 +2871,9 @@ def train_v3(args: argparse.Namespace) -> None:
                 if anchor_model is not None:
                     update_ema_model_copy(anchor_model, model, decay=0.0)
 
-        # Phase 2 step (mixing 25% DAgger hard-mined corrections once len >= 256)
-        n_dag = min(batch_size // 4, len(dagger_buf)) if len(dagger_buf) >= 256 else 0
+        # Phase 2 step (mixing 37.5% DAgger in v7 / 25% otherwise once len >= 256)
+        dag_cap = ((batch_size * 3) // 8) if is_v7 else (batch_size // 4)
+        n_dag = min(dag_cap, len(dagger_buf)) if len(dagger_buf) >= 256 else 0
         n_corp = batch_size - n_dag
         idxs2 = torch.from_numpy(p2_sampler.sample_indices(n_corp, bucket_probs, max_stage, rng_np)).to(c_dev)
         b2_dev: dict[str, torch.Tensor] = {
@@ -2979,7 +2982,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     dagger_buf,
                     rng,
                     cache_dir=cache_dir,
-                    per_domain=(4 if (is_v7 and pgx_gumbel_runner is None) else 3),
+                    per_domain=(6 if (is_v7 and pgx_gumbel_runner is None) else 3),
                     v7_mode=is_v7,
                 )
 
@@ -3122,12 +3125,13 @@ def train_v3(args: argparse.Namespace) -> None:
             raw_w = np.asarray(raw_w_list, dtype=np.float64)
             bucket_probs = raw_w / raw_w.sum()
             capped = [float(bb[b]["solve_rate"]) >= 0.95 for b in BUCKETS]
+            cap_lim = 0.10 if is_v7 else 0.06
             if any(capped) and not all(capped):
                 excess = 0.0
                 for idx_b, is_cap in enumerate(capped):
-                    if is_cap and bucket_probs[idx_b] > 0.06:
-                        excess += float(bucket_probs[idx_b] - 0.06)
-                        bucket_probs[idx_b] = 0.06
+                    if is_cap and bucket_probs[idx_b] > cap_lim:
+                        excess += float(bucket_probs[idx_b] - cap_lim)
+                        bucket_probs[idx_b] = cap_lim
                 if excess > 0.0:
                     uncapped_sum = sum(float(bucket_probs[idx_b]) for idx_b, is_cap in enumerate(capped) if not is_cap)
                     if uncapped_sum > 0.0:
