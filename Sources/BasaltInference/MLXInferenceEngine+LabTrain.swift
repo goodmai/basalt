@@ -148,6 +148,12 @@ extension MLXInferenceEngine {
         let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
         let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method, keys: keys)
+        TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+            model: context.model,
+            learningRate: request.learningRate,
+            loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+            explicitWeightBits: nil
+        )
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
@@ -429,6 +435,12 @@ extension MLXInferenceEngine {
         let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
         let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method, keys: keys)
+        TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+            model: context.model,
+            learningRate: request.learningRate,
+            loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+            explicitWeightBits: nil
+        )
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()

@@ -343,6 +343,8 @@ adapters:
     rank: 16
     target_rank: 8
     scale: 10.0
+    lora_alpha: 32.0         # optional alpha for LoRA/DoRA/AdaLoRA (cannot combine with scale)
+    use_rslora: true         # rank-stabilized scaling alpha / sqrt(r)
     hypercomplex_dim: 8
     factor_rank: 1
     shared_basis: true
@@ -354,6 +356,9 @@ adapters:
     iterations: 200
     batch_size: 2
     learning_rate: 0.0001
+    optimizer: adamw         # adamw | muon | muonclip | soap
+    lora_plus_ratio: 16.0    # LoRA+ fast B learning-rate multiplier
+    quantized_base_bits: 4   # optional base weight bit-width (<= 8 divides LR by 40)
     max_seq_len: 2048
     checkpoint_every: 50
     corpus:

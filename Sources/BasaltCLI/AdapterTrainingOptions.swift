@@ -22,6 +22,12 @@ struct AdapterTrainingOptions: ParsableArguments {
     @Flag(name: .long, help: "Give each adapted PHM projection an independent hypercomplex basis instead of sharing")
     var phmIndependentBasis = false
 
+    @Option(name: .customLong("lora-alpha"), help: "LoRA/DoRA scaling alpha (scale = alpha / r, or alpha / sqrt(r) with --rslora)")
+    var loraAlpha: Float?
+
+    @Flag(name: .customLong("rslora"), help: "Use rank-stabilized LoRA scaling alpha / sqrt(r)")
+    var rslora = false
+
     var hasImpliedOFT: Bool {
         oftBlockShared || oftBlockSize != 16 || oftParameterization != OrthogonalParameterization.cayley.rawValue
     }
@@ -30,7 +36,41 @@ struct AdapterTrainingOptions: ParsableArguments {
         phmIndependentBasis || phmDim != 8
     }
 
+    var hasImpliedLoRA: Bool {
+        loraAlpha != nil || rslora
+    }
+
+    func validate() throws {
+        if let loraAlpha {
+            do {
+                try AdapterScalePolicy(loraAlpha: loraAlpha, useRSLoRA: rslora).validate(prefix: "adapter")
+            } catch {
+                throw ValidationError(error.localizedDescription)
+            }
+        }
+        if hasImpliedLoRA, let adapterMethod, ["phm", "oft"].contains(adapterMethod) {
+            throw ValidationError("--lora-alpha and --rslora apply to lora, dora or adalora only")
+        }
+        if hasImpliedLoRA, adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
+            throw ValidationError("--lora-alpha and --rslora cannot be combined with PHM or OFT options")
+        }
+    }
+
+    func resolvedLoRAScale(rank: Int) throws -> Float {
+        do {
+            return try AdapterScalePolicy.resolveScale(
+                rank: rank,
+                loraAlpha: loraAlpha,
+                useRSLoRA: rslora,
+                prefix: "adapter"
+            )
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
+    }
+
     func resolveMethod(fallbackRank: Int, adaLoRATargetRank: Int? = nil) throws -> AdapterMethod? {
+        try validate()
         if let adaLoRATargetRank {
             if let adapterMethod, adapterMethod != "lora", adapterMethod != "adalora" {
                 throw ValidationError("--adalora-target-rank requires lora or adalora adapter method")
@@ -38,24 +78,28 @@ struct AdapterTrainingOptions: ParsableArguments {
             if adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
                 throw ValidationError("--adalora-target-rank cannot be combined with PHM or OFT options")
             }
-            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: adaLoRATargetRank, scale: 10.0)
+            let scale = try resolvedLoRAScale(rank: fallbackRank)
+            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: adaLoRATargetRank, scale: scale)
             try validate(method)
             return method
         }
-        guard let raw = adapterMethod ?? (hasImpliedOFT ? "oft" : (hasImpliedPHM ? "phm" : nil)) else {
+        guard let raw = adapterMethod ?? (hasImpliedOFT ? "oft" : (hasImpliedPHM ? "phm" : (hasImpliedLoRA ? "lora" : nil))) else {
             return nil
         }
         switch raw {
         case "lora":
-            let method = AdapterMethod.lora(rank: fallbackRank, scale: 10.0)
+            let scale = try resolvedLoRAScale(rank: fallbackRank)
+            let method = AdapterMethod.lora(rank: fallbackRank, scale: scale)
             try validate(method)
             return method
         case "dora":
-            let method = AdapterMethod.dora(rank: fallbackRank, scale: 10.0)
+            let scale = try resolvedLoRAScale(rank: fallbackRank)
+            let method = AdapterMethod.dora(rank: fallbackRank, scale: scale)
             try validate(method)
             return method
         case "adalora":
-            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: max(1, fallbackRank / 2), scale: 10.0)
+            let scale = try resolvedLoRAScale(rank: fallbackRank)
+            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: max(1, fallbackRank / 2), scale: scale)
             try validate(method)
             return method
         case "phm":

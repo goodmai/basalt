@@ -40,6 +40,14 @@ extension DistillRequest {
         iterations = try MCPArguments.integer("iterations", in: args, ResearchCall.nonNegative) ?? iterations
         batchSize = try MCPArguments.integer("batchSize", in: args, ResearchCall.nonNegative) ?? batchSize
         learningRate = try MCPArguments.number("learningRate", in: args) ?? learningRate
+        quantizedBaseBits = try MCPArguments.integer("quantizedBaseBits", in: args, 2...16) ?? quantizedBaseBits
+        if let bits = quantizedBaseBits {
+            do {
+                learningRate = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: bits)
+            } catch {
+                throw .invalidParams(error.localizedDescription)
+            }
+        }
         optimizer = try TrainingOptimizerKind.fromMCP(args) ?? optimizer
         optimizerOptions = try TrainingOptimizerOptions.fromMCP(args, kind: optimizer)
         maxSeqLen = try MCPArguments.integer("maxSeqLen", in: args, ResearchCall.nonNegative) ?? maxSeqLen

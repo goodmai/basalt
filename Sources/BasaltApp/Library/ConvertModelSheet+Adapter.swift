@@ -5,7 +5,7 @@ import SwiftUI
 extension ConvertModelSheet {
     func adapterSection(_ draft: ConversionDraft) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Merge LoRA Adapter (Optional)")
+            Text("Merge Adapter (LoRA / DoRA / AdaLoRA, Optional)")
                 .font(.subheadline.weight(.semibold))
             TextField("org/adapter-repo", text: Binding(
                 get: { draft.adapterRepoId },
@@ -20,7 +20,7 @@ extension ConvertModelSheet {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 8))
-            Text("Fuses a PEFT or mlx-lm LoRA repository into the converted weights.")
+            Text("Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, or AdaLoRA) into the converted weights.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

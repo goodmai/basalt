@@ -53,6 +53,7 @@ extension ComposeFile.Walk {
         if let lr = number(field["learning_rate"], "\(path).learning_rate") { out.learningRate = Float(lr) }
         if let seq = integer(field["max_seq_len"], "\(path).max_seq_len") { out.maxSeqLen = seq }
         if let ckpt = integer(field["checkpoint_every"], "\(path).checkpoint_every") { out.checkpointEvery = ckpt }
+        parseAdapterTrainingOptions(field, path: path, node: node, into: &out)
         if let gateNode = field["gate"] { out.gate = adapterGate(gateNode, path: "\(path).gate") }
         return out
     }
@@ -60,21 +61,40 @@ extension ComposeFile.Walk {
     private mutating func parseAdapterMethod(_ field: [String: Node], path: String, node: Node) -> AdapterMethod? {
         let methodName = text(field["method"], "\(path).method") ?? "lora"
         let rank = integer(field["rank"], "\(path).rank") ?? 16
-        let scale = Float(number(field["scale"], "\(path).scale") ?? 10.0)
+        let hasExplicitScale = field["scale"] != nil
+        let explicitScale = number(field["scale"], "\(path).scale").map(Float.init)
+        let loraAlpha = number(field["lora_alpha"], "\(path).lora_alpha").map(Float.init)
+        let useRSLoRA = flag(field["use_rslora"], "\(path).use_rslora") ?? false
+        let hasScalePolicy = loraAlpha != nil || useRSLoRA
+        if hasExplicitScale && hasScalePolicy {
+            issue("\(path).scale", field["scale"] ?? node, "cannot combine scale with lora_alpha or use_rslora")
+            return nil
+        }
         switch methodName {
         case "lora":
+            guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
             return .lora(rank: rank, scale: scale)
         case "dora":
+            guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
             return .dora(rank: rank, scale: scale)
         case "adalora":
+            guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
             let targetRank = integer(field["target_rank"], "\(path).target_rank") ?? max(1, rank / 2)
             return .adalora(initRank: rank, targetAverageRank: targetRank, scale: scale)
         case "phm":
+            if hasScalePolicy {
+                issue("\(path).lora_alpha", field["lora_alpha"] ?? node, "lora_alpha and use_rslora apply to lora, dora or adalora only")
+                return nil
+            }
             let dim = integer(field["hypercomplex_dim"], "\(path).hypercomplex_dim") ?? 8
             let factorRank = integer(field["factor_rank"], "\(path).factor_rank") ?? 1
             let shared = flag(field["shared_basis"], "\(path).shared_basis") ?? true
-            return .phm(hypercomplexDim: dim, factorRank: factorRank, sharedBasis: shared, scale: scale)
+            return .phm(hypercomplexDim: dim, factorRank: factorRank, sharedBasis: shared, scale: explicitScale ?? 10.0)
         case "oft":
+            if hasScalePolicy {
+                issue("\(path).lora_alpha", field["lora_alpha"] ?? node, "lora_alpha and use_rslora apply to lora, dora or adalora only")
+                return nil
+            }
             let blockSize = integer(field["block_size"], "\(path).block_size") ?? 16
             let paramText = text(field["parameterization"], "\(path).parameterization") ?? OrthogonalParameterization.cayley.rawValue
             guard let param = OrthogonalParameterization(rawValue: paramText) else {
@@ -138,5 +158,45 @@ extension ComposeFile.Walk {
             out.append(val)
         }
         return out
+    }
+}
+
+extension ComposeFile.Walk {
+    private mutating func parseAdapterTrainingOptions(
+        _ field: [String: Node],
+        path: String,
+        node: Node,
+        into out: inout ComposeAdapterSpec
+    ) {
+        if let rawOpt = text(field["optimizer"], "\(path).optimizer") {
+            if let parsed = TrainingOptimizerKind(rawValue: rawOpt) {
+                out.optimizer = parsed
+            } else {
+                issue("\(path).optimizer", field["optimizer"] ?? node, "must be adamw, muon, muonclip or soap")
+            }
+        }
+        if let ratio = number(field["lora_plus_ratio"], "\(path).lora_plus_ratio") {
+            out.loraPlusRatio = Float(ratio)
+        }
+        if let bits = integer(field["quantized_base_bits"], "\(path).quantized_base_bits") {
+            out.quantizedBaseBits = bits
+        }
+    }
+
+    private mutating func resolvedComposeScale(
+        rank: Int,
+        explicit: Float?,
+        alpha: Float?,
+        rslora: Bool,
+        path: String,
+        node: Node
+    ) -> Float? {
+        if let explicit { return explicit }
+        do {
+            return try AdapterScalePolicy.resolveScale(rank: rank, loraAlpha: alpha, useRSLoRA: rslora, prefix: path)
+        } catch {
+            issue("\(path).lora_alpha", node, error.localizedDescription)
+            return nil
+        }
     }
 }

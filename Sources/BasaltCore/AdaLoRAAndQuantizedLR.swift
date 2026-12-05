@@ -25,6 +25,28 @@ public enum QuantizedLRPolicy {
         return baseLR / (overrideDivisor ?? defaultQuantizedDivisor)
     }
 
+    public static func resolvedBitWidth(explicitBits: Int?, detectedBits: Int?) -> Int? {
+        explicitBits ?? detectedBits
+    }
+
+    public static func unscaledQuantizedLoRAPlusWarning(
+        learningRate: Float,
+        loraPlusRatio: Float,
+        explicitWeightBits: Int?,
+        detectedWeightBits: Int?
+    ) -> String? {
+        guard explicitWeightBits == nil,
+              let bits = detectedWeightBits,
+              bits <= 8,
+              learningRate.isFinite,
+              loraPlusRatio.isFinite,
+              learningRate * loraPlusRatio > 1e-3 else {
+            return nil
+        }
+        let fastLR = learningRate * loraPlusRatio
+        return "Training \(bits)-bit quantized weights with fast LR \(fastLR) (learningRate=\(learningRate) * loraPlusRatio=\(loraPlusRatio) > 1e-3) without --quantized-base-bits \(bits); pass --quantized-base-bits \(bits) to enable 40x LR scaling"
+    }
+
     public static func recommendedBatchSize(parameterMillions: Double, quantized: Bool) -> Int {
         guard parameterMillions.isFinite, parameterMillions > 0 else { return 1 }
         if !quantized {

@@ -350,9 +350,9 @@
 "QAT Fake-Quant Refinement (Domain STE)" = "QAT Fake-Quant дообучение (Domain STE)";
 "Not wired to the converter yet (#616)" = "Пока не подключено к конвертеру (#616)";
 "Post-Quantization Quality & Fairness Audit" = "Пост-квантизационный аудит качества и справедливости";
-"Merge LoRA Adapter (Optional)" = "Влить LoRA-адаптер (необязательно)";
+"Merge Adapter (LoRA / DoRA / AdaLoRA, Optional)" = "Влить адаптер (LoRA / DoRA / AdaLoRA, необязательно)";
 "org/adapter-repo" = "org/adapter-repo";
-"Fuses a PEFT or mlx-lm LoRA repository into the converted weights." = "Вливает PEFT или mlx-lm LoRA-репозиторий в конвертируемые веса.";
+"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, or AdaLoRA) into the converted weights." = "Вливает PEFT- или mlx-lm-репозиторий адаптера (LoRA, DoRA или AdaLoRA) в конвертируемые веса.";
 "Target Budget: %@ bpw" = "Целевой бюджет: %@ бит/вес";
 "%lld-bit" = "%lld бит";
 "Estimated Size: %@ → %@" = "Оценка размера: %@ → %@";

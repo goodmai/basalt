@@ -420,8 +420,7 @@ extension MLXInferenceEngine {
     }
 
     static func restorable(_ module: Module) -> Bool {
-        guard (module as? QuantizedLinear)?.globalScale == nil else { return false }
-        return [ObjectIdentifier(Linear.self), ObjectIdentifier(QuantizedLinear.self)].contains(ObjectIdentifier(type(of: module)))
+        [ObjectIdentifier(Linear.self), ObjectIdentifier(QuantizedLinear.self)].contains(ObjectIdentifier(type(of: module)))
     }
 
     static func settle(_ model: Module) {

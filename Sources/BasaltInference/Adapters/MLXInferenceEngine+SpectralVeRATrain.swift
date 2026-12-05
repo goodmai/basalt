@@ -188,6 +188,12 @@ extension MLXInferenceEngine {
             stepsPerEval: Int.max,
             validationBatches: 1
         )
+        TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+            model: context.model,
+            learningRate: request.learningRate,
+            loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+            explicitWeightBits: nil
+        )
         let optimizer = TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate)
         let (losses, nonFiniteStep, ema) = try runLoRALoop(
             texts: texts,
@@ -311,6 +317,12 @@ extension MLXInferenceEngine {
             _ = PHMAdapterApplicator.revert(in: context.model)
         }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "train") }
+        TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+            model: context.model,
+            learningRate: request.learningRate,
+            loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+            explicitWeightBits: request.quantizedBaseBits
+        )
         let optimizer = TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate)
         let trained = try SpectralVeRACorpusRunner.trainRows(
             model: context.model,

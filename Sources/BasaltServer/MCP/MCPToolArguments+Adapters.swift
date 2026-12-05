@@ -7,6 +7,8 @@ private struct MCPAdapterOptions {
     let oftShared: Bool?
     let phmDim: Int?
     let phmShared: Bool?
+    let loraAlpha: Float?
+    let useRSLoRA: Bool?
 }
 
 extension AdapterMethod {
@@ -18,13 +20,16 @@ extension AdapterMethod {
             oftParamText: try MCPArguments.string("oftParameterization", in: args),
             oftShared: try MCPArguments.optionalBoolean("oftBlockShared", in: args),
             phmDim: try MCPArguments.integer("phmHypercomplexDim", in: args, Self.allowedHypercomplexDims),
-            phmShared: try MCPArguments.optionalBoolean("phmSharedBasis", in: args)
+            phmShared: try MCPArguments.optionalBoolean("phmSharedBasis", in: args),
+            loraAlpha: try MCPArguments.number("loraAlpha", in: args),
+            useRSLoRA: try MCPArguments.optionalBoolean("useRSLoRA", in: args)
         )
         guard let chosen = resolvedMethodName(
             explicit: methodText,
             hasAdaLoRA: options.adaLoRATargetRank != nil,
             hasOFT: options.oftBlock != nil || options.oftParamText != nil || options.oftShared != nil,
-            hasPHM: options.phmDim != nil || options.phmShared != nil
+            hasPHM: options.phmDim != nil || options.phmShared != nil,
+            hasLoRAScale: options.loraAlpha != nil || options.useRSLoRA != nil
         ) else {
             return nil
         }
@@ -37,11 +42,18 @@ extension AdapterMethod {
         return method
     }
 
-    private static func resolvedMethodName(explicit: String?, hasAdaLoRA: Bool, hasOFT: Bool, hasPHM: Bool) -> String? {
+    private static func resolvedMethodName(
+        explicit: String?,
+        hasAdaLoRA: Bool,
+        hasOFT: Bool,
+        hasPHM: Bool,
+        hasLoRAScale: Bool
+    ) -> String? {
         if let explicit { return explicit }
         if hasAdaLoRA { return "adalora" }
         if hasOFT { return "oft" }
         if hasPHM { return "phm" }
+        if hasLoRAScale { return "lora" }
         return nil
     }
 
@@ -50,24 +62,34 @@ extension AdapterMethod {
         fallbackRank: Int,
         options: MCPAdapterOptions
     ) throws(MCPFailure) -> AdapterMethod {
+        let hasScaleOverride = options.loraAlpha != nil || options.useRSLoRA != nil
         switch chosen {
         case "lora":
-            return .lora(rank: fallbackRank, scale: 10.0)
+            let scale = try resolveMCPScale(rank: fallbackRank, options: options)
+            return .lora(rank: fallbackRank, scale: scale)
         case "dora":
-            return .dora(rank: fallbackRank, scale: 10.0)
+            let scale = try resolveMCPScale(rank: fallbackRank, options: options)
+            return .dora(rank: fallbackRank, scale: scale)
         case "adalora":
+            let scale = try resolveMCPScale(rank: fallbackRank, options: options)
             return .adalora(
                 initRank: fallbackRank,
                 targetAverageRank: options.adaLoRATargetRank ?? max(1, fallbackRank / 2),
-                scale: 10.0
+                scale: scale
             )
         case "phm":
+            if hasScaleOverride {
+                throw .invalidParams("loraAlpha and useRSLoRA apply to lora, dora or adalora only")
+            }
             return .phm(
                 hypercomplexDim: options.phmDim ?? 8,
                 factorRank: fallbackRank,
                 sharedBasis: options.phmShared ?? true
             )
         case "oft":
+            if hasScaleOverride {
+                throw .invalidParams("loraAlpha and useRSLoRA apply to lora, dora or adalora only")
+            }
             let param = try parseOFTParameterization(options.oftParamText)
             return .oft(
                 blockSize: options.oftBlock ?? 16,
@@ -76,6 +98,19 @@ extension AdapterMethod {
             )
         default:
             throw .invalidParams("adapterMethod must be lora, dora, adalora, phm or oft")
+        }
+    }
+
+    private static func resolveMCPScale(rank: Int, options: MCPAdapterOptions) throws(MCPFailure) -> Float {
+        do {
+            return try AdapterScalePolicy.resolveScale(
+                rank: rank,
+                loraAlpha: options.loraAlpha,
+                useRSLoRA: options.useRSLoRA ?? false,
+                prefix: "adapter"
+            )
+        } catch {
+            throw .invalidParams(error.localizedDescription)
         }
     }
 
@@ -150,6 +185,14 @@ extension ResearchTool {
             "phmSharedBasis": [
                 "type": "boolean",
                 "description": "phm: share hypercomplex basis across adapted projections (default true)",
+            ],
+            "loraAlpha": [
+                "type": "number",
+                "description": "lora/dora/adalora: LoRA scaling alpha (scale = alpha / r, or alpha / sqrt(r) with useRSLoRA)",
+            ],
+            "useRSLoRA": [
+                "type": "boolean",
+                "description": "lora/dora/adalora: use rank-stabilized scaling alpha / sqrt(r) (default false)",
             ],
         ]
     }

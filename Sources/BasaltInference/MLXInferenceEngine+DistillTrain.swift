@@ -12,7 +12,13 @@ extension MLXInferenceEngine {
     ) async throws(BasaltError) -> DistillRun {
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "distill")
         let (rows, layerCount) = try await steps.read { context in
-            (try distillRows(train, heldOut: heldOut, maxSeqLen: request.maxSeqLen, context), loraBlocks(of: context.model).count)
+            TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
+                model: context.model,
+                learningRate: request.learningRate,
+                loraPlusRatio: request.effectiveOptimizerOptions.loraPlusRatio,
+                explicitWeightBits: request.quantizedBaseBits
+            )
+            return (try distillRows(train, heldOut: heldOut, maxSeqLen: request.maxSeqLen, context), loraBlocks(of: context.model).count)
         }
         let identity = AdapterProgress(request, model: steps.fingerprint, data: AdapterProgress.digest(rows.train + rows.heldOut), layerCount: layerCount)
         var state = AdapterState(optimizer: TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate))
