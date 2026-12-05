@@ -48,6 +48,7 @@ from train_solver_v3 import (  # noqa: E402
     _apply_v8_opponent_child_schema,
     _build_legal_mask_and_policy_targets,
     _compute_head_l2_anchor_loss,
+    _compute_policy_and_backbone_l2_anchor_loss,
     _compute_rubik_bellman_targets,
     _generate_online_dagger_items,
     _load_corpus_v8,
@@ -748,3 +749,265 @@ def test_compile_state_dict_unwrap_run_tag_isolation_and_v8_corpus_compat(
     assert not (out_base / "model.safetensors").exists(), "Expected run-tag isolation inside output_dir/run_tag"
     v8_keys = set(load_safetensors(str(iso_dir / "model.safetensors")).keys())
     assert all("_orig_mod" not in k for k in v8_keys)
+
+
+def test_warmstart_anchoring_best_solve_guard_aux_detach_and_dagger_pawn_scale(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    cfg = _tiny_cfg()
+    dev = torch.device("cpu")
+    model = SolverSystemTwoModel(cfg, seed=81)
+    anchor = copy.deepcopy(model).eval()
+    for p in anchor.parameters():
+        p.requires_grad_(False)
+
+    # 1. Policy & backbone L2-SP anchor exactness + backward grad isolation
+    assert float(_compute_policy_and_backbone_l2_anchor_loss(model, anchor, 0.02, 0.005, dev).item()) == 0.0
+    with torch.no_grad():
+        model.tactical_experts[0].fc1.bias.add_(0.1)
+        model.structural_experts[0].out_proj.bias.add_(0.2)
+        model.goal_projector.bias.add_(0.3)
+        model.phase1.cross_synth.cond_expand.bias.add_(0.4)
+        model.phase1.action_classifier.log_scale.add_(0.5)
+        model.phase1.cond_encoder.token_embed.weight.add_(0.05)
+        model.phase1.goal_encoder.goal_embed.weight.add_(0.05)
+    exp_pol = (
+        model.tactical_experts[0].fc1.bias.numel() * 0.01
+        + model.structural_experts[0].out_proj.bias.numel() * 0.04
+        + model.goal_projector.bias.numel() * 0.09
+        + model.phase1.cross_synth.cond_expand.bias.numel() * 0.16
+        + model.phase1.action_classifier.log_scale.numel() * 0.25
+    )
+    exp_bb = (
+        model.phase1.cond_encoder.token_embed.weight.numel() * 0.0025
+        + model.phase1.goal_encoder.goal_embed.weight.numel() * 0.0025
+    )
+    l_pol_bb = _compute_policy_and_backbone_l2_anchor_loss(model, anchor, 0.02, 0.005, dev)
+    assert float(l_pol_bb.item()) == pytest.approx(0.5 * 0.02 * exp_pol + 0.5 * 0.005 * exp_bb, rel=1e-4)
+    l_pol_bb.backward()
+    assert model.phase1.action_classifier.log_scale.grad is not None
+    assert model.phase1.cond_encoder.token_embed.weight.grad is not None
+    assert all(p.grad is None for p in anchor.parameters())
+
+    # 2. _RESUME_BACKBONE_PREFIXES moves policy/conditioning stack into backbone_params while keeping verifier/router/subgoal in head_params
+    m_grp = SolverSystemTwoModel(cfg, seed=82)
+    aux_pi = torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT)
+    aux_vd = torch.nn.Linear(cfg.latent_dimensions, 2)
+    aux_phase = PieceCountPhaseValueHead(cfg.latent_dimensions)
+    id_to_name = {id(p): n for n, p in m_grp.named_parameters() if p.requires_grad}
+    bb_res, hd_res = split_optimizer_param_groups(m_grp, (aux_pi, aux_vd, aux_phase), resume_from=True)
+    bb_names = {id_to_name[id(p)] for p in bb_res if id(p) in id_to_name}
+    hd_names = {id_to_name[id(p)] for p in hd_res if id(p) in id_to_name}
+    for pol_prefix in ("phase1.cross_synth.", "phase1.action_classifier.", "goal_projector.", "tactical_experts.", "structural_experts."):
+        matched = [n for n in id_to_name.values() if n.startswith(pol_prefix)]
+        assert matched and all(n in bb_names and n not in hd_names for n in matched)
+    for hd_prefix in ("verifier.", "router.", "subgoal_expert."):
+        matched = [n for n in id_to_name.values() if n.startswith(hd_prefix)]
+        assert matched and all(n in hd_names and n not in bb_names for n in matched)
+
+    # 3. detach_aux_backbone=True completely blocks aux_pi_head / aux_vd_head gradients from reaching cond_encoder
+    def _cond_grad_for_aux_scale(aux_scale: float, detach_aux: bool) -> torch.Tensor:
+        torch.manual_seed(101)
+        m_t = SolverSystemTwoModel(cfg, seed=83)
+        a_pi = torch.nn.Linear(cfg.latent_dimensions, ACTION_COUNT)
+        a_vd = torch.nn.Linear(cfg.latent_dimensions, 2)
+        with torch.no_grad():
+            a_pi.weight.mul_(aux_scale)
+            a_pi.bias.fill_(aux_scale)
+            a_vd.weight.mul_(aux_scale)
+            a_vd.bias.fill_(aux_scale)
+        bs = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=83)
+        bo = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=84)
+        batch = _make_chess_phase2_batch(batch_size=4)
+        g_holder: dict[str, torch.Tensor] = {}
+
+        def _cap_grad(grad: torch.Tensor) -> torch.Tensor:
+            g_holder["g"] = grad.detach().clone()
+            return grad
+
+        h = m_t.phase1.cond_encoder.token_embed.weight.register_hook(_cap_grad)
+        try:
+            _phase2_step_v3(
+                m_t,
+                _make_adamw(list(m_t.parameters()) + list(a_pi.parameters()) + list(a_vd.parameters()), dev, lr=1e-4),
+                None,
+                torch.float32,
+                False,
+                bs,
+                bo,
+                batch,
+                aux_pi_head=a_pi,
+                aux_vd_head=a_vd,
+                detach_aux_backbone=detach_aux,
+            )
+        finally:
+            h.remove()
+        return g_holder["g"]
+
+    g_det_0 = _cond_grad_for_aux_scale(0.0, detach_aux=True)
+    g_det_big = _cond_grad_for_aux_scale(5.0, detach_aux=True)
+    assert torch.allclose(g_det_0, g_det_big, atol=1e-6), "detach_aux_backbone=True must isolate cond_encoder from aux heads"
+    g_nodet_0 = _cond_grad_for_aux_scale(0.0, detach_aux=False)
+    g_nodet_big = _cond_grad_for_aux_scale(5.0, detach_aux=False)
+    assert float((g_nodet_big - g_nodet_0).abs().max().item()) > 1e-4
+
+    # 4. Online DAgger known_best pawn scale on mate-in-1 (diff_c=1) keeps prob_alts[0][1] > 0.90
+    dag_items = _generate_online_dagger_items(
+        rng=random.Random(1234), cache_dir=tmp_path, per_domain=8, v7_mode=True, max_alts=8
+    )
+    mate1_roots = [
+        it
+        for it in dag_items
+        if (not it.get("is_opponent_child"))
+        and int(it["domain_id"]) in (4, 5)
+        and float(it["val"]) >= 0.999
+        and float(it["dist"]) <= 1.5
+        and len(it["legal"]) >= 2
+        and len(it["prob_alts"]) >= 2
+    ]
+    assert mate1_roots, "Expected at least one multi-alternative mate-in-1 DAgger root item"
+    assert any(
+        sum(1 for _, p in m_it["prob_alts"] if p >= 0.05) == 1 and float(m_it["prob_alts"][0][1]) > 0.90
+        for m_it in mate1_roots
+    ), f"Expected at least one unique mate-in-1 item with top prob > 0.90, got {[m['prob_alts'] for m in mate1_roots]}"
+    for m_it in mate1_roots:
+        mate_mass = sum(float(p) for _, p in m_it["prob_alts"] if p >= 0.05)
+        assert mate_mass > 0.95, f"Expected sharp mate-in-1 total probability mass > 0.95, got {m_it['prob_alts']}"
+
+    # 5. Warm-start best_solve guard + frozen banks + router bias freeze + anchor preservation in train_v3
+    heldout_path = tmp_path / "heldout_280.pkl"
+    build_or_load_heldout_280(heldout_path, episodes_per_bucket=1, seed=20261203)
+    tiny_quotas = {d: (4, 12) for d in V6_DOMAINS}
+    v7_obj, _ = build_or_load_corpus_v7(
+        cache_dir=tmp_path / "c7_ws",
+        profile="smoke",
+        quotas=tiny_quotas,
+        workers=1,
+        sf_depth=2,
+        draughts_depth=2,
+        auto_install_stockfish=False,
+        output_filename="corpus_v7_tiny.pt",
+        heldout_cache_path=heldout_path,
+    )
+    v8_obj = copy.deepcopy(v7_obj)
+    v8_obj["p2_policy_value"]["is_opponent_child"] = torch.zeros((v8_obj["p2_policy_value"]["obs"].shape[0],), dtype=torch.bool)
+    v8_obj["p2_policy_value"]["is_tactical"] = torch.zeros((v8_obj["p2_policy_value"]["obs"].shape[0],), dtype=torch.bool)
+    v8_obj["meta"]["schema_version"] = 8
+    v8_path = tmp_path / "corpus_v8_ws.pt"
+    torch.save(v8_obj, str(v8_path))
+
+    src_ckpt = tmp_path / "root_ckpt"
+    bs_src = OnlineSphericalEMeansBank(cfg.ks_clusters, cfg.latent_dimensions, seed=91)
+    bo_src = OnlineSphericalEMeansBank(cfg.ko_clusters, cfg.operator_dimensions, seed=92)
+    bs_src.update(torch.randn(cfg.ks_clusters + 4, cfg.latent_dimensions))
+    bo_src.update(torch.randn(cfg.ko_clusters + 4, cfg.operator_dimensions))
+    dr_src = DepthRegulatorModule()
+    m_src = SolverSystemTwoModel(cfg, seed=91)
+    save_checkpoint(src_ckpt, m_src, bs_src, bo_src, dr_src)
+    (src_ckpt / "eval_metrics.json").write_text(json.dumps({"overall": {"solve_rate": 0.99}}), encoding="utf-8")
+    src_ref_m, _, _, _, _ = load_checkpoint(src_ckpt, device=dev)
+    src_ref_params = {n: p.detach().clone() for n, p in src_ref_m.named_parameters()}
+
+    observed: dict[str, Any] = {}
+    orig_p2_step = tv3._phase2_step_v3
+
+    def _spy_p2_step(*p_args, **p_kwargs):
+        bs_arg = p_args[5]
+        bo_arg = p_args[6]
+        anc_m = p_kwargs.get("anchor_model")
+        observed["bank_s_frozen"] = bool(bs_arg.is_frozen)
+        observed["bank_o_frozen"] = bool(bo_arg.is_frozen)
+        observed["update_router_bias"] = bool(p_kwargs.get("update_router_bias"))
+        observed["detach_aux_backbone"] = bool(p_kwargs.get("detach_aux_backbone"))
+        observed["policy_l2_anchor"] = float(p_kwargs.get("policy_l2_anchor", 0.0))
+        observed["backbone_l2_anchor"] = float(p_kwargs.get("backbone_l2_anchor", 0.0))
+        observed["anchor_kl_scale"] = float(p_kwargs.get("anchor_kl_scale", 1.0))
+        if anc_m is not None:
+            observed["anchor_matches_src"] = all(
+                torch.equal(p.detach().cpu(), src_ref_params[n])
+                for n, p in _unwrap_compiled(anc_m).named_parameters()
+                if n in src_ref_params
+            )
+        return orig_p2_step(*p_args, **p_kwargs)
+
+    monkeypatch.setattr(tv3, "_phase2_step_v3", _spy_p2_step)
+
+    out_ws = tmp_path / "ws_out"
+    args_ws = argparse.Namespace(
+        cache_dir=str(tmp_path),
+        output_dir=str(out_ws),
+        run_tag="ws_guard",
+        resume_from=str(src_ckpt),
+        hf_repo="goodmai/basalt-ts-v3-solver",
+        push_hf=False,
+        best_hf_root_floor=-1.0,
+        hf_run_prefix="",
+        hf_backup_interval=0,
+        reexport_all_milestones=False,
+        p1_total=0,
+        p2_total=0,
+        boost_corpus=False,
+        boost_chess_total=0,
+        boost_rubik_total=0,
+        corpus_version="v8",
+        corpus_v5="",
+        corpus_v6="",
+        corpus_v7="",
+        corpus_v8=str(v8_path),
+        corpus_profile="smoke",
+        bellman_vi=True,
+        no_bellman_vi=False,
+        bellman_weight=-1.0,
+        bellman_cadence=2,
+        nnue_lambda=0.80,
+        nnue_cp_scale=410.0,
+        nnue_gamma=2.5,
+        ema_anchor_weight=0.50,
+        head_l2_anchor=0.02,
+        draughts_floor=0.95,
+        eval_step0=True,
+        shadow_eval=False,
+        use_gumbel_muzero=True,
+        use_pgx_selfplay=False,
+        no_selfplay_updates=True,
+        no_async_dagger=True,
+        gumbel_sims=4,
+        pgx_batch_size=4,
+        full_reductions=0,
+        eval_per_bucket=1,
+        dev_per_bucket=1,
+        warm_steps=0,
+        max_steps=2,
+        min_steps_before_early_stop=100,
+        eval_interval=2,
+        batch_size=8,
+        compile=False,
+        a100_turbo=False,
+        scale_lr_by_bs=False,
+        router_bias_cadence=1,
+        latent_dim=32,
+        lr=2e-5,
+        lr_schedule="single_cycle",
+        polyak_start=10,
+        polyak_decay=0.99,
+        eval_rubik_nodes=16,
+        stress_rubik_nodes=16,
+        skip_final_stress=True,
+        eval_board_sims=8,
+        seed=42,
+    )
+    train_v3(args_ws)
+    out_log = capsys.readouterr().out
+    assert observed["bank_s_frozen"] is True
+    assert observed["bank_o_frozen"] is True
+    assert observed["update_router_bias"] is False
+    assert observed["detach_aux_backbone"] is True
+    assert observed["policy_l2_anchor"] == pytest.approx(0.02)
+    assert observed["backbone_l2_anchor"] == pytest.approx(0.005)
+    assert observed["anchor_kl_scale"] == pytest.approx(2.5)
+    assert observed["anchor_matches_src"] is True
+    assert "Keeping anchor & best checkpoint at 99.00%" in out_log
+    saved_meta = json.loads((out_ws / "ws_guard" / "eval_metrics.json").read_text(encoding="utf-8"))
+    assert saved_meta.get("checkpoint") == "step-0000"

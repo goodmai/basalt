@@ -148,6 +148,11 @@ _RESUME_BACKBONE_PREFIXES: tuple[str, ...] = (
     "phase1.predictor.",
     "phase1.action_encoder.",
     "phase1.inverse_model.",
+    "phase1.cross_synth.",
+    "phase1.action_classifier.",
+    "goal_projector.",
+    "tactical_experts.",
+    "structural_experts.",
 )
 
 
@@ -468,6 +473,49 @@ def _compute_head_l2_anchor_loss(
                 diff = p_live.float() - p_anc.detach().to(device=p_live.device, dtype=torch.float32)
                 sq_sum = sq_sum + (diff * diff).sum()
     return (0.5 * float(weight)) * sq_sum
+
+
+def _compute_policy_and_backbone_l2_anchor_loss(
+    model: SolverSystemTwoModel,
+    anchor_model: SolverSystemTwoModel | None,
+    policy_weight: float,
+    backbone_weight: float,
+    device: torch.device,
+) -> torch.Tensor:
+    zero = torch.zeros((), dtype=torch.float32, device=device)
+    if anchor_model is None or (float(policy_weight) <= 0.0 and float(backbone_weight) <= 0.0):
+        return zero
+    live_m = _unwrap_compiled(model)
+    anc_m = _unwrap_compiled(anchor_model)
+    loss = zero
+    if float(policy_weight) > 0.0:
+        pol_sq = zero
+        policy_pairs = (
+            (live_m.tactical_experts, anc_m.tactical_experts),
+            (live_m.structural_experts, anc_m.structural_experts),
+            (live_m.goal_projector, anc_m.goal_projector),
+            (live_m.phase1.cross_synth, anc_m.phase1.cross_synth),
+            (live_m.phase1.action_classifier, anc_m.phase1.action_classifier),
+        )
+        for live_mod, anc_mod in policy_pairs:
+            for p_live, p_anc in zip(live_mod.parameters(), anc_mod.parameters()):
+                if p_live.requires_grad:
+                    diff = p_live.float() - p_anc.detach().to(device=p_live.device, dtype=torch.float32)
+                    pol_sq = pol_sq + (diff * diff).sum()
+        loss = loss + (0.5 * float(policy_weight)) * pol_sq
+    if float(backbone_weight) > 0.0:
+        bb_sq = zero
+        bb_pairs = (
+            (live_m.phase1.cond_encoder, anc_m.phase1.cond_encoder),
+            (live_m.phase1.goal_encoder, anc_m.phase1.goal_encoder),
+        )
+        for live_mod, anc_mod in bb_pairs:
+            for p_live, p_anc in zip(live_mod.parameters(), anc_mod.parameters()):
+                if p_live.requires_grad:
+                    diff = p_live.float() - p_anc.detach().to(device=p_live.device, dtype=torch.float32)
+                    bb_sq = bb_sq + (diff * diff).sum()
+        loss = loss + (0.5 * float(backbone_weight)) * bb_sq
+    return loss
 
 
 def _vicreg_loss(z: torch.Tensor, lambda_mean: float = 25.0) -> torch.Tensor:
@@ -1190,7 +1238,8 @@ def _generate_online_dagger_items(
                 return items
             diff_c = rng.choice((1, 2, 3)) if v7_mode else rng.choice((2, 3))
             env, act, val, dist = generate_chess_puzzle(is960_c, diff_c, rng, search_depth=2)
-            ranked = rank_chess_top_moves(env, search_depth=2, top_k=min(max_alts, 8), known_best=(act, val))
+            raw_best_sc = (1002.0 - min(2.0, float(dist))) if (val >= 0.999 and dist <= 4.0) else (float(val) * 10.0)
+            ranked = rank_chess_top_moves(env, search_depth=2, top_k=min(max_alts, 8), known_best=(act, raw_best_sc))
             if not ranked:
                 continue
             best_sc = ranked[0][1]
@@ -1701,6 +1750,10 @@ def _phase2_step_v3(
     bellman_chunk_size: int = 256,
     router_usage_accum: torch.Tensor | None = None,
     router_usage_samples: list[int] | None = None,
+    detach_aux_backbone: bool = False,
+    policy_l2_anchor: float = 0.0,
+    backbone_l2_anchor: float = 0.0,
+    anchor_kl_scale: float = 1.0,
 ) -> dict[str, Any]:
     raw_model = _unwrap_compiled(model)
     obs_t = batch["obs"]
@@ -1812,8 +1865,9 @@ def _phase2_step_v3(
                 subgoal_active=True,
             )
             masked_logits, _ = raw_model.decode_policy(out["operator_vector"], legal_mask)
-        aux_logits = aux_pi_head(z_cond) if aux_pi_head is not None else None
-        aux_vd_out = aux_vd_head(z_cond) if aux_vd_head is not None else None
+        z_aux_in = z_cond.detach() if detach_aux_backbone else z_cond
+        aux_logits = aux_pi_head(z_aux_in) if aux_pi_head is not None else None
+        aux_vd_out = aux_vd_head(z_aux_in) if aux_vd_head is not None else None
         if aux_phase_head is not None:
             _, phase_bucket, _ = compute_chess_piece_count_and_bucket(obs_t)
             phase_score_logit, phase_wdl_logits = aux_phase_head(out["z_tilde_cond"].detach(), phase_bucket)
@@ -1996,9 +2050,13 @@ def _phase2_step_v3(
         kl_anc = (a_probs * (a_lp - torch.where(legal_mask, log_probs, torch.zeros_like(log_probs)))).sum(dim=-1)
         kl_anc = torch.clamp(kl_anc, min=0.0, max=5.0)
         v_anc = (out["value"].float() - a_val) ** 2
-        anchor_loss = (aw * (kl_anc + 0.5 * v_anc)).mean()
+        anchor_loss = (aw * (float(anchor_kl_scale) * kl_anc + 0.5 * v_anc)).mean()
 
     head_l2_loss = _compute_head_l2_anchor_loss(raw_model, anchor_model, head_l2_anchor, device)
+    if policy_l2_anchor > 0.0 or backbone_l2_anchor > 0.0:
+        head_l2_loss = head_l2_loss + _compute_policy_and_backbone_l2_anchor_loss(
+            raw_model, anchor_model, policy_l2_anchor, backbone_l2_anchor, device
+        )
 
     total = (
         v_loss
@@ -3245,6 +3303,7 @@ def train_v3(args: argparse.Namespace) -> None:
                 flush=True,
             )
 
+    resume_baseline_solve = -1.0
     if args.resume_from:
         resume_dir = Path(args.resume_from)
         if resume_dir.is_file():
@@ -3253,8 +3312,19 @@ def train_v3(args: argparse.Namespace) -> None:
         cfg = model.config
         bank_s.total_steps = max(int(bank_s.step.item()) + 1000, args.max_steps // 2)
         bank_o.total_steps = max(int(bank_o.step.item()) + 1000, args.max_steps // 2)
+        bank_s.is_frozen = True
+        bank_o.is_frozen = True
+        eval_meta_path = resume_dir / "eval_metrics.json"
+        if eval_meta_path.is_file():
+            try:
+                _rmeta = json.loads(eval_meta_path.read_text(encoding="utf-8"))
+                _rov = _rmeta.get("overall", {})
+                if isinstance(_rov, dict) and "solve_rate" in _rov:
+                    resume_baseline_solve = float(_rov["solve_rate"])
+            except Exception:
+                pass
         print(
-            f"[ts17] Resumed model from {resume_dir} (D={cfg.latent_dimensions}, bank_s.step={int(bank_s.step.item())}, bank_o.step={int(bank_o.step.item())})",
+            f"[ts17] Resumed model from {resume_dir} (D={cfg.latent_dimensions}, bank_s.step={int(bank_s.step.item())}, bank_o.step={int(bank_o.step.item())}, banks_frozen={bank_s.is_frozen}, baseline_solve={resume_baseline_solve:.4f})",
             flush=True,
         )
     else:
@@ -3556,7 +3626,7 @@ def train_v3(args: argparse.Namespace) -> None:
     hf_root_floor = (
         args.best_hf_root_floor
         if args.best_hf_root_floor >= 0.0
-        else (0.6464 if args.resume_from else 0.0)
+        else (max(0.6464, resume_baseline_solve) if args.resume_from else 0.0)
     )
     reached_milestones: set[float] = (
         {m for m in MILESTONES if m < hf_root_floor}
@@ -3564,8 +3634,9 @@ def train_v3(args: argparse.Namespace) -> None:
         else set()
     )
     history: list[dict[str, Any]] = []
-    best_solve = -1.0
-    best_draughts_ok = False
+    best_solve = max(resume_baseline_solve, hf_root_floor) if args.resume_from else -1.0
+    best_draughts_ok = bool(args.resume_from and best_solve > 0.0)
+    promoted_best_ckpt = False
     best_hf_root = hf_root_floor
     best_ckpt_summary: dict[str, Any] = {}
     eval_idx = 0
@@ -3617,6 +3688,17 @@ def train_v3(args: argparse.Namespace) -> None:
         bb0 = res0["by_bucket"]
         for b in BUCKETS:
             best_bucket_solve[b] = float(bb0[b]["solve_rate"])
+        step0_solve = float(ov0["solve_rate"])
+        step0_d100_ok = float(bb0["draughts100"]["solve_rate"]) >= float(getattr(args, "draughts_floor", 0.95))
+        if step0_solve > best_solve:
+            best_solve = step0_solve
+            best_draughts_ok = step0_d100_ok
+            best_ckpt_summary = dict(res0)
+        elif not best_ckpt_summary:
+            best_ckpt_summary = dict(res0)
+        if args.resume_from and args.best_hf_root_floor < 0.0 and step0_solve > hf_root_floor:
+            hf_root_floor = step0_solve
+            best_hf_root = max(best_hf_root, step0_solve)
         res0["global_step"] = 0
         res0["max_stage"] = 3 if args.resume_from else 1
         res0["elapsed_seconds"] = round(time.perf_counter() - t_run_start, 2)
@@ -3743,7 +3825,7 @@ def train_v3(args: argparse.Namespace) -> None:
 
             prog = min(1.0, frac)
             if args.resume_from:
-                tau_ema = 0.996 + 0.0025 * 0.5 * (1.0 - math.cos(math.pi * prog))
+                tau_ema = 0.9985 + 0.0010 * 0.5 * (1.0 - math.cos(math.pi * prog))
             else:
                 tau_ema = 0.96 + 0.036 * 0.5 * (1.0 - math.cos(math.pi * prog))
 
@@ -3872,7 +3954,7 @@ def train_v3(args: argparse.Namespace) -> None:
                     )
 
             do_bellman_now = bellman_ema_model is not None and ((step - 1) % bellman_cadence == 0)
-            do_router_sync = (step % router_bias_cadence == 0) or need_sync_scalars
+            do_router_sync = False if args.resume_from else ((step % router_bias_cadence == 0) or need_sync_scalars)
             rep2 = _phase2_step_v3(
                 model,
                 optimizer,
@@ -3905,6 +3987,10 @@ def train_v3(args: argparse.Namespace) -> None:
                 bellman_chunk_size=bellman_chunk_size,
                 router_usage_accum=router_usage_accum,
                 router_usage_samples=router_usage_samples,
+                detach_aux_backbone=bool(args.resume_from),
+                policy_l2_anchor=(head_l2_anchor if args.resume_from else 0.0),
+                backbone_l2_anchor=(0.25 * head_l2_anchor if args.resume_from else 0.0),
+                anchor_kl_scale=(2.5 if args.resume_from else 1.0),
             )
             p2_losses_buf.append(rep2)
             scheduler.step()
@@ -4264,9 +4350,11 @@ def train_v3(args: argparse.Namespace) -> None:
                             commit_message=f"Add milestone {m_name} (overall={solve_now*100:.1f}%)",
                         )
 
-                if solve_now >= best_solve and (draughts_ok or not is_v7_like or best_solve < 0.0):
+                is_new_best = (best_solve < 0.0) or (solve_now > best_solve)
+                if is_new_best and (draughts_ok or not is_v7_like or best_solve < 0.0):
                     best_solve = solve_now
                     best_draughts_ok = draughts_ok
+                    promoted_best_ckpt = True
                     best_ckpt_summary = dict(ckpt_payload)
                     if anchor_model is not None and draughts_ok:
                         update_ema_model_copy(anchor_model, eval_model, decay=0.0)
@@ -4304,6 +4392,11 @@ def train_v3(args: argparse.Namespace) -> None:
                             commit_message=f"Promote live best at step {step} ({solve_now*100:.2f}% > {hf_root_floor*100:.2f}%)",
                         )
                         print(f"[ts17] Promoted live <root> on HF at step={step} (best={solve_now*100:.2f}%)", flush=True)
+                elif not is_new_best:
+                    print(
+                        f"[ts17] Keeping anchor & best checkpoint at {best_solve*100:.2f}% (step={step} scored {solve_now*100:.2f}%)",
+                        flush=True,
+                    )
 
                 # Restore raw training weights if EMA was temporarily swapped into model for eval/export
                 if raw_backup is not None:
@@ -4384,7 +4477,12 @@ def train_v3(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    root_metrics = best_ckpt_summary if best_ckpt_summary else json.loads((out_dir / "eval_metrics.json").read_text(encoding="utf-8"))
+    eval_json_p = out_dir / "eval_metrics.json"
+    root_metrics = (
+        dict(best_ckpt_summary)
+        if best_ckpt_summary
+        else (json.loads(eval_json_p.read_text(encoding="utf-8")) if eval_json_p.is_file() else dict(history[-1]))
+    )
     root_metrics["history"] = history
     root_metrics["rubik_stress_100"] = stress_100
     root_metrics["rubik_complete_solve_rate"] = stress_100["rubik_complete_solve_rate"]
@@ -4396,7 +4494,7 @@ def train_v3(args: argparse.Namespace) -> None:
 
     if hf_api is not None:
         stress_ok = float(stress_100["rubik_complete_solve_rate"]) >= 0.999
-        promote_root = ((best_solve > hf_root_floor) if hf_root_floor >= 0.70 else (best_solve >= hf_root_floor)) and best_draughts_ok and stress_ok
+        promote_root = promoted_best_ckpt and ((best_solve > hf_root_floor) if hf_root_floor >= 0.70 else (best_solve >= hf_root_floor)) and best_draughts_ok and stress_ok
         fallback_prefix = resolved_hf_prefix.strip()
         if fallback_prefix and not fallback_prefix.endswith("/"):
             fallback_prefix += "/"
