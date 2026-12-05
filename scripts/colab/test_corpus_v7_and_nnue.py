@@ -35,6 +35,7 @@ from solver_model import (
     SolverSystemTwoModel,
     UnifiedSolverConfig,
     compute_chess_piece_count_and_bucket,
+    export_parity_fixture,
     load_aux_heads,
     load_checkpoint,
     nnue_interpolated_target_and_loss,
@@ -295,6 +296,32 @@ def test_swift_checkpoint_compatibility_and_aux_heads(tmp_path: Path) -> None:
     assert torch.allclose(aux_phase.fc1.weight, reloaded_phase.fc1.weight)
     m_loaded, _, _, _, _ = load_checkpoint(v7_dir)
     assert sum(p.numel() for p in m_loaded.parameters()) == sum(p.numel() for p in model.parameters())
+
+    prev_prec = torch.get_float32_matmul_precision()
+    seen_inside: list[str] = []
+    orig_forward = m_loaded.forward_step
+
+    def _wrapped_forward(*f_args, **f_kwargs):
+        seen_inside.append(torch.get_float32_matmul_precision())
+        return orig_forward(*f_args, **f_kwargs)
+
+    m_loaded.forward_step = _wrapped_forward  # type: ignore[method-assign]
+    try:
+        torch.set_float32_matmul_precision("high")
+        ce = ChessEnv()
+        obs_f = torch.tensor([ce.encode_obs()], dtype=torch.int32)
+        goal_f = torch.tensor([ce.encode_goal(True)], dtype=torch.int32)
+        mot_f = torch.tensor([[0.7, 0.2, 0.0]], dtype=torch.float32)
+        lmask_f = torch.zeros((1, ACTION_COUNT), dtype=torch.bool)
+        for la in ce.legal_actions():
+            lmask_f[0, la] = True
+        fix_path = export_parity_fixture(v7_dir / "parity_fixture.safetensors", m_loaded, bank_s, bank_o, depth_reg, obs_f, goal_f, mot_f, lmask_f)
+        assert fix_path.exists()
+        assert seen_inside == ["highest"]
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        m_loaded.forward_step = orig_forward  # type: ignore[method-assign]
+        torch.set_float32_matmul_precision(prev_prec)
 
 
 def test_dagger_has_dist_and_ema_anchor_step() -> None:

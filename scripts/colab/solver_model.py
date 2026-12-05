@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from dataclasses import asdict, dataclass
@@ -1169,31 +1170,55 @@ def export_parity_fixture(
     mot = motivation.to(device=device, dtype=torch.float32)
     lmask = legal_mask.to(device=device, dtype=torch.bool)
 
-    z_cond = model.phase1.ema_cond_encoder(obs.long())
-    h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal.long())
-    z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
-    z_sub_init = model.project_goal_to_condition_space(z0_goal)
-    sub_active = bool((mot[:, 2] > 0.5).any().item())
-    out = model.forward_step(
-        z_cond=z_cond,
-        z_sub=z_sub_init,
-        z0_goal=z0_goal,
-        motivation=mot,
-        bank_s=bank_s,
-        bank_o=bank_o,
-        subgoal_active=sub_active,
+    prev_precision = (
+        torch.get_float32_matmul_precision()
+        if hasattr(torch, "get_float32_matmul_precision")
+        else None
     )
-    raw_logits = model.phase1.action_classifier(out["operator_vector"]).float()
-    masked_logits, probs = model.decode_policy(out["operator_vector"], lmask)
+    prev_cuda_tf32 = bool(getattr(getattr(torch.backends, "cuda", None), "matmul", None) and getattr(torch.backends.cuda.matmul, "allow_tf32", False))
+    prev_cudnn_tf32 = bool(getattr(getattr(torch.backends, "cudnn", None), "allow_tf32", False))
+    autocast_ctx = torch.amp.autocast("cuda", enabled=False) if device.type == "cuda" else contextlib.nullcontext()
+    try:
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("highest")
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = False
+        if hasattr(torch.backends, "cudnn") and hasattr(torch.backends.cudnn, "allow_tf32"):
+            torch.backends.cudnn.allow_tf32 = False
 
-    d_eff = out["d_win"]
-    norm_dist = torch.clamp(d_eff / max(1.0, depth_regulator.d_cap), min=0.0, max=1.0)
-    norm_ent = out["router"]["entropy"] / max(1e-6, math.log(max(2, model.router.expert_count)))
-    depth_feats = torch.stack([norm_dist, 1.0 - mot[:, 0], mot[:, 1], norm_ent], dim=-1)
-    depth_psi = depth_regulator.psi(depth_feats)
-    depth_log_probs = depth_regulator.log_probabilities(
-        depth_feats, torch.ones(obs.shape[0], 6, dtype=torch.bool, device=device)
-    )
+        with torch.no_grad(), autocast_ctx:
+            z_cond = model.phase1.ema_cond_encoder(obs.long())
+            h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal.long())
+            z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+            z_sub_init = model.project_goal_to_condition_space(z0_goal)
+            sub_active = bool((mot[:, 2] > 0.5).any().item())
+            out = model.forward_step(
+                z_cond=z_cond,
+                z_sub=z_sub_init,
+                z0_goal=z0_goal,
+                motivation=mot,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                subgoal_active=sub_active,
+            )
+            raw_logits = model.phase1.action_classifier(out["operator_vector"]).float()
+            masked_logits, probs = model.decode_policy(out["operator_vector"], lmask)
+
+            d_eff = out["d_win"]
+            norm_dist = torch.clamp(d_eff / max(1.0, depth_regulator.d_cap), min=0.0, max=1.0)
+            norm_ent = out["router"]["entropy"] / max(1e-6, math.log(max(2, model.router.expert_count)))
+            depth_feats = torch.stack([norm_dist, 1.0 - mot[:, 0], mot[:, 1], norm_ent], dim=-1)
+            depth_psi = depth_regulator.psi(depth_feats)
+            depth_log_probs = depth_regulator.log_probabilities(
+                depth_feats, torch.ones(obs.shape[0], 6, dtype=torch.bool, device=device)
+            )
+    finally:
+        if prev_precision is not None and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision(prev_precision)
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = prev_cuda_tf32
+        if hasattr(torch.backends, "cudnn") and hasattr(torch.backends.cudnn, "allow_tf32"):
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
 
     fixture = {
         "obs_tokens": obs.cpu().to(torch.int32).contiguous(),
@@ -1219,6 +1244,7 @@ def export_parity_fixture(
         "expected_depth_psi": depth_psi.cpu().to(torch.float32).contiguous(),
         "expected_depth_log_probs": depth_log_probs.cpu().to(torch.float32).contiguous(),
     }
+    fixture = {k: v.detach().clone() for k, v in fixture.items()}
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     save_safetensors(fixture, str(out_p))
