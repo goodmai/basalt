@@ -68,6 +68,7 @@ extension ComposeFile.Walk {
         parseVoiceV22(top["voice"], into: &spec)
         parseMediaV22(top, into: &spec)
         parseTrainAndClusterV22(top, into: &spec)
+        parseContainersV22(top["containers"], into: &spec)
     }
 
     private mutating func parseVoiceV22(_ node: Node?, into spec: inout ComposeSpec) {

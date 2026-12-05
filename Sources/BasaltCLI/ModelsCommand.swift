@@ -125,6 +125,23 @@ struct DownloadSubcommand: AsyncParsableCommand {
         // download() already decides per file: complete files are skipped after a
         // HEAD, partial ones resume. Letting it run is cheap and self-healing.
 
+        if ContainerImageRef.isHuggingFaceReference(repoId) {
+            print("\nPulling container checkpoint \(bold(repoId))…\n")
+            do {
+                let ref = try ContainerImageRef.parse(repoId)
+                let outcome = try await ContainerTransferService.pull(
+                    client: HFContainerRegistryClient(token: token),
+                    ref: ref,
+                    options: ContainerTransferOptions(requireVerified: requireVerified)
+                )
+                printSuccess("Saved to \(outcome.snapshotURL.path)")
+                return
+            } catch {
+                printError(error.localizedDescription)
+                throw ExitCode.failure
+            }
+        }
+
         print("\nDownloading \(bold(repoId))…\n")
         let dest: URL
         do {

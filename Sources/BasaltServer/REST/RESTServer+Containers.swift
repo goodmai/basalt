@@ -1,0 +1,25 @@
+import Foundation
+import Hummingbird
+
+extension RESTServer {
+    package func withContainerOperations(_ operations: ContainerOperations) -> RESTServer {
+        var server = self
+        server.containerOps = operations
+        return server
+    }
+
+    func addNativeSubcontrollers(to v1: RouterGroup<BasicRequestContext>) {
+        ModelsConvertController(operations: modelHub).add(to: v1)
+        ContainersController(operations: containerOps).add(to: v1)
+        XrayTokensController(orchestrator: orchestrator).add(to: v1)
+        XrayController(orchestrator: orchestrator, researchTools: researchTools, toolFilter: toolFilter).add(to: v1)
+    }
+
+    func addModelSubcontrollers(to oai: RouterGroup<BasicRequestContext>) {
+        ModelsConvertController(operations: modelHub).add(to: oai)
+        ModelsHubController(orchestrator: orchestrator, operations: modelHub).add(to: oai)
+        ContainersController(operations: containerOps).add(to: oai)
+        MCPApprovalsController(approvals: hitlApprovals, clock: hitlClock).add(to: oai)
+        XrayController(orchestrator: orchestrator, researchTools: researchTools, toolFilter: toolFilter).add(to: oai)
+    }
+}

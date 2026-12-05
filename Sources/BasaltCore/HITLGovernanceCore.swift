@@ -19,6 +19,8 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "tensor_pack",
         "steer_commit",
         "intervene",
+        "containers_pull",
+        "containers_push",
     ]
 
     public var mutatingTools: Set<String>

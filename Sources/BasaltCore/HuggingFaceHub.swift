@@ -191,6 +191,10 @@ public struct ModelCache: Sendable {
             return URL(fileURLWithPath: repoId)
         }
         guard repoId.contains("/") else { return nil }
+        if ContainerImageRef.isHuggingFaceReference(repoId) {
+            let containerRoot = containerCacheRoot(hubRoot: root)
+            return resolveContainerSnapshot(repoId: repoId, root: containerRoot)
+        }
 
         let snapshot = cacheDir(for: repoId, root: root)
         if let quant {

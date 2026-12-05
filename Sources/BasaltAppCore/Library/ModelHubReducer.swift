@@ -41,7 +41,8 @@ public struct PublishDraft: Sendable, Equatable {
     }
 
     public var isValid: Bool {
-        LibraryReducer.isRepoID(repoId.trimmingCharacters(in: .whitespaces))
+        let trimmed = repoId.trimmingCharacters(in: .whitespaces)
+        return LibraryReducer.isRepoID(trimmed) || LibraryReducer.isContainerRef(trimmed)
     }
 }
 
@@ -139,6 +140,10 @@ extension LibraryReducer {
     private static func beginPublish(_ state: inout LibraryState) -> [LibraryEffect] {
         guard let draft = state.publishDraft else { return [] }
         let targetRepo = draft.repoId.trimmingCharacters(in: .whitespaces)
+        if ContainerImageRef.isHuggingFaceReference(targetRepo),
+           let parsed = try? ContainerImageRef.parse(targetRepo) {
+            return startContainerPush(&state, sourceId: draft.sourceId, ref: parsed, isPrivate: draft.isPrivate)
+        }
         guard isRepoID(targetRepo) else {
             state.problem = "\(targetRepo) is not a Hugging Face repo id such as org/model-name"
             return []

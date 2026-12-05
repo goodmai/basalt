@@ -31,6 +31,8 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
     private static var adminExactPaths: Set<String> {
         [
             "/v1/models/load", "/v1/models/download", "/v1/models/publish",
+            "/v1/containers/pull", "/v1/containers/push",
+            "/api/v1/containers/pull", "/api/v1/containers/push",
             "/v1/compose", "/v1/mcp/approvals",
             "/v1/xray/depth", "/v1/xray/outliers", "/v1/xray/causal",
             "/api/v1/xray/depth", "/api/v1/xray/outliers", "/api/v1/xray/causal",
@@ -43,7 +45,13 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
 
     static func isAdminRequest(_ request: Request) -> Bool {
         let path = normalizedPath(request.uri.path)
-        if request.method == .delete && (path == "/v1/models" || path.hasPrefix("/v1/models/")) { return true }
+        if request.method == .delete && (
+            path == "/v1/models" || path.hasPrefix("/v1/models/")
+                || path == "/v1/containers" || path.hasPrefix("/v1/containers/")
+                || path == "/api/v1/containers" || path.hasPrefix("/api/v1/containers/")
+        ) {
+            return true
+        }
         if adminExactPaths.contains(path) { return true }
         return adminPrefixes.contains { path.hasPrefix($0) }
     }

@@ -12,7 +12,13 @@ struct PublishSubcommand: AsyncParsableCommand {
     var source: String
 
     @Option(name: .long, help: "Target Hugging Face repository id (owner/name)")
-    var repo: String
+    var repo: String?
+
+    @Option(name: .long, help: "Target Hugging Face container ref (cr.hf.co/<org>/<repo>:<tag>)")
+    var container: String?
+
+    @Flag(name: .customLong("preserve-digests"), help: "Push gzip-compressed layers when publishing with --container")
+    var preserveDigests: Bool = false
 
     @Flag(name: .long, help: "Create repository as private")
     var `private`: Bool = false
@@ -27,26 +33,45 @@ struct PublishSubcommand: AsyncParsableCommand {
     var concurrency: Int = 3
 
     mutating func run() async throws {
-        guard HuggingFaceHub.isRepoId(repo), repo.contains("/") else {
-            throw ValidationError("Target --repo must be a valid owner/name Hugging Face repository id.")
+        guard repo != nil || container != nil else {
+            throw ValidationError("Specify --repo <owner/name>, --container <cr.hf.co/org/repo:tag>, or both.")
         }
         let directory = try Self.resolveSourceDirectory(source)
-        let reporter = DownloadProgressReporter()
-        let hub = HuggingFaceHub()
-        let opts = HubPublishOptions(
-            repoId: repo,
-            isPrivate: `private`,
-            commitMessage: message,
-            token: token,
-            maxConcurrent: concurrency
-        )
-        let result = try await hub.publishDirectory(
-            at: directory,
-            options: opts,
-            onFile: reporter.callAsFunction
-        )
-        print()
-        print("Published \(result.uploadedFiles) files (\(ByteCountFormatter.string(fromByteCount: result.totalBytes, countStyle: .file))) -> \(result.url)")
+        if let repo {
+            guard HuggingFaceHub.isRepoId(repo), repo.contains("/") else {
+                throw ValidationError("Target --repo must be a valid owner/name Hugging Face repository id.")
+            }
+            let reporter = DownloadProgressReporter()
+            let hub = HuggingFaceHub()
+            let opts = HubPublishOptions(
+                repoId: repo,
+                isPrivate: `private`,
+                commitMessage: message,
+                token: token,
+                maxConcurrent: concurrency
+            )
+            let result = try await hub.publishDirectory(
+                at: directory,
+                options: opts,
+                onFile: reporter.callAsFunction
+            )
+            print()
+            print("Published \(result.uploadedFiles) files (\(ByteCountFormatter.string(fromByteCount: result.totalBytes, countStyle: .file))) -> \(result.url)")
+        }
+        if let container {
+            let ref = try ContainerImageRef.parse(container)
+            let client = HFContainerRegistryClient(token: token)
+            let options = ContainerTransferOptions(preserveDigests: preserveDigests)
+            let outcome = try await ContainerTransferService.push(
+                client: client,
+                sourceDirectory: directory,
+                to: ref,
+                privateRepo: `private`,
+                options: options
+            )
+            let size = ByteCountFormatter.string(fromByteCount: outcome.totalSizeBytes, countStyle: .file)
+            print("Published container \(outcome.ref) (\(outcome.layerCount) layers, \(size)) digest=\(outcome.digest)")
+        }
     }
 
     static func resolveSourceDirectory(_ raw: String) throws -> URL {

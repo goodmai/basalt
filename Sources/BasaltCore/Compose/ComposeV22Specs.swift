@@ -261,7 +261,7 @@ extension ComposeSpec {
         for (name, model) in models.sorted(by: { $0.key < $1.key }) {
             out += v22ModelIssues(name: name, model: model)
         }
-        out += v22VoiceIssues + v22MediaIssues + v22TrainAndClusterIssues
+        out += v22VoiceIssues + v22MediaIssues + v22TrainAndClusterIssues + containerIssues
         return out
     }
 

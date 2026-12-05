@@ -47,6 +47,7 @@ public struct LibraryState: Sendable, Equatable {
     public var hubSuggestions: [HubModelSuggestion] = []
     public var loading: String?
     public var problem: String?
+    public var containers = ContainerLibraryState()
 
     public init(pending: [String] = []) { downloads = Dictionary(uniqueKeysWithValues: pending.map { ($0, Download()) }) }
 
@@ -85,6 +86,14 @@ public enum LibraryAction: Sendable {
     case publishCompleted(String, HubPublishResult)
     case publishFailed(String, String)
     case cancelPublish(String)
+    case selectTab(ContainerLibraryState.Tab)
+    case containersListed([LibraryContainerRepo], [LibraryContainerRepo], [ContainerRuntimeProbeResult])
+    case pullContainer(String)
+    case containerProgressed(String, ContainerTransferJob)
+    case containerCompleted(String, String)
+    case containerFailed(String, String)
+    case cancelContainerTransfer(String)
+    case serveContainer(String)
     case listFailed(String)
     case failed(String)
 }
@@ -104,6 +113,10 @@ public enum LibraryEffect: Sendable, Equatable {
     case cancelHubSearch
     case publish(HubPublishRequest)
     case cancelPublish(String)
+    case listContainers
+    case pullContainer(String)
+    case pushContainer(source: String, ref: String, isPrivate: Bool)
+    case cancelContainerTransfer(String)
 }
 
 public enum LibraryReducer {
@@ -119,22 +132,13 @@ public enum LibraryReducer {
         switch action {
         case .appeared:
             return [.list] + resume(&state)
-        case .listed(let models):
-            state.models = models
-            let pending = models.map(\.id).filter { state.fits[$0] == nil && !state.fitAttempted.contains($0) }
-            state.fitAttempted.formUnion(pending)
-            return pending.map(LibraryEffect.fit)
-        case .fitted(let id, let fit):
-            state.fits[id] = fit
-            return []
-        case .fitFailed(let id, let message):
-            state.fitAttempted.remove(id)
-            state.problem = message
-            return []
+        case .listed, .fitted, .fitFailed:
+            return reduceDiscovery(&state, action)
         case .load(let id):
             return load(&state, id)
         case .loaded:
             state.loading = nil
+            state.containers.servingRef = nil
             return [.list]
         case .download(let id):
             return download(&state, id)
@@ -150,16 +154,40 @@ public enum LibraryReducer {
              .closePublish, .startPublish, .publishProgressed, .publishCompleted,
              .publishFailed, .cancelPublish:
             return reduceHubAndPublish(&state, action)
+        case .selectTab, .containersListed, .pullContainer, .containerProgressed,
+             .containerCompleted, .containerFailed, .cancelContainerTransfer, .serveContainer:
+            return reduceContainers(&state, action)
         case .listFailed(let message):
             (state.problem, state.loading) = (message, nil)
+            state.containers.servingRef = nil
             return []
         case .failed(let message):
             (state.problem, state.loading) = (message, nil)
+            state.containers.servingRef = nil
             return [.list]
         }
     }
 
     static func pending(_ state: LibraryState) -> [String] { state.downloads.keys.sorted() }
+
+    static func reduceDiscovery(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
+        switch action {
+        case .listed(let models):
+            state.models = models
+            let pending = models.map(\.id).filter { state.fits[$0] == nil && !state.fitAttempted.contains($0) }
+            state.fitAttempted.formUnion(pending)
+            return pending.map(LibraryEffect.fit)
+        case .fitted(let id, let fit):
+            state.fits[id] = fit
+            return []
+        case .fitFailed(let id, let message):
+            state.fitAttempted.remove(id)
+            state.problem = message
+            return []
+        default:
+            return []
+        }
+    }
 
     static func transfer(_ state: inout LibraryState, _ action: LibraryAction) -> [LibraryEffect] {
         switch action {

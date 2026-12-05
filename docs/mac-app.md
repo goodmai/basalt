@@ -113,3 +113,10 @@ Measured on an M4 Pro with 24 GB at 530aa28, with Gemma 4 12B in the engine (#43
 | Quick ask: panel and first token over the engine's own time | 40 ms warm (panel 15 ms); the first SwiftUI view in a process 175 ms | 150 ms | same |
 
 `app_budgets.swift` takes the GPU lock, since the engine loads its model. Run both on a quiet Mac, with no CI job running. They need a hand check that is not automated: the panel over a full-screen app (it is a non-activating panel with `.fullScreenAuxiliary`), App Intents from Shortcuts with the app closed, and a cask install on a clean Mac, which needs the signing secrets.
+
+
+## Containers Tab (`cr.hf.co` & OCI ModelPack)
+
+`LibraryView` now includes a segmented `Models` / `Containers` switcher backed strictly by the REST `/v1/containers/*` endpoints:
+- Displays detected local container runtime status (`apple-container`, `docker`, `podman`), cached ModelPack checkpoints with one-click `Serve`, `cr.hf.co` Hub repositories (`ModelPack`, `Public` / `Private` badges, and tags), and live Xet/OCI pull/push transfer progress.
+- `PublishModelSheet` accepts either `<owner>/<model-name>` or `cr.hf.co/<org>/<repo>:<tag>` destinations.

@@ -19,6 +19,7 @@ public final class MCPServer: Service, Sendable {
         var hitlApprovals: HITLApprovalActor?
         var selfEditSessions = SelfEditSessionStore()
         var selfEditDirectory: URL = SelfEditSessionRecord.defaultDirectory()
+        var containerOps = ContainerOperations.live()
     }
 
     let orchestrator: any ModelOrchestrating
@@ -43,6 +44,7 @@ public final class MCPServer: Service, Sendable {
     var hitlApprovals: HITLApprovalActor? { options.hitlApprovals }
     var selfEditSessions: SelfEditSessionStore { options.selfEditSessions }
     var selfEditDirectory: URL { options.selfEditDirectory }
+    var containerOps: ContainerOperations { options.containerOps }
 
     public init(
         orchestrator: any ModelOrchestrating,

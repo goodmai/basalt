@@ -377,3 +377,21 @@
 "5+0 Blitz" = "5+0 Blitz";
 "Fast Eval" = "Fast Eval";
 "Flagged" = "Flagged";
+
+"Containers" = "Containers";
+"Library Mode" = "Library Mode";
+"Paste cr.hf.co/org/repo:tag" = "Paste cr.hf.co/org/repo:tag";
+"Pull" = "Pull";
+"Container Transfers" = "Container Transfers";
+"Local ModelPack Cache" = "Local ModelPack Cache";
+"Serve" = "Serve";
+"Serving…" = "Serving…";
+"Hugging Face Container Repos" = "Hugging Face Container Repos";
+"ModelPack" = "ModelPack";
+"Private" = "Private";
+"Public" = "Public";
+"No container runtime detected" = "No container runtime detected";
+"No cached container checkpoints yet." = "No cached container checkpoints yet.";
+"No Hugging Face container repositories found." = "No Hugging Face container repositories found.";
+"Runtime: %@" = "Runtime: %@";
+"owner/model-name or cr.hf.co/org/repo:tag" = "owner/model-name or cr.hf.co/org/repo:tag";

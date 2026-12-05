@@ -234,3 +234,25 @@ basalt models download Ex0bit/Qwen3.6-35B-A3B-PRISM-MLX-NVFP4
 # Interactive picker with custom author
 basalt models download --author Ex0bit
 ```
+
+
+## Hugging Face Container Repos (`cr.hf.co`) & OCI ModelPack (#1122)
+
+Basalt supports OCI Distribution v2 + Xet fast-path transfers on `cr.hf.co` (`--xet auto|off`, `--preserve-digests`) alongside CNCF OCI ModelPack bundles for MLX checkpoints and adapters:
+
+```bash
+# Authenticate local container runtime (apple/container -> docker -> podman) via stdin
+echo "$HF_TOKEN" | basalt containers login --token-stdin
+
+# Browse, inspect, pull, and push cr.hf.co artifacts
+basalt containers ls <org>
+basalt containers inspect cr.hf.co/<org>/<repo>:latest
+basalt containers pull cr.hf.co/<org>/<repo>:latest --require-verified
+
+# Package and publish an MLX checkpoint as an uncompressed diff_id ModelPack bundle (or --preserve-digests for gzip)
+basalt models publish ~/.cache/huggingface/hub/models--... --container cr.hf.co/<org>/<repo>:latest
+basalt models download cr.hf.co/<org>/<repo>:latest --require-verified
+basalt serve cr.hf.co/<org>/<repo>:latest
+```
+
+Pulled ModelPack checkpoints are SHA-256 verified against `.verified` receipts inside `~/.cache/huggingface/basalt-containers/` with strict tar-slip and symlink-escape checks. Uncompressed `diff_id`-aligned tar layers preserve Xet chunk-level deduplication unless `--preserve-digests` is explicitly requested for Cosign/SBOM signature preservation.

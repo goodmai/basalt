@@ -99,6 +99,13 @@ public struct ExternalHarnessAdapter: BenchmarkAdapter {
     }
 
     public func run(context: BenchmarkTaskContext) async throws -> BenchmarkAdapterOutput {
+        let serviceImage = context.task.params["container"]?.stringValue.flatMap { context.spec.containers[$0]?.image }
+        if let rawImage = context.task.params["container_image"]?.stringValue
+            ?? context.task.params["sandbox_image"]?.stringValue
+            ?? serviceImage,
+           !rawImage.isEmpty {
+            return try await ContainerSandboxRunner().run(context: context, rawImage: rawImage)
+        }
         if let dataset = context.task.dataset, !dataset.isEmpty {
             let data: Data
             do {

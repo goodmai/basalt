@@ -11,6 +11,7 @@ enum MCPTool: Sendable, Equatable {
     case telemetryQuery
     case selfEditStart
     case selfEditStatus
+    case containers(ContainerTool)
 
     init?(name: String) {
         switch name {
@@ -33,6 +34,8 @@ enum MCPTool: Sendable, Equatable {
                 self = .media(media)
             } else if let tool = ResearchTool(rawValue: name) {
                 self = .research(tool)
+            } else if let tool = ContainerTool(rawValue: name) {
+                self = .containers(tool)
             } else {
                 return nil
             }

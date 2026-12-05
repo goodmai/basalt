@@ -9,6 +9,7 @@ public struct MCPToolFilter: Sendable, Equatable {
         case xray
         case surgery
         case research
+        case containers
         case all
 
         public var tools: Set<String> {
@@ -36,6 +37,8 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "depth_diagnostics", "outlier_profile", "causal_sweep", "introspect",
                     "selfedit_start", "selfedit_status",
                 ])
+            case .containers:
+                ["containers_list", "containers_inspect", "containers_pull", "containers_push"]
             case .all:
                 Self.serving.tools
                     .union(Self.gemma.tools)
@@ -43,6 +46,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                     .union(Self.harness.tools)
                     .union(Self.xray.tools)
                     .union(Self.research.tools)
+                    .union(Self.containers.tools)
             }
         }
     }

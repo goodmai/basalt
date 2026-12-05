@@ -137,6 +137,9 @@ extension ServeCommand {
 
     func resolvedPath(_ modelId: String, quant: String?) async throws -> String {
         guard modelId.contains("/") else { return modelId }
+        if ContainerImageRef.isHuggingFaceReference(modelId) {
+            return try await resolvedContainerPath(modelId)
+        }
         if quant == nil, let pack = try await importedModelOpt(modelId) { return pack.path }
 
         let snapshot = ModelCache.cacheDir(for: modelId)
@@ -163,6 +166,23 @@ extension ServeCommand {
             log("\(red("Download failed:")) \(error.localizedDescription)")
             throw ExitCode.failure
         }
+    }
+
+    func resolvedContainerPath(_ modelId: String) async throws -> String {
+        let ref = try ContainerImageRef.parse(modelId)
+        if let resolved = ModelCache.resolveContainerSnapshot(repoId: modelId, root: ModelCache.containerCacheRoot()) {
+            if requireVerified {
+                try ModelCache.verifyContainerSnapshot(at: resolved)
+            }
+            return resolved.path
+        }
+        log("Container checkpoint not in local cache: \(bold(modelId)). Pulling…")
+        let outcome = try await ContainerTransferService.pull(
+            client: HFContainerRegistryClient(),
+            ref: ref,
+            options: ContainerTransferOptions(requireVerified: requireVerified)
+        )
+        return outcome.snapshotURL.path
     }
 
     func log(_ msg: String) {

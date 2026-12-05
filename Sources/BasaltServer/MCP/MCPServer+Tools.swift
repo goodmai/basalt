@@ -59,12 +59,10 @@ extension MCPServer {
 
     private func result(of tool: MCPTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         switch tool {
-        case .status: await status(args)
-        case .checkHardware: .json(await SystemProfiler().generateReport())
+        case .status, .checkHardware, .health: await serverInfo(tool, args)
         case .inspectModel: try await inspectModel(args)
         case .switchModel: try await switchModel(args)
         case .generate: try await generate(args)
-        case .health: await health()
         case .addKnowledge: try await addKnowledge(args)
         case .harnessValidate, .harnessLibraryQuery, .harnessOptimize: try await harness(tool, args)
         case .research(let tool): try await research(tool, args)
@@ -72,6 +70,15 @@ extension MCPServer {
         case .telemetryQuery: try await telemetryQuery(args)
         case .selfEditStart, .selfEditStatus: try await selfEdit(tool, args)
         case .media(let tool): try await media(tool, args)
+        case .containers(let tool): try await containerTool(tool, args: args)
+        }
+    }
+
+    private func serverInfo(_ tool: MCPTool, _ args: [String: Any]?) async -> ToolResult {
+        switch tool {
+        case .status: await status(args)
+        case .checkHardware: .json(await SystemProfiler().generateReport())
+        default: await health()
         }
     }
 

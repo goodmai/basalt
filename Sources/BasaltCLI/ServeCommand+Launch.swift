@@ -40,6 +40,9 @@ extension ServerLaunch {
 
 extension ServeCommand {
     func validate() throws {
+        if model != nil, target != nil {
+            throw ValidationError("Pass either --model or a positional model/container argument, not both")
+        }
         try sessionLog.validateRetention()
         if network.announceReady, mcp { throw ValidationError("--announce-ready writes to stdout, which --mcp uses for JSON-RPC; use one or the other") }
         let adapterSpecs = try Self.adapterSources(adapters)
@@ -72,7 +75,7 @@ extension ServeCommand {
         }
     }
 
-    var targetModel: String { model ?? modelPath ?? Self.defaultModel }
+    var targetModel: String { model ?? target ?? modelPath ?? Self.defaultModel }
 
     func assessMemory() async {
         log("🔍 Performing dry-run memory assessment for \(bold(targetModel))…")
