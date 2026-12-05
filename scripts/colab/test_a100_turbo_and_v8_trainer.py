@@ -90,7 +90,7 @@ def _make_chess_phase2_batch(
     ce = ChessEnv()
     leg = ce.legal_actions()
     padded_leg = leg + [-1] * (128 - len(leg))
-    goal = ce.encode_goal(solver_to_move=not is_opponent_child)
+    goal = ce.encode_goal(solver_to_move=True)
     return {
         "obs": torch.tensor([ce.encode_obs()] * batch_size, dtype=torch.long),
         "hs": torch.tensor([ce.encode_obs()] * batch_size, dtype=torch.long),
@@ -342,10 +342,10 @@ def test_opponent_child_dagger_pairs_exact_pov_and_unshielded_loss(tmp_path: Pat
 
         if int(it["domain_id"]) in (4, 5):
             assert int(root["goal"][2]) == 76
-            assert int(it["goal"][2]) == 82, "Expected chess solver_to_move=False goal token 82"
+            assert int(it["goal"][2]) == 76, "Expected canonical chess solver_to_move=True goal token 76 (no goal shortcut)"
         else:
             assert int(root["goal"][2]) == 73
-            assert int(it["goal"][2]) == 74, "Expected draughts100 solver_to_move=False goal token 74"
+            assert int(it["goal"][2]) == 73, "Expected canonical draughts100 solver_to_move=True goal token 73 (no goal shortcut)"
             assert int(it["obs"][52]) == 13, "Expected draughts100 opponent-child active_jump_square=-1 (token 13)"
 
     # Verify opponent-child rows stored in ring buffer preserve is_opponent_child flag in sample()
@@ -612,7 +612,7 @@ def test_compile_state_dict_unwrap_run_tag_isolation_and_v8_corpus_compat(
     assert out_nodup == tmp_path / "shared_out" / "a100_run_a"
     assert hf_nodup == "runs/a100_run_a"
 
-    # 3. corpus_v8 resolution, lazy import, fallback schema + p2_is_opponent_child goal flipping, and 2-step train_v3
+    # 3. corpus_v8 resolution, lazy import, fallback schema + canonical goal normalization, and 2-step train_v3
     ns_v8 = argparse.Namespace(corpus_version="v8", corpus_v8="", corpus_v7="", corpus_v6="", cache_dir=str(tmp_path))
     assert resolve_corpus_version(ns_v8) == ("v8", str(tmp_path / "corpus_v8.pt"))
 
@@ -639,16 +639,27 @@ def test_compile_state_dict_unwrap_run_tag_isolation_and_v8_corpus_compat(
     opp_flags[ch_rows] = True
     opp_flags[dr_rows] = True
     v8_obj["p2_policy_value"]["is_opponent_child"] = opp_flags
+    v8_obj["p2_policy_value"]["is_tactical"] = opp_flags.clone()
     v8_obj["meta"]["schema_version"] = 8
     v8_path = tmp_path / "corpus_v8_smoke.pt"
     torch.save(v8_obj, str(v8_path))
 
-    # Fallback loader (without corpus_v8 module installed) preserves p2_is_opponent_child & flips goal[2]
-    loaded_fb = _load_corpus_v8(v8_path, cache_dir=tmp_path, corpus_profile="smoke")
+    # Fallback loader (without corpus_v8 module installed) preserves p2_is_opponent_child & keeps canonical goal[2]
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "corpus_v8", None)
+        loaded_fb = _load_corpus_v8(v8_path, cache_dir=tmp_path, corpus_profile="smoke")
     assert "p2_is_opponent_child" in loaded_fb
     assert int(loaded_fb["p2_is_opponent_child"].sum().item()) == 10
-    assert (loaded_fb["p2_goal"][ch_rows, 2] == 82).all()
-    assert (loaded_fb["p2_goal"][dr_rows, 2] == 74).all()
+    assert (loaded_fb["p2_goal"][ch_rows, 2] == 76).all()
+    assert (loaded_fb["p2_goal"][dr_rows, 2] == 73).all()
+
+    # Stale 82/74 goal[2] tokens in a pre-baked dict are normalized back to canonical 76/73
+    stale_fb = copy.deepcopy(loaded_fb)
+    stale_fb["p2_goal"][ch_rows, 2] = 82
+    stale_fb["p2_goal"][dr_rows, 2] = 74
+    norm_fb = _apply_v8_opponent_child_schema(stale_fb)
+    assert (norm_fb["p2_goal"][ch_rows, 2] == 76).all()
+    assert (norm_fb["p2_goal"][dr_rows, 2] == 73).all()
 
     # Lazy import path: inject a fake corpus_v8 module and confirm _load_corpus_v8 calls it
     called_v8_loader: list[Path] = []

@@ -1961,7 +1961,7 @@ def load_corpus_v8_for_trainer(
     p1 = raw["p1_transitions"]
     p2 = raw["p2_policy_value"]
 
-    goal_true, goal_false = _domain_goal_tables()
+    goal_true, _ = _domain_goal_tables()
     bkt_map = torch.tensor(V6_TO_TRAINER_BUCKET, dtype=torch.uint8)
 
     # P1 tensors (exact trainer schema)
@@ -2010,7 +2010,7 @@ def load_corpus_v8_for_trainer(
     step_cnt_1 = step_mask.sum(dim=-1)
     p1_stg = torch.clamp(step_cnt_1 - 1, min=0, max=4).to(torch.uint8)
 
-    # P2 tensors (superset of v7 + opponent-child goal encoding + is_opponent_child / is_tactical)
+    # P2 tensors (superset of v7 + canonical side-to-move POV goal encoding matching eval + is_opponent_child / is_tactical)
     d2 = p2["domain_id"].long()
     n_p2 = int(d2.shape[0])
     p2_obs = p2["obs"]
@@ -2026,7 +2026,7 @@ def load_corpus_v8_for_trainer(
     p2_is_opp = p2["is_opponent_child"].bool()
     p2_is_tac = p2["is_tactical"].bool()
 
-    p2_goal = torch.where(p2_is_opp.unsqueeze(-1), goal_false[d2], goal_true[d2])
+    p2_goal = goal_true[d2]
     p2_stg = compute_v8_p2_stages(
         d2=d2,
         p2_dist_raw=p2_dist_raw,
@@ -2425,10 +2425,10 @@ def audit_corpus_v8(
         if not bool(in_leg.all().item()):
             bad_cnt = int((~in_leg).sum().item())
             _fail_v8(f"Legal-mask sanity violated: {bad_cnt} rows have best_action missing from p2_legal")
-        goal_true, goal_false = _domain_goal_tables()
-        exp_goal = torch.where(is_opp.unsqueeze(-1), goal_false[dom], goal_true[dom])
+        goal_true, _ = _domain_goal_tables()
+        exp_goal = goal_true[dom]
         if not torch.equal(trainer_d["p2_goal"], exp_goal):
-            _fail_v8("p2_goal mismatch: opponent children must encode solver_to_move=False")
+            _fail_v8("p2_goal mismatch: all rows including opponent children must encode canonical solver_to_move=True")
 
     report: dict[str, Any] = {
         "schema_version": V8_SCHEMA_VERSION,

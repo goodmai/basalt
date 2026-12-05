@@ -1243,7 +1243,7 @@ def _generate_online_dagger_items(
                         {
                             "obs": fut.encode_obs(),
                             "hs": [0] * OBS_LENGTH,
-                            "goal": fut.encode_goal(solver_to_move=False),
+                            "goal": fut.encode_goal(solver_to_move=True),
                             "legal": opp_legal,
                             "oracle_act": opp_ranked[0][0],
                             "alts": [a for a, _ in opp_prob_alts],
@@ -1294,7 +1294,7 @@ def _generate_online_dagger_items(
                 "is_opponent_child": False,
             }
         )
-        # Ensure turn actually flipped to opponent before emitting solver_to_move=False losing child (handles multi-jump chains)
+        # Ensure turn actually flipped to opponent before emitting canonical solver_to_move=True POV losing child (handles multi-jump chains)
         opp_fut = fut
         opp_changed = d_changed
         if not opp_changed and opp_fut.outcome == "ongoing":
@@ -1320,7 +1320,7 @@ def _generate_online_dagger_items(
                     {
                         "obs": opp_fut.encode_obs(),
                         "hs": [0] * OBS_LENGTH,
-                        "goal": opp_fut.encode_goal(solver_to_move=False),
+                        "goal": opp_fut.encode_goal(solver_to_move=True),
                         "legal": opp_legal,
                         "oracle_act": int(opp_act),
                         "alts": [int(opp_act)],
@@ -2794,7 +2794,7 @@ class PgxGumbelSelfPlayRunner:
         term_mate_lookup: list[set[int]] = [set() for _ in range(b)]
         with torch.no_grad():
             if self.pgx_adapter is not None and root_jax_state is not None:
-                c_goal_np = np.broadcast_to(self._chess_goal_false, (b, GOAL_LENGTH)).copy()
+                c_goal_np = np.broadcast_to(self._chess_goal_true, (b, GOAL_LENGTH)).copy()
                 c_goal_t = torch.from_numpy(c_goal_np).long().to(self.device, non_blocking=True)
                 for slot in range(k_cands):
                     self.pgx_adapter.state = root_jax_state
@@ -2843,7 +2843,7 @@ class PgxGumbelSelfPlayRunner:
                         else:
                             nonterm_refs.append((row, act_id))
                             nonterm_obs.append(nxt.encode_obs())
-                            nonterm_goal.append(nxt.encode_goal(solver_to_move=False))
+                            nonterm_goal.append(nxt.encode_goal(solver_to_move=True))
                             nonterm_leg.append(nxt.legal_actions())
                 if nonterm_obs:
                     nb = len(nonterm_obs)
@@ -3036,9 +3036,9 @@ def _apply_v8_opponent_child_schema(
         opp_chess = opp_t & ((dom == 4) | (dom == 5))
         opp_d100 = opp_t & (dom == 6)
         if bool(opp_chess.any().item()):
-            goals[opp_chess, 2] = 82
+            goals[opp_chess, 2] = 76
         if bool(opp_d100.any().item()):
-            goals[opp_d100, 2] = 74
+            goals[opp_d100, 2] = 73
         corpus["p2_goal"] = goals
     return corpus
 

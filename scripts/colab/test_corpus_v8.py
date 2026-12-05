@@ -314,26 +314,26 @@ def test_corpus_v8_trainer_integration_goals_legal_cache_and_phase2_step(shared_
     assert loaded["p2_is_opponent_child"].dtype == torch.bool
     assert loaded["p2_is_tactical"].dtype == torch.bool
 
-    # Goal encoding check: opponent children MUST encode solver_to_move=False!
+    # Goal encoding check: all rows including opponent children MUST encode canonical solver_to_move=True POV!
     dom = loaded["p2_dom"]
     is_opp = loaded["p2_is_opponent_child"]
     goal = loaded["p2_goal"]
     for dom_id, is960 in ((4, False), (5, True)):
         exp_t = torch.tensor(ChessEnv(chess960=is960).encode_goal(solver_to_move=True), dtype=torch.uint8)
-        exp_f = torch.tensor(ChessEnv(chess960=is960).encode_goal(solver_to_move=False), dtype=torch.uint8)
         m_opp = (dom == dom_id) & is_opp
         m_root = (dom == dom_id) & (~is_opp)
         assert m_opp.any() and m_root.any()
-        assert bool((goal[m_opp] == exp_f).all().item())
+        assert bool((goal[m_opp] == exp_t).all().item())
         assert bool((goal[m_root] == exp_t).all().item())
+        assert not bool((goal[m_opp, 2] == 82).any().item())
 
     d_exp_t = torch.tensor(Draughts100Env().encode_goal(solver_to_move=True), dtype=torch.uint8)
-    d_exp_f = torch.tensor(Draughts100Env().encode_goal(solver_to_move=False), dtype=torch.uint8)
     d_opp = (dom == 6) & is_opp
     d_root = (dom == 6) & (~is_opp)
     assert d_opp.any() and d_root.any()
-    assert bool((goal[d_opp] == d_exp_f).all().item())
+    assert bool((goal[d_opp] == d_exp_t).all().item())
     assert bool((goal[d_root] == d_exp_t).all().item())
+    assert not bool((goal[d_opp, 2] == 74).any().item())
 
     # Stale legal_cache digest invalidation test
     lc_path = out_path.with_suffix(".legal_cache.pt")
