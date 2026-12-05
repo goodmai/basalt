@@ -87,6 +87,7 @@ extension ConvertSubcommand {
         req.alpha = macaqAlpha
         req.budgetGB = budgetGb
         req.adapter = adapter
+        req.moeFuseMean = moeFuseMean
         req.macaqRefine = experimentalMacaqRefine
         req.pvPreset = pvPreset
         req.pvTeacher = pvTeacher

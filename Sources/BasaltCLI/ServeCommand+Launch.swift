@@ -144,7 +144,7 @@ extension ServeCommand {
                     .withSpeechSynthesizer(launch.speechSynthesizer)
                     .withImageSynthesizer(launch.imageSynthesizer)
                     .withVideoSynthesizer(launch.videoSynthesizer)
-                    .withModelHub(.live(converter: UniversalModelConverter()))
+                    .withModelHub(.live(converter: UniversalModelConverter(), composer: UniversalAdapterComposer()))
                     .withResearchTools(launch.researchTools, filter: launch.toolFilter)
                     .withReadyHandler(launch.readyHandler)
                 group.addTask { try await restServer.run(); return true }

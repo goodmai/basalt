@@ -27,10 +27,19 @@ public struct SuperAdapterSpec: Sendable, Equatable {
 }
 
 public enum SuperAdapterComposer: Sendable {
+    struct LoadedPair {
+        let a: MLXArray
+        let b: MLXArray
+        let m: MLXArray?
+    }
+
     struct LoadedSource {
         let rank: Int
+        let adapterScale: Float
+        let sourceWeight: Float
         let effectiveScale: Float
-        let pairs: [String: (a: MLXArray, b: MLXArray)]
+        let isDoRA: Bool
+        let pairs: [String: LoadedPair]
     }
 
     public static func compose(_ spec: SuperAdapterSpec, for model: Module) throws(BasaltError) -> LoRAContainer {
@@ -151,8 +160,9 @@ extension SuperAdapterComposer {
             .invalidRequestStructure(details: "super-adapter \(source.name): \(reason)")
         }
         let container = try MLXInferenceEngine.loraContainer(at: source.directory, for: model, refused)
-        guard container.configuration.fineTuneType == .lora else {
-            throw refused("fine_tune_type \(container.configuration.fineTuneType.rawValue) is not lora; super-adapter only composes LoRA adapters")
+        let fineTuneType = container.configuration.fineTuneType
+        guard fineTuneType == .lora || fineTuneType == .dora else {
+            throw refused("fine_tune_type \(fineTuneType.rawValue) is not lora or dora; super-adapter only composes LoRA/DoRA adapters")
         }
         let rank = container.configuration.loraParameters.rank
         let scale = container.configuration.loraParameters.scale
@@ -163,42 +173,114 @@ extension SuperAdapterComposer {
         guard effectiveScale.isFinite else {
             throw refused("effective scale \(source.weight) * \(scale) is not finite")
         }
-        let pairs = try extractPairs(from: container, rank: rank, linears: linears, refused: refused)
-        return LoadedSource(rank: rank, effectiveScale: effectiveScale, pairs: pairs)
+        let isDoRA = fineTuneType == .dora
+        let pairs = try extractPairs(from: container, rank: rank, isDoRA: isDoRA, linears: linears, refused: refused)
+        return LoadedSource(
+            rank: rank,
+            adapterScale: scale,
+            sourceWeight: source.weight,
+            effectiveScale: effectiveScale,
+            isDoRA: isDoRA,
+            pairs: pairs
+        )
     }
 
+    static func effectiveDelta(pair: LoadedPair, adapterScale: Float, linear: Linear) -> MLXArray {
+        let linearDelta = matmul(pair.a.asType(.float32), pair.b.asType(.float32))
+        guard let m = pair.m else {
+            return linearDelta * MLXArray(adapterScale)
+        }
+        let w0 = SpectralLoRAMath.baseDenseWeight(of: linear)
+        let adapted = w0 + MLXArray(adapterScale) * linearDelta.transposed()
+        let denom = MLX.maximum(MLXLinalg.norm(adapted, axis: 1), MLXArray(Float(1e-8)))
+        let wPrime = adapted * (m.asType(.float32) / denom).reshaped([-1, 1])
+        return (wPrime - w0).transposed()
+    }
+
+    static func resolvedFactors(
+        pair: LoadedPair,
+        source: LoadedSource,
+        linear: Linear,
+        seed: UInt64 = 42
+    ) throws(BasaltError) -> (a: MLXArray, b: MLXArray) {
+        guard pair.m != nil else {
+            return (pair.a.asType(.float32), pair.b.asType(.float32) * MLXArray(source.effectiveScale))
+        }
+        let delta = effectiveDelta(pair: pair, adapterScale: source.adapterScale, linear: linear) * MLXArray(source.sourceWeight)
+        return try AdapterMergeComposer.factorizeDeltaToLoRA(delta, rank: source.rank, seed: seed)
+    }
+}
+
+extension SuperAdapterComposer {
     private static func extractPairs(
         from container: LoRAContainer,
         rank: Int,
+        isDoRA: Bool,
         linears: [String: Linear],
         refused: (String) -> BasaltError
-    ) throws(BasaltError) -> [String: (a: MLXArray, b: MLXArray)] {
-        let suffixCount = ".lora_a".count
+    ) throws(BasaltError) -> [String: LoadedPair] {
         var aByPath: [String: MLXArray] = [:]
         var bByPath: [String: MLXArray] = [:]
+        var mByPath: [String: MLXArray] = [:]
         for (key, tensor) in container.parameters.flattened() {
-            let isA = key.hasSuffix(".lora_a")
-            let isB = key.hasSuffix(".lora_b")
-            guard isA || isB else { throw refused("\(key) is neither a lora_a nor a lora_b weight") }
-            let modulePath = String(key.dropLast(suffixCount))
+            let (modulePath, kind) = try parseAdapterTensorKey(key, isDoRA: isDoRA, refused: refused)
             guard let linear = linears[modulePath], PEFTLoRAReader.layerRelative(modulePath) != nil else {
                 throw refused("\(key) belongs to no linear layer of this model")
             }
             let (outputs, inputs) = linear.shape
-            let expected = isA ? [inputs, rank] : [rank, outputs]
-            guard tensor.shape == expected else {
-                throw refused("\(key) has shape \(tensor.shape), the layer needs \(expected)")
+            switch kind {
+            case .loraA:
+                guard tensor.shape == [inputs, rank] else {
+                    throw refused("\(key) has shape \(tensor.shape), the layer needs \([inputs, rank])")
+                }
+                aByPath[modulePath] = tensor
+            case .loraB:
+                guard tensor.shape == [rank, outputs] else {
+                    throw refused("\(key) has shape \(tensor.shape), the layer needs \([rank, outputs])")
+                }
+                bByPath[modulePath] = tensor
+            case .doraMagnitude:
+                guard let normM = PEFTLoRAReader.normalizedMagnitude(tensor, expectedOutputs: outputs) else {
+                    throw refused("\(key) has shape \(tensor.shape), the layer needs \([outputs])")
+                }
+                mByPath[modulePath] = normM
             }
-            if isA { aByPath[modulePath] = tensor } else { bByPath[modulePath] = tensor }
         }
-        let paths = Set(aByPath.keys).union(bByPath.keys)
+        return try assemblePairs(aByPath: aByPath, bByPath: bByPath, mByPath: mByPath, isDoRA: isDoRA, refused: refused)
+    }
+
+    private static func parseAdapterTensorKey(
+        _ key: String,
+        isDoRA: Bool,
+        refused: (String) -> BasaltError
+    ) throws(BasaltError) -> (modulePath: String, kind: PEFTWeightKind) {
+        if key.hasSuffix(".lora_a") { return (String(key.dropLast(".lora_a".count)), .loraA) }
+        if key.hasSuffix(".lora_b") { return (String(key.dropLast(".lora_b".count)), .loraB) }
+        if key.hasSuffix(".m") {
+            guard isDoRA else { throw refused("\(key) requires fine_tune_type dora") }
+            return (String(key.dropLast(".m".count)), .doraMagnitude)
+        }
+        throw refused("\(key) is neither a lora_a, lora_b, nor DoRA magnitude m weight")
+    }
+
+    private static func assemblePairs(
+        aByPath: [String: MLXArray],
+        bByPath: [String: MLXArray],
+        mByPath: [String: MLXArray],
+        isDoRA: Bool,
+        refused: (String) -> BasaltError
+    ) throws(BasaltError) -> [String: LoadedPair] {
+        let paths = Set(aByPath.keys).union(bByPath.keys).union(mByPath.keys)
         guard !paths.isEmpty else { throw refused("adapter holds no LoRA weights") }
-        var pairs: [String: (a: MLXArray, b: MLXArray)] = [:]
+        var pairs: [String: LoadedPair] = [:]
         for path in paths {
             guard let a = aByPath[path], let b = bByPath[path] else {
                 throw refused("\(path) has only one of lora_a and lora_b")
             }
-            pairs[path] = (a, b)
+            if isDoRA && mByPath[path] == nil {
+                throw refused("\(path) has fine_tune_type dora but is missing magnitude m")
+            }
+            pairs[path] = LoadedPair(a: a, b: b, m: isDoRA ? mByPath[path] : nil)
         }
         return pairs
     }
@@ -210,7 +292,7 @@ extension SuperAdapterComposer {
     ) throws(BasaltError) -> ([String: MLXArray], [String]) {
         var parameters: [String: MLXArray] = [:]
         var relativeKeys = Set<String>()
-        for modulePath in modules {
+        for (modIdx, modulePath) in modules.enumerated() {
             guard let linear = linears[modulePath], let relative = PEFTLoRAReader.layerRelative(modulePath) else {
                 throw .invalidRequestStructure(details: "super-adapter: \(modulePath) belongs to no linear layer of this model")
             }
@@ -220,17 +302,26 @@ extension SuperAdapterComposer {
             var bBlocks: [MLXArray] = []
             aBlocks.reserveCapacity(loaded.count)
             bBlocks.reserveCapacity(loaded.count)
-            for source in loaded {
+            for (srcIdx, source) in loaded.enumerated() {
                 if let pair = source.pairs[modulePath] {
-                    aBlocks.append(pair.a.asType(dtype))
-                    bBlocks.append((source.effectiveScale * pair.b.asType(.float32)).asType(dtype))
+                    let factors = try resolvedFactors(
+                        pair: pair,
+                        source: source,
+                        linear: linear,
+                        seed: UInt64(modIdx * 31 + srcIdx + 1)
+                    )
+                    aBlocks.append(factors.a.asType(dtype))
+                    bBlocks.append(factors.b.asType(dtype))
                 } else {
                     aBlocks.append(MLXArray.zeros([inputs, source.rank], dtype: dtype))
                     bBlocks.append(MLXArray.zeros([source.rank, outputs], dtype: dtype))
                 }
             }
-            parameters["\(modulePath).lora_a"] = concatenated(aBlocks, axis: 1)
-            parameters["\(modulePath).lora_b"] = concatenated(bBlocks, axis: 0)
+            let catA = concatenated(aBlocks, axis: 1)
+            let catB = concatenated(bBlocks, axis: 0)
+            eval(catA, catB)
+            parameters["\(modulePath).lora_a"] = catA
+            parameters["\(modulePath).lora_b"] = catB
             relativeKeys.insert(relative)
         }
         return (parameters, relativeKeys.sorted())

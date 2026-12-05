@@ -60,8 +60,11 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Dequantize to dense weights: bf16 or f16")
     var dequantize: String?
 
-    @Option(name: .long, help: "Merge a PEFT or mlx-lm adapter directory (LoRA / DoRA / AdaLoRA) or HF repo id (org/repo or hf:org/repo)")
+    @Option(name: .long, help: "Merge a PEFT or mlx-lm adapter directory (LoRA / DoRA / AdaLoRA / MoE-LoRA) or HF repo id (org/repo or hf:org/repo)")
     var adapter: String?
+
+    @Flag(name: .customLong("moe-fuse-mean"), help: "Allow statically folding a dynamic MoE-LoRA adapter by averaging its experts (loses token-dependent routing)")
+    var moeFuseMean = false
 
     @Option(name: .long, help: "mlx (default) or hf: dense tensors, no .scales/.biases, config.json without quantization")
     var format: WeightConverter.Format = .mlx
@@ -147,6 +150,9 @@ struct ConvertSubcommand: AsyncParsableCommand {
     func validate() throws {
         try validateDestinationOptions()
         try validateClusterPeers()
+        if moeFuseMean && adapter == nil {
+            throw ValidationError("--moe-fuse-mean requires --adapter <dir|repo>")
+        }
         if to != nil {
             try validateUnifiedToOptions()
             return
@@ -305,7 +311,8 @@ extension ConvertSubcommand {
         let converter = WeightConverter(
             precision: precision, format: format,
             adapter: try await resolvedAdapterURL(),
-            recipe: recipe)
+            recipe: recipe,
+            moeFuseMean: moeFuseMean)
         let outURL = URL(fileURLWithPath: (out as NSString).expandingTildeInPath)
         let existedBefore = FileManager.default.fileExists(atPath: outURL.path)
         var createdOutput = false

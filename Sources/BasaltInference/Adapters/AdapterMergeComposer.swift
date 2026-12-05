@@ -39,30 +39,6 @@ public enum AdapterMergeComposer: Sendable {
         }
     }
 
-    public static func factorizeDeltaToLoRA(_ delta: MLXArray, rank: Int) throws(BasaltError) -> (a: MLXArray, b: MLXArray) {
-        guard rank > 0 else {
-            throw .invalidRequestStructure(details: "merge: target svdRank must be positive, got \(rank)")
-        }
-        guard delta.ndim == 2 else {
-            throw .invalidRequestStructure(details: "merge: expected 2D [inputs, outputs] delta matrix, got shape \(delta.shape)")
-        }
-        let (inputs, outputs) = (delta.dim(0), delta.dim(1))
-        let delta32 = delta.asType(.float32)
-        eval(delta32)
-        let (u, sigma, vt) = MLXLinalg.svd(delta32, stream: .cpu)
-        let activeRank = min(rank, min(inputs, outputs))
-        let rootSigma = sqrt(maximum(sigma[..<activeRank], MLXArray(Float(0))))
-        let aCore = u[0..., ..<activeRank] * rootSigma.expandedDimensions(axis: 0)
-        let bCore = rootSigma.expandedDimensions(axis: 1) * vt[..<activeRank, 0...]
-        guard rank > activeRank else {
-            return (aCore, bCore)
-        }
-        let padCols = rank - activeRank
-        let aPadded = concatenated([aCore, MLXArray.zeros([inputs, padCols], dtype: .float32)], axis: 1)
-        let bPadded = concatenated([bCore, MLXArray.zeros([padCols, outputs], dtype: .float32)], axis: 0)
-        return (aPadded, bPadded)
-    }
-
     static func composeMerged(
         strategy: AdapterMergeStrategy,
         loaded: [SuperAdapterComposer.LoadedSource],
@@ -80,11 +56,14 @@ public enum AdapterMergeComposer: Sendable {
             }
             let (outputs, inputs) = linear.shape
             let dtype = PEFTLoRAReader.computeType(of: linear)
-            let (deltas, weights) = collectModuleDeltas(loaded: loaded, modulePath: modulePath, inputs: inputs, outputs: outputs)
+            let (deltas, weights) = collectModuleDeltas(loaded: loaded, modulePath: modulePath, linear: linear, inputs: inputs, outputs: outputs)
             let merged = try mergeDeltas(deltas, weights: weights, strategy: strategy, seedSalt: UInt64(modIndex + 1))
-            let (a, b) = try factorizeDeltaToLoRA(merged, rank: targetRank)
-            parameters["\(modulePath).lora_a"] = a.asType(dtype)
-            parameters["\(modulePath).lora_b"] = b.asType(dtype)
+            let (a, b) = try factorizeDeltaToLoRA(merged, rank: targetRank, seed: UInt64(modIndex + 1))
+            let aTyped = a.asType(dtype)
+            let bTyped = b.asType(dtype)
+            eval(aTyped, bTyped)
+            parameters["\(modulePath).lora_a"] = aTyped
+            parameters["\(modulePath).lora_b"] = bTyped
             relativeKeys.insert(relative)
         }
         let configuration = LoRAConfiguration(
@@ -117,6 +96,7 @@ extension AdapterMergeComposer {
     private static func collectModuleDeltas(
         loaded: [SuperAdapterComposer.LoadedSource],
         modulePath: String,
+        linear: Linear,
         inputs: Int,
         outputs: Int
     ) -> (deltas: [MLXArray], weights: [Float]) {
@@ -126,8 +106,13 @@ extension AdapterMergeComposer {
         weights.reserveCapacity(loaded.count)
         for source in loaded {
             if let pair = source.pairs[modulePath] {
-                deltas.append(matmul(pair.a.asType(.float32), pair.b.asType(.float32)))
-                weights.append(source.effectiveScale)
+                if pair.m != nil {
+                    deltas.append(SuperAdapterComposer.effectiveDelta(pair: pair, adapterScale: source.adapterScale, linear: linear))
+                    weights.append(source.sourceWeight)
+                } else {
+                    deltas.append(matmul(pair.a.asType(.float32), pair.b.asType(.float32)))
+                    weights.append(source.effectiveScale)
+                }
             } else {
                 deltas.append(MLXArray.zeros([inputs, outputs], dtype: .float32))
                 weights.append(0)

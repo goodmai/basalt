@@ -290,6 +290,7 @@ extension MCPServer {
         case causalSweep = "causal_sweep"
         case overlayExport = "overlay_export"
         case overlayImport = "overlay_import"
+        case adapterCompose = "adapter_compose"
     }
 
     private static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -304,6 +305,7 @@ extension MCPServer {
         case .causalSweep: try await causalSweep(args)
         case .overlayExport: try await overlayExport(args)
         case .overlayImport: try await overlayImport(args)
+        case .adapterCompose: try await adapterCompose(args)
         }
     }
 

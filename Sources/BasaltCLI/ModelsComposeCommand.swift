@@ -14,10 +14,93 @@ enum AdapterComposeMode: String, ExpressibleByArgument, CaseIterable, Sendable {
     case moe
 }
 
+struct CATComposeOptions: ParsableArguments {
+    @Option(name: .customLong("cat-dataset"), help: "Calibration JSONL file for --mode cat")
+    var catDataset: String?
+
+    @Option(name: .customLong("cat-iterations"), help: "CAT calibration iterations (default 20)")
+    var catIterations: Int = 20
+
+    @Option(name: .customLong("cat-lr"), help: "CAT calibration learning rate (default 0.05)")
+    var catLearningRate: Float = 5e-2
+
+    @Option(name: .customLong("cat-batch-size"), help: "CAT calibration batch size in 1...64 (default 2)")
+    var catBatchSize: Int = 2
+
+    @Option(name: .customLong("cat-max-seq-len"), help: "CAT calibration max sequence length in 16...32768 (default 256)")
+    var catMaxSeqLen: Int = 256
+
+    @Flag(name: .customLong("cat-global"), help: "Use independent per-projection CAT weights instead of tying weights per transformer layer")
+    var catGlobal = false
+
+    @Flag(name: .customLong("cat-normalize-softmax"), help: "Normalize CAT mixing weights onto the probability simplex via softmax")
+    var catNormalizeSoftmax = false
+
+    func buildConfig(seed: UInt64) -> CATSoupConfig {
+        var config = CATSoupConfig(
+            iterations: catIterations,
+            learningRate: catLearningRate,
+            batchSize: catBatchSize,
+            maxSeqLen: catMaxSeqLen,
+            perLayer: !catGlobal,
+            seed: seed
+        )
+        config.normalizeWeights = catNormalizeSoftmax
+        return config
+    }
+}
+
+struct MoEComposeCLIOptionGroup: ParsableArguments {
+    @Option(name: .customLong("moe-top-k"), help: "Active experts per token for --mode moe")
+    var moeTopK: Int?
+
+    @Flag(name: .customLong("moe-shared-a"), help: "Project composed MoE-LoRA experts onto a shared HydraLoRA A basis via SVD")
+    var moeSharedA = false
+
+    @Option(name: .customLong("moe-dataset"), help: "Optional calibration JSONL file to train moe_gate while keeping expert A/B frozen")
+    var moeDataset: String?
+
+    @Option(name: .customLong("moe-load-balance-weight"), help: "Switch-style router load-balance weight for --mode moe (default 0.01)")
+    var moeLoadBalanceWeight: Float = 0.01
+
+    @Option(name: .customLong("moe-iterations"), help: "MoE router calibration iterations with --moe-dataset (default 20)")
+    var moeIterations: Int = 20
+
+    @Option(name: .customLong("moe-lr"), help: "MoE router calibration learning rate with --moe-dataset (default 0.05)")
+    var moeLearningRate: Float = 5e-2
+
+    @Option(name: .customLong("moe-batch-size"), help: "MoE router calibration batch size with --moe-dataset (default 2)")
+    var moeBatchSize: Int = 2
+
+    @Option(name: .customLong("moe-max-seq-len"), help: "MoE router calibration max sequence length with --moe-dataset (default 256)")
+    var moeMaxSeqLen: Int = 256
+
+    func buildCalibrationSpec(seed: UInt64) -> MoERouterCalibrationSpec {
+        MoERouterCalibrationSpec(
+            iterations: moeIterations,
+            learningRate: moeLearningRate,
+            batchSize: moeBatchSize,
+            maxSeqLen: moeMaxSeqLen,
+            loadBalanceWeight: moeLoadBalanceWeight,
+            seed: seed
+        )
+    }
+
+    func buildComposeOptions(seed: UInt64) -> MoEComposeOptions {
+        MoEComposeOptions(
+            topK: moeTopK,
+            sharedA: moeSharedA,
+            loadBalanceWeight: moeDataset == nil ? 0.0 : moeLoadBalanceWeight,
+            zeroInitGate: moeDataset == nil,
+            seed: seed
+        )
+    }
+}
+
 struct ComposeAdaptersSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "compose",
-        abstract: "Compose or merge LoRA adapters (block-stack, task-arithmetic, TIES, DARE-TIES, CAT LoRA Soups, MoE-LoRA) (#1075)"
+        abstract: "Compose or merge LoRA/DoRA adapters (block-stack, task-arithmetic, TIES, DARE-TIES, CAT LoRA Soups, MoE-LoRA) (#1075, #1136)"
     )
 
     @Argument(help: "Model repo id from the local cache, or a local model directory")
@@ -41,20 +124,21 @@ struct ComposeAdaptersSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("svd-rank"), help: "Optional SVD projection rank for merged LoRA adapters")
     var svdRank: Int?
 
-    @Option(name: .customLong("cat-dataset"), help: "Calibration JSONL file for --mode cat")
-    var catDataset: String?
+    @OptionGroup
+    var catOptions: CATComposeOptions
 
-    @Option(name: .customLong("cat-iterations"), help: "CAT calibration iterations (default 20)")
-    var catIterations: Int = 20
-
-    @Option(name: .customLong("moe-top-k"), help: "Active experts per token for --mode moe")
-    var moeTopK: Int?
+    @OptionGroup
+    var moeOptions: MoEComposeCLIOptionGroup
 
     @Option(name: .long, help: "Deterministic seed for DARE masks, CAT batching, and MoE router init")
     var seed: UInt64 = 42
 
     @Option(name: .long, help: "Output directory for the composed adapter")
     var output: String
+
+    var catDataset: String? { catOptions.catDataset }
+    var catIterations: Int { catOptions.catIterations }
+    var moeTopK: Int? { moeOptions.moeTopK }
 
     func validate() throws {
         let minSources = mode == .moe ? 2 : 1
@@ -94,10 +178,11 @@ struct ComposeAdaptersSubcommand: AsyncParsableCommand {
         let plan = ComposePlan(
             mode: mode,
             strategy: resolveMergeStrategy(),
-            catDataset: catDataset,
-            catConfig: CATSoupConfig(iterations: catIterations, seed: seed),
-            moeTopK: moeTopK,
-            seed: seed
+            catDataset: catOptions.catDataset,
+            catConfig: catOptions.buildConfig(seed: seed),
+            moeDataset: moeOptions.moeDataset,
+            moeComposeOptions: moeOptions.buildComposeOptions(seed: seed),
+            moeCalibrationSpec: moeOptions.buildCalibrationSpec(seed: seed)
         )
         try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, sources, outDir, plan] in
             let engine = MLXInferenceEngine()
@@ -115,8 +200,9 @@ private struct ComposePlan: Sendable {
     let strategy: AdapterMergeStrategy
     let catDataset: String?
     let catConfig: CATSoupConfig
-    let moeTopK: Int?
-    let seed: UInt64
+    let moeDataset: String?
+    let moeComposeOptions: MoEComposeOptions
+    let moeCalibrationSpec: MoERouterCalibrationSpec
 }
 
 extension ComposeAdaptersSubcommand {
@@ -127,16 +213,26 @@ extension ComposeAdaptersSubcommand {
             throw ValidationError(error.localizedDescription)
         }
         if mode == .cat {
-            guard catDataset != nil else { throw ValidationError("--mode cat requires --cat-dataset <jsonl>") }
+            guard catOptions.catDataset != nil else { throw ValidationError("--mode cat requires --cat-dataset <jsonl>") }
             do {
-                try CATSoupConfig(iterations: catIterations, seed: seed).validate(prefix: "cat")
+                try catOptions.buildConfig(seed: seed).validate(prefix: "cat")
             } catch {
                 throw ValidationError(error.localizedDescription)
             }
         }
-        if let moeTopK {
-            guard (1 ... sourceCount).contains(moeTopK) else {
+        if mode != .moe && (moeOptions.moeDataset != nil || moeOptions.moeSharedA || moeOptions.moeTopK != nil) {
+            throw ValidationError("--moe-dataset, --moe-shared-a and --moe-top-k require --mode moe")
+        }
+        if let topK = moeOptions.moeTopK {
+            guard (1 ... sourceCount).contains(topK) else {
                 throw ValidationError("--moe-top-k must be in 1...\(sourceCount)")
+            }
+        }
+        if mode == .moe {
+            do {
+                try moeOptions.buildCalibrationSpec(seed: seed).validate(prefix: "moe_lora")
+            } catch {
+                throw ValidationError(error.localizedDescription)
             }
         }
     }
@@ -180,11 +276,22 @@ extension ComposeAdaptersSubcommand {
                 throw BasaltError.invalidRequestStructure(details: "cat: missing calibration dataset")
             }
             let examples = try AdapterCalibrationLoader.load(from: catPath)
-            _ = try await engine.calibrateCATAdapters(
+            let report = try await engine.calibrateCATAdapters(
                 sources: sources, calibrationExamples: examples, config: plan.catConfig, outputDirectory: outDir
             )
+            print("cat loss: \(String(format: "%.4f", report.calibrationLossBefore)) -> \(String(format: "%.4f", report.calibrationLossAfter))")
         case .moe:
-            try await engine.composeMoELoRA(sources: sources, topK: plan.moeTopK, seed: plan.seed, outputDirectory: outDir)
+            let examples = try plan.moeDataset.map { try AdapterCalibrationLoader.load(from: $0) }
+            let outcome = try await engine.composeMoELoRA(
+                sources: sources,
+                options: plan.moeComposeOptions,
+                calibrationExamples: examples,
+                calibrationSpec: examples == nil ? nil : plan.moeCalibrationSpec,
+                outputDirectory: outDir
+            )
+            if let before = outcome.routingBefore, let after = outcome.routingAfter {
+                print("moe router entropy: \(String(format: "%.3f", before.normalizedEntropy)) -> \(String(format: "%.3f", after.normalizedEntropy)), balance: \(String(format: "%.3f", before.loadBalanceScore)) -> \(String(format: "%.3f", after.loadBalanceScore))")
+            }
         }
     }
 }

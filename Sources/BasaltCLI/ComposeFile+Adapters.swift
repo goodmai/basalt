@@ -92,7 +92,7 @@ extension ComposeFile.Walk {
             return .phm(hypercomplexDim: dim, factorRank: factorRank, sharedBasis: shared, scale: explicitScale ?? 10.0)
         case "oft":
             if hasScalePolicy {
-                issue("\(path).lora_alpha", field["lora_alpha"] ?? node, "lora_alpha and use_rslora apply to lora, dora or adalora only")
+                issue("\(path).lora_alpha", field["lora_alpha"] ?? node, "lora_alpha and use_rslora apply to lora, dora, adalora or moe_lora only")
                 return nil
             }
             let blockSize = integer(field["block_size"], "\(path).block_size") ?? 16
@@ -103,8 +103,22 @@ extension ComposeFile.Walk {
             }
             let blockShared = flag(field["block_shared"], "\(path).block_shared") ?? false
             return .oft(blockSize: blockSize, parameterization: param, blockShared: blockShared)
+        case "moe_lora":
+            guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
+            let experts = integer(field["moe_experts"], "\(path).moe_experts") ?? 4
+            let topK = integer(field["moe_top_k"], "\(path).moe_top_k") ?? min(2, experts)
+            let sharedA = flag(field["moe_shared_a"], "\(path).moe_shared_a") ?? true
+            let lbWeight = number(field["moe_load_balance_weight"], "\(path).moe_load_balance_weight").map(Float.init) ?? 0.01
+            return .moeLoRA(MoELoRAConfig(
+                rank: rank,
+                numExperts: experts,
+                topK: topK,
+                sharedA: sharedA,
+                scale: scale,
+                loadBalanceWeight: lbWeight
+            ))
         default:
-            issue("\(path).method", field["method"] ?? node, "must be lora, dora, adalora, phm or oft")
+            issue("\(path).method", field["method"] ?? node, "must be lora, dora, adalora, phm, oft or moe_lora")
             return nil
         }
     }

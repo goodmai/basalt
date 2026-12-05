@@ -57,6 +57,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var pvPreset: PVTunePreset = .balanced
     public var pvTeacher: String = ""
     public var adapterRepoId: String = ""
+    public var moeFuseMean: Bool = false
     public var qatRefine: Bool = false
     public var runPostQuantAudit: Bool = false
     public var outputId: String
@@ -133,6 +134,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public func clampingBits() -> ConversionDraft {
         var next = self
         if !supportedBits.contains(bits) { next.bits = supportedBits.contains(4) ? 4 : supportedBits.last ?? bits }
+        if next.adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { next.moeFuseMean = false }
         return next
     }
 
@@ -161,6 +163,7 @@ public struct ConversionDraft: Sendable, Equatable {
         req.pvTeacher = pvTeacher.isEmpty ? nil : pvTeacher
         let trimmedAdapter = adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines)
         req.adapter = trimmedAdapter.isEmpty ? nil : trimmedAdapter
+        req.moeFuseMean = !trimmedAdapter.isEmpty && moeFuseMean
         req.qatRefine = qatRefine && target.supportsPVTune
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
         return req

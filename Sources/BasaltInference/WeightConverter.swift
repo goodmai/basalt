@@ -43,6 +43,7 @@ package struct WeightConverter: Sendable {
     package var precision: Precision
     package var format: Format
     package var adapter: URL?
+    package var moeFuseMean: Bool
     package var recipe: SINQRecipe
     package var sinqConfig: SINQConfig
     package var maxShardBytes = 5 << 30
@@ -53,13 +54,15 @@ package struct WeightConverter: Sendable {
         format: Format = .mlx,
         adapter: URL? = nil,
         recipe: SINQRecipe = .rtn,
-        sinqConfig: SINQConfig = SINQConfig()
+        sinqConfig: SINQConfig = SINQConfig(),
+        moeFuseMean: Bool = false
     ) {
         self.precision = precision
         self.format = format
         self.adapter = adapter
         self.recipe = recipe
         self.sinqConfig = sinqConfig
+        self.moeFuseMean = moeFuseMean
     }
 
     package static func precision(
@@ -118,7 +121,7 @@ package struct WeightConverter: Sendable {
             sourceConfig
         }
         try checkNF4Source(layout, source: source)
-        let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf) }
+        let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf, moeFuseMean: moeFuseMean) }
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
         var bitPlan: BitPlan?

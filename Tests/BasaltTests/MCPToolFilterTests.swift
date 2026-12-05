@@ -7,25 +7,26 @@ import Testing
 
 @Suite("MCPToolFilter expands groups, enforces deny-overrides precedence, and matches the full MCP catalog (#484)")
 struct MCPToolFilterValueTests {
-    @Test("Group.all covers the exact 55 tools in MCPToolCatalog, partitioned into 30 base (27 text + 2 image + 1 video) and 25 experiment tools")
+    @Test("Group.all covers the exact 56 tools in MCPToolCatalog, partitioned into 30 base (27 text + 2 image + 1 video) and 26 experiment tools")
     func catalogCoverage() {
         let fullCatalog = Set(MCPToolCatalog.catalog(researchTools: true, includeImageTools: true, includeVideoTools: true).tools.map(\.name))
         let baseCatalog = Set(MCPToolCatalog.catalog(researchTools: false, includeImageTools: true, includeVideoTools: true).tools.map(\.name))
         let textBaseCatalog = Set(MCPToolCatalog.catalog(researchTools: false, includeImageTools: false, includeVideoTools: false).tools.map(\.name))
         #expect(fullCatalog == MCPToolFilter.allTools)
-        #expect(fullCatalog.count == 55)
+        #expect(fullCatalog.count == 56)
         #expect(baseCatalog == MCPToolFilter.defaultBaseTools)
         #expect(baseCatalog.count == 30)
         #expect(textBaseCatalog.count == 27)
-        #expect(MCPToolFilter.experimentTools.count == 25)
+        #expect(MCPToolFilter.experimentTools.count == 26)
         #expect(MCPToolFilter.Group.surgery.tools.isSubset(of: MCPToolFilter.Group.research.tools))
-        #expect(MCPToolFilter.Group.surgery.tools.count == 11)
+        #expect(MCPToolFilter.Group.surgery.tools.count == 12)
     }
 
     @Test("Comma-separated and repeatable selectors expand groups and single tools, and disable overrides enable and researchTools")
     func precedenceAndExpansion() throws {
         let surgeryOnly = try MCPToolFilter(enable: ["surgery,intervene"], disable: ["weights_delta", "gemma"])
         #expect(surgeryOnly.allows("adapter_apply", researchTools: false))
+        #expect(surgeryOnly.allows("adapter_compose", researchTools: false))
         #expect(surgeryOnly.allows("intervene", researchTools: false))
         #expect(!surgeryOnly.allows("weights_delta", researchTools: false))
         #expect(!surgeryOnly.allows("weights_delta", researchTools: true))

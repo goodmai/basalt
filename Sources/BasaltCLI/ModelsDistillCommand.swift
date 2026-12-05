@@ -64,6 +64,9 @@ struct DistillSubcommand: AsyncParsableCommand {
     @OptionGroup
     var adapter: AdapterTrainingOptions
 
+    @OptionGroup
+    var moeOptions: MoELoRATrainingOptions
+
     @Option(name: .long, help: "Adapter directory, new unless --resume (default ~/.basalt/adapters/<model fingerprint>/<timestamp>); with --resume, the directory of the interrupted run")
     var output: String?
 
@@ -79,6 +82,7 @@ struct DistillSubcommand: AsyncParsableCommand {
     func validate() throws {
         try optimizerOptions.validate()
         try adapter.validate()
+        try moeOptions.validate(adapterMethod: adapter.adapterMethod)
         do {
             _ = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         } catch {
@@ -99,7 +103,7 @@ struct DistillSubcommand: AsyncParsableCommand {
         (request.filter, request.budgetUSD, request.iterations, request.rank, request.output, request.includeReasoning) = (filter, budgetUsd, iterations, rank, output, includeReasoning)
         request.learningRate = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         request.quantizedBaseBits = quantizedBaseBits
-        request.method = try adapter.resolveMethod(fallbackRank: rank)
+        request.method = try adapter.resolveMethod(fallbackRank: rank, moeOptions: moeOptions)
         request.optimizer = optimizer
         request.optimizerOptions = try optimizerOptions.resolve()
         (request.onPolicy, request.checkpointEvery, request.resume) = (onPolicy, checkpointEvery, resume)

@@ -177,11 +177,12 @@ struct CorpusTrainAndComposeAdapterTests {
         return file
     }
 
-    @Test("trainCorpus trains LoRA, PHM, and OFT adapters on Nemotron JSONL, lowers loss, preserves base weights, and writes provenance",
+    @Test("trainCorpus trains LoRA, PHM, OFT, and MoE-LoRA adapters on Nemotron JSONL, lowers loss, preserves base weights, and writes provenance",
           arguments: [
             AdapterMethod.lora(rank: 2, scale: 8.0),
             AdapterMethod.phm(hypercomplexDim: 4, factorRank: 1, sharedBasis: true, scale: 8.0),
             AdapterMethod.oft(blockSize: 8, parameterization: .cayley, blockShared: false),
+            AdapterMethod.moeLoRA(MoELoRAConfig(rank: 2, numExperts: 2, topK: 1, sharedA: true, scale: 8.0, loadBalanceWeight: 0.01)),
           ])
     func trainCorpusAcrossAdapterMethods(method: AdapterMethod) async throws {
         let scratch = FileManager.default.temporaryDirectory.appending(path: "basalt-corpus-train-\(UUID().uuidString)")

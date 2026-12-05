@@ -126,6 +126,9 @@ struct ModelsConvertController: Sendable {
                     status: .badRequest, message: "Local adapter paths are not permitted over REST; pass a Hugging Face repo id (org/repo) or use `basalt models convert --adapter`.", shape: .openAI)
             }
             normalized.adapter = ServedAdapterSource.repositoryPrefix + adapterId
+        } else if normalized.moeFuseMean {
+            return ProviderErrorResponse.response(
+                status: .badRequest, message: "moe_fuse_mean requires an adapter repository id.", shape: .openAI)
         }
         guard let jobId = await operations.conversionCoordinator.tryBegin() else {
             return ProviderErrorResponse.response(

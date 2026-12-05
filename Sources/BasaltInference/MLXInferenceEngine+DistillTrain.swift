@@ -186,9 +186,13 @@ extension MLXInferenceEngine {
             return DistillStepOutput(loss: loss, telemetry: telemetry, qkClip: qkClip, adaLoRASensitivities: sens)
         }
         let step = valueAndGrad(model: model as Module) { _, arrays in
-            let logits = model(arrays[0], cache: nil).asType(.float32)
-            let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
-            let objective = isAdaLoRA ? (taskLoss + MLXArray(AdaLoRAMath.defaultOrthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
+            let ((logits, taskLoss), moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                let logits = model(arrays[0], cache: nil).asType(.float32)
+                let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+                return (logits, taskLoss)
+            }
+            let baseObjective = isAdaLoRA ? (taskLoss + MLXArray(AdaLoRAMath.defaultOrthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
+            let objective = baseObjective + moeAux
             var out = [objective, stopGradient(taskLoss)]
             if sample { out.append(stopGradient(logits)) }
             return out
@@ -227,9 +231,12 @@ extension MLXInferenceEngine {
         let lengths = batchRows.map { max(0, $0.tokens.count - 1) }
         let step = valueAndGrad(model: model as Module) { _, arrays in
             probe.reset()
-            let logits = QKClipController.forward(model, inputs: arrays[0], probe: probe).asType(.float32)
-            let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
-            let objective = isAdaLoRA ? (taskLoss + MLXArray(AdaLoRAMath.defaultOrthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
+            let (taskLoss, moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                let logits = QKClipController.forward(model, inputs: arrays[0], probe: probe).asType(.float32)
+                return (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+            }
+            let baseObjective = isAdaLoRA ? (taskLoss + MLXArray(AdaLoRAMath.defaultOrthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
+            let objective = baseObjective + moeAux
             let maxLogits = QKClipController.layerMaxLogits(
                 model: model, layers: layers, inputs: arrays[0], probe: probe, isCausal: true, validLengths: lengths
             )

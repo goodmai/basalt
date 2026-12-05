@@ -5,7 +5,7 @@ import SwiftUI
 extension ConvertModelSheet {
     func adapterSection(_ draft: ConversionDraft) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Merge Adapter (LoRA / DoRA / AdaLoRA, Optional)")
+            Text("Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)")
                 .font(.subheadline.weight(.semibold))
             TextField("org/adapter-repo", text: Binding(
                 get: { draft.adapterRepoId },
@@ -20,9 +20,23 @@ extension ConvertModelSheet {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 8))
-            Text("Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, or AdaLoRA) into the converted weights.")
+            Text("Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            if !draft.adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Toggle("Collapse MoE-LoRA experts to static mean", isOn: Binding(
+                    get: { draft.moeFuseMean },
+                    set: { value in
+                        var next = draft
+                        next.moeFuseMean = value
+                        store.send(.updateConvertDraft(next))
+                    }
+                ))
+                .font(.caption)
+                Text("Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)

@@ -211,6 +211,10 @@ extension OfflineDPOTrainer {
             let container = try OFTAdapterContainer.from(directory: directory)
             try container.load(into: model)
             return .oft(container.configuration)
+        case "moe_lora":
+            let container = try MoELoRAAdapterContainer.from(directory: directory)
+            try container.load(into: model)
+            return .moeLoRA(container.configuration)
         default:
             let container = try MLXInferenceEngine.loraContainer(at: directory, for: model, refused)
             model.freeze()
@@ -357,7 +361,13 @@ extension OfflineDPOTrainer {
         model.train(true)
         defer { model.train(wasTraining) }
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
-            batchObjective(batch)
+            let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                batchObjective(batch)
+            }
+            guard !outputs.isEmpty else { return outputs }
+            var adjusted = outputs
+            adjusted[0] = adjusted[0] + aux
+            return adjusted
         }
         let monitor = TrainingStabilityMonitor(sampleEvery: config.stabilityTelemetryEvery ?? 0)
         var stability = TrainingStabilityAccumulator()

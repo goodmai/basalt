@@ -14,6 +14,7 @@ extension AdapterProgress {
         case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _): r
         case .phm(_, let r, _, _): r
         case .oft(let b, _, _): b
+        case .moeLoRA(let cfg): cfg.rank
         }
         (rank, method, optimizer, optimizerOptions, batchSize, learningRate) = (
             effectiveRank, resolved, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate

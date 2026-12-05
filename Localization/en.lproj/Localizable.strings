@@ -350,9 +350,11 @@
 "QAT Fake-Quant Refinement (Domain STE)" = "QAT Fake-Quant Refinement (Domain STE)";
 "Not wired to the converter yet (#616)" = "Not wired to the converter yet (#616)";
 "Post-Quantization Quality & Fairness Audit" = "Post-Quantization Quality & Fairness Audit";
-"Merge Adapter (LoRA / DoRA / AdaLoRA, Optional)" = "Merge Adapter (LoRA / DoRA / AdaLoRA, Optional)";
+"Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)" = "Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)";
 "org/adapter-repo" = "org/adapter-repo";
-"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, or AdaLoRA) into the converted weights." = "Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, or AdaLoRA) into the converted weights.";
+"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights." = "Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights.";
+"Collapse MoE-LoRA experts to static mean" = "Collapse MoE-LoRA experts to static mean";
+"Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding." = "Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding.";
 "Target Budget: %@ bpw" = "Target Budget: %@ bpw";
 "%lld-bit" = "%lld-bit";
 "Estimated Size: %@ → %@" = "Estimated Size: %@ → %@";
