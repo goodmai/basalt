@@ -202,3 +202,46 @@ extension MLXInferenceEngine {
         return hits / Float(tasks.count)
     }
 }
+
+extension MLXInferenceEngine {
+    public func trainRewardHead(_ config: RewardHeadConfig) async throws(BasaltError) -> RewardHeadReport {
+        guard let container else { throw .modelNotLoaded }
+        guard !modelModified else {
+            throw .invalidRequestStructure(details: "rm: an overlay or weights delta changes the live model; undo it before training")
+        }
+        try config.validate(prefix: "rm")
+        let directory = try adapterDirectory(config.output)
+        let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
+        let epoch = modelEpoch
+        let report = try await Self.labRun(container, "reward head training") { context in
+            try RewardHeadTrainer.train(pairs: pairs, config: config, directory: directory, context: context).report
+        }
+        guard self.container === container, modelEpoch == epoch else {
+            throw .inferenceError("rm: the model changed during training; the reward head in \(directory.path) belongs to the previous model")
+        }
+        return report
+    }
+
+    public func trainPPO(_ config: PPOConfig) async throws(BasaltError) -> PPOReport {
+        guard let container else { throw .modelNotLoaded }
+        guard !modelModified else {
+            throw .invalidRequestStructure(details: "ppo: an overlay or weights delta changes the live model; undo it before training on the base weights")
+        }
+        try config.validate(prefix: "ppo")
+        if let gate = config.gate { try Self.validate(gate) }
+        let directory = try adapterDirectory(config.output)
+        let epoch = modelEpoch
+        let family = trainingModelFamily()
+        var report = try await Self.labRun(container, "PPO training") { context in
+            try PPOTrainer.train(config: config, directory: directory, family: family, context: context)
+        }
+        guard self.container === container, modelEpoch == epoch else {
+            throw .inferenceError("ppo: the model changed during training; the adapter in \(directory.path) was not applied")
+        }
+        if config.applyOverlay {
+            let verdict = try await applyAdapter(.directory(directory.path), gate: config.gate)
+            report.gatePassed = verdict.report?.passed ?? (verdict.overlay != nil)
+        }
+        return report
+    }
+}

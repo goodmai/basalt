@@ -96,6 +96,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var grpoOptions: GRPOTrainingOptions
 
+    @OptionGroup
+    var ppoOptions: PPOTrainingOptions
+
     var grpo: Bool { grpoOptions.grpo }
     var dapo: Bool { grpoOptions.dapo }
     var grpoGroupSize: Int { grpoOptions.grpoGroupSize }
@@ -115,14 +118,15 @@ struct TrainSubcommand: AsyncParsableCommand {
     func validate() throws {
         try optimizerOptions.validate()
         try longLoRA.validate()
-        if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpoOptions.isEnabled) {
-            throw ValidationError("--longlora-group-size requires --dataset without --dpo-pairs or --grpo")
+        if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpoOptions.isEnabled || ppoOptions.isEnabled) {
+            throw ValidationError("--longlora-group-size requires --dataset without --dpo-pairs, --grpo, or --ppo")
         }
         try validateModes()
         try validatePostTrainingOptions()
         try validateAdaLoRAOptions()
         try grpoOptions.validate()
-        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled)
+        try ppoOptions.validate()
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled)
     }
 
     private var preferencePath: String? { dpoPairs ?? preference.ktoData }
@@ -142,6 +146,8 @@ struct TrainSubcommand: AsyncParsableCommand {
         }
         if grpo || dapo {
             try await runGRPO(modelPath: modelPath, method: resolvedMethod)
+        } else if ppoOptions.isEnabled {
+            try await runPPO(modelPath: modelPath, method: resolvedMethod)
         } else if let dataset, let pairsPath = preferencePath {
             try await runTwoStageSFTDPO(modelPath: modelPath, dataset: dataset, pairsPath: pairsPath, method: resolvedMethod)
         } else if let pairsPath = preferencePath {
@@ -156,11 +162,15 @@ extension TrainSubcommand {
     private func validateModes() throws {
         let hasPreference = preferencePath != nil
         let useGRPO = grpoOptions.isEnabled
-        if dataset == nil && !hasPreference && !useGRPO {
-            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, or --dapo")
+        let usePPO = ppoOptions.isEnabled
+        if dataset == nil && !hasPreference && !useGRPO && !usePPO {
+            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, --dapo, or --ppo")
         }
-        if useGRPO && (dataset != nil || hasPreference) {
-            throw ValidationError("--grpo/--dapo cannot be combined with --dataset, --dpo-pairs, or --kto-data")
+        if useGRPO && (dataset != nil || hasPreference || usePPO) {
+            throw ValidationError("--grpo/--dapo cannot be combined with --dataset, --dpo-pairs, --kto-data, or --ppo")
+        }
+        if usePPO && (dataset != nil || hasPreference || useGRPO) {
+            throw ValidationError("--ppo cannot be combined with --dataset, --dpo-pairs, --kto-data, or --grpo/--dapo")
         }
         if resume && dataset == nil {
             throw ValidationError("--resume requires --dataset")
@@ -238,6 +248,7 @@ extension TrainSubcommand {
         config.simpoGamma = preference.simpoGamma
         config.ktoDesirableWeight = preference.ktoDesirableWeight
         config.ktoUndesirableWeight = preference.ktoUndesirableWeight
+        config.ktoZ0EMADecay = preference.ktoZ0EMADecay
         config.rank = rank
         config.method = method
         config.optimizer = optimizer
@@ -293,14 +304,24 @@ extension TrainSubcommand {
         printDPOSummary(report)
     }
 
+    func resolvedTwoStageParameters(pairsPath: String) throws -> (algorithm: OfflinePreferenceAlgorithm, stages: (sftLR: Float, dpoLR: Float, beta: Float)) {
+        let algorithm = try preference.resolvedAlgorithm()
+        let resolvedBeta = preference.resolvedBeta(defaultBeta: dpoBeta, algorithm: algorithm)
+        let policy = TwoStageSFTDPOPolicy(baseLearningRate: learningRate, dpoLearningRateRatio: 0.2, dpoBeta: resolvedBeta, dpoPairsPath: pairsPath)
+        return (algorithm, try policy.resolvedStages(weightBits: quantizedBaseBits))
+    }
+
+    static func twoStageOutputDirectory(sftDirectory: String?, algorithm: OfflinePreferenceAlgorithm) -> String? {
+        sftDirectory.map { "\($0)-\(algorithm.rawValue)" }
+    }
+
     private func runTwoStageSFTDPO(
         modelPath: String,
         dataset: String,
         pairsPath: String,
         method: AdapterMethod?
     ) async throws {
-        let policy = TwoStageSFTDPOPolicy(baseLearningRate: learningRate, dpoLearningRateRatio: 0.2, dpoBeta: dpoBeta, dpoPairsPath: pairsPath)
-        let stages = try policy.resolvedStages(weightBits: quantizedBaseBits)
+        let (algorithm, stages) = try resolvedTwoStageParameters(pairsPath: pairsPath)
         let sftOutput = output.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).standardizedFileURL.path + "-sft" }
         let sftRequest = buildCorpusRequest(dataset: dataset, method: method, effectiveLR: stages.sftLR, outputPath: sftOutput, applyOverlay: false)
         let dpoTemplate = buildDPOConfig(pairsPath: pairsPath, method: method, effectiveLR: stages.dpoLR, outputPath: output, initialAdapterPath: nil)
@@ -312,7 +333,9 @@ extension TrainSubcommand {
             let sft = try await engine.trainCorpus(sftRequest, lease: nil)
             var dpoConfig = dpoTemplate
             dpoConfig.initialAdapterPath = sft.adapterDirectory
-            if dpoConfig.output == nil { dpoConfig.output = sft.adapterDirectory.map { "\($0)-dpo" } }
+            if dpoConfig.output == nil {
+                dpoConfig.output = Self.twoStageOutputDirectory(sftDirectory: sft.adapterDirectory, algorithm: algorithm)
+            }
             let dpo = try await engine.trainOfflineDPO(dpoConfig)
             return (sft, dpo)
         }

@@ -17,6 +17,11 @@ struct DPOEvalMetrics: Sendable {
     let klDivergence: Float
 }
 
+struct EntropyGuardContext: Sendable {
+    let subset: [TokenizedPreferencePair]
+    let entropyBefore: Float
+}
+
 public enum OfflineDPOTrainer {
     static func makeOptimizer(_ kind: TrainingOptimizerKind = .adamw, learningRate: Float, weightDecay: Float) -> any Optimizer {
         TrainingOptimizerFactory.make(kind, learningRate: learningRate, weightDecay: weightDecay)
@@ -96,8 +101,10 @@ public enum OfflineDPOTrainer {
         if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: prefix) }
         var qkRestore: QKClipTrainableRestore?
         defer {
-            qkRestore?.restore()
-            _ = PHMAdapterApplicator.revert(in: context.model)
+            withTaskCancellationShield {
+                qkRestore?.restore()
+                _ = PHMAdapterApplicator.revert(in: context.model)
+            }
         }
         let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: prefix) }
@@ -106,8 +113,7 @@ public enum OfflineDPOTrainer {
         let before = evaluate(model: context.model, cached: cached, config: config)
         let (losses, stabilitySummary) = try optimizeLoop(
             items: cached,
-            evalSubset: evalSubset,
-            entropyBefore: entropyBefore,
+            evalContext: EntropyGuardContext(subset: evalSubset, entropyBefore: entropyBefore),
             config: config,
             model: context.model
         ) { batch in
@@ -336,10 +342,10 @@ extension OfflineDPOTrainer {
 extension OfflineDPOTrainer {
     static func optimizeLoop<Item: PreferenceSequenceSample>(
         items: [Item],
-        evalSubset: [TokenizedPreferencePair],
-        entropyBefore: Float,
+        evalContext: EntropyGuardContext,
         config: OfflineDPOConfig,
         model: any LanguageModel,
+        onStepValues: (([MLXArray]) -> Void)? = nil,
         batchObjective: @escaping ([Item]) -> [MLXArray]
     ) throws -> (losses: [Float], stabilitySummary: TrainingStabilitySummary?) {
         let prefix = config.algorithm.rawValue
@@ -347,6 +353,9 @@ extension OfflineDPOTrainer {
         if optimizer.usesQKClip {
             try QKClipController.validateTrainableSupport(for: model, prefix: prefix)
         }
+        let wasTraining = model.training
+        model.train(true)
+        defer { model.train(wasTraining) }
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
             batchObjective(batch)
         }
@@ -357,6 +366,7 @@ extension OfflineDPOTrainer {
         var cursor = 0
         var losses: [Float] = []
         losses.reserveCapacity(config.iterations)
+        let checkEvery = max(1, config.entropyCheckEvery)
         for step in 0 ..< config.iterations {
             try Task.checkCancellation()
             let batch = nextBatch(from: items, batchSize: config.batchSize, order: &order, cursor: &cursor, rng: &rng)
@@ -365,10 +375,14 @@ extension OfflineDPOTrainer {
             let (clipped, _) = clipGradNorm(gradients: gradients, maxNorm: config.maxGradNorm)
             optimizer.update(model: model as Module, gradients: clipped)
             eval(model as Module, optimizer, values)
-            let loss = values[0].item(Float.self)
+            guard let firstValue = values.first else {
+                throw BasaltError.inferenceError("\(prefix): objective returned no loss tensor at step \(step)")
+            }
+            let loss = firstValue.item(Float.self)
             guard loss.isFinite else {
                 throw BasaltError.inferenceError("\(prefix): loss became non-finite at step \(step)")
             }
+            onStepValues?(values)
             if optimizer.usesQKClip {
                 let seqs = batch.compactMap { item -> MLXArray? in
                     let ids = item.promptIds + item.primaryResponseIds
@@ -378,7 +392,15 @@ extension OfflineDPOTrainer {
             }
             monitor.recordStep(step: step, before: before, after: model.trainableParameters(), gradients: gradients, into: &stability)
             losses.append(loss)
-            try checkEntropyGuard(model: model, evalSubset: evalSubset, entropyBefore: entropyBefore, step: step, config: config)
+            if (step + 1).isMultiple(of: checkEvery) || step + 1 == config.iterations {
+                try checkEntropyGuard(
+                    model: model,
+                    evalSubset: evalContext.subset,
+                    entropyBefore: evalContext.entropyBefore,
+                    step: step,
+                    config: config
+                )
+            }
         }
         return (losses, monitor.isEnabled ? stability.finalize() : nil)
     }

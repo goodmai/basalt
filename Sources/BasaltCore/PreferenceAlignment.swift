@@ -151,6 +151,15 @@ public enum KTOMath {
         return mean.isFinite ? max(0, mean) : 0
     }
 
+    public static func emaKLBaseline(previousZ0: Float, logRatios: [Float], decay: Float) -> Float {
+        guard !logRatios.isEmpty else { return max(0, previousZ0) }
+        let mean = logRatios.reduce(Float(0), +) / Float(logRatios.count)
+        let current = mean.isFinite ? max(0, mean) : 0
+        let prev = previousZ0.isFinite ? max(0, previousZ0) : 0
+        let next = decay * prev + (1.0 - decay) * current
+        return next.isFinite ? max(0, next) : 0
+    }
+
     public static func exampleLoss(
         policyLogp: Float,
         refLogp: Float,
