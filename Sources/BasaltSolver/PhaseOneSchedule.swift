@@ -9,6 +9,32 @@ public enum PhaseOneSchedule {
         end - (end - start) * 0.5 * (1 + cos(Double.pi * progress(step: step, totalSteps: totalSteps)))
     }
 
+    public static func targetMomentum(step: Int, totalSteps: Int, isWarmStart: Bool) -> Double {
+        if isWarmStart {
+            return targetMomentum(step: step, totalSteps: totalSteps, start: 0.996, end: 0.9985)
+        }
+        return targetMomentum(step: step, totalSteps: totalSteps)
+    }
+
+    public static func curriculumMaxStage(
+        step: Int,
+        totalSteps: Int,
+        isWarmStart: Bool,
+        maxStage: Int = 4
+    ) -> Int {
+        let clampedMax = max(1, maxStage)
+        if isWarmStart {
+            return clampedMax
+        }
+        let stage = progress(step: step, totalSteps: totalSteps)
+        let scaled = Int(floor(stage * Double(clampedMax))) + 1
+        return min(clampedMax, max(1, scaled))
+    }
+
+    public static func phaseOneCadence(isWarmStart: Bool) -> Int {
+        isWarmStart ? 8 : 2
+    }
+
     public static func rolloutHorizon(step: Int, totalSteps: Int, full: Int = 8) -> Int {
         let limit = max(1, full)
         let stage = progress(step: step, totalSteps: totalSteps)

@@ -27,7 +27,14 @@ public enum PhaseBucket {
 public enum ChessTrainingSupervisionRole: String, Sendable, Codable, Equatable {
     case valueAndWDL
     case movesLeftHead
+    case tacticalPolicyValue
+
+    public var isTactical: Bool {
+        self == .tacticalPolicyValue
+    }
 }
+
+public typealias ChessTrainingSampleRole = ChessTrainingSupervisionRole
 
 public struct ChessPositionTags: Sendable, Codable, Equatable {
     public var isComposedMateStudy: Bool
@@ -92,6 +99,8 @@ public struct QuietFilterConfig: Sendable, Codable, Equatable {
     public var maxEndgameMLHFraction: Double
     public var requireQuietForEndgame: Bool
     public var excludeComposedMateStudies: Bool
+    public var tacticalQuotaFraction: Float
+    public var maxQuietAbsEvalCp: Float
 
     public init(
         maxEvalQSearchDiffCp: Float = 65.0,
@@ -105,6 +114,35 @@ public struct QuietFilterConfig: Sendable, Codable, Equatable {
         self.maxEndgameMLHFraction = min(1.0, max(0.0, maxEndgameMLHFraction))
         self.requireQuietForEndgame = requireQuietForEndgame
         self.excludeComposedMateStudies = excludeComposedMateStudies
+        self.tacticalQuotaFraction = 0.20
+        self.maxQuietAbsEvalCp = 5000.0
+    }
+
+    public init(
+        tacticalQuotaFraction: Float,
+        maxQuietAbsEvalCp: Float = 5000.0,
+        maxEvalQSearchDiffCp: Float = 65.0,
+        maxEndgameMLHFraction: Double = 0.15,
+        excludeComposedMateStudies: Bool = true
+    ) {
+        self.init(
+            maxEvalQSearchDiffCp: maxEvalQSearchDiffCp,
+            maxEndgameMLHFraction: maxEndgameMLHFraction,
+            excludeComposedMateStudies: excludeComposedMateStudies
+        )
+        self.tacticalQuotaFraction = min(1.0, max(0.0, tacticalQuotaFraction))
+        self.maxQuietAbsEvalCp = max(0, maxQuietAbsEvalCp)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.maxEvalQSearchDiffCp = max(0, try c.decodeIfPresent(Float.self, forKey: .maxEvalQSearchDiffCp) ?? 65.0)
+        self.endgameDistanceRange = try c.decodeIfPresent(ClosedRange<Int>.self, forKey: .endgameDistanceRange) ?? (6 ... 50)
+        self.maxEndgameMLHFraction = min(1.0, max(0.0, try c.decodeIfPresent(Double.self, forKey: .maxEndgameMLHFraction) ?? 0.15))
+        self.requireQuietForEndgame = try c.decodeIfPresent(Bool.self, forKey: .requireQuietForEndgame) ?? false
+        self.excludeComposedMateStudies = try c.decodeIfPresent(Bool.self, forKey: .excludeComposedMateStudies) ?? true
+        self.tacticalQuotaFraction = min(1.0, max(0.0, try c.decodeIfPresent(Float.self, forKey: .tacticalQuotaFraction) ?? 0.20))
+        self.maxQuietAbsEvalCp = max(0, try c.decodeIfPresent(Float.self, forKey: .maxQuietAbsEvalCp) ?? 5000.0)
     }
 }
 
@@ -115,6 +153,8 @@ public struct TaggedChessTrainingSample: Sendable, Equatable {
     public let valueWeight: Float
     public let mlhWeight: Float
     public let mlhTarget: Float
+
+    public var isTactical: Bool { role.isTactical }
 
     public init(
         record: ChessPositionRecord,
@@ -136,8 +176,10 @@ public struct TaggedChessTrainingSample: Sendable, Equatable {
 public struct QuietDatasetFilterResult: Sendable, Equatable {
     public let samples: [TaggedChessTrainingSample]
     public let valueWDLCount: Int
+    public let retainedTactical: Int
     public let mlhEndgameCount: Int
     public let rejectedNoisyCount: Int
+    public let rejectedKnownWin: Int
     public let rejectedComposedMateCount: Int
     public let rejectedExcessEndgameCount: Int
 
@@ -147,56 +189,99 @@ public struct QuietDatasetFilterResult: Sendable, Equatable {
 }
 
 public enum NNUEChessDatasetFilter {
+    private enum RoutedRecord {
+        case rejectedComposed
+        case rejectedNoisy
+        case rejectedKnownWin
+        case quiet(TaggedChessTrainingSample)
+        case tactical(TaggedChessTrainingSample)
+        case endgame(TaggedChessTrainingSample)
+    }
+
+    private static func route(
+        _ record: ChessPositionRecord,
+        config: QuietFilterConfig,
+        maxAbsCp: Float
+    ) -> RoutedRecord {
+        if config.excludeComposedMateStudies && record.isComposedMateStudy {
+            return .rejectedComposed
+        }
+        let isQuiet = record.absEvalQSearchDiff <= config.maxEvalQSearchDiffCp
+        if let dtz = record.naturalEndgameDistance, config.endgameDistanceRange.contains(dtz) {
+            if config.requireQuietForEndgame && !isQuiet {
+                return .rejectedNoisy
+            }
+            return .endgame(TaggedChessTrainingSample(
+                record: record, role: .movesLeftHead, phaseBucket: record.phaseBucket,
+                valueWeight: 0.0, mlhWeight: 1.0, mlhTarget: Float(dtz)))
+        }
+        if abs(record.evalCentipawns) >= maxAbsCp {
+            return .rejectedKnownWin
+        }
+        let role: ChessTrainingSupervisionRole = isQuiet ? .valueAndWDL : .tacticalPolicyValue
+        let sample = TaggedChessTrainingSample(
+            record: record, role: role, phaseBucket: record.phaseBucket,
+            valueWeight: 1.0, mlhWeight: 0.0, mlhTarget: 0.0)
+        return isQuiet ? .quiet(sample) : .tactical(sample)
+    }
+
+    private static func cappedCount(
+        poolCount: Int,
+        baseCount: Int,
+        fraction: Double,
+        allowEmptyBase: Bool
+    ) -> Int {
+        let clamped = min(1.0, max(0.0, fraction))
+        guard clamped > 0 else { return 0 }
+        if baseCount == 0 {
+            return allowEmptyBase ? poolCount : 0
+        }
+        if clamped >= 1.0 {
+            return poolCount
+        }
+        let ratio = clamped / max(1e-9, 1.0 - clamped)
+        return min(poolCount, Int(floor(Double(baseCount) * ratio)))
+    }
+
     public static func filter(
         _ records: [ChessPositionRecord],
         config: QuietFilterConfig = QuietFilterConfig()
     ) -> QuietDatasetFilterResult {
         var quietSamples: [TaggedChessTrainingSample] = []
+        var tacticalPool: [TaggedChessTrainingSample] = []
         var endgamePool: [TaggedChessTrainingSample] = []
         var rejectedNoisy = 0
+        var rejectedKnownWin = 0
         var rejectedComposed = 0
+        let maxAbsCp = max(0, config.maxQuietAbsEvalCp)
 
         for record in records {
-            if config.excludeComposedMateStudies && record.isComposedMateStudy {
-                rejectedComposed += 1
-                continue
-            }
-            let isQuiet = record.absEvalQSearchDiff <= config.maxEvalQSearchDiffCp
-            if let dtz = record.naturalEndgameDistance, config.endgameDistanceRange.contains(dtz) {
-                if config.requireQuietForEndgame && !isQuiet {
-                    rejectedNoisy += 1
-                    continue
-                }
-                endgamePool.append(TaggedChessTrainingSample(
-                    record: record, role: .movesLeftHead, phaseBucket: record.phaseBucket,
-                    valueWeight: 0.0, mlhWeight: 1.0, mlhTarget: Float(dtz)))
-            } else if isQuiet {
-                quietSamples.append(TaggedChessTrainingSample(
-                    record: record, role: .valueAndWDL, phaseBucket: record.phaseBucket,
-                    valueWeight: 1.0, mlhWeight: 0.0, mlhTarget: 0.0))
-            } else {
-                rejectedNoisy += 1
+            switch route(record, config: config, maxAbsCp: maxAbsCp) {
+            case .rejectedComposed: rejectedComposed += 1
+            case .rejectedNoisy: rejectedNoisy += 1
+            case .rejectedKnownWin: rejectedKnownWin += 1
+            case .quiet(let sample): quietSamples.append(sample)
+            case .tactical(let sample): tacticalPool.append(sample)
+            case .endgame(let sample): endgamePool.append(sample)
             }
         }
 
-        let maxEndgame: Int
-        if quietSamples.isEmpty {
-            maxEndgame = config.maxEndgameMLHFraction > 0 ? endgamePool.count : 0
-        } else if config.maxEndgameMLHFraction >= 1.0 {
-            maxEndgame = endgamePool.count
-        } else {
-            let ratio = config.maxEndgameMLHFraction / max(1e-9, 1.0 - config.maxEndgameMLHFraction)
-            maxEndgame = min(endgamePool.count, Int(floor(Double(quietSamples.count) * ratio)))
-        }
-        let keptEndgame = Array(endgamePool.prefix(maxEndgame))
-        let excessEndgame = endgamePool.count - keptEndgame.count
+        let keptTactical = Array(tacticalPool.prefix(cappedCount(
+            poolCount: tacticalPool.count, baseCount: quietSamples.count,
+            fraction: Double(config.tacticalQuotaFraction), allowEmptyBase: false)))
+        rejectedNoisy += tacticalPool.count - keptTactical.count
+        let keptEndgame = Array(endgamePool.prefix(cappedCount(
+            poolCount: endgamePool.count, baseCount: quietSamples.count + keptTactical.count,
+            fraction: config.maxEndgameMLHFraction, allowEmptyBase: true)))
         return QuietDatasetFilterResult(
-            samples: quietSamples + keptEndgame,
+            samples: quietSamples + keptTactical + keptEndgame,
             valueWDLCount: quietSamples.count,
+            retainedTactical: keptTactical.count,
             mlhEndgameCount: keptEndgame.count,
             rejectedNoisyCount: rejectedNoisy,
+            rejectedKnownWin: rejectedKnownWin,
             rejectedComposedMateCount: rejectedComposed,
-            rejectedExcessEndgameCount: excessEndgame
+            rejectedExcessEndgameCount: endgamePool.count - keptEndgame.count
         )
     }
 }
