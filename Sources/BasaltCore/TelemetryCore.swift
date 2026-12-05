@@ -51,7 +51,7 @@ public struct CacheTelemetry: Sendable, Codable, Equatable {
 
     public var isEmpty: Bool {
         hits == 0 && misses == 0 && evictions == 0 && cachedEntries == 0 && cachedTokens == 0 && cachedBytes == 0
-            && (retokenizedPrefixMismatches ?? 0) == 0
+            && (retokenizedPrefixMismatches ?? 0) == 0 && sharedALoRA == nil
     }
 
     public mutating func record(_ delta: CacheTelemetry) {

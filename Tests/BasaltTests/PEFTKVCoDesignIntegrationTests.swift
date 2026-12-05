@@ -295,6 +295,29 @@ struct RaceFreeQuantizedPatchKVTests {
         let noCacheReq = CoDesignIntegrationSupport.greedyRequest("PatchKV q4 uncached test", cacheKey: nil)
         let uncachedGen = try await engine.generate(request: noCacheReq)
         #expect(uncachedGen.completionTokens > 0)
+
+        let qwenSlidingHint = CoDesignModelHints(configJSON: [
+            "model_type": "qwen3",
+            "sliding_window": 4,
+            "layer_types": ["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+        ])
+        let qwenModel = try TinyModel.make(.qwen3HeadDim32)
+        let qwenGraph = try #require(CoDesignModelGraph(qwenModel, hints: qwenSlidingHint))
+        #expect(qwenGraph.layers.allSatisfy { !$0.isSliding })
+
+        let gemmaModel = try TinyModel.make(.gemma4)
+        let gemmaHint = try CoDesignModelHints(
+            configJSON: JSONSerialization.jsonObject(with: Data(TinyModel.Family.gemma4.config.utf8)) as? [String: Any])
+        let gemmaGraph = try #require(CoDesignModelGraph(gemmaModel, hints: gemmaHint))
+        let longTokens = MLXArray((0 ..< 20).map { Int32(($0 % 200) + 1) }).reshaped(1, 20)
+        let gemmaCache = try gemmaModel.newCache(parameters: GenerateParameters())
+        let refCache = try gemmaModel.newCache(parameters: GenerateParameters())
+        let c1 = gemmaGraph.forward(tokens: longTokens[0..., 0 ..< 10], cache: gemmaCache)
+        let c2 = gemmaGraph.forward(tokens: longTokens[0..., 10 ..< 20], cache: gemmaCache)
+        let r1 = gemmaModel(longTokens[0..., 0 ..< 10], cache: refCache)
+        let r2 = gemmaModel(longTokens[0..., 10 ..< 20], cache: refCache)
+        eval(c1, c2, r1, r2)
+        #expect(CoDesignIntegrationSupport.maxAbsDiff(c2, r2) < 1e-3)
     }
 
     @Test("Shared-A reuses prefix KV even when kvPrecision is .q4 and quantizedKVStart == 0")

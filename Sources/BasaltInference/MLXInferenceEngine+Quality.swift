@@ -22,14 +22,15 @@ extension MLXInferenceEngine {
             let (positions, calibrated) = try await container.performEvaluating(nonSendable: ()) { context, _ in
                 var patches = cachedPatches ?? [:]
                 var newlyCalibrated: [Int: PatchKVLowRankResidual]? = nil
-                if patches.isEmpty, let patchConfig {
+                let quantizesKV = kv.kvBits != nil && (row.promptTokens.count + row.continuationTokens.count) > kv.quantizedKVStart
+                if patches.isEmpty, let patchConfig, quantizesKV {
                     patches = try PatchKVEngine.calibrateCompressedKVPatch(
                         model: context.model, hints: hints, tokens: row.promptTokens,
                         kvBits: kv.kvBits ?? 4, kvGroupSize: kv.kvGroupSize, config: patchConfig)
                     newlyCalibrated = patches
                 }
                 let result = try Self.qualityPositions(
-                    row, context: context, parameters: kv, patchResiduals: patches, hints: hints)
+                    row, context: context, parameters: kv, patchResiduals: quantizesKV ? patches : [:], hints: hints)
                 return (result, newlyCalibrated)
             }
             if let calibrated, !calibrated.isEmpty {

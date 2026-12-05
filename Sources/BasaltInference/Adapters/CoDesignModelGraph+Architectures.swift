@@ -200,8 +200,8 @@ private struct CoDesignLayerBuilder {
     private func resolveIsSliding(
         index: Int, headDim: Int, previousLayers: [CoDesignAttentionLayer]
     ) -> Bool {
+        guard architecture != .standard else { return false }
         if hints.layerTypes.indices.contains(index) { return hints.layerTypes[index] == "sliding_attention" }
-        if architecture == .standard { return false }
         if let pattern = hints.slidingPattern, pattern > 1 {
             return architecture == .gemma4 ? (index % pattern != pattern - 1) : ((index + 1) % pattern != 0)
         }

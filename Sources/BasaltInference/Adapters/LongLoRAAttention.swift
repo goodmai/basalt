@@ -97,12 +97,15 @@ package struct CoDesignAttentionLayer {
         var queries = q(xNorm).reshaped(batch, seqLen, attentionHeads, headDim)
         if let qNorm { queries = qNorm(queries) }
         let ropeOffset = context.cache?.offset ?? context.offset
+        let cacheMask = context.cache.map {
+            $0.makeMask(n: seqLen, windowSize: isSliding ? slidingWindow : nil, returnArray: false)
+        }
         queries = rope(queries.transposed(0, 2, 1, 3), offset: ropeOffset)
         let (stepKeys, stepValues, kvState) = resolveKV(
             xNorm: xNorm, prefixKeys: context.prefixKeys, prefixValues: context.prefixValues,
             ropeOffset: ropeOffset, cache: context.cache, sharedKV: context.sharedKV)
         let attended = attend(
-            queries: queries, kvState: kvState, seqLen: seqLen, cache: context.cache,
+            queries: queries, kvState: kvState, seqLen: seqLen, cacheMask: cacheMask,
             sparseGroupSize: isSliding ? nil : context.sparseGroupSize)
         let attnOut = o(attended.transposed(0, 2, 1, 3).reshaped(batch, seqLen, -1))
         let out = finishLayer(
@@ -151,20 +154,21 @@ package struct CoDesignAttentionLayer {
     }
 
     private func attend(
-        queries: MLXArray, kvState: CoDesignLayerKVState, seqLen: Int, cache: KVCache?, sparseGroupSize: Int?
+        queries: MLXArray, kvState: CoDesignLayerKVState, seqLen: Int,
+        cacheMask: MLXFast.ScaledDotProductAttentionMaskMode?, sparseGroupSize: Int?
     ) -> MLXArray {
         switch kvState {
         case .quantized(let qk, let qv, let groupSize, let bits, let mode):
-            let mask = attentionMaskMode(seqLen: seqLen, keyLen: qk.0.dim(-2), cache: cache)
+            let mask = cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: qk.0.dim(-2), cache: nil)
             return quantizedScaledDotProductAttention(
                 queries: queries, quantizedKeys: qk, quantizedValues: qv,
                 scale: attentionScale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
         case .regular(let allKeys, let allValues):
-            if let sparseGroupSize, cache == nil {
+            if let sparseGroupSize, cacheMask == nil {
                 return ShiftedSparseAttention.attend(
                     queries: queries, keys: allKeys, values: allValues, scale: attentionScale, groupSize: sparseGroupSize)
             }
-            let mask = attentionMaskMode(seqLen: seqLen, keyLen: allKeys.dim(2), cache: cache)
+            let mask = cacheMask ?? attentionMaskMode(seqLen: seqLen, keyLen: allKeys.dim(2), cache: nil)
             return MLXFast.scaledDotProductAttention(
                 queries: queries, keys: allKeys, values: allValues, scale: attentionScale, mask: mask)
         }
