@@ -255,7 +255,7 @@ public enum SolverPhaseTwoTrainer {
             ? clipGradNorm(gradients: grads, maxNorm: config.maxGradNorm).0
             : grads
         optimizer.update(model: model, gradients: finalGrads)
-        eval(values, model.parameters())
+        eval(values, optimizer, model.parameters())
         let usage = model.router.computeUsageFractions(selectedIndices: values[5])
         model.router.updateLoadBias(usageFractions: usage, stepRate: config.loadBiasStepRate)
 

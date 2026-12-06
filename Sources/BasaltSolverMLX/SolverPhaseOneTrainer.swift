@@ -95,7 +95,7 @@ public enum SolverPhaseOneTrainer {
         let bankInputs = extractBankInputs(model: model, tensors: tensors, goalArray: goalArray)
         bankS.update(bankInputs.deltas)
         bankO.update(bankInputs.macroOps, validMask: bankInputs.macroValid)
-        eval(values, model.parameters(), bankS.sums, bankS.weights, bankS.step, bankO.sums, bankO.weights, bankO.step)
+        eval(values, optimizer, model.parameters(), bankS.sums, bankS.weights, bankS.step, bankO.sums, bankO.weights, bankO.step)
 
         return PhaseOneStepReport(
             step: input.stepIndex,

@@ -186,6 +186,10 @@ struct TrainSubcommand: AsyncParsableCommand {
         if fullRankOptions.fullRank {
             throw ValidationError("--distributed cannot be combined with --full-rank")
         }
+        if spectral.hasCustomInitOrVeRA {
+            throw ValidationError("--distributed cannot be combined with --vera-*, --adapter-init, or --initial-adapter")
+        }
+        try distributedOptions.validateOptimizerAndLayerConflicts(optimizerOptions: optimizerOptions, layers: layers)
     }
 
     private func fullRankConflicts() -> FullRankConflictContext {
@@ -195,7 +199,7 @@ struct TrainSubcommand: AsyncParsableCommand {
             loraPlusRatio: optimizerOptions.loraPlusRatio,
             hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
             hasMoE: moeOptions.hasImpliedMoE,
-            hasSpectralOrVeRA: spectral.requestsVeRA || spectral.adapterInit != .standard || spectral.initialAdapter != nil || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
+            hasSpectralOrVeRA: spectral.hasCustomInitOrVeRA || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
             hasQAT: qatOptions.isEnabled,
             hasClassicOrBasis: classicOptions.hasImpliedClassicOptions || basisOptions.hasImpliedBasisFlags
         )
@@ -285,7 +289,7 @@ extension TrainSubcommand {
         )
         try qatOptions.validate(isSFT: dataset != nil, isPrefOrRL: isAnyPrefOrRL, method: resolved)
         let isStandalonePrefOrRL = grpoOptions.isEnabled || ppoOptions.isEnabled || (preferencePath != nil && dataset == nil)
-        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: isStandalonePrefOrRL)
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: isStandalonePrefOrRL, basisOptions: basisOptions)
         guard spectral.spectralExport == .residualBase else { return }
         if checkGate {
             throw ValidationError("--spectral-export residual-base writes a standalone residual checkpoint and cannot be combined with --check-gate")
@@ -431,14 +435,15 @@ extension TrainSubcommand {
 
     private func runDistributedTraining(modelPath: String) async throws {
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
+        let resolvedScale: Float? = adapter.hasImpliedLoRA ? try adapter.resolvedLoRAScale(rank: rank) : nil
         let template = buildCorpusRequest(
             dataset: dataset ?? "",
-            method: nil,
+            method: resolvedScale.map { .lora(rank: rank, scale: $0) },
             effectiveLR: effectiveLR,
             outputPath: output,
             applyOverlay: false
         )
-        let request = try distributedOptions.buildRequest(modelPath: modelPath, corpusTemplate: template)
+        let request = try distributedOptions.buildRequest(modelPath: modelPath, corpusTemplate: template, adapterScale: resolvedScale)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [request] in
             let engine = Self.makeTrainingEngine()
             return try await engine.trainDistributed(request)

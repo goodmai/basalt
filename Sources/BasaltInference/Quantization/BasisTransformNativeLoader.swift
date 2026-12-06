@@ -149,6 +149,7 @@ extension BasisTransformNativeLoader {
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 if let fqManifest { try installFlatQuant(fqManifest.modules, in: model) }
                 if let lirManifest { try installLIRQuant(lirManifest.modules, in: model) }
                 if let perLayer {

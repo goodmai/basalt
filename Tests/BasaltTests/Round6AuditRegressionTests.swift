@@ -115,6 +115,41 @@ struct Round6AdaptersSurgeryRegressionTests {
         #expect(oft.bias != nil)
     }
 
+    @Test("QuantizedPHMLinear, QuantizedOFTLinear, and QuantizedFedMedLoRALinear preserve bias on non-affine MXFP4 (#698)")
+    func quantizedPHMOFTAndFedMedPreserveMXFP4Bias() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 698)) {
+            let denseWeight = (MLXRandom.normal([64, 64], dtype: .float32) * 0.1).asType(.bfloat16)
+            let denseBias = MLXArray.full([64], values: MLXArray(Float(0.35)), dtype: .bfloat16)
+            let dense = Linear(weight: denseWeight, bias: denseBias)
+            let ql = QuantizedLinear(dense, groupSize: 32, bits: 4, mode: .mxfp4)
+            let x = (MLXRandom.normal([1, 4, 64], dtype: .float32) * 0.25).asType(.bfloat16)
+            let refY = ql(x).asType(.float32)
+            let bias32 = try #require(ql.bias?.asType(.float32))
+
+            let phm = try QuantizedPHMLinear(linear: ql, hypercomplexDim: 4, factorRank: 2)
+            let oft = try QuantizedOFTLinear(linear: ql, blockSize: 16)
+            let fed = try QuantizedFedMedLoRALinear(linear: ql, rank: 4)
+            let checks: [(layer: QuantizedLinear, fused: Module, reverted: Module)] = [
+                (phm, phm.fused(), phm.reverted()),
+                (oft, oft.fused(), oft.reverted()),
+                (fed, fed.fused(), fed.reverted()),
+            ]
+            for entry in checks {
+                let layerBias = try #require(entry.layer.bias?.asType(.float32))
+                #expect(abs(layerBias - bias32).max().item(Float.self) == 0)
+                #expect(abs(entry.layer(x).asType(.float32) - refY).max().item(Float.self) < 1e-4)
+
+                let fused = try #require(entry.fused as? QuantizedLinear)
+                let fusedBias = try #require(fused.bias?.asType(.float32))
+                #expect(abs(fusedBias - bias32).max().item(Float.self) == 0)
+
+                let reverted = try #require(entry.reverted as? QuantizedLinear)
+                let revertedBias = try #require(reverted.bias?.asType(.float32))
+                #expect(abs(revertedBias - bias32).max().item(Float.self) == 0)
+            }
+        }
+    }
+
     @Test("PackedLayer preserves MACaQQuantizedLinear rowScale and kernel flags (#698)")
     func packedLayerPreservesMACaQRowScale() {
         let dense = Linear(64, 64, bias: false)

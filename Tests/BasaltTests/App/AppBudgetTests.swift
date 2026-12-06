@@ -74,6 +74,7 @@ struct AppBudgetTests {
         await engine.setResponder { _ in "Basalt is volcanic." }
         let (cold, timing) = try await AppEngineClientTests.serve(engine) { endpoint in
             let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
             return (try await Self.ask(endpoint, session), try await Self.ask(endpoint, session))
         }
         print("BUDGET quick-ask cold panel=\(cold.panel) first-token=\(cold.answer); warm panel=\(timing.panel) first-token=\(timing.answer)")

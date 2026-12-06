@@ -248,6 +248,85 @@ struct KVCoDesignAuditRegressionTests {
         tree.store("reg", tokens: Array(20 ... 29), cache: cache)
         #expect(tree.byteCount + tree.sharedABytes <= totalBudget)
     }
+
+    @Test("GenerationPlan disables MTP, ring shards, speculative lookup, anchors, and cache blend for Classic CoDesign adapters")
+    func generationPlanGuardsClassicCoDesignRuntime() {
+        let request = GenerationRequest(prompt: "hello").withSpeculativeLookup(true)
+        var settings = GenerationPlan.Settings()
+        settings.speculativeLookup = true
+        settings.capabilities = .unrestricted
+        settings.ringShards = 2
+        settings.adapterUsesCoDesignRuntime = true
+        let facts = GenerationPlan.Facts(
+            namespace: "ns", promptTokens: 8, hasMTPDrafter: true,
+            blendAvailable: true, modelIsHybrid: false, modelHasRecurrentState: true
+        )
+        let guarded = GenerationPlan.make(request, settings, facts)
+        #expect(guarded.usesClassicCoDesignRuntime)
+        #expect(!guarded.drafts && !guarded.speculativeLookup && !guarded.findsAnchors && !guarded.blends)
+        #expect(guarded.ringShards == nil && !guarded.batchable)
+
+        settings.adapterUsesCoDesignRuntime = false
+        let normal = GenerationPlan.make(request, settings, facts)
+        #expect(!normal.usesClassicCoDesignRuntime && normal.speculativeLookup && normal.ringShards != nil)
+    }
+
+    @Test("DiffPruning stochasticGate and LoRA-overwrite adapters stay safe on 512 KB cooperative stacks after deep lazy draws")
+    func diffPruningAndLoRAOverwriteSafeOnCoopStack() async throws {
+        let base = Linear(16, 16)
+        eval(base)
+        for _ in 0 ..< 400 {
+            let zeroA = MLXArray.zeros([16, 2], dtype: .float32)
+            let zeroB = MLXArray.zeros([2, 16], dtype: .float32)
+            let wrapped = EditOpExecutor.wrapRankOne(base: base, loraA: zeroA, loraB: zeroB, scale: 1.0)
+            eval(wrapped)
+        }
+        let isolatedLoss: Float = await Task { @concurrent in
+            let isolatedFrozen = Linear(16, 16)
+            isolatedFrozen.freeze()
+            let probe = Linear(16, 16)
+            let x = MLXArray.ones([2, 16], dtype: .float32)
+            let vg = valueAndGrad(model: probe) { mod, arrays in
+                [MLX.mean(mod(isolatedFrozen(arrays[0])).square())]
+            }
+            let (vals, _) = vg(probe, [x])
+            eval(vals)
+            return vals[0].item(Float.self)
+        }.value
+        #expect(isolatedLoss.isFinite)
+
+        let (softPrompt, prefixMod, phm, moe, fedmed, rewardHead) = try (
+            SoftPromptModule(hiddenDim: 16, config: SoftPromptConfig(variant: .pTuning, length: 2, reparamHiddenDim: 8)),
+            PrefixTuningModule(
+                graph: ClassicPEFTCompatibility.validateCoDesignSupport(model: try TinyModel.make(.qwen3Small), hints: nil, methodLabel: "prefix_tuning"),
+                config: SoftPromptConfig(variant: .prefixTuning, length: 2, reparamHiddenDim: 8)
+            ),
+            PHMLinear(16, 16, hypercomplexDim: 4),
+            MoELoRALinear(linear: base, config: MoELoRAConfig(rank: 2, numExperts: 2, topK: 1, scale: 2.0)),
+            FedMedLoRALinear(linear: base, rank: 2, scale: 2.0, gateAlpha: 0.5),
+            ScalarProjectionHead(inputDim: 16, hiddenDim: 8)
+        )
+        _ = (softPrompt.materializedPrompt().shape, prefixMod.savedMaterializedArrays().count, phm.shape, moe.shape, fedmed.shape, rewardHead(MLXArray.ones([1, 16])).shape)
+
+        for _ in 0 ..< 1500 {
+            _ = MLXRandom.uniform(low: Float(-0.1), high: Float(0.1), [4, 4])
+        }
+        let lossValue: Float = try await Task { @concurrent in
+            let innerBase = Linear(16, 16)
+            let diff = try DiffPruningLinear(linear: innerBase, config: SparseWeightConfig(kind: .diffPruning, scale: 1.0))
+            eval(diff)
+            diff.train(true)
+            let x = MLXArray.ones([2, 16], dtype: .float32)
+            let vg = valueAndGrad(model: diff) { mod, arrays in
+                let out = mod(arrays[0])
+                return [MLX.mean(out * out)]
+            }
+            let (vals, _) = vg(diff, [x])
+            eval(vals)
+            return vals[0].item(Float.self)
+        }.value
+        #expect(lossValue.isFinite)
+    }
 }
 
 @Suite("Concurrency & Reentrancy Audit Regressions (#300)", .serialized, .timeLimit(.minutes(1)))

@@ -186,7 +186,9 @@ extension ModelSkeletonBuilder {
         let params = Dictionary(lora.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         guard let loraA = params["lora_a"], let loraB = params["lora_b"] else { return nil }
         let scale = reflectedChild(of: lora, matching: Float.self) ?? 1.0
-        let cloned = LoRALinear.from(linear: base, rank: loraA.dim(1), scale: scale)
+        let cloned = withRandomState(MLXRandom.RandomState(seed: 0)) {
+            LoRALinear.from(linear: base, rank: loraA.dim(1), scale: scale)
+        }
         cloned.update(parameters: ModuleParameters.unflattened(["lora_a": loraA, "lora_b": loraB]))
         cloned.loraEnabled = lora.loraEnabled
         return cloned

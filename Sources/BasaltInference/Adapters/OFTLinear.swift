@@ -178,56 +178,6 @@ public final class QuantizedOFTLinear: QuantizedLinear, OFTAdapterLayer {
     public var adapterScale: Float { 1.0 }
     public var loraEnabled: Bool = true
 
-    private init(
-        validated linear: QuantizedLinear,
-        blockSize: Int,
-        parameterization: OrthogonalParameterization,
-        blockShared: Bool
-    ) {
-        let (_, inputDims) = linear.shape
-        let basis = OFTSkewBasis(blockSize: blockSize)
-        let blocks = inputDims / blockSize
-        let paramBlocks = blockShared ? 1 : blocks
-        self._skewBasis = basis
-        self._oftParams.wrappedValue = MLXArray.zeros([paramBlocks, basis.freePerBlock], dtype: .float32)
-        self.blockSize = blockSize
-        self.totalBlocks = blocks
-        self.parameterization = parameterization
-        self.blockShared = blockShared
-        if linear.mode == .affine {
-            super.init(weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
-        } else {
-            super.init(weight: linear.weight, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
-        }
-        train(linear.training)
-        freeze()
-    }
-
-    public convenience init(
-        linear: QuantizedLinear,
-        blockSize: Int,
-        parameterization: OrthogonalParameterization = .cayley,
-        blockShared: Bool = false
-    ) throws(BasaltError) {
-        guard linear.globalScale == nil else {
-            throw .invalidRequestStructure(details: "oft: QuantizedLinear with globalScale is not supported")
-        }
-        let (outputDims, inputDims) = linear.shape
-        try OFTMath.validate(
-            inputDims: inputDims,
-            outputDims: outputDims,
-            blockSize: blockSize,
-            parameterization: parameterization,
-            blockShared: blockShared
-        )
-        self.init(
-            validated: linear,
-            blockSize: blockSize,
-            parameterization: parameterization,
-            blockShared: blockShared
-        )
-    }
-
     public static func from(
         linear: QuantizedLinear,
         blockSize: Int,
@@ -319,5 +269,60 @@ public final class QuantizedOFTLinear: QuantizedLinear, OFTAdapterLayer {
             targetDType: targetDType
         )
         return super.callAsFunction(rotated)
+    }
+
+    public convenience init(
+        linear: QuantizedLinear,
+        blockSize: Int,
+        parameterization: OrthogonalParameterization = .cayley,
+        blockShared: Bool = false
+    ) throws(BasaltError) {
+        guard linear.globalScale == nil else {
+            throw .invalidRequestStructure(details: "oft: QuantizedLinear with globalScale is not supported")
+        }
+        let (outputDims, inputDims) = linear.shape
+        try OFTMath.validate(
+            inputDims: inputDims,
+            outputDims: outputDims,
+            blockSize: blockSize,
+            parameterization: parameterization,
+            blockShared: blockShared
+        )
+        self.init(
+            validated: linear,
+            blockSize: blockSize,
+            parameterization: parameterization,
+            blockShared: blockShared
+        )
+    }
+
+    private init(
+        validated linear: QuantizedLinear,
+        blockSize: Int,
+        parameterization: OrthogonalParameterization,
+        blockShared: Bool
+    ) {
+        let (_, inputDims) = linear.shape
+        let basis = OFTSkewBasis(blockSize: blockSize)
+        let blocks = inputDims / blockSize
+        let paramBlocks = blockShared ? 1 : blocks
+        self._skewBasis = basis
+        self._oftParams.wrappedValue = MLXArray.zeros([paramBlocks, basis.freePerBlock], dtype: .float32)
+        self.blockSize = blockSize
+        self.totalBlocks = blocks
+        self.parameterization = parameterization
+        self.blockShared = blockShared
+        super.init(
+            weight: linear.weight,
+            bias: linear.bias,
+            scales: linear.scales,
+            biases: linear.biases,
+            groupSize: linear.groupSize,
+            bits: linear.bits,
+            mode: linear.mode,
+            globalScale: linear.globalScale
+        )
+        train(linear.training)
+        freeze()
     }
 }

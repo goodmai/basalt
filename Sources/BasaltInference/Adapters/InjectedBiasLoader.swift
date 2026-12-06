@@ -43,23 +43,52 @@ package enum InjectedBiasLoader {
         throw failure ?? BasaltError.inferenceError("InjectedBiasLoader: no model factory knows model_type \(modelType)")
     }
 
+    package static func installIfPresent(in directory: URL, model: Module) throws(BasaltError) {
+        guard hasInjectedBiases(in: directory) else { return }
+        try installInjectedBiases(biasKeys: safetensorsBiasKeys(in: directory), in: model)
+    }
+
     static func installInjectedBiases(biasKeys: Set<String>, in model: Module) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() {
-            guard !(leaf is Quantized), let linear = leaf as? Linear, linear.bias == nil else { continue }
             let stripped = path.hasPrefix("language_model.")
                 ? String(path.dropFirst("language_model.".count))
                 : path
             let matched = biasKeys.contains("\(path).bias")
                 || biasKeys.contains("\(stripped).bias")
                 || biasKeys.contains("language_model.\(path).bias")
-            guard matched else { continue }
-            let dummyBias = MLXArray.zeros([linear.shape.0], dtype: linear.weight.dtype)
-            updates.append((path, Linear(weight: linear.weight, bias: dummyBias)))
+            guard matched, let updated = leafWithInjectedBias(leaf) else { continue }
+            updates.append((path, updated))
         }
         guard !updates.isEmpty else { return }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
         model.invalidateCompiledTraces()
+    }
+
+    private static func leafWithInjectedBias(_ leaf: Module) -> Module? {
+        if let rgs = leaf as? Raon1GlobalScaledLinear, rgs.bias == nil {
+            return Raon1GlobalScaledLinear(
+                weight: rgs.weight,
+                scales: rgs.scales,
+                globalScale: rgs.globalScale,
+                bias: MLXArray.zeros([rgs.shape.0], dtype: .bfloat16)
+            )
+        }
+        if type(of: leaf) == QuantizedLinear.self, let ql = leaf as? QuantizedLinear, ql.bias == nil {
+            let dt: DType = ql.scales.dtype.isFloatingPoint ? ql.scales.dtype : .bfloat16
+            return QuantizedLinear(
+                weight: ql.weight,
+                bias: MLXArray.zeros([ql.shape.0], dtype: dt),
+                scales: ql.scales,
+                biases: ql.biases,
+                groupSize: ql.groupSize,
+                bits: ql.bits,
+                mode: ql.mode,
+                globalScale: ql.globalScale
+            )
+        }
+        guard !(leaf is Quantized), let linear = leaf as? Linear, linear.bias == nil else { return nil }
+        return Linear(weight: linear.weight, bias: MLXArray.zeros([linear.shape.0], dtype: linear.weight.dtype))
     }
 
     static func safetensorsBiasKeys(in directory: URL) -> Set<String> {

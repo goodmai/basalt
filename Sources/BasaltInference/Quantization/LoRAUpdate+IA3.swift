@@ -140,7 +140,6 @@ extension WeightConverter {
         weight = try LoRAUpdate.mergeIA3Weight(weight, scale: ia3.scale, axis: ia3.axis, layer: base)
         if let special { return (encodedSpecial(special, weight: weight, base: base), false) }
         guard let target else { return ([key: cast(weight)], false) }
-        let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
-        return (PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq), false)
+        return (encodeQuantizedTarget(weight, target: target, packed: packed, base: base), false)
     }
 }

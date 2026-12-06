@@ -487,4 +487,74 @@ struct Audit5SurfaceParityRegressionTests {
             _ = try AdapterMethod.fromMCP(["adapterMethod": "fourierft", "loraAlpha": 16], fallbackRank: 8)
         }
     }
+
+    @Test("VeRA CLI/Compose honor scale & basis_seed and distributed CLI forwards LoRA scale while rejecting unsupported overrides")
+    func veraScaleSeedAndDistributedScaleForwarding() throws {
+        let trainVeRA = try TrainSubcommand.parse([
+            "m", "--dataset", "d.jsonl", "--adapter-method", "vera", "--adapter-scale", "4.0", "--basis-seed", "77",
+        ])
+        let trainMethod = try trainVeRA.adapter.resolveMethod(
+            fallbackRank: trainVeRA.rank, basisOptions: trainVeRA.basisOptions, veraOptions: trainVeRA.spectral
+        )
+        #expect(trainMethod == .vera(VeRAConfig(rank: 256, dInitial: 0.1, scale: 4.0, seed: 77)))
+
+        let distillVeRA = try DistillSubcommand.parse([
+            "m", "--prompts", "p.jsonl", "--teacher-url", "https://api.example.com/v1", "--teacher-model", "gpt-4o",
+            "--adapter-method", "vera", "--adapter-scale", "2.5", "--basis-seed", "91",
+        ])
+        let distillMethod = try distillVeRA.adapter.resolveMethod(
+            fallbackRank: distillVeRA.rank, basisOptions: distillVeRA.basisOptions, veraOptions: distillVeRA.spectral
+        )
+        #expect(distillMethod == .vera(VeRAConfig(rank: 256, dInitial: 0.1, scale: 2.5, seed: 91)))
+
+        #expect(throws: (any Error).self) {
+            _ = try TrainSubcommand.parse(["m", "--dataset", "d.jsonl", "--adapter-method", "vera", "--vera-seed", "99", "--basis-seed", "77"])
+        }
+        #expect(throws: (any Error).self) {
+            _ = try TrainSubcommand.parse(["m", "--dataset", "d.jsonl", "--adapter-method", "vera", "--adapter-scale", "0"])
+        }
+
+        let composeYAML = """
+        version: 2
+        name: vera-seed
+        models:
+          base: { source: mlx-community/test }
+        adapters:
+          v:
+            base: base
+            method: vera
+            vera_rank: 64
+            basis_seed: 77
+            scale: 3.0
+            corpus: { source: ./d.jsonl }
+        pipeline: { answer: base }
+        """
+        let spec = try ComposeFile.parse(composeYAML, file: "/tmp/vera-seed.yml")
+        #expect(spec.adapters["v"]?.method == .vera(VeRAConfig(rank: 64, dInitial: 0.1, scale: 3.0, seed: 77)))
+
+        let badSeedYAML = composeYAML.replacingOccurrences(of: "basis_seed: 77", with: "basis_seed: 77\n    vera_seed: 99")
+        #expect(throws: ServeConfigError.self) {
+            _ = try ComposeFile.parse(badSeedYAML, file: "/tmp/vera-seed-conflict.yml")
+        }
+
+        let distCmd = try TrainSubcommand.parse([
+            "m", "--distributed", "zero2", "--local-workers", "2", "--dataset", "/tmp/d.jsonl",
+            "--rank", "8", "--lora-alpha", "16", "--rslora",
+        ])
+        let distScale = try distCmd.adapter.resolvedLoRAScale(rank: distCmd.rank)
+        let template = distCmd.buildCorpusRequest(
+            dataset: "/tmp/d.jsonl", method: .lora(rank: distCmd.rank, scale: distScale),
+            effectiveLR: distCmd.learningRate, outputPath: nil, applyOverlay: false
+        )
+        let distReq = try distCmd.distributedOptions.buildRequest(modelPath: "/tmp/m", corpusTemplate: template, adapterScale: distScale)
+        #expect(abs(distReq.scale - 16.0 / Float(8).squareRoot()) < 1e-5)
+
+        for args in [
+            ["m", "--distributed", "zero2", "--local-workers", "2", "--dataset", "d.jsonl", "--layers", "0,1"],
+            ["m", "--distributed", "zero2", "--local-workers", "2", "--dataset", "d.jsonl", "--optimizer", "muon"],
+            ["m", "--distributed", "zero2", "--local-workers", "2", "--dataset", "d.jsonl", "--adapter-init", "pissa"],
+        ] {
+            #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(args) }
+        }
+    }
 }

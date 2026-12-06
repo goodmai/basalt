@@ -12,32 +12,6 @@ public final class QuantizedQALoRALinear: QuantizedLinear, QALoRAAdapterLayer {
     public var adapterScale: Float { scale }
     public var loraEnabled: Bool = true
 
-    public init(
-        linear: QuantizedLinear,
-        rank: Int,
-        groupSize: Int = 64,
-        scale: Float = 10.0
-    ) throws(BasaltError) {
-        let (outDims, inDims) = linear.shape
-        try QALoRAConfig(rank: rank, groupSize: groupSize, scale: scale)
-            .validate(inputDim: inDims, outputDim: outDims, prefix: "qalora")
-        let dtype = PEFTLoRAReader.computeType(of: linear)
-        let factors = QALoRAMath.initialFactors(
-            inputDim: inDims, outputDim: outDims, rank: rank, groupSize: groupSize, dtype: dtype
-        )
-        self.qaGroupSize = groupSize
-        self.scale = scale
-        self._loraA.wrappedValue = factors.a
-        self._loraB.wrappedValue = factors.b
-        if linear.mode == .affine {
-            super.init(weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
-        } else {
-            super.init(weight: linear.weight, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
-        }
-        train(linear.training)
-        freeze()
-    }
-
     public var supportsZeroDequantMerge: Bool {
         mode == .affine && biases != nil && qaGroupSize >= groupSize && qaGroupSize.isMultiple(of: groupSize)
     }
@@ -81,18 +55,7 @@ public final class QuantizedQALoRALinear: QuantizedLinear, QALoRAAdapterLayer {
             return exact
         }
         let base = SpectralLoRAMath.baseDenseWeight(of: self)
-        let merged = base + materializeDeltaWeight()
-        let dtype = PEFTLoRAReader.computeType(of: self)
-        if mode == .nvfp4, globalScale != nil {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: dtype)
-            return QuantizedLinear(
-                weight: pack.wq, bias: bias, scales: pack.scales, biases: nil,
-                groupSize: groupSize, bits: bits, mode: mode, globalScale: pack.globalScale
-            )
-        }
-        return QuantizedLinear(
-            weight: merged.asType(dtype), bias: bias, groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale
-        )
+        return BasisLayerSupport.fusedQuantizedMergedLinear(self, merged: base + materializeDeltaWeight())
     }
 
     public func reverted() -> Module {
@@ -111,5 +74,36 @@ public final class QuantizedQALoRALinear: QuantizedLinear, QALoRAAdapterLayer {
             x: baseInput, loraA: loraA, loraB: loraB, groupSize: qaGroupSize, scale: scale
         )
         return baseOut + delta.asType(baseOut.dtype)
+    }
+
+    public init(
+        linear: QuantizedLinear,
+        rank: Int,
+        groupSize: Int = 64,
+        scale: Float = 10.0
+    ) throws(BasaltError) {
+        let (outDims, inDims) = linear.shape
+        try QALoRAConfig(rank: rank, groupSize: groupSize, scale: scale)
+            .validate(inputDim: inDims, outputDim: outDims, prefix: "qalora")
+        let dtype = PEFTLoRAReader.computeType(of: linear)
+        let factors = QALoRAMath.initialFactors(
+            inputDim: inDims, outputDim: outDims, rank: rank, groupSize: groupSize, dtype: dtype
+        )
+        self.qaGroupSize = groupSize
+        self.scale = scale
+        self._loraA.wrappedValue = factors.a
+        self._loraB.wrappedValue = factors.b
+        super.init(
+            weight: linear.weight,
+            bias: linear.bias,
+            scales: linear.scales,
+            biases: linear.biases,
+            groupSize: linear.groupSize,
+            bits: linear.bits,
+            mode: linear.mode,
+            globalScale: linear.globalScale
+        )
+        train(linear.training)
+        freeze()
     }
 }

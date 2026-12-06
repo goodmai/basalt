@@ -95,6 +95,7 @@ package enum StaticW4A8NativeLoader {
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 try install(in: model, perLayer: perLayer, actScaleShapes: actShapes)
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
                 let container = try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
@@ -123,7 +124,9 @@ package enum StaticW4A8NativeLoader {
                 ?? actScaleShapes["language_model.\(path)"]
             guard let scaleShape = matchedShape,
                   let linear = leaf as? Linear,
-                  let q = perLayer.quantization(layer: path) ?? perLayer.quantization(layer: stripped) else {
+                  let q = perLayer.quantization(layer: path)
+                    ?? perLayer.quantization(layer: stripped)
+                    ?? perLayer.quantization(layer: "language_model.\(path)") else {
                 continue
             }
             guard q.mode == .affine, [4, 8].contains(q.bits), [32, 64, 128].contains(q.groupSize) else {

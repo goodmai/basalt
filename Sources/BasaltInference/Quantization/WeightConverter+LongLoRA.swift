@@ -73,9 +73,8 @@ extension WeightConverter {
         if let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized) {
             return encodedSpecial(special, weight: resolved, base: Self.layerBase(key))
         }
-        if let target = targetQuantization(key, resolved, packed: nil, sourceQuantized: false) {
-            let (wq, scales, biases) = MLX.quantized(resolved, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
-            return PackedWeight(scales: scales, biases: biases, quantization: target).arrays(Self.layerBase(key), weight: wq)
+        if let target = targetQuantization(key, resolved, packed: packed, sourceQuantized: sourceQuantized) {
+            return encodeQuantizedTarget(resolved, target: target, packed: packed, base: Self.layerBase(key))
         }
         return [key: cast(resolved)]
     }

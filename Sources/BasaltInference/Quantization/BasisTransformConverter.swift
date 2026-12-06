@@ -69,6 +69,9 @@ package enum BasisTransformConverter {
         if let nf4 = try await NF4NativeLoader.loadContainer(from: source, tokenizerLoader: loader) {
             return nf4
         }
+        if let injected = try await InjectedBiasLoader.loadContainer(from: source, tokenizerLoader: loader) {
+            return injected
+        }
         return try await loadModelContainer(from: source, using: loader)
     }
 

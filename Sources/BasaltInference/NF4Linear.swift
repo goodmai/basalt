@@ -126,7 +126,8 @@ package enum NF4NativeLoader {
     package static func strippedConfigData(_ raw: Data) throws -> (modelType: String, stripped: Data)? {
         guard var json = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
             isNF4Config(json),
-            let modelType = json["model_type"] as? String
+            let modelType = (json["model_type"] as? String)
+                ?? ((json["text_config"] as? [String: Any])?["model_type"] as? String)
         else { return nil }
         json["quantization"] = nil
         json["quantization_config"] = nil
@@ -150,6 +151,12 @@ package enum NF4NativeLoader {
             do {
                 let model = try await family.types.createModel(configuration: info.stripped, modelType: info.modelType)
                 let loaded = try readSanitizedWeights(in: directory, model: model)
+                if InjectedBiasLoader.hasInjectedBiases(in: directory) {
+                    try InjectedBiasLoader.installInjectedBiases(
+                        biasKeys: Set(loaded.keys.filter { $0.hasSuffix(".bias") }),
+                        in: model
+                    )
+                }
                 try installModules(in: model, weights: loaded)
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [info.modelType: { _ in model }])
                 return try await family.factory(registry).loadContainer(from: staging, using: tokenizerLoader)
@@ -162,6 +169,12 @@ package enum NF4NativeLoader {
 
     package static func loadWeights(modelDirectory: URL, model: any LanguageModel) throws {
         let weights = try readSanitizedWeights(in: modelDirectory, model: model)
+        if InjectedBiasLoader.hasInjectedBiases(in: modelDirectory) {
+            try InjectedBiasLoader.installInjectedBiases(
+                biasKeys: Set(weights.keys.filter { $0.hasSuffix(".bias") }),
+                in: model
+            )
+        }
         try installModules(in: model, weights: weights)
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
         try model.prepare()

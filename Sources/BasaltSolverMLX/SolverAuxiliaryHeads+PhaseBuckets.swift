@@ -193,7 +193,7 @@ extension SolverAuxiliaryHeads {
         if let limit = config.quantWeightLimit {
             for bucket in heads.phaseBuckets { bucket.clampWeights(limit: limit) }
         }
-        eval(vals, heads.parameters())
+        eval(vals, optimizer, heads.parameters())
         return NNUEAuxTrainMetrics(
             totalLoss: vals[0].item(Float.self),
             scoreLoss: vals[1].item(Float.self),

@@ -319,6 +319,7 @@ package enum QTIPNativeLoader {
         for family in ExpertStreamingLoader.families where await family.types.contains(base.modelType) {
             do {
                 let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
+                try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 try install(manifest, in: model)
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
                 return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)

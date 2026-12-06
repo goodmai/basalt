@@ -143,6 +143,18 @@ public struct RemoteDecisionEngine: DecisionEngine {
         var customMirror: Mirror { Mirror(self, children: []) }
     }
 
+    private final class SessionLease: Sendable {
+        let session: URLSession
+
+        init(_ session: URLSession) {
+            self.session = session
+        }
+
+        deinit {
+            session.finishTasksAndInvalidate()
+        }
+    }
+
     public static let openRouter = CloudDecisionProvider.openRouter.baseURL
 
     public let modelID: String
@@ -153,7 +165,8 @@ public struct RemoteDecisionEngine: DecisionEngine {
     public var acceptsMedia: Bool { provider == .gemini }
     let endpoint: URL
     let key: Secret
-    let session: URLSession
+    private let sessionLease: SessionLease
+    var session: URLSession { sessionLease.session }
 
     public init(
         model: String,
@@ -170,7 +183,7 @@ public struct RemoteDecisionEngine: DecisionEngine {
             model, provider, (baseURL ?? provider.baseURL).appendingPathComponent("decisions"), Secret(value: apiKey), sharesPerceived)
         let configuration = URLSessionConfiguration.ephemeral
         (configuration.timeoutIntervalForRequest, configuration.timeoutIntervalForResource) = (timeout, timeout)
-        session = URLSession(configuration: configuration)
+        sessionLease = SessionLease(URLSession(configuration: configuration))
     }
 
     public func unload() async {

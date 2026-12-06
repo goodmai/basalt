@@ -208,7 +208,10 @@ extension AdapterTrainingOptions {
             let config = try (moeOptions ?? MoELoRATrainingOptions()).buildConfig(rank: fallbackRank, scale: scale)
             method = .moeLoRA(config)
         case "vera":
-            method = .vera((veraOptions ?? SpectralVeRATrainingOptions()).resolvedVeRAConfig(fallbackRank: fallbackRank))
+            method = .vera(try (veraOptions ?? SpectralVeRATrainingOptions()).resolvedVeRAConfig(
+                fallbackRank: fallbackRank,
+                basisOptions: basisOptions
+            ))
         default:
             if let alt = try (basisOptions ?? AlternativeBasisTrainingOptions()).buildMethod(raw: raw, fallbackRank: fallbackRank) {
                 method = alt

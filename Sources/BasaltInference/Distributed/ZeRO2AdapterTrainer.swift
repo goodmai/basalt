@@ -330,6 +330,8 @@ public actor DistributedZeRO2CoordinatorActor {
     }
 
     public func rebalance(worldSize newWorldSize: Int) {
+        let stepCount = shards.first?.stepCount ?? 0
+        let hasEMA = config.emaDecay != nil && stepCount > 0
         var firstMoment: [String: [Float]] = [:]
         var secondMoment: [String: [Float]] = [:]
         var emaShadow: [String: [Float]] = [:]
@@ -337,20 +339,19 @@ public actor DistributedZeRO2CoordinatorActor {
             let count = max(1, shape.reduce(1, *))
             firstMoment[key] = [Float](repeating: 0, count: count)
             secondMoment[key] = [Float](repeating: 0, count: count)
-            if config.emaDecay != nil {
+            if hasEMA {
                 emaShadow[key] = [Float](repeating: 0, count: count)
             }
         }
         for shard in shards {
             shard.writeMoments(firstMoment: &firstMoment, secondMoment: &secondMoment, emaShadow: &emaShadow)
         }
-        let stepCount = shards.first?.stepCount ?? 0
         let rebuiltPlan = ZeRO2PartitionPlan.build(parameterShapes: paramShapes, worldSize: newWorldSize)
         let snapshot = ZeRO2ShardSnapshot(
             stepCount: stepCount,
             fullFirstMoment: firstMoment,
             fullSecondMoment: secondMoment,
-            fullEMA: config.emaDecay != nil ? emaShadow : nil
+            fullEMA: hasEMA ? emaShadow : nil
         )
         self.plan = rebuiltPlan
         self.shards = (0 ..< rebuiltPlan.worldSize).map { rank in

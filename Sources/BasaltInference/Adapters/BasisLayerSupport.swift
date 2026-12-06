@@ -127,6 +127,51 @@ enum BasisLayerSupport: Sendable {
         )
     }
 
+    static func fusedQuantizedMergedLinear(_ ql: QuantizedLinear, merged: MLXArray) -> QuantizedLinear {
+        let dtype = PEFTLoRAReader.computeType(of: ql)
+        if ql.mode == .nvfp4, ql.globalScale != nil {
+            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: dtype)
+            return QuantizedLinear(
+                weight: pack.wq,
+                bias: ql.bias,
+                scales: pack.scales,
+                biases: nil,
+                groupSize: ql.groupSize,
+                bits: ql.bits,
+                mode: ql.mode,
+                globalScale: pack.globalScale
+            )
+        }
+        return QuantizedLinear(
+            weight: merged.asType(dtype),
+            bias: ql.bias,
+            groupSize: ql.groupSize,
+            bits: ql.bits,
+            mode: ql.mode,
+            globalScale: ql.globalScale
+        )
+    }
+
+    static func fusedCustomBaseLinear(
+        linear: Linear,
+        customBase: Linear?,
+        deltaWeight: MLXArray
+    ) -> Module {
+        let base = customBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) } ?? linear.weight.asType(.float32)
+        let merged = base + deltaWeight
+        if let nf4 = customBase as? NF4Linear {
+            return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
+        }
+        if let rgs = customBase as? Raon1GlobalScaledLinear {
+            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
+        }
+        if let ql = customBase as? QuantizedLinear {
+            return fusedQuantizedMergedLinear(ql, merged: merged)
+        }
+        return Linear(weight: merged.asType(linear.weight.dtype), bias: linear.bias)
+    }
+
     static func kaimingUniformA(inDim: Int, rank: Int, seed: UInt64 = 42) -> MLXArray {
         let bound = Float(1.0) / Float(max(1, inDim)).squareRoot()
         return withRandomState(MLXRandom.RandomState(seed: seed)) {

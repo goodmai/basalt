@@ -200,29 +200,11 @@ public final class IRQLoRALinear: Linear, IRQLoRAAdapterLayer {
     }
 
     public func fused() -> Module {
-        let base = customBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) } ?? weight.asType(.float32)
-        let merged = base + materializeDeltaWeight()
-        if let nf4 = customBase as? NF4Linear {
-            return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
-        }
-        if let rgs = customBase as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
-            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
-        }
-        if let ql = customBase as? QuantizedLinear {
-            let dtype = PEFTLoRAReader.computeType(of: ql)
-            if ql.mode == .nvfp4, ql.globalScale != nil {
-                let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: dtype)
-                return QuantizedLinear(
-                    weight: pack.wq, bias: ql.bias, scales: pack.scales, biases: nil,
-                    groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode, globalScale: pack.globalScale
-                )
-            }
-            return QuantizedLinear(
-                weight: merged.asType(dtype), bias: ql.bias, groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode, globalScale: ql.globalScale
-            )
-        }
-        return Linear(weight: merged.asType(weight.dtype), bias: bias)
+        BasisLayerSupport.fusedCustomBaseLinear(
+            linear: self,
+            customBase: customBase,
+            deltaWeight: materializeDeltaWeight()
+        )
     }
 
     public func reverted() -> Module {
@@ -255,35 +237,6 @@ public final class QuantizedIRQLoRALinear: QuantizedLinear, IRQLoRAAdapterLayer 
     public var adapterScale: Float { scale }
     public var loraEnabled: Bool = true
 
-    public init(
-        linear: QuantizedLinear,
-        rank: Int,
-        scale: Float = 10.0,
-        enableIRC: Bool = true
-    ) throws(BasaltError) {
-        try AdapterMethod.lora(rank: rank, scale: scale).validate(prefix: "ir_qlora")
-        let (outDims, inDims) = linear.shape
-        let dtype = PEFTLoRAReader.computeType(of: linear)
-        let bound = Float(1.0) / Float(max(1, inDims)).squareRoot()
-        let a = MLXRandom.uniform(low: -bound, high: bound, [inDims, rank], dtype: .float32).asType(dtype)
-        let b = MLXArray.zeros([rank, outDims], dtype: dtype)
-        let gamma = MLXArray.zeros([1], dtype: dtype)
-        eval(a, b, gamma)
-        self.scale = scale
-        self.enableIRC = enableIRC
-        self.poolPlan = IRQLoRAMath.PoolPlan.build(inputDim: inDims, outputDim: outDims)
-        self._loraA.wrappedValue = a
-        self._loraB.wrappedValue = b
-        self._ircGamma.wrappedValue = gamma
-        if linear.mode == .affine {
-            super.init(weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
-        } else {
-            super.init(weight: linear.weight, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
-        }
-        train(linear.training)
-        freeze()
-    }
-
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
         let local = keys ?? filterMap(filter: Self.filterLocalParameters).flattened().map(\.0)
         let filtered = local.filter { !IRQLoRAMath.trainableKeys.contains($0) }
@@ -296,18 +249,7 @@ public final class QuantizedIRQLoRALinear: QuantizedLinear, IRQLoRAAdapterLayer 
 
     public func fused() -> Module {
         let base = SpectralLoRAMath.baseDenseWeight(of: self)
-        let merged = base + materializeDeltaWeight()
-        let dtype = PEFTLoRAReader.computeType(of: self)
-        if mode == .nvfp4, globalScale != nil {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: dtype)
-            return QuantizedLinear(
-                weight: pack.wq, bias: bias, scales: pack.scales, biases: nil,
-                groupSize: groupSize, bits: bits, mode: mode, globalScale: pack.globalScale
-            )
-        }
-        return QuantizedLinear(
-            weight: merged.asType(dtype), bias: bias, groupSize: groupSize, bits: bits, mode: mode, globalScale: globalScale
-        )
+        return BasisLayerSupport.fusedQuantizedMergedLinear(self, merged: base + materializeDeltaWeight())
     }
 
     public func reverted() -> Module {
@@ -328,5 +270,39 @@ public final class QuantizedIRQLoRALinear: QuantizedLinear, IRQLoRAAdapterLayer 
             delta = delta + ircGamma.asType(xTyped.dtype) * poolPlan.apply(xTyped)
         }
         return baseOut + delta.asType(baseOut.dtype)
+    }
+
+    public init(
+        linear: QuantizedLinear,
+        rank: Int,
+        scale: Float = 10.0,
+        enableIRC: Bool = true
+    ) throws(BasaltError) {
+        try AdapterMethod.lora(rank: rank, scale: scale).validate(prefix: "ir_qlora")
+        let (outDims, inDims) = linear.shape
+        let dtype = PEFTLoRAReader.computeType(of: linear)
+        let bound = Float(1.0) / Float(max(1, inDims)).squareRoot()
+        let a = MLXRandom.uniform(low: -bound, high: bound, [inDims, rank], dtype: .float32).asType(dtype)
+        let b = MLXArray.zeros([rank, outDims], dtype: dtype)
+        let gamma = MLXArray.zeros([1], dtype: dtype)
+        eval(a, b, gamma)
+        self.scale = scale
+        self.enableIRC = enableIRC
+        self.poolPlan = IRQLoRAMath.PoolPlan.build(inputDim: inDims, outputDim: outDims)
+        self._loraA.wrappedValue = a
+        self._loraB.wrappedValue = b
+        self._ircGamma.wrappedValue = gamma
+        super.init(
+            weight: linear.weight,
+            bias: linear.bias,
+            scales: linear.scales,
+            biases: linear.biases,
+            groupSize: linear.groupSize,
+            bits: linear.bits,
+            mode: linear.mode,
+            globalScale: linear.globalScale
+        )
+        train(linear.training)
+        freeze()
     }
 }

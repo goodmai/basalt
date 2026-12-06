@@ -15,18 +15,6 @@ package final class StaticW4A8Linear: QuantizedLinear {
         train(false)
     }
 
-    private init(
-        weight: MLXArray, scales: MLXArray, biases: MLXArray,
-        actScales: MLXArray?, groupSize: Int, bits: Int
-    ) {
-        self._actScales.wrappedValue = actScales
-        super.init(
-            weight: weight, bias: nil, scales: scales,
-            biases: biases, groupSize: groupSize, bits: bits)
-        freeze()
-        train(false)
-    }
-
     package static func placeholder(
         replacing linear: Linear,
         actScales: MLXArray?,
@@ -34,15 +22,17 @@ package final class StaticW4A8Linear: QuantizedLinear {
         bits: Int
     ) -> StaticW4A8Linear {
         let (outputs, inputs) = linear.shape
-        let layer = StaticW4A8Linear(
+        let groups = inputs / groupSize
+        let base = QuantizedLinear(
             weight: MLXArray.zeros([outputs, (inputs * bits) / 32], dtype: .uint32),
-            scales: MLXArray.zeros([outputs, inputs / groupSize], dtype: .bfloat16),
-            biases: MLXArray.zeros([outputs, inputs / groupSize], dtype: .bfloat16),
-            actScales: actScales, groupSize: groupSize, bits: bits)
-        if let bias = linear.bias {
-            layer.bias = bias
-        }
-        return layer
+            bias: linear.bias,
+            scales: MLXArray.zeros([outputs, groups], dtype: .bfloat16),
+            biases: MLXArray.zeros([outputs, groups], dtype: .bfloat16),
+            groupSize: groupSize,
+            bits: bits,
+            mode: .affine
+        )
+        return StaticW4A8Linear(replacing: base, actScales: actScales)
     }
 
     package func validateActScales() throws(BasaltError) {

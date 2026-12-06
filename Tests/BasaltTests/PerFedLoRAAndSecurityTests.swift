@@ -452,7 +452,9 @@ struct ClusterWorkerSecurityTests {
         req.httpMethod = "POST"
         req.setValue(contentType, forHTTPHeaderField: "Content-Type")
         req.httpBody = body
-        let (data, resp) = try await URLSession(configuration: .ephemeral).data(for: req)
+        let (data, resp) = try await URLSession.withIsolated { session in
+            try await session.data(for: req)
+        }
         return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
     }
 }

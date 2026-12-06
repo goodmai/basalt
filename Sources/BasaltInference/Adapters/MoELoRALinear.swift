@@ -177,6 +177,7 @@ public enum MoELoRAMath {
         let gate = MLXRandom.normal([inputDims, config.numExperts]) * Float(0.02)
         let a = MLXRandom.normal([aRows, inputDims, config.rank]) * aScale
         let b = MLXArray.zeros([config.numExperts, config.rank, outputDims], dtype: .float32)
+        eval(gate, a, b)
         return (gate, a, b)
     }
 

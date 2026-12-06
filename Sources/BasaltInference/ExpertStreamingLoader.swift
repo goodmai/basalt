@@ -181,6 +181,7 @@ public enum ExpertStreamingLoader {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
+        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         let shards = try shardURLs(in: directory).map { try SafetensorsShard(url: $0) }
         let plan = try ExpertPlan(model: model, shards: shards, quantization: base.perLayerQuantization)
         guard !plan.layouts.isEmpty else { return nil }

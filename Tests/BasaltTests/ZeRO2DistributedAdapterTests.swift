@@ -186,4 +186,26 @@ struct ZeRO2DistributedAdapterTests {
             #expect(sOut.emaWeights == mOut.emaWeights)
         }
     }
+
+    @Test("ZeRO-2 step-0 rebalance preserves lazy EMA initialization instead of decaying from zero")
+    func zero2StepZeroRebalancePreservesEMA() async {
+        let initial: [(key: String, shape: [Int], values: [Float])] = [
+            ("w", [2, 2], [2.0, -4.0, 6.0, -8.0]),
+        ]
+        let cfg = ZeRO2AdamWConfig(learningRate: 1e-3, weightDecay: 0.0, emaDecay: 0.9)
+        let rebalanced = DistributedZeRO2CoordinatorActor(initialParameters: initial, worldSize: 1, config: cfg)
+        let reference = DistributedZeRO2CoordinatorActor(initialParameters: initial, worldSize: 2, config: cfg)
+        defer {
+            await rebalanced.shutdown()
+            await reference.shutdown()
+        }
+        await rebalanced.rebalance(worldSize: 2)
+        let grad = ["w": [Float](repeating: 0.1, count: 4)]
+        for _ in 0 ..< 3 {
+            let rebOut = await rebalanced.stepHeterogeneousBatch(rankGradients: [(2, grad), (2, grad)])
+            let refOut = await reference.stepHeterogeneousBatch(rankGradients: [(2, grad), (2, grad)])
+            #expect(rebOut.weights == refOut.weights)
+            #expect(rebOut.emaWeights == refOut.emaWeights)
+        }
+    }
 }

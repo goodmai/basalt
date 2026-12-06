@@ -381,6 +381,7 @@ package enum MACaQNativeLoader {
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 let view = try pleOnDisk ? base.flatMap { try DiskEmbeddingLoader.prepare(for: model, in: directory, base: $0) } : nil
                 defer { if let view { try? FileManager.default.removeItem(at: view) } }
                 try install(manifest.modules, in: model)
@@ -438,8 +439,13 @@ package enum MACaQNativeLoader {
             guard let quantizable = leaf as? Quantizable else { continue }
             let stripped = path.hasPrefix("language_model.")
                 ? String(path.dropFirst("language_model.".count)) : path
-            guard scaleKeys.contains("\(path).scales") || scaleKeys.contains("\(stripped).scales"),
-                  let q = perLayer.quantization(layer: path) ?? perLayer.quantization(layer: stripped)
+            let prefixed = "language_model.\(path)"
+            guard scaleKeys.contains("\(path).scales")
+                    || scaleKeys.contains("\(stripped).scales")
+                    || scaleKeys.contains("\(prefixed).scales"),
+                  let q = perLayer.quantization(layer: path)
+                    ?? perLayer.quantization(layer: stripped)
+                    ?? perLayer.quantization(layer: prefixed)
             else { continue }
             let replacement = quantizable.toQuantized(groupSize: q.groupSize, bits: q.bits, mode: q.mode)
             try swapChild(path: path, replacement: replacement, named: named, root: model)

@@ -77,7 +77,9 @@ struct BenchMetricsDefectRegressionTests {
         }
         try await Application(router: router, server: BasaltHTTPServer.http1()).test(.live) { client in
             let port = try #require(client.port)
-            let live = BenchmarkEndpoint.live(baseURL: try #require(URL(string: "http://localhost:\(port)")))
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let live = BenchmarkEndpoint.live(baseURL: try #require(URL(string: "http://localhost:\(port)")), session: session)
             let (json, reply) = try await live.postJSON("/v1/chat/completions", payload: ["model": "m", "stream": true])
             #expect(reply.ttftMs != nil && (reply.ttftMs ?? 0) > 0)
             #expect(BenchmarkStats.extractChatContent(json) == "hello world")

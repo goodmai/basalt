@@ -226,4 +226,55 @@ extension AdapterWeightMergerTests {
         eval(liveLogits, mergedLogits)
         #expect(abs(liveLogits - mergedLogits).max().item(Float.self) < 1e-4)
     }
+
+    @Test("DiffPruning with non-unit scale avoids double-scaling across sparse reload, fuse, and WeightConverter")
+    func diffPruningNonUnitScaleNoDoubleScaling() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: "diffprune-scale-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let srcDir = root.appending(component: "src")
+        let adapterDir = root.appending(component: "adapter")
+        let mergedDir = root.appending(component: "merged")
+
+        let model = try TinyModel.make(.qwen3Small)
+        try AdapterMergerFixture.writeModel(model, configJSON: TinyModel.Family.qwen3Small.config, to: srcDir)
+
+        let tuning = SparseTuning(l0Weight: 0.5, allowAllLayers: true)
+        let cfg = try MLXInferenceEngine.attachConfiguredAdapter(
+            to: model,
+            layers: [0],
+            method: .sparse(SparseWeightConfig(kind: .diffPruning, scale: 2.5, tuning: tuning))
+        )
+        AdapterMergerFixture.trainSteps(model, steps: 2, lr: 5e-2)
+        try MLXInferenceEngine.saveConfiguredAdapter(cfg, model: model, to: adapterDir)
+        let saved = try MLX.loadArrays(url: adapterDir.appending(component: "adapters.safetensors"))
+        let hasValues = saved.contains { $0.key.hasSuffix(".sparse_values") && $0.value.size > 0 }
+        #expect(hasValues)
+
+        model.train(false)
+        let liveLogits = model(AdapterMergerFixture.prompt, cache: nil).asType(.float32)
+
+        let container = try GenericBasisAdapterContainer.from(directory: adapterDir)
+        let srcWeights = try MLX.loadArrays(url: srcDir.appending(component: "model.safetensors"))
+        let reloaded = try TinyModel.make(.qwen3Small)
+        try reloaded.update(parameters: ModuleParameters.unflattened(srcWeights), verify: [.all])
+        try reloaded.load(adapter: container)
+        reloaded.train(false)
+        let reloadedLogits = reloaded(AdapterMergerFixture.prompt, cache: nil).asType(.float32)
+
+        let fused = try TinyModel.make(.qwen3Small)
+        try fused.update(parameters: ModuleParameters.unflattened(srcWeights), verify: [.all])
+        try container.fuse(with: fused)
+        fused.train(false)
+        let fusedLogits = fused(AdapterMergerFixture.prompt, cache: nil).asType(.float32)
+
+        _ = try WeightConverter(precision: .source, adapter: adapterDir).run(source: srcDir, output: mergedDir)
+        let merged = try AdapterMergerFixture.loadMergedModel(.qwen3Small, from: mergedDir)
+        merged.train(false)
+        let mergedLogits = merged(AdapterMergerFixture.prompt, cache: nil).asType(.float32)
+
+        eval(liveLogits, reloadedLogits, fusedLogits, mergedLogits)
+        #expect(abs(liveLogits - reloadedLogits).max().item(Float.self) < 1e-4)
+        #expect(abs(liveLogits - fusedLogits).max().item(Float.self) < 1e-4)
+        #expect(abs(liveLogits - mergedLogits).max().item(Float.self) < 1e-4)
+    }
 }

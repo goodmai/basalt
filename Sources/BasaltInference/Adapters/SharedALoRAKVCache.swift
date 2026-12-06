@@ -124,7 +124,9 @@ public struct SharedALoRATenantAdapter: Sendable {
     private func wrapWithLoRA(linear: Linear, a: MLXArray, b: MLXArray, scale: Float) -> Module? {
         let rank = a.dim(1)
         guard rank > 0, b.dim(0) == rank else { return nil }
-        let replacement = LoRALinear.from(linear: linear, rank: rank, scale: scale, dropout: 0.0)
+        let replacement = withRandomState(MLXRandom.RandomState(seed: 0)) {
+            LoRALinear.from(linear: linear, rank: rank, scale: scale, dropout: 0.0)
+        }
         replacement.update(parameters: ModuleParameters.unflattened(["lora_a": a, "lora_b": b]))
         eval(replacement)
         return replacement

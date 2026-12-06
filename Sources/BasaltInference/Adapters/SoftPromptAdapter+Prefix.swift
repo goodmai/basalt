@@ -38,6 +38,7 @@ public final class PrefixLayerModule: Module {
         super.init()
         if config.reparamHiddenDim != nil {
             freeze(recursive: false, keys: ["prefix_k", "prefix_v"])
+            eval(self)
         }
     }
 

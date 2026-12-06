@@ -58,6 +58,7 @@ public final class SoftPromptModule: Module {
             self._reparamFc2.wrappedValue = Linear(reparamDim, hiddenDim)
         }
         super.init()
+        eval(self)
     }
 
     public func materializedPrompt() -> MLXArray {

@@ -46,6 +46,7 @@ public actor HFContainerRegistryClient {
     let registryBaseURLOverride: URL?
     let auth: HFContainerAuth
     let session: URLSession
+    private let ownsSession: Bool
 
     public init(
         token: String? = nil,
@@ -57,12 +58,20 @@ public actor HFContainerRegistryClient {
         self.registryBaseURLOverride = registryBaseURLOverride
         if let session {
             self.session = session
+            self.ownsSession = false
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
             self.session = URLSession(configuration: config, delegate: HubAuthRedirects(), delegateQueue: nil)
+            self.ownsSession = true
         }
         self.auth = HFContainerAuth(explicitToken: token, session: self.session)
+    }
+
+    deinit {
+        if ownsSession {
+            session.finishTasksAndInvalidate()
+        }
     }
 
     public func currentToken() async -> String? {
