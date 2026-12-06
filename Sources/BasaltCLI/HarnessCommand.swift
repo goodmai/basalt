@@ -64,7 +64,9 @@ struct HarnessOptimizeCommand: AsyncParsableCommand {
     var model: String
 
     @Option(help: "The task the harness should get better at")
-    var task: String
+    var task: String?
+
+    @OptionGroup var gepaOptions: HarnessGEPAOptions
 
     @Option(help: "Task id for the library entry and the prompt-cache namespace (default: derived from --task)")
     var slug: String?
@@ -102,24 +104,25 @@ struct HarnessOptimizeCommand: AsyncParsableCommand {
             let allowed = HarnessSelectorMode.allCases.map(\.rawValue).joined(separator: ", ")
             throw ValidationError("--selector must be one of: \(allowed)")
         }
+        try gepaOptions.validate(task: task)
     }
 
     func run() async throws {
         let spec = try surface.spec()
         let root = URL(fileURLWithPath: directory, isDirectory: true)
         let loaded = try HarnessLoader.load(root: root, spec: spec, allowedRoots: [root])
-        let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path
-        guard let modelPath else {
-            throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
-        }
-        let orchestrator = ModelOrchestratorActor(engine: MLXInferenceEngine())
-        try await orchestrator.loadModel(path: modelPath)
         let libraryStore = noLibrary ? nil : HarnessExperienceLibrary(
             rootDirectory: library.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? HarnessExperienceLibrary.defaultRoot
         )
+        if gepaOptions.mode == .gepa {
+            try await runGEPA(spec: spec, loaded: loaded, libraryStore: libraryStore)
+            return
+        }
+        let singleTask = task ?? ""
+        let orchestrator = try await loadGEPAOrchestrator()
         let harnessTask = HarnessTask(
-            slug: HarnessExperienceLibrary.slugify(slug ?? String(task.prefix(48))),
-            prompt: task, domain: domain, requiredTerms: requiredTerms, expectsJSON: expectsJSON
+            slug: HarnessExperienceLibrary.slugify(slug ?? String(singleTask.prefix(48))),
+            prompt: singleTask, domain: domain, requiredTerms: requiredTerms, expectsJSON: expectsJSON
         )
         var tokens = HarnessOptimizer.TokenBudgets()
         tokens.proposer = proposerMaxTokens

@@ -53,6 +53,13 @@ public struct PreferenceRolloutPair: Sendable, Codable, Equatable {
     public let normalizedAdvantages: [Float]
 }
 
+package struct ZeRO2ShardSnapshot: Sendable {
+    package let stepCount: Int
+    package let fullFirstMoment: [String: [Float]]
+    package let fullSecondMoment: [String: [Float]]
+    package let fullEMA: [String: [Float]]?
+}
+
 public struct ZeRO2RankOptimizerShard: Sendable {
     public let rank: Int
     public let ownedSlices: [ZeRO2ParameterSlice]
@@ -68,6 +75,56 @@ public struct ZeRO2RankOptimizerShard: Sendable {
         self.firstMoment = owned.map { [Float](repeating: 0, count: $0.elementCount) }
         self.secondMoment = owned.map { [Float](repeating: 0, count: $0.elementCount) }
         self.emaShadow = enableEMA ? [] : nil
+    }
+
+    package mutating func restore(from snapshot: ZeRO2ShardSnapshot, enableEMA: Bool) {
+        self.stepCount = snapshot.stepCount
+        self.firstMoment = Self.sliceBuffers(owned: ownedSlices, source: snapshot.fullFirstMoment)
+        self.secondMoment = Self.sliceBuffers(owned: ownedSlices, source: snapshot.fullSecondMoment)
+        if enableEMA {
+            if let fullEMA = snapshot.fullEMA, !fullEMA.isEmpty {
+                self.emaShadow = Self.sliceBuffers(owned: ownedSlices, source: fullEMA)
+            } else {
+                self.emaShadow = []
+            }
+        } else {
+            self.emaShadow = nil
+        }
+    }
+
+    private static func sliceBuffers(owned: [ZeRO2ParameterSlice], source: [String: [Float]]) -> [[Float]] {
+        var result: [[Float]] = []
+        result.reserveCapacity(owned.count)
+        for slice in owned {
+            if let full = source[slice.paramKey], full.count >= slice.elementStart + slice.elementCount {
+                result.append(Array(full[slice.elementStart ..< (slice.elementStart + slice.elementCount)]))
+            } else {
+                result.append([Float](repeating: 0, count: slice.elementCount))
+            }
+        }
+        return result
+    }
+
+    package func writeMoments(
+        firstMoment dstFirst: inout [String: [Float]],
+        secondMoment dstSecond: inout [String: [Float]],
+        emaShadow dstEMA: inout [String: [Float]]
+    ) {
+        for (idx, slice) in ownedSlices.enumerated() {
+            let end = slice.elementStart + slice.elementCount
+            if idx < firstMoment.count, var buf = dstFirst[slice.paramKey], buf.count >= end {
+                buf.replaceSubrange(slice.elementStart ..< end, with: firstMoment[idx])
+                dstFirst[slice.paramKey] = buf
+            }
+            if idx < secondMoment.count, var buf = dstSecond[slice.paramKey], buf.count >= end {
+                buf.replaceSubrange(slice.elementStart ..< end, with: secondMoment[idx])
+                dstSecond[slice.paramKey] = buf
+            }
+            if let emaShadow, idx < emaShadow.count, var buf = dstEMA[slice.paramKey], buf.count >= end {
+                buf.replaceSubrange(slice.elementStart ..< end, with: emaShadow[idx])
+                dstEMA[slice.paramKey] = buf
+            }
+        }
     }
 
     public var momentElementCount: Int {
@@ -205,7 +262,7 @@ public enum ZeRO2CollectiveCore {
 }
 
 public actor DistributedZeRO2CoordinatorActor {
-    public let plan: ZeRO2PartitionPlan
+    public private(set) var plan: ZeRO2PartitionPlan
     public let config: ZeRO2AdamWConfig
     private var shards: [ZeRO2RankOptimizerShard]
     private var currentParams: [String: [Float]]
@@ -256,6 +313,38 @@ public actor DistributedZeRO2CoordinatorActor {
         currentParams = gathered.weights
         epochToken &+= 1
         return gathered
+    }
+
+    public func rebalance(worldSize newWorldSize: Int) {
+        var firstMoment: [String: [Float]] = [:]
+        var secondMoment: [String: [Float]] = [:]
+        var emaShadow: [String: [Float]] = [:]
+        for (key, shape) in paramShapes {
+            let count = max(1, shape.reduce(1, *))
+            firstMoment[key] = [Float](repeating: 0, count: count)
+            secondMoment[key] = [Float](repeating: 0, count: count)
+            if config.emaDecay != nil {
+                emaShadow[key] = [Float](repeating: 0, count: count)
+            }
+        }
+        for shard in shards {
+            shard.writeMoments(firstMoment: &firstMoment, secondMoment: &secondMoment, emaShadow: &emaShadow)
+        }
+        let stepCount = shards.first?.stepCount ?? 0
+        let rebuiltPlan = ZeRO2PartitionPlan.build(parameterShapes: paramShapes, worldSize: newWorldSize)
+        let snapshot = ZeRO2ShardSnapshot(
+            stepCount: stepCount,
+            fullFirstMoment: firstMoment,
+            fullSecondMoment: secondMoment,
+            fullEMA: config.emaDecay != nil ? emaShadow : nil
+        )
+        self.plan = rebuiltPlan
+        self.shards = (0 ..< rebuiltPlan.worldSize).map { rank in
+            var shard = ZeRO2RankOptimizerShard(rank: rank, plan: rebuiltPlan, enableEMA: config.emaDecay != nil)
+            shard.restore(from: snapshot, enableEMA: config.emaDecay != nil)
+            return shard
+        }
+        epochToken &+= 1
     }
 
     public func shutdown() {

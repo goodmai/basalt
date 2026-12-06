@@ -59,6 +59,7 @@ extension ComposeFile.Walk {
             field, method: method, iterations: out.iterations, path: path, walk: &self
         )
         ComposeAdapterFieldHelper.parseSpectralFields(field, path: path, walk: &self, into: &out)
+        out.ulmfit = ComposeClassicPEFTHelper.parseULMFiT(field: field, path: path, node: node, walk: &self)
         return out
     }
 
@@ -122,7 +123,18 @@ extension ComposeFile.Walk {
                 loadBalanceWeight: lbWeight
             ))
         default:
-            issue("\(path).method", field["method"] ?? node, "must be lora, dora, adalora, phm, oft or moe_lora")
+            if let alt = parseAlternativeMethod(methodName, field: field, rank: rank, explicitScale: explicitScale, path: path) {
+                return alt
+            }
+            if ComposeClassicPEFTHelper.isClassicMethod(methodName) {
+                let scale = methodName == "unipelt"
+                    ? resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node)
+                    : explicitScale
+                return ComposeClassicPEFTHelper.parseMethod(
+                    methodName, field: field, path: path, node: node, rank: rank, scale: scale, walk: &self
+                )
+            }
+            issue("\(path).method", field["method"] ?? node, "unsupported adapter method '\(methodName)'")
             return nil
         }
     }
@@ -285,5 +297,74 @@ private enum ComposeAdapterFieldHelper {
             }
             spec.spectralOptions = opts
         }
+    }
+}
+
+private extension ComposeFile.Walk {
+    mutating func parseAlternativeMethod(
+        _ methodName: String,
+        field: [String: Node],
+        rank: Int,
+        explicitScale: Float?,
+        path: String
+    ) -> AdapterMethod? {
+        let seed = UInt64(max(0, integer(field["basis_seed"], "\(path).basis_seed") ?? 42))
+        switch methodName {
+        case "vera":
+            let r = integer(field["vera_rank"], "\(path).vera_rank") ?? rank
+            let d0 = number(field["vera_d_initial"], "\(path).vera_d_initial").map(Float.init) ?? 0.1
+            let vSeed = UInt64(max(0, integer(field["vera_seed"], "\(path).vera_seed") ?? 42))
+            return .vera(VeRAConfig(rank: r, dInitial: d0, scale: explicitScale ?? 1.0, seed: vSeed))
+        case "fourierft":
+            let n = integer(field["fourierft_n"], "\(path).fourierft_n") ?? 1000
+            return .fourierFT(FourierFTConfig(n: n, scale: explicitScale ?? 20.0, seed: seed))
+        case "hira":
+            let allowAll = flag(field["hira_allow_all_layers"], "\(path).hira_allow_all_layers") ?? false
+            return .hira(HiRAConfig(rank: rank, scale: explicitScale ?? 20.0, allowAllLayers: allowAll))
+        case "rora":
+            let power = number(field["rora_rank_power"], "\(path).rora_rank_power").map(Float.init) ?? 0.5
+            let gamma = flag(field["rora_gamma"], "\(path).rora_gamma") ?? true
+            return .rora(RoRAConfig(rank: rank, scale: explicitScale ?? 20.0, rankScalePower: power, learnableResidualScale: gamma))
+        case "lrlora":
+            let knots = integer(field["lrlora_knots"], "\(path).lrlora_knots") ?? 4
+            return .lrLoRA(LRLoRAConfig(rank: rank, scale: explicitScale ?? 20.0, numKnots: knots))
+        case "red":
+            return .red(REDConfig(scale: explicitScale ?? 1.0))
+        case "bitfit":
+            let rawMode = text(field["bitfit_mode"], "\(path).bitfit_mode") ?? BitFitMode.injectMissing.rawValue
+            let mode = BitFitMode(rawValue: rawMode) ?? .injectMissing
+            return .bitFit(BitFitConfig(mode: mode))
+        case "shira", "waveft", "fishmask", "diff_pruning":
+            return parseComposeSparseMethod(methodName, field: field, explicitScale: explicitScale, seed: seed, path: path)
+        default:
+            return nil
+        }
+    }
+
+    mutating func parseComposeSparseMethod(
+        _ methodName: String,
+        field: [String: Node],
+        explicitScale: Float?,
+        seed: UInt64,
+        path: String
+    ) -> AdapterMethod? {
+        guard let kind = SparseBasisKind(rawValue: methodName) else { return nil }
+        let maskRaw = text(field["shira_mask"], "\(path).shira_mask") ?? SHiRAMaskStrategy.random.rawValue
+        let waveletRaw = text(field["waveft_wavelet"], "\(path).waveft_wavelet") ?? WaveletFamily.haar.rawValue
+        let tuning = SparseTuning(
+            maskStrategy: SHiRAMaskStrategy(rawValue: maskRaw) ?? .random,
+            wavelet: WaveletFamily(rawValue: waveletRaw) ?? .haar,
+            calibrationSamples: integer(field["fishmask_samples"], "\(path).fishmask_samples") ?? 8,
+            l0Weight: number(field["l0_weight"], "\(path).l0_weight").map(Float.init) ?? 1e-3,
+            allowAllLayers: flag(field["diff_pruning_allow_all_layers"], "\(path).diff_pruning_allow_all_layers") ?? false
+        )
+        return .sparse(SparseWeightConfig(
+            kind: kind,
+            sparsityCount: integer(field["sparse_count"], "\(path).sparse_count"),
+            sparsityRatio: number(field["sparse_ratio"], "\(path).sparse_ratio"),
+            scale: explicitScale ?? 1.0,
+            seed: seed,
+            tuning: tuning
+        ))
     }
 }

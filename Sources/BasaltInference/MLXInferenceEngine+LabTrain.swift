@@ -24,9 +24,10 @@ extension MLXInferenceEngine {
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await Self.labRun(container, "train") { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
-        if request.veraConfig != nil || (request.adapterInit ?? .standard) != .standard {
+        if (request.adapterInit ?? .standard) != .standard {
             return try await trainSpectralOrVeRA(request, container: container)
         }
+        let resolvedRequest = resolvedVeRAMethodRequest(request)
         if let adpo = request.adpo { return try await trainADPO(request, adpo: adpo, container: container) }
         let tasks = try TrainingTask.load(request.tasks)
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
@@ -54,9 +55,9 @@ extension MLXInferenceEngine {
             modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
             assumeResidualBase: request.assumeResidualBase ?? false
         )
-        let run = try await Self.labRun(container) { [pairs] context in
+        let run = try await Self.labRun(container) { [pairs, resolvedRequest] context in
             try Self.trainAdapter(
-                pairs, heldOut: heldOut, request: request, directory: directory, context: context, baseContext: baseContext
+                pairs, heldOut: heldOut, request: resolvedRequest, directory: directory, context: context, baseContext: baseContext
             )
         }
         guard self.container === container else { throw .inferenceError("the model changed during training; the adapter in \(directory.path) was not applied") }
@@ -70,6 +71,13 @@ extension MLXInferenceEngine {
             throw .inferenceError("the adapter was trained and saved in \(directory.path) but not applied: \(Self.briefly(error))")
         }
         return report
+    }
+
+    private func resolvedVeRAMethodRequest(_ request: TrainRequest) -> TrainRequest {
+        guard request.method == nil, let vera = request.veraConfig else { return request }
+        var next = request
+        next.method = .vera(vera)
+        return next
     }
 
     static func validate(_ request: TrainRequest) throws(BasaltError) {
@@ -92,6 +100,7 @@ extension MLXInferenceEngine {
         if request.spectralOptions?.exportMode == .residualBase {
             throw refused("spectralExport residual-base cannot apply as an overlay onto the unmodified live model")
         }
+        try request.ulmfit?.validate(prefix: "train.ulmfit")
     }
 
     func adapterDirectory(_ output: String?) throws(BasaltError) -> URL {
@@ -179,31 +188,25 @@ extension MLXInferenceEngine {
         let texts = try pairs.map { try trainingText($0, context) }
         let parameters = LoRATrain.Parameters(
             batchSize: min(4, texts.count), iterations: request.iterations, stepsPerReport: 1, stepsPerEval: Int.max, validationBatches: 1)
-        let optimizer = TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate)
-        let (losses, nonFiniteStep, ema) = if case .adalora = method {
-            try AdaLoRALoopSupport.runAdaLoRASFTLoop(
-                texts: texts,
-                config: AdaLoRALoopSupport.makeSFTConfig(method: method, request: request, batchSize: parameters.batchSize),
-                optimizer: optimizer,
-                context: context
-            )
-        } else {
-            try runLoRALoop(
-                texts: texts, parameters: parameters, optimizer: optimizer, emaDecay: request.emaDecay, context: context
-            )
-        }
-        try Task.checkCancellation()
-        if let step = nonFiniteStep {
-            throw BasaltError.modelInferenceError(details: "adapter training diverged with non-finite loss at step \(step)")
-        }
-        var emaApplied: Bool?
-        if let ema, ema.updates > 0 {
-            ema.apply(to: context.model)
-            emaApplied = true
-        }
+        let layerCount = loraBlocks(of: context.model).count
+        let (_, optimizer) = ULMFiTController.makeSession(
+            config: request.ulmfit,
+            layerCount: layerCount,
+            totalSteps: request.iterations,
+            learningRate: request.learningRate,
+            options: request.effectiveOptimizerOptions
+        )
+        let body = try runLabTrainingBody(
+            method: method,
+            texts: texts,
+            parameters: parameters,
+            optimizer: optimizer,
+            request: request,
+            context: context
+        )
         try saveConfiguredAdapter(configuration, model: context.model, to: directory)
         let after = accuracy(heldOut, try heldOut.map { try labAnswer($0.prompt, context) })
-        return TrainingRun(losses: reported(losses), accuracyAfter: after, emaApplied: emaApplied)
+        return TrainingRun(losses: reported(body.losses), accuracyAfter: after, emaApplied: body.emaApplied)
     }
 
     private static func attachInitialOrConfiguredAdapter(

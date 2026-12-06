@@ -122,6 +122,7 @@ struct LaunchOptions {
     var ringShards: Int?
     var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
     var coDesignHints: CoDesignModelHints? = nil
+    var servedAdapterWeights: (any ModelAdapter)? = nil
     var promptTokens: [Int] = []
     var reasoningPolicy: ReasoningPolicy? = nil
     var defaultReasoningEffort: String? = nil
@@ -177,18 +178,8 @@ struct GenerationLauncher {
     var effortSteering: ReasoningPolicy? = nil
     var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
     var coDesignHints: CoDesignModelHints? = nil
+    var servedAdapterWeights: (any ModelAdapter)? = nil
     var promptTokens: [Int] = []
-
-    func handing(_ iterator: some TokenIteratorProtocol, promptTokens: Int) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
-        MLXInferenceEngine.handOffWithOnyx(
-            promptTokenCount: promptTokens, context: context, iterator: iterator, tools: tools, toolCallPolicy: params.toolCallPolicy, since: started)
-    }
-
-    func uncached(_ iterator: some TokenIteratorProtocol, layers: [any KVCache]? = nil) -> MLXInferenceEngine.GenerationLaunch {
-        let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1))
-        return MLXInferenceEngine.GenerationLaunch(
-            stream: stream, task: task, cache: nil, reusedTokens: 0, prefillSeconds: prefill, onyxReasoning: onyx, stateLayers: layers)
-    }
 
     func fresh(_ plan: FreshCache, batch: BatchedDecoder?, lookup: LookupOptions) throws -> MLXInferenceEngine.GenerationLaunch {
         let model = context.model
@@ -217,12 +208,23 @@ struct GenerationLauncher {
     func stock(batch: BatchedDecoder?, lookup: LookupOptions) throws -> MLXInferenceEngine.GenerationLaunch {
         let model = context.model
         let fresh = try model.newCache(parameters: params)
+        let classicRuntime = try servedAdapterWeights.flatMap {
+            try ClassicPEFTServingRuntime.build(from: $0, model: model, hints: coDesignHints)
+        }
+        if let classicRuntime {
+            if classicRuntime.prefixKVPairs != nil, params.kvBits != nil || params.kvScheme != nil {
+                throw BasaltError.invalidRequestStructure(
+                    details: "prefix_tuning: compressed or quantized KV caches (--kv-bits) cannot combine with initial KV prefix prefill"
+                )
+            }
+            try classicRuntime.injectPrefixCachesIfNeeded(into: fresh)
+        }
         applyEffortSteering(to: fresh)
         let plan = prefillKVPlan(layers: fresh)
         plan.apply(to: fresh)
         defer { plan.restore(fresh) }
         let launchParams = parameters(for: plan)
-        if patchResiduals.isEmpty, let batch, let layers = BatchedTokenIterator.batchableLayers(fresh),
+        if patchResiduals.isEmpty, classicRuntime == nil, let batch, let layers = BatchedTokenIterator.batchableLayers(fresh),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
@@ -233,9 +235,12 @@ struct GenerationLauncher {
                     forwardProbe: context.probe),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
-        guard patchResiduals.isEmpty, lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
+        guard patchResiduals.isEmpty, classicRuntime == nil, lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
               PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
-            return try probed(input, cache: fresh, parameters: launchParams.lastRowPrefill, layers: fresh)
+            let forwardRuntime = (classicRuntime?.requiresCoDesignForward == true) ? classicRuntime : nil
+            return try probed(
+                input, cache: fresh, parameters: launchParams.lastRowPrefill,
+                layers: fresh, classicPEFT: forwardRuntime)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
@@ -371,6 +376,17 @@ struct GenerationLauncher {
 }
 
 extension GenerationLauncher {
+    func handing(_ iterator: some TokenIteratorProtocol, promptTokens: Int) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
+        MLXInferenceEngine.handOffWithOnyx(
+            promptTokenCount: promptTokens, context: context, iterator: iterator, tools: tools, toolCallPolicy: params.toolCallPolicy, since: started)
+    }
+
+    func uncached(_ iterator: some TokenIteratorProtocol, layers: [any KVCache]? = nil) -> MLXInferenceEngine.GenerationLaunch {
+        let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1))
+        return MLXInferenceEngine.GenerationLaunch(
+            stream: stream, task: task, cache: nil, reusedTokens: 0, prefillSeconds: prefill, onyxReasoning: onyx, stateLayers: layers)
+    }
+
     private static func captureSharedPayload(
         _ cap: SharedAPrefillCapture, tokens: [Int], model: any LanguageModel
     ) throws -> SharedAPrefillPayload? {
@@ -386,7 +402,8 @@ extension GenerationLauncher {
         _ input: LMInput,
         cache: [any KVCache]?,
         parameters: GenerateParameters,
-        layers: [any KVCache]? = nil
+        layers: [any KVCache]? = nil,
+        classicPEFT: ClassicPEFTServingRuntime? = nil
     ) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: parameters)
         let resolvedCache = try cache ?? context.model.newCache(parameters: parameters)
@@ -399,7 +416,7 @@ extension GenerationLauncher {
         }
         return uncached(
             try ProbedTokenIterator(
-                input: input, model: context.model, cache: resolvedCache, state: nil, decoding: decoding),
+                input: input, model: context.model, cache: resolvedCache, state: nil, decoding: decoding, classicPEFT: classicPEFT),
             layers: layers)
     }
 }
@@ -412,6 +429,14 @@ extension GenerationLauncher {
     }
 
     func launchFresh(_ cache: [any KVCache], parameters: GenerateParameters) throws -> MLXInferenceEngine.GenerationLaunch {
+        let classicRuntime = try servedAdapterWeights.flatMap {
+            try ClassicPEFTServingRuntime.build(from: $0, model: context.model, hints: coDesignHints)
+        }
+        if let classicRuntime, classicRuntime.prefixKVPairs != nil || classicRuntime.requiresCoDesignForward {
+            throw BasaltError.invalidRequestStructure(
+                details: "adapter: co-design soft-prompt/prefix/bottleneck adapters require stock KVCacheSimple without custom cache layout"
+            )
+        }
         applyEffortSteering(to: cache)
         return try probed(input, cache: cache, parameters: parameters.lastRowPrefill)
     }

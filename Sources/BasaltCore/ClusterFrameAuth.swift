@@ -440,3 +440,19 @@ extension ClusterFrameAuth {
         return derived.withUnsafeBytes { Data($0) }
     }
 }
+
+public struct ClusterWorkerOperations: Sendable {
+    public var handshake: @Sendable (ClusterFrameAuth.HandshakeChallenge) async throws(ClusterError) -> ClusterFrameAuth.HandshakeAccept
+    public var handleFrame: @Sendable (Data) async throws(ClusterError) -> Data
+    public var disconnect: @Sendable (String) async throws(ClusterError) -> Void
+
+    public init(
+        handshake: @escaping @Sendable (ClusterFrameAuth.HandshakeChallenge) async throws(ClusterError) -> ClusterFrameAuth.HandshakeAccept,
+        handleFrame: @escaping @Sendable (Data) async throws(ClusterError) -> Data,
+        disconnect: @escaping @Sendable (String) async throws(ClusterError) -> Void
+    ) {
+        self.handshake = handshake
+        self.handleFrame = handleFrame
+        self.disconnect = disconnect
+    }
+}

@@ -71,8 +71,16 @@ struct DistillSubcommand: AsyncParsableCommand {
     var adaLoRAOptions: AdaLoRATrainingOptions
 
     @OptionGroup
+    var basisOptions: AlternativeBasisTrainingOptions
+
+    @OptionGroup
     var spectral: SpectralVeRATrainingOptions
 
+    @Option(name: .long, help: "Optional comma-separated layer indices to adapt (default: all layers)")
+    var layers: String?
+
+    @OptionGroup
+    var classicOptions: ClassicPEFTTrainingOptions
     @Option(name: .long, help: "Adapter directory, new unless --resume (default ~/.basalt/adapters/<model fingerprint>/<timestamp>); with --resume, the directory of the interrupted run")
     var output: String?
 
@@ -88,6 +96,7 @@ struct DistillSubcommand: AsyncParsableCommand {
     func validate() throws {
         try optimizerOptions.validate()
         try adapter.validate()
+        try classicOptions.validate(adapterMethod: adapter.adapterMethod)
         try moeOptions.validate(adapterMethod: adapter.adapterMethod)
         if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
             throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
@@ -102,6 +111,7 @@ struct DistillSubcommand: AsyncParsableCommand {
         } else if adaLoRAOptions.hasScheduleOverrides {
             throw ValidationError("--adalora-* schedule flags require --adapter-method adalora")
         }
+        _ = try XrayFormatter.parseLayers(layers)
         do {
             _ = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         } catch {
@@ -123,7 +133,16 @@ struct DistillSubcommand: AsyncParsableCommand {
         (request.filter, request.budgetUSD, request.iterations, request.rank, request.output, request.includeReasoning) = (filter, budgetUsd, iterations, rank, output, includeReasoning)
         request.learningRate = effectiveLR
         request.quantizedBaseBits = quantizedBaseBits
-        request.method = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRAOptions.adaLoRATargetRank, moeOptions: moeOptions)
+        request.layers = try XrayFormatter.parseLayers(layers)
+        request.method = try adapter.resolveMethod(
+            fallbackRank: rank,
+            adaLoRATargetRank: adaLoRAOptions.adaLoRATargetRank,
+            moeOptions: moeOptions,
+            basisOptions: basisOptions,
+            veraOptions: spectral,
+            classicOptions: classicOptions
+        )
+        request.ulmfit = try classicOptions.buildULMFiTConfig()
         request.adaLoRASchedule = try adaLoRAOptions.resolveSchedule(method: request.method, fallbackRank: rank, totalSteps: iterations)
         if spectral.adapterInit != .standard {
             request.adapterInit = spectral.adapterInit

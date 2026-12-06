@@ -4,7 +4,7 @@ import BasaltCore
 extension TrainingOptimizerKind: ExpressibleByArgument {}
 
 struct AdapterTrainingOptions: ParsableArguments {
-    @Option(name: [.long, .customLong("adapter-type")], help: "Adapter method: lora, dora, qalora, adalora, phm, oft or moe-lora")
+    @Option(name: [.long, .customLong("adapter-type")], help: "Adapter method: lora, dora, qalora, adalora, phm, oft, moe-lora, vera, fourierft, hira, rora, lrlora, red, bitfit, diff-pruning, fishmask, shira, waveft, ia3, adapter-h, adapter-p, prefix-tuning, prompt-tuning, p-tuning, mam or unipelt")
     var adapterMethod: String?
 
     @Option(name: .customLong("qalora-group-size"), help: "QA-LoRA column grouping size L: 32, 64 (default), or 128")
@@ -55,8 +55,8 @@ struct AdapterTrainingOptions: ParsableArguments {
                 throw ValidationError(error.localizedDescription)
             }
         }
-        if hasImpliedLoRA, let adapterMethod, ["phm", "oft"].contains(adapterMethod) {
-            throw ValidationError("--lora-alpha and --rslora apply to lora, dora, adalora or moe-lora only")
+        if hasImpliedLoRA, let adapterMethod, ["phm", "oft", "ia3", "adapter-h", "adapter-p", "adapter_h", "adapter_p", "prefix-tuning", "prefix_tuning", "prompt-tuning", "prompt_tuning", "p-tuning", "p_tuning", "mam"].contains(adapterMethod) {
+            throw ValidationError("--lora-alpha and --rslora apply to lora, dora, adalora, moe-lora or unipelt only")
         }
         if hasImpliedLoRA, adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
             throw ValidationError("--lora-alpha and --rslora cannot be combined with PHM or OFT options")
@@ -76,40 +76,100 @@ struct AdapterTrainingOptions: ParsableArguments {
         }
     }
 
+    private func inferredMethod(impliedMoE: Bool, veraOptions: SpectralVeRATrainingOptions?) -> String? {
+        if impliedMoE { return "moe-lora" }
+        if veraOptions?.isVeRAMethod(self) == true { return "vera" }
+        if hasImpliedOFT { return "oft" }
+        if hasImpliedPHM { return "phm" }
+        if hasImpliedQALoRA { return "qalora" }
+        return hasImpliedLoRA ? "lora" : nil
+    }
+
     func resolveMethod(
         fallbackRank: Int,
         adaLoRATargetRank: Int? = nil,
-        moeOptions: MoELoRATrainingOptions? = nil
+        moeOptions: MoELoRATrainingOptions? = nil,
+        basisOptions: AlternativeBasisTrainingOptions? = nil,
+        veraOptions: SpectralVeRATrainingOptions? = nil,
+        classicOptions: ClassicPEFTTrainingOptions? = nil
     ) throws -> AdapterMethod? {
+        try validateAll(
+            adapterMethod: adapterMethod,
+            moeOptions: moeOptions,
+            veraOptions: veraOptions,
+            classicOptions: classicOptions
+        )
+        let impliedMoE = moeOptions?.hasImpliedMoE == true
+        if let adaLoRATargetRank {
+            return try resolveAdaLoRAMethod(
+                fallbackRank: fallbackRank,
+                targetRank: adaLoRATargetRank,
+                impliedMoE: impliedMoE,
+                veraOptions: veraOptions
+            )
+        }
+        guard let raw = resolvedRawMethod(impliedMoE: impliedMoE, veraOptions: veraOptions) else { return nil }
+        if let classic = try (classicOptions ?? ClassicPEFTTrainingOptions()).resolveClassicMethod(
+            rawMethod: raw,
+            fallbackRank: fallbackRank,
+            loraScale: (loraAlpha != nil || rslora) ? try resolvedLoRAScale(rank: fallbackRank) : nil
+        ) {
+            return classic
+        }
+        return try buildMethod(
+            raw: raw,
+            fallbackRank: fallbackRank,
+            moeOptions: moeOptions,
+            basisOptions: basisOptions,
+            veraOptions: veraOptions
+        )
+    }
+
+    private func validateAll(
+        adapterMethod: String?,
+        moeOptions: MoELoRATrainingOptions?,
+        veraOptions: SpectralVeRATrainingOptions?,
+        classicOptions: ClassicPEFTTrainingOptions?
+    ) throws {
         try validate()
         try moeOptions?.validate(adapterMethod: adapterMethod)
+        try classicOptions?.validate(adapterMethod: adapterMethod)
         let impliedMoE = moeOptions?.hasImpliedMoE == true
-        if impliedMoE, adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
-            throw ValidationError("MoE-LoRA options cannot be combined with PHM or OFT options")
+        let impliedSpecial = hasImpliedOFT || hasImpliedPHM || hasImpliedQALoRA || veraOptions?.isVeRAMethod(self) == true
+        if impliedMoE, adapterMethod == nil, impliedSpecial {
+            throw ValidationError("MoE-LoRA options cannot be combined with QA-LoRA, PHM, OFT or VeRA options")
         }
-        if let adaLoRATargetRank {
-            if let adapterMethod, adapterMethod != "lora", adapterMethod != "adalora" {
-                throw ValidationError("--adalora-target-rank requires lora or adalora adapter method")
-            }
-            if adapterMethod == nil, hasImpliedOFT || hasImpliedPHM || hasImpliedQALoRA || impliedMoE {
-                throw ValidationError("--adalora-target-rank cannot be combined with QA-LoRA, PHM, OFT or MoE-LoRA options")
-            }
-            let scale = try resolvedLoRAScale(rank: fallbackRank)
-            let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: adaLoRATargetRank, scale: scale)
-            try validate(method)
-            return method
+    }
+
+    private func resolveAdaLoRAMethod(
+        fallbackRank: Int,
+        targetRank: Int,
+        impliedMoE: Bool,
+        veraOptions: SpectralVeRATrainingOptions?
+    ) throws -> AdapterMethod {
+        if let adapterMethod, adapterMethod != "lora", adapterMethod != "adalora" {
+            throw ValidationError("--adalora-target-rank requires lora or adalora adapter method")
         }
-        let inferred = impliedMoE ? "moe-lora" : (hasImpliedOFT ? "oft" : (hasImpliedPHM ? "phm" : (hasImpliedQALoRA ? "qalora" : (hasImpliedLoRA ? "lora" : nil))))
-        guard let raw = adapterMethod ?? inferred else {
-            return nil
+        let impliedSpecial = hasImpliedOFT || hasImpliedPHM || hasImpliedQALoRA || veraOptions?.isVeRAMethod(self) == true
+        if adapterMethod == nil, impliedSpecial || impliedMoE {
+            throw ValidationError("--adalora-target-rank cannot be combined with QA-LoRA, PHM, OFT, MoE-LoRA or VeRA options")
         }
-        return try buildMethod(raw: raw, fallbackRank: fallbackRank, moeOptions: moeOptions)
+        let scale = try resolvedLoRAScale(rank: fallbackRank)
+        let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: targetRank, scale: scale)
+        try validate(method)
+        return method
+    }
+
+    private func resolvedRawMethod(impliedMoE: Bool, veraOptions: SpectralVeRATrainingOptions?) -> String? {
+        adapterMethod ?? inferredMethod(impliedMoE: impliedMoE, veraOptions: veraOptions)
     }
 
     private func buildMethod(
         raw: String,
         fallbackRank: Int,
-        moeOptions: MoELoRATrainingOptions?
+        moeOptions: MoELoRATrainingOptions?,
+        basisOptions: AlternativeBasisTrainingOptions?,
+        veraOptions: SpectralVeRATrainingOptions?
     ) throws -> AdapterMethod {
         let method: AdapterMethod
         switch raw {
@@ -132,8 +192,18 @@ struct AdapterTrainingOptions: ParsableArguments {
             let scale = try resolvedLoRAScale(rank: fallbackRank)
             let config = try (moeOptions ?? MoELoRATrainingOptions()).buildConfig(rank: fallbackRank, scale: scale)
             method = .moeLoRA(config)
+        case "vera":
+            method = .vera((veraOptions ?? SpectralVeRATrainingOptions()).resolvedVeRAConfig(fallbackRank: fallbackRank))
         default:
-            throw ValidationError("--adapter-method must be lora, dora, qalora, adalora, phm, oft or moe-lora")
+            if let alt = try (basisOptions ?? AlternativeBasisTrainingOptions()).buildMethod(raw: raw, fallbackRank: fallbackRank) {
+                method = alt
+            } else {
+                let supported = [
+                    "lora", "dora", "qalora", "adalora", "phm", "oft", "moe-lora", "vera",
+                    "ia3", "adapter-h", "adapter-p", "prefix-tuning", "prompt-tuning", "p-tuning", "mam", "unipelt",
+                ] + AlternativeBasisTrainingOptions.supportedMethodNames
+                throw ValidationError("--adapter-method must be one of: \(supported.joined(separator: ", "))")
+            }
         }
         try validate(method)
         return method

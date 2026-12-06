@@ -404,7 +404,7 @@ extension OfflineDPOTrainer {
             }
             guard !outputs.isEmpty else { return outputs }
             var adjusted = outputs
-            adjusted[0] = adjusted[0] + aux
+            adjusted[0] = DiffPruningMath.applyingL0(to: adjusted[0] + aux, in: model)
             return adjusted
         }
         let monitor = TrainingStabilityMonitor(sampleEvery: config.stabilityTelemetryEvery ?? 0)

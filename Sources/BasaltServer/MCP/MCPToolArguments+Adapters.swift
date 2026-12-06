@@ -39,7 +39,7 @@ extension AdapterMethod {
         guard let chosen = resolvedMethodName(explicit: methodText, options: options) else {
             return nil
         }
-        let method = try buildFromMCP(chosen: chosen, fallbackRank: fallbackRank, options: options)
+        let method = try buildFromMCP(chosen: chosen, fallbackRank: fallbackRank, options: options, args: args)
         do {
             try method.validate(prefix: "adapter")
         } catch {
@@ -61,7 +61,8 @@ extension AdapterMethod {
     private static func buildFromMCP(
         chosen: String,
         fallbackRank: Int,
-        options: MCPAdapterOptions
+        options: MCPAdapterOptions,
+        args: [String: Any]?
     ) throws(MCPFailure) -> AdapterMethod {
         let hasScaleOverride = options.loraAlpha != nil || options.useRSLoRA != nil
         if options.hasMoE, chosen != "moe_lora", chosen != "moe-lora" {
@@ -102,10 +103,86 @@ extension AdapterMethod {
                 loadBalanceWeight: options.moeLoadBalanceWeight ?? 0.01
             ))
         default:
-            throw .invalidParams("adapterMethod must be lora, dora, adalora, phm, oft or moe_lora")
+            if let alt = try buildAlternativeFromMCP(chosen: chosen, fallbackRank: fallbackRank, args: args, options: options) {
+                return alt
+            }
+            let scale = chosen == "unipelt" ? try resolveMCPScale(rank: fallbackRank, options: options) : nil
+            if let classic = try MCPClassicPEFTHelper.parseMethod(
+                chosen: chosen, fallbackRank: fallbackRank, loraScale: scale, args: args
+            ) {
+                return classic
+            }
+            throw .invalidParams("unsupported adapterMethod '\(chosen)'")
+        }
+    }
+}
+
+private extension AdapterMethod {
+    static func buildAlternativeFromMCP(
+        chosen: String,
+        fallbackRank: Int,
+        args: [String: Any]?,
+        options: MCPAdapterOptions
+    ) throws(MCPFailure) -> AdapterMethod? {
+        let _ = options
+        let seedVal = try MCPArguments.integer("basisSeed", in: args, 0...Int.max) ?? 42
+        let scale = try MCPArguments.number("adapterScale", in: args)
+        switch chosen {
+        case "vera":
+            let r = try MCPArguments.integer("veraRank", in: args, VeRAConfig.allowedRanks) ?? fallbackRank
+            let d0 = try MCPArguments.number("veraDInitial", in: args) ?? 0.1
+            return .vera(VeRAConfig(rank: r, dInitial: d0, scale: scale ?? 1.0, seed: UInt64(seedVal)))
+        case "fourierft":
+            let n = try MCPArguments.integer("fourierftN", in: args, FourierFTConfig.allowedModeCounts) ?? 1000
+            return .fourierFT(FourierFTConfig(n: n, scale: scale ?? 20.0, seed: UInt64(seedVal)))
+        case "hira":
+            return .hira(HiRAConfig(rank: fallbackRank, scale: scale ?? 20.0))
+        case "rora":
+            let p = try MCPArguments.number("roraRankPower", in: args) ?? 0.5
+            return .rora(RoRAConfig(rank: fallbackRank, scale: scale ?? 20.0, rankScalePower: p))
+        case "lrlora":
+            let knots = try MCPArguments.integer("lrloraKnots", in: args, LRLoRAConfig.allowedKnots) ?? 4
+            return .lrLoRA(LRLoRAConfig(rank: fallbackRank, scale: scale ?? 20.0, numKnots: knots))
+        case "red":
+            return .red(REDConfig(scale: scale ?? 1.0))
+        case "bitfit":
+            let modeText = try MCPArguments.string("bitfitMode", in: args) ?? BitFitMode.injectMissing.rawValue
+            guard let mode = BitFitMode(rawValue: modeText) else {
+                throw .invalidParams("bitfitMode must be inject_missing or existing_only")
+            }
+            return .bitFit(BitFitConfig(mode: mode))
+        case "shira", "waveft", "fishmask", "diff_pruning":
+            return try buildMCPSparse(chosen: chosen, args: args, scale: scale, seed: UInt64(seedVal))
+        default:
+            return nil
         }
     }
 
+    private static func buildMCPSparse(
+        chosen: String,
+        args: [String: Any]?,
+        scale: Float?,
+        seed: UInt64
+    ) throws(MCPFailure) -> AdapterMethod? {
+        guard let kind = SparseBasisKind(rawValue: chosen) else { return nil }
+        let count = try MCPArguments.integer("sparseCount", in: args, 1...Int.max)
+        let ratio = try MCPArguments.number("sparseRatio", in: args).map(Double.init)
+        let maskRaw = try MCPArguments.string("shiraMask", in: args) ?? SHiRAMaskStrategy.random.rawValue
+        let waveletRaw = try MCPArguments.string("waveftWavelet", in: args) ?? WaveletFamily.haar.rawValue
+        guard let mask = SHiRAMaskStrategy(rawValue: maskRaw) else {
+            throw .invalidParams("shiraMask must be random or magnitude_top_k")
+        }
+        guard let wavelet = WaveletFamily(rawValue: waveletRaw) else {
+            throw .invalidParams("waveftWavelet must be haar or db2")
+        }
+        let l0 = try MCPArguments.number("l0Weight", in: args) ?? 1e-3
+        let samples = try MCPArguments.integer("fishmaskSamples", in: args, 1...512) ?? 8
+        let tuning = SparseTuning(maskStrategy: mask, wavelet: wavelet, calibrationSamples: samples, l0Weight: l0)
+        return .sparse(SparseWeightConfig(kind: kind, sparsityCount: count, sparsityRatio: ratio, scale: scale ?? 1.0, seed: seed, tuning: tuning))
+    }
+}
+
+extension AdapterMethod {
     private static func resolveMCPScale(rank: Int, options: MCPAdapterOptions) throws(MCPFailure) -> Float {
         do {
             return try AdapterScalePolicy.resolveScale(
@@ -215,13 +292,22 @@ extension TrainRequest {
         optimizer = try TrainingOptimizerKind.fromMCP(args) ?? optimizer
         optimizerOptions = try TrainingOptimizerOptions.fromMCP(args, kind: optimizer)
         output = try MCPArguments.string("output", in: args)
+        ulmfit = try MCPClassicPEFTHelper.parseULMFiT(args)
     }
 }
 
 extension ResearchTool {
     static var adapterMethodProperties: [String: Any] {
         var props: [String: Any] = [
-            "adapterMethod": ["type": "string", "enum": ["lora", "dora", "adalora", "phm", "oft", "moe_lora"], "description": "Adapter parameterization (default lora)"],
+            "adapterMethod": [
+                "type": "string",
+                "enum": [
+                    "lora", "dora", "adalora", "phm", "oft", "moe_lora",
+                    "vera", "fourierft", "hira", "rora", "lrlora", "red",
+                    "bitfit", "shira", "waveft", "fishmask", "diff_pruning",
+                ] + MCPClassicPEFTHelper.methodNames,
+                "description": "Adapter parameterization (default lora)",
+            ],
             "adaloraTargetRank": [
                 "type": "integer",
                 "minimum": AdapterMethod.allowedRanks.lowerBound,
@@ -327,6 +413,9 @@ extension ResearchTool {
             ],
         ]
         for (key, value) in moeAdapterProperties {
+            props[key] = value
+        }
+        for (key, value) in MCPClassicPEFTHelper.schemaProperties {
             props[key] = value
         }
         return props

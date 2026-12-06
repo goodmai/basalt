@@ -5,46 +5,66 @@ import MLXLMCommon
 import MLXNN
 
 package actor LoopbackComputeGate {
-    private var models: [String: any LanguageModel] = [:]
+    package var models: [String: any LanguageModel] = [:]
+    package var sharedContainer: ModelContainer?
+    package var sharedStandaloneModel: (any LanguageModel)?
+    package var peerShapes: [String: [Int]] = [:]
+    package var peerParameters: [String: [String: [Float]]] = [:]
+    package var peerBatches: [String: [[Int32]]] = [:]
+    package var peerEF21: [String: [String: EF21ResidualState]] = [:]
 
     package init() {}
 
+    package func configureSharedContainer(_ container: ModelContainer) {
+        sharedContainer = container
+    }
+
+    package func configureSharedStandalone(buildModel: @Sendable () throws -> any LanguageModel) throws {
+        let model = try buildModel()
+        sharedStandaloneModel = model
+        peerShapes = DiLoCoTrainer.extractShapes(from: model)
+    }
+
     package func registerRank(
         peerId: String,
+        localBatches: [[Int32]] = [],
         buildModel: @Sendable () throws -> any LanguageModel
     ) throws {
-        models[peerId] = try buildModel()
+        let model = try buildModel()
+        models[peerId] = model
+        if peerShapes.isEmpty { peerShapes = DiLoCoTrainer.extractShapes(from: model) }
+        peerParameters[peerId] = DiLoCoTrainer.extractTrainableMap(from: model)
+        peerBatches[peerId] = localBatches
+        peerEF21[peerId] = [:]
     }
+
+    package func registerSharedPeer(
+        peerId: String,
+        initialParameters: [String: [Float]],
+        localBatches: [[Int32]]
+    ) {
+        peerParameters[peerId] = initialParameters
+        peerBatches[peerId] = localBatches
+        peerEF21[peerId] = [:]
+    }
+
+    package func parameters(for peerId: String) -> [String: [Float]] { peerParameters[peerId] ?? [:] }
+    package func setParameters(_ params: [String: [Float]], for peerId: String) { peerParameters[peerId] = params }
+    package func shapesSnapshot() -> [String: [Int]] { peerShapes }
+    package func setPeerShapes(_ shapes: [String: [Int]]) { peerShapes = shapes }
 
     package func removeRank(peerId: String) {
         models.removeValue(forKey: peerId)
+        peerParameters.removeValue(forKey: peerId)
+        peerBatches.removeValue(forKey: peerId)
+        peerEF21.removeValue(forKey: peerId)
     }
 
     package func removeAllRanks() {
         models.removeAll()
-    }
-
-    package func execute(peerId: String, request: ClusterWorkRequest) throws(ClusterError) -> ClusterWorkResponse {
-        guard let model = models[peerId] else {
-            throw .peerDisconnected(peerId: peerId, reason: "rank model is not resident")
-        }
-        do {
-            switch request {
-            case .hessian(let blocks, let batches, _):
-                let computed = try DistributedHessianAggregator.computeHessianShard(
-                    model: model, blockIndices: Set(blocks), tokenBatches: batches)
-                return .hessian(hessianSums: computed.hessianSums, tokenCounts: computed.tokenCounts)
-            case .pvGradients(let blocks, let maxExperts, let payloads):
-                let teacherBatches = payloads.map { $0.toTeacherBatch() }
-                let computed = try DistributedHessianAggregator.computePVGradientShard(
-                    model: model, blockIndices: Set(blocks), maxSwitchExperts: maxExperts, batches: teacherBatches)
-                return .pvGradients(meanGradients: computed.meanGradients, sampleCount: computed.sampleCount)
-            }
-        } catch let err as ClusterError {
-            throw err
-        } catch {
-            throw .malformedFrame("worker compute failure on '\(peerId)': \(error.localizedDescription)")
-        }
+        peerParameters.removeAll()
+        peerBatches.removeAll()
+        peerEF21.removeAll()
     }
 }
 
@@ -55,6 +75,7 @@ package actor LoopbackPeerNodeActor {
     private var sessionKey: Data?
     private var nextOutboundSeq: UInt64 = 1
     private var inboundReplay = ClusterFrameAuth.ReplayWindow()
+    private var seenChallengeNonces: Set<Data> = []
     private var disconnectOnEpochs: Set<UInt64>
     private var corruptMACOnEpochs: Set<UInt64>
     private var disconnected = false
@@ -83,7 +104,11 @@ package actor LoopbackPeerNodeActor {
         guard !disconnected else {
             throw .peerDisconnected(peerId: identity.peerId, reason: "peer offline")
         }
+        guard !seenChallengeNonces.contains(challenge.nonce) else {
+            throw .replaySequenceRejected(sequence: 0)
+        }
         let accepted = try ClusterFrameAuth.acceptChallenge(challenge, responder: identity, secret: secret)
+        seenChallengeNonces.insert(challenge.nonce)
         sessionKey = accepted.sessionKey
         nextOutboundSeq = 1
         inboundReplay = ClusterFrameAuth.ReplayWindow()

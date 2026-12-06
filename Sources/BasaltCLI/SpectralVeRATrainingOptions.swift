@@ -63,8 +63,11 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
             if initialAdapter != nil {
                 throw ValidationError("--initial-adapter cannot be combined with --adapter-method vera")
             }
-            try validateVeRA(adapter: adapter, fallbackRank: fallbackRank, isPreferenceOrRL: isPreferenceOrRL)
+            try validateVeRA(adapter: adapter, fallbackRank: fallbackRank)
             return
+        }
+        if requestsVeRA {
+            throw ValidationError("--vera-* options require --adapter-method vera")
         }
         if adapterInit != .standard, initialAdapter != nil {
             throw ValidationError("--initial-adapter cannot be combined with --adapter-init \(adapterInit.rawValue)")
@@ -72,16 +75,13 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
         try validateSpectralInit(adapter: adapter, isPreferenceOrRL: isPreferenceOrRL)
     }
 
-    private func validateVeRA(adapter: AdapterTrainingOptions, fallbackRank: Int, isPreferenceOrRL: Bool) throws {
+    private func validateVeRA(adapter: AdapterTrainingOptions, fallbackRank: Int) throws {
         if let method = adapter.adapterMethod, method != "vera" {
             throw ValidationError("--vera-* options require --adapter-method vera")
         }
         try rejectPHMAndOFT(adapter: adapter, prefix: "--adapter-method vera")
         if adapterInit != .standard {
             throw ValidationError("--adapter-method vera cannot be combined with --adapter-init \(adapterInit.rawValue)")
-        }
-        if isPreferenceOrRL {
-            throw ValidationError("--adapter-method vera is supported for SFT (--dataset) training only")
         }
         if adapter.hasImpliedLoRA {
             throw ValidationError("--lora-alpha and --rslora cannot be combined with --adapter-method vera")
@@ -154,8 +154,9 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
     }
 
     func resolvedVeRAConfig(fallbackRank: Int) -> VeRAConfig {
-        VeRAConfig(
-            rank: veraRank ?? fallbackRank,
+        let _ = fallbackRank
+        return VeRAConfig(
+            rank: veraRank ?? 256,
             dInitial: veraDInitial,
             scale: 1.0,
             seed: veraSeed
@@ -163,15 +164,6 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
     }
 
     func resolveCustomMode(adapter: AdapterTrainingOptions, fallbackRank: Int) throws -> SpectralVeRATrainMode? {
-        if isVeRAMethod(adapter) {
-            let config = resolvedVeRAConfig(fallbackRank: fallbackRank)
-            do {
-                try config.validate(prefix: "vera")
-            } catch {
-                throw ValidationError(error.localizedDescription)
-            }
-            return .vera(config)
-        }
         if adapterInit != .standard {
             let scale = try adapter.resolvedLoRAScale(rank: fallbackRank)
             if adapterInit == .irQLoRA {

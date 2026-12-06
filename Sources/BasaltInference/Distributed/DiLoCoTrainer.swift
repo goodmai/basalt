@@ -109,7 +109,7 @@ public enum DiLoCoTrainer {
         for step in 0 ..< innerSteps {
             let curBatch = batches[(round * innerSteps + step) % batches.count]
             tokensUsed += curBatch.reduce(0) { $0 + $1.count }
-            trainSingleStep(model: model, optimizer: innerOpt, samples: curBatch)
+            DistributedBatchLossMath.trainSingleStep(model: model, optimizer: innerOpt, samples: curBatch)
         }
         let localTheta = extractTrainableMap(from: model)
         var rawDeltas: [String: [Float]] = [:]
@@ -121,11 +121,11 @@ public enum DiLoCoTrainer {
         return (tokensUsed, rawDeltas)
     }
 
-    private static func extractShapes(from model: any LanguageModel) -> [String: [Int]] {
+    package static func extractShapes(from model: any LanguageModel) -> [String: [Int]] {
         Dictionary(uniqueKeysWithValues: (model as Module).trainableParameters().flattened().map { ($0.0, $0.1.shape) })
     }
 
-    private static func extractTrainableMap(from model: any LanguageModel) -> [String: [Float]] {
+    package static func extractTrainableMap(from model: any LanguageModel) -> [String: [Float]] {
         let flat = (model as Module).trainableParameters().flattened()
         eval(flat.map(\.1))
         return Dictionary(uniqueKeysWithValues: flat.map { key, arr in
@@ -133,50 +133,24 @@ public enum DiLoCoTrainer {
         })
     }
 
-    private static func applyTrainableMap(
+    package static func applyTrainableMap(
         _ params: [String: [Float]],
         shapes: [String: [Int]],
         to model: any LanguageModel
     ) {
         let pairs = params.compactMap { key, vals -> (String, MLXArray)? in
-            guard let shape = shapes[key] else { return nil }
+            guard let shape = shapes[key], vals.count == shape.reduce(1, *) else { return nil }
             return (key, MLXArray(vals, shape))
         }
         (model as Module).update(parameters: ModuleParameters.unflattened(pairs))
         eval(pairs.map(\.1))
     }
 
-    private static func trainSingleStep(
-        model: any LanguageModel,
-        optimizer: AdamW,
-        samples: [[Int32]]
-    ) {
-        let root = model as Module
-        let b = samples.count
-        let seq = samples[0].count
-        let arr = MLXArray(samples.flatMap { $0 }, [b, seq])
-        let inputs = arr[0..., ..<(seq - 1)]
-        let targets = arr[0..., 1...]
-        let vg = valueAndGrad(model: root) { (mod: Module, x: MLXArray, y: MLXArray) -> MLXArray in
-            let logits = (mod as! any LanguageModel)(LMInput.Text(tokens: x), cache: nil, state: nil).logits
-            return crossEntropy(logits: logits, targets: y, reduction: .mean)
-        }
-        let (loss, grads) = vg(root, inputs, targets)
-        optimizer.update(model: root, gradients: grads)
-        eval(root, optimizer, loss)
+    package static func evaluateMeanCE(model: any LanguageModel, batch: [[Int32]]) -> Float {
+        DistributedBatchLossMath.evaluateMeanCE(model: model, batch: batch)
     }
 
-    private static func evaluateMeanCE(model: any LanguageModel, batch: [[Int32]]) -> Float {
-        let b = batch.count
-        let seq = batch[0].count
-        let arr = MLXArray(batch.flatMap { $0 }, [b, seq])
-        let logits = model(LMInput.Text(tokens: arr[0..., ..<(seq - 1)]), cache: nil, state: nil).logits
-        let loss = crossEntropy(logits: logits, targets: arr[0..., 1...], reduction: .mean)
-        eval(loss)
-        return loss.item(Float.self)
-    }
-
-    private static func factor2D(shape: [Int], total: Int) -> (Int, Int) {
+    package static func factor2D(shape: [Int], total: Int) -> (Int, Int) {
         if shape.count == 2, shape[0] * shape[1] == total {
             return (shape[0], shape[1])
         }

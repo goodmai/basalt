@@ -67,7 +67,12 @@ struct SpectralVeRACoreTests {
             "--adapter-method", "vera", "--vera-rank", "128", "--vera-d-initial", "0.2", "--vera-seed", "99",
         ])
         #expect(veraCmd.spectral.isVeRAMethod(veraCmd.adapter))
-        let veraMode = try veraCmd.spectral.resolveCustomMode(adapter: veraCmd.adapter, fallbackRank: veraCmd.rank)
+        #expect(try veraCmd.spectral.resolveCustomMode(adapter: veraCmd.adapter, fallbackRank: veraCmd.rank) == nil)
+        let veraMode = try veraCmd.adapter.resolveMethod(
+            fallbackRank: veraCmd.rank,
+            basisOptions: veraCmd.basisOptions,
+            veraOptions: veraCmd.spectral
+        )
         #expect(veraMode == .vera(VeRAConfig(rank: 128, dInitial: 0.2, scale: 1.0, seed: 99)))
 
         let distillCmd = try DistillSubcommand.parse([
@@ -86,11 +91,14 @@ struct SpectralVeRACoreTests {
                 "Qwen/Qwen3-0.6B", "--dataset", "/tmp/d.jsonl", "--adapter-method", "oft", "--adapter-init", "olora",
             ])
         }
-        #expect(throws: (any Error).self) {
-            _ = try TrainSubcommand.parse([
-                "Qwen/Qwen3-0.6B", "--dpo-pairs", "/tmp/p.jsonl", "--adapter-method", "vera",
-            ])
-        }
+        let dpoVera = try TrainSubcommand.parse([
+            "Qwen/Qwen3-0.6B", "--dpo-pairs", "/tmp/p.jsonl", "--adapter-method", "vera",
+        ])
+        #expect(try dpoVera.adapter.resolveMethod(
+            fallbackRank: dpoVera.rank,
+            basisOptions: dpoVera.basisOptions,
+            veraOptions: dpoVera.spectral
+        ) == .vera(VeRAConfig(rank: 256, dInitial: 0.1, scale: 1.0, seed: 42)))
         #expect(throws: (any Error).self) {
             _ = try TrainSubcommand.parse([
                 "Qwen/Qwen3-0.6B", "--dataset", "/tmp/d.jsonl", "--lora-plus-ratio", "0",

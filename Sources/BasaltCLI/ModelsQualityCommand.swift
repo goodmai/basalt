@@ -36,6 +36,9 @@ struct QualitySubcommand: AsyncParsableCommand {
     @Option(name: .customLong("patch-kv-rank"), help: "Low-rank cap (1...512) for analytical PatchKV patches")
     var patchKVRank: Int?
 
+    @Option(name: .long, help: "Optional adapter directory to load and activate during quality scoring")
+    var adapter: String?
+
     static func precision(_ setting: KVBitsSetting) -> KVPrecision? {
         setting.fixedPrecision.flatMap { $0.isUniformAffine || $0.turbo ? $0 : nil }
     }
@@ -72,6 +75,12 @@ struct QualitySubcommand: AsyncParsableCommand {
         }
         let engine = MLXInferenceEngine(configuration)
         try await engine.load(modelPath: modelPath)
+        if let adapter {
+            let expandedAdapter = (adapter as NSString).expandingTildeInPath
+            let adapterURL = URL(fileURLWithPath: expandedAdapter)
+            try await engine.loadAdapters(["quality": adapterURL])
+            try await engine.useAdapter("quality")
+        }
         let check = try await tokenizerCheck(rows, modelPath: modelPath, engine: engine)
         print("reference: \(rows[0].model)@\(rows[0].revision), \(rows.count) prompts; tokenizer: \(check); KV: \(precision?.description ?? "full precision")")
         let started = Date()

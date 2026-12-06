@@ -306,6 +306,7 @@ extension MLXInferenceEngine {
         options.diffusion = configuration.dllm ? BlockDiffusionConfig.live() : nil
         options.ringShards = plan.ringShards
         options.coDesignHints = modelFacts.coDesignHints
+        options.servedAdapterWeights = activeServedAdapter?.weights
         if plan.usesPatchKV {
             options.patchResiduals = try await calibratedPatchResiduals(plan: plan, tokens: options.promptTokens, container: container, epoch: epoch)
         }
@@ -359,6 +360,7 @@ extension MLXInferenceEngine {
             sharedAFingerprint: bundle?.compatibility.fingerprint,
             sharedANonKVMatchesBase: bundle?.compatibility.isCompatibleWithExactMode ?? false,
             patchKV: configuration.peftKVCoDesign.patchKV,
+            adapterUsesCoDesignRuntime: activeServedAdapter?.usesCoDesignRuntime == true,
             polarRotated: modelFacts.polarRotated,
             kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed,
             reasoningEffortSteering: modelFacts.reasoningEffortSteering,

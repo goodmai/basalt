@@ -352,6 +352,7 @@ public struct TrainRequest: Sendable, Codable, Equatable {
     public var loftqIterations: Int?
     public var initialAdapterPath: String?
     public var assumeResidualBase: Bool?
+    public var ulmfit: ULMFiTConfig?
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {

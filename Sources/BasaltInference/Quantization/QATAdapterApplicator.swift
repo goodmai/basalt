@@ -20,10 +20,12 @@ package enum QATAdapterApplicator {
         case .lora(let cfg): cfg.loraParameters.scale
         case .adalora(let cfg): cfg.adaloraParameters.scale
         case .phm(let cfg): cfg.phmParameters.scale
-        case .oft: 1.0
+        case .oft, .ia3, .bottleneck, .softPrompt, .mamAndUniPELT: 1.0
         case .moeLoRA(let cfg): cfg.moeParameters.scale
         case .qalora(let cfg): cfg.qaloraParameters.scale
         case .irQLoRA(let cfg): cfg.irQloraParameters.scale
+        case .vera(let cfg): cfg.veraParameters.scale
+        case .basis(let cfg): cfg.basisParameters.method.scale
         }
     }
 

@@ -145,7 +145,10 @@ package struct WeightConverter: Sendable {
         }
         let effectiveBase = PEFTBaseContext.detect(fromModelDirectory: source, assumeResidualBase: baseContext.assumeResidualBase)
         let lora = try adapter.map {
-            try LoRAUpdate(directory: $0, keys: layout.shardOf, baseContext: effectiveBase, moeFuseMean: moeFuseMean)
+            try AdapterWeightMerger(
+                directory: $0, keys: layout.shardOf, baseContext: effectiveBase,
+                moeFuseMean: moeFuseMean, quantization: layout.quantization
+            )
         }
         return try executeRun(source: source, output: output, layout: layout, config: config, lora: lora)
     }
@@ -155,7 +158,7 @@ package struct WeightConverter: Sendable {
         output: URL,
         layout: SourceLayout,
         config: [String: Any],
-        lora: LoRAUpdate?
+        lora: AdapterWeightMerger?
     ) throws -> Summary {
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
@@ -171,10 +174,11 @@ package struct WeightConverter: Sendable {
         }
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         do {
-            try converter.copySidecars(from: source, to: output, config: config)
+            let injectedBiases = lora?.willInjectMissingBiases(existingKeys: layout.shardOf) ?? false
+            try converter.copySidecars(from: source, to: output, config: config, hasInjectedBiases: injectedBiases)
             var summary: Summary
             if converter.recipe.emitsInitialAdapter {
-                summary = try converter.streamQuantAligned(layout, lora: lora, config: config, to: output)
+                summary = try converter.streamQuantAligned(layout, lora: lora?.legacy, config: config, to: output)
             } else if converter.recipe == .rtn {
                 summary = try converter.stream(layout, lora: lora, to: output)
             } else {
@@ -194,7 +198,7 @@ package struct WeightConverter: Sendable {
 }
 
 extension WeightConverter {
-    func stream(_ layout: SourceLayout, lora: LoRAUpdate?, to output: URL) throws -> Summary {
+    func stream(_ layout: SourceLayout, lora: AdapterWeightMerger?, to output: URL) throws -> Summary {
         var writer = ShardWriter(directory: output, maxBytes: maxShardBytes, metadata: ["format": format == .hf ? "pt" : "mlx"])
         var summary = Summary()
         for shard in layout.shards {
@@ -203,7 +207,13 @@ extension WeightConverter {
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
                 let converted = try convertTracked(key, tensor, packed: packed, lora: lora, sourceQuantized: layout.quantization != nil)
-                let outputs = converted.outputs
+                let outputs = Self.appendingInjectedBias(
+                    key: key,
+                    outputs: converted.outputs,
+                    lora: lora,
+                    layout: layout,
+                    biasDType: biasFallbackDType(packed: packed, tensor: tensor)
+                )
                 if converted.zeroDequantMerged { summary.zeroDequantMergedLayers += 1 }
                 noteGroupChoice(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, into: &summary)
                 let inputs = [tensor, packed?.scales, packed?.biases, packed?.globalScale].compactMap { $0 }
@@ -220,13 +230,13 @@ extension WeightConverter {
     }
 
     func convert(
-        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: LoRAUpdate?, sourceQuantized: Bool
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: AdapterWeightMerger?, sourceQuantized: Bool
     ) throws -> [String: MLXArray] {
         try convertTracked(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized).outputs
     }
 
     private func convertTracked(
-        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: LoRAUpdate?, sourceQuantized: Bool
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: AdapterWeightMerger?, sourceQuantized: Bool
     ) throws -> (outputs: [String: MLXArray], zeroDequantMerged: Bool) {
         if let overridden = try convertWithLongLoRAExtra(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
             return (overridden, false)
@@ -234,12 +244,19 @@ extension WeightConverter {
         if let fullRankMerged = try convertWithFullRankDelta(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
             return (fullRankMerged, false)
         }
+        if key.hasSuffix(".bias"), let lora, let edited = lora.transformedBias(tensor, base: String(key.dropLast(".bias".count))) {
+            return ([key: cast(edited)], false)
+        }
+        if let ia3Merged = try convertWithIA3(key, tensor, packed: packed, lora: lora?.legacy, sourceQuantized: sourceQuantized) {
+            return ia3Merged
+        }
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
         let pair = isWeight ? lora?.pairs[base] : nil
+        let mergesWeight = isWeight && (lora?.hasWeightTransform(for: base) == true)
         let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
-        if pair == nil, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
+        if !mergesWeight, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
             return (unchanged, false)
         }
         if let pair, let lora, adapterMergeMode != .denseRequant {
@@ -260,7 +277,7 @@ extension WeightConverter {
             }
         }
         var weight = Self.dense(tensor, packed)
-        if let pair, let lora { weight = try LoRAUpdate.merged(weight, pair, scale: lora.scale, layer: base) }
+        if mergesWeight, let lora { weight = try lora.mergedWeight(weight, base: base) }
         if let special { return (encodedSpecial(special, weight: weight, base: base), false) }
         guard let target else { return ([key: cast(weight)], false) }
         let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
@@ -289,7 +306,9 @@ extension WeightConverter {
     static func layerBase(_ key: String) -> String {
         key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
     }
+}
 
+extension WeightConverter {
     static func isBareStackedExpert(_ path: [Substring]) -> Bool {
         path.count >= 2
             && path[path.count - 2] == "experts"
@@ -372,7 +391,7 @@ extension WeightConverter {
         return existing.resolvingSymlinksInPath().pathComponents + missing
     }
 
-    func copySidecars(from source: URL, to output: URL, config: [String: Any]) throws {
+    func copySidecars(from source: URL, to output: URL, config: [String: Any], hasInjectedBiases: Bool = false) throws {
         let fileManager = FileManager.default
         for name in try fileManager.contentsOfDirectory(atPath: source.path) where !name.hasPrefix(".") {
             let lowercased = name.lowercased()
@@ -382,6 +401,7 @@ extension WeightConverter {
             try fileManager.copyItem(at: file, to: output.appending(component: name))
         }
         var config = config
+        if hasInjectedBiases { config[InjectedBiasLoader.configKey] = true }
         let disabledLayers = Self.disabledQuantizationEntries(in: config)
         switch precision {
         case .source:
@@ -439,143 +459,32 @@ extension WeightConverter {
     }
 }
 
-struct PackedWeight {
-    var scales: MLXArray
-    var biases: MLXArray?
-    var globalScale: MLXArray? = nil
-    var directGlobalScale: Bool = false
-    var quantization: BaseConfiguration.Quantization
-
-    func arrays(_ base: String, weight: MLXArray) -> [String: MLXArray] {
-        var arrays = [base + ".weight": weight, base + ".scales": scales]
-        arrays[base + ".biases"] = biases
-        arrays[base + ".global_scale"] = globalScale
-        return arrays
-    }
-}
-
-struct SourceLayout {
-    let shards: [URL]
-    let shardOf: [String: URL]
-    let quantization: BaseConfiguration.PerLayerQuantization?
-    let allowsBareStackedExperts: Bool
-    let globalScaledLinears: Set<String>
-
-    init(directory: URL, config: [String: Any], configData: Data) throws {
-        let index = (try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")))
-            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
-        let files = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
-        shards = ModelDeepCheck.weightFiles(in: files, prefix: "", weightMap: index?["weight_map"] as? [String: String])
-            .map { directory.appending(component: $0) }
-        guard !shards.isEmpty else { throw WeightConverter.Failure.malformed("no .safetensors weights in \(directory.path)") }
-        var shardOf: [String: URL] = [:]
-        for shard in shards {
-            for key in try loadArrays(url: shard).keys { shardOf[key] = shard }
-        }
-        self.shardOf = shardOf
-        let modelType = (config["model_type"] as? String)
-            ?? ((config["text_config"] as? [String: Any])?["model_type"] as? String)
-        allowsBareStackedExperts = modelType.map { AliceAIModel.supportedModelTypes.contains($0.lowercased()) } ?? false
-        globalScaledLinears = Self.directGlobalScaledLayers(in: config)
-        quantization = (config["quantization"] == nil && config["quantization_config"] == nil)
-            ? nil : try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData).perLayerQuantization
-        for key in shardOf.keys where key.hasSuffix(".scales") {
-            let base = String(key.dropLast(".scales".count))
-            if shardOf[base + ".weight"] != nil, quantization?.quantization(layer: base) == nil {
-                throw WeightConverter.Failure.malformed("\(base) is quantized but config.json has no quantization for it")
-            }
-        }
-    }
-
-    static func directGlobalScaledLayers(in config: [String: Any]) -> Set<String> {
-        let entries = (config["raon_global_scaled_linears"] as? [String]) ?? []
-        var out: Set<String> = []
-        for entry in entries {
-            out.insert(entry)
-            out.insert(entry.hasPrefix("model.") ? String(entry.dropFirst("model.".count)) : "model.\(entry)")
-        }
-        return out
-    }
-
-    func isCompanion(_ key: String) -> Bool {
-        let base: String
-        if key.hasSuffix(".scales") { base = String(key.dropLast(".scales".count)) }
-        else if key.hasSuffix(".biases") { base = String(key.dropLast(".biases".count)) }
-        else if key.hasSuffix(".global_scale") { base = String(key.dropLast(".global_scale".count)) }
-        else { return false }
-        return shardOf[base + ".weight"] != nil && shardOf[base + ".scales"] != nil
-    }
-
-    func packed(_ key: String, taking arrays: inout [String: MLXArray]) throws -> PackedWeight? {
-        guard key.hasSuffix(".weight") else { return nil }
-        let base = String(key.dropLast(".weight".count))
-        guard shardOf[base + ".scales"] != nil, let quantization = quantization?.quantization(layer: base) else { return nil }
-        func take(_ name: String) throws -> MLXArray? {
-            guard let shard = shardOf[name] else { return nil }
-            return try arrays.removeValue(forKey: name) ?? loadArrays(url: shard)[name]
-        }
-        guard let scales = try take(base + ".scales") else { return nil }
-        return PackedWeight(
-            scales: scales, biases: try take(base + ".biases"),
-            globalScale: try take(base + ".global_scale"),
-            directGlobalScale: globalScaledLinears.contains(base),
-            quantization: quantization)
-    }
-}
-
-struct ShardWriter {
-    let directory: URL
-    let maxBytes: Int
-    let metadata: [String: String]
-    private var pending: [String: MLXArray] = [:]
-    private var pendingBytes = 0
-    private var written: [[String]] = []
-    private var totalBytes = 0
-
-    init(directory: URL, maxBytes: Int, metadata: [String: String]) {
-        self.directory = directory
-        self.maxBytes = maxBytes
-        self.metadata = metadata
-    }
-
-    mutating func add(_ arrays: [String: MLXArray]) throws {
-        let bytes = arrays.values.reduce(0) { $0 + $1.nbytes }
-        if !pending.isEmpty, pendingBytes + bytes > maxBytes { try flush() }
-        eval(Array(arrays.values))
-        pending.merge(arrays) { _, new in new }
-        pendingBytes += bytes
-    }
-
-    mutating func finish() throws -> Int {
-        if !pending.isEmpty { try flush() }
-        var weightMap: [String: String] = [:]
-        for (index, keys) in written.enumerated() {
-            let name = written.count == 1
-                ? "model.safetensors" : String(format: "model-%05d-of-%05d.safetensors", index + 1, written.count)
-            try FileManager.default.moveItem(at: part(index), to: directory.appending(component: name))
-            for key in keys { weightMap[key] = name }
-        }
-        let index: [String: Any] = ["metadata": ["total_size": totalBytes], "weight_map": weightMap]
-        try JSONSerialization.data(withJSONObject: index, options: [.prettyPrinted, .sortedKeys])
-            .write(to: directory.appending(component: "model.safetensors.index.json"))
-        return written.count
-    }
-
-    private mutating func flush() throws {
-        try save(arrays: pending, metadata: metadata, url: part(written.count))
-        written.append(Array(pending.keys))
-        totalBytes += pendingBytes
-        pending = [:]
-        pendingBytes = 0
-        Memory.clearCache()
-    }
-
-    private func part(_ index: Int) -> URL {
-        directory.appending(component: "part-\(index).safetensors")
-    }
-}
-
 extension WeightConverter {
+    func biasFallbackDType(packed: PackedWeight?, tensor: MLXArray) -> DType {
+        if case .dense(let dt?) = precision { return dt }
+        if let packed, packed.scales.dtype.isFloatingPoint { return packed.scales.dtype }
+        return tensor.dtype.isFloatingPoint ? tensor.dtype : .bfloat16
+    }
+
+    static func appendingInjectedBias(
+        key: String,
+        outputs: [String: MLXArray],
+        lora: AdapterWeightMerger?,
+        layout: SourceLayout,
+        biasDType: DType
+    ) -> [String: MLXArray] {
+        guard key.hasSuffix(".weight") else { return outputs }
+        let base = layerBase(key)
+        guard layout.shardOf[base + ".bias"] == nil,
+              outputs[base + ".bias"] == nil,
+              let injected = lora?.injectedBias(for: base, fallbackDType: biasDType) else {
+            return outputs
+        }
+        var merged = outputs
+        merged[base + ".bias"] = injected
+        return merged
+    }
+
     package static func quantizedNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         guard weight.ndim == 3 else {
             let global = maximum(abs(weight.asType(.float32)).max(), MLXArray(Float(1e-12)))

@@ -21,6 +21,7 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
     private let activeProbe: (any ForwardProbe)?
     private let patchGraph: CoDesignModelGraph?
     private let patchResiduals: [Int: PatchKVLowRankResidual]
+    private let classicPEFT: ClassicPEFTServingRuntime?
 
     package init(
         input: LMInput,
@@ -44,7 +45,8 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         model: any LanguageModel,
         cache: [any KVCache]? = nil,
         state: LMOutput.State? = nil,
-        decoding: DecodingSettings
+        decoding: DecodingSettings,
+        classicPEFT: ClassicPEFTServingRuntime? = nil
     ) throws {
         let resolvedCache = try cache ?? model.newCache(parameters: nil)
         self.model = model
@@ -62,6 +64,7 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         self.activeProbe = DecodeHookPipeline.makeProbe(base: decoding.forwardProbe, processor: decoding.processor)
         self.patchGraph = decoding.patchKV?.graph
         self.patchResiduals = decoding.patchKV?.residuals ?? [:]
+        self.classicPEFT = classicPEFT
         let started = ContinuousClock.now
         try prepare(input: input, prefill: decoding.prefill)
         self.promptPrefillTime = (ContinuousClock.now - started).inSeconds
@@ -72,8 +75,17 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         if hasDecodeHook {
             DecodeHookPipeline.prefetchPrompt(&processor, promptTokens: input.text.tokens)
         }
+        if let classicPEFT, classicPEFT.requiresCoDesignForward {
+            try prepareCoDesignChunks(tokens: input.text.tokens, prefill: prefill) { chunk, activeCache in
+                classicPEFT.forward(tokens: chunk, cache: activeCache)
+            }
+            return
+        }
         if let patchGraph, !patchResiduals.isEmpty {
-            try preparePatched(tokens: input.text.tokens, patchGraph: patchGraph, prefill: prefill)
+            let residuals = patchResiduals
+            try prepareCoDesignChunks(tokens: input.text.tokens, prefill: prefill) { chunk, activeCache in
+                patchGraph.forward(tokens: chunk, cache: activeCache, patchResiduals: residuals)
+            }
             return
         }
         let prepared = try withBasaltForwardProbe(activeProbe) {
@@ -116,33 +128,11 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         return convertToToken(logits: logits)
     }
 
-    private mutating func preparePatched(
-        tokens: MLXArray, patchGraph: CoDesignModelGraph, prefill: PrefillParameters
-    ) throws {
-        let flat = tokens.ndim > 1 ? tokens : tokens.reshaped(1, tokens.dim(0))
-        let total = flat.dim(1)
-        let step = Swift.max(1, prefill.stepSize ?? 512)
-        var start = 0
-        var lastLogits: MLXArray?
-        let activeCache = cache.isEmpty ? nil : cache
-        while start < total {
-            try Task.checkCancellation()
-            let stop = Swift.min(total, start + step)
-            let chunk = flat[0..., start ..< stop]
-            lastLogits = patchGraph.forward(tokens: chunk, cache: activeCache, patchResiduals: patchResiduals)
-            eval(activeCache?.flatMap { $0.state } ?? [])
-            quantizeCache()
-            prefill.progress?(stop, total)
-            start = stop
-        }
-        if let lastLogits {
-            y = .init(tokens: convertToToken(logits: lastLogits))
-            asyncEval(y.tokens)
-        }
-    }
-
     private mutating func forward(_ input: LMInput.Text) -> MLXArray {
         let activeCache = cache.isEmpty ? nil : cache
+        if let classicPEFT, classicPEFT.requiresCoDesignForward {
+            return classicPEFT.forward(tokens: input[text: .newAxis].tokens, cache: activeCache)
+        }
         if let patchGraph, !patchResiduals.isEmpty {
             let chunk = input[text: .newAxis].tokens
             return patchGraph.forward(tokens: chunk, cache: activeCache, patchResiduals: patchResiduals)
@@ -194,6 +184,35 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
             }
             tokenCount += 1
             return prefetchedToken ?? previousY.tokens.item(Int.self)
+        }
+    }
+}
+
+extension ProbedTokenIterator {
+    mutating func prepareCoDesignChunks(
+        tokens: MLXArray,
+        prefill: PrefillParameters,
+        forwardChunk: (MLXArray, [any KVCache]?) -> MLXArray
+    ) throws {
+        let flat = tokens.ndim > 1 ? tokens : tokens.reshaped(1, tokens.dim(0))
+        let total = flat.dim(1)
+        let step = Swift.max(1, prefill.stepSize ?? 512)
+        var start = 0
+        var lastLogits: MLXArray?
+        let activeCache = cache.isEmpty ? nil : cache
+        while start < total {
+            try Task.checkCancellation()
+            let stop = Swift.min(total, start + step)
+            let chunk = flat[0..., start ..< stop]
+            lastLogits = forwardChunk(chunk, activeCache)
+            eval(activeCache?.flatMap { $0.state } ?? [])
+            quantizeCache()
+            prefill.progress?(stop, total)
+            start = stop
+        }
+        if let lastLogits {
+            y = .init(tokens: convertToToken(logits: lastLogits))
+            asyncEval(y.tokens)
         }
     }
 }

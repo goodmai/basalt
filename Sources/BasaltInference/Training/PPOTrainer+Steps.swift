@@ -101,7 +101,8 @@ extension PPOTrainer {
                 oldValues: MLXArray(item.oldValues),
                 clipEpsilon: config.valueClipEpsilon
             )
-            let total = (pLoss + MLXArray(config.valueLossCoeff) * vLoss) * item.scale
+            let base = (pLoss + MLXArray(config.valueLossCoeff) * vLoss) * item.scale
+            let total = DiffPruningMath.applyingL0(to: base, in: updateCtx.model)
             return [total, stopGradient(pLoss), stopGradient(vLoss)]
         }
         for epoch in 0 ..< config.ppoEpochs {
@@ -180,7 +181,10 @@ extension PPOTrainer {
         let rows = (0 ..< batchCount).map { ptxRows[(start + $0) % ptxRows.count] }
         let (inputs, targets, mask) = MLXInferenceEngine.distillBatch(rows)
         let ptxStep = valueAndGrad(model: model as Module) { _, arrays in
-            [MLXInferenceEngine.maskedLoss(model, arrays[0], arrays[1], arrays[2])]
+            [DiffPruningMath.applyingL0(
+                to: MLXInferenceEngine.maskedLoss(model, arrays[0], arrays[1], arrays[2]),
+                in: model
+            )]
         }
         let (vals, grads) = ptxStep(model as Module, [inputs, targets, mask])
         let weightArr = MLXArray(ptxWeight)

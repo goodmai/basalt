@@ -88,14 +88,76 @@ package struct ClusterPVBatchPayload: Sendable, Equatable, Codable {
     }
 }
 
+package struct DistributedWorkerTelemetry: Sendable, Equatable, Codable {
+    package var peerId: String
+    package var stepDurationSeconds: Double
+    package var thermalState: ThermalThrottleLevel
+    package var meanLoss: Float
+    package var sampleCount: Int
+
+    package init(
+        peerId: String,
+        stepDurationSeconds: Double,
+        thermalState: ThermalThrottleLevel = .nominal,
+        meanLoss: Float,
+        sampleCount: Int
+    ) {
+        self.peerId = peerId
+        self.stepDurationSeconds = stepDurationSeconds
+        self.thermalState = thermalState
+        self.meanLoss = meanLoss
+        self.sampleCount = sampleCount
+    }
+}
+
 package enum ClusterWorkRequest: Sendable, Equatable, Codable {
     case hessian(blockIndices: [Int], tokenBatches: [[Int32]], maxSwitchRows: Int)
     case pvGradients(blockIndices: [Int], maxSwitchExperts: Int, batches: [ClusterPVBatchPayload])
+    case zero2GradStep(
+        step: Int,
+        tokenBatches: [[Int32]],
+        parameters: [String: SerializedTensor]
+    )
+    case dilocoInnerRound(
+        round: Int,
+        innerSteps: Int,
+        learningRate: Float,
+        tokenBatches: [[Int32]],
+        globalParameters: [String: SerializedTensor],
+        powerSGDRank: Int
+    )
+    case perFedLoRARound(
+        round: Int,
+        config: PerFedLoRAConfig,
+        learningRate: Float,
+        tokenBatches: [[Int32]],
+        sharedParameters: [String: SerializedTensor]
+    )
+    case syncSharedParameters(
+        federatedMode: FederatedPEFTMode?,
+        parameters: [String: SerializedTensor]
+    )
 }
 
 package enum ClusterWorkResponse: Sendable, Equatable, Codable {
     case hessian(hessianSums: [String: SerializedTensor], tokenCounts: [String: Int])
     case pvGradients(meanGradients: [String: SerializedTensor], sampleCount: Int)
+    case zero2GradStep(
+        gradients: [String: SerializedTensor],
+        telemetry: DistributedWorkerTelemetry
+    )
+    case dilocoInnerRound(
+        pseudoGradients: [String: SerializedTensor],
+        powerSGDPackets: [String: PowerSGDLowRankPacket],
+        telemetry: DistributedWorkerTelemetry
+    )
+    case perFedLoRARound(
+        sharedParameters: [String: SerializedTensor],
+        powerSGDPackets: [String: PowerSGDLowRankPacket],
+        shapes: [String: [Int]],
+        telemetry: DistributedWorkerTelemetry
+    )
+    case syncAck(peerId: String)
 }
 
 package protocol ClusterTransport: Sendable {

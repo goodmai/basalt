@@ -278,6 +278,8 @@
 "PV-Tuning applies to quantized targets (MACaQ, Affine, MXFP4, NF4, QTIP)." = "PV-тюнинг применяется к квантизованным форматам (MACaQ, Affine, MXFP4, NF4, QTIP).";
 "Output Repository ID" = "ID выходного репозитория";
 "Start Conversion" = "Начать конвертацию";
+"8" = "8";
+"16" = "16";
 "32" = "32";
 "64" = "64";
 "128" = "128";
@@ -356,9 +358,9 @@
 "QAT refinement applies to Affine, NF4, MXFP4, NVFP4, and MACaQ targets." = "Дообучение QAT применимо к форматам Affine, NF4, MXFP4, NVFP4 и MACaQ.";
 "Post-quantization audit runner not wired yet (#616)" = "Запуск пост-квантизационного аудита пока не подключён (#616)";
 "Post-Quantization Quality & Fairness Audit" = "Пост-квантизационный аудит качества и справедливости";
-"Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)" = "Влить адаптер (LoRA / DoRA / AdaLoRA / MoE-LoRA, необязательно)";
+"Merge Adapter (LoRA / DoRA / AdaLoRA / (IA)³ / VeRA / Basis / Sparse, Optional)" = "Влить адаптер (LoRA / DoRA / AdaLoRA / (IA)³ / VeRA / базис / разреж., необяз.)";
 "org/adapter-repo" = "org/adapter-repo";
-"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights." = "Вливает PEFT- или mlx-lm-репозиторий адаптера (LoRA, DoRA, AdaLoRA или усреднённый MoE-LoRA) в конвертируемые веса.";
+"Fuses a PEFT, mlx-lm, VeRA, PHM, OFT, FourierFT, HiRA, RoRA, LR-LoRA, RED, BitFit, SHiRA, WaveFT, FishMask, Diff Pruning, (IA)³, or mean-collapsed MoE-LoRA adapter into converted weights; nonlinear bottlenecks and soft prompts are refused cleanly." = "Вливает адаптер PEFT, mlx-lm, VeRA, PHM, OFT, FourierFT, HiRA, RoRA, LR-LoRA, RED, BitFit, SHiRA, WaveFT, FishMask, Diff Pruning, (IA)³ или усреднённый MoE-LoRA в конвертируемые веса; нелинейные bottleneck- и soft-prompt-адаптеры отклоняются.";
 "Collapse MoE-LoRA experts to static mean" = "Свернуть экспертов MoE-LoRA в статическое среднее";
 "Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding." = "По умолчанию выключено: динамические адаптеры MoE-LoRA отклоняются без явного выбора статического усреднения.";
 "Target Budget: %@ bpw" = "Целевой бюджет: %@ бит/вес";

@@ -59,17 +59,20 @@ struct LoRAUpdate {
     let pairs: [String: Pair]
     let extras: [String: MLXArray]
     let denseDeltas: [String: MLXArray]
+    let ia3Vectors: [String: (scale: MLXArray, axis: IA3Axis)]
 
     init(
         scale: Float,
         pairs: [String: Pair],
         extras: [String: MLXArray] = [:],
-        denseDeltas: [String: MLXArray] = [:]
+        denseDeltas: [String: MLXArray] = [:],
+        ia3Vectors: [String: (scale: MLXArray, axis: IA3Axis)] = [:]
     ) {
         self.scale = scale
         self.pairs = pairs
         self.extras = extras
         self.denseDeltas = denseDeltas
+        self.ia3Vectors = ia3Vectors
     }
 
     init(
@@ -84,9 +87,13 @@ struct LoRAUpdate {
         }
         let configURL = directory.appending(component: "adapter_config.json")
         let configData = try Data(contentsOf: configURL)
-        switch MLXInferenceEngine.probeFineTuneType(directory) {
+        let fineTuneType = MLXInferenceEngine.probeFineTuneType(directory)
+        try Self.checkMergeableFineTuneType(fineTuneType, directory: directory)
+        switch fineTuneType {
         case "full_rank":
             self = try LoRAUpdate(fullRankData: configData, directory: directory, keys: keys)
+        case "ia3":
+            self = try LoRAUpdate(ia3Data: configData, directory: directory, keys: keys)
         case "adalora":
             self = try LoRAUpdate(adaLoRAData: configData, directory: directory, keys: keys)
         case "qalora":
@@ -132,6 +139,7 @@ struct LoRAUpdate {
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
         self.denseDeltas = [:]
+        self.ia3Vectors = [:]
     }
 
     private static func resolveMagnitude(in arrays: [String: MLXArray], base: String, isDoRA: Bool) throws -> MLXArray? {
@@ -171,6 +179,7 @@ struct LoRAUpdate {
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
         self.denseDeltas = [:]
+        self.ia3Vectors = [:]
     }
 
     private init(moeLoRAData: Data, directory: URL, keys: [String: URL]) throws {
@@ -201,6 +210,7 @@ struct LoRAUpdate {
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
         self.denseDeltas = [:]
+        self.ia3Vectors = [:]
     }
 }
 
@@ -221,6 +231,7 @@ extension LoRAUpdate {
         self.pairs = [:]
         self.extras = [:]
         self.denseDeltas = raw
+        self.ia3Vectors = [:]
     }
 }
 
@@ -281,6 +292,7 @@ extension LoRAUpdate {
         self.pairs = resolved
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
         self.denseDeltas = [:]
+        self.ia3Vectors = [:]
     }
 
     private static func loadPEFTConfig(at directory: URL) throws -> PEFTLoRAConfiguration {

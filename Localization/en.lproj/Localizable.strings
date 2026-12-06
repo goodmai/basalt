@@ -278,6 +278,8 @@
 "PV-Tuning applies to quantized targets (MACaQ, Affine, MXFP4, NF4, QTIP)." = "PV-Tuning applies to quantized targets (MACaQ, Affine, MXFP4, NF4, QTIP).";
 "Output Repository ID" = "Output Repository ID";
 "Start Conversion" = "Start Conversion";
+"8" = "8";
+"16" = "16";
 "32" = "32";
 "64" = "64";
 "128" = "128";
@@ -356,9 +358,9 @@
 "QAT refinement applies to Affine, NF4, MXFP4, NVFP4, and MACaQ targets." = "QAT refinement applies to Affine, NF4, MXFP4, NVFP4, and MACaQ targets.";
 "Post-quantization audit runner not wired yet (#616)" = "Post-quantization audit runner not wired yet (#616)";
 "Post-Quantization Quality & Fairness Audit" = "Post-Quantization Quality & Fairness Audit";
-"Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)" = "Merge Adapter (LoRA / DoRA / AdaLoRA / MoE-LoRA, Optional)";
+"Merge Adapter (LoRA / DoRA / AdaLoRA / (IA)³ / VeRA / Basis / Sparse, Optional)" = "Merge Adapter (LoRA / DoRA / AdaLoRA / (IA)³ / VeRA / Basis / Sparse, Optional)";
 "org/adapter-repo" = "org/adapter-repo";
-"Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights." = "Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights.";
+"Fuses a PEFT, mlx-lm, VeRA, PHM, OFT, FourierFT, HiRA, RoRA, LR-LoRA, RED, BitFit, SHiRA, WaveFT, FishMask, Diff Pruning, (IA)³, or mean-collapsed MoE-LoRA adapter into converted weights; nonlinear bottlenecks and soft prompts are refused cleanly." = "Fuses a PEFT, mlx-lm, VeRA, PHM, OFT, FourierFT, HiRA, RoRA, LR-LoRA, RED, BitFit, SHiRA, WaveFT, FishMask, Diff Pruning, (IA)³, or mean-collapsed MoE-LoRA adapter into converted weights; nonlinear bottlenecks and soft prompts are refused cleanly.";
 "Collapse MoE-LoRA experts to static mean" = "Collapse MoE-LoRA experts to static mean";
 "Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding." = "Off by default: dynamic MoE-LoRA adapters are refused unless you opt in to static mean folding.";
 "Target Budget: %@ bpw" = "Target Budget: %@ bpw";

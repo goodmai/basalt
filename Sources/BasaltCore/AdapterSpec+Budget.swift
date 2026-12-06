@@ -121,6 +121,12 @@ extension AdapterMethod {
                 loadBalanceWeight: loadBalanceWeight
             )
             return try matchingMoELoRA(template: template, projections: projections)
+        case .ia3:
+            return try matchingIA3(projections: projections)
+        case .softPrompt(let variant, let reparamHiddenDim):
+            return try matchingSoftPrompt(variant: variant, reparamHiddenDim: reparamHiddenDim, projections: projections)
+        case .bottleneck(let variant, let scaling):
+            return try matchingBottleneck(variant: variant, scaling: scaling, projections: projections)
         }
     }
 

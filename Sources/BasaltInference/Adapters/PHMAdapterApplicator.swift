@@ -17,11 +17,21 @@ public enum PHMAdapterApplicator {
         spec: AdapterSpec,
         targetSuffixes: [String]? = nil
     ) throws(BasaltError) -> [String] {
+        if spec.method.alternativeBasis != nil {
+            return try applyAlternative(
+                to: model,
+                spec: spec,
+                context: AlternativeApplyContext(targetSuffixes: targetSuffixes)
+            )
+        }
         try spec.validate(prefix: "adapter")
         guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
             throw .invalidRequestStructure(details: "adapter: an adapter is already applied; revert it before applying another")
         }
-        let allowGlobal: Bool = if case .adalora = spec.method { true } else { false }
+        let allowGlobal: Bool = switch spec.method {
+        case .adalora, .ia3: true
+        default: false
+        }
         let targets = try resolveTargets(in: model, spec: spec, targetSuffixes: targetSuffixes, allowGlobalScale: allowGlobal)
         for target in targets {
             let (outputDim, inputDim) = target.linear.shape
@@ -114,10 +124,11 @@ extension PHMAdapterApplicator {
         let explicitSuffixes = targetSuffixes ?? spec.targetSuffixes
         let useExtended: Bool = if includeExtendedQuantized {
             true
-        } else if case .qalora = spec.method {
-            true
         } else {
-            false
+            switch spec.method {
+            case .qalora, .ia3: true
+            default: false
+            }
         }
         if !blocks.isEmpty {
             return try resolveBlockTargets(
@@ -216,6 +227,12 @@ extension PHMAdapterApplicator {
             return try mapReplacements(targets) { try OFTLinear.from(linear: $0.linear, blockSize: blockSize, parameterization: parameterization, blockShared: blockShared) }
         case .moeLoRA(let moeConfig):
             return try mapReplacements(targets) { try MoELoRALinear.wrappedModule(linear: $0.linear, config: moeConfig) }
+        case .ia3(let ia3Config):
+            return try mapReplacements(targets) { try IA3Linear.from(linear: $0.linear, axis: ia3Config.axis(forKey: $0.relativeKey), config: ia3Config) }
+        case .softPrompt, .bottleneck:
+            throw .invalidRequestStructure(details: "adapter: \(method.fineTuneTypeIdentifier) uses dedicated applicator")
+        default:
+            throw .invalidRequestStructure(details: "adapter: method \(method.fineTuneType) requires applyAlternative")
         }
     }
 }
