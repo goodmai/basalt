@@ -7,17 +7,17 @@ import Testing
 
 @Suite("MCPToolFilter expands groups, enforces deny-overrides precedence, and matches the full MCP catalog (#484)")
 struct MCPToolFilterValueTests {
-    @Test("Group.all covers the exact 56 tools in MCPToolCatalog, partitioned into 30 base (27 text + 2 image + 1 video) and 26 experiment tools")
+    @Test("Group.all covers the exact 58 tools in MCPToolCatalog, partitioned into 30 base (27 text + 2 image + 1 video) and 28 experiment tools")
     func catalogCoverage() {
         let fullCatalog = Set(MCPToolCatalog.catalog(researchTools: true, includeImageTools: true, includeVideoTools: true).tools.map(\.name))
         let baseCatalog = Set(MCPToolCatalog.catalog(researchTools: false, includeImageTools: true, includeVideoTools: true).tools.map(\.name))
         let textBaseCatalog = Set(MCPToolCatalog.catalog(researchTools: false, includeImageTools: false, includeVideoTools: false).tools.map(\.name))
         #expect(fullCatalog == MCPToolFilter.allTools)
-        #expect(fullCatalog.count == 56)
+        #expect(fullCatalog.count == 58)
         #expect(baseCatalog == MCPToolFilter.defaultBaseTools)
         #expect(baseCatalog.count == 30)
         #expect(textBaseCatalog.count == 27)
-        #expect(MCPToolFilter.experimentTools.count == 26)
+        #expect(MCPToolFilter.experimentTools.count == 28)
         #expect(MCPToolFilter.Group.surgery.tools.isSubset(of: MCPToolFilter.Group.research.tools))
         #expect(MCPToolFilter.Group.surgery.tools.count == 12)
     }

@@ -53,6 +53,7 @@ public struct EngineConfiguration: Sendable {
     public var peftKVCoDesign = PEFTKVCoDesignConfig()
     public var wscFusion: WSCFusionConfig? = nil
     public var wscArchiveLookup: (any WSCArchiveLookup)? = nil
+    public var experimentalWSCAdapter = false
 }
 
 extension EngineConfiguration {

@@ -47,8 +47,14 @@ public enum PHMAdapterApplicator {
     @discardableResult
     public static func revert(in model: Module) -> [String] {
         let updates: [(String, Module)] = model.namedModules().compactMap { path, module in
-            guard !path.isEmpty, let layer = module as? LoRALayer else { return nil }
-            return (path, layer.reverted())
+            guard !path.isEmpty else { return nil }
+            if let layer = module as? LoRALayer {
+                return (path, layer.reverted())
+            }
+            if let wsc = module as? any WSCResidualLayer {
+                return (path, wsc.reverted())
+            }
+            return nil
         }
         updateLeafModules(in: model, updates: updates)
         model.unfreeze()

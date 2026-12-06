@@ -382,7 +382,8 @@ extension MLXInferenceEngine {
     static func attachAnyAdapterDirectory(
         _ directory: URL,
         to model: any LanguageModel,
-        baseContext: PEFTBaseContext = PEFTBaseContext()
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
+        allowExperimentalWSC: Bool = false
     ) throws(BasaltError) -> [String] {
         func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "adapter_apply \(directory.path): \(reason)") }
         if EditAdapter.isEditAdapterDirectory(directory) {
@@ -395,10 +396,13 @@ extension MLXInferenceEngine {
                 refused
             )
         }
+        if custom is WSCResidualAdapterContainer, !allowExperimentalWSC {
+            throw refused("wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it")
+        }
         if let uniform = custom as? LoRAContainer {
             return try attachContainer(uniform, to: model, refused)
         }
-        guard loraModules(of: model).isEmpty else {
+        guard loraModules(of: model).isEmpty, WSCResidualApplicator.activeLayer(in: model) == nil else {
             throw refused("another adapter is applied; undo it first")
         }
         do {
@@ -413,6 +417,9 @@ extension MLXInferenceEngine {
         if custom is SoftPromptAdapterContainer || custom is MAMAndUniPELTContainer {
             custom.unload(from: model)
             throw refused("soft-prompt and CoDesign bottleneck adapters serve through --adapter / loadAdapters, not live linear overlay attach")
+        }
+        if let wsc = WSCResidualApplicator.activeLayer(in: model) {
+            return [wsc.path]
         }
         let modules = loraModules(of: model)
         guard !modules.isEmpty else { throw refused("it matches no linear layer of this model") }
@@ -524,6 +531,7 @@ private enum CustomAdapterDirectoryLoader {
             case "oft": return try OFTAdapterContainer.from(directory: directory)
             case "vera": return try VeRAAdapterContainer.from(directory: directory)
             case "moe_lora": return try MoELoRAAdapterContainer.from(directory: directory)
+            case "wsc_residual": return try WSCResidualAdapterContainer.from(directory: directory)
             default:
                 if let classic = try MLXInferenceEngine.loadClassicTypedContainer(kind: kind, at: directory) {
                     return classic

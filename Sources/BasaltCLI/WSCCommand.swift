@@ -10,7 +10,7 @@ struct WSCCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "wsc",
         abstract: "BasaltWSC streaming n-gram table compiler and utilities",
-        subcommands: [Compile.self]
+        subcommands: [Compile.self, TrainAdapter.self]
     )
 
     struct Compile: AsyncParsableCommand {
@@ -100,7 +100,7 @@ extension WSCCommand.Compile {
         return try? inspectTokenizer(in: modelDir).0
     }
 
-    private static func inspectTokenizer(in modelDir: URL) throws -> ([UInt8], UInt32) {
+    static func inspectTokenizer(in modelDir: URL) throws -> ([UInt8], UInt32) {
         let candidates = ["tokenizer.json", "tokenizer.model", "tokenizer_config.json"]
         guard let digestBytes = candidates.lazy.compactMap({ name -> [UInt8]? in
             let url = modelDir.appending(path: name)
@@ -139,7 +139,7 @@ extension WSCCommand.Compile {
         return UInt32(min(maxCount, Int(BWSTFormat.maxVocabTokenID) + 1))
     }
 
-    private static func collectCorpusFiles(at url: URL) throws -> [URL] {
+    static func collectCorpusFiles(at url: URL) throws -> [URL] {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
             throw ValidationError("Corpus path does not exist: \(url.path)")
@@ -163,7 +163,7 @@ extension WSCCommand.Compile {
         return found.sorted { $0.path < $1.path }
     }
 
-    private static func isBinaryTokenFile(_ url: URL) -> Bool {
+    static func isBinaryTokenFile(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return ext == "u32" || ext == "tokens" || ext == "bin"
     }
@@ -198,7 +198,7 @@ extension WSCCommand.Compile {
         }
     }
 
-    private static func streamLines(
+    static func streamLines(
         at url: URL,
         handle: ([UInt8]) throws(BWSTError) -> Void
     ) throws(BWSTError) {
@@ -247,7 +247,7 @@ extension WSCCommand.Compile {
         stream.endStreamDocument()
     }
 
-    private static func unpackLittleEndianTokens(
+    static func unpackLittleEndianTokens(
         from bytes: borrowing [UInt8],
         alignedCount: Int,
         into tokenBuf: inout [UInt32]
@@ -261,7 +261,7 @@ extension WSCCommand.Compile {
         }
     }
 
-    private static func extractLineText(_ rawLine: String, isJSONL: Bool) -> String? {
+    static func extractLineText(_ rawLine: String, isJSONL: Bool) -> String? {
         guard isJSONL else { return rawLine.isEmpty ? nil : rawLine }
         guard let data = rawLine.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

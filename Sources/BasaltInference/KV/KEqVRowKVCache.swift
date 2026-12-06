@@ -135,13 +135,14 @@ final class KEqVRowKVCache: KVCacheAttentionProtocol {
         let current = append(keys: keys, values: values)
         if keyRoPE != nil {
             let (rotatedKeys, stored) = views(current)
-            return MLXFast.scaledDotProductAttention(queries: queries, keys: rotatedKeys, values: stored, scale: scale, mask: mask)
+            return FusedPrefillD512Kernel.attendOrFallback(
+                queries: queries, keys: rotatedKeys, values: stored, scale: scale, mask: mask)
         }
-        let out = MLXFast.scaledDotProductAttention(
-            queries: orderedQueries(queries),
-            keys: current[.ellipsis, ..<layout.headDim],
-            values: current[.ellipsis, (2 * layout.rotatedHalf)...],
-            scale: scale, mask: mask)
+        let ordered = orderedQueries(queries)
+        let keySlice = current[.ellipsis, ..<layout.headDim]
+        let valueSlice = current[.ellipsis, (2 * layout.rotatedHalf)...]
+        let out = FusedPrefillD512Kernel.attendOrFallback(
+            queries: ordered, keys: keySlice, values: valueSlice, scale: scale, mask: mask)
         return restoredOutput(out)
     }
 

@@ -289,7 +289,7 @@ extension PromptCacheDiskStore {
                 }
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 try savePromptCache(
-                    url: temporary, cache: cache.layers,
+                    url: temporary, cache: FusedPrefillD512KVCache.unwrapping(cache.layers),
                     metadata: PromptCacheDiskManifest.encode(
                         fingerprint: fingerprint, model: model, namespace: namespace, tokens: tokens, servesAnyPrefix: cache.isSharable),
                     state: cache.state)

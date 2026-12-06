@@ -237,6 +237,18 @@ extension ModelResearchTests {
         return request
     }
 
+    static var platonicViewSearch: PlatonicViewSearchRequest {
+        var request = PlatonicViewSearchRequest(corpusPath: "/tmp/corpus.txt")
+        request.validationScenes = 4
+        return request
+    }
+
+    static var platonicReason: PlatonicReasonRequest {
+        var request = PlatonicReasonRequest(bridgePath: "/tmp/bridge", anchorPath: "/tmp/a.npy", prompt: "What is this?")
+        request.bankPath = "/tmp/bank.jsonl"
+        return request
+    }
+
     static func labArguments(_ tool: ResearchTool) -> [String: Any] {
         switch tool {
         case .adapterApply: ["module": "model.layers.0.mlp.down_proj", "input": [1.0], "output": [2.0], "scale": 0.5, "gate": ["heldOut": ["h"], "maxKL": 0.25, "target": [["prompt": "2 + 2 =", "expected": "4"]]]]
@@ -245,6 +257,8 @@ extension ModelResearchTests {
         case .tensorUnpack: ["tensor": "w", "format": "float16"]
         case .trainExperts: ["count": 40, "seed": 7, "layers": [2, 3], "rank": 4, "iterations": 20, "heldOut": ["Name a colour."]]
         case .trainJepa: ["datasetPath": "/tmp/data.jsonl", "iterations": 2]
+        case .platonicViewSearch: ["corpusPath": "/tmp/corpus.txt", "validationScenes": 4]
+        case .platonicReason: ["bridgePath": "/tmp/bridge", "anchorPath": "/tmp/a.npy", "prompt": "What is this?", "bankPath": "/tmp/bank.jsonl"]
         case .distill: ["prompts": "/tmp/p.jsonl", "teacherUrl": "https://t.test/v1", "teacherModel": "m", "heldOut": ["Hi."], "budgetUSD": 2, "outputPricePerMillion": 10, "provider": "anthropic", "onPolicy": true]
         case .steerSearch: LabSteerTests.searchArguments
         case .steerCommit: LabSteerTests.commitArguments
@@ -262,6 +276,8 @@ extension ModelResearchTests {
         case .tensorUnpack: .pack(PackRequest(tensor: "w", format: .float16))
         case .trainExperts: .train(Self.train)
         case .trainJepa: .trainJepa(LeJEPATrainRequest(datasetPath: "/tmp/data.jsonl", iterations: 2))
+        case .platonicViewSearch: .platonicViewSearch(Self.platonicViewSearch)
+        case .platonicReason: .platonicReason(Self.platonicReason)
         case .distill: .distill(Self.distill)
         case .steerSearch: .contrast(LabSteerTests.searchRequest)
         case .steerCommit: .commitSteering(LabSteerTests.commitRequest)

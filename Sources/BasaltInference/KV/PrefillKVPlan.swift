@@ -33,7 +33,10 @@ struct PrefillKVPlan: Sendable, Equatable {
     }
 
     static func simpleLayers(in layers: [any KVCache]) -> [KVCacheSimple] {
-        layers.compactMap { type(of: $0) == KVCacheSimple.self ? ($0 as? KVCacheSimple) : nil }
+        layers.compactMap {
+            if let fused = $0 as? FusedPrefillD512KVCache { return fused.base }
+            return type(of: $0) == KVCacheSimple.self ? ($0 as? KVCacheSimple) : nil
+        }
     }
 
     func apply(to layers: [any KVCache]) {

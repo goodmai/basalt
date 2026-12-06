@@ -246,25 +246,53 @@ extension LogitStage {
         return false
     }
 
+    var isJSONConstraint: Bool {
+        if case .jsonConstraint = self { return true }
+        return false
+    }
+
     mutating func prefetchTokens(_ tokens: Span<UInt32>) {
         guard case .decodeHook(var value) = self else { return }
         value.prefetchTokens(tokens)
         self = .decodeHook(value)
     }
 
-    mutating func takeForcedTokens(limit: Int) -> [Int] {
+    mutating func prefetchPrompt(fullTokens: [UInt32], cachedPrefixCount: Int) {
+        guard case .decodeHook(var value) = self else { return }
+        if var wsc = value as? WSCResidualPrefetchHook {
+            wsc.prefetchPrompt(fullTokens: fullTokens, cachedPrefixCount: cachedPrefixCount)
+            self = .decodeHook(wsc)
+            return
+        }
+        value.prefetchTokens(fullTokens.span)
+        self = .decodeHook(value)
+    }
+
+    mutating func mutateDecodeHook(_ body: (inout any DecodeLogitHook) -> Void) {
+        guard case .decodeHook(var value) = self else { return }
+        body(&value)
+        self = .decodeHook(value)
+    }
+
+    mutating func takeForcedTokens(
+        limit: Int,
+        grammarJumpForward: Bool = true,
+        allowDKEJumpForward: Bool = true
+    ) -> [Int] {
         switch self {
         case .jsonConstraint(var value):
+            guard grammarJumpForward else { return [] }
             let tokens = value.takeForcedTokens(limit: limit)
             self = .jsonConstraint(value)
             return tokens
         case .decodeHook(let value):
-            guard var source = value as? any ForcedTokenSource else { return [] }
+            let allows = value is DKELogitHook ? allowDKEJumpForward : grammarJumpForward
+            guard allows, var source = value as? any ForcedTokenSource else { return [] }
             let tokens = source.takeForcedTokens(limit: limit)
             if let updated = source as? any DecodeLogitHook { self = .decodeHook(updated) }
             return tokens
         case .other(let value):
-            guard var source = value as? any ForcedTokenSource else { return [] }
+            guard grammarJumpForward, var source = value as? any ForcedTokenSource else { return [] }
             let tokens = source.takeForcedTokens(limit: limit)
             self = .other(source)
             return tokens
@@ -342,6 +370,18 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
         }
     }
 
+    var isDKEEmitting: Bool {
+        guard hasDecodeHook else { return false }
+        return stages.contains {
+            if case .decodeHook(let hook) = $0 { return hook.isDKEEmitting }
+            return false
+        }
+    }
+
+    var hasJSONConstraint: Bool {
+        stages.contains(where: \.isJSONConstraint)
+    }
+
     init(capacity: Int = 0) {
         stages = ContiguousArray()
         if capacity > 0 { stages.reserveCapacity(capacity) }
@@ -404,10 +444,21 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
         for index in stages.indices { stages[index].prefetchTokens(tokens) }
     }
 
+    mutating func prefetchPrompt(fullTokens: [UInt32], cachedPrefixCount: Int) {
+        guard hasDecodeHook else { return }
+        for index in stages.indices {
+            stages[index].prefetchPrompt(fullTokens: fullTokens, cachedPrefixCount: cachedPrefixCount)
+        }
+    }
+
+    mutating func mutateDecodeHooks(_ body: (inout any DecodeLogitHook) -> Void) {
+        guard hasDecodeHook else { return }
+        for index in stages.indices { stages[index].mutateDecodeHook(body) }
+    }
     func process(logits: MLXArray) -> MLXArray {
         var current = logits
         var bypassStochastic = false
-        let dkeEmitting = hasPostPenaltyFilterBypass
+        let dkeEmitting = hasPostPenaltyFilterBypass || isDKEEmitting
         for index in stages.indices {
             let stage = stages[index]
             if bypassStochastic && stage.isStochasticFilter { continue }
@@ -428,10 +479,19 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
     }
 
     mutating func takeForcedTokens(limit: Int) -> [Int] {
+        takeForcedTokens(limit: limit, grammarJumpForward: true)
+    }
+
+    mutating func takeForcedTokens(limit: Int, grammarJumpForward: Bool) -> [Int] {
         guard hasForcedSource, limit > 0 else { return [] }
+        let allowDKE = !hasJSONConstraint
+        guard grammarJumpForward || (hasDecodeHook && allowDKE) else { return [] }
         var result: [Int] = []
         for index in stages.indices where result.count < limit {
-            result.append(contentsOf: stages[index].takeForcedTokens(limit: limit - result.count))
+            result.append(contentsOf: stages[index].takeForcedTokens(
+                limit: limit - result.count,
+                grammarJumpForward: grammarJumpForward,
+                allowDKEJumpForward: allowDKE))
         }
         return result
     }

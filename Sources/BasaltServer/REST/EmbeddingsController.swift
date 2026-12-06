@@ -7,32 +7,6 @@ struct EmbeddingsController: Sendable {
     let engine: (any EmbeddingEngine)?
     let gate: GenerationGate?
 
-    struct EmbeddingRequest: Decodable {
-        let input: [EmbeddingInput]
-        let encodingFormat: String?
-        let dimensions: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case input, dimensions
-            case encodingFormat = "encoding_format"
-        }
-
-        init(from decoder: any Decoder) throws {
-            let container = try decoder.container(keyedBy: CodingKeys.self)
-            if let text = try? container.decode(String.self, forKey: .input) {
-                input = [.text(text)]
-            } else if let texts = try? container.decode([String].self, forKey: .input) {
-                input = texts.map(EmbeddingInput.text)
-            } else if let ids = try? container.decode([Int].self, forKey: .input) {
-                input = [.tokens(ids)]
-            } else {
-                input = try container.decode([[Int]].self, forKey: .input).map(EmbeddingInput.tokens)
-            }
-            encodingFormat = try container.decodeIfPresent(String.self, forKey: .encodingFormat)
-            dimensions = try container.decodeIfPresent(Int.self, forKey: .dimensions)
-        }
-    }
-
     struct RerankRequest: Decodable {
         struct Document: Codable { let text: String }
 
@@ -117,12 +91,21 @@ struct EmbeddingsController: Sendable {
         guard let engine, let model = engine.models.first(where: { $0.task == .embedding }) else {
             return failure(.notFound, "No embedding model is loaded; start basalt serve with --embedding-model <repo|dir>.")
         }
-        let data = Data(try await request.body.collect(upTo: ChatPipeline.textBodyLimit).readableBytesView)
-        guard let dto = try? JSONDecoder().decode(EmbeddingRequest.self, from: data) else {
-            return failure(.badRequest, "\"input\" must be a string, an array of strings or an array of token arrays.")
+        let data = Data(try await request.body.collect(upTo: ChatPipeline.bodyLimit).readableBytesView)
+        let dto: EmbeddingRequest
+        do {
+            dto = try JSONDecoder().decode(EmbeddingRequest.self, from: data)
+        } catch let error as BasaltError {
+            return ProviderErrorResponse.response(for: error, path: "/v1/embeddings")
+        } catch {
+            return failure(.badRequest, "\"input\" must be a string, an array of strings, token arrays or image inputs.")
         }
         guard !dto.input.isEmpty, dto.input.allSatisfy(\.hasContent) else {
             return failure(.badRequest, "\"input\" must not be empty and must not contain empty strings or token arrays.")
+        }
+        let totalImageBytes = dto.input.reduce(0) { $0 + $1.imageByteCount }
+        guard totalImageBytes <= ImageInput.maxTotalBytes else {
+            return failure(.badRequest, "images in one request exceed the \(ImageInput.maxTotalBytes >> 20) MB total limit.")
         }
         guard dto.input.count <= EmbeddingLimits.maxInputs else {
             return failure(.contentTooLarge, "At most \(EmbeddingLimits.maxInputs) inputs per request, got \(dto.input.count).")
@@ -201,14 +184,5 @@ struct EmbeddingsController: Sendable {
 
     private func failure(_ status: HTTPResponse.Status, _ message: String) -> Response {
         ProviderErrorResponse.response(status: status, message: message, shape: .openAI)
-    }
-}
-
-private extension EmbeddingInput {
-    var hasContent: Bool {
-        switch self {
-        case .text(let text): !text.isEmpty
-        case .tokens(let ids): !ids.isEmpty
-        }
     }
 }

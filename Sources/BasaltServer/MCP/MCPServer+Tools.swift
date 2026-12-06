@@ -132,7 +132,7 @@ extension ResearchCall {
             try await model.undo(overlay)
             return .text("Overlay \(overlay) undone")
         case .compare(let request): return .json(try await model.compare(request))
-        case .adapter, .gate, .pack, .train, .trainJepa, .distill, .contrast, .commitSteering, .traceTokens, .activationContrast:
+        case .adapter, .gate, .pack, .train, .trainJepa, .platonicViewSearch, .platonicReason, .distill, .contrast, .commitSteering, .traceTokens, .activationContrast:
             return try await run(on: Self.lab(model))
         }
     }
@@ -144,6 +144,8 @@ extension ResearchCall {
         case .pack(let request): .json(try await lab.pack(request))
         case .train(let request): .json(try await lab.train(request))
         case .trainJepa(let request): .json(try await lab.trainJEPA(request))
+        case .platonicViewSearch(let request): .json(try await lab.searchPlatonicViews(request))
+        case .platonicReason(let request): .json(try await lab.platonicReason(request))
         case .contrast(let request): .json(try await lab.contrast(request))
         case .commitSteering(let commit): .json(try await lab.commitSteering(commit))
         case .traceTokens(let request): .json(try await lab.traceTokens(request))

@@ -133,6 +133,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     )
     var dflash = false
 
+    @Flag(
+        name: .customLong("experimental-wsc-adapter"),
+        help: "Enable Mode B co-trained sparse .bwst residual embedding adapters (#1038). Adapters of type wsc_residual are refused without this flag"
+    )
+    var wscAdapter = false
+
     func applyKernelEnvironment(_ set: (String, String) -> Void = { setenv($0, $1, 1) }) {
         if macaqActivations != .fp16 { set("BASALT_MACAQ_ACTIVATIONS", macaqActivations.rawValue) }
         if let loopExit { set("BASALT_LOOP_EXIT", String(loopExit)) }

@@ -31,6 +31,7 @@ struct ModelFacts: Sendable {
     var imageToken: Int?
     var transcribesAudio = false
     var prefillScratch: PrefillAttentionScratch?
+    var fusedPrefillD512Plan: FusedPrefillD512Plan? = nil
     var visionTower: CoreAIVisionTower?
     var polarRotated: Int?
     var deltas: [String: AppliedDelta] = [:]

@@ -19,6 +19,7 @@ public final class WSCTieredCache: WSCArchiveLookup, Sendable {
 
     public var minOrder: Int { archive.minOrder }
     public var maxOrder: Int { archive.maxOrder }
+    public var tier1MaxOrder: Int { configuration.tier1MaxOrder }
     public var stats: WSCCacheStats { storage.withLock { $0.core.stats } }
     public var isClosed: Bool { storage.withLock { $0.core.isClosed } }
 
@@ -58,6 +59,28 @@ public final class WSCTieredCache: WSCArchiveLookup, Sendable {
         return storage.withLock { box in
             box.core.tryLookupSync(key: key, isTier1: order <= configuration.tier1MaxOrder)
         }
+    }
+
+    public func tryLookupTier1Sync(contextTokens: [UInt32]) -> WSCContextEntry? {
+        let order = contextTokens.count + 1
+        guard !contextTokens.isEmpty, order >= minOrder, order <= min(maxOrder, tier1MaxOrder) else {
+            return nil
+        }
+        let key = WSCContextKey(tokens: contextTokens)
+        return storage.withLock { box in
+            box.core.tryLookupSync(key: key, isTier1: true)
+        }
+    }
+
+    public func prefetchTier1(contextTokens: [UInt32]) {
+        let order = contextTokens.count + 1
+        guard !contextTokens.isEmpty, order >= minOrder, order <= min(maxOrder, tier1MaxOrder) else {
+            return
+        }
+        let key = WSCContextKey(tokens: contextTokens)
+        let taskID = storage.withLock { $0.core.planTier1Prefetch(key: key) }
+        guard let taskID else { return }
+        spawnTier1Task(taskID: taskID, key: key, contextTokens: contextTokens)
     }
 
     public func prefetch(contextTokens: [UInt32], epoch: UInt64) {

@@ -8,6 +8,8 @@ public protocol ModelLab: ModelResearch {
     func commitSteering(_ commit: SteeringCommit) async throws(BasaltError) -> AdapterVerdict
     func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport
     func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport
+    func searchPlatonicViews(_ request: PlatonicViewSearchRequest) async throws(BasaltError) -> PlatonicViewSearchReport
+    func platonicReason(_ request: PlatonicReasonRequest) async throws(BasaltError) -> PlatonicReasonResponse
     func distill(_ request: DistillRequest, lease: StepLease?) async throws(BasaltError) -> DistillReport
     func score(_ request: ScoreRequest) async throws(BasaltError) -> ScoreReport
     func traceTokens(_ request: TokenTraceRequest) async throws(BasaltError) -> TokenTraceReport
@@ -36,6 +38,12 @@ extension ModelLab {
     public func commitSteering(_ commit: SteeringCommit) async throws(BasaltError) -> AdapterVerdict { throw Self.unavailable("steering commit") }
     public func train(_ request: TrainRequest) async throws(BasaltError) -> TrainReport { throw Self.unavailable("expert training") }
     public func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport { throw Self.unavailable("JEPA training") }
+    public func searchPlatonicViews(_ request: PlatonicViewSearchRequest) async throws(BasaltError) -> PlatonicViewSearchReport {
+        throw Self.unavailable("platonic view search")
+    }
+    public func platonicReason(_ request: PlatonicReasonRequest) async throws(BasaltError) -> PlatonicReasonResponse {
+        throw Self.unavailable("platonic reasoning")
+    }
     public func distill(_ request: DistillRequest, lease: StepLease?) async throws(BasaltError) -> DistillReport { throw Self.unavailable("distillation") }
     public func score(_ request: ScoreRequest) async throws(BasaltError) -> ScoreReport { throw Self.unavailable("scoring") }
     public func traceTokens(_ request: TokenTraceRequest) async throws(BasaltError) -> TokenTraceReport { throw Self.unavailable("token tracing") }

@@ -172,7 +172,9 @@ final class BatchCore {
             return model(tokens, cache: layers)
         }
         if let probable = model as? any BasaltProbableModel {
-            return probable.forwardWithProbe(tokens, cache: layers, probe: probe)
+            return withBasaltForwardProbe(probe) {
+                probable.forwardWithProbe(tokens, cache: layers, probe: probe)
+            }
         }
         return withBasaltForwardProbe(probe) {
             model(tokens, cache: layers)
@@ -353,6 +355,7 @@ package struct DecodingSettings {
     package var kvScheme: String? = nil
     package var forwardProbe: (any ForwardProbe)? = nil
     package var patchKV: PatchKVRuntime? = nil
+    package var sampling: SamplingSpecification? = nil
 }
 
 extension DecodingSettings {
@@ -371,6 +374,7 @@ extension DecodingSettings {
         self.quantizedKVStart = parameters.quantizedKVStart
         self.kvScheme = parameters.kvScheme
         self.forwardProbe = forwardProbe
+        self.sampling = SamplingSpecification(parameters: parameters)
     }
 }
 
@@ -382,10 +386,12 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
     let promptPrefillTime: TimeInterval
 
     static func batchableLayers(_ cache: [KVCache]) -> [KVCache]? {
-        let hasAttention = cache.contains { type(of: $0) == KVCacheSimple.self || type(of: $0) == QuantizedKVCache.self }
+        let hasAttention = cache.contains {
+            type(of: $0) == KVCacheSimple.self || $0 is FusedPrefillD512KVCache || type(of: $0) == QuantizedKVCache.self
+        }
         let batchable = !cache.isEmpty && hasAttention
             && cache.allSatisfy {
-                type(of: $0) == KVCacheSimple.self || type(of: $0) == QuantizedKVCache.self
+                type(of: $0) == KVCacheSimple.self || $0 is FusedPrefillD512KVCache || type(of: $0) == QuantizedKVCache.self
                     || $0 is ArraysCache || BatchRotatingKVCache.admits($0)
             }
         return batchable ? cache : nil
@@ -404,6 +410,7 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         let first = try seat.core.model.evaluating {
             let logits = try Self.prefillLogits(
                 input: input, model: model, layers: layers, prefill: decoding.prefill, probe: prefillProbe)
+            layers = FusedPrefillD512KVCache.unwrapping(layers)
             let last = logits[0..., -1, 0...]
             let first = decoding.sampler.sample(logits: decoding.processor?.process(logits: last) ?? last)
             if let kvBits = decoding.kvBits {

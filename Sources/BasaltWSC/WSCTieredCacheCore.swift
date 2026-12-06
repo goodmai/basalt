@@ -253,6 +253,14 @@ struct WSCCacheCore: Sendable {
         )
     }
 
+    mutating func planTier1Prefetch(key: WSCContextKey) -> UInt64? {
+        guard !isClosed, !tier1.contains(key), !tier1Pending.contains(key) else {
+            return nil
+        }
+        tier1Pending.insert(key)
+        return allocatePendingTask()
+    }
+
     private mutating func planTierPrefetch(
         key: WSCContextKey,
         isTier1: Bool,
@@ -261,11 +269,9 @@ struct WSCCacheCore: Sendable {
         waitersToResume: [CheckedContinuation<Void, Never>]
     ) -> PrefetchDispatch? {
         if isTier1 {
-            guard !tier1.contains(key), !tier1Pending.contains(key) else {
+            guard let taskID = planTier1Prefetch(key: key) else {
                 return emptyDispatchIfNeeded(toCancel: toCancel, waiters: waitersToResume)
             }
-            tier1Pending.insert(key)
-            let taskID = allocatePendingTask()
             return PrefetchDispatch(kind: .tier1(taskID: taskID), toCancel: toCancel, waitersToResume: waitersToResume)
         }
         guard !epochTimedOut, tier2Ready[key] == nil, !tier2Pending.contains(key) else {

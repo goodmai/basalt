@@ -18,6 +18,27 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "BEIR directory (corpus.jsonl, queries.jsonl, qrels/train.tsv): train on one [query, passage] scene per positive train qrel instead of --dataset")
     var viewsFromQrels: String?
 
+    @Option(name: .long, help: "Unpaired text corpus (.txt or .jsonl): run Platonic View Search (PVS) to generate GoodViewDataset JSONL before training")
+    var pvs: String?
+
+    @Option(name: .customLong("pvs-strategies"), help: "Comma-separated PVS strategies (structural,causal,counterfactual,multi-scale)")
+    var pvsStrategies: String?
+
+    @Option(name: .customLong("pvs-views-out"), help: "Optional path to save PVS-generated GoodViewDataset JSONL")
+    var pvsViewsOut: String?
+
+    @Option(name: .customLong("pvs-validation-scenes"), help: "Validation passages scored per PVS candidate strategy (default: 16)")
+    var pvsValidationScenes: Int = 16
+
+    @Option(name: .customLong("pvs-max-scenes"), help: "Maximum passages exported by PVS (default: 256)")
+    var pvsMaxScenes: Int = 256
+
+    @Option(name: .customLong("pvs-probe-anchors"), help: "Optional probe anchor matrix (.safetensors/.npy/.jsonl) for PVS alignment scoring")
+    var pvsProbeAnchors: String?
+
+    @Option(name: .customLong("pvs-probe-texts"), help: "Optional paired probe texts (.txt/.jsonl) for PVS alignment scoring")
+    var pvsProbeTexts: String?
+
     @Option(name: .long, help: "New output directory for adapters.safetensors and jepa_projector.safetensors (default: ~/.basalt/adapters)")
     var output: String?
 
@@ -45,7 +66,16 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
     var optimizer: TrainingOptimizerKind { optimizerOptions.optimizer }
 
     func validate() throws {
-        guard (dataset == nil) != (viewsFromQrels == nil) else { throw ValidationError("Pass exactly one of --dataset and --views-from-qrels") }
+        let sourceCount = [dataset, viewsFromQrels, pvs].compactMap { $0 }.count
+        guard sourceCount == 1 else {
+            throw ValidationError("Pass exactly one of --dataset, --views-from-qrels, and --pvs")
+        }
+        if let pvsStrategies {
+            _ = try PlatonicViewStrategy.parseList(pvsStrategies)
+        }
+        guard (pvsProbeAnchors != nil) == (pvsProbeTexts != nil) else {
+            throw ValidationError("Pass both --pvs-probe-anchors and --pvs-probe-texts together")
+        }
     }
 
     static func writeViews(beir directory: String) throws -> String {
@@ -62,16 +92,21 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
     }
 
     mutating func run() async throws {
-        guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
-            throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
-        }
+        let modelPath = try PlatonicCLIHelper.resolveModelPath(model)
         let views = try viewsFromQrels.map(Self.writeViews)
-        defer { if let views { try? FileManager.default.removeItem(atPath: views) } }
-        let datasetPath = views ?? dataset ?? ""
+        let pvsTemp = pvs != nil && pvsViewsOut == nil
+            ? FileManager.default.temporaryDirectory.appending(path: "basalt-pvs-views-\(UUID().uuidString).jsonl").path
+            : nil
+        defer {
+            if let views { try? FileManager.default.removeItem(atPath: views) }
+            if let pvsTemp { try? FileManager.default.removeItem(atPath: pvsTemp) }
+        }
         let engine = MLXInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine)
         defer { await orchestrator.shutdown() }
         try await orchestrator.loadModel(path: modelPath)
+        let pvsDataset = try await runPVSIfRequested(engine: engine, tempPath: pvsTemp)
+        let datasetPath = pvsDataset ?? views ?? dataset ?? ""
         var request = LeJEPATrainRequest(datasetPath: datasetPath, iterations: iterations)
         (request.output, request.rank, request.batchSize, request.maxSeqLen, request.optimizer) = (output, rank, batchSize, maxSeqLen, optimizer)
         (request.loraTopLayers, request.servedSigReg) = (loraTopLayers, servedSigreg)
@@ -82,5 +117,22 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
         print("loss: \(report.losses.first ?? .nan) -> \(report.losses.last ?? .nan)")
         if let served = report.servedSigRegLosses { print("served SIGReg: \(served.first ?? .nan) -> \(served.last ?? .nan)") }
         print("embedding rank: \(report.embeddingRankBefore.map(String.init) ?? "-") -> \(report.embeddingRankAfter.map(String.init) ?? "-")")
+    }
+
+    private func runPVSIfRequested(engine: MLXInferenceEngine, tempPath: String?) async throws -> String? {
+        guard let pvsCorpus = pvs else { return nil }
+        let outPath = pvsViewsOut ?? tempPath
+        var request = PlatonicViewSearchRequest(corpusPath: pvsCorpus, outputPath: outPath)
+        if let pvsStrategies {
+            request.strategies = try PlatonicViewStrategy.parseList(pvsStrategies)
+        }
+        request.validationScenes = pvsValidationScenes
+        request.maxCorpusScenes = pvsMaxScenes
+        request.maxSeqLen = maxSeqLen
+        request.probeAnchorsPath = pvsProbeAnchors
+        request.probeTextsPath = pvsProbeTexts
+        let report = try await engine.searchPlatonicViews(request)
+        PlatonicCLIHelper.printSearchReport(report)
+        return outPath
     }
 }
