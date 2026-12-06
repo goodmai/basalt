@@ -52,3 +52,35 @@ struct GenerationHandOffTests {
         await MLXInferenceEngine.settle(launch.task, cancelled: false)
     }
 }
+
+extension GenerationHandOffTests {
+    @Test("DJ-6 regression: loadFailed transitions a warming model at the same epoch to failed without affecting warmed models")
+    func warmingLoadFailureTransitionsToFailed() throws {
+        let container = try TinyModel.container(.gemma4)
+        let warming = EngineState.reduce(
+            .loading(epoch: 2, path: "/m"),
+            .loadFinished(2, container, ModelFacts(description: "/m"), warming: true))
+        let failed = EngineState.reduce(warming, .loadFailed(2, .inferenceError("ring failed")))
+        guard case .failed(let epoch, _) = failed else {
+            Issue.record("expected .failed state when warming load fails")
+            return
+        }
+        #expect(epoch == 2)
+        #expect(failed.attached == nil)
+
+        let stale = EngineState.reduce(warming, .loadFailed(1, .inferenceError("old")))
+        #expect(stale.attached?.epoch == 2)
+
+        let warmed = EngineState.reduce(warming, .warmed(2))
+        let ignored = EngineState.reduce(warmed, .loadFailed(2, .inferenceError("late")))
+        #expect(ignored.loaded?.epoch == 2)
+    }
+
+    @Test("DJ-6 regression: stale-epoch wireWorkingSet does not install a wired ticket")
+    func staleEpochWireWorkingSetDoesNotLeakTicket() async throws {
+        let engine = MLXInferenceEngine(EngineConfiguration(wiresWorkingSet: true))
+        await engine.attach(try TinyModel.container(.gemma4))
+        await engine.wireWorkingSet(epoch: ModelEpoch(0))
+        #expect(await engine.wiredLimitBytes == nil)
+    }
+}

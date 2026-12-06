@@ -43,6 +43,11 @@ extension PlatonicViewSearchRequest {
         isCausal = try MCPArguments.optionalBoolean("isCausal", in: args) ?? isCausal
         probeAnchorsPath = try MCPArguments.string("probeAnchorsPath", in: args)
         probeTextsPath = try MCPArguments.string("probeTextsPath", in: args)
+        do throws(BasaltError) {
+            try PlatonicViewSearchCore.validate(self)
+        } catch {
+            throw .invalidParams(error.localizedDescription)
+        }
     }
 }
 

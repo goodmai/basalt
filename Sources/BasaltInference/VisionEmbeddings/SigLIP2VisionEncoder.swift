@@ -127,7 +127,8 @@ final class SigLIP2VisionEmbeddings: Module {
     }
 
     func encodeSingle(_ image: PreparedVisionImage) -> MLXArray {
-        let dtype = positionEmbedding.weight.dtype
+        let posTable = positionEmbedding(MLXArray(Int32(0) ..< Int32(config.positionCount)))
+        let dtype = posTable.dtype
         let patches = VisionImagePreprocessor.patchify(
             pixelValuesHWC: image.pixelValuesHWC.asType(dtype),
             patchSize: config.patchSize,
@@ -135,7 +136,7 @@ final class SigLIP2VisionEmbeddings: Module {
             gridWidth: image.gridWidth)
         let patchEmbedded = patchEmbedding(patches)
         let side = config.gridSide
-        let posGrid = positionEmbedding.weight.reshaped(side, side, config.hiddenSize)
+        let posGrid = posTable.reshaped(side, side, config.hiddenSize)
         let resizedPos = VisionImageResampler.resizeHWC(
             posGrid,
             height: image.gridHeight,

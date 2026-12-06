@@ -121,8 +121,12 @@ public struct DKECalibArtifact: Equatable, Sendable {
                 negCount: shape.negCount)
         }
         guard mu.count == shape.hiddenDim else { throw .invalidBounds(section: "mu") }
-        guard wWhit.count == shape.projectedDim * shape.hiddenDim else { throw .invalidBounds(section: "wWhit") }
-        guard bNegBits.count == shape.negCount * shape.projectedDim else { throw .invalidBounds(section: "bNeg") }
+        let (wExpected, wOverflow) = shape.projectedDim.multipliedReportingOverflow(by: shape.hiddenDim)
+        guard !wOverflow else { throw .integerOverflow }
+        guard wWhit.count == wExpected else { throw .invalidBounds(section: "wWhit") }
+        let (bExpected, bOverflow) = shape.negCount.multipliedReportingOverflow(by: shape.projectedDim)
+        guard !bOverflow else { throw .integerOverflow }
+        guard bNegBits.count == bExpected else { throw .invalidBounds(section: "bNeg") }
         self.metadata = metadata
         self.shape = shape
         self.mu = mu
@@ -189,7 +193,9 @@ public enum DKECalibFormat {
     public static func readHeader(from url: URL) throws -> DKECalibHeader {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let fileSize = try Int(handle.seekToEnd())
+        guard let fileSize = Int(exactly: try handle.seekToEnd()) else {
+            throw DKECalibError.integerOverflow
+        }
         try handle.seek(toOffset: 0)
         guard fileSize >= pageAlignment, let pageZero = try handle.read(upToCount: pageAlignment) else {
             throw DKECalibError.truncatedFile(expected: pageAlignment, actual: fileSize)
@@ -199,7 +205,7 @@ public enum DKECalibFormat {
 
     public static func decode(from data: Data) throws(DKECalibError) -> DKECalibArtifact {
         let header = try DKECalibCodec.decodeHeader(from: data, totalBytes: data.count)
-        let payloadSlice = data[pageAlignment ..< data.count]
+        let payloadSlice = DKECalibIntegrity.slice(data, pageAlignment ..< data.count)
         let actualCRC = DKECalibIntegrity.crc32c(payloadSlice.bytes)
         guard actualCRC == header.payloadCRC32C else {
             throw .payloadCRCMismatch(expected: header.payloadCRC32C, actual: actualCRC)
@@ -257,10 +263,10 @@ private enum DKECalibCodec {
         let ranges = try decodeRanges(raw)
         try validateLayout(totalBytes: totalBytes, shape: shape, ranges: ranges)
         let payloadCRC = DKECalibIntegrity.loadLE(raw, at: DKECalibFormat.payloadCRCFieldOffset) as UInt32
-        let payloadSHA = Data(data[DKECalibFormat.sha256FieldOffset ..< DKECalibFormat.sha256FieldOffset + 32])
+        let payloadSHA = Data(DKECalibIntegrity.slice(data, DKECalibFormat.sha256FieldOffset ..< DKECalibFormat.sha256FieldOffset + 32))
         let metadata: DKECalibMetadata
         do {
-            metadata = try JSONDecoder().decode(DKECalibMetadata.self, from: data[ranges.meta])
+            metadata = try JSONDecoder().decode(DKECalibMetadata.self, from: DKECalibIntegrity.slice(data, ranges.meta))
         } catch {
             throw .invalidMetadata(error.localizedDescription)
         }
@@ -402,6 +408,10 @@ public enum DKECalibIntegrity {
             crc = crc32cTable[Int((crc ^ UInt32(raw[index])) & 0xFF)] ^ (crc >> 8)
         }
         return ~crc
+    }
+
+    static func slice(_ data: Data, _ range: Range<Int>) -> Data {
+        data[(data.startIndex + range.lowerBound) ..< (data.startIndex + range.upperBound)]
     }
 
     static func loadLE<T: FixedWidthInteger & BitwiseCopyable>(_ raw: RawSpan, at offset: Int) -> T {

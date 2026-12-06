@@ -24,17 +24,17 @@ extension WSCModeBTrainer {
         maxSeqLen: Int
     ) -> Float? {
         guard !batches.isEmpty else { return nil }
-        var totalLoss: Float = 0
-        var totalWeight: Float = 0
+        var totalLoss: Double = 0
+        var totalWeight: Double = 0
         for item in batches {
             let prepared = WSCPreparedSequenceBatch.make(sequences: item.rows, maxSeqLen: maxSeqLen)
-            let batchWeight = prepared.mask.sum().item(Float.self)
+            let batchWeight = Double(prepared.mask.sum().item(Float.self))
             guard batchWeight > 0 else { continue }
-            let loss = evaluateSingleBatch(model: model, batch: prepared, sparse: item.sparse)
+            let loss = Double(evaluateSingleBatch(model: model, batch: prepared, sparse: item.sparse))
             totalLoss += loss * batchWeight
             totalWeight += batchWeight
         }
-        return totalWeight > 0 ? totalLoss / totalWeight : nil
+        return totalWeight > 0 ? Float(totalLoss / totalWeight) : nil
     }
 
     static func runPrebuiltOnLoadedModel(
@@ -58,6 +58,7 @@ extension WSCModeBTrainer {
         let stepState = makeTrainingState(model: model, config: config)
         var lastLoss: Float = 0
         for item in dataset.train {
+            try Task.checkCancellation()
             let prepared = WSCPreparedSequenceBatch.make(sequences: item.rows, maxSeqLen: config.maxSeqLen)
             lastLoss = try executeStep(
                 model: model,
@@ -131,6 +132,7 @@ extension MLXInferenceEngine {
         expectedTokenizerSHA256: [UInt8]? = nil
     ) async throws -> WSCModeBTrainResult {
         guard let container else { throw BasaltError.modelNotLoaded }
+        let epoch = modelEpoch
         var config = explicitConfig
         try config.validate()
         let usableDomain = corpus.domain.filter { $0.count >= 2 }
@@ -146,9 +148,11 @@ extension MLXInferenceEngine {
             expectedTokenizerSHA256: expectedTokenizerSHA256,
             validation: .full
         )
+        defer { await archive.close() }
         let modelVocabSize = try await container.perform { context in
             try WSCResidualApplicator.findPrimaryEmbedding(in: context.model).1.shape.0
         }
+        guard epoch == modelEpoch, self.container != nil else { throw BasaltError.modelNotLoaded }
         let vocabSize = min(modelVocabSize, Int(archive.header.vocabSize))
         config.bwstTokenizerSHA256Hex = archive.header.tokenizerSHA256
             .map { String(format: "%02x", $0) }
@@ -162,7 +166,10 @@ extension MLXInferenceEngine {
             config: frozenConfig
         )
         await archive.close()
-        return try await container.perform { context in
+        guard epoch == modelEpoch, let activeContainer = self.container else {
+            throw BasaltError.modelNotLoaded
+        }
+        return try await activeContainer.perform { context in
             try WSCModeBTrainer.runPrebuiltOnLoadedModel(
                 model: context.model,
                 dataset: dataset,
@@ -187,6 +194,7 @@ extension MLXInferenceEngine {
         var trainBatches: [WSCPrebuiltBatch] = []
         trainBatches.reserveCapacity(config.iterations)
         for stepIndex in 0 ..< config.iterations {
+            try Task.checkCancellation()
             let chosen = schedule.nextBatch(size: config.batchSize)
             let prepared = WSCPreparedSequenceBatch.make(sequences: chosen, maxSeqLen: config.maxSeqLen)
             let dropoutSeed = config.seed &+ UInt64(stepIndex) &* 0x9E37_79B9_7F4A_7C15

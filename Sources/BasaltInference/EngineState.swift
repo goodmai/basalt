@@ -90,6 +90,14 @@ enum EngineState: Sendable {
         epoch < previous.epoch ? ["the epoch went back from \(previous.epoch) to \(epoch)"] : []
     }
 
+    private func isActiveLoad(epoch: ModelEpoch) -> Bool {
+        switch self {
+        case .loading(epoch, _): true
+        case .ready(let model): model.epoch == epoch && model.warming
+        case .unloaded, .failed, .loading: false
+        }
+    }
+
     static func reduce(_ state: EngineState, _ event: EngineEvent) -> EngineState {
         switch event {
         case .loadStarted(let path):
@@ -102,7 +110,7 @@ enum EngineState: Sendable {
             model.warming = false
             return .ready(model)
         case .loadFailed(let epoch, let error):
-            guard case .loading(epoch, _) = state else { return state }
+            guard state.isActiveLoad(epoch: epoch) else { return state }
             return .failed(epoch: epoch, error: error)
         case .learned(let epoch, let learn):
             guard case .ready(var model) = state, model.epoch == epoch else { return state }

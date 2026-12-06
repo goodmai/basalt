@@ -109,6 +109,9 @@ public struct SelfEditCommand: AsyncParsableCommand {
     @Option(name: .long, help: "Max generation tokens per editor turn (defaults to 1024 local, 4096 cloud).")
     public var maxEditorTokens: Int?
 
+    @Flag(name: .long, help: "Allow local editor reasoning/thinking tokens before JSON output.")
+    public var editorThinking: Bool = false
+
     @Option(name: .long, help: "Comma-separated deterministic seeds for paired evaluation (default: 42).")
     public var seeds: String = "42"
 

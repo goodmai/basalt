@@ -299,10 +299,18 @@ public enum PlatonicPromptBuilder {
         guard request.temperature.isFinite, (0.0 ... 2.0).contains(request.temperature) else {
             throw .invalidRequestStructure(details: "platonic_reason: temperature must be in [0, 2]")
         }
-        if request.mode == .inContext, (request.bankPath ?? "").isEmpty {
+        if let clusters = request.eMeansClusters, clusters < 1 {
+            throw .invalidRequestStructure(details: "platonic_reason: eMeansClusters must be >= 1")
+        }
+        guard request.nprobe >= 1 else {
+            throw .invalidRequestStructure(details: "platonic_reason: nprobe must be >= 1")
+        }
+        let trimmedBank = (request.bankPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if request.mode == .inContext, trimmedBank.isEmpty {
             throw .invalidRequestStructure(details: "platonic_reason: in-context mode requires bankPath")
         }
-        if request.mode == .latentDecoder, (request.decoderPath ?? "").isEmpty {
+        let trimmedDecoder = (request.decoderPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if request.mode == .latentDecoder, trimmedDecoder.isEmpty {
             throw .invalidRequestStructure(details: "platonic_reason: latent-decoder mode requires decoderPath")
         }
     }
@@ -314,8 +322,16 @@ public enum PlatonicPromptBuilder {
         guard !request.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw .invalidRequestStructure(details: "platonic_decoder: output must not be empty")
         }
+        let hasEmbeddings = !(request.embeddingsPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAdapter = !(request.jepaAdapterPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !(hasEmbeddings && hasAdapter) else {
+            throw .invalidRequestStructure(details: "platonic_decoder: embeddingsPath and jepaAdapterPath are mutually exclusive")
+        }
         guard (1 ... 64).contains(request.prefixLength) else {
             throw .invalidRequestStructure(details: "platonic_decoder: prefixLength must be in 1...64")
+        }
+        if let hidden = request.projectorHiddenDim, hidden < 1 {
+            throw .invalidRequestStructure(details: "platonic_decoder: projectorHiddenDim must be >= 1")
         }
         guard (1 ... 10_000).contains(request.iterations) else {
             throw .invalidRequestStructure(details: "platonic_decoder: iterations must be in 1...10000")
@@ -377,5 +393,101 @@ public enum PlatonicPromptBuilder {
             let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? nil : trimmed
         }
+    }
+}
+
+public enum NpyHeaderValidator {
+    public static let maxHeaderBytes = 1_048_576
+    private static let magic: [UInt8] = [0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59]
+
+    public static func validate(
+        prefix: Data,
+        fileSize: Int,
+        allow1D: Bool,
+        label: String
+    ) throws(BasaltError) {
+        let base = prefix.startIndex
+        guard prefix.count >= 10, fileSize >= 10, Array(prefix.prefix(6)) == magic else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) is not a valid .npy file")
+        }
+        let major = prefix[base + 6]
+        let (headerOffset, headerLen) = try parseHeaderBounds(prefix: prefix, base: base, major: major, label: label)
+        let dataOffset = headerOffset + headerLen
+        guard headerLen <= maxHeaderBytes, dataOffset <= fileSize, dataOffset <= prefix.count else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) has out-of-bounds .npy header length \(headerLen)")
+        }
+        guard let header = String(data: prefix[base + headerOffset ..< base + dataOffset], encoding: .utf8) else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) has non-UTF8 .npy header")
+        }
+        let itemSize = try parseFloatItemSize(header: header, label: label)
+        let dims = try parseShape(header: header, allow1D: allow1D, label: label)
+        var elements = 1
+        for dim in dims {
+            let (next, overflow) = elements.multipliedReportingOverflow(by: dim)
+            guard !overflow else {
+                throw .invalidRequestStructure(details: "platonic bridge: \(label) .npy shape overflows")
+            }
+            elements = next
+        }
+        let (payloadBytes, byteOverflow) = elements.multipliedReportingOverflow(by: itemSize)
+        guard !byteOverflow, payloadBytes <= fileSize - dataOffset else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) .npy payload is truncated or exceeds file size")
+        }
+    }
+
+    private static func parseHeaderBounds(prefix: Data, base: Int, major: UInt8, label: String) throws(BasaltError) -> (Int, Int) {
+        switch major {
+        case 1:
+            return (10, Int(prefix[base + 8]) | (Int(prefix[base + 9]) << 8))
+        case 2, 3:
+            guard prefix.count >= 12 else {
+                throw .invalidRequestStructure(details: "platonic bridge: \(label) has truncated v\(major) .npy header")
+            }
+            let len = Int(prefix[base + 8]) | (Int(prefix[base + 9]) << 8)
+                | (Int(prefix[base + 10]) << 16) | (Int(prefix[base + 11]) << 24)
+            return (12, len)
+        default:
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) has unsupported .npy version \(major)")
+        }
+    }
+
+    private static func parseFloatItemSize(header: String, label: String) throws(BasaltError) -> Int {
+        guard let range = header.range(of: #"'descr'\s*:\s*'([^']+)'"#, options: .regularExpression) else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) .npy header missing descr")
+        }
+        let slice = header[range]
+        guard let lastQuote = slice.lastIndex(of: "'"),
+              let prevQuote = slice[..<lastQuote].lastIndex(of: "'") else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) malformed .npy descr")
+        }
+        let descr = String(slice[slice.index(after: prevQuote) ..< lastQuote])
+        switch descr {
+        case "<f2", ">f2", "|f2", "=f2", "f2", "<V2", "|V2": return 2
+        case "<f4", ">f4", "|f4", "=f4", "f4": return 4
+        case "<f8", ">f8", "|f8", "=f8", "f8": return 8
+        default:
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) has unsupported .npy dtype '\(descr)'")
+        }
+    }
+
+    private static func parseShape(header: String, allow1D: Bool, label: String) throws(BasaltError) -> [Int] {
+        guard let range = header.range(of: #"'shape'\s*:\s*\(([^)]*)\)"#, options: .regularExpression),
+              let open = header[range].firstIndex(of: "("),
+              let close = header[range].lastIndex(of: ")") else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) .npy header missing shape")
+        }
+        let body = header[header.index(after: open) ..< close]
+        let tokens = body.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let dims = try tokens.map { token throws(BasaltError) -> Int in
+            guard let dim = Int(token), dim > 0 else {
+                throw .invalidRequestStructure(details: "platonic bridge: \(label) has invalid .npy dimension '\(token)'")
+            }
+            return dim
+        }
+        let validRank = dims.count == 2 || (allow1D && dims.count == 1)
+        guard validRank else {
+            throw .invalidRequestStructure(details: "platonic bridge: \(label) must be a 2-D floating-point array")
+        }
+        return dims
     }
 }

@@ -30,13 +30,12 @@ extension MLXInferenceEngine {
         for (name, directory) in directories.sorted(by: { $0.key < $1.key }) {
             let weights = try await Self.labRun(container, "checking adapter \(name)") { context in
                 let loaded = try Self.loadServedAdapter(
-                    at: directory, into: context.model, baseContext: baseContext, refused: Self.adapterRefusal(name)
+                    at: directory,
+                    into: context.model,
+                    baseContext: baseContext,
+                    allowExperimentalWSC: allowExperimentalWSC,
+                    refused: Self.adapterRefusal(name)
                 )
-                if loaded is WSCResidualAdapterContainer, !allowExperimentalWSC {
-                    throw Self.adapterRefusal(name)(
-                        "wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it"
-                    )
-                }
                 if loaded is SoftPromptAdapterContainer || loaded is MAMAndUniPELTContainer {
                     let label = (loaded as? SoftPromptAdapterContainer)?.configuration.fineTuneType
                         ?? (loaded as? MAMAndUniPELTContainer)?.configuration.fineTuneType

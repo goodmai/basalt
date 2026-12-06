@@ -217,7 +217,7 @@ final class BatchCore {
             for case let row as ArraysCache in joining where row !== recurrent { recurrent.extend(other: row) }
         case let rotating as BatchRotatingKVCache: rotating.append(joining.compactMap { $0 as? RotatingKVCache })
         case let quantized as BatchQuantizedKVCache: quantized.append(joining)
-        case let batch as BatchKVCache: batch.append(joining.compactMap { $0 as? KVCacheSimple })
+        case let batch as BatchKVCache: batch.append(FusedPrefillD512KVCache.unwrapping(joining).compactMap { $0 as? KVCacheSimple })
         default: break
         }
     }
@@ -268,7 +268,7 @@ private enum BatchedLayer {
 
     func join(_ joining: [KVCache]) {
         switch self {
-        case .kv(let cache): cache.append(joining.compactMap { $0 as? KVCacheSimple })
+        case .kv(let cache): cache.append(FusedPrefillD512KVCache.unwrapping(joining).compactMap { $0 as? KVCacheSimple })
         case .quantized(let cache): cache.append(joining)
         case .rotating(let cache): cache.append(joining.compactMap { $0 as? RotatingKVCache })
         case .recurrent(let cache):

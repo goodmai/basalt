@@ -168,13 +168,20 @@ public struct BWSECompiledPayloads: Equatable, Sendable {
                 projectedDim: shape.projectedDim,
                 ruleCount: ruleCount)
         }
-        guard keysFP16Bits.count == ruleCount * shape.projectedDim else {
+        let (expectedKeys, keyOverflow) = ruleCount.multipliedReportingOverflow(by: shape.projectedDim)
+        guard !keyOverflow else { throw .integerOverflow }
+        guard keysFP16Bits.count == expectedKeys else {
             throw .invalidBounds(section: "keys")
         }
         guard targetTokenCounts.count == ruleCount else {
             throw .invalidBounds(section: "targetCounts")
         }
-        let totalTokens = targetTokenCounts.reduce(0) { $0 + Int($1) }
+        var totalTokens = 0
+        for count in targetTokenCounts {
+            let (next, overflow) = totalTokens.addingReportingOverflow(Int(count))
+            guard !overflow else { throw .integerOverflow }
+            totalTokens = next
+        }
         guard targetTokens.count == totalTokens else {
             throw .invalidBounds(section: "targetTokens")
         }

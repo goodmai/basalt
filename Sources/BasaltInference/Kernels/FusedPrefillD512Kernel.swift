@@ -183,19 +183,18 @@ private enum FusedPrefillD512MSL {
             float mv,
             bool valid_col,
             bool has_mask,
-            bool bool_mask,
-            float log2e
+            bool bool_mask
         ) {
             if (!valid_col) {
                 return -INFINITY;
             }
             if (has_mask) {
                 if (bool_mask) {
-                    return (mv != 0.0f) ? (score * log2e) : -INFINITY;
+                    return (mv != 0.0f) ? score : -INFINITY;
                 }
-                return (score + mv) * log2e;
+                return score + mv;
             }
-            return score * log2e;
+            return score;
         }
         """
 
@@ -342,9 +341,9 @@ private enum FusedPrefillD512MSLLoop {
                 const float mv0 = (HAS_MASK && valid0) ? float(mask[mask_row_base + int64_t(k_col0) * mask_s3]) : 0.0f;
                 const float mv1 = (HAS_MASK && valid1) ? float(mask[mask_row_base + int64_t(k_col0 + 1) * mask_s3]) : 0.0f;
                 const float v0 = fused_d512_apply_mask(
-                    raw0 * scale, mv0, valid0, HAS_MASK, BOOL_MASK, kLog2E);
+                    raw0 * scale, mv0, valid0, HAS_MASK, BOOL_MASK);
                 const float v1 = fused_d512_apply_mask(
-                    raw1 * scale, mv1, valid1, HAS_MASK, BOOL_MASK, kLog2E);
+                    raw1 * scale, mv1, valid1, HAS_MASK, BOOL_MASK);
                 s_full[ik][0] = v0;
                 s_full[ik][1] = v1;
                 tile_max = fused_d512_nan_max(tile_max, fused_d512_nan_max(v0, v1));
@@ -355,12 +354,12 @@ private enum FusedPrefillD512MSLLoop {
             const float m_new = fused_d512_nan_max(m_run, tile_max);
             const bool bad_row = isnan(m_new);
             const bool active_row = bad_row || (m_new != -INFINITY);
-            const float alpha = bad_row ? NAN : ((m_run != -INFINITY && active_row) ? exp2(m_run - m_new) : 0.0f);
+            const float alpha = bad_row ? NAN : ((m_run != -INFINITY && active_row) ? exp2((m_run - m_new) * kLog2E) : 0.0f);
             float tile_sum = 0.0f;
             simdgroup_float8x8 p_mat[TK];
             for (int ik = 0; ik < TK; ++ik) {
-                const float p0 = bad_row ? NAN : ((active_row && s_full[ik][0] != -INFINITY) ? exp2(s_full[ik][0] - m_new) : 0.0f);
-                const float p1 = bad_row ? NAN : ((active_row && s_full[ik][1] != -INFINITY) ? exp2(s_full[ik][1] - m_new) : 0.0f);
+                const float p0 = bad_row ? NAN : ((active_row && s_full[ik][0] != -INFINITY) ? exp2((s_full[ik][0] - m_new) * kLog2E) : 0.0f);
+                const float p1 = bad_row ? NAN : ((active_row && s_full[ik][1] != -INFINITY) ? exp2((s_full[ik][1] - m_new) * kLog2E) : 0.0f);
                 p_mat[ik].thread_elements()[0] = p0;
                 p_mat[ik].thread_elements()[1] = p1;
                 tile_sum += p0 + p1;

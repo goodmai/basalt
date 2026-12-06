@@ -378,7 +378,9 @@ extension MLXInferenceEngine {
     ) throws(BasaltError) -> (any ModelAdapter)? {
         try CustomAdapterDirectoryLoader.load(at: directory, for: model, baseContext: baseContext, refused: refused)
     }
+}
 
+extension MLXInferenceEngine {
     static func attachAnyAdapterDirectory(
         _ directory: URL,
         to model: any LanguageModel,
@@ -388,6 +390,9 @@ extension MLXInferenceEngine {
         func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "adapter_apply \(directory.path): \(reason)") }
         if EditAdapter.isEditAdapterDirectory(directory) {
             throw refused("edit adapters are served through --adapter / loadAdapters or applied to a WeightCopy, not live adapter_apply")
+        }
+        if !allowExperimentalWSC, probeFineTuneType(directory) == "wsc_residual" {
+            throw refused("wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it")
         }
         guard let custom = try loadCustomAdapter(at: directory, for: model, baseContext: baseContext, refused: refused) else {
             return try attachContainer(
@@ -430,8 +435,12 @@ extension MLXInferenceEngine {
         at directory: URL,
         into model: any LanguageModel,
         baseContext: PEFTBaseContext = PEFTBaseContext(),
+        allowExperimentalWSC: Bool = false,
         refused: (String) -> BasaltError
     ) throws(BasaltError) -> any ModelAdapter {
+        if !allowExperimentalWSC, probeFineTuneType(directory) == "wsc_residual" {
+            throw refused("wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it")
+        }
         let saved = snapshotDirectoryBaseTensors(directory, in: model)
         defer { try? restoreBaseTensors(saved, in: model) }
         guard let custom = try loadCustomAdapter(at: directory, for: model, baseContext: baseContext, refused: refused) else {
@@ -447,6 +456,9 @@ extension MLXInferenceEngine {
             weights.unload(from: model)
             settle(model)
             return weights
+        }
+        if custom is WSCResidualAdapterContainer, !allowExperimentalWSC {
+            throw refused("wsc_residual is experimental; start the server with --experimental-wsc-adapter to use it")
         }
         if let uniform = custom as? LoRAContainer {
             _ = try attachContainer(uniform, to: model, refused)

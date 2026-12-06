@@ -179,8 +179,9 @@ extension MLXInferenceEngine {
         let (sharedHit, sharedCapture, effectiveLeased) = resolveSharedAClaim(
             baseNamespace: baseNamespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd, exactLease: &lease)
         let storedPrefix = resolveMTPPrefix(namespace: namespace, plan: plan, tokens: tokens, leasedCount: effectiveLeased, exactLease: &lease)
+        let activeReused = sharedHit?.reusedTokens ?? lease?.reusedTokens ?? 0
         let fork = (mediaEnd > 0 || sharedHit != nil) ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
-        if Self.clearsBeforePrefill(newTokens: tokens.count - effectiveLeased) { clearForLongPrefill(tokens.count) }
+        if Self.clearsBeforePrefill(newTokens: tokens.count - activeReused) { clearForLongPrefill(tokens.count) }
         try faults.check(.anchorOffsets)
         let reuse: (cache: PromptCache, reusedTokens: Int)? = switch lease {
         case let held?: (held.cache, held.reusedTokens)
@@ -296,6 +297,9 @@ extension MLXInferenceEngine {
     ) async throws {
         let expertRouting = (plan.speculativeLookup || jumpForward) ? await routesExperts(container, epoch: epoch) : true
         options.batch = plan.batchable ? await batchedDecoder(container, epoch: epoch) : nil
+        guard epoch == modelEpoch, self.container === container else {
+            throw BasaltError.inferenceError("the model changed while the request was prepared; retry")
+        }
         let wscArchive = wscRuntime.archive
         options.lookup = LookupOptions(
             speculative: plan.speculativeLookup,
@@ -323,7 +327,8 @@ extension MLXInferenceEngine {
     private func calibratedPatchResiduals(
         plan: GenerationPlan, tokens: [Int], container: ModelContainer, epoch: ModelEpoch
     ) async throws -> [Int: PatchKVLowRankResidual] {
-        guard let patchConfig = configuration.peftKVCoDesign.patchKV, tokens.count >= 2 else { return [:] }
+        guard epoch == modelEpoch, self.container === container,
+              let patchConfig = configuration.peftKVCoDesign.patchKV, tokens.count >= 2 else { return [:] }
         let expectedFence = modelFacts.cacheFence
         let expectedAdapter = modelFacts.adapter
         let cacheKey = "kv:\(plan.kvPrecision?.description ?? "dense")|z:\(plan.kvZones != nil)|a:\(expectedAdapter ?? "")"

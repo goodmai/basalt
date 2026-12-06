@@ -78,37 +78,23 @@ public struct PlatonicBridge {
         metadata.effectiveRank = forward.effectiveRank
         metadata.sigma = try? CalibratedNoiseInjector.sigma(forMeanCosine: forwardEval.meanCosine)
         return PlatonicBridge(
-            weights: forward.weights,
-            reverseWeights: reverse.weights,
-            meanAnchor: forward.meanSource,
-            meanText: forward.meanTarget,
-            config: config,
-            metadata: metadata
-        )
+            weights: forward.weights, reverseWeights: reverse.weights,
+            meanAnchor: forward.meanSource, meanText: forward.meanTarget,
+            config: config, metadata: metadata)
     }
 
     public func mapAnchorToText(_ anchors: MLXArray, normalize: Bool = true) throws(BasaltError) -> MLXArray {
         let matrix = try normalizeInputMatrix(anchors, expectedWidth: anchorDim, name: "anchors")
         return Self.project(
-            matrix,
-            weights: weights,
-            meanSource: meanAnchor,
-            meanTarget: meanText,
-            config: config,
-            normalize: normalize
-        )
+            matrix, weights: weights, meanSource: meanAnchor, meanTarget: meanText,
+            config: config, normalize: normalize)
     }
 
     public func mapTextToAnchor(_ texts: MLXArray, normalize: Bool = false) throws(BasaltError) -> MLXArray {
         let matrix = try normalizeInputMatrix(texts, expectedWidth: textDim, name: "texts")
         return Self.project(
-            matrix,
-            weights: reverseWeights,
-            meanSource: meanText,
-            meanTarget: meanAnchor,
-            config: config,
-            normalize: normalize
-        )
+            matrix, weights: reverseWeights, meanSource: meanText, meanTarget: meanAnchor,
+            config: config, normalize: normalize)
     }
 
     public func evaluate(anchors x: MLXArray, texts y: MLXArray) throws(BasaltError) -> PlatonicBridgeMetrics {
@@ -158,11 +144,11 @@ public struct PlatonicBridge {
                     "mean_text": meanText,
                 ]
                 try MLX.save(arrays: arrays, url: safetensorsURL)
-                try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: safetensorsURL.path)
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: safetensorsURL.path)
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 try encoder.encode(metadata).write(to: metadataURL, options: .atomic)
-                try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: metadataURL.path)
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metadataURL.path)
             }
         } catch let error as BasaltError {
             throw error
@@ -290,11 +276,11 @@ extension PlatonicBridge {
         let meanX32 = meanX.asType(.float32)
         let meanY32 = meanY.asType(.float32)
         if config.method == .procrustes {
-            let proc = try OrthogonalProcrustes.fit(x: xc.asType(.float32), y: yc.asType(.float32))
+            let q = fitOrthogonalFactor(source: xc, target: yc)
             let spectral = try summarizeSpectrum(xc: xc, config: config)
-            eval(proc.q, meanX32, meanY32)
+            eval(q, meanX32, meanY32)
             return DirectedFit(
-                weights: proc.q,
+                weights: q,
                 meanSource: meanX32,
                 meanTarget: meanY32,
                 conditionNumber: spectral.conditionNumber,
@@ -312,8 +298,8 @@ extension PlatonicBridge {
         let w64 = matmul(vrt.T, gains * matmul(ur.T, yc))
         var w32 = w64.asType(.float32)
         if config.method == .ridgeProcrustes {
-            let proc = try OrthogonalProcrustes.fit(x: matmul(xc.asType(.float32), w32), y: yc.asType(.float32))
-            w32 = matmul(w32, proc.q)
+            let q = fitOrthogonalFactor(source: matmul(xc, w64), target: yc)
+            w32 = matmul(w32, q)
         }
         eval(w32, meanX32, meanY32)
         return DirectedFit(
@@ -324,6 +310,15 @@ extension PlatonicBridge {
             numericalRank: spectral.numericalRank,
             effectiveRank: spectral.effectiveRank
         )
+    }
+
+    private static func fitOrthogonalFactor(source: MLXArray, target: MLXArray) -> MLXArray {
+        let sNorm = l2Normalize(source.asType(.float64), floor: 1e-12)
+        let tNorm = l2Normalize(target.asType(.float64), floor: 1e-12)
+        let m = matmul(sNorm.T, tNorm)
+        let (u, _, vt) = MLXLinalg.svd(m, stream: .cpu)
+        let k = min(source.dim(1), target.dim(1))
+        return matmul(u[0..., ..<k], vt[..<k, 0...]).asType(.float32)
     }
 }
 
@@ -341,8 +336,11 @@ extension PlatonicBridge {
         cols: Int,
         config: PlatonicBridgeConfig
     ) throws(BasaltError) -> SpectralSummary {
+        guard singularValues.allSatisfy(\.isFinite) else {
+            throw .invalidRequestStructure(details: "platonic bridge: SVD produced non-finite singular values")
+        }
         let sMax = singularValues.max() ?? 0.0
-        guard sMax.isFinite, sMax > config.singularValueThreshold else {
+        guard sMax > config.singularValueThreshold else {
             throw .invalidRequestStructure(details: "platonic bridge: source embeddings have zero variance (rank 0)")
         }
         let tol = max(Double(max(rows, cols)) * 2.220446049250313e-16 * sMax, config.singularValueThreshold)
@@ -360,10 +358,8 @@ extension PlatonicBridge {
         let rawRatio = (numericalRank < singularValues.count) ? (sMax / tol) : (sMax / max(sMin, tol))
         let conditionNumber = min(1e16, max(1.0, rawRatio))
         let gains = singularValues.map { sv -> Double in
-            if config.regularization > 0 {
-                return sv > 0 ? sv / (sv * sv + config.regularization) : 0.0
-            }
-            return sv > tol ? 1.0 / sv : 0.0
+            guard sv > tol else { return 0.0 }
+            return config.regularization > 0 ? sv / (sv * sv + config.regularization) : 1.0 / sv
         }
         return SpectralSummary(
             gains: gains,
@@ -451,7 +447,9 @@ extension PlatonicBridge {
             let keep = MLXArray((0 ..< n).filter { $0 != row }.map(Int32.init))
             let xMinus = x.take(keep, axis: 0)
             let yMinus = y.take(keep, axis: 0)
-            let fold = try solveDirected(source: xMinus, target: yMinus, config: config)
+            guard let fold = try? solveDirected(source: xMinus, target: yMinus, config: config) else {
+                continue
+            }
             let pred = project(
                 x[row ..< (row + 1)],
                 weights: fold.weights,
@@ -470,8 +468,9 @@ extension PlatonicBridge {
             eval(similarities)
             let hostScores = similarities.asArray(Float.self)
             let ownScore = hostScores[row]
+            guard ownScore.isFinite else { continue }
             cosineSum += Double(ownScore)
-            if !hostScores.contains(where: { $0 > ownScore }) {
+            if hostScores.contains(where: { $0 != 0 }), !hostScores.contains(where: { $0 > ownScore }) {
                 hits += 1
             }
         }
@@ -504,22 +503,24 @@ extension PlatonicBridge {
 extension PlatonicBridge {
     public static func loadMatrix(from url: URL, tensorKey: String? = nil, allow1D: Bool = false) throws(BasaltError) -> MLXArray {
         let resolved = url.resolvingSymlinksInPath()
+        let ext = (url.pathExtension.isEmpty ? resolved.pathExtension : url.pathExtension).lowercased()
+        let mlxURL = url.pathExtension.lowercased() == ext ? url : resolved
         let matrix: MLXArray
-        switch resolved.pathExtension.lowercased() {
-        case "safetensors": matrix = try loadSafetensorsMatrix(url: resolved, tensorKey: tensorKey, allow1D: allow1D)
-        case "npy": matrix = try loadNpyMatrix(url: resolved, allow1D: allow1D)
+        switch ext {
+        case "safetensors": matrix = try loadSafetensorsMatrix(url: mlxURL, allow1D: allow1D, tensorKey: tensorKey)
+        case "npy": matrix = try loadNpyMatrix(url: mlxURL, resolved: resolved, allow1D: allow1D)
         case "jsonl": matrix = try loadJSONLMatrix(url: resolved)
         default:
-            throw .invalidRequestStructure(details: "platonic bridge: unsupported embedding extension '.\(resolved.pathExtension)'; expected .safetensors, .npy, or .jsonl")
+            throw .invalidRequestStructure(details: "platonic bridge: unsupported embedding extension '.\(ext)'; expected .safetensors, .npy, or .jsonl")
         }
-        try validateFinite(matrix, name: resolved.lastPathComponent)
+        try validateFinite(matrix, name: url.lastPathComponent)
         guard matrix.dim(0) > 0, matrix.dim(1) > 0 else {
-            throw .invalidRequestStructure(details: "platonic bridge: \(resolved.lastPathComponent) matrix must be non-empty")
+            throw .invalidRequestStructure(details: "platonic bridge: \(url.lastPathComponent) matrix must be non-empty")
         }
         return matrix
     }
 
-    private static func loadSafetensorsMatrix(url: URL, tensorKey: String?, allow1D: Bool) throws(BasaltError) -> MLXArray {
+    private static func loadSafetensorsMatrix(url: URL, allow1D: Bool, tensorKey: String?) throws(BasaltError) -> MLXArray {
         let tensors: [String: MLXArray]
         do { tensors = try MLX.loadArrays(url: url, stream: .cpu) } catch {
             throw .invalidRequestStructure(details: "platonic bridge: could not read \(url.path): \(error.localizedDescription)")
@@ -538,12 +539,29 @@ extension PlatonicBridge {
         throw .invalidRequestStructure(details: "platonic bridge: no floating-point matrix found in \(url.lastPathComponent)")
     }
 
-    private static func loadNpyMatrix(url: URL, allow1D: Bool) throws(BasaltError) -> MLXArray {
+    private static func loadNpyMatrix(url: URL, resolved: URL, allow1D: Bool) throws(BasaltError) -> MLXArray {
+        try validateNpyFileHeader(at: resolved, allow1D: allow1D, label: url.lastPathComponent)
         let tensor: MLXArray
         do { tensor = try MLX.loadArray(url: url, stream: .cpu) } catch {
             throw .invalidRequestStructure(details: "platonic bridge: could not read \(url.path): \(error.localizedDescription)")
         }
         return try normalizeLoadedMatrix(tensor, allow1D: allow1D, label: url.lastPathComponent)
+    }
+
+    private static func validateNpyFileHeader(at url: URL, allow1D: Bool, label: String) throws(BasaltError) {
+        let resolvedURL = url.resolvingSymlinksInPath()
+        let fileSize: Int
+        let prefix: Data
+        do {
+            let attrs = try FileManager.default.attributesOfItem(atPath: resolvedURL.path)
+            fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+            let handle = try FileHandle(forReadingFrom: resolvedURL)
+            defer { try? handle.close() }
+            prefix = (try handle.read(upToCount: min(fileSize, NpyHeaderValidator.maxHeaderBytes + 12))) ?? Data()
+        } catch {
+            throw .invalidRequestStructure(details: "platonic bridge: could not read \(resolvedURL.path): \(error.localizedDescription)")
+        }
+        try NpyHeaderValidator.validate(prefix: prefix, fileSize: fileSize, allow1D: allow1D, label: label)
     }
 
     private static func loadJSONLMatrix(url: URL) throws(BasaltError) -> MLXArray {

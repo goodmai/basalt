@@ -253,6 +253,7 @@ public struct FactFSM: Sendable {
         switch action {
         case .overrideHardMask(_, let tokenID, _, _):
             let keep = Int(tokenID)
+            guard keep >= 0, keep < logits.count else { break }
             for idx in logits.indices where idx != keep {
                 logits[idx] = -.infinity
             }
@@ -283,7 +284,15 @@ public struct FactFSM: Sendable {
     ) {
         let wasReasoning = reasoning.isInsideReasoning
         reasoning.observe(tokenID: tokenID, vocab: vocab)
-        if wasReasoning || reasoning.isInsideReasoning { return }
+        if !wasReasoning, reasoning.isInsideReasoning {
+            if case .emitting(let ruleIndex, _) = state {
+                state = nextCooldownState(ruleIndex: ruleIndex)
+            } else if case .suppressTracking(let ruleIndex, _) = state {
+                state = nextCooldownState(ruleIndex: ruleIndex)
+            }
+            return
+        }
+        if wasReasoning { return }
 
         if case .abortedByConstraint(let ruleIndex, _) = action {
             state = nextCooldownState(ruleIndex: ruleIndex)

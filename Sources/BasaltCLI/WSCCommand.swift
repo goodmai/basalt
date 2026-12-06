@@ -140,22 +140,27 @@ extension WSCCommand.Compile {
     }
 
     static func collectCorpusFiles(at url: URL) throws -> [URL] {
+        let resolvedRoot = url.resolvingSymlinksInPath()
         var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+        guard FileManager.default.fileExists(atPath: resolvedRoot.path, isDirectory: &isDir) else {
             throw ValidationError("Corpus path does not exist: \(url.path)")
         }
         if !isDir.boolValue { return [url] }
         let allowedExtensions: Set<String> = ["txt", "md", "jsonl", "u32", "tokens", "bin"]
-        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey]) else {
+        guard let enumerator = FileManager.default.enumerator(
+            at: resolvedRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+        ) else {
             throw ValidationError("Failed to enumerate corpus directory: \(url.path)")
         }
         var found: [URL] = []
         while let item = enumerator.nextObject() as? URL {
-            let values = try? item.resourceValues(forKeys: [.isRegularFileKey])
+            let ext = item.pathExtension.lowercased()
+            guard allowedExtensions.contains(ext) else { continue }
+            let target = item.resolvingSymlinksInPath()
+            let values = try? target.resourceValues(forKeys: [.isRegularFileKey])
             guard values?.isRegularFile == true else { continue }
-            if allowedExtensions.contains(item.pathExtension.lowercased()) {
-                found.append(item)
-            }
+            found.append(item)
         }
         guard !found.isEmpty else {
             throw ValidationError("No supported corpus files found under \(url.path)")

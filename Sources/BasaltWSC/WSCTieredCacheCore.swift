@@ -64,6 +64,11 @@ struct WSCContextKey: Hashable, Sendable {
     let keyHash: UInt64
     let fp32: UInt32
 
+    init(tokens: Span<UInt32>) {
+        keyHash = BWSTHash.contextKey(tokens)
+        fp32 = BWSTHash.fingerprint32(tokens)
+    }
+
     init(tokens: [UInt32]) {
         keyHash = BWSTHash.contextKey(tokens.span)
         fp32 = BWSTHash.fingerprint32(tokens.span)

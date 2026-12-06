@@ -112,6 +112,40 @@ public struct MoERouterLayerSummary: Sendable, Codable, Equatable {
     }
 }
 
+public struct CompactEditLayerGroup: Sendable, Codable, Equatable {
+    public let templatePath: String
+    public let shape: [Int]
+    public let format: String
+    public let count: Int
+    public let layerIndices: String?
+    public let blastRadiusWarning: String?
+
+    enum CodingKeys: String, CodingKey {
+        case templatePath = "path"
+        case shape
+        case format
+        case count
+        case layerIndices = "layers"
+        case blastRadiusWarning = "warn"
+    }
+}
+
+public struct CompactEditModelSummary: Sendable, Codable, Equatable {
+    public let modelType: String
+    public let totalEditableLayers: Int
+    public let totalParameterCount: Int
+    public let layerGroups: [CompactEditLayerGroup]
+    public let blastRadiusNote: String?
+
+    enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
+        case totalEditableLayers = "editable_layers"
+        case totalParameterCount = "parameters"
+        case layerGroups = "groups"
+        case blastRadiusNote = "blast_radius_note"
+    }
+}
+
 public enum Gemma4SessionInspector {
     public static func describeForEditing(
         model: Module,
@@ -119,6 +153,14 @@ public enum Gemma4SessionInspector {
         scope: EditTargetScope = .textBackboneOnly
     ) -> EditModelSummary {
         let topology = config.flatMap { Gemma4EditTopology(config: $0) }
+        return describeForEditing(model: model, topology: topology, scope: scope)
+    }
+
+    public static func describeForEditing(
+        model: Module,
+        topology: Gemma4EditTopology?,
+        scope: EditTargetScope = .textBackboneOnly
+    ) -> EditModelSummary {
         var editable: [EditEditableLayerSummary] = []
         for (path, module) in model.namedModules() where !path.isEmpty {
             let linear: Linear? = if let lora = module as? LoRALayer {
@@ -143,6 +185,14 @@ public enum Gemma4SessionInspector {
             editableLayers: editable,
             totalParameterCount: model.logicalParameterCount
         )
+    }
+
+    public static func describeCompactForEditing(
+        model: Module,
+        topology: Gemma4EditTopology? = nil,
+        scope: EditTargetScope = .textBackboneOnly
+    ) -> CompactEditModelSummary {
+        describeForEditing(model: model, topology: topology, scope: scope).compacted()
     }
 
     public static func inspectTensor(
@@ -273,5 +323,92 @@ private final class RouterHistogramProbe: ForwardProbe {
             layerCounts[Int(idx), default: 0] += 1
         }
         counts[layer] = layerCounts
+    }
+}
+
+extension EditModelSummary {
+    private struct GroupKey: Hashable {
+        let templatePath: String
+        let shape: [Int]
+        let format: String
+        let warning: String?
+    }
+
+    private struct GroupAccumulator {
+        var paths: [String] = []
+        var indices: [Int] = []
+    }
+
+    public func compacted() -> CompactEditModelSummary {
+        var order: [GroupKey] = []
+        var buckets: [GroupKey: GroupAccumulator] = [:]
+        for layer in editableLayers {
+            let parsed = Self.templatizeLayerPath(layer.path)
+            let key = GroupKey(
+                templatePath: parsed.template,
+                shape: layer.shape,
+                format: layer.format,
+                warning: layer.blastRadiusWarning
+            )
+            if buckets[key] == nil {
+                order.append(key)
+                buckets[key] = GroupAccumulator()
+            }
+            buckets[key]?.paths.append(layer.path)
+            if let idx = parsed.layerIndex {
+                buckets[key]?.indices.append(idx)
+            }
+        }
+        let groups: [CompactEditLayerGroup] = order.compactMap { key in
+            guard let acc = buckets[key] else { return nil }
+            return CompactEditLayerGroup(
+                templatePath: key.templatePath,
+                shape: key.shape,
+                format: key.format,
+                count: acc.paths.count,
+                layerIndices: Self.formatIndexRanges(acc.indices),
+                blastRadiusWarning: key.warning
+            )
+        }
+        let warnedCount = editableLayers.filter { $0.blastRadiusWarning != nil }.count
+        let note = warnedCount > 0 ? "\(warnedCount) layer(s) carry topology blast-radius warnings" : nil
+        return CompactEditModelSummary(
+            modelType: modelType,
+            totalEditableLayers: editableLayers.count,
+            totalParameterCount: totalParameterCount,
+            layerGroups: groups,
+            blastRadiusNote: note
+        )
+    }
+
+    private static func templatizeLayerPath(_ path: String) -> (template: String, layerIndex: Int?) {
+        var parts = path.split(separator: ".").map(String.init)
+        for idx in 1 ..< parts.count {
+            let prev = parts[idx - 1]
+            if (prev == "layers" || prev == "blocks" || prev == "h"), let layerNum = Int(parts[idx]) {
+                parts[idx] = "{layer}"
+                return (parts.joined(separator: "."), layerNum)
+            }
+        }
+        return (path, nil)
+    }
+
+    private static func formatIndexRanges(_ indices: [Int]) -> String? {
+        guard !indices.isEmpty else { return nil }
+        let sorted = Array(Set(indices)).sorted()
+        var ranges: [String] = []
+        var runStart = sorted[0]
+        var runPrev = sorted[0]
+        for value in sorted.dropFirst() {
+            if value == runPrev + 1 {
+                runPrev = value
+            } else {
+                ranges.append(runStart == runPrev ? "\(runStart)" : "\(runStart)..\(runPrev)")
+                runStart = value
+                runPrev = value
+            }
+        }
+        ranges.append(runStart == runPrev ? "\(runStart)" : "\(runStart)..\(runPrev)")
+        return ranges.joined(separator: ",")
     }
 }

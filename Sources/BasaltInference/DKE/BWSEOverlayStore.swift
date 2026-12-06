@@ -228,6 +228,11 @@ public actor BWSEOverlayStore {
                 threshold: compiledSingle.threshold,
                 targetTokens: compiledSingle.targetTokens,
                 cacheKey: compiler.makeCacheKey(overlayFP: latest.overlayFP))
+        } else if existingEntry == nil || existingEntry?.artifact.rules.isEmpty == true {
+            updated = try compiler.makeSingleRuleArtifact(
+                rule,
+                compiled: compiledSingle,
+                defaultPrecedence: existingEntry?.artifact.defaultPrecedence ?? defaultPrecedence)
         } else {
             let seedRules = (existingEntry?.artifact.rules ?? []) + [rule]
             let emptySeed = try BWSEArtifact(rules: seedRules, defaultPrecedence: existingEntry?.artifact.defaultPrecedence ?? defaultPrecedence)

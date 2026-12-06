@@ -238,6 +238,32 @@ extension FactFSMTests {
         #expect(editSuccess == total && locality >= 0.97)
     }
 
+    @Test("Entering reasoning mid-tracking resets active emission/suppression and out-of-range overrideHardMask preserves logits")
+    func reasoningInterruptsTrackingAndBoundsSafeApplyAction() {
+        let vocab = VocabRawBytesTable(tokenStrings: ["alpha", "beta", "<think>", "</think>", "ok"])
+        var cfg = DKEInterventionConfig()
+        cfg.openerTokenIDs = [2]
+        cfg.closerTokenIDs = [3]
+        let supRule = Self.makeRule(aliases: ["Acme"], targetTokens: [0, 1], mode: .suppress, threshold: 0.5, cooldown: 0)
+        var fsm = FactFSM(rules: [supRule], config: cfg)
+        let logits: [Float] = [1, 1, 1, 1, 1]
+        let act0 = fsm.planAction(logits: logits.span, l0Window: nil, scores: [RuleResidualScore(ruleIndex: 0, score: 0.9)], temperature: 0.0)
+        #expect(act0 == .suppressTrackingPrefix(ruleIndex: 0, expectedTokenID: 0, matchedPrefixCount: 0))
+        fsm.didSample(tokenID: 0, executedAction: act0, vocab: vocab)
+        #expect(fsm.state == .suppressTracking(ruleIndex: 0, matchedPrefixCount: 1))
+
+        fsm.didSample(tokenID: 2, executedAction: .none, vocab: vocab)
+        #expect(fsm.reasoning.isInsideReasoning && fsm.state == .idle)
+        fsm.didSample(tokenID: 3, executedAction: .none, vocab: vocab)
+        #expect(!fsm.reasoning.isInsideReasoning)
+        let afterThink = fsm.planAction(logits: logits.span, l0Window: nil, scores: [], temperature: 0.0)
+        #expect(afterThink == .none)
+
+        var mutableLogits: [Float] = [0.5, 1.5, -0.5]
+        fsm.applyAction(.overrideHardMask(ruleIndex: 0, tokenID: 99, cursor: 0, bypassesStochasticFilters: true), to: &mutableLogits)
+        #expect(mutableLogits == [0.5, 1.5, -0.5])
+    }
+
     private static func makeRule(
         aliases: [String],
         targetTokens: [Int32],

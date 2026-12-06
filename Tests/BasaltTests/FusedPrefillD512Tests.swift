@@ -404,3 +404,113 @@ extension FusedPrefillD512Tests {
         await MLXInferenceEngine.settle(fusedLaunch.task, cancelled: false)
     }
 }
+
+extension FusedPrefillD512Tests {
+    @Test("DJ-5 regression: large finite additive masks avoid pre-subtraction log2e overflow and match stock SDPA")
+    func largeFiniteAdditiveMaskAndUnalignedEdgesParity() throws {
+        let spec = AttentionSpec(batch: 1, qHeads: 4, kvHeads: 1, qLen: 5, kLen: 17, dtype: .float32)
+        let (q, k, v) = Self.makeQKV(spec, seed: 6001)
+        let largeNegMask = MLXArray.full([1, 1, 5, 17], values: MLXArray(-Float.greatestFiniteMagnitude))
+        let fused = try #require(FusedPrefillD512Kernel.attention(
+            queries: q, keys: k, values: v, scale: spec.scale, mask: .array(largeNegMask)))
+        let stock = MLXFast.scaledDotProductAttention(
+            queries: q, keys: k, values: v, scale: spec.scale, mask: .array(largeNegMask))
+        eval(fused, stock)
+        #expect(abs(fused).max().item(Float.self) > 1e-4)
+        #expect(abs(fused - stock).max().item(Float.self) <= 1e-4)
+
+        for (qLen, kLen) in [(3, 17), (15, 33), (17, 33)] {
+            try Self.assertParity(
+                AttentionSpec(batch: 1, qHeads: 8, kvHeads: 2, qLen: qLen, kLen: kLen, dtype: .bfloat16),
+                mask: .causal, tolerance: 2e-3, seed: UInt64(6100 + qLen * 31 + kLen))
+        }
+    }
+
+    @Test("FusedPrefillD512Plan excludes full_attention donor on head_dim=512 mixed layouts and keeps scratch for PagedKVCache reuse")
+    func planMixedHeadDimAndPagedReuseGuard() throws {
+        let singleFullDonor: [String: Any] = [
+            "num_hidden_layers": 6,
+            "num_attention_heads": 8,
+            "head_dim": 512,
+            "num_kv_shared_layers": 2,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+        ]
+        #expect(FusedPrefillD512Plan.detect(config: singleFullDonor, nax: false) == nil)
+
+        let twoFullWithShared: [String: Any] = [
+            "num_hidden_layers": 6,
+            "num_attention_heads": 8,
+            "head_dim": 512,
+            "num_kv_shared_layers": 1,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        ]
+        let mixedPlan = try #require(FusedPrefillD512Plan.detect(config: twoFullWithShared, nax: false))
+        #expect(mixedPlan.layerIndices == Set([1]))
+        #expect(!mixedPlan.coversAllD512Layers)
+
+        let slidingOnly512: [String: Any] = [
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "head_dim": 512,
+            "global_head_dim": 256,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        ]
+        #expect(FusedPrefillD512Plan.detect(config: slidingOnly512, nax: false) == nil)
+
+        let both512WithSliding: [String: Any] = [
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "head_dim": 512,
+            "global_head_dim": 512,
+            "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
+        ]
+        let bothPlan = try #require(FusedPrefillD512Plan.detect(config: both512WithSliding, nax: false))
+        #expect(bothPlan.layerIndices == Set([1, 3]))
+        #expect(!bothPlan.coversAllD512Layers)
+
+        var options = LaunchOptions(params: GenerateParameters(maxTokens: 16, temperature: 0))
+        options.prefillScratch = PrefillAttentionScratch(heads: 16)
+        options.fusedPrefillD512Plan = FusedPrefillD512Plan(layerIndices: [1, 3], coversAllD512Layers: true)
+        let pagedReuse = PromptCache([RotatingKVCache(maxSize: 64, keep: 0), PagedKVCache(), RotatingKVCache(maxSize: 64, keep: 0), PagedKVCache()])
+        let simpleReuse = PromptCache([RotatingKVCache(maxSize: 64, keep: 0), KVCacheSimple(), RotatingKVCache(maxSize: 64, keep: 0), KVCacheSimple()])
+        #expect(FusedPrefillD512Plan.effectiveScratch(
+            options: options, prompt: CachedPrompt(reuse: (pagedReuse, 16), boundary: 16), hasProbe: false) != nil)
+        #expect(FusedPrefillD512Plan.effectiveScratch(
+            options: options, prompt: CachedPrompt(reuse: (simpleReuse, 16), boundary: 16), hasProbe: false) == nil)
+    }
+
+    @Test("BatchCore.join unwraps FusedPrefillD512KVCache into BatchKVCache without dropping rows")
+    func batchCoreJoinUnwrapsFusedPrefillD512() {
+        let fused = FusedPrefillD512KVCache()
+        let k = MLXArray.ones([1, 1, 4, 16], dtype: .bfloat16)
+        _ = fused.update(keys: k, values: k)
+        let batch = BatchKVCache()
+        BatchCore.join([fused], into: batch)
+        #expect(batch.offset == 4)
+        #expect(batch.innerState().first?.shape == [1, 1, 4, 16])
+    }
+
+    @Test("KEqVRowKVCache D=512 chunked prefill, trim rollback, and continuation match stock for rotated and unrotated forms",
+          arguments: [false, true])
+    func kEqVRowD512TrimAndContinuationParity(unrotatedKey: Bool) throws {
+        let model = try TinyModel.make(.gemma4KEqV512)
+        var layout = try #require(KEqVRowLayout(headDim: 512, partialRotaryFactor: 0.25, kvHeads: 1, globalLayers: 2))
+        layout.unrotatedKey = unrotatedKey
+        let chunkA = (0 ..< 16).map { Int32(5 + ($0 * 7) % 120) }
+        let chunkB = (16 ..< 24).map { Int32(5 + ($0 * 7) % 120) }
+        let replacement = (0 ..< 10).map { Int32(20 + ($0 * 11) % 100) }
+        let stock = try model.newCache(parameters: nil)
+        let rows = KEqVRowKVCache.replacingFullAttention(try model.newCache(parameters: nil), model: model, layout: layout)
+        for chunk in [chunkA, chunkB] {
+            let input = LMInput.Text(tokens: MLXArray(chunk).reshaped(1, chunk.count))
+            _ = model(input, cache: stock, state: nil)
+            _ = model(input, cache: rows, state: nil)
+        }
+        for cache in stock { _ = cache.trim(6) }
+        for cache in rows { _ = cache.trim(6) }
+        let stockRun = Self.greedyDecode(model: model, prompt: replacement, steps: 4, caches: stock)
+        let rowRun = Self.greedyDecode(model: model, prompt: replacement, steps: 4, caches: rows)
+        #expect(rowRun.tokens == stockRun.tokens)
+        #expect(abs(rowRun.prefillLogits - stockRun.prefillLogits).max().item(Float.self) <= 1e-3)
+    }
+}

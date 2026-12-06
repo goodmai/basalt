@@ -70,11 +70,24 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
         guard sourceCount == 1 else {
             throw ValidationError("Pass exactly one of --dataset, --views-from-qrels, and --pvs")
         }
+        if pvs == nil, (pvsStrategies != nil || pvsViewsOut != nil || pvsProbeAnchors != nil || pvsProbeTexts != nil) {
+            throw ValidationError("--pvs-strategies, --pvs-views-out, --pvs-probe-anchors and --pvs-probe-texts require --pvs")
+        }
         if let pvsStrategies {
             _ = try PlatonicViewStrategy.parseList(pvsStrategies)
         }
         guard (pvsProbeAnchors != nil) == (pvsProbeTexts != nil) else {
             throw ValidationError("Pass both --pvs-probe-anchors and --pvs-probe-texts together")
+        }
+        if let pvsCorpus = pvs {
+            var preview = PlatonicViewSearchRequest(corpusPath: pvsCorpus, outputPath: pvsViewsOut)
+            if let pvsStrategies { preview.strategies = try PlatonicViewStrategy.parseList(pvsStrategies) }
+            preview.validationScenes = pvsValidationScenes
+            preview.maxCorpusScenes = pvsMaxScenes
+            preview.maxSeqLen = maxSeqLen
+            preview.probeAnchorsPath = pvsProbeAnchors
+            preview.probeTextsPath = pvsProbeTexts
+            try PlatonicViewSearchCore.validate(preview)
         }
     }
 

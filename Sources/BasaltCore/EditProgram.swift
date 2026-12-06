@@ -328,3 +328,117 @@ public struct QuantizationRoundTripMetrics: Sendable, Codable, Equatable {
         self.relativeError = relativeError
     }
 }
+
+extension EditEditorTurn {
+    private static let localReasoningBlocks: [(String, String)] = [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|thought|>"),
+        ("<|channel>thought", "<channel|>"),
+        ("<|channel|>thought", "<|channel|>"),
+        ("<start_of_thought>", "<end_of_thought>"),
+    ]
+
+    private static let localReasoningClosers: [String] = [
+        "</think>", "</thought>", "<channel|>", "<|channel|>", "<end_of_thought>", "<|end_of_thought|>",
+    ]
+
+    private static let residualSpecialTokens: [String] = [
+        "<|im_end|>", "<|im_start|>", "<|endoftext|>", "<turn|>", "<|turn|>",
+        "<end_of_turn>", "<start_of_turn>", "<eos>", "</s>", "<|eot_id|>",
+        "<|end|>", "<|channel>", "<channel|>", "<|channel|>",
+    ]
+
+    public static func sanitizeLocalEditorOutput(_ text: String) -> String {
+        var result = stripLocalReasoningBlocks(text)
+        result = stripThroughLastCloser(result)
+        for token in residualSpecialTokens {
+            result = result.replacingOccurrences(of: token, with: "")
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func parseLocalEditorTurn(from content: String) throws(SelfRewriteSessionError) -> EditEditorTurn {
+        let sanitized = sanitizeLocalEditorOutput(content)
+        guard !sanitized.isEmpty else {
+            throw .invalidEditorTurn("empty editor output after stripping reasoning blocks (possible token-limit truncation)")
+        }
+        if let direct = try? EditEditorTurn.parseJSON(from: sanitized) {
+            return direct
+        }
+        for candidate in extractCandidateObjectsScanningOpenBraces(from: sanitized).reversed() {
+            if let recovered = try? EditEditorTurn.parseJSON(from: candidate) {
+                return recovered
+            }
+        }
+        let preview = String(sanitized.prefix(120)).replacingOccurrences(of: "\n", with: " ")
+        throw .invalidEditorTurn("no valid EditEditorTurn JSON found after stripping reasoning (prefix: \(preview))")
+    }
+
+    private static func stripLocalReasoningBlocks(_ text: String) -> String {
+        var result = text
+        for (open, close) in localReasoningBlocks {
+            while let start = result.range(of: open) {
+                if let end = result.range(of: close, range: start.upperBound ..< result.endIndex) {
+                    result.removeSubrange(start.lowerBound ..< end.upperBound)
+                } else {
+                    result.removeSubrange(start.lowerBound ..< result.endIndex)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func stripThroughLastCloser(_ text: String) -> String {
+        var latestCloseEnd: String.Index?
+        for closer in localReasoningClosers {
+            if let range = text.range(of: closer, options: .backwards) {
+                if let current = latestCloseEnd {
+                    if range.upperBound > current { latestCloseEnd = range.upperBound }
+                } else {
+                    latestCloseEnd = range.upperBound
+                }
+            }
+        }
+        guard let cutEnd = latestCloseEnd else { return text }
+        return String(text[cutEnd...])
+    }
+
+    private static func extractCandidateObjectsScanningOpenBraces(from text: String) -> [String] {
+        var candidates: [String] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            if text[idx] == "{", let balanced = balancedJSONObject(in: text, startingAt: idx) {
+                candidates.append(balanced)
+            }
+            idx = text.index(after: idx)
+        }
+        return candidates
+    }
+
+    private static func balancedJSONObject(in text: String, startingAt start: String.Index) -> String? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var idx = start
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if escaped {
+                escaped = false
+            } else if inString {
+                if ch == "\\" { escaped = true } else if ch == "\"" { inString = false }
+            } else if ch == "\"" {
+                inString = true
+            } else if ch == "{" {
+                depth += 1
+            } else if ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(text[start ... idx])
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+}

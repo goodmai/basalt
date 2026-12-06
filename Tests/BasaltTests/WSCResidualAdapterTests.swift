@@ -465,7 +465,142 @@ extension WSCResidualAdapterTests {
         let batch = state.consumeSparseBatch(forTokens: nextTok, width: 4, n0: 10)
         #expect(batch.ids[0] == 42)
     }
+}
 
+extension WSCResidualAdapterTests {
+    @Test("MambaCache replay with WSCResidualPrefetchHook preserves exact context prefix and bitwise greedy parity")
+    func mambaReplayPreservesWSCResidualContextParity() throws {
+        let e23 = try Self.makeEntry(contextCount: 80, topKMass: 0.9, items: [(42, log(0.9))])
+        let e235 = try Self.makeEntry(contextCount: 80, topKMass: 0.9, items: [(55, log(0.9))])
+        let e353 = try Self.makeEntry(contextCount: 80, topKMass: 0.9, items: [(99, log(0.9))])
+        let unitLookup = WSCMockArchiveLookup(minOrder: 2, maxOrder: 4, entries: [[2, 3]: e23, [2, 3, 5]: e235, [3, 5, 3]: e353])
+        var hook = WSCResidualPrefetchHook(archive: unitLookup, vocabSize: 256, n0: 10)
+        let state = try #require(hook.hiddenObserver as? WSCResidualRuntimeState)
+        hook.prefetchPrompt(fullTokens: [2], cachedPrefixCount: 0)
+        _ = state.consumeSparseBatch(forTokens: [2], width: 4, n0: 10)
+
+        let draft: [UInt32] = [5, 77]
+        hook.prefetchDraftTokens(last: 3, draft: draft.span)
+        let initialBatch = state.consumeSparseBatch(forTokens: [3, 5, 77], width: 4, n0: 10)
+        hook.advanceSpeculativeStep(committedToken: 5, position: 1)
+        hook.prepareSpeculativeReplay()
+        let replayBatch = state.consumeSparseBatch(forTokens: [3, 5], width: 4, n0: 10)
+        hook.endSpeculativeRound()
+        #expect(replayBatch == initialBatch.slice(tokenRange: 0 ..< 2))
+        #expect(replayBatch.ids[0] == 42)
+        #expect(replayBatch.ids[4] == 55)
+
+        let model = try TinyModel.make(.qwen35)
+        model.train(false)
+        let residualCfg = WSCResidualConfig(bottleneckDim: 16, tableDropout: 0, n0: 10, topK: 4)
+        _ = try WSCResidualApplicator.apply(to: model, config: residualCfg, seed: 13)
+        let active = try #require(WSCResidualApplicator.activeLayer(in: model))
+        try active.layer.adapter.update(parameters: .unflattened([("gate", MLXArray([Float(1.5)]))]), verify: .none)
+        eval(model)
+
+        let prompt = [10, 11, 12, 13]
+        var denseEntries: [[UInt32]: WSCContextEntry] = [:]
+        for a in 0 ..< 256 {
+            denseEntries[[UInt32(a)]] = try Self.makeEntry(contextCount: 100, topKMass: 0.85, items: [(UInt32((a * 7 + 3) % 256), log(0.85))])
+        }
+        let archive = WSCMockArchiveLookup(minOrder: 2, maxOrder: 4, entries: denseEntries)
+        let params = GenerateParameters(maxTokens: 8, temperature: 0)
+        let baseline = Array(try ProbedTokenIterator(
+            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))),
+            model: model,
+            decoding: DecodingSettings(
+                processor: LogitProcessorChain(single: WSCResidualPrefetchHook(archive: archive, vocabSize: 256, n0: 10)),
+                parameters: params)
+        ))
+        var specIter = try PromptLookupTokenIterator(
+            prompt: .init(input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), history: prompt),
+            model: model,
+            cache: try model.newCache(parameters: nil),
+            decoding: DecodingSettings(
+                processor: LogitProcessorChain(single: WSCResidualPrefetchHook(archive: archive, vocabSize: 256, n0: 10)),
+                parameters: params),
+            lookup: LookupOptions(speculative: true, routesExperts: false, wscArchive: archive)
+        )
+        var specTokens: [Int] = []
+        while let tok = specIter.next() { specTokens.append(tok) }
+        #expect(specIter.replayRounds > 0)
+        #expect(specTokens == baseline)
+    }
+
+    @Test("Quantized .nvfp4/.mxfp4 Mode B training preserves frozen base weights and saves even after freezing gate")
+    func nvfp4Mxfp4TrainingAndFrozenSave() async throws {
+        let dir = try Self.makeTempDir("wsc-modeb-r2")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for mode in [QuantizationMode.nvfp4, .mxfp4] {
+            let model = try TinyModel.make(.qwen3Small)
+            let (path, baseEmbed) = try WSCResidualApplicator.findPrimaryEmbedding(in: model)
+            let w = baseEmbed.weight.asType(.float32)
+            let groupSize = mode == .nvfp4 ? 16 : 32
+            let gs: MLXArray? = mode == .nvfp4
+                ? MLX.maximum(w.abs().max() / (6.0 * 448.0), MLXArray(Float(1e-6)))
+                : nil
+            let qBase = QuantizedEmbedding(weight: w, groupSize: groupSize, bits: 4, mode: mode, globalScale: gs)
+            let (origW, origS) = (qBase.weight + 0, qBase.scales + 0)
+            eval(origW, origS)
+            PHMAdapterApplicator.updateLeafModules(in: model, updates: [(path, qBase)])
+            MLXInferenceEngine.settle(model)
+
+            let lookup = WSCMockArchiveLookup(entries: [
+                [2, 3]: try Self.makeEntry(contextCount: 60, topKMass: 0.85, items: [(7, log(0.85))])
+            ])
+            let trainCfg = WSCModeBTrainConfig(
+                residualConfig: WSCResidualConfig(bottleneckDim: 16, tableDropout: 0, replayFraction: 0, n0: 10, topK: 4),
+                iterations: 4, batchSize: 1, learningRate: 5e-2, maxSeqLen: 8, seed: 17)
+            let result = try await WSCModeBTrainer.train(
+                model: model, source: .lookup(lookup),
+                corpus: WSCModeBCorpus(domain: [[2, 3, 7, 2, 3, 7]], eval: [[2, 3, 7, 2, 3, 7]]),
+                config: trainCfg, saveTo: dir.appending(component: "adapter-\(mode)"))
+            #expect(result.finalLoss.isFinite && abs(result.finalGateValue) > 1e-4)
+
+            let wrapped = try #require(WSCResidualApplicator.activeLayer(in: model)?.layer as? QuantizedWSCResidualEmbedding)
+            #expect(abs(wrapped.weight - origW).max().item(Float.self) == 0)
+            #expect(abs(wrapped.scales - origS).max().item(Float.self) == 0)
+            if let gs, let wrappedGS = wrapped.globalScale {
+                eval(gs, wrappedGS)
+                #expect(abs(wrappedGS.item(Float.self) - gs.item(Float.self)) < 1e-6)
+            }
+            wrapped.adapter.freeze(keys: ["gate"])
+            let frozenDir = dir.appending(component: "frozen-\(mode)")
+            let adapterCfg = WSCResidualAdapterConfiguration(
+                hiddenSize: wrapped.adapter.hiddenSize, config: trainCfg.residualConfig, embedPath: path)
+            try WSCResidualAdapterContainer.save(configuration: adapterCfg, model: model, to: frozenDir)
+            #expect(try WSCResidualAdapterContainer.from(directory: frozenDir).configuration == adapterCfg)
+        }
+    }
+
+    @Test("WSCResidualMLPBlock RNG isolation and symlinked corpus collection")
+    func rngIsolationAndSymlinkedCorpusCollection() throws {
+        let dir = try Self.makeTempDir("wsc-symlink-r2")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let beforeKey = MLXRandom.normal([4], key: MLXRandom.key(777))
+        eval(beforeKey)
+        _ = try WSCResidualMLPBlock(vocabSize: 32, hiddenSize: 16, config: WSCResidualConfig(bottleneckDim: 8, topK: 4), seed: nil)
+        let afterKey = MLXRandom.normal([4], key: MLXRandom.key(777))
+        eval(afterKey)
+        #expect(abs(beforeKey - afterKey).max().item(Float.self) == 0)
+
+        let blobsDir = dir.appending(component: "blobs")
+        let snapDir = dir.appending(component: "snap")
+        let linkDir = dir.appending(component: "snap-link")
+        try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+        let blobFile = blobsDir.appending(component: "deadbeef1234")
+        try Data("hello world corpus line\n".utf8).write(to: blobFile)
+        try FileManager.default.createSymbolicLink(at: snapDir.appending(component: "train.txt"), withDestinationURL: blobFile)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: snapDir)
+        let collected = try WSCCommand.Compile.collectCorpusFiles(at: linkDir)
+        #expect(collected.count == 1 && collected[0].lastPathComponent == "train.txt")
+    }
+}
+
+extension WSCResidualAdapterTests {
     private static func makeEntry(
         contextCount: UInt32,
         topKMass: Float,

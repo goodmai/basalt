@@ -98,7 +98,8 @@ extension VisionEmbeddingContainer {
         guard !items.isEmpty, case .siglip2(let net, let textConfig, let tokenizer) = model else { return 0 }
         var pending = EmbeddingService.microBatches(items.map { $0.tokens.count })
         var totalTokens = 0
-        let padId = textConfig.padTokenId ?? tokenizer?.convertTokenToId("<pad>") ?? 0
+        let rawPadId = textConfig.padTokenId ?? tokenizer?.convertTokenToId("<pad>") ?? 0
+        let padId = (0 ..< textConfig.vocabSize).contains(rawPadId) ? rawPadId : 0
         let stickyEOS = textConfig.eosTokenId != nil && textConfig.eosTokenId == padId
         while !pending.isEmpty {
             do { try Task.checkCancellation() } catch { throw BasaltError.cancelled }
@@ -157,7 +158,7 @@ private extension VisionEmbeddingContainer {
 
     private func extractNormalizedRows(_ pooled: MLXArray, count: Int) -> [[Float]] {
         let width = pooled.dim(1)
-        let flat = pooled.MLXEmbedders::l2Normalized().asType(.float32).asArray(Float.self)
+        let flat = pooled.asType(.float32).MLXEmbedders::l2Normalized().asArray(Float.self)
         return (0 ..< count).map { row in
             Array(flat[row * width ..< (row + 1) * width])
         }

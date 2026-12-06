@@ -90,8 +90,14 @@ public struct PlatonicTextBank {
         let flat = unitQueries.asArray(Float.self)
         return (0 ..< unitQueries.dim(0)).map { row in
             let query = Array(flat[row * width ..< (row + 1) * width])
-            let hits = index.search(query, k: k, nprobe: min(nprobe, index.lists.count))
-            let scores = hits.map { Float(1.0 - 0.5 * Double($0.distance)) }
+            let probed = index.search(query, k: k, nprobe: min(nprobe, index.lists.count))
+            let hits = probed.count < k ? index.exact(query, k: k) : probed
+            let scores = hits.map { hit -> Float in
+                let base = hit.index * width
+                var dot = 0.0
+                for d in 0 ..< width { dot += Double(query[d]) * Double(index.vectors[base + d]) }
+                return Float(dot)
+            }
             let (probs, margin) = PlatonicPromptBuilder.softmaxMargins(scores: scores)
             let matches = zip(zip(hits, scores), probs).map { pair, prob in
                 PlatonicRetrievalMatch(index: pair.0.index, text: texts[pair.0.index], score: pair.1, probability: prob)
@@ -141,11 +147,11 @@ extension PlatonicLatentPrefixModule {
                 try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: resolved.path)
                 let arrays = Dictionary(uniqueKeysWithValues: parameters().flattened())
                 try MLX.save(arrays: arrays, url: weightsURL)
-                try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: weightsURL.path)
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: weightsURL.path)
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 try encoder.encode(config).write(to: configURL, options: .atomic)
-                try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: configURL.path)
+                try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
             }
         } catch {
             throw .inferenceError("platonic decoder: failed to save to \(resolved.path): \(error.localizedDescription)")
@@ -162,11 +168,24 @@ extension PlatonicLatentPrefixModule {
         } catch {
             throw .invalidRequestStructure(details: "platonic decoder: invalid or missing \(configFileName): \(error.localizedDescription)")
         }
+        guard config.latentDim > 0, config.hiddenDim > 0, (1 ... 64).contains(config.prefixLength),
+              config.projectorHiddenDim.map({ $0 > 0 }) ?? true else {
+            throw .invalidRequestStructure(details: "platonic decoder: invalid dimensions in \(configFileName)")
+        }
         let module = PlatonicLatentPrefixModule(config: config)
         do {
             let weights = try MLX.loadArrays(url: weightsURL, stream: .cpu)
+            for (name, tensor) in weights {
+                let finite = MLX.all(MLX.isFinite(tensor.asType(.float32)))
+                eval(finite)
+                guard finite.item(Bool.self) else {
+                    throw BasaltError.invalidRequestStructure(details: "platonic decoder: weight '\(name)' contains NaN or Inf")
+                }
+            }
             try module.update(parameters: ModuleParameters.unflattened(weights), verify: [.noUnusedKeys, .shapeMismatch])
             eval(module)
+        } catch let error as BasaltError {
+            throw error
         } catch {
             throw .invalidRequestStructure(details: "platonic decoder: failed to load \(weightsFileName): \(error.localizedDescription)")
         }
@@ -245,7 +264,12 @@ public enum PlatonicReasoner {
             projectorHiddenDim: request.projectorHiddenDim,
             noiseSigma: request.noiseSigma
         )
-        let decoder = PlatonicLatentPrefixModule(config: config)
+        let decoder = withRandomState(MLXRandom.RandomState(seed: request.seed)) {
+            PlatonicLatentPrefixModule(config: config)
+        }
+        let wasTraining = context.model.training
+        context.model.train(true)
+        defer { context.model.train(wasTraining) }
         let losses = try runDecoderOptimization(
             decoder: decoder, latents: latents, rows: tokenized, graph: graph, request: request
         )
@@ -282,6 +306,11 @@ public enum PlatonicReasoner {
                 details: "platonic reason: bridge textDim \(mapped.dim(1)) does not match decoder latentDim \(decoder.config.latentDim)"
             )
         }
+        guard decoder.config.hiddenDim == graph.hiddenDim else {
+            throw BasaltError.invalidRequestStructure(
+                details: "platonic reason: decoder hiddenDim \(decoder.config.hiddenDim) does not match model hiddenDim \(graph.hiddenDim)"
+            )
+        }
         let prefixEmbeds = decoder(mapped[0 ..< 1])
         let answer = try decodeWithLatentPrefix(
             prefixEmbeds: prefixEmbeds,
@@ -311,13 +340,14 @@ extension PlatonicReasoner {
         isCausal: Bool = false
     ) throws(BasaltError) -> PlatonicTextBank {
         let resolvedTexts = textsURL.resolvingSymlinksInPath()
+        let ext = textsURL.pathExtension.isEmpty ? resolvedTexts.pathExtension : textsURL.pathExtension
         let raw: String
         do {
             raw = try String(contentsOf: resolvedTexts, encoding: .utf8)
         } catch {
             throw .invalidRequestStructure(details: "platonic bank: could not read \(textsURL.path): \(error.localizedDescription)")
         }
-        let texts = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: resolvedTexts.pathExtension)
+        let texts = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: ext)
         let matrix: MLXArray
         if let embeddingsURL {
             matrix = try PlatonicBridge.loadMatrix(from: embeddingsURL, tensorKey: tensorKey)
@@ -345,6 +375,7 @@ extension PlatonicReasoner {
         )
         var out: [Int] = []
         while let token = iterator.next() {
+            try Task.checkCancellation()
             if stops.contains(token) { break }
             out.append(token)
         }
@@ -374,7 +405,8 @@ extension PlatonicReasoner {
         } else {
             var attached = false
             if let adapterPath = request.jepaAdapterPath {
-                let lora = try LoRAContainer.from(directory: URL(fileURLWithPath: (adapterPath as NSString).expandingTildeInPath))
+                let dir = URL(fileURLWithPath: (adapterPath as NSString).expandingTildeInPath).resolvingSymlinksInPath()
+                let lora = try LoRAContainer.from(directory: dir)
                 try LeJEPABackbone.applyLoRA(lora, to: context.model)
                 attached = true
             }
@@ -465,8 +497,17 @@ extension PlatonicReasoner {
         context: ModelContext
     ) throws -> String {
         let promptIds = MLXInferenceEngine.encodeChatPrompt(prompt, tokenizer: context.tokenizer, enableThinking: false)
+        guard !promptIds.isEmpty else {
+            throw BasaltError.invalidRequestStructure(details: "platonic reason: prompt tokenized to 0 tokens")
+        }
         let stops = MLXInferenceEngine.stopTokenIds(context)
         let cache = try context.model.newCache(parameters: nil)
+        try ClassicPEFTCompatibility.validateSimpleKVCaches(cache, methodLabel: "platonic_decoder")
+        guard cache.count == graph.layers.count else {
+            throw BasaltError.invalidRequestStructure(
+                details: "platonic decoder: cache layer count \(cache.count) does not match graph \(graph.layers.count)"
+            )
+        }
         let prefillLogits = CoDesignLatentPrefixForward.forward(
             prefixEmbeds: prefixEmbeds,
             tokens: MLXArray(promptIds.map(Int32.init)).reshaped(1, -1),
@@ -476,6 +517,7 @@ extension PlatonicReasoner {
         var nextToken = sampleToken(logits: prefillLogits[0, -1], temperature: temperature)
         var generated: [Int] = []
         while generated.count < maxTokens {
+            try Task.checkCancellation()
             if stops.contains(nextToken) { break }
             generated.append(nextToken)
             if generated.count >= maxTokens { break }

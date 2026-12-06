@@ -459,7 +459,9 @@ extension SelfRewriteSessionDriver {
     ) throws {
         switch action {
         case .describeModel:
-            let summary = Gemma4SessionInspector.describeForEditing(model: try copy.model, scope: state.config.targetScope)
+            let summary = Gemma4SessionInspector.describeCompactForEditing(
+                model: try copy.model, topology: state.config.topology, scope: state.config.targetScope
+            )
             state.core.appendObservation(try encodeJSON(summary))
         case .inspectTensor(let name):
             let info = try Gemma4SessionInspector.inspectTensor(

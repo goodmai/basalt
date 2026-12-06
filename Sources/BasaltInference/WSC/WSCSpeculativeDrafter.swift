@@ -57,10 +57,9 @@ struct WSCSparseDraftDistribution: Sendable, Equatable {
         let rawCount = min(Int(entry.header.count), BWSTFormat.maxContinuations)
         guard rawCount > 0 else { return nil }
         var ids: [Int] = []
-        var scores: [Double] = []
+        var logProbs: [Double] = []
         ids.reserveCapacity(rawCount)
-        scores.reserveCapacity(rawCount)
-        let invTemp = temperature > 0 ? 1.0 / Double(temperature) : 1.0
+        logProbs.reserveCapacity(rawCount)
         for index in 0 ..< rawCount {
             let item = entry.entries[index]
             let tokenID = Int(item.tokenID)
@@ -68,21 +67,20 @@ struct WSCSparseDraftDistribution: Sendable, Equatable {
             guard tokenID >= 0, (vocabularySize <= 0 || tokenID < vocabularySize), logProb.isFinite else {
                 continue
             }
-            let scaled = logProb * invTemp
             if let existing = ids.firstIndex(of: tokenID) {
-                scores[existing] = Self.logAddExp(scores[existing], scaled)
+                logProbs[existing] = Self.logAddExp(logProbs[existing], logProb)
             } else {
                 ids.append(tokenID)
-                scores.append(scaled)
+                logProbs.append(logProb)
             }
         }
         guard !ids.isEmpty else { return nil }
         if temperature <= 0 {
-            let bestIndex = Self.bestCandidateIndex(ids: ids, scores: scores)
+            let bestIndex = Self.bestCandidateIndex(ids: ids, scores: logProbs)
             self.candidates = [WSCSparseCandidate(tokenID: ids[bestIndex], probability: 1.0)]
             return
         }
-        guard let normalized = Self.softmax(ids: ids, scores: scores) else { return nil }
+        guard let normalized = Self.softmax(ids: ids, logProbs: logProbs, temperature: temperature) else { return nil }
         self.candidates = normalized
     }
 
@@ -118,16 +116,18 @@ struct WSCSparseDraftDistribution: Sendable, Equatable {
         return bestIdx
     }
 
-    private static func softmax(ids: [Int], scores: [Double]) -> [WSCSparseCandidate]? {
-        var maxScore = -Double.infinity
-        for score in scores where score > maxScore {
-            maxScore = score
+    private static func softmax(ids: [Int], logProbs: [Double], temperature: Float) -> [WSCSparseCandidate]? {
+        var maxLogProb = -Double.infinity
+        for lp in logProbs where lp > maxLogProb {
+            maxLogProb = lp
         }
-        guard maxScore.isFinite else { return nil }
-        var exps = [Double](repeating: 0, count: scores.count)
+        guard maxLogProb.isFinite else { return nil }
+        let invTemp = 1.0 / Double(temperature)
+        var exps = [Double](repeating: 0, count: logProbs.count)
         var sumExp = 0.0
-        for index in scores.indices {
-            let value = Foundation.exp(scores[index] - maxScore)
+        for index in logProbs.indices {
+            let diff = logProbs[index] - maxLogProb
+            let value = diff == 0 ? 1.0 : (invTemp.isFinite ? Foundation.exp(diff * invTemp) : 0.0)
             exps[index] = value
             sumExp += value
         }
@@ -293,7 +293,7 @@ extension WSCSpeculativeDrafter {
 
     static func targetProbabilities(logits: MLXArray, specification: SamplingSpecification) -> [Float] {
         var current = logits.ndim == 1 ? logits[.newAxis] : logits.reshaped(1, logits.dim(-1))
-        if current.dtype == .bfloat16 || current.dtype == .float16 {
+        if current.dtype != .float32 {
             current = current.asType(.float32)
         }
         let usesTopP = specification.topP > 0 && specification.topP < 1
@@ -312,38 +312,102 @@ extension WSCSpeculativeDrafter {
             }
             current = logprobs
         }
-        let invTemp = MLXArray(Float(1.0 / Double(specification.temperature)))
-        let probs = softmax(current * invTemp, axis: -1).reshaped(-1).asType(.float32)
+        let safeCurrent = MLX.where(isFinite(current), current, MLXArray(-Float.infinity))
+        let maxVal = safeCurrent.max(axis: -1, keepDims: true)
+        let hasFinite = isFinite(maxVal)
+        let shifted = safeCurrent - MLX.where(hasFinite, maxVal, MLXArray(Float(0)))
+        let invTemp = Float(1.0 / Double(specification.temperature))
+        let scaled = invTemp.isFinite
+            ? MLX.where(shifted .== Float(0), MLXArray(Float(0)), shifted * MLXArray(invTemp))
+            : MLX.where(shifted .== Float(0), MLXArray(Float(0)), MLXArray(-Float.infinity))
+        let rawProbs = softmax(scaled, axis: -1)
+        let probs = MLX.where(hasFinite, rawProbs, MLXArray(Float(0))).reshaped(-1).asType(.float32)
         eval(probs)
         return probs.asArray(Float.self)
     }
 
+    private static func applyTopP(_ logprobs: MLXArray, topP: Float) -> MLXArray {
+        let negInf = MLXArray(-Float.infinity)
+        let maxLogprob = logprobs.max(axis: -1, keepDims: true)
+        let sortedIndices = argSort(logprobs, axis: -1)
+        let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
+        let cumulativeProbs = cumsum(exp(sortedLogprobs), axis: -1)
+        let keep = (cumulativeProbs .> MLXArray(1 - topP)) .|| (sortedLogprobs .== maxLogprob)
+        let filtered = MLX.where(keep, sortedLogprobs, negInf)
+        return putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
+    }
+
+    private static func applyMinP(_ logprobs: MLXArray, minP: Float) -> MLXArray {
+        let negInf = MLXArray(-Float.infinity)
+        let maxLogprob = logprobs.max(axis: -1, keepDims: true)
+        let threshold = maxLogprob + MLXArray(Foundation.log(minP))
+        let keep = (logprobs .>= threshold) .|| (logprobs .== maxLogprob)
+        return MLX.where(keep, logprobs, negInf)
+    }
+
+    private static func applyTopK(_ logprobs: MLXArray, topK: Int) -> MLXArray {
+        let vocabularySize = logprobs.dim(-1)
+        guard topK < vocabularySize else { return logprobs }
+        let negInf = MLXArray(-Float.infinity)
+        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[0..., topK...]
+        return putAlong(logprobs, maskIndices, values: negInf, axis: -1)
+    }
+}
+
+extension WSCSpeculativeDrafter {
     static func sampleResidualInPlace(
         _ probs: inout [Float],
         support: [WSCSparseCandidate],
         unitRandom u: Double
     ) -> Int {
+        let patch = subtractDraftSupport(&probs, support: support)
+        var total = 1.0 + patch.deltaSum
+        if !total.isFinite || total <= 1e-4 {
+            total = sumPositiveProbs(probs)
+        }
+        guard total > 0 else {
+            return fallbackOriginalMaxIndex(
+                probs,
+                supportBestIdx: patch.bestOrigIdx,
+                supportBestVal: patch.bestOrigVal)
+        }
+        let safeU = u.isFinite ? min(max(0.0, u), 1.0 - 1e-16) : 0.0
+        return samplePositiveIndex(probs, threshold: safeU * total)
+    }
+
+    private static func subtractDraftSupport(
+        _ probs: inout [Float],
+        support: [WSCSparseCandidate]
+    ) -> (deltaSum: Double, bestOrigIdx: Int, bestOrigVal: Double) {
         var deltaSum = 0.0
+        var bestOrigIdx = -1
+        var bestOrigVal = -Double.infinity
         for candidate in support {
             let idx = candidate.tokenID
             guard probs.indices.contains(idx) else { continue }
             let orig = Double(probs[idx])
-            let safeOrig = orig.isFinite ? orig : 0
+            let safeOrig = orig.isFinite && orig > 0 ? orig : 0
+            if safeOrig > bestOrigVal || (safeOrig == bestOrigVal && (bestOrigIdx < 0 || idx < bestOrigIdx)) {
+                bestOrigVal = safeOrig
+                bestOrigIdx = idx
+            }
+            guard candidate.probability.isFinite, candidate.probability > 0 else { continue }
             let clipped = max(0.0, safeOrig - candidate.probability)
             probs[idx] = Float(clipped)
             deltaSum += clipped - safeOrig
         }
-        var total = 1.0 + deltaSum
-        if !total.isFinite || total <= 1e-4 {
-            total = 0.0
-            for value in probs where value.isFinite && value > 0 {
-                total += Double(value)
-            }
+        return (deltaSum, bestOrigIdx, bestOrigVal)
+    }
+
+    private static func sumPositiveProbs(_ probs: [Float]) -> Double {
+        var total = 0.0
+        for value in probs where value.isFinite && value > 0 {
+            total += Double(value)
         }
-        guard total > 0 else {
-            return fallbackMaxIndex(probs)
-        }
-        let threshold = min(max(0.0, u), 1.0 - 1e-16) * total
+        return total
+    }
+
+    private static func samplePositiveIndex(_ probs: [Float], threshold: Double) -> Int {
         var cumulative = 0.0
         var lastPositive = 0
         for idx in probs.indices {
@@ -358,41 +422,21 @@ extension WSCSpeculativeDrafter {
         return lastPositive
     }
 
-    private static func fallbackMaxIndex(_ probs: [Float]) -> Int {
-        var bestIndex = 0
-        var bestValue = -Float.infinity
+    private static func fallbackOriginalMaxIndex(
+        _ probs: [Float],
+        supportBestIdx: Int,
+        supportBestVal: Double
+    ) -> Int {
+        var bestIndex = supportBestIdx
+        var bestValue = supportBestVal
         for idx in probs.indices {
-            let val = probs[idx]
-            if val > bestValue {
+            let val = Double(probs[idx])
+            if val.isFinite, val > bestValue || (val == bestValue && (bestIndex < 0 || idx < bestIndex)) {
                 bestValue = val
                 bestIndex = idx
             }
         }
-        return bestIndex
-    }
-
-    private static func applyTopP(_ logprobs: MLXArray, topP: Float) -> MLXArray {
-        let negInf = MLXArray(-Float.infinity)
-        let sortedIndices = argSort(logprobs, axis: -1)
-        let sortedLogprobs = takeAlong(logprobs, sortedIndices, axis: -1)
-        let cumulativeProbs = cumsum(exp(sortedLogprobs), axis: -1)
-        let filtered = MLX.where(cumulativeProbs .> MLXArray(1 - topP), sortedLogprobs, negInf)
-        return putAlong(logprobs, sortedIndices, values: filtered, axis: -1)
-    }
-
-    private static func applyMinP(_ logprobs: MLXArray, minP: Float) -> MLXArray {
-        let negInf = MLXArray(-Float.infinity)
-        let maxLogprob = logprobs.max(axis: -1, keepDims: true)
-        let threshold = maxLogprob + MLXArray(Foundation.log(minP))
-        return MLX.where(logprobs .>= threshold, logprobs, negInf)
-    }
-
-    private static func applyTopK(_ logprobs: MLXArray, topK: Int) -> MLXArray {
-        let vocabularySize = logprobs.dim(-1)
-        guard topK < vocabularySize else { return logprobs }
-        let negInf = MLXArray(-Float.infinity)
-        let maskIndices = argPartition(-logprobs, kth: topK - 1, axis: -1)[0..., topK...]
-        return putAlong(logprobs, maskIndices, values: negInf, axis: -1)
+        return bestIndex >= 0 ? bestIndex : 0
     }
 }
 
@@ -433,7 +477,6 @@ extension PromptLookupTokenIterator {
                 break
             }
         }
-        DecodeHookPipeline.endSpeculativeRound(&processor)
         if let successors {
             recycle(after: [history[history.count - 1]] + draft, successors: successors.asArray(Int.self))
         }

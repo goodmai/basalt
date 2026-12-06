@@ -363,8 +363,8 @@ extension WSCModeBTrainer {
         guard !sequences.isEmpty else { return nil }
         var evalConfig = config.residualConfig
         evalConfig.tableDropout = 0
-        var totalLoss: Float = 0
-        var totalWeight: Float = 0
+        var totalLoss: Double = 0
+        var totalWeight: Double = 0
         for start in stride(from: 0, to: sequences.count, by: config.batchSize) {
             let end = min(sequences.count, start + config.batchSize)
             let batch = WSCPreparedSequenceBatch.make(sequences: Array(sequences[start ..< end]), maxSeqLen: config.maxSeqLen)
@@ -375,13 +375,13 @@ extension WSCModeBTrainer {
                 config: evalConfig,
                 dropoutSeed: nil
             )
-            let batchWeight = batch.mask.sum().item(Float.self)
+            let batchWeight = Double(batch.mask.sum().item(Float.self))
             guard batchWeight > 0 else { continue }
-            let batchLoss = evaluateSingleBatch(model: model, batch: batch, sparse: sparse)
+            let batchLoss = Double(evaluateSingleBatch(model: model, batch: batch, sparse: sparse))
             totalLoss += batchLoss * batchWeight
             totalWeight += batchWeight
         }
-        return totalWeight > 0 ? totalLoss / totalWeight : nil
+        return totalWeight > 0 ? Float(totalLoss / totalWeight) : nil
     }
 
     static func evaluateSingleBatch(

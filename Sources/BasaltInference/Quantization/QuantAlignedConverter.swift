@@ -336,13 +336,14 @@ extension UniversalModelConverter {
             guard request.adapter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
                 throw BasaltError.invalidRequestStructure(details: "convert: zero-dequant merge mode requires an adapter")
             }
-            guard !request.target.isDense,
-                  !needsAdapterPreFuse(target: request.target),
+            guard request.target.supportsZeroDequant,
+                  recipe == .rtn,
                   !request.pvTune,
                   !request.macaqRefine,
+                  !request.qatRefine,
                   !detected.requiresCanonicalDecode else {
                 throw BasaltError.invalidRequestStructure(
-                    details: "convert: zero-dequant merge requires an unrotated affine MLX source/target without pre-fuse or post-refinement"
+                    details: "convert: zero-dequant merge requires an unrotated affine MLX source/target with rtn recipe and no pre-fuse or post-refinement"
                 )
             }
         }

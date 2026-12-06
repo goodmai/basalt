@@ -181,7 +181,7 @@ public final class WSCResidualAdapterContainer: ModelAdapter, Sendable {
         var arrays: [String: MLXArray] = [:]
         for (path, module) in model.namedModules() {
             guard let layer = module as? any WSCResidualLayer else { continue }
-            for (key, value) in layer.adapter.trainableParameters().flattened() {
+            for (key, value) in layer.adapter.parameters().flattened() {
                 eval(value)
                 guard isFinite(value).all().item(Bool.self) else {
                     throw BasaltError.nonFiniteLogits

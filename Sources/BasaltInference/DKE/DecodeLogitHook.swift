@@ -29,6 +29,7 @@ public protocol DecodeLogitHook: LogitProcessor {
     mutating func prefetchTokens(_ tokens: Span<UInt32>)
     mutating func prefetchDraftTokens(last: UInt32, draft: Span<UInt32>)
     mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int)
+    mutating func prepareSpeculativeReplay()
     mutating func endSpeculativeRound()
 }
 
@@ -48,6 +49,7 @@ extension DecodeLogitHook {
     }
 
     public mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int) {}
+    public mutating func prepareSpeculativeReplay() {}
     public mutating func endSpeculativeRound() {}
 }
 
@@ -392,6 +394,13 @@ enum DecodeHookPipeline {
         let tokenID = UInt32(clamping: committedToken)
         mutateHook(&processor) { hook in
             hook.advanceSpeculativeStep(committedToken: tokenID, position: position)
+        }
+    }
+
+    static func prepareSpeculativeReplay(_ processor: inout (any LogitProcessor)?) {
+        guard hasHooks(processor) else { return }
+        mutateHook(&processor) { hook in
+            hook.prepareSpeculativeReplay()
         }
     }
 

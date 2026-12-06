@@ -61,6 +61,23 @@ public final class WSCTieredCache: WSCArchiveLookup, Sendable {
         }
     }
 
+    public func tryLookupLongestSync(history: Span<UInt32>) -> WSCContextEntry? {
+        let lower = max(1, minOrder - 1)
+        let upper = min(history.count, maxOrder - 1)
+        guard upper >= lower else { return nil }
+        return storage.withLock { box in
+            guard !box.core.isClosed else { return nil }
+            for length in stride(from: upper, through: lower, by: -1) {
+                let slice = history.extracting((history.count - length) ..< history.count)
+                let key = WSCContextKey(tokens: slice)
+                if let hit = box.core.tryLookupSync(key: key, isTier1: (length + 1) <= configuration.tier1MaxOrder) {
+                    return hit
+                }
+            }
+            return nil
+        }
+    }
+
     public func tryLookupTier1Sync(contextTokens: [UInt32]) -> WSCContextEntry? {
         let order = contextTokens.count + 1
         guard !contextTokens.isEmpty, order >= minOrder, order <= min(maxOrder, tier1MaxOrder) else {
@@ -74,7 +91,7 @@ public final class WSCTieredCache: WSCArchiveLookup, Sendable {
 
     public func prefetchTier1(contextTokens: [UInt32]) {
         let order = contextTokens.count + 1
-        guard !contextTokens.isEmpty, order >= minOrder, order <= min(maxOrder, tier1MaxOrder) else {
+        guard archive.header.contextCount > 0, !contextTokens.isEmpty, order >= minOrder, order <= min(maxOrder, tier1MaxOrder) else {
             return
         }
         let key = WSCContextKey(tokens: contextTokens)
@@ -86,6 +103,9 @@ public final class WSCTieredCache: WSCArchiveLookup, Sendable {
     public func prefetch(contextTokens: [UInt32], epoch: UInt64) {
         let order = contextTokens.count + 1
         guard !contextTokens.isEmpty, order >= minOrder, order <= maxOrder else {
+            return
+        }
+        if archive.header.contextCount == 0 && customTier2Reader == nil {
             return
         }
         let key = WSCContextKey(tokens: contextTokens)

@@ -25,8 +25,11 @@ extension MLXInferenceEngine {
         let rankOne = rankOneRecord(for: source, gate: request)
         record(.learned(epoch) { $0.deltas[key] = AppliedDelta() })
         let attached: (modules: [String], baseTensors: [SavedBaseTensor])
+        let allowExperimentalWSC = configuration.experimentalWSCAdapter
         do throws(BasaltError) {
-            attached = try await Self.labRun(container, "the adapter") { context in try Self.attachAdapterDelta(source, to: context.model) }
+            attached = try await Self.labRun(container, "the adapter") { context in
+                try Self.attachAdapterDelta(source, to: context.model, allowExperimentalWSC: allowExperimentalWSC)
+            }
         } catch {
             record(.learned(epoch) { $0.deltas[key] = nil })
             throw error
@@ -280,7 +283,11 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    static func attachAdapterDelta(_ source: AdapterSource, to model: any LanguageModel) throws(BasaltError) -> (modules: [String], baseTensors: [SavedBaseTensor]) {
+    static func attachAdapterDelta(
+        _ source: AdapterSource,
+        to model: any LanguageModel,
+        allowExperimentalWSC: Bool = false
+    ) throws(BasaltError) -> (modules: [String], baseTensors: [SavedBaseTensor]) {
         switch source {
         case .rankOne(let module, let input, let output, let scale):
             return (try attachRankOne(module, input: input, output: output, scale: scale, to: model), [])
@@ -288,7 +295,7 @@ extension MLXInferenceEngine {
             let url = URL(fileURLWithPath: path)
             let saved = snapshotDirectoryBaseTensors(url, in: model)
             do {
-                let modules = try attachDirectory(url, to: model)
+                let modules = try attachDirectory(url, to: model, allowExperimentalWSC: allowExperimentalWSC)
                 return (modules, saved)
             } catch {
                 try? restoreBaseTensors(saved, in: model)
@@ -342,9 +349,11 @@ extension MLXInferenceEngine {
     static func attachDirectory(
         _ directory: URL,
         to model: any LanguageModel,
-        baseContext: PEFTBaseContext = PEFTBaseContext()
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
+        allowExperimentalWSC: Bool = false
     ) throws(BasaltError) -> [String] {
-        try attachAnyAdapterDirectory(directory, to: model, baseContext: baseContext)
+        try attachAnyAdapterDirectory(
+            directory, to: model, baseContext: baseContext, allowExperimentalWSC: allowExperimentalWSC)
     }
 
     static func loraContainer(

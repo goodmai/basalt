@@ -560,6 +560,7 @@ extension SelfRewriteSessionDriver {
         ).withArtifactDirectory(spec.config.artifactDirectory)
         return PairedEvaluationSpec(encode: spec.encode, decode: spec.decode, grader: spec.grader, config: updated)
             .withEditorEncode(spec.editorEncode)
+            .withEditorDecode(spec.editorDecode)
             .withEditorSampling(spec.editorSampling)
             .withTokenizer(spec.tokenizer)
     }

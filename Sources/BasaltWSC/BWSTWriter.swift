@@ -386,7 +386,8 @@ extension BWSTWriter {
 
 public enum BWSTVerifier {
     public static func verify(url: URL, expectedTokenizerSHA256: [UInt8]? = nil) throws(BWSTError) -> (header: BWSTHeader, mphf: SwiftMPHF) {
-        var reader = try BinaryFileReader(opening: url.path)
+        let resolvedURL = url.resolvingSymlinksInPath()
+        var reader = try BinaryFileReader(opening: resolvedURL.path)
         var headerBytes: [UInt8] = []
         guard try reader.readExact(into: &headerBytes, count: BWSTFormat.headerPageBytes) else {
             throw .truncatedHeader(expected: BWSTFormat.headerPageBytes, actual: 0)
@@ -398,7 +399,7 @@ public enum BWSTVerifier {
                 actualHex: BWSTFormat.hexString(header.tokenizerSHA256)
             )
         }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
         let actualSize = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
         guard actualSize == header.totalFileSize else {
             throw .sectionOutOfBounds(name: "file", offset: 0, byteCount: header.totalFileSize, totalBytes: actualSize)
@@ -409,7 +410,7 @@ public enum BWSTVerifier {
         let mphf = try SwiftMPHF.decode(from: RawSpan(elements: mphfBuf.span.extracting(0 ..< mphfCount)))
         reader.close()
         let checksums = try BWSTWriter.computeChecksums(
-            path: url.path,
+            path: resolvedURL.path,
             mphfOffset: header.mphfOffset,
             mphfByteCount: header.mphfByteCount,
             recordsOffset: header.recordsOffset,

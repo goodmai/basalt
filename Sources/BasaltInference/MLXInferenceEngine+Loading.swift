@@ -11,12 +11,8 @@ import BasaltCore
 struct TokenizerBridge: MLXLMCommon.Tokenizer {
     private let upstream: any Tokenizers.Tokenizer
     init(_ upstream: any Tokenizers.Tokenizer) { self.upstream = upstream }
-    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
-        upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
-    }
-    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
-        upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
-    }
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { upstream.encode(text: text, addSpecialTokens: addSpecialTokens) }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens) }
     func convertTokenToId(_ token: String) -> Int? { upstream.convertTokenToId(token) }
     func convertIdToToken(_ id: Int) -> String? { upstream.convertIdToToken(id) }
     var bosToken: String? { upstream.bosToken }
@@ -132,18 +128,10 @@ extension MLXInferenceEngine {
     }
 
     private static func registerRaonAliases() async {
-        await LLMTypeRegistry.shared.registerModelType(Raon1NanoModel.modelType) { data in
-            try Raon1NanoModel(configurationData: data)
-        }
-        await VLMTypeRegistry.shared.registerModelType(Raon1NanoModel.modelType) { data in
-            try Raon1NanoModel(configurationData: data)
-        }
-        await LLMTypeRegistry.shared.registerModelType(Raon1MiniModel.modelType) { data in
-            try Raon1MiniModel(configurationData: data)
-        }
-        await VLMTypeRegistry.shared.registerModelType(Raon1MiniModel.modelType) { data in
-            try Raon1MiniModel(configurationData: data)
-        }
+        await LLMTypeRegistry.shared.registerModelType(Raon1NanoModel.modelType) { try Raon1NanoModel(configurationData: $0) }
+        await VLMTypeRegistry.shared.registerModelType(Raon1NanoModel.modelType) { try Raon1NanoModel(configurationData: $0) }
+        await LLMTypeRegistry.shared.registerModelType(Raon1MiniModel.modelType) { try Raon1MiniModel(configurationData: $0) }
+        await VLMTypeRegistry.shared.registerModelType(Raon1MiniModel.modelType) { try Raon1MiniModel(configurationData: $0) }
     }
 
     public static func registerAliases() async {
@@ -234,9 +222,11 @@ extension MLXInferenceEngine {
             guard epoch == modelEpoch else { return }
             try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
+            record(.warmed(epoch))
             logLoadedSummary(directory: directory)
         } catch {
             let failure = await Self.loadFailure(error, modelPath: modelPath)
+            if epoch == modelEpoch { await releaseWiredMemory() }
             record(.loadFailed(epoch, failure))
             throw failure
         }
@@ -274,13 +264,17 @@ extension MLXInferenceEngine {
 
     func warmUp(_ loaded: ModelContainer, directory: URL, epoch: ModelEpoch) async {
         await loadVisionTower(loaded, epoch: epoch)
+        guard epoch == modelEpoch else { return }
         learnPolarGeometry(ModelCache.config(at: directory), epoch: epoch)
-        await probeKVZones()
+        await probeKVZones(epoch: epoch)
+        guard epoch == modelEpoch else { return }
         await wireWorkingSet(epoch: epoch)
-        await probeKVHeads(directory: directory)
+        guard epoch == modelEpoch else { return }
+        await probeKVHeads(directory: directory, epoch: epoch)
+        guard epoch == modelEpoch else { return }
         await probeAttentionCaches(directory: directory, epoch: epoch)
+        guard epoch == modelEpoch else { return }
         await startExpertPlacement(loaded, directory: directory, epoch: epoch)
-        record(.warmed(epoch))
     }
 
     func attach(
@@ -423,13 +417,13 @@ extension MLXInferenceEngine {
         logger.info("--kv-bits polar4 (experimental): zoned middle keys stored as one byte per RoPE pair (5-bit phase, 3-bit modulus) over \(rotated) rotated dims, the rest affine 4-bit")
     }
 
-    func probeKVZones() async {
-        guard let zones = configuration.kvZones, let container = warmingContainer else { return }
+    func probeKVZones(epoch: ModelEpoch? = nil) async {
+        let expected = epoch ?? modelEpoch
+        guard expected == modelEpoch, let zones = configuration.kvZones, let container = warmingContainer else { return }
         guard modelFacts.capabilities.allows(.kvZones) else {
             logger.warn("--kv-zones is not verified on this model family (e.g. absorbed MLA latent caches), so the KV cache stays stock")
             return
         }
-        let epoch = modelEpoch
         let precision = configuration.kvPrecision ?? .q8
         let (probed, uniformKeyNorms) = (try? await container.perform { context in
             let raw = try context.model.newCache(parameters: nil)
@@ -437,13 +431,15 @@ extension MLXInferenceEngine {
                 try ZonedKVCache.probe(context.model, precision: precision),
                 LeJEPABackbone.hasUniformKeyNorms(context.model, caches: raw))
         }) ?? ((attendsThroughCache: false, rotatesValues: false, readsThroughUpdate: false), false)
+        guard expected == modelEpoch else { return }
         let attends = probed.attendsThroughCache
         let uniformKeys = zones.evictedMiddleFraction > 0 && uniformKeyNorms
         let evictable = zones.evictedMiddleFraction > 0 && !uniformKeys && (attends || probed.readsThroughUpdate)
         let chunks = evictable ? await prefillsWithinWindow(zones: zones, precision: precision, container: container) : false
+        guard expected == modelEpoch else { return }
         let rotationUnavailable = attends && precision.rotatesValues && !probed.rotatesValues
         let throughUpdate = !attends && chunks
-        record(.learned(epoch) {
+        record(.learned(expected) {
             ($0.attendsThroughZones, $0.prefillsInChunks, $0.valueRotationUnavailable, $0.evictsThroughUpdate) =
                 (attends, attends && chunks, rotationUnavailable, throughUpdate)
         })
@@ -483,28 +479,32 @@ extension MLXInferenceEngine {
         }
     }
 
-    func probeKVHeads(directory: URL) async {
-        guard let ratio = configuration.kvHeadSplit, let container = warmingContainer else { return }
+    func probeKVHeads(directory: URL, epoch: ModelEpoch? = nil) async {
+        let expected = epoch ?? modelEpoch
+        guard expected == modelEpoch, let ratio = configuration.kvHeadSplit, let container = warmingContainer else { return }
         guard modelFacts.capabilities.allows(.kvHeadSplit) else {
             logger.warn("--kv-head-split is not verified on this model family, so the KV cache stays dense")
             return
         }
-        let epoch = modelEpoch
         guard (try? await container.perform({ try ZonedKVCache.modelAttendsThroughCache($0.model) })) == true else {
-            logger.warn("--kv-head-split does not apply to this model: its attention does not go through the cache")
+            if expected == modelEpoch {
+                logger.warn("--kv-head-split does not apply to this model: its attention does not go through the cache")
+            }
             return
         }
+        guard expected == modelEpoch else { return }
         do {
             let (started, logger) = (ContinuousClock.now, logger)
             let selection = try await KVHeadClassifier.loadOrSelect(directory: directory, container: container, ratio: ratio) { trials in
                 logger.info("KV head split: choosing \(ratio) of the KV heads by output fidelity takes about \(trials) forward passes over a short calibration tail, once per model; the result is cached in ~/.basalt/head-scores")
             }
+            guard expected == modelEpoch else { return }
             let measured = "answers kept \(selection.answersKept), mean KL \(selection.meanKL) nats per token against the dense cache (limit \(KVHeadSelection.maxMeanKL)), chosen or read in \(ContinuousClock.now - started)"
             guard selection.keepsFidelity else {
                 logger.warn("--kv-head-split \(ratio) does not apply to this model: the \(selection.keptHeads) KV heads that best keep its output still lose the calibration passkeys (\(measured)); the KV cache stays dense")
                 return
             }
-            record(.learned(epoch) { $0.kvHeadMask = selection.mask })
+            record(.learned(expected) { $0.kvHeadMask = selection.mask })
             logger.info("KV head split: \(selection.keptHeads) KV heads chosen by output fidelity keep the whole context, the rest keep \(HeadSplitKVCache.sinkTokens) sink and \(HeadSplitKVCache.windowTokens) recent tokens (\(measured))")
         } catch {
             logger.warn("--kv-head-split does not apply: \(error); the KV cache stays dense")
@@ -545,21 +545,23 @@ extension MLXInferenceEngine {
     func wireWorkingSet(epoch: ModelEpoch? = nil) async {
         let expected = epoch ?? modelEpoch
         await releaseWiredMemory()
-        guard configuration.wiresWorkingSet else { return }
+        guard configuration.wiresWorkingSet, expected == modelEpoch else { return }
         let ticket = WiredMemoryTicket(size: Int(PromptCacheBudget.gpuWorkingSet().rawValue), policy: WiredMaxPolicy(), kind: .active)
         let applied = await ticket.start()
         guard expected == modelEpoch else {
-            _ = await ticket.end()
+            await withTaskCancellationShield { _ = await ticket.end() }
             return
         }
+        let previous = wiredTicket
         wiredTicket = ticket
+        if let previous { await withTaskCancellationShield { _ = await previous.end() } }
         logger.info("Wired memory limit: \(applied >> 20) MB, Metal's recommended working set, while the model is loaded (--no-wired-limit leaves the system default)")
     }
 
     func releaseWiredMemory() async {
         guard let ticket = wiredTicket else { return }
         wiredTicket = nil
-        _ = await ticket.end()
+        await withTaskCancellationShield { _ = await ticket.end() }
     }
 
     var wiredLimitBytes: Int? { wiredTicket?.size }

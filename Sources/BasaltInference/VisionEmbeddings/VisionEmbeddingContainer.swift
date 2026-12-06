@@ -51,53 +51,23 @@ actor VisionEmbeddingContainer {
         } else {
             tokenizer = nil
         }
-        return try VisionEmbeddingContainer(
+        let (preprocessor, loadedModel) = try await Self.buildAndLoadModel(
             modelId: id,
             resolvedDirectory: resolvedDir,
             kind: kind,
             configData: configData,
             tokenizer: tokenizer)
+        return VisionEmbeddingContainer(modelId: id, preprocessor: preprocessor, model: loadedModel)
     }
 
     private init(
         modelId: String,
-        resolvedDirectory: URL,
-        kind: VisionEmbeddingModelKind,
-        configData: Data,
-        tokenizer: (any MLXLMCommon.Tokenizer)?
-    ) throws(BasaltError) {
+        preprocessor: VisionPreprocessorConfig,
+        model: LoadedModel
+    ) {
         self.modelId = modelId
-        let configPath = resolvedDirectory.appending(path: "config.json").path
-        let baseConfig = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
-        switch kind {
-        case .dinov3:
-            let config = try Self.decodeDINOv3Config(configData, path: configPath)
-            self.preprocessor = try VisionPreprocessorConfig.load(
-                directory: resolvedDirectory,
-                defaults: .defaultDINOv3(config))
-            let net = DINOv3ViTModel(config)
-            try Self.loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
-            self.model = .dinov3(net)
-        case .siglip, .siglip2:
-            let config = try SigLIP2Configuration.decode(from: configData, path: configPath, kind: kind)
-            guard let textConfig = config.text else {
-                throw .modelConfigurationInvalid(path: configPath, reason: "\(kind.rawValue) requires text_config")
-            }
-            self.preprocessor = try VisionPreprocessorConfig.load(
-                directory: resolvedDirectory,
-                defaults: .defaultSigLIP(config))
-            let net = SigLIP2Model(vision: config.vision, text: textConfig)
-            try Self.loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
-            self.model = .siglip2(net, textConfig: textConfig, tokenizer: tokenizer)
-        case .siglipVision, .siglip2Vision:
-            let config = try SigLIP2Configuration.decode(from: configData, path: configPath, kind: kind)
-            self.preprocessor = try VisionPreprocessorConfig.load(
-                directory: resolvedDirectory,
-                defaults: .defaultSigLIP(config))
-            let net = SigLIP2VisionModel(config.vision)
-            try Self.loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
-            self.model = .siglip2Vision(net)
-        }
+        self.preprocessor = preprocessor
+        self.model = model
     }
 
     func embed(

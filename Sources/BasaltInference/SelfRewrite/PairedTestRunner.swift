@@ -38,6 +38,7 @@ public struct PairedEvaluationSpec: Sendable {
     public let grader: any PairedAnswerGrader
     public let config: PairedTestRunConfig
     public var editorEncode: (@Sendable (String) -> [Int])? = nil
+    public var editorDecode: (@Sendable ([Int]) -> String)? = nil
     public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
     public var tokenizer: (any MLXLMCommon.Tokenizer)? = nil
 
@@ -56,6 +57,12 @@ public struct PairedEvaluationSpec: Sendable {
     public func withEditorEncode(_ fn: (@Sendable (String) -> [Int])?) -> PairedEvaluationSpec {
         var copy = self
         copy.editorEncode = fn
+        return copy
+    }
+
+    public func withEditorDecode(_ fn: (@Sendable ([Int]) -> String)?) -> PairedEvaluationSpec {
+        var copy = self
+        copy.editorDecode = fn
         return copy
     }
 
@@ -306,7 +313,8 @@ extension PairedTestRunner {
             }
             return out
         }
-        let text = spec.decode(generated)
+        let decode = (editorSampling != nil ? spec.editorDecode : nil) ?? spec.decode
+        let text = decode(generated)
         return GeneratedCompletion(
             text: text,
             tokenCount: generated.count,

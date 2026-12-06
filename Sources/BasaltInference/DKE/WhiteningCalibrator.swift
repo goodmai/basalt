@@ -1,3 +1,4 @@
+import Accelerate
 import BasaltCore
 import BasaltDKECore
 import CryptoKit
@@ -37,6 +38,15 @@ public enum WhiteningCalibrator {
         return batches
     }
 
+    public static func encodeWithBOS(_ text: String, tokenizer: any Tokenizer) -> [Int] {
+        let ids = tokenizer.encode(text: text, addSpecialTokens: false)
+        guard !ids.isEmpty else { return ids }
+        guard let bos = tokenizer.bosToken.flatMap(tokenizer.convertTokenToId), ids.first != bos else {
+            return ids
+        }
+        return [bos] + ids
+    }
+
     public static func tokenizeDocuments(
         _ documents: [String],
         tokenizer: any Tokenizer,
@@ -44,7 +54,7 @@ public enum WhiteningCalibrator {
     ) -> [Int32] {
         var ids: [Int32] = []
         for document in documents {
-            let encoded = tokenizer.encode(text: document, addSpecialTokens: false)
+            let encoded = encodeWithBOS(document, tokenizer: tokenizer)
             for token in encoded {
                 ids.append(Int32(token))
                 if let maxTokens, ids.count >= maxTokens {
@@ -83,7 +93,12 @@ public enum WhiteningCalibrator {
         let layerCount = try resolveLayerCount(model: model, tokenBatches: tokenBatches)
         try config.validate(layerCount: layerCount)
         let targetLayer = config.layer ?? defaultLayer(layerCount: layerCount)
-        let state = try collectResiduals(model: model, tokenBatches: tokenBatches, targetLayer: targetLayer, config: config)
+        let state = try collectResiduals(
+            model: model,
+            tokenBatches: tokenBatches,
+            targetLayer: targetLayer,
+            config: config,
+            modelDirectory: modelDirectory)
         let fit = try state.accumulator.fitWhitening(
             projectedDim: config.projectedDim,
             relativeFloor: config.relativeFloor,
@@ -108,18 +123,20 @@ public enum WhiteningCalibrator {
     public static func transform(for artifact: DKECalibArtifact) -> WhiteningTransform {
         WhiteningTransform(mu: artifact.mu, wWhit: artifact.wWhit, hiddenDim: artifact.hiddenDim, projectedDim: artifact.projectedDim)
     }
+}
 
-    public static func estimateThreshold(
+extension WhiteningCalibrator {
+    public static func estimateBoundedThreshold(
         artifact: DKECalibArtifact,
         projectedUnitKey: [Float],
         projectedUnitHardNegatives: [[Float]],
         config: DKEThresholdConfig = DKEThresholdConfig()
-    ) throws(BasaltError) -> DKEThresholdEstimate {
+    ) throws(BasaltError) -> (estimate: DKEThresholdEstimate, empiricalBackgroundMax: Double) {
         guard projectedUnitKey.count == artifact.projectedDim else {
             throw .invalidRequestStructure(details: "key length \(projectedUnitKey.count) mismatches projectedDim \(artifact.projectedDim)")
         }
         let keyBits = normalizeToFP16Bits(projectedUnitKey)
-        let bgScores = EVTThresholdEngine.scoreFP16Vectors(
+        let bgScores = scoreFP16BankFast(
             keyBits: keyBits,
             bankBits: artifact.bNegBits,
             dimension: artifact.projectedDim,
@@ -132,12 +149,78 @@ public enum WhiteningCalibrator {
             }
             hardBits.append(contentsOf: normalizeToFP16Bits(vector))
         }
-        let hardScores = EVTThresholdEngine.scoreFP16Vectors(
+        let hardScores = scoreFP16BankFast(
             keyBits: keyBits,
             bankBits: hardBits,
             dimension: artifact.projectedDim,
             count: projectedUnitHardNegatives.count)
-        return EVTThresholdEngine.estimateThreshold(backgroundScores: bgScores, hardNegativeScores: hardScores, config: config)
+        let estimate = EVTThresholdEngine.estimateThreshold(backgroundScores: bgScores, hardNegativeScores: hardScores, config: config)
+        let bgMax = bgScores.filter(\.isFinite).map(Double.init).max() ?? -.infinity
+        return (estimate, bgMax)
+    }
+
+    public static func estimateThreshold(
+        artifact: DKECalibArtifact,
+        projectedUnitKey: [Float],
+        projectedUnitHardNegatives: [[Float]],
+        config: DKEThresholdConfig = DKEThresholdConfig()
+    ) throws(BasaltError) -> DKEThresholdEstimate {
+        try estimateBoundedThreshold(
+            artifact: artifact,
+            projectedUnitKey: projectedUnitKey,
+            projectedUnitHardNegatives: projectedUnitHardNegatives,
+            config: config
+        ).estimate
+    }
+
+    public static func scoreFP16BankFast(
+        keyBits: [UInt16],
+        bankBits: [UInt16],
+        dimension: Int,
+        count: Int
+    ) -> [Float] {
+        guard dimension > 0, count > 0, keyBits.count == dimension, bankBits.count >= count * dimension else {
+            return []
+        }
+        let keyF32 = keyBits.map { Float(Float16(bitPattern: $0)) }
+        var scores = [Float](repeating: 0, count: count)
+        let chunkRows = min(count, 4096)
+        var chunkF32 = [Float](repeating: 0, count: chunkRows * dimension)
+        bankBits.withUnsafeBufferPointer { bankBuf in
+            keyF32.withUnsafeBufferPointer { keyBuf in
+                scores.withUnsafeMutableBufferPointer { outBuf in
+                    chunkF32.withUnsafeMutableBufferPointer { tmpBuf in
+                        guard let bankBase = bankBuf.baseAddress,
+                              let keyBase = keyBuf.baseAddress,
+                              let outBase = outBuf.baseAddress,
+                              let tmpBase = tmpBuf.baseAddress else { return }
+                        var rowOffset = 0
+                        while rowOffset < count {
+                            let rows = min(chunkRows, count - rowOffset)
+                            let elemCount = rows * dimension
+                            var src = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(mutating: bankBase.advanced(by: rowOffset * dimension)),
+                                height: 1,
+                                width: vImagePixelCount(elemCount),
+                                rowBytes: elemCount * MemoryLayout<UInt16>.stride)
+                            var dst = vImage_Buffer(
+                                data: UnsafeMutableRawPointer(tmpBase),
+                                height: 1,
+                                width: vImagePixelCount(elemCount),
+                                rowBytes: elemCount * MemoryLayout<Float>.stride)
+                            vImageConvert_Planar16FtoPlanarF(&src, &dst, vImage_Flags(kvImageNoFlags))
+                            cblas_sgemv(
+                                CblasRowMajor, CblasNoTrans,
+                                Int32(rows), Int32(dimension),
+                                1.0, tmpBase, Int32(dimension),
+                                keyBase, 1, 0.0, outBase.advanced(by: rowOffset), 1)
+                            rowOffset += rows
+                        }
+                    }
+                }
+            }
+        }
+        return scores
     }
 
     public static func estimateThresholdFromRaw(
@@ -183,22 +266,24 @@ extension WhiteningCalibrator {
         model: any LanguageModel,
         tokenBatches: [MLXArray],
         targetLayer: Int,
-        config: WhiteningCalibrationConfig
+        config: WhiteningCalibrationConfig,
+        modelDirectory: URL?
     ) throws(BasaltError) -> (accumulator: CovarianceAccumulator, reservoir: StratifiedResidualReservoir) {
         var accumulator: CovarianceAccumulator?
         var reservoir: StratifiedResidualReservoir?
+        let runner = PartialForwardRunner(model: model, modelDirectory: modelDirectory)
+        let superBatches = groupEqualLengthBatches(tokenBatches, maxRows: 4, maxTokens: 2048)
 
-        for (batchIndex, rawBatch) in tokenBatches.enumerated() {
+        for (batchIndex, batch) in superBatches.enumerated() {
             do { try Task.checkCancellation() } catch {
                 throw .inferenceError("dke calibrate was cancelled")
             }
-            let batch = normalizedBatch(rawBatch)
             guard batch.ndim == 2, batch.dim(0) > 0, batch.dim(1) > 0 else { continue }
-            let probe = ResidualCaptureProbe(targetLayer: targetLayer)
-            _ = try runForward(model: model, tokens: batch, probe: probe)
-            guard let captured = probe.captured else {
-                throw .invalidRequestStructure(details: "ForwardProbe did not observe layer \(targetLayer)")
-            }
+            let captured = try captureLayerResidual(
+                model: model,
+                runner: runner,
+                batch: batch,
+                targetLayer: targetLayer)
             eval(captured)
             let hiddenDim = captured.dim(-1)
             guard hiddenDim > 0 else { continue }
@@ -211,7 +296,7 @@ extension WhiteningCalibrator {
             }
             try accumulator?.update(batch: flat, count: tokenCount)
             reservoir?.append(batch: flat, count: tokenCount)
-            if batchIndex > 0, batchIndex.isMultiple(of: 16) {
+            if batchIndex > 0, batchIndex.isMultiple(of: 8) {
                 Memory.clearCache()
             }
         }
@@ -225,6 +310,71 @@ extension WhiteningCalibrator {
                 details: "dke calibrate processed \(acc.count) tokens, fewer than required \(required) (>= max(8d, 32768) or --min-tokens)")
         }
         return (acc, res)
+    }
+
+    private static func captureLayerResidual(
+        model: any LanguageModel,
+        runner: PartialForwardRunner,
+        batch: MLXArray,
+        targetLayer: Int
+    ) throws(BasaltError) -> MLXArray {
+        if runner.usesPrefixOnlyPath {
+            do {
+                let hiddenByLayer = try runner.partialForwardHiddenStates(tokens: batch, throughLayer: targetLayer)
+                if let hidden = hiddenByLayer[targetLayer] {
+                    return stopGradient(hidden).asType(.float32)
+                }
+            } catch let error as BasaltError {
+                throw error
+            } catch {}
+        }
+        let probe = ResidualCaptureProbe(targetLayer: targetLayer)
+        _ = try runForward(model: model, tokens: batch, probe: probe)
+        guard let captured = probe.captured else {
+            throw .invalidRequestStructure(details: "ForwardProbe did not observe layer \(targetLayer)")
+        }
+        return captured
+    }
+
+    private static func groupEqualLengthBatches(
+        _ rawBatches: [MLXArray],
+        maxRows: Int,
+        maxTokens: Int
+    ) -> [MLXArray] {
+        var result: [MLXArray] = []
+        var pending: [MLXArray] = []
+        var pendingSeqLen = 0
+        var pendingRows = 0
+
+        func flush() {
+            guard !pending.isEmpty else { return }
+            result.append(pending.count == 1 ? pending[0] : concatenated(pending, axis: 0))
+            pending.removeAll(keepingCapacity: true)
+            pendingSeqLen = 0
+            pendingRows = 0
+        }
+
+        for raw in rawBatches {
+            let batch = normalizedBatch(raw)
+            guard batch.ndim == 2, batch.dim(0) > 0, batch.dim(1) > 0 else { continue }
+            let rows = batch.dim(0)
+            let seqLen = batch.dim(1)
+            let fitsCurrent = !pending.isEmpty
+                && seqLen == pendingSeqLen
+                && (pendingRows + rows) <= maxRows
+                && (pendingRows + rows) * seqLen <= maxTokens
+            if !fitsCurrent {
+                flush()
+            }
+            pending.append(batch)
+            pendingSeqLen = seqLen
+            pendingRows += rows
+            if pendingRows >= maxRows || pendingRows * pendingSeqLen >= maxTokens {
+                flush()
+            }
+        }
+        flush()
+        return result
     }
 
     private static func runForward(model: any LanguageModel, tokens: MLXArray, probe: any ForwardProbe) throws(BasaltError) -> MLXArray {
@@ -245,7 +395,9 @@ extension WhiteningCalibrator {
     private static func normalizedBatch(_ raw: MLXArray) -> MLXArray {
         raw.ndim == 1 ? raw.reshaped(1, -1) : raw
     }
+}
 
+extension WhiteningCalibrator {
     private static func normalizeToFP16Bits(_ vector: [Float]) -> [UInt16] {
         var normSq = 0.0
         for value in vector {

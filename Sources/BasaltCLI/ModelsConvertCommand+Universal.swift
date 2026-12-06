@@ -88,7 +88,7 @@ extension ConvertSubcommand {
         }
         try quantAligned.validate(
             recipe: recipe,
-            supportsZeroDequant: target.supportsZeroDequant && !usesPVTune && !experimentalMacaqRefine,
+            supportsZeroDequant: target.supportsZeroDequant && !usesPVTune && !experimentalMacaqRefine && !qatRefine && recipe == .rtn,
             hasAdapter: adapter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         )
     }
