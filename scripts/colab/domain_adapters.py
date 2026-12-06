@@ -4,11 +4,12 @@ import contextlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file as load_safetensors
 from safetensors.torch import save_file as save_safetensors
 
@@ -16,7 +17,12 @@ from envs_unified import (
     ENV_CHESS,
     ENV_DRAUGHTS100,
     ENV_RUBIK,
+    VAR_CHESS_960,
+    VAR_CHESS_STD,
     VAR_RUBIK_2,
+    VAR_RUBIK_3,
+    VAR_RUBIK_4,
+    VAR_RUBIK_5,
     VAR_RUBIK_6,
     VAR_RUBIK_7,
 )
@@ -36,8 +42,24 @@ DOMAIN_ADAPTER_NAMES: tuple[str, ...] = (
     "draughts100",
     "chess_and_960",
 )
+COARSE_DOMAIN_ADAPTER_NAMES: tuple[str, ...] = DOMAIN_ADAPTER_NAMES
+FINE_DOMAIN_ADAPTER_NAMES: tuple[str, ...] = (
+    "rubik_2x2",
+    "rubik_3x3",
+    "rubik_4x4",
+    "rubik_5x5",
+    "rubik_6x6",
+    "rubik_7x7",
+    "draughts100",
+    "chess",
+    "chess960",
+)
+
 DOMAIN_ADAPTER_TO_ID: dict[str, int] = {
     name: idx for idx, name in enumerate(DOMAIN_ADAPTER_NAMES)
+}
+FINE_DOMAIN_ADAPTER_TO_ID: dict[str, int] = {
+    name: idx for idx, name in enumerate(FINE_DOMAIN_ADAPTER_NAMES)
 }
 
 BUCKET_TO_ADAPTER: dict[str, str] = {
@@ -51,6 +73,9 @@ BUCKET_TO_ADAPTER: dict[str, str] = {
     "chess": "chess_and_960",
     "chess960": "chess_and_960",
 }
+FINE_BUCKET_TO_ADAPTER: dict[str, str] = {
+    name: name for name in FINE_DOMAIN_ADAPTER_NAMES
+}
 
 ADAPTER_TO_BUCKETS: dict[str, tuple[str, ...]] = {
     "rubik_2x2": ("rubik_2x2",),
@@ -59,11 +84,75 @@ ADAPTER_TO_BUCKETS: dict[str, tuple[str, ...]] = {
     "draughts100": ("draughts100",),
     "chess_and_960": ("chess", "chess960"),
 }
+FINE_ADAPTER_TO_BUCKETS: dict[str, tuple[str, ...]] = {
+    name: (name,) for name in FINE_DOMAIN_ADAPTER_NAMES
+}
+
+ALL_ADAPTER_TO_BUCKETS: dict[str, tuple[str, ...]] = {
+    **ADAPTER_TO_BUCKETS,
+    **FINE_ADAPTER_TO_BUCKETS,
+}
 
 DEFAULT_EMBEDDING_ADAPTERS: tuple[str, ...] = ("rubik_6x6_7x7",)
+FINE_EMBEDDING_ADAPTERS: tuple[str, ...] = ("rubik_6x6", "rubik_7x7")
+
+DEFAULT_V9_TO_V10_WARM_START_MAP: dict[str, str] = {
+    "rubik_2x2": "rubik_2x2",
+    "rubik_3x3": "rubik_3x3_5x5",
+    "rubik_4x4": "rubik_3x3_5x5",
+    "rubik_5x5": "rubik_3x3_5x5",
+    "rubik_6x6": "rubik_6x6_7x7",
+    "rubik_7x7": "rubik_6x6_7x7",
+    "draughts100": "draughts100",
+    "chess": "chess_and_960",
+    "chess960": "chess_and_960",
+}
 
 
-def route_domain_adapter_name(env_tok: int, var_tok: int) -> str:
+def normalize_adapter_layout(layout: str = "coarse") -> str:
+    val = str(layout).strip().lower()
+    if val not in ("coarse", "fine"):
+        raise ValueError(f"Unsupported adapter layout '{layout}'; expected 'coarse' or 'fine'")
+    return val
+
+
+def adapter_names_for_layout(layout: str = "coarse") -> tuple[str, ...]:
+    return FINE_DOMAIN_ADAPTER_NAMES if normalize_adapter_layout(layout) == "fine" else COARSE_DOMAIN_ADAPTER_NAMES
+
+
+def embedding_adapters_for_layout(layout: str = "coarse") -> tuple[str, ...]:
+    return FINE_EMBEDDING_ADAPTERS if normalize_adapter_layout(layout) == "fine" else DEFAULT_EMBEDDING_ADAPTERS
+
+
+def bucket_to_adapter_for_layout(layout: str = "coarse") -> dict[str, str]:
+    return dict(FINE_BUCKET_TO_ADAPTER if normalize_adapter_layout(layout) == "fine" else BUCKET_TO_ADAPTER)
+
+
+def adapter_to_buckets_for_layout(layout: str = "coarse") -> dict[str, tuple[str, ...]]:
+    return dict(FINE_ADAPTER_TO_BUCKETS if normalize_adapter_layout(layout) == "fine" else ADAPTER_TO_BUCKETS)
+
+
+def route_domain_adapter_name(env_tok: int, var_tok: int, layout: str = "coarse") -> str:
+    mode = normalize_adapter_layout(layout)
+    if mode == "fine":
+        if env_tok == ENV_RUBIK:
+            rubik_map = {
+                VAR_RUBIK_2: "rubik_2x2",
+                VAR_RUBIK_3: "rubik_3x3",
+                VAR_RUBIK_4: "rubik_4x4",
+                VAR_RUBIK_5: "rubik_5x5",
+                VAR_RUBIK_6: "rubik_6x6",
+                VAR_RUBIK_7: "rubik_7x7",
+            }
+            if var_tok in rubik_map:
+                return rubik_map[var_tok]
+            raise ValueError(f"Unknown Rubik variant token: {var_tok}")
+        if env_tok == ENV_DRAUGHTS100:
+            return "draughts100"
+        if env_tok == ENV_CHESS:
+            return "chess960" if var_tok == VAR_CHESS_960 else "chess"
+        raise ValueError(f"Unknown domain tokens: env={env_tok}, var={var_tok}")
+
     if env_tok == ENV_RUBIK:
         if var_tok == VAR_RUBIK_2:
             return "rubik_2x2"
@@ -77,9 +166,44 @@ def route_domain_adapter_name(env_tok: int, var_tok: int) -> str:
     raise ValueError(f"Unknown domain tokens: env={env_tok}, var={var_tok}")
 
 
-def route_domain_adapter_ids(obs: torch.Tensor) -> torch.Tensor:
+def route_domain_adapter_ids(obs: torch.Tensor, layout: str = "coarse") -> torch.Tensor:
+    mode = normalize_adapter_layout(layout)
     env_tok = obs[:, 0].long()
     var_tok = obs[:, 1].long()
+    if mode == "fine":
+        out = torch.full(
+            (obs.shape[0],),
+            FINE_DOMAIN_ADAPTER_TO_ID["chess"],
+            dtype=torch.long,
+            device=obs.device,
+        )
+        is_chess = env_tok == ENV_CHESS
+        out = torch.where(
+            is_chess & (var_tok == VAR_CHESS_960),
+            torch.full_like(out, FINE_DOMAIN_ADAPTER_TO_ID["chess960"]),
+            out,
+        )
+        out = torch.where(
+            env_tok == ENV_DRAUGHTS100,
+            torch.full_like(out, FINE_DOMAIN_ADAPTER_TO_ID["draughts100"]),
+            out,
+        )
+        is_rubik = env_tok == ENV_RUBIK
+        for vtok, aname in (
+            (VAR_RUBIK_2, "rubik_2x2"),
+            (VAR_RUBIK_3, "rubik_3x3"),
+            (VAR_RUBIK_4, "rubik_4x4"),
+            (VAR_RUBIK_5, "rubik_5x5"),
+            (VAR_RUBIK_6, "rubik_6x6"),
+            (VAR_RUBIK_7, "rubik_7x7"),
+        ):
+            out = torch.where(
+                is_rubik & (var_tok == vtok),
+                torch.full_like(out, FINE_DOMAIN_ADAPTER_TO_ID[aname]),
+                out,
+            )
+        return out
+
     out = torch.full(
         (obs.shape[0],),
         DOMAIN_ADAPTER_TO_ID["chess_and_960"],
@@ -334,18 +458,44 @@ class DomainAdaptedSolverModel(nn.Module):
     def __init__(
         self,
         base_model: SolverSystemTwoModel,
-        adapter_names: Sequence[str] = DOMAIN_ADAPTER_NAMES,
-        embedding_adapters: Sequence[str] = DEFAULT_EMBEDDING_ADAPTERS,
+        adapter_names: Sequence[str] | None = None,
+        embedding_adapters: Sequence[str] | None = None,
         rank: int = 24,
         alpha: float = 24.0,
         use_dora: bool = True,
+        layout: str | None = None,
+        bucket_to_adapter: dict[str, str] | None = None,
+        identity_bypass_adapters: Iterable[str] = (),
     ) -> None:
         super().__init__()
         self.base_model = base_model
         for p in self.base_model.parameters():
             p.requires_grad_(False)
-        self.adapter_names = tuple(adapter_names)
-        self.embedding_adapters = tuple(embedding_adapters)
+
+        if layout is not None:
+            resolved_layout = normalize_adapter_layout(layout)
+        elif adapter_names is not None and tuple(adapter_names) == FINE_DOMAIN_ADAPTER_NAMES:
+            resolved_layout = "fine"
+        else:
+            resolved_layout = "coarse"
+
+        self.layout: str = resolved_layout
+        self.adapter_names: tuple[str, ...] = (
+            tuple(adapter_names) if adapter_names is not None else adapter_names_for_layout(resolved_layout)
+        )
+        self.embedding_adapters: tuple[str, ...] = (
+            tuple(embedding_adapters)
+            if embedding_adapters is not None
+            else embedding_adapters_for_layout(resolved_layout)
+        )
+        self.bucket_to_adapter: dict[str, str] = (
+            dict(bucket_to_adapter)
+            if bucket_to_adapter is not None
+            else bucket_to_adapter_for_layout(resolved_layout)
+        )
+        self.identity_bypass_adapters: set[str] = {
+            n for n in identity_bypass_adapters if n in self.adapter_names
+        }
         self.rank = max(1, int(rank))
         self.alpha = float(alpha)
         self.use_dora = bool(use_dora)
@@ -382,6 +532,20 @@ class DomainAdaptedSolverModel(nn.Module):
         for mod in adapted_roots:
             _replace_linears_with_dora(mod, self.adapter_names, self.rank, self.alpha, self.use_dora)
 
+        self._domain_modules: tuple[nn.Module, ...] = tuple(
+            mod
+            for mod in self.modules()
+            if isinstance(
+                mod,
+                (
+                    DomainDoRALinear,
+                    DomainActionClassifier,
+                    DomainEmbeddingDelta,
+                    DomainAdaptedConditionEncoder,
+                    DomainAdaptedGoalEncoder,
+                ),
+            )
+        )
         self._cond_pair_cache: list[tuple[DomainDoRALinear, DomainDoRALinear]] = []
         self._build_cond_pair_cache()
 
@@ -452,23 +616,24 @@ class DomainAdaptedSolverModel(nn.Module):
         if name is not None and name not in self.adapter_names:
             raise ValueError(f"Unknown domain adapter '{name}'; expected one of {self.adapter_names}")
         self.active_domain_name = name
-        for mod in self.modules():
-            if isinstance(
-                mod,
-                (
-                    DomainDoRALinear,
-                    DomainActionClassifier,
-                    DomainEmbeddingDelta,
-                    DomainAdaptedConditionEncoder,
-                    DomainAdaptedGoalEncoder,
-                ),
-            ):
-                mod.active_adapter = name
+        effective = None if (name is not None and name in self.identity_bypass_adapters) else name
+        for mod in self._domain_modules:
+            mod.active_adapter = effective  # type: ignore[attr-defined]
 
     def set_active_domain_for_bucket(self, bucket: str) -> str:
-        name = BUCKET_TO_ADAPTER[bucket]
+        name = self.bucket_to_adapter[bucket]
         self.set_active_domain(name)
         return name
+
+    def set_identity_bypass(self, name: str, enabled: bool = True) -> None:
+        if name not in self.adapter_names:
+            raise ValueError(f"Unknown domain adapter '{name}'; expected one of {self.adapter_names}")
+        if enabled:
+            self.identity_bypass_adapters.add(name)
+        else:
+            self.identity_bypass_adapters.discard(name)
+        if self.active_domain_name == name:
+            self.set_active_domain(name)
 
     @contextlib.contextmanager
     def active_domain(self, name: str | None) -> Iterator[None]:
@@ -489,11 +654,59 @@ class DomainAdaptedSolverModel(nn.Module):
                 out.append((full_name, param))
         return out
 
+    @torch.no_grad()
+    def reset_adapter_to_identity(self, name: str) -> None:
+        if name not in self.adapter_names:
+            raise ValueError(f"Unknown domain adapter '{name}'; expected one of {self.adapter_names}")
+        for mod in self._domain_modules:
+            if isinstance(mod, DomainDoRALinear) and name in mod.adapters:
+                ad: _LoRADoRAWeights = mod.adapters[name]  # type: ignore[assignment]
+                ad.lora_b.data.zero_()
+                if ad.dora_m is not None:
+                    row_norms = torch.linalg.vector_norm(mod.base.weight.detach().float(), dim=1).clamp(min=1e-8)
+                    ad.dora_m.data.copy_(row_norms.to(device=ad.dora_m.device, dtype=ad.dora_m.dtype))
+            elif isinstance(mod, DomainActionClassifier) and name in mod.adapters:
+                ac_ad: _ActionClassifierLoRAWeights = mod.adapters[name]  # type: ignore[assignment]
+                ac_ad.lora_b.data.zero_()
+                ac_ad.scale_delta.data.zero_()
+            elif isinstance(mod, DomainEmbeddingDelta) and name in mod.deltas:
+                mod.deltas[name].data.zero_()
+            elif isinstance(mod, (DomainAdaptedConditionEncoder, DomainAdaptedGoalEncoder)) and name in mod.pos_deltas:
+                mod.pos_deltas[name].data.zero_()
+
+    @torch.no_grad()
+    def has_non_identity_adapter(self, name: str, tol: float = 1e-6) -> bool:
+        if name not in self.adapter_names:
+            raise ValueError(f"Unknown domain adapter '{name}'; expected one of {self.adapter_names}")
+        for mod in self._domain_modules:
+            if isinstance(mod, DomainDoRALinear) and name in mod.adapters:
+                ad: _LoRADoRAWeights = mod.adapters[name]  # type: ignore[assignment]
+                if float(ad.lora_b.detach().abs().max().item()) > tol:
+                    return True
+                if ad.dora_m is not None:
+                    row_norms = torch.linalg.vector_norm(mod.base.weight.detach().float(), dim=1).clamp(min=1e-8)
+                    if float((ad.dora_m.detach().float() - row_norms.to(ad.dora_m.device)).abs().max().item()) > tol:
+                        return True
+            elif isinstance(mod, DomainActionClassifier) and name in mod.adapters:
+                ac_ad: _ActionClassifierLoRAWeights = mod.adapters[name]  # type: ignore[assignment]
+                if float(ac_ad.lora_b.detach().abs().max().item()) > tol:
+                    return True
+                if float(ac_ad.scale_delta.detach().abs().max().item()) > tol:
+                    return True
+            elif isinstance(mod, DomainEmbeddingDelta) and name in mod.deltas:
+                if float(mod.deltas[name].detach().abs().max().item()) > tol:
+                    return True
+            elif isinstance(mod, (DomainAdaptedConditionEncoder, DomainAdaptedGoalEncoder)) and name in mod.pos_deltas:
+                if float(mod.pos_deltas[name].detach().abs().max().item()) > tol:
+                    return True
+        return False
+
     def configure_trainable_domain(self, name: str | None) -> list[nn.Parameter]:
         for param in self.parameters():
             param.requires_grad_(False)
         if name is None:
             return []
+        self.identity_bypass_adapters.discard(name)
         trainable: list[nn.Parameter] = []
         for _, param in self._adapter_named_params(name, include_ema=False):
             param.requires_grad_(True)
@@ -509,6 +722,7 @@ class DomainAdaptedSolverModel(nn.Module):
         lr: float,
         lora_plus_ratio: float = 4.0,
     ) -> list[dict[str, Any]]:
+        self.identity_bypass_adapters.discard(name)
         slow: list[nn.Parameter] = []
         fast: list[nn.Parameter] = []
         for pname, param in self._adapter_named_params(name, include_ema=False):
@@ -560,7 +774,10 @@ class DomainAdaptedSolverModel(nn.Module):
         for k, p in param_map.items():
             backup[k] = p.detach().clone()
             if k in state:
-                p.data.copy_(state[k].to(device=p.device, dtype=p.dtype))
+                src = state[k]
+                if src.device != p.device or src.dtype != p.dtype:
+                    src = src.to(device=p.device, dtype=p.dtype)
+                p.data.copy_(src)
         return backup
 
     def export_adapter_state(self, name: str) -> dict[str, torch.Tensor]:
@@ -592,16 +809,25 @@ class DomainAdaptedSolverModel(nn.Module):
         tensors: dict[str, torch.Tensor] = {}
         for name in sel:
             tensors.update(self.export_adapter_state(name))
+        byp_sel = sorted(n for n in sel if n in self.identity_bypass_adapters)
+        st_meta = {
+            "schema_version": "1",
+            "adapter_layout": self.layout,
+            "saved_domains": json.dumps(list(sel)),
+            "identity_bypass_adapters": json.dumps(byp_sel),
+        }
         weights_path = out / filename
-        save_safetensors(tensors, str(weights_path))
+        save_safetensors(tensors, str(weights_path), metadata=st_meta)
         cfg_payload: dict[str, Any] = {
             "schema_version": 1,
+            "adapter_layout": self.layout,
             "adapter_names": list(sel),
             "embedding_adapters": [n for n in sel if n in self.embedding_adapters],
+            "identity_bypass_adapters": byp_sel,
             "rank": self.rank,
             "alpha": self.alpha,
             "use_dora": self.use_dora,
-            "bucket_to_adapter": BUCKET_TO_ADAPTER,
+            "bucket_to_adapter": dict(self.bucket_to_adapter),
             "tensor_count": len(tensors),
         }
         if metadata:
@@ -609,16 +835,124 @@ class DomainAdaptedSolverModel(nn.Module):
         (out / "domain_adapters_config.json").write_text(json.dumps(cfg_payload, indent=2), encoding="utf-8")
         return weights_path
 
-    def load_domain_adapters(self, source_path: str | Path) -> int:
+    def _load_single_safetensors(
+        self,
+        file_path: Path,
+        warm_start_map: dict[str, str] | None = None,
+        respect_bypass: bool = True,
+    ) -> int:
+        raw_state = load_safetensors(str(file_path), device="cpu")
+        total = self.load_adapter_state(raw_state)
+        if warm_start_map:
+            for dst_name, src_name in warm_start_map.items():
+                if dst_name not in self.adapter_names or src_name == dst_name:
+                    continue
+                has_exact = any(
+                    (f".adapters.{dst_name}." in k) or k.endswith(f".deltas.{dst_name}") or k.endswith(f".pos_deltas.{dst_name}")
+                    for k in raw_state
+                )
+                if has_exact:
+                    continue
+                remapped = remap_adapter_state_dict(raw_state, src_name, dst_name)
+                filtered = {
+                    k: v
+                    for k, v in remapped.items()
+                    if (f".adapters.{dst_name}." in k) or k.endswith(f".deltas.{dst_name}") or k.endswith(f".pos_deltas.{dst_name}")
+                }
+                if filtered:
+                    total += self.load_adapter_state(filtered)
+
+        if respect_bypass:
+            st_meta = _read_safetensors_meta(file_path)
+            saved_domains: list[str] = []
+            byp_set: set[str] | None = None
+            if "identity_bypass_adapters" in st_meta and "saved_domains" in st_meta:
+                try:
+                    saved_domains = [str(x) for x in json.loads(st_meta["saved_domains"])]
+                    byp_set = {str(x) for x in json.loads(st_meta["identity_bypass_adapters"])}
+                except Exception:
+                    saved_domains = []
+                    byp_set = None
+            elif file_path.name == "domain_adapters.safetensors" and (file_path.parent / "domain_adapters_config.json").is_file():
+                try:
+                    cfg = json.loads((file_path.parent / "domain_adapters_config.json").read_text(encoding="utf-8"))
+                    if "identity_bypass_adapters" in cfg:
+                        saved_domains = [str(x) for x in cfg.get("adapter_names", [])]
+                        byp_set = {str(x) for x in cfg["identity_bypass_adapters"]}
+                except Exception:
+                    saved_domains = []
+                    byp_set = None
+            if byp_set is not None:
+                for d in saved_domains:
+                    if d in self.adapter_names:
+                        if d in byp_set:
+                            self.identity_bypass_adapters.add(d)
+                        else:
+                            self.identity_bypass_adapters.discard(d)
+        return total
+
+    def load_domain_adapters(
+        self,
+        source_path: str | Path,
+        warm_start_map: dict[str, str] | None = None,
+        respect_bypass: bool = True,
+    ) -> int:
         p = Path(source_path)
         if p.is_dir():
             cand = p / "domain_adapters.safetensors"
             total = 0
+            loaded_files: set[Path] = set()
             if cand.is_file():
-                total += self.load_adapter_state(load_safetensors(str(cand), device="cpu"))
+                total += self._load_single_safetensors(cand, warm_start_map=warm_start_map, respect_bypass=respect_bypass)
+                loaded_files.add(cand.resolve())
+            if warm_start_map:
+                for src_name in dict.fromkeys(warm_start_map.values()):
+                    per_src = p / f"adapter_{src_name}.safetensors"
+                    if per_src.is_file() and per_src.resolve() not in loaded_files:
+                        total += self._load_single_safetensors(
+                            per_src, warm_start_map=warm_start_map, respect_bypass=respect_bypass
+                        )
+                        loaded_files.add(per_src.resolve())
             for name in self.adapter_names:
                 per = p / f"adapter_{name}.safetensors"
-                if per.is_file():
-                    total += self.load_adapter_state(load_safetensors(str(per), device="cpu"))
+                if per.is_file() and per.resolve() not in loaded_files:
+                    total += self._load_single_safetensors(
+                        per, warm_start_map=warm_start_map, respect_bypass=respect_bypass
+                    )
+                    loaded_files.add(per.resolve())
             return total
-        return self.load_adapter_state(load_safetensors(str(p), device="cpu"))
+        return self._load_single_safetensors(p, warm_start_map=warm_start_map, respect_bypass=respect_bypass)
+
+
+def _read_safetensors_meta(path: Path) -> dict[str, str]:
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            return dict(f.metadata() or {})
+    except Exception:
+        return {}
+
+
+def remap_adapter_state_dict(
+    state: dict[str, torch.Tensor],
+    src_name: str,
+    dst_name: str,
+) -> dict[str, torch.Tensor]:
+    if src_name == dst_name:
+        return dict(state)
+    remapped: dict[str, torch.Tensor] = {}
+    src_ad = f".adapters.{src_name}."
+    dst_ad = f".adapters.{dst_name}."
+    src_d = f".deltas.{src_name}"
+    dst_d = f".deltas.{dst_name}"
+    src_pd = f".pos_deltas.{src_name}"
+    dst_pd = f".pos_deltas.{dst_name}"
+    for k, v in state.items():
+        nk = k
+        if src_ad in nk:
+            nk = nk.replace(src_ad, dst_ad)
+        elif nk.endswith(src_d):
+            nk = nk[: -len(src_d)] + dst_d
+        elif nk.endswith(src_pd):
+            nk = nk[: -len(src_pd)] + dst_pd
+        remapped[nk] = v
+    return remapped
