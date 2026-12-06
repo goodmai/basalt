@@ -48,6 +48,7 @@ struct GenerationPlan: Equatable, Sendable {
         var ringDistributed = false
         var reasoningEffortSteering: Raon1SteeringConfiguration? = nil
         var defaultReasoningEffort: String? = nil
+        var ropeLabel: String? = nil
     }
 
     struct Facts: Sendable {
@@ -138,11 +139,12 @@ struct GenerationPlan: Equatable, Sendable {
         to key: String, request: GenerationRequest, settings: Settings, policy: ReasoningPolicy?, includeAdapter: Bool = true
     ) -> String {
         let adapted = includeAdapter ? (settings.adapter.map { "\(key)|adapter:\($0)" } ?? key) : key
+        let roped = settings.ropeLabel.map { "\(adapted)|rope:\($0)" } ?? adapted
         guard let alpha = resolvedEffortAlpha(
             request, steering: settings.reasoningEffortSteering,
             defaultReasoningEffort: settings.defaultReasoningEffort, policy: policy)
-        else { return adapted }
-        return "\(adapted)|effort:\(alpha)"
+        else { return roped }
+        return "\(roped)|effort:\(alpha)"
     }
 
     static func plainPrompt(_ request: GenerationRequest, _ settings: Settings, carriesMoreThanTokens: Bool) -> Bool {

@@ -2,6 +2,19 @@ import Foundation
 import BasaltCore
 
 extension PromptCacheTree {
+    var anchorUsage: (count: Int, bytes: ByteCount) {
+        var usage = (count: 0, bytes: ByteCount.zero)
+        var pending = Array(roots.values)
+        while let node = pending.popLast() {
+            if !node.children.isEmpty, let snapshot = node.snapshot {
+                usage.count += 1
+                usage.bytes += snapshot.bytes
+            }
+            pending.append(contentsOf: node.children.values)
+        }
+        return usage
+    }
+
     func report(namespace: String?) -> PromptCacheReport {
         PromptCacheReport(
             budget: byteBudget, bytes: byteCount, evictions: evictions,

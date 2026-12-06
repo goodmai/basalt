@@ -55,6 +55,7 @@ public struct EngineConfiguration: Sendable {
     public var wscFusion: WSCFusionConfig? = nil
     public var wscArchiveLookup: (any WSCArchiveLookup)? = nil
     public var experimentalWSCAdapter = false
+    public var prefixPinPolicy: PrefixPinPolicy = .disabled
 }
 
 extension EngineConfiguration {

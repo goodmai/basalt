@@ -109,50 +109,39 @@ package final class VocosModel: Module {
     }
 
     package static func loadStrict(from directory: URL, into targetModel: VocosModel? = nil) throws(BasaltError) -> VocosModel {
-        let fileURL = directory.appending(component: "model.safetensors")
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            throw .weightsCorrupted(path: fileURL.path, reason: "vocos: missing model.safetensors")
-        }
-        let raw: [String: MLXArray]
-        do {
-            raw = try MLX.loadArrays(url: fileURL)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "vocos: failed to load safetensors: \(error.localizedDescription)")
-        }
+        let (raw, sourcePath) = try TTSStrictWeightLoader.loadDirectoryTensors(
+            in: directory,
+            preferredSingleFiles: ["model.safetensors"],
+            allowMultiFileFallback: false,
+            family: "vocos"
+        )
         let model = targetModel ?? VocosModel()
         let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-        var updates: [(String, MLXArray)] = []
-        updates.reserveCapacity(expected.count)
         let skipWindowKeys: Set<String> = ["feature_extractor.mel_spec.spectrogram.window", "head.istft.window"]
-        var consumed = skipWindowKeys.intersection(raw.keys)
-
-        for (rawKey, tensor) in raw {
-            if skipWindowKeys.contains(rawKey) { continue }
+        var mapped: [String: MLXArray] = [:]
+        mapped.reserveCapacity(expected.count)
+        for (rawKey, tensor) in raw where !skipWindowKeys.contains(rawKey) {
             let targetKey = rawKey == "feature_extractor.mel_spec.mel_scale.fb" ? "mel_fb" : rawKey
-            guard let target = expected[targetKey] else {
-                throw .weightsCorrupted(path: fileURL.path, reason: "vocos: unexpected tensor '\(rawKey)'")
+            guard mapped[targetKey] == nil else {
+                throw .weightsCorrupted(path: sourcePath, reason: "vocos: duplicate mapped tensor '\(targetKey)'")
             }
-            let converted: MLXArray
-            if rawKey.hasSuffix(".weight") && tensor.ndim == 3 && tensor.shape != target.shape {
-                converted = tensor.asType(.float32).transposed(0, 2, 1)
+            if let target = expected[targetKey], rawKey.hasSuffix(".weight") {
+                mapped[targetKey] = TTSStrictWeightLoader.alignConvWeight(
+                    tensor,
+                    targetShape: target.shape,
+                    isTransposedConv: false
+                )
             } else {
-                converted = tensor.asType(.float32)
+                mapped[targetKey] = tensor.asType(.float32)
             }
-            guard converted.shape == target.shape else {
-                throw .weightsCorrupted(path: fileURL.path, reason: "vocos: shape mismatch for '\(targetKey)': expected \(target.shape), got \(converted.shape)")
-            }
-            consumed.insert(rawKey)
-            updates.append((targetKey, converted))
         }
-        guard updates.count == expected.count, consumed.count == raw.count else {
-            throw .weightsCorrupted(path: fileURL.path, reason: "vocos: parameter count mismatch (loaded \(updates.count)/\(expected.count))")
-        }
-        do {
-            try model.update(parameters: ModuleParameters.unflattened(updates), verify: .all)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "vocos: strict update failed: \(error.localizedDescription)")
-        }
-        eval(model)
+        try TTSStrictWeightLoader.applyStrictUpdates(
+            expected: expected,
+            mapped: mapped,
+            into: model,
+            family: "vocos",
+            path: sourcePath
+        )
         return model
     }
 }

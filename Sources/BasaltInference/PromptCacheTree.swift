@@ -89,28 +89,18 @@ struct PromptCacheTree {
     var tieredKV: TieredPromptCacheTracker
     var pagedKV = PagedKVUsage()
     var sharedA = SharedAPrefixTrie()
+    var prefixPins: PrefixPinStore
 
     init(
         byteBudget: ByteCount,
         leafLimit: Int = PromptCacheTree.maxLeaves,
         anchorLimit: Int = 1,
-        snapshotByteBudget: ByteCount? = nil
+        snapshotByteBudget: ByteCount? = nil,
+        prefixPinPolicy: PrefixPinPolicy = .disabled
     ) {
         (self.byteBudget, self.leafLimit, self.anchorLimit, self.snapshotByteBudget) = (byteBudget, leafLimit, anchorLimit, snapshotByteBudget)
         self.tieredKV = TieredPromptCacheTracker(ramBudgetBytes: byteBudget.rawValue)
-    }
-
-    var anchorUsage: (count: Int, bytes: ByteCount) {
-        var usage = (count: 0, bytes: ByteCount.zero)
-        var pending = Array(roots.values)
-        while let node = pending.popLast() {
-            if !node.children.isEmpty, let snapshot = node.snapshot {
-                usage.count += 1
-                usage.bytes += snapshot.bytes
-            }
-            pending.append(contentsOf: node.children.values)
-        }
-        return usage
+        self.prefixPins = PrefixPinStore(policy: prefixPinPolicy)
     }
 
     func storedPrefix(of tokens: [Int], in namespace: String) -> Int {
@@ -194,6 +184,7 @@ struct PromptCacheTree {
     }
 
     mutating func removeAll() {
+        prefixPins.releaseAll()
         (roots, byteCount, snapshotByteCount, leafCount, rowTemplates) = ([:], 0, 0, 0, [:])
         tieredKV.reset(ramBudgetBytes: byteBudget.rawValue)
         sharedA.removeAll()
@@ -312,7 +303,7 @@ extension PromptCacheTree {
         return victim?.node
     }
 
-    private mutating func evict() {
+    mutating func evict() {
         while byteCount > byteBudget || leafCount > leafLimit || needsSnapshotEviction, let victim = evictionVictim() {
             evictions += 1
             guard victim.children.isEmpty else {
@@ -554,7 +545,10 @@ extension PromptCacheTree {
         if bytes != byteCount { problems.append("byteCount is \(byteCount.rawValue) but the nodes hold \(bytes.rawValue) bytes") }
         if snapshots != snapshotByteCount { problems.append("snapshotByteCount is \(snapshotByteCount.rawValue) but the snapshots hold \(snapshots.rawValue) bytes") }
         if leafCount != leaves().count { problems.append("leafCount is \(leafCount) but the tree has \(leaves().count) leaves") }
-        if let leases, pins != leases { problems.append("\(pins) pins in the tree for \(leases) live leases: a pinned node left the tree") }
+        if let leases, pins != leases + prefixPins.count {
+            problems.append("\(pins) pins in the tree for \(leases) live leases and \(prefixPins.count) prefix pins: a pinned node left the tree")
+        }
+        problems.append(contentsOf: checkPrefixPinInvariants())
         return problems
     }
 }

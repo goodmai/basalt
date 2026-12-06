@@ -170,7 +170,7 @@ extension ModelFitAnalyzer {
         let scopedHost = ExpertArenaHost(
             totalRAMBytes: max(host.totalRAMBytes, workingSetBudget),
             availableMemoryBytes: min(host.availableMemoryBytes, workingSetBudget),
-            metalWorkingSetBytes: min(host.metalWorkingSetBytes, workingSetBudget)
+            metalWorkingSetBytes: host.metalWorkingSetBytes > .zero ? min(host.metalWorkingSetBytes, workingSetBudget) : workingSetBudget
         )
         guard let summary = stackedExperts(in: directory),
               let footprint = ExpertStreamingFootprint(
@@ -237,9 +237,51 @@ extension ModelFitAnalyzer {
             guard shape.count == 3, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
             return (Int64(spanBytes), true)
         }
-        if key.hasSuffix(".scales") || key.hasSuffix(".biases") || key.hasSuffix(".bias") {
+        if key.hasSuffix(".scales") || key.hasSuffix(".biases") || key.hasSuffix(".bias") || key.hasSuffix(".global_scale") {
             guard !shape.isEmpty, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
             return (Int64(spanBytes), false)
+        }
+        return (0, false)
+    }
+}
+
+extension ModelFitAnalyzer {
+    static func isUnfusedExpertKey(_ key: String) -> Bool {
+        let parts = key.split(separator: ".", omittingEmptySubsequences: false)
+        let count = parts.count
+        guard count >= 5, parts[count - 4] == "experts", let index = Int(parts[count - 3]), index >= 0 else {
+            return false
+        }
+        let proj = parts[count - 2]
+        let suffix = parts[count - 1]
+        let validProj = proj == "gate_proj" || proj == "up_proj" || proj == "down_proj"
+            || proj == "w1" || proj == "w2" || proj == "w3"
+        let validSuffix = suffix == "weight" || suffix == "scales" || suffix == "biases"
+            || suffix == "bias" || suffix == "global_scale"
+        return validProj && validSuffix
+    }
+
+    static func unfusedTensorBytes(
+        key: String, value: Any, headerLength: Int, fileSize: Int64
+    ) -> (bytes: Int64, isWeight: Bool)? {
+        let payloadLimit = fileSize - 8 - Int64(headerLength)
+        guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
+              let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
+              0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
+            return nil
+        }
+        let spanBytes = Int64(offsets[1] - offsets[0])
+        if key.hasSuffix(".weight") {
+            guard shape.count == 2 else { return nil }
+            return (spanBytes, true)
+        }
+        if key.hasSuffix(".global_scale") {
+            guard shape.count <= 1 else { return nil }
+            return (spanBytes, false)
+        }
+        if key.hasSuffix(".scales") || key.hasSuffix(".biases") || key.hasSuffix(".bias") {
+            guard !shape.isEmpty else { return nil }
+            return (spanBytes, false)
         }
         return (0, false)
     }

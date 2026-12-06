@@ -3,7 +3,7 @@ import Foundation
 
 let usageText = """
     Usage:
-      ./scripts/probe_prefix_bench.swift [--url http://127.0.0.1:8080] [--model basalt] [--prefix-tokens 4096,16384] [--k 1,3,6] [--max-tokens 32] [--log PATH]
+      ./scripts/probe_prefix_bench.swift [--url http://127.0.0.1:8080] [--model basalt] [--prefix-tokens 4096,16384] [--k 1,3,6] [--max-tokens 32] [--cache-pin SECONDS] [--dry-run] [--log PATH]
 
     Measure shared-KV prefix reuse across k probe suffixes on a live `basalt serve` endpoint.
     For each prefix size and k, compares k cold probes (distinct x-basalt-cache-key) against
@@ -17,6 +17,8 @@ struct BenchOptions: Sendable {
     var prefixTokens = [4096, 16384]
     var kValues = [1, 3, 6]
     var maxTokens = 32
+    var cachePinSeconds: Int?
+    var dryRun = false
     var logPath: String?
 }
 
@@ -105,26 +107,48 @@ func parseIntList(_ raw: String) -> [Int]? {
     return parsed
 }
 
+func applyOption(_ flag: String, value: String, to options: inout BenchOptions) -> Bool {
+    switch flag {
+    case "--url":
+        options.url = value.hasSuffix("/") ? String(value.dropLast()) : value
+        return true
+    case "--model":
+        options.model = value
+        return true
+    case "--prefix-tokens":
+        guard let list = parseIntList(value) else { return false }
+        options.prefixTokens = list
+        return true
+    case "--k":
+        guard let list = parseIntList(value) else { return false }
+        options.kValues = list
+        return true
+    case "--max-tokens":
+        guard let count = Int(value), count > 0 else { return false }
+        options.maxTokens = count
+        return true
+    case "--cache-pin":
+        guard let seconds = Int(value), seconds > 0 else { return false }
+        options.cachePinSeconds = seconds
+        return true
+    case "--log":
+        options.logPath = value
+        return true
+    default:
+        return false
+    }
+}
+
 func parseOptions(_ arguments: [String]) -> BenchOptions? {
     var options = BenchOptions()
     var rest = arguments[...]
     while let flag = rest.popFirst() {
-        guard flag != "-h", flag != "--help", let value = rest.popFirst() else { return nil }
-        switch flag {
-        case "--url": options.url = value.hasSuffix("/") ? String(value.dropLast()) : value
-        case "--model": options.model = value
-        case "--prefix-tokens":
-            guard let list = parseIntList(value) else { return nil }
-            options.prefixTokens = list
-        case "--k":
-            guard let list = parseIntList(value) else { return nil }
-            options.kValues = list
-        case "--max-tokens":
-            guard let count = Int(value), count > 0 else { return nil }
-            options.maxTokens = count
-        case "--log": options.logPath = value
-        default: return nil
+        if flag == "-h" || flag == "--help" { return nil }
+        if flag == "--dry-run" {
+            options.dryRun = true
+            continue
         }
+        guard let value = rest.popFirst(), applyOption(flag, value: value, to: &options) else { return nil }
     }
     return options
 }
@@ -180,7 +204,9 @@ func variantSuffix(index: Int) -> String {
     return "\n\n[Probe Variant \(index + 1)]\nTask: \(focus). Reply concisely."
 }
 
-func makeRequest(urlString: String, method: String, cacheKey: String? = nil) throws -> URLRequest {
+func makeRequest(
+    urlString: String, method: String, cacheKey: String? = nil, cachePinSeconds: Int? = nil
+) throws -> URLRequest {
     guard let url = URL(string: urlString) else {
         throw BenchError(description: "invalid URL: \(urlString)")
     }
@@ -192,6 +218,9 @@ func makeRequest(urlString: String, method: String, cacheKey: String? = nil) thr
     }
     if let cacheKey {
         request.setValue(cacheKey, forHTTPHeaderField: "x-basalt-cache-key")
+    }
+    if let cachePinSeconds, cachePinSeconds > 0 {
+        request.setValue("\(cachePinSeconds)", forHTTPHeaderField: "x-basalt-cache-pin")
     }
     return request
 }
@@ -213,9 +242,14 @@ func elapsedMs(since started: ContinuousClock.Instant) -> Double {
 }
 
 func sendStreamingProbe(
-    prompt: String, cacheKey: String, maxTokens: Int, index: Int, options: BenchOptions
+    prompt: String, cacheKey: String, maxTokens: Int, index: Int, options: BenchOptions, pinSeconds: Int? = nil
 ) async throws -> ProbeSample {
-    var request = try makeRequest(urlString: options.url + "/v1/chat/completions", method: "POST", cacheKey: cacheKey)
+    var request = try makeRequest(
+        urlString: options.url + "/v1/chat/completions",
+        method: "POST",
+        cacheKey: cacheKey,
+        cachePinSeconds: pinSeconds
+    )
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     let body: [String: Any] = [
         "model": options.model,
@@ -307,21 +341,21 @@ func summarizeGroup(_ context: GroupContext, _ measurement: GroupMeasurement) ->
 }
 
 func runSequentialGroup(
-    prefix: String, k: Int, keyForIndex: (Int) -> String, options: BenchOptions
+    prefix: String, k: Int, keyForIndex: (Int) -> String, options: BenchOptions, pinSeconds: Int? = nil
 ) async throws -> (samples: [ProbeSample], wallMs: Double) {
     let started = ContinuousClock.now
     var samples: [ProbeSample] = []
     for index in 0 ..< k {
         let prompt = prefix + variantSuffix(index: index)
         samples.append(try await sendStreamingProbe(
-            prompt: prompt, cacheKey: keyForIndex(index), maxTokens: options.maxTokens, index: index, options: options
+            prompt: prompt, cacheKey: keyForIndex(index), maxTokens: options.maxTokens, index: index, options: options, pinSeconds: pinSeconds
         ))
     }
     return (samples, elapsedMs(since: started))
 }
 
 func runConcurrentGroup(
-    prefix: String, k: Int, sharedKey: String, options: BenchOptions
+    prefix: String, k: Int, sharedKey: String, options: BenchOptions, pinSeconds: Int? = nil
 ) async throws -> (samples: [ProbeSample], wallMs: Double) {
     let started = ContinuousClock.now
     let samples = try await withThrowingTaskGroup(of: ProbeSample.self) { group in
@@ -329,7 +363,7 @@ func runConcurrentGroup(
             let prompt = prefix + variantSuffix(index: index)
             group.addTask {
                 try await sendStreamingProbe(
-                    prompt: prompt, cacheKey: sharedKey, maxTokens: options.maxTokens, index: index, options: options
+                    prompt: prompt, cacheKey: sharedKey, maxTokens: options.maxTokens, index: index, options: options, pinSeconds: pinSeconds
                 )
             }
         }
@@ -356,9 +390,52 @@ func formatMarkdownTable(_ rows: [GroupSummary]) -> String {
     return lines.joined(separator: "\n")
 }
 
+struct DryRunPlan: Encodable, Sendable {
+    struct PrefixPlan: Encodable, Sendable {
+        let targetTokens: Int
+        let charCount: Int
+    }
+    let dryRun: Bool
+    let url: String
+    let model: String
+    let prefixTokens: [Int]
+    let kValues: [Int]
+    let maxTokens: Int
+    let cachePinSeconds: Int?
+    let prefixes: [PrefixPlan]
+    let modes: [String]
+}
+
+func emitDryRunPlan(_ options: BenchOptions) {
+    let prefixes = options.prefixTokens.map { target in
+        DryRunPlan.PrefixPlan(targetTokens: target, charCount: buildPrefix(targetTokens: target).count)
+    }
+    let plan = DryRunPlan(
+        dryRun: true,
+        url: options.url,
+        model: options.model,
+        prefixTokens: options.prefixTokens,
+        kValues: options.kValues,
+        maxTokens: options.maxTokens,
+        cachePinSeconds: options.cachePinSeconds,
+        prefixes: prefixes,
+        modes: ["cold", "shared-seq", "shared-conc"]
+    )
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? encoder.encode(plan) {
+        print(String(decoding: data, as: UTF8.self))
+    }
+}
+
 guard let options = parseOptions(Array(CommandLine.arguments.dropFirst())) else {
     print(usageText)
     exit(CommandLine.arguments.contains("-h") || CommandLine.arguments.contains("--help") ? 0 : 2)
+}
+
+if options.dryRun {
+    emitDryRunPlan(options)
+    exit(0)
 }
 
 let repoRoot = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
@@ -366,8 +443,8 @@ let repoRoot = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileUR
 let runStamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
 let resolvedLogPath = options.logPath ?? (repoRoot + "/logs/probe_prefix_bench-\(runStamp).log")
 let logDirectory = URL(fileURLWithPath: resolvedLogPath).deletingLastPathComponent().path
-try? FileManager.default.createDirectory(atPath: logDirectory, withIntermediateDirectories: true)
-FileManager.default.createFile(atPath: resolvedLogPath, contents: nil)
+try? FileManager.default.createDirectory(atPath: logDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+FileManager.default.createFile(atPath: resolvedLogPath, contents: nil, attributes: [.posixPermissions: 0o600])
 guard let logHandle = FileHandle(forWritingAtPath: resolvedLogPath) else {
     print("FAIL cannot open log file \(resolvedLogPath)")
     exit(1)
@@ -415,7 +492,9 @@ for targetPrefix in options.prefixTokens {
 
             let seqKey = "probe-seq-\(runStamp)-\(targetPrefix)-k\(k)"
             let seqBefore = await fetchStats(options: options)
-            let seq = try await runSequentialGroup(prefix: prefix, k: k, keyForIndex: { _ in seqKey }, options: options)
+            let seq = try await runSequentialGroup(
+                prefix: prefix, k: k, keyForIndex: { _ in seqKey }, options: options, pinSeconds: options.cachePinSeconds
+            )
             let seqAfter = await fetchStats(options: options)
             summaries.append(summarizeGroup(
                 GroupContext(targetPrefix: targetPrefix, measuredPrefix: measuredPrefix, k: k, mode: "shared-seq", coldWallMs: cold.wallMs),
@@ -424,7 +503,9 @@ for targetPrefix in options.prefixTokens {
 
             let concKey = "probe-conc-\(runStamp)-\(targetPrefix)-k\(k)"
             let concBefore = await fetchStats(options: options)
-            let conc = try await runConcurrentGroup(prefix: prefix, k: k, sharedKey: concKey, options: options)
+            let conc = try await runConcurrentGroup(
+                prefix: prefix, k: k, sharedKey: concKey, options: options, pinSeconds: options.cachePinSeconds
+            )
             let concAfter = await fetchStats(options: options)
             summaries.append(summarizeGroup(
                 GroupContext(targetPrefix: targetPrefix, measuredPrefix: measuredPrefix, k: k, mode: "shared-conc", coldWallMs: cold.wallMs),

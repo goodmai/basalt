@@ -8,6 +8,7 @@ public struct KokoroMLXConfig: Sendable, Codable, Equatable {
     public var vocabSize: Int = 178
     public var hiddenDim: Int = 256
     public var styleDim: Int = 128
+    public var maxDur: Int = 50
     public var numVoices: Int = 54
     public var upsampleStride: Int = 48
     public var nFFT: Int = 20
@@ -55,6 +56,7 @@ public struct KokoroMLXConfig: Sendable, Codable, Equatable {
             sampleRate: raw["sample_rate"] as? Int ?? SpeechRequest.defaultSampleRate
         )
         let rawNFFT = istft?["gen_istft_n_fft"] as? Int ?? 20
+        cfg.maxDur = max(2, raw["max_dur"] as? Int ?? 50)
         cfg.upsampleStride = max(2, istft?["upsample_stride"] as? Int ?? 48)
         cfg.nFFT = max(4, rawNFFT.isMultiple(of: 2) ? rawNFFT : rawNFFT + 1)
         cfg.hopLength = max(1, istft?["gen_istft_hop_size"] as? Int ?? 5)
@@ -187,20 +189,15 @@ public actor KokoroMLXSynthesizer: SpeechSynthesizer {
 
     public init(directory: URL, modelID: String? = nil) throws(BasaltError) {
         let resolved = KokoroMLXConfig.from(directory: directory, fallbackID: modelID ?? directory.lastPathComponent)
-        guard let weightsURL = KokoroWeightLoader.findModelSafetensors(in: directory) else {
-            throw .weightsCorrupted(
-                path: directory.path,
-                reason: "kokoro: missing kokoro-v1_0.safetensors or model.safetensors (refusing random initialization)"
-            )
-        }
         let built = KokoroStyleTTS2Model(
             vocabSize: resolved.vocabSize,
             hiddenDim: resolved.hiddenDim,
             styleDim: resolved.styleDim,
+            maxDur: resolved.maxDur,
             nFFT: resolved.nFFT,
             hopLength: resolved.hopLength
         )
-        let report = try KokoroWeightLoader.loadStrict(from: weightsURL, into: built)
+        let report = try KokoroWeightLoader.loadStrict(fromDirectory: directory, into: built)
         _ = try KokoroPhonemizer.requireEspeakBinary()
         self.config = resolved
         self.strictLoadReport = report

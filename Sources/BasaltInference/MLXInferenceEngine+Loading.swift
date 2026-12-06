@@ -196,7 +196,7 @@ extension MLXInferenceEngine {
             let loaded = try await loadContainer(from: source, reserving: assistantPlan.reserveBytes)
             let modelConfig = ModelCache.config(at: directory)
             let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath)
-            try await probe(loaded, directory: directory, modelPath: modelPath)
+            try await probe(loaded, directory: source, modelPath: modelPath)
             let capabilities = ModelCapabilities.of(modelType: modelType)
             let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
@@ -218,7 +218,7 @@ extension MLXInferenceEngine {
             recurrentBaselineNorms.removeAll()
             loadedWeightBytes = (computedActiveBytes, Self.loadedDrafterBytes(drafts: drafts, assistantPlan.assistants))
             if capabilities == nil { logger.warn(ModelCapabilities.unverifiedWarning(modelType: modelType)) }
-            await warmUp(loaded, directory: directory, epoch: epoch)
+            await warmUp(loaded, directory: directory, source: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
             try await connectDistributedRingIfNeeded(loaded, directory: source, epoch: epoch)
             guard epoch == modelEpoch else { return }
@@ -261,17 +261,18 @@ extension MLXInferenceEngine {
         }
     }
 
-    func warmUp(_ loaded: ModelContainer, directory: URL, epoch: ModelEpoch) async {
+    func warmUp(_ loaded: ModelContainer, directory: URL, source: URL? = nil, epoch: ModelEpoch) async {
+        let effectiveSource = source ?? directory
         await loadVisionTower(loaded, epoch: epoch)
         guard epoch == modelEpoch else { return }
-        learnPolarGeometry(ModelCache.config(at: directory), epoch: epoch)
+        learnPolarGeometry(ModelCache.config(at: effectiveSource), epoch: epoch)
         await probeKVZones(epoch: epoch)
         guard epoch == modelEpoch else { return }
         await wireWorkingSet(epoch: epoch)
         guard epoch == modelEpoch else { return }
-        await probeKVHeads(directory: directory, epoch: epoch)
+        await probeKVHeads(directory: effectiveSource, epoch: epoch)
         guard epoch == modelEpoch else { return }
-        await probeAttentionCaches(directory: directory, epoch: epoch)
+        await probeAttentionCaches(directory: effectiveSource, epoch: epoch)
         guard epoch == modelEpoch else { return }
         await startExpertPlacement(loaded, directory: directory, epoch: epoch)
     }
@@ -384,9 +385,8 @@ extension MLXInferenceEngine {
     }
 
     func ropeSourceWithStatus(_ directory: URL, modelType: String?, modelPath: String) -> (url: URL, status: ModelRoPEStatus) {
-        let native = RopeYarnStage.nativeContext(at: directory)
         guard let factor = configuration.ropeYarn else {
-            return (directory, ModelRoPEStatus(factor: nil, nativeContext: native, effectiveContext: native))
+            return (directory, RopeYarnStage.configuredStatus(at: directory))
         }
         do throws(RopeYarnStage.Refusal) {
             let staged = try RopeYarnStage.stage(directory: directory, modelType: modelType, factor: factor, root: Self.ropeStagingRoot)
@@ -396,7 +396,8 @@ extension MLXInferenceEngine {
         } catch {
             let warning = "--rope-yarn \(factor) does not apply to \(modelPath): \(error.reason); the model loads with its stock RoPE"
             logger.warn(warning)
-            return (directory, ModelRoPEStatus(factor: nil, nativeContext: native, effectiveContext: native, loadWarnings: [warning]))
+            let base = RopeYarnStage.configuredStatus(at: directory)
+            return (directory, ModelRoPEStatus(factor: base.factor, nativeContext: base.nativeContext, effectiveContext: base.effectiveContext, loadWarnings: [warning]))
         }
     }
 }

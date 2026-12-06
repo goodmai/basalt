@@ -18,17 +18,20 @@ public struct ProbeCandidate: Sendable, Equatable {
     public let deliverable: String
     public let rerankScore: Double?
     public let systemOneScore: Double?
+    public let rawScore: Double?
 
     public init(
         candidateId: String,
         deliverable: String,
         rerankScore: Double? = nil,
-        systemOneScore: Double? = nil
+        systemOneScore: Double? = nil,
+        rawScore: Double? = nil
     ) {
         self.candidateId = candidateId
         self.deliverable = deliverable
         self.rerankScore = rerankScore
         self.systemOneScore = systemOneScore
+        self.rawScore = rawScore
     }
 }
 
@@ -39,6 +42,7 @@ public struct ProbeSelectionConfig: Sendable, Equatable {
     public var maxNGramLoopRate: Double
     public var rerankWeight: Double
     public var scoreWeight: Double
+    public var rawScoreWeight: Double
     public var tieEpsilon: Double
 
     public init(
@@ -46,6 +50,7 @@ public struct ProbeSelectionConfig: Sendable, Equatable {
         maxOutputChars: Int? = nil,
         rerankWeight: Double = 0.5,
         scoreWeight: Double = 0.5,
+        rawScoreWeight: Double = 0.5,
         tieEpsilon: Double = 0.05
     ) {
         self.jsonSchema = jsonSchema
@@ -54,6 +59,7 @@ public struct ProbeSelectionConfig: Sendable, Equatable {
         self.maxNGramLoopRate = 0.25
         self.rerankWeight = rerankWeight
         self.scoreWeight = scoreWeight
+        self.rawScoreWeight = rawScoreWeight
         self.tieEpsilon = max(0, tieEpsilon)
     }
 }
@@ -101,21 +107,30 @@ public struct ProbeSelectionOutcome: Sendable, Equatable {
 }
 
 public struct HarnessSelectorOptions: Sendable {
+    public typealias RawScorer = @Sendable (ScoreRequest) async throws -> ScoreReport
+
     public var mode: HarnessSelectorMode
     public var config: ProbeSelectionConfig
     public var reranker: (any EmbeddingEngine)?
     public var decisions: (any DecisionEngine)?
+    public var rawScorer: RawScorer?
 
     public init(
         mode: HarnessSelectorMode = .default,
         config: ProbeSelectionConfig = ProbeSelectionConfig(),
         reranker: (any EmbeddingEngine)? = nil,
-        decisions: (any DecisionEngine)? = nil
+        decisions: (any DecisionEngine)? = nil,
+        rawScorer: RawScorer? = nil
     ) {
         self.mode = mode
         self.config = config
         self.reranker = reranker
         self.decisions = decisions
+        self.rawScorer = rawScorer
+    }
+
+    public static func rawScorer(from lab: some ModelLab) -> RawScorer {
+        { request in try await lab.score(request) }
     }
 }
 
@@ -136,22 +151,37 @@ public enum ProbeSelectionCore: Sendable {
         return nil
     }
 
-    public static func weightedScore(for candidate: ProbeCandidate, config: ProbeSelectionConfig) -> Double {
-        let rerank = candidate.rerankScore.flatMap { $0.isFinite ? $0 : nil }
-        let score = candidate.systemOneScore.flatMap { $0.isFinite ? $0 : nil }
-        let rerankWeight = max(0, config.rerankWeight)
-        let scoreWeight = max(0, config.scoreWeight)
-        switch (rerank, score) {
-        case (let r?, let s?):
-            let total = rerankWeight + scoreWeight
-            return total > 0 ? (rerankWeight * r + scoreWeight * s) / total : 0
-        case (let r?, nil):
-            return rerankWeight > 0 ? r : 0
-        case (nil, let s?):
-            return scoreWeight > 0 ? s : 0
-        case (nil, nil):
-            return 0
+    public static func normalizedRawScore(from report: ScoreReport) -> Double? {
+        if let meanNLL = report.meanNLL {
+            guard meanNLL.isFinite else { return nil }
+            return exp(-max(0.0, meanNLL))
         }
+        var sum = 0.0
+        var count = 0
+        for position in report.positions {
+            guard let top = position.logprobs.first, top.isFinite else { continue }
+            sum += -Double(top)
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        return exp(-max(0.0, sum / Double(count)))
+    }
+
+    public static func weightedScore(for candidate: ProbeCandidate, config: ProbeSelectionConfig) -> Double {
+        let terms: [(Double?, Double)] = [
+            (candidate.rerankScore, max(0, config.rerankWeight)),
+            (candidate.systemOneScore, max(0, config.scoreWeight)),
+            (candidate.rawScore, max(0, config.rawScoreWeight)),
+        ]
+        var weightedSum = 0.0
+        var totalWeight = 0.0
+        for (value, weight) in terms where weight > 0 {
+            if let value, value.isFinite {
+                weightedSum += weight * value
+                totalWeight += weight
+            }
+        }
+        return totalWeight > 0 ? weightedSum / totalWeight : 0
     }
 
     public static func evaluate(
@@ -310,12 +340,14 @@ extension HarnessOptimizer {
         }
         let reranks = try await ensembleRerankScores(for: survivors, task: task, warnings: &warnings)
         let scores = try await ensembleSystemOneScores(for: survivors, task: task, warnings: &warnings)
+        let rawScores = try await ensembleRawScores(for: survivors, task: task, warnings: &warnings)
         let candidates = survivors.enumerated().map { index, run in
             ProbeCandidate(
                 candidateId: run.candidateId,
                 deliverable: run.deliverable,
                 rerankScore: reranks.flatMap { index < $0.count ? $0[index] : nil },
-                systemOneScore: index < scores.count ? scores[index] : nil
+                systemOneScore: index < scores.count ? scores[index] : nil,
+                rawScore: index < rawScores.count ? rawScores[index] : nil
             )
         }
         let outcome = ProbeSelectionCore.evaluate(candidates, config: config)
@@ -362,6 +394,31 @@ extension HarnessOptimizer {
             } catch {
                 if Self.isCancellation(error) { throw CancellationError() }
                 warnings.append("ensemble systemone score failed: \(error)")
+                scores.append(nil)
+            }
+        }
+        return scores
+    }
+
+    private func ensembleRawScores(
+        for runs: [HarnessRunView], task: HarnessTask, warnings: inout [String]
+    ) async throws -> [Double?] {
+        guard let rawScorer = selector.rawScorer else { return Array(repeating: nil, count: runs.count) }
+        var scores: [Double?] = []
+        scores.reserveCapacity(runs.count)
+        for run in runs {
+            let request = ScoreRequest(
+                messages: [["role": "user", "content": task.prompt]],
+                completion: [],
+                topLogprobs: 1,
+                completionText: run.deliverable
+            )
+            do {
+                let report = try await rawScorer(request)
+                scores.append(ProbeSelectionCore.normalizedRawScore(from: report))
+            } catch {
+                if Self.isCancellation(error) { throw CancellationError() }
+                warnings.append("ensemble raw score failed: \(error)")
                 scores.append(nil)
             }
         }

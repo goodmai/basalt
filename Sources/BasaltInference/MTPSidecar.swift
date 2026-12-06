@@ -4,6 +4,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import MLXVLM
 
 struct MTPPrefix: Sendable {
     let layers: [[MaterializedArray]]
@@ -131,7 +132,9 @@ enum MTPSidecar {
         let config = ModelCache.config(at: directory)
         let declared = (config?["mlx_lm_extra_tensors"] as? [String: Any])?["mtp_file"] as? String
         let root = directory.standardizedFileURL.path + "/"
-        return ([declared].compactMap { $0 } + ["mtp.safetensors", "mtp-4bit.safetensors", "mtp-8bit.safetensors", "mtp/weights.safetensors"])
+        let candidates = [declared].compactMap { $0 }
+            + ["mtp.safetensors", "model-mtp.safetensors", "mtp-4bit.safetensors", "mtp-8bit.safetensors", "mtp/weights.safetensors"]
+        return candidates
             .map { directory.appending(path: $0).standardizedFileURL }
             .first { $0.path.hasPrefix(root) && FileManager.default.fileExists(atPath: $0.path) }
     }
@@ -174,7 +177,7 @@ enum MTPSidecar {
                 let weights = normalizeMTPWeights(try loadArrays(url: url))
                 return (try loadAliceAI(weights: weights, target: alice, draftExperts: draftExperts), url)
             }
-            guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
+            guard isQwen35Target(target) else { return nil }
             let weights = normalizeMTPWeights(try loadArrays(url: url))
             return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead, draftExperts: draftExperts), url)
         }
@@ -182,12 +185,16 @@ enum MTPSidecar {
             guard let inShard = try inShardWeights(in: directory) else { return nil }
             return (try loadAliceAI(weights: inShard.weights, target: alice, draftExperts: draftExperts), inShard.source)
         }
-        guard target is Qwen35Model || target is Qwen35TextModel else { return nil }
+        guard isQwen35Target(target) else { return nil }
         guard let inShard = try inShardWeights(in: directory) else { return nil }
         let drafter = try loadQwen35(
             directory: directory, weights: inShard.weights, sourceLabel: inShard.source.lastPathComponent,
             target: target, draftHead: draftHead, draftExperts: draftExperts)
         return (drafter, inShard.source)
+    }
+
+    private static func isQwen35Target(_ target: any LanguageModel) -> Bool {
+        target is Qwen35Model || target is Qwen35TextModel || target is MLXVLM.Qwen35
     }
 
     private static func loadQwen35(
@@ -201,10 +208,23 @@ enum MTPSidecar {
         let textConfig = root?["text_config"] as? [String: Any] ?? root
         guard textConfig?["hidden_size"] is Int else { throw MTPSidecarError.malformed("config.json has no hidden_size") }
         guard let preconvertedNorms = preconvertedNorms(rawWeights) else { throw MTPSidecarError.malformed("\(sourceLabel) has no mtp.norm.weight") }
+        var stackedRaw = rawWeights
+        Qwen35MoEUnfusedLoader.stackUnfusedExperts(in: &stackedRaw)
+        if target is MLXVLM.Qwen35 {
+            let vlmModel = Qwen35VLMNextNDraftModel(
+                try JSONDecoder.json5().decode(MLXVLM.Qwen35Configuration.self, from: data),
+                preconvertedNorms: preconvertedNorms)
+            let weights = vlmModel.sanitize(weights: stackedRaw)
+            try validateQuantizedWeights(in: vlmModel, weights: weights)
+            FlintModel.quantizeModulesMatchingPackedWeights(in: vlmModel, weights: weights)
+            try vlmModel.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+            eval(vlmModel)
+            return GreedyDraftingMTPDrafter(vlmModel)
+        }
         let model = target is Qwen35Model
-            ? Qwen35MTPDraftModel(try JSONDecoder.json5().decode(Qwen35Configuration.self, from: data), preconvertedNorms: preconvertedNorms)
+            ? Qwen35MTPDraftModel(try JSONDecoder.json5().decode(MLXLLM.Qwen35Configuration.self, from: data), preconvertedNorms: preconvertedNorms)
             : Qwen35MTPDraftModel(try JSONDecoder.json5().decode(Qwen35TextConfiguration.self, from: data), preconvertedNorms: preconvertedNorms)
-        let weights = model.sanitize(weights: rawWeights)
+        let weights = model.sanitize(weights: stackedRaw)
         try validateQuantizedWeights(in: model, weights: weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
@@ -279,8 +299,10 @@ extension MTPSidecar {
 
     static func normalizedMTPKey(_ key: String) -> String? {
         if key.hasPrefix("mtp.") { return key }
-        if key.hasPrefix("language_model.mtp.") {
-            return String(key.dropFirst("language_model.".count))
+        for prefix in ["language_model.", "model.language_model.", "model."] {
+            if key.hasPrefix(prefix + "mtp.") {
+                return String(key.dropFirst(prefix.count))
+            }
         }
         return nil
     }

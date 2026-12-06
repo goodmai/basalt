@@ -22,6 +22,9 @@ public enum ModelFamilyAliases {
     public static func registerAll() async {
         let llm = LLMTypeRegistry.shared
         let decoder = JSONDecoder.json5()
+        await llm.registerModelType("qwen3_5_moe_text") {
+            Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: $0))
+        }
         for type in ["lfm3", "lfm-3"] {
             await llm.registerModelType(type) { LFM3Model(try decoder.decode(LFM3Configuration.self, from: $0)) }
         }

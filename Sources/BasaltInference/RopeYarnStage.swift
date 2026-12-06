@@ -1,3 +1,4 @@
+import BasaltCore
 import CryptoKit
 import Foundation
 
@@ -12,16 +13,48 @@ enum RopeYarnStage {
         let effectiveContext: Int
     }
 
-    static let modelTypes: Set<String> = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"]
+    static let modelTypes: Set<String> = [
+        "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
+        "qwen3_6", "qwen3.6", "qwen3_6_moe",
+        "qwen3_8", "qwen3.8", "qwen3_8_moe", "qwen3.8_moe",
+    ]
 
     static func nativeContext(at directory: URL) -> Int? {
-        guard let data = try? Data(contentsOf: directory.appending(component: "config.json")),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+        guard let root = loadConfig(at: directory) else { return nil }
+        return positiveInt(textSection(root)["max_position_embeddings"])
+    }
+
+    static func configuredStatus(at directory: URL) -> ModelRoPEStatus {
+        guard let root = loadConfig(at: directory) else { return .empty }
+        let text = textSection(root)
+        let maxPos = positiveInt(text["max_position_embeddings"])
+        let modelType = (root["model_type"] as? String) ?? (text["model_type"] as? String)
+        if modelType?.hasPrefix("gemma4") == true {
+            return ModelRoPEStatus(factor: nil, nativeContext: maxPos, effectiveContext: maxPos)
         }
-        let text = (root["text_config"] as? [String: Any]) ?? root
-        guard let native = text["max_position_embeddings"] as? Int, native > 0 else { return nil }
-        return native
+        guard let rope = (text["rope_parameters"] as? [String: Any]) ?? (text["rope_scaling"] as? [String: Any]),
+              isYarnEntry(rope),
+              let factor = positiveDouble(rope["factor"]),
+              factor.isFinite, factor > 1 else {
+            return ModelRoPEStatus(factor: nil, nativeContext: maxPos, effectiveContext: maxPos)
+        }
+        let native = positiveInt(rope["original_max_position_embeddings"]) ?? maxPos
+        let effective = maxPos ?? native.flatMap { try? scaledContext(native: $0, factor: factor) }
+        return ModelRoPEStatus(factor: factor, nativeContext: native, effectiveContext: effective)
+    }
+
+    static func validateFactor(_ factor: Double) throws(Refusal) {
+        guard factor.isFinite, factor > 1, factor <= 64 else {
+            throw Refusal(reason: "the factor must lie in (1, 64], got \(factor)")
+        }
+    }
+
+    static func scaledContext(native: Int, factor: Double) throws(Refusal) -> Int {
+        let scaled = (Double(native) * factor).rounded()
+        guard scaled.isFinite, scaled < Double(Int.max / 2), scaled >= 1 else {
+            throw Refusal(reason: "scaled max_position_embeddings overflows for native \(native) and factor \(factor)")
+        }
+        return Int(scaled)
     }
 
     static func refusal(modelType: String?) -> Refusal? {
@@ -33,22 +66,23 @@ enum RopeYarnStage {
     }
 
     static func rewritten(_ root: [String: Any], factor: Double) throws(Refusal) -> (config: [String: Any], native: Int, effective: Int) {
+        try validateFactor(factor)
         let nested = root["text_config"] as? [String: Any]
         var text = nested ?? root
-        guard let native = text["max_position_embeddings"] as? Int, native > 0 else {
+        guard let native = positiveInt(text["max_position_embeddings"]) else {
             throw Refusal(reason: "config.json has no max_position_embeddings to scale")
         }
         if let scaling = text["rope_scaling"], !(scaling is NSNull) { throw Refusal(reason: "config.json already sets rope_scaling") }
         var rope = text["rope_parameters"] as? [String: Any] ?? [:]
-        if let type = (rope["rope_type"] ?? rope["type"]) as? String, type != "default" {
-            throw Refusal(reason: "rope_parameters already uses rope_type \(type)")
+        if let conflict = existingNonDefaultRopeType(in: rope) {
+            throw Refusal(reason: "rope_parameters already uses rope_type \(conflict)")
         }
         for key in ["rope_theta", "partial_rotary_factor"] where rope[key] == nil { rope[key] = text[key] }
         rope["rope_type"] = "yarn"
         rope["type"] = "yarn"
         rope["factor"] = factor
         rope["original_max_position_embeddings"] = native
-        let effective = Int((Double(native) * factor).rounded())
+        let effective = try scaledContext(native: native, factor: factor)
         text["rope_parameters"] = rope
         text["max_position_embeddings"] = effective
         var config = root
@@ -63,9 +97,8 @@ enum RopeYarnStage {
 
     static func stage(directory: URL, modelType: String?, factor: Double, root: URL) throws(Refusal) -> Staged {
         if let refusal = refusal(modelType: modelType) { throw refusal }
-        guard factor > 1, factor <= 64 else { throw Refusal(reason: "the factor must lie in (1, 64], got \(factor)") }
-        guard let data = try? Data(contentsOf: directory.appending(component: "config.json")),
-              let root0 = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        try validateFactor(factor)
+        guard let root0 = loadConfig(at: directory) else {
             throw Refusal(reason: "config.json is unreadable")
         }
         let (config, native, effective) = try rewritten(root0, factor: factor)
@@ -76,6 +109,41 @@ enum RopeYarnStage {
             throw Refusal(reason: "the staged config could not be written to \(staging.path): \(error.localizedDescription)")
         }
         return Staged(directory: staging, nativeContext: native, effectiveContext: effective)
+    }
+
+    private static func loadConfig(at directory: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: directory.appending(component: "config.json")),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return root
+    }
+
+    private static func textSection(_ root: [String: Any]) -> [String: Any] {
+        (root["text_config"] as? [String: Any]) ?? root
+    }
+
+    private static func positiveInt(_ value: Any?) -> Int? {
+        guard !(value is Bool), let number = value as? Int, number > 0 else { return nil }
+        return number
+    }
+
+    private static func positiveDouble(_ value: Any?) -> Double? {
+        guard !(value is Bool), let number = value as? NSNumber else { return nil }
+        let raw = number.doubleValue
+        return raw.isFinite && raw > 0 ? raw : nil
+    }
+
+    private static func existingNonDefaultRopeType(in rope: [String: Any]) -> String? {
+        for key in ["rope_type", "type"] {
+            if let value = rope[key] as? String, value != "default" { return value }
+        }
+        return nil
+    }
+
+    private static func isYarnEntry(_ rope: [String: Any]) -> Bool {
+        for key in ["rope_type", "type"] {
+            if let value = rope[key] as? String, value == "yarn" { return true }
+        }
+        return false
     }
 
     static func publish(config: Data, source: URL, at staging: URL) throws {
@@ -111,7 +179,8 @@ enum RopeYarnStage {
         let parent = staging.deletingLastPathComponent()
         for name in (try? fm.contentsOfDirectory(atPath: parent.path)) ?? [] where name.hasPrefix("\(staging.lastPathComponent).") {
             let url = parent.appending(component: name)
-            guard let modified = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date, modified < cutoff else { continue }
+            guard let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  modified < cutoff else { continue }
             try? fm.removeItem(at: url)
         }
     }

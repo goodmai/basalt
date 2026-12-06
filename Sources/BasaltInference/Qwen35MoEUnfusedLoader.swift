@@ -1,0 +1,340 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+import MLXVLM
+
+package enum Qwen35MoEUnfusedLoader {
+    static let expertProjections: Set<String> = ["gate_proj", "up_proj", "down_proj"]
+    static let expertSuffixes: Set<String> = ["weight", "scales", "biases", "bias", "global_scale"]
+    static let supportedModelTypes: Set<String> = [
+        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_8_moe", "qwen3.8_moe",
+    ]
+
+    package struct UnfusedExpertKey: Sendable, Equatable {
+        package let prefix: String
+        package let expertIndex: Int
+        package let projection: String
+        package let suffix: String
+
+        package static func parse(_ key: String) -> UnfusedExpertKey? {
+            let parts = key.split(separator: ".", omittingEmptySubsequences: false)
+            let count = parts.count
+            guard count >= 5, parts[count - 4] == "experts" else { return nil }
+            let suffix = String(parts[count - 1])
+            let projection = String(parts[count - 2])
+            guard expertSuffixes.contains(suffix),
+                  expertProjections.contains(projection),
+                  let index = Int(parts[count - 3]), index >= 0 else {
+                return nil
+            }
+            let prefix = parts[0 ..< (count - 4)].joined(separator: ".")
+            guard !prefix.isEmpty else { return nil }
+            return UnfusedExpertKey(prefix: prefix, expertIndex: index, projection: projection, suffix: suffix)
+        }
+    }
+
+    private struct GroupKey: Hashable, Comparable {
+        let prefix: String
+        let projection: String
+        let suffix: String
+
+        static func < (lhs: GroupKey, rhs: GroupKey) -> Bool {
+            (lhs.prefix, lhs.projection, lhs.suffix) < (rhs.prefix, rhs.projection, rhs.suffix)
+        }
+    }
+
+    package static func candidateUnfusedPrefixes(for switchPath: String) -> (prefixes: [String], projection: String)? {
+        guard let marker = switchPath.range(of: ".switch_mlp.") else { return nil }
+        let stem = String(switchPath[..<marker.lowerBound])
+        let projection = String(switchPath[marker.upperBound...])
+        guard expertProjections.contains(projection), !stem.isEmpty else { return nil }
+        var candidates: [String] = []
+        var seen: Set<String> = []
+        func add(_ value: String) {
+            if !value.isEmpty, seen.insert(value).inserted { candidates.append(value) }
+        }
+        add(stem)
+        if stem.hasPrefix("language_model.model.") {
+            let rest = String(stem.dropFirst("language_model.model.".count))
+            add("model.language_model.\(rest)")
+            add("model.\(rest)")
+        } else if stem.hasPrefix("model.language_model.") {
+            let rest = String(stem.dropFirst("model.language_model.".count))
+            add("language_model.model.\(rest)")
+            add("model.\(rest)")
+        } else if stem.hasPrefix("model.") {
+            let rest = String(stem.dropFirst("model.".count))
+            add("language_model.model.\(rest)")
+            add("model.language_model.\(rest)")
+        }
+        if stem.hasPrefix("language_model.") {
+            add(String(stem.dropFirst("language_model.".count)))
+        } else {
+            add("language_model.\(stem)")
+        }
+        return (candidates, projection)
+    }
+
+    package static func stackUnfusedExperts(in weights: inout [String: MLXArray], numExperts: Int? = nil) {
+        var groups: [GroupKey: [Int: String]] = [:]
+        for key in weights.keys {
+            guard let parsed = UnfusedExpertKey.parse(key) else { continue }
+            let group = GroupKey(prefix: parsed.prefix, projection: parsed.projection, suffix: parsed.suffix)
+            groups[group, default: [:]][parsed.expertIndex] = key
+        }
+        for group in groups.keys.sorted() {
+            guard let members = groups[group] else { continue }
+            let count = numExperts ?? (members.keys.max().map { $0 + 1 } ?? 0)
+            guard count > 0, (0 ..< count).allSatisfy({ members[$0] != nil }) else { continue }
+            var slices: [MLXArray] = []
+            slices.reserveCapacity(count)
+            for idx in 0 ..< count {
+                guard let key = members[idx], let tensor = weights.removeValue(forKey: key) else { return }
+                if group.suffix == "global_scale", tensor.ndim == 1, tensor.dim(0) == 1 {
+                    slices.append(tensor.reshaped([]))
+                } else {
+                    slices.append(tensor)
+                }
+            }
+            weights["\(group.prefix).switch_mlp.\(group.projection).\(group.suffix)"] = MLX.stacked(slices, axis: 0)
+        }
+    }
+
+    package static func sanitizeForModel(
+        _ model: any LanguageModel,
+        weights rawWeights: [String: MLXArray],
+        metadata: [String: String]
+    ) -> [String: MLXArray] {
+        var weights = rawWeights
+        stackUnfusedExperts(in: &weights)
+        if model is Qwen35TextModel {
+            weights = normalizeTextModelWeights(weights)
+            return model.sanitize(weights: weights, metadata: metadata)
+        }
+        if model is MLXVLM.Qwen35MoE, metadata["format"]?.lowercased() == "mlx" {
+            let needsRemap = weights.keys.contains {
+                $0.hasPrefix("model.language_model.")
+                    || $0.hasPrefix("model.layers.")
+                    || $0.hasSuffix(".experts.gate_up_proj")
+                    || $0.hasSuffix(".experts.down_proj")
+            }
+            if needsRemap {
+                return model.sanitize(weights: weights)
+            }
+        }
+        return model.sanitize(weights: weights, metadata: metadata)
+    }
+
+    private static func normalizeTextModelWeights(_ rawWeights: [String: MLXArray]) -> [String: MLXArray] {
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(rawWeights.count)
+        for (rawKey, value) in rawWeights {
+            if rawKey.hasPrefix("vision_tower") || rawKey.hasPrefix("model.visual") { continue }
+            var key = rawKey
+            if key.hasPrefix("model.language_model.") {
+                key = "model." + key.dropFirst("model.language_model.".count)
+            } else if key.hasPrefix("language_model.") {
+                key = String(key.dropFirst("language_model.".count))
+            }
+            out[key] = value
+        }
+        for key in Array(out.keys) where key.hasSuffix(".experts.gate_up_proj") {
+            guard let gateUp = out.removeValue(forKey: key) else { continue }
+            let prefix = String(key.dropLast(".experts.gate_up_proj".count))
+            let mid = gateUp.dim(-2) / 2
+            out["\(prefix).switch_mlp.gate_proj.weight"] = gateUp[.ellipsis, ..<mid, 0...]
+            out["\(prefix).switch_mlp.up_proj.weight"] = gateUp[.ellipsis, mid..., 0...]
+            if let down = out.removeValue(forKey: "\(prefix).experts.down_proj") {
+                out["\(prefix).switch_mlp.down_proj.weight"] = down
+            }
+        }
+        return out
+    }
+}
+
+extension Qwen35MoEUnfusedLoader {
+    package static func isQwen35MoEConfig(_ json: [String: Any]) -> Bool {
+        let modelType = (json["model_type"] as? String)?.lowercased() ?? ""
+        if supportedModelTypes.contains(modelType) { return true }
+        let textConfig = (json["text_config"] as? [String: Any]) ?? json
+        let textType = (textConfig["model_type"] as? String)?.lowercased() ?? ""
+        if supportedModelTypes.contains(textType) { return true }
+        let numExperts = textConfig["num_experts"] as? Int ?? 0
+        return (modelType == "qwen3_5_text" || textType == "qwen3_5_text") && numExperts > 0
+    }
+
+    package static func hasUnfusedExperts(in directory: URL) -> Bool {
+        guard let urls = try? ExpertStreamingLoader.shardURLs(in: directory), !urls.isEmpty else { return false }
+        let fm = FileManager.default
+        for url in urls {
+            let resolved = url.resolvingSymlinksInPath()
+            let size = (try? fm.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
+            guard case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
+            if header.tensors.keys.contains(where: { UnfusedExpertKey.parse($0) != nil }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    package static func loadContainer(
+        from directory: URL,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> ModelContainer? {
+        let configURL = directory.appending(component: "config.json")
+        guard let configData = try? Data(contentsOf: configURL),
+              let json = (try? JSONSerialization.jsonObject(with: configData)) as? [String: Any],
+              isQwen35MoEConfig(json),
+              hasUnfusedExperts(in: directory) else {
+            return nil
+        }
+        await MLXInferenceEngine.registerAliases()
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
+        let shards = try ExpertStreamingLoader.shardURLs(in: directory)
+        guard !shards.isEmpty else {
+            throw BasaltError.modelConfigurationInvalid(path: directory.path, reason: "no safetensors shards found")
+        }
+        let tokenizer = try await tokenizerLoader.load(from: directory)
+        let model = try await createModel(modelType: base.modelType, configData: configData, directory: directory)
+        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
+        try loadSanitizedWeights(shards: shards, model: model, quantization: base.perLayerQuantization)
+        let modelConfig = buildModelConfiguration(directory: directory, base: base, model: model)
+        let processor = try await buildProcessor(
+            directory: directory, model: model, configuration: modelConfig, tokenizer: tokenizer)
+        let context = ModelContext(configuration: modelConfig, model: model, processor: processor, tokenizer: tokenizer)
+        return ModelContainer(context: context)
+    }
+
+    private static func createModel(
+        modelType: String,
+        configData: Data,
+        directory: URL
+    ) async throws -> any LanguageModel {
+        let hasVisionProcessor = processorConfigURL(in: directory) != nil
+        if hasVisionProcessor, await VLMTypeRegistry.shared.contains(modelType) {
+            return try await VLMTypeRegistry.shared.createModel(configuration: configData, modelType: modelType)
+        }
+        if await LLMTypeRegistry.shared.contains(modelType) {
+            return try await LLMTypeRegistry.shared.createModel(configuration: configData, modelType: modelType)
+        }
+        if await VLMTypeRegistry.shared.contains(modelType) {
+            return try await VLMTypeRegistry.shared.createModel(configuration: configData, modelType: modelType)
+        }
+        throw BasaltError.inferenceError("qwen3_5_moe unfused loader: unsupported model_type '\(modelType)'")
+    }
+
+    private static func loadSanitizedWeights(
+        shards: [URL],
+        model: any LanguageModel,
+        quantization: BaseConfiguration.PerLayerQuantization?
+    ) throws {
+        var raw: [String: MLXArray] = [:]
+        var metadata: [String: String] = [:]
+        for shard in shards {
+            let (arrays, meta) = try loadArraysAndMetadata(url: shard)
+            raw.merge(arrays) { _, new in new }
+            if metadata.isEmpty { metadata = meta }
+        }
+        let weights = sanitizeForModel(model, weights: raw, metadata: metadata)
+        if let quantization {
+            try validateGlobalScaleModes(model: model, weights: weights, quantization: quantization)
+            ModelDeepCheck.quantizeLikeLoader(model, weights: weights, quantization: quantization)
+        }
+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+        try model.prepare()
+        eval(model)
+    }
+
+    private static func validateGlobalScaleModes(
+        model: any LanguageModel,
+        weights: [String: MLXArray],
+        quantization: BaseConfiguration.PerLayerQuantization
+    ) throws {
+        for (path, module) in model.leafModules().flattened() where !(module is Quantized) {
+            guard weights["\(path).scales"] != nil,
+                  weights["\(path).global_scale"] != nil,
+                  let spec = quantization.quantization(layer: path),
+                  spec.mode != .nvfp4 else { continue }
+            throw BasaltError.modelConfigurationInvalid(
+                path: path,
+                reason: "global_scale on '\(path)' is only supported for nvfp4 mode, got '\(spec.mode.rawValue)'")
+        }
+    }
+}
+
+extension Qwen35MoEUnfusedLoader {
+    fileprivate static func buildModelConfiguration(
+        directory: URL,
+        base: BaseConfiguration,
+        model: any LanguageModel
+    ) -> ModelConfiguration {
+        var eos = base.effectiveEOSTokenIds
+        var stopStrings: Set<String> = []
+        let genURL = directory.appending(component: "generation_config.json")
+        if let data = try? Data(contentsOf: genURL),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let single = json["eos_token_id"] as? Int {
+                eos = [single]
+            } else if let list = json["eos_token_id"] as? [Int] {
+                eos = Set(list)
+            }
+            if let stops = json["stop_strings"] as? [String] {
+                stopStrings.formUnion(stops)
+            }
+        }
+        return ModelConfiguration(
+            directory: directory,
+            stopStrings: stopStrings,
+            eosTokenIds: eos,
+            toolCallFormat: model.toolCallFormat,
+            reasoningConfig: model.reasoningConfig)
+    }
+
+    fileprivate static func processorConfigURL(in directory: URL) -> URL? {
+        for name in ["processor_config.json", "preprocessor_config.json"] {
+            let url = directory.appending(component: name)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    fileprivate static func buildProcessor(
+        directory: URL,
+        model: any LanguageModel,
+        configuration: ModelConfiguration,
+        tokenizer: any Tokenizer
+    ) async throws -> any UserInputProcessor {
+        if model is any VLMModel,
+           let url = processorConfigURL(in: directory),
+           let data = try? Data(contentsOf: url),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let processorType = (json["processor_class"] as? String) ?? (json["image_processor_type"] as? String),
+           let vlmProcessor = try? await VLMProcessorTypeRegistry.shared.createModel(
+               configuration: data, processorType: processorType, tokenizer: tokenizer) {
+            return vlmProcessor
+        }
+        let generator: any MessageGenerator = (model as? LLMModel)?.messageGenerator(tokenizer: tokenizer)
+            ?? DefaultMessageGenerator()
+        return UnfusedLLMInputProcessor(tokenizer: tokenizer, messageGenerator: generator)
+    }
+}
+
+private struct UnfusedLLMInputProcessor: UserInputProcessor {
+    let tokenizer: any Tokenizer
+    let messageGenerator: any MessageGenerator
+
+    func prepare(input: UserInput) throws -> LMInput {
+        let messages = messageGenerator.generate(from: input)
+        do {
+            let tokens = try tokenizer.applyChatTemplate(
+                messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+            return LMInput(tokens: MLXArray(tokens))
+        } catch MLXLMCommon.TokenizerError.missingChatTemplate {
+            let prompt = messages.compactMap { $0["content"] as? String }.joined(separator: "\n\n")
+            return LMInput(tokens: MLXArray(tokenizer.encode(text: prompt)))
+        }
+    }
+}

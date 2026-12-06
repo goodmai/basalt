@@ -53,13 +53,24 @@ public struct ExpertTelemetry: Codable, Sendable, Equatable {
     public var capacityBytes: Int64
     public var layers: [ExpertLayerRouting]
     public var placement: ExpertPlacementStats?
+    public var budget: ExpertCacheBudgetPlan?
 
-    public init(cache: ExpertCacheStats, capacityBytes: Int64, layers: [ExpertLayerRouting], placement: ExpertPlacementStats? = nil) {
-        (self.cache, self.capacityBytes, self.layers, self.placement) = (cache, capacityBytes, layers, placement)
+    public init(
+        cache: ExpertCacheStats,
+        capacityBytes: Int64,
+        layers: [ExpertLayerRouting],
+        placement: ExpertPlacementStats? = nil,
+        budget: ExpertCacheBudgetPlan? = nil
+    ) {
+        self.cache = cache
+        self.capacityBytes = capacityBytes
+        self.layers = layers
+        self.placement = placement
+        self.budget = budget
     }
 
     enum CodingKeys: String, CodingKey {
-        case cache, layers, placement
+        case cache, layers, placement, budget
         case capacityBytes = "capacity_bytes"
     }
 }

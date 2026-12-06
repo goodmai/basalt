@@ -22,24 +22,40 @@ package enum KokoroWeightLoader {
     }
 
     package static func loadStrict(
+        fromDirectory directory: URL,
+        into model: KokoroStyleTTS2Model
+    ) throws(BasaltError) -> StrictLoadReport {
+        let (raw, sourcePath) = try TTSStrictWeightLoader.loadDirectoryTensors(
+            in: directory,
+            preferredSingleFiles: ["kokoro-v1_0.safetensors", "model.safetensors"],
+            allowMultiFileFallback: false,
+            family: "kokoro"
+        )
+        return try applyStrictTensors(raw, path: sourcePath, into: model)
+    }
+
+    package static func loadStrict(
         from fileURL: URL,
         into model: KokoroStyleTTS2Model
     ) throws(BasaltError) -> StrictLoadReport {
-        let raw: [String: MLXArray]
-        do {
-            raw = try MLX.loadArrays(url: fileURL)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "kokoro: failed to read safetensors: \(error.localizedDescription)")
-        }
-        let (mapped, fusedCount) = try collectMappedTensors(raw, path: fileURL.path)
+        let raw = try TTSStrictWeightLoader.loadSafetensors(at: fileURL, family: "kokoro")
+        return try applyStrictTensors(raw, path: fileURL.path, into: model)
+    }
+
+    private static func applyStrictTensors(
+        _ raw: [String: MLXArray],
+        path: String,
+        into model: KokoroStyleTTS2Model
+    ) throws(BasaltError) -> StrictLoadReport {
+        let (mapped, fusedCount) = try collectMappedTensors(raw, path: path)
         let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-        let updates = try buildStrictUpdates(expected: expected, mapped: mapped, path: fileURL.path)
-        do {
-            try model.update(parameters: ModuleParameters.unflattened(updates), verify: .all)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "kokoro: strict update failed: \(error.localizedDescription)")
-        }
-        eval(model)
+        try TTSStrictWeightLoader.applyStrictUpdates(
+            expected: expected,
+            mapped: mapped,
+            into: model,
+            family: "kokoro",
+            path: path
+        )
         return StrictLoadReport(
             checkpointKeyCount: raw.count,
             modelParameterCount: expected.count,
@@ -62,16 +78,24 @@ package enum KokoroWeightLoader {
                 }
                 consumed.insert(key)
                 consumed.insert(prefix + ".weight_v")
-                mapped[remapKey(prefix + ".weight")] = fuseWeightNorm(g: g, v: v, keyPrefix: prefix)
+                let targetKey = remapKey(prefix + ".weight")
+                guard mapped[targetKey] == nil else {
+                    throw .weightsCorrupted(path: path, reason: "kokoro: duplicate mapped tensor '\(targetKey)'")
+                }
+                mapped[targetKey] = fuseWeightNorm(g: g, v: v, keyPrefix: prefix)
                 fusedCount += 1
             } else if key.hasSuffix(".weight_v") {
                 let prefix = String(key.dropLast(9))
                 guard raw[prefix + ".weight_g"] != nil else {
                     throw .weightsCorrupted(path: path, reason: "kokoro: missing weight_g for '\(key)'")
                 }
-            } else {
+            } else if let tensor = raw[key] {
                 consumed.insert(key)
-                mapped[remapKey(key)] = convertTensor(raw[key]!, originalKey: key)
+                let targetKey = remapKey(key)
+                guard mapped[targetKey] == nil else {
+                    throw .weightsCorrupted(path: path, reason: "kokoro: duplicate mapped tensor '\(targetKey)'")
+                }
+                mapped[targetKey] = convertTensor(tensor, originalKey: key)
             }
         }
         let unconsumed = Set(raw.keys).subtracting(consumed)
@@ -79,32 +103,6 @@ package enum KokoroWeightLoader {
             throw .weightsCorrupted(path: path, reason: "kokoro: \(unconsumed.count) unconsumed checkpoint tensors")
         }
         return (mapped, fusedCount)
-    }
-
-    private static func buildStrictUpdates(
-        expected: [String: MLXArray],
-        mapped: [String: MLXArray],
-        path: String
-    ) throws(BasaltError) -> [(String, MLXArray)] {
-        let expectedKeys = Set(expected.keys)
-        let mappedKeys = Set(mapped.keys)
-        let missing = expectedKeys.subtracting(mappedKeys)
-        let extra = mappedKeys.subtracting(expectedKeys)
-        guard missing.isEmpty && extra.isEmpty else {
-            let detail = "missing=\(missing.count) [\(missing.sorted().prefix(5).joined(separator: ", "))], extra=\(extra.count) [\(extra.sorted().prefix(5).joined(separator: ", "))]"
-            throw .weightsCorrupted(path: path, reason: "kokoro: strict parameter mismatch: \(detail)")
-        }
-        var updates: [(String, MLXArray)] = []
-        updates.reserveCapacity(expected.count)
-        for key in expectedKeys.sorted() {
-            let target = expected[key]!
-            let source = mapped[key]!
-            guard target.shape == source.shape else {
-                throw .weightsCorrupted(path: path, reason: "kokoro: shape mismatch for '\(key)': expected \(target.shape), got \(source.shape)")
-            }
-            updates.append((key, source.asType(.float32)))
-        }
-        return updates
     }
 
     package static func loadVoiceStyle(

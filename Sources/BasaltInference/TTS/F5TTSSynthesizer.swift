@@ -257,81 +257,87 @@ package enum F5TTSWeightLoader {
         from directory: URL,
         into model: F5DiTModel
     ) throws(BasaltError) -> StrictLoadReport {
-        let (fileURL, isV1) = try resolveWeightsFile(in: directory)
-        model.textEmbed.maskPadding = isV1
-        let raw: [String: MLXArray]
-        do {
-            raw = try MLX.loadArrays(url: fileURL)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "f5-tts: failed to read safetensors: \(error.localizedDescription)")
-        }
+        let root = resolveCheckpointRoot(in: directory)
+        let (raw, sourcePath, isV1) = try loadRawTensors(in: root)
+        model.textEmbed.maskPadding = isV1 || raw.keys.contains { $0.hasPrefix("ema_model.") }
         let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
-        let updates = try mapAndValidate(raw: raw, expected: expected, path: fileURL.path)
-        do {
-            try model.update(parameters: ModuleParameters.unflattened(updates), verify: .all)
-        } catch {
-            throw .weightsCorrupted(path: fileURL.path, reason: "f5-tts: strict update failed: \(error.localizedDescription)")
-        }
-        eval(model)
-        return StrictLoadReport(checkpointKeyCount: updates.count, modelParameterCount: expected.count)
+        let mapped = try mapTensors(raw: raw, expected: expected, path: sourcePath)
+        try TTSStrictWeightLoader.applyStrictUpdates(
+            expected: expected,
+            mapped: mapped,
+            into: model,
+            family: "f5-tts",
+            path: sourcePath
+        )
+        return StrictLoadReport(checkpointKeyCount: mapped.count, modelParameterCount: expected.count)
     }
 
-    private static func resolveWeightsFile(in directory: URL) throws(BasaltError) -> (url: URL, isV1: Bool) {
+    private static func resolveCheckpointRoot(in directory: URL) -> URL {
+        let fm = FileManager.default
+        let nested = directory.appending(component: "F5TTS_v1_Base_v2")
+        if fm.fileExists(atPath: nested.appending(component: "model_last_inference.safetensors").path) {
+            return nested
+        }
+        return directory
+    }
+
+    private static func loadRawTensors(
+        in directory: URL
+    ) throws(BasaltError) -> (raw: [String: MLXArray], sourcePath: String, isV1: Bool) {
+        let fm = FileManager.default
+        let indexURL = directory.appending(component: "model.safetensors.index.json")
+        if fm.fileExists(atPath: indexURL.path) {
+            let tensors = try TTSStrictWeightLoader.loadShardedIndex(at: indexURL, in: directory, family: "f5-tts")
+            return (tensors, indexURL.path, true)
+        }
         let preferredV1 = ["model_v1.safetensors", "model_last_inference.safetensors", "model_last.safetensors"]
         for name in preferredV1 {
             let candidate = directory.appending(component: name)
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                return (candidate, true)
+            if fm.fileExists(atPath: candidate.path) {
+                let tensors = try TTSStrictWeightLoader.loadSafetensors(at: candidate, family: "f5-tts")
+                return (tensors, candidate.path, true)
             }
         }
         let v0 = directory.appending(component: "model.safetensors")
-        if FileManager.default.fileExists(atPath: v0.path) {
-            return (v0, false)
+        if fm.fileExists(atPath: v0.path) {
+            let tensors = try TTSStrictWeightLoader.loadSafetensors(at: v0, family: "f5-tts")
+            return (tensors, v0.path, false)
         }
-        throw .weightsCorrupted(path: directory.path, reason: "f5-tts: missing F5-TTS safetensors checkpoint")
+        throw .weightsCorrupted(path: directory.path, reason: "f5-tts: missing F5-TTS safetensors checkpoint (refusing random initialization)")
     }
 
-    private static func mapAndValidate(
+    private static func mapTensors(
         raw: [String: MLXArray],
         expected: [String: MLXArray],
         path: String
-    ) throws(BasaltError) -> [(String, MLXArray)] {
-        var updates: [(String, MLXArray)] = []
-        updates.reserveCapacity(expected.count)
-        var seen = Set<String>()
+    ) throws(BasaltError) -> [String: MLXArray] {
+        var mapped: [String: MLXArray] = [:]
+        mapped.reserveCapacity(expected.count)
         for (rawKey, tensor) in raw where !isMetadataKey(rawKey) {
             let targetKey = remapKey(rawKey)
-            guard let target = expected[targetKey] else {
-                throw .weightsCorrupted(path: path, reason: "f5-tts: unexpected tensor '\(rawKey)' -> '\(targetKey)'")
+            guard mapped[targetKey] == nil else {
+                throw .weightsCorrupted(path: path, reason: "f5-tts: duplicate mapped tensor '\(targetKey)'")
             }
-            let f32 = alignedTensor(tensor, targetShape: target.shape, key: targetKey)
-            guard f32.shape == target.shape else {
-                throw .weightsCorrupted(path: path, reason: "f5-tts: shape mismatch for '\(targetKey)': expected \(target.shape), got \(f32.shape)")
+            if let target = expected[targetKey], targetKey.hasSuffix(".weight") {
+                mapped[targetKey] = TTSStrictWeightLoader.alignConvWeight(
+                    tensor,
+                    targetShape: target.shape,
+                    isTransposedConv: false
+                )
+            } else {
+                mapped[targetKey] = tensor.asType(.float32)
             }
-            seen.insert(targetKey)
-            updates.append((targetKey, f32))
         }
-        let missing = Set(expected.keys).subtracting(seen)
-        guard missing.isEmpty && updates.count == expected.count else {
-            throw .weightsCorrupted(path: path, reason: "f5-tts: missing \(missing.count) tensors: \(missing.sorted().prefix(5).joined(separator: ", "))")
-        }
-        return updates
+        return mapped
     }
 
     private static func isMetadataKey(_ key: String) -> Bool {
         key == "initted" || key == "step" || key.contains("mel_spec.")
     }
 
-    private static func alignedTensor(_ tensor: MLXArray, targetShape: [Int], key: String) -> MLXArray {
-        let f32 = tensor.asType(.float32)
-        if f32.ndim == 3 && f32.shape != targetShape && key.hasSuffix(".weight") {
-            return f32.transposed(0, 2, 1)
-        }
-        return f32
-    }
-
     package static func loadVocab(from directory: URL) throws(BasaltError) -> [Character: Int32] {
-        let vocabURL = directory.appending(component: "vocab.txt")
+        let root = resolveCheckpointRoot(in: directory)
+        let vocabURL = root.appending(component: "vocab.txt")
         guard let rawData = try? Data(contentsOf: vocabURL) else {
             throw .weightsCorrupted(path: vocabURL.path, reason: "f5-tts: missing vocab.txt")
         }

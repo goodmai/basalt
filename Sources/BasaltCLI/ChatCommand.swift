@@ -34,9 +34,13 @@ struct ChatCommand: AsyncParsableCommand {
     @Option(name: .customLong("session-log-dir"), help: "Directory of the session log (default: ~/.basalt/sessions)")
     var sessionLogDir: String?
 
+    @Option(name: .customLong("rope-yarn"), help: KVCacheOptions.ropeYarnHelp)
+    var ropeYarn: Double?
+
     @OptionGroup var promptCacheDisk: PromptCacheDiskOptions
 
     func validate() throws {
+        try KVCacheOptions.validateRopeYarn(ropeYarn)
         try promptCacheDisk.validate(sessionLog: sessionLog)
     }
 
@@ -105,7 +109,9 @@ struct ChatCommand: AsyncParsableCommand {
     private func loadedOrchestrator(sessionLog writer: SessionLogWriter?) async throws -> ModelOrchestratorActor<MLXInferenceEngine> {
         let resolvedPath = try await resolveModelPath()
 
-        let engine = MLXInferenceEngine(promptCacheDisk: try promptCacheDisk.store())
+        var configuration = EngineConfiguration.standard
+        configuration.ropeYarn = ropeYarn
+        let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store())
         let orchestrator = ModelOrchestratorActor(engine: engine, maxTokens: Self.orchestratorMaxTokens(for: maxTokens), sessionLog: writer)
 
         log("Loading model from \(bold(resolvedPath))…")
@@ -206,7 +212,18 @@ struct ChatCommand: AsyncParsableCommand {
         return modelId
     }
 
-    private func interactiveModelPicker() async throws -> String {
+    private func log(_ msg: String) {
+        fputs("[chat] \(msg)\n", stderr)
+    }
+}
+
+@available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
+extension ChatCommand {
+    static func orchestratorMaxTokens(for maxTokens: Int) -> Int {
+        GenerationRequest(prompt: "", maxTokens: maxTokens).reservingThinking().maxTokens ?? maxTokens
+    }
+
+    func interactiveModelPicker() async throws -> String {
         let models = [
             ("★ Huihui Qwen3.8 27B 4bit", "15.2 GB RAM, 12 TPS — default", "AutisticAF/Huihui-Qwen3.8-27B-abliterated-mlx-4Bit"),
             ("Qwen3.5 4B", "2.3 GB RAM, 92 TPS", "mlx-community/Qwen3.5-4B-4bit"),
@@ -218,35 +235,24 @@ struct ChatCommand: AsyncParsableCommand {
             ("Ornith 1.5 35B A3B MoE", "21 GB RAM, coding/agent", "ornith-ai/Ornith-1.5-35B-A3B-MLX-4bit"),
             ("Gemma 4 2B", "2.7 GB RAM, 60 TPS", "mlx-community/gemma-4-e2b-it-4bit")
         ]
-        
+
         print("\n\(bold("Welcome to Basalt CLI"))")
         print("Select a recommended model to chat with:\n")
-        
+
         for (i, (name, specs, repoId)) in models.enumerated() {
             let cached = ModelCache.isDownloaded(repoId: repoId) ? "✓" : " "
             print("  \(i+1). [\(cached)] \(bold(name)) — \(dim(specs))")
         }
-        
+
         print("\nEnter number (1-\(models.count)): ", terminator: "")
         fflush(stdout)
-        
+
         guard let input = readLine(), let idx = Int(input), (1...models.count).contains(idx) else {
             throw ValidationError("Invalid selection. Please run again and select a valid number.")
         }
-        
+
         let selectedModel = models[idx - 1]
         print("\nSelected: \(green(selectedModel.0))\n")
         return selectedModel.2
-    }
-
-    private func log(_ msg: String) {
-        fputs("[chat] \(msg)\n", stderr)
-    }
-}
-
-@available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
-extension ChatCommand {
-    static func orchestratorMaxTokens(for maxTokens: Int) -> Int {
-        GenerationRequest(prompt: "", maxTokens: maxTokens).reservingThinking().maxTokens ?? maxTokens
     }
 }

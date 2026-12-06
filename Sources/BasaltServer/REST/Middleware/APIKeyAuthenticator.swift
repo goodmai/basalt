@@ -34,7 +34,7 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/models/compose", "/api/v1/models/compose",
             "/v1/containers/pull", "/v1/containers/push",
             "/api/v1/containers/pull", "/api/v1/containers/push",
-            "/v1/compose", "/v1/mcp/approvals",
+            "/v1/compose", "/v1/compose/plan", "/v1/mcp/approvals",
             "/v1/xray/depth", "/v1/xray/outliers", "/v1/xray/causal", "/v1/xray/tokens",
             "/api/v1/xray/depth", "/api/v1/xray/outliers", "/api/v1/xray/causal", "/api/v1/xray/tokens",
         ]

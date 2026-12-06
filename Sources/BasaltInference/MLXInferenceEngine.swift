@@ -64,7 +64,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         self.promptCacheDisk = promptCacheDisk
         self.telemetry = telemetry
         self.wscRuntime = (configuration.wscFusion, configuration.wscArchiveLookup)
-        promptCaches = PromptCacheTree(byteBudget: ByteCount(configuration.promptCacheBytes ?? 0), anchorLimit: max(1, configuration.hybridAnchors))
+        promptCaches = PromptCacheTree(byteBudget: ByteCount(configuration.promptCacheBytes ?? 0), anchorLimit: max(1, configuration.hybridAnchors), prefixPinPolicy: configuration.prefixPinPolicy)
         promptCacheFullBudget = ByteCount(configuration.promptCacheBytes ?? 0)
     }
 
@@ -198,7 +198,7 @@ extension MLXInferenceEngine {
         coordinatorDirective = .relaxed
         appliedMemoryDirective = .relaxed
         observedSnapshotBytes = .zero
-        promptCaches = PromptCacheTree(byteBudget: promptCacheFullBudget, anchorLimit: max(1, configuration.hybridAnchors))
+        promptCaches = PromptCacheTree(byteBudget: promptCacheFullBudget, anchorLimit: max(1, configuration.hybridAnchors), prefixPinPolicy: configuration.prefixPinPolicy)
         mtpPrefixes.removeAll()
         cacheBlend = configuration.cacheBlendRatio.map { CacheBlendStore(ratio: $0, byteBudget: Int(blendBytes.rawValue)) }
         templateSuffixes = [:]

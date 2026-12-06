@@ -16,7 +16,16 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from _contract_compat import KEEP, AgentView, LaunchContext, Message, TargetConfigurationError, Usage
-from basalt_target import OUTCOME_RULES, build, classify_http_outcome, classify_transport_error
+from basalt_target import (
+    OUTCOME_RULES,
+    WRITABLE_PATHS_LIMITATION,
+    assign_receipt_credit,
+    build,
+    build_editor_context,
+    classify_http_outcome,
+    classify_transport_error,
+    format_editor_context,
+)
 from conformance import check_holdout_separation, run_offline_conformance, validate_description
 
 
@@ -171,7 +180,7 @@ class BasaltTargetMockServerTests(unittest.IsolatedAsyncioTestCase):
                 "receipt": {
                     "stages": [
                         {"stage": "decide", "model": "jev", "ms": 18, "tokens": 42, "route": 0, "skipped": ["frontier"], "escalated": False},
-                        {"stage": "answer", "model": "chat", "ms": 210, "tokens": 128, "route": 0, "skipped": None, "escalated": True},
+                        {"stage": "answer", "model": "chat", "ms": 210, "tokens": 128, "route": 0, "rule": "pipeline.answer.routes[0]", "skipped": None, "escalated": True},
                     ],
                     "answered_by": {"route": "decide"},
                     "escalated": True,
@@ -192,12 +201,17 @@ class BasaltTargetMockServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(turn1.text, "Implemented ring buffer.")
         self.assertEqual(turn1.usage, Usage(prompt=None, completion=170, cached=None, total=170))
         self.assertEqual(
-            turn1.events,
+            turn1.events[:2],
             (
-                {"type": "basalt.stage", "stage": "decide", "model": "jev", "ms": 18, "tokens": 42, "route": 0, "skipped": ["frontier"], "escalated": False},
-                {"type": "basalt.stage", "stage": "answer", "model": "chat", "ms": 210, "tokens": 128, "route": 0, "skipped": None, "escalated": True},
+                {"type": "basalt.stage", "stage": "decide", "model": "jev", "ms": 18, "tokens": 42, "route": 0, "rule": None, "skipped": ["frontier"], "escalated": False},
+                {"type": "basalt.stage", "stage": "answer", "model": "chat", "ms": 210, "tokens": 128, "route": 0, "rule": "pipeline.answer.routes[0]", "skipped": None, "escalated": True},
             ),
         )
+        self.assertEqual(len(turn1.events), 3)
+        self.assertEqual(turn1.events[2]["type"], "basalt.credit")
+        self.assertEqual(turn1.events[2]["suspect_stage"], "decide")
+        self.assertIn("pipeline.decide", turn1.events[2]["suspect_paths"])
+        self.assertIn("pipeline.answer.routes[0].when", turn1.events[2]["suspect_paths"])
         self.assertEqual(turn1.provenance.used, ("skills/01_base.md", "skills/02_format.md", "basalt.yaml"))
         self.assertEqual(turn2.outcome, "ok")
         self.assertEqual(turn2.state, {"turns": 2})
@@ -242,8 +256,10 @@ class BasaltTargetMockServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t1.text, "reply:2")
         self.assertEqual(t2.text, "reply:4")
         self.assertEqual(t1.usage, Usage(prompt=120, completion=25, cached=96, total=145))
-        self.assertEqual(len(t1.events), 1)
+        self.assertEqual(len(t1.events), 2)
         self.assertEqual(t1.events[0]["type"], "basalt.stage")
+        self.assertEqual(t1.events[1]["type"], "basalt.credit")
+        self.assertEqual(t1.events[1]["suspect_stage"], "answer")
         req1 = self.server.state.requests[0]
         self.assertEqual(req1["headers"]["x-basalt-receipt"], "1")
         self.assertEqual(req1["body"]["messages"][0]["role"], "system")
@@ -400,6 +416,193 @@ class BasaltTargetMockServerTests(unittest.IsolatedAsyncioTestCase):
         root = _make_candidate(self.tmp)
         with self.assertRaises(TargetConfigurationError):
             await factory(AgentView(root=root))
+        with self.assertRaises(TargetConfigurationError):
+            build(self._context(BASALT_BUDGET_GB="0"))
+        with self.assertRaises(TargetConfigurationError):
+            build(self._context(BASALT_ASSUME_SIZE_GB="not-json"))
+        with self.assertRaises(TargetConfigurationError):
+            build(self._context(BASALT_ASSUME_SIZE_GB='{"coder": -1}'))
+
+    async def test_pre_apply_dry_run_plan_refuses_without_calling_apply_and_passes_when_fitting(self) -> None:
+        self.server.state.handlers["/v1/compose/plan"] = lambda req: (
+            200,
+            {"fits": False, "verdict": ["over budget"], "refusal": "28.0 GB > 16.0 GB", "unknown_sizes": []},
+        )
+        self.server.state.handlers["/v1/compose/apply"] = lambda _req: (200, {"kept": ["chat"]})
+        root = _make_candidate(self.tmp)
+        agent = await build(
+            self._context(BASALT_BUDGET_GB="16", BASALT_ASSUME_SIZE_GB='{"coder": 4.0}')
+        )(AgentView(root=root, seed_mode="exact"))
+        desc = agent.describe()
+        self.assertEqual(validate_description(desc, secrets=("sk-secret-value",)), [])
+        self.assertEqual(desc["tier_measurement"], "planned")
+        self.assertEqual(desc["budget_gb"], 16.0)
+        self.assertTrue(desc["plan_dry_run"])
+
+        state = await agent.open({}, session_id="p1", seed=42)
+        refused = await agent.turn(Message("hello"), state, session_id="p1", seed=42)
+        await agent.aclose()
+        self.assertEqual(refused.outcome, "candidate_failed")
+        self.assertEqual((refused.reason.category, refused.reason.code), ("basalt", "plan.refused"))
+        self.assertEqual([r["path"] for r in self.server.state.requests], ["/v1/compose/plan"])
+        self.assertEqual(self.server.state.requests[0]["body"]["budget_gb"], 16.0)
+        self.assertEqual(self.server.state.requests[0]["body"]["assume_size_gb"], {"coder": 4.0})
+        self.assertEqual(refused.events[0]["type"], "basalt.plan")
+        self.assertTrue(refused.events[0]["planned"])
+
+        self.server.state.requests.clear()
+        self.server.state.handlers["/v1/compose/plan"] = lambda _req: (
+            200,
+            {"fits": True, "verdict": ["fits in 16.0 GB"], "refusal": None, "unknown_sizes": []},
+        )
+        self.server.state.handlers["/v1/pipeline"] = lambda _req: (
+            200,
+            {
+                "perceived": {},
+                "answers": {},
+                "system2": {"model": "chat", "text": "ok"},
+                "receipt": {
+                    "stages": [{"stage": "answer", "model": "chat", "ms": 12, "tokens": 10, "route": 1, "rule": "pipeline.answer.routes[1]", "escalated": False}],
+                    "answered_by": {},
+                    "escalated": False,
+                    "system2_calls": 1,
+                    "ms": 12,
+                },
+            },
+        )
+        agent2 = await build(self._context(BASALT_BUDGET_GB="16"))(AgentView(root=root, seed_mode="exact"))
+        s2 = await agent2.open({}, session_id="p2", seed=99)
+        ok = await agent2.turn(Message("hello"), s2, session_id="p2", seed=99)
+        await agent2.aclose()
+        self.assertEqual(ok.outcome, "ok")
+        self.assertEqual([r["path"] for r in self.server.state.requests], ["/v1/compose/plan", "/v1/compose/apply", "/v1/pipeline"])
+        self.assertEqual(self.server.state.requests[2]["body"]["seed"], 99)
+
+
+class ReceiptCreditTests(unittest.TestCase):
+    def test_decide_escalation_and_wrong_label_map_to_decide_prompts_and_when(self) -> None:
+        escalated = assign_receipt_credit(
+            {
+                "stages": [
+                    {"stage": "decide", "model": "jev", "ms": 10, "tokens": 20, "escalated": True},
+                    {"stage": "answer", "model": "gemma", "ms": 80, "tokens": 64, "route": 2, "rule": "pipelines.triage.answer.routes[2]", "escalated": False},
+                ],
+                "escalated": True,
+                "system2_calls": 1,
+            },
+            answer_prompt_paths=("prompts/decide/triage.md", "skills/general.md"),
+        )
+        self.assertEqual(escalated.suspect_stage, "decide")
+        self.assertIn("decide.escalated", escalated.reasons)
+        self.assertIn("pipelines.triage.decide", escalated.suspect_paths)
+        self.assertIn("pipelines.triage.answer.routes[2].when", escalated.suspect_paths)
+        self.assertIn("prompts/decide/triage.md", escalated.suspect_paths)
+
+        wrong_label = assign_receipt_credit(
+            {
+                "stages": [{"stage": "decide", "model": "jev", "ms": 9, "tokens": 18, "escalated": False}],
+                "escalated": False,
+                "system2_calls": 0,
+            },
+            answers={"intent": {"answered_by": "decide", "label": "billing"}},
+            expected_labels={"intent": "support"},
+        )
+        self.assertEqual(wrong_label.suspect_stage, "decide")
+        self.assertIn("decide.wrong_label", wrong_label.reasons)
+        self.assertIn("pipeline.decide.questions.intent", wrong_label.suspect_paths)
+        self.assertIn("pipeline.answer.routes[*].when", wrong_label.suspect_paths)
+
+    def test_perceive_stage_maps_to_perceive_model_and_profile(self) -> None:
+        credit = assign_receipt_credit(
+            {
+                "stages": [
+                    {"stage": "perceive", "model": "vision-ocr", "ms": 40, "tokens": 0, "escalated": False},
+                    {"stage": "answer", "model": "chat", "ms": 90, "tokens": 40, "escalated": False},
+                ],
+                "escalated": False,
+                "system2_calls": 1,
+            },
+            perceive_paths=("profiles/ocr.yaml",),
+        )
+        self.assertEqual(credit.suspect_stage, "perceive")
+        self.assertIn("pipeline.perceive", credit.suspect_paths)
+        self.assertIn("pipeline.perceive.profile", credit.suspect_paths)
+        self.assertIn("models.vision-ocr", credit.suspect_paths)
+        self.assertIn("profiles/ocr.yaml", credit.suspect_paths)
+
+    def test_answer_route_maps_to_rule_and_route_prompt(self) -> None:
+        credit = assign_receipt_credit(
+            {
+                "stages": [
+                    {"stage": "answer", "model": "coder", "ms": 110, "tokens": 90, "route": 1, "rule": "pipeline.answer.routes[1]", "escalated": False},
+                ],
+                "escalated": False,
+                "system2_calls": 1,
+            },
+            route_prompt_map={"pipeline.answer.routes[1]": ("prompts/coder.md",)},
+            answer_prompt_paths=("skills/SKILL.md",),
+        )
+        self.assertEqual(credit.suspect_stage, "answer")
+        self.assertEqual(credit.rule, "pipeline.answer.routes[1]")
+        self.assertEqual(credit.route, 1)
+        self.assertIn("pipeline.answer.routes[1]", credit.suspect_paths)
+        self.assertIn("pipeline.answer.routes[1].prompt", credit.suspect_paths)
+        self.assertIn("prompts/coder.md", credit.suspect_paths)
+
+    def test_editor_context_aggregates_fifty_failed_cases_with_high_stage_agreement(self) -> None:
+        failed_cases: list[dict[str, Any]] = []
+        expected_stages: list[str] = []
+        for idx in range(50):
+            bucket = idx % 3
+            if bucket == 0:
+                failed_cases.append(
+                    {
+                        "case_id": f"c-{idx}",
+                        "receipt": {
+                            "stages": [
+                                {"stage": "decide", "model": "jev", "ms": 8, "tokens": 12, "escalated": True},
+                                {"stage": "answer", "model": "chat", "ms": 50, "tokens": 30, "route": 0, "rule": "pipeline.answer.routes[0]"},
+                            ],
+                            "escalated": True,
+                        },
+                    }
+                )
+                expected_stages.append("decide")
+            elif bucket == 1:
+                failed_cases.append(
+                    {
+                        "case_id": f"c-{idx}",
+                        "receipt": {"stages": [{"stage": "perceive", "model": "apple-vision", "ms": 22, "tokens": 0}], "escalated": False},
+                    }
+                )
+                expected_stages.append("perceive")
+            else:
+                failed_cases.append(
+                    {
+                        "case_id": f"c-{idx}",
+                        "receipt": {
+                            "stages": [{"stage": "answer", "model": "coder", "ms": 75, "tokens": 50, "route": 1, "rule": "pipeline.answer.routes[1]"}],
+                            "escalated": False,
+                        },
+                    }
+                )
+                expected_stages.append("answer")
+
+        matches = sum(
+            assign_receipt_credit(case["receipt"]).suspect_stage == expected
+            for case, expected in zip(failed_cases, expected_stages)
+        )
+        self.assertGreaterEqual(matches / len(failed_cases), 0.8)
+        self.assertEqual(matches, 50)
+
+        ctx = build_editor_context(failed_cases, writable_paths=("skills/SKILL.md",), max_examples=5)
+        self.assertEqual(ctx["failed_case_count"], 50)
+        self.assertEqual(ctx["stage_counts"], {"answer": 16, "decide": 17, "perceive": 17})
+        self.assertEqual(len(ctx["examples"]), 5)
+        self.assertEqual(ctx["writable_paths_limitation"], WRITABLE_PATHS_LIMITATION)
+        rendered = format_editor_context(ctx)
+        self.assertIn("50 failed cases", rendered)
+        self.assertIn("one campaign per stage", rendered)
 
 
 class ConformanceAndHoldoutTests(unittest.IsolatedAsyncioTestCase):

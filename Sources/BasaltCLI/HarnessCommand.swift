@@ -149,11 +149,12 @@ struct HarnessLibraryOptions: ParsableArguments {
 struct HarnessLibraryCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "library",
-        abstract: "Inspect, promote, or demote lessons in the Harness Experience Library",
+        abstract: "Inspect, promote, demote, or discard lessons in the Harness Experience Library",
         subcommands: [
             HarnessLibraryListCommand.self,
             HarnessLibraryPromoteCommand.self,
             HarnessLibraryDemoteCommand.self,
+            HarnessLibraryDiscardCommand.self,
         ]
     )
 }
@@ -211,6 +212,23 @@ struct HarnessLibraryDemoteCommand: AsyncParsableCommand {
 
     func run() async throws {
         let entry = try await libraryOptions.store().demote(id: id)
+        try printJSON(entry)
+    }
+}
+
+struct HarnessLibraryDiscardCommand: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "discard",
+        abstract: "Discard a quarantined staged lesson so it never enters live memory"
+    )
+
+    @Argument(help: "Staged lesson slug or <domain>/<slug> to discard")
+    var id: String
+
+    @OptionGroup var libraryOptions: HarnessLibraryOptions
+
+    func run() async throws {
+        let entry = try await libraryOptions.store().discard(id: id)
         try printJSON(entry)
     }
 }
