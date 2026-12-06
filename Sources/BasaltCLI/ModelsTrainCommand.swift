@@ -57,8 +57,11 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var longLoRA: LongLoRACoDesignOptions
 
-    @Option(name: .long, help: "LoRA rank (or PHM factor rank)")
+    @Option(name: .long, help: "LoRA rank (or PHM / HiRA / RoRA / LR-LoRA factor rank)")
     var rank: Int = 16
+
+    @Option(name: .long, help: "Optional comma-separated layer indices to adapt (default: all layers)")
+    var layers: String?
 
     @OptionGroup
     var adapter: AdapterTrainingOptions
@@ -68,6 +71,9 @@ struct TrainSubcommand: AsyncParsableCommand {
 
     @OptionGroup
     var spectral: SpectralVeRATrainingOptions
+
+    @OptionGroup
+    var basisOptions: AlternativeBasisTrainingOptions
 
     @Option(name: .long, help: "Output adapter directory (default ~/.basalt/adapters/<model fingerprint>/<timestamp>)")
     var output: String?
@@ -126,24 +132,52 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var fullRankOptions: FullRankTrainingOptions
 
+    @OptionGroup
+    var distributedOptions: DistributedTrainingOptions
+
+    @OptionGroup
+    var classicOptions: ClassicPEFTTrainingOptions
     func validate() throws {
         try optimizerOptions.validate()
+        try classicOptions.validate(adapterMethod: adapter.adapterMethod)
         try longLoRA.validate()
         if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpoOptions.isEnabled || ppoOptions.isEnabled) {
             throw ValidationError("--longlora-group-size requires --dataset without --dpo-pairs, --grpo, or --ppo")
         }
+        try distributedOptions.validate(
+            dataset: dataset,
+            hasPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled,
+            resume: resume,
+            hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
+            adaLoRATargetRank: adaLoRATargetRank
+        )
         try validateModes()
         try validatePostTrainingOptions()
         try validateAdaLoRAOptions()
         try grpoOptions.validate()
         try ppoOptions.validate()
         try validateSpectralAndMoEOptions()
+        try validateDistributedConflicts()
         try fullRankOptions.validate(
             hasDataset: dataset != nil,
             hasPostTrain: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled,
             adapter: adapter,
             conflicts: fullRankConflicts()
         )
+        _ = try XrayFormatter.parseLayers(layers)
+    }
+
+    private func validateDistributedConflicts() throws {
+        guard distributedOptions.isEnabled else { return }
+        if moeOptions.hasImpliedMoE {
+            throw ValidationError("--distributed cannot be combined with --moe-*")
+        }
+        if qatOptions.isEnabled {
+            throw ValidationError("--distributed cannot be combined with --qad, --qarl, or --qat-target")
+        }
+        if fullRankOptions.fullRank {
+            throw ValidationError("--distributed cannot be combined with --full-rank")
+        }
     }
 
     private func fullRankConflicts() -> FullRankConflictContext {
@@ -164,10 +198,21 @@ struct TrainSubcommand: AsyncParsableCommand {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
         }
+        if distributedOptions.isEnabled {
+            try await runDistributedTraining(modelPath: modelPath)
+            return
+        }
         if fullRankOptions.fullRank {
             try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: modelPath, prefix: "train")
         }
-        let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank, moeOptions: moeOptions)
+        let resolvedMethod = try adapter.resolveMethod(
+            fallbackRank: rank,
+            adaLoRATargetRank: adaLoRATargetRank,
+            moeOptions: moeOptions,
+            basisOptions: basisOptions,
+            veraOptions: spectral,
+            classicOptions: classicOptions
+        )
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
             try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig, method: resolvedMethod)
             return
@@ -197,7 +242,7 @@ extension TrainSubcommand {
         let hasPreference = preferencePath != nil
         let useGRPO = grpoOptions.isEnabled
         let usePPO = ppoOptions.isEnabled
-        if dataset == nil && !hasPreference && !useGRPO && !usePPO {
+        if !distributedOptions.isEnabled && dataset == nil && !hasPreference && !useGRPO && !usePPO {
             throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, --dapo, or --ppo")
         }
         if useGRPO && (dataset != nil || hasPreference || usePPO) {
@@ -282,6 +327,7 @@ extension TrainSubcommand {
         corpus.minPassRate = minPassRate
         corpus.seed = seed
         var request = CorpusTrainRequest(corpus: corpus)
+        request.layers = try? XrayFormatter.parseLayers(layers)
         request.rank = rank
         request.method = fullRankOptions.fullRank ? nil : method
         request.optimizer = optimizer
@@ -298,11 +344,12 @@ extension TrainSubcommand {
         }
         request.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
         request.qat = try? qatOptions.buildConfig()
-        request.loftqIterations = spectral.loftqIterations
+        request.loftqIterations = spectral.adapterInit == .standard ? nil : spectral.loftqIterations
         request.initialAdapterPath = spectral.initialAdapter
         request.assumeResidualBase = spectral.assumeResidualBase ? true : nil
         request.fullRank = fullRankOptions.fullRank
         request.gradAccumSteps = fullRankOptions.gradAccumSteps
+        request.ulmfit = try? classicOptions.buildULMFiTConfig()
         return request
     }
 
@@ -329,6 +376,7 @@ extension TrainSubcommand {
         config.ktoUndesirableWeight = preference.ktoUndesirableWeight
         config.ktoZ0EMADecay = preference.ktoZ0EMADecay
         config.rank = rank
+        config.layers = try? XrayFormatter.parseLayers(layers)
         config.method = method
         config.optimizer = optimizer
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
@@ -351,6 +399,7 @@ extension TrainSubcommand {
         config.optimizer = optimizer
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
         config.rank = rank
+        config.layers = try? XrayFormatter.parseLayers(layers)
         config.method = method
         config.output = output
         config.applyOverlay = checkGate
@@ -367,6 +416,29 @@ extension TrainSubcommand {
         var config = EngineConfiguration.standard
         config.promptCacheBytes = 0
         return MLXInferenceEngine(config)
+    }
+
+    private func runDistributedTraining(modelPath: String) async throws {
+        let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
+        let template = buildCorpusRequest(
+            dataset: dataset ?? "",
+            method: nil,
+            effectiveLR: effectiveLR,
+            outputPath: output,
+            applyOverlay: false
+        )
+        let request = try distributedOptions.buildRequest(modelPath: modelPath, corpusTemplate: template)
+        let report = try await GPULock.withLock(timeout: .seconds(300)) { [request] in
+            let engine = Self.makeTrainingEngine()
+            return try await engine.trainDistributed(request)
+        }
+        print("Distributed training (\(report.mode.rawValue)) completed: rounds=\(report.roundsCompleted) loss=\(report.initialMeanLoss)->\(report.finalMeanLoss) peers=\(report.activePeerIds.joined(separator: ","))")
+        if !report.evictedPeerIds.isEmpty {
+            print("Evicted disconnected peers: \(report.evictedPeerIds.joined(separator: ","))")
+        }
+        if let out = report.outputDirectory {
+            print("Adapter checkpoint: \(out)")
+        }
     }
 
     private func runCorpusSFT(modelPath: String, dataset: String, method: AdapterMethod?) async throws {

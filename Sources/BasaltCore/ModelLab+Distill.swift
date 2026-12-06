@@ -54,6 +54,7 @@ public struct DistillRequest: Sendable, Codable, Equatable {
     public var adapterInit: AdapterInitMethod?
     public var spectralOptions: SpectralInitOptions?
     public var stabilityTelemetryEvery: Int?
+    public var ulmfit: ULMFiTConfig?
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {

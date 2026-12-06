@@ -11,6 +11,7 @@ public final class TrainingOptimizer: Optimizer {
         case soap(composite: MultiOptimizer, matrix: SOAPOptimizer, fallback: AdamW)
         case galore(composite: MultiOptimizer, matrix: GaLoreOptimizer, fallback: AdamW)
         case loraPlus(composite: MultiOptimizer, fast: TrainingOptimizer, slow: TrainingOptimizer, ratio: Float)
+        case ulmfit(composite: MultiOptimizer, buckets: [TrainingOptimizer], discriminative: DiscriminativeLRConfig?, topDepth: Int)
     }
 
     public let kind: TrainingOptimizerKind
@@ -26,6 +27,11 @@ public final class TrainingOptimizer: Optimizer {
             (learningRate, LoRAPlusMath.fastLearningRate(baseLR: learningRate, ratio: ratio))
         case .adamw, .muon, .soap, .galore:
             (learningRate, learningRate)
+        case .ulmfit(_, let buckets, let disc, let topDepth):
+            (
+                disc.map { Float($0.learningRate(depth: 0, topDepth: topDepth, topLearningRate: Double(learningRate))) } ?? learningRate,
+                buckets.last?.learningRate ?? learningRate
+            )
         }
     }
 
@@ -46,6 +52,12 @@ public final class TrainingOptimizer: Optimizer {
             case .loraPlus(_, let fast, let slow, let ratio):
                 fast.learningRate = LoRAPlusMath.fastLearningRate(baseLR: learningRate, ratio: ratio)
                 slow.learningRate = learningRate
+            case .ulmfit(_, let buckets, let disc, let topDepth):
+                for (depth, bucket) in buckets.enumerated() {
+                    bucket.learningRate = disc.map {
+                        Float($0.learningRate(depth: depth, topDepth: topDepth, topLearningRate: Double(learningRate)))
+                    } ?? learningRate
+                }
             }
         }
     }
@@ -72,7 +84,8 @@ public final class TrainingOptimizer: Optimizer {
         case .muon(let composite, _, _),
              .soap(let composite, _, _),
              .galore(let composite, _, _),
-             .loraPlus(let composite, _, _, _):
+             .loraPlus(let composite, _, _, _),
+             .ulmfit(let composite, _, _, _):
             composite.update(model: model, gradients: gradients)
         }
     }
@@ -84,7 +97,8 @@ public final class TrainingOptimizer: Optimizer {
         case .muon(let composite, _, _),
              .soap(let composite, _, _),
              .galore(let composite, _, _),
-             .loraPlus(let composite, _, _, _):
+             .loraPlus(let composite, _, _, _),
+             .ulmfit(let composite, _, _, _):
             composite.innerState()
         }
     }
@@ -96,7 +110,8 @@ public final class TrainingOptimizer: Optimizer {
         case .muon(let composite, _, _),
              .soap(let composite, _, _),
              .galore(let composite, _, _),
-             .loraPlus(let composite, _, _, _):
+             .loraPlus(let composite, _, _, _),
+             .ulmfit(let composite, _, _, _):
             composite.state()
         }
     }
@@ -108,7 +123,8 @@ public final class TrainingOptimizer: Optimizer {
         case .muon(let composite, _, _),
              .soap(let composite, _, _),
              .galore(let composite, _, _),
-             .loraPlus(let composite, _, _, _):
+             .loraPlus(let composite, _, _, _),
+             .ulmfit(let composite, _, _, _):
             composite.update(parameters: parameters)
         }
     }

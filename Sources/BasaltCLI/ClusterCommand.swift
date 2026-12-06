@@ -31,8 +31,8 @@ public struct ClusterNodeConfig: Sendable, Equatable, Codable {
 public struct ClusterCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "cluster",
-        abstract: "Manage authenticated multi-Mac cluster pairing, topology planning and status (#565)",
-        subcommands: [Pair.self, Plan.self, Status.self]
+        abstract: "Manage authenticated multi-Mac cluster pairing, topology planning, worker server and status (#565, #1138)",
+        subcommands: [Pair.self, Plan.self, Worker.self, Status.self]
     )
 
     public init() {}

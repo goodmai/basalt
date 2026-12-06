@@ -30,6 +30,9 @@ extension AdapterCheckpoint {
                 : "it holds keys that are not \(kindLabel) of this run: \(foreign.joined(separator: ", "))"
         }
         guard !optimizer.isEmpty else { return nil }
+        if optimizer.keys.contains(where: { $0.hasPrefix("states.2.") }) {
+            return nil
+        }
         let ratio = options.loraPlusRatio
         if ratio != LoRAPlusMath.defaultRatio, ratio.isFinite, ratio > 0 {
             return loraPlusMismatch(optimizer: optimizer, trainable: trainable, options: options)

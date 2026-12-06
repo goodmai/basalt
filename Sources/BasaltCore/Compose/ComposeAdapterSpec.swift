@@ -35,6 +35,7 @@ public struct ComposeAdapterSpec: Sendable, Codable, Equatable {
     public var adaLoRASchedule: AdaLoRARankScheduleConfig?
     public var adapterInit: AdapterInitMethod?
     public var spectralOptions: SpectralInitOptions?
+    public var ulmfit: ULMFiTConfig? = nil
 
     public init(
         base: String,
@@ -78,6 +79,7 @@ public struct ComposeAdapterSpec: Sendable, Codable, Equatable {
         req.adaLoRASchedule = adaLoRASchedule
         req.adapterInit = adapterInit
         req.spectralOptions = spectralOptions
+        req.ulmfit = ulmfit
         return req
     }
 }
@@ -132,6 +134,7 @@ extension ComposeSpec {
         }
         do throws(BasaltError) {
             try spec.method.validate(prefix: path)
+            try spec.ulmfit?.validate(prefix: "\(path).ulmfit")
         } catch {
             issues.append(Issue("\(path).method", error.localizedDescription))
         }

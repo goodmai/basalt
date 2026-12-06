@@ -118,6 +118,9 @@ extension MLXInferenceEngine {
             }
             logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
         }
+        if let injected = try await InjectedBiasLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            return injected
+        }
         return try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
     }
 

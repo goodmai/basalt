@@ -18,6 +18,9 @@ extension FullRankTrainer {
         var stability = TrainingStabilityAccumulator()
         var qkClipCurve: [QKClipStepRecord] = []
         while progress.step < session.request.iterations {
+            if let ulmfit = session.ulmfit {
+                ulmfit.prepareStep(progress.step, model: context.model, optimizer: session.optimizer, peftKeys: session.allCandidateKeys)
+            }
             let stepOut = try executeStep(
                 rows: rows, step: progress.step, session: session, model: context.model, monitor: monitor
             )
@@ -36,6 +39,7 @@ extension FullRankTrainer {
                 throw BasaltError.inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
             }
             if next.checkpointDue(every: session.request.checkpointEvery, of: session.request.iterations) {
+                session.ulmfit?.restorePEFTUnfrozen(model: context.model, peftKeys: session.allCandidateKeys)
                 try saveCheckpoint(
                     stepProgress: next, model: context.model, optimizer: session.optimizer, to: session.directory
                 )

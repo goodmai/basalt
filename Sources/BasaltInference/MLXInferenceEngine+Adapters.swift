@@ -7,6 +7,7 @@ struct ServedAdapter: Sendable {
     let weights: any ModelAdapter
     let namespace: String
     let sharedALoRA: SharedALoRABundle?
+    let usesCoDesignRuntime: Bool
 }
 
 extension MLXInferenceEngine {
@@ -21,17 +22,35 @@ extension MLXInferenceEngine {
             throw .invalidRequestStructure(details: "adapters register on the plain base model; undo every overlay first")
         }
         let epoch = modelEpoch
+        let hints = modelFacts.coDesignHints
+        let batchSlots = configuration.batchSlots
         let baseContext = PEFTBaseContext.detect(fromModelDirectory: resolvedSourceDirectory())
         var served: [String: ServedAdapter] = [:]
         for (name, directory) in directories.sorted(by: { $0.key < $1.key }) {
             let weights = try await Self.labRun(container, "checking adapter \(name)") { context in
-                try Self.loadServedAdapter(at: directory, into: context.model, baseContext: baseContext, refused: Self.adapterRefusal(name))
+                let loaded = try Self.loadServedAdapter(
+                    at: directory, into: context.model, baseContext: baseContext, refused: Self.adapterRefusal(name)
+                )
+                if loaded is SoftPromptAdapterContainer || loaded is MAMAndUniPELTContainer {
+                    let label = (loaded as? SoftPromptAdapterContainer)?.configuration.fineTuneType
+                        ?? (loaded as? MAMAndUniPELTContainer)?.configuration.fineTuneType
+                        ?? name
+                    _ = try ClassicPEFTCompatibility.validateCoDesignSupport(
+                        model: context.model, hints: hints, methodLabel: label
+                    )
+                    try ClassicPEFTCompatibility.validateSingleRequestServing(
+                        batchSlots: batchSlots, methodLabel: label
+                    )
+                }
+                return loaded
             }
             let bundle = SharedALoRAExtractor.extract(from: weights, name: name)
+            let isCoDesign = (weights is SoftPromptAdapterContainer) || (weights is MAMAndUniPELTContainer)
             served[name] = ServedAdapter(
                 weights: weights,
                 namespace: "\(name)@\(PromptCacheDiskStore.fingerprint(modelDirectory: directory))",
-                sharedALoRA: bundle)
+                sharedALoRA: bundle,
+                usesCoDesignRuntime: isCoDesign)
         }
         guard modelEpoch == epoch else { throw .inferenceError("the model changed while the adapters were checked; none is registered") }
         record(.learned(epoch) { [served] in

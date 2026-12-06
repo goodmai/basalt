@@ -5,7 +5,7 @@ import MLXLMCommon
 
 struct SINQStreamInputs {
     let config: [String: Any]
-    let lora: LoRAUpdate?
+    let lora: AdapterWeightMerger?
     let activationRMS: [String: MLXArray]
     let calibrationTokens: Int
 }
@@ -27,7 +27,10 @@ extension WeightConverter {
             assumeResidualBase: baseContext.assumeResidualBase
         )
         let lora = try adapter.map {
-            try LoRAUpdate(directory: $0, keys: layout.shardOf, baseContext: effectiveBase, moeFuseMean: moeFuseMean)
+            try AdapterWeightMerger(
+                directory: $0, keys: layout.shardOf, baseContext: effectiveBase,
+                moeFuseMean: moeFuseMean, quantization: layout.quantization
+            )
         }
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
@@ -45,7 +48,8 @@ extension WeightConverter {
             source: source, groups: groups, calibrationText: resolvedCal)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         do {
-            try converter.copySidecars(from: source, to: output, config: config)
+            let injectedBiases = lora?.willInjectMissingBiases(existingKeys: layout.shardOf) ?? false
+            try converter.copySidecars(from: source, to: output, config: config, hasInjectedBiases: injectedBiases)
             let inInfo = SINQStreamInputs(
                 config: config, lora: lora,
                 activationRMS: calibrated.rmsByNorm, calibrationTokens: calibrated.tokens)
@@ -94,8 +98,15 @@ extension WeightConverter {
                 }
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
-                let outputs = try stagedOutputs.removeValue(forKey: key)
+                let baseOutputs = try stagedOutputs.removeValue(forKey: key)
                     ?? convert(key, tensor, packed: packed, lora: inputs.lora, sourceQuantized: layout.quantization != nil)
+                let outputs = Self.appendingInjectedBias(
+                    key: key,
+                    outputs: baseOutputs,
+                    lora: inputs.lora,
+                    layout: layout,
+                    biasDType: biasFallbackDType(packed: packed, tensor: tensor)
+                )
                 noteGroupChoice(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, into: &summary)
                 let rawInputs = [tensor, packed?.scales, packed?.biases].compactMap { $0 }
                 summary.tensors += rawInputs.count
@@ -172,7 +183,7 @@ struct SingleShardCache {
 
 struct SINQGroupEvalContext {
     let layout: SourceLayout
-    let lora: LoRAUpdate?
+    let lora: AdapterWeightMerger?
     let addsUnitOffset: Bool
     let actStd: MLXArray?
 }
@@ -247,10 +258,8 @@ extension WeightConverter {
                 key: wKey, tensor: rawW, packed: packed, sourceQuantized: ctx.layout.quantization != nil
             ) else { return nil }
             var dense = Self.dense(rawW, packed)
-            if let pair = ctx.lora?.pairs[base], let lora = ctx.lora {
-                dense = try LoRAUpdate.merged(dense, pair, scale: lora.scale, layer: base)
-            } else if let delta = ctx.lora?.denseDeltas[wKey], delta.shape == dense.shape {
-                dense = (dense.asType(.float32) + delta.asType(.float32)).asType(dense.dtype)
+            if let lora = ctx.lora, lora.hasWeightTransform(for: base) {
+                dense = try lora.mergedWeight(dense, base: base)
             }
             guard (2 ... 3).contains(dense.ndim), dense.dim(-1) == width else { return nil }
             let flatRows = dense.size / width
@@ -274,10 +283,8 @@ extension WeightConverter {
                   dTensor.ndim >= 2, dTensor.dim(-1) == width, dTensor.dtype.isFloatingPoint else {
                 return nil
             }
-            if let pair = ctx.lora?.pairs[dBase], let lora = ctx.lora {
-                dTensor = try LoRAUpdate.merged(dTensor, pair, scale: lora.scale, layer: dBase)
-            } else if let delta = ctx.lora?.denseDeltas[dKey], delta.shape == dTensor.shape {
-                dTensor = (dTensor.asType(.float32) + delta.asType(.float32)).asType(dTensor.dtype)
+            if let lora = ctx.lora, lora.hasWeightTransform(for: dBase) {
+                dTensor = try lora.mergedWeight(dTensor, base: dBase)
             }
             list.append((dKey, dTensor))
         }

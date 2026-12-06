@@ -51,6 +51,8 @@ struct FullRankSession {
     let checkpointDir: URL
     let paramCount: Int
     let layerIndices: [Int]
+    let ulmfit: ULMFiTController?
+    let allCandidateKeys: Set<String>
 }
 
 public enum FullRankTrainer {
@@ -112,13 +114,23 @@ public enum FullRankTrainer {
         }
         let digest = AdapterProgress.digest(rows.train + rows.heldOut)
         var identity = AdapterProgress(input.request, model: input.fingerprint, data: digest, layerCount: selection.layerCount)
+        let candidateKeys = Set(context.model.trainableParameters().flattened().map(\.0))
+        let (ulmfitController, optimizer) = ULMFiTController.makeSession(
+            config: input.request.ulmfit,
+            layerCount: selection.layerCount,
+            totalSteps: input.request.iterations,
+            learningRate: input.request.learningRate,
+            options: input.request.effectiveOptimizerOptions
+        )
         let session = FullRankSession(
             request: input.request,
-            optimizer: TrainingOptimizerFactory.make(options: input.request.effectiveOptimizerOptions, learningRate: input.request.learningRate),
+            optimizer: optimizer,
             directory: input.directory,
             checkpointDir: AdapterCheckpoint.directory(in: input.directory),
             paramCount: selection.paramCount,
-            layerIndices: selection.layerIndices
+            layerIndices: selection.layerIndices,
+            ulmfit: ulmfitController,
+            allCandidateKeys: candidateKeys
         )
         var keepCheckpointOnExit = input.request.checkpointEvery > 0 || input.request.resume
         defer { cleanupModel(context.model, session: session, keepCheckpoint: keepCheckpointOnExit) }
@@ -128,6 +140,7 @@ public enum FullRankTrainer {
             context: context, rows: rows.train, session: session,
             progress: &progress, keepCheckpointOnExit: &keepCheckpointOnExit, stepHook: input.stepHook
         )
+        session.ulmfit?.restorePEFTUnfrozen(model: context.model, peftKeys: session.allCandidateKeys)
         let nllAfter = MLXInferenceEngine.nll(rows.heldOut, context.model)
         try exportDeltas(context: context, session: session)
         keepCheckpointOnExit = false

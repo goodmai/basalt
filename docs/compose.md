@@ -339,12 +339,23 @@ A `version: 2` file may declare `adapters:` trained on Hugging Face NVIDIA Nemot
 adapters:
   code_oft:
     base: chat
-    method: oft              # lora | dora | adalora | phm | oft | moe_lora
+    method: oft              # lora | dora | adalora | phm | oft | moe_lora | vera | fourierft | hira | rora | lrlora | red | bitfit | shira | waveft | fishmask | diff_pruning | ia3 | adapter_h | adapter_p | prefix_tuning | prompt_tuning | p_tuning | mam | unipelt
     rank: 16
     target_rank: 8
     scale: 10.0
     lora_alpha: 32.0         # optional alpha for LoRA/DoRA/AdaLoRA (cannot combine with scale)
     use_rslora: true         # rank-stabilized scaling alpha / sqrt(r)
+    prefix_length: 20        # virtual token count (prompt_tuning, p_tuning, prefix_tuning, mam, unipelt)
+    bottleneck_dim: 64       # hidden dimension (adapter_h, adapter_p, mam, unipelt)
+    prompt_reparam_dim: 128  # training-only MLP encoder width (p_tuning, prefix_tuning; discarded on save)
+    adapter_scaling: 1.0     # bottleneck residual multiplier (default 1.0; 4.0 for mam)
+    ia3_targets: [k_proj, v_proj, down_proj]
+    ulmfit_stlr: false       # slanted triangular LR schedule
+    ulmfit_stlr_cut_frac: 0.1
+    ulmfit_stlr_ratio: 32.0
+    ulmfit_discriminative_divisor: 2.6
+    ulmfit_gradual_unfreeze: false
+    ulmfit_unfreeze_every: 1
     moe_experts: 4           # MoE-LoRA / HydraLoRA expert count (method: moe_lora)
     moe_top_k: 2             # active routed experts per token
     moe_shared_a: true       # HydraLoRA shared-A / private-B routing
@@ -362,6 +373,23 @@ adapters:
     corda_protected_prompts: ./general.jsonl   # optional protected prompts JSONL for CorDA-KPM
     loram_energy_select: false        # select top-energy DST-II basis frequencies (LoRAM)
     spectral_export: compensated      # compensated | svd-compressed | residual-base
+    vera_rank: 256           # VeRA shared-basis rank (method: vera)
+    vera_d_initial: 0.1      # VeRA initial lambda_d scale
+    vera_seed: 42            # VeRA shared random basis seed
+    basis_seed: 42           # FourierFT / SHiRA / WaveFT / FishMask shared deterministic seed
+    fourierft_n: 1000        # FourierFT spectral coefficient budget per layer
+    hira_allow_all_layers: false       # override dense >3B all-layer guard for HiRA
+    rora_rank_power: 0.5     # RoRA rank-power scaling exponent p in alpha / r^p
+    rora_gamma: true         # RoRA learnable residual scale multiplier
+    lrlora_knots: 4          # LR-LoRA shifted-sinc rational spline knot count
+    bitfit_mode: inject_missing        # inject_missing | existing_only
+    sparse_count: 1024       # explicit sparse / wavelet coordinate count (SHiRA/WaveFT/FishMask)
+    sparse_ratio: 0.01       # fraction of layer weights to select for sparse tuning
+    shira_mask: random       # random | magnitude_top_k
+    waveft_wavelet: haar     # haar | db2
+    fishmask_samples: 8      # FishMask Fisher empirical calibration batches
+    l0_weight: 0.001         # Diff Pruning Hard-Concrete L0 penalty weight
+    diff_pruning_allow_all_layers: false # override dense >3B all-layer guard for Diff Pruning
     hypercomplex_dim: 8
     factor_rank: 1
     shared_basis: true

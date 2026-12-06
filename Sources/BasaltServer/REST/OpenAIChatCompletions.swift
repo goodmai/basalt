@@ -26,7 +26,7 @@ extension OpenAIController {
                 responseFormat: format, model: dto.model, stream: stream,
                 enableThinking: dto.thinkingSwitch, reservesThinking: true,
                 imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
-                templateVerification: dto.chatTemplateKwargs?.verification), headers: request.headers)
+                templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 try await pipeline.admitStream(prepared.request)
                 let topLP = anti.topLogprobs ?? anti.nProbs ?? 5
@@ -69,6 +69,7 @@ extension OpenAIController {
         var imageTokenBudget: Int? = nil
         var chatTemplateKwargs: ChatTemplateKwargs? = nil
         var seed: Int64? = nil
+        var assistantPrefix: String? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -107,6 +108,7 @@ extension OpenAIController {
             case enableThinking = "enable_thinking"
             case imageTokenBudget = "image_token_budget"
             case chatTemplateKwargs = "chat_template_kwargs"
+            case assistantPrefix = "assistant_prefix"
         }
 
         func sampling(_ antiRepetition: ChatPipeline.AntiRepetition) -> ChatPipeline.Sampling {

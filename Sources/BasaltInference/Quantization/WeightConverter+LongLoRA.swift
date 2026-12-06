@@ -21,7 +21,7 @@ extension WeightConverter {
         _ key: String,
         _ tensor: MLXArray,
         packed: PackedWeight?,
-        lora: LoRAUpdate?,
+        lora: AdapterWeightMerger?,
         sourceQuantized: Bool
     ) throws -> [String: MLXArray]? {
         guard let extra = lora?.extras[key] else { return nil }
@@ -42,7 +42,7 @@ extension WeightConverter {
         _ key: String,
         _ tensor: MLXArray,
         packed: PackedWeight?,
-        lora: LoRAUpdate?,
+        lora: AdapterWeightMerger?,
         sourceQuantized: Bool
     ) throws -> [String: MLXArray]? {
         guard let delta = lora?.denseDeltas[key] else { return nil }

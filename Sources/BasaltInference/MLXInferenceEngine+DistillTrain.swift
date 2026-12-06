@@ -11,6 +11,7 @@ extension MLXInferenceEngine {
         _ train: [TrainingTask], heldOut: [TrainingTask], request: DistillRequest, directory: URL, steps: AdapterSteps
     ) async throws(BasaltError) -> DistillRun {
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "distill")
+        try request.ulmfit?.validate(prefix: "distill.ulmfit")
         let (rows, layerCount) = try await steps.read { context in
             TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
                 model: context.model, learningRate: request.learningRate,
@@ -19,7 +20,14 @@ extension MLXInferenceEngine {
             return (try distillRows(train, heldOut: heldOut, maxSeqLen: request.maxSeqLen, context), loraBlocks(of: context.model).count)
         }
         let identity = AdapterProgress(request, model: steps.fingerprint, data: AdapterProgress.digest(rows.train + rows.heldOut), layerCount: layerCount)
-        var state = AdapterState(optimizer: TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate))
+        let (ulmfitController, optimizer) = ULMFiTController.makeSession(
+            config: request.ulmfit,
+            layerCount: layerCount,
+            totalSteps: request.iterations,
+            learningRate: request.learningRate,
+            options: request.effectiveOptimizerOptions
+        )
+        var state = AdapterState(optimizer: optimizer)
         var progress = try await started(&state, identity, trainRows: rows.train, request: request, directory: directory, steps: steps)
         let resumedAt = request.resume ? progress.step : nil
         var before: Float = 0
@@ -27,19 +35,14 @@ extension MLXInferenceEngine {
         let monitor = TrainingStabilityMonitor(sampleEvery: request.stabilityTelemetryEvery ?? 0)
         var stability = TrainingStabilityAccumulator()
         var qkClipCurve: [QKClipStepRecord] = []
+        let stepContext = DistillIterationContext(rows: rows.train, batchSize: request.batchSize, ulmfitController: ulmfitController, monitor: monitor)
         while progress.step < request.iterations {
-            let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, rows] context, state in
-                let adaLoRA = AdaLoRAStepContext(config: state.adaLoRA?.config, tracker: state.adaLoRAStats)
-                let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
-                    try distillStepTracked(
-                        rows.train, batch: DistillBatchSlice(index: progress.step, size: request.batchSize),
-                        adaLoRA: adaLoRA, optimizer: optimizer, model: context.model, monitor: monitor
-                    )
-                }
-                state.adaLoRAStats = nextTracker
-                try AdaLoRAMath.advanceScheduleWithScoresIfNeeded(&state, completedStep: progress.step + 1, scores: stepOut.adaLoRASensitivities)
-                return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
-            }
+            let (next, stepTelemetry, qkClip) = try await distillIterationStep(
+                state: &state,
+                progress: progress,
+                steps: steps,
+                context: stepContext
+            )
             if let stepTelemetry { stability.record(stepTelemetry) }
             if let qkClip {
                 qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads))
@@ -200,6 +203,13 @@ struct AdaLoRAStepContext {
 }
 
 extension MLXInferenceEngine {
+    static func withTrainingMode<R>(_ model: Module, _ body: () throws -> R) rethrows -> R {
+        let wasTraining = model.training
+        model.train(true)
+        defer { model.train(wasTraining) }
+        return try body()
+    }
+
     static func distillStep(_ rows: [DistillRow], index: Int, batchSize: Int, optimizer: TrainingOptimizer, model: any LanguageModel) throws -> Float {
         try distillStepMonitored(rows, index: index, batchSize: batchSize, optimizer: optimizer, model: model, monitor: TrainingStabilityMonitor()).loss
     }
@@ -237,6 +247,13 @@ extension MLXInferenceEngine {
 }
 
 private enum DistillAdaLoRAStepRunner {
+    private static func verifiedStepLoss(_ values: [MLXArray]) throws(BasaltError) -> Float {
+        guard values.count >= 2 else {
+            throw .inferenceError("train: forward/backward step produced no loss values")
+        }
+        return values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
+    }
+
     static func run(
         _ rows: [DistillRow],
         batch: DistillBatchSlice,
@@ -249,6 +266,7 @@ private enum DistillAdaLoRAStepRunner {
         let sample = monitor.shouldSample(step: batch.index)
         let before = sample ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
         let isAdaLoRA = !AdaLoRAMath.modulePaths(in: model).isEmpty
+        let isDiffPruning = DiffPruningMath.hasLayers(in: model)
         if optimizer.usesQKClip {
             let (loss, qkClip, sens, nextTracker) = try runQKClip(
                 rows,
@@ -262,23 +280,15 @@ private enum DistillAdaLoRAStepRunner {
             return (DistillStepOutput(loss: loss, telemetry: telemetry, qkClip: qkClip, adaLoRASensitivities: sens), nextTracker)
         }
         let orthWeight = adaLoRA.config?.orthRegWeight ?? AdaLoRAMath.defaultOrthRegWeight
-        let step = valueAndGrad(model: model as Module) { _, arrays in
-            let ((logits, taskLoss), moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
-                let logits = model(arrays[0], cache: nil).asType(.float32)
-                let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
-                return (logits, taskLoss)
-            }
-            let baseObjective = isAdaLoRA ? (taskLoss + MLXArray(orthWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
-            let objective = baseObjective + moeAux
-            var out = [objective, stopGradient(taskLoss)]
-            if sample { out.append(stopGradient(logits)) }
-            return out
-        }
+        let step = makeStepFn(model: model, sample: sample, isAdaLoRA: isAdaLoRA, orthWeight: orthWeight, isDiffPruning: isDiffPruning)
         let size = min(batch.size, rows.count)
         let (inputs, targets, mask) = MLXInferenceEngine.distillBatch((0 ..< size).map { rows[(batch.index * size + $0) % rows.count] })
-        let (values, gradients) = step(model as Module, [inputs, targets, mask])
-        optimizer.update(model: model as Module, gradients: gradients)
-        eval(model as Module, optimizer, values)
+        let (values, gradients) = MLXInferenceEngine.withTrainingMode(model as Module) {
+            let (stepValues, stepGrads) = step(model as Module, [inputs, targets, mask])
+            optimizer.update(model: model as Module, gradients: stepGrads)
+            eval(model as Module, optimizer, stepValues)
+            return (stepValues, stepGrads)
+        }
         let (sensitivities, nextTracker) = AdaLoRALoopSupport.updatedAdaLoRAScores(
             in: model,
             gradients: gradients,
@@ -292,8 +302,87 @@ private enum DistillAdaLoRAStepRunner {
                 logitObservation: values.count > 2 ? .init(logits: values[2], mask: mask) : nil,
                 topK: monitor.topK)
             : nil
-        let reportedLoss = values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
+        let reportedLoss = try verifiedStepLoss(values)
         return (DistillStepOutput(loss: reportedLoss, telemetry: telemetry, qkClip: nil, adaLoRASensitivities: sensitivities), nextTracker)
+    }
+
+    private static func makeStepFn(
+        model: any LanguageModel,
+        sample: Bool,
+        isAdaLoRA: Bool,
+        orthWeight: Float,
+        isDiffPruning: Bool
+    ) -> (Module, [MLXArray]) -> ([MLXArray], NestedDictionary<String, MLXArray>) {
+        valueAndGrad(model: model as Module) { _, arrays in
+            let ((logits, taskLoss), moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                let logits = model(arrays[0], cache: nil).asType(.float32)
+                let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+                return (logits, taskLoss)
+            }
+            let baseObjective = Self.regularizedObjective(
+                taskLoss: taskLoss,
+                model: model as Module,
+                isAdaLoRA: isAdaLoRA,
+                orthRegWeight: orthWeight,
+                isDiffPruning: isDiffPruning
+            )
+            let objective = baseObjective + moeAux
+            var out = [objective, stopGradient(taskLoss)]
+            if sample { out.append(stopGradient(logits)) }
+            return out
+        }
+    }
+
+    private static func regularizedObjective(
+        taskLoss: MLXArray,
+        model: Module,
+        isAdaLoRA: Bool,
+        orthRegWeight: Float,
+        isDiffPruning: Bool
+    ) -> MLXArray {
+        var objective = taskLoss
+        if isAdaLoRA {
+            objective = objective + MLXArray(orthRegWeight) * AdaLoRAMath.orthogonalityLoss(in: model)
+        }
+        if isDiffPruning {
+            objective = objective + DiffPruningMath.l0Loss(in: model)
+        }
+        return objective
+    }
+
+    private struct QKClipStepSpec {
+        let probe: QKResidualProbe
+        let layers: [QKAttentionLayer]
+        let validLengths: [Int]
+        let isAdaLoRA: Bool
+        let orthWeight: Float
+        let isDiffPruning: Bool
+    }
+
+    private static func makeQKClipStepFn(
+        model: any LanguageModel,
+        spec: QKClipStepSpec
+    ) -> (Module, [MLXArray]) -> ([MLXArray], NestedDictionary<String, MLXArray>) {
+        valueAndGrad(model: model as Module) { _, arrays in
+            spec.probe.reset()
+            let (taskLoss, moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                let logits = QKClipController.forward(model, inputs: arrays[0], probe: spec.probe).asType(.float32)
+                return (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+            }
+            let baseObjective = Self.regularizedObjective(
+                taskLoss: taskLoss,
+                model: model as Module,
+                isAdaLoRA: spec.isAdaLoRA,
+                orthRegWeight: spec.orthWeight,
+                isDiffPruning: spec.isDiffPruning
+            )
+            let objective = baseObjective + moeAux
+            let maxLogits = QKClipController.layerMaxLogits(
+                model: model, layers: spec.layers, inputs: arrays[0], probe: spec.probe, isCausal: true, validLengths: spec.validLengths
+            )
+            spec.probe.reset()
+            return [objective, stopGradient(taskLoss)] + maxLogits
+        }
     }
 
     private static func runQKClip(
@@ -305,30 +394,28 @@ private enum DistillAdaLoRAStepRunner {
         isAdaLoRA: Bool
     ) throws -> (loss: Float, qkClip: QKClipStats, sensitivities: [String: [Float]], tracker: AdaLoRAImportanceTracker?) {
         try QKClipController.validateTrainableSupport(for: model, prefix: "train")
+        let isDiffPruning = DiffPruningMath.hasLayers(in: model)
         let layers = QKClipController.attentionLayers(of: model)
         let probe = QKResidualProbe()
         let size = min(batch.size, rows.count)
         let batchRows = (0 ..< size).map { rows[(batch.index * size + $0) % rows.count] }
         let lengths = batchRows.map { max(0, $0.tokens.count - 1) }
         let orthWeight = adaLoRA.config?.orthRegWeight ?? AdaLoRAMath.defaultOrthRegWeight
-        let step = valueAndGrad(model: model as Module) { _, arrays in
-            probe.reset()
-            let (taskLoss, moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
-                let logits = QKClipController.forward(model, inputs: arrays[0], probe: probe).asType(.float32)
-                return (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
-            }
-            let baseObjective = isAdaLoRA ? (taskLoss + MLXArray(orthWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : taskLoss
-            let objective = baseObjective + moeAux
-            let maxLogits = QKClipController.layerMaxLogits(
-                model: model, layers: layers, inputs: arrays[0], probe: probe, isCausal: true, validLengths: lengths
+        let step = makeQKClipStepFn(
+            model: model,
+            spec: QKClipStepSpec(
+                probe: probe, layers: layers, validLengths: lengths,
+                isAdaLoRA: isAdaLoRA, orthWeight: orthWeight, isDiffPruning: isDiffPruning
             )
-            probe.reset()
-            return [objective, stopGradient(taskLoss)] + maxLogits
-        }
+        )
         let (inputs, targets, mask) = MLXInferenceEngine.distillBatch(batchRows)
-        let (values, gradients) = step(model as Module, [inputs, targets, mask])
-        optimizer.update(model: model as Module, gradients: gradients)
-        eval(model as Module, optimizer, values)
+        let (values, gradients) = MLXInferenceEngine.withTrainingMode(model as Module) {
+            let (v, g) = step(model as Module, [inputs, targets, mask])
+            optimizer.update(model: model as Module, gradients: g)
+            eval(model as Module, optimizer, v)
+            return (v, g)
+        }
+        let reportedLoss = try verifiedStepLoss(values)
         let (sensitivities, nextTracker) = AdaLoRALoopSupport.updatedAdaLoRAScores(
             in: model,
             gradients: gradients,
@@ -345,7 +432,38 @@ private enum DistillAdaLoRAStepRunner {
         BasaltLogger(module: "MuonClip").info(
             "step=\(batch.index) maxLogit=\(String(format: "%.3f", stats.maxObservedLogit)) tau=\(optimizer.options.qkClipTau) clippedLayers=\(stats.clippedLayers) clippedHeads=\(stats.clippedHeads)"
         )
-        let reportedLoss = values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
         return (reportedLoss, stats, sensitivities, nextTracker)
+    }
+}
+
+private struct DistillIterationContext: Sendable {
+    let rows: [DistillRow]
+    let batchSize: Int
+    let ulmfitController: ULMFiTController?
+    let monitor: TrainingStabilityMonitor
+}
+
+extension MLXInferenceEngine {
+    fileprivate static func distillIterationStep(
+        state: inout sending AdapterState,
+        progress: AdapterProgress,
+        steps: AdapterSteps,
+        context stepContext: DistillIterationContext
+    ) async throws(BasaltError) -> (AdapterProgress, TrainingStepTelemetry?, QKClipStats?) {
+        try await steps.section(&state) { context, state in
+            let adaLoRA = AdaLoRAStepContext(config: state.adaLoRA?.config, tracker: state.adaLoRAStats)
+            let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
+                let peftKeys = Set(context.model.trainableParameters().flattened().map(\.0))
+                stepContext.ulmfitController?.prepareStep(progress.step, model: context.model, optimizer: optimizer, peftKeys: peftKeys)
+                defer { stepContext.ulmfitController?.restorePEFTUnfrozen(model: context.model, peftKeys: peftKeys) }
+                return try distillStepTracked(
+                    stepContext.rows, batch: DistillBatchSlice(index: progress.step, size: stepContext.batchSize),
+                    adaLoRA: adaLoRA, optimizer: optimizer, model: context.model, monitor: stepContext.monitor
+                )
+            }
+            state.adaLoRAStats = nextTracker
+            try AdaLoRAMath.advanceScheduleWithScoresIfNeeded(&state, completedStep: progress.step + 1, scores: stepOut.adaLoRASensitivities)
+            return (progress.advanced(by: stepOut.loss), stepOut.telemetry, stepOut.qkClip)
+        }
     }
 }

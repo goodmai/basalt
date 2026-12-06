@@ -1,0 +1,76 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+import BasaltCore
+
+package enum InjectedBiasLoader {
+    package static let configKey = "basalt_injected_biases"
+
+    package static func hasInjectedBiases(in directory: URL) -> Bool {
+        let configURL = directory.appending(component: "config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return false
+        }
+        return json[configKey] as? Bool == true
+    }
+
+    package static func loadContainer(
+        from directory: URL,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> ModelContainer? {
+        guard hasInjectedBiases(in: directory) else { return nil }
+        let rawConfig = try Data(contentsOf: directory.appending(component: "config.json"))
+        guard let json = try JSONSerialization.jsonObject(with: rawConfig) as? [String: Any],
+              let modelType = (json["model_type"] as? String)
+                  ?? ((json["text_config"] as? [String: Any])?["model_type"] as? String) else {
+            throw BasaltError.inferenceError("InjectedBiasLoader: missing model_type in config.json")
+        }
+        await MLXInferenceEngine.registerAliases()
+        let biasKeys = safetensorsBiasKeys(in: directory)
+        var failure: (any Error)?
+        for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
+            do {
+                let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
+                try installInjectedBiases(biasKeys: biasKeys, in: model)
+                let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
+                return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+            } catch {
+                failure = error
+            }
+        }
+        throw failure ?? BasaltError.inferenceError("InjectedBiasLoader: no model factory knows model_type \(modelType)")
+    }
+
+    static func installInjectedBiases(biasKeys: Set<String>, in model: Module) throws(BasaltError) {
+        var updates: [(String, Module)] = []
+        for (path, leaf) in model.leafModules().flattened() {
+            guard let linear = leaf as? Linear, linear.bias == nil else { continue }
+            let stripped = path.hasPrefix("language_model.")
+                ? String(path.dropFirst("language_model.".count))
+                : path
+            let matched = biasKeys.contains("\(path).bias") || biasKeys.contains("\(stripped).bias")
+            guard matched else { continue }
+            let dummyBias = MLXArray.zeros([linear.shape.0], dtype: linear.weight.dtype)
+            updates.append((path, Linear(weight: linear.weight, bias: dummyBias)))
+        }
+        guard !updates.isEmpty else { return }
+        PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
+        model.invalidateCompiledTraces()
+    }
+
+    static func safetensorsBiasKeys(in directory: URL) -> Set<String> {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
+        var out: Set<String> = []
+        for name in names where name.lowercased().hasSuffix(".safetensors") {
+            let url = directory.appending(component: name)
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+            if case .success(let hdr) = ModelInspector.readSafetensors(at: url, fileSize: size) {
+                for key in hdr.tensors.keys where key.hasSuffix(".bias") { out.insert(key) }
+            }
+        }
+        return out
+    }
+}

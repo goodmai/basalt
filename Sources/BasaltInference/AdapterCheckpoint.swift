@@ -18,6 +18,7 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     var adaLoRAConfig: AdaLoRARankScheduleConfig?
     var optimizer: TrainingOptimizerKind?
     var optimizerOptions: TrainingOptimizerOptions?
+    var ulmfit: ULMFiTConfig? = nil
     var batchSize: Int
     var learningRate: Float
     var fullRank: Bool?
@@ -34,8 +35,8 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     init(_ request: DistillRequest, model: String, data: String, layerCount: Int) {
         (self.model, self.data, self.layerCount) = (model, data, layerCount)
         layers = request.layers ?? Array(0 ..< layerCount)
-        (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, batchSize, learningRate) = (
-            request.rank, request.method, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
+        (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, ulmfit, batchSize, learningRate) = (
+            request.rank, request.method, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.ulmfit, request.batchSize, request.learningRate
         )
         if case .adalora(let initRank, let targetAvg, _) = request.effectiveMethod {
             adaLoRAConfig = request.adaLoRASchedule ?? AdaLoRARankScheduler.defaultConfig(
@@ -134,6 +135,16 @@ enum AdapterCheckpoint {
             if let spectralInit = state.spectralInit {
                 written += try SpectralCheckpointIO.write(spectralInit, to: next)
             }
+            if !state.sparseMasks.isEmpty {
+                let maskURL = next.appending(component: "sparse_masks.safetensors")
+                var flatMasks: [String: MLXArray] = [:]
+                for (path, pair) in state.sparseMasks {
+                    flatMasks["\(path).sparse_rows"] = pair.rows
+                    flatMasks["\(path).sparse_cols"] = pair.cols
+                }
+                try MLX.save(arrays: flatMasks, url: maskURL)
+                written.append(maskURL)
+            }
             let optimizer = Dictionary(uniqueKeysWithValues: state.optimizer.state().flattened())
             if !optimizer.isEmpty {
                 let optURL = next.appending(component: "optimizer.safetensors")
@@ -171,6 +182,27 @@ enum AdapterCheckpoint {
         return progress
     }
 
+    static func preloadSparseMasks(_ state: inout AdapterState, from adapter: URL) throws {
+        let maskFile = directory(in: adapter).appending(component: "sparse_masks.safetensors")
+        guard FileManager.default.fileExists(atPath: maskFile.path) else { return }
+        let loaded = try MLX.loadArrays(url: maskFile)
+        var byPath: [String: (rows: MLXArray?, cols: MLXArray?)] = [:]
+        for (key, value) in loaded {
+            if key.hasSuffix(".sparse_rows") {
+                let path = String(key.dropLast(".sparse_rows".count))
+                byPath[path, default: (nil, nil)].rows = value
+            } else if key.hasSuffix(".sparse_cols") {
+                let path = String(key.dropLast(".sparse_cols".count))
+                byPath[path, default: (nil, nil)].cols = value
+            }
+        }
+        for (path, pair) in byPath {
+            if let rows = pair.rows, let cols = pair.cols {
+                state.sparseMasks[path] = (rows: rows, cols: cols)
+            }
+        }
+    }
+
     static func restore(_ state: inout AdapterState, from adapter: URL, trainable: [String: [Int]]) throws {
         let directory = directory(in: adapter)
         let weights = try MLX.loadArrays(url: directory.appending(component: "adapter.safetensors"))
@@ -185,6 +217,7 @@ enum AdapterCheckpoint {
             throw BasaltError.invalidRequestStructure(details: "distill: the checkpoint in \(directory.path) does not fit this adapter: \(problem)")
         }
         state.weights = weights.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        if state.sparseMasks.isEmpty { try preloadSparseMasks(&state, from: adapter) }
         let adaFile = directory.appending(component: adaLoRAFile)
         if FileManager.default.fileExists(atPath: adaFile.path) {
             state.adaLoRA = try JSONDecoder().decode(AdaLoRAScheduleState.self, from: Data(contentsOf: adaFile))

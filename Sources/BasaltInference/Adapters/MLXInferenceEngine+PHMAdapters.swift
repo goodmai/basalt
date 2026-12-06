@@ -12,6 +12,12 @@ enum ConfiguredAdapter: Sendable {
     case phm(PHMAdapterConfiguration)
     case oft(OFTAdapterConfiguration)
     case moeLoRA(MoELoRAConfiguration)
+    case vera(VeRAAdapterConfiguration)
+    case basis(GenericBasisAdapterConfiguration)
+    case ia3(IA3AdapterConfiguration)
+    case bottleneck(BottleneckAdapterConfiguration)
+    case softPrompt(SoftPromptAdapterConfiguration)
+    case mamAndUniPELT(MAMAndUniPELTConfiguration)
 }
 
 private struct AdapterTypeProbe: Decodable {
@@ -32,8 +38,34 @@ extension MLXInferenceEngine {
         layers: [Int]?,
         method: AdapterMethod,
         keys: [String]? = nil,
+        skipRandomInit: Bool = false,
+        calibrationBatches: [MLXArray] = []
+    ) throws(BasaltError) -> ConfiguredAdapter {
+        try attachConfiguredAdapter(
+            to: model,
+            layers: layers,
+            method: method,
+            alternativeContext: AlternativeApplyContext(targetSuffixes: keys, calibrationBatches: calibrationBatches),
+            skipRandomInit: skipRandomInit
+        )
+    }
+
+    static func attachConfiguredAdapter(
+        to model: Module,
+        layers: [Int]?,
+        method: AdapterMethod,
+        alternativeContext: AlternativeApplyContext,
         skipRandomInit: Bool = false
     ) throws(BasaltError) -> ConfiguredAdapter {
+        if method.alternativeBasis != nil {
+            return try attachAlternativeConfigured(
+                to: model,
+                layers: layers,
+                method: method,
+                context: alternativeContext
+            )
+        }
+        let keys = alternativeContext.targetSuffixes
         switch method {
         case .lora(let rank, let scale):
             return .lora(try attachLoRA(to: model, layers: layers, rank: rank, scale: scale, fineTuneType: .lora, keys: keys))
@@ -63,8 +95,15 @@ extension MLXInferenceEngine {
                 keys: keys,
                 skipRandomInit: skipRandomInit
             )
-        case .phm, .oft, .moeLoRA:
+        case .phm, .oft, .moeLoRA, .ia3, .bottleneck, .softPrompt:
             return try attachStructuredConfig(to: model, layers: layers, method: method, keys: keys)
+        default:
+            return try attachAlternativeConfigured(
+                to: model,
+                layers: layers,
+                method: method,
+                context: alternativeContext
+            )
         }
     }
 
@@ -74,6 +113,12 @@ extension MLXInferenceEngine {
         method: AdapterMethod,
         keys: [String]?
     ) throws(BasaltError) -> ConfiguredAdapter {
+        if method.isCoDesignGraphAdapter {
+            guard let languageModel = model as? LanguageModel else {
+                throw .invalidRequestStructure(details: "adapter: \(method.fineTuneTypeIdentifier) requires a LanguageModel")
+            }
+            return try CoDesignPEFTTrainer.attachExternalModule(to: languageModel, method: method).config
+        }
         let sel = try resolveAdapterSelection(in: model, layers: layers, keys: keys)
         let spec = AdapterSpec(method: method, layers: sel.chosen, targetSuffixes: sel.targetKeys)
         let numLayers = sel.blocks.count - sel.first
@@ -101,8 +146,18 @@ extension MLXInferenceEngine {
             return .oft(OFTAdapterConfiguration(numLayers: numLayers, oftParameters: params))
         case .moeLoRA(let moeConfig):
             return try attachMoELoRAConfig(to: model, layers: layers, keys: keys, config: moeConfig)
+        case .ia3(let ia3Config):
+            return try attachIA3Config(to: model, layers: layers, keys: keys, config: ia3Config)
+        case .bottleneck(let bnConfig):
+            return try attachBottleneckConfig(to: model, layers: layers, keys: keys, config: bnConfig)
+        case .softPrompt:
+            guard let lm = model as? LanguageModel else {
+                throw .invalidRequestStructure(details: "adapter: \(method.fineTuneTypeIdentifier) requires a LanguageModel")
+            }
+            let external = try CoDesignPEFTTrainer.attachExternalModule(to: lm, method: method)
+            return external.config
         default:
-            throw .invalidRequestStructure(details: "adapter: expected .phm, .oft or .moeLoRA method")
+            throw .invalidRequestStructure(details: "adapter: unexpected adapter method \(method.fineTuneTypeIdentifier)")
         }
     }
 }
@@ -146,6 +201,14 @@ extension MLXInferenceEngine {
             _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: p.keys)
         case .moeLoRA(let cfg):
             _ = try MoELoRAApplicator.apply(to: model, config: cfg.moeParameters)
+        case .vera, .basis:
+            try attachAlternativeStructure(of: configuration, to: model)
+        case .ia3(let cfg):
+            _ = try IA3Applicator.apply(to: model, config: cfg.ia3Parameters, layers: cfg.layers, targetSuffixes: cfg.keys)
+        case .bottleneck(let cfg):
+            _ = try BottleneckApplicator.apply(to: model, config: cfg.bottleneckParameters, layers: cfg.layers, targetSuffixes: cfg.keys)
+        case .softPrompt, .mamAndUniPELT:
+            return
         }
     }
 
@@ -258,10 +321,13 @@ extension MLXInferenceEngine {
     static func saveConfiguredAdapter(
         _ configuration: ConfiguredAdapter,
         model: Module,
+        externalModule: Module? = nil,
         spectral: SpectralSaveOptions? = nil,
         to directory: URL
     ) throws {
         try withTaskCancellationShield {
+            if try saveBasisOrVeRAConfigured(configuration, model: model, to: directory) { return }
+            if try saveClassicConfigured(configuration, model: model, externalModule: externalModule, to: directory) { return }
             switch configuration {
             case .lora(let loraConfig):
                 if let spectral, model.namedModules().contains(where: { $0.1 is SpectralLoRAAdapterLayer }) {
@@ -281,6 +347,8 @@ extension MLXInferenceEngine {
                 try OFTAdapterContainer.save(configuration: oftConfig, model: model, to: directory)
             case .moeLoRA(let moeConfig):
                 try MoELoRAAdapterContainer.save(configuration: moeConfig, model: model, to: directory)
+            case .vera, .basis, .ia3, .bottleneck, .softPrompt, .mamAndUniPELT:
+                break
             }
         }
     }
@@ -341,6 +409,10 @@ extension MLXInferenceEngine {
         }
         if let fullRank = custom as? FullRankDeltaAdapterContainer {
             return fullRank.deltas.keys.sorted()
+        }
+        if custom is SoftPromptAdapterContainer || custom is MAMAndUniPELTContainer {
+            custom.unload(from: model)
+            throw refused("soft-prompt and CoDesign bottleneck adapters serve through --adapter / loadAdapters, not live linear overlay attach")
         }
         let modules = loraModules(of: model)
         guard !modules.isEmpty else { throw refused("it matches no linear layer of this model") }
@@ -452,7 +524,11 @@ private enum CustomAdapterDirectoryLoader {
             case "oft": return try OFTAdapterContainer.from(directory: directory)
             case "vera": return try VeRAAdapterContainer.from(directory: directory)
             case "moe_lora": return try MoELoRAAdapterContainer.from(directory: directory)
-            default: return nil
+            default:
+                if let classic = try MLXInferenceEngine.loadClassicTypedContainer(kind: kind, at: directory) {
+                    return classic
+                }
+                return try MLXInferenceEngine.loadBasisFineTuneType(kind, at: directory, refused: refused)
             }
         } catch {
             throw refused("invalid \(kind) adapter directory: \(MLXInferenceEngine.briefly(error))")

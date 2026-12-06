@@ -64,6 +64,7 @@ struct ChatPipeline: Sendable {
         var imageTokenBudget: Int? = nil
         var imageDetailBudget: Int? = nil
         var templateVerification: Bool? = nil
+        var assistantPrefix: String? = nil
     }
 
     struct Prepared: Sendable {
@@ -202,6 +203,7 @@ struct ChatPipeline: Sendable {
         built.thinkingBudget = input.thinkingBudget
         (built.imageTokenBudget, built.imageDetailBudget) = (input.imageTokenBudget, input.imageDetailBudget)
         built.templateVerification = input.templateVerification
+        built.assistantPrefix = input.assistantPrefix
         built.responseFormat = input.responseFormat
         built.dryMultiplier = input.sampling.antiRepetition.dryMultiplier
         built.dryBase = input.sampling.antiRepetition.dryBase

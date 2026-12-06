@@ -41,6 +41,7 @@ struct GenerationPlan: Equatable, Sendable {
         var sharedAFingerprint: String?
         var sharedANonKVMatchesBase = false
         var patchKV: PatchKVConfig?
+        var adapterUsesCoDesignRuntime = false
         var polarRotated: Int?
         var kEqVRow: KEqVRowLayout?
         var ringShards: Int?
@@ -78,6 +79,7 @@ struct GenerationPlan: Equatable, Sendable {
     var blends = false
     var usesSharedAKV = false
     var usesPatchKV = false
+    var usesClassicCoDesignRuntime = false
     var batchable = false
     var kEqVRow: KEqVRowLayout?
     var ringShards: Int?
@@ -173,6 +175,7 @@ struct GenerationPlan: Equatable, Sendable {
         plan.usesSharedAKV = shared
         let compressedKV = precision != nil || plan.kvZones != nil
         plan.usesPatchKV = tokensOnly && settings.patchKV != nil && (compressedKV || (shared && !settings.sharedANonKVMatchesBase))
+        plan.usesClassicCoDesignRuntime = settings.adapterUsesCoDesignRuntime
     }
 
     private static func drafts(_ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ facts: Facts) -> Bool {
@@ -184,7 +187,7 @@ struct GenerationPlan: Equatable, Sendable {
         let batchableKV = precision == nil
             || (plan.kvZones == nil && precision?.isUniformAffine == true && (facts.quantizedKVStart == 0 || facts.promptTokens > facts.quantizedKVStart))
         return request.seed == nil && !facts.jumpsForward && !plan.speculativeLookup && !plan.drafts
-            && !plan.blends && !plan.usesPatchKV && batchableKV && !facts.carriesMoreThanTokens
+            && !plan.blends && !plan.usesPatchKV && !plan.usesClassicCoDesignRuntime && batchableKV && !facts.carriesMoreThanTokens
     }
 
     static func cache(precision: KVPrecision?, _ settings: Settings) -> GenerationPlan {

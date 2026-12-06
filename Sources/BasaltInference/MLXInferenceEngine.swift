@@ -89,10 +89,10 @@ public actor MLXInferenceEngine: InferenceEngine {
             reconcileMemoryLimits()
             let settings = planSettings
             let namespace = GenerationPlan.cacheNamespace(
-                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
+                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified && activeServedAdapter?.usesCoDesignRuntime != true,
                 media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
             let baseNamespace = GenerationPlan.baseCacheNamespace(
-                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified,
+                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified && activeServedAdapter?.usesCoDesignRuntime != true,
                 media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
             let constraint = try await checkedConstraint(request, settings, prompt, container: container)
             let boundary = max(prompt.media.end, try await boundary(namespace, prompt, rendered, container: container, epoch: guardState.epoch))

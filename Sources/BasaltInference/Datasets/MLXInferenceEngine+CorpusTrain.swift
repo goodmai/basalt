@@ -10,14 +10,9 @@ extension AdapterProgress {
         (self.model, self.data, self.layerCount) = (model, data, layerCount)
         layers = request.layers ?? Array(0 ..< layerCount)
         let resolved = request.effectiveMethod
-        let effectiveRank: Int = switch resolved {
-        case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _), .qalora(let r, _, _): r
-        case .phm(_, let r, _, _): r
-        case .oft(let b, _, _): b
-        case .moeLoRA(let cfg): cfg.rank
-        }
-        (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, batchSize, learningRate) = (
-            effectiveRank, resolved, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
+        let effectiveRank = resolved.effectiveRankHint
+        (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, ulmfit, batchSize, learningRate) = (
+            effectiveRank, resolved, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.ulmfit, request.batchSize, request.learningRate
         )
         self.fullRank = request.fullRank ? true : nil
         self.gradAccumSteps = request.gradAccumSteps > 1 ? request.gradAccumSteps : nil
@@ -174,6 +169,7 @@ extension MLXInferenceEngine {
         if request.applyOverlay, request.spectralOptions?.exportMode == .residualBase {
             throw refused("spectralExport residual-base cannot apply as an overlay onto an unmodified live model; omit checkGate/applyOverlay or use compensated / svd-compressed")
         }
+        try request.ulmfit?.validate(prefix: "train.ulmfit")
         if request.initialAdapterPath != nil {
             if request.resume {
                 throw refused("initialAdapterPath cannot be combined with resume")
@@ -187,12 +183,28 @@ extension MLXInferenceEngine {
 }
 
 enum CorpusAdapterRunner {
-    private struct StepInput {
+    fileprivate struct StepInput {
         let stepIndex: Int
         let rows: [DistillRow]
         let qadExamples: [QADDistillExample]?
         let request: CorpusTrainRequest
         let monitor: TrainingStabilityMonitor
+        let ulmfitController: ULMFiTController?
+    }
+
+    private static func initialAdapterState(
+        request: CorpusTrainRequest,
+        trainRows: [DistillRow],
+        method: AdapterMethod,
+        optimizer: TrainingOptimizer
+    ) -> AdapterState {
+        var state = AdapterState(optimizer: optimizer)
+        if let sparse = method.sparseConfig, sparse.kind == .fishmask {
+            state.calibrationBatches = trainRows.prefix(sparse.calibrationSamples).map {
+                MLXArray($0.tokens).reshaped([1, $0.tokens.count])
+            }
+        }
+        return state
     }
 
     static func train(
@@ -218,18 +230,22 @@ enum CorpusAdapterRunner {
         } else { nil }
         let digest = AdapterProgress.digest(rows.train + rows.heldOut)
         let identity = AdapterProgress(request, model: steps.fingerprint, data: digest, layerCount: layerCount)
-        var state = AdapterState(optimizer: TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate))
+        let (ulmfitController, optimizer) = ULMFiTController.makeSession(
+            config: request.ulmfit,
+            layerCount: layerCount,
+            totalSteps: request.iterations,
+            learningRate: request.learningRate,
+            options: request.effectiveOptimizerOptions
+        )
+        var state = initialAdapterState(request: request, trainRows: rows.train, method: steps.method, optimizer: optimizer)
         var progress = try await startState(&state, identity: identity, trainRows: rows.train, request: request, directory: directory, steps: steps)
         let resumedAt = request.resume ? progress.step : nil
         let before = try await evaluateHeldOutBeforeNLL(rows.heldOut, state: &state, steps: steps)
         let monitor = TrainingStabilityMonitor(sampleEvery: request.stabilityTelemetryEvery ?? 0)
-        let loopContext = CorpusRunLoopContext(trainRows: rows.train, qadExamples: qadExamples, request: request, directory: directory, monitor: monitor)
+        let loopContext = CorpusRunLoopContext(trainRows: rows.train, qadExamples: qadExamples, request: request, directory: directory, monitor: monitor, ulmfitController: ulmfitController)
         let loopStats = try await runTrainingIterations(state: &state, progress: &progress, context: loopContext, steps: steps)
         let after = try await evaluateHeldOutAfterNLL(rows.heldOut, state: &state, qat: request.qat, steps: steps)
-        let spectralSave = steps.saveOptions(for: state)
-        try await steps.trainedAdapter(&state) { context, _, configuration in
-            try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, spectral: spectralSave, to: directory)
-        }
+        try await saveTrainedAdapter(&state, steps: steps, directory: directory)
         AdapterCheckpoint.discard(in: directory)
         let denom = Float(max(1, rows.heldOut.count))
         let summary = monitor.isEnabled ? loopStats.stability.finalize() : nil
@@ -247,15 +263,9 @@ enum CorpusAdapterRunner {
             state.adaLoRA?.allocatedRanks
         )
     }
+}
 
-    private struct CorpusRunLoopContext: Sendable {
-        let trainRows: [DistillRow]
-        let qadExamples: [QADDistillExample]?
-        let request: CorpusTrainRequest
-        let directory: URL
-        let monitor: TrainingStabilityMonitor
-    }
-
+extension CorpusAdapterRunner {
     private static func runTrainingIterations(
         state: inout sending AdapterState,
         progress: inout AdapterProgress,
@@ -268,7 +278,14 @@ enum CorpusAdapterRunner {
         let request = loopContext.request
         let monitor = loopContext.monitor
         while progress.step < request.iterations {
-            let input = StepInput(stepIndex: progress.step, rows: trainRows, qadExamples: loopContext.qadExamples, request: request, monitor: monitor)
+            let input = StepInput(
+                stepIndex: progress.step,
+                rows: trainRows,
+                qadExamples: loopContext.qadExamples,
+                request: request,
+                monitor: monitor,
+                ulmfitController: loopContext.ulmfitController
+            )
             let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, input] context, state in
                 let stepOut = try runStep(&state, context: context, steps: steps, input: input)
                 try AdaLoRAMath.advanceScheduleWithScoresIfNeeded(&state, completedStep: progress.step + 1, scores: stepOut.adaLoRASensitivities)
@@ -295,6 +312,19 @@ enum CorpusAdapterRunner {
         steps: AdapterSteps,
         input: StepInput
     ) throws -> DistillStepOutput {
+        if steps.method.isCoDesignGraphAdapter {
+            let batchInput = CoDesignPEFTTrainer.TrainBatchInput(
+                rows: input.rows,
+                batch: DistillBatchSlice(index: input.stepIndex, size: input.request.batchSize),
+                ulmfit: input.ulmfitController,
+                monitor: input.monitor
+            )
+            return try CoDesignPEFTTrainer.stepThroughExternalAdapter(
+                state: &state, context: context, steps: steps
+            ) { stepCtx in
+                try CoDesignPEFTTrainer.trainStep(batchInput, stepContext: stepCtx)
+            }
+        }
         let adaCfg = state.adaLoRA?.config
         let trackerSnap = state.adaLoRAStats
         if let qat = input.request.qat {
@@ -311,20 +341,46 @@ enum CorpusAdapterRunner {
                     optimizer: optimizer, model: context.model, monitor: input.monitor)
             }
         }
-        let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, _ in
-            try MLXInferenceEngine.distillStepTracked(
-                input.rows,
-                batch: DistillBatchSlice(index: input.stepIndex, size: input.request.batchSize),
-                adaLoRA: AdaLoRAStepContext(config: adaCfg, tracker: trackerSnap),
+        let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
+            let peftKeys = Set(context.model.trainableParameters().flattened().map(\.0))
+            if let ulmfit = input.ulmfitController {
+                ulmfit.prepareStep(input.stepIndex, model: context.model, optimizer: optimizer, peftKeys: peftKeys)
+            }
+            defer { input.ulmfitController?.restorePEFTUnfrozen(model: context.model, peftKeys: peftKeys) }
+            return try runConfiguredStep(
+                input: input,
+                cfg: cfg,
+                adaCfg: adaCfg,
+                trackerSnap: trackerSnap,
                 optimizer: optimizer,
-                model: context.model,
-                monitor: input.monitor
+                context: context
             )
         }
         state.adaLoRAStats = nextTracker
         return stepOut
     }
 
+    private static func runConfiguredStep(
+        input: StepInput,
+        cfg: ConfiguredAdapter,
+        adaCfg: AdaLoRARankScheduleConfig?,
+        trackerSnap: AdaLoRAImportanceTracker?,
+        optimizer: TrainingOptimizer,
+        context: ModelContext
+    ) throws -> (DistillStepOutput, AdaLoRAImportanceTracker?) {
+        _ = cfg
+        return try MLXInferenceEngine.distillStepTracked(
+            input.rows,
+            batch: DistillBatchSlice(index: input.stepIndex, size: input.request.batchSize),
+            adaLoRA: AdaLoRAStepContext(config: adaCfg, tracker: trackerSnap),
+            optimizer: optimizer,
+            model: context.model,
+            monitor: input.monitor
+        )
+    }
+}
+
+extension CorpusAdapterRunner {
     private static func startState(
         _ state: inout sending AdapterState,
         identity: AdapterProgress,
@@ -352,6 +408,12 @@ enum CorpusAdapterRunner {
                     context: context
                 )
                 try steps.prepareSpectralInit(&state, context: context, calibrationSequences: calSeqs)
+                if steps.method.isCoDesignGraphAdapter {
+                    _ = try CoDesignPEFTTrainer.stepThroughExternalAdapter(state: &state, context: context, steps: steps) { _ in
+                        DistillStepOutput(loss: 0, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:])
+                    }
+                    return
+                }
                 let modulePaths = try steps.withAdapter(&state, context: context) { context, _, _ in
                     AdaLoRAMath.modulePaths(in: context.model)
                 }
@@ -393,7 +455,7 @@ extension CorpusAdapterRunner {
         return (trainRows, heldOutRows, fits.filter { !$0 }.count)
     }
 
-    private static func encodeExample(
+    package static func encodeExample(
         _ example: CorpusExample,
         includeReasoning: Bool,
         markers: ThinkingMarkers,
@@ -456,6 +518,20 @@ extension CorpusAdapterRunner {
         qat: QATTrainConfig?,
         steps: AdapterSteps
     ) async throws(BasaltError) -> Float {
+        if steps.method.isCoDesignGraphAdapter {
+            var total: Float = 0
+            for row in heldOut {
+                total += try await steps.section(&state) { context, state in
+                    try CoDesignPEFTTrainer.stepThroughExternalAdapter(
+                        state: &state, context: context, steps: steps
+                    ) { stepCtx in
+                        let loss = try CoDesignPEFTTrainer.nll([row], model: stepCtx.model, module: stepCtx.module)
+                        return DistillStepOutput(loss: loss, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:])
+                    }.loss
+                }
+            }
+            return total
+        }
         var total: Float = 0
         for row in heldOut {
             total += try await steps.trainedAdapter(&state) { context, _, cfg in
@@ -467,5 +543,38 @@ extension CorpusAdapterRunner {
             }
         }
         return total
+    }
+}
+
+private struct CorpusRunLoopContext: Sendable {
+    let trainRows: [DistillRow]
+    let qadExamples: [QADDistillExample]?
+    let request: CorpusTrainRequest
+    let directory: URL
+    let monitor: TrainingStabilityMonitor
+    let ulmfitController: ULMFiTController?
+}
+
+extension CorpusAdapterRunner {
+    private static func saveTrainedAdapter(
+        _ state: inout sending AdapterState,
+        steps: AdapterSteps,
+        directory: URL
+    ) async throws(BasaltError) {
+        let spectralSave = steps.saveOptions(for: state)
+        if steps.method.isCoDesignGraphAdapter {
+            try await steps.section(&state) { context, state in
+                guard let config = state.attachedConfiguration, let ext = state.externalCoDesignModule else {
+                    throw BasaltError.invalidRequestStructure(details: "train: external CoDesign module was not initialized")
+                }
+                try MLXInferenceEngine.saveConfiguredAdapter(
+                    config, model: context.model, externalModule: ext, spectral: spectralSave, to: directory
+                )
+            }
+        } else {
+            try await steps.trainedAdapter(&state) { context, _, configuration in
+                try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, spectral: spectralSave, to: directory)
+            }
+        }
     }
 }

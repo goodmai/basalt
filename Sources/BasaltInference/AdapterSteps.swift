@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXNN
 import MLXOptimizers
 import BasaltCore
 
@@ -9,8 +10,11 @@ struct AdapterState {
     let optimizer: TrainingOptimizer
     var adaLoRA: AdaLoRAScheduleState? = nil
     var attachedConfiguration: ConfiguredAdapter? = nil
+    var externalCoDesignModule: Module? = nil
     var adaLoRAStats: AdaLoRAImportanceTracker? = nil
     var spectralInit: SpectralInitBundle? = nil
+    var calibrationBatches: [MLXArray] = []
+    var sparseMasks: [String: (rows: MLXArray, cols: MLXArray)] = [:]
 }
 
 struct SpectralStepConfig: Sendable {
@@ -121,24 +125,7 @@ struct AdapterSteps: Sendable {
 
     func withAdapter<R>(_ state: inout AdapterState, context: ModelContext, _ body: (ModelContext, TrainingOptimizer, ConfiguredAdapter) throws -> R) throws -> R {
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
-        let configuration: ConfiguredAdapter
-        if state.weights.isEmpty, let initialAdapter {
-            configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initialAdapter, to: context.model, baseContext: baseContext)
-            state.attachedConfiguration = configuration
-        } else if !state.weights.isEmpty, let attached = state.attachedConfiguration {
-            if case .lora(let loraCfg) = attached {
-                try ExtendedLoRAContainer.applyStructure(configuration: loraCfg, stateKeys: state.weights.map(\.0), to: context.model)
-            } else {
-                try MLXInferenceEngine.attachStructure(of: attached, to: context.model)
-            }
-            configuration = attached
-        } else if var bundle = state.spectralInit {
-            configuration = .lora(try SpectralLoRAApplicator.applyPrepared(to: context.model, bundle: &bundle))
-            state.spectralInit = bundle
-        } else {
-            configuration = try MLXInferenceEngine.attachConfiguredAdapter(
-                to: context.model, layers: layers, method: method, keys: keys, skipRandomInit: !state.weights.isEmpty)
-        }
+        let configuration = try resolveConfiguration(&state, context: context, keys: keys)
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
@@ -163,10 +150,60 @@ struct AdapterSteps: Sendable {
         return result
     }
 
+    private func resolveConfiguration(
+        _ state: inout AdapterState,
+        context: ModelContext,
+        keys: [String]?
+    ) throws -> ConfiguredAdapter {
+        if state.weights.isEmpty, let initialAdapter {
+            let configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initialAdapter, to: context.model, baseContext: baseContext)
+            state.attachedConfiguration = configuration
+            return configuration
+        }
+        if !state.weights.isEmpty, let attached = state.attachedConfiguration {
+            if case .lora(let loraCfg) = attached {
+                try ExtendedLoRAContainer.applyStructure(configuration: loraCfg, stateKeys: state.weights.map(\.0), to: context.model)
+            } else {
+                try MLXInferenceEngine.attachStructure(of: attached, to: context.model)
+            }
+            return attached
+        }
+        if var bundle = state.spectralInit {
+            let configuration = ConfiguredAdapter.lora(try SpectralLoRAApplicator.applyPrepared(to: context.model, bundle: &bundle))
+            state.spectralInit = bundle
+            return configuration
+        }
+        let configuration = try MLXInferenceEngine.attachConfiguredAdapter(
+            to: context.model,
+            layers: layers,
+            method: method,
+            alternativeContext: AlternativeApplyContext(
+                targetSuffixes: keys,
+                calibrationBatches: state.calibrationBatches,
+                precomputedSparseMasks: state.sparseMasks
+            ),
+            skipRandomInit: !state.weights.isEmpty
+        )
+        captureSparseMasksIfEmpty(in: context.model, state: &state)
+        return configuration
+    }
+
+    private func captureSparseMasksIfEmpty(in model: Module, state: inout AdapterState) {
+        guard state.sparseMasks.isEmpty else { return }
+        for (path, mod) in model.namedModules() where !path.isEmpty {
+            if let sparse = mod as? SHiRALinear {
+                state.sparseMasks[path] = (rows: sparse.rowIdx, cols: sparse.colIdx)
+            } else if let sparseQ = mod as? QuantizedSHiRALinear {
+                state.sparseMasks[path] = (rows: sparseQ.rowIdx, cols: sparseQ.colIdx)
+            }
+        }
+    }
+
     func restore(_ state: inout AdapterState, from adapter: URL, context: ModelContext) throws {
         if let restoredBundle = try AdapterCheckpoint.restoreSpectralInit(from: adapter) {
             state.spectralInit = restoredBundle
         }
+        try AdapterCheckpoint.preloadSparseMasks(&state, from: adapter)
         let trainable = try withAdapter(&state, context: context) { context, _, _ in
             Dictionary(uniqueKeysWithValues: context.model.trainableParameters().flattened().map { ($0.0, $0.1.shape) })
         }
@@ -273,12 +310,7 @@ extension MLXInferenceEngine {
         guard !modelModified else {
             throw .invalidRequestStructure(details: "\(what): an overlay or weights delta changes the live model; undo it before training on the base weights")
         }
-        let rankValue: Int = switch method {
-        case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _), .qalora(let r, _, _): r
-        case .phm(_, let r, _, _): r
-        case .oft(let b, _, _): b
-        case .moeLoRA(let cfg): cfg.rank
-        }
+        let rankValue = method.effectiveRankHint
         return AdapterSteps(
             engine: self,
             container: container,

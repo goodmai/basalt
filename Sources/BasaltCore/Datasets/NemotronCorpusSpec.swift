@@ -213,13 +213,14 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
     public var assumeResidualBase: Bool?
     public var fullRank: Bool = false
     public var gradAccumSteps: Int = 1
+    public var ulmfit: ULMFiTConfig? = nil
 
     enum CodingKeys: String, CodingKey {
         case corpus, heldOutFraction, layers, rank, method, iterations, batchSize, learningRate
         case optimizer, optimizerOptions, maxSeqLen, checkpointEvery, resume, applyOverlay, gate, output
         case dpoPairsPath, quantizedBaseBits, adaLoRATargetRank, adaLoRASchedule
         case stabilityTelemetryEvery, adapterInit, spectralOptions, veraConfig, qat
-        case loftqIterations, initialAdapterPath, assumeResidualBase, fullRank, gradAccumSteps
+        case loftqIterations, initialAdapterPath, assumeResidualBase, fullRank, gradAccumSteps, ulmfit
     }
 
     public init(from decoder: any Decoder) throws {
@@ -268,6 +269,7 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
         assumeResidualBase = try c.decodeIfPresent(Bool.self, forKey: .assumeResidualBase)
         fullRank = try c.decodeIfPresent(Bool.self, forKey: .fullRank) ?? false
         gradAccumSteps = try c.decodeIfPresent(Int.self, forKey: .gradAccumSteps) ?? 1
+        ulmfit = try c.decodeIfPresent(ULMFiTConfig.self, forKey: .ulmfit)
     }
 
     public var effectiveMethod: AdapterMethod {

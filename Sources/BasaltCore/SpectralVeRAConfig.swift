@@ -112,7 +112,7 @@ public struct SpectralInitOptions: Sendable, Codable, Equatable {
     }
 }
 
-public struct VeRAConfig: Sendable, Codable, Equatable {
+public struct VeRAConfig: AlternativeBasisConfig {
     public static let allowedRanks = 1...4096
 
     public var rank: Int
@@ -170,6 +170,14 @@ public struct VeRAConfig: Sendable, Codable, Equatable {
         guard inputDim > 0, outputDim > 0 else {
             throw .invalidRequestStructure(details: "\(prefix): inputDim (\(inputDim)) and outputDim (\(outputDim)) must be positive")
         }
+    }
+
+    public var adapterScale: Float { scale }
+
+    public var effectiveRankValue: Int { min(AdapterMethod.allowedRanks.upperBound, max(1, rank)) }
+
+    public func parameterCount(inputDim: Int, outputDim: Int) -> Int {
+        parameterCount(inputDim: inputDim, outputDim: outputDim, layerCount: 1)
     }
 
     public func parameterCount(inputDim: Int, outputDim: Int, layerCount: Int = 1) -> Int {

@@ -18,6 +18,7 @@ extension MLXInferenceEngine {
         let cacheKey = "quality|\(kv.kvBits ?? 0)|\(kv.kvScheme ?? "")"
         let cachedPatches = modelFacts.patchKVResiduals[cacheKey]
         let epoch = modelEpoch
+        let servedWeights = activeServedAdapter?.weights
         do {
             let (positions, calibrated) = try await container.performEvaluating(nonSendable: ()) { context, _ in
                 var patches = cachedPatches ?? [:]
@@ -29,8 +30,14 @@ extension MLXInferenceEngine {
                         kvBits: kv.kvBits ?? 4, kvGroupSize: kv.kvGroupSize, config: patchConfig)
                     newlyCalibrated = patches
                 }
+                let classicRuntime = try servedWeights.flatMap {
+                    try ClassicPEFTServingRuntime.build(from: $0, model: context.model, hints: hints)
+                }
                 let result = try Self.qualityPositions(
-                    row, context: context, parameters: kv, patchResiduals: quantizesKV ? patches : [:], hints: hints)
+                    row, context: context, parameters: kv,
+                    patchResiduals: quantizesKV ? patches : [:],
+                    hints: hints,
+                    classicRuntime: classicRuntime)
                 return (result, newlyCalibrated)
             }
             if let calibrated, !calibrated.isEmpty {
@@ -57,7 +64,8 @@ extension MLXInferenceEngine {
 
     static func qualityPositions(
         _ row: QualityReferenceRow, context: ModelContext, parameters: GenerateParameters, chunk: Int = qualityChunk,
-        patchResiduals: [Int: PatchKVLowRankResidual] = [:], hints: CoDesignModelHints? = nil
+        patchResiduals: [Int: PatchKVLowRankResidual] = [:], hints: CoDesignModelHints? = nil,
+        classicRuntime: ClassicPEFTServingRuntime? = nil
     ) throws -> [QualityPosition] {
         let sequence = row.promptTokens + row.continuationTokens
         let first = row.promptTokens.count - 1
@@ -66,6 +74,7 @@ extension MLXInferenceEngine {
                 path: row.model, reason: "the reference uses token id \(row.maxTokenID), which this model's tokenizer does not have, so it has another tokenizer")
         }
         var cache = try context.model.newCache(parameters: parameters)
+        try classicRuntime?.injectPrefixCachesIfNeeded(into: cache)
         var state: LMOutput.State?
         var positions: [QualityPosition] = []
         let patchGraph = patchResiduals.isEmpty ? nil : CoDesignModelGraph(context.model, hints: hints)
@@ -75,7 +84,10 @@ extension MLXInferenceEngine {
             let stop = min(start + chunk, sequence.count - 1)
             let tokenSlice = Array(sequence[start ..< stop])
             let logits: MLXArray
-            if let patchGraph, !patchResiduals.isEmpty {
+            if let classicRuntime, classicRuntime.requiresCoDesignForward {
+                let tokArr = MLXArray(tokenSlice.map(Int32.init)).reshaped(1, tokenSlice.count)
+                logits = classicRuntime.forward(tokens: tokArr, cache: cache)
+            } else if let patchGraph, !patchResiduals.isEmpty {
                 let tokArr = MLXArray(tokenSlice.map(Int32.init)).reshaped(1, tokenSlice.count)
                 logits = patchGraph.forward(tokens: tokArr, cache: cache, patchResiduals: patchResiduals)
             } else {
