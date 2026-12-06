@@ -20,6 +20,8 @@ public struct SelfRewriteSessionConfig: Sendable {
     public var baseAdapterURLs: [URL] = []
     public var gateRequest: GateRequest? = nil
     public var lineageURL: URL? = nil
+    public var subspaceProtection: SelfRewriteSubspaceProtection? = nil
+    public var localityGate: (any SelfRewriteLocalityGate)? = nil
 
     public init(
         sessionId: String = "selfedit-\(UUID().uuidString.prefix(8))",
@@ -93,6 +95,18 @@ public struct SelfRewriteSessionConfig: Sendable {
         copy.lineageURL = url
         return copy
     }
+
+    public func withSubspaceProtection(_ protection: SelfRewriteSubspaceProtection?) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.subspaceProtection = protection
+        return copy
+    }
+
+    public func withLocalityGate(_ gate: (any SelfRewriteLocalityGate)?) -> SelfRewriteSessionConfig {
+        var copy = self
+        copy.localityGate = gate
+        return copy
+    }
 }
 
 public struct SelfRewriteSessionResult: Sendable, Equatable {
@@ -140,6 +154,7 @@ public enum SelfRewriteSessionDriver {
         var baseAdapters = try loadAndApplyBaseAdapters(at: config.baseAdapterURLs, to: original)
         do {
             var copy = try WeightCopy.makeSync(from: original)
+            copy.subspaceProtection = config.subspaceProtection
             let core = SelfRewriteSessionCore(
                 sessionId: config.sessionId,
                 baseModelFingerprint: copy.originalFingerprint.aggregateHash,

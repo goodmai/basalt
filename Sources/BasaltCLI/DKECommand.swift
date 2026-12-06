@@ -7,8 +7,8 @@ import Foundation
 public struct DKECommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "dke",
-        abstract: "Calibrate and inspect Dynamic Key-Indexed Episodic Memory (DKE) artifacts",
-        subcommands: [Calibrate.self],
+        abstract: "Calibrate, edit, recompile, and benchmark Dynamic Key-Indexed Episodic Memory (DKE) artifacts",
+        subcommands: [Calibrate.self, Edit.self, Recompile.self, Bench.self],
         defaultSubcommand: Calibrate.self
     )
 

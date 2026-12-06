@@ -23,10 +23,16 @@ enum EditOpExecutor {
     struct ExecutionContext {
         var protectedIdentities: [String: UInt]
         var loraScales: [String: Float]
+        var subspaceProtection: SelfRewriteSubspaceProtection?
 
-        init(protectedIdentities: [String: UInt] = [:], loraScales: [String: Float] = [:]) {
+        init(
+            protectedIdentities: [String: UInt] = [:],
+            loraScales: [String: Float] = [:],
+            subspaceProtection: SelfRewriteSubspaceProtection? = nil
+        ) {
             self.protectedIdentities = protectedIdentities
             self.loraScales = loraScales
+            self.subspaceProtection = subspaceProtection
         }
     }
 
@@ -231,11 +237,12 @@ extension EditOpExecutor {
         guard flatU.size == outputs else {
             throw EditValidationError.shapeMismatch(target: modulePath, expected: "[\(outputs)]", actual: "\(vector.shape)")
         }
-        let norm = sqrt((flatU.asType(.float32) * flatU.asType(.float32)).sum()).item(Float.self)
-        guard norm.isFinite, norm > 0 else {
-            throw EditValidationError.nonFiniteValue(target: modulePath, detail: "rank1Damp u has norm \(norm)")
-        }
-        let unitU = (flatU.asType(.float32) / norm).asType(flatU.dtype)
+        let unitU = try SelfRewriteSubspaceBridge.prepareRank1DampUnitVector(
+            flatU: flatU,
+            outputs: outputs,
+            modulePath: modulePath,
+            context: context
+        )
         let uRow = unitU.reshaped(1, outputs)
         let baseInputVector = transposeMatVec(uRow: uRow, linear: baseLinear)
         let inputVector: MLXArray

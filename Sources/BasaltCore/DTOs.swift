@@ -106,6 +106,7 @@ public struct GenerationRequest: Codable, Sendable {
     public private(set) var sessionId: String? = nil
     public private(set) var budgetKey: String? = nil
     public private(set) var adapter: String? = nil
+    public internal(set) var dkeOverlays: [String]? = nil
     public private(set) var origin: RequestOrigin = .unspecified
     public private(set) var speculativeLookup: Bool? = nil
     public private(set) var grammarJumpForward: Bool? = nil

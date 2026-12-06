@@ -28,10 +28,17 @@ extension GenerationRequest {
         return routed(by: headers, decision: decision)
     }
 
+    static func dkeOverlays(in headers: HTTPFields) -> [String]? {
+        guard let field = HTTPField.Name("x-basalt-dke-overlay"),
+              let raw = headers[field] else { return nil }
+        return raw.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
     func routed(by headers: HTTPFields, decision: HarnessRouteDecision) -> GenerationRequest {
         withRouting(
             sessionId: Self.sessionId(in: headers),
             budgetKey: headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader]
-        ).withAdapter(decision.adapterName)
+        ).withAdapter(decision.adapterName).withDKEOverlays(Self.dkeOverlays(in: headers))
     }
 }

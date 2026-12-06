@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLLM
@@ -105,9 +106,40 @@ public final class FlintModelInner: Module {
         }
         return norm(h)
     }
+
+    package func forwardPrefix(
+        _ inputs: MLXArray,
+        throughLayer maxLayerIndex: Int
+    ) -> [Int: MLXArray] {
+        var h = embedTokens(inputs)
+        let seqLen = h.dim(1)
+        let windowSize = args.effectiveSlidingWindow
+        let fullMask = firstFullAttentionLayer.map { _ in
+            makeAttentionMask(n: seqLen, cache: nil, windowSize: nil)
+        }
+        let slidingMask = firstSlidingAttentionLayer.map { _ in
+            makeAttentionMask(n: seqLen, cache: nil, windowSize: windowSize)
+        }
+        var captured: [Int: MLXArray] = [:]
+        let limit = Swift.min(maxLayerIndex, layers.count - 1)
+        guard limit >= 0 else { return captured }
+        for idx in 0 ... limit {
+            let layerMask: MLXFast.ScaledDotProductAttentionMaskMode
+            if args.usesSlidingWindow(layer: idx), let slidingMask {
+                layerMask = slidingMask
+            } else if let fullMask {
+                layerMask = fullMask
+            } else {
+                layerMask = makeAttentionMask(n: seqLen, cache: nil, windowSize: args.usesSlidingWindow(layer: idx) ? windowSize : nil)
+            }
+            h = layers[idx](h, mask: layerMask, cache: nil, probe: nil)
+            captured[idx] = h
+        }
+        return captured
+    }
 }
 
-public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
+public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel, PartialForwardCapable {
     public static let modelType = "flint"
     private static let defaultPrefillChunkSize = 128
 
@@ -148,6 +180,18 @@ public final class FlintModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
             return lmHead(hidden)
         }
         return model.embedTokens.asLinear(hidden)
+    }
+
+    public func partialForwardHiddenStates(
+        tokens: MLXArray,
+        throughLayer maxLayerIndex: Int
+    ) throws -> [Int: MLXArray] {
+        guard maxLayerIndex >= 0, maxLayerIndex < model.layers.count else {
+            throw BasaltError.invalidRequestStructure(
+                details: "FlintModel partialForward: layer \(maxLayerIndex) out of range 0..<\(model.layers.count)")
+        }
+        let batch = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
+        return model.forwardPrefix(batch, throughLayer: maxLayerIndex)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {

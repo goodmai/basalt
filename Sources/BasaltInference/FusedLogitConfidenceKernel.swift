@@ -11,12 +11,29 @@ public struct FusedLogitConfidence {
     public let top1Logprob: MLXArray
     public let top2Margin: MLXArray
     public let entropy: MLXArray
+    public let logSumExp: MLXArray
 
-    public init(top1TokenID: MLXArray, top1Logprob: MLXArray, top2Margin: MLXArray, entropy: MLXArray) {
+    public init(
+        top1TokenID: MLXArray,
+        top1Logprob: MLXArray,
+        top2Margin: MLXArray,
+        entropy: MLXArray,
+        logSumExp: MLXArray
+    ) {
         self.top1TokenID = top1TokenID
         self.top1Logprob = top1Logprob
         self.top2Margin = top2Margin
         self.entropy = entropy
+        self.logSumExp = logSumExp
+    }
+
+    public init(top1TokenID: MLXArray, top1Logprob: MLXArray, top2Margin: MLXArray, entropy: MLXArray) {
+        self.init(
+            top1TokenID: top1TokenID,
+            top1Logprob: top1Logprob,
+            top2Margin: top2Margin,
+            entropy: entropy,
+            logSumExp: MLXArray.full(entropy.shape, values: MLXArray(Float.nan)))
     }
 
     public init(_ logits: MLXArray) {
@@ -33,7 +50,8 @@ public struct FusedLogitConfidence {
                 top1TokenID: MLXArray.zeros(leading, type: Int32.self),
                 top1Logprob: emptyFloat,
                 top2Margin: emptyFloat,
-                entropy: emptyFloat)
+                entropy: emptyFloat,
+                logSumExp: emptyFloat)
         }
         guard Device.defaultDevice() == .gpu,
               dtypes.contains(logits.dtype),
@@ -47,13 +65,14 @@ public struct FusedLogitConfidence {
             template: [("T", logits.dtype)],
             grid: (threadsPerRow, rows, 1),
             threadGroup: (threadsPerRow, 1, 1),
-            outputShapes: [[rows], [rows], [rows], [rows]],
-            outputDTypes: [.int32, .float32, .float32, .float32])
+            outputShapes: [[rows], [rows], [rows], [rows], [rows]],
+            outputDTypes: [.int32, .float32, .float32, .float32, .float32])
         return FusedLogitConfidence(
             top1TokenID: outputs[0].reshaped(leading),
             top1Logprob: outputs[1].reshaped(leading),
             top2Margin: outputs[2].reshaped(leading),
-            entropy: outputs[3].reshaped(leading))
+            entropy: outputs[3].reshaped(leading),
+            logSumExp: outputs[4].reshaped(leading))
     }
 
     public static func reference(_ logits: MLXArray) -> FusedLogitConfidence {
@@ -66,7 +85,8 @@ public struct FusedLogitConfidence {
                 top1TokenID: MLXArray.zeros(leading, type: Int32.self),
                 top1Logprob: emptyFloat,
                 top2Margin: emptyFloat,
-                entropy: emptyFloat)
+                entropy: emptyFloat,
+                logSumExp: emptyFloat)
         }
         let z = logits.asType(.float32, stream: logits.dtype == .float64 ? .cpu : .default).reshaped(rows, vocab)
         let max1 = z.max(axis: -1)
@@ -82,6 +102,7 @@ public struct FusedLogitConfidence {
         let rawEntropy = maximum(-sum(p * finiteLogp, axis: -1), MLXArray(Float(0)))
         let rawTop1ID = argMax(safeZ, axis: -1).asType(.int32)
         let rawTop1Logprob = -logSum.squeezed(axis: -1)
+        let rawLogSumExp = (safeMax + logSum).squeezed(axis: -1)
         let rawMargin: MLXArray
         if vocab > 1 {
             let best = top(safeZ, k: 2, axis: -1)
@@ -94,7 +115,8 @@ public struct FusedLogitConfidence {
             top1TokenID: MLX.where(usable, rawTop1ID, MLXArray(Int32(0))).reshaped(leading),
             top1Logprob: MLX.where(usable, rawTop1Logprob, nan).reshaped(leading),
             top2Margin: MLX.where(usable, rawMargin, nan).reshaped(leading),
-            entropy: MLX.where(usable, rawEntropy, nan).reshaped(leading))
+            entropy: MLX.where(usable, rawEntropy, nan).reshaped(leading),
+            logSumExp: MLX.where(usable, rawLogSumExp, nan).reshaped(leading))
     }
 
     public static func statistics(logits: MLXArray) -> (probability: Double, entropy: Double, margin: Double)? {
@@ -245,6 +267,7 @@ private enum FusedLogitConfidenceMetal {
                     top1_logprob[row] = NAN;
                     top2_margin[row] = NAN;
                     entropy[row] = NAN;
+                    log_sum_exp[row] = NAN;
                 } else {
                     const float log_s = metal::log(row_s);
                     const float margin = (V > 1 && row_m2 > -INFINITY) ? (row_m1 - row_m2) : INFINITY;
@@ -252,6 +275,7 @@ private enum FusedLogitConfidenceMetal {
                     top1_logprob[row] = (row_m1 - row_m) - log_s;
                     top2_margin[row] = margin;
                     entropy[row] = max(0.0f, log_s - row_wy / row_s);
+                    log_sum_exp[row] = row_m + log_s;
                 }
             }
         }
@@ -261,6 +285,6 @@ private enum FusedLogitConfidenceMetal {
 private let fusedLogitConfidenceKernel = MLXFast.metalKernel(
     name: "fused_logit_confidence",
     inputNames: ["logits"],
-    outputNames: ["top1_id", "top1_logprob", "top2_margin", "entropy"],
+    outputNames: ["top1_id", "top1_logprob", "top2_margin", "entropy", "log_sum_exp"],
     source: FusedLogitConfidenceMetal.source,
     header: "#include <metal_simdgroup>\n")

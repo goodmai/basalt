@@ -26,8 +26,10 @@ public protocol InferenceEngine: AudioTranscriber {
     func pace(with pacer: PrefillPacer) async
     var adapterNames: [String] { get async }
     var activeAdapter: String? { get async }
+    var dkeOverlayNames: [String] { get async }
     var ropeStatus: ModelRoPEStatus { get async }
     func loadAdapters(_ directories: [String: URL]) async throws(BasaltError)
+    func loadDKEOverlays(calibrationURL: URL, overlays: [(name: String, url: URL)]) async throws(BasaltError)
     func useAdapter(_ name: String?) async throws(BasaltError)
     var transcribesAudio: Bool { get async }
     var takesImages: Bool { get async }
@@ -56,7 +58,13 @@ extension InferenceEngine {
     public func pace(with pacer: PrefillPacer) async {}
     public var adapterNames: [String] { get async { [] } }
     public var activeAdapter: String? { get async { nil } }
+    public var dkeOverlayNames: [String] { get async { [] } }
     public var ropeStatus: ModelRoPEStatus { get async { .empty } }
+    public func loadDKEOverlays(calibrationURL: URL, overlays: [(name: String, url: URL)]) async throws(BasaltError) {
+        guard overlays.isEmpty else {
+            throw .invalidRequestStructure(details: "this engine serves no DKE overlays")
+        }
+    }
     public func useAdapter(_ name: String?) async throws(BasaltError) {}
     public var transcribesAudio: Bool { get async { false } }
     public var takesImages: Bool { get async { true } }

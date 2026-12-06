@@ -332,6 +332,16 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
         }
     }
 
+    var hasPostPenaltyFilterBypass: Bool {
+        guard hasDecodeHook else { return false }
+        return stages.contains {
+            if case .decodeHook(let hook) = $0, hook.hookPlacement == .postPenalty {
+                return hook.bypassesStochasticFilters
+            }
+            return false
+        }
+    }
+
     init(capacity: Int = 0) {
         stages = ContiguousArray()
         if capacity > 0 { stages.reserveCapacity(capacity) }
@@ -397,9 +407,14 @@ struct LogitProcessorChain: LogitProcessor, ForcedTokenSource {
     func process(logits: MLXArray) -> MLXArray {
         var current = logits
         var bypassStochastic = false
+        let dkeEmitting = hasPostPenaltyFilterBypass
         for index in stages.indices {
             let stage = stages[index]
             if bypassStochastic && stage.isStochasticFilter { continue }
+            if dkeEmitting, case .decodeHook(let fusion as EntropyGatedFusion) = stage {
+                current = fusion.process(logits: current, bypassedByDKE: true)
+                continue
+            }
             current = stage.process(logits: current)
             if case .decodeHook(let hook) = stage, hook.bypassesStochasticFilters {
                 bypassStochastic = true

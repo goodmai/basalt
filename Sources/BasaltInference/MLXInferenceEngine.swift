@@ -9,6 +9,7 @@ import Tokenizers
 import Hub
 import Jinja
 import BasaltCore
+import BasaltWSC
 
 extension Duration {
     var inSeconds: Double {
@@ -51,6 +52,8 @@ public actor MLXInferenceEngine: InferenceEngine {
     var recurrentBaselineNorms: [Int: Double] = [:]
     var loadedWeightBytes: (active: UInt64, drafter: UInt64) = (0, 0)
     var expertProfiles: ExpertProfileKeeper?
+    var wscRuntime: (config: WSCFusionConfig?, archive: (any WSCArchiveLookup)?) = (nil, nil)
+    var wscReasoningSpec: WSCReasoningSpec?
 
     public init(
         _ configuration: EngineConfiguration = .standard,
@@ -60,6 +63,7 @@ public actor MLXInferenceEngine: InferenceEngine {
         self.configuration = configuration.normalized
         self.promptCacheDisk = promptCacheDisk
         self.telemetry = telemetry
+        self.wscRuntime = (configuration.wscFusion, configuration.wscArchiveLookup)
         promptCaches = PromptCacheTree(byteBudget: ByteCount(configuration.promptCacheBytes ?? 0), anchorLimit: max(1, configuration.hybridAnchors))
         promptCacheFullBudget = ByteCount(configuration.promptCacheBytes ?? 0)
     }
@@ -88,12 +92,9 @@ public actor MLXInferenceEngine: InferenceEngine {
             try checkGenerationState(guardState)
             reconcileMemoryLimits()
             let settings = planSettings
-            let namespace = GenerationPlan.cacheNamespace(
-                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified && activeServedAdapter?.usesCoDesignRuntime != true,
-                media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
-            let baseNamespace = GenerationPlan.baseCacheNamespace(
-                request, settings, cacheEnabled: promptCaches.byteBudget > 0 && !modelModified && activeServedAdapter?.usesCoDesignRuntime != true,
-                media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
+            let cacheEnabled = promptCaches.byteBudget > 0 && !modelModified && activeServedAdapter?.usesCoDesignRuntime != true
+            let namespace = GenerationPlan.cacheNamespace(request, settings, cacheEnabled: cacheEnabled, media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
+            let baseNamespace = GenerationPlan.baseCacheNamespace(request, settings, cacheEnabled: cacheEnabled, media: prompt.media, sameEpoch: guardState.epoch == modelEpoch, reasoningPolicy: rendered.policy)
             let constraint = try await checkedConstraint(request, settings, prompt, container: container)
             let boundary = max(prompt.media.end, try await boundary(namespace, prompt, rendered, container: container, epoch: guardState.epoch))
             let plan = makeGenerationPlan(request, settings, namespace: namespace, prompt: prompt, constraint: constraint)
@@ -103,9 +104,11 @@ public actor MLXInferenceEngine: InferenceEngine {
             let claim = try claimCache(namespace, baseNamespace: baseNamespace, plan: plan, tokens: prompt.tokens, mediaEnd: prompt.media.end)
             let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: effectiveSearchAnchorLimit())
             let anchors = plan.findsAnchors ? await anchorOffsets(rendered, search, container: container, tools: toolSpecs) : []
-            let (constrained, alarm) = NonFiniteLogitGuard.guarding(
-                Self.shaped(components, constraint, rendered.policy, prompt, shaping: shaping, exclusion: exclusion),
-                temperature: params.temperature)
+            let shapedComponents = Self.shaped(components, constraint, rendered.policy, prompt, shaping: shaping, exclusion: exclusion)
+            let dkeComponents = try await applyingDKEHook(
+                to: shapedComponents, for: request, epoch: guardState.epoch, temperature: params.temperature)
+            try checkGenerationState(guardState)
+            let (constrained, alarm) = NonFiniteLogitGuard.guarding(dkeComponents, temperature: params.temperature)
             var options = LaunchOptions(
                 params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil,
                 keepsCache: namespace != nil || claim.sharedAHit != nil || claim.sharedACapture != nil,
@@ -178,6 +181,7 @@ extension MLXInferenceEngine {
         guard state.attached?.epoch == epoch else { return false }
         batchDecoder = nil
         grammarVocabulary = nil
+        wscReasoningSpec = nil
         sequenceBreakers = nil
         grammarPool = GrammarPool()
         let (workingSet, activeMemory) = currentWorkingSetAndActive()
@@ -202,7 +206,13 @@ extension MLXInferenceEngine {
         return true
     }
 
-    public func unload() async { await unloadCurrentModel() }
+    public func unload() async {
+        await unloadCurrentModel()
+        if let archive = wscRuntime.archive {
+            await archive.close()
+        }
+        wscRuntime = (nil, nil)
+    }
 
     public func releaseCaches() async {
         dropPromptCaches()
@@ -223,6 +233,7 @@ extension MLXInferenceEngine {
         await shutdownDistributedRing()
         state = .reduce(state, .unloaded)
         batchDecoder = nil
+        wscReasoningSpec = nil
         recurrentBaselineNorms.removeAll()
         loadedWeightBytes = (0, 0)
         dropPromptCaches()

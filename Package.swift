@@ -109,6 +109,7 @@ let package = Package(
             dependencies: [
                 "BasaltCore",
                 "BasaltDKECore",
+                "BasaltWSC",
                 .product(name: "MLX",           package: "mlx-swift"),
                 .product(name: "MLXOptimizers", package: "mlx-swift"),
                 .product(name: "MLXLLM",        package: "mlx-swift-lm"),

@@ -294,6 +294,33 @@ extension SelfRewriteSessionDriver {
 }
 
 extension SelfRewriteSessionDriver {
+    static func runConfiguredQualityGateChecks(
+        config: SelfRewriteSessionConfig,
+        original: any LanguageModel,
+        copy: borrowing WeightCopy,
+        evalSpec: PairedEvaluationSpec
+    ) throws -> GateReport? {
+        guard config.gateRequest != nil || config.localityGate != nil else {
+            return nil
+        }
+        var checks: [GateCheck] = []
+        var compare: CompareReport?
+        if let gateRequest = config.gateRequest {
+            let baseReport = try runQualityGateCheck(gateRequest, original: original, copy: copy, evalSpec: evalSpec)
+            checks.append(contentsOf: baseReport.checks)
+            compare = baseReport.compare
+        }
+        if let localityGate = config.localityGate {
+            let result = try localityGate.evaluateLocality(
+                baseline: original,
+                edited: try copy.model,
+                encode: evalSpec.encode
+            )
+            checks.append(result.gateCheck)
+        }
+        return GateReport(checks: checks, compare: compare)
+    }
+
     static func runQualityGateCheck(
         _ request: GateRequest,
         original: any LanguageModel,
@@ -405,8 +432,12 @@ extension SelfRewriteSessionDriver {
         if state.core.completeReserved(summary: summary, expectedEpoch: epoch) {
             recordTestPass(summary: summary, kind: "reserved", epoch: epoch, core: &state.core)
         }
-        if let gateRequest = state.config.gateRequest {
-            let gateReport = try runQualityGateCheck(gateRequest, original: state.original, copy: copy, evalSpec: spec)
+        if let gateReport = try runConfiguredQualityGateChecks(
+            config: state.config,
+            original: state.original,
+            copy: copy,
+            evalSpec: spec
+        ) {
             state.lastGateReport = gateReport
             state.core.appendObservation(try encodeReservedWithGate(summary: summary, gateReport: gateReport))
         } else {
@@ -427,9 +458,18 @@ extension SelfRewriteSessionDriver {
             throw SelfRewriteSessionError.noCandidateEdit
         }
         let operands = try state.registry.resolveOperands(for: candidate)
-        let adapter = try EditAdapter(program: candidate, tensors: operands)
-        if let gateRequest = state.config.gateRequest {
-            let gateReport = try runQualityGateCheck(gateRequest, original: state.original, copy: copy, evalSpec: state.evalSpec)
+        let protectedOperands = try SelfRewriteSubspaceBridge.protectOperands(
+            tensors: operands,
+            for: candidate,
+            using: state.config.subspaceProtection
+        )
+        let adapter = try EditAdapter(program: candidate, tensors: protectedOperands)
+        if let gateReport = try runConfiguredQualityGateChecks(
+            config: state.config,
+            original: state.original,
+            copy: copy,
+            evalSpec: state.evalSpec
+        ) {
             state.lastGateReport = gateReport
             guard gateReport.passed else {
                 let failed = gateReport.checks.filter { !$0.passed }.map(\.name).joined(separator: ", ")

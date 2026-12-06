@@ -1,0 +1,238 @@
+import BasaltCore
+import BasaltDKECore
+import Foundation
+import MLX
+import MLXGuidedGeneration
+import MLXLMCommon
+
+extension VocabRawBytesTable {
+    public static func fromTokenizer(
+        _ tokenizer: any MLXLMCommon.Tokenizer,
+        vocabularySize: Int
+    ) -> VocabRawBytesTable {
+        let extracted = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
+        let total = max(extracted.vocab.count, max(0, vocabularySize))
+        var rows: [[UInt8]] = []
+        rows.reserveCapacity(total)
+        let usesByteLevel = extracted.vocabType == .byteLevel
+        for id in 0 ..< total {
+            let piece = id < extracted.vocab.count
+                ? extracted.vocab[id]
+                : (tokenizer.convertIdToToken(id) ?? "")
+            rows.append(Self.decodePieceBytes(piece, byteLevel: usesByteLevel))
+        }
+        return VocabRawBytesTable(tokenBytes: rows)
+    }
+
+    private static func decodePieceBytes(_ piece: String, byteLevel: Bool) -> [UInt8] {
+        if piece.count == 6, piece.hasPrefix("<0x"), piece.hasSuffix(">"),
+           let byte = UInt8(piece.dropFirst(3).dropLast(), radix: 16) {
+            return [byte]
+        }
+        let spaced = piece.replacingOccurrences(of: "\u{2581}", with: " ")
+        guard byteLevel else { return Array(spaced.utf8) }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(spaced.utf8.count)
+        for scalar in spaced.unicodeScalars {
+            if let mapped = bpeUnicodeToByte[scalar.value] {
+                bytes.append(mapped)
+            } else {
+                bytes.append(contentsOf: String(scalar).utf8)
+            }
+        }
+        return bytes
+    }
+
+    private static let bpeUnicodeToByte: [UInt32: UInt8] = {
+        var map: [UInt32: UInt8] = [:]
+        map.reserveCapacity(256)
+        var extended: UInt32 = 0x100
+        for byte in 0 ..< 256 {
+            let isIdentity = (byte >= 0x21 && byte <= 0x7E)
+                || (byte >= 0xA1 && byte <= 0xAC)
+                || (byte >= 0xAE && byte <= 0xFF)
+            if isIdentity {
+                map[UInt32(byte)] = UInt8(byte)
+            } else {
+                map[extended] = UInt8(byte)
+                extended += 1
+            }
+        }
+        return map
+    }()
+}
+
+final class DKEResidualObserver: DecodeHiddenObserver {
+    let observedLayer: Int
+    private let snapshot: CompiledOverlaySnapshot
+    private var muArray: MLXArray?
+    private var wArrayT: MLXArray?
+    private var keysMatrixT: MLXArray?
+    private var lastHidden: MLXArray?
+
+    init(snapshot: CompiledOverlaySnapshot) {
+        self.observedLayer = snapshot.layer
+        self.snapshot = snapshot
+    }
+
+    func observeResidual(_ hidden: MLXArray) {
+        lastHidden = hidden
+    }
+
+    func clearLastHidden() {
+        lastHidden = nil
+    }
+
+    func scoreActiveResidual() -> [Float] {
+        guard let hidden = lastHidden, !snapshot.rules.isEmpty else { return [] }
+        ensureTensors()
+        guard let muArray, let wArrayT, let keysMatrixT else { return [] }
+        let lastRow: MLXArray
+        if hidden.ndim == 3 {
+            lastRow = hidden[0 ..< 1, hidden.dim(1) - 1, 0...]
+        } else if hidden.ndim == 2 {
+            lastRow = hidden[hidden.dim(0) - 1 ..< hidden.dim(0), 0...]
+        } else {
+            lastRow = hidden.reshaped(1, snapshot.hiddenDim)
+        }
+        let centered = lastRow.asType(.float32) - muArray
+        let projected = matmul(centered, wArrayT)
+        let norm = MLX.sqrt((projected * projected).sum(axis: -1, keepDims: true) + MLXArray(Float(1e-12)))
+        let unit = (projected / norm).asType(.float16)
+        let scores = matmul(unit, keysMatrixT).asType(.float32).reshaped(-1)
+        eval(scores)
+        return scores.asArray(Float.self)
+    }
+
+    private func ensureTensors() {
+        guard muArray == nil else { return }
+        muArray = MLXArray(snapshot.mu, [snapshot.hiddenDim])
+        wArrayT = MLXArray(snapshot.wWhit, [snapshot.projectedDim, snapshot.hiddenDim]).transposed(1, 0)
+        let keyFloats = snapshot.keysFP16Bits.map { Float16(bitPattern: $0) }
+        keysMatrixT = MLXArray(keyFloats, [snapshot.rules.count, snapshot.projectedDim]).transposed(1, 0)
+    }
+}
+
+private final class DKEHookStateBox {
+    var fsm: FactFSM
+    var l0Window: AhoCorasickWindowState
+    var promptIngested = false
+    var lastAction: FactFSM.Action = .none
+
+    init(snapshot: CompiledOverlaySnapshot) {
+        self.fsm = FactFSM(rules: snapshot.rules, config: snapshot.interventionConfig)
+        self.l0Window = AhoCorasickWindowState(ruleCount: snapshot.rules.count)
+    }
+
+    init(copying other: DKEHookStateBox) {
+        self.fsm = other.fsm
+        self.l0Window = other.l0Window
+        self.promptIngested = other.promptIngested
+        self.lastAction = other.lastAction
+    }
+}
+
+public struct DKELogitHook: DecodeLogitHook {
+    public let snapshot: CompiledOverlaySnapshot
+    public let temperature: Double
+    private let observer: DKEResidualObserver
+    private let box: DKEHookStateBox
+
+    public init(snapshot: CompiledOverlaySnapshot, temperature: Double) {
+        self.snapshot = snapshot
+        self.temperature = temperature
+        self.observer = DKEResidualObserver(snapshot: snapshot)
+        self.box = DKEHookStateBox(snapshot: snapshot)
+    }
+
+    private init(snapshot: CompiledOverlaySnapshot, temperature: Double, copying box: DKEHookStateBox) {
+        self.snapshot = snapshot
+        self.temperature = temperature
+        self.observer = DKEResidualObserver(snapshot: snapshot)
+        self.box = DKEHookStateBox(copying: box)
+    }
+
+    public var hiddenObserver: (any DecodeHiddenObserver)? {
+        snapshot.rules.isEmpty ? nil : observer
+    }
+
+    public var bypassesStochasticFilters: Bool {
+        box.lastAction.bypassesStochasticFilters
+    }
+
+    public var hookPlacement: DecodeHookPlacement {
+        .postPenalty
+    }
+
+    public func copy() -> DKELogitHook {
+        DKELogitHook(snapshot: snapshot, temperature: temperature, copying: box)
+    }
+
+    public mutating func prompt(_ prompt: MLXArray) {
+        box.promptIngested = false
+        box.lastAction = .none
+        box.fsm.reset()
+        box.l0Window.reset()
+        observer.clearLastHidden()
+    }
+
+    public mutating func prefetchTokens(_ tokens: Span<UInt32>) {
+        if !box.promptIngested {
+            box.promptIngested = true
+            box.l0Window.reset()
+            box.l0Window.ingestPrompt(tokens: tokens, vocab: snapshot.vocab, gate: snapshot.gate)
+            box.fsm.reset()
+            box.fsm.ingestPrompt(tokens: tokens, vocab: snapshot.vocab)
+            return
+        }
+        for idx in tokens.indices {
+            box.l0Window.advance(tokenID: tokens[idx], vocab: snapshot.vocab, gate: snapshot.gate)
+        }
+    }
+
+    public func process(logits: MLXArray) -> MLXArray {
+        guard !snapshot.rules.isEmpty, !box.fsm.reasoning.isInsideReasoning else {
+            box.lastAction = .none
+            return logits
+        }
+        let hasActiveL0 = snapshot.rules.indices.contains { box.l0Window.isRuleActive($0) }
+        if box.fsm.state == .idle && !hasActiveL0 {
+            box.lastAction = .none
+            return logits
+        }
+
+        var ruleScores: [RuleResidualScore] = []
+        if box.fsm.state == .idle {
+            let rawScores = observer.scoreActiveResidual()
+            ruleScores.reserveCapacity(rawScores.count)
+            for (idx, score) in rawScores.enumerated() where box.l0Window.isRuleActive(idx) {
+                ruleScores.append(RuleResidualScore(ruleIndex: idx, score: score))
+            }
+            box.fsm.observeResidual(ruleScores)
+        }
+
+        let row = (logits.ndim >= 3 ? logits[0..., -1, 0...] : logits).reshaped(-1).asType(.float32)
+        eval(row)
+        var values = row.asArray(Float.self)
+        let action = box.fsm.planAction(
+            logits: values.span,
+            l0Window: box.l0Window,
+            scores: ruleScores,
+            temperature: temperature)
+        box.lastAction = action
+        switch action {
+        case .none, .suppressTrackingPrefix, .abortedByConstraint:
+            return logits
+        case .overrideHardMask, .overrideSoftAdd, .suppressHardMask, .suppressSoftSubtract:
+            box.fsm.applyAction(action, to: &values)
+            return MLXArray(values).reshaped(logits.shape).asType(logits.dtype)
+        }
+    }
+
+    public mutating func didSample(token: MLXArray) {
+        let tokenID = token.item(Int32.self)
+        box.fsm.didSample(tokenID: tokenID, executedAction: box.lastAction, vocab: snapshot.vocab)
+        box.lastAction = .none
+        observer.clearLastHidden()
+    }
+}

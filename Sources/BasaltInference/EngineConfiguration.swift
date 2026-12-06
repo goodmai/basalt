@@ -1,4 +1,5 @@
 import BasaltCore
+import BasaltWSC
 
 public struct EngineConfiguration: Sendable {
     public var reasoningEffort: String? = nil
@@ -50,6 +51,8 @@ public struct EngineConfiguration: Sendable {
     public var ropeYarn: Double?
     public var reasoningLoopThreshold: Double? = nil
     public var peftKVCoDesign = PEFTKVCoDesignConfig()
+    public var wscFusion: WSCFusionConfig? = nil
+    public var wscArchiveLookup: (any WSCArchiveLookup)? = nil
 }
 
 extension EngineConfiguration {

@@ -382,7 +382,8 @@ extension MLXInferenceEngine {
         let (params, sampled, shaping, exclusion) = sampling(for: request, breakers: await sequenceBreakerIds(for: request))
         let components = await ocrNoRepeat(for: request).map { sampled.appendingBasaltProcessor($0) } ?? sampled
         let (probed, confidenceProbe) = attachConfidenceProbe(to: components, for: request)
-        return (params, probed, shaping, exclusion, confidenceProbe)
+        let fused = await attachingWSCFusion(to: probed)
+        return (params, fused, shaping, exclusion, confidenceProbe)
     }
 
     func boundary(_ namespace: String?, _ prompt: PromptInput, _ rendered: RenderedPrompt, container: ModelContainer, epoch: ModelEpoch) async throws -> Int {

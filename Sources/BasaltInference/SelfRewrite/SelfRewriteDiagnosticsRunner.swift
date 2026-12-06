@@ -181,13 +181,16 @@ extension Gemma4SessionInspector {
         layers: Set<Int>? = nil
     ) -> [Int: MLXArray] {
         guard !tokens.isEmpty else { return [:] }
+        if let partial = PartialHiddenCapture.capture(model: model, tokens: tokens, layers: layers) {
+            return partial
+        }
         let probe = HiddenSequenceProbe(layerFilter: layers)
         let input = MLXArray(tokens)[.newAxis]
         let out: MLXArray
         if let probable = model as? any BasaltProbableModel {
             out = probable.forwardWithProbe(input, cache: nil, probe: probe)
         } else {
-            out = withForwardProbe(probe) { model(LMInput.Text(tokens: input), cache: nil, state: nil).logits }
+            out = withBasaltForwardProbe(probe) { model(LMInput.Text(tokens: input), cache: nil, state: nil).logits }
         }
         eval(out)
         for array in probe.captures.values {
@@ -501,7 +504,7 @@ enum SelfRewriteDiagnosticOps {
         return summary
     }
 
-    private static func hiddenSummaryVector(
+    static func hiddenSummaryVector(
         text: String,
         layer: Int,
         aggregation: ContrastAggregation,
