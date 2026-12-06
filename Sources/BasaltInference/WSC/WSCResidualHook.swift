@@ -89,6 +89,15 @@ final class WSCResidualRuntimeState: DecodeHiddenObserver {
         speculativeAcceptedCount += 1
     }
 
+    func prepareSpeculativeReplay() {
+        guard let base = speculativeBaseCount else { return }
+        let retained = min(history.count, base + 1 + speculativeAcceptedCount)
+        if history.count > retained {
+            history.removeSubrange(retained...)
+        }
+        pendingStartIndex = min(base, history.count)
+    }
+
     func endSpeculativeRound() {
         guard let base = speculativeBaseCount else { return }
         let retained = min(history.count, base + 1 + speculativeAcceptedCount)
@@ -107,8 +116,9 @@ final class WSCResidualRuntimeState: DecodeHiddenObserver {
             return .empty(batchSize: 1, seqLen: 0, width: width)
         }
         if pendingStartIndex + count <= history.count,
-           Array(history[pendingStartIndex ..< (pendingStartIndex + count)]) == tokens {
-            let prefix = Array(history[..<pendingStartIndex])
+           history[pendingStartIndex ..< (pendingStartIndex + count)].elementsEqual(tokens) {
+            let prefixStart = max(0, pendingStartIndex - maxContextLength)
+            let prefix = Array(history[prefixStart ..< pendingStartIndex])
             pendingStartIndex += count
             trimConsumedHistoryIfNeeded()
             return WSCSparseBatchBuilder.resolveTailSync(
@@ -189,6 +199,10 @@ struct WSCResidualPrefetchHook: DecodeLogitHook {
 
     mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int) {
         state.recordSpeculativeAccepted()
+    }
+
+    mutating func prepareSpeculativeReplay() {
+        state.prepareSpeculativeReplay()
     }
 
     mutating func endSpeculativeRound() {

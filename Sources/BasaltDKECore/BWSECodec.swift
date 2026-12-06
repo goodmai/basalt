@@ -67,7 +67,9 @@ public enum BWSEFormat {
     public static func readHeader(from url: URL) throws -> BWSEHeader {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        let fileSize = try Int(handle.seekToEnd())
+        guard let fileSize = Int(exactly: try handle.seekToEnd()) else {
+            throw BWSEError.integerOverflow
+        }
         try handle.seek(toOffset: 0)
         guard fileSize >= pageAlignment, let pageZero = try handle.read(upToCount: pageAlignment) else {
             throw BWSEError.truncatedFile(expected: pageAlignment, actual: fileSize)
@@ -77,7 +79,7 @@ public enum BWSEFormat {
 
     public static func decode(from data: Data) throws(BWSEError) -> BWSEArtifact {
         let header = try BWSECodec.decodeHeader(from: data, totalBytes: data.count)
-        let payloadSlice = data[pageAlignment ..< data.count]
+        let payloadSlice = DKECalibIntegrity.slice(data, pageAlignment ..< data.count)
         let actualCRC = DKECalibIntegrity.crc32c(payloadSlice.bytes)
         guard actualCRC == header.payloadCRC32C else {
             throw .payloadCRCMismatch(expected: header.payloadCRC32C, actual: actualCRC)
@@ -87,7 +89,7 @@ public enum BWSEFormat {
         }
         let rules: [FactEditRule]
         do {
-            rules = try JSONDecoder().decode([FactEditRule].self, from: data[header.rulesRange])
+            rules = try JSONDecoder().decode([FactEditRule].self, from: DKECalibIntegrity.slice(data, header.rulesRange))
         } catch {
             throw .invalidMetadata(error.localizedDescription)
         }
@@ -305,12 +307,15 @@ extension BWSECodec {
             ruleCount: ruleCount,
             ranges: ranges)
         let payloadCRC = DKECalibIntegrity.loadLE(raw, at: BWSEFormat.payloadCRCFieldOffset) as UInt32
-        let payloadSHA = Data(data[BWSEFormat.sha256FieldOffset ..< BWSEFormat.sha256FieldOffset + 32])
+        let payloadSHA = Data(DKECalibIntegrity.slice(data, BWSEFormat.sha256FieldOffset ..< BWSEFormat.sha256FieldOffset + 32))
         let metadata: BWSEHeaderMetadata
         do {
-            metadata = try JSONDecoder().decode(BWSEHeaderMetadata.self, from: data[ranges.meta])
+            metadata = try JSONDecoder().decode(BWSEHeaderMetadata.self, from: DKECalibIntegrity.slice(data, ranges.meta))
         } catch {
             throw .invalidMetadata(error.localizedDescription)
+        }
+        guard metadata.hasCompiledPayloads == hasCompiled else {
+            throw .invalidMetadata("header compiled flag disagrees with metadata.hasCompiledPayloads")
         }
         return BWSEHeader(
             version: version, flags: flags, layer: layer, hiddenDim: d, projectedDim: dp, ruleCount: ruleCount,

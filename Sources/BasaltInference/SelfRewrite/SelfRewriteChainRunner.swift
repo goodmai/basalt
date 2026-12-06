@@ -341,7 +341,16 @@ extension SelfRewriteChainRunner {
             budget: base.budget,
             outputDirectory: sessionDir,
             topology: base.topology
-        ).withMaxEditorTokens(base.maxEditorTokens)
+        )
+        .withMaxEditorTokens(base.maxEditorTokens)
+        .withStartingDiagnosisCount(base.startingDiagnosisCount)
+        .withArtifactDirectory(base.artifactDirectory)
+        .withEditorSampling(base.editorSampling)
+        .withMaxContextTokens(base.maxContextTokens)
+        .withGateRequest(base.gateRequest)
+        .withLineageURL(base.lineageURL)
+        .withSubspaceProtection(base.subspaceProtection)
+        .withLocalityGate(base.localityGate)
         if let baseTranscript = base.transcriptURL {
             let ext = baseTranscript.pathExtension.isEmpty ? "jsonl" : baseTranscript.pathExtension
             let stem = baseTranscript.deletingPathExtension().lastPathComponent

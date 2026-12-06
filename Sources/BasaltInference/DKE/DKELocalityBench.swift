@@ -419,7 +419,7 @@ extension DKELocalityBench {
         prompt: String,
         spec: GenerationSpec
     ) throws -> (text: String, tokens: Int, seconds: Double) {
-        let promptTokens = spec.context.tokenizer.encode(text: prompt, addSpecialTokens: false)
+        let promptTokens = WhiteningCalibrator.encodeWithBOS(prompt, tokenizer: spec.context.tokenizer)
         let started = ContinuousClock.now
         var iter = try ProbedTokenIterator(
             input: LMInput(tokens: MLXArray(promptTokens.map(Int32.init))),
@@ -447,7 +447,7 @@ extension DKELocalityBench {
         var totalNLL = 0.0
         var totalCount = 0
         for text in texts {
-            let ids = context.tokenizer.encode(text: text, addSpecialTokens: false)
+            let ids = WhiteningCalibrator.encodeWithBOS(text, tokenizer: context.tokenizer)
             guard ids.count >= 2 else { continue }
             if var activeHook = hook {
                 try accumulateDKENLL(ids: ids, context: context, hook: &activeHook, totalNLL: &totalNLL, totalCount: &totalCount)

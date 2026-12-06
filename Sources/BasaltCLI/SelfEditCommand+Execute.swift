@@ -84,6 +84,7 @@ extension SelfEditCommand {
         )
         .withTranscriptURL(prepared.transcriptURL)
         .withMaxEditorTokens(maxEditorTokens ?? 1024)
+        .withEditorSampling(EditorSamplingConfig(enableThinking: editorThinking))
         .withBaseAdapterURLs(prepared.baseAdapterURLs)
         .withGateRequest(prepared.gateRequest)
         .withLineageURL(prepared.lineageURL)

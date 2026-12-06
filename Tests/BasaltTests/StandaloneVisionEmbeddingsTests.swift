@@ -1,5 +1,8 @@
 import Testing
 import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import MLX
 import Hummingbird
 import HummingbirdTesting
@@ -253,6 +256,143 @@ extension StandaloneVisionEmbeddingsTests {
                 return
             }
         }
+    }
+
+    @Test("Quantized SigLIP 2 position_embedding dequantizes cleanly and FP16 high-norm vectors normalize in FP32")
+    func quantizedSigLIP2AndFP16Normalization() async throws {
+        let qDir = try Self.makeTempDir("siglip2-quantized")
+        let fp16Dir = try Self.makeTempDir("dinov3-fp16-norm")
+        defer {
+            try? FileManager.default.removeItem(at: qDir)
+            try? FileManager.default.removeItem(at: fp16Dir)
+        }
+        try Self.writeQuantizedSigLIP2VisionFixture(at: qDir)
+        let qService = try await EmbeddingService(embeddingModel: (id: "tiny/siglip2-q4", directory: qDir), rerankModel: nil)
+        let img = try VisionParityReference.solidPNG(width: 8, height: 8, rgb: (0.7, 0.3, 0.2))
+        let qOut = try await qService.embed([.image(try ImageInput(url: img.url))], dimensions: nil, yieldingTo: nil)
+        #expect(qOut.vectors.count == 1 && qOut.vectors[0].count == 32)
+        #expect(qOut.vectors[0].allSatisfy { $0.isFinite })
+        #expect(abs(Self.l2Norm(qOut.vectors[0]) - 1.0) < 1e-4)
+
+        _ = try DINOv3ParityFixture.create(at: fp16Dir, numRegisterTokens: 0, useGatedMlp: false)
+        let weightsURL = fp16Dir.appending(component: "model.safetensors")
+        var tensors = try MLX.loadArrays(url: weightsURL, stream: .cpu)
+        for (k, v) in tensors {
+            tensors[k] = k == "norm.weight" ? (v * Float(200.0)).asType(.float16) : v.asType(.float16)
+        }
+        try MLX.save(arrays: tensors, url: weightsURL)
+        let fp16Service = try await EmbeddingService(embeddingModel: (id: "tiny/dinov3-fp16", directory: fp16Dir), rerankModel: nil)
+        let fp16Out = try await fp16Service.embed([.image(try ImageInput(url: img.url))], dimensions: nil, yieldingTo: nil)
+        #expect(fp16Out.vectors[0].allSatisfy { $0.isFinite })
+        #expect(abs(Self.l2Norm(fp16Out.vectors[0]) - 1.0) < 1e-3)
+    }
+
+    @Test("VisionImagePreprocessor honors EXIF orientation, rejects dimension bombs, and loads subdir-sharded NHWC checkpoints")
+    func exifOrientationDimensionGuardAndSubdirShards() async throws {
+        let uprightData = try Self.makeAsymmetricImageData(width: 8, height: 12, exifOrientation: nil, topLeftRGB: (0.9, 0.1, 0.1))
+        let rotatedRawData = try Self.makeAsymmetricImageData(width: 12, height: 8, exifOrientation: 6, topLeftRGB: nil)
+        let cfg = VisionPreprocessorConfig(
+            mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5], scaleBeforeNormalize: 1.0,
+            targetHeight: 8, targetWidth: 8, patchSize: 4, maxNumPatches: 16, isNaFlex: true, resample: .bilinear)
+        let prepRotated = try VisionImagePreprocessor.preprocess(try ImageInput(data: rotatedRawData, mime: "image/jpeg"), config: cfg)
+        let prepUpright = try VisionImagePreprocessor.preprocess(try ImageInput(data: uprightData, mime: "image/png"), config: cfg)
+        #expect(prepRotated.gridHeight == 3 && prepRotated.gridWidth == 2)
+        #expect(prepUpright.gridHeight == 3 && prepUpright.gridWidth == 2)
+        let topLeftVal = prepRotated.pixelValuesHWC[0, 0, 0].item(Float.self)
+        let bottomRightVal = prepRotated.pixelValuesHWC[11, 7, 0].item(Float.self)
+        #expect(topLeftVal > 0.5 && bottomRightVal < -0.5)
+
+        let hugeBuffer = DecodedImageBuffer(width: VisionImagePreprocessor.maxDimension + 1, height: 1, channels: 4, pixels: [], hasTransparency: false)
+        #expect(throws: BasaltError.self) { _ = try VisionImagePreprocessor.preprocessDecoded(hugeBuffer, config: cfg) }
+
+        let shardedDir = try Self.makeTempDir("dinov3-subdir-sharded")
+        defer { try? FileManager.default.removeItem(at: shardedDir) }
+        let fixture = try DINOv3ParityFixture.create(at: shardedDir, numRegisterTokens: 0, useGatedMlp: false)
+        try Self.repackAsSubdirShardedNHWC(directory: shardedDir)
+        let shardedService = try await EmbeddingService(embeddingModel: (id: "tiny/dinov3-sharded", directory: shardedDir), rerankModel: nil)
+        let red = try VisionParityReference.solidPNG(width: 8, height: 8, rgb: (0.85, 0.15, 0.10))
+        let out = try await shardedService.embed([.image(try ImageInput(url: red.url))], dimensions: nil, yieldingTo: nil)
+        #expect(Self.maxAbsDiff(out.vectors[0], try fixture.referenceForward(imageData: red.data)) < 1e-4)
+    }
+}
+
+private extension StandaloneVisionEmbeddingsTests {
+    static func writeQuantizedSigLIP2VisionFixture(at dir: URL) throws {
+        let d = 32
+        let inter = 64
+        let configObj: [String: Any] = [
+            "model_type": "siglip2_vision_model",
+            "hidden_size": d, "intermediate_size": inter,
+            "num_hidden_layers": 1, "num_attention_heads": 4,
+            "num_channels": 3, "image_size": 8, "patch_size": 4,
+            "hidden_act": "gelu_pytorch_tanh", "layer_norm_eps": 1e-6, "num_patches": 4,
+            "quantization": ["group_size": 32, "bits": 4],
+        ]
+        try JSONSerialization.data(withJSONObject: configObj).write(to: dir.appending(component: "config.json"))
+        let model = SigLIP2VisionModel(try SigLIP2Configuration.decode(
+            from: JSONSerialization.data(withJSONObject: configObj), path: "config.json", kind: .siglip2Vision).vision)
+        var arrays: [String: MLXArray] = [:]
+        for (key, value) in model.parameters().flattened() {
+            if key == "vision_model.embeddings.position_embedding.weight" {
+                let dense = MLXArray(VisionParityReference.deterministicArray([4, d], seed: 701), [4, d])
+                let (wq, scales, biases) = MLX.quantized(dense, groupSize: 32, bits: 4, mode: .affine)
+                arrays[key] = wq
+                arrays["vision_model.embeddings.position_embedding.scales"] = scales
+                if let biases { arrays["vision_model.embeddings.position_embedding.biases"] = biases }
+            } else {
+                arrays[key] = MLXArray(VisionParityReference.deterministicArray(value.shape, seed: key.hashValue & 0xFFFF), value.shape)
+            }
+        }
+        try MLX.save(arrays: arrays, url: dir.appending(component: "model.safetensors"))
+    }
+
+    static func makeAsymmetricImageData(
+        width: Int,
+        height: Int,
+        exifOrientation: Int?,
+        topLeftRGB: (Float, Float, Float)?
+    ) throws -> Data {
+        var pixels = [Float](repeating: 0.0, count: width * height * 3)
+        for y in 0 ..< height {
+            for x in 0 ..< width {
+                let idx = (y * width + x) * 3
+                let isMarked = exifOrientation == 6 ? (x < width / 2 && y >= height / 2) : (x < width / 2 && y < height / 2)
+                if isMarked {
+                    pixels[idx] = topLeftRGB?.0 ?? 0.9
+                    pixels[idx + 1] = topLeftRGB?.1 ?? 0.1
+                    pixels[idx + 2] = topLeftRGB?.2 ?? 0.1
+                } else {
+                    pixels[idx] = 0.1
+                    pixels[idx + 1] = 0.1
+                    pixels[idx + 2] = 0.9
+                }
+            }
+        }
+        let encoded = try ImagePNGCodec.encodePixels(pixels, dimensions: ImageDimensions(width: width, height: height), channels: 3, format: .png)
+        guard let exifOrientation else { return encoded.data }
+        let src = try #require(CGImageSourceCreateWithData(encoded.data as CFData, nil))
+        let cgImage = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        let buffer = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(buffer as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, [kCGImagePropertyOrientation: exifOrientation, kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+        #expect(CGImageDestinationFinalize(dest))
+        return buffer as Data
+    }
+
+    static func repackAsSubdirShardedNHWC(directory: URL) throws {
+        let originalURL = directory.appending(component: "model.safetensors")
+        var tensors = try MLX.loadArrays(url: originalURL, stream: .cpu)
+        if let patchW = tensors["embeddings.patch_embeddings.weight"] {
+            tensors["embeddings.patch_embeddings.weight"] = patchW.transposed(0, 2, 3, 1)
+        }
+        try FileManager.default.removeItem(at: originalURL)
+        let shardsDir = directory.appending(component: "shards")
+        try FileManager.default.createDirectory(at: shardsDir, withIntermediateDirectories: true)
+        let shardRel = "shards/model-00001-of-00001.safetensors"
+        try MLX.save(arrays: tensors, url: directory.appending(path: shardRel))
+        let weightMap = Dictionary(uniqueKeysWithValues: tensors.keys.map { ($0, shardRel) })
+        let indexData = try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
+        try indexData.write(to: directory.appending(component: "model.safetensors.index.json"))
     }
 }
 

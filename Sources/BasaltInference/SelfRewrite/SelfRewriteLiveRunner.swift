@@ -105,15 +105,34 @@ extension SelfRewriteSessionDriver {
         ).prompt
         let promptIds = (state.evalSpec.editorEncode ?? state.evalSpec.encode)(prompt)
         let seed = UInt64(676 &+ turnIndex)
-        let raw = try PairedTestRunner.generateWithMetrics(
+        let completion = try PairedTestRunner.generateWithMetrics(
             promptIds: promptIds,
             model: state.original,
             seed: seed,
             spec: state.evalSpec,
             maxTokensOverride: state.config.maxEditorTokens,
             editorSampling: state.config.editorSampling
-        ).text
-        return try EditEditorTurn.parseJSON(from: raw)
+        )
+        do {
+            return try EditEditorTurn.parseLocalEditorTurn(from: completion.text)
+        } catch let firstError {
+            guard state.config.editorSampling.enableThinking,
+                  completion.wasCut || state.evalSpec.editorEncode != nil else {
+                throw firstError
+            }
+            var nonThinkingSampling = state.config.editorSampling
+            nonThinkingSampling.enableThinking = false
+            let fallbackPromptIds = state.evalSpec.encode(prompt)
+            let retry = try PairedTestRunner.generateWithMetrics(
+                promptIds: fallbackPromptIds,
+                model: state.original,
+                seed: seed &+ 10_000,
+                spec: state.evalSpec,
+                maxTokensOverride: state.config.maxEditorTokens,
+                editorSampling: nonThinkingSampling
+            )
+            return try EditEditorTurn.parseLocalEditorTurn(from: retry.text)
+        }
     }
 
     public static func runLive(
@@ -247,6 +266,8 @@ extension MLXInferenceEngine {
                     config: evalConfig
                 ).withEditorEncode { text in
                     Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: thinking)
+                }.withEditorDecode { ids in
+                    tokenizer.decode(tokenIds: ids, skipSpecialTokens: false)
                 }.withEditorSampling(config.session.editorSampling)
                     .withTokenizer(tokenizer)
                 return try await SelfRewriteSessionDriver.runLive(
@@ -284,6 +305,7 @@ extension MLXInferenceEngine {
             topology: topology
         )
         .withTranscriptURL(request.transcriptURL)
+        .withEditorSampling(EditorSamplingConfig(enableThinking: false))
         .withBaseAdapterURLs(request.baseAdapterPaths.map { URL(fileURLWithPath: $0) })
         .withGateRequest(request.gateRequest)
         .withLineageURL(request.lineageURL)

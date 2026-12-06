@@ -141,6 +141,15 @@ public struct WSCSparseLookupBatch: Sendable, Equatable {
         )
     }
 
+    public var hasActiveHit: Bool {
+        var index = 0
+        while index < meta.count {
+            if meta[index] > 0 { return true }
+            index += 4
+        }
+        return false
+    }
+
     public func makeMLXArrays() -> (ids: MLXArray, probs: MLXArray, meta: MLXArray) {
         (
             MLXArray(ids, [batchSize, seqLen, width]),

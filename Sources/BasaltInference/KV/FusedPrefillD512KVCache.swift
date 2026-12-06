@@ -18,26 +18,37 @@ struct FusedPrefillD512Plan: Sendable, Equatable {
         let globalHeadDim = text["global_head_dim"] as? Int
         let headDim = text["head_dim"] as? Int
         let target = FusedPrefillD512Kernel.headDim
-        guard globalHeadDim == target || headDim == target else { return nil }
+        let fullDim = globalHeadDim ?? headDim
+        guard fullDim == target else { return nil }
 
         let types = layerTypes(in: text, hiddenLayers: hiddenLayers, hasGlobal: globalHeadDim != nil)
         let sharedCount = max(0, min(hiddenLayers, (text["num_kv_shared_layers"] as? Int) ?? 0))
         let owningCount = hiddenLayers - sharedCount
         guard owningCount > 0 else { return nil }
 
-        let usesGlobalOnly = globalHeadDim == target
-        var candidates = (0 ..< owningCount).filter { usesGlobalOnly ? types[$0] == "full_attention" : true }
-        let hasSharedD512 = sharedCount > 0 && (owningCount ..< hiddenLayers).contains {
-            usesGlobalOnly ? types[$0] == "full_attention" : true
+        var candidates = (0 ..< owningCount).filter { types[$0] == "full_attention" }
+        let hasSharedFullD512 = sharedCount > 0 && (owningCount ..< hiddenLayers).contains {
+            types[$0] == "full_attention"
         }
-        if hasSharedD512, let donor = candidates.indices.last {
+        if hasSharedFullD512, let donor = candidates.indices.last {
             candidates.remove(at: donor)
         }
         guard !candidates.isEmpty else { return nil }
 
-        let allFused = !hasSharedD512
-            && otherDimsAreFused(config: config, text: text, headDim: headDim, target: target)
+        let hasNonFullD512 = headDim == target && types.contains { $0 != "full_attention" }
+        let allFused = !hasSharedFullD512
+            && !hasNonFullD512
+            && otherDimsAreFused(config: config, text: text, dims: [headDim, globalHeadDim].compactMap { $0 }, target: target)
         return Self(layerIndices: Set(candidates), coversAllD512Layers: allFused)
+    }
+
+    func canWrapAll(_ layers: [any KVCache]) -> Bool {
+        layerIndices.allSatisfy { index in
+            layers.indices.contains(index) && (
+                type(of: layers[index]) == KVCacheSimple.self
+                || layers[index] is FusedPrefillD512KVCache
+            )
+        }
     }
 
     func wrap(_ layers: [any KVCache]) -> [any KVCache] {
@@ -58,7 +69,8 @@ struct FusedPrefillD512Plan: Sendable, Equatable {
         guard let plan = options.fusedPrefillD512Plan,
               plan.coversAllD512Layers,
               !FusedPrefillD512Kernel.isDisabled,
-              usesStockAttentionOptions(options: options, prompt: prompt, hasProbe: hasProbe)
+              usesStockAttentionOptions(options: options, prompt: prompt, hasProbe: hasProbe),
+              prompt.reuse.map({ plan.canWrapAll($0.cache.layers) }) ?? true
         else {
             return options.prefillScratch
         }
@@ -88,17 +100,14 @@ struct FusedPrefillD512Plan: Sendable, Equatable {
     private static func otherDimsAreFused(
         config: [String: Any]?,
         text: [String: Any],
-        headDim: Int?,
+        dims: [Int],
         target: Int
     ) -> Bool {
         let mla = PrefillAttentionScratch.mlaDims(config: config, text: text)
         if mla.unfused || mla.dims.contains(where: { !PrefillAttentionScratch.fusedHeadDims.contains($0) }) {
             return false
         }
-        if let headDim, headDim != target {
-            return PrefillAttentionScratch.fusedHeadDims.contains(headDim)
-        }
-        return true
+        return dims.allSatisfy { $0 == target || PrefillAttentionScratch.fusedHeadDims.contains($0) }
     }
 
     private static func layerTypes(

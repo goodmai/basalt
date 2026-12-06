@@ -581,6 +581,55 @@ extension WSCSpeculativeDrafterTests {
         await cache.close()
         #expect(cache.isClosed)
     }
+
+    @Test("Sparse residual collapse, duplicate token temperature scaling, and extreme sampling filters stay finite")
+    func residualCollapseDuplicateScalingAndExtremeFilters() throws {
+        var coveredProbs: [Float] = [0.0, 0.0, 0.0, 0.4, 0.6]
+        let coveringSupport = [
+            WSCSparseCandidate(tokenID: 3, probability: 0.4),
+            WSCSparseCandidate(tokenID: 4, probability: 0.6)
+        ]
+        let fallbackPick = WSCSpeculativeDrafter.sampleResidualInPlace(
+            &coveredProbs, support: coveringSupport, unitRandom: 0.5)
+        #expect(fallbackPick == 4)
+
+        var badQProbs: [Float] = [0.0, 0.25, 0.75]
+        let badSupport = [
+            WSCSparseCandidate(tokenID: 2, probability: .nan),
+            WSCSparseCandidate(tokenID: 1, probability: -0.5)
+        ]
+        let safePick = WSCSpeculativeDrafter.sampleResidualInPlace(
+            &badQProbs, support: badSupport, unitRandom: 0.9)
+        #expect(safePick == 2)
+
+        let dupEntry = try WSCFixture.entry(continuations: [
+            (tokenID: 7, logProb: -1.0),
+            (tokenID: 7, logProb: -1.0),
+            (tokenID: 9, logProb: -0.5)
+        ])
+        let dupDist = try #require(WSCSparseDraftDistribution(entry: dupEntry, temperature: 0.5, vocabularySize: 32))
+        let mergedLog7 = -1.0 + Foundation::log(2.0)
+        let s7 = Foundation::exp(mergedLog7 / 0.5)
+        let s9 = Foundation::exp(-0.5 / 0.5)
+        let expectedP7 = s7 / (s7 + s9)
+        #expect(abs(dupDist.probability(of: 7) - expectedP7) < 1e-12)
+
+        let tinyTempDist = try #require(
+            WSCSparseDraftDistribution(entry: dupEntry, temperature: Float.leastNonzeroMagnitude, vocabularySize: 32))
+        #expect(abs(tinyTempDist.probability(of: 7) - 1.0) < 1e-12)
+
+        let logits = MLXArray([Float(-2.0), 0.5, 4.2, -1.0], [1, 4])
+        for spec in [
+            SamplingSpecification(temperature: Float.leastNonzeroMagnitude, topP: 1.0, topK: 0, minP: 0.0),
+            SamplingSpecification(temperature: 0.7, topP: 1e-8, topK: 0, minP: 0.0),
+            SamplingSpecification(temperature: 0.7, topP: 1.0, topK: 0, minP: 1.5)
+        ] {
+            let probs = WSCSpeculativeDrafter.targetProbabilities(logits: logits, specification: spec)
+            #expect(probs.allSatisfy { $0.isFinite && $0 >= 0 })
+            #expect(abs(probs[2] - 1.0) < 1e-5)
+            #expect(abs(probs.reduce(0, +) - 1.0) < 1e-5)
+        }
+    }
 }
 
 private extension Array where Element == Int {

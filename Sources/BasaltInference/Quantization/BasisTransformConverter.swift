@@ -241,7 +241,9 @@ extension BasisTransformConverter {
         }
         return (shards, totalBytes)
     }
+}
 
+extension BasisTransformConverter {
     package static func exportCanonicalShards(
         from source: URL,
         to output: URL,
@@ -251,18 +253,18 @@ extension BasisTransformConverter {
         let fqManifest = try BasisTransformNativeLoader.flatQuantManifest(in: source)
         let lirManifest = try BasisTransformNativeLoader.lirQuantManifest(in: source)
         let rawCfg = try Data(contentsOf: source.appending(component: "config.json"))
+        let cfgJSON = (try? JSONSerialization.jsonObject(with: rawCfg)) as? [String: Any] ?? [:]
         let perLayer = (try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawCfg))?.perLayerQuantization
         try prepareDenseSidecars(source, output, dtype)
-        let shardNames = try FileManager.default.contentsOfDirectory(atPath: source.path)
-            .filter { $0.hasSuffix(".safetensors") }
-            .sorted()
+        let shardNames = UniversalSourceReader.shardNames(in: source)
         var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
         var summary = WeightConverter.Summary()
         summary.bytesBefore = Int(UniversalSourceReader.directoryWeightBytes(source))
         let decodeCtx = ShardDecodeContext(
             fqModules: fqManifest?.modules,
             lirModules: lirManifest?.modules,
-            perLayer: perLayer)
+            perLayer: perLayer,
+            directGlobalScaled: SourceLayout.directGlobalScaledLayers(in: cfgJSON))
         var companions = ShardCompanions(shards: shardNames.map { source.appending(component: $0) })
         for name in shardNames {
             let shard = source.appending(component: name)
@@ -289,10 +291,11 @@ extension BasisTransformConverter {
         var fqModules: [String: FlatQuantLayerSpec]?
         var lirModules: [String: LIRQuantLayerSpec]?
         var perLayer: BaseConfiguration.PerLayerQuantization?
+        var directGlobalScaled: Set<String> = []
     }
 
     private static let companionSuffixes = [
-        ".scales", ".biases", ".p1", ".p2", ".clip_bounds",
+        ".scales", ".biases", ".global_scale", ".p1", ".p2", ".clip_bounds",
         ".row_scale", ".perm", ".givens_pairs", ".givens_angles", ".diag_scale",
     ]
 
@@ -338,14 +341,34 @@ extension BasisTransformConverter {
             return (layer.unrotatedDenseWeight().asType(dtype), 6 + (biases != nil ? 1 : 0))
         }
         if let scales = arrays["\(base).scales"] {
-            let biases = arrays["\(base).biases"]
-            let q = context.perLayer?.quantization(layer: base) ?? context.perLayer?.quantization(layer: alt)
-            let bits = q?.bits ?? ((tensor.dim(-1) * 32) / max(1, scales.dim(-1) * 64))
-            let group = q?.groupSize ?? 64
-            let mode = q?.mode ?? (scales.dtype == .uint8 && biases == nil ? .mxfp4 : .affine)
-            let deq = MLX.dequantized(tensor, scales: scales, biases: biases, groupSize: group, bits: bits, mode: mode, dtype: dtype)
-            return (deq, 2 + (biases != nil ? 1 : 0))
+            return decodeUntouchedQuantized(
+                base: base, tensor: tensor, scales: scales, arrays: arrays, dtype: dtype, context: context)
         }
         return (tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor, 1)
+    }
+
+    private static func decodeUntouchedQuantized(
+        base: String,
+        tensor: MLXArray,
+        scales: MLXArray,
+        arrays: [String: MLXArray],
+        dtype: DType,
+        context: ShardDecodeContext
+    ) -> (MLXArray, Int) {
+        let alt = base.hasPrefix("language_model.") ? String(base.dropFirst("language_model.".count)) : "language_model.\(base)"
+        let biases = arrays["\(base).biases"]
+        let globalScale = arrays["\(base).global_scale"]
+        let q = context.perLayer?.quantization(layer: base) ?? context.perLayer?.quantization(layer: alt)
+        let bits = q?.bits ?? ((tensor.dim(-1) * 32) / max(1, scales.dim(-1) * 64))
+        let group = q?.groupSize ?? 64
+        let mode = q?.mode ?? (scales.dtype == .uint8 && biases == nil ? .mxfp4 : .affine)
+        let quant = BaseConfiguration.Quantization(groupSize: group, bits: bits, mode: mode)
+        let isDirect = context.directGlobalScaled.contains(base) || context.directGlobalScaled.contains(alt)
+        let deq = isDirect
+            ? UniversalSourceReader.dequantizeDirectGlobalScale(
+                tensor, scales: scales, biases: biases, globalScale: globalScale, quantization: quant, dtype: dtype)
+            : UniversalSourceReader.dequantizeWithGlobalScale(
+                tensor, scales: scales, biases: biases, globalScale: globalScale, quantization: quant, dtype: dtype)
+        return (deq, 2 + (biases != nil ? 1 : 0) + (globalScale != nil ? 1 : 0))
     }
 }

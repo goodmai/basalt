@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import MLX
 import BasaltCore
 
@@ -55,17 +56,33 @@ struct PreparedVisionImage {
 }
 
 enum VisionImagePreprocessor {
+    static let maxDimension = 16_384
+
     static func preprocess(_ image: ImageInput, config: VisionPreprocessorConfig) throws(BasaltError) -> PreparedVisionImage {
+        try ImageInput.checkPixels(image.data)
+        let orientation = try inspectOrientationAndBounds(image.data)
         let decoded = try ImagePNGCodec.decodePixels(image.data)
-        return preprocessDecoded(decoded, config: config)
+        return try preprocessDecoded(decoded, config: config, orientation: orientation)
     }
 
-    static func preprocessDecoded(_ decoded: DecodedImageBuffer, config: VisionPreprocessorConfig) -> PreparedVisionImage {
-        let (targetH, targetW) = config.targetImageSize(originalWidth: decoded.width, originalHeight: decoded.height)
+    static func preprocessDecoded(
+        _ decoded: DecodedImageBuffer,
+        config: VisionPreprocessorConfig,
+        orientation: UInt32 = 1
+    ) throws(BasaltError) -> PreparedVisionImage {
+        guard decoded.width > 0, decoded.height > 0,
+              decoded.width <= maxDimension, decoded.height <= maxDimension else {
+            throw .invalidRequestStructure(
+                details: "image dimensions \(decoded.width)x\(decoded.height) exceed the \(maxDimension)px per-axis limit"
+            )
+        }
         let rgba = MLXArray(decoded.pixels, [decoded.height, decoded.width, decoded.channels])
-        let rgb = rgba[0..., 0..., 0 ..< 3].asType(.float32)
-        var resized = VisionImageResampler.resizeHWC(rgb, height: targetH, width: targetW, mode: config.resample)
-        if targetH != decoded.height || targetW != decoded.width {
+        let oriented = applyOrientation(rgba[0..., 0..., 0 ..< 3].asType(.float32), orientation: orientation)
+        let orientedH = oriented.dim(0)
+        let orientedW = oriented.dim(1)
+        let (targetH, targetW) = config.targetImageSize(originalWidth: orientedW, originalHeight: orientedH)
+        var resized = VisionImageResampler.resizeHWC(oriented, height: targetH, width: targetW, mode: config.resample)
+        if targetH != orientedH || targetW != orientedW {
             resized = clip(resized, min: Float(0.0), max: Float(1.0))
         }
         if config.scaleBeforeNormalize != 1.0 {
@@ -74,6 +91,7 @@ enum VisionImagePreprocessor {
         let mean = MLXArray(config.mean, [1, 1, 3])
         let std = MLXArray(config.std, [1, 1, 3])
         let normalized = (resized - mean) / std
+        eval(normalized)
         let patchSize = max(1, config.patchSize)
         return PreparedVisionImage(
             pixelValuesHWC: normalized,
@@ -91,5 +109,40 @@ enum VisionImagePreprocessor {
             .reshaped(gridHeight, patchSize, gridWidth, patchSize, channels)
             .transposed(0, 2, 1, 3, 4)
             .reshaped(gridHeight * gridWidth, patchSize * patchSize * channels)
+    }
+
+    private static func inspectOrientationAndBounds(_ data: Data) throws(BasaltError) -> UInt32 {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return 1
+        }
+        if let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int,
+           (width > maxDimension || height > maxDimension) {
+            throw .invalidRequestStructure(
+                details: "image dimensions \(width)x\(height) exceed the \(maxDimension)px per-axis limit"
+            )
+        }
+        if let raw = props[kCGImagePropertyOrientation] as? UInt32 {
+            return raw
+        }
+        if let raw = props[kCGImagePropertyOrientation] as? Int, raw >= 1, raw <= 8 {
+            return UInt32(raw)
+        }
+        return 1
+    }
+
+    private static func applyOrientation(_ rgb: MLXArray, orientation: UInt32) -> MLXArray {
+        switch orientation {
+        case 2: rgb[0..., .stride(by: -1), 0...]
+        case 3: rgb[.stride(by: -1), .stride(by: -1), 0...]
+        case 4: rgb[.stride(by: -1), 0..., 0...]
+        case 5: rgb.transposed(1, 0, 2)
+        case 6: rgb.transposed(1, 0, 2)[0..., .stride(by: -1), 0...]
+        case 7: rgb.transposed(1, 0, 2)[.stride(by: -1), .stride(by: -1), 0...]
+        case 8: rgb.transposed(1, 0, 2)[.stride(by: -1), 0..., 0...]
+        default: rgb
+        }
     }
 }

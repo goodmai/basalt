@@ -217,3 +217,55 @@ struct BWSEFormatTests {
         }
     }
 }
+
+extension BWSEFormatTests {
+    @Test("BWSE & DKECalib decode Data slices, reject compiled-flag mismatch, and handle read-only CoW sources")
+    func sliceDecodeCompiledMismatchAndReadOnlyCoW() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "bwse-audit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rule = FactEditRule(
+            subjectAliases: ["Orion"],
+            calibrationPrompts: ["Orion is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "star"))
+        let uncompiled = try BWSEArtifact(rules: [rule])
+        let encoded = try BWSEFormat.encode(uncompiled)
+        let framed = Data([0xAA, 0xBB, 0xCC]) + encoded
+        let sliced = framed.dropFirst(3)
+        #expect(sliced.startIndex == 3)
+        let decoded = try BWSEFormat.decode(from: sliced)
+        #expect(decoded == uncompiled)
+
+        let calib = try DKECalibArtifact(
+            metadata: DKECalibMetadata(modelFP: "m", tokSHA256: "t", quantProfile: "q4"),
+            shape: DKECalibShape(layer: 1, hiddenDim: 4, projectedDim: 2, negCount: 1),
+            mu: [1, 2, 3, 4],
+            wWhit: [1, 0, 0, 0, 0, 1, 0, 0],
+            bNegBits: [Float16(0.5).bitPattern, Float16(-0.5).bitPattern])
+        let calibEncoded = try DKECalibFormat.encode(calib)
+        let calibSliced = (Data([0x11, 0x22]) + calibEncoded).dropFirst(2)
+        #expect(try DKECalibFormat.decode(from: calibSliced) == calib)
+
+        let fileURL = dir.appending(component: "readonly.bwse")
+        try BWSEDiskIO.writeAtomicCoW(sliced, to: fileURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: fileURL.path)
+        var updated = encoded
+        updated[BWSEFormat.pageAlignment] ^= 0x01
+        let updatedSlice = (Data([0x99]) + updated).dropFirst(1)
+        try BWSEDiskIO.writeAtomicCoW(updatedSlice, to: fileURL, preservingCoWFrom: fileURL)
+        #expect(try Data(contentsOf: fileURL) == updated)
+
+        var bad = encoded
+        let metaBytes = try JSONEncoder().encode(BWSEHeaderMetadata(
+            cacheKey: nil, overlayFP: uncompiled.overlayFP, defaultPrecedence: .base, hasCompiledPayloads: true))
+        bad.replaceSubrange(BWSEFormat.fixedHeaderBytes ..< BWSEFormat.fixedHeaderBytes + metaBytes.count, with: metaBytes)
+        var metaLen = UInt64(metaBytes.count).littleEndian
+        withUnsafeBytes(of: &metaLen) { bad.replaceSubrange(120 ..< 128, with: $0) }
+        let p1 = DKECalibIntegrity.crc32c(bad.bytes.extracting(0 ..< 132))
+        var crc = DKECalibIntegrity.crc32c(bad.bytes.extracting(136 ..< BWSEFormat.pageAlignment), seed: p1).littleEndian
+        withUnsafeBytes(of: &crc) { bad.replaceSubrange(132 ..< 136, with: $0) }
+        #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: bad) }
+    }
+}

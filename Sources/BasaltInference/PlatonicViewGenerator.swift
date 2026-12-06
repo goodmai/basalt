@@ -26,6 +26,7 @@ public enum PlatonicViewGenerator {
         textGenerator: TextGenerator? = nil
     ) throws -> (report: PlatonicViewSearchReport, dataset: GoodViewDataset) {
         try PlatonicViewSearchCore.validate(request)
+        try ensureAttentionEncoderSupported(context.model)
         let corpus = try loadCorpus(from: request.corpusPath, limit: request.maxCorpusScenes)
         let validationTexts = Array(corpus.prefix(min(request.validationScenes, corpus.count)))
         let (probeAnchors, probeTexts) = try loadProbePairs(request)
@@ -155,15 +156,29 @@ extension PlatonicViewGenerator {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func ensureAttentionEncoderSupported(_ model: any LanguageModel) throws(BasaltError) {
+        let probe = LeJEPABackbone.encode(
+            model: model,
+            inputIds: MLXArray([Int32(0)]).reshaped(1, 1),
+            attentionMask: MLXArray([Int32(1)]).reshaped(1, 1),
+            isCausal: false
+        )
+        guard probe.hiddenStates != nil || probe.pooledOutput != nil else {
+            throw .invalidRequestStructure(details: "platonic: this architecture has no attention-only encoder path")
+        }
+    }
+
     private static func loadCorpus(from path: String, limit: Int) throws(BasaltError) -> [String] {
-        let resolved = URL(fileURLWithPath: (path as NSString).expandingTildeInPath).resolvingSymlinksInPath()
+        let rawURL = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        let resolved = rawURL.resolvingSymlinksInPath()
+        let ext = rawURL.pathExtension.isEmpty ? resolved.pathExtension : rawURL.pathExtension
         let raw: String
         do {
             raw = try String(contentsOf: resolved, encoding: .utf8)
         } catch {
             throw .invalidRequestStructure(details: "pvs: could not read corpus at \(path): \(error.localizedDescription)")
         }
-        let parsed = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: resolved.pathExtension)
+        let parsed = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: ext)
         return Array(parsed.prefix(limit))
     }
 
@@ -173,14 +188,16 @@ extension PlatonicViewGenerator {
         }
         let anchorsURL = URL(fileURLWithPath: (anchorsPath as NSString).expandingTildeInPath)
         let anchors = try PlatonicBridge.loadMatrix(from: anchorsURL)
-        let textsURL = URL(fileURLWithPath: (textsPath as NSString).expandingTildeInPath).resolvingSymlinksInPath()
+        let rawTextsURL = URL(fileURLWithPath: (textsPath as NSString).expandingTildeInPath)
+        let textsURL = rawTextsURL.resolvingSymlinksInPath()
+        let ext = rawTextsURL.pathExtension.isEmpty ? textsURL.pathExtension : rawTextsURL.pathExtension
         let raw: String
         do {
             raw = try String(contentsOf: textsURL, encoding: .utf8)
         } catch {
             throw .invalidRequestStructure(details: "pvs: could not read probe texts at \(textsPath): \(error.localizedDescription)")
         }
-        let texts = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: textsURL.pathExtension)
+        let texts = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: ext)
         guard texts.count == anchors.dim(0), texts.count >= 2 else {
             throw .invalidRequestStructure(
                 details: "pvs: probe pairs require equal counts >= 2, got \(anchors.dim(0)) anchors and \(texts.count) texts"
@@ -199,6 +216,7 @@ extension PlatonicViewGenerator {
                     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 }
                 try Data(jsonl.utf8).write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             }
         } catch {
             throw .inferenceError("pvs: failed to write views JSONL to \(url.path): \(error.localizedDescription)")
@@ -360,7 +378,7 @@ extension MLXInferenceEngine {
         let (flat, width) = try await Self.labRun(container, "platonic embedding") { context in
             var attachedLoRA = false
             if let adapterPath {
-                let dir = URL(fileURLWithPath: (adapterPath as NSString).expandingTildeInPath)
+                let dir = URL(fileURLWithPath: (adapterPath as NSString).expandingTildeInPath).resolvingSymlinksInPath()
                 let lora = try LoRAContainer.from(directory: dir)
                 try LeJEPABackbone.applyLoRA(lora, to: context.model)
                 attachedLoRA = true

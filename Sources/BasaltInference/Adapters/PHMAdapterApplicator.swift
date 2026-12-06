@@ -25,7 +25,7 @@ public enum PHMAdapterApplicator {
             )
         }
         try spec.validate(prefix: "adapter")
-        guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
+        guard !model.namedModules().contains(where: { $0.1 is LoRALayer || $0.1 is any WSCResidualLayer }) else {
             throw .invalidRequestStructure(details: "adapter: an adapter is already applied; revert it before applying another")
         }
         let allowGlobal: Bool = switch spec.method {
@@ -318,7 +318,7 @@ extension PHMAdapterApplicator {
         targetSuffixes: [String]? = nil
     ) throws(BasaltError) -> [String] {
         try spec.validate(prefix: "adapter")
-        guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
+        guard !model.namedModules().contains(where: { $0.1 is LoRALayer || $0.1 is any WSCResidualLayer }) else {
             throw .invalidRequestStructure(details: "adapter: an adapter is already applied; revert it before applying another")
         }
         guard case .adalora(let initRank, _, let scale) = spec.method else {

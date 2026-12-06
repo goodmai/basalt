@@ -175,6 +175,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
             && format == .mlx
             && !usesPVTune
             && !experimentalMacaqRefine
+            && recipe == .rtn
         try quantAligned.validate(
             recipe: recipe,
             supportsZeroDequant: zeroDequantAllowed,

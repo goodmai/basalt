@@ -191,6 +191,44 @@ struct FlatQuantLIRQuantConverterParityTests {
             }
         }
     }
+
+    @Test("BasisTransformConverter canonical decode preserves global_scale on untouched NVFP4 layers and skips hidden shards")
+    func canonicalDecodePreservesGlobalScaleAndSkipsHiddenShards() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "basis-gs-\(UUID().uuidString)")
+        let src = root.appending(component: "src")
+        let dst = root.appending(component: "dst")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let raw = MLXRandom.normal([16, 32], dtype: .float32, key: MLXRandom.key(7)).asType(.bfloat16)
+        let (wq, scales, gs) = WeightConverter.quantizedNVFP4(raw)
+        let expected = UniversalSourceReader.dequantizeWithGlobalScale(
+            wq, scales: scales, biases: nil, globalScale: gs,
+            quantization: .init(groupSize: 16, bits: 4, mode: .nvfp4), dtype: .float32)
+
+        try save(
+            arrays: ["lm_head.weight": wq, "lm_head.scales": scales, "lm_head.global_scale": gs],
+            url: src.appending(component: "model.safetensors"))
+        try save(
+            arrays: ["junk.weight": MLXArray.zeros([2, 2], dtype: .bfloat16)],
+            url: src.appending(component: ".hidden.safetensors"))
+        let cfg: [String: Any] = [
+            "model_type": "qwen3",
+            "quantization": ["bits": 4, "group_size": 16, "mode": "nvfp4"],
+            "flatquant_quantization": ["version": 1, "bits": 4, "group_size": 64, "alpha": 0.5, "modules": [String: Any]()],
+        ]
+        try JSONSerialization.data(withJSONObject: cfg).write(to: src.appending(component: "config.json"))
+
+        _ = try BasisTransformConverter.exportCanonicalShards(
+            from: src, to: dst, dtype: .float32,
+            prepareDenseSidecars: UniversalSourceReader.prepareCleanDenseConfigAndSidecars)
+        let out = try loadArrays(url: dst.appending(component: "model.safetensors"))
+        #expect(out["lm_head.global_scale"] == nil)
+        #expect(out["junk.weight"] == nil)
+        let decoded = try #require(out["lm_head.weight"])
+        let diff = abs(decoded - expected).max().item(Float.self)
+        #expect(diff < 1e-4)
+    }
 }
 
 extension FlatQuantLIRQuantConverterParityTests {

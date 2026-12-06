@@ -148,4 +148,19 @@ struct ModelOptConverterWiringTests {
         let problems = await ModelDeepCheck.loadProblems(configuration: try Data(contentsOf: output.appending(component: "config.json")), tensors: tensors, metadata: [:])
         #expect(problems.isEmpty, "\(problems.prefix(5))")
     }
+
+    @Test("convert --to nvfp4 from ModelOpt with loftq recipe does not bypass quant-aligned init via lossless import fast path")
+    func modelOptToNVFP4LoftQEmitsInitialAdapter() async throws {
+        let root = ModelOptImporterTests.temporary("modelopt-loftq")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(component: "modelopt")
+        _ = try ModelOptImporterTests.write(.gemma4Moe, at: source, algorithm: "NVFP4") { _ in false }
+        let converted = root.appending(component: "converted")
+        var request = ModelConversionRequest(source: source.path, outputId: "local/nvfp4-loftq", target: .nvfp4, recipe: "loftq", stream: false)
+        request.loftqIterations = 1
+        request.loftqRank = 4
+        let result = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: source, outputURL: converted) { _ in }
+        let initPath = try #require(result.adapterInitPath)
+        #expect(FileManager.default.fileExists(atPath: URL(fileURLWithPath: initPath).appending(component: "adapters.safetensors").path))
+    }
 }

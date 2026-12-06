@@ -66,7 +66,7 @@ public struct CoreAIEmbeddingService: EmbeddingEngine {
         let total = tokens.reduce(0) { $0 + $1.count }
         guard total <= EmbeddingLimits.maxTokens else { throw .contextLengthExceeded(maxTokens: EmbeddingLimits.maxTokens, requested: total) }
         guard await admission.enter() else { throw .serverBusy(retryAfterSeconds: 1) }
-        defer { await admission.leave() }
+        defer { await withTaskCancellationShield { await admission.leave() } }
         var vectors: [[Float]] = []
         for row in tokens {
             do {

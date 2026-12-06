@@ -233,10 +233,7 @@ extension UniversalSourceReader {
         dtype: DType
     ) throws -> WeightConverter.Summary {
         try prepareCleanDenseConfigAndSidecars(from: source, to: output, dtype: dtype)
-        let fm = FileManager.default
-        let shardNames = try fm.contentsOfDirectory(atPath: source.path)
-            .filter { $0.hasSuffix(".safetensors") }
-            .sorted()
+        let shardNames = shardNames(in: source)
         var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
         var summary = WeightConverter.Summary()
         summary.bytesBefore = Int(directoryWeightBytes(source))
@@ -444,10 +441,10 @@ extension UniversalSourceReader {
         }
         if let ql = module as? QuantizedLinear {
             markAllParameters(of: ql, prefix: prefix, into: &handledKeys)
-            let w = dequantized(
+            let q = BaseConfiguration.Quantization(groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
+            let w = dequantizeWithGlobalScale(
                 ql.weight, scales: ql.scales, biases: ql.biases,
-                groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode,
-                globalScale: ql.globalScale, dtype: dtype)
+                globalScale: ql.globalScale, quantization: q, dtype: dtype)
             return weightBiasDict(prefix: prefix, weight: w, bias: ql.bias, dtype: dtype)
         }
         if let qsw = module as? QuantizedSwitchLinear {
@@ -459,10 +456,10 @@ extension UniversalSourceReader {
         }
         if let qemb = module as? QuantizedEmbedding {
             markAllParameters(of: qemb, prefix: prefix, into: &handledKeys)
-            let w = dequantized(
+            let q = BaseConfiguration.Quantization(groupSize: qemb.groupSize, bits: qemb.bits, mode: qemb.mode)
+            let w = dequantizeWithGlobalScale(
                 qemb.weight, scales: qemb.scales, biases: qemb.biases,
-                groupSize: qemb.groupSize, bits: qemb.bits, mode: qemb.mode,
-                globalScale: qemb.globalScale, dtype: dtype)
+                globalScale: qemb.globalScale, quantization: q, dtype: dtype)
             return weightBiasDict(prefix: prefix, weight: w, bias: nil, dtype: dtype)
         }
         return nil

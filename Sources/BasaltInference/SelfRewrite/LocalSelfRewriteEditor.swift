@@ -30,6 +30,6 @@ public struct LocalSelfRewriteEditor: EditSessionEditor {
             maxContextTokens: maxContextTokens
         ).prompt
         let reply = try await generate(prompt)
-        return try EditEditorTurn.parseJSON(from: reply)
+        return try EditEditorTurn.parseLocalEditorTurn(from: reply)
     }
 }

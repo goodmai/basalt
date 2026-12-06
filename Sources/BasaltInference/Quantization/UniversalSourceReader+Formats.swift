@@ -49,7 +49,7 @@ extension UniversalSourceReader {
         return weightMap
     }
 
-    private static func shardNames(in directory: URL) -> [String] {
+    static func shardNames(in directory: URL) -> [String] {
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
         let present = Set(files.filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") })

@@ -488,3 +488,67 @@ extension QuantAlignedConverterAndInteropTests {
         }
     }
 }
+
+extension QuantAlignedConverterAndInteropTests {
+    @Test("CLI zero-dequant refuses --qat-refine and --sinq combinations")
+    func zeroDequantCLIRefusesQATAndSINQ() throws {
+        do {
+            _ = try ConvertSubcommand.parse(["src-dir", "--to", "affine:4:64", "--out", "dst-dir", "--adapter", "qa-dir", "--qat-refine", "--adapter-merge-mode", "zero-dequant"])
+            Issue.record("expected validation failure for zero-dequant with --qat-refine")
+        } catch {
+            #expect("\(error)".contains("zero-dequant"))
+        }
+
+        do {
+            _ = try ConvertSubcommand.parse(["src-dir", "--to", "affine:4:64", "--out", "dst-dir", "--adapter", "qa-dir", "--sinq", "--adapter-merge-mode", "zero-dequant"])
+            Issue.record("expected validation failure for zero-dequant with --sinq")
+        } catch {
+            #expect("\(error)".contains("zero-dequant"))
+        }
+    }
+
+    @Test("UniversalModelConverter validates zero-dequant against non-affine targets, qatRefine, and non-RTN recipes")
+    func coreZeroDequantConflictMatrix() throws {
+        let affineDetected = DetectedSourceCheckpoint(format: "affine:4:64", effectiveBPW: 4.5, totalBytes: 1024, requiresCanonicalDecode: false)
+        var nonAffine = ModelConversionRequest(source: "org/m", outputId: "local/o", target: .mxfp4, stream: false)
+        nonAffine.adapter = "hf:org/a"
+        nonAffine.adapterMergeMode = .zeroDequant
+        #expect(throws: BasaltError.self) {
+            try UniversalModelConverter.validateConversionRecipeAndMerge(request: nonAffine, detected: affineDetected)
+        }
+
+        var withQAT = ModelConversionRequest(source: "org/m", outputId: "local/o", target: .affine(bits: 4, groupSize: 64), stream: false)
+        withQAT.adapter = "hf:org/a"
+        withQAT.qatRefine = true
+        withQAT.adapterMergeMode = .zeroDequant
+        #expect(throws: BasaltError.self) {
+            try UniversalModelConverter.validateConversionRecipeAndMerge(request: withQAT, detected: affineDetected)
+        }
+
+        var withSINQ = ModelConversionRequest(source: "org/m", outputId: "local/o", target: .affine(bits: 4, groupSize: 64), recipe: "sinq", stream: false)
+        withSINQ.adapter = "hf:org/a"
+        withSINQ.adapterMergeMode = .zeroDequant
+        #expect(throws: BasaltError.self) {
+            try UniversalModelConverter.validateConversionRecipeAndMerge(request: withSINQ, detected: affineDetected)
+        }
+    }
+
+    @Test("UniversalSourceReader decodes QuantizedLinear and QuantizedEmbedding with 1D [1] globalScale via shared helper")
+    func decodeModuleNormalizes1DGlobalScale() {
+        let raw = MLXRandom.normal([16, 32], dtype: .float32, key: MLXRandom.key(42)).asType(.bfloat16)
+        let (wq, scales, scalarGS) = WeightConverter.quantizedNVFP4(raw)
+        let gs1D = scalarGS.reshaped([1])
+        let ql = QuantizedLinear(weight: wq, bias: nil, scales: scales, biases: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs1D)
+        let qemb = QuantizedEmbedding(weight: wq, scales: scales, biases: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs1D)
+        let expected = UniversalSourceReader.dequantizeWithGlobalScale(
+            wq, scales: scales, biases: nil, globalScale: scalarGS,
+            quantization: .init(groupSize: 16, bits: 4, mode: .nvfp4), dtype: .float32)
+
+        var handled: Set<String> = []
+        let decodedLin = UniversalSourceReader.decodeModule(path: "l", module: ql, dtype: .float32, handledKeys: &handled)
+        let decodedEmb = UniversalSourceReader.decodeModule(path: "e", module: qemb, dtype: .float32, handledKeys: &handled)
+        let linDiff = abs((decodedLin?["l.weight"] ?? MLXArray(0)) - expected).max().item(Float.self)
+        let embDiff = abs((decodedEmb?["e.weight"] ?? MLXArray(0)) - expected).max().item(Float.self)
+        #expect(linDiff < 1e-5 && embDiff < 1e-5)
+    }
+}

@@ -102,34 +102,35 @@ public actor MLXInferenceEngine: InferenceEngine {
             try checkGenerationState(guardState)
             reconcileMemoryLimits()
             let claim = try claimCache(namespace, baseNamespace: baseNamespace, plan: plan, tokens: prompt.tokens, mediaEnd: prompt.media.end)
+            var unreleasedLease: Int? = claim.leaseID
+            defer { await releaseClaimedLease(unreleasedLease, tokens: prompt.tokens, epoch: guardState.epoch) }
             let search = AnchorSearch(prompt: prompt.tokens, reused: claim.reuse?.reusedTokens ?? 0, boundary: boundary, limit: effectiveSearchAnchorLimit())
             let anchors = plan.findsAnchors ? await anchorOffsets(rendered, search, container: container, tools: toolSpecs) : []
             let shapedComponents = Self.shaped(components, constraint, rendered.policy, prompt, shaping: shaping, exclusion: exclusion)
-            let dkeComponents = try await applyingDKEHook(
-                to: shapedComponents, for: request, epoch: guardState.epoch, temperature: params.temperature)
+            let dkeComponents = try await applyingDKEHook(to: shapedComponents, for: request, epoch: guardState.epoch, temperature: params.temperature)
             try checkGenerationState(guardState)
             let (constrained, alarm) = NonFiniteLogitGuard.guarding(dkeComponents, temperature: params.temperature)
-            var options = LaunchOptions(
-                params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil,
-                keepsCache: namespace != nil || claim.sharedAHit != nil || claim.sharedACapture != nil,
-                reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
+            var options = LaunchOptions(params: params, components: constrained, tools: constraint?.toolName == nil ? toolSpecs : nil, keepsCache: namespace != nil || claim.sharedAHit != nil || claim.sharedACapture != nil, reasoningPolicy: rendered.policy, defaultReasoningEffort: configuration.reasoningEffort)
             options.promptTokens = prompt.tokens
             try await route(&options, plan, jumpForward: constraint?.fastForward == true, mtpPrefix: claim.mtpPrefix, container: container, epoch: guardState.epoch)
             let blend = plan.blends && guardState.epoch == modelEpoch ? namespace.flatMap { space in cacheBlend.map { ($0, space) } } : nil
-            let cached = CachedPrompt(
-                reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend,
-                sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
+            let cached = CachedPrompt(reuse: claim.reuse, cuts: (claim.fork.map { [$0] } ?? []) + anchors, boundary: boundary, blend: blend, sharedAHit: claim.sharedAHit, sharedACapture: claim.sharedACapture)
+            unreleasedLease = nil
             let launch = try await startLaunch(guardState, prompt: prompt, cached: cached, options: options, leaseID: claim.leaseID)
             launches[claim.leaseID] = launch
-            let route = RelayRoute(
-                namespace: namespace, leaseID: claim.leaseID, epoch: guardState.epoch, container: container, alarm: alarm,
-                startsThinking: Self.relayStartsThinking(prompt, constrained: constraint != nil, policy: rendered.policy),
-                confidenceProbe: confidenceProbe, closesThinking: closesThinking)
+            let route = RelayRoute(namespace: namespace, leaseID: claim.leaseID, epoch: guardState.epoch, container: container, alarm: alarm, startsThinking: Self.relayStartsThinking(prompt, constrained: constraint != nil, policy: rendered.policy), confidenceProbe: confidenceProbe, closesThinking: closesThinking)
             return relayStream(launch, request, prompt, constraint, plan, route: route)
         } catch let err as BasaltError {
             throw err
         } catch {
             throw error is CancellationError ? .cancelled : .inferenceHardwareFailure(reason: error.localizedDescription)
+        }
+    }
+
+    private func releaseClaimedLease(_ leaseID: Int?, tokens: [Int], epoch: ModelEpoch) async {
+        guard let leaseID else { return }
+        await withTaskCancellationShield {
+            await keep(tokens: tokens, namespace: nil, releasing: leaseID, epoch: epoch)
         }
     }
 

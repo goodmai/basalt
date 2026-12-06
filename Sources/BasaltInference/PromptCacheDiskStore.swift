@@ -82,14 +82,15 @@ extension PromptCacheDiskStore {
     }
 
     static func weightIdentity(_ file: URL, resolved: URL) -> String {
-        let attributes = (try? FileManager.default.attributesOfItem(atPath: resolved.path)) ?? [:]
+        let resolvedURL = resolved.resolvingSymlinksInPath()
+        let attributes = (try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)) ?? [:]
         let size = (attributes[.size] as? Int) ?? -1
-        if resolved != file, resolved.deletingLastPathComponent().lastPathComponent == "blobs" {
-            return "blob \(resolved.lastPathComponent) \(size)"
+        if resolvedURL != file, resolvedURL.deletingLastPathComponent().lastPathComponent == "blobs" {
+            return "blob \(resolvedURL.lastPathComponent) \(size)"
         }
         let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         let inode = (attributes[.systemFileNumber] as? Int) ?? 0
-        return "file \(size) \(modified) \(inode) \(sampledContentHash(resolved, size: size))"
+        return "file \(size) \(modified) \(inode) \(sampledContentHash(resolvedURL, size: size))"
     }
 
     static func sampledContentHash(_ file: URL, size: Int) -> String {
@@ -242,7 +243,8 @@ extension PromptCacheDiskStore {
     mutating func discardIfBroken(_ entry: PromptCacheDiskEntry, after error: any Error) -> Bool {
         let file = url(entry.name)
         guard Self.isReadable(file) else { return false }
-        let size = Int64((try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0)
+        let resolvedFile = file.resolvingSymlinksInPath()
+        let size = Int64((try? FileManager.default.attributesOfItem(atPath: resolvedFile.path)[.size] as? Int) ?? 0)
         let intact = (try? ModelInspector.readSafetensors(at: file, fileSize: size).get()) != nil
         guard !intact || !Self.isTransient(error) else { return false }
         discard(entry)
@@ -295,7 +297,8 @@ extension PromptCacheDiskStore {
                     state: cache.state)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
                 try Self.flushToDisk(temporary)
-                let written = Int64((try FileManager.default.attributesOfItem(atPath: temporary.path)[.size] as? Int) ?? 0)
+                let resolvedTemporary = temporary.resolvingSymlinksInPath()
+                let written = Int64((try FileManager.default.attributesOfItem(atPath: resolvedTemporary.path)[.size] as? Int) ?? 0)
                 guard written <= estimate || makeRoom(for: written, keeping: kept.union([name])) else {
                     logger.info("Not persisting \(tokens.count) prompt tokens: \(written >> 20) MB on disk does not fit --prompt-cache-disk-mb")
                     return nil

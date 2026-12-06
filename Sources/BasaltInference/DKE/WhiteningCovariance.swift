@@ -83,7 +83,7 @@ public struct CovarianceAccumulator: Sendable {
     private var chunkM2: [Double]
     private var delta: [Double]
 
-    private static let maxChunkRows = 512
+    private static let maxChunkRows = 2048
 
     public init(hiddenDim: Int) throws(BasaltError) {
         guard hiddenDim > 0 else {
@@ -181,27 +181,39 @@ public struct CovarianceAccumulator: Sendable {
         if chunkDoubles.count < needed {
             chunkDoubles = [Double](repeating: 0, count: needed)
         }
-        for col in 0 ..< hiddenDim {
-            chunkMean[col] = 0
-        }
         let srcOffset = startRow * hiddenDim
-        for row in 0 ..< m {
-            let sBase = srcOffset + row * hiddenDim
-            let dBase = row * hiddenDim
-            for col in 0 ..< hiddenDim {
-                let value = Double(buffer[sBase + col])
-                chunkDoubles[dBase + col] = value
-                chunkMean[col] += value
+        if let srcBase = buffer.baseAddress {
+            chunkDoubles.withUnsafeMutableBufferPointer { dstBuf in
+                guard let dstBase = dstBuf.baseAddress else { return }
+                vDSP_vspdp(srcBase.advanced(by: srcOffset), 1, dstBase, 1, vDSP_Length(needed))
             }
         }
+        let ones = [Double](repeating: 1.0, count: m)
         let invM = 1.0 / Double(m)
-        for col in 0 ..< hiddenDim {
-            chunkMean[col] *= invM
+        chunkDoubles.withUnsafeBufferPointer { matBuf in
+            ones.withUnsafeBufferPointer { onesBuf in
+                chunkMean.withUnsafeMutableBufferPointer { meanBuf in
+                    guard let matBase = matBuf.baseAddress,
+                          let onesBase = onesBuf.baseAddress,
+                          let meanBase = meanBuf.baseAddress else { return }
+                    cblas_dgemv(
+                        CblasRowMajor, CblasTrans,
+                        Int32(m), Int32(hiddenDim),
+                        invM, matBase, Int32(hiddenDim),
+                        onesBase, 1, 0.0, meanBase, 1)
+                }
+            }
         }
-        for row in 0 ..< m {
-            let dBase = row * hiddenDim
-            for col in 0 ..< hiddenDim {
-                chunkDoubles[dBase + col] -= chunkMean[col]
+        ones.withUnsafeBufferPointer { onesBuf in
+            chunkMean.withUnsafeBufferPointer { meanBuf in
+                chunkDoubles.withUnsafeMutableBufferPointer { matBuf in
+                    guard let onesBase = onesBuf.baseAddress,
+                          let meanBase = meanBuf.baseAddress,
+                          let matBase = matBuf.baseAddress else { return }
+                    cblas_dger(
+                        CblasRowMajor, Int32(m), Int32(hiddenDim),
+                        -1.0, onesBase, 1, meanBase, 1, matBase, Int32(hiddenDim))
+                }
             }
         }
         computeUpperChunkM2(rowCount: m)
@@ -222,12 +234,7 @@ public struct CovarianceAccumulator: Sendable {
         if count == 0 {
             mean = chunkMean
             if m > 1 {
-                for row in 0 ..< hiddenDim {
-                    let base = row * hiddenDim
-                    for col in row ..< hiddenDim {
-                        m2[base + col] = chunkM2[base + col]
-                    }
-                }
+                copyUpperTriangle(from: chunkM2, into: &m2)
             }
             count = m
             return
@@ -241,12 +248,7 @@ public struct CovarianceAccumulator: Sendable {
             mean[col] += scaleMean * diff
         }
         if m > 1 {
-            for row in 0 ..< hiddenDim {
-                let base = row * hiddenDim
-                for col in row ..< hiddenDim {
-                    m2[base + col] += chunkM2[base + col]
-                }
-            }
+            addUpperTriangle(chunkM2, into: &m2)
         }
         let d = Int32(hiddenDim)
         delta.withUnsafeBufferPointer { xPtr in
@@ -255,6 +257,32 @@ public struct CovarianceAccumulator: Sendable {
             }
         }
         count = newCount
+    }
+
+    private func copyUpperTriangle(from src: [Double], into dst: inout [Double]) {
+        src.withUnsafeBufferPointer { srcBuf in
+            dst.withUnsafeMutableBufferPointer { dstBuf in
+                guard let sBase = srcBuf.baseAddress, let dBase = dstBuf.baseAddress else { return }
+                for row in 0 ..< hiddenDim {
+                    let offset = row * hiddenDim + row
+                    let len = hiddenDim - row
+                    dBase.advanced(by: offset).update(from: sBase.advanced(by: offset), count: len)
+                }
+            }
+        }
+    }
+
+    private func addUpperTriangle(_ src: [Double], into dst: inout [Double]) {
+        src.withUnsafeBufferPointer { srcBuf in
+            dst.withUnsafeMutableBufferPointer { dstBuf in
+                guard let sBase = srcBuf.baseAddress, let dBase = dstBuf.baseAddress else { return }
+                for row in 0 ..< hiddenDim {
+                    let offset = row * hiddenDim + row
+                    let len = vDSP_Length(hiddenDim - row)
+                    vDSP_vaddD(dBase.advanced(by: offset), 1, sBase.advanced(by: offset), 1, dBase.advanced(by: offset), 1, len)
+                }
+            }
+        }
     }
 }
 

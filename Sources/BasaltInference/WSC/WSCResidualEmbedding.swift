@@ -34,8 +34,9 @@ public final class WSCResidualMLPBlock: Module {
         self.vocabSize = vocabSize
         self.hiddenSize = hiddenSize
         self.residualConfig = config
-        let downKey = seed.map { MLXRandom.key($0) }
-        let upKey = seed.map { MLXRandom.key($0 &+ 1) }
+        let resolvedSeed = seed ?? UInt64.random(in: 1 ... UInt64.max)
+        let downKey = MLXRandom.key(resolvedSeed)
+        let upKey = MLXRandom.key(resolvedSeed &+ 1)
         let downWeight = MLXRandom.normal(
             [config.bottleneckDim, hiddenSize + 4],
             dtype: .float32,
@@ -60,6 +61,7 @@ public final class WSCResidualMLPBlock: Module {
         )
         self._gate.wrappedValue = MLXArray.zeros([1], dtype: .float32)
         super.init()
+        eval(self)
     }
 
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
@@ -78,6 +80,7 @@ public final class WSCResidualMLPBlock: Module {
         guard tokens2D.ndim == 2 else { return baseOutput }
         let batchSize = tokens2D.dim(0)
         let seqLen = tokens2D.dim(1)
+        guard batchSize > 0, seqLen > 0 else { return baseOutput }
         let h0 = wasOneDim ? baseOutput.reshaped(1, seqLen, hiddenSize) : baseOutput
         let batch = WSCResidualRuntimeResolver.resolve(
             tokens2D: tokens2D,
@@ -85,6 +88,9 @@ public final class WSCResidualMLPBlock: Module {
             seqLen: seqLen,
             config: residualConfig
         )
+        if !training, !batch.hasActiveHit {
+            return baseOutput
+        }
         let (ids, probs, meta) = batch.makeMLXArrays()
         let candidateEmbeds = stopGradient(lookupEmbeddings(ids)).asType(.float32)
         let probWeights = probs.reshaped(batchSize, seqLen, residualConfig.topK, 1)

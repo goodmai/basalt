@@ -154,7 +154,8 @@ extension UniversalModelConverter {
         }
 
         do {
-            if detected.format.hasPrefix("modelopt:"), resolvedRequest.target == .nvfp4, !resolvedRequest.pvTune, !resolvedRequest.macaqRefine, resolvedRequest.adapter == nil {
+            let isRTN = (resolvedRequest.recipe ?? QuantizationRecipe.rtn.rawValue).lowercased() == QuantizationRecipe.rtn.rawValue
+            if detected.format.hasPrefix("modelopt:"), resolvedRequest.target == .nvfp4, isRTN, !resolvedRequest.pvTune, !resolvedRequest.macaqRefine, !resolvedRequest.qatRefine, resolvedRequest.adapter == nil {
                 return try await importModelOpt(request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress)
             }
             if resolvedRequest.target == .gaugeRoPE {

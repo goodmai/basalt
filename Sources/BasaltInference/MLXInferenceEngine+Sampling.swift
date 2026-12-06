@@ -310,7 +310,6 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHo
             promptPrefetched = true
             let full = prompt.asType(.uint32).asArray(UInt32.self)
             chain.prefetchPrompt(fullTokens: full, cachedPrefixCount: cachedPrefixCount)
-            return
         }
         chain.mutateDecodeHooks { hook in
             hook.prefetchDraftTokens(last: last, draft: draft)
@@ -321,6 +320,13 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHo
         guard chain.hasDecodeHook else { return }
         chain.mutateDecodeHooks { hook in
             hook.advanceSpeculativeStep(committedToken: committedToken, position: position)
+        }
+    }
+
+    mutating func prepareSpeculativeReplay() {
+        guard chain.hasDecodeHook else { return }
+        chain.mutateDecodeHooks { hook in
+            hook.prepareSpeculativeReplay()
         }
     }
 

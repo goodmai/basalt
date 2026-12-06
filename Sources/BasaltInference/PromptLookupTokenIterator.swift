@@ -359,16 +359,16 @@ private extension PromptLookupTokenIterator {
             let remaining = maxTokens.map { $0 - tokenCount } ?? Int.max
             let fusesNext = !grammarJumpForward && queuedForced.isEmpty && emitted.count < remaining && !DecodeHookPipeline.hasHooks(processor)
             let replayed = Array(fed[...acceptedDrafts]) + (fusesNext ? [emitted[emitted.count - 1]] : [])
+            DecodeHookPipeline.prepareSpeculativeReplay(&processor)
             let logits = forward(LMInput.Text(tokens: MLXArray(replayed.map(Int32.init)))).logits[0..., -1, 0...]
             if fusesNext {
                 let next = DecodedStep(token: sample(logits), successor: recyclesTokens ? argMax(logits, axis: -1) : nil)
                 asyncEval([next.token] + (next.successor.map { [$0] } ?? []))
                 inFlight = next
-            } else {
-                DecodeHookPipeline.endSpeculativeRound(&processor)
             }
             (replayRounds, verifyCalls) = (replayRounds + 1, verifyCalls + 1)
         }
+        DecodeHookPipeline.endSpeculativeRound(&processor)
     }
 }
 

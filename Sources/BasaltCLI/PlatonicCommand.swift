@@ -148,6 +148,12 @@ struct PlatonicFitBridgeSubcommand: AsyncParsableCommand {
 
     func validate() throws {
         try PlatonicBridgeConfig(method: method, regularization: lambda, normalizeRows: normalizeRows).validate()
+        if adapter != nil, model == nil {
+            throw ValidationError("--adapter requires --model to embed raw texts")
+        }
+        if textKey != nil, model != nil {
+            throw ValidationError("--text-key cannot be combined with --model (raw text corpus has no tensor keys)")
+        }
     }
 
     mutating func run() async throws {
@@ -166,12 +172,14 @@ struct PlatonicFitBridgeSubcommand: AsyncParsableCommand {
     }
 
     private func loadOrEmbedTexts() async throws -> MLXArray {
-        let textsURL = URL(fileURLWithPath: (texts as NSString).expandingTildeInPath).resolvingSymlinksInPath()
+        let rawURL = URL(fileURLWithPath: (texts as NSString).expandingTildeInPath)
+        let textsURL = rawURL.resolvingSymlinksInPath()
         guard let model else {
-            return try PlatonicBridge.loadMatrix(from: textsURL, tensorKey: textKey)
+            return try PlatonicBridge.loadMatrix(from: rawURL, tensorKey: textKey)
         }
+        let ext = rawURL.pathExtension.isEmpty ? textsURL.pathExtension : rawURL.pathExtension
         let raw = try String(contentsOf: textsURL, encoding: .utf8)
-        let strings = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: textsURL.pathExtension)
+        let strings = try PlatonicViewSearchCore.parseCorpus(raw, pathExtension: ext)
         let modelPath = try PlatonicCLIHelper.resolveModelPath(model)
         let engine = MLXInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine)

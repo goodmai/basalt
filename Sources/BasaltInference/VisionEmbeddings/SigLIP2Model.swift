@@ -62,45 +62,63 @@ enum SigLIP2Sanitizer {
         var result: [String: MLXArray] = [:]
         result.reserveCapacity(weights.count)
         for (rawKey, rawValue) in weights {
-            var key = rawKey
-            if visionOnly {
-                if !hasVisionPrefix && isUnprefixedVisionKey(key) {
-                    key = "vision_model." + key
-                } else if key.hasPrefix("text_model.") || key == "logit_scale" || key == "logit_bias" {
-                    continue
-                }
-            }
-            if key.hasSuffix(".position_ids") {
+            guard let key = resolvedKey(rawKey, visionOnly: visionOnly, hasVisionPrefix: hasVisionPrefix) else {
                 continue
             }
-            if key.hasSuffix(".head.attention.in_proj_weight"), rawValue.dim(0) % 3 == 0 {
-                let prefix = String(key.dropLast("in_proj_weight".count))
-                let dim = rawValue.dim(0) / 3
-                result[prefix + "q_proj.weight"] = rawValue[0 ..< dim, 0...]
-                result[prefix + "k_proj.weight"] = rawValue[dim ..< (2 * dim), 0...]
-                result[prefix + "v_proj.weight"] = rawValue[(2 * dim) ..< (3 * dim), 0...]
+            if insertSplitAttentionProj(key: key, value: rawValue, into: &result) {
                 continue
             }
-            if key.hasSuffix(".head.attention.in_proj_bias"), rawValue.dim(0) % 3 == 0 {
-                let prefix = String(key.dropLast("in_proj_bias".count))
-                let dim = rawValue.dim(0) / 3
-                result[prefix + "q_proj.bias"] = rawValue[0 ..< dim]
-                result[prefix + "k_proj.bias"] = rawValue[dim ..< (2 * dim)]
-                result[prefix + "v_proj.bias"] = rawValue[(2 * dim) ..< (3 * dim)]
-                continue
-            }
-            if key == "vision_model.embeddings.patch_embedding.weight", rawValue.ndim == 4 {
-                let nhwc = isMLXFormat ? rawValue : rawValue.transposed(0, 2, 3, 1)
-                result[key] = nhwc.reshaped(nhwc.dim(0), -1)
-                continue
-            }
-            if (key == "logit_scale" || key == "logit_bias"), rawValue.ndim == 0 {
-                result[key] = rawValue.reshaped(1)
-                continue
-            }
-            result[key] = rawValue
+            result[key] = transformedWeight(key: key, value: rawValue, isMLXFormat: isMLXFormat)
         }
         return result
+    }
+
+    private static func resolvedKey(_ rawKey: String, visionOnly: Bool, hasVisionPrefix: Bool) -> String? {
+        var key = rawKey
+        if visionOnly {
+            if !hasVisionPrefix && isUnprefixedVisionKey(key) {
+                key = "vision_model." + key
+            } else if key.hasPrefix("text_model.") || key == "logit_scale" || key == "logit_bias" {
+                return nil
+            }
+        }
+        return key.hasSuffix(".position_ids") ? nil : key
+    }
+
+    private static func insertSplitAttentionProj(
+        key: String,
+        value: MLXArray,
+        into result: inout [String: MLXArray]
+    ) -> Bool {
+        guard value.dim(0) % 3 == 0 else { return false }
+        let dim = value.dim(0) / 3
+        if key.hasSuffix(".head.attention.in_proj_weight") {
+            let prefix = String(key.dropLast("in_proj_weight".count))
+            result[prefix + "q_proj.weight"] = value[0 ..< dim, 0...]
+            result[prefix + "k_proj.weight"] = value[dim ..< (2 * dim), 0...]
+            result[prefix + "v_proj.weight"] = value[(2 * dim) ..< (3 * dim), 0...]
+            return true
+        }
+        if key.hasSuffix(".head.attention.in_proj_bias") {
+            let prefix = String(key.dropLast("in_proj_bias".count))
+            result[prefix + "q_proj.bias"] = value[0 ..< dim]
+            result[prefix + "k_proj.bias"] = value[dim ..< (2 * dim)]
+            result[prefix + "v_proj.bias"] = value[(2 * dim) ..< (3 * dim)]
+            return true
+        }
+        return false
+    }
+
+    private static func transformedWeight(key: String, value: MLXArray, isMLXFormat: Bool) -> MLXArray {
+        if key == "vision_model.embeddings.patch_embedding.weight", value.ndim == 4 {
+            let isAlreadyNHWC = isMLXFormat || (value.dim(3) == 3 && value.dim(1) != 3)
+            let nhwc = isAlreadyNHWC ? value : value.transposed(0, 2, 3, 1)
+            return nhwc.reshaped(nhwc.dim(0), -1)
+        }
+        if (key == "logit_scale" || key == "logit_bias"), value.ndim == 0 {
+            return value.reshaped(1)
+        }
+        return value
     }
 
     private static func isUnprefixedVisionKey(_ key: String) -> Bool {

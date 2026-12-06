@@ -200,8 +200,10 @@ extension ModelsConvertController {
            (req.adapter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
             || !req.target.supportsZeroDequant
             || req.pvTune
-            || req.macaqRefine) {
-            return "adapter_merge_mode zero-dequant requires an adapter repository and unrefined quantized affine target."
+            || req.macaqRefine
+            || req.qatRefine
+            || parsedRecipe(req.recipe) != .rtn) {
+            return "adapter_merge_mode zero-dequant requires an adapter repository, rtn recipe, and unrefined quantized affine target."
         }
         return nil
     }

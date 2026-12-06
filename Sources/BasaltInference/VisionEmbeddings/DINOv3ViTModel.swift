@@ -216,8 +216,12 @@ final class DINOv3ViTModel: Module, BaseLanguageModel {
             if key == "embeddings.mask_token" || key.hasPrefix("rope_embeddings.") {
                 continue
             }
-            if key == "embeddings.patch_embeddings.weight", rawValue.ndim == 4, !isMLXFormat {
-                result[key] = rawValue.transposed(0, 2, 3, 1)
+            if key == "embeddings.patch_embeddings.weight", rawValue.ndim == 4 {
+                let isAlreadyNHWC = rawValue.dim(1) == config.patchSize
+                    && rawValue.dim(2) == config.patchSize
+                    && rawValue.dim(3) == config.numChannels
+                    && (config.patchSize != config.numChannels || isMLXFormat)
+                result[key] = isAlreadyNHWC ? rawValue : rawValue.transposed(0, 2, 3, 1)
             } else {
                 result[key] = rawValue
             }

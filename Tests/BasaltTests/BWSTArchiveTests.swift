@@ -395,4 +395,44 @@ struct BWSTArchiveTestsExtended {
         _ = await (closeA, closeB)
         #expect(cache.isClosed)
     }
+
+    @Test("BWSTVerifier.verify resolves symlinked archives and WSCTieredCache longest-span lookup matches tryLookupSync")
+    func symlinkedArchiveVerifyAndSpanLongestLookup() async throws {
+        let dir = try BWSTArchiveTests.makeTempDir("bwst-symlink")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let blobURL = dir.appending(path: "blob_a1b2c3d4")
+        let docs: [[UInt32]] = (0 ..< 8).map { _ in [1, 2, 3, 4, 5, 6] }
+        let cfg = try CorpusCompileConfiguration(
+            tokenizerSHA256: BWSTArchiveTests.sampleSHA256,
+            vocabSize: 64,
+            orderRange: 2 ... 5,
+            pruning: CorpusPruningPolicy(topK: 8, minCount: 2, variableLengthPayload: true),
+            memoryBudget: .bytes(32_768)
+        )
+        _ = try CorpusCompiler.compile(documents: docs, configuration: cfg, to: blobURL)
+        let symlinkURL = dir.appending(path: "domain.bwst")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: blobURL)
+
+        let verified = try BWSTVerifier.verify(url: symlinkURL, expectedTokenizerSHA256: BWSTArchiveTests.sampleSHA256)
+        #expect(verified.header.contextCount > 0)
+
+        let archive = try BWSTArchive.open(url: symlinkURL, expectedTokenizerSHA256: BWSTArchiveTests.sampleSHA256)
+        let cache = try WSCTieredCache(archive: archive, configuration: WSCTieredCacheConfiguration(tier1MaxOrder: 3))
+        await cache.warmTier1(contexts: [[2, 3], [3]])
+        let history: [UInt32] = [1, 2, 3]
+        let spanHit = cache.tryLookupLongestSync(history: history.span)
+        let directHit = cache.tryLookupSync(contextTokens: [2, 3])
+        #expect(spanHit != nil)
+        #expect(spanHit == directHit)
+        await cache.close()
+
+        let emptyURL = dir.appending(path: "empty.bwst")
+        _ = try CorpusCompiler.compile(documents: [], configuration: cfg, to: emptyURL)
+        let emptyArchive = try BWSTArchive.open(url: emptyURL, expectedTokenizerSHA256: BWSTArchiveTests.sampleSHA256)
+        let emptyCache = try WSCTieredCache(archive: emptyArchive)
+        emptyCache.prefetch(contextTokens: [1, 2, 3, 4], epoch: 1)
+        emptyCache.prefetchTier1(contextTokens: [1, 2])
+        #expect(emptyCache.tryLookupLongestSync(history: history.span) == nil)
+        await emptyCache.close()
+    }
 }

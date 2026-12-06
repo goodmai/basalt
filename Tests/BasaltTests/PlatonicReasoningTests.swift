@@ -172,7 +172,8 @@ extension PlatonicReasoningTests {
 
         let dirPerms = try FileManager.default.attributesOfItem(atPath: bridgeDir.path)[.posixPermissions] as? Int
         let stPerms = try FileManager.default.attributesOfItem(atPath: bridgeDir.appending(component: PlatonicBridge.weightsFileName).path)[.posixPermissions] as? Int
-        #expect(dirPerms == 0o700 && stPerms == 0o700)
+        let metaPerms = try FileManager.default.attributesOfItem(atPath: bridgeDir.appending(component: PlatonicBridge.metadataFileName).path)[.posixPermissions] as? Int
+        #expect(dirPerms == 0o700 && stPerms == 0o600 && metaPerms == 0o600)
 
         let loaded = try PlatonicBridge.load(from: bridgeDir)
         #expect(loaded.metadata == bridge.metadata)
@@ -531,5 +532,117 @@ extension PlatonicReasoningTests {
         await server.dispatch(String(decoding: reqData, as: UTF8.self))
         let responseLine = try #require(capturer.lines.first)
         #expect(responseLine.contains("\"result\"") && responseLine.contains("concept-1"))
+    }
+}
+
+extension PlatonicReasoningTests {
+    @Test("PlatonicBridge handles uncentered Procrustes, rank-0 LOO folds, HF extensionless symlinks, and rejects malformed .npy headers")
+    func bridgeUncenteredRankDeficientSymlinkAndNpyGuards() throws {
+        let dir = try Self.scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let x2 = MLXArray([Float(1), 0, 0, 1], [2, 2])
+        let y2 = MLXArray([Float(0), 1, -1, 0], [2, 2])
+        let uncentered = try PlatonicBridge.fit(
+            anchors: x2, texts: y2,
+            config: PlatonicBridgeConfig(method: .procrustes, regularization: 0, normalizeRows: false, center: false))
+        let pred2 = try uncentered.mapAnchorToText(x2, normalize: false)
+        #expect(MLX.max(MLX.abs(pred2 - y2)).item(Float.self) < 1e-4)
+        #expect(uncentered.metadata.meanCosine > 0.999)
+
+        let dupX = MLXArray([Float(1), 0, 0, 1, 0, 0, 0, 1, 0], [3, 3])
+        let dupY = MLXArray([Float(0), 1, 0, 0, 1, 0, 1, 0, 0], [3, 3])
+        let dupBridge = try PlatonicBridge.fit(anchors: dupX, texts: dupY)
+        #expect(dupBridge.metadata.leaveOneOutMeanCosine.isFinite)
+
+        let blobsDir = dir.appending(path: "blobs")
+        try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        let rawNpy = dir.appending(path: "tmp.npy")
+        let rawSt = dir.appending(path: "tmp.safetensors")
+        try MLX.save(array: x2, url: rawNpy)
+        try MLX.save(arrays: ["emb": x2], url: rawSt)
+        let npyBlob = blobsDir.appending(path: "abcdef123456")
+        let stBlob = blobsDir.appending(path: "fedcba654321")
+        let jsonlBlob = blobsDir.appending(path: "998877665544")
+        try FileManager.default.moveItem(at: rawNpy, to: npyBlob)
+        try FileManager.default.moveItem(at: rawSt, to: stBlob)
+        try Data("{\"text\":\"hello from jsonl\"}\n{\"text\":\"second entry\"}\n".utf8).write(to: jsonlBlob)
+        let symNpy = dir.appending(path: "hf_anchors.npy")
+        let symSt = dir.appending(path: "hf_anchors.safetensors")
+        let symJsonl = dir.appending(path: "hf_bank.jsonl")
+        try FileManager.default.createSymbolicLink(at: symNpy, withDestinationURL: npyBlob)
+        try FileManager.default.createSymbolicLink(at: symSt, withDestinationURL: stBlob)
+        try FileManager.default.createSymbolicLink(at: symJsonl, withDestinationURL: jsonlBlob)
+        #expect(try PlatonicBridge.loadMatrix(from: symNpy).shape == [2, 2])
+        #expect(try PlatonicBridge.loadMatrix(from: symSt, tensorKey: "emb").shape == [2, 2])
+        let loadedBank = try PlatonicReasoner.loadTextBank(textsURL: symJsonl, embeddingsURL: symNpy)
+        #expect(loadedBank.texts == ["hello from jsonl", "second entry"])
+
+        let bombNpy = dir.appending(path: "bomb.npy")
+        let headerStr = "{'descr': '<f4', 'fortran_order': False, 'shape': (1000000000, 1024), }\n"
+        var bombData = Data([0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59, 1, 0, UInt8(headerStr.utf8.count & 0xFF), UInt8((headerStr.utf8.count >> 8) & 0xFF)])
+        bombData.append(contentsOf: headerStr.utf8)
+        try bombData.write(to: bombNpy)
+        #expect(throws: BasaltError.self) { _ = try PlatonicBridge.loadMatrix(from: bombNpy) }
+
+        let badDtypeNpy = dir.appending(path: "int32.npy")
+        let intHeader = "{'descr': '<i4', 'fortran_order': False, 'shape': (2, 2), }\n"
+        var intData = Data([0x93, 0x4E, 0x55, 0x4D, 0x50, 0x59, 1, 0, UInt8(intHeader.utf8.count & 0xFF), 0])
+        intData.append(contentsOf: intHeader.utf8)
+        intData.append(Data(repeating: 0, count: 16))
+        try intData.write(to: badDtypeNpy)
+        #expect(throws: BasaltError.self) { _ = try PlatonicBridge.loadMatrix(from: badDtypeNpy) }
+    }
+
+    @Test("PlatonicTextBank coarse fallback handles duplicate/zero vectors, Mode B guards hiddenDim and restores training mode, and MCP/CLI reject conflicts")
+    func platonicCoarseEdgeCasesDecoderGuardsAndValidation() async throws {
+        let dir = try Self.scratchDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var dupRows: [Float] = []
+        for _ in 0 ..< 8 { dupRows.append(contentsOf: [1, 0, 0, 0]) }
+        dupRows.append(contentsOf: [0, 1, 0, 0])
+        dupRows.append(contentsOf: [0, 0, 0, 0])
+        let texts = (0 ..< 10).map { "item-\($0)" }
+        let bank = try PlatonicTextBank(texts: texts, embeddings: MLXArray(dupRows, [10, 4]), eMeansClusters: 4, seed: 3)
+        let query = MLXArray([Float(0), 1, 0, 0], [1, 4])
+        let res = try #require(bank.retrieve(queryVectors: query, topK: 10, nprobe: 1).first)
+        #expect(res.matches.count == 10 && res.matches.first?.index == 8)
+        let zeroMatch = try #require(res.matches.first(where: { $0.index == 9 }))
+        #expect(abs(zeroMatch.score) < 1e-5)
+
+        let badDecDir = dir.appending(path: "bad_decoder")
+        let badMod = PlatonicLatentPrefixModule(config: PlatonicLatentDecoderConfig(latentDim: 4, hiddenDim: 9999, prefixLength: 2))
+        try badMod.save(to: badDecDir)
+        let decWPerms = try FileManager.default.attributesOfItem(atPath: badDecDir.appending(component: PlatonicLatentPrefixModule.weightsFileName).path)[.posixPermissions] as? Int
+        #expect(decWPerms == 0o600)
+
+        let engine = try await TinyModel.engine(.qwen3)
+        let fixture = try await Self.makeTinyBankFixture(in: dir, engine: engine)
+        let mismatchedMod = PlatonicLatentPrefixModule(
+            config: PlatonicLatentDecoderConfig(latentDim: fixture.bridge.textDim, hiddenDim: 9999, prefixLength: 2))
+        let mismatchDir = dir.appending(path: "mismatch_decoder")
+        try mismatchedMod.save(to: mismatchDir)
+        var mismatchReq = PlatonicReasonRequest(bridgePath: fixture.bridgeDir.path, anchorPath: fixture.anchorFile.path, prompt: "Hi", mode: .latentDecoder)
+        mismatchReq.decoderPath = mismatchDir.path
+        await #expect(throws: BasaltError.self) { _ = try await engine.platonicReason(mismatchReq) }
+
+        #expect(throws: MCPFailure.self) {
+            _ = try PlatonicViewSearchRequest(mcp: ["corpusPath": "/tmp/c.txt", "probeAnchorsPath": "/tmp/a.npy"])
+        }
+        var badClusterReq = PlatonicReasonRequest(bridgePath: "/b", anchorPath: "/a", prompt: "q", mode: .inContext)
+        badClusterReq.bankPath = "/bank.txt"
+        badClusterReq.eMeansClusters = 0
+        #expect(throws: BasaltError.self) { try PlatonicPromptBuilder.validate(badClusterReq) }
+        var conflictDec = PlatonicLatentDecoderTrainRequest(textsPath: "/t.jsonl", output: "/out")
+        conflictDec.embeddingsPath = "/e.npy"
+        conflictDec.jepaAdapterPath = "/a"
+        #expect(throws: BasaltError.self) { try PlatonicPromptBuilder.validate(conflictDec) }
+        #expect(throws: (any Error).self) {
+            _ = try PlatonicFitBridgeSubcommand.parse(["--anchors", "a.npy", "--texts", "t.npy", "--out", "o", "--adapter", "ad"])
+        }
+        #expect(throws: (any Error).self) {
+            _ = try TrainJepaSubcommand.parse(["org/m", "--dataset", "d.jsonl", "--pvs-strategies", "causal"])
+        }
     }
 }

@@ -64,8 +64,11 @@ public enum BWSEDiskIO {
             usedClonefile = true
         } else {
             let code = Darwin.errno
-            guard code == ENOTSUP || code == EXDEV || code == EEXIST else {
+            guard code == ENOTSUP || code == EXDEV || code == EINVAL || code == EEXIST else {
                 throw BWSEDiskError.cloneFailed(source: resolvedSource.path, destination: destination.path, errno: code)
+            }
+            if code == EEXIST {
+                try? FileManager.default.removeItem(at: temporary)
             }
             let raw = try Data(contentsOf: resolvedSource, options: .mappedIfSafe)
             try writeFreshFile(raw, to: temporary)
@@ -98,14 +101,19 @@ public enum BWSEDiskIO {
               Darwin.clonefile(resolvedSource.path, temporary.path, 0) == 0 else {
             return false
         }
-        let existing = try Data(contentsOf: resolvedSource, options: .mappedIfSafe)
+        let existing = try Data(contentsOf: temporary, options: .mappedIfSafe)
         guard existing.count == data.count else {
+            try? FileManager.default.removeItem(at: temporary)
+            return false
+        }
+        guard Darwin.chmod(temporary.path, 0o600) == 0 else {
             try? FileManager.default.removeItem(at: temporary)
             return false
         }
         let fd = Darwin.open(temporary.path, O_RDWR | O_CLOEXEC)
         guard fd >= 0 else {
-            throw BWSEDiskError.openFailed(path: temporary.path, errno: Darwin.errno)
+            try? FileManager.default.removeItem(at: temporary)
+            return false
         }
         defer { _ = Darwin.close(fd) }
         try writeChangedPages(data, comparingAgainst: existing, into: fd, path: temporary.path, pageSize: pageSize)
@@ -122,7 +130,9 @@ public enum BWSEDiskIO {
         var offset = 0
         while offset < target.count {
             let end = min(target.count, offset + pageSize)
-            if target[offset ..< end] != existing[offset ..< end] {
+            let targetRange = (target.startIndex + offset) ..< (target.startIndex + end)
+            let existingRange = (existing.startIndex + offset) ..< (existing.startIndex + end)
+            if target[targetRange] != existing[existingRange] {
                 try writeRange(target, range: offset ..< end, into: fd, path: path)
             }
             offset = end

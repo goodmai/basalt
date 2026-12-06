@@ -654,4 +654,40 @@ extension EntropyGatedFusionTests {
         #expect(archiveCached.counters.prefetched.first?.tokens == [24, 36, 48, 60])
         #expect(archiveCached.counters.lookups.prefix(2) == [[24, 36, 48, 60], [36, 48, 60]])
     }
+
+    @Test("Speculative draft prefetch does not commit unverified drafts or corrupt thinking state, and lambdaMax=0 skips hook")
+    func speculativeDraftIsolationSingleRowParityAndZeroSkip() async throws {
+        let opener: Int32 = 14
+        let closer: Int32 = 15
+        let spec = WSCReasoningSpec(openerTokenIDs: [opener], closerTokenIDs: [closer])
+        let entry = try makeWSCEntry(contextCount: 500, continuations: [(3, -0.25), (7, -1.5)])
+        let archive = MockWSCArchive(minOrder: 2, maxOrder: 4, entries: [[10, 11]: entry])
+        let cfg = WSCFusionConfig(lambdaMax: 0.6, h0: 0.0, tauH: 0.5, n0: 10, inThinking: false)
+        var hook = EntropyGatedFusion(archive: archive, config: cfg, reasoning: spec)
+        hook.prompt(MLXArray([Int32(10), 11]))
+        hook.prefetchTokens([UInt32(10), 11].span)
+        #expect(hook.currentContextTokens == [10, 11])
+
+        let draft: [UInt32] = [UInt32(opener), 99]
+        hook.prefetchDraftTokens(last: 11, draft: draft.span)
+        #expect(hook.currentContextTokens == [10, 11])
+        #expect(!hook.isInsideThinkingBlock)
+
+        hook.advanceSpeculativeStep(committedToken: 22, position: 1)
+        #expect(hook.currentContextTokens == [10, 11, 22])
+
+        let logits = MLXArray([Float(0.2), -0.4, 1.1, 0.5, -1.0, 0.0, 0.3, -0.2], [1, 8])
+        let multi = WSCLogitMixer.fuse(logits: logits, entries: [entry], config: cfg)
+        let single = WSCLogitMixer.fuseSingleRow(logits: logits, vocab: 8, entry: entry, config: cfg)
+        eval(multi, single)
+        #expect(abs(multi - single).max().item(Float.self) < 1e-6)
+
+        var engineCfg = EngineConfiguration(promptCacheBytes: 0)
+        engineCfg.wscFusion = WSCFusionConfig(lambdaMax: 0)
+        engineCfg.wscArchiveLookup = archive
+        let engine = MLXInferenceEngine(engineCfg)
+        let components = await engine.attachingWSCFusion(to: GenerationComponents())
+        let processor = components.makeProcessor(parameters: GenerateParameters(maxTokens: 4, temperature: 0))
+        #expect(!DecodeHookPipeline.hasHooks(processor))
+    }
 }

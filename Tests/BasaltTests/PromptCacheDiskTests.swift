@@ -651,3 +651,21 @@ struct PromptCacheDiskTests {
         #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--prompt-cache-disk-mb", "100", "--prompt-cache-mb", "0"]) }
     }
 }
+
+extension PromptCacheDiskTests {
+    @Test("DJ-3 regression: weightIdentity resolves symlinks locally before statting target shard size")
+    func weightIdentityResolvesSymlinksLocally() throws {
+        let root = DiskFixture.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blobs = root.appendingPathComponent("blobs")
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let payload = Data(repeating: 0xAB, count: 4096)
+        let blob = blobs.appendingPathComponent("sha256-testblob")
+        try payload.write(to: blob)
+        let link = root.appendingPathComponent("model.safetensors")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: blob)
+
+        let identity = PromptCacheDiskStore.weightIdentity(link, resolved: link)
+        #expect(identity == "blob sha256-testblob 4096")
+    }
+}

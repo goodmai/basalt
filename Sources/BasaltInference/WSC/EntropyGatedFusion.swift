@@ -174,6 +174,53 @@ public enum WSCLogitMixer {
     }
 }
 
+extension WSCLogitMixer {
+    package static func fuseSingleRow(
+        logits: MLXArray,
+        vocab: Int,
+        entry: WSCContextEntry,
+        config: WSCFusionConfig
+    ) -> MLXArray {
+        guard vocab > 0,
+              config.lambdaMax.isFinite, config.lambdaMax > 0,
+              config.tauH.isFinite, config.tauH > 0, config.h0.isFinite
+        else {
+            return logits
+        }
+        let row = sanitizeEntry(entry, vocabSize: vocab, config: config)
+        guard row.count > 0, row.kappa > 0 else { return logits }
+        var ids = [Int32](repeating: 0, count: row.count)
+        var logProbs = [Float](repeating: -.infinity, count: row.count)
+        for slot in 0 ..< row.count {
+            ids[slot] = row.ids[slot]
+            logProbs[slot] = row.logProbs[slot]
+        }
+        let flat = logits.reshaped(1, vocab)
+        let confidence = FusedLogitConfidence.compute(flat)
+        let lLLM = flat.asType(.float32)
+        let z = confidence.logSumExp.reshaped(1, 1)
+        let h = confidence.entropy.reshaped(1, 1)
+        let idsArray = MLXArray(ids, [1, row.count])
+        let tableLogP = MLXArray(logProbs, [1, row.count])
+        let gatheredLLM = takeAlong(lLLM, idsArray, axis: -1)
+        let validMask = isFinite(gatheredLLM)
+        let safeTableLogP = MLX.where(validMask, tableLogP, MLXArray(-Float.infinity))
+        let validTableMass = minimum(exp(safeTableLogP).sum(axis: -1, keepDims: true), MLXArray(Float(1.0)))
+        let rowUsable = isFinite(h) .&& isFinite(z) .&& (validTableMass .> Float(0))
+        let logMix = computeLogMixWeight(
+            entropy: h, validTableMass: validTableMass, rowUsable: rowUsable,
+            kappas: MLXArray([row.kappa], [1, 1]), config: config)
+        let safeZ = MLX.where(isFinite(z), z, MLXArray(Float(0)))
+        let safeLLM = MLX.where(validMask, gatheredLLM, MLXArray(Float(0)))
+        let applyTerm = validMask .&& logMix.valid
+        let tableTerm = MLX.where(applyTerm, safeZ + logMix.weight + safeTableLogP, MLXArray(-Float.infinity))
+        let rawFused = logAddExp(safeLLM, tableTerm)
+        let safeFused = MLX.where(isFinite(rawFused), rawFused, MLXArray(Float.greatestFiniteMagnitude))
+        let updatedK = MLX.where(applyTerm, safeFused, gatheredLLM)
+        return putAlong(lLLM, idsArray, values: updatedK, axis: -1).reshaped(logits.shape)
+    }
+}
+
 public struct EntropyGatedFusion: DecodeLogitHook {
     private final class FusionState {
         var history: [UInt32] = []
@@ -239,22 +286,30 @@ public struct EntropyGatedFusion: DecodeLogitHook {
     public mutating func prefetchTokens(_ tokens: Span<UInt32>) {
         if state.pendingPrompt != nil {
             state.pendingPrompt = nil
-            state.pendingSampled.removeAll(keepingCapacity: true)
-            ingestCommitted(tokens)
-            prefetchWindow()
-            return
         }
-        if !state.pendingSampled.isEmpty {
-            let pendingCount = state.pendingSampled.count
-            state.pendingSampled.removeAll(keepingCapacity: true)
-            if pendingCount == 1, tokens.count > 1 {
-                appendCommitted(tokens[0])
-                prefetchSpeculative(tokens)
-                return
-            }
-        }
+        state.pendingSampled.removeAll(keepingCapacity: true)
         ingestCommitted(tokens)
         prefetchWindow()
+    }
+
+    public mutating func prefetchDraftTokens(last: UInt32, draft: Span<UInt32>) {
+        if let pending = state.pendingPrompt {
+            state.pendingPrompt = nil
+            let ids = pending.asType(.uint32).asArray(UInt32.self)
+            ingestCommitted(ids.span)
+        }
+        if !state.pendingSampled.isEmpty {
+            state.pendingSampled.removeAll(keepingCapacity: true)
+            appendCommitted(last)
+        }
+        prefetchSpeculative(draft: draft)
+    }
+
+    public mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int) {
+        if !state.pendingSampled.isEmpty {
+            state.pendingSampled.removeAll(keepingCapacity: true)
+        }
+        appendCommitted(committedToken)
     }
 
     public func process(logits: MLXArray) -> MLXArray {
@@ -270,6 +325,9 @@ public struct EntropyGatedFusion: DecodeLogitHook {
         let vocab = logits.ndim > 0 ? logits.dim(-1) : 0
         let rows = vocab > 0 ? logits.size / vocab : 0
         guard rows > 0, vocab > 0 else { return logits }
+        if rows == 1 {
+            return WSCLogitMixer.fuseSingleRow(logits: logits, vocab: vocab, entry: entry, config: config)
+        }
         let rowEntries = [WSCContextEntry?](repeating: entry, count: rows)
         return WSCLogitMixer.fuse(logits: logits, entries: rowEntries, config: config)
     }
@@ -339,12 +397,12 @@ extension EntropyGatedFusion {
         archive.prefetch(contextTokens: suffix, epoch: state.epoch)
     }
 
-    private func prefetchSpeculative(_ tokens: Span<UInt32>) {
+    private func prefetchSpeculative(draft: Span<UInt32>) {
         guard shouldPrefetch(), maxContextLength > 0 else { return }
         prefetchWindow()
         var scratch = state.history
-        for index in 1 ..< tokens.count {
-            scratch.append(tokens[index])
+        for index in 0 ..< draft.count {
+            scratch.append(draft[index])
             if scratch.count > retainedHistoryLimit {
                 scratch.removeFirst(scratch.count - retainedHistoryLimit)
             }
@@ -356,16 +414,8 @@ extension EntropyGatedFusion {
     }
 
     private func lookupBestEntry() -> WSCContextEntry? {
-        let upper = min(state.history.count, maxContextLength)
-        let lower = minContextLength
-        guard upper >= lower else { return nil }
-        for length in stride(from: upper, through: lower, by: -1) {
-            let suffix = Array(state.history.suffix(length))
-            if let hit = archive.tryLookupSync(contextTokens: suffix) {
-                return hit
-            }
-        }
-        return nil
+        let history = state.history
+        return archive.tryLookupLongestSync(history: history.span)
     }
 }
 
@@ -395,7 +445,7 @@ extension MLXInferenceEngine {
         guard let archive = wscRuntime.archive else { return components }
         var updated = components
         let residualMeta = configuration.experimentalWSCAdapter ? await activeWSCResidualMeta() : nil
-        if let config = wscRuntime.config, config.lambdaMax > 0 || residualMeta == nil {
+        if let config = wscRuntime.config, config.lambdaMax > 0 {
             let spec = await resolvedWSCReasoningSpec(inThinking: config.inThinking)
             updated = updated.appendingBasaltProcessor {
                 EntropyGatedFusion(archive: archive, config: config, reasoning: spec)
