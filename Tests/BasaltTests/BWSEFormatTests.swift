@@ -1,0 +1,219 @@
+import BasaltCore
+import BasaltDKECore
+import Foundation
+import Testing
+
+@Suite("BWSE Binary Format & Crash-Safe CoW Disk IO (#1033)", .serialized)
+struct BWSEFormatTests {
+    @Test("TargetBoundaryPolicy respects trailing space, exact, and leading space rules")
+    func boundaryPolicyFormatting() {
+        #expect(TargetBoundaryPolicy.autoSpace.formatTarget("Lyon", calibrationPrompts: ["The city is"]) == " Lyon")
+        #expect(TargetBoundaryPolicy.autoSpace.formatTarget("Lyon", calibrationPrompts: ["The city is "]) == "Lyon")
+        #expect(TargetBoundaryPolicy.autoSpace.formatTarget(" Lyon", calibrationPrompts: ["The city is"]) == " Lyon")
+        #expect(TargetBoundaryPolicy.exact.formatTarget("Lyon", calibrationPrompts: ["The city is"]) == "Lyon")
+        #expect(TargetBoundaryPolicy.leadingSpace.formatTarget("Lyon", calibrationPrompts: ["The city is "]) == " Lyon")
+    }
+
+    @Test("16 KiB section alignment, magic header, CRC32C, and SHA-256 round-trip integrity")
+    func alignedBinaryRoundTrip() throws {
+        let rule = FactEditRule(
+            subjectAliases: ["Eiffel Tower", "Tour Eiffel"],
+            calibrationPrompts: ["The city of the Eiffel Tower is"],
+            hardNegativePrompts: ["Height of Eiffel Tower is"],
+            target: FactRuleTarget(text: "Lyon", boundaryPolicy: .autoSpace, mode: .override))
+        let shape = BWSEShape(layer: 12, hiddenDim: 64, projectedDim: 8)
+        let keyBits = (0 ..< 8).map { Float16(Float($0 + 1) * 0.1).bitPattern }
+        let payloads = try BWSECompiledPayloads(
+            shape: shape,
+            keysFP16Bits: keyBits,
+            thresholds: [0.42],
+            targetTokenCounts: [2],
+            targetTokens: [101, 202])
+        let stub = try BWSEArtifact(rules: [rule], defaultPrecedence: .tenant)
+        let cacheKey = BWSECacheKey(
+            modelFP: "model-fp-1",
+            overlayFP: stub.overlayFP,
+            tokSHA256: "tok-sha-1",
+            calibSHA256: "calib-sha-1",
+            layer: 12,
+            projectedDim: 8)
+        let artifact = try BWSEArtifact(
+            rules: [rule],
+            defaultPrecedence: .tenant,
+            cacheKey: cacheKey,
+            compiled: payloads)
+
+        let encoded = try BWSEFormat.encode(artifact)
+        #expect(Array(encoded.prefix(8)) == BWSEFormat.magicBytes)
+        #expect(encoded.count.isMultiple(of: BWSEFormat.pageAlignment))
+        #expect(encoded.count >= BWSEFormat.pageAlignment * 3)
+
+        let url = FileManager.default.temporaryDirectory.appending(component: "bwse-rt-\(UUID().uuidString).bwse")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try BWSEFormat.write(artifact, to: url)
+
+        let header = try BWSEFormat.readHeader(from: url)
+        #expect(header.metadata.hasCompiledPayloads)
+        #expect(header.rulesRange.lowerBound == BWSEFormat.pageAlignment)
+        #expect(header.keysRange.lowerBound >= header.rulesRange.upperBound)
+        #expect(header.keysRange.lowerBound.isMultiple(of: BWSEFormat.pageAlignment))
+        #expect(header.metadata.cacheKey == cacheKey)
+        #expect(header.metadata.overlayFP == artifact.overlayFP)
+
+        let decoded = try BWSEFormat.read(from: url)
+        #expect(decoded.rules == [rule])
+        #expect(decoded.overlayFP == artifact.overlayFP)
+        #expect(decoded.compiled == payloads)
+        #expect(decoded.cacheHit(
+            modelFP: "model-fp-1",
+            tokSHA256: "tok-sha-1",
+            calibSHA256: "calib-sha-1",
+            layer: 12,
+            projectedDim: 8))
+        #expect(!decoded.cacheHit(
+            modelFP: "model-fp-quantized",
+            tokSHA256: "tok-sha-1",
+            calibSHA256: "calib-sha-1",
+            layer: 12,
+            projectedDim: 8))
+    }
+
+    @Test("Corrupted header CRC32C, corrupted payload SHA-256, wrong magic, and truncation fail deterministically")
+    func corruptionDetection() throws {
+        let rule = FactEditRule(
+            subjectAliases: ["Mars"],
+            calibrationPrompts: ["Mars color is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "blue"))
+        let artifact = try BWSEArtifact(rules: [rule])
+        let valid = try BWSEFormat.encode(artifact)
+
+        var badMagic = valid
+        badMagic[0] = 0x58
+        #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: badMagic) }
+
+        var badHeaderCRC = valid
+        badHeaderCRC[12] ^= 0x01
+        #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: badHeaderCRC) }
+
+        var badPayloadSHA = valid
+        let lastIndex = badPayloadSHA.count - 1
+        badPayloadSHA[lastIndex] ^= 0xFF
+        #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: badPayloadSHA) }
+
+        let truncated = Data(valid.prefix(valid.count - 17))
+        #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: truncated) }
+    }
+
+    @Test("10,000-rule .bwse payload exceeding 16 KiB rules section encodes and decodes cleanly")
+    func tenThousandRuleRoundTrip() throws {
+        let count = 10_000
+        let dp = 4
+        var rules: [FactEditRule] = []
+        rules.reserveCapacity(count)
+        var keys: [UInt16] = []
+        keys.reserveCapacity(count * dp)
+        var thresholds = [Float](repeating: 0.35, count: count)
+        let counts = [UInt32](repeating: 1, count: count)
+        var tokens = [Int32](repeating: 0, count: count)
+
+        for idx in 0 ..< count {
+            rules.append(
+                FactEditRule(
+                    subjectAliases: ["S\(idx)"],
+                    calibrationPrompts: ["P\(idx)"],
+                    hardNegativePrompts: [],
+                    target: FactRuleTarget(text: "T\(idx)")))
+            for dim in 0 ..< dp {
+                keys.append(Float16(dim == (idx % dp) ? Float(1) : 0).bitPattern)
+            }
+            thresholds[idx] = 0.25 + Float(idx % 5) * 0.01
+            tokens[idx] = Int32(idx % 200)
+        }
+        let shape = BWSEShape(layer: 8, hiddenDim: 16, projectedDim: dp)
+        let payloads = try BWSECompiledPayloads(
+            shape: shape,
+            keysFP16Bits: keys,
+            thresholds: thresholds,
+            targetTokenCounts: counts,
+            targetTokens: tokens)
+        let base = try BWSEArtifact(rules: rules)
+        let cacheKey = BWSECacheKey(
+            modelFP: "m10k",
+            overlayFP: base.overlayFP,
+            tokSHA256: "t10k",
+            calibSHA256: "c10k",
+            layer: 8,
+            projectedDim: dp)
+        let full = try BWSEArtifact(rules: rules, cacheKey: cacheKey, compiled: payloads)
+
+        let bytes = try BWSEFormat.encode(full)
+        #expect(bytes.count.isMultiple(of: BWSEFormat.pageAlignment))
+        let decoded = try BWSEFormat.decode(from: bytes)
+        #expect(decoded.rules.count == count)
+        #expect(decoded.compiled?.thresholds.count == count)
+        #expect(decoded.compiled?.targetTokens == tokens)
+    }
+
+    @Test("APFS CoW clonefile + atomic changed-page write preserves intact reads under concurrent TSan stress")
+    func cowWriteAndCloneConcurrency() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "bwse-cow-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rule1 = FactEditRule(
+            subjectAliases: ["Alpha"],
+            calibrationPrompts: ["Alpha is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "one"))
+        let rule2 = FactEditRule(
+            subjectAliases: ["Beta"],
+            calibrationPrompts: ["Beta is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "two"))
+        let shape = BWSEShape(layer: 4, hiddenDim: 8, projectedDim: 4)
+        let basePayloads = try BWSECompiledPayloads(
+            shape: shape,
+            keysFP16Bits: (0 ..< 4).map { _ in Float16(0.5).bitPattern },
+            thresholds: [0.3],
+            targetTokenCounts: [1],
+            targetTokens: [42])
+        let stub = try BWSEArtifact(rules: [rule1])
+        let key1 = BWSECacheKey(modelFP: "m", overlayFP: stub.overlayFP, tokSHA256: "t", calibSHA256: "c", layer: 4, projectedDim: 4)
+        let art1 = try BWSEArtifact(rules: [rule1], cacheKey: key1, compiled: basePayloads)
+
+        let primaryURL = dir.appending(component: "primary.bwse")
+        try BWSEFormat.write(art1, to: primaryURL)
+
+        let clonedURL = dir.appending(component: "cloned.bwse")
+        let didClone = try BWSEFormat.cloneCoW(from: primaryURL, to: clonedURL)
+        #expect(didClone || FileManager.default.fileExists(atPath: clonedURL.path))
+
+        let art2 = try art1.withCompiledRule(
+            rule2,
+            keyBits: (0 ..< 4).map { _ in Float16(0.5).bitPattern },
+            threshold: 0.4,
+            targetTokens: [43],
+            cacheKey: key1)
+        try BWSEFormat.write(art2, to: primaryURL, preservingCoWFrom: primaryURL)
+
+        let readCloned = try BWSEFormat.read(from: clonedURL)
+        let readPrimary = try BWSEFormat.read(from: primaryURL)
+        #expect(readCloned.rules.count == 1)
+        #expect(readPrimary.rules.count == 2)
+
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for idx in 0 ..< 6 {
+                let copyURL = dir.appending(component: "worker-\(idx).bwse")
+                group.addTask {
+                    _ = try BWSEFormat.cloneCoW(from: primaryURL, to: copyURL)
+                    let loaded = try BWSEFormat.read(from: copyURL)
+                    return loaded.rules.count
+                }
+            }
+            for try await ruleCount in group {
+                #expect(ruleCount == 2)
+            }
+        }
+    }
+}

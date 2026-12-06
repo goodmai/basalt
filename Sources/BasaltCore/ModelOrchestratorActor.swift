@@ -241,7 +241,7 @@ extension ModelOrchestratorActor {
 
 extension ModelOrchestratorActor {
     func cloudFallbackReason(for request: GenerationRequest) async -> CloudFallbackReason? {
-        guard let cloudFallback, request.isServiceRequest != true, request.adapter == nil, request.origin != OCRRecipe.origin, request.origin.source != PipelineCore.perceivedSource,
+        guard let cloudFallback, request.isServiceRequest != true, request.adapter == nil, request.dkeOverlays == nil, request.origin != OCRRecipe.origin, request.origin.source != PipelineCore.perceivedSource,
               let assessment = await cloudFallback.assess(request, localModel: routingModelKey)
         else { return nil }
         let promptTokens = Self.estimatedTokens(Self.budgetedText(request))
@@ -256,6 +256,7 @@ extension ModelOrchestratorActor {
     }
 
     public func admissionRefusal(for request: GenerationRequest) async -> BasaltError? {
+        if let dkeRefusal = await dkeOverlayRefusal(for: request) { return dkeRefusal }
         let directive = await memory?.sample().directive ?? .relaxed
         if await cloudFallbackReason(for: request) != nil { return nil }
         if let refusal = await gate.refusal(for: request.priority) { return refusal }

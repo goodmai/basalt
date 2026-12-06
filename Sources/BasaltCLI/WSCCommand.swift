@@ -95,6 +95,11 @@ struct WSCCommand: AsyncParsableCommand {
 }
 
 extension WSCCommand.Compile {
+    static func optionalTokenizerSHA256(forModelPath path: String) -> [UInt8]? {
+        guard let modelDir = try? AuditVocabSubcommand.resolveModelDirectory(path) else { return nil }
+        return try? inspectTokenizer(in: modelDir).0
+    }
+
     private static func inspectTokenizer(in modelDir: URL) throws -> ([UInt8], UInt32) {
         let candidates = ["tokenizer.json", "tokenizer.model", "tokenizer_config.json"]
         guard let digestBytes = candidates.lazy.compactMap({ name -> [UInt8]? in

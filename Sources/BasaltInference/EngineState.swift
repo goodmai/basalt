@@ -45,6 +45,8 @@ struct ModelFacts: Sendable {
     var coDesignHints: CoDesignModelHints?
     var patchKVResiduals: [String: [Int: PatchKVLowRankResidual]] = [:]
     var reasoningEffortSteering: Raon1SteeringConfiguration?
+    var dkeOverlayStore: BWSEOverlayStore?
+    var dkeOverlayNames: [String] = []
     var supportsReasoningEffortSteering: Bool { reasoningEffortSteering != nil }
 }
 

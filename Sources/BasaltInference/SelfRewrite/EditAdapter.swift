@@ -118,6 +118,13 @@ public final class EditAdapter: ModelAdapter, Sendable {
     }
 
     public func load(into model: any LanguageModel) throws {
+        try load(into: model, subspaceProtection: nil)
+    }
+
+    public func load(
+        into model: any LanguageModel,
+        subspaceProtection: SelfRewriteSubspaceProtection?
+    ) throws {
         let modelKey = UInt(bitPattern: ObjectIdentifier(model))
         let alreadyLoaded = appliedStates.withLock { $0[modelKey] != nil }
         guard !alreadyLoaded else {
@@ -127,7 +134,7 @@ public final class EditAdapter: ModelAdapter, Sendable {
         for (key, value) in tensors {
             rawTensors[key] = value.reshaped(value.shape)
         }
-        var context = EditOpExecutor.ExecutionContext()
+        var context = EditOpExecutor.ExecutionContext(subspaceProtection: subspaceProtection)
         let result = try EditOpExecutor.execute(program: program, tensors: rawTensors, on: model, context: &context)
         let state = AppliedState(undoEntries: result.undoEntries, metrics: result.metrics, loraScales: context.loraScales)
         appliedStates.withLock { $0[modelKey] = state }

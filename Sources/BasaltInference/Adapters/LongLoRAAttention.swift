@@ -368,6 +368,31 @@ package struct CoDesignModelGraph {
         }
         return projectLogits(hidden)
     }
+
+    package func forwardPrefix(
+        tokens: MLXArray,
+        throughLayer maxLayerIndex: Int
+    ) -> [Int: MLXArray] {
+        var hidden = embedInput(tokens)
+        let perLayer = projectPerLayerInputs(tokens, hidden: hidden)
+        var sharedKV: [Int: CoDesignLayerKVState] = [:]
+        var captured: [Int: MLXArray] = [:]
+        let limit = Swift.min(maxLayerIndex, layers.count - 1)
+        guard limit >= 0 else { return captured }
+        for idx in 0 ... limit {
+            let layer = layers[idx]
+            var stepCtx = CoDesignStepContext()
+            stepCtx.perLayerInput = perLayer.map { $0[0..., 0..., idx, 0...] }
+            if let srcIdx = layer.kvSourceLayerIndex {
+                stepCtx.sharedKV = sharedKV[srcIdx]
+            }
+            let step = layer.causalLayerAttention(hidden: hidden, context: stepCtx)
+            sharedKV[idx] = step.kvState
+            hidden = step.hiddenOut
+            captured[idx] = hidden
+        }
+        return captured
+    }
 }
 
 public enum ShiftedSparseAttention {

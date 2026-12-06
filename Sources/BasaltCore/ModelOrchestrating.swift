@@ -21,6 +21,7 @@ public protocol ModelOrchestrating: Actor {
     var modelInfo: String { get }
     var isLoaded: Bool { get async }
     var adapterNames: [String] { get async }
+    var dkeOverlayNames: [String] { get async }
     var ropeStatus: ModelRoPEStatus { get async }
     var transcribesAudio: Bool { get async }
     var readsDocuments: Bool { get }
@@ -37,6 +38,7 @@ public protocol ModelOrchestrating: Actor {
     func unloadModel() async
     func switchModel(to modelId: String) async throws(BasaltError)
     func loadAdapters(_ directories: [String: URL]) async throws(BasaltError)
+    func loadDKEOverlays(calibrationURL: URL, overlays: [(name: String, url: URL)]) async throws(BasaltError)
     func shutdown(deadline: Duration) async
     func healthSnapshot(modelId: String?) async -> HealthResponse
     func telemetrySnapshot() async -> ServerTelemetrySnapshot

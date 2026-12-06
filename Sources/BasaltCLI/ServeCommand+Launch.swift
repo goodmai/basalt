@@ -48,6 +48,7 @@ extension ServeCommand {
         let adapterSpecs = try Self.adapterSources(adapters)
         try validateHarnessRouting(registeredAdapters: Set(adapterSpecs.keys))
         try validateOverlays()
+        try validateDKEOverlays()
         guard maxConcurrent >= 1 else {
             throw ValidationError("--max-concurrent must be at least 1, got \(maxConcurrent)")
         }

@@ -261,7 +261,7 @@ public enum SelfRewritePromptFormatter {
         - {"summarizeMoERouter":{"text":"<probe>","layers":[0]}}
         - {"registerSVD":{"key":"<k>","tensor":"<tensor>","iterations":6}}
         - {"registerConstant":{"key":"<k>","values":[0.5],"shape":[1]}}
-        - {"registerContrast":{"key":"<k>","positiveTexts":["..."],"negativeTexts":["..."],"layer":0,"aggregation":"lastToken"}}
+        - {"registerContrast":{"key":"<k>","positiveTexts":["..."],"negativeTexts":["..."],"layer":0,"aggregation":"last_token"}}
         - {"registerSlice":{"key":"<k>","tensor":"<tensor>","slice":{"start":0,"count":4}}}
         - {"scanOutliers":{"filter":"norm","topK":10}}
         - {"readHidden":{"texts":["..."],"layers":[0,1],"mode":{"periodicityLag":{"lastK":32,"maxLag":16}}}}

@@ -41,6 +41,7 @@ public struct WeightCopy: ~Copyable {
     private var loraScales: [String: Float]
     private var editedShiftTensors: Set<String>
     private var editedLayerTensors: Set<String>
+    public var subspaceProtection: SelfRewriteSubspaceProtection?
 
     private init(
         copyModel: any LanguageModel,
@@ -56,6 +57,7 @@ public struct WeightCopy: ~Copyable {
         self.loraScales = loraScales
         self.editedShiftTensors = []
         self.editedLayerTensors = []
+        self.subspaceProtection = nil
     }
 
     static func validated(
@@ -132,7 +134,11 @@ public struct WeightCopy: ~Copyable {
     ) throws -> [EditOpMetrics] {
         let copy = try model
         _ = try planBudget(for: program)
-        var context = EditOpExecutor.ExecutionContext(protectedIdentities: protectedIdentities, loraScales: loraScales)
+        var context = EditOpExecutor.ExecutionContext(
+            protectedIdentities: protectedIdentities,
+            loraScales: loraScales,
+            subspaceProtection: subspaceProtection
+        )
         let result = try EditOpExecutor.execute(program: program, tensors: tensors, on: copy, context: &context)
         try originalFingerprint.requireUnchanged(against: original)
         loraScales = context.loraScales

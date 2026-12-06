@@ -23,6 +23,7 @@ extension ServeCommand {
         }
         try await loadAdapters(into: orchestrator)
         try await loadOverlays(into: orchestrator)
+        try await loadDKEOverlays(into: orchestrator)
     }
 
     func loadAdapters(into orchestrator: some ModelOrchestrating) async throws {

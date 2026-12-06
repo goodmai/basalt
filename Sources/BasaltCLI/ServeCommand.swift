@@ -87,6 +87,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var experimental: ExperimentalServeOptions
 
+    @OptionGroup var wsc: WSCOptions
+
     @OptionGroup var thinking: ThinkingOptions
 
     @OptionGroup var reasoningMonitor: ReasoningMonitorOptions
@@ -137,6 +139,10 @@ struct ServeCommand: AsyncParsableCommand {
     @Option(name: .customLong("default-adapter"), help: "Fallback registered adapter name used when no X-Basalt-Adapter header or --harness-adapter mapping matches")
     var defaultAdapter: String?
     @Option(name: .customLong("overlay"), help: "JSON overlay manifest file exported by overlay_export, applied at model load after fingerprint and gate verification; repeatable") var overlays: [String] = []
+    @Option(name: .customLong("dke-calib"), help: "DKE whitening calibration file (.dke-calib) used to activate --dke-overlay binaries")
+    var dkeCalib: String?
+    @Option(name: .customLong("dke-overlay"), help: "Named DKE compiled binary overlay in name=path.bwse form (selected via X-Basalt-DKE-Overlay); repeatable")
+    var dkeOverlays: [String] = []
 
     @Flag(name: .customLong("dry-run"), help: "Perform a dry-run memory feasibility assessment and exit without starting the server")
     var dryRun: Bool = false
@@ -204,6 +210,7 @@ struct ServeCommand: AsyncParsableCommand {
 
         let telemetry = TelemetryTracker()
         let engine = try makeEngine(telemetry: telemetry)
+        try await prepareWSC(for: engine, modelPath: resolvedPath)
         let orchestrator = try await makeOrchestrator(
             engine: engine, maxTokens: config.maxTokens, telemetry: telemetry, composeMonitor: spec?.reasoningMonitor)
         if let spec, !mcp { return try await runComposed(spec, ComposeBoot(config: config, engine: engine, orchestrator: orchestrator, chatPath: resolvedPath)) }

@@ -257,13 +257,17 @@ extension WhiteningCalibrator {
     }
 
     private static func buildMetadata(model: any LanguageModel, tokenizer: any Tokenizer, modelDirectory: URL?) -> DKECalibMetadata {
-        let modelFP = ParameterFingerprint.capturePristine(of: model).aggregateHash
+        let modelFP = resolveModelFingerprint(model: model)
         let tokSHA256 = resolveTokenizerSHA256(tokenizer: tokenizer, modelDirectory: modelDirectory)
         let quantProfile = resolveQuantProfile(model: model, modelDirectory: modelDirectory)
         return DKECalibMetadata(modelFP: modelFP, tokSHA256: tokSHA256, quantProfile: quantProfile)
     }
 
-    private static func resolveTokenizerSHA256(tokenizer: any Tokenizer, modelDirectory: URL?) -> String {
+    public static func resolveModelFingerprint(model: any LanguageModel) -> String {
+        ParameterFingerprint.capturePristine(of: model).aggregateHash
+    }
+
+    public static func resolveTokenizerSHA256(tokenizer: any Tokenizer, modelDirectory: URL?) -> String {
         if let modelDirectory,
            let fileData = ["tokenizer.json", "tokenizer.model", "tokenizer_config.json"].lazy
                .compactMap({ try? Data(contentsOf: modelDirectory.appending(component: $0)) }).first {
@@ -276,7 +280,7 @@ extension WhiteningCalibrator {
         return SHA256.hash(data: Data(signature.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func resolveQuantProfile(model: any LanguageModel, modelDirectory: URL?) -> String {
+    public static func resolveQuantProfile(model: any LanguageModel, modelDirectory: URL?) -> String {
         if let modelDirectory, let json = ModelCache.config(at: modelDirectory) {
             let scan = AnatomyScan(model: model, caches: [])
             if let quant = scan.anatomy(config: json).quantization, !quant.isEmpty {

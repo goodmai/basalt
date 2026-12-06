@@ -16,15 +16,16 @@ struct FusedLogitConfidenceKernelTests {
         let actual = FusedLogitConfidence.compute(logits)
         let expected = FusedLogitConfidence.reference(logits)
         eval(
-            actual.top1TokenID, actual.top1Logprob, actual.top2Margin, actual.entropy,
-            expected.top1TokenID, expected.top1Logprob, expected.top2Margin, expected.entropy)
+            actual.top1TokenID, actual.top1Logprob, actual.top2Margin, actual.entropy, actual.logSumExp,
+            expected.top1TokenID, expected.top1Logprob, expected.top2Margin, expected.entropy, expected.logSumExp)
 
         #expect(actual.top1TokenID.shape == expected.top1TokenID.shape, "\(label) id shape")
         #expect(actual.top1Logprob.shape == expected.top1Logprob.shape, "\(label) logprob shape")
         #expect(actual.top2Margin.shape == expected.top2Margin.shape, "\(label) margin shape")
         #expect(actual.entropy.shape == expected.entropy.shape, "\(label) entropy shape")
+        #expect(actual.logSumExp.shape == expected.logSumExp.shape, "\(label) logSumExp shape")
         #expect(actual.top1TokenID.dtype == .int32)
-        #expect(actual.top1Logprob.dtype == .float32 && actual.top2Margin.dtype == .float32 && actual.entropy.dtype == .float32)
+        #expect(actual.top1Logprob.dtype == .float32 && actual.top2Margin.dtype == .float32 && actual.entropy.dtype == .float32 && actual.logSumExp.dtype == .float32)
 
         let idsMatch = (actual.top1TokenID .== expected.top1TokenID).all().item(Bool.self)
         #expect(idsMatch, "\(label) top1TokenID mismatch")
@@ -36,10 +37,12 @@ struct FusedLogitConfidenceKernelTests {
             abs(actual.top2Margin - expected.top2Margin))
         let marginErr = marginDiff.max().item(Float.self)
         let entropyErr = abs(actual.entropy - expected.entropy).max().item(Float.self)
+        let logSumExpErr = abs(actual.logSumExp - expected.logSumExp).max().item(Float.self)
 
         #expect(logprobErr <= logprobTolerance, "\(label) logprob error \(logprobErr)")
         #expect(marginErr <= marginTolerance, "\(label) margin error \(marginErr)")
         #expect(entropyErr <= entropyTolerance, "\(label) entropy error \(entropyErr)")
+        #expect(logSumExpErr <= entropyTolerance, "\(label) logSumExp error \(logSumExpErr)")
     }
 
         @Test(
@@ -100,6 +103,7 @@ struct FusedLogitConfidenceKernelTests {
         #expect(singleUnmasked.top1Logprob.item(Float.self) == 0)
         #expect(singleUnmasked.top2Margin.item(Float.self).isInfinite)
         #expect(singleUnmasked.entropy.item(Float.self) == 0)
+        #expect(singleUnmasked.logSumExp.item(Float.self) == 3.25)
 
         let unshifted = MLXRandom.normal([2, 4, 256], key: MLXRandom.key(91)).asType(.float16).asType(.float32)
         let shifted = unshifted + MLXArray(Float(512.0))
@@ -107,8 +111,10 @@ struct FusedLogitConfidenceKernelTests {
         let a = FusedLogitConfidence(unshifted)
         let b = FusedLogitConfidence(shifted)
         #expect(a.entropy.shape == [2, 4])
+        #expect(a.logSumExp.shape == [2, 4])
         #expect(abs(a.entropy - b.entropy).max().item(Float.self) < 1e-5)
         #expect(abs(a.top1Logprob - b.top1Logprob).max().item(Float.self) < 1e-5)
+        #expect(abs((b.logSumExp - a.logSumExp) - MLXArray(Float(512.0))).max().item(Float.self) < 1e-3)
 
         let nonFinite = MLXArray([
             Float.nan, 1.0, 0.0, 2.0,
@@ -119,6 +125,7 @@ struct FusedLogitConfidenceKernelTests {
         #expect(bad.top1Logprob.asArray(Float.self).allSatisfy { $0.isNaN })
         #expect(bad.top2Margin.asArray(Float.self).allSatisfy { $0.isNaN })
         #expect(bad.entropy.asArray(Float.self).allSatisfy { $0.isNaN })
+        #expect(bad.logSumExp.asArray(Float.self).allSatisfy { $0.isNaN })
         #expect(FusedLogitConfidence.statistics(logits: nonFinite[0]) == nil)
         #expect(FusedLogitConfidence.statistics(logits: nonFinite[1]) == nil)
         #expect(FusedLogitConfidence.statistics(logits: nonFinite[2]) == nil)

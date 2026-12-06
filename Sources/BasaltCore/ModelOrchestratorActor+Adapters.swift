@@ -15,6 +15,9 @@ extension ModelOrchestratorActor {
     }
 
     func admitted(_ request: GenerationRequest) async throws(BasaltError) -> Int {
+        if let dkeRefusal = await dkeOverlayRefusal(for: request) {
+            throw dkeRefusal
+        }
         let names = await engine.adapterNames
         if let name = request.adapter, !names.contains(name) {
             let served = names.isEmpty ? "none (serve --adapter name=directory adds one)" : names.joined(separator: ", ")
