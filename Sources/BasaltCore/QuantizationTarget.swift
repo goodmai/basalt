@@ -107,6 +107,15 @@ public enum QuantizationTarget: Sendable, Equatable, Codable {
         }
     }
 
+    public var supportsQAT: Bool {
+        switch self {
+        case .affine, .mixed, .mxfp4, .nvfp4, .nf4, .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget:
+            true
+        case .denseBF16, .denseFP16, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .gaugeRoPE:
+            false
+        }
+    }
+
     public var effectiveBitsPerWeight: Double {
         switch self {
         case .denseBF16, .denseFP16, .gaugeRoPE: 16.0

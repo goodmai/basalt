@@ -206,6 +206,7 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
     public var stabilityTelemetryEvery: Int?
     public var adapterInit: AdapterInitMethod?
     public var veraConfig: VeRAConfig?
+    public var qat: QATTrainConfig? = nil
 
     public var effectiveMethod: AdapterMethod {
         if let adaLoRATargetRank {

@@ -59,6 +59,9 @@ public struct ConversionDraft: Sendable, Equatable {
     public var adapterRepoId: String = ""
     public var moeFuseMean: Bool = false
     public var qatRefine: Bool = false
+    public var qatSteps: Int = 8
+    public var qatLoss: QADLossKind = .forwardKL
+    public var qatActMode: QATActivationMode = .w4a16
     public var runPostQuantAudit: Bool = false
     public var outputId: String
     public var plan: ModelConversionPlan?
@@ -164,7 +167,10 @@ public struct ConversionDraft: Sendable, Equatable {
         let trimmedAdapter = adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines)
         req.adapter = trimmedAdapter.isEmpty ? nil : trimmedAdapter
         req.moeFuseMean = !trimmedAdapter.isEmpty && moeFuseMean
-        req.qatRefine = qatRefine && target.supportsPVTune
+        req.qatRefine = qatRefine && target.supportsQAT
+        req.qatSteps = req.qatRefine ? qatSteps : nil
+        req.qatLoss = req.qatRefine ? qatLoss : nil
+        req.qatActMode = req.qatRefine ? qatActMode : nil
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
         return req
     }
@@ -213,14 +219,22 @@ extension LibraryReducer {
             let draft = ConversionDraft(sourceId: model.id, sourceBytes: model.sizeBytes)
             state.convertDraft = draft
             let target = draft.resolvedTarget
-            return [.planConversion(source: draft.sourceId, target: target, budgetGB: nil, pvTune: draft.pvTune && target.supportsPVTune)]
+            return [.planConversion(
+                source: draft.sourceId, target: target, budgetGB: nil,
+                pvTune: draft.pvTune && target.supportsPVTune,
+                qatRefine: draft.qatRefine && target.supportsQAT)]
         case .updateConvertDraft(let proposed):
             let prev = state.convertDraft
             let next = proposed.clampingBits()
             state.convertDraft = next
-            guard prev?.resolvedTarget != next.resolvedTarget || prev?.pvTune != next.pvTune else { return [] }
+            guard prev?.resolvedTarget != next.resolvedTarget
+                || prev?.pvTune != next.pvTune
+                || prev?.qatRefine != next.qatRefine else { return [] }
             let target = next.resolvedTarget
-            return [.planConversion(source: next.sourceId, target: target, budgetGB: nil, pvTune: next.pvTune && target.supportsPVTune)]
+            return [.planConversion(
+                source: next.sourceId, target: target, budgetGB: nil,
+                pvTune: next.pvTune && target.supportsPVTune,
+                qatRefine: next.qatRefine && target.supportsQAT)]
         case .closeConvert:
             state.convertDraft = nil
             return []

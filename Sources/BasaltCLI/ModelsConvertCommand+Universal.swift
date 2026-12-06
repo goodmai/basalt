@@ -71,11 +71,14 @@ extension ConvertSubcommand {
         if usesPVTune, !target.supportsPVTune {
             throw ValidationError("--pv-tune is not supported for target '\(target.specString)'")
         }
-        if pvTeacher != nil, !usesPVTune && !experimentalMacaqRefine {
-            throw ValidationError("--pv-teacher requires --pv-tune or --experimental-macaq-refine")
+        try qat.validate(target: target)
+        if pvTeacher != nil, !usesPVTune && !experimentalMacaqRefine && !qatRefine {
+            throw ValidationError("--pv-teacher requires --pv-tune, --qat-refine, or --experimental-macaq-refine")
         }
     }
+}
 
+extension ConvertSubcommand {
     private func buildUnifiedRequest(target: QuantizationTarget, calText: String?) -> ModelConversionRequest {
         let fallbackRecipe: SINQRecipe = if case .macaqMoEBudget = target { .moeRW } else { .rtn }
         let recipe: SINQRecipe = sinq ? .sinq : (aSinq ? .asinq : (quantRecipe ?? fallbackRecipe))
@@ -94,6 +97,9 @@ extension ConvertSubcommand {
         req.calibrationText = calText
         req.clusterPeers = (try? resolvedClusterPeers()) ?? []
         req.qatRefine = qatRefine
+        req.qatSteps = qat.qatSteps
+        req.qatLoss = qat.qatLoss
+        req.qatActMode = qat.qatActMode
         req.auditSuitePath = auditSuitePath
         return req
     }
@@ -134,6 +140,12 @@ extension ConvertSubcommand {
         let elapsed = ContinuousClock.now - start
         printSuccess("Converted \(sourceURL.path) → \(destLabel)")
         print("  Bytes:     \(formatBytes(result.bytesBefore)) → \(formatBytes(result.bytesAfter)) in \(result.shards) shard(s)")
+        if let qatOut = result.qat {
+            print(String(
+                format: "  QAT-Refine: valKL %.4f → %.4f, %d layer(s), %d/%d window(s) accepted",
+                qatOut.valKLBefore, qatOut.valKLAfter, qatOut.refinedLayers,
+                qatOut.acceptedWindows, qatOut.acceptedWindows + qatOut.rolledBackWindows))
+        }
         if let pv = result.pvTune {
             print(String(
                 format: "  PV-Tune:   valKL %.4f → %.4f, %d code(s) updated",

@@ -1,24 +1,30 @@
 import BasaltCore
 import Foundation
 
+struct ConversionPlanQuery: Sendable {
+    let source: String
+    let target: QuantizationTarget
+    let budgetGB: Double?
+    let pvTune: Bool
+    let qatRefine: Bool
+}
+
 extension LibraryClient {
     public typealias ConversionProgressHandler = @Sendable (ModelConversionProgress) -> Void
 
     static func livePlanConversion(
-        _ source: String,
-        target: QuantizationTarget,
-        budgetGB: Double?,
-        pvTune: Bool,
+        _ query: ConversionPlanQuery,
         endpoint: EngineEndpoint,
         session: URLSession
     ) async throws -> ModelConversionPlan {
         var components = URLComponents(url: endpoint.base.appending(path: "v1/models/convert/plan"), resolvingAgainstBaseURL: false)
         var items = [
-            URLQueryItem(name: "source", value: source),
-            URLQueryItem(name: "target", value: target.specString),
-            URLQueryItem(name: "pv_tune", value: pvTune ? "true" : "false"),
+            URLQueryItem(name: "source", value: query.source),
+            URLQueryItem(name: "target", value: query.target.specString),
+            URLQueryItem(name: "pv_tune", value: query.pvTune ? "true" : "false"),
+            URLQueryItem(name: "qat_refine", value: query.qatRefine ? "true" : "false"),
         ]
-        if let budgetGB {
+        if let budgetGB = query.budgetGB {
             items.append(URLQueryItem(name: "budget_gb", value: String(budgetGB)))
         }
         components?.queryItems = items

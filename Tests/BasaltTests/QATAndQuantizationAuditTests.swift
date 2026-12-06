@@ -96,7 +96,9 @@ struct QATAndQuantizationAuditTests {
         #expect(dSched.domainAdaptationSteps + dSched.qatSteps == 100)
 
         #expect(throws: BasaltError.self) { _ = try QATBudgetConfig(bits: 5).recommendedSchedule() }
-        #expect(throws: BasaltError.self) { _ = try QATBudgetConfig(groupSize: 16).recommendedSchedule() }
+        let nvfp4Sched = try QATBudgetConfig(bits: 4, groupSize: 16).recommendedSchedule()
+        #expect(nvfp4Sched.groupSize == 16 && nvfp4Sched.qatSteps > nvfp4Sched.domainAdaptationSteps)
+        #expect(throws: BasaltError.self) { _ = try QATBudgetConfig(groupSize: 8).recommendedSchedule() }
         #expect(throws: BasaltError.self) { _ = try QATBudgetConfig(totalStepBudget: 1).recommendedSchedule() }
     }
 
@@ -125,16 +127,30 @@ struct QATAndQuantizationAuditTests {
         #expect(lastLoss < firstLoss * 0.4)
     }
 
-    @Test("A conversion asking for QAT refinement or a post-quantization audit is refused before it starts, instead of finishing without them")
+    @Test("A conversion asking for an unwired audit or QAT on an unsupported target is refused before it starts")
     func unwiredOptionsAreRefused() async throws {
-        var request = ModelConversionRequest(source: "org/m", outputId: "local/m-4bit", target: .macaqMXFP4)
-        request.qatRefine = true
+        var auditReq = ModelConversionRequest(source: "org/m", outputId: "local/m-4bit", target: .macaqMXFP4)
+        auditReq.auditSuitePath = "audit.json"
         let missing = FileManager.default.temporaryDirectory.appending(path: "no-source-\(UUID().uuidString)")
-        let failure = await #expect(throws: BasaltError.self) {
-            _ = try await UniversalModelConverter.convertToDirectory(request: request, sourceURL: missing, outputURL: missing) { _ in }
+        let auditFailure = await #expect(throws: BasaltError.self) {
+            _ = try await UniversalModelConverter.convertToDirectory(request: auditReq, sourceURL: missing, outputURL: missing) { _ in }
         }
-        guard case .invalidRequestStructure(let details)? = failure else { Issue.record("\(String(describing: failure))"); return }
-        #expect(details.contains("qat_refine"))
+        guard case .invalidRequestStructure(let auditDetails)? = auditFailure else {
+            Issue.record("\(String(describing: auditFailure))"); return
+        }
+        #expect(auditDetails.contains("audit"))
+
+        for unsupported in [QuantizationTarget.denseBF16, .gaugeRoPE] {
+            var qatReq = ModelConversionRequest(source: "org/m", outputId: "local/m-out", target: unsupported)
+            qatReq.qatRefine = true
+            let failure = await #expect(throws: BasaltError.self) {
+                _ = try await UniversalModelConverter.convertToDirectory(request: qatReq, sourceURL: missing, outputURL: missing) { _ in }
+            }
+            guard case .invalidRequestStructure(let details)? = failure else {
+                Issue.record("\(String(describing: failure))"); return
+            }
+            #expect(details.contains("--qat-refine"))
+        }
     }
 
     @Test("--to checks the recipe flags and the format like the legacy paths, so a conflicting or ignored flag is refused")
@@ -145,7 +161,9 @@ struct QATAndQuantizationAuditTests {
         #expect(try ConvertSubcommand.parse(["--to", "affine:4:64", "--pv-tune", "--out", "/tmp/out", "org/model"]).usesPVTune)
         #expect(try ConvertSubcommand.parse(["--to", "affine:4:64", "--sinq", "--out", "/tmp/out", "org/model"]).sinq)
     }
+}
 
+extension QATAndQuantizationAuditTests {
     @MainActor
     @Test("Universal Converter parity: CLI flags, Codable request/result, and ConvertModelSheet Light/Dark/RU with Localizable.strings")
     func universalConverterQATAuditParity() throws {
@@ -157,21 +175,28 @@ struct QATAndQuantizationAuditTests {
 
         var req = ModelConversionRequest(source: "org/m", outputId: "local/m-4bit", target: .macaqMXFP4)
         req.qatRefine = true
+        req.qatSteps = 12
+        req.qatLoss = .reverseKL
+        req.qatActMode = .w4a8
         req.auditSuitePath = "audit.json"
         let decReq = try JSONDecoder().decode(ModelConversionRequest.self, from: JSONEncoder().encode(req))
-        #expect(decReq.qatRefine && decReq.auditSuitePath == "audit.json")
-        #expect(req.unwiredOptions == ["qat_refine", "audit"])
+        #expect(decReq.qatRefine && decReq.qatSteps == 12 && decReq.qatLoss == .reverseKL && decReq.qatActMode == .w4a8)
+        #expect(decReq.auditSuitePath == "audit.json")
+        #expect(req.unwiredOptions == ["audit"])
         #expect(ModelConversionRequest(source: "org/m", outputId: "local/m-4bit", target: .macaqMXFP4).unwiredOptions.isEmpty)
 
         let verdict = QuantizationAuditVerdict(
             perplexityDeltaRatio: 0.04, accuracyDrop: 0.01,
             maxGroupDisparity: 0.02, dispersionDisparity: 0.02, leakageSignal: 0.01, failures: []
         )
-        let convRes = ModelConversionResult(
+        var convRes = ModelConversionResult(
             outputId: "local/m-4bit", bytesBefore: 1000, bytesAfter: 300, shards: 1, audit: verdict
         )
+        convRes.qat = ModelConversionQATSummary(
+            valKLBefore: 0.12, valKLAfter: 0.07, refinedLayers: 16, acceptedWindows: 2, rolledBackWindows: 0
+        )
         let decRes = try JSONDecoder().decode(ModelConversionResult.self, from: JSONEncoder().encode(convRes))
-        #expect(decRes.audit == verdict)
+        #expect(decRes.audit == verdict && decRes.qat == convRes.qat)
 
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -188,10 +213,13 @@ struct QATAndQuantizationAuditTests {
         let model = LibraryModel(id: "google/gemma-4-12B-it", sizeBytes: 24_000_000_000, isLoaded: false)
         state.models = [model]
         var draft = ConversionDraft(sourceId: model.id, sourceBytes: model.sizeBytes)
+        draft.family = .macaqLearnedLevels
         draft.qatRefine = true
+        draft.qatLoss = .jsd
+        draft.qatSteps = 12
         draft.runPostQuantAudit = true
         let draftReq = draft.toRequest()
-        #expect(draftReq.qatRefine && draftReq.auditSuitePath == "default")
+        #expect(draftReq.qatRefine && draftReq.qatLoss == .jsd && draftReq.qatSteps == 12 && draftReq.auditSuitePath == "default")
         state.convertDraft = draft
         let env = LibraryEnvironment(client: { nil }, savePending: { _ in })
         let store = LibraryStore(state, reduce: LibraryReducer.reduce, handle: LibraryEffects.handler(env))

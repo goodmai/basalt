@@ -106,7 +106,7 @@ public enum LibraryEffect: Sendable, Equatable {
     case cancelDownload(String)
     case delete(String)
     case savePending([String])
-    case planConversion(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool)
+    case planConversion(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, qatRefine: Bool = false)
     case convert(ModelConversionRequest)
     case cancelConversion(String)
     case searchHub(String)

@@ -296,7 +296,7 @@ struct AuditInferenceAndAppRegressionTests {
 }
 
 private struct StubConverter: ModelConversionService {
-    func plan(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, cacheRoot: URL) async throws -> ModelConversionPlan {
+    func plan(source: String, target: QuantizationTarget, budgetGB: Double?, pvTune: Bool, qatRefine: Bool, cacheRoot: URL) async throws -> ModelConversionPlan {
         let fp = ModelConversionPlan.MemoryFootprint(
             sourceBytes: 1024,
             estimatedOutputBytes: 512,

@@ -183,8 +183,8 @@ public struct QATBudgetConfig: Sendable, Codable, Equatable {
         guard [2, 3, 4, 8].contains(bits) else {
             throw .invalidRequestStructure(details: "QAT: bits must be one of 2, 3, 4, 8")
         }
-        guard [32, 64, 128].contains(groupSize) else {
-            throw .invalidRequestStructure(details: "QAT: groupSize must be one of 32, 64, 128")
+        guard [16, 32, 64, 128].contains(groupSize) else {
+            throw .invalidRequestStructure(details: "QAT: groupSize must be one of 16, 32, 64, 128")
         }
         guard totalStepBudget >= 2 else {
             throw .invalidRequestStructure(details: "QAT: totalStepBudget must be at least 2")

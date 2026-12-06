@@ -44,6 +44,7 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
         target: QuantizationTarget,
         budgetGB: Double?,
         pvTune: Bool,
+        qatRefine: Bool = false,
         cacheRoot: URL = ModelCache.root
     ) async throws -> ModelConversionPlan {
         let srcURL = try Self.resolveDirectory(source, cacheRoot: cacheRoot)
@@ -58,40 +59,45 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
         }
         let resources = await SystemProfiler().detectResources()
         let availBytes = resources.availableRAM
+        let calibrated = pvTune || qatRefine
         let readiness = Self.assessConversionReadiness(
-            detected: detected, target: target, calibrated: pvTune, totalRAMBytes: resources.totalRAM)
-        let resident = Self.isResidentConversion(detected: detected, target: target, calibrated: pvTune)
+            detected: detected, target: target, calibrated: calibrated, totalRAMBytes: resources.totalRAM)
+        let resident = Self.isResidentConversion(detected: detected, target: target, calibrated: calibrated)
         let working = readiness.mode == .streamingCanonicalDecode ? readiness.denseWorkingBytes : detected.totalBytes
         let peakRAM: Int64 = if resident {
-            max(estBytes, Int64(Double(max(working, estBytes)) * (pvTune ? 2.1 : 1.35)))
+            max(estBytes, Int64(Double(max(working, estBytes)) * (calibrated ? 2.1 : 1.35)))
         } else {
             min(max(working, estBytes), Int64(8_589_934_592))
         }
         let fitsConv = peakRAM <= Int64(Double(resources.totalRAM) * 0.88)
         let fitsInf = estBytes <= Int64(Double(resources.totalRAM) * 0.80)
+        let warnings = Self.buildPlanWarnings(
+            target: target, pvTune: pvTune, qatRefine: qatRefine, fitsConv: fitsConv, readiness: readiness)
+        let footprint = ModelConversionPlan.MemoryFootprint(
+            sourceBytes: detected.totalBytes, estimatedOutputBytes: estBytes,
+            peakConversionRAMBytes: peakRAM, availableRAMBytes: availBytes,
+            fitsConversionOnThisMac: fitsConv, outputFitsInference: fitsInf)
+        var plan = ModelConversionPlan(
+            sourceId: source, sourceFormat: detected.format, target: target.specString,
+            supportsPVTune: target.supportsPVTune, footprint: footprint, warnings: warnings)
+        plan.supportsQAT = target.supportsQAT
+        return plan
+    }
+
+    private static func buildPlanWarnings(
+        target: QuantizationTarget,
+        pvTune: Bool,
+        qatRefine: Bool,
+        fitsConv: Bool,
+        readiness: ConversionReadiness
+    ) -> [String] {
         var warnings: [String] = []
-        if pvTune && !target.supportsPVTune {
-            warnings.append("PV-Tuning is skipped for target \(target.specString)")
-        }
-        if !fitsConv {
-            warnings.append("Peak conversion RAM exceeds safe Unified Memory headroom on this Mac")
-        }
+        if pvTune && !target.supportsPVTune { warnings.append("PV-Tuning is skipped for target \(target.specString)") }
+        if qatRefine && !target.supportsQAT { warnings.append("QAT refinement is not supported for target \(target.specString)") }
+        if !fitsConv { warnings.append("Peak conversion RAM exceeds safe Unified Memory headroom on this Mac") }
         if let blocker = readiness.stagingBlocker { warnings.append(blocker) }
         if let note = readiness.advisoryNote { warnings.append(note) }
-        let footprint = ModelConversionPlan.MemoryFootprint(
-            sourceBytes: detected.totalBytes,
-            estimatedOutputBytes: estBytes,
-            peakConversionRAMBytes: peakRAM,
-            availableRAMBytes: availBytes,
-            fitsConversionOnThisMac: fitsConv,
-            outputFitsInference: fitsInf)
-        return ModelConversionPlan(
-            sourceId: source,
-            sourceFormat: detected.format,
-            target: target.specString,
-            supportsPVTune: target.supportsPVTune,
-            footprint: footprint,
-            warnings: warnings)
+        return warnings
     }
 
     package func convert(
@@ -123,6 +129,9 @@ extension UniversalModelConverter {
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) async throws -> ModelConversionResult {
         if let unwired = request.unwiredOptions.first { throw BasaltError.invalidRequestStructure(details: "convert: \(unwired) is not wired to the converter yet (#616)") }
+        if request.qatRefine && !request.target.supportsQAT {
+            throw BasaltError.invalidRequestStructure(details: "convert: --qat-refine is not supported for target '\(request.target.specString)'")
+        }
         let detected = try UniversalSourceReader.detect(at: sourceURL)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
         if !validatedPeers.isEmpty {
@@ -227,7 +236,7 @@ extension UniversalModelConverter {
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
     ) async throws -> ModelConversionResult {
         var activeRequest = request
-        let calibrated = request.pvTune || request.macaqRefine
+        let calibrated = request.pvTune || request.macaqRefine || request.qatRefine
         let resident = Self.isResidentConversion(
             detected: detected, target: request.target, recipe: request.recipe, calibrated: calibrated)
         let workingSource: URL
@@ -255,18 +264,21 @@ extension UniversalModelConverter {
         let encoded = try await encodeTarget(
             request: activeRequest, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
         let effectiveTeacher = refinementTeacher(teacherURL, source: sourceURL, working: workingSource)
-        let pvOut = try await applyPostRefinements(
+        let postOut = try await applyPostRefinements(
             request: activeRequest, outputURL: outputURL, teacherURL: effectiveTeacher, onProgress: onProgress)
         let finalBytes = UniversalSourceReader.directoryWeightBytes(outputURL)
         onProgress(.init(
             phase: "writing", completed: 4, total: 4, message: "Finished \(request.outputId)",
-            valKLBefore: pvOut?.valKLBefore, valKLCurrent: pvOut?.valKLAfter))
-        return ModelConversionResult(
+            valKLBefore: postOut.pv?.valKLBefore ?? postOut.qat?.valKLBefore,
+            valKLCurrent: postOut.pv?.valKLAfter ?? postOut.qat?.valKLAfter))
+        var result = ModelConversionResult(
             outputId: request.outputId,
             bytesBefore: detected.totalBytes,
             bytesAfter: finalBytes > 0 ? finalBytes : encoded.bytesAfter,
             shards: encoded.shards,
-            pvTune: pvOut)
+            pvTune: postOut.pv)
+        result.qat = postOut.qat
+        return result
     }
 
     private static func applyPostRefinements(
@@ -274,12 +286,13 @@ extension UniversalModelConverter {
         outputURL: URL,
         teacherURL: URL,
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
-    ) async throws -> ModelConversionPVSummary? {
+    ) async throws -> (pv: ModelConversionPVSummary?, qat: ModelConversionQATSummary?) {
         if VideoDiTCheckpointCompat.isVideoDiTDirectory(teacherURL) {
-            guard request.pvTune, request.target.supportsPVTune else { return nil }
-            return try VideoDiTCheckpointCompat.pvTuneDirectory(output: outputURL, teacher: teacherURL, onProgress: onProgress)
+            guard request.pvTune, request.target.supportsPVTune else { return (nil, nil) }
+            let pv = try VideoDiTCheckpointCompat.pvTuneDirectory(output: outputURL, teacher: teacherURL, onProgress: onProgress)
+            return (pv, nil)
         }
-        if DiTBlockQuantizer.isDiTCheckpoint(outputURL) { return nil }
+        if DiTBlockQuantizer.isDiTCheckpoint(outputURL) { return (nil, nil) }
         if request.macaqRefine {
             onProgress(.init(phase: "macaq_refine", completed: 3, total: 4, message: "Running MACaQ-R Hessian flip-refinement"))
             _ = try await MACaQRefiner.refineConvertedDirectory(
@@ -288,7 +301,21 @@ extension UniversalModelConverter {
                 onProgress(.init(phase: "macaq_refine", completed: 3, total: 4, message: step))
             }
         }
-        guard request.pvTune, request.target.supportsPVTune else { return nil }
+        var qatSummary: ModelConversionQATSummary?
+        if request.qatRefine, request.target.supportsQAT {
+            var qatCfg = QATRefineConfig(
+                stepsPerWindow: request.qatSteps ?? 8,
+                lossKind: request.qatLoss ?? .forwardKL,
+                activationMode: request.qatActMode ?? .w4a16)
+            let expertCount = max(configExpertCount(at: outputURL), configExpertCount(at: teacherURL))
+            if expertCount > qatCfg.maxSwitchExperts { qatCfg.maxSwitchExperts = expertCount }
+            onProgress(.init(phase: "qat_refine", completed: 3, total: 4, message: "Running windowed STE QAT refinement"))
+            qatSummary = try await QATDirectoryRefiner.refineConvertedDirectory(
+                output: outputURL, teacher: teacherURL, target: request.target,
+                calibrationText: request.calibrationText, config: qatCfg
+            ) { prog in onProgress(prog) }
+        }
+        guard request.pvTune, request.target.supportsPVTune else { return (nil, qatSummary) }
         onProgress(.init(phase: "pv_tune", completed: 3, total: 4, message: "Running PV-Tuning (\(request.pvPreset.rawValue))"))
         let expertCount = max(configExpertCount(at: outputURL), configExpertCount(at: teacherURL))
         var pvCfg = PVTuneConfig(
@@ -304,10 +331,11 @@ extension UniversalModelConverter {
         ) { step in
             onProgress(.init(phase: "pv_tune", completed: 3, total: 4, message: step))
         }
-        return ModelConversionPVSummary(
+        let pvSummary = ModelConversionPVSummary(
             valKLBefore: Double(pv.valKLBefore),
             valKLAfter: Double(pv.valKLAfter),
             updatedCodes: pv.totalUpdatedCodes)
+        return (pvSummary, qatSummary)
     }
 
     private static func configExpertCount(at directory: URL) -> Int {
