@@ -68,7 +68,6 @@ package enum StaticW4A8Matmul {
     package static let supportedDTypes: Set<DType> = [.bfloat16, .float16, .float32]
     package static let supportedBits: Set<Int> = [4, 8]
     package static let supportedGroups: Set<Int> = [32, 64, 128]
-    static let rowsPerThreadgroup = 4
 
     package static func supports(_ x: MLXArray, layer: QuantizedLinear, actScales: MLXArray) -> Bool {
         let (outputs, inputs) = layer.shape
@@ -88,35 +87,29 @@ package enum StaticW4A8Matmul {
             let zeros = MLXArray.zeros(outShape, dtype: origType)
             return layer.bias.map { zeros + $0.asType(origType) } ?? zeros
         }
-        guard let (actMode, actGroup) = canDispatch(x, layer: layer, actScales: actScales, k: k, nOut: nOut),
-              let biases = layer.biases else {
+        guard let (actMode, actGroup) = canDispatch(x, layer: layer, actScales: actScales, k: k, nOut: nOut) else {
             return fallback(x, layer: layer, actScales: actScales)
         }
         let rows = x.size / k
-        let mTile = MACaQFusedMatmul.selectMTile(rows: rows)
-        let mBlocks = (rows + mTile - 1) / mTile
-        let nGroups = (nOut + rowsPerThreadgroup - 1) / rowsPerThreadgroup
-        let dummy = MLXArray.zeros([2], dtype: origType)
-        let sClean = MACaQFusedMatmul.cleanDType(layer.scales)
-        let qbClean = MACaQFusedMatmul.cleanDType(biases)
         let asClean = MACaQFusedMatmul.cleanDType(actScales).reshaped(max(1, actScales.size))
-        let bClean = layer.bias.map(MACaQFusedMatmul.cleanDType) ?? dummy
-        let shapeInfo = MLXArray([Int32(rows), Int32(nOut), Int32(k), Int32(layer.weight.dim(1))])
-        let out = staticW4A8Kernel(
-            [x.reshaped(rows, k), layer.weight, sClean, qbClean, asClean, bClean.reshaped(bClean.size), shapeInfo],
+        let tgX = min(256, k)
+        let gridX = ((k + tgX - 1) / tgX) * tgX
+        let qx = staticFP8ActQuantKernel(
+            [x.reshaped(rows, k), asClean],
             template: [
-                ("T", origType), ("TS", sClean.dtype), ("TQB", qbClean.dtype),
-                ("TAS", asClean.dtype), ("TB", bClean.dtype),
-                ("BITS", layer.bits), ("G", layer.groupSize),
+                ("T", origType), ("TAS", asClean.dtype),
                 ("ACT_MODE", actMode), ("ACT_G", actGroup),
-                ("HAS_BIAS", layer.bias != nil), ("MTILE", mTile),
             ],
-            grid: (32, nGroups * rowsPerThreadgroup, mBlocks),
-            threadGroup: (32, rowsPerThreadgroup, 1),
-            outputShapes: [[rows, nOut]],
+            grid: (gridX, rows, 1),
+            threadGroup: (tgX, 1, 1),
+            outputShapes: [[rows, k]],
             outputDTypes: [origType]
-        )[0]
-        return out.reshaped(outShape)
+        )[0].reshaped(x.shape)
+        if SmallMQuantizedMatmul.handles(qx, layer: layer), let biases = layer.biases {
+            let result = SmallMQuantizedMatmul.matmul(qx, weight: layer.weight, scales: layer.scales, biases: biases, groupSize: layer.groupSize)
+            return layer.bias.map { result + $0.asType(result.dtype) } ?? result
+        }
+        return quantizedFallback(qx, layer: layer, origType: origType)
     }
 
     private static func canDispatch(
@@ -182,60 +175,22 @@ package enum StaticW4A8Matmul {
 
 private enum StaticW4A8MSL {
     static let source = """
-        const int M = int(shapes[0]);
-        const int N = int(shapes[1]);
-        const int K = int(shapes[2]);
-        const int WPR = int(shapes[3]);
-        const int lane = int(thread_index_in_simdgroup);
-        const int sg = int(simdgroup_index_in_threadgroup);
-        const int n = int(threadgroup_position_in_grid.y) * 4 + sg;
-        const int m0 = int(threadgroup_position_in_grid.z) * MTILE;
-        if (n >= N || m0 >= M) { return; }
-        const int KG = K / G;
-        auto w_row = w + size_t(n) * size_t(WPR);
-        auto s_row = scales + size_t(n) * size_t(KG);
-        auto b_row = qbiases + size_t(n) * size_t(KG);
-        float acc[MTILE];
-        for (int r = 0; r < MTILE; ++r) { acc[r] = 0.0f; }
-        for (int base = 0; base < K; base += 32) {
-            const int col = base + lane;
-            const float sc = (ACT_MODE == 0) ? float(act_scales[0])
-                : ((ACT_MODE == 1) ? float(act_scales[col]) : float(act_scales[col / ACT_G]));
-            const int g = col / G;
-            const float s = float(s_row[g]);
-            const float b = float(b_row[g]);
-            const bool validScale = isfinite(sc) && sc > 0.0f;
-            float wv;
-            if (BITS == 4) {
-                const uint nib = (w_row[col >> 3] >> uint((col & 7) * 4)) & 15u;
-                const float wf = float(as_type<half>(ushort(0x6400u | nib)));
-                wv = fma(s, wf, fma(-1024.0f, s, b));
-            } else {
-                const uint q = (w_row[col >> 2] >> uint((col & 3) * 8)) & 255u;
-                wv = fma(float(q), s, b);
-            }
-            for (int r = 0; r < MTILE; ++r) {
-                const int mr = m0 + r;
-                const float xv = (mr < M) ? float(x[size_t(mr) * size_t(K) + size_t(col)]) : 0.0f;
-                const float xq = (mr < M && validScale) ? basalt_quant_dequant_fp8_e4m3(xv, sc) : 0.0f;
-                acc[r] = fma(xq, wv, acc[r]);
-            }
-        }
-        for (int r = 0; r < MTILE; ++r) {
-            const float total = simd_sum(acc[r]);
-            const int mr = m0 + r;
-            if (lane == 0 && mr < M) {
-                float val = total;
-                if (HAS_BIAS) { val += float(bias[n]); }
-                out[size_t(mr) * size_t(N) + size_t(n)] = static_cast<T>(val);
-            }
-        }
+        const int M = int(x_shape[0]);
+        const int K = int(x_shape[1]);
+        const int row = int(thread_position_in_grid.y);
+        const int col = int(thread_position_in_grid.x);
+        if (row >= M || col >= K) { return; }
+        const float sc = (ACT_MODE == 0) ? float(act_scales[0])
+            : ((ACT_MODE == 1) ? float(act_scales[col]) : float(act_scales[col / ACT_G]));
+        const float xv = float(x[size_t(row) * size_t(K) + size_t(col)]);
+        const float xq = (isfinite(sc) && sc > 0.0f) ? basalt_quant_dequant_fp8_e4m3(xv, sc) : 0.0f;
+        out[size_t(row) * size_t(K) + size_t(col)] = static_cast<T>(xq);
         """
 }
 
-private let staticW4A8Kernel = MLXFast.metalKernel(
-    name: "static_w4a8_qmm",
-    inputNames: ["x", "w", "scales", "qbiases", "act_scales", "bias", "shapes"],
+private let staticFP8ActQuantKernel = MLXFast.metalKernel(
+    name: "static_fp8_act_quant",
+    inputNames: ["x", "act_scales"],
     outputNames: ["out"],
     source: StaticW4A8MSL.source,
     header: BasaltMetalSubstrate.combinedHeader

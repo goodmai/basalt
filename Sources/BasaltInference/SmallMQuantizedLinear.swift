@@ -186,28 +186,40 @@ private let kernel = MLXFast.metalKernel(
         """)
 
 final class SmallMQuantizedLinear: QuantizedLinear {
+    private let cachedInputs: Int
+    private let cachedFits: Bool
+    private let cachedScaleDType: DType?
+    private let hasStaticFloat64: Bool
+    private let hasStaticNonStandardDType: Bool
+
     override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let hasF64 = [x, weight, scales, biases, bias, globalScale].contains(where: { $0?.dtype == .float64 })
-        if hasF64 {
+        let xd = x.dtype
+        if hasStaticFloat64 || xd == .float64 {
             return Device.defaultDevice() == .gpu ? Device.withDefaultDevice(.cpu) { float64Fallback(x) } : float64Fallback(x)
         }
-        let inputs = x.ndim > 0 ? x.dim(-1) : 0
-        let outputs = weight.ndim > 0 ? weight.dim(0) : 0
-        guard inputs > 0, outputs > 0, x.size > 0 else {
-            let outShape = (x.ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
-            let zeros = MLXArray.zeros(outShape, dtype: x.dtype)
-            return bias.map { zeros + $0 } ?? zeros
+        let ndim = x.ndim
+        guard !training, ndim > 0, x.size > 0, let expectedScaleDType = cachedScaleDType,
+              xd == expectedScaleDType else {
+            if x.size == 0 {
+                let outputs = weight.ndim > 0 ? weight.dim(0) : 0
+                let outShape = (ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
+                let zeros = MLXArray.zeros(outShape, dtype: xd)
+                return bias.map { zeros + $0 } ?? zeros
+            }
+            if !SmallMQuantizedMatmul.dtypes.contains(xd) || hasStaticNonStandardDType {
+                return float64Fallback(x)
+            }
+            return super.callAsFunction(x)
         }
-        let dts = SmallMQuantizedMatmul.dtypes
-        let needsSafeFallback = !dts.contains(x.dtype)
-            || (mode == .affine && (!dts.contains(scales.dtype) || biases.map { !dts.contains($0.dtype) } == true))
-        if needsSafeFallback {
-            return float64Fallback(x)
+        let inputs = x.dim(-1)
+        let rowCount = inputs > 0 ? x.size / inputs : 0
+        guard SmallMQuantizedMatmul.rows.contains(rowCount),
+              inputs == cachedInputs, cachedFits,
+              let biases, Device.defaultDevice() == .gpu else {
+            return super.callAsFunction(x)
         }
-        guard !training, let biases, SmallMQuantizedMatmul.handles(x, layer: self) else { return super.callAsFunction(x) }
         let result = SmallMQuantizedMatmul.matmul(x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
-        guard let bias else { return result }
-        return result + bias
+        return bias.map { result + $0 } ?? result
     }
 
     private static func safeFloatOperand(_ array: MLXArray) -> MLXArray {
@@ -265,6 +277,16 @@ final class SmallMQuantizedLinear: QuantizedLinear {
     }
 
     init(replacing layer: QuantizedLinear) {
+        let dts = SmallMQuantizedMatmul.dtypes
+        let sDType = layer.scales.dtype
+        let bDType = layer.biases?.dtype
+        self.cachedInputs = layer.shape.1
+        self.cachedFits = SmallMQuantizedMatmul.fits(layer)
+        self.cachedScaleDType = (dts.contains(sDType) && bDType == sDType) ? sDType : nil
+        self.hasStaticFloat64 = [layer.weight, layer.scales, layer.biases, layer.bias, layer.globalScale]
+            .contains { $0?.dtype == .float64 }
+        self.hasStaticNonStandardDType = layer.mode == .affine
+            && (!dts.contains(sDType) || bDType.map { !dts.contains($0) } == true)
         super.init(
             weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
             groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode, globalScale: layer.globalScale)
