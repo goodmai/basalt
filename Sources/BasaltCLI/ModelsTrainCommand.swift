@@ -123,6 +123,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var qatOptions: QATTrainingOptions
 
+    @OptionGroup
+    var fullRankOptions: FullRankTrainingOptions
+
     func validate() throws {
         try optimizerOptions.validate()
         try longLoRA.validate()
@@ -135,6 +138,24 @@ struct TrainSubcommand: AsyncParsableCommand {
         try grpoOptions.validate()
         try ppoOptions.validate()
         try validateSpectralAndMoEOptions()
+        try fullRankOptions.validate(
+            hasDataset: dataset != nil,
+            hasPostTrain: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled,
+            adapter: adapter,
+            conflicts: fullRankConflicts()
+        )
+    }
+
+    private func fullRankConflicts() -> FullRankConflictContext {
+        FullRankConflictContext(
+            adaLoRATargetRank: (adaLoRATargetRank != nil || adaLoRAOptions.hasScheduleOverrides) ? (adaLoRATargetRank ?? 0) : nil,
+            quantizedBaseBits: quantizedBaseBits,
+            loraPlusRatio: optimizerOptions.loraPlusRatio,
+            hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
+            hasMoE: moeOptions.hasImpliedMoE,
+            hasSpectralOrVeRA: spectral.requestsVeRA || spectral.adapterInit != .standard || spectral.initialAdapter != nil || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
+            hasQAT: qatOptions.isEnabled
+        )
     }
 
     private var preferencePath: String? { dpoPairs ?? preference.ktoData }
@@ -142,6 +163,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
+        }
+        if fullRankOptions.fullRank {
+            try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: modelPath, prefix: "train")
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank, moeOptions: moeOptions)
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
@@ -259,7 +283,7 @@ extension TrainSubcommand {
         corpus.seed = seed
         var request = CorpusTrainRequest(corpus: corpus)
         request.rank = rank
-        request.method = method
+        request.method = fullRankOptions.fullRank ? nil : method
         request.optimizer = optimizer
         request.optimizerOptions = optimizerOptions.buildOptions()
         (request.iterations, request.batchSize, request.learningRate, request.maxSeqLen) = (iterations, batchSize, effectiveLR, maxSeqLen)
@@ -277,6 +301,8 @@ extension TrainSubcommand {
         request.loftqIterations = spectral.loftqIterations
         request.initialAdapterPath = spectral.initialAdapter
         request.assumeResidualBase = spectral.assumeResidualBase ? true : nil
+        request.fullRank = fullRankOptions.fullRank
+        request.gradAccumSteps = fullRankOptions.gradAccumSteps
         return request
     }
 
@@ -445,6 +471,9 @@ extension TrainSubcommand {
             let values = Array(ranks.values)
             let avg = Double(values.reduce(0, +)) / Double(values.count)
             print("adalora ranks: matrices=\(values.count) avg=\(String(format: "%.2f", avg)) range=\(values.min() ?? 0)...\(values.max() ?? 0)")
+        }
+        if report.provenance?.fullRank == true, let params = report.provenance?.fullRankTrainableParams {
+            print("full-rank: optimizer=\(optimizer.rawValue), trainableParams=\(params), gradAccumSteps=\(fullRankOptions.gradAccumSteps)")
         }
         print("adapter: \(report.adapterDirectory ?? "-")")
     }

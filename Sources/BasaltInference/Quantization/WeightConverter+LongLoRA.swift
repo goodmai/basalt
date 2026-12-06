@@ -29,7 +29,44 @@ extension WeightConverter {
         guard extra.shape == baseWeight.shape else {
             throw Failure.malformed("LongLoRA extra weight '\(key)' shape \(extra.shape) does not match source \(baseWeight.shape)")
         }
-        let resolved = extra.asType(baseWeight.dtype)
+        return encodeReplacedDenseWeight(
+            key: key,
+            tensor: tensor,
+            packed: packed,
+            resolved: extra.asType(baseWeight.dtype),
+            sourceQuantized: sourceQuantized
+        )
+    }
+
+    func convertWithFullRankDelta(
+        _ key: String,
+        _ tensor: MLXArray,
+        packed: PackedWeight?,
+        lora: LoRAUpdate?,
+        sourceQuantized: Bool
+    ) throws -> [String: MLXArray]? {
+        guard let delta = lora?.denseDeltas[key] else { return nil }
+        let baseWeight = Self.dense(tensor, packed)
+        guard delta.shape == baseWeight.shape else {
+            throw Failure.malformed("Full-rank delta '\(key)' shape \(delta.shape) does not match source \(baseWeight.shape)")
+        }
+        let merged = (baseWeight.asType(.float32) + delta.asType(.float32)).asType(baseWeight.dtype)
+        return encodeReplacedDenseWeight(
+            key: key,
+            tensor: tensor,
+            packed: packed,
+            resolved: merged,
+            sourceQuantized: sourceQuantized
+        )
+    }
+
+    private func encodeReplacedDenseWeight(
+        key: String,
+        tensor: MLXArray,
+        packed: PackedWeight?,
+        resolved: MLXArray,
+        sourceQuantized: Bool
+    ) -> [String: MLXArray] {
         eval(resolved)
         if let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized) {
             return encodedSpecial(special, weight: resolved, base: Self.layerBase(key))

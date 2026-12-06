@@ -249,6 +249,8 @@ extension WeightConverter {
             var dense = Self.dense(rawW, packed)
             if let pair = ctx.lora?.pairs[base], let lora = ctx.lora {
                 dense = try LoRAUpdate.merged(dense, pair, scale: lora.scale, layer: base)
+            } else if let delta = ctx.lora?.denseDeltas[wKey], delta.shape == dense.shape {
+                dense = (dense.asType(.float32) + delta.asType(.float32)).asType(dense.dtype)
             }
             guard (2 ... 3).contains(dense.ndim), dense.dim(-1) == width else { return nil }
             let flatRows = dense.size / width
@@ -274,6 +276,8 @@ extension WeightConverter {
             }
             if let pair = ctx.lora?.pairs[dBase], let lora = ctx.lora {
                 dTensor = try LoRAUpdate.merged(dTensor, pair, scale: lora.scale, layer: dBase)
+            } else if let delta = ctx.lora?.denseDeltas[dKey], delta.shape == dTensor.shape {
+                dTensor = (dTensor.asType(.float32) + delta.asType(.float32)).asType(dTensor.dtype)
             }
             list.append((dKey, dTensor))
         }

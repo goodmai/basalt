@@ -19,6 +19,8 @@ extension AdapterProgress {
         (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, batchSize, learningRate) = (
             effectiveRank, resolved, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
         )
+        self.fullRank = request.fullRank ? true : nil
+        self.gradAccumSteps = request.gradAccumSteps > 1 ? request.gradAccumSteps : nil
         if case .adalora(let initRank, let targetAvg, _) = resolved {
             adaLoRAConfig = request.adaLoRASchedule ?? AdaLoRARankScheduler.defaultConfig(
                 initRank: initRank,
@@ -73,6 +75,9 @@ extension MLXInferenceEngine {
                 options: request.spectralOptions ?? SpectralInitOptions()
             )
         )
+        if request.fullRank {
+            try await steps.read { try FullRankTrainer.validateDenseModelSupport($0.model, prefix: "train") }
+        }
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await steps.read { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
@@ -94,6 +99,9 @@ extension MLXInferenceEngine {
         directory: URL,
         steps: AdapterSteps
     ) async throws(BasaltError) -> CorpusTrainReport {
+        if request.fullRank {
+            return try await runFullRankCorpusTraining(request, fetched: fetched, split: split, directory: directory, steps: steps)
+        }
         let resolvedMethod = request.effectiveMethod
         var report = CorpusTrainReport()
         (report.fetchedRows, report.keptRows, report.heldOutRows, report.rejected) = (fetched.rowCount, split.train.count, split.heldOut.count, split.rejected)
@@ -128,10 +136,32 @@ extension MLXInferenceEngine {
     }
 
     private static func validateCorpusRequest(_ request: CorpusTrainRequest) throws(BasaltError) {
-        func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "train: \(reason)") }
         try request.corpus.validate(prefix: "train")
+        try validateCorpusTrainingBounds(request)
+        try validateCorpusAdapterConstraints(request)
+        try request.effectiveMethod.validate(prefix: "train")
+        try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
+        try request.qat?.validate(prefix: "train")
+    }
+
+    private static func validateCorpusTrainingBounds(_ request: CorpusTrainRequest) throws(BasaltError) {
+        func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "train: \(reason)") }
         guard request.heldOutFraction.isFinite, request.heldOutFraction > 0, request.heldOutFraction < 1 else {
             throw refused("heldOutFraction must lie in (0, 1)")
+        }
+        guard (1 ... 64).contains(request.gradAccumSteps) else { throw refused("gradAccumSteps must be in 1...64") }
+        guard trainingIterations.contains(request.iterations) else { throw refused("iterations must be in \(trainingIterations)") }
+        guard (1 ... 64).contains(request.batchSize) else { throw refused("batchSize must be in 1...64") }
+        guard (16 ... 32_768).contains(request.maxSeqLen) else { throw refused("maxSeqLen must be in 16...32768") }
+        guard request.learningRate.isFinite, request.learningRate > 0, request.learningRate <= 1 else { throw refused("learningRate must lie in (0, 1]") }
+    }
+
+    private static func validateCorpusAdapterConstraints(_ request: CorpusTrainRequest) throws(BasaltError) {
+        func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "train: \(reason)") }
+        if request.fullRank {
+            try FullRankTrainer.validateCorpusExclusions(request)
+        } else if request.gradAccumSteps != 1 {
+            throw refused("gradAccumSteps > 1 requires --full-rank")
         }
         if request.adaLoRATargetRank != nil {
             guard case .adalora = request.effectiveMethod else {
@@ -144,11 +174,6 @@ extension MLXInferenceEngine {
         if request.applyOverlay, request.spectralOptions?.exportMode == .residualBase {
             throw refused("spectralExport residual-base cannot apply as an overlay onto an unmodified live model; omit checkGate/applyOverlay or use compensated / svd-compressed")
         }
-        try request.effectiveMethod.validate(prefix: "train")
-        guard trainingIterations.contains(request.iterations) else { throw refused("iterations must be in \(trainingIterations)") }
-        guard (1 ... 64).contains(request.batchSize) else { throw refused("batchSize must be in 1...64") }
-        guard (16 ... 32_768).contains(request.maxSeqLen) else { throw refused("maxSeqLen must be in 16...32768") }
-        guard request.learningRate.isFinite, request.learningRate > 0, request.learningRate <= 1 else { throw refused("learningRate must lie in (0, 1]") }
         if request.initialAdapterPath != nil {
             if request.resume {
                 throw refused("initialAdapterPath cannot be combined with resume")
@@ -157,8 +182,6 @@ extension MLXInferenceEngine {
                 throw refused("initialAdapterPath cannot be combined with adapterInit \(initMethod.rawValue)")
             }
         }
-        try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
-        try request.qat?.validate(prefix: "train")
         guard request.checkpointEvery >= 0 else { throw refused("checkpointEvery must be 0 or positive") }
     }
 }
@@ -352,7 +375,7 @@ enum CorpusAdapterRunner {
 }
 
 extension CorpusAdapterRunner {
-    private static func prepareRows(
+    static func prepareRows(
         split: PreparedCorpusSplit,
         markers: ThinkingMarkers,
         request: CorpusTrainRequest,

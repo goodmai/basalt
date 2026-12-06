@@ -129,13 +129,19 @@ extension ServeCommand {
 
     private func requestedModelPath() async throws -> String {
         if let explicit = modelPath { return explicit }
-
-        let modelId = model ?? Self.defaultModel
-        if model == nil { log("No model specified — using default: \(dim(modelId))") }
-        return try await resolvedPath(modelId, quant: quant)
+        guard let spec = model ?? target else {
+            log("No model specified — using default: \(dim(Self.defaultModel))")
+            return try await resolvedPath(Self.defaultModel, quant: quant)
+        }
+        return try await resolvedPath(spec, quant: quant)
     }
 
     func resolvedPath(_ modelId: String, quant: String?) async throws -> String {
+        let expanded = (modelId as NSString).expandingTildeInPath
+        if modelId.hasPrefix("/") || modelId.hasPrefix(".") || modelId.hasPrefix("~")
+            || FileManager.default.fileExists(atPath: expanded) {
+            return expanded
+        }
         guard modelId.contains("/") else { return modelId }
         if ContainerImageRef.isHuggingFaceReference(modelId) {
             return try await resolvedContainerPath(modelId)

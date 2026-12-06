@@ -17,7 +17,7 @@ extension ServeCommand {
 
     func verificationTarget(_ path: String) -> String {
         guard modelPath == nil else { return path }
-        let source = ModelCache.cacheDir(for: model ?? Self.defaultModel)
+        let source = ModelCache.cacheDir(for: model ?? target ?? Self.defaultModel)
         return ModelCache.importSource(of: URL(fileURLWithPath: path)) == source.lastPathComponent ? source.path : path
     }
 }

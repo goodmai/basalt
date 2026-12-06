@@ -62,7 +62,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Dequantize to dense weights: bf16 or f16")
     var dequantize: String?
 
-    @Option(name: .long, help: "Merge a PEFT or mlx-lm adapter directory (LoRA / DoRA / AdaLoRA / MoE-LoRA) or HF repo id (org/repo or hf:org/repo)")
+    @Option(name: .long, help: "Merge a PEFT, mlx-lm, or full-rank adapter directory (LoRA / DoRA / AdaLoRA / MoE-LoRA / Full-Rank) or HF repo id (org/repo or hf:org/repo)")
     var adapter: String?
 
     @Flag(name: .customLong("moe-fuse-mean"), help: "Allow statically folding a dynamic MoE-LoRA adapter by averaging its experts (loses token-dependent routing)")
