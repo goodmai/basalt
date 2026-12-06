@@ -180,13 +180,13 @@ enum ChecklistsCatalog {
         ChecklistItem(id: "SR-3", stage: "spec-review", ruleId: "DJ-4", prompt: "Enumerate every #546 surface (CLI, Compose, REST, MCP, BasaltApp EN/RU L10n) and invalid-flag refusals.", command: "swift scripts/defect_journal.swift rules --id DJ-4"),
         ChecklistItem(id: "SR-4", stage: "spec-review", ruleId: "DJ-3", prompt: "Define TinyModel (#228) parity tolerances and objective M4 Pro real-model GO/NO-GO gates.", command: "swift scripts/defect_journal.swift checklist --stage post-model"),
         ChecklistItem(id: "SR-5", stage: "spec-review", ruleId: "DJ-7", prompt: "Partition workspace ownership cleanly for parallel jj execution and consolidation.", command: "jj workspace list"),
-        ChecklistItem(id: "CR-1", stage: "code-review", ruleId: "DJ-1", prompt: "Verify source precision, NVFP4 global_scale/directGlobalScale, biased non-affine, and non-unit scale paths.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
-        ChecklistItem(id: "CR-2", stage: "code-review", ruleId: "DJ-2", prompt: "Confirm zero copied mode == .affine branches, symmetric language_model. prefix handling, and wired native loaders.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
-        ChecklistItem(id: "CR-3", stage: "code-review", ruleId: "DJ-3", prompt: "Verify zero @ParameterInfo .bias = traps, symlink resolution, root.train(true)+defer, and SafeHTTP1Server usage.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
-        ChecklistItem(id: "CR-4", stage: "code-review", ruleId: "DJ-4", prompt: "Verify CLI/Compose/MCP scales, seeds, and mutual-exclusion checks reach Request/Config cleanly.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
-        ChecklistItem(id: "CR-5", stage: "code-review", ruleId: "DJ-5", prompt: "Check stepCount > 0 lazy-state guards, gradAccumSteps > 1 parity, and Double normalization variance math.", command: "swift scripts/defect_journal.swift rules --id DJ-5"),
-        ChecklistItem(id: "CR-6", stage: "code-review", ruleId: "DJ-6", prompt: "Verify post-await epoch/adapter re-checks, withTaskCancellationShield teardowns, and consuming close().", command: "swift scripts/check_concurrency_hatches.swift"),
-        ChecklistItem(id: "CR-7", stage: "code-review", ruleId: "DJ-7", prompt: "Verify zero comments, size/CCN limits, local defect journal gitignore, and jj workspace hygiene.", command: "swift scripts/defect_journal.swift verify-gitignore && swift scripts/check_no_new_comments.swift origin/main"),
+        ChecklistItem(id: "CR-1", stage: "code-review", ruleId: "DJ-1", prompt: "Verify source precision, NVFP4 global_scale/directGlobalScale, biased non-affine, non-unit scale, no direct .weight on quantized Embeddings, and RTN && !qatRefine on fast paths.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-2", stage: "code-review", ruleId: "DJ-2", prompt: "Confirm zero copied mode == .affine branches, symmetric language_model. prefix handling, unified encodeWithBOS, and wired native loaders.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-3", stage: "code-review", ruleId: "DJ-3", prompt: "Verify zero @ParameterInfo .bias = traps, logical pathExtension before resolvingSymlinksInPath(), startIndex-safe Data slicing, binary header validation, EXIF/per-axis bounds, root.train(true)+defer, and SafeHTTP1Server.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-4", stage: "code-review", ruleId: "DJ-4", prompt: "Verify CLI/Compose/MCP parity, adminExactPaths + JSONNestingLimitMiddleware registration, fail-fast flags, 0o600 files, and local JSON editor channel/think stripping.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-5", stage: "code-review", ruleId: "DJ-5", prompt: "Check stepCount > 0 guards, gradAccumSteps > 1, Double stats, float32 before l2Normalized(), post-max log2(e) softmax, pre-vjp eval(self), and pre-mutation residual argmax.", command: "swift scripts/defect_journal.swift rules --id DJ-5"),
+        ChecklistItem(id: "CR-6", stage: "code-review", ruleId: "DJ-6", prompt: "Verify post-await epoch/adapter re-checks, shielded WiredMemoryTicket/lease teardown, private-clone CoW, MambaCache replay hooks, and consuming close().", command: "swift scripts/check_concurrency_hatches.swift"),
+        ChecklistItem(id: "CR-7", stage: "code-review", ruleId: "DJ-7", prompt: "Verify zero comments, size/CCN limits, local defect journal gitignore, jj workspace hygiene, and post-PR defect-journal skill/checklist update.", command: "swift scripts/defect_journal.swift verify-gitignore && swift scripts/check_no_new_comments.swift origin/main"),
         ChecklistItem(id: "PM-1", stage: "post-model", ruleId: "DJ-3", prompt: "Run sequential Release checks under GPU lock on >= 2 model families plus Gemma 4 with symlinked HF snapshots.", command: "swift build -c release -Xswiftc -warnings-as-errors"),
         ChecklistItem(id: "PM-2", stage: "post-model", ruleId: "DJ-1", prompt: "Exercise non-default recipes (dora+qad, qarl, biased mxfp4/nvfp4, scale != 1, sinq) and verify models inspect --json.", command: "swift scripts/defect_journal.swift rules --id DJ-1"),
         ChecklistItem(id: "PM-3", stage: "post-model", ruleId: "DJ-3", prompt: "Capture /api/v1/stats and /v1/telemetry/frontier confirming total_non_finite_count == 0 and no recurrent saturation.", command: "swift scripts/defect_journal.swift checklist --stage post-model"),
@@ -293,6 +293,16 @@ enum JournalScanner {
                 isHardcodedDistScale(path: path, trimmed: trimmed),
                 "DJ-4",
                 "Do not hardcode scale: 20.0 in distributed CLI builder; forward resolvedLoRAScale."
+            ),
+            (
+                trimmed.contains("l2Normalized().asType(.float32)"),
+                "DJ-5",
+                "Cast embeddings to .float32 before l2Normalized() to prevent FP16 norm overflow/NaN."
+            ),
+            (
+                trimmed.contains("positionEmbedding.weight."),
+                "DJ-1",
+                "Do not read positionEmbedding.weight directly; call positionEmbedding(indices) so QuantizedEmbedding dequantizes."
             )
         ]
         for (matched, ruleId, message) in checks where matched {

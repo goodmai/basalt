@@ -23,6 +23,8 @@ All audit, fix, and consolidation work MUST run through Jujutsu (`jj`) rather th
    Always run `swift scripts/defect_journal.swift scan --vcs jj --base main@origin` (and explicit file-based `lizard` / comment scans against the `jj` working copy `@`) rather than assuming `git diff origin/main...HEAD` sees `@`.
 3. **Log every real bug before consolidating:**
    Verify `.basalt/defect-journal.jsonl` is gitignored, record the root cause and prevention rule into `.basalt/defect-journal.jsonl`, then consolidate workspace commits via `jj new <sha...>`, resolve seams cleanly, remove worker `.build/` directories before Release builds, flatten with `jj restore` + `jj abandon`, push with `jj bookmark set ... && jj git push --bookmark ...`, and confirm `jj status` shows zero `.basalt/` entries.
+4. **Update this skill & checklists after every consolidated audit PR:**
+   After merging each consolidated audit/wave PR, distill newly discovered bug classes into `.claude/skills/defect-journal/SKILL.md`, its mirror `.agents/skills/defect-journal/SKILL.md`, `scripts/defect_journal.swift` (checklists, rules, and static detectors), and `CONTRIBUTING.md` before launching the next wave so future agents do not repeat the same mistakes.
 
 ---
 
@@ -233,23 +235,23 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-7**: Workspace ownership and file boundaries partition cleanly for `jj` parallel execution.
 
 ### Stage 2: Code / PR Review (`code-review`)
-- [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, non-affine `bias` + `globalScale` propagation).
-- [ ] **DJ-2**: Zero duplicate `if linear.mode == .affine` branches, bidirectional key/prefix resolution (`path`, stripped, `"language_model."`), and updated converter/native-loader paths.
-- [ ] **DJ-3**: No `@ParameterInfo` direct assignment crashes, safe `stopGradient` sqrt epsilons, `train(true)` + `defer`, `.resolvingSymlinksInPath()`, `BasaltHTTPServer.http1()`.
-- [ ] **DJ-4**: CLI/Compose/MCP options propagate resolved scales/seeds end-to-end and reject invalid flag combinations.
-- [ ] **DJ-5**: Step-0 guards (`stepCount > 0`), `gradAccumSteps > 1` parity, and `Double` stats precision checked.
-- [ ] **DJ-6**: Post-`await` state/epoch/adapter re-checks, `withTaskCancellationShield` teardown, `consuming close()`, zero banned primitives (`#300`).
-- [ ] **DJ-7**: Zero comments (`check_no_new_comments.swift`), size/CCN limits OK, `swift scripts/defect_journal.swift scan --vcs jj` clean, journal `.basalt/defect-journal.jsonl` gitignored.
+- [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, non-affine `bias` + `globalScale` propagation, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding` modules, converter fast paths require `recipe == .rtn && !qatRefine`).
+- [ ] **DJ-2**: Zero duplicate `if linear.mode == .affine` branches, bidirectional key/prefix resolution (`path`, stripped, `"language_model."`), updated converter/native-loader paths, and single shared `encodeWithBOS` helper for raw scoring.
+- [ ] **DJ-3**: No `@ParameterInfo` direct assignment crashes, safe `stopGradient` sqrt epsilons, `train(true)` + `defer`, preserve logical `.pathExtension` before `.resolvingSymlinksInPath()` on extensionless HF blobs, `startIndex`-safe `Data` slicing & checked integer math, pre-validate `.npy`/binary headers, EXIF + per-axis image bounds + per-image `eval`, `BasaltHTTPServer.http1()`.
+- [ ] **DJ-4**: CLI/Compose/MCP options propagate resolved scales/seeds end-to-end; every admin/research/compose route registered in BOTH `APIKeyAuthenticator.adminExactPaths` and `JSONNestingLimitMiddleware.bodyLimit(for:)`; fail-fast feature-flag checks before loading weights; `0o700` dirs / `0o600` regular files; local JSON editor turns preserve special tokens (`skipSpecialTokens: false`) and strip `<think>` + `<|channel>thought` blocks.
+- [ ] **DJ-5**: Step-0 guards (`stepCount > 0`), `gradAccumSteps > 1` parity, `Double` stats precision, cast to `.float32` BEFORE `l2Normalized()`, apply `* log2(e)` only AFTER max-subtraction in Metal softmax, materialize (`eval`) random-init trainable modules with explicit `MLXRandom.key` before `vjp`, preserve pre-mutation argmax before in-place residual zeroing.
+- [ ] **DJ-6**: Post-`await` state/epoch/adapter re-checks, `withTaskCancellationShield` teardown for `WiredMemoryTicket`/leases/admissions, `consuming close()`, never re-read shared source after `clonefile` (map private clone + `chmod 0o600`), keep speculative hooks open through `MambaCache` replay (`prepareSpeculativeReplay`), zero banned primitives (`#300`).
+- [ ] **DJ-7**: Zero comments (`check_no_new_comments.swift`), size/CCN limits OK, `swift scripts/defect_journal.swift scan --vcs jj` clean, journal `.basalt/defect-journal.jsonl` gitignored, and skill/checklists updated after consolidated PR merge.
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
-- [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly.
+- [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
 - [ ] **DJ-1 / DJ-4**: Exercise real non-default recipes (`--dora --qad`, `--qarl`, `mxfp4`/`nvfp4` with `bias != nil`, non-unit `--adapter-scale`, `--sinq`, `serve` + `X-Basalt-*` headers) and verify `models inspect --json` `intact: true`.
 - [ ] **DJ-3 / Telemetry**: Capture `/api/v1/stats` and `/v1/telemetry/frontier` (`total_non_finite_count == 0`, no recurrent saturation, sane TTFT/tok/s).
-- [ ] **DJ-4**: Verify negative paths return clean HTTP 400 / CLI exit 64 refusals without traps.
+- [ ] **DJ-4**: Verify negative paths (non-admin virtual keys on `/v1/models/compose` & `/v1/xray/tokens`, oversized bodies, disabled experimental flags) return clean HTTP 400/403/413 or CLI exit 64 refusals without traps or weight mutations.
 
 ### Stage 4: Test Methods Audit (`test-methods`)
-- [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.nvfp4`/StaticW4A8, `precision == .source`, and symlinked shard inputs.
-- [ ] **DJ-5**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, zero-row gradient `NaN` checks, and narrow-variance normalization cases.
+- [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.nvfp4`/StaticW4A8, `precision == .source`, quantized `Embedding`, extensionless HF symlink blobs, and read-only `0o400` CoW files.
+- [ ] **DJ-5**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, zero-row gradient `NaN` checks, FP16 high-norm L2 overflow, `-Float.greatestFiniteMagnitude` Metal additive masks, non-zero `Data` slice `startIndex`, forged `.npy` headers, and speculative residual collapse + `MambaCache` replay.
 - [ ] **DJ-6**: Zero `Task.sleep` in `Tests/`; uses injected `Clock`, deterministic continuations, ST-0024 `--maximum-repetitions 5..10 --repeat-until fail`, and pure-CPU `--sanitize=thread` (never TSan on Metal kernels).
-- [ ] **DJ-4**: Assert actual resolved config/telemetry/artifact values plus mutual-exclusion failure cases (not just exit `0`).
+- [ ] **DJ-4**: Assert actual resolved config/telemetry/artifact values, admin middleware refusals, and mutual-exclusion conflict matrices (not just exit `0`).
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.
