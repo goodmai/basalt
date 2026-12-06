@@ -3,13 +3,13 @@ import MLX
 import MLXNN
 import BasaltCore
 
-final class CosyVoice3PipelineModule: Module {
+package final class CosyVoice3PipelineModule: Module {
     let config: CosyVoice3Config
     @ModuleInfo(key: "talker") var talker: CosyVoice3TalkerModule
     @ModuleInfo(key: "dit") var dit: CosyVoice3CausalDiTModule
     @ModuleInfo(key: "hift") var hift: CosyVoice3CausalHiFTModule
 
-    init(_ config: CosyVoice3Config) {
+    package init(_ config: CosyVoice3Config) {
         self.config = config
         self._talker.wrappedValue = CosyVoice3TalkerModule(config)
         self._dit.wrappedValue = CosyVoice3CausalDiTModule(config)
@@ -29,6 +29,7 @@ public actor CosyVoice3Synthesizer: SpeechSynthesizer {
 
     public nonisolated let config: CosyVoice3Config
     public nonisolated let aneVocoder: ANEAcousticVocoder?
+    package nonisolated let strictLoadReport: CosyVoice3WeightLoader.StrictLoadReport?
     private var module: CosyVoice3PipelineModule?
     private var epoch = 0
 
@@ -39,6 +40,7 @@ public actor CosyVoice3Synthesizer: SpeechSynthesizer {
     ) {
         self.config = config
         self.aneVocoder = aneVocoder
+        self.strictLoadReport = nil
         let built = withRandomState(MLXRandom.RandomState(seed: seed)) {
             CosyVoice3PipelineModule(config)
         }
@@ -57,10 +59,9 @@ public actor CosyVoice3Synthesizer: SpeechSynthesizer {
         )
         self.config = resolved
         self.aneVocoder = aneVocoder
-        let built = withRandomState(MLXRandom.RandomState(seed: 2_512)) {
-            CosyVoice3PipelineModule(resolved)
-        }
-        try ISTFTNetSynthesizer.loadSafetensorsIfPresent(in: directory, into: built)
+        let built = CosyVoice3PipelineModule(resolved)
+        let report = try CosyVoice3WeightLoader.loadStrict(from: directory, into: built)
+        self.strictLoadReport = report
         self.module = built
     }
 

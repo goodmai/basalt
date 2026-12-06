@@ -12,6 +12,7 @@
   },
   "program_paths": [
     "basalt_target.py",
+    "receipt_credit.py",
     "_contract_compat.py"
   ],
   "env": {

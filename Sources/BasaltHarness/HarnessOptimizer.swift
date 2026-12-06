@@ -93,7 +93,9 @@ public struct HarnessTask: Codable, Sendable, Equatable {
 
 enum HarnessText {
     static func withoutThinking(_ text: String) -> String {
-        text.replacingOccurrences(of: #"(?s)<think>.*?</think>"#, with: "", options: .regularExpression)
+        text
+            .replacingOccurrences(of: #"(?s)<think>.*?</think>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?s)<\|channel>thought.*?<channel\|>"#, with: "", options: .regularExpression)
     }
 
     static func repeatsLine(_ text: String, times: Int) -> Bool {

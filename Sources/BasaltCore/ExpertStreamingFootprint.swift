@@ -56,6 +56,19 @@ public struct ExpertStreaming: Sendable, Equatable {
         kvBytes: ByteCount = .zero,
         host: ExpertArenaHost = .current()
     ) -> ByteCount {
+        budgetPlan(denseWeights: denseWeights, expertBytes: expertBytes, kvBytes: kvBytes, host: host).cacheBytes
+    }
+
+    public func resolvedCacheBytes(workload: ExpertArenaWorkload, host: ExpertArenaHost = .current()) -> ByteCount {
+        budgetPlan(workload: workload, host: host).cacheBytes
+    }
+
+    public func budgetPlan(
+        denseWeights: ByteCount,
+        expertBytes: ByteCount,
+        kvBytes: ByteCount = .zero,
+        host: ExpertArenaHost = .current()
+    ) -> ExpertCacheBudgetPlan {
         let scratch = Self.derivedScratchBytes(denseWeights: denseWeights, expertBytes: expertBytes, host: host)
         let workload = ExpertArenaWorkload(
             denseWeightsBytes: max(.zero, denseWeights),
@@ -63,26 +76,23 @@ public struct ExpertStreaming: Sendable, Equatable {
             scratchOverheadBytes: scratch,
             expertBytesTotal: max(.zero, expertBytes)
         )
-        return resolvedCacheBytes(workload: workload, host: host)
+        return budgetPlan(workload: workload, host: host)
     }
 
-    public func resolvedCacheBytes(workload: ExpertArenaWorkload, host: ExpertArenaHost = .current()) -> ByteCount {
-        if let cacheBytes { return cacheBytes }
-        let share = cache(forExperts: workload.expertBytesTotal)
-        let plan = arenaPlan(workload: workload, host: host)
-        if plan.arenaBytes > .zero {
-            return plan.mode == .streaming ? plan.arenaBytes : min(share, plan.arenaBytes)
-        }
-        let remaining = plan.workingSetCapBytes > plan.fixedFootprintBytes
-            ? plan.workingSetCapBytes - plan.fixedFootprintBytes
-            : .zero
-        return min(share, min(remaining, max(.zero, workload.expertBytesTotal)))
+    public func budgetPlan(workload: ExpertArenaWorkload, host: ExpertArenaHost = .current()) -> ExpertCacheBudgetPlan {
+        ExpertCacheBudget.plan(
+            ExpertCacheBudgetInput(host: host, workload: workload, explicitCacheBytes: cacheBytes)
+        )
     }
 
     public func arenaPlan(workload: ExpertArenaWorkload, host: ExpertArenaHost) -> ExpertArenaPlan {
         let overrideGB = cacheBytes.map { Double($0.rawValue) / Double(ExpertArenaPlanner.gib) }
         return ExpertArenaPlanner.plan(
-            ExpertArenaInput(host: host, workload: workload, explicitOverrideGB: overrideGB)
+            ExpertArenaInput(
+                host: ExpertCacheBudget.deterministicHost(from: host),
+                workload: workload,
+                explicitOverrideGB: overrideGB
+            )
         )
     }
 

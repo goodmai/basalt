@@ -14,8 +14,22 @@ extension MLXInferenceEngine {
         profile: (any ModelProfile)? = nil
     ) -> [String: any Sendable]? {
         let policy = reasoningPolicy(request: request, defaultReasoningEffort: defaultReasoningEffort)
-        let context = (profile ?? GenericProfile()).templateContext(for: policy)
+        let context = (profile ?? GenericProfile()).templateContext(for: policy).merging(request.templateContext) { $1 }
         return context.isEmpty ? nil : context
+    }
+
+    static func validateVerificationPrecondition(
+        request: GenerationRequest,
+        turns: [ChatMessageInput]?
+    ) throws(BasaltError) {
+        guard request.templateVerification == true else { return }
+        let messages = turns ?? request.messages ?? []
+        let hasSystem = messages.contains {
+            $0.role == .system && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard hasSystem else {
+            throw .invalidRequestStructure(details: "verification=true requires a non-empty system message")
+        }
     }
 
     static func reasoningPolicy(request: GenerationRequest, defaultReasoningEffort: String?) -> ReasoningPolicy {
@@ -83,6 +97,7 @@ extension MLXInferenceEngine {
     static func isTemplateRefusal(_ error: any Error) -> Bool {
         if error is TemplateException { return true }
         if case JinjaError.runtime = error { return true }
+        if case Tokenizers.TokenizerError.chatTemplate = error { return true }
         return false
     }
 

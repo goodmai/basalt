@@ -51,10 +51,18 @@ Check combined UMA fit (`basalt compose plan`) whenever Editor/Reflector also ru
 | Any other HTTP `5xx` | `target_failed` | `("http", "server.error")` | No (indeterminate) |
 | Valid `2xx` response | `ok` | `None` | Yes |
 
-## Trace Events & Usage
+## Trace Events, Receipt Credit & Usage
 
 - Every stage in `receipt.stages` (from `/v1/pipeline`) or `basalt_receipt.stages` (from `/v1/chat/completions` with `X-Basalt-Receipt: 1`) becomes an event:
-  `{"type": "basalt.stage", "stage", "model", "ms", "tokens", "route", "skipped", "escalated"}`.
+  `{"type": "basalt.stage", "stage", "model", "ms", "tokens", "route", "rule", "skipped", "escalated"}`.
+- Every turn carrying a non-empty receipt also emits a `basalt.credit` event computed purely in `receipt_credit.py` (`assign_receipt_credit`):
+  - **Decide escalation or wrong label** → `suspect_stage: "decide"`, pointing at `pipeline.decide`, `routes[i].when` (or `routes[*].when`), and decide prompt/skill paths.
+  - **Perceive stage** → `suspect_stage: "perceive"`, pointing at `pipeline.perceive`, `pipeline.perceive.profile`, and `models.<perceive_model>`.
+  - **Answer route** → `suspect_stage: "answer"`, pointing at the matched `rule` (`pipeline.answer.routes[i]` or `pipelines.<name>.answer.routes[i]`), `<rule>.prompt`, and route/skill prompt paths.
+- Use `build_editor_context(failed_cases)` / `format_editor_context(...)` from `receipt_credit.py` to summarize failed cases into `campaign.editor_context`.
+- **Stage restriction limitation:** `evolution` cannot restrict `artifacts.writable_paths` per attempt. Receipt credit provides advisory `basalt.credit` events and `editor_context` guidance; when hard stage restriction is required, run **one campaign per stage** with stage-scoped `artifacts.writable_paths` (for example `prompts/decide/**` for a decide campaign vs `prompts/answer/**` for an answer campaign).
+- **Dry-run planning & tier budgets:** set `BASALT_PLAN_DRY_RUN=1` (or `BASALT_BUDGET_GB=<GB>` and optional `BASALT_ASSUME_SIZE_GB='{"model": 4.0}'`) to check `POST /v1/compose/plan` before `/v1/compose/apply` without loading or downloading models. Over-budget or unknown-size candidates fail fast as `candidate_failed` (`basalt`, `plan.refused`) and emit `{"type": "basalt.plan", "fits": false, "planned": true, ...}`. Results produced with `BASALT_BUDGET_GB` are labeled `tier_measurement: "planned"` in `describe()` (planned for the target tier, not hardware-measured on that tier).
+- **Per-request seed:** setting `seed_mode: "exact"` forwards each case's integer `seed` to `/v1/chat/completions` and `/v1/pipeline` (request-local `MLXRandom.RandomState` on Basalt).
 - `Usage(prompt, completion, cached, total)` maps `usage.prompt_tokens_details.cached_tokens` to `usage.cached`.
 - Offline conformance (`{"kind": "core-session-public/1"}`) answers `public.conformance == true` locally with zero HTTP calls.
 

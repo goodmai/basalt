@@ -87,7 +87,7 @@ extension ModelFitAnalyzer {
         let scopedHost = ExpertArenaHost(
             totalRAMBytes: max(host.totalRAMBytes, workingSetBudget),
             availableMemoryBytes: min(host.availableMemoryBytes, workingSetBudget),
-            metalWorkingSetBytes: min(host.metalWorkingSetBytes, workingSetBudget)
+            metalWorkingSetBytes: host.metalWorkingSetBytes > .zero ? min(host.metalWorkingSetBytes, workingSetBudget) : workingSetBudget
         )
         guard let footprint = ExpertStreamingFootprint(
             residentWeights: summary.residentWeights,

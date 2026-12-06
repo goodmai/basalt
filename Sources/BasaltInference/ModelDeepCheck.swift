@@ -110,7 +110,8 @@ package struct ModelDeepCheck: Codable, Sendable {
         _ model: LanguageModel, tensors: [String: ModelInspector.Tensor], metadata: [String: String],
         quantization: BaseConfiguration.PerLayerQuantization?
     ) -> [String] {
-        let weights = model.sanitize(weights: tensors.mapValues { MLXArray.zeros($0.shape, dtype: dtype($0.dtype)) }, metadata: metadata)
+        let zeros = tensors.mapValues { MLXArray.zeros($0.shape, dtype: dtype($0.dtype)) }
+        let weights = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: zeros, metadata: metadata)
         if let quantization {
             quantizeLikeLoader(model, weights: weights, quantization: quantization)
         }

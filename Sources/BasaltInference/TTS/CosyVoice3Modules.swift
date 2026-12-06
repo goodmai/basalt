@@ -71,11 +71,18 @@ public struct CosyVoice3Config: Sendable, Codable, Equatable {
             sampleRate: raw["sample_rate"] as? Int ?? SpeechRequest.defaultSampleRate
         )
         cfg.fsqSpeechTokens = max(64, raw["fsq_speech_tokens"] as? Int ?? 6_561)
+        cfg.ditHeads = max(1, raw["dit_heads"] as? Int ?? 4)
         cfg.melBins = max(16, raw["mel_bins"] as? Int ?? 80)
         cfg.speakerDim = max(16, raw["speaker_dim"] as? Int ?? 192)
         cfg.preLookaheadLen = max(1, raw["pre_lookahead_len"] as? Int ?? 3)
+        cfg.tokenRateHz = max(1, raw["token_rate_hz"] as? Int ?? 25)
+        cfg.melRateHz = max(1, raw["mel_rate_hz"] as? Int ?? 50)
         cfg.odeSteps = max(1, raw["ode_steps"] as? Int ?? 4)
         cfg.cfgStrength = Float(raw["cfg_strength"] as? Double ?? 0.7)
+        cfg.upsampleStride = max(2, raw["upsample_stride"] as? Int ?? 120)
+        let rawNFFT = raw["n_fft"] as? Int ?? 16
+        cfg.nFFT = max(4, rawNFFT.isMultiple(of: 2) ? rawNFFT : rawNFFT + 1)
+        cfg.hopLength = max(1, raw["hop_length"] as? Int ?? 4)
         return cfg
     }
 }
@@ -240,18 +247,24 @@ final class CosyVoice3CausalDiTModule: Module {
     }
 
     private func causalAttention(_ x: MLXArray) -> MLXArray {
-        let d = config.ditHiddenSize
+        let batch = x.dim(0)
         let len = x.dim(1)
+        let d = config.ditHiddenSize
+        let heads = (config.ditHeads > 0 && d.isMultiple(of: config.ditHeads)) ? config.ditHeads : 1
+        let headDim = d / heads
         let qkv = ditQKV(x)
-        let q = qkv[0..., 0..., ..<d]
-        let k = qkv[0..., 0..., d ..< (2 * d)]
-        let v = qkv[0..., 0..., (2 * d)...]
-        let scale = 1.0 / Float(d).squareRoot()
-        let rawScores = matmul(q, k.transposed(0, 2, 1)) * scale
+        let q = qkv[0..., 0..., ..<d].reshaped(batch, len, heads, headDim).transposed(0, 2, 1, 3)
+        let k = qkv[0..., 0..., d ..< (2 * d)].reshaped(batch, len, heads, headDim).transposed(0, 2, 1, 3)
+        let v = qkv[0..., 0..., (2 * d)...].reshaped(batch, len, heads, headDim).transposed(0, 2, 1, 3)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let rawScores = matmul(q, k.transposed(0, 1, 3, 2)) * scale
         let idx = MLXArray(Int32(0) ..< Int32(len))
-        let mask = idx.expandedDimensions(axis: 1) .>= idx.expandedDimensions(axis: 0)
-        let masked = which(mask.expandedDimensions(axis: 0), rawScores, MLXArray(Float(-1e9)))
+        let mask = (idx.expandedDimensions(axis: 1) .>= idx.expandedDimensions(axis: 0))
+            .expandedDimensions(axes: [0, 1])
+        let masked = which(mask, rawScores, MLXArray(Float(-1e9)))
         return matmul(softmax(masked, axis: -1), v)
+            .transposed(0, 2, 1, 3)
+            .reshaped(batch, len, d)
     }
 
     private static func sinusoidalTime(t: Float) -> MLXArray {

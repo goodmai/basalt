@@ -281,6 +281,9 @@ extension Benchmark {
         if let questTopK, !(1 ... 4096).contains(questTopK) {
             throw ValidationError("--quest-top-k takes a number of blocks in 1...4096")
         }
+        if let ropeYarn, !(ropeYarn.isFinite && ropeYarn > 1 && ropeYarn <= 64) {
+            throw ValidationError("--rope-yarn takes a factor in (1, 64]")
+        }
     }
 }
 

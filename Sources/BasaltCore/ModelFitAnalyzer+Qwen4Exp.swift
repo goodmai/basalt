@@ -88,6 +88,12 @@ extension ModelFitAnalyzer {
                 }
                 expertBytes += span.bytes
                 if span.isWeight { weightCount += 1 }
+            } else if isUnfusedExpertKey(key) {
+                guard let span = unfusedTensorBytes(key: key, value: value, headerLength: headerLength, fileSize: fileSize) else {
+                    return nil
+                }
+                expertBytes += span.bytes
+                if span.isWeight { weightCount += 1 }
             } else if isSharedExpertKey(key) {
                 guard let span = rawTensorBytes(value: value, headerLength: headerLength, fileSize: fileSize) else {
                     return nil

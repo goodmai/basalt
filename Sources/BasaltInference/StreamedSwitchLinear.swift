@@ -4,12 +4,26 @@ import MLXNN
 import MLXLMCommon
 import BasaltCore
 
+struct ExpertSlice: Sendable, Equatable {
+    let file: Int
+    let offset: Int64
+}
+
 struct ExpertTensor: Sendable, Equatable {
     let file: Int
     let offset: Int64
     let expertBytes: Int
     let shape: [Int]
     let dtype: DType
+    var slices: [ExpertSlice]? = nil
+
+    func location(expert: Int) -> (file: Int, offset: Int64) {
+        if let slices {
+            let slice = slices[expert]
+            return (slice.file, slice.offset)
+        }
+        return (file, offset + Int64(expert * expertBytes))
+    }
 }
 
 struct ExpertLayout: Sendable {
@@ -118,10 +132,11 @@ struct ModuleSlots: ~Copyable {
             }
             for index in 0 ..< buffers.count {
                 let tensor = buffers[index].tensor
+                let loc = tensor.location(expert: load.expert)
                 bytes += Int64(tensor.expertBytes)
                 out.append(ExpertReader.Request(
-                    descriptor: files[tensor.file].fileDescriptor,
-                    offset: tensor.offset + Int64(load.expert * tensor.expertBytes),
+                    descriptor: files[loc.file].fileDescriptor,
+                    offset: loc.offset,
                     destination: buffers[index].destination(slot: load.slot),
                     count: tensor.expertBytes))
             }
@@ -238,6 +253,7 @@ final class ExpertStore {
     var placement: ExpertPlacement?
     private(set) var routing = ExpertRouting()
     private(set) var capacity: ByteCount
+    private(set) var budgetPlan: ExpertCacheBudgetPlan?
 
     init(files urls: [URL], layouts: [ExpertLayout], capacity: ByteCount) throws {
         files = try urls.map { url in
@@ -251,9 +267,10 @@ final class ExpertStore {
         (groups, groupOfModule) = LayerState.partition(layouts)
     }
 
-    func configureSlots(capacity newCapacity: ByteCount) throws(BasaltError) {
+    func configureSlots(capacity newCapacity: ByteCount, budget: ExpertCacheBudgetPlan? = nil) throws(BasaltError) {
         drainAllInFlight()
         capacity = newCapacity
+        budgetPlan = budget
         modules = try Self.makeModules(layouts: layouts, capacity: newCapacity)
     }
 
@@ -447,8 +464,9 @@ extension ExpertStore {
             guard let tensor, let pointer else { return [] }
             stats.bytesRead += ByteCount(Int64(ids.count * tensor.expertBytes))
             return ids.enumerated().map { index, id in
-                ExpertReader.Request(
-                    descriptor: files[tensor.file].fileDescriptor, offset: tensor.offset + Int64(id * tensor.expertBytes),
+                let loc = tensor.location(expert: id)
+                return ExpertReader.Request(
+                    descriptor: files[loc.file].fileDescriptor, offset: loc.offset,
                     destination: pointer + index * tensor.expertBytes, count: tensor.expertBytes)
             }
         }

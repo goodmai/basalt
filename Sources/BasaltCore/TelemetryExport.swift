@@ -74,6 +74,9 @@ public enum TelemetryExport {
             appendMetric("expert_cache_evictions", "counter", "Streamed experts evicted from the cache.", [("", Double(experts.cache.evictions))], into: &lines)
             appendMetric("expert_bytes_read", "counter", "Bytes of expert weights read from SSD.", [("", Double(experts.cache.bytesRead.rawValue))], into: &lines)
             appendMetric("expert_cache_capacity_bytes", "gauge", "Size of the streamed expert cache.", [("", Double(experts.capacityBytes))], into: &lines)
+            if let budget = experts.budget {
+                appendExpertBudget(budget, into: &lines)
+            }
             appendMetric("expert_layer_distinct", "gauge", "Distinct experts routed per MoE layer since load.", experts.layers.map { ("layer=\"\($0.layer)\"", Double($0.distinct)) }, into: &lines)
             appendMetric("expert_layer_top_share", "gauge", "Share of routings that went to the layer's eight most used experts.", experts.layers.map { ("layer=\"\($0.layer)\"", $0.topShare) }, into: &lines)
             let loadBalance = experts.layers.compactMap { entry in
@@ -81,6 +84,14 @@ public enum TelemetryExport {
             }
             appendMoELoadBalance(loadBalance, into: &lines)
         }
+    }
+
+    private static func appendExpertBudget(_ budget: ExpertCacheBudgetPlan, into lines: inout [String]) {
+        appendMetric("expert_cache_working_set_cap_bytes", "gauge", "Deterministic hardware working-set cap for expert cache sizing.", [("", Double(budget.workingSetCapBytes.rawValue))], into: &lines)
+        appendMetric("expert_cache_fixed_footprint_bytes", "gauge", "Fixed resident footprint reserved before expert cache sizing.", [("", Double(budget.fixedFootprintBytes.rawValue))], into: &lines)
+        appendMetric("expert_cache_headroom_bytes", "gauge", "Deterministic headroom available for expert cache slots.", [("", Double(budget.headroomBytes.rawValue))], into: &lines)
+        appendMetric("expert_cache_macos_reserve_bytes", "gauge", "Deterministic macOS memory reserve.", [("", Double(budget.macOSReserveBytes.rawValue))], into: &lines)
+        appendMetric("expert_cache_reclamation_expected_bytes", "gauge", "Transient OS memory expected to be reclaimed for the deterministic expert cache.", [("", Double(budget.reclamationExpectedBytes.rawValue))], into: &lines)
     }
 
     private static func appendCacheAndCalibration(_ snapshot: ServerTelemetrySnapshot, into lines: inout [String]) {

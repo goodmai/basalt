@@ -56,27 +56,33 @@ struct ExpertPlan {
     typealias LayerQuant = (groupSize: Int, bits: Int, mode: QuantizationMode)
     var layouts: [ExpertLayout] = []
     var placeholders: [Int: [String: Int]] = [:]
+    var renamedPlaceholders: [Int: [String: RenamedPlaceholder]] = [:]
     var dropped: [Int: Set<String>] = [:]
 
     var expertBytes: ByteCount { layouts.reduce(.zero) { $0 + $1.totalBytes } }
 
     init(model: any LanguageModel, shards: [SafetensorsShard], quantization: BaseConfiguration.PerLayerQuantization?) throws(BasaltError) {
         var sources: [ObjectIdentifier: (shard: Int, key: String)] = [:]
+        var rawIndex: [String: (shard: Int, key: String)] = [:]
         var weights: [String: MLXArray] = [:]
         var metadata: [String: String] = [:]
         for (index, shard) in shards.enumerated() {
             guard let loaded = try? loadArraysAndMetadata(url: shard.url) else {
                 throw .inferenceError("expert streaming: \(shard.url.lastPathComponent) did not open as safetensors")
             }
-            for (key, array) in loaded.0 { sources[ObjectIdentifier(array)] = (index, key) }
+            for (key, array) in loaded.0 {
+                sources[ObjectIdentifier(array)] = (index, key)
+                rawIndex[key] = (index, key)
+            }
             weights.merge(loaded.0) { _, new in new }
             if metadata.isEmpty { metadata = loaded.1 }
         }
-        let sanitized = model.sanitize(weights: weights, metadata: metadata)
+        let sanitized = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: weights, metadata: metadata)
+        let rawContext = RawContext(shards: shards, rawIndex: rawIndex, rawWeights: weights)
         for (path, module) in model.namedModules() where module is SwitchLinear {
             let layerQuant = (module as? QuantizedSwitchLinear).map { ($0.groupSize, $0.bits, $0.mode) }
                 ?? (sanitized["\(path).scales"] != nil ? quantization?.quantization(layer: path)?.asTuple : nil)
-            try add(path, sanitized: sanitized, sources: sources, shards: shards, quantization: layerQuant)
+            try add(path, sanitized: sanitized, sources: sources, context: rawContext, quantization: layerQuant)
         }
         for (shardIndex, pleKeys) in NGramRowStore.droppedResidentKeys(in: shards) {
             dropped[shardIndex, default: []].formUnion(pleKeys)
@@ -84,9 +90,14 @@ struct ExpertPlan {
     }
 
     private mutating func add(
-        _ path: String, sanitized: [String: MLXArray], sources: [ObjectIdentifier: (shard: Int, key: String)], shards: [SafetensorsShard],
+        _ path: String, sanitized: [String: MLXArray], sources: [ObjectIdentifier: (shard: Int, key: String)], context: RawContext,
         quantization: LayerQuant?
     ) throws(BasaltError) {
+        let shards = context.shards
+        if let weightArray = sanitized["\(path).weight"], weightArray.dim(0) > 0, sources[ObjectIdentifier(weightArray)] == nil {
+            try addUnfused(path, experts: weightArray.dim(0), context: context, quantization: quantization)
+            return
+        }
         func tensor(_ suffix: String, experts: Int) throws(BasaltError) -> ExpertTensor? {
             guard let array = sanitized["\(path).\(suffix)"] else { return nil }
             guard let source = sources[ObjectIdentifier(array)] else {
@@ -207,7 +218,7 @@ public enum ExpertStreamingLoader {
         Memory.clearCache()
         let postHost = ExpertArenaHost.current()
         let activeDelta = Int64(Memory.activeMemory) - baselineActive
-        let finalCapacity = reconcilePostLoadCapacity(
+        let finalBudget = reconcilePostLoadBudget(
             inputs: capacityInputs,
             streaming: budget.streaming,
             postLoadHost: postHost,
@@ -215,7 +226,7 @@ public enum ExpertStreamingLoader {
         )
         try await container.perform {
             guard let installed = Self.store(in: $0.model) else { return }
-            try installed.configureSlots(capacity: finalCapacity)
+            try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
             installed.attachRouters(in: $0.model)
         }
         return container
@@ -262,19 +273,32 @@ public enum ExpertStreamingLoader {
     static func fill(_ view: URL, from directory: URL, shards: [SafetensorsShard], plan: ExpertPlan) throws {
         let files = FileManager.default
         let rewritten = Dictionary(uniqueKeysWithValues: shards.enumerated().map { ($1.url.lastPathComponent, $0) })
+        var droppedShards: Set<String> = []
+        for (index, shard) in shards.enumerated() {
+            let retained = shard.hasRetainedTensors(
+                placeholders: plan.placeholders[index] ?? [:],
+                renamed: plan.renamedPlaceholders[index] ?? [:],
+                dropping: plan.dropped[index] ?? [])
+            if !retained { droppedShards.insert(shard.url.lastPathComponent) }
+        }
         for item in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            let target = view.appending(component: item.lastPathComponent)
-            guard let index = rewritten[item.lastPathComponent] else {
+            let name = item.lastPathComponent
+            let target = view.appending(component: name)
+            if name == "model.safetensors.index.json", !droppedShards.isEmpty {
+                try writeFilteredIndex(from: item, to: target, droppedShards: droppedShards)
+                continue
+            }
+            guard let index = rewritten[name] else {
                 try files.createSymbolicLink(at: target, withDestinationURL: item)
                 continue
             }
-            try files.copyItem(at: item.resolvingSymlinksInPath(), to: target)
-            try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
-            let header = try shards[index].header(placeholders: plan.placeholders[index] ?? [:], dropping: plan.dropped[index] ?? [])
-            let handle = try FileHandle(forWritingTo: target)
-            try handle.seek(toOffset: 8)
-            try handle.write(contentsOf: header)
-            try handle.close()
+            guard !droppedShards.contains(name) else { continue }
+            try shards[index].writeResidentCopy(
+                from: item,
+                to: target,
+                placeholders: plan.placeholders[index] ?? [:],
+                renamed: plan.renamedPlaceholders[index] ?? [:],
+                dropping: plan.dropped[index] ?? [])
         }
     }
 }
@@ -303,7 +327,14 @@ extension ExpertStreamingLoader {
         streaming: ExpertStreaming,
         host: ExpertArenaHost = .current()
     ) -> ByteCount {
-        if let explicit = streaming.cacheBytes { return explicit }
+        resolveBudget(inputs: inputs, streaming: streaming, host: host).cacheBytes
+    }
+
+    static func resolveBudget(
+        inputs: CapacityInputs,
+        streaming: ExpertStreaming,
+        host: ExpertArenaHost = .current()
+    ) -> ExpertCacheBudgetPlan {
         let scratch = ExpertStreaming.derivedScratchBytes(
             denseWeights: inputs.denseWeights,
             expertBytes: inputs.expertBytes,
@@ -318,7 +349,7 @@ extension ExpertStreamingLoader {
             expertBytesTotal: max(.zero, inputs.expertBytes),
             ngramRowCacheBytes: ngramBytes
         )
-        return streaming.resolvedCacheBytes(workload: workload, host: host)
+        return streaming.budgetPlan(workload: workload, host: host)
     }
 
     static func reconcilePostLoadCapacity(
@@ -327,19 +358,24 @@ extension ExpertStreamingLoader {
         postLoadHost: ExpertArenaHost,
         activeDeltaBytes: Int64
     ) -> ByteCount {
-        if let explicit = streaming.cacheBytes { return explicit }
-        let boundedDelta = ByteCount(min(max(0, activeDeltaBytes), max(0, inputs.denseWeights.rawValue) * 2))
+        reconcilePostLoadBudget(
+            inputs: inputs,
+            streaming: streaming,
+            postLoadHost: postLoadHost,
+            activeDeltaBytes: activeDeltaBytes
+        ).cacheBytes
+    }
+
+    static func reconcilePostLoadBudget(
+        inputs: CapacityInputs,
+        streaming: ExpertStreaming,
+        postLoadHost: ExpertArenaHost,
+        activeDeltaBytes: Int64
+    ) -> ExpertCacheBudgetPlan {
+        let clampedDense = max(0, inputs.denseWeights.rawValue)
+        let maxDelta = clampedDense > Int64.max / 2 ? Int64.max : clampedDense * 2
+        let boundedDelta = ByteCount(min(max(0, activeDeltaBytes), maxDelta))
         let adjustedDense = max(inputs.denseWeights, boundedDelta)
-        let equivalentAvail = min(
-            postLoadHost.totalRAMBytes,
-            ByteCount(postLoadHost.availableMemoryBytes.rawValue.addingReportingOverflow(boundedDelta.rawValue).partialValue)
-        )
-        let safeAvail = equivalentAvail.rawValue < 0 ? postLoadHost.totalRAMBytes : equivalentAvail
-        let adjustedHost = ExpertArenaHost(
-            totalRAMBytes: postLoadHost.totalRAMBytes,
-            availableMemoryBytes: safeAvail,
-            metalWorkingSetBytes: postLoadHost.metalWorkingSetBytes
-        )
         let adjustedInputs = CapacityInputs(
             denseWeights: adjustedDense,
             expertBytes: inputs.expertBytes,
@@ -347,6 +383,6 @@ extension ExpertStreamingLoader {
             ssdResident: inputs.ssdResident,
             maxLayerExpertBytes: inputs.maxLayerExpertBytes
         )
-        return resolveCapacity(inputs: adjustedInputs, streaming: streaming, host: adjustedHost)
+        return resolveBudget(inputs: adjustedInputs, streaming: streaming, host: postLoadHost)
     }
 }

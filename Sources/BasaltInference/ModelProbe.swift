@@ -282,7 +282,7 @@ extension MLXInferenceEngine {
             return .modelConfigurationInvalid(path: modelPath, reason: "tokenizer: \(error.localizedDescription)")
         }
         switch error as? ModelFactoryError {
-        case .configurationDecodingError?:
+        case .configurationDecodingError?, .invalidConfiguration?:
             return .modelConfigurationInvalid(path: modelPath, reason: error.localizedDescription)
         case .unsupportedModelType(let modelType)? where await !VLMTypeRegistry.shared.contains(modelType):
             return .modelConfigurationInvalid(path: modelPath, reason: error.localizedDescription)

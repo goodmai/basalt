@@ -116,7 +116,7 @@ public struct HarnessExperienceLibrary: Sendable {
 
     public let rootDirectory: URL
     public let limits: HarnessLibraryLimits
-    private let logger = BasaltLogger(module: "HarnessLibrary")
+    let logger = BasaltLogger(module: "HarnessLibrary")
 
     public init(rootDirectory: URL, limits: HarnessLibraryLimits = HarnessLibraryLimits()) {
         self.rootDirectory = rootDirectory
@@ -139,38 +139,36 @@ public struct HarnessExperienceLibrary: Sendable {
         try limits.validate(
             topic: topic, cue: cue, domain: draft.domain, content: draft.content, confidence: draft.confidence, delta: draft.delta)
         return try await onWriterQueue { try withLock {
-            var entries = try loadEntries(quarantineCorrupt: true)
-            guard entries.count < limits.maxEntries else {
+            var state = try loadCombinedEntries(quarantineCorrupt: true)
+            let combined = state.promoted + state.staged
+            guard combined.count < limits.maxEntries else {
                 throw HarnessLibraryError.full("library holds the maximum of \(limits.maxEntries) entries")
             }
             let domainDir = rootDirectory.appendingPathComponent(domainSlug, isDirectory: true)
-            let slug = uniqueSlug(Self.slugify(topic), domain: domainSlug, entries: entries, domainDir: domainDir)
+            let slug = uniqueSlug(Self.slugify(topic), domain: domainSlug, entries: combined, domainDir: domainDir)
             let entry = HarnessKnowledgeEntry(
                 slug: slug, topic: topic, domain: domainSlug, content: draft.content, cue: cue,
                 confidence: draft.confidence, attributions: draft.attributions, delta: draft.delta,
                 createdAt: ISO8601DateFormatter().string(from: Date()),
                 status: .staged
             )
-            entries.append(entry)
-            let encoded = try Self.encoder.encode(entries)
-            guard encoded.count <= limits.maxLibraryBytes else {
+            state.staged.append(entry)
+            let encodedStaged = try Self.encoder.encode(state.staged)
+            let promotedBytes = state.promoted.isEmpty ? 0 : (try Self.encoder.encode(state.promoted)).count
+            guard promotedBytes + encodedStaged.count <= limits.maxLibraryBytes else {
                 throw HarnessLibraryError.full("library would exceed \(limits.maxLibraryBytes) bytes")
             }
-
             let taskDir = domainDir.appendingPathComponent("harnesses/\(slug)", isDirectory: true)
             do {
-                try FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
-                try Data(Self.renderExperience(entry).utf8).write(to: taskDir.appendingPathComponent("EXPERIENCE.md"), options: .atomic)
-                try encoded.write(to: entriesURL, options: .atomic)
+                try ensureOwnerOnlyDirectory(taskDir)
+                try writeOwnerOnlyAtomic(Data(Self.renderExperience(entry).utf8), to: taskDir.appendingPathComponent("EXPERIENCE.md"))
+                try writeOwnerOnlyAtomic(encodedStaged, to: stagedURL)
+            } catch let error as HarnessLibraryError {
+                try? FileManager.default.removeItem(at: taskDir)
+                throw error
             } catch {
                 try? FileManager.default.removeItem(at: taskDir)
                 throw HarnessLibraryError.io("cannot write the library: \(error.localizedDescription)")
-            }
-            let index = Self.renderIndex(domain: domainSlug, entries: entries.filter { $0.domain == domainSlug && $0.status == .promoted })
-            do {
-                try Data(index.utf8).write(to: domainDir.appendingPathComponent("INDEX.md"), options: .atomic)
-            } catch {
-                logger.warn("INDEX.md for \(domainSlug) not updated: \(error.localizedDescription)")
             }
             return entry
         } }
@@ -179,8 +177,14 @@ public struct HarnessExperienceLibrary: Sendable {
     @concurrent public func query(_ text: String? = nil, domain: String? = nil, includeStaged: Bool = false) async throws -> [HarnessKnowledgeEntry] {
         let needle = text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let domainSlug = domain.flatMap { $0.isEmpty ? nil : Self.slugify($0) }
-        return try loadEntries(quarantineCorrupt: false).filter { entry in
-            if !includeStaged, entry.status != .promoted { return false }
+        let entries: [HarnessKnowledgeEntry]
+        if includeStaged {
+            let state = try loadCombinedEntries(quarantineCorrupt: false)
+            entries = state.promoted + state.staged
+        } else {
+            entries = try loadEntriesFile(at: entriesURL, quarantineCorrupt: false).filter { $0.status == .promoted }
+        }
+        return entries.filter { entry in
             if let domainSlug, entry.domain != domainSlug { return false }
             return needle.isEmpty || [entry.topic, entry.cue, entry.content].contains { $0.lowercased().contains(needle) }
         }
@@ -200,7 +204,7 @@ public struct HarnessExperienceLibrary: Sendable {
     private static let lanes = Mutex<[String: WriterLane]>([:])
 
     private static func lane(for root: URL) -> WriterLane {
-        let key = root.standardizedFileURL.path
+        let key = root.resolvingSymlinksInPath().standardizedFileURL.path
         return lanes.withLock { lanes in
             if let lane = lanes[key] { return lane }
             let lane = WriterLane()
@@ -209,46 +213,21 @@ public struct HarnessExperienceLibrary: Sendable {
         }
     }
 
-    private func onWriterQueue<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    func onWriterQueue<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await Self.lane(for: rootDirectory).run(body)
     }
 
-    private func withLock<T>(_ body: () throws -> T) throws -> T {
-        do {
-            try FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
-        } catch {
-            throw HarnessLibraryError.io("cannot create \(rootDirectory.path): \(error.localizedDescription)")
-        }
-        let descriptor = open(rootDirectory.appendingPathComponent(".lock").path, O_CREAT | O_RDWR, 0o600)
+    func withLock<T>(_ body: () throws -> T) throws -> T {
+        try ensureOwnerOnlyDirectory(rootDirectory)
+        let lockURL = rootDirectory.appendingPathComponent(".lock")
+        try assertNoSymlinkInsideRoot(lockURL)
+        let descriptor = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw HarnessLibraryError.io("cannot open the library lock: errno \(errno)") }
-        defer { close(descriptor) }
+        defer { Darwin.close(descriptor) }
+        _ = Darwin.fchmod(descriptor, 0o600)
         guard flock(descriptor, LOCK_EX) == 0 else { throw HarnessLibraryError.io("cannot lock the library: errno \(errno)") }
         defer { flock(descriptor, LOCK_UN) }
         return try body()
-    }
-
-    private func loadEntries(quarantineCorrupt: Bool) throws -> [HarnessKnowledgeEntry] {
-        guard FileManager.default.fileExists(atPath: entriesURL.path) else { return [] }
-        let data: Data
-        do {
-            data = try Data(contentsOf: entriesURL)
-        } catch {
-            throw HarnessLibraryError.io("cannot read \(entriesURL.path): \(error.localizedDescription)")
-        }
-        if let entries = try? JSONDecoder().decode([HarnessKnowledgeEntry].self, from: data) {
-            return entries
-        }
-        guard quarantineCorrupt else {
-            throw HarnessLibraryError.io("\(entriesURL.path) is not a valid entry list; the next write moves it aside")
-        }
-        let quarantine = rootDirectory.appendingPathComponent("entries.json.corrupt-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))")
-        do {
-            try FileManager.default.moveItem(at: entriesURL, to: quarantine)
-        } catch {
-            throw HarnessLibraryError.io("\(entriesURL.path) is corrupt and cannot be moved aside: \(error.localizedDescription)")
-        }
-        logger.warn("\(entriesURL.path) is not a valid entry list; moved to \(quarantine.lastPathComponent), starting an empty library")
-        return []
     }
 
     private func uniqueSlug(_ base: String, domain: String, entries: [HarnessKnowledgeEntry], domainDir: URL) -> String {
@@ -263,7 +242,7 @@ public struct HarnessExperienceLibrary: Sendable {
         return candidate
     }
 
-    private static let encoder: JSONEncoder = {
+    static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return encoder
@@ -335,65 +314,5 @@ extension HarnessExperienceLibrary {
             "- [\(entry.confidence)] \(entry.topic) | cue: \(entry.cue) | harnesses/\(entry.slug)/EXPERIENCE.md"
         }
         return lines.joined(separator: "\n") + "\n"
-    }
-}
-
-extension HarnessExperienceLibrary {
-    @discardableResult
-    public func promote(id: String) async throws -> HarnessKnowledgeEntry {
-        try await setStatus(.promoted, for: id)
-    }
-
-    @discardableResult
-    public func demote(id: String) async throws -> HarnessKnowledgeEntry {
-        try await setStatus(.staged, for: id)
-    }
-
-    private static func entryIndex(for rawId: String, in entries: [HarnessKnowledgeEntry]) throws -> Int {
-        let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty else { throw HarnessLibraryError.invalidArgument("entry id must not be empty") }
-        let matches = id.contains("/")
-            ? entries.indices.filter { "\(entries[$0].domain)/\(entries[$0].slug)" == id }
-            : entries.indices.filter { entries[$0].slug == id }
-        if matches.isEmpty { throw HarnessLibraryError.notFound("entry '\(id)' not found") }
-        if matches.count > 1 { throw HarnessLibraryError.invalidArgument("ambiguous entry id '\(id)'; qualify as <domain>/<slug>") }
-        return matches[0]
-    }
-
-    private func setStatus(_ status: HarnessKnowledgeStatus, for id: String) async throws -> HarnessKnowledgeEntry {
-        try await onWriterQueue { try withLock {
-            var entries = try loadEntries(quarantineCorrupt: false)
-            let index = try Self.entryIndex(for: id, in: entries)
-            if entries[index].status == status { return entries[index] }
-            entries[index].status = status
-            let updated = entries[index]
-            try persistStatusChange(entries: entries, updated: updated)
-            return updated
-        } }
-    }
-
-    private func persistStatusChange(entries: [HarnessKnowledgeEntry], updated: HarnessKnowledgeEntry) throws {
-        let encoded = try Self.encoder.encode(entries)
-        guard encoded.count <= limits.maxLibraryBytes else {
-            throw HarnessLibraryError.full("library would exceed \(limits.maxLibraryBytes) bytes")
-        }
-        let domainDir = rootDirectory.appendingPathComponent(updated.domain, isDirectory: true)
-        let taskDir = domainDir.appendingPathComponent("harnesses/\(updated.slug)", isDirectory: true)
-        do {
-            try encoded.write(to: entriesURL, options: .atomic)
-            if FileManager.default.fileExists(atPath: taskDir.path) {
-                try Data(Self.renderExperience(updated).utf8).write(to: taskDir.appendingPathComponent("EXPERIENCE.md"), options: .atomic)
-            }
-        } catch {
-            throw HarnessLibraryError.io("cannot write the library: \(error.localizedDescription)")
-        }
-        let domainIndex = Self.renderIndex(domain: updated.domain, entries: entries.filter { $0.domain == updated.domain && $0.status == .promoted })
-        if FileManager.default.fileExists(atPath: domainDir.path) {
-            do {
-                try Data(domainIndex.utf8).write(to: domainDir.appendingPathComponent("INDEX.md"), options: .atomic)
-            } catch {
-                logger.warn("INDEX.md for \(updated.domain) not updated: \(error.localizedDescription)")
-            }
-        }
     }
 }

@@ -62,6 +62,7 @@ extension MLXInferenceEngine {
         let turns = (continued?.turns ?? request.messages).flatMap {
             $0.isEmpty ? nil : profile.turns(controlTokens.neutralize($0), for: policy)
         }.map { audio?.marked($0) ?? $0 }
+        try Self.validateVerificationPrecondition(request: request, turns: turns)
         let templateContext = profile.templateContext(for: policy).merging(request.templateContext) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
         let budget = request.imageTokenBudget
@@ -381,7 +382,8 @@ extension MLXInferenceEngine {
             polarRotated: modelFacts.polarRotated,
             kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed,
             reasoningEffortSteering: modelFacts.reasoningEffortSteering,
-            defaultReasoningEffort: configuration.reasoningEffort)
+            defaultReasoningEffort: configuration.reasoningEffort,
+            ropeLabel: modelFacts.ropeStatus.ropeLabel)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (
