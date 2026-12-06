@@ -67,6 +67,12 @@ struct DistillSubcommand: AsyncParsableCommand {
     @OptionGroup
     var moeOptions: MoELoRATrainingOptions
 
+    @OptionGroup
+    var adaLoRAOptions: AdaLoRATrainingOptions
+
+    @OptionGroup
+    var spectral: SpectralVeRATrainingOptions
+
     @Option(name: .long, help: "Adapter directory, new unless --resume (default ~/.basalt/adapters/<model fingerprint>/<timestamp>); with --resume, the directory of the interrupted run")
     var output: String?
 
@@ -83,6 +89,19 @@ struct DistillSubcommand: AsyncParsableCommand {
         try optimizerOptions.validate()
         try adapter.validate()
         try moeOptions.validate(adapterMethod: adapter.adapterMethod)
+        if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
+            throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
+        }
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: false)
+        if spectral.spectralExport == .residualBase {
+            throw ValidationError("--spectral-export residual-base cannot be used with distill, which applies the trained adapter onto the unmodified base model")
+        }
+        if adapter.adapterMethod == "adalora" || adaLoRAOptions.adaLoRATargetRank != nil {
+            let resolved = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRAOptions.adaLoRATargetRank, moeOptions: moeOptions)
+            _ = try adaLoRAOptions.resolveSchedule(method: resolved, fallbackRank: rank, totalSteps: iterations)
+        } else if adaLoRAOptions.hasScheduleOverrides {
+            throw ValidationError("--adalora-* schedule flags require --adapter-method adalora")
+        }
         do {
             _ = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         } catch {
@@ -100,10 +119,16 @@ struct DistillSubcommand: AsyncParsableCommand {
         var teacher = TeacherSpec(url: teacherUrl, model: teacherModel)
         (teacher.provider, teacher.inputPricePerMillion, teacher.outputPricePerMillion, teacher.reasoningEffort) = (provider, inputPrice, outputPrice, reasoningEffort)
         var request = DistillRequest(prompts: prompts, teacher: teacher, gate: GateRequest(heldOut: Self.generalPrompts))
+        let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
         (request.filter, request.budgetUSD, request.iterations, request.rank, request.output, request.includeReasoning) = (filter, budgetUsd, iterations, rank, output, includeReasoning)
-        request.learningRate = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
+        request.learningRate = effectiveLR
         request.quantizedBaseBits = quantizedBaseBits
-        request.method = try adapter.resolveMethod(fallbackRank: rank, moeOptions: moeOptions)
+        request.method = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRAOptions.adaLoRATargetRank, moeOptions: moeOptions)
+        request.adaLoRASchedule = try adaLoRAOptions.resolveSchedule(method: request.method, fallbackRank: rank, totalSteps: iterations)
+        if spectral.adapterInit != .standard {
+            request.adapterInit = spectral.adapterInit
+            request.spectralOptions = spectral.resolvedSpectralOptions()
+        }
         request.optimizer = optimizer
         request.optimizerOptions = try optimizerOptions.resolve()
         (request.onPolicy, request.checkpointEvery, request.resume) = (onPolicy, checkpointEvery, resume)

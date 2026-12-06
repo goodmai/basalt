@@ -33,7 +33,16 @@ extension MLXInferenceEngine {
         _ request: DistillRequest, session: URLSession, home: URL, environment: [String: String] = ProcessInfo.processInfo.environment, lease: StepLease? = nil
     ) async throws(BasaltError) -> DistillReport {
         try Self.validate(request)
-        let steps = try adapterSteps(layers: request.layers, method: Self.configuredMethod(explicit: request.method, fallbackRank: request.rank), lease: lease, what: request.onPolicy ? "on-policy distillation" : "distillation")
+        let steps = try adapterSteps(
+            layers: request.layers,
+            method: Self.configuredMethod(explicit: request.method, fallbackRank: request.rank),
+            lease: lease,
+            what: request.onPolicy ? "on-policy distillation" : "distillation",
+            spectral: SpectralStepConfig(
+                initMethod: request.adapterInit ?? .standard,
+                options: request.spectralOptions ?? SpectralInitOptions()
+            )
+        )
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await steps.read { try QKClipController.validateModelSupport(for: $0.model, prefix: "distill") }
         }
@@ -95,6 +104,9 @@ extension MLXInferenceEngine {
         guard distillSamples.contains(request.samplesPerPrompt) else { throw refused("samplesPerPrompt must be in \(distillSamples)") }
         guard request.heldOutFraction.isFinite, request.heldOutFraction > 0, request.heldOutFraction < 1 else { throw refused("heldOutFraction must be in (0, 1)") }
         if let method = request.method { try method.validate(prefix: "distill") } else if !trainingRanks.contains(request.rank) { throw refused("rank must be in \(trainingRanks)") }
+        if request.spectralOptions?.exportMode == .residualBase {
+            throw refused("spectralExport residual-base is unsupported in distill, which applies the adapter onto the unmodified base model")
+        }
         guard trainingIterations.contains(request.iterations) else { throw refused("iterations must be in \(trainingIterations)") }
         guard (1 ... 64).contains(request.batchSize) else { throw refused("batchSize must be in 1...64") }
         guard (16 ... 32_768).contains(request.maxSeqLen) else { throw refused("maxSeqLen must be in 16...32768") }
@@ -120,7 +132,9 @@ extension MLXInferenceEngine {
         guard teacher.temperature.isFinite, (0 ... 2).contains(teacher.temperature) else { throw refused("teacher.temperature must be in [0, 2]") }
         guard [teacher.inputPricePerMillion, teacher.outputPricePerMillion].allSatisfy({ $0.map { $0.isFinite && $0 >= 0 } ?? true }) else { throw refused("prices must be finite and non-negative") }
     }
+}
 
+extension MLXInferenceEngine {
     static func collect(_ request: DistillRequest, examples: [DistillExample], teacher: TeacherClient, cache: DistillCache) async throws(BasaltError) -> DistillReport {
         var report = DistillReport()
         let cached = cache.load()

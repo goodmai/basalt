@@ -21,6 +21,11 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var qatLoss: QADLossKind? = nil
     public var qatActMode: QATActivationMode? = nil
     public var auditSuitePath: String? = nil
+    public var adapterInitOutput: String? = nil
+    public var loftqIterations: Int? = nil
+    public var loftqRank: Int? = nil
+    public var adapterMergeMode: AdapterMergeMode = .auto
+    public var assumeResidualBase: Bool = false
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
@@ -61,6 +66,11 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case qatLoss = "qat_loss"
         case qatActMode = "qat_act_mode"
         case auditSuitePath = "audit_suite_path"
+        case adapterInitOutput = "adapter_init_output"
+        case loftqIterations = "loftq_iterations"
+        case loftqRank = "loftq_rank"
+        case adapterMergeMode = "adapter_merge_mode"
+        case assumeResidualBase = "assume_residual_base"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -85,6 +95,11 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         qatLoss = try c.decodeIfPresent(QADLossKind.self, forKey: .qatLoss)
         qatActMode = try c.decodeIfPresent(QATActivationMode.self, forKey: .qatActMode)
         auditSuitePath = try c.decodeIfPresent(String.self, forKey: .auditSuitePath)
+        adapterInitOutput = try c.decodeIfPresent(String.self, forKey: .adapterInitOutput)
+        loftqIterations = try c.decodeIfPresent(Int.self, forKey: .loftqIterations)
+        loftqRank = try c.decodeIfPresent(Int.self, forKey: .loftqRank)
+        adapterMergeMode = try c.decodeIfPresent(AdapterMergeMode.self, forKey: .adapterMergeMode) ?? .auto
+        assumeResidualBase = try c.decodeIfPresent(Bool.self, forKey: .assumeResidualBase) ?? false
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
     }
 }
@@ -243,6 +258,8 @@ public struct ModelConversionResult: Sendable, Equatable, Codable {
     public var pvTune: ModelConversionPVSummary?
     public var qat: ModelConversionQATSummary? = nil
     public var audit: QuantizationAuditVerdict?
+    public var zeroDequantMergedLayers: Int?
+    public var adapterInitPath: String?
 
     public init(
         outputId: String,
@@ -258,6 +275,8 @@ public struct ModelConversionResult: Sendable, Equatable, Codable {
         self.shards = shards
         self.pvTune = pvTune
         self.audit = audit
+        self.zeroDequantMergedLayers = nil
+        self.adapterInitPath = nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -266,6 +285,8 @@ public struct ModelConversionResult: Sendable, Equatable, Codable {
         case bytesAfter = "bytes_after"
         case shards, qat, audit
         case pvTune = "pv_tune"
+        case zeroDequantMergedLayers = "zero_dequant_merged_layers"
+        case adapterInitPath = "adapter_init_path"
     }
 }
 

@@ -6,10 +6,15 @@ import BasaltCore
 
 public protocol AdaLoRAAdapterLayer: ParameterEfficientLayer {
     var initRank: Int { get }
+    var referenceRank: Int { get }
+    var activeRank: Int { get }
+    var activeRankScaling: Bool { get }
+    var effectiveAdapterScale: Float { get }
     var rankMask: MLXArray { get set }
     var loraA: MLXArray { get }
     var loraB: MLXArray { get }
     var loraE: MLXArray { get }
+    func setActiveRank(_ rank: Int)
     func updateMask(_ mask: [Int])
 }
 
@@ -18,6 +23,7 @@ public extension AdaLoRAAdapterLayer {
         guard mask.count == initRank else { return }
         let array = MLXArray(mask.map(Float.init), [initRank])
         rankMask = array
+        setActiveRank(mask.filter { $0 == 1 }.count)
         let masked = (loraE * array).asType(loraE.dtype)
         _ = try? update(parameters: ModuleParameters.unflattened(["lora_e": masked]), verify: [.noUnusedKeys, .shapeMismatch])
     }
@@ -216,6 +222,17 @@ extension AdaLoRAMath {
         )
     }
 
+    static func advanceScheduleWithScoresIfNeeded(
+        _ state: inout AdapterState,
+        completedStep: Int,
+        scores: [String: [Float]]
+    ) throws(BasaltError) {
+        guard state.adaLoRA != nil else { return }
+        if try state.adaLoRA!.stepWithAggregatedScores(completedStep: completedStep, scores: scores) {
+            maskStateWeights(&state.weights, masks: state.adaLoRA!.activeMasks)
+        }
+    }
+
     static func advanceScheduleIfNeeded(
         _ state: inout AdapterState,
         completedStep: Int,
@@ -248,6 +265,9 @@ public struct AdaLoRAAdapterConfiguration: Sendable, Codable, Equatable {
         public var targetAverageRank: Int
         public var scale: Float
         public var allocatedRanks: [String: Int]?
+        public var activeRankScaling: Bool?
+        public var perLayerScales: [String: Float]?
+        public var orthRegWeight: Float?
         public var layers: [Int]?
         public var keys: [String]?
 
@@ -256,6 +276,9 @@ public struct AdaLoRAAdapterConfiguration: Sendable, Codable, Equatable {
             case targetAverageRank = "target_average_rank"
             case scale
             case allocatedRanks = "allocated_ranks"
+            case activeRankScaling = "active_rank_scaling"
+            case perLayerScales = "per_layer_scales"
+            case orthRegWeight = "orth_reg_weight"
             case layers
             case keys
         }
@@ -264,14 +287,16 @@ public struct AdaLoRAAdapterConfiguration: Sendable, Codable, Equatable {
             initRank: Int,
             targetAverageRank: Int,
             scale: Float = 10.0,
-            allocatedRanks: [String: Int]? = nil,
             layers: [Int]? = nil,
             keys: [String]? = nil
         ) {
             self.initRank = initRank
             self.targetAverageRank = targetAverageRank
             self.scale = scale
-            self.allocatedRanks = allocatedRanks
+            self.allocatedRanks = nil
+            self.activeRankScaling = nil
+            self.perLayerScales = nil
+            self.orthRegWeight = nil
             self.layers = layers
             self.keys = keys
         }
@@ -334,6 +359,10 @@ public struct AdaLoRAAdapterContainer: ModelAdapter, Sendable, Equatable {
         var resolved = configuration
         let (compacted, ranks) = AdaLoRAMath.compactedParameters(from: model)
         resolved.adaloraParameters.allocatedRanks = ranks
+        let usesActiveScaling = model.namedModules().contains { ($0.1 as? any AdaLoRAAdapterLayer)?.activeRankScaling == true }
+        if resolved.adaloraParameters.activeRankScaling == nil, usesActiveScaling {
+            resolved.adaloraParameters.activeRankScaling = true
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -342,12 +371,20 @@ public struct AdaLoRAAdapterContainer: ModelAdapter, Sendable, Equatable {
     }
 
     public func load(into model: any LanguageModel) throws {
+        let params = configuration.adaloraParameters
+        let scales = resolvedLayerScales(params: params)
+        let layout = PHMAdapterApplicator.AdaLoRAApplyLayout(
+            allocatedRanks: params.allocatedRanks,
+            perLayerScales: scales,
+            activeRankScaling: false,
+            referenceRank: params.initRank,
+            skipRandomInit: true
+        )
         _ = try PHMAdapterApplicator.applyAdaLoRA(
             to: model,
             spec: configuration.spec,
-            allocatedRanks: configuration.adaloraParameters.allocatedRanks,
-            targetSuffixes: configuration.adaloraParameters.keys,
-            skipRandomInit: true
+            layout: layout,
+            targetSuffixes: params.keys
         )
         let expected = Dictionary(uniqueKeysWithValues: model.trainableParameters().flattened().map { ($0.0, $0.1.shape) })
         let actual = tensors.mapValues(\.shape)
@@ -362,6 +399,14 @@ public struct AdaLoRAAdapterContainer: ModelAdapter, Sendable, Equatable {
         } catch {
             _ = PHMAdapterApplicator.revert(in: model)
             throw error
+        }
+    }
+
+    private func resolvedLayerScales(params: AdaLoRAAdapterConfiguration.Parameters) -> [String: Float]? {
+        if let explicit = params.perLayerScales { return explicit }
+        guard params.activeRankScaling == true, let ranks = params.allocatedRanks else { return nil }
+        return ranks.mapValues { rank in
+            params.scale * Float(params.initRank) / Float(max(rank, 1))
         }
     }
 

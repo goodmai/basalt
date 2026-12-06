@@ -344,9 +344,14 @@ public struct TrainRequest: Sendable, Codable, Equatable {
     public var emaDecay: Float?
     public var gate: GateRequest
     public var output: String?
+    public var adaLoRASchedule: AdaLoRARankScheduleConfig?
     public var stabilityTelemetryEvery: Int?
     public var adapterInit: AdapterInitMethod?
+    public var spectralOptions: SpectralInitOptions?
     public var veraConfig: VeRAConfig?
+    public var loftqIterations: Int?
+    public var initialAdapterPath: String?
+    public var assumeResidualBase: Bool?
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {

@@ -6,6 +6,8 @@ import BasaltCore
 
 enum ConfiguredAdapter: Sendable {
     case lora(LoRAConfiguration)
+    case qalora(QALoRAAdapterConfiguration)
+    case irQLoRA(IRQLoRAAdapterConfiguration)
     case adalora(AdaLoRAAdapterConfiguration)
     case phm(PHMAdapterConfiguration)
     case oft(OFTAdapterConfiguration)
@@ -37,6 +39,22 @@ extension MLXInferenceEngine {
             return .lora(try attachLoRA(to: model, layers: layers, rank: rank, scale: scale, fineTuneType: .lora, keys: keys))
         case .dora(let rank, let scale):
             return .lora(try attachLoRA(to: model, layers: layers, rank: rank, scale: scale, fineTuneType: .dora, keys: keys))
+        case .qalora(let rank, let groupSize, let scale):
+            let sel = try resolveAdapterSelection(in: model, layers: layers, keys: keys)
+            let spec = AdapterSpec(
+                method: .qalora(rank: rank, groupSize: groupSize, scale: scale),
+                layers: sel.chosen,
+                targetSuffixes: sel.targetKeys
+            )
+            _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: sel.targetKeys)
+            let params = QALoRAAdapterConfiguration.Parameters(
+                rank: rank,
+                groupSize: groupSize,
+                scale: scale,
+                layers: sel.chosen.sorted(),
+                keys: sel.targetKeys
+            )
+            return .qalora(QALoRAAdapterConfiguration(numLayers: sel.blocks.count - sel.first, qaloraParameters: params))
         case .adalora(let initRank, let targetAverageRank, let scale):
             return try attachAdaLoRAConfig(
                 to: model,
@@ -45,18 +63,89 @@ extension MLXInferenceEngine {
                 keys: keys,
                 skipRandomInit: skipRandomInit
             )
+        case .phm, .oft, .moeLoRA:
+            return try attachStructuredConfig(to: model, layers: layers, method: method, keys: keys)
+        }
+    }
+
+    private static func attachStructuredConfig(
+        to model: Module,
+        layers: [Int]?,
+        method: AdapterMethod,
+        keys: [String]?
+    ) throws(BasaltError) -> ConfiguredAdapter {
+        let sel = try resolveAdapterSelection(in: model, layers: layers, keys: keys)
+        let spec = AdapterSpec(method: method, layers: sel.chosen, targetSuffixes: sel.targetKeys)
+        let numLayers = sel.blocks.count - sel.first
+        switch method {
         case .phm(let hypercomplexDim, let factorRank, let sharedBasis, let scale):
-            return try attachPHMConfig(
-                to: model, layers: layers, keys: keys,
-                method: .phm(hypercomplexDim: hypercomplexDim, factorRank: factorRank, sharedBasis: sharedBasis, scale: scale)
+            _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: sel.targetKeys)
+            let params = PHMAdapterConfiguration.Parameters(
+                hypercomplexDim: hypercomplexDim,
+                factorRank: factorRank,
+                sharedBasis: sharedBasis,
+                scale: scale,
+                layers: sel.chosen.sorted(),
+                keys: sel.targetKeys
             )
+            return .phm(PHMAdapterConfiguration(numLayers: numLayers, phmParameters: params))
         case .oft(let blockSize, let parameterization, let blockShared):
-            return try attachOFTConfig(
-                to: model, layers: layers, keys: keys,
-                method: .oft(blockSize: blockSize, parameterization: parameterization, blockShared: blockShared)
+            _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: sel.targetKeys)
+            let params = OFTAdapterConfiguration.Parameters(
+                blockSize: blockSize,
+                parameterization: parameterization,
+                blockShared: blockShared,
+                layers: sel.chosen.sorted(),
+                keys: sel.targetKeys
             )
+            return .oft(OFTAdapterConfiguration(numLayers: numLayers, oftParameters: params))
         case .moeLoRA(let moeConfig):
             return try attachMoELoRAConfig(to: model, layers: layers, keys: keys, config: moeConfig)
+        default:
+            throw .invalidRequestStructure(details: "adapter: expected .phm, .oft or .moeLoRA method")
+        }
+    }
+}
+
+extension MLXInferenceEngine {
+    static func attachStructure(of configuration: ConfiguredAdapter, to model: Module) throws(BasaltError) {
+        switch configuration {
+        case .lora(let cfg):
+            let p = cfg.loraParameters
+            let chosen = Array(max(0, loraBlocks(of: model).count - cfg.numLayers) ..< loraBlocks(of: model).count)
+            _ = try attachLoRA(to: model, layers: chosen, rank: p.rank, scale: p.scale, fineTuneType: cfg.fineTuneType, keys: p.keys)
+        case .qalora(let cfg):
+            let p = cfg.qaloraParameters
+            let spec = AdapterSpec(method: .qalora(rank: p.rank, groupSize: p.groupSize, scale: p.scale), layers: p.layers, targetSuffixes: p.keys)
+            _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: p.keys)
+        case .irQLoRA(let cfg):
+            _ = try IRQLoRAApplicator.apply(to: model, configuration: cfg)
+        case .adalora(let cfg):
+            let p = cfg.adaloraParameters
+            let spec = AdapterSpec(
+                method: .adalora(initRank: p.initRank, targetAverageRank: p.targetAverageRank, scale: p.scale),
+                layers: p.layers,
+                targetSuffixes: p.keys
+            )
+            _ = try PHMAdapterApplicator.applyAdaLoRA(to: model, spec: spec, allocatedRanks: p.allocatedRanks, targetSuffixes: p.keys, skipRandomInit: true)
+        case .phm(let cfg):
+            let p = cfg.phmParameters
+            let spec = AdapterSpec(
+                method: .phm(hypercomplexDim: p.hypercomplexDim, factorRank: p.factorRank, sharedBasis: p.sharedBasis, scale: p.scale),
+                layers: p.layers,
+                targetSuffixes: p.keys
+            )
+            _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: p.keys)
+        case .oft(let cfg):
+            let p = cfg.oftParameters
+            let spec = AdapterSpec(
+                method: .oft(blockSize: p.blockSize, parameterization: p.parameterization, blockShared: p.blockShared),
+                layers: p.layers,
+                targetSuffixes: p.keys
+            )
+            _ = try PHMAdapterApplicator.apply(to: model, spec: spec, targetSuffixes: p.keys)
+        case .moeLoRA(let cfg):
+            _ = try MoELoRAApplicator.apply(to: model, config: cfg.moeParameters)
         }
     }
 
@@ -83,7 +172,6 @@ extension MLXInferenceEngine {
             initRank: initRank,
             targetAverageRank: targetAverageRank,
             scale: scale,
-            allocatedRanks: nil,
             layers: sel.chosen.sorted(),
             keys: sel.targetKeys
         )
@@ -167,11 +255,24 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    static func saveConfiguredAdapter(_ configuration: ConfiguredAdapter, model: Module, to directory: URL) throws {
+    static func saveConfiguredAdapter(
+        _ configuration: ConfiguredAdapter,
+        model: Module,
+        spectral: SpectralSaveOptions? = nil,
+        to directory: URL
+    ) throws {
         try withTaskCancellationShield {
             switch configuration {
             case .lora(let loraConfig):
-                try saveAdapter(loraConfig, model: model, to: directory)
+                if let spectral, model.namedModules().contains(where: { $0.1 is SpectralLoRAAdapterLayer }) {
+                    try SpectralLoRAApplicator.saveAdapter(configuration: loraConfig, model: model, options: spectral, to: directory)
+                } else {
+                    try saveAdapter(loraConfig, model: model, to: directory)
+                }
+            case .qalora(let qaConfig):
+                try QALoRAAdapterContainer.save(configuration: qaConfig, model: model, to: directory)
+            case .irQLoRA(let irConfig):
+                try IRQLoRAAdapterContainer.save(configuration: irConfig, model: model, to: directory)
             case .adalora(let adaConfig):
                 try AdaLoRAAdapterContainer.save(configuration: adaConfig, model: model, to: directory)
             case .phm(let phmConfig):
@@ -203,76 +304,31 @@ extension MLXInferenceEngine {
 
     private static func loadCustomAdapter(
         at directory: URL,
+        for model: Module,
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
         refused: (String) -> BasaltError
     ) throws(BasaltError) -> (any ModelAdapter)? {
-        if EditAdapter.isEditAdapterDirectory(directory) {
-            return try loadApprovedEditAdapter(at: directory, refused: refused)
-        }
-        if LongLoRAAdapterContainer.isLongLoRADirectory(directory) {
-            return try loadTypedAdapter("LongLoRA", refused: refused) {
-                try LongLoRAAdapterContainer.from(directory: directory)
-            }
-        }
-        guard let kind = probeFineTuneType(directory) else { return nil }
-        return try loadCustomFineTuneType(kind, at: directory, refused: refused)
+        try CustomAdapterDirectoryLoader.load(at: directory, for: model, baseContext: baseContext, refused: refused)
     }
 
-    private static func loadApprovedEditAdapter(
-        at directory: URL,
-        refused: (String) -> BasaltError
-    ) throws(BasaltError) -> EditAdapter {
-        let adapter: EditAdapter
-        do {
-            adapter = try EditAdapter.from(directory: directory)
-        } catch {
-            throw refused("invalid edit adapter directory: \(briefly(error))")
-        }
-        guard adapter.program.approval == .approved else {
-            throw refused("edit adapter '\(directory.lastPathComponent)' has approval status '\(adapter.program.approval.rawValue)'; approve explicitly via `basalt selfedit --accept-edit \(directory.path)` before serving")
-        }
-        return adapter
-    }
-
-    private static func loadCustomFineTuneType(
-        _ kind: String,
-        at directory: URL,
-        refused: (String) -> BasaltError
-    ) throws(BasaltError) -> (any ModelAdapter)? {
-        switch kind {
-        case "adalora":
-            return try loadTypedAdapter("AdaLoRA", refused: refused) { try AdaLoRAAdapterContainer.from(directory: directory) }
-        case "phm":
-            return try loadTypedAdapter("PHM", refused: refused) { try PHMAdapterContainer.from(directory: directory) }
-        case "oft":
-            return try loadTypedAdapter("OFT", refused: refused) { try OFTAdapterContainer.from(directory: directory) }
-        case "vera":
-            return try loadTypedAdapter("VeRA", refused: refused) { try VeRAAdapterContainer.from(directory: directory) }
-        case "moe_lora":
-            return try loadTypedAdapter("MoE-LoRA", refused: refused) { try MoELoRAAdapterContainer.from(directory: directory) }
-        default:
-            return nil
-        }
-    }
-
-    private static func loadTypedAdapter(
-        _ label: String,
-        refused: (String) -> BasaltError,
-        load: () throws -> any ModelAdapter
-    ) throws(BasaltError) -> any ModelAdapter {
-        do {
-            return try load()
-        } catch {
-            throw refused("invalid \(label) adapter directory: \(briefly(error))")
-        }
-    }
-
-    static func attachAnyAdapterDirectory(_ directory: URL, to model: any LanguageModel) throws(BasaltError) -> [String] {
+    static func attachAnyAdapterDirectory(
+        _ directory: URL,
+        to model: any LanguageModel,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
+    ) throws(BasaltError) -> [String] {
         func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "adapter_apply \(directory.path): \(reason)") }
         if EditAdapter.isEditAdapterDirectory(directory) {
             throw refused("edit adapters are served through --adapter / loadAdapters or applied to a WeightCopy, not live adapter_apply")
         }
-        guard let custom = try loadCustomAdapter(at: directory, refused: refused) else {
-            return try attachContainer(try loraContainer(at: directory, for: model, refused), to: model, refused)
+        guard let custom = try loadCustomAdapter(at: directory, for: model, baseContext: baseContext, refused: refused) else {
+            return try attachContainer(
+                try loraContainer(at: directory, for: model, baseContext: baseContext, refused),
+                to: model,
+                refused
+            )
+        }
+        if let uniform = custom as? LoRAContainer {
+            return try attachContainer(uniform, to: model, refused)
         }
         guard loraModules(of: model).isEmpty else {
             throw refused("another adapter is applied; undo it first")
@@ -291,16 +347,30 @@ extension MLXInferenceEngine {
     static func loadServedAdapter(
         at directory: URL,
         into model: any LanguageModel,
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
         refused: (String) -> BasaltError
     ) throws(BasaltError) -> any ModelAdapter {
         let saved = snapshotDirectoryBaseTensors(directory, in: model)
         defer { try? restoreBaseTensors(saved, in: model) }
-        guard let custom = try loadCustomAdapter(at: directory, refused: refused) else {
-            let weights = try loraContainer(at: directory, for: model, refused)
+        guard let custom = try loadCustomAdapter(at: directory, for: model, baseContext: baseContext, refused: refused) else {
+            let weights = try loraContainer(at: directory, for: model, baseContext: baseContext, refused)
+            let isExtended = ExtendedLoRAContainer.needsExtendedWrapper(in: model, adapter: weights)
             _ = try attachContainer(weights, to: model, refused)
+            if isExtended {
+                let ext = ExtendedLoRAContainer(configuration: weights.configuration, parameters: weights.parameters)
+                ext.unload(from: model)
+                settle(model)
+                return ext
+            }
             weights.unload(from: model)
             settle(model)
             return weights
+        }
+        if let uniform = custom as? LoRAContainer {
+            _ = try attachContainer(uniform, to: model, refused)
+            uniform.unload(from: model)
+            settle(model)
+            return uniform
         }
         do {
             try model.load(adapter: custom)
@@ -312,5 +382,105 @@ extension MLXInferenceEngine {
         custom.unload(from: model)
         settle(model)
         return custom
+    }
+}
+
+private enum CustomAdapterDirectoryLoader {
+    static func load(
+        at directory: URL,
+        for model: Module,
+        baseContext: PEFTBaseContext,
+        refused: (String) -> BasaltError
+    ) throws(BasaltError) -> (any ModelAdapter)? {
+        if EditAdapter.isEditAdapterDirectory(directory) {
+            return try loadApprovedEditAdapter(at: directory, refused: refused)
+        }
+        if LongLoRAAdapterContainer.isLongLoRADirectory(directory) {
+            do {
+                return try LongLoRAAdapterContainer.from(directory: directory)
+            } catch {
+                throw refused("invalid LongLoRA adapter directory: \(MLXInferenceEngine.briefly(error))")
+            }
+        }
+        if PEFTLoRAReader.isPEFT(directory) {
+            do throws(PEFTLoRAReader.Refused) {
+                return try PEFTLoRAReader.adapter(at: directory, for: model, baseContext: baseContext)
+            } catch {
+                throw refused(error.reason)
+            }
+        }
+        if let refusal = baseContext.basaltSpectralResidualRefusal(at: directory) {
+            throw refused(refusal)
+        }
+        if let hetero = try loadHeterogeneousBasaltLoRA(at: directory, refused: refused) {
+            return hetero
+        }
+        return try loadTypedContainer(at: directory, refused: refused)
+    }
+
+    private static func loadApprovedEditAdapter(
+        at directory: URL,
+        refused: (String) -> BasaltError
+    ) throws(BasaltError) -> EditAdapter {
+        let adapter: EditAdapter
+        do {
+            adapter = try EditAdapter.from(directory: directory)
+        } catch {
+            throw refused("invalid edit adapter directory: \(MLXInferenceEngine.briefly(error))")
+        }
+        guard adapter.program.approval == .approved else {
+            throw refused("edit adapter '\(directory.lastPathComponent)' has approval status '\(adapter.program.approval.rawValue)'; approve explicitly via `basalt selfedit --accept-edit \(directory.path)` before serving")
+        }
+        return adapter
+    }
+
+    private static func loadTypedContainer(
+        at directory: URL,
+        refused: (String) -> BasaltError
+    ) throws(BasaltError) -> (any ModelAdapter)? {
+        guard let kind = MLXInferenceEngine.probeFineTuneType(directory) else { return nil }
+        do {
+            switch kind {
+            case "qalora": return try QALoRAAdapterContainer.from(directory: directory)
+            case "ir_qlora": return try IRQLoRAAdapterContainer.from(directory: directory)
+            case "adalora": return try AdaLoRAAdapterContainer.from(directory: directory)
+            case "phm": return try PHMAdapterContainer.from(directory: directory)
+            case "oft": return try OFTAdapterContainer.from(directory: directory)
+            case "vera": return try VeRAAdapterContainer.from(directory: directory)
+            case "moe_lora": return try MoELoRAAdapterContainer.from(directory: directory)
+            default: return nil
+            }
+        } catch {
+            throw refused("invalid \(kind) adapter directory: \(MLXInferenceEngine.briefly(error))")
+        }
+    }
+
+    private static func loadHeterogeneousBasaltLoRA(
+        at directory: URL,
+        refused: (String) -> BasaltError
+    ) throws(BasaltError) -> HeterogeneousLoRAContainer? {
+        let cfgURL = directory.appending(component: "adapter_config.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let perLayerRanks = json["per_layer_ranks"] as? [String: Int],
+              let perLayerScales = json["per_layer_scales"] as? [String: Double] else {
+            return nil
+        }
+        let fineTuneRaw = (json["fine_tune_type"] as? String) ?? "lora"
+        let fineTuneType: LoRAConfiguration.FineTuneType = fineTuneRaw == "dora" ? .dora : .lora
+        let weightsURL = directory.appending(component: "adapters.safetensors")
+        let arrays: [String: MLXArray]
+        do {
+            arrays = try MLX.loadArrays(url: weightsURL)
+        } catch {
+            throw refused("invalid heterogeneous adapter weights: \(MLXInferenceEngine.briefly(error))")
+        }
+        eval(Array(arrays.values))
+        return HeterogeneousLoRAContainer(
+            fineTuneType: fineTuneType,
+            layerRanks: perLayerRanks,
+            layerScales: perLayerScales.mapValues(Float.init),
+            tensors: arrays.mapValues { PHMAdapterContainer.SavedTensor($0) }
+        )
     }
 }

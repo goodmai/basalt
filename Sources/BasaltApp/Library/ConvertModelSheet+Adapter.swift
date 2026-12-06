@@ -20,6 +20,14 @@ extension ConvertModelSheet {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 8))
+            if !draft.adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Picker("Adapter Merge Mode", selection: binding(draft, \.adapterMergeMode)) {
+                    Text("Auto").tag(AdapterMergeMode.auto)
+                    Text("Zero-Dequant").tag(AdapterMergeMode.zeroDequant)
+                    Text("Dense Requant").tag(AdapterMergeMode.denseRequant)
+                }
+                .pickerStyle(.segmented)
+            }
             Text("Fuses a PEFT or mlx-lm adapter repository (LoRA, DoRA, AdaLoRA, or mean-collapsed MoE-LoRA) into the converted weights.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)

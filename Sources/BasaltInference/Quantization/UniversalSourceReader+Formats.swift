@@ -71,7 +71,7 @@ extension UniversalSourceReader {
             }
         }
         for name in shardNames(in: directory) {
-            let url = directory.appending(component: name)
+            let url = directory.appending(component: name).resolvingSymlinksInPath()
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             if case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size),
                header.tensors.keys.contains(where: { $0.hasSuffix(suffix) }) {

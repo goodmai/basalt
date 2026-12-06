@@ -13,6 +13,8 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     var layerCount: Int
     var rank: Int
     var method: AdapterMethod?
+    var adapterInit: AdapterInitMethod?
+    var spectralOptions: SpectralInitOptions?
     var adaLoRAConfig: AdaLoRARankScheduleConfig?
     var optimizer: TrainingOptimizerKind?
     var optimizerOptions: TrainingOptimizerOptions?
@@ -29,11 +31,11 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     init(_ request: DistillRequest, model: String, data: String, layerCount: Int) {
         (self.model, self.data, self.layerCount) = (model, data, layerCount)
         layers = request.layers ?? Array(0 ..< layerCount)
-        (rank, method, optimizer, optimizerOptions, batchSize, learningRate) = (
-            request.rank, request.method, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
+        (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, batchSize, learningRate) = (
+            request.rank, request.method, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
         )
         if case .adalora(let initRank, let targetAvg, _) = request.effectiveMethod {
-            adaLoRAConfig = AdaLoRARankScheduler.defaultConfig(
+            adaLoRAConfig = request.adaLoRASchedule ?? AdaLoRARankScheduler.defaultConfig(
                 initRank: initRank,
                 targetAverageRank: targetAvg,
                 totalSteps: request.iterations
@@ -96,6 +98,7 @@ struct AdapterProgress: Sendable, Codable, Equatable {
 
 enum AdapterCheckpoint {
     static let adaLoRAFile = "adalora.json"
+    static let adaLoRAStatsFile = "adalora_stats.safetensors"
     static func directory(in adapter: URL) -> URL { adapter.appending(component: "checkpoint") }
     static func staging(in adapter: URL) -> URL { adapter.appending(component: "checkpoint.next") }
 
@@ -112,6 +115,14 @@ enum AdapterCheckpoint {
                 let adaURL = next.appending(component: adaLoRAFile)
                 try JSONEncoder().encode(adaLoRA).write(to: adaURL)
                 written.append(adaURL)
+            }
+            if let stats = state.adaLoRAStats?.serializedArrays(), !stats.isEmpty {
+                let statsURL = next.appending(component: adaLoRAStatsFile)
+                try MLX.save(arrays: stats, url: statsURL)
+                written.append(statsURL)
+            }
+            if let spectralInit = state.spectralInit {
+                written += try SpectralCheckpointIO.write(spectralInit, to: next)
             }
             let optimizer = Dictionary(uniqueKeysWithValues: state.optimizer.state().flattened())
             if !optimizer.isEmpty {
@@ -170,6 +181,12 @@ enum AdapterCheckpoint {
         if FileManager.default.fileExists(atPath: adaFile.path) {
             state.adaLoRA = try JSONDecoder().decode(AdaLoRAScheduleState.self, from: Data(contentsOf: adaFile))
         }
+        let statsFile = directory.appending(component: adaLoRAStatsFile)
+        if FileManager.default.fileExists(atPath: statsFile.path) {
+            let loadedStats = try MLX.loadArrays(url: statsFile)
+            eval(Array(loadedStats.values))
+            state.adaLoRAStats = AdaLoRAImportanceTracker(restoring: loadedStats)
+        }
         if !optimizer.isEmpty { state.optimizer.update(parameters: .unflattened(optimizer)) }
         eval(state.weights.map(\.1), state.optimizer)
     }
@@ -226,5 +243,81 @@ extension MLXInferenceEngine {
     static func releaseIfEmpty(_ directory: URL) {
         guard (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?.isEmpty == true else { return }
         try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+extension AdapterCheckpoint {
+    static func restoreSpectralInit(from adapter: URL) throws -> SpectralInitBundle? {
+        try SpectralCheckpointIO.restore(from: directory(in: adapter))
+    }
+}
+
+private enum SpectralCheckpointIO {
+    static let metaFile = "spectral_init.json"
+    static let weightsFile = "spectral_init.safetensors"
+
+    struct Metadata: Codable {
+        let method: AdapterInitMethod
+        let rank: Int
+        let scale: Float
+        let isDoRA: Bool
+        let numLayers: Int
+        let targetKeys: [String]
+        let perLayerRanks: [String: Int]
+        let perLayerScales: [String: Float]
+    }
+
+    static func write(_ bundle: SpectralInitBundle, to directory: URL) throws -> [URL] {
+        let meta = Metadata(
+            method: bundle.method,
+            rank: bundle.rank,
+            scale: bundle.scale,
+            isDoRA: bundle.isDoRA,
+            numLayers: bundle.numLayers,
+            targetKeys: bundle.targetKeys,
+            perLayerRanks: bundle.perLayerRanks,
+            perLayerScales: bundle.perLayerScales
+        )
+        let metaURL = directory.appending(component: metaFile)
+        try JSONEncoder().encode(meta).write(to: metaURL)
+        var tensors: [String: MLXArray] = [:]
+        for (path, a) in bundle.initialA { tensors["\(path).initial_a"] = a }
+        for (path, b) in bundle.initialB { tensors["\(path).initial_b"] = b }
+        let weightsURL = directory.appending(component: weightsFile)
+        try MLX.save(arrays: tensors, url: weightsURL)
+        return [metaURL, weightsURL]
+    }
+
+    static func restore(from directory: URL) throws -> SpectralInitBundle? {
+        let metaURL = directory.appending(component: metaFile)
+        let weightsURL = directory.appending(component: weightsFile)
+        guard FileManager.default.fileExists(atPath: metaURL.path),
+              FileManager.default.fileExists(atPath: weightsURL.path) else {
+            return nil
+        }
+        let meta = try JSONDecoder().decode(Metadata.self, from: Data(contentsOf: metaURL))
+        let tensors = try MLX.loadArrays(url: weightsURL)
+        eval(Array(tensors.values))
+        var aMap: [String: MLXArray] = [:]
+        var bMap: [String: MLXArray] = [:]
+        for (key, value) in tensors {
+            if key.hasSuffix(".initial_a") {
+                aMap[String(key.dropLast(".initial_a".count))] = value
+            } else if key.hasSuffix(".initial_b") {
+                bMap[String(key.dropLast(".initial_b".count))] = value
+            }
+        }
+        return SpectralInitBundle(
+            method: meta.method,
+            rank: meta.rank,
+            scale: meta.scale,
+            isDoRA: meta.isDoRA,
+            numLayers: meta.numLayers,
+            targetKeys: meta.targetKeys,
+            initialA: aMap,
+            initialB: bMap,
+            perLayerRanks: meta.perLayerRanks,
+            perLayerScales: meta.perLayerScales
+        )
     }
 }

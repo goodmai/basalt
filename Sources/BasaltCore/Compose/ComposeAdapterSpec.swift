@@ -32,6 +32,9 @@ public struct ComposeAdapterSpec: Sendable, Codable, Equatable {
     public var maxSeqLen: Int = 2048
     public var checkpointEvery: Int = 50
     public var gate: ComposeAdapterGateSpec?
+    public var adaLoRASchedule: AdaLoRARankScheduleConfig?
+    public var adapterInit: AdapterInitMethod?
+    public var spectralOptions: SpectralInitOptions?
 
     public init(
         base: String,
@@ -72,6 +75,9 @@ public struct ComposeAdapterSpec: Sendable, Codable, Equatable {
         req.resume = resume
         req.applyOverlay = gate != nil
         req.output = resolvedDirectory(composeName: composeName, adapterName: adapterName, home: home).path
+        req.adaLoRASchedule = adaLoRASchedule
+        req.adapterInit = adapterInit
+        req.spectralOptions = spectralOptions
         return req
     }
 }

@@ -244,6 +244,8 @@ extension SuperAdapterComposer {
                     throw refused("\(key) has shape \(tensor.shape), the layer needs \([outputs])")
                 }
                 mByPath[modulePath] = normM
+            case .loraE, .rankNum:
+                throw refused("\(key) AdaLoRA triplets are not supported here")
             }
         }
         return try assemblePairs(aByPath: aByPath, bByPath: bByPath, mByPath: mByPath, isDoRA: isDoRA, refused: refused)

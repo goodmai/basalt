@@ -111,56 +111,99 @@ extension MLXInferenceEngine {
     }
 
     static func onPolicyStep(_ batch: [ScoredRow], optimizer: TrainingOptimizer, model: any LanguageModel) throws -> Float {
+        try onPolicyStepTracked(batch, adaLoRA: (config: nil, tracker: nil), optimizer: optimizer, model: model).loss
+    }
+
+    static func onPolicyStepTracked(
+        _ batch: [ScoredRow],
+        adaLoRA: (config: AdaLoRARankScheduleConfig?, tracker: AdaLoRAImportanceTracker?),
+        optimizer: TrainingOptimizer,
+        model: any LanguageModel
+    ) throws -> (loss: Float, scores: [String: [Float]], tracker: AdaLoRAImportanceTracker?) {
         try Task.checkCancellation()
         if optimizer.usesQKClip {
-            return try onPolicyStepWithQKClip(batch, optimizer: optimizer, model: model)
+            return try onPolicyStepWithQKClip(batch, adaLoRA: adaLoRA, optimizer: optimizer, model: model)
         }
+        let isAdaLoRA = !AdaLoRAMath.modulePaths(in: model).isEmpty
+        let orthWeight = adaLoRA.config?.orthRegWeight ?? AdaLoRAMath.defaultOrthRegWeight
         let step = valueAndGrad(model: model as Module) { _, _ in
             let (kl, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
                 onPolicyLoss(batch, model: model)
             }
-            return [kl + aux]
+            let obj = isAdaLoRA ? (kl + MLXArray(orthWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : kl
+            return [obj + aux, stopGradient(kl)]
         }
         let (values, gradients) = step(model as Module, [])
         optimizer.update(model: model as Module, gradients: gradients)
         eval(model as Module, optimizer, values)
-        let loss = values[0].item(Float.self)
+        let (scores, nextTracker) = AdaLoRALoopSupport.updatedAdaLoRAScores(
+            in: model,
+            gradients: gradients,
+            config: adaLoRA.config,
+            tracker: adaLoRA.tracker
+        )
+        let loss = values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
         guard loss.isFinite else { throw BasaltError.inferenceError("distill: the reverse KL became non-finite; nothing was saved") }
-        return loss
+        return (loss, scores, nextTracker)
     }
 
-    private static func onPolicyStepWithQKClip(_ batch: [ScoredRow], optimizer: TrainingOptimizer, model: any LanguageModel) throws -> Float {
+    private static func onPolicyStepWithQKClip(
+        _ batch: [ScoredRow],
+        adaLoRA: (config: AdaLoRARankScheduleConfig?, tracker: AdaLoRAImportanceTracker?),
+        optimizer: TrainingOptimizer,
+        model: any LanguageModel
+    ) throws -> (loss: Float, scores: [String: [Float]], tracker: AdaLoRAImportanceTracker?) {
+        try OnPolicyQKClipRunner.run(batch, adaLoRA: adaLoRA, optimizer: optimizer, model: model)
+    }
+}
+
+private enum OnPolicyQKClipRunner {
+    static func run(
+        _ batch: [ScoredRow],
+        adaLoRA: (config: AdaLoRARankScheduleConfig?, tracker: AdaLoRAImportanceTracker?),
+        optimizer: TrainingOptimizer,
+        model: any LanguageModel
+    ) throws -> (loss: Float, scores: [String: [Float]], tracker: AdaLoRAImportanceTracker?) {
         try QKClipController.validateTrainableSupport(for: model, prefix: "distill")
         let layers = QKClipController.attentionLayers(of: model)
         let probe = QKResidualProbe()
         let rows = batch.map(\.row)
         let lengths = rows.map { max(0, $0.tokens.count - 1) }
-        let (inputs, _, mask) = distillBatch(rows)
-        let (ids, logprobs) = teacherTensors(batch, width: inputs.dim(1))
+        let (inputs, _, mask) = MLXInferenceEngine.distillBatch(rows)
+        let (ids, logprobs) = MLXInferenceEngine.teacherTensors(batch, width: inputs.dim(1))
+        let isAdaLoRA = !AdaLoRAMath.modulePaths(in: model).isEmpty
+        let orthWeight = adaLoRA.config?.orthRegWeight ?? AdaLoRAMath.defaultOrthRegWeight
         let step = valueAndGrad(model: model as Module) { _, _ in
             probe.reset()
             let (kl, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
                 let logits = QKClipController.forward(model, inputs: inputs, probe: probe).asType(.float32)
-                return reverseKL(logits, teacherIds: ids, teacherLogprobs: logprobs, mask: mask)
+                return MLXInferenceEngine.reverseKL(logits, teacherIds: ids, teacherLogprobs: logprobs, mask: mask)
             }
+            let obj = isAdaLoRA ? (kl + MLXArray(orthWeight) * AdaLoRAMath.orthogonalityLoss(in: model)) : kl
             let maxLogits = QKClipController.layerMaxLogits(
                 model: model, layers: layers, inputs: inputs, probe: probe, isCausal: true, validLengths: lengths
             )
             probe.reset()
-            return [kl + aux] + maxLogits
+            return [obj + aux, stopGradient(kl)] + maxLogits
         }
         let (values, gradients) = step(model as Module, [])
         optimizer.update(model: model as Module, gradients: gradients)
         eval(model as Module, optimizer, values)
+        let (scores, nextTracker) = AdaLoRALoopSupport.updatedAdaLoRAScores(
+            in: model,
+            gradients: gradients,
+            config: adaLoRA.config,
+            tracker: adaLoRA.tracker
+        )
         QKClipController.applyClip(
             model: model,
             layers: layers,
-            layerMaxLogitArrays: Array(values.dropFirst()),
+            layerMaxLogitArrays: Array(values.dropFirst(2)),
             tau: optimizer.options.qkClipTau,
             alpha: optimizer.options.qkClipAlpha
         )
-        let loss = values[0].item(Float.self)
+        let loss = values[0].item(Float.self).isFinite ? values[1].item(Float.self) : Float.nan
         guard loss.isFinite else { throw BasaltError.inferenceError("distill: the reverse KL became non-finite; nothing was saved") }
-        return loss
+        return (loss, scores, nextTracker)
     }
 }

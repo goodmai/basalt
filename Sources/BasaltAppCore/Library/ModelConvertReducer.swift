@@ -53,6 +53,9 @@ public struct ConversionDraft: Sendable, Equatable {
     public var budgetBPW: Double = 3.0
     public var denseFP16: Bool = false
     public var recipe: String = "sinq"
+    public var loftqRank: Int = 16
+    public var loftqIterations: Int = 5
+    public var adapterMergeMode: AdapterMergeMode = .auto
     public var pvTune: Bool = true
     public var pvPreset: PVTunePreset = .balanced
     public var pvTeacher: String = ""
@@ -134,10 +137,19 @@ public struct ConversionDraft: Sendable, Equatable {
         }
     }
 
+    public var supportedRecipes: [QuantizationRecipe] {
+        let target = resolvedTarget
+        return [.sinq, .asinq, .moeRW, .rtn, .loftq, .qpissa, .irQLoRA].filter { $0.supports(target: target) }
+    }
+
     public func clampingBits() -> ConversionDraft {
         var next = self
         if !supportedBits.contains(bits) { next.bits = supportedBits.contains(4) ? 4 : supportedBits.last ?? bits }
         if next.adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { next.moeFuseMean = false }
+        let allowed = next.supportedRecipes.map(\.rawValue)
+        if !allowed.contains(next.recipe) { next.recipe = allowed.first ?? QuantizationRecipe.rtn.rawValue }
+        if !AdapterMethod.allowedRanks.contains(next.loftqRank) { next.loftqRank = 16 }
+        next.loftqIterations = min(max(1, next.loftqIterations), 20)
         return next
     }
 
@@ -164,15 +176,29 @@ public struct ConversionDraft: Sendable, Equatable {
         req.hadamardBlock = (family == .macaq || family == .macaqLearnedLevels || family == .macaqMoE) ? hadamardBlock : nil
         req.pvPreset = pvPreset
         req.pvTeacher = pvTeacher.isEmpty ? nil : pvTeacher
+        applyAdapterAndQuantAlignedFields(to: &req, effectiveRecipe: effectiveRecipe)
+        applyQATFields(to: &req, target: target)
+        req.auditSuitePath = runPostQuantAudit ? "default" : nil
+        return req
+    }
+
+    private func applyAdapterAndQuantAlignedFields(to req: inout ModelConversionRequest, effectiveRecipe: String) {
         let trimmedAdapter = adapterRepoId.trimmingCharacters(in: .whitespacesAndNewlines)
         req.adapter = trimmedAdapter.isEmpty ? nil : trimmedAdapter
         req.moeFuseMean = !trimmedAdapter.isEmpty && moeFuseMean
+        req.adapterMergeMode = trimmedAdapter.isEmpty ? .auto : adapterMergeMode
+        if QuantizationRecipe(rawValue: effectiveRecipe)?.emitsInitialAdapter == true {
+            req.loftqRank = loftqRank
+            req.loftqIterations = effectiveRecipe == QuantizationRecipe.qpissa.rawValue ? 1 : loftqIterations
+        }
+    }
+
+    private func applyQATFields(to req: inout ModelConversionRequest, target: QuantizationTarget) {
         req.qatRefine = qatRefine && target.supportsQAT
-        req.qatSteps = req.qatRefine ? qatSteps : nil
-        req.qatLoss = req.qatRefine ? qatLoss : nil
-        req.qatActMode = req.qatRefine ? qatActMode : nil
-        req.auditSuitePath = runPostQuantAudit ? "default" : nil
-        return req
+        guard req.qatRefine else { return }
+        req.qatSteps = qatSteps
+        req.qatLoss = qatLoss
+        req.qatActMode = qatActMode
     }
 }
 

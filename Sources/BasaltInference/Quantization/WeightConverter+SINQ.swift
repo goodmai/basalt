@@ -22,7 +22,13 @@ extension WeightConverter {
         }
         let layout = try SourceLayout(directory: source, config: config, configData: Data(contentsOf: configURL))
         try checkNF4Source(layout, source: source)
-        let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf, moeFuseMean: moeFuseMean) }
+        let effectiveBase = PEFTBaseContext.detect(
+            fromModelDirectory: source,
+            assumeResidualBase: baseContext.assumeResidualBase
+        )
+        let lora = try adapter.map {
+            try LoRAUpdate(directory: $0, keys: layout.shardOf, baseContext: effectiveBase, moeFuseMean: moeFuseMean)
+        }
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
         var bitPlan: BitPlan?

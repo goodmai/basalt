@@ -9,8 +9,9 @@ struct ShardCompanions {
     init(shards: [URL]) {
         var index: [String: URL] = [:]
         for shard in shards {
-            let size = (try? FileManager.default.attributesOfItem(atPath: shard.path)[.size] as? Int64) ?? 0
-            guard case .success(let header) = ModelInspector.readSafetensors(at: shard, fileSize: size) else { continue }
+            let resolved = shard.resolvingSymlinksInPath()
+            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
+            guard case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) else { continue }
             for key in header.tensors.keys { index[key] = shard }
         }
         shardOf = index

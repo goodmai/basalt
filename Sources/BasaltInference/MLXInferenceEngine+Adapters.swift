@@ -21,10 +21,11 @@ extension MLXInferenceEngine {
             throw .invalidRequestStructure(details: "adapters register on the plain base model; undo every overlay first")
         }
         let epoch = modelEpoch
+        let baseContext = PEFTBaseContext.detect(fromModelDirectory: resolvedSourceDirectory())
         var served: [String: ServedAdapter] = [:]
         for (name, directory) in directories.sorted(by: { $0.key < $1.key }) {
             let weights = try await Self.labRun(container, "checking adapter \(name)") { context in
-                try Self.loadServedAdapter(at: directory, into: context.model, refused: Self.adapterRefusal(name))
+                try Self.loadServedAdapter(at: directory, into: context.model, baseContext: baseContext, refused: Self.adapterRefusal(name))
             }
             let bundle = SharedALoRAExtractor.extract(from: weights, name: name)
             served[name] = ServedAdapter(

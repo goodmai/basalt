@@ -21,13 +21,16 @@ public struct AdaLoRAScheduleState: Sendable, Codable, Equatable {
         let ones = Array(repeating: 1, count: config.initRank)
         let zeroScores = Array(repeating: Float(0), count: config.initRank)
         self.budgets = sortedPaths.map { path in
-            AdaLoRAMatrixBudget(
+            var budget = AdaLoRAMatrixBudget(
                 modulePath: path,
                 currentRank: config.initRank,
                 minRank: 1,
                 maxRank: config.initRank,
                 singularImportances: zeroScores
             )
+            budget.singularMeans = zeroScores
+            budget.singularUncertainties = zeroScores
+            return budget
         }
         self.activeMasks = Dictionary(uniqueKeysWithValues: sortedPaths.map { ($0, ones) })
     }
@@ -50,6 +53,19 @@ public struct AdaLoRAScheduleState: Sendable, Codable, Equatable {
     ) throws(BasaltError) -> Bool {
         guard !budgets.isEmpty else { return false }
         updateMatrixImportances(sensitivities)
+        return try pruneIfDue(completedStep: completedStep)
+    }
+
+    public mutating func stepWithAggregatedScores(
+        completedStep: Int,
+        scores: [String: [Float]]
+    ) throws(BasaltError) -> Bool {
+        guard !budgets.isEmpty else { return false }
+        applyPrecomputedScores(scores)
+        return try pruneIfDue(completedStep: completedStep)
+    }
+
+    private mutating func pruneIfDue(completedStep: Int) throws(BasaltError) -> Bool {
         guard shouldPrune(completedStep: completedStep) else { return false }
         let targetBudget = AdaLoRARankScheduler.scheduledTotalBudget(
             step: completedStep,
@@ -71,15 +87,32 @@ public struct AdaLoRAScheduleState: Sendable, Codable, Equatable {
             let maskedSens = rawSens.enumerated().map { slot, value in
                 slot < mask.count && mask[slot] == 1 ? value : 0.0
             }
-            var updated = AdaLoRARankScheduler.updateImportance(
-                previous: budgets[index].singularImportances,
-                gradientSensitivity: maskedSens,
-                beta: config.importanceBeta
+            var updated = AdaLoRARankScheduler.updateImportanceWithUncertainty(
+                previousMean: budgets[index].singularMeans,
+                previousUncertainty: budgets[index].singularUncertainties,
+                sensitivity: maskedSens,
+                beta1: config.importanceBeta,
+                beta2: config.uncertaintyBeta
             )
-            for slot in updated.indices where slot < mask.count && mask[slot] == 0 {
-                updated[slot] = 0.0
+            for slot in updated.score.indices where slot < mask.count && mask[slot] == 0 {
+                updated.mean[slot] = 0.0
+                updated.uncertainty[slot] = 0.0
+                updated.score[slot] = 0.0
             }
-            budgets[index].singularImportances = updated
+            budgets[index].singularMeans = updated.mean
+            budgets[index].singularUncertainties = updated.uncertainty
+            budgets[index].singularImportances = updated.score
+        }
+    }
+
+    private mutating func applyPrecomputedScores(_ scores: [String: [Float]]) {
+        for index in budgets.indices {
+            let path = budgets[index].modulePath
+            guard let raw = scores[path] else { continue }
+            let mask = activeMasks[path] ?? Array(repeating: 1, count: config.initRank)
+            budgets[index].singularImportances = raw.enumerated().map { slot, value in
+                slot < mask.count && mask[slot] == 1 && value.isFinite ? max(0.0, value) : 0.0
+            }
         }
     }
 
@@ -110,6 +143,12 @@ public struct AdaLoRAScheduleState: Sendable, Codable, Equatable {
             budgets[index].maxRank = nextRank
             for slot in budgets[index].singularImportances.indices where slot < nextMask.count && nextMask[slot] == 0 {
                 budgets[index].singularImportances[slot] = 0.0
+                if slot < budgets[index].singularMeans.count {
+                    budgets[index].singularMeans[slot] = 0.0
+                }
+                if slot < budgets[index].singularUncertainties.count {
+                    budgets[index].singularUncertainties[slot] = 0.0
+                }
             }
         }
         return changed
@@ -120,7 +159,10 @@ extension AdaLoRARankScheduler {
     public static func defaultConfig(
         initRank: Int,
         targetAverageRank: Int,
-        totalSteps: Int
+        totalSteps: Int,
+        uncertaintyBeta: Float = 0.85,
+        finalPruneFraction: Float = 0.8,
+        orthRegWeight: Float = 0.05
     ) -> AdaLoRARankScheduleConfig {
         let steps = max(1, totalSteps)
         let warmup: Int
@@ -132,13 +174,17 @@ extension AdaLoRARankScheduler {
             warmup = steps / 4
             interval = max(1, (steps - warmup) / 3)
         }
-        return AdaLoRARankScheduleConfig(
+        var cfg = AdaLoRARankScheduleConfig(
             initRank: initRank,
             targetAverageRank: targetAverageRank,
             warmupSteps: warmup,
             pruneInterval: interval,
             importanceBeta: 0.85
         )
+        cfg.uncertaintyBeta = uncertaintyBeta
+        cfg.finalPruneFraction = finalPruneFraction
+        cfg.orthRegWeight = orthRegWeight
+        return cfg
     }
 
     public static func finalPruneStep(
@@ -146,7 +192,8 @@ extension AdaLoRARankScheduler {
         config: AdaLoRARankScheduleConfig
     ) -> Int {
         let steps = max(1, totalSteps)
-        let targetEnd = max(config.warmupSteps + 1, Int((Double(steps) * 0.8).rounded(.down)))
+        let fraction = config.finalPruneFraction.isFinite ? min(1.0, max(0.01, config.finalPruneFraction)) : 0.8
+        let targetEnd = max(config.warmupSteps + 1, Int((Double(steps) * Double(fraction)).rounded(.down)))
         return min(steps, targetEnd)
     }
 

@@ -24,12 +24,13 @@ package enum UniversalSourceReader {
         "raon_global_scaled_linears",
         "qat_refined",
         StaticW4A8NativeLoader.configKey,
+        QuantAlignedInitManifest.configKey,
     ]
 
     package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
         let fm = FileManager.default
         if directory.pathExtension.lowercased() == "gguf" {
-            let size = (try? fm.attributesOfItem(atPath: directory.path)[.size] as? Int64) ?? 0
+            let size = (try? fm.attributesOfItem(atPath: directory.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             return DetectedSourceCheckpoint(format: "gguf", effectiveBPW: 4.5, totalBytes: size, requiresCanonicalDecode: true)
         }
         let rootCfg = directory.appending(component: "config.json")

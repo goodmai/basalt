@@ -55,6 +55,10 @@ extension ComposeFile.Walk {
         if let ckpt = integer(field["checkpoint_every"], "\(path).checkpoint_every") { out.checkpointEvery = ckpt }
         parseAdapterTrainingOptions(field, path: path, node: node, into: &out)
         if let gateNode = field["gate"] { out.gate = adapterGate(gateNode, path: "\(path).gate") }
+        out.adaLoRASchedule = ComposeAdapterFieldHelper.parseAdaLoRASchedule(
+            field, method: method, iterations: out.iterations, path: path, walk: &self
+        )
+        ComposeAdapterFieldHelper.parseSpectralFields(field, path: path, walk: &self, into: &out)
         return out
     }
 
@@ -122,7 +126,9 @@ extension ComposeFile.Walk {
             return nil
         }
     }
+}
 
+extension ComposeFile.Walk {
     private mutating func adapterCorpus(_ node: Node, path: String) -> CorpusSourceSpec? {
         lines[path] = node.mark?.line
         guard let field = fields(node, path: path, section: "adapter_corpus") else { return nil }
@@ -211,6 +217,73 @@ extension ComposeFile.Walk {
         } catch {
             issue("\(path).lora_alpha", node, error.localizedDescription)
             return nil
+        }
+    }
+}
+
+private enum ComposeAdapterFieldHelper {
+    static func parseAdaLoRASchedule(
+        _ field: [String: Node],
+        method: AdapterMethod,
+        iterations: Int,
+        path: String,
+        walk: inout ComposeFile.Walk
+    ) -> AdaLoRARankScheduleConfig? {
+        guard case .adalora(let initRank, let targetAvg, _) = method else { return nil }
+        var cfg = AdaLoRARankScheduler.defaultConfig(
+            initRank: initRank,
+            targetAverageRank: targetAvg,
+            totalSteps: iterations
+        )
+        if let w = walk.number(field["orth_reg_weight"], "\(path).orth_reg_weight") { cfg.orthRegWeight = Float(w) }
+        if let wu = walk.integer(field["warmup_steps"], "\(path).warmup_steps") { cfg.warmupSteps = wu }
+        if let pi = walk.integer(field["prune_interval"], "\(path).prune_interval") { cfg.pruneInterval = pi }
+        if let b1 = walk.number(field["beta1"], "\(path).beta1") { cfg.importanceBeta = Float(b1) }
+        if let b2 = walk.number(field["beta2"], "\(path).beta2") { cfg.uncertaintyBeta = Float(b2) }
+        if let ff = walk.number(field["final_fraction"], "\(path).final_fraction") { cfg.finalPruneFraction = Float(ff) }
+        do {
+            try cfg.validate()
+        } catch {
+            walk.issue(path, field["method"] ?? Node.scalar(.init("")), error.localizedDescription)
+        }
+        return cfg
+    }
+
+    static func parseSpectralFields(
+        _ field: [String: Node],
+        path: String,
+        walk: inout ComposeFile.Walk,
+        into spec: inout ComposeAdapterSpec
+    ) {
+        if let rawInit = walk.text(field["adapter_init"], "\(path).adapter_init") {
+            if let parsed = AdapterInitMethod(rawValue: rawInit) {
+                spec.adapterInit = parsed
+            } else {
+                walk.issue("\(path).adapter_init", field["adapter_init"]!, "unsupported adapter_init '\(rawInit)'")
+            }
+        }
+        var opts = SpectralInitOptions()
+        var hasOpts = false
+        if let niter = walk.integer(field["svd_niter"], "\(path).svd_niter") { opts.svdNiter = niter; hasOpts = true }
+        if let cal = walk.integer(field["calibration_samples"], "\(path).calibration_samples") { opts.calibrationSamples = cal; hasOpts = true }
+        if let redist = walk.flag(field["eva_redistribute_ranks"], "\(path).eva_redistribute_ranks") { opts.evaRedistributeRanks = redist; hasOpts = true }
+        if let prot = walk.text(field["corda_protected_prompts"], "\(path).corda_protected_prompts") { opts.cordaProtectedPromptsPath = prot; hasOpts = true }
+        if let sel = walk.flag(field["loram_energy_select"], "\(path).loram_energy_select") { opts.loramEnergySelect = sel; hasOpts = true }
+        if let expRaw = walk.text(field["spectral_export"], "\(path).spectral_export") {
+            if let exp = SpectralExportMode(rawValue: expRaw) {
+                opts.exportMode = exp
+                hasOpts = true
+            } else {
+                walk.issue("\(path).spectral_export", field["spectral_export"]!, "must be compensated, svd-compressed or residual-base")
+            }
+        }
+        if hasOpts {
+            do {
+                try opts.validate(prefix: path)
+            } catch {
+                walk.issue(path, field["adapter_init"] ?? Node.scalar(.init("")), error.localizedDescription)
+            }
+            spec.spectralOptions = opts
         }
     }
 }

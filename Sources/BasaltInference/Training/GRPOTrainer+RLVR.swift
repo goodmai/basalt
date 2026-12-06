@@ -144,8 +144,17 @@ extension GRPOTrainer {
         let accuracyBefore = try evaluateHeldOutRLVR(heldOut, config: config, context: context, score: score)
         let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
-        let configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
-            try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: config.layers, method: method, keys: keys)
+        let configuration: ConfiguredAdapter
+        if let initPath = config.initialAdapterPath {
+            let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
+            let baseContext = OfflineDPOTrainer.resolveBaseContext(
+                modelDirectory: nil, initialAdapterURL: initURL, assumeResidualBase: config.assumeResidualBase
+            )
+            configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initURL, to: context.model, baseContext: baseContext)
+        } else {
+            configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
+                try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: config.layers, method: method, keys: keys)
+            }
         }
         var qkRestore: QKClipTrainableRestore?
         defer {

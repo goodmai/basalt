@@ -4,8 +4,11 @@ import BasaltCore
 extension TrainingOptimizerKind: ExpressibleByArgument {}
 
 struct AdapterTrainingOptions: ParsableArguments {
-    @Option(name: [.long, .customLong("adapter-type")], help: "Adapter method: lora, dora, adalora, phm, oft or moe-lora")
+    @Option(name: [.long, .customLong("adapter-type")], help: "Adapter method: lora, dora, qalora, adalora, phm, oft or moe-lora")
     var adapterMethod: String?
+
+    @Option(name: .customLong("qalora-group-size"), help: "QA-LoRA column grouping size L: 32, 64 (default), or 128")
+    var qaLoRAGroupSize: Int = 64
 
     @Option(name: .long, help: "OFT diagonal block size (default 16; must divide adapted input feature dimensions)")
     var oftBlockSize: Int = 16
@@ -27,6 +30,10 @@ struct AdapterTrainingOptions: ParsableArguments {
 
     @Flag(name: .customLong("rslora"), help: "Use rank-stabilized LoRA scaling alpha / sqrt(r)")
     var rslora = false
+
+    var hasImpliedQALoRA: Bool {
+        qaLoRAGroupSize != 64
+    }
 
     var hasImpliedOFT: Bool {
         oftBlockShared || oftBlockSize != 16 || oftParameterization != OrthogonalParameterization.cayley.rawValue
@@ -84,15 +91,15 @@ struct AdapterTrainingOptions: ParsableArguments {
             if let adapterMethod, adapterMethod != "lora", adapterMethod != "adalora" {
                 throw ValidationError("--adalora-target-rank requires lora or adalora adapter method")
             }
-            if adapterMethod == nil, hasImpliedOFT || hasImpliedPHM || impliedMoE {
-                throw ValidationError("--adalora-target-rank cannot be combined with PHM, OFT or MoE-LoRA options")
+            if adapterMethod == nil, hasImpliedOFT || hasImpliedPHM || hasImpliedQALoRA || impliedMoE {
+                throw ValidationError("--adalora-target-rank cannot be combined with QA-LoRA, PHM, OFT or MoE-LoRA options")
             }
             let scale = try resolvedLoRAScale(rank: fallbackRank)
             let method = AdapterMethod.adalora(initRank: fallbackRank, targetAverageRank: adaLoRATargetRank, scale: scale)
             try validate(method)
             return method
         }
-        let inferred = impliedMoE ? "moe-lora" : (hasImpliedOFT ? "oft" : (hasImpliedPHM ? "phm" : (hasImpliedLoRA ? "lora" : nil)))
+        let inferred = impliedMoE ? "moe-lora" : (hasImpliedOFT ? "oft" : (hasImpliedPHM ? "phm" : (hasImpliedQALoRA ? "qalora" : (hasImpliedLoRA ? "lora" : nil))))
         guard let raw = adapterMethod ?? inferred else {
             return nil
         }
@@ -110,6 +117,8 @@ struct AdapterTrainingOptions: ParsableArguments {
             method = .lora(rank: fallbackRank, scale: try resolvedLoRAScale(rank: fallbackRank))
         case "dora":
             method = .dora(rank: fallbackRank, scale: try resolvedLoRAScale(rank: fallbackRank))
+        case "qalora":
+            method = .qalora(rank: fallbackRank, groupSize: qaLoRAGroupSize, scale: try resolvedLoRAScale(rank: fallbackRank))
         case "adalora":
             method = .adalora(initRank: fallbackRank, targetAverageRank: max(1, fallbackRank / 2), scale: try resolvedLoRAScale(rank: fallbackRank))
         case "phm":
@@ -124,7 +133,7 @@ struct AdapterTrainingOptions: ParsableArguments {
             let config = try (moeOptions ?? MoELoRATrainingOptions()).buildConfig(rank: fallbackRank, scale: scale)
             method = .moeLoRA(config)
         default:
-            throw ValidationError("--adapter-method must be lora, dora, adalora, phm, oft or moe-lora")
+            throw ValidationError("--adapter-method must be lora, dora, qalora, adalora, phm, oft or moe-lora")
         }
         try validate(method)
         return method

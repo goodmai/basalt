@@ -337,14 +337,23 @@ extension MLXInferenceEngine {
         return [path]
     }
 
-    static func attachDirectory(_ directory: URL, to model: any LanguageModel) throws(BasaltError) -> [String] {
-        try attachAnyAdapterDirectory(directory, to: model)
+    static func attachDirectory(
+        _ directory: URL,
+        to model: any LanguageModel,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
+    ) throws(BasaltError) -> [String] {
+        try attachAnyAdapterDirectory(directory, to: model, baseContext: baseContext)
     }
 
-    static func loraContainer(at directory: URL, for model: Module, _ refused: (String) -> BasaltError) throws(BasaltError) -> LoRAContainer {
+    static func loraContainer(
+        at directory: URL,
+        for model: Module,
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
+        _ refused: (String) -> BasaltError
+    ) throws(BasaltError) -> LoRAContainer {
         if PEFTLoRAReader.isPEFT(directory) {
             do throws(PEFTLoRAReader.Refused) {
-                return try PEFTLoRAReader.container(at: directory, for: model)
+                return try PEFTLoRAReader.container(at: directory, for: model, baseContext: baseContext)
             } catch {
                 throw refused(error.reason)
             }
@@ -356,10 +365,28 @@ extension MLXInferenceEngine {
         }
     }
 
-    static func attachContainer(_ adapter: LoRAContainer, to model: any LanguageModel, _ refused: (String) -> BasaltError) throws(BasaltError) -> [String] {
+    static func attachContainer(
+        _ adapter: LoRAContainer,
+        to model: any LanguageModel,
+        _ refused: (String) -> BasaltError
+    ) throws(BasaltError) -> [String] {
         guard model is LoRAModel else { throw refused("the \(type(of: model)) architecture takes no LoRA adapter") }
         guard loraModules(of: model).isEmpty else { throw refused("another adapter is applied; undo it first") }
         try checkShapes(adapter, in: model, refused)
+        if ExtendedLoRAContainer.needsExtendedWrapper(in: model, adapter: adapter) {
+            do {
+                try ExtendedLoRAContainer.apply(
+                    configuration: adapter.configuration,
+                    parameters: adapter.parameters,
+                    to: model
+                )
+            } catch {
+                throw refused(briefly(error))
+            }
+            let modules = loraModules(of: model)
+            guard !modules.isEmpty else { throw refused("it matches no linear layer of this model") }
+            return modules
+        }
         let plain = Dictionary(model.namedModules().map { ($0.0, restorable($0.1)) }, uniquingKeysWith: { first, _ in first })
         let loaded = Result { try model.load(adapter: adapter) }
         let modules = loraModules(of: model)
@@ -374,16 +401,20 @@ extension MLXInferenceEngine {
         guard !modules.isEmpty else { throw refused("it matches no linear layer of this model") }
         return modules
     }
+}
 
+extension MLXInferenceEngine {
     static func checkShapes(_ adapter: LoRAContainer, in model: Module, _ refused: (String) -> BasaltError) throws(BasaltError) {
         let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         let params = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         let allowedBase = QKClipController.allowedAdapterBaseKeys(in: model)
         let rank = adapter.configuration.loraParameters.rank
+        let isPlainLoRA = adapter.configuration.fineTuneType == .lora
         for (key, value) in adapter.parameters.flattened() {
             let ownerPath = key.split(separator: ".").dropLast().joined(separator: ".")
             if key.hasSuffix(".lora_a") || key.hasSuffix(".lora_b") || key.hasSuffix(".m") {
-                guard let linear = modules[ownerPath] as? Linear, Self.restorable(linear) else {
+                let allowed = (key.hasSuffix(".m") || !isPlainLoRA) ? Self.restorable : Self.restorableForLoRA
+                guard let linear = modules[ownerPath] as? Linear, allowed(linear) else {
                     throw refused("\(key) belongs to no linear layer of this model")
                 }
                 let (outputs, inputs) = linear.shape
@@ -429,6 +460,21 @@ extension MLXInferenceEngine {
 
     static func restorable(_ module: Module) -> Bool {
         [ObjectIdentifier(Linear.self), ObjectIdentifier(QuantizedLinear.self)].contains(ObjectIdentifier(type(of: module)))
+    }
+}
+
+extension MLXInferenceEngine {
+    static func restorable(_ module: Module, allowGlobalScale: Bool) -> Bool {
+        if !allowGlobalScale, (module as? QuantizedLinear)?.globalScale != nil { return false }
+        return restorable(module)
+    }
+
+    static func restorableForLoRA(_ module: Module) -> Bool {
+        let kind = ObjectIdentifier(type(of: module))
+        return kind == ObjectIdentifier(Linear.self)
+            || kind == ObjectIdentifier(QuantizedLinear.self)
+            || kind == ObjectIdentifier(NF4Linear.self)
+            || kind == ObjectIdentifier(Raon1GlobalScaledLinear.self)
     }
 
     static func settle(_ model: Module) {

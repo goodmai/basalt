@@ -403,3 +403,12 @@
 "No Hugging Face container repositories found." = "Контейнерные репозитории Hugging Face не найдены.";
 "Runtime: %@" = "Среда: %@";
 "owner/model-name or cr.hf.co/org/repo:tag" = "owner/model-name или cr.hf.co/org/repo:tag";
+"Adapter Rank" = "Ранг адаптера";
+"Iterations: %lld" = "Итерации: %lld";
+"LoftQ (Residual + Init)" = "LoftQ (остаток + иниц.)";
+"QPiSSA (SVD Residual)" = "QPiSSA (SVD-остаток)";
+"IR-QLoRA (IEQ + Init)" = "IR-QLoRA (IEQ + иниц.)";
+"Adapter Merge Mode" = "Режим слияния адаптера";
+"Auto" = "Авто";
+"Zero-Dequant" = "Без деквантования";
+"Dense Requant" = "Плотная переквантизация";

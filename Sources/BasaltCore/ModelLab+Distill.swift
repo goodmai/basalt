@@ -50,6 +50,9 @@ public struct DistillRequest: Sendable, Codable, Equatable {
     public var onPolicy = false
     public var checkpointEvery = 50
     public var resume = false
+    public var adaLoRASchedule: AdaLoRARankScheduleConfig?
+    public var adapterInit: AdapterInitMethod?
+    public var spectralOptions: SpectralInitOptions?
     public var stabilityTelemetryEvery: Int?
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
