@@ -137,6 +137,12 @@ struct BadAdapter {
     func stat(_ u: URL) throws {
         _ = try FileManager.default.attributesOfItem(atPath: u.path)
     }
+    func norm(_ x: FakeArray) -> FakeArray {
+        x.l2Normalized().asType(.float32)
+    }
+    func pos(_ positionEmbedding: FakeEmb) -> Any {
+        positionEmbedding.weight.dtype
+    }
 }
 """.write(to: badAdapter, atomically: true, encoding: .utf8)
 
@@ -158,7 +164,7 @@ struct CleanAdapter {
 """.write(to: cleanFile, atomically: true, encoding: .utf8)
 
 let badScan = try runCLI(["scan", "--files", badAdapter.path, badTest.path, "--json"], in: tempRoot.path)
-expect(badScan.status == 1 && badScan.stdout.contains("DJ-1") && badScan.stdout.contains("DJ-2") && badScan.stdout.contains("DJ-3") && badScan.stdout.contains("DJ-6"), "scan catches DJ-1/2/3/6 violations", badScan.stdout)
+expect(badScan.status == 1 && badScan.stdout.contains("DJ-1") && badScan.stdout.contains("DJ-2") && badScan.stdout.contains("DJ-3") && badScan.stdout.contains("DJ-5") && badScan.stdout.contains("DJ-6"), "scan catches DJ-1/2/3/5/6 violations", badScan.stdout)
 
 let cleanScan = try runCLI(["scan", "--files", cleanFile.path], in: tempRoot.path)
 expect(cleanScan.status == 0, "scan accepts clean Swift file", cleanScan.stdout)
