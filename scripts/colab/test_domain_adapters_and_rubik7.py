@@ -1,0 +1,440 @@
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from corpus_v3 import EXTENDED_BUCKETS, build_rubik_6x6_7x7_eval_suite
+from domain_adapters import (
+    BUCKET_TO_ADAPTER,
+    DOMAIN_ADAPTER_NAMES,
+    DomainAdaptedSolverModel,
+    route_domain_adapter_ids,
+    route_domain_adapter_name,
+)
+from envs_unified import (
+    ENV_CHESS,
+    ENV_DRAUGHTS100,
+    ENV_RUBIK,
+    GOAL_LENGTH,
+    OBS_LENGTH,
+    RUBIK_SIZE_TO_VAR,
+    RubikEnv,
+    VAR_CHESS_STD,
+    VAR_DRAUGHTS100,
+    VAR_RUBIK_2,
+    VAR_RUBIK_3,
+    VAR_RUBIK_4,
+    VAR_RUBIK_5,
+    VAR_RUBIK_6,
+    VAR_RUBIK_7,
+    decode_rubik_packed_stickers,
+    encode_rubik_packed_stickers,
+    rubik_inverse_action,
+)
+from rubik_complete_solver import _normalize_unified_moves, commuting_first_moves
+from solver_model import (
+    DepthRegulatorModule,
+    OnlineSphericalEMeansBank,
+    SolverSystemTwoModel,
+    UnifiedSolverConfig,
+    rms_norm0,
+    save_checkpoint,
+)
+import train_domain_adapters
+from train_domain_adapters import (
+    _build_rubik67_dataset,
+    _compute_rubik67_bellman_targets,
+    _domain_adapter_step,
+    _eval_domain_subset,
+    _sample_domain_batch,
+    run_domain_adapter_training,
+)
+
+
+def _tiny_model_and_banks(seed: int = 17) -> tuple[SolverSystemTwoModel, OnlineSphericalEMeansBank, OnlineSphericalEMeansBank, DepthRegulatorModule]:
+    torch.manual_seed(seed)
+    cfg = UnifiedSolverConfig(latent_dimensions=64, operator_dimensions=32, attention_heads=4, cond_layers=2, goal_layers=1)
+    model = SolverSystemTwoModel(cfg, seed=seed)
+    bank_s = OnlineSphericalEMeansBank(clusters=cfg.ks_clusters, dimensions=cfg.latent_dimensions, seed=seed + 1)
+    bank_o = OnlineSphericalEMeansBank(clusters=cfg.ko_clusters, dimensions=cfg.operator_dimensions, seed=seed + 2)
+    depth_reg = DepthRegulatorModule()
+    return model, bank_s, bank_o, depth_reg
+
+
+def test_rubik_6x6_and_7x7_env_encoding_and_all_inverses() -> None:
+    expected = [
+        (6, VAR_RUBIK_6, 216, 54, 108),
+        (7, VAR_RUBIK_7, 294, 63, 147),
+    ]
+    for size, var_tok, n_stk, n_actions, n_pairs in expected:
+        env = RubikEnv(size=size)
+        assert RUBIK_SIZE_TO_VAR[env.size] == var_tok
+        assert len(env.stickers) == n_stk
+        valid = list(env.valid_actions)
+        assert len(valid) == n_actions
+        if size == 6:
+            assert valid == list(range(54))
+
+        obs = env.encode_obs()
+        goal = env.encode_goal(solver_to_move=True)
+        assert len(obs) == OBS_LENGTH
+        assert len(goal) == GOAL_LENGTH
+        assert obs[0] == ENV_RUBIK and obs[1] == var_tok
+        assert goal[0] == ENV_RUBIK and goal[1] == var_tok
+        assert all(0 <= t < 128 for t in obs)
+        assert all(0 <= t < 128 for t in goal)
+        assert decode_rubik_packed_stickers(obs[2 : 2 + n_pairs], size) == env.stickers
+        assert encode_rubik_packed_stickers(env.stickers) == obs[2 : 2 + n_pairs]
+
+        for act in valid:
+            chk = env.clone()
+            chk.step(act)
+            assert not chk.is_solved
+            chk.step(rubik_inverse_action(act))
+            assert chk.is_solved, f"size={size} act={act} did not invert cleanly"
+
+        rng = random.Random(100 + size)
+        scr, inv_sol = RubikEnv.scramble(size=size, depth=7, rng=rng)
+        norm_sol = _normalize_unified_moves(inv_sol, size)
+        assert norm_sol
+        comm = commuting_first_moves(norm_sol, size=size)
+        assert comm
+        replay = scr.clone()
+        for a in norm_sol:
+            replay.step(a)
+        assert replay.is_solved
+
+        comm_replay = scr.clone()
+        comm_replay.step(comm[0])
+        assert any(comm_replay.stickers[k] != scr.stickers[k] for k in range(n_stk))
+
+
+def test_rubik_2x2_to_5x5_encoding_unchanged() -> None:
+    for size, expected_var in ((2, VAR_RUBIK_2), (3, VAR_RUBIK_3), (4, VAR_RUBIK_4), (5, VAR_RUBIK_5)):
+        env = RubikEnv(size=size)
+        obs = env.encode_obs()
+        assert obs[0] == ENV_RUBIK and obs[1] == expected_var
+        n_stk = 6 * size * size
+        assert all(1 <= t <= 6 for t in obs[2 : 2 + n_stk])
+        for act in env.valid_actions:
+            chk = env.clone()
+            chk.step(act)
+            chk.step(rubik_inverse_action(act))
+            assert chk.is_solved
+
+
+def test_build_rubik_6x6_7x7_eval_suite_balanced_and_unique() -> None:
+    suite = build_rubik_6x6_7x7_eval_suite(episodes_per_bucket=8, seed=77)
+    assert len(suite) == 16
+    b6 = [ep for ep in suite if ep.bucket == "rubik_6x6"]
+    b7 = [ep for ep in suite if ep.bucket == "rubik_7x7"]
+    assert len(b6) == 8 and len(b7) == 8
+    assert all(1.0 <= ep.oracle_distance <= 8.0 for ep in b6 + b7)
+    assert len({ep.oracle_distance for ep in b6}) >= 6
+    assert len({ep.oracle_distance for ep in b7}) >= 6
+    assert len({tuple(ep.env.stickers) for ep in b6}) == 8
+    assert len({tuple(ep.env.stickers) for ep in b7}) == 8
+
+
+def test_domain_routing_and_step0_exact_parity() -> None:
+    assert route_domain_adapter_name(ENV_RUBIK, VAR_RUBIK_2) == "rubik_2x2"
+    assert route_domain_adapter_name(ENV_RUBIK, VAR_RUBIK_3) == "rubik_3x3_5x5"
+    assert route_domain_adapter_name(ENV_RUBIK, VAR_RUBIK_4) == "rubik_3x3_5x5"
+    assert route_domain_adapter_name(ENV_RUBIK, VAR_RUBIK_5) == "rubik_3x3_5x5"
+    assert route_domain_adapter_name(ENV_RUBIK, VAR_RUBIK_6) == "rubik_6x6_7x7"
+    assert route_domain_adapter_name(ENV_RUBIK, VAR_RUBIK_7) == "rubik_6x6_7x7"
+    assert route_domain_adapter_name(ENV_DRAUGHTS100, VAR_DRAUGHTS100) == "draughts100"
+    assert route_domain_adapter_name(ENV_CHESS, VAR_CHESS_STD) == "chess_and_960"
+    assert len(BUCKET_TO_ADAPTER) == len(EXTENDED_BUCKETS)
+
+    obs_rows = torch.tensor(
+        [
+            [ENV_RUBIK, VAR_RUBIK_2] + [0] * (OBS_LENGTH - 2),
+            [ENV_RUBIK, VAR_RUBIK_5] + [0] * (OBS_LENGTH - 2),
+            [ENV_RUBIK, VAR_RUBIK_7] + [0] * (OBS_LENGTH - 2),
+            [ENV_DRAUGHTS100, VAR_DRAUGHTS100] + [0] * (OBS_LENGTH - 2),
+            [ENV_CHESS, VAR_CHESS_STD] + [0] * (OBS_LENGTH - 2),
+        ],
+        dtype=torch.long,
+    )
+    ids = route_domain_adapter_ids(obs_rows)
+    assert ids.tolist() == [0, 1, 2, 3, 4]
+
+    ref_model, bank_s, bank_o, _ = _tiny_model_and_banks(seed=19)
+    adapted_base, _, _, _ = _tiny_model_and_banks(seed=19)
+    ref_model.eval()
+    adapted = DomainAdaptedSolverModel(adapted_base, rank=8, alpha=8.0, use_dora=True)
+    adapted.eval()
+
+    obs = torch.tensor([RubikEnv(6).encode_obs(), RubikEnv(3).encode_obs()], dtype=torch.long)
+    goal = torch.tensor([RubikEnv(6).encode_goal(), RubikEnv(3).encode_goal()], dtype=torch.long)
+    legal_mask = torch.ones((2, adapted.config.action_count), dtype=torch.bool)
+    mot = torch.tensor([[0.6, 0.2, 0.0], [0.6, 0.2, 0.0]], dtype=torch.float32)
+
+    with torch.no_grad():
+        rz_c = ref_model.phase1.cond_encoder(obs)
+        rz_g = rms_norm0(ref_model.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+        rout = ref_model.forward_step(rz_c, ref_model.project_goal_to_condition_space(rz_g), rz_g, mot, bank_s, bank_o, True)
+        rlog, _ = ref_model.decode_policy(rout["operator_vector"], legal_mask)
+
+        for d in (None, *DOMAIN_ADAPTER_NAMES):
+            with adapted.active_domain(d):
+                z_c = adapted.phase1.cond_encoder(obs)
+                z_g = rms_norm0(adapted.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+                out = adapted.forward_step(z_c, adapted.project_goal_to_condition_space(z_g), z_g, mot, bank_s, bank_o, True)
+                log, _ = adapted.decode_policy(out["operator_vector"], legal_mask)
+                assert torch.max(torch.abs(log - rlog)).item() < 1e-5
+                assert torch.max(torch.abs(out["value"] - rout["value"])).item() < 1e-5
+
+
+def test_zero_cross_domain_interference_ema_and_save_load(tmp_path: Path) -> None:
+    base, bank_s, bank_o, _ = _tiny_model_and_banks(seed=23)
+    model = DomainAdaptedSolverModel(base, rank=8, alpha=8.0, use_dora=True)
+    obs = torch.tensor([RubikEnv(6).encode_obs(), RubikEnv(3).encode_obs()], dtype=torch.long)
+    goal = torch.tensor([RubikEnv(6).encode_goal(), RubikEnv(3).encode_goal()], dtype=torch.long)
+    legal_mask = torch.ones((2, model.config.action_count), dtype=torch.bool)
+    mot = torch.tensor([[0.6, 0.2, 0.0], [0.6, 0.2, 0.0]], dtype=torch.float32)
+
+    def _run_domain(dom: str | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        model.eval()
+        with torch.no_grad(), model.active_domain(dom):
+            z_c = model.phase1.cond_encoder(obs)
+            ema_c = model.phase1.ema_cond_encoder(obs)
+            z_g = rms_norm0(model.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+            out = model.forward_step(z_c, model.project_goal_to_condition_space(z_g), z_g, mot, bank_s, bank_o, True)
+            log, _ = model.decode_policy(out["operator_vector"], legal_mask)
+            return log.clone(), out["value"].clone(), ema_c.clone()
+
+    untouched_domains = (None, "rubik_2x2", "rubik_3x3_5x5", "draughts100")
+    before = {d: _run_domain(d) for d in untouched_domains}
+    before_67 = _run_domain("rubik_6x6_7x7")
+
+    for target_dom in ("rubik_6x6_7x7", "chess_and_960"):
+        model.train()
+        params = model.configure_trainable_domain(target_dom)
+        opt = torch.optim.SGD(params, lr=0.05)
+        with model.active_domain(target_dom):
+            for _ in range(3):
+                opt.zero_grad()
+                z_c = model.phase1.cond_encoder(obs)
+                z_g = rms_norm0(model.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+                out = model.forward_step(z_c, model.project_goal_to_condition_space(z_g), z_g, mot, bank_s, bank_o, True)
+                log, _ = model.decode_policy(out["operator_vector"], legal_mask)
+                loss = (out["value"] ** 2).mean() + 0.05 * (log[:, :8] ** 2).mean()
+                loss.backward()
+                opt.step()
+            model.update_ema_adapter(target_dom, decay=0.5)
+
+    for d in untouched_domains:
+        after_d = _run_domain(d)
+        assert torch.max(torch.abs(after_d[0] - before[d][0])).item() == 0.0
+        assert torch.max(torch.abs(after_d[1] - before[d][1])).item() == 0.0
+        assert torch.max(torch.abs(after_d[2] - before[d][2])).item() == 0.0
+
+    after_67 = _run_domain("rubik_6x6_7x7")
+    assert torch.max(torch.abs(after_67[0] - before_67[0])).item() > 1e-4
+    assert torch.max(torch.abs(after_67[2] - before_67[2])).item() > 1e-4
+
+    save_dir = tmp_path / "adapters"
+    model.save_domain_adapters(save_dir)
+    base2, _, _, _ = _tiny_model_and_banks(seed=23)
+    model2 = DomainAdaptedSolverModel(base2, rank=8, alpha=8.0, use_dora=True)
+    loaded = model2.load_domain_adapters(save_dir)
+    assert loaded > 0
+    model2.eval()
+    with torch.no_grad(), model2.active_domain("rubik_6x6_7x7"):
+        z_c2 = model2.phase1.cond_encoder(obs)
+        z_g2 = rms_norm0(model2.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+        out2 = model2.forward_step(z_c2, model2.project_goal_to_condition_space(z_g2), z_g2, mot, bank_s, bank_o, True)
+        log2, _ = model2.decode_policy(out2["operator_vector"], legal_mask)
+        assert torch.max(torch.abs(log2 - after_67[0])).item() < 1e-5
+        assert torch.max(torch.abs(out2["value"] - after_67[1])).item() < 1e-5
+
+
+def test_rubik67_dataset_and_bellman_targets() -> None:
+    base, bank_s, bank_o, _ = _tiny_model_and_banks(seed=31)
+    model = DomainAdaptedSolverModel(base, rank=8, alpha=8.0, use_dora=True)
+    data = _build_rubik67_dataset(n_samples=16, forbidden_hashes=set(), seed=99, max_depth=6)
+    assert data["obs"].shape == (16, OBS_LENGTH)
+    assert set(data["dom"].tolist()) == {7, 8}
+    with model.active_domain("rubik_6x6_7x7"):
+        eff, count = _compute_rubik67_bellman_targets(
+            model=model,
+            bank_s=bank_s,
+            bank_o=bank_o,
+            obs_t=data["obs"],
+            goal_t=data["goal"],
+            dom_ids=data["dom"],
+            t_dwin=data["dist"],
+            use_amp=False,
+            amp_dtype=torch.float32,
+            chunk_size=128,
+        )
+    assert count == 16
+    assert eff.shape == (16,)
+    assert torch.isfinite(eff).all()
+    assert float(eff.min().item()) >= 1.0
+    assert float(eff.max().item()) <= 32.0
+
+
+def test_mixed_online_padding_and_baseline_isolation() -> None:
+    import numpy as np
+
+    ref_base, bank_s, bank_o, depth_reg = _tiny_model_and_banks(seed=53)
+    base, _, _, _ = _tiny_model_and_banks(seed=53)
+    model = DomainAdaptedSolverModel(base, rank=4, alpha=4.0, use_dora=True)
+
+    n = 16
+    c_obs = torch.zeros((n, OBS_LENGTH), dtype=torch.long)
+    c_obs[:, 0] = ENV_DRAUGHTS100
+    c_obs[:, 1] = VAR_DRAUGHTS100
+    c_legal = torch.full((n, 128), -1, dtype=torch.long)
+    c_legal[:, 0] = 0
+    c_legal[:, 1] = 1
+    c_alts = torch.full((n, 8), -1, dtype=torch.long)
+    c_alts[:, 0] = 0
+    c_alt_p = torch.zeros((n, 8), dtype=torch.float32)
+    c_alt_p[:, 0] = 1.0
+
+    data = {
+        "obs": c_obs,
+        "hs": c_obs.clone(),
+        "goal": c_obs[:, :GOAL_LENGTH].clone(),
+        "legal": c_legal,
+        "alts": c_alts,
+        "alt_p": c_alt_p,
+        "val": torch.zeros((n,), dtype=torch.float32),
+        "dist": torch.full((n,), 6.0, dtype=torch.float32),
+        "is_2p": torch.ones((n,), dtype=torch.float32),
+        "is_tac": torch.ones((n,), dtype=torch.float32),
+        "has_hs": torch.ones((n,), dtype=torch.bool),
+        "has_dist": torch.ones((n,), dtype=torch.float32),
+        "dom": torch.full((n,), 6, dtype=torch.long),
+        "cp_eval": torch.zeros((n,), dtype=torch.float32),
+        "wdl_z": torch.full((n,), 0.8, dtype=torch.float32),
+        "is_quiet": torch.ones((n,), dtype=torch.bool),
+        "is_endgame_mlh": torch.ones((n,), dtype=torch.bool),
+        "is_opponent_child": torch.zeros((n,), dtype=torch.bool),
+    }
+    online_batch = {k: v[:10].clone() for k, v in data.items() if k not in ("cp_eval", "wdl_z", "is_quiet", "is_endgame_mlh", "is_opponent_child")}
+
+    batch = _sample_domain_batch(data, batch_size=16, rng_np=np.random.default_rng(7), online_batch=online_batch, online_frac=0.25)
+    for k, ten in batch.items():
+        assert ten.shape[0] == 16, f"Batch mismatch for key {k}: {ten.shape[0]}"
+    assert torch.allclose(batch["wdl_z"][-4:], torch.full((4,), 0.5))
+    assert batch["is_quiet"][-4:].sum().item() == 0
+
+    params = model.configure_trainable_domain("rubik_6x6_7x7")
+    opt = torch.optim.SGD(params, lr=0.2)
+    r_data = _build_rubik67_dataset(16, set(), seed=11, max_depth=4)
+    _domain_adapter_step(
+        model=model,
+        domain_name="rubik_6x6_7x7",
+        optimizer=opt,
+        scaler=None,
+        amp_dtype=torch.float32,
+        use_amp=False,
+        bank_s=bank_s,
+        bank_o=bank_o,
+        batch=r_data,
+        kl_anchor=0.0,
+        bellman_now=True,
+    )
+
+    eps = build_rubik_6x6_7x7_eval_suite(episodes_per_bucket=1, seed=13)[:1]
+    base_res = _eval_domain_subset(model, bank_s, bank_o, depth_reg, eps, "rubik_6x6_7x7", None, "base-d", 0, 8, 2)
+    ref_res = _eval_domain_subset(DomainAdaptedSolverModel(ref_base, rank=4, alpha=4.0, use_dora=True), bank_s, bank_o, depth_reg, eps, "rubik_6x6_7x7", None, "ref-d", 0, 8, 2)
+    assert base_res["overall"]["solve_rate"] == ref_res["overall"]["solve_rate"]
+    assert abs(base_res["overall"]["verifier_distance_mae"] - ref_res["overall"]["verifier_distance_mae"]) < 1e-6
+
+
+def test_run_domain_adapter_training_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base, bank_s, bank_o, depth_reg = _tiny_model_and_banks(seed=41)
+    ckpt_dir = tmp_path / "root_ckpt"
+    save_checkpoint(ckpt_dir, base, bank_s, bank_o, depth_reg)
+
+    n_rows = 12
+    c_obs = torch.zeros((n_rows, OBS_LENGTH), dtype=torch.long)
+    c_obs[:, 0] = ENV_CHESS
+    c_obs[:, 1] = VAR_CHESS_STD
+    c_goal = c_obs[:, :GOAL_LENGTH].clone()
+    c_legal = torch.full((n_rows, 128), -1, dtype=torch.long)
+    c_legal[:, 0] = 0
+    c_legal[:, 1] = 1
+    c_alts = torch.full((n_rows, 8), -1, dtype=torch.long)
+    c_alts[:, 0] = 0
+    c_alt_p = torch.zeros((n_rows, 8), dtype=torch.float32)
+    c_alt_p[:, 0] = 1.0
+    fake_corpus = {
+        "p2_obs": c_obs,
+        "p2_hs": c_obs.clone(),
+        "p2_goal": c_goal,
+        "p2_legal": c_legal,
+        "p2_alts": c_alts,
+        "p2_alt_p": c_alt_p,
+        "p2_val": torch.zeros((n_rows,), dtype=torch.float32),
+        "p2_dist": torch.full((n_rows,), 4.0, dtype=torch.float32),
+        "p2_2p": torch.ones((n_rows,), dtype=torch.float32),
+        "p2_tac": torch.ones((n_rows,), dtype=torch.float32),
+        "p2_has_hs": torch.ones((n_rows,), dtype=torch.bool),
+        "p2_has_dist": torch.ones((n_rows,), dtype=torch.float32),
+        "p2_dom": torch.full((n_rows,), 4, dtype=torch.long),
+        "p2_cp_eval": torch.zeros((n_rows,), dtype=torch.float32),
+        "p2_wdl_z": torch.full((n_rows,), 0.5, dtype=torch.float32),
+        "p2_is_quiet": torch.zeros((n_rows,), dtype=torch.bool),
+        "p2_is_endgame_mlh": torch.zeros((n_rows,), dtype=torch.bool),
+        "p2_is_opponent_child": torch.zeros((n_rows,), dtype=torch.bool),
+    }
+    monkeypatch.setattr(train_domain_adapters, "load_corpus_v8_for_trainer", lambda path: fake_corpus)
+
+    fake_v8 = tmp_path / "corpus_v8_smoke.pt"
+    fake_v8.write_bytes(b"ok")
+
+    out_dir = tmp_path / "out_dora"
+    args = argparse.Namespace(
+        resume_from=str(ckpt_dir),
+        corpus_v8=str(fake_v8),
+        cache_dir=str(tmp_path / "cache"),
+        output_dir=str(out_dir),
+        domains="rubik_6x6_7x7,chess_and_960",
+        rank=4,
+        alpha=4.0,
+        use_dora=True,
+        lora_plus_ratio=4.0,
+        steps_per_domain=2,
+        batch_size=4,
+        eval_interval=2,
+        eval_per_bucket=1,
+        eval_rubik_nodes=8,
+        eval_board_sims=2,
+        kl_anchor=0.10,
+        lr_map="",
+        rubik67_samples=16,
+        rubik67_max_depth=4,
+        load_existing_adapters="",
+        skip_final_9bucket_eval=False,
+        push_hf=False,
+        hf_repo="goodmai/basalt-ts-v3-solver",
+        hf_prefix="runs/test",
+        seed=123,
+    )
+    summary = run_domain_adapter_training(args)
+    assert len(summary["reports"]) == 2
+    assert (out_dir / "adapter_rubik_6x6_7x7.safetensors").is_file()
+    assert (out_dir / "adapter_chess_and_960.safetensors").is_file()
+    assert (out_dir / "domain_adapters.safetensors").is_file()
+    metrics_p = out_dir / "eval_metrics_9bucket.json"
+    assert metrics_p.is_file()
+    parsed = json.loads(metrics_p.read_text(encoding="utf-8"))
+    assert "old_7b" in parsed and "new_7b" in parsed and "old_9b" in parsed and "new_9b" in parsed
+    assert len(parsed["old_9b"]["by_bucket"]) == len(EXTENDED_BUCKETS)

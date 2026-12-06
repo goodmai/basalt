@@ -53,19 +53,16 @@ def build_unified_rubik_spec(
     moves: dict[int, list[int]] = {}
     valid_actions: list[int] = []
 
-    slice_depths = [0]
-    if size >= 4:
-        slice_depths.append(1)
-    if size == 5:
-        slice_depths.append(2)
+    slice_depths = [0] if size <= 3 else list(range((size + 1) // 2))
 
     for depth in slice_depths:
+        is_mid = (size % 2 == 1) and (size >= 5) and (depth == size // 2)
         for face in range(6):
-            if depth == 2 and face % 2 == 1:
+            if is_mid and face % 2 == 1:
                 continue
             axis = face // 2
             sign = 1 if face % 2 == 0 else -1
-            target_coord = 0 if depth == 2 else sign * (size - 1 - 2 * depth)
+            target_coord = 0 if is_mid else sign * (size - 1 - 2 * depth)
             q = list(range(n))
             for idx, (pos, norm) in enumerate(stickers):
                 if pos[axis] == target_coord:
@@ -125,7 +122,8 @@ def _normalize_unified_moves(seq: list[int], size: int) -> list[int]:
                 a = cur[j]
                 depth = a // 18
                 face = (a % 18) // 3
-                if depth == 2 and face % 2 == 1:
+                is_mid = (size % 2 == 1) and (size >= 5) and (depth == size // 2)
+                if is_mid and face % 2 == 1:
                     face -= 1
                     t = (3 - (a % 3)) % 4
                 else:

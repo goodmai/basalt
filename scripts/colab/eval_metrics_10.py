@@ -1541,83 +1541,90 @@ def evaluate_draughts100_hard_shadow(
     agreements = 0
     steps_sum = 0
     t0 = time.perf_counter()
+    has_dom_switch = hasattr(model, "set_active_domain_for_bucket") and hasattr(model, "set_active_domain")
+    prev_domain = getattr(model, "active_domain_name", None) if has_dom_switch else None
+    if has_dom_switch:
+        model.set_active_domain_for_bucket("draughts100")
+    try:
+        for env0, oracle_act, _oracle_v, _kind in suite:
+            state = env0.clone()
+            goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
+            h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+            z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+            z_sub = model.project_goal_to_condition_space(z0_goal)
+            mot_state = MotivationState()
+            solver_turn = True
+            steps = 0
+            max_steps = 28
+            prev_pruned = 0
+            prev_depth = 1
+            prev_novelty = 0.0
+            root_val = 0.0
+            root_dwin = 10.0
 
-    for env0, oracle_act, _oracle_v, _kind in suite:
-        state = env0.clone()
-        goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
-        h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
-        z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
-        z_sub = model.project_goal_to_condition_space(z0_goal)
-        mot_state = MotivationState()
-        solver_turn = True
-        steps = 0
-        max_steps = 28
-        prev_pruned = 0
-        prev_depth = 1
-        prev_novelty = 0.0
-        root_val = 0.0
-        root_dwin = 10.0
+            while state.outcome == "ongoing" and steps < max_steps:
+                if solver_turn:
+                    focus, cur, shift, reset_g = mot_state.step(
+                        d_rem=root_dwin,
+                        value_now=root_val,
+                        is_two_player=True,
+                        pruned_leaves=prev_pruned,
+                        chosen_depth=prev_depth,
+                        novelty=prev_novelty,
+                    )
+                    if reset_g:
+                        z_sub = model.project_goal_to_condition_space(z0_goal)
+                    res = _search_board_puct_gpu(
+                        model=model,
+                        bank_s=bank_s,
+                        bank_o=bank_o,
+                        depth_reg=depth_reg,
+                        state=state,
+                        z_sub=z_sub,
+                        z0_goal=z0_goal,
+                        focus=focus,
+                        curiosity=cur,
+                        shift=shift,
+                        max_sims_cap=board_max_sims,
+                        use_gumbel_muzero=use_gumbel_muzero,
+                    )
+                    act = int(res["action"])
+                    if steps == 0:
+                        root_val = float(res["value"])
+                        root_dwin = float(res["d_win"])
+                        if act == int(oracle_act):
+                            agreements += 1
+                    z_sub = res["updated_subgoal"]
+                    prev_pruned = int(res["pruned"])
+                    prev_depth = int(res["depth"])
+                    prev_novelty = float(res["novelty"])
+                    _, changed = state.step(act)
+                    if changed:
+                        solver_turn = False
+                    steps += 1
+                else:
+                    opp_act, _ = solve_draughts100_qsearch(state, depth=3, max_q_depth=6)
+                    if opp_act is None:
+                        break
+                    _, changed = state.step(int(opp_act))
+                    if changed:
+                        solver_turn = True
 
-        while state.outcome == "ongoing" and steps < max_steps:
-            if solver_turn:
-                focus, cur, shift, reset_g = mot_state.step(
-                    d_rem=root_dwin,
-                    value_now=root_val,
-                    is_two_player=True,
-                    pruned_leaves=prev_pruned,
-                    chosen_depth=prev_depth,
-                    novelty=prev_novelty,
-                )
-                if reset_g:
-                    z_sub = model.project_goal_to_condition_space(z0_goal)
-                res = _search_board_puct_gpu(
-                    model=model,
-                    bank_s=bank_s,
-                    bank_o=bank_o,
-                    depth_reg=depth_reg,
-                    state=state,
-                    z_sub=z_sub,
-                    z0_goal=z0_goal,
-                    focus=focus,
-                    curiosity=cur,
-                    shift=shift,
-                    max_sims_cap=board_max_sims,
-                    use_gumbel_muzero=use_gumbel_muzero,
-                )
-                act = int(res["action"])
-                if steps == 0:
-                    root_val = float(res["value"])
-                    root_dwin = float(res["d_win"])
-                    if act == int(oracle_act):
-                        agreements += 1
-                z_sub = res["updated_subgoal"]
-                prev_pruned = int(res["pruned"])
-                prev_depth = int(res["depth"])
-                prev_novelty = float(res["novelty"])
-                _, changed = state.step(act)
-                if changed:
-                    solver_turn = False
-                steps += 1
-            else:
-                opp_act, _ = solve_draughts100_qsearch(state, depth=3, max_q_depth=6)
-                if opp_act is None:
-                    break
-                _, changed = state.step(int(opp_act))
-                if changed:
-                    solver_turn = True
-
-        steps_sum += steps
-        won = (state.outcome == "side_to_move_lost") and (not solver_turn)
-        if won:
-            wins += 1
-            non_losses += 1
-        elif state.outcome == "draw":
-            non_losses += 1
-        elif state.outcome == "ongoing":
-            _, qv = solve_draughts100_qsearch(state, depth=2, max_q_depth=4)
-            solver_qv = qv if solver_turn else -qv
-            if solver_qv >= -1.0:
+            steps_sum += steps
+            won = (state.outcome == "side_to_move_lost") and (not solver_turn)
+            if won:
+                wins += 1
                 non_losses += 1
+            elif state.outcome == "draw":
+                non_losses += 1
+            elif state.outcome == "ongoing":
+                _, qv = solve_draughts100_qsearch(state, depth=2, max_q_depth=4)
+                solver_qv = qv if solver_turn else -qv
+                if solver_qv >= -1.0:
+                    non_losses += 1
+    finally:
+        if has_dom_switch:
+            model.set_active_domain(prev_domain)
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     n = float(max(1, len(suite)))
@@ -1663,151 +1670,159 @@ def evaluate_v3_checkpoint(
     }
 
     t_start = time.perf_counter()
-    for ep in heldout_suite:
-        ep_t0 = time.perf_counter()
-        if ep.bucket.startswith("rubik_"):
-            res = _solve_rubik_weighted_astar_gpu(
-                model=model,
-                bank_s=bank_s,
-                bank_o=bank_o,
-                depth_reg=depth_reg,
-                state=ep.env,
-                max_steps=ep.max_steps,
-                max_eval_nodes=rubik_max_eval_nodes,
+    has_dom_switch = hasattr(model, "set_active_domain_for_bucket") and hasattr(model, "set_active_domain")
+    prev_domain = getattr(model, "active_domain_name", None) if has_dom_switch else None
+    try:
+        for ep in heldout_suite:
+            if has_dom_switch:
+                model.set_active_domain_for_bucket(ep.bucket)
+            ep_t0 = time.perf_counter()
+            if ep.bucket.startswith("rubik_"):
+                res = _solve_rubik_weighted_astar_gpu(
+                    model=model,
+                    bank_s=bank_s,
+                    bank_o=bank_o,
+                    depth_reg=depth_reg,
+                    state=ep.env,
+                    max_steps=ep.max_steps,
+                    max_eval_nodes=rubik_max_eval_nodes,
+                )
+                solved = bool(res["solved"])
+                steps = int(res["steps"])
+                root_val = float(res["value"])
+                root_dwin = float(res["d_win"])
+                root_depth = float(res["depth"])
+                root_psi = float(res["psi"])
+                kl_g = float(res["kl_gain"])
+                pruned_tot = int(res["pruned"])
+                exp_tot = int(res["expansions"])
+                r_scores = res.get("router_scores")
+                if r_scores is not None:
+                    struct_probs.append(float(sum(r_scores[: model.router.tactical_count])))
+                if verify_rubik_complete and ep.bucket in rubik_complete_hits:
+                    if solved:
+                        rubik_complete_hits[ep.bucket].append(1.0)
+                    else:
+                        sol_c = solve_rubik_complete(ep.env.size, ep.env.stickers)
+                        chk = ep.env.clone()
+                        for a in sol_c:
+                            chk.step(a)
+                        rubik_complete_hits[ep.bucket].append(1.0 if chk.is_solved else 0.0)
+            else:
+                state = ep.env.clone()
+                goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
+                h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
+                z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+                z_sub = model.project_goal_to_condition_space(z0_goal)
+                mot_state = MotivationState()
+                steps = 0
+                solver_turn = True
+                pruned_tot = 0
+                exp_tot = 0
+                kl_list: list[float] = []
+                root_val = 0.0
+                root_dwin = 0.0
+                root_depth = 1.0
+                root_psi = 0.5
+                prev_pruned = 0
+                prev_depth = 1
+                prev_novelty = 0.0
+                shift_triggered = False
+
+                while state.outcome == "ongoing" and steps < ep.max_steps:
+                    if solver_turn:
+                        focus, cur, shift, reset_g = mot_state.step(
+                            d_rem=ep.oracle_distance if steps == 0 else root_dwin,
+                            value_now=root_val,
+                            is_two_player=True,
+                            pruned_leaves=prev_pruned,
+                            chosen_depth=prev_depth,
+                            novelty=prev_novelty,
+                        )
+                        if reset_g:
+                            z_sub = model.project_goal_to_condition_space(z0_goal)
+                        res = _search_board_puct_gpu(
+                            model=model,
+                            bank_s=bank_s,
+                            bank_o=bank_o,
+                            depth_reg=depth_reg,
+                            state=state,
+                            z_sub=z_sub,
+                            z0_goal=z0_goal,
+                            focus=focus,
+                            curiosity=cur,
+                            shift=shift,
+                            max_sims_cap=board_max_sims,
+                            use_gumbel_muzero=use_gumbel_muzero,
+                        )
+                        if steps == 0:
+                            root_val = float(res["value"])
+                            root_dwin = float(res["d_win"])
+                            root_depth = float(res["depth"])
+                            root_psi = float(res["psi"])
+                            r_scores = res.get("router_scores")
+                            if r_scores is not None:
+                                tac_mass = float(sum(r_scores[: model.router.tactical_count]))
+                                if ep.is_tactical:
+                                    tac_probs.append(tac_mass)
+                                else:
+                                    struct_probs.append(tac_mass)
+                        if shift > 0.5:
+                            shift_triggered = True
+                        z_sub = res["updated_subgoal"]
+                        prev_pruned = int(res["pruned"])
+                        prev_depth = int(res["depth"])
+                        prev_novelty = float(res["novelty"])
+                        pruned_tot += prev_pruned
+                        exp_tot += int(res["expansions"])
+                        if res["kl_gain"] > 0:
+                            kl_list.append(float(res["kl_gain"]))
+                        _, changed = state.step(int(res["action"]))
+                        if changed:
+                            solver_turn = False
+                        steps += 1
+                    else:
+                        opp_act, _ = (
+                            solve_draughts100(state, depth=1)
+                            if ep.bucket == "draughts100"
+                            else solve_chess(state, depth=1)
+                        )
+                        if opp_act is None:
+                            break
+                        _, changed = state.step(opp_act)
+                        if changed:
+                            solver_turn = True
+
+                solved = (state.outcome == "side_to_move_lost") and (not solver_turn)
+                if shift_triggered:
+                    shift_recoveries.append(1.0 if solved else 0.0)
+                kl_g = float(np.mean(kl_list)) if kl_list else 0.0
+
+            ep_ms = (time.perf_counter() - ep_t0) * 1000.0
+            opt_ratio = min(1.0, float(ep.oracle_distance) / float(max(1, steps))) if solved else 0.0
+            records.append(
+                {
+                    "bucket": ep.bucket,
+                    "env_name": ep.env_name,
+                    "difficulty": ep.difficulty,
+                    "solved": 1.0 if solved else 0.0,
+                    "ms": ep_ms,
+                    "steps": steps,
+                    "oracle_dist": ep.oracle_distance,
+                    "pred_dist": root_dwin,
+                    "oracle_val": ep.oracle_value,
+                    "pred_val": root_val,
+                    "depth": root_depth,
+                    "psi": root_psi,
+                    "opt_ratio": opt_ratio,
+                    "kl_gain": kl_g,
+                    "pruned": pruned_tot,
+                    "expansions": exp_tot,
+                }
             )
-            solved = bool(res["solved"])
-            steps = int(res["steps"])
-            root_val = float(res["value"])
-            root_dwin = float(res["d_win"])
-            root_depth = float(res["depth"])
-            root_psi = float(res["psi"])
-            kl_g = float(res["kl_gain"])
-            pruned_tot = int(res["pruned"])
-            exp_tot = int(res["expansions"])
-            r_scores = res.get("router_scores")
-            if r_scores is not None:
-                struct_probs.append(float(sum(r_scores[: model.router.tactical_count])))
-            if verify_rubik_complete:
-                if solved:
-                    rubik_complete_hits[ep.bucket].append(1.0)
-                else:
-                    sol_c = solve_rubik_complete(ep.env.size, ep.env.stickers)
-                    chk = ep.env.clone()
-                    for a in sol_c:
-                        chk.step(a)
-                    rubik_complete_hits[ep.bucket].append(1.0 if chk.is_solved else 0.0)
-        else:
-            state = ep.env.clone()
-            goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
-            h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal_t)
-            z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
-            z_sub = model.project_goal_to_condition_space(z0_goal)
-            mot_state = MotivationState()
-            steps = 0
-            solver_turn = True
-            pruned_tot = 0
-            exp_tot = 0
-            kl_list: list[float] = []
-            root_val = 0.0
-            root_dwin = 0.0
-            root_depth = 1.0
-            root_psi = 0.5
-            prev_pruned = 0
-            prev_depth = 1
-            prev_novelty = 0.0
-            shift_triggered = False
-
-            while state.outcome == "ongoing" and steps < ep.max_steps:
-                if solver_turn:
-                    focus, cur, shift, reset_g = mot_state.step(
-                        d_rem=ep.oracle_distance if steps == 0 else root_dwin,
-                        value_now=root_val,
-                        is_two_player=True,
-                        pruned_leaves=prev_pruned,
-                        chosen_depth=prev_depth,
-                        novelty=prev_novelty,
-                    )
-                    if reset_g:
-                        z_sub = model.project_goal_to_condition_space(z0_goal)
-                    res = _search_board_puct_gpu(
-                        model=model,
-                        bank_s=bank_s,
-                        bank_o=bank_o,
-                        depth_reg=depth_reg,
-                        state=state,
-                        z_sub=z_sub,
-                        z0_goal=z0_goal,
-                        focus=focus,
-                        curiosity=cur,
-                        shift=shift,
-                        max_sims_cap=board_max_sims,
-                        use_gumbel_muzero=use_gumbel_muzero,
-                    )
-                    if steps == 0:
-                        root_val = float(res["value"])
-                        root_dwin = float(res["d_win"])
-                        root_depth = float(res["depth"])
-                        root_psi = float(res["psi"])
-                        r_scores = res.get("router_scores")
-                        if r_scores is not None:
-                            tac_mass = float(sum(r_scores[: model.router.tactical_count]))
-                            if ep.is_tactical:
-                                tac_probs.append(tac_mass)
-                            else:
-                                struct_probs.append(tac_mass)
-                    if shift > 0.5:
-                        shift_triggered = True
-                    z_sub = res["updated_subgoal"]
-                    prev_pruned = int(res["pruned"])
-                    prev_depth = int(res["depth"])
-                    prev_novelty = float(res["novelty"])
-                    pruned_tot += prev_pruned
-                    exp_tot += int(res["expansions"])
-                    if res["kl_gain"] > 0:
-                        kl_list.append(float(res["kl_gain"]))
-                    _, changed = state.step(int(res["action"]))
-                    if changed:
-                        solver_turn = False
-                    steps += 1
-                else:
-                    opp_act, _ = (
-                        solve_draughts100(state, depth=1)
-                        if ep.bucket == "draughts100"
-                        else solve_chess(state, depth=1)
-                    )
-                    if opp_act is None:
-                        break
-                    _, changed = state.step(opp_act)
-                    if changed:
-                        solver_turn = True
-
-            solved = (state.outcome == "side_to_move_lost") and (not solver_turn)
-            if shift_triggered:
-                shift_recoveries.append(1.0 if solved else 0.0)
-            kl_g = float(np.mean(kl_list)) if kl_list else 0.0
-
-        ep_ms = (time.perf_counter() - ep_t0) * 1000.0
-        opt_ratio = min(1.0, float(ep.oracle_distance) / float(max(1, steps))) if solved else 0.0
-        records.append(
-            {
-                "bucket": ep.bucket,
-                "env_name": ep.env_name,
-                "difficulty": ep.difficulty,
-                "solved": 1.0 if solved else 0.0,
-                "ms": ep_ms,
-                "steps": steps,
-                "oracle_dist": ep.oracle_distance,
-                "pred_dist": root_dwin,
-                "oracle_val": ep.oracle_value,
-                "pred_val": root_val,
-                "depth": root_depth,
-                "psi": root_psi,
-                "opt_ratio": opt_ratio,
-                "kl_gain": kl_g,
-                "pruned": pruned_tot,
-                "expansions": exp_tot,
-            }
-        )
+    finally:
+        if has_dom_switch:
+            model.set_active_domain(prev_domain)
 
     total_sec = max(1e-6, time.perf_counter() - t_start)
 
@@ -1895,20 +1910,23 @@ def evaluate_v3_checkpoint(
     )
     overall["subgoal_shift_recovery_rate"] = float(np.mean(shift_recoveries)) if shift_recoveries else 0.0
 
-    by_bucket: dict[str, Any] = {}
-    for bname in [
+    present_extra = [b for b in ("rubik_6x6", "rubik_7x7") if any(r["bucket"] == b for r in records)]
+    bucket_names = [
         "rubik_2x2",
         "rubik_3x3",
         "rubik_4x4",
         "rubik_5x5",
+        *present_extra,
         "draughts100",
         "chess",
         "chess960",
-    ]:
+    ]
+    by_bucket: dict[str, Any] = {}
+    for bname in bucket_names:
         agg_b = _agg([r for r in records if r["bucket"] == bname])
         if bname.startswith("rubik_"):
             agg_b["neural_only_solve_rate"] = agg_b["solve_rate"]
-            if verify_rubik_complete and rubik_complete_hits[bname]:
+            if verify_rubik_complete and rubik_complete_hits.get(bname):
                 agg_b["rubik_complete_solve_rate"] = float(np.mean(rubik_complete_hits[bname]))
         by_bucket[bname] = agg_b
 

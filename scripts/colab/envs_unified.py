@@ -27,6 +27,17 @@ VAR_RUBIK_5 = 123
 VAR_DRAUGHTS100 = 124
 VAR_CHESS_STD = 125
 VAR_CHESS_960 = 126
+VAR_RUBIK_6 = 127
+VAR_RUBIK_7 = 119
+
+RUBIK_SIZE_TO_VAR: dict[int, int] = {
+    2: VAR_RUBIK_2,
+    3: VAR_RUBIK_3,
+    4: VAR_RUBIK_4,
+    5: VAR_RUBIK_5,
+    6: VAR_RUBIK_6,
+    7: VAR_RUBIK_7,
+}
 
 DRAUGHTS_DIRS = [(1, -1), (1, 1), (-1, -1), (-1, 1)]
 
@@ -85,19 +96,16 @@ def _build_rubik_tables(size: int) -> tuple[list[list[int]], list[int], list[int
     moves: list[list[int]] = []
     valid_actions: list[int] = []
 
-    slice_depths = [0]
-    if size >= 4:
-        slice_depths.append(1)
-    if size == 5:
-        slice_depths.append(2)
+    slice_depths = [0] if size <= 3 else list(range((size + 1) // 2))
 
     for depth in slice_depths:
+        is_mid = (size % 2 == 1) and (size >= 5) and (depth == size // 2)
         for face in range(6):
-            if depth == 2 and face % 2 == 1:
+            if is_mid and face % 2 == 1:
                 continue
             axis = face // 2
             sign = 1 if face % 2 == 0 else -1
-            target_coord = 0 if depth == 2 else sign * (size - 1 - 2 * depth)
+            target_coord = 0 if is_mid else sign * (size - 1 - 2 * depth)
             q = list(range(num_stickers))
             for idx, (pos, norm) in enumerate(stickers):
                 if pos[axis] == target_coord:
@@ -125,12 +133,37 @@ def rubik_inverse_action(action: int) -> int:
     return slice_base + face * 3 + (2 - turn)
 
 
+def encode_rubik_packed_stickers(stickers: list[int]) -> list[int]:
+    if len(stickers) % 2 != 0:
+        raise ValueError(f"Expected even sticker count for 2-sticker packing, got {len(stickers)}")
+    out: list[int] = []
+    for i in range(0, len(stickers), 2):
+        s0 = int(stickers[i]) - 1
+        s1 = int(stickers[i + 1]) - 1
+        if not (0 <= s0 < 6 and 0 <= s1 < 6):
+            raise ValueError(f"Invalid Rubik sticker pair ({stickers[i]}, {stickers[i + 1]})")
+        out.append(8 + s0 * 6 + s1)
+    return out
+
+
+def decode_rubik_packed_stickers(tokens: list[int], size: int) -> list[int]:
+    n_pairs = (6 * size * size) // 2
+    out: list[int] = []
+    for tok in tokens[:n_pairs]:
+        v = int(tok) - 8
+        if not (0 <= v < 36):
+            raise ValueError(f"Invalid packed Rubik token {tok}")
+        out.append((v // 6) + 1)
+        out.append((v % 6) + 1)
+    return out
+
+
 class RubikEnv:
     env_name = "rubik"
     is_two_player = False
 
     def __init__(self, size: int = 3, stickers: list[int] | None = None) -> None:
-        if size not in (2, 3, 4, 5):
+        if size not in (2, 3, 4, 5, 6, 7):
             raise ValueError(f"Unsupported Rubik size: {size}")
         self.size = size
         self.moves_table, solved_stickers, self.valid_actions = _build_rubik_tables(size)
@@ -167,17 +200,25 @@ class RubikEnv:
     def encode_obs(self) -> list[int]:
         obs = [0] * OBS_LENGTH
         obs[0] = ENV_RUBIK
-        obs[1] = VAR_RUBIK_2 + (self.size - 2)
-        n = len(self.stickers)
-        obs[2 : 2 + n] = self.stickers
+        obs[1] = RUBIK_SIZE_TO_VAR[self.size]
+        if self.size <= 5:
+            n = len(self.stickers)
+            obs[2 : 2 + n] = self.stickers
+        else:
+            packed = encode_rubik_packed_stickers(self.stickers)
+            obs[2 : 2 + len(packed)] = packed
         return obs
 
     def encode_goal(self, solver_to_move: bool = True) -> list[int]:
         goal = [0] * GOAL_LENGTH
         goal[0] = ENV_RUBIK
-        goal[1] = VAR_RUBIK_2 + (self.size - 2)
-        n = len(self._solved_stickers)
-        goal[2 : 2 + n] = self._solved_stickers
+        goal[1] = RUBIK_SIZE_TO_VAR[self.size]
+        if self.size <= 5:
+            n = len(self._solved_stickers)
+            goal[2 : 2 + n] = self._solved_stickers
+        else:
+            packed = encode_rubik_packed_stickers(self._solved_stickers)
+            goal[2 : 2 + len(packed)] = packed
         return goal
 
     @classmethod

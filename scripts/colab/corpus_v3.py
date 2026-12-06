@@ -42,6 +42,7 @@ BUCKETS: list[str] = [
     "chess",
     "chess960",
 ]
+EXTENDED_BUCKETS: list[str] = BUCKETS + ["rubik_6x6", "rubik_7x7"]
 BUCKET_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(BUCKETS)}
 
 MAX_P1_LEN = 8
@@ -169,6 +170,56 @@ def build_or_load_heldout_280(
         if isinstance(data, list) and len(data) == episodes_per_bucket * len(BUCKETS):
             return data
     suite = build_fixed_eval_suite(episodes_per_bucket=episodes_per_bucket, seed=seed)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("wb") as f:
+        pickle.dump(suite, f)
+    return suite
+
+
+def build_rubik_6x6_7x7_eval_suite(
+    episodes_per_bucket: int = 40,
+    seed: int = 20261206,
+) -> list[HeldOutEpisode]:
+    rng = random.Random(seed)
+    suite: list[HeldOutEpisode] = []
+    for size in (6, 7):
+        bucket = f"rubik_{size}x{size}"
+        for idx in range(episodes_per_bucket):
+            depth = (idx % 8) + 1
+            env, inv_sol = RubikEnv.scramble(size=size, depth=depth, rng=rng)
+            sol = _normalize_unified_moves(inv_sol, size) or inv_sol
+            d_star = float(len(sol))
+            diff_lbl = "easy" if depth <= 3 else ("medium" if depth <= 6 else "hard")
+            suite.append(
+                HeldOutEpisode(
+                    bucket=bucket,
+                    env_name="rubik",
+                    difficulty=diff_lbl,
+                    difficulty_level=depth,
+                    env=env,
+                    oracle_action=sol[0],
+                    oracle_distance=d_star,
+                    oracle_value=max(-1.0, 1.0 - 2.0 * d_star / 20.0),
+                    is_tactical=False,
+                    max_steps=max(16, int(d_star) * 2 + 4),
+                    solution_path=list(sol),
+                )
+            )
+    return suite
+
+
+def build_or_load_rubik_6x6_7x7_heldout(
+    cache_path: str | Path,
+    episodes_per_bucket: int = 40,
+    seed: int = 20261206,
+) -> list[HeldOutEpisode]:
+    p = Path(cache_path)
+    if p.exists():
+        with p.open("rb") as f:
+            data = pickle.load(f)
+        if isinstance(data, list) and len(data) == episodes_per_bucket * 2:
+            return data
+    suite = build_rubik_6x6_7x7_eval_suite(episodes_per_bucket=episodes_per_bucket, seed=seed)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("wb") as f:
         pickle.dump(suite, f)
