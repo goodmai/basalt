@@ -376,3 +376,27 @@ struct PreferenceAlignmentEngineTests {
         #expect(await Self.parameterBits(container) == beforeBits)
     }
 }
+
+@Suite("ADPOTrainer edge guards and policyEntropy training mode restoration regressions", .serialized)
+struct PreferenceAlignmentRegressionTests {
+    @Test("ADPOTrainer.tokenLogProbs handles empty sequences safely and policyEntropy preserves model.training")
+    func emptySequenceGuardAndTrainingModeRestore() async throws {
+        let container = try TinyModel.container(.qwen3)
+        let result = await container.perform { context -> (Int, Int, Float, Bool) in
+            let emptyPrompt = ADPOTrainer.tokenLogProbs(model: context.model, promptIds: [], responseIds: [1, 2])
+            let emptyResponse = ADPOTrainer.tokenLogProbs(model: context.model, promptIds: [1, 2], responseIds: [])
+            let wasTraining = context.model.training
+            context.model.train(true)
+            let pair = TokenizedPreferencePair(promptIds: [1, 2], chosenIds: [3, 4], rejectedIds: [5, 6])
+            let emptyPair = TokenizedPreferencePair(promptIds: [], chosenIds: [3], rejectedIds: [4])
+            let entropy = ADPOTrainer.policyEntropy(model: context.model, pairs: [pair, emptyPair])
+            let keptTraining = context.model.training
+            context.model.train(wasTraining)
+            eval(emptyPrompt, emptyResponse)
+            return (emptyPrompt.size, emptyResponse.size, entropy, keptTraining)
+        }
+        #expect(result.0 == 0 && result.1 == 0)
+        #expect(result.2.isFinite && result.2 > 0)
+        #expect(result.3 == true)
+    }
+}

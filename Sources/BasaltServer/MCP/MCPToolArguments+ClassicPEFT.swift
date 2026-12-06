@@ -114,6 +114,11 @@ enum MCPClassicPEFTHelper {
                 "type": "number",
                 "description": "Residual scaling factor in (0, 64] for bottleneck adapters",
             ],
+            "ia3Targets": [
+                "type": "array",
+                "items": ["type": "string"],
+                "description": "ia3: target projection suffixes to rescale (default k_proj, v_proj, down_proj)",
+            ],
             "ulmfitSTLR": ["type": "boolean", "description": "Enable ULMFiT slanted triangular LR schedule"],
             "ulmfitSTLRCutFrac": ["type": "number", "description": "STLR warmup fraction in (0, 1)"],
             "ulmfitSTLRRatio": ["type": "number", "description": "STLR max-to-min LR ratio >= 1"],

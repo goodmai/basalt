@@ -141,17 +141,24 @@ public struct ZeRO2RankOptimizerShard: Sendable {
         let bc2 = 1.0 - Float(pow(Double(config.beta2), Double(stepCount)))
         if emaShadow != nil, emaShadow?.isEmpty == true {
             emaShadow = ownedSlices.map { slice in
-                guard let full = currentParams[slice.paramKey] else {
+                let end = slice.elementStart + slice.elementCount
+                guard slice.elementStart >= 0,
+                      let full = currentParams[slice.paramKey],
+                      full.count >= end else {
                     return [Float](repeating: 0, count: slice.elementCount)
                 }
-                return Array(full[slice.elementStart ..< (slice.elementStart + slice.elementCount)])
+                return Array(full[slice.elementStart ..< end])
             }
         }
         var results: [(ZeRO2ParameterSlice, [Float], [Float]?)] = []
         results.reserveCapacity(ownedSlices.count)
         for (sIdx, slice) in ownedSlices.enumerated() {
-            guard let fullParam = currentParams[slice.paramKey], sIdx < scatteredGrads.count else { continue }
+            guard let fullParam = currentParams[slice.paramKey],
+                  sIdx < scatteredGrads.count,
+                  slice.elementStart >= 0,
+                  slice.elementStart + slice.elementCount <= fullParam.count else { continue }
             let grad = scatteredGrads[sIdx]
+            guard grad.count >= slice.elementCount else { continue }
             var updated = [Float](repeating: 0, count: slice.elementCount)
             var emaOut: [Float]? = emaShadow != nil ? [Float](repeating: 0, count: slice.elementCount) : nil
             for i in 0 ..< slice.elementCount {
@@ -193,7 +200,9 @@ public enum ZeRO2CollectiveCore {
             for slice in owned {
                 var accum = [Double](repeating: 0, count: slice.elementCount)
                 for contrib in rankGradients where contrib.microbatchCount > 0 {
-                    guard let gFull = contrib.grads[slice.paramKey] else { continue }
+                    guard slice.elementStart >= 0,
+                          let gFull = contrib.grads[slice.paramKey],
+                          slice.elementStart + slice.elementCount <= gFull.count else { continue }
                     let weight = Double(contrib.microbatchCount) / Double(totalSamples)
                     for i in 0 ..< slice.elementCount {
                         accum[i] += weight * Double(gFull[slice.elementStart + i])
@@ -221,9 +230,14 @@ public enum ZeRO2CollectiveCore {
         for updates in rankUpdates {
             for item in updates {
                 let start = item.slice.elementStart
+                let end = start + item.slice.elementCount
+                guard start >= 0,
+                      item.updated.count >= item.slice.elementCount,
+                      let targetCount = assembled[item.slice.paramKey]?.count,
+                      end <= targetCount else { continue }
                 for i in 0 ..< item.slice.elementCount {
                     assembled[item.slice.paramKey]?[start + i] = item.updated[i]
-                    if let ema = item.ema {
+                    if let ema = item.ema, ema.count >= item.slice.elementCount {
                         hasEMA = true
                         assembledEMA[item.slice.paramKey]?[start + i] = ema[i]
                     }

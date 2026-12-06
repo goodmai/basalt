@@ -34,6 +34,10 @@ extension WeightConverter {
         }
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
+        converter.requiresCanonicalDecode = Self.requiresCanonicalSourceDecode(config)
+        if converter.adapterMergeMode == .zeroDequant && lora != nil {
+            throw Failure.refused("zero-dequant merge cannot be combined with \(converter.recipe.rawValue); use --quant-recipe rtn or --adapter-merge-mode dense-requant")
+        }
         var bitPlan: BitPlan?
         if case .mixed(var mixed) = precision {
             let made = try converter.plan(layout, mixed)
@@ -100,7 +104,7 @@ extension WeightConverter {
                 let packed = try layout.packed(key, taking: &arrays)
                 let baseOutputs = try stagedOutputs.removeValue(forKey: key)
                     ?? convert(key, tensor, packed: packed, lora: inputs.lora, sourceQuantized: layout.quantization != nil)
-                let outputs = Self.appendingInjectedBias(
+                let outputs = try Self.appendingInjectedBias(
                     key: key,
                     outputs: baseOutputs,
                     lora: inputs.lora,
@@ -108,7 +112,7 @@ extension WeightConverter {
                     biasDType: biasFallbackDType(packed: packed, tensor: tensor)
                 )
                 noteGroupChoice(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, into: &summary)
-                let rawInputs = [tensor, packed?.scales, packed?.biases].compactMap { $0 }
+                let rawInputs = [tensor, packed?.scales, packed?.biases, packed?.globalScale].compactMap { $0 }
                 summary.tensors += rawInputs.count
                 summary.bytesBefore += rawInputs.reduce(0) { $0 + $1.nbytes }
                 summary.outputTensors += outputs.count
@@ -172,6 +176,10 @@ struct SingleShardCache {
 
     mutating func tensor(_ key: String, in layout: SourceLayout) throws -> MLXArray? {
         if let override = extras[key] { return override }
+        return try baseTensor(key, in: layout)
+    }
+
+    mutating func baseTensor(_ key: String, in layout: SourceLayout) throws -> MLXArray? {
         guard let url = layout.shardOf[key] else { return nil }
         if current?.url == url, let val = current?.arrays[key] { return val }
         if extra?.url == url, let val = extra?.arrays[key] { return val }
@@ -202,9 +210,14 @@ extension WeightConverter {
         ctx: SINQGroupEvalContext,
         shardCache: inout SingleShardCache
     ) throws -> EvaluatedSINQGroup? {
-        guard let normWeight = try shardCache.tensor(group.normWeightKey, in: ctx.layout),
-              normWeight.ndim == 1, normWeight.dtype.isFloatingPoint else {
+        guard let rawNorm = try shardCache.tensor(group.normWeightKey, in: ctx.layout),
+              rawNorm.ndim == 1, rawNorm.dtype.isFloatingPoint else {
             return nil
+        }
+        let normBase = Self.layerBase(group.normWeightKey)
+        var normWeight = try applyDenseDeltaIfPresent(rawNorm, key: group.normWeightKey, lora: ctx.lora)
+        if ctx.lora?.denseDeltas[group.normWeightKey] == nil, let lora = ctx.lora, lora.hasWeightTransform(for: normBase) {
+            normWeight = try lora.mergedWeight(normWeight, base: normBase)
         }
         let width = normWeight.dim(0)
         guard width > 0,
@@ -220,8 +233,15 @@ extension WeightConverter {
             group.normWeightKey: cast(SINQNormalizer.scaleNormWeight(
                 normWeight, colScale: factors.colScale, addsUnitOffset: ctx.addsUnitOffset)),
         ]
-        if let biasKey = group.normBiasKey, let normBias = try shardCache.tensor(biasKey, in: ctx.layout),
-           normBias.size == width, normBias.dtype.isFloatingPoint {
+        if let biasKey = group.normBiasKey, let rawBias = try shardCache.tensor(biasKey, in: ctx.layout),
+           rawBias.size == width, rawBias.dtype.isFloatingPoint {
+            let biasBase = biasKey.hasSuffix(".bias")
+                ? String(biasKey.dropLast(".bias".count))
+                : Self.layerBase(biasKey)
+            var normBias = try applyDenseDeltaIfPresent(rawBias, key: biasKey, lora: ctx.lora)
+            if ctx.lora?.denseDeltas[biasKey] == nil, let editedBias = try ctx.lora?.transformedBias(normBias, base: biasBase) {
+                normBias = editedBias
+            }
             let scaledBias = (normBias.asType(.float32) * factors.colScale.reshaped(normBias.shape)).asType(normBias.dtype)
             eval(scaledBias)
             outputs[biasKey] = [biasKey: cast(scaledBias)]
@@ -243,6 +263,16 @@ extension WeightConverter {
             imbalanceBefore: factors.imbalanceBefore, imbalanceAfter: factors.imbalanceAfter)
     }
 
+    private func applyDenseDeltaIfPresent(
+        _ weight: MLXArray, key: String, lora: AdapterWeightMerger?
+    ) throws -> MLXArray {
+        guard let delta = lora?.denseDeltas[key] else { return weight }
+        guard delta.shape == weight.shape else {
+            throw Failure.malformed("Full-rank delta '\(key)' shape \(delta.shape) does not match source \(weight.shape)")
+        }
+        return (weight.asType(.float32) + delta.asType(.float32)).asType(weight.dtype)
+    }
+
     private func collectSINQEntries(
         group: SINQAbsorptionGroup,
         width: Int,
@@ -252,23 +282,34 @@ extension WeightConverter {
         var entries: [(base: String, dense: MLXArray, rows2D: Int, format: SINQNormalizer.QuantFormat)] = []
         for base in group.quantizedBases {
             let wKey = base + ".weight"
-            guard let rawW = try shardCache.tensor(wKey, in: ctx.layout) else { return nil }
+            guard let rawW = try shardCache.baseTensor(wKey, in: ctx.layout) else { return nil }
             let packed = try loadPackedForSINQ(base: base, layout: ctx.layout, shardCache: &shardCache)
-            guard let qFormat = sinqFormat(
-                key: wKey, tensor: rawW, packed: packed, sourceQuantized: ctx.layout.quantization != nil
-            ) else { return nil }
             var dense = Self.dense(rawW, packed)
-            if let lora = ctx.lora, lora.hasWeightTransform(for: base) {
-                dense = try lora.mergedWeight(dense, base: base)
+            let qFormat: SINQNormalizer.QuantFormat?
+            if let extra = ctx.lora?.extras[wKey] {
+                guard extra.shape == dense.shape else {
+                    throw Failure.malformed("LongLoRA extra weight '\(wKey)' shape \(extra.shape) does not match source \(dense.shape)")
+                }
+                dense = extra.asType(dense.dtype)
+                qFormat = sinqFormat(key: wKey, tensor: dense, packed: nil, sourceQuantized: false)
+            } else {
+                qFormat = sinqFormat(key: wKey, tensor: rawW, packed: packed, sourceQuantized: ctx.layout.quantization != nil)
+                if ctx.lora?.denseDeltas[wKey] != nil {
+                    dense = try applyDenseDeltaIfPresent(dense, key: wKey, lora: ctx.lora)
+                } else if let lora = ctx.lora, lora.hasWeightTransform(for: base) {
+                    dense = try lora.mergedWeight(dense, base: base)
+                }
             }
-            guard (2 ... 3).contains(dense.ndim), dense.dim(-1) == width else { return nil }
+            guard let qFormat, (2 ... 3).contains(dense.ndim), dense.dim(-1) == width else { return nil }
             let flatRows = dense.size / width
             guard flatRows > 0 else { return nil }
             entries.append((base, dense, flatRows, qFormat))
         }
         return entries.isEmpty ? nil : entries
     }
+}
 
+extension WeightConverter {
     private func collectDenseConsumers(
         group: SINQAbsorptionGroup,
         width: Int,
@@ -283,7 +324,9 @@ extension WeightConverter {
                   dTensor.ndim >= 2, dTensor.dim(-1) == width, dTensor.dtype.isFloatingPoint else {
                 return nil
             }
-            if let lora = ctx.lora, lora.hasWeightTransform(for: dBase) {
+            if ctx.lora?.denseDeltas[dKey] != nil {
+                dTensor = try applyDenseDeltaIfPresent(dTensor, key: dKey, lora: ctx.lora)
+            } else if let lora = ctx.lora, lora.hasWeightTransform(for: dBase) {
                 dTensor = try lora.mergedWeight(dTensor, base: dBase)
             }
             list.append((dKey, dTensor))
@@ -296,11 +339,18 @@ extension WeightConverter {
     ) throws -> PackedWeight? {
         guard layout.shardOf[base + ".scales"] != nil,
               let quant = layout.quantization?.quantization(layer: base),
-              let scales = try shardCache.tensor(base + ".scales", in: layout) else {
+              let scales = try shardCache.baseTensor(base + ".scales", in: layout) else {
             return nil
         }
-        let biases = try shardCache.tensor(base + ".biases", in: layout)
-        return PackedWeight(scales: scales, biases: biases, quantization: quant)
+        let biases = try shardCache.baseTensor(base + ".biases", in: layout)
+        let globalScale = try shardCache.baseTensor(base + ".global_scale", in: layout)
+        return PackedWeight(
+            scales: scales,
+            biases: biases,
+            globalScale: globalScale,
+            directGlobalScale: layout.globalScaledLinears.contains(base),
+            quantization: quant
+        )
     }
 
     private func sinqFormat(

@@ -85,16 +85,18 @@ package final class QATSteSwitchLinear: SwitchLinear {
         switch origin {
         case .quantized(let mode, let scaleDType, let globalScale):
             if mode == .nvfp4 {
-                let (wq, scales, rawGlobal) = WeightConverter.quantizedNVFP4(w)
-                let gs: MLXArray? = if let origGS = globalScale {
-                    rawGlobal.asType(origGS.dtype).reshaped(origGS.shape)
-                } else {
-                    rawGlobal
+                if globalScale != nil {
+                    let (wq, scales, rawGlobal) = WeightConverter.quantizedNVFP4(w)
+                    return QuantizedSwitchLinear(
+                        weight: wq, scales: scales, biases: nil, bias: savedBias,
+                        inputDims: w.dim(2), outputDims: w.dim(1), numExperts: w.dim(0),
+                        groupSize: 16, bits: 4, mode: .nvfp4, globalScale: rawGlobal)
                 }
+                let (wq, scales, biases) = MLX.quantized(w.asType(.bfloat16), groupSize: 16, bits: 4, mode: .nvfp4)
                 return QuantizedSwitchLinear(
-                    weight: wq, scales: scales, biases: nil, bias: savedBias,
+                    weight: wq, scales: scales, biases: biases, bias: savedBias,
                     inputDims: w.dim(2), outputDims: w.dim(1), numExperts: w.dim(0),
-                    groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs)
+                    groupSize: 16, bits: 4, mode: .nvfp4, globalScale: nil)
             }
             let src = mode == .affine ? w.asType(scaleDType) : w.asType(.bfloat16)
             let (wq, scales, biases) = MLX.quantized(src, groupSize: grid.groupSize, bits: grid.bits, mode: mode)

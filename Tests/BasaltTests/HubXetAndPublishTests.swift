@@ -197,10 +197,12 @@ struct HubXetAndPublishTests {
         let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "org/mock-model", apiKey: AppEngineClientTests.token))
             .withModelHub(hubOps)
 
-        try await Application(router: server.makeRouter()).test(.live) { liveClient in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { liveClient in
             let port = try #require(liveClient.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: AppEngineClientTests.token)
-            let client = LibraryClient.live(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = LibraryClient.live(endpoint, session: session)
 
             let found = try await client.searchHub("Flint", 5)
             #expect(found.map(\.id) == ["goodmai/Flint-4bit"])

@@ -339,9 +339,10 @@ A `version: 2` file may declare `adapters:` trained on Hugging Face NVIDIA Nemot
 adapters:
   code_oft:
     base: chat
-    method: oft              # lora | dora | adalora | phm | oft | moe_lora | vera | fourierft | hira | rora | lrlora | red | bitfit | shira | waveft | fishmask | diff_pruning | ia3 | adapter_h | adapter_p | prefix_tuning | prompt_tuning | p_tuning | mam | unipelt
+    method: oft              # lora | dora | qalora | adalora | phm | oft | moe_lora | vera | fourierft | hira | rora | lrlora | red | bitfit | shira | waveft | fishmask | diff_pruning | ia3 | adapter_h | adapter_p | prefix_tuning | prompt_tuning | p_tuning | mam | unipelt
     rank: 16
     target_rank: 8
+    qalora_group_size: 64    # column grouping size L: 32 | 64 | 128 (method: qalora)
     scale: 10.0
     lora_alpha: 32.0         # optional alpha for LoRA/DoRA/AdaLoRA (cannot combine with scale)
     use_rslora: true         # rank-stabilized scaling alpha / sqrt(r)
@@ -401,7 +402,7 @@ adapters:
     iterations: 200
     batch_size: 2
     learning_rate: 0.0001
-    optimizer: adamw         # adamw | muon | muonclip | soap
+    optimizer: adamw         # adamw | muon | muonclip | soap | galore | qgalore
     lora_plus_ratio: 16.0    # LoRA+ fast B learning-rate multiplier
     quantized_base_bits: 4   # optional base weight bit-width (<= 8 divides LR by 40)
     max_seq_len: 2048

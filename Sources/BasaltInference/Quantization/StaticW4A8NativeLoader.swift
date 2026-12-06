@@ -59,7 +59,7 @@ package enum StaticW4A8NativeLoader {
             .sorted()
         var found: [String: [Int]] = [:]
         for name in files {
-            let url = directory.appending(component: name)
+            let url = directory.appending(component: name).resolvingSymlinksInPath()
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             guard case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size) else { continue }
             for (key, meta) in header.tensors where key.hasSuffix(".act_scales") {

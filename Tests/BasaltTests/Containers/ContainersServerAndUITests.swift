@@ -119,10 +119,12 @@ struct ContainersServerAndUITests {
         #expect(!HITLToolPolicy().requiresApproval(toolName: "containers_list"))
 
         let rest = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "org/mock")).withContainerOperations(ops)
-        try await Application(router: rest.makeRouter()).test(.live) { liveClient in
+        try await Application(router: rest.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { liveClient in
             let port = try #require(liveClient.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")))
-            let libClient = LibraryClient.live(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let libClient = LibraryClient.live(endpoint, session: session)
             let listed = try await libClient.listContainers()
             #expect(listed.hub.map(\.ref) == ["cr.hf.co/org/qwen"])
             let pulledDigest = try await libClient.pullContainer("cr.hf.co/org/qwen:v1") { _ in }

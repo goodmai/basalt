@@ -7,12 +7,14 @@ extension LoRAUpdate {
         let extraURL = directory.appending(component: LongLoRAAdapterContainer.extraWeightsFile)
         guard FileManager.default.fileExists(atPath: extraURL.path) else { return [:] }
         let raw = try loadArrays(url: extraURL)
+        var resolved: [String: MLXArray] = [:]
         for name in raw.keys.sorted() {
-            guard modelKeys[name] != nil else {
+            guard let sourceName = Self.matchedKey(name, in: modelKeys), let tensor = raw[name] else {
                 throw WeightConverter.Failure.malformed("LongLoRA extra weight '\(name)' does not exist in source model")
             }
+            resolved[sourceName] = tensor
         }
-        return raw
+        return resolved
     }
 }
 

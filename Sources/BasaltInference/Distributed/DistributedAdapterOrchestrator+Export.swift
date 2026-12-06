@@ -108,7 +108,12 @@ package enum DistributedWireCodec {
             )
             var deltaMap: [String: [Float]] = [:]
             for (k, tensor) in raw { deltaMap[k] = try tensor.decodeFloats() }
-            for (k, packet) in packets { deltaMap[k] = PowerSGDCompressor.decompress(packet) }
+            for (k, packet) in packets {
+                guard packet.hasValidShape else {
+                    throw .malformedFrame("client '\(peerId)' sent invalid PowerSGD packet for '\(k)'")
+                }
+                deltaMap[k] = PowerSGDCompressor.decompress(packet)
+            }
             deltas.append((max(1, tel.sampleCount), deltaMap))
             lossSum += Double(tel.meanLoss)
         }
@@ -142,7 +147,7 @@ package enum DistributedWireCodec {
                 sharedParameters: decoded,
                 shapes: shapes,
                 powerSGDPackets: packets,
-                isDelta: !packets.isEmpty && decoded.isEmpty
+                isDelta: false
             ))
             lossSum += Double(tel.meanLoss)
         }
@@ -173,9 +178,11 @@ package enum DistributedAdapterExport {
         spec: DistributedTrainSpec
     ) throws(ClusterError) -> (rootPath: String?, clientPaths: [String: String]) {
         guard let outputDir = spec.outputDirectory else { return (nil, [:]) }
+        let clientsRoot = outputDir.appending(component: "clients").standardizedFileURL
         var clientPaths: [String: String] = [:]
         var firstExport: ([String: [Float]], [String: [Int]], Int)?
         for peerId in clientParamsByPeer.keys.sorted() {
+            let clientDir = try validatedClientDir(clientsRoot: clientsRoot, peerId: peerId)
             var local = clientParamsByPeer[peerId] ?? initial
             for (k, v) in shared { local[k] = v }
             let exported: ([String: [Float]], [String: [Int]], Int)
@@ -186,7 +193,6 @@ package enum DistributedAdapterExport {
                 exported = (local, shapes, spec.adapterRank)
             }
             if firstExport == nil { firstExport = exported }
-            let clientDir = outputDir.appending(component: "clients").appending(component: peerId)
             try writeLoRADirectory(exported.0, shapes: exported.1, rank: exported.2, scale: spec.adapterScale, to: clientDir)
             clientPaths[peerId] = clientDir.path
         }
@@ -198,6 +204,22 @@ package enum DistributedAdapterExport {
             to: outputDir
         )
         return (outputDir.path, clientPaths)
+    }
+
+    private static func validatedClientDir(clientsRoot: URL, peerId: String) throws(ClusterError) -> URL {
+        guard !peerId.isEmpty,
+              peerId != ".",
+              peerId != "..",
+              !peerId.contains("/"),
+              !peerId.contains("\\"),
+              !peerId.contains("\0") else {
+            throw .invalidTopology("unsafe peerId '\(peerId)' for checkpoint export path")
+        }
+        let clientDir = clientsRoot.appending(component: peerId).standardizedFileURL
+        guard clientDir.path.hasPrefix(clientsRoot.path + "/") else {
+            throw .invalidTopology("unsafe peerId '\(peerId)' escapes checkpoint directory")
+        }
+        return clientDir
     }
 
     package static func mergeFedMedExport(
@@ -219,7 +241,10 @@ package enum DistributedAdapterExport {
                   let la = bucket["local_lora_a"],
                   let lb = bucket["local_lora_b"],
                   let aShape = shapes["\(path).global_lora_a"], aShape.count == 2,
-                  let bShape = shapes["\(path).global_lora_b"], bShape.count == 2 else { continue }
+                  let bShape = shapes["\(path).global_lora_b"], bShape.count == 2,
+                  aShape[0] > 0, aShape[1] > 0, bShape[0] > 0, bShape[1] > 0,
+                  ga.count == aShape[0] * aShape[1], la.count == aShape[0] * aShape[1],
+                  gb.count == bShape[0] * bShape[1], lb.count == bShape[0] * bShape[1] else { continue }
             let merged = FedMedLoRAMath.mergedPair(
                 branches: FedMedBranchArrays(
                     globalA: MLXArray(ga, aShape),

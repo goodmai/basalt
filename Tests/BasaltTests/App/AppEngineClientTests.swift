@@ -14,7 +14,7 @@ struct AppEngineClientTests {
         let chat = ModelOrchestratorActor(engine: engine, telemetry: TelemetryTracker())
         try await chat.loadModel(path: "/models/chat")
         let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "org/mock-model", apiKey: token))
-        return try await Application(router: server.makeRouter()).test(.live) { client in
+        return try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { client in
             let port = try #require(client.port)
             return try await body(EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: token))
         }
@@ -38,7 +38,9 @@ struct AppEngineClientTests {
         await engine.setMockReasoning("weighing it")
         await engine.setResponder { _ in "Basalt is volcanic." }
         try await Self.serve(engine) { endpoint in
-            let client = EngineClient.http(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = EngineClient.http(endpoint, session: session)
             let deltas = try await Self.collect(client.chat(Self.request("What is basalt?")))
             #expect(deltas.first == .reasoning("weighing it"))
             #expect(deltas.compactMap { if case .text(let text) = $0 { text } else { nil } }.joined() == "Basalt is volcanic.")
@@ -54,7 +56,9 @@ struct AppEngineClientTests {
         try await Self.serve(MockInferenceEngine()) { endpoint in
             var wrong = endpoint
             wrong.token = "nope"
-            let client = EngineClient.http(wrong, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = EngineClient.http(wrong, session: session)
             await #expect { _ = try await Self.collect(client.chat(Self.request("hi"))) } throws: { error in
                 if case EngineError.refused(401, _) = error { true } else { false }
             }
@@ -69,7 +73,9 @@ struct AppEngineClientTests {
         let engine = MockInferenceEngine()
         await engine.holdStreams()
         try await Self.serve(engine) { endpoint in
-            let client = EngineClient.http(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = EngineClient.http(endpoint, session: session)
             let consumer = Task {
                 var deltas: [ChatDelta] = []
                 for try await delta in client.chat(Self.request("long")) {
@@ -101,5 +107,11 @@ extension URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpAdditionalHeaders = ["Connection": "close"]
         return URLSession(configuration: config)
+    }
+
+    static func withIsolated<T>(_ body: (URLSession) async throws -> T) async rethrows -> T {
+        let session = isolated
+        defer { session.invalidateAndCancel() }
+        return try await body(session)
     }
 }

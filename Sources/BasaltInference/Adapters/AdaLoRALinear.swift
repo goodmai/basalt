@@ -187,23 +187,11 @@ public final class QuantizedAdaLoRALinear: QuantizedLinear, AdaLoRAAdapterLayer 
     }
 
     public func fused() -> Module {
-        let baseWeight = dequantized(
-            weight,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
-        let delta = (effectiveAdapterScale * materializeDeltaWeight()).asType(baseWeight.dtype)
-        return QuantizedLinear(
-            weight: baseWeight + delta,
-            bias: bias,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
+        let delta = effectiveAdapterScale * materializeDeltaWeight()
+        return BasisLayerSupport.fusedQuantizedLinear(
+            self,
+            extras: QuantizedAdapterExtras(bias: bias, globalScale: globalScale),
+            deltaWeight: delta
         )
     }
 

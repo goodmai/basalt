@@ -199,13 +199,13 @@ extension ProbedTokenIterator {
         let step = Swift.max(1, prefill.stepSize ?? 512)
         var start = 0
         var lastLogits: MLXArray?
-        let activeCache = cache.isEmpty ? nil : cache
         while start < total {
             try Task.checkCancellation()
             let stop = Swift.min(total, start + step)
             let chunk = flat[0..., start ..< stop]
+            let activeCache = cache.isEmpty ? nil : cache
             lastLogits = forwardChunk(chunk, activeCache)
-            eval(activeCache?.flatMap { $0.state } ?? [])
+            eval(cache.flatMap { $0.state })
             quantizeCache()
             prefill.progress?(stop, total)
             start = stop

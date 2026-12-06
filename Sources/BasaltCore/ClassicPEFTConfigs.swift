@@ -6,7 +6,7 @@ public enum IA3Axis: String, Sendable, Codable, Equatable, CaseIterable {
 }
 
 public struct IA3Config: Sendable, Codable, Equatable {
-    public static let defaultTargets = ["k_proj", "v_proj", "down_proj"]
+    public static let defaultTargets = ["k_proj", "v_proj", "down_proj", "fc2", "w2"]
     public static let defaultFeedforwardSuffixes = ["down_proj", "fc2", "w2"]
 
     public var targets: [String]

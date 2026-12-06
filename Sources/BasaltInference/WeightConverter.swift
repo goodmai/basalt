@@ -162,9 +162,10 @@ package struct WeightConverter: Sendable {
     ) throws -> Summary {
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
-        converter.requiresCanonicalDecode = [
-            "macaq_quantization", "flatquant_quantization", "lirquant_quantization", "qtip_quantization", "prism_hadamard",
-        ].contains { config[$0] != nil }
+        converter.requiresCanonicalDecode = Self.requiresCanonicalSourceDecode(config)
+        if !converter.recipe.emitsInitialAdapter && converter.recipe != .rtn && converter.adapterMergeMode == .zeroDequant && lora != nil {
+            throw Failure.refused("zero-dequant merge cannot be combined with \(converter.recipe.rawValue); use --quant-recipe rtn or --adapter-merge-mode dense-requant")
+        }
         var bitPlan: BitPlan?
         if case .mixed(var mixed) = precision {
             let made = try converter.plan(layout, mixed)
@@ -207,7 +208,7 @@ extension WeightConverter {
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
                 let converted = try convertTracked(key, tensor, packed: packed, lora: lora, sourceQuantized: layout.quantization != nil)
-                let outputs = Self.appendingInjectedBias(
+                let outputs = try Self.appendingInjectedBias(
                     key: key,
                     outputs: converted.outputs,
                     lora: lora,
@@ -244,7 +245,7 @@ extension WeightConverter {
         if let fullRankMerged = try convertWithFullRankDelta(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
             return (fullRankMerged, false)
         }
-        if key.hasSuffix(".bias"), let lora, let edited = lora.transformedBias(tensor, base: String(key.dropLast(".bias".count))) {
+        if key.hasSuffix(".bias"), let lora, let edited = try lora.transformedBias(tensor, base: String(key.dropLast(".bias".count))) {
             return ([key: cast(edited)], false)
         }
         if let ia3Merged = try convertWithIA3(key, tensor, packed: packed, lora: lora?.legacy, sourceQuantized: sourceQuantized) {
@@ -466,19 +467,28 @@ extension WeightConverter {
         return tensor.dtype.isFloatingPoint ? tensor.dtype : .bfloat16
     }
 
+    static func requiresCanonicalSourceDecode(_ config: [String: Any]) -> Bool {
+        ["macaq_quantization", "flatquant_quantization", "lirquant_quantization", "qtip_quantization", "prism_hadamard"]
+            .contains { config[$0] != nil }
+    }
+
     static func appendingInjectedBias(
         key: String,
         outputs: [String: MLXArray],
         lora: AdapterWeightMerger?,
         layout: SourceLayout,
         biasDType: DType
-    ) -> [String: MLXArray] {
+    ) throws -> [String: MLXArray] {
         guard key.hasSuffix(".weight") else { return outputs }
         let base = layerBase(key)
         guard layout.shardOf[base + ".bias"] == nil,
               outputs[base + ".bias"] == nil,
-              let injected = lora?.injectedBias(for: base, fallbackDType: biasDType) else {
+              let injected = try lora?.injectedBias(for: base, fallbackDType: biasDType) else {
             return outputs
+        }
+        if let weightOut = outputs[key], weightOut.ndim == 2,
+           injected.ndim != 1 || injected.dim(0) != weightOut.dim(0) {
+            throw Failure.malformed("injected bias for \(base) has shape \(injected.shape), expected [\(weightOut.dim(0))]")
         }
         var merged = outputs
         merged[base + ".bias"] = injected

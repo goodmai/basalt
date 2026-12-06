@@ -80,7 +80,7 @@ enum ComposeTrainRunner {
         var outcomes: [ComposeTrainOutcome] = []
         for entry in entries {
             let dir = entry.adapter.resolvedDirectory(composeName: composeName, adapterName: entry.name, home: env.home)
-            let exists = FileManager.default.fileExists(atPath: dir.appending(component: "adapters.safetensors").path)
+            let exists = ServedAdapterSource.isAdapterDirectory(dir)
             if exists, !env.force, !env.resume {
                 outcomes.append(ComposeTrainOutcome(name: entry.name, base: baseName, directory: dir.path, skipped: true, keptRows: 0, nllBefore: nil, nllAfter: nil))
             } else {
@@ -155,7 +155,7 @@ extension ComposeCommand {
     struct Train: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "train",
-            abstract: "Train declared LoRA, PHM or OFT adapters from a compose v2 file on Hugging Face Nemotron or local corpora (#510)"
+            abstract: "Train declared LoRA, DoRA, QA-LoRA, AdaLoRA, VeRA, PHM, OFT, MoE-LoRA, alternative/sparse basis, or classic PEFT adapters from a compose v2 file on Hugging Face Nemotron or local corpora"
         )
 
         @OptionGroup var source: Source

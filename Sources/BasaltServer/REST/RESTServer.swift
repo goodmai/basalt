@@ -96,7 +96,7 @@ package struct RESTServer: Sendable {
 
         let app = Application(
             router: router,
-            server: .http1(),
+            server: BasaltHTTPServer.http1(),
             configuration: ApplicationConfiguration(address: .hostname(config.host, port: config.restPort)),
             onServerRunning: { [onReady] channel in
                 if let port = channel.localAddress?.port { onReady?(port) }

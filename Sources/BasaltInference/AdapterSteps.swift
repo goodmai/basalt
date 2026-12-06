@@ -57,7 +57,9 @@ struct AdapterSteps: Sendable {
 
     func leave(_ ticket: Int?) async {
         guard let ticket, let lease else { return }
-        await lease.leave(ticket)
+        await withTaskCancellationShield {
+            await lease.leave(ticket)
+        }
     }
 
     func read<R: Sendable>(_ body: @Sendable (ModelContext) throws -> R) async throws(BasaltError) -> R {

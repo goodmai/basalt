@@ -57,6 +57,12 @@ enum DiskEmbeddingLoader {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
         guard let view = try prepare(for: model, in: directory, base: base) else { return nil }
         defer { try? FileManager.default.removeItem(at: view) }
+        if InjectedBiasLoader.hasInjectedBiases(in: directory) {
+            try InjectedBiasLoader.installInjectedBiases(
+                biasKeys: InjectedBiasLoader.safetensorsBiasKeys(in: directory),
+                in: model
+            )
+        }
         let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
         return try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
     }

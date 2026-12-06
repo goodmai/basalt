@@ -90,7 +90,7 @@ struct ComposeWorkflowTests {
                 #expect(response.status == .ok && (try? JSONDecoder().decode(ComposeDiff.self, from: Data(buffer: response.body)))?.refusal == "does not fit")
             }
         }
-        try await Application(router: server.makeRouter()).test(.live) { client in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { client in
             let port = try #require(client.port)
             let session = URLSession.isolated
             defer { session.invalidateAndCancel() }

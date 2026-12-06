@@ -36,13 +36,13 @@ public enum RLVRAdvantageMath {
             return Array(repeating: Float(0), count: rewards.count)
         }
         guard let minVal = rewards.min(), let maxVal = rewards.max(),
-              maxVal - minVal >= max(eps, 1e-12) else {
+              Double(maxVal) - Double(minVal) >= Double(max(eps, 1e-12)) else {
             return Array(repeating: Float(0), count: rewards.count)
         }
-        let g = Float(rewards.count)
-        let mean = rewards.reduce(Float(0), +) / g
+        let g = Double(rewards.count)
+        let mean = rewards.reduce(0.0) { $0 + Double($1) } / g
         let scale = g / (g - 1.0)
-        return rewards.map { scale * ($0 - mean) }
+        return rewards.map { Float(scale * (Double($0) - mean)) }
     }
 
     public static func gdpo(channelMatrix: [[Float]], weights: [Float], eps: Float = 1e-6) -> [Float] {
@@ -199,9 +199,12 @@ public struct DynamicPromptPool: Sendable, Equatable {
         self.dynamicSampling = options.dynamicSampling
         self.maxDynamicResampleAttempts = options.dynamicSampling ? max(0, options.maxDynamicResampleAttempts) : 0
         self.samePromptRetries = (options.dynamicSampling && self.maxDynamicResampleAttempts > 0) ? max(0, options.samePromptRetries) : 0
-        self.maxPromptDrawsPerRound = options.dynamicSampling
-            ? target * (1 + self.maxDynamicResampleAttempts)
-            : max(0, taskCount)
+        if options.dynamicSampling {
+            let maxExtra = target > 0 ? max(0, (Int.max - target) / target) : 0
+            self.maxPromptDrawsPerRound = target + target * min(self.maxDynamicResampleAttempts, maxExtra)
+        } else {
+            self.maxPromptDrawsPerRound = max(0, taskCount)
+        }
         self.seed = options.seed
         self.isFinished = self.taskCount == 0 || self.rounds == 0
         if !self.isFinished {
@@ -236,10 +239,10 @@ public struct DynamicPromptPool: Sendable, Equatable {
             }
             skippedGroups += 1
             sameAttempt = 0
-            if drawsInRound < maxPromptDrawsPerRound {
-                if maxDynamicResampleAttempts > 0 { dynamicResamples += 1 }
-                advanceCursor()
+            if drawsInRound < maxPromptDrawsPerRound && maxDynamicResampleAttempts > 0 {
+                dynamicResamples += 1
             }
+            advanceCursor()
             finishRoundIfNeeded()
             return
         }

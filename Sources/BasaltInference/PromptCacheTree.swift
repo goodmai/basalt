@@ -414,12 +414,16 @@ extension PromptCacheTree {
     }
 
     private mutating func prepareRoom(for incoming: ByteCount, snapshotBytes: ByteCount, preserving path: [Step]) {
+        if byteCount + sharedA.byteCount + incoming > byteBudget {
+            sharedA.trim(to: max(0, byteBudget - byteCount - incoming))
+        }
         let overBytes = byteCount + incoming > byteBudget
         let overSnapshots = snapshotBytes > 0 && (snapshotByteBudget.map { snapshotByteCount + snapshotBytes > $0 } ?? false)
         guard overBytes || overSnapshots else { return }
         for step in path { step.node.pins += 1 }
         defer { for step in path { step.node.pins -= 1 } }
         _ = makeRoom(incoming, snapshotBytes: snapshotBytes)
+        sharedA.trim(to: max(0, byteBudget - byteCount - incoming))
     }
 
     private mutating func keepSnapshot(_ snapshot: RecurrentSnapshot?, at last: Step) {

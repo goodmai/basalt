@@ -492,3 +492,58 @@ struct RLVRModalityEngineTests {
         }
     }
 }
+
+@Suite("RLVR advantage normalization scale and DynamicPromptPool round boundary regressions")
+struct RLVRPrecisionAndPoolRegressionTests {
+    @Test("GRPOAdvantage.normalize preserves small-scale reward variance above eps and RLOO avoids high-offset cancellation")
+    func smallScaleNormalizationAndRLOOPrecision() {
+        let smallRewards: [Float] = [0.001, 0.0, 0.0, 0.0]
+        #expect(GRPOAdvantage.hasNonZeroVariance(rewards: smallRewards))
+        let norm = GRPOAdvantage.normalize(rewards: smallRewards)
+        #expect(norm[0] > 1.7 && norm[1] < -0.5)
+        #expect(Swift.abs(norm.reduce(0, +)) < 1e-4)
+
+        let gdpo = RLVRAdvantageMath.gdpo(channelMatrix: [[0.001, 0.0, 0.0, 0.0]], weights: [1.0])
+        #expect(gdpo[0] > 1.7 && gdpo[1] < -0.5)
+
+        let offsetRewards: [Float] = [10_000.0 + 0.01, 10_000.0, 10_000.0, 10_000.0]
+        let rloo = RLVRAdvantageMath.rloo(rewards: offsetRewards)
+        #expect(Swift.abs(rloo[0] - 0.01) < 1e-3)
+        #expect(Swift.abs(rloo[1] + (0.01 / 3.0)) < 1e-3)
+    }
+
+    @Test("DynamicPromptPool advances cursor past failed final draw across round boundaries without overflow")
+    func dynamicPromptPoolAdvancesAcrossRounds() {
+        var pool = DynamicPromptPool(
+            taskCount: 3,
+            rounds: 3,
+            options: DynamicPromptPool.Options(
+                targetActiveGroupsPerRound: 1,
+                maxDynamicResampleAttempts: 0,
+                samePromptRetries: 0,
+                dynamicSampling: true,
+                seed: 5
+            )
+        )
+        var seen: [Int] = []
+        while let draw = pool.nextDraw() {
+            seen.append(draw.taskIndex)
+            pool.recordOutcome(draw: draw, hadVariance: false)
+        }
+        #expect(seen.count == 3 && Set(seen).count == 3)
+
+        var maxAttemptsPool = DynamicPromptPool(
+            taskCount: 2,
+            rounds: 1,
+            options: DynamicPromptPool.Options(
+                targetActiveGroupsPerRound: 1,
+                maxDynamicResampleAttempts: Int.max,
+                samePromptRetries: 0,
+                dynamicSampling: true,
+                seed: 7
+            )
+        )
+        let first = maxAttemptsPool.nextDraw()
+        #expect(first != nil)
+    }
+}

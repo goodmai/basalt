@@ -40,7 +40,12 @@ public final class BottleneckAdapterContainer: ModelAdapter, Sendable {
             PHMAdapterApplicator.revert(in: model)
             throw BasaltError.invalidRequestStructure(details: "bottleneck: no target layers matched adapter in model")
         }
-        model.update(parameters: .unflattened(updates))
+        do {
+            try model.update(parameters: .unflattened(updates), verify: [.noUnusedKeys, .shapeMismatch])
+        } catch {
+            PHMAdapterApplicator.revert(in: model)
+            throw BasaltError.invalidRequestStructure(details: "bottleneck: invalid tensor shapes: \(error)")
+        }
         eval(model)
         MLXInferenceEngine.settle(model)
     }
@@ -117,7 +122,7 @@ package enum BottleneckApplicator {
             in: model,
             spec: spec,
             targetSuffixes: suffixes,
-            includeExtendedQuantized: true,
+            includeExtendedQuantized: false,
             allowGlobalScale: true
         )
         model.freeze()
@@ -208,7 +213,8 @@ public final class QuantizedBottleneckLinear: QuantizedLinear, BottleneckLayerPr
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let baseOut = super.callAsFunction(x)
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
+        let baseOut = super.callAsFunction(baseInput)
         guard loraEnabled else { return baseOut }
         return BottleneckMath.residual(baseOut, downProj: downProj, upProj: upProj, scaling: bottleneckConfig.scaling)
     }

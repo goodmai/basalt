@@ -7,7 +7,7 @@ import Foundation
 struct TrainSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "train",
-        abstract: "Train a LoRA, DoRA, AdaLoRA, PHM or OFT adapter with SFT (--dataset), offline DPO (--dpo-pairs), or GRPO (--grpo) (#510, #822)"
+        abstract: "Train LoRA, DoRA, QA-LoRA, AdaLoRA, VeRA, PHM, OFT, MoE-LoRA, alternative/sparse basis, classic PEFT, or full-rank models via SFT, DPO/SimPO/ORPO/KTO, GRPO/DAPO, PPO, or distributed training"
     )
 
     @Argument(help: "Model repo id from the local cache, or a local model directory")
@@ -139,6 +139,8 @@ struct TrainSubcommand: AsyncParsableCommand {
     var classicOptions: ClassicPEFTTrainingOptions
     func validate() throws {
         try optimizerOptions.validate()
+        try adapter.validate()
+        try basisOptions.validate(adapterMethod: adapter.adapterMethod)
         try classicOptions.validate(adapterMethod: adapter.adapterMethod)
         try longLoRA.validate()
         if longLoRA.longLoRAGroupSize != nil && (dataset == nil || dpoPairs != nil || grpoOptions.isEnabled || ppoOptions.isEnabled) {
@@ -169,6 +171,12 @@ struct TrainSubcommand: AsyncParsableCommand {
 
     private func validateDistributedConflicts() throws {
         guard distributedOptions.isEnabled else { return }
+        if let method = adapter.adapterMethod, method != "lora" {
+            throw ValidationError("--distributed supports standard LoRA/FedMed-LoRA only; cannot combine with --adapter-method \(method)")
+        }
+        if adapter.hasImpliedOFT || adapter.hasImpliedPHM || adapter.hasImpliedQALoRA || basisOptions.hasImpliedBasisFlags || classicOptions.hasImpliedClassicOptions {
+            throw ValidationError("--distributed cannot be combined with QA-LoRA, PHM, OFT, alternative basis, or classic PEFT options")
+        }
         if moeOptions.hasImpliedMoE {
             throw ValidationError("--distributed cannot be combined with --moe-*")
         }
@@ -188,7 +196,8 @@ struct TrainSubcommand: AsyncParsableCommand {
             hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
             hasMoE: moeOptions.hasImpliedMoE,
             hasSpectralOrVeRA: spectral.requestsVeRA || spectral.adapterInit != .standard || spectral.initialAdapter != nil || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
-            hasQAT: qatOptions.isEnabled
+            hasQAT: qatOptions.isEnabled,
+            hasClassicOrBasis: classicOptions.hasImpliedClassicOptions || basisOptions.hasImpliedBasisFlags
         )
     }
 
@@ -215,12 +224,6 @@ struct TrainSubcommand: AsyncParsableCommand {
         )
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {
             try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig, method: resolvedMethod)
-            return
-        }
-        if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank),
-           case .vera = customMode,
-           let dataset {
-            try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
             return
         }
         if grpoOptions.isEnabled {
@@ -272,7 +275,15 @@ extension TrainSubcommand {
             throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
         }
         let isAnyPrefOrRL = preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled
-        try qatOptions.validate(isSFT: dataset != nil, isPrefOrRL: isAnyPrefOrRL)
+        let resolved = try? adapter.resolveMethod(
+            fallbackRank: rank,
+            adaLoRATargetRank: adaLoRATargetRank,
+            moeOptions: moeOptions,
+            basisOptions: basisOptions,
+            veraOptions: spectral,
+            classicOptions: classicOptions
+        )
+        try qatOptions.validate(isSFT: dataset != nil, isPrefOrRL: isAnyPrefOrRL, method: resolved)
         let isStandalonePrefOrRL = grpoOptions.isEnabled || ppoOptions.isEnabled || (preferencePath != nil && dataset == nil)
         try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: isStandalonePrefOrRL)
         guard spectral.spectralExport == .residualBase else { return }

@@ -126,7 +126,7 @@ extension PHMAdapterApplicator {
             true
         } else {
             switch spec.method {
-            case .qalora, .ia3: true
+            case .qalora: true
             default: false
             }
         }

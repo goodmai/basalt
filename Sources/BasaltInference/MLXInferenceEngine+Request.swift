@@ -316,7 +316,9 @@ extension MLXInferenceEngine {
         plan: GenerationPlan, tokens: [Int], container: ModelContainer, epoch: ModelEpoch
     ) async throws -> [Int: PatchKVLowRankResidual] {
         guard let patchConfig = configuration.peftKVCoDesign.patchKV, tokens.count >= 2 else { return [:] }
-        let cacheKey = "kv:\(plan.kvPrecision?.description ?? "dense")|z:\(plan.kvZones != nil)|a:\(modelFacts.adapter ?? "")"
+        let expectedFence = modelFacts.cacheFence
+        let expectedAdapter = modelFacts.adapter
+        let cacheKey = "kv:\(plan.kvPrecision?.description ?? "dense")|z:\(plan.kvZones != nil)|a:\(expectedAdapter ?? "")"
         if let existing = modelFacts.patchKVResiduals[cacheKey] { return existing }
         let hints = modelFacts.coDesignHints
         let bits = modelFacts.capabilities.kvBits(plan.kvPrecision) ?? 4
@@ -324,7 +326,9 @@ extension MLXInferenceEngine {
             try PatchKVEngine.calibrateCompressedKVPatch(
                 model: context.model, hints: hints, tokens: tokens, kvBits: bits, config: patchConfig)
         }
-        if !computed.isEmpty {
+        if !computed.isEmpty,
+           self.container === container, modelEpoch == epoch,
+           modelFacts.cacheFence == expectedFence, modelFacts.adapter == expectedAdapter, !modelModified {
             record(.learned(epoch) { $0.patchKVResiduals[cacheKey] = computed })
         }
         return computed

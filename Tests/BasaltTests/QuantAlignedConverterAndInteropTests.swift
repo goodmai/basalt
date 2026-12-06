@@ -266,9 +266,11 @@ extension QuantAlignedConverterAndInteropTests {
         let hub = ModelHubOperations(converter: StubHubConverter()) { _, _ in URL(fileURLWithPath: "/tmp") }
         let server = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "mock", apiKey: "qal-tok")).withModelHub(hub)
 
-        try await Application(router: server.makeRouter()).test(.live) { live in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let ep = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "qal-tok")
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
 
             func planRequest(target: String, recipe: String) throws -> URLRequest {
                 var comps = try #require(URLComponents(url: ep.base.appending(path: "v1/models/convert/plan"), resolvingAgainstBaseURL: false))
@@ -282,17 +284,17 @@ extension QuantAlignedConverterAndInteropTests {
                 req.setValue("Bearer qal-tok", forHTTPHeaderField: "Authorization")
                 return req
             }
-            let (_, planResp) = try await URLSession.isolated.data(for: try planRequest(target: "affine:4:64", recipe: "loftq"))
+            let (_, planResp) = try await session.data(for: try planRequest(target: "affine:4:64", recipe: "loftq"))
             #expect((planResp as? HTTPURLResponse)?.statusCode == 200)
 
-            let (_, badPlanResp) = try await URLSession.isolated.data(for: try planRequest(target: "dense:bf16", recipe: "loftq"))
+            let (_, badPlanResp) = try await session.data(for: try planRequest(target: "dense:bf16", recipe: "loftq"))
             #expect((badPlanResp as? HTTPURLResponse)?.statusCode == 400)
 
             var convReq = ModelConversionRequest(source: "org/src", outputId: "local/out", target: .affine(bits: 4, groupSize: 64), recipe: "loftq", stream: false)
             convReq.adapterInitOutput = "/tmp/outside-sandbox"
             var httpReq = ep.request("v1/models/convert", method: "POST", body: try JSONEncoder().encode(convReq))
             httpReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let (_, badPathResp) = try await URLSession.isolated.data(for: httpReq)
+            let (_, badPathResp) = try await session.data(for: httpReq)
             #expect((badPathResp as? HTTPURLResponse)?.statusCode == 400)
         }
 
@@ -362,7 +364,7 @@ extension QuantAlignedConverterAndInteropTests {
         try await orch.loadModel(path: "mock")
         let hub = ModelHubOperations(converter: StubHubConverter()) { _, _ in URL(fileURLWithPath: "/tmp") }
         let server = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "mock", apiKey: "qal-tok")).withModelHub(hub)
-        try await Application(router: server.makeRouter()).test(.live) { live in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let ep = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "qal-tok")
             var badMerge = ModelConversionRequest(source: "org/src", outputId: "local/out", target: .mxfp4, recipe: "rtn", stream: false)
@@ -370,7 +372,7 @@ extension QuantAlignedConverterAndInteropTests {
             badMerge.adapterMergeMode = .zeroDequant
             var postReq = ep.request("v1/models/convert", method: "POST", body: try JSONEncoder().encode(badMerge))
             postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let (_, resp) = try await URLSession.isolated.data(for: postReq)
+            let (_, resp) = try await URLSession.withIsolated { [postReq] in try await $0.data(for: postReq) }
             #expect((resp as? HTTPURLResponse)?.statusCode == 400)
         }
     }

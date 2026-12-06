@@ -55,11 +55,21 @@ struct AdapterTrainingOptions: ParsableArguments {
                 throw ValidationError(error.localizedDescription)
             }
         }
-        if hasImpliedLoRA, let adapterMethod, ["phm", "oft", "ia3", "adapter-h", "adapter-p", "adapter_h", "adapter_p", "prefix-tuning", "prefix_tuning", "prompt-tuning", "prompt_tuning", "p-tuning", "p_tuning", "mam"].contains(adapterMethod) {
-            throw ValidationError("--lora-alpha and --rslora apply to lora, dora, adalora, moe-lora or unipelt only")
+        if !QALoRAConfig.allowedGroupSizes.contains(qaLoRAGroupSize) {
+            throw ValidationError("--qalora-group-size must be 32, 64, or 128")
+        }
+        let loraScaledMethods = ["lora", "dora", "qalora", "adalora", "moe-lora", "moe_lora", "unipelt"]
+        if hasImpliedLoRA, let adapterMethod, !loraScaledMethods.contains(adapterMethod) {
+            throw ValidationError("--lora-alpha and --rslora apply to lora, dora, qalora, adalora, moe-lora or unipelt only")
         }
         if hasImpliedLoRA, adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
             throw ValidationError("--lora-alpha and --rslora cannot be combined with PHM or OFT options")
+        }
+        if hasImpliedQALoRA, let adapterMethod, adapterMethod != "qalora" {
+            throw ValidationError("--qalora-group-size applies to --adapter-method qalora only")
+        }
+        if hasImpliedQALoRA, adapterMethod == nil, hasImpliedOFT || hasImpliedPHM {
+            throw ValidationError("--qalora-group-size cannot be combined with PHM or OFT options")
         }
     }
 
@@ -84,7 +94,9 @@ struct AdapterTrainingOptions: ParsableArguments {
         if hasImpliedQALoRA { return "qalora" }
         return hasImpliedLoRA ? "lora" : nil
     }
+}
 
+extension AdapterTrainingOptions {
     func resolveMethod(
         fallbackRank: Int,
         adaLoRATargetRank: Int? = nil,
@@ -97,7 +109,8 @@ struct AdapterTrainingOptions: ParsableArguments {
             adapterMethod: adapterMethod,
             moeOptions: moeOptions,
             veraOptions: veraOptions,
-            classicOptions: classicOptions
+            classicOptions: classicOptions,
+            basisOptions: basisOptions
         )
         let impliedMoE = moeOptions?.hasImpliedMoE == true
         if let adaLoRATargetRank {
@@ -129,11 +142,13 @@ struct AdapterTrainingOptions: ParsableArguments {
         adapterMethod: String?,
         moeOptions: MoELoRATrainingOptions?,
         veraOptions: SpectralVeRATrainingOptions?,
-        classicOptions: ClassicPEFTTrainingOptions?
+        classicOptions: ClassicPEFTTrainingOptions?,
+        basisOptions: AlternativeBasisTrainingOptions?
     ) throws {
         try validate()
         try moeOptions?.validate(adapterMethod: adapterMethod)
         try classicOptions?.validate(adapterMethod: adapterMethod)
+        try basisOptions?.validate(adapterMethod: adapterMethod)
         let impliedMoE = moeOptions?.hasImpliedMoE == true
         let impliedSpecial = hasImpliedOFT || hasImpliedPHM || hasImpliedQALoRA || veraOptions?.isVeRAMethod(self) == true
         if impliedMoE, adapterMethod == nil, impliedSpecial {

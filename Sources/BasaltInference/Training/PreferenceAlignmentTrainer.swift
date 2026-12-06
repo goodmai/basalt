@@ -125,12 +125,18 @@ public enum KTOTrainer {
         let (configuration, cached) = try attachAndCacheReference(
             tokenized: tokenized, config: config, model: context.model, baseContext: baseContext
         )
+        if let qat = config.qat {
+            _ = try QATAdapterApplicator.apply(
+                to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: configuration)
+            )
+        }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "kto") }
         let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)).map {
             TokenizedPreferencePair(promptIds: $0.promptIds, chosenIds: $0.completionIds, rejectedIds: $0.completionIds)
         })
-        let entropyBefore = ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset)
-        let before = evaluate(model: context.model, cached: cached)
+        let (entropyBefore, before) = QATAdapterApplicator.withCachedInference(in: context.model) {
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: cached))
+        }
         let (losses, stabilitySummary) = try optimizeKTO(
             cached: cached, evalSubset: evalSubset, entropyBefore: entropyBefore, config: config, model: context.model
         )
@@ -188,11 +194,13 @@ public enum KTOTrainer {
     }
 
     private static func finalizeReport(context: ModelContext, input: KTOFinalizeInput) throws -> OfflineDPOReport {
-        let entropyAfter = ADPOTrainer.policyEntropy(model: context.model, pairs: input.evalSubset)
-        let after = evaluate(model: context.model, cached: input.cached)
-        var gatePassed: Bool?
-        if let gate = input.config.gate {
-            gatePassed = try MLXInferenceEngine.gate(gate, context: context, live: [:], family: input.family).passed
+        let (entropyAfter, after) = QATAdapterApplicator.withCachedInference(in: context.model) {
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: input.evalSubset), evaluate(model: context.model, cached: input.cached))
+        }
+        let gatePassed: Bool? = try input.config.gate.map { gate in
+            try QATAdapterApplicator.withCachedInference(in: context.model) {
+                try MLXInferenceEngine.gate(gate, context: context, live: [:], family: input.family).passed
+            }
         }
         try MLXInferenceEngine.saveConfiguredAdapter(input.configuration, model: context.model, to: input.directory)
         var report = OfflineDPOReport(outputPath: input.directory.path)

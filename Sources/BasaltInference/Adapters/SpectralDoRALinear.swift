@@ -57,6 +57,7 @@ public final class SpectralDoRALinear: Linear, SpectralLoRAAdapterLayer {
     public let initMethod: AdapterInitMethod
     public let scale: Float
     private let snapshot: SpectralSnapshot
+    private let residualCustomBase: Linear?
     @ParameterInfo(key: "lora_a") public var loraA: MLXArray
     @ParameterInfo(key: "lora_b") public var loraB: MLXArray
     @ParameterInfo(key: "m") public var magnitude: MLXArray
@@ -65,7 +66,10 @@ public final class SpectralDoRALinear: Linear, SpectralLoRAAdapterLayer {
     public var originalWeight: MLXArray { snapshot.originalWeight }
     public var initialLoraA: MLXArray { snapshot.initialLoraA }
     public var initialLoraB: MLXArray { snapshot.initialLoraB }
-    public var baseWeightMatrix: MLXArray { snapshot.originalWeight.asType(.float32) }
+    public var baseWeightMatrix: MLXArray {
+        snapshot.originalCustomBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) }
+            ?? snapshot.originalWeight.asType(.float32)
+    }
     public var isDoRA: Bool { true }
     public var doraMagnitude: MLXArray? { magnitude }
 
@@ -76,32 +80,24 @@ public final class SpectralDoRALinear: Linear, SpectralLoRAAdapterLayer {
         factors: SpectralPreparedFactors
     ) throws(BasaltError) {
         let dtype = PEFTLoRAReader.computeType(of: linear)
-        let aTyped = factors.a.asType(dtype)
-        let bTyped = factors.b.asType(dtype)
-        let aInit = (factors.a + Float(0)).asType(dtype)
-        let bInit = (factors.b + Float(0)).asType(dtype)
-        let resTyped: MLXArray
-        if case .dense(let preRes) = factors.preparedResidual {
-            resTyped = preRes
-        } else {
-            let resDense: MLXArray = if let r = factors.residual {
-                r
-            } else if initMethod.modifiesBaseWeight {
-                linear.weight.asType(.float32) - SpectralLoRAMath.factorProduct(a: factors.a, b: factors.b, scale: scale)
-            } else {
-                linear.weight
-            }
-            resTyped = (resDense + Float(0)).asType(linear.weight.dtype)
-            eval(resTyped)
-        }
-        let mag = (factors.magnitude ?? SpectralDoRAMath.initialMagnitude(baseWeight: linear.weight, dtype: dtype)).asType(dtype)
-        eval(aTyped, bTyped, aInit, bInit, mag)
+        let (aTyped, bTyped, aInit, bInit) = SpectralLoRALinear.typedInitPair(a: factors.a, b: factors.b, dtype: dtype)
+        let (resBase, resTyped) = try SpectralLoRALinear.resolveBase(
+            linear: linear, scale: scale, initMethod: initMethod, factors: factors, dtype: dtype
+        )
+        let mag = (factors.magnitude ?? SpectralDoRAMath.initialMagnitude(
+            baseWeight: resBase != nil ? SpectralLoRAMath.baseDenseWeight(of: linear) : linear.weight,
+            dtype: dtype
+        )).asType(dtype)
+        eval(mag)
         self.initMethod = initMethod
         self.scale = scale
+        self.residualCustomBase = resBase
         self.snapshot = SpectralSnapshot(
             originalWeight: linear.weight,
             originalScales: nil,
             originalBiases: nil,
+            originalGlobalScale: nil,
+            originalCustomBase: resBase != nil ? linear : nil,
             initialLoraA: aInit,
             initialLoraB: bInit
         )
@@ -109,6 +105,7 @@ public final class SpectralDoRALinear: Linear, SpectralLoRAAdapterLayer {
         self._loraB.wrappedValue = bTyped
         self._magnitude.wrappedValue = mag
         super.init(weight: resTyped, bias: linear.bias)
+        resBase?.train(linear.training)
         train(linear.training)
         freeze()
     }
@@ -132,27 +129,45 @@ public final class SpectralDoRALinear: Linear, SpectralLoRAAdapterLayer {
     }
 
     public func materializeDeltaWeight() -> MLXArray {
-        let merged = SpectralDoRAMath.fusedWeight(baseWeight: weight, a: loraA, b: loraB, scale: scale, magnitude: magnitude)
-        return merged - originalWeight.asType(.float32)
+        let currentBase = residualCustomBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) } ?? weight
+        let merged = SpectralDoRAMath.fusedWeight(baseWeight: currentBase, a: loraA, b: loraB, scale: scale, magnitude: magnitude)
+        return merged - baseWeightMatrix
     }
 
     public func fused() -> Module {
-        let merged = SpectralDoRAMath.fusedWeight(baseWeight: weight, a: loraA, b: loraB, scale: scale, magnitude: magnitude)
-        return Linear(weight: merged.asType(originalWeight.dtype), bias: bias)
+        let currentBase = residualCustomBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) } ?? weight
+        let merged = SpectralDoRAMath.fusedWeight(baseWeight: currentBase, a: loraA, b: loraB, scale: scale, magnitude: magnitude)
+        return SpectralLoRALinear.fusedCustomOrDense(
+            customBase: residualCustomBase,
+            merged: merged,
+            bias: bias,
+            originalDType: originalWeight.dtype
+        )
     }
 
     public func reverted() -> Module {
-        Linear(weight: originalWeight, bias: bias)
+        snapshot.originalCustomBase ?? Linear(weight: originalWeight, bias: bias)
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let baseInput = x.asType(weight.dtype)
-        let baseOut = super.callAsFunction(baseInput)
+        let baseWeight: MLXArray
+        let baseOut: MLXArray
+        let baseInput: MLXArray
+        if let residualCustomBase {
+            let rgsScales = (residualCustomBase as? Raon1GlobalScaledLinear)?.scales
+            baseInput = rgsScales.map { BasisLayerSupport.quantizedForwardInput(x, scales: $0) } ?? x
+            baseOut = residualCustomBase(baseInput)
+            baseWeight = SpectralLoRAMath.baseDenseWeight(of: residualCustomBase)
+        } else {
+            baseInput = x.asType(weight.dtype)
+            baseOut = super.callAsFunction(baseInput)
+            baseWeight = weight
+        }
         guard loraEnabled else { return baseOut }
         return SpectralDoRAMath.forwardDoRA(
             x: baseInput,
             baseOut: baseOut,
-            baseWeight: weight,
+            baseWeight: baseWeight,
             factors: DoRAForwardInputs(a: loraA, b: loraB, scale: scale, magnitude: magnitude, bias: bias)
         )
     }
@@ -170,21 +185,21 @@ public final class QuantizedSpectralDoRALinear: QuantizedLinear, SpectralLoRAAda
     public var originalWeight: MLXArray { snapshot.originalWeight }
     public var originalScales: MLXArray { snapshot.originalScales ?? scales }
     public var originalBiases: MLXArray? { snapshot.originalBiases }
+    public var originalGlobalScale: MLXArray? { snapshot.originalGlobalScale }
     public var initialLoraA: MLXArray { snapshot.initialLoraA }
     public var initialLoraB: MLXArray { snapshot.initialLoraB }
     public var isDoRA: Bool { true }
     public var doraMagnitude: MLXArray? { magnitude }
 
     public var baseWeightMatrix: MLXArray {
-        dequantized(
+        UniversalSourceReader.dequantizeWithGlobalScale(
             originalWeight,
             scales: originalScales,
             biases: originalBiases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        ).asType(.float32)
+            globalScale: originalGlobalScale,
+            quantization: BaseConfiguration.Quantization(groupSize: groupSize, bits: bits, mode: mode),
+            dtype: .float32
+        )
     }
 
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
@@ -194,39 +209,15 @@ public final class QuantizedSpectralDoRALinear: QuantizedLinear, SpectralLoRAAda
     }
 
     public func materializeDeltaWeight() -> MLXArray {
-        let residual = dequantized(
-            weight,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        ).asType(.float32)
+        let residual = SpectralLoRAMath.baseDenseWeight(of: self)
         let merged = SpectralDoRAMath.fusedWeight(baseWeight: residual, a: loraA, b: loraB, scale: scale, magnitude: magnitude)
         return merged - baseWeightMatrix
     }
 
     public func fused() -> Module {
-        let residual = dequantized(
-            weight,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        ).asType(.float32)
+        let residual = SpectralLoRAMath.baseDenseWeight(of: self)
         let merged = SpectralDoRAMath.fusedWeight(baseWeight: residual, a: loraA, b: loraB, scale: scale, magnitude: magnitude)
-            .asType(PEFTLoRAReader.computeType(of: self))
-        return QuantizedLinear(
-            weight: merged,
-            bias: bias,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
+        return QuantizedSpectralLoRALinear.quantizedFusedLinear(layer: self, mergedDense: merged)
     }
 
     public func reverted() -> Module {
@@ -238,24 +229,15 @@ public final class QuantizedSpectralDoRALinear: QuantizedLinear, SpectralLoRAAda
             groupSize: groupSize,
             bits: bits,
             mode: mode,
-            globalScale: globalScale
+            globalScale: originalGlobalScale
         )
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let baseInput = x.asType(targetDType)
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
         let baseOut = super.callAsFunction(baseInput)
         guard loraEnabled else { return baseOut }
-        let residual = dequantized(
-            weight,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
+        let residual = SpectralLoRAMath.baseDenseWeight(of: self)
         return SpectralDoRAMath.forwardDoRA(
             x: baseInput,
             baseOut: baseOut,
@@ -271,39 +253,21 @@ public final class QuantizedSpectralDoRALinear: QuantizedLinear, SpectralLoRAAda
         factors: SpectralPreparedFactors
     ) throws(BasaltError) {
         let computeDType = PEFTLoRAReader.computeType(of: linear)
-        let aTyped = factors.a.asType(computeDType)
-        let bTyped = factors.b.asType(computeDType)
-        let aInit = (factors.a + Float(0)).asType(computeDType)
-        let bInit = (factors.b + Float(0)).asType(computeDType)
-        let denseBase: MLXArray? = (factors.magnitude == nil || (initMethod.modifiesBaseWeight && factors.preparedResidual == nil && factors.residual == nil))
-            ? SpectralLoRAMath.baseDenseWeight(of: linear) : nil
-        let mag = (factors.magnitude ?? SpectralDoRAMath.initialMagnitude(baseWeight: denseBase!, dtype: computeDType)).asType(computeDType)
-        let qRes: (wq: MLXArray, scales: MLXArray, biases: MLXArray?)
-        if !initMethod.modifiesBaseWeight {
-            qRes = (wq: linear.weight, scales: linear.scales, biases: linear.biases)
-        } else if case .custom(let pack) = factors.preparedResidual {
-            qRes = (wq: pack.wq, scales: pack.scales, biases: pack.biases)
-        } else if case .quantized(let wq, let sc, let bi) = factors.preparedResidual {
-            qRes = (wq: wq, scales: sc, biases: bi)
-        } else {
-            let residualDense = factors.residual
-                ?? (denseBase! - SpectralLoRAMath.factorProduct(a: factors.a, b: factors.b, scale: scale))
-            qRes = MLX.quantized(
-                residualDense.asType(computeDType),
-                groupSize: linear.groupSize,
-                bits: linear.bits,
-                mode: linear.mode,
-                globalScale: linear.globalScale
-            )
-            eval(qRes.wq, qRes.scales)
-        }
-        eval(aTyped, bTyped, aInit, bInit, mag)
+        let (aTyped, bTyped, aInit, bInit) = SpectralLoRALinear.typedInitPair(a: factors.a, b: factors.b, dtype: computeDType)
+        let magDense: MLXArray? = factors.magnitude == nil ? SpectralLoRAMath.baseDenseWeight(of: linear) : nil
+        let mag = (factors.magnitude ?? SpectralDoRAMath.initialMagnitude(baseWeight: magDense!, dtype: computeDType)).asType(computeDType)
+        eval(mag)
+        let (qRes, resolvedGlobalScale) = QuantizedSpectralLoRALinear.resolveQuantizedResidual(
+            linear: linear, scale: scale, initMethod: initMethod, factors: factors, computeDType: computeDType
+        )
         self.initMethod = initMethod
         self.scale = scale
         self.snapshot = SpectralSnapshot(
             originalWeight: linear.weight,
             originalScales: linear.scales,
             originalBiases: linear.biases,
+            originalGlobalScale: linear.globalScale,
+            originalCustomBase: nil,
             initialLoraA: aInit,
             initialLoraB: bInit
         )
@@ -318,7 +282,7 @@ public final class QuantizedSpectralDoRALinear: QuantizedLinear, SpectralLoRAAda
             groupSize: linear.groupSize,
             bits: linear.bits,
             mode: linear.mode,
-            globalScale: linear.globalScale
+            globalScale: resolvedGlobalScale
         )
         train(linear.training)
         freeze()

@@ -109,15 +109,9 @@ package actor DistributedAdapterOrchestrator {
     }
 
     package func run() async throws(ClusterError) -> DistributedTrainReport {
+        defer { await coordinator.shutdown() }
         try await coordinator.connectAllPeers()
-        do {
-            let report = try await dispatchTrainingMode()
-            await coordinator.shutdown()
-            return report
-        } catch {
-            await coordinator.shutdown()
-            throw error
-        }
+        return try await dispatchTrainingMode()
     }
 
     private func dispatchTrainingMode() async throws(ClusterError) -> DistributedTrainReport {

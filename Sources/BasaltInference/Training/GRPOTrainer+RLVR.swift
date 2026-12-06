@@ -137,6 +137,9 @@ extension GRPOTrainer {
     ) throws -> GRPOReport {
         let score = scorer ?? defaultRLVRScorer(for: config)
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "grpo")
+        if config.qat != nil {
+            try QATAdapterApplicator.validateCompatibility(method: config.method, prefix: "grpo")
+        }
         let usesQKClip = config.effectiveOptimizerOptions.kind == .muonclip
         if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "grpo") }
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))

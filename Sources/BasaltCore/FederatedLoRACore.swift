@@ -131,7 +131,7 @@ public struct PerFedLoRAAggregator: Sendable {
         for key in orderedKeys {
             guard let anchor = globalAnchor[key], let target = combined[key] else { continue }
             if compressOnCoordinator, let shape = shapes[key], !shape.isEmpty {
-                let (rows, cols) = (shape.count >= 2 && shape[0] > 0 && anchor.count % shape[0] == 0) ? (shape[0], anchor.count / shape[0]) : (1, max(1, anchor.count))
+                let (rows, cols) = PowerSGDCompressor.factor2D(shape: shape, total: anchor.count)
                 let delta = zip(target, anchor).map { $0 - $1 }
                 var keyEF = ef21ByKey[key] ?? EF21ResidualState(dimension: anchor.count)
                 let ef = keyEF.stepPowerSGD(target: delta, rows: rows, cols: cols, rank: config.powerSGDRank)
@@ -185,17 +185,22 @@ public struct PerFedLoRAAggregator: Sendable {
     }
 
     private func resolveClientVector(key: String, base: [Float], contribution: ClientAggregationContribution) throws(ClusterError) -> [Float] {
-        let raw: [Float]
         if let packet = contribution.powerSGDPackets[key] {
-            raw = PowerSGDCompressor.decompress(packet)
-        } else if let values = contribution.sharedParameters[key] {
-            raw = values
-        } else {
+            guard packet.hasValidShape else {
+                throw .malformedFrame("client '\(contribution.peerId)' sent invalid PowerSGD packet shape for '\(key)'")
+            }
+            let raw = PowerSGDCompressor.decompress(packet)
+            guard raw.count == base.count else {
+                throw .malformedFrame("client '\(contribution.peerId)' length mismatch for '\(key)' (\(raw.count) vs \(base.count))")
+            }
+            return zip(base, raw).map { $0 + $1 }
+        }
+        guard let values = contribution.sharedParameters[key] else {
             throw .malformedFrame("client '\(contribution.peerId)' missing shared parameter '\(key)'")
         }
-        guard raw.count == base.count else {
-            throw .malformedFrame("client '\(contribution.peerId)' length mismatch for '\(key)' (\(raw.count) vs \(base.count))")
+        guard values.count == base.count else {
+            throw .malformedFrame("client '\(contribution.peerId)' length mismatch for '\(key)' (\(values.count) vs \(base.count))")
         }
-        return contribution.isDelta ? zip(base, raw).map { $0 + $1 } : raw
+        return contribution.isDelta ? zip(base, values).map { $0 + $1 } : values
     }
 }

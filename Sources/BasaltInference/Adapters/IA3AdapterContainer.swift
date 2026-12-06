@@ -132,7 +132,7 @@ package enum IA3Applicator {
             in: model,
             spec: spec,
             targetSuffixes: suffixes,
-            includeExtendedQuantized: true,
+            includeExtendedQuantized: false,
             allowGlobalScale: true
         )
         model.freeze()

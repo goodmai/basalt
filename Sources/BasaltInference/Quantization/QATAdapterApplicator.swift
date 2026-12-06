@@ -15,6 +15,14 @@ package struct QADDistillExample: Sendable {
 }
 
 package enum QATAdapterApplicator {
+    package static func validateCompatibility(method: AdapterMethod?, prefix: String) throws(BasaltError) {
+        if let method, !method.supportsQAT {
+            throw .invalidRequestStructure(
+                details: "\(prefix): QAT/QAD/QARL requires LoRA or DoRA adapter layers; '\(method.fineTuneTypeIdentifier)' is unsupported"
+            )
+        }
+    }
+
     static func scale(for configuration: ConfiguredAdapter) -> Float {
         switch configuration {
         case .lora(let cfg): cfg.loraParameters.scale
@@ -45,11 +53,14 @@ package enum QATAdapterApplicator {
         var updates: [(String, Module)] = []
         for (path, mod) in model.namedModules() where !path.isEmpty {
             guard let lora = mod as? LoRALayer, !(mod is QATAdapterLinear) else { continue }
+            guard isSupportedQATBaseAdapter(lora) else {
+                throw .invalidRequestStructure(details: "qat: STE training supports LoRA/DoRA layers only; '\(path)' is \(type(of: lora))")
+            }
             let base = lora.reverted()
             let grid = explicitGrid ?? QATLayerCodec.inferGrid(from: base) ?? QATGridSpec(kind: .affine, bits: 4, groupSize: 64)
             guard let wrapped = QATAdapterLinear(
                 wrapping: lora, scale: adapterScale, grid: grid, activationMode: config.activationMode) else {
-                throw .invalidRequestStructure(details: "qat: adapter layer '\(path)' does not expose lora_a and lora_b")
+                throw .invalidRequestStructure(details: "qat: adapter layer '\(path)' does not expose supported LoRA/DoRA base tensors")
             }
             updates.append((path, wrapped))
         }
@@ -59,6 +70,19 @@ package enum QATAdapterApplicator {
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
         MLXInferenceEngine.settle(model)
         return updates.map(\.0)
+    }
+
+    private static func isSupportedQATBaseAdapter(_ lora: any LoRALayer) -> Bool {
+        if lora is LoRALinear || lora is QLoRALinear || lora is DoRALinear || lora is QDoRALinear {
+            return true
+        }
+        if let spectral = lora as? SpectralLoRALinear {
+            return spectral.initMethod == .standard
+        }
+        if let spectralQ = lora as? QuantizedSpectralLoRALinear {
+            return spectralQ.initMethod == .standard
+        }
+        return false
     }
 
     static func collectQADExamples(
@@ -140,7 +164,11 @@ package enum QATAdapterApplicator {
         let ids = MLXArray(ex.topIDs).reshaped(seqLen, ex.topK)
         let tLogp = MLXArray(ex.topLogprobs).reshaped(seqLen, ex.topK)
         let alpha = qat.qadAlpha
-        let stepFn = valueAndGrad(model: model as Module) { _, arrays in
+        let root = model as Module
+        let wasTraining = root.training
+        root.train(true)
+        defer { root.train(wasTraining) }
+        let stepFn = valueAndGrad(model: root) { _, arrays in
             let logits = model(arrays[0], cache: nil).asType(.float32)
             let ce = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum()
                 / maximum(arrays[2].sum(), 1)
@@ -148,10 +176,13 @@ package enum QATAdapterApplicator {
             let loss = (Float(1.0) - alpha) * ce + alpha * kl
             return [loss, stopGradient(kl)]
         }
-        let (values, gradients) = stepFn(model as Module, [inputs, targets, mask, ids, tLogp])
-        optimizer.update(model: model as Module, gradients: gradients)
-        eval(model as Module, optimizer, values)
-        return values[0].item(Float.self)
+        let (values, gradients) = stepFn(root, [inputs, targets, mask, ids, tLogp])
+        optimizer.update(model: root, gradients: gradients)
+        eval(root, optimizer, values)
+        guard let lossValue = values.first else {
+            throw BasaltError.inferenceError("qad: gradient evaluation produced no loss output")
+        }
+        return lossValue.item(Float.self)
     }
 }
 

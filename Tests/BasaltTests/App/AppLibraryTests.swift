@@ -73,10 +73,12 @@ struct AppLibraryTests {
         try await chat.loadModel(path: "/models/chat")
         let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "org/mock-model", apiKey: AppEngineClientTests.token))
             .withModelHub(ModelHubOperations(cacheRoot: cache) { _, _ in cache })
-        try await Application(router: server.makeRouter()).test(.live) { liveClient in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { liveClient in
             let port = try #require(liveClient.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: AppEngineClientTests.token)
-            let client = LibraryClient.live(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = LibraryClient.live(endpoint, session: session)
             try await client.delete("org/gone")
             #expect(!FileManager.default.fileExists(atPath: cache.appending(path: "models--org--gone").path))
             await #expect(throws: EngineError.self) { try await client.delete("../x") }

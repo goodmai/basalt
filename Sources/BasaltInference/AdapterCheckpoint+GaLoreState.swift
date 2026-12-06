@@ -108,6 +108,7 @@ extension AdapterCheckpoint {
         guard let pWq = suffixes["p_wq"] else {
             return suffixes["p_scales"] == nil && suffixes["p_biases"] == nil
         }
+        guard (suffixes["p_scales"] != nil) == (suffixes["p_biases"] != nil) else { return false }
         guard !config.adaptiveRank else { return pWq.count == 2 }
         let canonical = GaLoreMath.canonicalShape(rows: shape[0], cols: shape[1])
         let rEff = min(config.rank, canonical.mEff)

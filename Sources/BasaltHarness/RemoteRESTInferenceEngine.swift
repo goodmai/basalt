@@ -13,6 +13,10 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
         self.session = URLSession(configuration: sessionConfiguration)
     }
 
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
     public var isLoaded: Bool { loaded }
 
     private var baseEndpoint: URL {
@@ -57,13 +61,12 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
         loaded = false
     }
 
-    public func generate(request: GenerationRequest) async throws(BasaltError) -> GenerationResponse {
-        let started = ContinuousClock.now
-        var urlRequest = URLRequest(url: baseEndpoint.appending(path: "v1/chat/completions"))
-        urlRequest.httpMethod = "POST"
-        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        urlRequest.timeoutInterval = 120
-        let wireMessages: [[String: String]] = [["role": "user", "content": request.prompt]]
+    private func buildChatRequestBody(from request: GenerationRequest) throws -> Data {
+        let wireMessages: [[String: String]] = if let msgs = request.messages, !msgs.isEmpty {
+            msgs.map { ["role": $0.role.rawValue, "content": $0.text] }
+        } else {
+            [["role": "user", "content": request.prompt]]
+        }
         var bodyObj: [String: Any] = [
             "model": modelName,
             "messages": wireMessages,
@@ -76,11 +79,22 @@ public actor RemoteRESTInferenceEngine: InferenceEngine {
         if let prefix = request.assistantPrefix, !prefix.isEmpty {
             bodyObj["assistant_prefix"] = prefix
         }
+        return try JSONSerialization.data(withJSONObject: bodyObj)
+    }
+
+    public func generate(request: GenerationRequest) async throws(BasaltError) -> GenerationResponse {
+        let started = ContinuousClock.now
+        var urlRequest = URLRequest(url: baseEndpoint.appending(path: "v1/chat/completions"))
+        urlRequest.httpMethod = "POST"
+        urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        urlRequest.timeoutInterval = 120
         do {
-            urlRequest.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
+            urlRequest.httpBody = try buildChatRequestBody(from: request)
             let (data, response) = try await session.data(for: urlRequest)
             guard let http = response as? HTTPURLResponse, (200 ..< 300).contains(http.statusCode) else {
-                throw BasaltError.inferenceError("remote REST generation failed with bad status")
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let snippet = String(decoding: data.prefix(256), as: UTF8.self)
+                throw BasaltError.inferenceError("remote REST generation failed with HTTP \(status): \(snippet)")
             }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let choices = json["choices"] as? [[String: Any]],

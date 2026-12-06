@@ -410,3 +410,61 @@ struct GaLoreOptimizerParityTests {
         #expect(roundTripped.optimizer == .qgalore)
     }
 }
+
+@Suite("GaLore 8-bit moment underflow guard and projector metadata checkpoint regressions")
+struct GaLoreQuantizedStateRegressionTests {
+    @Test("GaLoreQuantizedMoment preserves uniformly tiny second-moment values around 1e-24 without FP16 scale underflow")
+    func tinyMomentPreservesNonZeroScale() {
+        let tiny = MLXArray(Array(repeating: Float(1e-24), count: 64), [8, 8])
+        let quantized = GaLoreQuantizedCodec.quantizeMoment(tiny, bits: 8, isSigned: false)
+        let restored = GaLoreQuantizedCodec.dequantizeMoment(quantized)
+        eval(restored)
+        let values = restored.asArray(Float.self)
+        #expect(values.allSatisfy { $0 > 5e-25 && $0 < 2e-24 })
+
+        let zero = MLXArray.zeros([8, 8], dtype: .float32)
+        let zeroRestored = GaLoreQuantizedCodec.dequantizeMoment(
+            GaLoreQuantizedCodec.quantizeMoment(zero, bits: 8, isSigned: false)
+        )
+        eval(zeroRestored)
+        #expect(zeroRestored.asArray(Float.self).allSatisfy { $0 == 0 })
+    }
+
+    @Test("GaLoreOptimizer state restore keeps 16-bit fallback projector bits and checks adaptiveRank p_scales pairing")
+    func fallbackProjectorBitsAndAdaptivePairingRestore() {
+        var cfg = GaLoreConfig(rank: 4, updateProjGap: 2, scale: 0.25, stateBits: 8, projectorBits: 4)
+        cfg.minMatrixDim = 1
+        let opt = GaLoreOptimizer(learningRate: 1e-2, config: cfg)
+        let bag = GaLoreTestSupport.makeTwoLayerModule(shapes: [("0", [10, 12]), ("1", [10, 12])])
+        let grads = ModuleParameters.unflattened([
+            "linears.0.weight": GaLoreTestSupport.deterministicMatrix(rows: 10, cols: 12, phase: 0.2),
+            "linears.1.weight": GaLoreTestSupport.deterministicMatrix(rows: 10, cols: 12, phase: 0.9),
+        ])
+        opt.update(model: bag, gradients: grads)
+        eval(bag, opt.innerState())
+
+        let restored = GaLoreOptimizer(learningRate: 1e-2, config: cfg)
+        restored.update(parameters: opt.state())
+        eval(restored.innerState())
+        #expect(restored.states["linears.0.weight"]?.projector?.bits == 16)
+
+        var adaptiveOpts = TrainingOptimizerOptions(kind: .qgalore)
+        var adaptiveCfg = GaLoreConfig(rank: 4, updateProjGap: 2, scale: 0.25, stateBits: 8, projectorBits: 4)
+        adaptiveCfg.adaptiveRank = true
+        adaptiveOpts.galore = adaptiveCfg
+        let trainableShapes = ["linears.0.weight": [10, 12]]
+        let malformedStateShapes: [String: [Int]] = [
+            "linears.0.weight.step": [1],
+            "linears.0.weight.dims": [2],
+            "linears.0.weight.p_wq": [10, 4],
+            "linears.0.weight.p_scales": [10, 1],
+            "linears.0.weight.m_q": [4, 12],
+            "linears.0.weight.m_scales": [1],
+            "linears.0.weight.m_gscale": [1],
+            "linears.0.weight.v_q": [4, 12],
+            "linears.0.weight.v_scales": [1],
+            "linears.0.weight.v_gscale": [1],
+        ]
+        #expect(AdapterCheckpoint.mismatch(weights: trainableShapes, optimizer: malformedStateShapes, trainable: trainableShapes, options: adaptiveOpts) != nil)
+    }
+}

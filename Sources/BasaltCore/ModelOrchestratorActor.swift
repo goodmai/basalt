@@ -343,7 +343,7 @@ extension ModelOrchestratorActor {
             do {
                 plan = try await capped(request)
             } catch {
-                await gate.release(ticket)
+                await withTaskCancellationShield { await gate.release(ticket) }
                 throw error
             }
         }
@@ -393,7 +393,7 @@ extension ModelOrchestratorActor {
         guard state.reservations.bytes[ticket] == nil else { return }
         let reservations = state.reservations
         logger.warn("Refused with 503: this request needs \(bytes.rawValue >> 20) MB of KV cache and \(reservations.bytes.count) running requests hold \(reservations.held.rawValue >> 20) MB of the \(budget.rawValue >> 20) MB room; retry when one finishes.")
-        await gate.release(ticket)
+        await withTaskCancellationShield { await gate.release(ticket) }
         throw .serverBusy(retryAfterSeconds: 1)
     }
 
@@ -496,7 +496,7 @@ extension ModelOrchestratorActor {
             await cloudFallback?.recordLocalOutcome(request, response: response, localModel: routingModelKey)
             return (response, queueWait)
         } catch {
-            await telemetry.requestFinished()
+            await withTaskCancellationShield { await telemetry.requestFinished() }
             throw Self.basaltError(error, "Generation error")
         }
     }
@@ -522,9 +522,12 @@ extension ModelOrchestratorActor {
             let setup = Task { try await self.withTimeout(seconds: seconds) { try await self.engine.generateStream(request: validated) } }
             await gate.onCancel(ticket) { setup.cancel() }
             stream = try await withTaskCancellationHandler { try await setup.value } onCancel: { setup.cancel() }
+            try Task.checkCancellation()
         } catch {
-            await finish(ticket)
-            await telemetry.requestFinished()
+            await withTaskCancellationShield {
+                await finish(ticket)
+                await telemetry.requestFinished()
+            }
             throw Self.basaltError(error, "Stream setup error")
         }
         return (relay(stream, ticket: ticket, request: request, queueWait: queueWait), queueWait)
@@ -559,8 +562,11 @@ extension ModelOrchestratorActor {
                 }
                 continuation.finish()
             }
-            Task { await gate.onCancel(ticket) { task.cancel() } }
-            continuation.onTermination = { _ in task.cancel() }
+            let cancelHook = Task { await gate.onCancel(ticket) { task.cancel() } }
+            continuation.onTermination = { _ in
+                cancelHook.cancel()
+                task.cancel()
+            }
         }
     }
 

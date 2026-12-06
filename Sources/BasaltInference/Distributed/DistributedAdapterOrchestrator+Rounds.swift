@@ -15,6 +15,7 @@ extension DistributedAdapterOrchestrator {
             worldSize: max(1, spec.topology.peers.count),
             config: ZeRO2AdamWConfig(learningRate: spec.learningRate, emaDecay: spec.emaDecay)
         )
+        defer { await zero2.shutdown() }
         var currentWeights = state.params
         var latestEMA: [String: [Float]]?
         var evicted: [String] = []
@@ -45,7 +46,6 @@ extension DistributedAdapterOrchestrator {
             spec: spec
         )
         let activeIds = await currentActivePeerIds()
-        await zero2.shutdown()
         return DistributedTrainReport(
             mode: .zero2,
             roundsCompleted: lossHistory.count,

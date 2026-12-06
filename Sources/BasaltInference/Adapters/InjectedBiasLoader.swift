@@ -46,11 +46,13 @@ package enum InjectedBiasLoader {
     static func installInjectedBiases(biasKeys: Set<String>, in model: Module) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() {
-            guard let linear = leaf as? Linear, linear.bias == nil else { continue }
+            guard !(leaf is Quantized), let linear = leaf as? Linear, linear.bias == nil else { continue }
             let stripped = path.hasPrefix("language_model.")
                 ? String(path.dropFirst("language_model.".count))
                 : path
-            let matched = biasKeys.contains("\(path).bias") || biasKeys.contains("\(stripped).bias")
+            let matched = biasKeys.contains("\(path).bias")
+                || biasKeys.contains("\(stripped).bias")
+                || biasKeys.contains("language_model.\(path).bias")
             guard matched else { continue }
             let dummyBias = MLXArray.zeros([linear.shape.0], dtype: linear.weight.dtype)
             updates.append((path, Linear(weight: linear.weight, bias: dummyBias)))
@@ -65,7 +67,7 @@ package enum InjectedBiasLoader {
         guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
         var out: Set<String> = []
         for name in names where name.lowercased().hasSuffix(".safetensors") {
-            let url = directory.appending(component: name)
+            let url = directory.appending(component: name).resolvingSymlinksInPath()
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             if case .success(let hdr) = ModelInspector.readSafetensors(at: url, fileSize: size) {
                 for key in hdr.tensors.keys where key.hasSuffix(".bias") { out.insert(key) }

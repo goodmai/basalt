@@ -26,12 +26,15 @@ struct QATTrainingOptions: ParsableArguments {
 
     var isEnabled: Bool { qad || qarl || qatTarget != nil }
 
-    func validate(isSFT: Bool, isPrefOrRL: Bool) throws {
+    func validate(isSFT: Bool, isPrefOrRL: Bool, method: AdapterMethod? = nil) throws {
         if !isEnabled {
             if qadTeacher != nil || qatActMode != .w4a16 || qadLoss != .forwardKL || qadAlpha != 0.5 {
                 throw ValidationError("--qad-teacher, --qat-act-mode, --qad-loss, and --qad-alpha require --qad, --qarl, or --qat-target")
             }
             return
+        }
+        if let method, !method.supportsQAT {
+            throw ValidationError("QAT/QAD/QARL requires LoRA or DoRA adapter layers; '\(method.fineTuneTypeIdentifier)' is unsupported")
         }
         if qarl && isSFT && !isPrefOrRL {
             throw ValidationError("--qarl applies to --grpo, --dapo, --dpo-pairs, or --kto-data; use --qad for --dataset SFT")

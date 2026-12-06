@@ -55,7 +55,7 @@ struct GeminiDecisionTests {
             seen.withLock { $0.append((request.uri.path, request.headers[HTTPField.Name("x-goog-api-key")!], request.headers[.authorization])) }
             return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(string: Self.reply)))
         }
-        try await Application(router: router).test(.live) { client in
+        try await Application(router: router, server: BasaltHTTPServer.http1()).test(.live) { client in
             let port = try #require(client.port)
             let base = try #require(URL(string: "http://localhost:\(port)/v1beta"))
             let engine = try RemoteDecisionEngine(model: "gemini-decision-1", apiKey: "gm-test-key", provider: .gemini, baseURL: base)

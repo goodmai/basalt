@@ -149,9 +149,28 @@ public struct PowerSGDLowRankPacket: Sendable, Codable, Equatable {
     public var wireFloats: Int {
         leftP.count + rightQ.count
     }
+
+    public var hasValidShape: Bool {
+        guard rows > 0, cols > 0, rank > 0, rank <= min(rows, cols) else { return false }
+        let (pr, ov1) = rows.multipliedReportingOverflow(by: rank)
+        let (qr, ov2) = cols.multipliedReportingOverflow(by: rank)
+        let (_, ov3) = rows.multipliedReportingOverflow(by: cols)
+        guard !ov1, !ov2, !ov3 else { return false }
+        return leftP.count == pr && rightQ.count == qr
+    }
 }
 
 public enum PowerSGDCompressor {
+    public static func factor2D(shape: [Int], total: Int) -> (Int, Int) {
+        if shape.count == 2, shape[0] > 0, shape[1] > 0, shape[0] * shape[1] == total {
+            return (shape[0], shape[1])
+        }
+        guard total > 0 else { return (1, 1) }
+        var r = Int(Double(total).squareRoot())
+        while r > 1 && !total.isMultiple(of: r) { r -= 1 }
+        return (r, max(1, total / max(1, r)))
+    }
+
     public static func compress(
         matrix: [Float],
         rows: Int,
@@ -172,6 +191,7 @@ public enum PowerSGDCompressor {
     }
 
     public static func decompress(_ packet: PowerSGDLowRankPacket) -> [Float] {
+        guard packet.hasValidShape else { return [] }
         var out = [Float](repeating: 0, count: packet.rows * packet.cols)
         let r = packet.rank
         for i in 0 ..< packet.rows {

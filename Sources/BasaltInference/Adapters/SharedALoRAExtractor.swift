@@ -225,7 +225,7 @@ extension SharedALoRAExtractor {
             let layer = graph.layers[idx]
             guard let cacheIdx = layer.cacheIndex, cacheIdx < caches.count else { continue }
             let slice = SharedALoRACacheStore.materializeLayer(
-                prefill: prefill[idx], head: tenant.layers[idx], layer: layer, seqLen: seqLen)
+                prefill: prefill[idx], head: tenant.layers[layer.index], layer: layer, seqLen: seqLen)
             if let qCache = caches[cacheIdx] as? QuantizedKVCacheProtocol {
                 _ = qCache.updateQuantized(keys: slice.keys, values: slice.values)
             } else {

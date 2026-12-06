@@ -80,9 +80,11 @@ package final class QATAdapterLinear: Linear, LoRALayer {
         let base = loraLayer.reverted()
         let bias = QATLayerCodec.moduleBias(of: base)
         let mag = params["m"].map { $0 + MLXArray(0, dtype: $0.dtype) }
-        let (cfg, arrays) = QATCheckpointedCodec.capture(
+        guard let (cfg, arrays) = QATCheckpointedCodec.capture(
             base: base, bias: bias, scale: scale, grid: grid,
-            activationMode: activationMode, hasMagnitude: mag != nil)
+            activationMode: activationMode, hasMagnitude: mag != nil) else {
+            return nil
+        }
         let mac = base as? MACaQQuantizedLinear
         self.backing = Backing(innerLoRA: loraLayer, baseLayer: base)
         self.scale = scale
@@ -113,14 +115,17 @@ package final class QATAdapterLinear: Linear, LoRALayer {
     }
 
     package func fused() -> Module {
-        let wBase = stopGradient(QATLayerCodec.dequantizeDense(baseLayer, dtype: .float32))
-        let delta = MLXArray(scale) * matmul(loraB.T.asType(.float32), loraA.T.asType(.float32))
+        repackFused(weight: effectiveMergedWeight(dtype: .float32), activationModeOverride: nil)
+    }
+
+    private func effectiveMergedWeight(dtype dt: DType) -> MLXArray {
+        let wBase = stopGradient(QATLayerCodec.dequantizeDense(baseLayer, dtype: dt))
+        let delta = MLXArray(scale, dtype: dt) * matmul(loraB.T.asType(dt), loraA.T.asType(dt))
         var wEff = wBase + delta
         if let magnitude {
-            let denom = maximum(sqrt((wEff * wEff).sum(axis: -1, keepDims: true)), Float(1e-8))
-            wEff = wEff * (magnitude.asType(.float32).reshaped([-1, 1]) / denom)
+            wEff = QATCheckpointedCodec.applyDoRAMagnitude(wEff, magnitude: magnitude, targetDType: dt, detachNorm: true)
         }
-        return repackFused(weight: wEff)
+        return wEff
     }
 
     package override func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -149,24 +154,19 @@ package final class QATAdapterLinear: Linear, LoRALayer {
         }
         let sameGrid = QATLayerCodec.inferGrid(from: baseLayer) == grid
         let hasDelta = magnitude != nil || abs(loraB).max().item(Float.self) > 0
+        let baseMacMode = (baseLayer as? MACaQQuantizedLinear)?.activationMode ?? .fp16
+        let avoidsDoubleActQuant = baseMacMode == .fp16 || activationMode == .w4a16
         let built: Module
-        if sameGrid && !hasDelta {
+        if sameGrid && !hasDelta && avoidsDoubleActQuant {
             built = baseLayer
         } else if sameGrid {
-            built = fused()
+            let override: MACaQActivationMode? = activationMode == .w4a16 ? nil : .fp16
+            built = repackFused(weight: effectiveMergedWeight(dtype: .float32), activationModeOverride: override)
             eval(built)
         } else {
-            let wBase = stopGradient(QATLayerCodec.dequantizeDense(baseLayer, dtype: config.computeDType))
             let dt = config.computeDType
-            let delta = MLXArray(scale, dtype: dt) * matmul(loraB.T.asType(dt), loraA.T.asType(dt))
-            var wEff = wBase + delta
-            if let magnitude {
-                let wf = wEff.asType(.float32)
-                let denom = maximum(sqrt((wf * wf).sum(axis: -1, keepDims: true)), Float(1e-8))
-                wEff = (wf * (magnitude.asType(.float32).reshaped([-1, 1]) / denom)).asType(dt)
-            }
             let wHat = QATFakeQuantizer.fakeQuantize(
-                wEff, grid: grid, preScale: preScale, levels: levels,
+                effectiveMergedWeight(dtype: dt), grid: grid, preScale: preScale, levels: levels,
                 alreadyRotated: false, scaleDType: config.scaleDType).asType(dt)
             built = Linear(weight: wHat, bias: baseBias)
             eval(built)
@@ -177,7 +177,7 @@ package final class QATAdapterLinear: Linear, LoRALayer {
 }
 
 extension QATAdapterLinear {
-    private func repackFused(weight wEff: MLXArray) -> Module {
+    private func repackFused(weight wEff: MLXArray, activationModeOverride: MACaQActivationMode?) -> Module {
         if let mac = baseLayer as? MACaQQuantizedLinear {
             let noRow: MLXArray
             if let rs = mac.rowScale {
@@ -190,7 +190,7 @@ extension QATAdapterLinear {
             let rotated = MACaQFusedKernels.differentiableBlockHadamard(noRow, scaleVector: invScale, blockSize: mac.hadamardBlock)
             return QATLayerCodec.repackMACaQLinear(
                 rotatedWeight: rotated, bias: baseBias, grid: grid, scaleDType: mac.scales.dtype,
-                context: .init(hadamardBlock: mac.hadamardBlock, preScale: mac.preScale, rowScale: mac.rowScale, levels: mac.levels, actMode: mac.activationMode))
+                context: .init(hadamardBlock: mac.hadamardBlock, preScale: mac.preScale, rowScale: mac.rowScale, levels: mac.levels, actMode: activationModeOverride ?? mac.activationMode))
         }
         if let rgs = baseLayer as? Raon1GlobalScaledLinear {
             let (wq, scales, rawGlobal) = WeightConverter.quantizedNVFP4(wEff)
@@ -219,7 +219,7 @@ private enum QATCheckpointedCodec {
         grid: QATGridSpec,
         activationMode: QATActivationMode,
         hasMagnitude: Bool
-    ) -> (QATAdapterConfig, [MLXArray]) {
+    ) -> (QATAdapterConfig, [MLXArray])? {
         let sDType = QATLayerCodec.scaleDType(of: base)
         var arrs: [MLXArray] = bias.map { [$0] } ?? []
         if let mac = base as? MACaQQuantizedLinear {
@@ -247,7 +247,7 @@ private enum QATCheckpointedCodec {
         arrs: inout [MLXArray],
         sDType: DType,
         meta: QATCaptureMeta
-    ) -> (QATAdapterConfig, [MLXArray]) {
+    ) -> (QATAdapterConfig, [MLXArray])? {
         if let rgs = base as? Raon1GlobalScaledLinear {
             arrs.append(contentsOf: [rgs.weight, rgs.scales, rgs.globalScale])
             return (QATAdapterConfig(
@@ -276,7 +276,7 @@ private enum QATCheckpointedCodec {
                 hasBiasesTensor: ql.biases != nil, hasGlobalScale: ql.globalScale != nil,
                 hasLevels: false, hasRowScale: false), arrs)
         }
-        let lin = base as! Linear
+        guard let lin = base as? Linear else { return nil }
         arrs.append(lin.weight)
         let cDT: DType = lin.weight.dtype.isFloatingPoint ? lin.weight.dtype : .bfloat16
         return (QATAdapterConfig(
@@ -355,6 +355,19 @@ private enum QATCheckpointedCodec {
         return (dense.dtype == dt ? dense : dense.asType(dt), bias, pre, levels)
     }
 
+    fileprivate static func applyDoRAMagnitude(
+        _ weight: MLXArray,
+        magnitude: MLXArray,
+        targetDType: DType,
+        detachNorm: Bool
+    ) -> MLXArray {
+        let wf = weight.asType(.float32)
+        let normSq = (wf * wf).sum(axis: -1, keepDims: true)
+        let rawNorm = sqrt(maximum(normSq, Float(1e-16)))
+        let denom = detachNorm ? stopGradient(rawNorm) : rawNorm
+        return (wf * (magnitude.asType(.float32).reshaped([-1, 1]) / denom)).asType(targetDType)
+    }
+
     private static func quantizedWeight(config: QATAdapterConfig, primals: [MLXArray]) -> (wHat: MLXArray, bias: MLXArray?) {
         let baseIdx = config.hasMagnitude ? 4 : 3
         let unpacked = unpackDense(config: config, primals: primals, offset: baseIdx)
@@ -362,9 +375,7 @@ private enum QATCheckpointedCodec {
         let delta = MLXArray(config.scale, dtype: dt) * matmul(primals[2].T.asType(dt), primals[1].T.asType(dt))
         var wEff = stopGradient(unpacked.dense) + delta
         if config.hasMagnitude {
-            let wf = wEff.asType(.float32)
-            let denom = maximum(sqrt((wf * wf).sum(axis: -1, keepDims: true)), Float(1e-8))
-            wEff = (wf * (primals[3].asType(.float32).reshaped([-1, 1]) / denom)).asType(dt)
+            wEff = applyDoRAMagnitude(wEff, magnitude: primals[3], targetDType: dt, detachNorm: true)
         }
         let wHat = QATFakeQuantizer.fakeQuantize(
             wEff, grid: config.grid, preScale: unpacked.preScale, levels: unpacked.levels,

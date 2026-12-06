@@ -268,10 +268,12 @@ struct UniversalConverterEndToEndTests {
         let hub = ModelHubOperations(converter: UniversalConverterTests.StubConversionService()) { _, _ in URL(fileURLWithPath: "/tmp") }
         let server = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "mock", apiKey: "conv-tok")).withModelHub(hub)
 
-        try await Application(router: server.makeRouter()).test(.live) { live in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let ep = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "conv-tok")
-            let client = LibraryClient.live(ep, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = LibraryClient.live(ep, session: session)
             let plan = try await client.planConversion("org/src", .macaqMXFP4, 16.0, true)
             #expect(plan.target == "macaq:mxfp4" && plan.supportsPVTune)
 
@@ -285,7 +287,7 @@ struct UniversalConverterEndToEndTests {
             let body = try JSONEncoder().encode(syncReq)
             var urlReq = ep.request("v1/models/convert", method: "POST", body: body)
             urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let (data, resp) = try await URLSession.isolated.data(for: urlReq)
+            let (data, resp) = try await session.data(for: urlReq)
             #expect((resp as? HTTPURLResponse)?.statusCode == 200)
             let decoded = try JSONDecoder().decode(ModelConversionResult.self, from: data)
             #expect(decoded.shards == 1)

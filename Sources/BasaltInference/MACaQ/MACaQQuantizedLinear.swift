@@ -474,7 +474,7 @@ package enum MACaQNativeLoader {
         guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
         var out: Set<String> = []
         for name in names where name.lowercased().hasSuffix(".safetensors") {
-            let url = directory.appending(component: name)
+            let url = directory.appending(component: name).resolvingSymlinksInPath()
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             if case .success(let hdr) = ModelInspector.readSafetensors(at: url, fileSize: size) {
                 for key in hdr.tensors.keys where key.hasSuffix(".scales") { out.insert(key) }

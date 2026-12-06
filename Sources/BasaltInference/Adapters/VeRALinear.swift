@@ -188,6 +188,7 @@ public final class VeRALinear: Linear, VeRAAdapterLayer {
 public final class QuantizedVeRALinear: QuantizedLinear, VeRAAdapterLayer {
     public let veraConfig: VeRAConfig
     private let basisSlice: VeRABasisSlice
+    private let baseExtras: QuantizedAdapterExtras
     @ParameterInfo(key: "vera_lambda_d") public var lambdaD: MLXArray
     @ParameterInfo(key: "vera_lambda_b") public var lambdaB: MLXArray
     public var adapterScale: Float { veraConfig.scale }
@@ -220,27 +221,17 @@ public final class QuantizedVeRALinear: QuantizedLinear, VeRAAdapterLayer {
         )
         self.veraConfig = config
         self.basisSlice = VeRABasisSlice(a: sliced.a, b: sliced.b)
+        self.baseExtras = QuantizedAdapterExtras(bias: linear.bias, globalScale: linear.globalScale)
         self._lambdaD.wrappedValue = initVecs.lambdaD
         self._lambdaB.wrappedValue = initVecs.lambdaB
-        if linear.mode == .affine {
-            super.init(
-                weight: linear.weight,
-                bias: linear.bias,
-                scales: linear.scales,
-                biases: linear.biases,
-                groupSize: linear.groupSize,
-                bits: linear.bits
-            )
-        } else {
-            super.init(
-                weight: linear.weight,
-                scales: linear.scales,
-                biases: linear.biases,
-                groupSize: linear.groupSize,
-                bits: linear.bits,
-                mode: linear.mode
-            )
-        }
+        super.init(
+            weight: linear.weight,
+            scales: linear.scales,
+            biases: linear.biases,
+            groupSize: linear.groupSize,
+            bits: linear.bits,
+            mode: linear.mode
+        )
         train(linear.training)
         freeze()
     }
@@ -256,35 +247,16 @@ public final class QuantizedVeRALinear: QuantizedLinear, VeRAAdapterLayer {
     }
 
     public func fused() -> Module {
-        let base = SpectralLoRAMath.baseDenseWeight(of: self)
-        let updated = (base + materializeDeltaWeight()).asType(PEFTLoRAReader.computeType(of: self))
-        return QuantizedLinear(
-            weight: updated,
-            bias: bias,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
+        baseExtras.fusedLinear(layer: self, delta: materializeDeltaWeight())
     }
 
     public func reverted() -> Module {
-        QuantizedLinear(
-            weight: weight,
-            bias: bias,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
+        baseExtras.revertedLinear(layer: self)
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let baseInput = x.asType(targetDType)
-        let baseOut = super.callAsFunction(baseInput)
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
+        let baseOut = baseExtras.apply(to: super.callAsFunction(baseInput))
         guard loraEnabled else { return baseOut }
         let delta = VeRAMath.forwardDelta(
             x: baseInput,

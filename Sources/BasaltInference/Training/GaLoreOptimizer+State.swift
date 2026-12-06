@@ -65,7 +65,7 @@ extension GaLoreOptimizer {
                 biases: dict["p_biases"],
                 rows: mEff,
                 cols: rEff,
-                bits: quantized ? 4 : config.projectorBits
+                bits: quantized ? 4 : (wq.dtype == .float32 ? 32 : 16)
             )
         }
         let mMoment = GaLoreQuantizedMoment(

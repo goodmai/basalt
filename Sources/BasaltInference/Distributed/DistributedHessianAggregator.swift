@@ -12,6 +12,15 @@ package actor LoopbackComputeGate {
     package var peerParameters: [String: [String: [Float]]] = [:]
     package var peerBatches: [String: [[Int32]]] = [:]
     package var peerEF21: [String: [String: EF21ResidualState]] = [:]
+    private var executeHook: (@Sendable () async -> Void)?
+
+    package func setExecuteHook(_ hook: (@Sendable () async -> Void)?) {
+        executeHook = hook
+    }
+
+    package func consumeExecuteHook() -> (@Sendable () async -> Void)? {
+        executeHook
+    }
 
     package init() {}
 
@@ -73,9 +82,10 @@ package actor LoopbackPeerNodeActor {
     private let secret: String
     private let computeGate: LoopbackComputeGate
     private var sessionKey: Data?
+    private var sessionEpoch: UInt64 = 0
     private var nextOutboundSeq: UInt64 = 1
     private var inboundReplay = ClusterFrameAuth.ReplayWindow()
-    private var seenChallengeNonces: Set<Data> = []
+    private var seenChallengeNonces = ClusterFrameAuth.BoundedNonceCache()
     private var disconnectOnEpochs: Set<UInt64>
     private var corruptMACOnEpochs: Set<UInt64>
     private var disconnected = false
@@ -109,6 +119,7 @@ package actor LoopbackPeerNodeActor {
         }
         let accepted = try ClusterFrameAuth.acceptChallenge(challenge, responder: identity, secret: secret)
         seenChallengeNonces.insert(challenge.nonce)
+        sessionEpoch &+= 1
         sessionKey = accepted.sessionKey
         nextOutboundSeq = 1
         inboundReplay = ClusterFrameAuth.ReplayWindow()
@@ -122,6 +133,7 @@ package actor LoopbackPeerNodeActor {
         guard let key = sessionKey else {
             throw .unauthenticatedPeer(peerId: identity.peerId)
         }
+        let expectedSessionEpoch = sessionEpoch
         let decoded = try ClusterFrameAuth.openFrame(
             sealedFrame.bytes, sessionKey: key, replayWindow: &inboundReplay)
         if disconnectOnEpochs.contains(decoded.epoch) {
@@ -132,13 +144,19 @@ package actor LoopbackPeerNodeActor {
             throw .malformedFrame("unable to decode work request on '\(identity.peerId)'")
         }
         let response = try await computeGate.execute(peerId: identity.peerId, request: req)
+        guard !disconnected else {
+            throw .peerDisconnected(peerId: identity.peerId, reason: "peer disconnected")
+        }
+        guard sessionEpoch == expectedSessionEpoch, let activeKey = sessionKey else {
+            throw .unauthenticatedPeer(peerId: identity.peerId)
+        }
         guard let outBytes = try? JSONEncoder().encode(response) else {
             throw .malformedFrame("unable to encode work response on '\(identity.peerId)'")
         }
         let seq = nextOutboundSeq
         nextOutboundSeq += 1
         var reply = try ClusterFrameAuth.sealFrame(
-            kind: .tensor, epoch: decoded.epoch, sequence: seq, payload: outBytes, sessionKey: key)
+            kind: .tensor, epoch: decoded.epoch, sequence: seq, payload: outBytes, sessionKey: activeKey)
         if corruptMACOnEpochs.contains(decoded.epoch), reply.count > 30 {
             reply[30] ^= 0xFF
         }
@@ -147,6 +165,7 @@ package actor LoopbackPeerNodeActor {
 
     package func markDisconnected() async {
         disconnected = true
+        sessionEpoch &+= 1
         sessionKey = nil
         await computeGate.removeRank(peerId: identity.peerId)
     }
