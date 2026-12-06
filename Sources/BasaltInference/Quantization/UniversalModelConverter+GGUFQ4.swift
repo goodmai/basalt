@@ -54,6 +54,7 @@ extension UniversalModelConverter {
               request.target == .affine(bits: GGUFQ4Repacker.bits, groupSize: GGUFQ4Repacker.groupSize),
               !request.pvTune,
               !request.macaqRefine,
+              !request.qatRefine,
               request.adapter == nil,
               (request.recipe ?? "rtn").lowercased() == "rtn",
               let entries = GGUFNativeLoader.entries(in: sourceURL),

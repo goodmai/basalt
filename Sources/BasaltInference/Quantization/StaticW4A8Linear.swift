@@ -9,22 +9,40 @@ package final class StaticW4A8Linear: QuantizedLinear {
     package init(replacing layer: QuantizedLinear, actScales: MLXArray? = nil) {
         self._actScales.wrappedValue = actScales
         super.init(
-            weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
-            groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode, globalScale: layer.globalScale)
+            weight: layer.weight, bias: layer.bias, scales: layer.scales,
+            biases: layer.biases, groupSize: layer.groupSize, bits: layer.bits)
         freeze()
         train(false)
     }
 
-    package init(
-        weight: MLXArray, bias: MLXArray? = nil, scales: MLXArray, biases: MLXArray,
+    private init(
+        weight: MLXArray, scales: MLXArray, biases: MLXArray,
         actScales: MLXArray?, groupSize: Int, bits: Int
     ) {
         self._actScales.wrappedValue = actScales
         super.init(
-            weight: weight, bias: bias, scales: scales, biases: biases,
-            groupSize: groupSize, bits: bits, mode: .affine, globalScale: nil)
+            weight: weight, bias: nil, scales: scales,
+            biases: biases, groupSize: groupSize, bits: bits)
         freeze()
         train(false)
+    }
+
+    package static func placeholder(
+        replacing linear: Linear,
+        actScales: MLXArray?,
+        groupSize: Int,
+        bits: Int
+    ) -> StaticW4A8Linear {
+        let (outputs, inputs) = linear.shape
+        let layer = StaticW4A8Linear(
+            weight: MLXArray.zeros([outputs, (inputs * bits) / 32], dtype: .uint32),
+            scales: MLXArray.zeros([outputs, inputs / groupSize], dtype: .bfloat16),
+            biases: MLXArray.zeros([outputs, inputs / groupSize], dtype: .bfloat16),
+            actScales: actScales, groupSize: groupSize, bits: bits)
+        if let bias = linear.bias {
+            layer.bias = bias
+        }
+        return layer
     }
 
     package func validateActScales() throws(BasaltError) {
@@ -186,6 +204,7 @@ private enum StaticW4A8MSL {
             const int g = col / G;
             const float s = float(s_row[g]);
             const float b = float(b_row[g]);
+            const bool validScale = isfinite(sc) && sc > 0.0f;
             float wv;
             if (BITS == 4) {
                 const uint nib = (w_row[col >> 3] >> uint((col & 7) * 4)) & 15u;
@@ -198,7 +217,7 @@ private enum StaticW4A8MSL {
             for (int r = 0; r < MTILE; ++r) {
                 const int mr = m0 + r;
                 const float xv = (mr < M) ? float(x[size_t(mr) * size_t(K) + size_t(col)]) : 0.0f;
-                const float xq = (mr < M && sc > 0.0f) ? basalt_quant_dequant_fp8_e4m3(xv, sc) : 0.0f;
+                const float xq = (mr < M && validScale) ? basalt_quant_dequant_fp8_e4m3(xv, sc) : 0.0f;
                 acc[r] = fma(xq, wv, acc[r]);
             }
         }

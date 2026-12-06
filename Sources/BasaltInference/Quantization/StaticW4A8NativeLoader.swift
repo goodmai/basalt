@@ -52,21 +52,25 @@ package enum StaticW4A8NativeLoader {
         return decoded
     }
 
-    package static func actScaleKeys(in directory: URL) -> Set<String> {
+    package static func actScaleShapes(in directory: URL) -> [String: [Int]] {
         let fm = FileManager.default
         let files = ((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
             .filter { $0.hasSuffix(".safetensors") && !$0.hasPrefix(".") }
             .sorted()
-        var found: Set<String> = []
+        var found: [String: [Int]] = [:]
         for name in files {
             let url = directory.appending(component: name)
             let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             guard case .success(let header) = ModelInspector.readSafetensors(at: url, fileSize: size) else { continue }
-            for key in header.tensors.keys where key.hasSuffix(".act_scales") {
-                found.insert(String(key.dropLast(".act_scales".count)))
+            for (key, meta) in header.tensors where key.hasSuffix(".act_scales") {
+                found[String(key.dropLast(".act_scales".count))] = meta.shape
             }
         }
         return found
+    }
+
+    package static func actScaleKeys(in directory: URL) -> Set<String> {
+        Set(actScaleShapes(in: directory).keys)
     }
 
     package static func loadContainer(
@@ -74,8 +78,8 @@ package enum StaticW4A8NativeLoader {
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
         let manifest = try manifest(in: directory)
-        let actKeys = actScaleKeys(in: directory)
-        guard manifest != nil || !actKeys.isEmpty else { return nil }
+        let actShapes = actScaleShapes(in: directory)
+        guard manifest != nil || !actShapes.isEmpty else { return nil }
         let rawConfig = try Data(contentsOf: directory.appending(component: "config.json"))
         guard let json = (try? JSONSerialization.jsonObject(with: rawConfig)) as? [String: Any],
               let modelType = (json["model_type"] as? String)
@@ -91,7 +95,7 @@ package enum StaticW4A8NativeLoader {
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
-                try install(in: model, perLayer: perLayer, actScalePrefixes: actKeys)
+                try install(in: model, perLayer: perLayer, actScaleShapes: actShapes)
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
                 let container = try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
                 try await container.perform { context in
@@ -108,13 +112,16 @@ package enum StaticW4A8NativeLoader {
     package static func install(
         in model: Module,
         perLayer: BaseConfiguration.PerLayerQuantization,
-        actScalePrefixes: Set<String>
+        actScaleShapes: [String: [Int]]
     ) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) {
             let stripped = path.hasPrefix("language_model.")
                 ? String(path.dropFirst("language_model.".count)) : path
-            guard actScalePrefixes.contains(path) || actScalePrefixes.contains(stripped),
+            let matchedShape = actScaleShapes[path]
+                ?? actScaleShapes[stripped]
+                ?? actScaleShapes["language_model.\(path)"]
+            guard let scaleShape = matchedShape,
                   let linear = leaf as? Linear,
                   let q = perLayer.quantization(layer: path) ?? perLayer.quantization(layer: stripped) else {
                 continue
@@ -123,20 +130,20 @@ package enum StaticW4A8NativeLoader {
                 throw .invalidRequestStructure(
                     details: "static W4A8: \(path) requires affine 4/8-bit with groupSize 32/64/128, got \(q.mode.rawValue):\(q.bits):\(q.groupSize)")
             }
-            let (outputs, inputs) = linear.shape
-            let weight = MLXArray.zeros([outputs, (inputs * q.bits) / 32], dtype: .uint32)
-            let scales = MLXArray.zeros([outputs, inputs / q.groupSize], dtype: .bfloat16)
-            let biases = MLXArray.zeros([outputs, inputs / q.groupSize], dtype: .bfloat16)
-            let layer = StaticW4A8Linear(
-                weight: weight, bias: linear.bias, scales: scales, biases: biases,
-                actScales: MLXArray.ones([1], dtype: .float32), groupSize: q.groupSize, bits: q.bits)
+            let (_, inputs) = linear.shape
+            _ = try QATStaticActivationSpec.inferredGranularity(shape: scaleShape, inputs: inputs)
+            let layer = StaticW4A8Linear.placeholder(
+                replacing: linear,
+                actScales: MLXArray.ones(scaleShape, dtype: .float32),
+                groupSize: q.groupSize,
+                bits: q.bits)
             updates.append((path, layer))
         }
         FlintModel.applyLeafModuleUpdates(updates, in: model)
     }
 
     package static func validateLoaded(model: Module, manifest: Manifest?) throws(BasaltError) {
-        for (path, module) in model.leafModules().flattened() {
+        for (_, module) in model.leafModules().flattened() {
             guard let layer = module as? StaticW4A8Linear else { continue }
             try layer.validateActScales()
             if let manifest, let actScales = layer.actScales {

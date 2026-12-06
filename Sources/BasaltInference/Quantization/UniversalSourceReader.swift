@@ -23,6 +23,7 @@ package enum UniversalSourceReader {
         "prism_hadamard",
         "raon_global_scaled_linears",
         "qat_refined",
+        StaticW4A8NativeLoader.configKey,
     ]
 
     package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
@@ -60,7 +61,7 @@ package enum UniversalSourceReader {
             return DetectedSourceCheckpoint(format: "modelopt:\(algorithm.lowercased())", effectiveBPW: 4.5, totalBytes: bytes, requiresCanonicalDecode: true)
         }
         if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
-            return detectStandardQuant(quant, at: directory, bytes: bytes)
+            return detectStandardQuant(quant, json: json, at: directory, bytes: bytes)
         }
         return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
     }
@@ -117,11 +118,23 @@ package enum UniversalSourceReader {
         return DetectedSourceCheckpoint(format: label, effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
     }
 
-    private static func detectStandardQuant(_ quant: [String: Any], at directory: URL, bytes: Int64) -> DetectedSourceCheckpoint {
+    private static func detectStandardQuant(
+        _ quant: [String: Any],
+        json: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint {
         let quantMethod = ((quant["quant_method"] as? String) ?? "").lowercased()
         let mode = ((quant["mode"] as? String) ?? "affine").lowercased()
         let bits = (quant["bits"] as? Int) ?? 4
         let group = (quant["group_size"] as? Int) ?? 64
+        if json[StaticW4A8NativeLoader.configKey] != nil || hasActScales(in: directory) {
+            return DetectedSourceCheckpoint(
+                format: "qat-static-w4a8:\(bits):\(group)",
+                effectiveBPW: Double(bits) + 32.0 / Double(max(1, group)),
+                totalBytes: bytes,
+                requiresCanonicalDecode: true)
+        }
         if quantMethod == "mxfp8" || mode == "mxfp8" {
             let isHF = hasWeightScaleInv(in: directory) || (quantMethod == "mxfp8" && quant["mode"] == nil)
             return DetectedSourceCheckpoint(

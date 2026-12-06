@@ -58,6 +58,13 @@ package enum QATDirectoryRefiner {
                     try writeProvenance(summary: summary, config: config, into: output)
                 }
             }
+            if config.activationMode == .w4a8 {
+                let calBatches = trainBatches.prefix(min(8, trainBatches.count)).map { MLXArray($0.tokens)[.newAxis] }
+                _ = try withTaskCancellationShield {
+                    try StaticW4A8Calibrator.calibrateAndExport(
+                        model: ctx.model, tokenBatches: calBatches, granularity: .perChannel, into: output)
+                }
+            }
             return summary
         }
     }

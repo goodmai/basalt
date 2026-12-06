@@ -35,6 +35,10 @@ extension UniversalSourceReader {
         hasTensorSuffix(".weight_scale_inv", in: directory)
     }
 
+    static func hasActScales(in directory: URL) -> Bool {
+        hasTensorSuffix(".act_scales", in: directory)
+    }
+
     private static func indexWeightMap(in directory: URL) -> [String: String]? {
         guard let data = try? Data(contentsOf: directory.appending(component: "model.safetensors.index.json")),
               let index = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -58,7 +62,7 @@ extension UniversalSourceReader {
         return present.sorted()
     }
 
-    private static func hasTensorSuffix(_ suffix: String, in directory: URL) -> Bool {
+    static func hasTensorSuffix(_ suffix: String, in directory: URL) -> Bool {
         let fm = FileManager.default
         if let weightMap = indexWeightMap(in: directory) {
             let files = Set((try? fm.contentsOfDirectory(atPath: directory.path)) ?? [])
