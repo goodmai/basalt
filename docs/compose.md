@@ -339,12 +339,16 @@ A `version: 2` file may declare `adapters:` trained on Hugging Face NVIDIA Nemot
 adapters:
   code_oft:
     base: chat
-    method: oft              # lora | dora | adalora | phm | oft
+    method: oft              # lora | dora | adalora | phm | oft | moe_lora
     rank: 16
     target_rank: 8
     scale: 10.0
     lora_alpha: 32.0         # optional alpha for LoRA/DoRA/AdaLoRA (cannot combine with scale)
     use_rslora: true         # rank-stabilized scaling alpha / sqrt(r)
+    moe_experts: 4           # MoE-LoRA / HydraLoRA expert count (method: moe_lora)
+    moe_top_k: 2             # active routed experts per token
+    moe_shared_a: true       # HydraLoRA shared-A / private-B routing
+    moe_load_balance_weight: 0.01  # Switch load-balancing auxiliary loss weight
     hypercomplex_dim: 8
     factor_rank: 1
     shared_basis: true
