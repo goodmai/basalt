@@ -57,12 +57,16 @@ from solver_model import (
 )
 import train_domain_adapters
 from train_domain_adapters import (
+    DEFAULT_V11_GENTLE_LRS,
+    _align_rubik_value_targets,
     _build_rubik67_dataset,
     _compute_rubik67_bellman_targets,
     _domain_adapter_step,
     _eval_domain_subset,
     _extract_domain_corpus_tensors,
     _generate_domain_online_batch,
+    _parse_lr_overrides,
+    _resolve_kl_anchor,
     _sample_domain_batch,
     run_domain_adapter_training,
     train_domain_adapter,
@@ -727,3 +731,37 @@ def test_fine_online_batch_generators_and_stockfish(tmp_path: Path) -> None:
         anchor_state=anc_st,
     )
     assert all(torch.isfinite(torch.tensor(v)) for v in rep_c.values())
+
+
+def test_v11_corpus_v9_gentle_helpers_and_sharpen() -> None:
+    batch_d = {"dist": torch.tensor([0.0, 10.5, 30.0], dtype=torch.float32)}
+    _align_rubik_value_targets(batch_d, "rubik_4x4")
+    assert torch.allclose(batch_d["val"], torch.tensor([1.0, 0.0, -0.88], dtype=torch.float32))
+    assert torch.all((batch_d["nnue_win_prob"] >= 1e-4) & (batch_d["nnue_win_prob"] <= 1.0 - 1e-4))
+
+    lr_v9 = _parse_lr_overrides("", -1.0, using_v9=True)
+    for k, v in DEFAULT_V11_GENTLE_LRS.items():
+        assert lr_v9[k] == pytest.approx(v)
+    assert _resolve_kl_anchor("rubik_6x6", argparse.Namespace(kl_anchor=0.15, rubik_kl_anchor=-1.0, corpus_v9="/tmp/c9.pt")) == pytest.approx(1.5)
+    assert _resolve_kl_anchor("rubik_6x6", argparse.Namespace(kl_anchor=0.15, rubik_kl_anchor=-1.0, corpus_v9="")) == pytest.approx(0.0)
+
+    base_r, b_s, b_o, _ = _tiny_model_and_banks(seed=91)
+    m_r = DomainAdaptedSolverModel(base_r, layout="fine", rank=4, alpha=4.0, use_dora=True)
+    r4_batch = _build_rubik67_dataset(4, forbidden_hashes=set(), seed=91, max_depth=6, device=torch.device("cpu"), sizes=(4,), min_depth=2)
+    r4_batch["dom"].fill_(2)
+    opt_r = torch.optim.SGD(m_r.configure_trainable_domain("rubik_4x4"), lr=0.01)
+    rep_r = _domain_adapter_step(
+        model=m_r,
+        domain_name="rubik_4x4",
+        optimizer=opt_r,
+        scaler=None,
+        amp_dtype=torch.float32,
+        use_amp=False,
+        bank_s=b_s,
+        bank_o=b_o,
+        batch=r4_batch,
+        kl_anchor=1.5,
+        bellman_now=False,
+        sharpen_rubik_pow=4.0,
+    )
+    assert all(torch.isfinite(torch.tensor(v)) for v in rep_r.values())

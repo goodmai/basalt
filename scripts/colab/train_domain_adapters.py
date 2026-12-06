@@ -47,6 +47,10 @@ from corpus_v8 import (
     load_corpus_v8_for_trainer,
     resolve_stockfish_path,
 )
+from corpus_v9 import (
+    extract_v9_forbidden_hashes,
+    load_corpus_v9_for_trainer,
+)
 from domain_adapters import (
     ALL_ADAPTER_TO_BUCKETS,
     BUCKET_TO_ADAPTER,
@@ -83,19 +87,48 @@ from train_solver_v3 import (
 )
 
 DEFAULT_DOMAIN_LRS: dict[str, float] = {
-    "rubik_2x2": 2.0e-4,
+    "rubik_2x2": 1.2e-4,
     "rubik_3x3_5x5": 2.0e-4,
     "rubik_6x6_7x7": 4.0e-4,
     "draughts100": 1.0e-4,
     "chess_and_960": 1.2e-4,
     "rubik_3x3": 1.5e-4,
-    "rubik_4x4": 1.5e-4,
-    "rubik_5x5": 1.5e-4,
-    "rubik_6x6": 2.5e-4,
-    "rubik_7x7": 2.5e-4,
-    "chess": 1.5e-4,
-    "chess960": 1.5e-4,
+    "rubik_4x4": 1.2e-4,
+    "rubik_5x5": 1.2e-4,
+    "rubik_6x6": 1.5e-4,
+    "rubik_7x7": 1.5e-4,
+    "chess": 8.0e-5,
+    "chess960": 8.0e-5,
 }
+
+DEFAULT_V11_GENTLE_LRS: dict[str, float] = {
+    "rubik_2x2": 3.0e-5,
+    "rubik_3x3": 3.0e-5,
+    "rubik_4x4": 3.0e-5,
+    "rubik_5x5": 3.0e-5,
+    "rubik_6x6": 2.5e-5,
+    "rubik_7x7": 2.5e-5,
+    "chess": 2.5e-5,
+    "chess960": 2.5e-5,
+}
+
+_RUBIK_VAL_DENOMS: dict[str, float] = {
+    "rubik_2x2": 16.0,
+    "rubik_3x3": 21.0,
+    "rubik_4x4": 21.0,
+    "rubik_5x5": 22.0,
+    "rubik_6x6": 22.0,
+    "rubik_7x7": 24.0,
+}
+
+
+def _align_rubik_value_targets(data: dict[str, torch.Tensor], domain_name: str) -> None:
+    denom = _RUBIK_VAL_DENOMS.get(domain_name)
+    if denom is None or "dist" not in data:
+        return
+    val_t = torch.clamp(1.0 - 2.0 * torch.clamp(data["dist"], min=0.0, max=denom) / denom, min=-0.88, max=1.0)
+    data["val"] = val_t
+    data["nnue_win_prob"] = torch.clamp(0.5 * (val_t + 1.0), min=1e-4, max=1.0 - 1e-4)
 
 
 def _pack_rubik67_legal(legal: list[int], alts: list[int]) -> np.ndarray:
@@ -241,10 +274,13 @@ def _build_rubik67_dataset(
     max_depth: int = 12,
     device: torch.device = torch.device("cpu"),
     sizes: tuple[int, ...] = (6, 7),
+    min_depth: int = 1,
 ) -> dict[str, torch.Tensor]:
     rng = random.Random(seed)
     n = max(16, int(n_samples))
     valid_sizes = tuple(int(s) for s in sizes) if sizes else (6, 7)
+    d_lo = max(1, int(min_depth))
+    d_hi = max(d_lo, int(max_depth))
     obs = np.zeros((n, OBS_LENGTH), dtype=np.uint8)
     hs = np.zeros((n, OBS_LENGTH), dtype=np.uint8)
     goal = np.zeros((n, GOAL_LENGTH), dtype=np.uint8)
@@ -259,7 +295,7 @@ def _build_rubik67_dataset(
     i = 0
     while i < n:
         sz = valid_sizes[i % len(valid_sizes)]
-        d = rng.randint(1, max(2, max_depth))
+        d = rng.randint(d_lo, d_hi)
         env, inv_sol = RubikEnv.scramble(sz, d, rng)
         sol = _normalize_unified_moves(inv_sol, sz) or inv_sol
         o_arr = np.asarray(env.encode_obs(), dtype=np.uint8)
@@ -332,6 +368,12 @@ def _extract_domain_corpus_tensors(
         mask = (dom_raw == 4) | (dom_raw == 5)
     elif domain_name == "draughts100":
         mask = dom_raw == 6
+    elif domain_name == "rubik_6x6":
+        mask = dom_raw == 7
+    elif domain_name == "rubik_7x7":
+        mask = dom_raw == 8
+    elif domain_name == "rubik_6x6_7x7":
+        mask = (dom_raw == 7) | (dom_raw == 8)
     else:
         raise ValueError(f"Unsupported corpus extraction domain: {domain_name}")
 
@@ -355,6 +397,7 @@ def _extract_domain_corpus_tensors(
         ("p2_dom", "dom", torch.long),
         ("p2_cp_eval", "cp_eval", torch.float32),
         ("p2_wdl_z", "wdl_z", torch.float32),
+        ("p2_nnue_win_prob", "nnue_win_prob", torch.float32),
         ("p2_is_quiet", "is_quiet", torch.bool),
         ("p2_is_endgame_mlh", "is_endgame_mlh", torch.bool),
         ("p2_is_opponent_child", "is_opponent_child", torch.bool),
@@ -363,6 +406,10 @@ def _extract_domain_corpus_tensors(
     for src, dst, dt in key_map:
         if src in corpus:
             out[dst] = corpus[src][idx].to(device=device, dtype=dt)
+    if "p2_nnue_win_prob" in corpus and "dist" in out:
+        _align_rubik_value_targets(out, domain_name)
+    if "nnue_win_prob" not in out and "val" in out:
+        out["nnue_win_prob"] = torch.clamp(0.5 * (out["val"] + 1.0), min=1e-4, max=1.0 - 1e-4)
     return out
 
 
@@ -518,6 +565,7 @@ def _generate_chess_online_items(
     forbidden_hashes: set[int],
     max_alts: int,
     sf_depth: int = 6,
+    allow_heuristic_fallback: bool = True,
 ) -> list[dict[str, Any]]:
     variants = (False,) if domain_name == "chess" else ((True,) if domain_name == "chess960" else (False, True))
     sf_path = resolve_stockfish_path(explicit_path=None, auto_install=False)
@@ -544,12 +592,14 @@ def _generate_chess_online_items(
 
     def _safe_analyze(env_a: ChessEnv, is960: bool, depth_a: int, top_k_a: int = 6) -> dict[str, Any] | None:
         eng = _get_engine(is960)
-        res = _analyze_chess_v8(eng, env_a, sf_depth=depth_a, top_k=top_k_a, time_limit=0.03, fallback_depth=2)
+        res = _analyze_chess_v8(eng, env_a, sf_depth=depth_a, top_k=top_k_a, time_limit=0.05, fallback_depth=2)
         if res is not None:
             return res
         if eng is not None:
             _close_stockfish_engine(eng)
             engines[is960] = None
+        if not allow_heuristic_fallback:
+            return None
         return _fallback_analyze_v7(env_a, search_depth=2, top_k=top_k_a)
 
     items: list[dict[str, Any]] = []
@@ -757,6 +807,8 @@ def _generate_domain_online_batch(
     max_alts: int,
     device: torch.device,
     rubik67_max_depth: int = 12,
+    rubik67_min_depth: int = 1,
+    allow_chess_heuristic_fallback: bool = True,
 ) -> dict[str, torch.Tensor] | None:
     items: list[dict[str, Any]] = []
     if domain_name == "rubik_2x2":
@@ -841,6 +893,7 @@ def _generate_domain_online_batch(
             forbidden_hashes=forbidden_hashes,
             max_alts=max_alts,
             sf_depth=6,
+            allow_heuristic_fallback=allow_chess_heuristic_fallback,
         )
     elif domain_name == "draughts100":
         attempts = 0
@@ -881,27 +934,50 @@ def _generate_domain_online_batch(
             max_depth=rubik67_max_depth,
             device=device,
             sizes=(6, 7),
+            min_depth=rubik67_min_depth,
         )
     elif domain_name == "rubik_6x6":
         return _build_rubik67_dataset(
             count,
             forbidden_hashes=forbidden_hashes,
             seed=rng.randint(1, 2_000_000_000),
-            max_depth=max(16, int(rubik67_max_depth)),
+            max_depth=max(rubik67_min_depth, int(rubik67_max_depth)),
             device=device,
             sizes=(6,),
+            min_depth=rubik67_min_depth,
         )
     elif domain_name == "rubik_7x7":
         return _build_rubik67_dataset(
             count,
             forbidden_hashes=forbidden_hashes,
             seed=rng.randint(1, 2_000_000_000),
-            max_depth=max(16, int(rubik67_max_depth)),
+            max_depth=max(rubik67_min_depth, int(rubik67_max_depth)),
             device=device,
             sizes=(7,),
+            min_depth=rubik67_min_depth,
         )
 
     return _items_to_batch_tensors(items, max_alts=max_alts, device=device) if items else None
+
+
+def _concat_batch_sources(
+    primary: dict[str, torch.Tensor],
+    extra: dict[str, torch.Tensor],
+    extra_idx: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    n_ex = int(extra_idx.shape[0])
+    out: dict[str, torch.Tensor] = {}
+    for k in list(primary.keys()):
+        if k in extra:
+            out[k] = torch.cat([primary[k], extra[k][extra_idx]], dim=0)
+        else:
+            tail_shape = (n_ex, *primary[k].shape[1:])
+            if k in ("wdl_z", "nnue_win_prob"):
+                pad = torch.full(tail_shape, 0.5, dtype=primary[k].dtype, device=primary[k].device)
+            else:
+                pad = torch.zeros(tail_shape, dtype=primary[k].dtype, device=primary[k].device)
+            out[k] = torch.cat([primary[k], pad], dim=0)
+    return out
 
 
 def _sample_domain_batch(
@@ -910,28 +986,29 @@ def _sample_domain_batch(
     rng_np: np.random.Generator,
     online_batch: dict[str, torch.Tensor] | None = None,
     online_frac: float = 0.0,
+    replay_data: dict[str, torch.Tensor] | None = None,
+    replay_frac: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     n_tot = int(data["obs"].shape[0])
     n_on = 0
     if online_batch is not None and online_frac > 0.0 and int(online_batch["obs"].shape[0]) >= 8:
         n_on = min(int(online_batch["obs"].shape[0]), max(1, int(round(batch_size * online_frac))))
-    n_corp = batch_size - n_on
+    n_rep = 0
+    if replay_data is not None and replay_frac > 0.0 and int(replay_data["obs"].shape[0]) >= 8:
+        n_rep = min(max(0, batch_size - n_on - 1), max(1, int(round(batch_size * replay_frac))))
+    n_corp = max(1, batch_size - n_on - n_rep)
     idx = torch.from_numpy(rng_np.integers(0, n_tot, size=n_corp)).to(data["obs"].device)
     batch = {k: v[idx] for k, v in data.items()}
+    if n_rep > 0 and replay_data is not None:
+        r_idx = torch.from_numpy(rng_np.integers(0, int(replay_data["obs"].shape[0]), size=n_rep)).to(
+            replay_data["obs"].device
+        )
+        batch = _concat_batch_sources(batch, replay_data, r_idx)
     if n_on > 0 and online_batch is not None:
         o_idx = torch.from_numpy(rng_np.integers(0, int(online_batch["obs"].shape[0]), size=n_on)).to(
             online_batch["obs"].device
         )
-        for k in list(batch.keys()):
-            if k in online_batch:
-                batch[k] = torch.cat([batch[k], online_batch[k][o_idx]], dim=0)
-            else:
-                tail_shape = (n_on, *batch[k].shape[1:])
-                if k == "wdl_z":
-                    pad = torch.full(tail_shape, 0.5, dtype=batch[k].dtype, device=batch[k].device)
-                else:
-                    pad = torch.zeros(tail_shape, dtype=batch[k].dtype, device=batch[k].device)
-                batch[k] = torch.cat([batch[k], pad], dim=0)
+        batch = _concat_batch_sources(batch, online_batch, o_idx)
     return batch
 
 
@@ -949,6 +1026,7 @@ def _domain_adapter_step(
     bellman_now: bool = False,
     ema_decay: float = 0.99,
     anchor_state: dict[str, torch.Tensor] | None = None,
+    sharpen_rubik_pow: float = 1.0,
 ) -> dict[str, float]:
     obs_t = batch["obs"]
     hs_t = batch["hs"]
@@ -966,10 +1044,10 @@ def _domain_adapter_step(
 
     model.set_active_domain(domain_name)
     if bellman_now:
-        if domain_name in ("rubik_2x2", "rubik_3x3_5x5", "rubik_3x3", "rubik_4x4", "rubik_5x5"):
+        if domain_name in ("rubik_3x3_5x5", "rubik_3x3", "rubik_4x4", "rubik_5x5"):
             has_d = batch["has_dist"] if "has_dist" in batch else torch.ones((b,), dtype=torch.float32, device=device)
             t_dwin_eff, eff_has_dist, _ = _compute_rubik_bellman_targets(
-                bellman_model=model.base_model,
+                bellman_model=model,
                 obs_t=obs_t,
                 goal_t=goal_t,
                 dom_ids=dom_ids,
@@ -1003,7 +1081,12 @@ def _domain_adapter_step(
         eff_has_dist = batch.get("has_dist")
 
     t_dloss = torch.where(t_val > 0, torch.clamp(32.0 - t_dwin_eff, min=1.0), torch.clamp(t_dwin_eff, min=1.0))
-    legal_mask, pi_targets = _build_legal_mask_and_policy_targets(legal_pk, alts_pk, alt_p)
+    alt_p_use = alt_p.float()
+    if float(sharpen_rubik_pow) != 1.0 and domain_name.startswith("rubik"):
+        alt_p_use = alt_p_use.pow(float(sharpen_rubik_pow))
+        alt_p_sum = alt_p_use.sum(dim=-1, keepdim=True)
+        alt_p_use = torch.where(alt_p_sum > 1e-8, alt_p_use / torch.clamp(alt_p_sum, min=1e-8), alt_p.float())
+    legal_mask, pi_targets = _build_legal_mask_and_policy_targets(legal_pk, alts_pk, alt_p_use)
 
     hs_nonzero = hs_t.abs().sum(dim=-1) > 0
     has_hs = (batch["has_hs"].bool() & hs_nonzero) if "has_hs" in batch else hs_nonzero
@@ -1037,20 +1120,45 @@ def _domain_adapter_step(
     is_chess_row = (dom_ids == 4) | (dom_ids == 5)
     is_opp_child = batch["is_opponent_child"].bool() if "is_opponent_child" in batch else torch.zeros((b,), dtype=torch.bool, device=device)
     quiet_chess = is_chess_row & batch["is_quiet"].bool() & (~is_opp_child) if "is_quiet" in batch else torch.zeros((b,), dtype=torch.bool, device=device)
-    pi_shield = torch.where(quiet_chess, torch.full((b,), 0.10, device=device), torch.ones((b,), device=device))
-    val_shield = torch.where(quiet_chess, torch.full((b,), 0.15, device=device), torch.ones((b,), device=device))
+    if float(sharpen_rubik_pow) > 1.0:
+        mate_chess_pi = (
+            is_chess_row
+            & (is_tac > 0.5)
+            & (~is_opp_child)
+            & (t_dwin >= 1.0)
+            & (t_dwin <= 4.5)
+            & (t_val > 0.90)
+            & (alt_p[:, 0] >= 0.50)
+        )
+        soft_chess_w = 0.0
+    else:
+        mate_chess_pi = is_chess_row & (is_tac > 0.5) & (~is_opp_child) & (t_dwin <= 6.5) & (t_val > 0.90)
+        soft_chess_w = 0.05
+    soft_chess_pi = is_chess_row & (~mate_chess_pi)
+    pi_shield = torch.where(soft_chess_pi, torch.full((b,), soft_chess_w, device=device), torch.ones((b,), device=device))
+    is_rubik_row = (dom_ids <= 3) | (dom_ids >= 7)
+    if domain_name != "rubik_2x2" and bool(is_rubik_row.any().item()):
+        pi_shield = torch.where(is_rubik_row & (t_dwin_eff > 9.5), torch.full_like(pi_shield, 0.35), pi_shield)
+        pi_shield = torch.where(is_rubik_row & (t_dwin_eff > 11.5), torch.full_like(pi_shield, 0.12), pi_shield)
+    val_shield = torch.where(quiet_chess, torch.full((b,), 0.25, device=device), torch.ones((b,), device=device))
 
     mse_val = (out["value"].float() - t_val) ** 2
-    if domain_name in ("chess_and_960", "chess", "chess960") and "cp_eval" in batch and "wdl_z" in batch and "is_quiet" in batch:
+    if domain_name in ("chess_and_960", "chess", "chess960") and "is_quiet" in batch and ("nnue_win_prob" in batch or ("cp_eval" in batch and "wdl_z" in batch)):
         is_nnue = is_chess_row & (batch["is_quiet"].bool() | batch.get("is_endgame_mlh", torch.zeros_like(quiet_chess)).bool()) & (~is_opp_child)
-        _, power_l, bce_l = nnue_interpolated_target_and_loss(
-            pred_win_prob=0.5 * (out["value"].float() + 1.0),
-            cp_eval=batch["cp_eval"].float(),
-            wdl_z=batch["wdl_z"].float(),
-            lam=0.80,
-            cp_scale=410.0,
-            gamma=2.5,
-        )
+        pred_p = torch.clamp(0.5 * (out["value"].float() + 1.0), min=1e-5, max=1.0 - 1e-5)
+        if "nnue_win_prob" in batch:
+            target_p = torch.clamp(batch["nnue_win_prob"].float(), min=1e-4, max=1.0 - 1e-4)
+            power_l = torch.pow(torch.abs(pred_p - target_p) + 1e-6, 2.5)
+            bce_l = -(target_p * torch.log(pred_p) + (1.0 - target_p) * torch.log(1.0 - pred_p))
+        else:
+            _, power_l, bce_l = nnue_interpolated_target_and_loss(
+                pred_win_prob=pred_p,
+                cp_eval=batch["cp_eval"].float(),
+                wdl_z=batch["wdl_z"].float(),
+                lam=0.80,
+                cp_scale=410.0,
+                gamma=2.5,
+            )
         val_per_sample = torch.where(is_nnue, 0.35 * (6.0 * power_l + 0.15 * bce_l) + 0.65 * mse_val, mse_val)
     else:
         val_per_sample = mse_val
@@ -1059,12 +1167,11 @@ def _domain_adapter_step(
     w_err = F.huber_loss(out["d_win"].float(), t_dwin_eff, reduction="none", delta=1.0)
     w_w = torch.where(t_dwin_eff <= 12.0, torch.full_like(t_dwin_eff, 1.5), torch.full_like(t_dwin_eff, 0.7))
     l_err = F.huber_loss(out["d_loss"].float(), t_dloss, reduction="none", delta=1.0)
-    if eff_has_dist is not None:
-        w_loss = _masked_mean(w_err * w_w, eff_has_dist)
-        l_loss = _masked_mean(l_err, is_2p * eff_has_dist)
-    else:
-        w_loss = (w_err * w_w).mean()
-        l_loss = _masked_mean(l_err, is_2p)
+    base_hd = eff_has_dist if eff_has_dist is not None else torch.ones((b,), dtype=torch.float32, device=device)
+    w_mask = torch.where(is_2p > 0.5, base_hd * (t_val > 0.10).float(), base_hd)
+    l_mask = is_2p * base_hd * (t_val < -0.10).float()
+    w_loss = _masked_mean(w_err * w_w, w_mask)
+    l_loss = _masked_mean(l_err, l_mask)
     d_loss = w_loss + l_loss
     dist_w = 0.50 if domain_name.startswith("rubik") else 0.12
 
@@ -1154,10 +1261,11 @@ def _score_tuple(domain_name: str, eval_res: dict[str, Any]) -> tuple[float, flo
     ov = eval_res["overall"]
     solve_r = round(float(ov["solve_rate"]), 6)
     mae = round(float(ov.get("verifier_distance_mae", 9.99)), 4)
+    brier = round(float(ov.get("verifier_value_brier", 9.99)), 6)
     d100_h = float(eval_res.get("shadow_metrics", {}).get("draughts100_hard", {}).get("non_loss_rate", 0.0))
     if domain_name == "draughts100":
         return (solve_r, round(d100_h, 6), -mae)
-    return (solve_r, -mae, 0.0)
+    return (solve_r, -mae, -brier)
 
 
 def _eval_domain_subset(
@@ -1192,6 +1300,72 @@ def _eval_domain_subset(
         )
 
 
+def _resolve_kl_anchor(domain_name: str, args: argparse.Namespace) -> float:
+    raw_map = str(getattr(args, "kl_anchor_map", "") or "").strip()
+    if raw_map:
+        parsed = json.loads(raw_map)
+        if domain_name in parsed:
+            return float(parsed[domain_name])
+    if domain_name in ("chess", "chess960", "chess_and_960"):
+        ckl = float(getattr(args, "chess_kl_anchor", -1.0))
+        if ckl >= 0.0:
+            return ckl
+    if domain_name.startswith("rubik"):
+        rkl = float(getattr(args, "rubik_kl_anchor", -1.0))
+        if rkl >= 0.0:
+            return rkl
+        if domain_name in ("rubik_6x6_7x7", "rubik_6x6", "rubik_7x7"):
+            return 1.5 if bool(getattr(args, "corpus_v9", "")) else 0.0
+        if bool(getattr(args, "corpus_v9", "")):
+            return 1.5
+    return float(args.kl_anchor)
+
+
+def _prepare_v9_domain_data(
+    domain_name: str,
+    data: dict[str, torch.Tensor],
+    corpus_replay: dict[str, torch.Tensor] | None,
+    has_67_in_corpus: bool,
+    forbidden67_hashes: set[int],
+    args: argparse.Namespace,
+    device: torch.device,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None, float]:
+    replay_data: dict[str, torch.Tensor] | None = None
+    replay_frac = 0.0
+    v9_mix = max(0.0, min(1.0, float(getattr(args, "v9_mix_frac", 0.70))))
+    if domain_name.startswith("rubik"):
+        max_p = data["alt_p"].max(dim=-1).values
+        m_good = (data["dist"] <= 11.5) & (max_p >= 0.35)
+        if int(m_good.sum().item()) >= 512:
+            data = {k: v[m_good] for k, v in data.items()}
+        _align_rubik_value_targets(data, domain_name)
+        if v9_mix < 1.0:
+            if domain_name in ("rubik_6x6", "rubik_7x7") and has_67_in_corpus:
+                sz = 6 if domain_name == "rubik_6x6" else 7
+                replay_data = _build_rubik67_dataset(
+                    4096,
+                    forbidden_hashes=forbidden67_hashes,
+                    seed=int(args.seed) + 8900 + sz,
+                    max_depth=8,
+                    device=device,
+                    sizes=(sz,),
+                    min_depth=1,
+                )
+                _align_rubik_value_targets(replay_data, domain_name)
+                replay_frac = 1.0 - v9_mix
+            elif corpus_replay is not None:
+                try:
+                    raw_rep = _extract_domain_corpus_tensors(corpus_replay, domain_name, device=device)
+                    easy_mask = raw_rep["dist"] <= 8.5
+                    replay_data = {k: v[easy_mask] for k, v in raw_rep.items()} if int(easy_mask.sum().item()) >= 16 else raw_rep
+                    _align_rubik_value_targets(replay_data, domain_name)
+                    replay_frac = 1.0 - v9_mix
+                except Exception:
+                    replay_data = None
+                    replay_frac = 0.0
+    return data, replay_data, replay_frac
+
+
 def train_domain_adapter(
     model: DomainAdaptedSolverModel,
     bank_s: Any,
@@ -1209,6 +1383,7 @@ def train_domain_adapter(
     amp_dtype: torch.dtype,
     scaler: torch.amp.GradScaler | None,
     device: torch.device,
+    corpus_replay: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     rng = random.Random(args.seed + sum(ord(c) for c in domain_name))
     rng_np = np.random.default_rng(args.seed + len(domain_name) * 97)
@@ -1223,6 +1398,7 @@ def train_domain_adapter(
     root_rank = _score_tuple(domain_name, old_res)
     best_rank = root_rank
     best_res = old_res
+    warm_res: dict[str, Any] | None = None
     promoted = False
     anchor_state: dict[str, torch.Tensor] | None = None
     print(
@@ -1276,6 +1452,8 @@ def train_domain_adapter(
                 flush=True,
             )
 
+    baseline_rank = best_rank
+    warm_ref = warm_res if (warm_res is not None and promoted) else old_res
     best_state = copy.deepcopy(model.export_adapter_state(domain_name))
 
     if int(args.steps_per_domain) <= 0:
@@ -1285,55 +1463,84 @@ def train_domain_adapter(
         return {
             "domain": domain_name,
             "promoted": promoted,
+            "beat_baseline": (best_rank > baseline_rank),
             "identity_bypass": (not promoted),
             "old_overall": old_ov["solve_rate"],
+            "warm_overall": warm_ref["overall"]["solve_rate"],
             "new_overall": best_res["overall"]["solve_rate"],
             "old_by_bucket": {b: old_res["by_bucket"][b]["solve_rate"] for b in buckets_d if b in old_res["by_bucket"]},
+            "warm_by_bucket": {b: warm_ref["by_bucket"][b]["solve_rate"] for b in buckets_d if b in warm_ref["by_bucket"]},
             "new_by_bucket": {b: best_res["by_bucket"][b]["solve_rate"] for b in buckets_d if b in best_res["by_bucket"]},
         }
 
+    using_v9 = bool(getattr(args, "corpus_v9", ""))
+    has_67_in_corpus = (
+        corpus is not None
+        and "p2_dom" in corpus
+        and bool(((corpus["p2_dom"] == 7) | (corpus["p2_dom"] == 8)).any().item())
+    )
+    replay_data: dict[str, torch.Tensor] | None = None
+    replay_frac = 0.0
+
     if domain_name in ("rubik_6x6_7x7", "rubik_6x6", "rubik_7x7"):
-        sizes67 = (6,) if domain_name == "rubik_6x6" else ((7,) if domain_name == "rubik_7x7" else (6, 7))
-        max_d67 = (
-            max(16, int(args.rubik67_max_depth))
-            if domain_name in ("rubik_6x6", "rubik_7x7")
-            else int(args.rubik67_max_depth)
-        )
-        data = _build_rubik67_dataset(
-            args.rubik67_samples,
-            forbidden_hashes=forbidden67_hashes,
-            seed=args.seed + 6701 + (6 if domain_name == "rubik_6x6" else (7 if domain_name == "rubik_7x7" else 0)),
-            max_depth=max_d67,
-            device=device,
-            sizes=sizes67,
-        )
-        kl_anc = 0.0
+        if has_67_in_corpus and corpus is not None:
+            data = _extract_domain_corpus_tensors(corpus, domain_name, device=device)
+        else:
+            sizes67 = (6,) if domain_name == "rubik_6x6" else ((7,) if domain_name == "rubik_7x7" else (6, 7))
+            max_d67 = (
+                max(16, int(args.rubik67_max_depth))
+                if domain_name in ("rubik_6x6", "rubik_7x7")
+                else int(args.rubik67_max_depth)
+            )
+            data = _build_rubik67_dataset(
+                args.rubik67_samples,
+                forbidden_hashes=forbidden67_hashes,
+                seed=args.seed + 6701 + (6 if domain_name == "rubik_6x6" else (7 if domain_name == "rubik_7x7" else 0)),
+                max_depth=max_d67,
+                device=device,
+                sizes=sizes67,
+            )
+        kl_anc = _resolve_kl_anchor(domain_name, args)
     else:
         assert corpus is not None
         data = _extract_domain_corpus_tensors(corpus, domain_name, device=device)
-        kl_anc = float(args.kl_anchor)
+        kl_anc = _resolve_kl_anchor(domain_name, args)
+
+    if using_v9:
+        data, replay_data, replay_frac = _prepare_v9_domain_data(
+            domain_name=domain_name,
+            data=data,
+            corpus_replay=corpus_replay,
+            has_67_in_corpus=has_67_in_corpus,
+            forbidden67_hashes=forbidden67_hashes,
+            args=args,
+            device=device,
+        )
 
     groups = model.trainable_parameter_groups_for(domain_name, lr=lr, lora_plus_ratio=args.lora_plus_ratio)
     opt = _make_adamw(groups, device=device, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=build_lr_lambda("cosine", max(1, int(args.steps_per_domain))))
     shadow = model.extract_adapter_shadow(domain_name)
 
+    no_chess_dagger = bool(getattr(args, "no_chess_heuristic_dagger", False)) or using_v9
     default_on_frac_map = {
-        "rubik_2x2": 0.50 if model.layout == "fine" else 0.35,
-        "rubik_3x3": 0.45,
-        "rubik_4x4": 0.40,
-        "rubik_5x5": 0.40,
-        "rubik_6x6": 0.40,
-        "rubik_7x7": 0.40,
+        "rubik_2x2": (0.15 if using_v9 else (0.50 if model.layout == "fine" else 0.35)),
+        "rubik_3x3": (0.15 if using_v9 else 0.45),
+        "rubik_4x4": (0.10 if using_v9 else 0.40),
+        "rubik_5x5": (0.10 if using_v9 else 0.40),
+        "rubik_6x6": (float(getattr(args, "rubik67_replay_online_frac", 0.15)) if has_67_in_corpus else 0.40),
+        "rubik_7x7": (float(getattr(args, "rubik67_replay_online_frac", 0.15)) if has_67_in_corpus else 0.40),
         "rubik_3x3_5x5": 0.30,
         "rubik_6x6_7x7": 0.30,
-        "chess": 0.30,
-        "chess960": 0.30,
+        "chess": (0.0 if no_chess_dagger else 0.30),
+        "chess960": (0.0 if no_chess_dagger else 0.30),
         "chess_and_960": 0.0,
         "draughts100": 0.10,
     }
     override_on_frac = float(getattr(args, "online_frac", -1.0))
     on_frac = override_on_frac if override_on_frac >= 0.0 else default_on_frac_map.get(domain_name, 0.0)
+    if no_chess_dagger and domain_name in ("chess", "chess960", "chess_and_960"):
+        on_frac = 0.0
     if domain_name == "draughts100":
         on_count = min(24, max(8, args.batch_size // 16))
         on_refresh = 128
@@ -1343,6 +1550,10 @@ def train_domain_adapter(
     else:
         on_count = min(256, max(16, int(round(args.batch_size * max(on_frac, 0.10)))))
         on_refresh = 64
+    r67_on_min = 3 if using_v9 else 1
+    r67_on_max = 8 if using_v9 else (6 if (has_67_in_corpus and domain_name in ("rubik_6x6", "rubik_7x7")) else int(args.rubik67_max_depth))
+    raw_sp = float(getattr(args, "rubik_sharpen_pow", -1.0))
+    sharpen_pow = raw_sp if raw_sp > 0.0 else (4.0 if using_v9 else 1.0)
     online_batch = (
         _generate_domain_online_batch(
             domain_name,
@@ -1352,7 +1563,9 @@ def train_domain_adapter(
             forbidden67_hashes,
             int(data["alts"].shape[1]),
             device,
-            rubik67_max_depth=int(args.rubik67_max_depth),
+            rubik67_max_depth=r67_on_max,
+            rubik67_min_depth=r67_on_min,
+            allow_chess_heuristic_fallback=(not no_chess_dagger),
         )
         if on_frac > 0.0
         else None
@@ -1369,9 +1582,19 @@ def train_domain_adapter(
                 forbidden67_hashes,
                 int(data["alts"].shape[1]),
                 device,
-                rubik67_max_depth=int(args.rubik67_max_depth),
+                rubik67_max_depth=r67_on_max,
+                rubik67_min_depth=r67_on_min,
+                allow_chess_heuristic_fallback=(not no_chess_dagger),
             )
-        batch = _sample_domain_batch(data, args.batch_size, rng_np, online_batch=online_batch, online_frac=on_frac)
+        batch = _sample_domain_batch(
+            data,
+            args.batch_size,
+            rng_np,
+            online_batch=online_batch,
+            online_frac=on_frac,
+            replay_data=replay_data,
+            replay_frac=replay_frac,
+        )
         rep = _domain_adapter_step(
             model=model,
             domain_name=domain_name,
@@ -1383,9 +1606,10 @@ def train_domain_adapter(
             bank_o=bank_o,
             batch=batch,
             kl_anchor=kl_anc,
-            bellman_now=((step - 1) % 4 == 0),
+            bellman_now=((not using_v9) and ((step - 1) % 4 == 0)),
             ema_decay=0.985,
             anchor_state=anchor_state,
+            sharpen_rubik_pow=sharpen_pow,
         )
         sched.step()
         cur_p = dict(model._adapter_named_params(domain_name, include_ema=True))
@@ -1447,16 +1671,21 @@ def train_domain_adapter(
     return {
         "domain": domain_name,
         "promoted": promoted,
+        "beat_baseline": (best_rank > baseline_rank),
         "identity_bypass": (not promoted),
         "old_overall": old_ov["solve_rate"],
+        "warm_overall": warm_ref["overall"]["solve_rate"],
         "new_overall": best_res["overall"]["solve_rate"],
         "old_by_bucket": {b: old_res["by_bucket"][b]["solve_rate"] for b in buckets_d if b in old_res["by_bucket"]},
+        "warm_by_bucket": {b: warm_ref["by_bucket"][b]["solve_rate"] for b in buckets_d if b in warm_ref["by_bucket"]},
         "new_by_bucket": {b: best_res["by_bucket"][b]["solve_rate"] for b in buckets_d if b in best_res["by_bucket"]},
     }
 
 
-def _parse_lr_overrides(raw: str, lr_override: float = -1.0) -> dict[str, float]:
+def _parse_lr_overrides(raw: str, lr_override: float = -1.0, using_v9: bool = False) -> dict[str, float]:
     out = dict(DEFAULT_DOMAIN_LRS)
+    if using_v9:
+        out.update(DEFAULT_V11_GENTLE_LRS)
     if float(lr_override) > 0.0:
         for k in ALL_ADAPTER_TO_BUCKETS:
             out[k] = float(lr_override)
@@ -1520,6 +1749,14 @@ def run_domain_adapter_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     all_9bucket = heldout_280 + heldout_67
     forb_all = {compute_canonical_state_hash(ep.env.encode_obs()) for ep in all_9bucket}
+    if int(args.eval_per_bucket) >= 12:
+        h_forb, d_forb = extract_v9_forbidden_hashes(
+            heldout_cache_path=cache_dir / "heldout_280.pkl",
+            heldout67_cache_path=cache_dir / "heldout_rubik_6x6_7x7.pkl",
+            include_dev_hashes=True,
+            dev_cache_path=cache_dir / "dev_suite_v9.pkl",
+        )
+        forb_all |= h_forb | d_forb
 
     raw_domains = getattr(args, "domains", None)
     if raw_domains is None:
@@ -1530,11 +1767,18 @@ def run_domain_adapter_training(args: argparse.Namespace) -> dict[str, Any]:
         if d not in layout_names:
             raise ValueError(f"Unknown domain '{d}' for layout='{layout}'; expected subset of {layout_names}")
 
-    need_corpus = any(d not in ("rubik_6x6_7x7", "rubik_6x6", "rubik_7x7") for d in domains)
+    corpus_v9_path = str(getattr(args, "corpus_v9", "") or "").strip()
+    corpus_v8_path = str(getattr(args, "corpus_v8", "") or "").strip()
+    need_corpus = bool(corpus_v9_path) or any(d not in ("rubik_6x6_7x7", "rubik_6x6", "rubik_7x7") for d in domains)
     corpus: dict[str, torch.Tensor] | None = None
+    corpus_replay: dict[str, torch.Tensor] | None = None
     if need_corpus:
-        if args.corpus_v8 and Path(args.corpus_v8).is_file():
-            corpus = load_corpus_v8_for_trainer(args.corpus_v8)
+        if corpus_v9_path and Path(corpus_v9_path).is_file():
+            corpus = load_corpus_v9_for_trainer(corpus_v9_path)
+            if corpus_v8_path and Path(corpus_v8_path).is_file():
+                corpus_replay = load_corpus_v8_for_trainer(corpus_v8_path)
+        elif corpus_v8_path and Path(corpus_v8_path).is_file():
+            corpus = load_corpus_v8_for_trainer(corpus_v8_path)
         else:
             from corpus_v7 import build_or_load_corpus_v7
             from corpus_v6_state_model import V6_DOMAINS
@@ -1558,7 +1802,11 @@ def run_domain_adapter_training(args: argparse.Namespace) -> dict[str, Any]:
                 "p2_dom": p2["domain_id"],
             }
 
-    lr_map = _parse_lr_overrides(args.lr_map, lr_override=float(getattr(args, "lr", -1.0)))
+    lr_map = _parse_lr_overrides(
+        args.lr_map,
+        lr_override=float(getattr(args, "lr", -1.0)),
+        using_v9=bool(corpus_v9_path and Path(corpus_v9_path).is_file()),
+    )
     reports: list[dict[str, Any]] = []
     for d in domains:
         buckets_d = set(ALL_ADAPTER_TO_BUCKETS[d])
@@ -1580,9 +1828,14 @@ def run_domain_adapter_training(args: argparse.Namespace) -> dict[str, Any]:
             amp_dtype=amp_dtype,
             scaler=scaler,
             device=device,
+            corpus_replay=corpus_replay,
         )
         reports.append(rep_d)
 
+    for d_name in layout_names:
+        per_f = out_dir / f"adapter_{d_name}.safetensors"
+        if not per_f.is_file():
+            model.save_domain_adapters(out_dir, names=[d_name], filename=f"adapter_{d_name}.safetensors")
     model.save_domain_adapters(out_dir, names=layout_names, metadata={"reports": reports})
     summary: dict[str, Any] = {"reports": reports, "adapter_layout": layout, "identity_bypass_adapters": sorted(model.identity_bypass_adapters)}
 
@@ -1661,9 +1914,62 @@ def run_domain_adapter_training(args: argparse.Namespace) -> dict[str, Any]:
             v9_7b_rate = _weighted_7b_rate(v9_9b)
             del v9_model, v9_base
 
+        v10_9b: dict[str, Any] | None = None
+        v10_7b_rate: float | None = None
+        cmp_v10_dir = str(getattr(args, "compare_v10_dir", "") or "").strip()
+        if cmp_v10_dir:
+            v10_base, _, _, _, _ = load_checkpoint(resume_p, device=device)
+            v10_model = DomainAdaptedSolverModel(
+                base_model=v10_base,
+                layout="fine",
+                rank=args.rank,
+                alpha=args.alpha,
+                use_dora=bool(args.use_dora),
+            ).to(device)
+            for src_v10 in cmp_v10_dir.split(","):
+                src_v10 = src_v10.strip()
+                if src_v10:
+                    v10_model.load_domain_adapters(src_v10, respect_bypass=True)
+            v10_9b = evaluate_v3_checkpoint(
+                model=v10_model,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                depth_reg=depth_reg,
+                heldout_suite=all_9bucket,
+                checkpoint_label="v10-fine-dora-9b",
+                checkpoint_index=3,
+                rubik_max_eval_nodes=args.eval_rubik_nodes,
+                board_max_sims=args.eval_board_sims,
+                verify_rubik_complete=False,
+                use_gumbel_muzero=True,
+                include_shadow_eval=False,
+            )
+            v10_7b_rate = _weighted_7b_rate(v10_9b)
+            del v10_model, v10_base
+
         old_7b_rate = _weighted_7b_rate(old9)
         new_7b_rate = _weighted_7b_rate(new9)
-        if v9_9b is not None and v9_7b_rate is not None:
+        if v10_9b is not None and v10_7b_rate is not None:
+            print(f"\n=== OLD (<root>) vs v10 vs NEW ({layout} Domain DoRA Adapters) 9-BUCKET TABLE ===", flush=True)
+            for bname in EXTENDED_BUCKETS:
+                ro = old9["by_bucket"].get(bname, {}).get("solve_rate", 0.0) * 100.0
+                r10 = v10_9b["by_bucket"].get(bname, {}).get("solve_rate", 0.0) * 100.0
+                rn = new9["by_bucket"].get(bname, {}).get("solve_rate", 0.0) * 100.0
+                print(
+                    f"  {bname:12s}: OLD={ro:6.2f}%  v10={r10:6.2f}%  NEW={rn:6.2f}%  dRoot={rn - ro:+6.2f}%  dv10={rn - r10:+6.2f}%",
+                    flush=True,
+                )
+            print(
+                f"  OVERALL 7B  : OLD={old_7b_rate*100:.2f}%  v10={v10_7b_rate*100:.2f}%  NEW={new_7b_rate*100:.2f}%  dRoot={(new_7b_rate-old_7b_rate)*100:+6.2f}%  dv10={(new_7b_rate-v10_7b_rate)*100:+6.2f}%",
+                flush=True,
+            )
+            print(
+                f"  OVERALL 9B  : OLD={old9['overall']['solve_rate']*100:.2f}%  v10={v10_9b['overall']['solve_rate']*100:.2f}%  NEW={new9['overall']['solve_rate']*100:.2f}%  dRoot={(new9['overall']['solve_rate']-old9['overall']['solve_rate'])*100:+6.2f}%  dv10={(new9['overall']['solve_rate']-v10_9b['overall']['solve_rate'])*100:+6.2f}%",
+                flush=True,
+            )
+            summary["v10_7b"] = {"overall": {"solve_rate": v10_7b_rate}}
+            summary["v10_9b"] = v10_9b
+        elif v9_9b is not None and v9_7b_rate is not None:
             print(f"\n=== OLD (<root>) vs v9 vs NEW ({layout} Domain DoRA Adapters) 9-BUCKET TABLE ===", flush=True)
             for bname in EXTENDED_BUCKETS:
                 ro = old9["by_bucket"].get(bname, {}).get("solve_rate", 0.0) * 100.0
@@ -1739,6 +2045,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Hard-Routed Domain DoRA/LoRA Trainer over Frozen <root>")
     parser.add_argument("--resume-from", required=True)
     parser.add_argument("--corpus-v8", default="")
+    parser.add_argument("--corpus-v9", default="")
+    parser.add_argument("--v9-mix-frac", type=float, default=0.85)
     parser.add_argument("--cache-dir", default="/content/ts17_cache")
     parser.add_argument("--output-dir", default="/content/ts17_domain_dora")
     parser.add_argument("--adapter-layout", choices=("coarse", "fine"), default="coarse")
@@ -1755,17 +2063,24 @@ def main() -> None:
     parser.add_argument("--eval-rubik-nodes", type=int, default=512)
     parser.add_argument("--eval-board-sims", type=int, default=32)
     parser.add_argument("--kl-anchor", type=float, default=0.15)
+    parser.add_argument("--chess-kl-anchor", type=float, default=0.25)
+    parser.add_argument("--rubik-kl-anchor", type=float, default=-1.0)
+    parser.add_argument("--rubik-sharpen-pow", type=float, default=-1.0)
+    parser.add_argument("--kl-anchor-map", default="")
+    parser.add_argument("--no-chess-heuristic-dagger", action="store_true", default=False)
     parser.add_argument("--lr", type=float, default=-1.0)
     parser.add_argument("--lr-map", default="")
     parser.add_argument("--online-frac", type=float, default=-1.0)
     parser.add_argument("--rubik67-samples", type=int, default=24_000)
     parser.add_argument("--rubik67-max-depth", type=int, default=12)
+    parser.add_argument("--rubik67-replay-online-frac", type=float, default=0.15)
     parser.add_argument("--load-existing-adapters", default="")
     parser.add_argument("--warm-start-v9", action="store_true")
     parser.add_argument("--warm-start-map", default="")
     parser.add_argument("--anchor-to-warm-start", action="store_true", default=True)
     parser.add_argument("--no-anchor-to-warm-start", dest="anchor_to_warm_start", action="store_false")
     parser.add_argument("--compare-v9-dir", default="")
+    parser.add_argument("--compare-v10-dir", default="")
     parser.add_argument("--skip-final-9bucket-eval", action="store_true")
     parser.add_argument("--push-hf", action="store_true")
     parser.add_argument("--hf-repo", default="goodmai/basalt-ts-v3-solver")
