@@ -20,6 +20,9 @@ struct AdapterProgress: Sendable, Codable, Equatable {
     var optimizerOptions: TrainingOptimizerOptions?
     var batchSize: Int
     var learningRate: Float
+    var fullRank: Bool?
+    var gradAccumSteps: Int?
+    var nllBefore: Float?
 
     var effectiveOptimizer: TrainingOptimizerKind { optimizer ?? .adamw }
     var effectiveOptimizerOptions: TrainingOptimizerOptions {
@@ -69,8 +72,8 @@ struct AdapterProgress: Sendable, Codable, Equatable {
         normalized.optimizer = effectiveOptimizer
         normalized.optimizerOptions = effectiveOptimizerOptions
         var same = identity
-        (same.step, same.losses, same.optimizer, same.optimizerOptions) = (
-            step, losses, identity.effectiveOptimizer, identity.effectiveOptimizerOptions
+        (same.step, same.losses, same.optimizer, same.optimizerOptions, same.nllBefore) = (
+            step, losses, identity.effectiveOptimizer, identity.effectiveOptimizerOptions, nllBefore
         )
         guard same == normalized else {
             let methodDesc = method.map { "method \($0)" } ?? "rank \(rank)"
@@ -89,10 +92,17 @@ struct AdapterProgress: Sendable, Codable, Equatable {
             "muonclip(tau=\(options.qkClipTau), alpha=\(options.qkClipAlpha))"
         case .soap:
             "soap(freq=\(options.soapPrecondFreq), maxDim=\(options.soapMaxPrecondDim), shampooBeta=\(options.soapShampooBeta))"
+        case .galore, .qgalore:
+            galoreSummary(options)
         }
         return options.loraPlusRatio == LoRAPlusMath.defaultRatio
             ? base
             : "\(base)[loraPlusRatio=\(options.loraPlusRatio)]"
+    }
+
+    private func galoreSummary(_ options: TrainingOptimizerOptions) -> String {
+        let g = options.effectiveGaLoreConfig
+        return "\(options.kind.rawValue)(rank=\(g.rank), T=\(g.updateProjGap), stateBits=\(g.stateBits), projBits=\(g.projectorBits))"
     }
 }
 
@@ -170,9 +180,7 @@ enum AdapterCheckpoint {
             weights: weights.mapValues(\.shape),
             optimizer: optimizer.mapValues(\.shape),
             trainable: trainable,
-            kind: state.optimizer.kind,
-            soapMaxPrecondDim: state.optimizer.options.soapMaxPrecondDim,
-            loraPlusRatio: state.optimizer.options.loraPlusRatio
+            options: state.optimizer.options
         ) {
             throw BasaltError.invalidRequestStructure(details: "distill: the checkpoint in \(directory.path) does not fit this adapter: \(problem)")
         }

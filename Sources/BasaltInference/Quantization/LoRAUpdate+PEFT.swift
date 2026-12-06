@@ -58,11 +58,18 @@ struct LoRAUpdate {
     let scale: Float
     let pairs: [String: Pair]
     let extras: [String: MLXArray]
+    let denseDeltas: [String: MLXArray]
 
-    init(scale: Float, pairs: [String: Pair], extras: [String: MLXArray] = [:]) {
+    init(
+        scale: Float,
+        pairs: [String: Pair],
+        extras: [String: MLXArray] = [:],
+        denseDeltas: [String: MLXArray] = [:]
+    ) {
         self.scale = scale
         self.pairs = pairs
         self.extras = extras
+        self.denseDeltas = denseDeltas
     }
 
     init(
@@ -78,6 +85,8 @@ struct LoRAUpdate {
         let configURL = directory.appending(component: "adapter_config.json")
         let configData = try Data(contentsOf: configURL)
         switch MLXInferenceEngine.probeFineTuneType(directory) {
+        case "full_rank":
+            self = try LoRAUpdate(fullRankData: configData, directory: directory, keys: keys)
         case "adalora":
             self = try LoRAUpdate(adaLoRAData: configData, directory: directory, keys: keys)
         case "qalora":
@@ -122,6 +131,7 @@ struct LoRAUpdate {
         self.scale = configuration.loraParameters.scale
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
+        self.denseDeltas = [:]
     }
 
     private static func resolveMagnitude(in arrays: [String: MLXArray], base: String, isDoRA: Bool) throws -> MLXArray? {
@@ -160,6 +170,7 @@ struct LoRAUpdate {
         self.scale = params.scale
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
+        self.denseDeltas = [:]
     }
 
     private init(moeLoRAData: Data, directory: URL, keys: [String: URL]) throws {
@@ -189,6 +200,25 @@ struct LoRAUpdate {
         self.scale = 1.0
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
+        self.denseDeltas = [:]
+    }
+
+    private init(fullRankData: Data, directory: URL, keys: [String: URL]) throws {
+        let config = try JSONDecoder().decode(FullRankAdapterConfig.self, from: fullRankData)
+        guard config.fineTuneType == "full_rank" else {
+            throw WeightConverter.Failure.malformed("\(directory.path): expected fine_tune_type 'full_rank'")
+        }
+        let raw = try loadArrays(url: directory.appending(component: FullRankDeltaAdapterContainer.deltasFile))
+        guard !raw.isEmpty else {
+            throw WeightConverter.Failure.malformed("\(directory.path) holds empty \(FullRankDeltaAdapterContainer.deltasFile)")
+        }
+        for name in raw.keys.sorted() where keys[name] == nil {
+            throw WeightConverter.Failure.malformed("full_rank delta '\(name)' does not exist in source model")
+        }
+        self.scale = 1.0
+        self.pairs = [:]
+        self.extras = [:]
+        self.denseDeltas = raw
     }
 }
 
@@ -248,6 +278,7 @@ extension LoRAUpdate {
         self.scale = configuration.scale
         self.pairs = resolved
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
+        self.denseDeltas = [:]
     }
 
     private static func loadPEFTConfig(at directory: URL) throws -> PEFTLoRAConfiguration {

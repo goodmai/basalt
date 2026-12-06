@@ -19,6 +19,8 @@ extension AdapterProgress {
         (rank, method, adapterInit, spectralOptions, optimizer, optimizerOptions, batchSize, learningRate) = (
             effectiveRank, resolved, request.adapterInit, request.spectralOptions, request.optimizer, request.effectiveOptimizerOptions, request.batchSize, request.learningRate
         )
+        self.fullRank = request.fullRank ? true : nil
+        self.gradAccumSteps = request.gradAccumSteps > 1 ? request.gradAccumSteps : nil
         if case .adalora(let initRank, let targetAvg, _) = resolved {
             adaLoRAConfig = request.adaLoRASchedule ?? AdaLoRARankScheduler.defaultConfig(
                 initRank: initRank,
@@ -73,6 +75,9 @@ extension MLXInferenceEngine {
                 options: request.spectralOptions ?? SpectralInitOptions()
             )
         )
+        if request.fullRank {
+            try await steps.read { try FullRankTrainer.validateDenseModelSupport($0.model, prefix: "train") }
+        }
         if request.effectiveOptimizerOptions.kind == .muonclip {
             try await steps.read { try QKClipController.validateModelSupport(for: $0.model, prefix: "train") }
         }
@@ -94,6 +99,9 @@ extension MLXInferenceEngine {
         directory: URL,
         steps: AdapterSteps
     ) async throws(BasaltError) -> CorpusTrainReport {
+        if request.fullRank {
+            return try await runFullRankCorpusTraining(request, fetched: fetched, split: split, directory: directory, steps: steps)
+        }
         let resolvedMethod = request.effectiveMethod
         var report = CorpusTrainReport()
         (report.fetchedRows, report.keptRows, report.heldOutRows, report.rejected) = (fetched.rowCount, split.train.count, split.heldOut.count, split.rejected)
@@ -132,6 +140,12 @@ extension MLXInferenceEngine {
         try request.corpus.validate(prefix: "train")
         guard request.heldOutFraction.isFinite, request.heldOutFraction > 0, request.heldOutFraction < 1 else {
             throw refused("heldOutFraction must lie in (0, 1)")
+        }
+        guard (1 ... 64).contains(request.gradAccumSteps) else { throw refused("gradAccumSteps must be in 1...64") }
+        if request.fullRank {
+            try FullRankTrainer.validateCorpusExclusions(request)
+        } else if request.gradAccumSteps != 1 {
+            throw refused("gradAccumSteps > 1 requires --full-rank")
         }
         if request.adaLoRATargetRank != nil {
             guard case .adalora = request.effectiveMethod else {
@@ -352,7 +366,7 @@ enum CorpusAdapterRunner {
 }
 
 extension CorpusAdapterRunner {
-    private static func prepareRows(
+    static func prepareRows(
         split: PreparedCorpusSplit,
         markers: ThinkingMarkers,
         request: CorpusTrainRequest,

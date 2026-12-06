@@ -211,6 +211,64 @@ public struct CorpusTrainRequest: Sendable, Codable, Equatable {
     public var loftqIterations: Int?
     public var initialAdapterPath: String?
     public var assumeResidualBase: Bool?
+    public var fullRank: Bool = false
+    public var gradAccumSteps: Int = 1
+
+    enum CodingKeys: String, CodingKey {
+        case corpus, heldOutFraction, layers, rank, method, iterations, batchSize, learningRate
+        case optimizer, optimizerOptions, maxSeqLen, checkpointEvery, resume, applyOverlay, gate, output
+        case dpoPairsPath, quantizedBaseBits, adaLoRATargetRank, adaLoRASchedule
+        case stabilityTelemetryEvery, adapterInit, spectralOptions, veraConfig, qat
+        case loftqIterations, initialAdapterPath, assumeResidualBase, fullRank, gradAccumSteps
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let corpus = try c.decode(CorpusSourceSpec.self, forKey: .corpus)
+        let gate = try c.decodeIfPresent(GateRequest.self, forKey: .gate)
+            ?? GateRequest(heldOut: Self.defaultHeldOutPrompts)
+        self.init(corpus: corpus, gate: gate)
+        try decodeTrainingFields(from: c)
+        try decodeAdvancedFields(from: c)
+    }
+
+    private mutating func decodeTrainingFields(
+        from c: KeyedDecodingContainer<CodingKeys>
+    ) throws {
+        heldOutFraction = try c.decodeIfPresent(Float.self, forKey: .heldOutFraction) ?? 0.1
+        layers = try c.decodeIfPresent([Int].self, forKey: .layers)
+        rank = try c.decodeIfPresent(Int.self, forKey: .rank) ?? 16
+        method = try c.decodeIfPresent(AdapterMethod.self, forKey: .method)
+        iterations = try c.decodeIfPresent(Int.self, forKey: .iterations) ?? 200
+        batchSize = try c.decodeIfPresent(Int.self, forKey: .batchSize) ?? 2
+        learningRate = try c.decodeIfPresent(Float.self, forKey: .learningRate) ?? 1e-4
+        optimizer = try c.decodeIfPresent(TrainingOptimizerKind.self, forKey: .optimizer) ?? .adamw
+        optimizerOptions = try c.decodeIfPresent(TrainingOptimizerOptions.self, forKey: .optimizerOptions)
+        maxSeqLen = try c.decodeIfPresent(Int.self, forKey: .maxSeqLen) ?? 2048
+        checkpointEvery = try c.decodeIfPresent(Int.self, forKey: .checkpointEvery) ?? 50
+        resume = try c.decodeIfPresent(Bool.self, forKey: .resume) ?? false
+    }
+
+    private mutating func decodeAdvancedFields(
+        from c: KeyedDecodingContainer<CodingKeys>
+    ) throws {
+        applyOverlay = try c.decodeIfPresent(Bool.self, forKey: .applyOverlay) ?? false
+        output = try c.decodeIfPresent(String.self, forKey: .output)
+        dpoPairsPath = try c.decodeIfPresent(String.self, forKey: .dpoPairsPath)
+        quantizedBaseBits = try c.decodeIfPresent(Int.self, forKey: .quantizedBaseBits)
+        adaLoRATargetRank = try c.decodeIfPresent(Int.self, forKey: .adaLoRATargetRank)
+        adaLoRASchedule = try c.decodeIfPresent(AdaLoRARankScheduleConfig.self, forKey: .adaLoRASchedule)
+        stabilityTelemetryEvery = try c.decodeIfPresent(Int.self, forKey: .stabilityTelemetryEvery)
+        adapterInit = try c.decodeIfPresent(AdapterInitMethod.self, forKey: .adapterInit)
+        spectralOptions = try c.decodeIfPresent(SpectralInitOptions.self, forKey: .spectralOptions)
+        veraConfig = try c.decodeIfPresent(VeRAConfig.self, forKey: .veraConfig)
+        qat = try c.decodeIfPresent(QATTrainConfig.self, forKey: .qat)
+        loftqIterations = try c.decodeIfPresent(Int.self, forKey: .loftqIterations)
+        initialAdapterPath = try c.decodeIfPresent(String.self, forKey: .initialAdapterPath)
+        assumeResidualBase = try c.decodeIfPresent(Bool.self, forKey: .assumeResidualBase)
+        fullRank = try c.decodeIfPresent(Bool.self, forKey: .fullRank) ?? false
+        gradAccumSteps = try c.decodeIfPresent(Int.self, forKey: .gradAccumSteps) ?? 1
+    }
 
     public var effectiveMethod: AdapterMethod {
         if let adaLoRATargetRank {
@@ -268,6 +326,8 @@ public struct AdapterProvenance: Sendable, Codable, Equatable {
     public var stabilitySummary: TrainingStabilitySummary?
     public var qkClipCurve: [QKClipStepRecord]?
     public var adaLoRARanks: [String: Int]?
+    public var fullRank: Bool?
+    public var fullRankTrainableParams: Int?
 
     public init(
         corpus: CorpusSourceSpec,
@@ -292,6 +352,8 @@ public struct AdapterProvenance: Sendable, Codable, Equatable {
         self.stabilitySummary = nil
         self.qkClipCurve = nil
         self.adaLoRARanks = nil
+        self.fullRank = nil
+        self.fullRankTrainableParams = nil
     }
 }
 

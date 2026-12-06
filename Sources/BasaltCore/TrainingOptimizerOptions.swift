@@ -40,6 +40,11 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
     public var soapBeta2: Float
     public var soapEps: Float
     public var loraPlusRatio: Float
+    public var galore: GaLoreConfig?
+
+    public var effectiveGaLoreConfig: GaLoreConfig {
+        galore ?? .default(for: kind)
+    }
 
     public init(
         kind: TrainingOptimizerKind = .adamw,
@@ -56,6 +61,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
         self.soapBeta2 = Self.defaultSOAPBeta2
         self.soapEps = Self.defaultSOAPEps
         self.loraPlusRatio = Self.defaultLoRAPlusRatio
+        self.galore = nil
     }
 
     public init(from decoder: any Decoder) throws {
@@ -71,6 +77,7 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
         self.soapBeta2 = try c.decodeIfPresent(Float.self, forKey: .soapBeta2) ?? Self.defaultSOAPBeta2
         self.soapEps = try c.decodeIfPresent(Float.self, forKey: .soapEps) ?? Self.defaultSOAPEps
         self.loraPlusRatio = try c.decodeIfPresent(Float.self, forKey: .loraPlusRatio) ?? Self.defaultLoRAPlusRatio
+        self.galore = try c.decodeIfPresent(GaLoreConfig.self, forKey: .galore)
     }
 
     public func validate(prefix: String = "optimizer") throws(BasaltError) {
@@ -84,6 +91,9 @@ public struct TrainingOptimizerOptions: Sendable, Equatable, Codable {
         try requireDecay(soapBeta2, name: "soapBeta2", prefix: prefix)
         try requirePositive(soapEps, name: "soapEps", prefix: prefix)
         try LoRAPlusMath.validate(ratio: loraPlusRatio, prefix: prefix)
+        if let galore {
+            try galore.validate(prefix: "\(prefix).galore")
+        }
     }
 
     public func validateAdapterCompatible(prefix: String = "optimizer") throws(BasaltError) {

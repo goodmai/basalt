@@ -339,6 +339,9 @@ extension MLXInferenceEngine {
             _ = PHMAdapterApplicator.revert(in: model)
             throw refused(briefly(error))
         }
+        if let fullRank = custom as? FullRankDeltaAdapterContainer {
+            return fullRank.deltas.keys.sorted()
+        }
         let modules = loraModules(of: model)
         guard !modules.isEmpty else { throw refused("it matches no linear layer of this model") }
         return modules
@@ -441,6 +444,7 @@ private enum CustomAdapterDirectoryLoader {
         guard let kind = MLXInferenceEngine.probeFineTuneType(directory) else { return nil }
         do {
             switch kind {
+            case "full_rank": return try FullRankDeltaAdapterContainer.from(directory: directory)
             case "qalora": return try QALoRAAdapterContainer.from(directory: directory)
             case "ir_qlora": return try IRQLoRAAdapterContainer.from(directory: directory)
             case "adalora": return try AdaLoRAAdapterContainer.from(directory: directory)

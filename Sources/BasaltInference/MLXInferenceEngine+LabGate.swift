@@ -299,12 +299,12 @@ extension MLXInferenceEngine {
 
     static func snapshotDirectoryBaseTensors(_ directory: URL, in model: Module) -> [SavedBaseTensor] {
         var keys = Set<String>()
-        for filename in ["adapters.safetensors", LongLoRAAdapterContainer.extraWeightsFile] {
+        for filename in ["adapters.safetensors", LongLoRAAdapterContainer.extraWeightsFile, FullRankDeltaAdapterContainer.deltasFile] {
             let fileURL = directory.appending(component: filename)
             guard FileManager.default.fileExists(atPath: fileURL.path),
                   let arrays = try? MLX.loadArrays(url: fileURL) else { continue }
             let allowed = QKClipController.allowedAdapterBaseKeys(in: model)
-            if filename == LongLoRAAdapterContainer.extraWeightsFile {
+            if filename == LongLoRAAdapterContainer.extraWeightsFile || filename == FullRankDeltaAdapterContainer.deltasFile {
                 keys.formUnion(arrays.keys)
             } else {
                 keys.formUnion(arrays.keys.filter { allowed.contains($0) })

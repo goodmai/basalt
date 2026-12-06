@@ -9,6 +9,7 @@ public final class TrainingOptimizer: Optimizer {
         case adamw(AdamW)
         case muon(composite: MultiOptimizer, matrix: MatchedRMSMuonOptimizer, fallback: AdamW)
         case soap(composite: MultiOptimizer, matrix: SOAPOptimizer, fallback: AdamW)
+        case galore(composite: MultiOptimizer, matrix: GaLoreOptimizer, fallback: AdamW)
         case loraPlus(composite: MultiOptimizer, fast: TrainingOptimizer, slow: TrainingOptimizer, ratio: Float)
     }
 
@@ -23,7 +24,7 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .loraPlus(_, _, _, let ratio):
             (learningRate, LoRAPlusMath.fastLearningRate(baseLR: learningRate, ratio: ratio))
-        case .adamw, .muon, .soap:
+        case .adamw, .muon, .soap, .galore:
             (learningRate, learningRate)
         }
     }
@@ -37,6 +38,9 @@ public final class TrainingOptimizer: Optimizer {
                 matrix.learningRate = learningRate * muonLRMultiplier
                 fallback.learningRate = learningRate
             case .soap(_, let matrix, let fallback):
+                matrix.learningRate = learningRate
+                fallback.learningRate = learningRate
+            case .galore(_, let matrix, let fallback):
                 matrix.learningRate = learningRate
                 fallback.learningRate = learningRate
             case .loraPlus(_, let fast, let slow, let ratio):
@@ -65,7 +69,10 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.update(model: model, gradients: gradients)
-        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
+        case .muon(let composite, _, _),
+             .soap(let composite, _, _),
+             .galore(let composite, _, _),
+             .loraPlus(let composite, _, _, _):
             composite.update(model: model, gradients: gradients)
         }
     }
@@ -74,7 +81,10 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.innerState()
-        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
+        case .muon(let composite, _, _),
+             .soap(let composite, _, _),
+             .galore(let composite, _, _),
+             .loraPlus(let composite, _, _, _):
             composite.innerState()
         }
     }
@@ -83,7 +93,10 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.state()
-        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
+        case .muon(let composite, _, _),
+             .soap(let composite, _, _),
+             .galore(let composite, _, _),
+             .loraPlus(let composite, _, _, _):
             composite.state()
         }
     }
@@ -92,7 +105,10 @@ public final class TrainingOptimizer: Optimizer {
         switch backing {
         case .adamw(let adamw):
             adamw.update(parameters: parameters)
-        case .muon(let composite, _, _), .soap(let composite, _, _), .loraPlus(let composite, _, _, _):
+        case .muon(let composite, _, _),
+             .soap(let composite, _, _),
+             .galore(let composite, _, _),
+             .loraPlus(let composite, _, _, _):
             composite.update(parameters: parameters)
         }
     }
@@ -199,7 +215,35 @@ public enum TrainingOptimizerFactory {
                 muonLRMultiplier: 1.0,
                 backing: .soap(composite: composite, matrix: matrix, fallback: fallback)
             )
+        case .galore, .qgalore:
+            return makeGaLore(options: options, learningRate: learningRate)
         }
+    }
+
+    private static func makeGaLore(
+        options: TrainingOptimizerOptions,
+        learningRate: Float
+    ) -> sending TrainingOptimizer {
+        let galoreConfig = options.effectiveGaLoreConfig
+        let matrix = GaLoreOptimizer(learningRate: learningRate, options: options, biasCorrection: true)
+        let fallback = AdamW(
+            learningRate: learningRate,
+            betas: (galoreConfig.beta1, galoreConfig.beta2),
+            eps: galoreConfig.eps,
+            weightDecay: options.weightDecay,
+            biasCorrection: true
+        )
+        let composite = MultiOptimizer(
+            optimizers: [matrix, fallback],
+            filters: [{ _, gradient in GaLoreMath.isEligible(shape: gradient.shape, config: galoreConfig) }]
+        )
+        return TrainingOptimizer(
+            kind: options.kind,
+            options: options,
+            learningRate: learningRate,
+            muonLRMultiplier: 1.0,
+            backing: .galore(composite: composite, matrix: matrix, fallback: fallback)
+        )
     }
 }
 
