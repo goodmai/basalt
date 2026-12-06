@@ -46,8 +46,9 @@ final class F5ConvNeXtV2Block: Module {
         let residual = x
         var h = norm(dwconv(x))
         h = gelu(pwconv1(h))
-        let gx = sqrt(h.square().sum(axis: 1, keepDims: true) + Float(1e-6))
-        let nx = gx / (gx.mean(axis: -1, keepDims: true) + Float(1e-6))
+        let h32 = h.asType(.float32)
+        let gx = sqrt(h32.square().sum(axis: 1, keepDims: true) + Float(1e-6))
+        let nx = (gx / (gx.mean(axis: -1, keepDims: true) + Float(1e-6))).asType(h.dtype)
         h = grnGamma * (h * nx) + grnBeta + h
         h = pwconv2(h)
         return residual + h
@@ -178,10 +179,11 @@ final class F5DiTBlock: Module {
         return toOut(attn.transposed(0, 2, 1, 3).reshaped(batch, steps, dim))
     }
 
-    private static func layerNormNoAffine(_ x: MLXArray) -> MLXArray {
-        let mean = x.mean(axis: -1, keepDims: true)
-        let variance = x.variance(axis: -1, keepDims: true)
-        return (x - mean) * rsqrt(variance + Float(1e-6))
+    static func layerNormNoAffine(_ x: MLXArray) -> MLXArray {
+        let x32 = x.asType(.float32)
+        let mean = x32.mean(axis: -1, keepDims: true)
+        let variance = x32.variance(axis: -1, keepDims: true)
+        return ((x32 - mean) * rsqrt(variance + Float(1e-6))).asType(x.dtype)
     }
 
     private static func applyRoPE(_ x: MLXArray, cosRot: MLXArray, sinRot: MLXArray) -> MLXArray {
@@ -232,9 +234,7 @@ package final class F5DiTModel: Module {
         }
         let finalMod = normOut(silu(tEmb)).expandedDimensions(axis: 1)
         let parts = split(finalMod, parts: 2, axis: -1)
-        let mean = h.mean(axis: -1, keepDims: true)
-        let variance = h.variance(axis: -1, keepDims: true)
-        let normed = (h - mean) * rsqrt(variance + Float(1e-6))
+        let normed = F5DiTBlock.layerNormNoAffine(h)
         h = normed * (1.0 + parts[0]) + parts[1]
         return projOut(h)
     }
@@ -273,9 +273,8 @@ package enum F5TTSWeightLoader {
     }
 
     private static func resolveCheckpointRoot(in directory: URL) -> URL {
-        let fm = FileManager.default
         let nested = directory.appending(component: "F5TTS_v1_Base_v2")
-        if fm.fileExists(atPath: nested.appending(component: "model_last_inference.safetensors").path) {
+        if TTSStrictWeightLoader.isRegularFile(nested.appending(component: "model_last_inference.safetensors")) {
             return nested
         }
         return directory
@@ -284,22 +283,21 @@ package enum F5TTSWeightLoader {
     private static func loadRawTensors(
         in directory: URL
     ) throws(BasaltError) -> (raw: [String: MLXArray], sourcePath: String, isV1: Bool) {
-        let fm = FileManager.default
         let indexURL = directory.appending(component: "model.safetensors.index.json")
-        if fm.fileExists(atPath: indexURL.path) {
+        if TTSStrictWeightLoader.isRegularFile(indexURL) {
             let tensors = try TTSStrictWeightLoader.loadShardedIndex(at: indexURL, in: directory, family: "f5-tts")
             return (tensors, indexURL.path, true)
         }
         let preferredV1 = ["model_v1.safetensors", "model_last_inference.safetensors", "model_last.safetensors"]
         for name in preferredV1 {
             let candidate = directory.appending(component: name)
-            if fm.fileExists(atPath: candidate.path) {
+            if TTSStrictWeightLoader.isRegularFile(candidate) {
                 let tensors = try TTSStrictWeightLoader.loadSafetensors(at: candidate, family: "f5-tts")
                 return (tensors, candidate.path, true)
             }
         }
         let v0 = directory.appending(component: "model.safetensors")
-        if fm.fileExists(atPath: v0.path) {
+        if TTSStrictWeightLoader.isRegularFile(v0) {
             let tensors = try TTSStrictWeightLoader.loadSafetensors(at: v0, family: "f5-tts")
             return (tensors, v0.path, false)
         }
@@ -338,7 +336,7 @@ package enum F5TTSWeightLoader {
     package static func loadVocab(from directory: URL) throws(BasaltError) -> [Character: Int32] {
         let root = resolveCheckpointRoot(in: directory)
         let vocabURL = root.appending(component: "vocab.txt")
-        guard let rawData = try? Data(contentsOf: vocabURL) else {
+        guard TTSStrictWeightLoader.isRegularFile(vocabURL), let rawData = try? Data(contentsOf: vocabURL) else {
             throw .weightsCorrupted(path: vocabURL.path, reason: "f5-tts: missing vocab.txt")
         }
         let lfByte = UInt8(ascii: "\n")

@@ -317,15 +317,19 @@ extension EvolveCampaignPairExtractor {
     }
 
     private static func verifyTrainIsolation(turn: EvolveCampaignTurn, policy: EvolvePairExtractionPolicy) throws(BasaltError) {
+        let caseID = normalized(turn.caseID)
+        guard !caseID.isEmpty else {
+            throw .invalidRequestStructure(details: "evolve pairs: refused empty case_id")
+        }
         if let split = turn.split?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            split == "holdout" || split == "anchor" {
-            throw .invalidRequestStructure(details: "evolve pairs: refused protected \(split) case_id '\(turn.caseID)'")
+            throw .invalidRequestStructure(details: "evolve pairs: refused protected \(split) case_id '\(caseID)'")
         }
-        if policy.forbiddenCaseIDs.contains(turn.caseID) {
-            throw .invalidRequestStructure(details: "evolve pairs: refused holdout or anchor case_id '\(turn.caseID)'")
+        if policy.forbiddenCaseIDs.contains(where: { normalized($0) == caseID }) {
+            throw .invalidRequestStructure(details: "evolve pairs: refused holdout or anchor case_id '\(caseID)'")
         }
-        if let allowed = policy.allowedCaseIDs, !allowed.contains(turn.caseID) {
-            throw .invalidRequestStructure(details: "evolve pairs: case_id '\(turn.caseID)' is outside the allowed train split")
+        if let allowed = policy.allowedCaseIDs, !allowed.contains(where: { normalized($0) == caseID }) {
+            throw .invalidRequestStructure(details: "evolve pairs: case_id '\(caseID)' is outside the allowed train split")
         }
     }
 
@@ -403,8 +407,9 @@ extension EvolveCampaignPairExtractor {
 
     private static func firstNonEmptyString(_ object: [String: Any], keys: [String]) -> String? {
         for key in keys {
-            if let value = object[key] as? String, !normalized(value).isEmpty {
-                return value
+            if let value = object[key] as? String {
+                let trimmed = normalized(value)
+                if !trimmed.isEmpty { return trimmed }
             }
         }
         return nil

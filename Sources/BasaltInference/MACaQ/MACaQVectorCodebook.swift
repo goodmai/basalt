@@ -11,7 +11,11 @@ extension VectorCodebookMetal {
         seed: UInt64 = 0
     ) -> MLXArray {
         let clampedK = min(max(1, codebookSize), maxCodebookSize)
-        let groups = weight.asType(.float32).reshaped(-1, groupSize)
+        guard groupSize > 0, weight.size > 0, weight.size.isMultiple(of: groupSize) else {
+            return MLXArray.zeros([1, vectorDim], dtype: .bfloat16)
+        }
+        let rawGroups = weight.asType(.float32).reshaped(-1, groupSize)
+        let groups = which(isFinite(rawGroups), rawGroups, MLXArray(Float(0)))
         let rms = sqrt(mean(groups * groups, axis: -1, keepDims: true))
         let safeScale = maximum(rms, MLXArray(Float(1e-6)))
         let vecs = (groups / safeScale).reshaped(-1, vectorDim)
@@ -57,10 +61,12 @@ extension VectorCodebookMetal {
         initial: VectorCodebookWeights,
         steps: Int = 2
     ) -> VectorCodebookWeights {
-        guard steps > 0, weight.ndim == 2, initial.codebook.ndim == 2 else { return initial }
+        guard steps > 0, weight.ndim == 2, weight.size > 0,
+              initial.codebook.ndim == 2, initial.codebook.dim(0) > 0 else { return initial }
         let wF32 = weight.asType(.float32)
         var best = initial
         var bestMSE = reconstructionMSE(best, target: wF32)
+        guard bestMSE.isFinite else { return initial }
         for _ in 0 ..< steps {
             let candidate = pvPolishStep(weight: wF32, current: best)
             let candMSE = reconstructionMSE(candidate, target: wF32)
@@ -175,7 +181,8 @@ private extension VectorCodebookMetal {
     static func pvPolishStep(weight: MLXArray, current: VectorCodebookWeights) -> VectorCodebookWeights {
         let groupSize = current.groupSize
         let vecsPerGroup = groupSize / vectorDim
-        let codes16 = unpackCodes(current.codes).asType(.int32)
+        let maxCode = Int32(max(0, current.codebook.dim(0) - 1))
+        let codes16 = minimum(unpackCodes(current.codes).asType(.int32), maxCode)
         let refitCB = refitCodebook(
             weight: weight, codes16: codes16, scales: current.scales,
             oldCodebook: current.codebook, vecsPerGroup: vecsPerGroup)
@@ -199,9 +206,11 @@ private extension VectorCodebookMetal {
     ) -> VectorCodebookWeights {
         var best = current
         var bestMSE = reconstructionMSE(best, target: weight)
+        guard bestMSE.isFinite, best.codebook.dim(0) > 0 else { return current }
         let groupSize = current.groupSize
+        let maxCode = Int32(max(0, best.codebook.dim(0) - 1))
         for _ in 0 ..< steps {
-            let codes16 = unpackCodes(best.codes).asType(.int32)
+            let codes16 = minimum(unpackCodes(best.codes).asType(.int32), maxCode)
             let newScales = refitGroupScales(
                 weight: weight, codes16: codes16, codebook: best.codebook,
                 oldScales: best.scales, groupSize: groupSize)
@@ -267,7 +276,8 @@ private extension VectorCodebookMetal {
     static func fallbackSampledCodebook(_ vecs: MLXArray, count: Int, seed: UInt64) -> MLXArray {
         var rng = SplitMix64(seed: seed)
         let picks = EMeansCore.sampleUniqueIndices(count: vecs.dim(0), k: count, rng: &rng)
-        return vecs.take(MLXArray(picks), axis: 0).asType(.bfloat16)
+        let picked = vecs.take(MLXArray(picks), axis: 0)
+        return which(isFinite(picked), picked, MLXArray(Float(0))).asType(.bfloat16)
     }
 
     static func reconstructionMSE(_ weights: VectorCodebookWeights, target: MLXArray) -> Float {

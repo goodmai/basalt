@@ -110,15 +110,18 @@ extension ChatPipeline {
             let started = ContinuousClock.now
             let (request, transcribed) = try await orchestrator.transcribingImages(in: prepared.request, modelId: prepared.requestedModel)
             let answerStarted = ContinuousClock.now
-            let receiptContext = await makeReceiptContext(
-                includeReceipt: includeReceipt, prompt: request.prompt,
-                transcribed: transcribed, started: started, answerStarted: answerStarted)
             var response: Response
             if stream {
                 let chunks = try await orchestrator.generateStream(request: request, modelId: prepared.requestedModel)
+                let receiptContext = await makeReceiptContext(
+                    includeReceipt: includeReceipt, prompt: request.prompt,
+                    transcribed: transcribed, started: started, answerStarted: answerStarted)
                 response = streamed(StreamPayload(chunks: chunks, receipt: receiptContext))
             } else {
                 let result = try await orchestrator.generate(request: request, modelId: prepared.requestedModel)
+                let receiptContext = await makeReceiptContext(
+                    includeReceipt: includeReceipt, prompt: request.prompt,
+                    transcribed: transcribed, started: started, answerStarted: answerStarted)
                 let payload = CompletedPayload(response: result, receipt: receiptContext?.build(for: result))
                 var buffer = ByteBuffer()
                 buffer.writeBytes(Self.marked(try completed(payload), imagesTranscribed: transcribed))

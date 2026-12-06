@@ -285,8 +285,10 @@ struct OpenAIResponsesStream: EventStreamEncoder {
         }
         let blocked = final?.reasoningMonitor?.action == .block
         closeReasoning()
-        if !blocked {
-            if messageIndex != nil || !calledTools { _ = openMessage() }
+        if messageIndex != nil {
+            closeMessage()
+        } else if !blocked, !calledTools {
+            _ = openMessage()
             closeMessage()
         }
         var extra: [String: Any] = ["usage": usage]

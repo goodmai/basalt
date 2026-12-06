@@ -139,6 +139,29 @@ class OutcomeTableTests(unittest.TestCase):
         self.assertEqual(outcome, "ok")
         self.assertIsNone(reason)
 
+    def test_turn_400_mentioning_rate_limit_stays_schema_invalid_and_plan_429_is_rate_limited(self) -> None:
+        outcome, reason = classify_http_outcome(
+            "turn",
+            400,
+            "validation error: rate_limit must be positive",
+            "invalid_request_error",
+            has_error_envelope=True,
+        )
+        self.assertEqual(outcome, "candidate_failed")
+        self.assertIsNotNone(reason)
+        self.assertEqual((reason.category, reason.code), ("basalt", "schema.invalid"))
+
+        plan_outcome, plan_reason = classify_http_outcome(
+            "plan",
+            429,
+            "too many requests",
+            "rate_limit_error",
+            has_error_envelope=True,
+        )
+        self.assertEqual(plan_outcome, "target_failed")
+        self.assertIsNotNone(plan_reason)
+        self.assertEqual((plan_reason.category, plan_reason.code), ("cloud", "rate.limited"))
+
     def test_transport_error_classification(self) -> None:
         outcome, reason = classify_transport_error(TimeoutError("timed out"))
         self.assertEqual((outcome, reason.category, reason.code), ("target_failed", "transport", "timeout"))
@@ -409,6 +432,10 @@ class BasaltTargetMockServerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TargetConfigurationError):
             build(LaunchContext(env={"BASALT_URL": self.server.url, "BASALT_ENDPOINT": "/v1/bad"}, secrets={}, work_directory=self.tmp))
         with self.assertRaises(TargetConfigurationError):
+            build(LaunchContext(env={"BASALT_URL": self.server.url, "BASALT_ENDPOINT": "/v1/pipelines/../../admin"}, secrets={}, work_directory=self.tmp))
+        with self.assertRaises(TargetConfigurationError):
+            build(LaunchContext(env={"BASALT_URL": self.server.url, "BASALT_ENDPOINT": "/v1/pipelines/ok?x=1"}, secrets={}, work_directory=self.tmp))
+        with self.assertRaises(TargetConfigurationError):
             build(LaunchContext(env={"BASALT_URL": self.server.url, "BASALT_TIMEOUT_SECONDS": "0"}, secrets={}, work_directory=self.tmp))
         with self.assertRaises(TargetConfigurationError):
             build(LaunchContext(env={"BASALT_URL": self.server.url, "BASALT_TEMPERATURE": "nan"}, secrets={}, work_directory=self.tmp))
@@ -416,6 +443,12 @@ class BasaltTargetMockServerTests(unittest.IsolatedAsyncioTestCase):
         root = _make_candidate(self.tmp)
         with self.assertRaises(TargetConfigurationError):
             await factory(AgentView(root=root))
+        abs_glob_factory = build(self._context(BASALT_SKILL_PATHS="/etc/passwd"))
+        with self.assertRaises(TargetConfigurationError):
+            await abs_glob_factory(AgentView(root=root))
+        rel_escape_factory = build(self._context(BASALT_SKILL_PATHS="../outside/*.md"))
+        with self.assertRaises(TargetConfigurationError):
+            await rel_escape_factory(AgentView(root=root))
         with self.assertRaises(TargetConfigurationError):
             build(self._context(BASALT_BUDGET_GB="0"))
         with self.assertRaises(TargetConfigurationError):
@@ -655,6 +688,19 @@ class ConformanceAndHoldoutTests(unittest.IsolatedAsyncioTestCase):
             overlap = check_holdout_separation(train, holdout, (tmp_path / "seed",))
             self.assertFalse(overlap["ok"])
             self.assertEqual(overlap["overlap_ids"], ["h1"])
+
+            train.write_text('{"case_id": " h1 ", "text": "dup-case-id"}\n', encoding="utf-8")
+            case_id_overlap = check_holdout_separation(train, holdout, (tmp_path / "seed",))
+            self.assertFalse(case_id_overlap["ok"])
+            self.assertEqual(case_id_overlap["overlap_ids"], ["h1"])
+
+            train.write_text('{"id": "t1", "text": "ok"}\n', encoding="utf-8")
+            symlink_leak = tmp_path / "seed" / "skills" / "holdout_link.jsonl"
+            symlink_leak.symlink_to(holdout)
+            sym_report = check_holdout_separation(train, holdout, (tmp_path / "seed",))
+            self.assertFalse(sym_report["ok"])
+            self.assertEqual(len(sym_report["leaks"]), 1)
+            self.assertEqual(sym_report["leaks"][0]["canary"], "<symlink-to-holdout>")
 
 
 if __name__ == "__main__":

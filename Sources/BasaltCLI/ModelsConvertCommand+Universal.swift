@@ -75,11 +75,20 @@ extension ConvertSubcommand {
         if pvTeacher != nil, !usesPVTune && !experimentalMacaqRefine && !qatRefine {
             throw ValidationError("--pv-teacher requires --pv-tune, --qat-refine, or --experimental-macaq-refine")
         }
+        try validateUnifiedMACaQKnobs()
         try validateUnifiedRecipeAndMerge(target: target)
     }
 }
 
 extension ConvertSubcommand {
+    private func validateUnifiedMACaQKnobs() throws {
+        if let block = macaqBlock, ![32, 64].contains(block) {
+            throw ValidationError("--macaq-block takes 32 or 64, got \(block)")
+        }
+        if let alpha = macaqAlpha, !alpha.isFinite || !(Float(0) ... Float(1)).contains(alpha) {
+            throw ValidationError("--macaq-alpha takes a finite number in [0, 1], got \(alpha)")
+        }
+    }
     private func validateUnifiedRecipeAndMerge(target: QuantizationTarget) throws {
         let fallbackRecipe: SINQRecipe = if case .macaqMoEBudget = target { .moeRW } else { .rtn }
         let recipe: SINQRecipe = sinq ? .sinq : (aSinq ? .asinq : (quantRecipe ?? fallbackRecipe))

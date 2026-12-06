@@ -14,7 +14,7 @@ package enum KokoroWeightLoader {
         let preferred = ["kokoro-v1_0.safetensors", "model.safetensors"]
         for name in preferred {
             let candidate = directory.appending(component: name)
-            if FileManager.default.fileExists(atPath: candidate.path) {
+            if TTSStrictWeightLoader.isRegularFile(candidate) {
                 return candidate
             }
         }
@@ -47,8 +47,8 @@ package enum KokoroWeightLoader {
         path: String,
         into model: KokoroStyleTTS2Model
     ) throws(BasaltError) -> StrictLoadReport {
-        let (mapped, fusedCount) = try collectMappedTensors(raw, path: path)
         let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let (mapped, fusedCount) = try collectMappedTensors(raw, expected: expected, path: path)
         try TTSStrictWeightLoader.applyStrictUpdates(
             expected: expected,
             mapped: mapped,
@@ -63,26 +63,33 @@ package enum KokoroWeightLoader {
         )
     }
 
+    private struct MappingContext {
+        let raw: [String: MLXArray]
+        let expected: [String: MLXArray]
+        let path: String
+        let interleavedDuration: Bool
+    }
+
     private static func collectMappedTensors(
         _ raw: [String: MLXArray],
+        expected: [String: MLXArray],
         path: String
     ) throws(BasaltError) -> (mapped: [String: MLXArray], fusedCount: Int) {
+        let interleavedDuration = raw.keys.contains {
+            $0.hasPrefix("predictor.text_encoder.lstms.") && $0.contains(".fc.")
+        }
+        let context = MappingContext(
+            raw: raw,
+            expected: expected,
+            path: path,
+            interleavedDuration: interleavedDuration
+        )
         var consumed = Set<String>()
         var mapped: [String: MLXArray] = [:]
         var fusedCount = 0
         for key in raw.keys.sorted() where !consumed.contains(key) {
             if key.hasSuffix(".weight_g") {
-                let prefix = String(key.dropLast(9))
-                guard let g = raw[key], let v = raw[prefix + ".weight_v"] else {
-                    throw .weightsCorrupted(path: path, reason: "kokoro: missing weight_v for '\(key)'")
-                }
-                consumed.insert(key)
-                consumed.insert(prefix + ".weight_v")
-                let targetKey = remapKey(prefix + ".weight")
-                guard mapped[targetKey] == nil else {
-                    throw .weightsCorrupted(path: path, reason: "kokoro: duplicate mapped tensor '\(targetKey)'")
-                }
-                mapped[targetKey] = fuseWeightNorm(g: g, v: v, keyPrefix: prefix)
+                try consumeWeightNorm(gKey: key, context: context, consumed: &consumed, mapped: &mapped)
                 fusedCount += 1
             } else if key.hasSuffix(".weight_v") {
                 let prefix = String(key.dropLast(9))
@@ -91,11 +98,8 @@ package enum KokoroWeightLoader {
                 }
             } else if let tensor = raw[key] {
                 consumed.insert(key)
-                let targetKey = remapKey(key)
-                guard mapped[targetKey] == nil else {
-                    throw .weightsCorrupted(path: path, reason: "kokoro: duplicate mapped tensor '\(targetKey)'")
-                }
-                mapped[targetKey] = convertTensor(tensor, originalKey: key)
+                let targetKey = remapKey(key, interleavedDuration: interleavedDuration)
+                try insertMapped(targetKey, tensor: tensor, context: context, mapped: &mapped)
             }
         }
         let unconsumed = Set(raw.keys).subtracting(consumed)
@@ -105,61 +109,76 @@ package enum KokoroWeightLoader {
         return (mapped, fusedCount)
     }
 
+    private static func consumeWeightNorm(
+        gKey: String,
+        context: MappingContext,
+        consumed: inout Set<String>,
+        mapped: inout [String: MLXArray]
+    ) throws(BasaltError) {
+        let prefix = String(gKey.dropLast(9))
+        let vKey = prefix + ".weight_v"
+        guard let g = context.raw[gKey], let v = context.raw[vKey] else {
+            throw .weightsCorrupted(path: context.path, reason: "kokoro: missing weight_v for '\(gKey)'")
+        }
+        consumed.insert(gKey)
+        consumed.insert(vKey)
+        let targetKey = remapKey(prefix + ".weight", interleavedDuration: context.interleavedDuration)
+        let fused = try TTSStrictWeightLoader.fuseWeightNorm(
+            g: g,
+            v: v,
+            key: prefix,
+            family: "kokoro",
+            path: context.path
+        )
+        try insertMapped(targetKey, tensor: fused, context: context, mapped: &mapped)
+    }
+
+    private static func insertMapped(
+        _ targetKey: String,
+        tensor: MLXArray,
+        context: MappingContext,
+        mapped: inout [String: MLXArray]
+    ) throws(BasaltError) {
+        guard mapped[targetKey] == nil else {
+            throw .weightsCorrupted(path: context.path, reason: "kokoro: duplicate mapped tensor '\(targetKey)'")
+        }
+        if let target = context.expected[targetKey],
+           targetKey.hasSuffix(".weight") || targetKey.contains(".alpha1.") || targetKey.contains(".alpha2.") {
+            mapped[targetKey] = TTSStrictWeightLoader.alignConvWeight(
+                tensor,
+                targetShape: target.shape,
+                isTransposedConv: isConvTranspose(targetKey)
+            )
+        } else {
+            mapped[targetKey] = tensor.asType(.float32)
+        }
+    }
+}
+
+extension KokoroWeightLoader {
     package static func loadVoiceStyle(
         voice: String,
         in directory: URL
     ) throws(BasaltError) -> MLXArray {
+        guard !voice.isEmpty, !voice.contains("/"), !voice.contains("\\"), !voice.contains("..") else {
+            throw .weightsCorrupted(path: directory.path, reason: "kokoro: invalid voice identifier '\(voice)'")
+        }
         let voicesDir = directory.appending(component: "voices")
         let candidate = voicesDir.appending(component: "\(voice).safetensors")
-        guard FileManager.default.fileExists(atPath: candidate.path) else {
-            throw .weightsCorrupted(
-                path: candidate.path,
-                reason: "kokoro: missing voice pack '\(voice).safetensors' in \(voicesDir.path)"
-            )
+        let arrays = try TTSStrictWeightLoader.loadSafetensors(at: candidate, family: "kokoro")
+        guard let tensor = arrays["voice"] ?? arrays.values.first else {
+            throw .weightsCorrupted(path: candidate.path, reason: "kokoro: voice file has no tensors")
         }
-        do {
-            let arrays = try MLX.loadArrays(url: candidate)
-            guard let tensor = arrays["voice"] ?? arrays.values.first else {
-                throw BasaltError.weightsCorrupted(path: candidate.path, reason: "kokoro: voice file has no tensors")
-            }
-            let f32 = tensor.asType(.float32)
-            eval(f32)
-            return f32
-        } catch let err as BasaltError {
-            throw err
-        } catch {
-            throw .weightsCorrupted(path: candidate.path, reason: "kokoro: failed to load voice '\(voice)': \(error.localizedDescription)")
-        }
-    }
-
-    private static func fuseWeightNorm(g: MLXArray, v: MLXArray, keyPrefix: String) -> MLXArray {
-        let g32 = g.asType(.float32)
-        let v32 = v.asType(.float32)
-        let norm = sqrt(v32.square().sum(axes: [1, 2], keepDims: true) + Float(1e-12))
-        let fused = g32 * (v32 / norm)
-        if isConvTranspose(keyPrefix) {
-            return fused.transposed(1, 2, 0)
-        }
-        return fused.transposed(0, 2, 1)
+        let f32 = tensor.asType(.float32)
+        eval(f32)
+        return f32
     }
 
     private static func isConvTranspose(_ keyPrefix: String) -> Bool {
         keyPrefix.contains(".ups.")
     }
 
-    private static func convertTensor(_ tensor: MLXArray, originalKey: String) -> MLXArray {
-        let f32 = tensor.asType(.float32)
-        if (originalKey.contains(".noise_convs.") || originalKey.hasSuffix("F0_proj.weight") || originalKey.hasSuffix("N_proj.weight"))
-            && originalKey.hasSuffix(".weight") && f32.ndim == 3 {
-            return f32.transposed(0, 2, 1)
-        }
-        if originalKey.contains(".alpha1.") || originalKey.contains(".alpha2.") {
-            return f32.transposed(0, 2, 1)
-        }
-        return f32
-    }
-
-    private static func remapKey(_ key: String) -> String {
+    private static func remapKey(_ key: String, interleavedDuration: Bool) -> String {
         if key.hasPrefix("bert.encoder.albert_layer_groups.0.albert_layers.0.") {
             let suffix = key.dropFirst("bert.encoder.albert_layer_groups.0.albert_layers.0.".count)
             return "bert.encoder.layer.\(suffix)"
@@ -177,7 +196,7 @@ package enum KokoroWeightLoader {
                 return subIdx == 0 ? "text_encoder.cnn_conv.\(layerIdx).\(tail)" : "text_encoder.cnn_norm.\(layerIdx).\(tail)"
             }
         }
-        if key.hasPrefix("predictor.text_encoder.lstms.") {
+        if interleavedDuration && key.hasPrefix("predictor.text_encoder.lstms.") {
             let parts = key.split(separator: ".")
             if parts.count >= 5, let rawIdx = Int(parts[3]) {
                 let tail = parts[4...].joined(separator: ".")

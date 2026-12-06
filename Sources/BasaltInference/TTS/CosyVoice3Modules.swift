@@ -132,11 +132,14 @@ final class CosyVoice3TalkerModule: Module {
             let k = qkv[0..., 0..., d ..< (2 * d)]
             let v = qkv[0..., 0..., (2 * d)...]
             let scale = 1.0 / Float(d).squareRoot()
-            let scores = softmax(matmul(q, k.transposed(0, 2, 1)) * scale, axis: -1)
+            let scores = softmax(
+                matmul(q.asType(.float32), k.asType(.float32).transposed(0, 2, 1)) * scale,
+                axis: -1
+            ).asType(v.dtype)
             let attended = seq[0..., (seq.dim(1) - 1) ..< seq.dim(1), 0...] + outProj(matmul(scores, v))
             let mNorm = mlpNorm(attended)
             let hidden = attended + downProj(MLXNN.silu(gateProj(mNorm)) * upProj(mNorm))
-            let logits = llmDecoder(hidden).reshaped(-1)[..<config.fsqSpeechTokens].asArray(Float.self)
+            let logits = llmDecoder(hidden).asType(.float32).reshaped(-1)[..<config.fsqSpeechTokens].asArray(Float.self)
             let nextToken = Self.selectRepetitionAware(logits: logits, recent: emitted.suffix(10), step: step)
             emitted.append(nextToken)
             let nextEmb = speechEmbedding(MLXArray([nextToken]).reshaped(1, 1))
@@ -199,6 +202,9 @@ final class CosyVoice3CausalDiTModule: Module {
     }
 
     func solveCausalFlowMel(fsqTokens: [Int32], speakerVec: [Float]) -> MLXArray {
+        guard !fsqTokens.isEmpty else {
+            return MLXArray.zeros([1, 0, config.melBins], dtype: .float32)
+        }
         let tokenH = fsqEmbedding(MLXArray(fsqTokens).reshaped(1, fsqTokens.count))
         let paddedLookahead = padded(
             tokenH,
@@ -246,10 +252,13 @@ final class CosyVoice3CausalDiTModule: Module {
         return velOut(hOut)
     }
 
-    private func causalAttention(_ x: MLXArray) -> MLXArray {
+    func causalAttention(_ x: MLXArray) -> MLXArray {
         let batch = x.dim(0)
         let len = x.dim(1)
         let d = config.ditHiddenSize
+        guard len > 0 else {
+            return MLXArray.zeros([batch, 0, d], dtype: x.dtype)
+        }
         let heads = (config.ditHeads > 0 && d.isMultiple(of: config.ditHeads)) ? config.ditHeads : 1
         let headDim = d / heads
         let qkv = ditQKV(x)
@@ -257,12 +266,13 @@ final class CosyVoice3CausalDiTModule: Module {
         let k = qkv[0..., 0..., d ..< (2 * d)].reshaped(batch, len, heads, headDim).transposed(0, 2, 1, 3)
         let v = qkv[0..., 0..., (2 * d)...].reshaped(batch, len, heads, headDim).transposed(0, 2, 1, 3)
         let scale = 1.0 / Float(headDim).squareRoot()
-        let rawScores = matmul(q, k.transposed(0, 1, 3, 2)) * scale
+        let rawScores = matmul(q.asType(.float32), k.asType(.float32).transposed(0, 1, 3, 2)) * scale
         let idx = MLXArray(Int32(0) ..< Int32(len))
         let mask = (idx.expandedDimensions(axis: 1) .>= idx.expandedDimensions(axis: 0))
             .expandedDimensions(axes: [0, 1])
-        let masked = which(mask, rawScores, MLXArray(Float(-1e9)))
-        return matmul(softmax(masked, axis: -1), v)
+        let masked = which(mask, rawScores, MLXArray(-Float.infinity))
+        let weights = softmax(masked, axis: -1).asType(v.dtype)
+        return matmul(weights, v)
             .transposed(0, 2, 1, 3)
             .reshaped(batch, len, d)
     }
@@ -303,11 +313,15 @@ final class CosyVoice3CausalHiFTModule: Module {
     }
 
     func synthesizeHiFT(mel: MLXArray) -> MLXArray {
-        let f0Mel = 150.0 + 95.0 * sigmoid(f0Predictor(mel))
-        let upsampled = MLXNN.leakyRelu(melUpsample(mel), negativeSlope: 0.1)
+        guard mel.dim(1) > 0 else {
+            return MLXArray.zeros([0], dtype: .float32)
+        }
+        let batch = mel.dim(0)
+        let f0Mel = (150.0 + 95.0 * sigmoid(f0Predictor(mel))).asType(.float32)
+        let upsampled = MLXNN.leakyRelu(melUpsample(mel), negativeSlope: 0.1).asType(.float32)
         let stftFrames = upsampled.dim(1)
         let f0Expanded = stacked(Array(repeating: f0Mel, count: config.upsampleStride), axis: 2)
-            .reshaped(1, stftFrames, 1)
+            .reshaped(batch, stftFrames, 1)
         let phaseDelta = f0Expanded * Float(config.hopLength) / Float(config.sampleRate)
         let phase = (2.0 * Float.pi) * phaseDelta.cumsum(axis: 1)
         let nsf = concatenated([sin(phase), 0.5 * sin(2.0 * phase), 0.25 * sin(3.0 * phase)], axis: -1)
@@ -317,7 +331,7 @@ final class CosyVoice3CausalHiFTModule: Module {
         let c2 = resConv2(padded(MLXNN.leakyRelu(c1, negativeSlope: 0.1), widths: padCausal))
         h = h + c2
         let bins = config.nFFT / 2 + 1
-        let spec = stftProj(h)[0]
+        let spec = stftProj(h)[0].asType(.float32)
         let logMag = clip(spec[0..., ..<bins], min: -3.5, max: 1.2)
         let harmonicFloor = MLXArray((0 ..< bins).map { $0 == 1 || $0 == 2 ? Float(0.42) : Float(0.04) }).reshaped(1, bins)
         let mag = exp(logMag) + harmonicFloor

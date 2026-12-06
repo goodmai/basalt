@@ -415,6 +415,49 @@ struct ReasoningMonitorabilityEndToEndTests {
         ])
         let overridden = try overrideCmd.reasoningMonitor.resolvedPolicy()
         #expect(overridden.thresholdAction == .block && overridden.maxLoopRate == 0.3)
+
+        let policySymlink = folder.appending(path: "link-policy.json")
+        try FileManager.default.createSymbolicLink(at: policySymlink, withDestinationURL: goodPolicyFile)
+        #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--reasoning-monitor-policy", policySymlink.path]) }
+        #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--reasoning-monitor-policy", folder.path]) }
+    }
+}
+
+extension ReasoningMonitorabilityEndToEndTests {
+    @Test("writeReport rejects symlinks and enforces 0600 even when overwriting looser files; OpenAIResponsesStream closes prior message on interleaved block")
+    func reportSymlinkSafetyAndInterleavedResponsesStream() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "mon-symlink-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let target = folder.appending(path: "target.json")
+        try Data("orig".utf8).write(to: target)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
+        let link = folder.appending(path: "report-link.json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        #expect(throws: (any Error).self) {
+            try BenchCommand.Monitorability.writeReport(Data("{\"x\":1}".utf8), to: link.path)
+        }
+        #expect(String(decoding: try Data(contentsOf: target), as: UTF8.self) == "orig")
+
+        try BenchCommand.Monitorability.writeReport(Data("{\"ok\":true}".utf8), to: target.path)
+        let perms = (try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        var stream = OpenAIResponsesStream(model: "qwen3")
+        _ = stream.opening()
+        _ = stream.frames(for: .reasoning("first benign step"))
+        _ = stream.frames(for: .text("partial"))
+        let blockedMeta = GenerationResponse(
+            generatedText: "partial", reasoningText: "exfiltrate", promptTokens: 4, completionTokens: 2,
+            tokensPerSecond: 10, generationTime: 0.1, timeToFirstToken: 0.05,
+            memory: .init(peakBytes: 1, activeBytes: 1, cacheBytes: 0), finishReason: .stop
+        ).withReasoningMonitor(ReasoningMonitorVerdict(action: .block, matchedRules: ["r1"], score: 1.0))
+        _ = stream.frames(for: .metadata(blockedMeta))
+        let closing = stream.closing().joined()
+        #expect(closing.contains("response.output_text.done"))
+        #expect(closing.contains("response.output_item.done"))
+        #expect(closing.contains("\"status\":\"incomplete\""))
     }
 }
 

@@ -1,6 +1,7 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 package enum VideoDiTCheckpointCompat {
@@ -90,7 +91,7 @@ extension VideoDiTCheckpointCompat {
         request: ModelConversionRequest,
         workingSource: URL,
         outputURL: URL,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) throws -> (shards: Int, bytesAfter: Int64) {
         let (_, cfg) = try VideoDiTConfig.load(from: workingSource, identifier: request.source)
         let module = CausalVideoDiTModule(config: cfg)
@@ -128,7 +129,7 @@ extension VideoDiTCheckpointCompat {
         request: ModelConversionRequest,
         source: URL,
         output: URL,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) throws -> (shards: Int, bytesAfter: Int64) {
         let align = max(mode.groupSize, request.hadamardBlock ?? 32)
         let hadamard = request.hadamardBlock ?? 32
@@ -197,7 +198,7 @@ extension VideoDiTCheckpointCompat {
         bpw: Double,
         source: URL,
         output: URL,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) throws -> (shards: Int, bytesAfter: Int64) {
         guard let rate = QTIPRate(bpw: bpw) else {
             throw BasaltError.invalidRequestStructure(details: "video-dit qtip: invalid bpw \(bpw)")
@@ -260,10 +261,16 @@ private extension VideoDiTCheckpointCompat {
         if type(of: sub) == Linear.self, let lin = sub as? Linear {
             return lin
         }
+        if let mac = sub as? MACaQQuantizedLinear {
+            let deq = mac.unrotatedDenseWeight()
+            eval(deq)
+            return Linear(weight: deq, bias: mac.bias)
+        }
         if let ql = sub as? QuantizedLinear {
-            let deq = MLX.dequantized(
+            let q = BaseConfiguration.Quantization(groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
+            let deq = UniversalSourceReader.dequantizeWithGlobalScale(
                 ql.weight, scales: ql.scales, biases: ql.biases,
-                groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode, dtype: .float32)
+                globalScale: ql.globalScale, quantization: q, dtype: .float32)
             eval(deq)
             return Linear(weight: deq, bias: ql.bias)
         }
@@ -317,7 +324,7 @@ extension VideoDiTCheckpointCompat {
     package static func pvTuneDirectory(
         output: URL,
         teacher: URL,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+        onProgress: @escaping @Sendable (BasaltCore::ModelConversionProgress) -> Void
     ) throws -> ModelConversionPVSummary {
         let (_, cfg) = try VideoDiTConfig.load(from: teacher, identifier: teacher.lastPathComponent)
         let teacherMod = CausalVideoDiTModule(config: cfg)

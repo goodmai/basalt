@@ -233,7 +233,13 @@ package final class Raon1RDA: Module {
     package let decayRank: Int
     package let lowerBound: Float?
     package let invSqrtD: Float
-    package var useFusedProjections: Bool = true
+    package var useFusedProjections: Bool = true {
+        didSet {
+            if useFusedProjections != oldValue {
+                cachedDecodePreParams = nil
+            }
+        }
+    }
     package var useFusedDecodePreKernel: Bool = true
     package var useChunkedPrefill: Bool = true
 

@@ -259,6 +259,30 @@ struct ExpertProfileKeeperTests {
         #expect(repeatFinished && secondSaves == 1)
         #expect(ExpertProfileFile.load(url, key: ExpertPlacementCoreTests.key) == .loaded(profile))
     }
+
+    @Test("Concurrent finish callers both await the in-flight drain save and observe true after disk write completes")
+    func concurrentFinishAwaitsInFlightDrain() async throws {
+        let url = ExpertPlacementCoreTests.temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let profile = ExpertPlacementCoreTests.counts().profile(key: ExpertPlacementCoreTests.key)
+        let (entered, markEntered) = AsyncStream.makeStream(of: Void.self)
+        let (gate, releaseGate) = AsyncStream.makeStream(of: Void.self)
+        let keeper = ExpertProfileKeeper(url: url, interval: .seconds(600)) {
+            markEntered.yield()
+            var it = gate.makeAsyncIterator()
+            _ = await it.next()
+            return profile
+        }
+        async let first = keeper.finish()
+        var enteredIt = entered.makeAsyncIterator()
+        _ = await enteredIt.next()
+        async let second = keeper.finish()
+        releaseGate.yield()
+        let (r1, r2) = await (first, second)
+        #expect(r1 && r2)
+        #expect(await keeper.saves == 1)
+        #expect(ExpertProfileFile.load(url, key: ExpertPlacementCoreTests.key) == .loaded(profile))
+    }
 }
 
 @Suite("Expert placement on a streamed tiny Qwen3-Next MoE: promotion and a pre-warmed profile never change greedy output (#957)", .serialized)
@@ -396,5 +420,46 @@ struct ExpertPlacementStreamingTests {
         let (third, _) = try await launch()
         #expect(await third.expertTelemetry?.placement?.profileLoaded == false)
         await third.persistExpertProfile()
+    }
+
+    @Test("A late persistExpertProfile completion from a prior model epoch never marks a newly attached model as saved")
+    func stalePersistDoesNotPolluteNewEpoch() async throws {
+        let directory = try ExpertStreamingParityTests.source("qwen3_next")
+        let url = ExpertPlacementCoreTests.temporaryFile()
+        defer {
+            ExpertStreamingParityTests.removeGenerated(directory)
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+        let engine = MLXInferenceEngine(EngineConfiguration(expertPlacement: ExpertPlacementSettings(profile: url.path)))
+        let first = try await ExpertStreamingParityTests.streamed(directory, cache: ByteCount(1 << 30))
+        let second = try await ExpertStreamingParityTests.streamed(directory, cache: ByteCount(1 << 30))
+        await engine.record(.loadStarted(path: directory.path))
+        await engine.attach(first, facts: ModelFacts(), epoch: await engine.modelEpoch)
+        let (entered, markEntered) = AsyncStream.makeStream(of: Void.self)
+        let (gate, releaseGate) = AsyncStream.makeStream(of: Void.self)
+        let profile = ExpertPlacementCoreTests.counts().profile(key: ExpertPlacementCoreTests.key)
+        await engine.installTestKeeper(ExpertProfileKeeper(url: url, interval: .seconds(600)) {
+            markEntered.yield()
+            var it = gate.makeAsyncIterator()
+            _ = await it.next()
+            return profile
+        })
+        let persistTask = Task { await engine.persistExpertProfile() }
+        var enteredIt = entered.makeAsyncIterator()
+        _ = await enteredIt.next()
+        await engine.record(.loadStarted(path: directory.path))
+        await engine.attach(second, facts: ModelFacts(), epoch: await engine.modelEpoch)
+        await engine.startExpertPlacement(second, directory: directory, epoch: await engine.modelEpoch)
+        releaseGate.yield()
+        await persistTask.value
+        let telemetry = try #require(await engine.expertTelemetry?.placement)
+        #expect(!telemetry.profileSaved)
+        await engine.persistExpertProfile()
+    }
+}
+
+private extension MLXInferenceEngine {
+    func installTestKeeper(_ keeper: ExpertProfileKeeper) {
+        expertProfiles = (keeper, false)
     }
 }

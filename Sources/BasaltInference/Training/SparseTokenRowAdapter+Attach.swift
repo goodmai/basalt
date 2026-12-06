@@ -123,6 +123,9 @@ public enum SparseTokenRowAdapter {
         }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
         model.unfreeze()
+        for (_, module) in model.namedModules() where module is Quantized {
+            module.freeze(recursive: false)
+        }
         MLXInferenceEngine.settle(model)
         return updates.map(\.0)
     }
@@ -193,5 +196,33 @@ public enum SparseTokenRowAdapter {
 
     private static func isIgnored(_ path: String) -> Bool {
         path.split(separator: ".").contains { ignoredComponents.contains(String($0)) }
+    }
+}
+
+extension SparseTokenRowAdapter {
+    public static func validateAttachment(
+        _ attachment: SparseTokenRowAttachment,
+        in model: Module
+    ) throws(BasaltError) {
+        guard attachment.embedPath != nil || attachment.headPath != nil else {
+            throw .invalidRequestStructure(details: "sparse token-row attachment has no target paths")
+        }
+        let named = model.namedModules()
+        if let embedPath = attachment.embedPath {
+            guard let module = named.first(where: { $0.0 == embedPath })?.1,
+                  module is Embedding,
+                  let layer = module as? any SparseTokenRowLayer,
+                  layer.sparsePlan == attachment.plan else {
+                throw .invalidRequestStructure(details: "sparse embedding layer not found or mismatched at '\(embedPath)'")
+            }
+        }
+        if let headPath = attachment.headPath {
+            guard let module = named.first(where: { $0.0 == headPath })?.1,
+                  module is Linear,
+                  let layer = module as? any SparseTokenRowLayer,
+                  layer.sparsePlan == attachment.plan else {
+                throw .invalidRequestStructure(details: "sparse head layer not found or mismatched at '\(headPath)'")
+            }
+        }
     }
 }

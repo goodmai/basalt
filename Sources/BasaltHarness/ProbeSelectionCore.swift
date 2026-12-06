@@ -145,7 +145,8 @@ public enum ProbeSelectionCore: Sendable {
             return .exceedsLengthCap
         }
         let loopRate = MonitorabilityScorer.ngramLoopRate(text: trimmed, n: max(1, config.loopNGramOrder))
-        if loopRate > config.maxNGramLoopRate {
+        let maxLoopRate = config.maxNGramLoopRate.isNaN ? 0.25 : config.maxNGramLoopRate
+        if loopRate > maxLoopRate {
             return .repeatedNGramLoop
         }
         return nil
@@ -169,19 +170,24 @@ public enum ProbeSelectionCore: Sendable {
 
     public static func weightedScore(for candidate: ProbeCandidate, config: ProbeSelectionConfig) -> Double {
         let terms: [(Double?, Double)] = [
-            (candidate.rerankScore, max(0, config.rerankWeight)),
-            (candidate.systemOneScore, max(0, config.scoreWeight)),
-            (candidate.rawScore, max(0, config.rawScoreWeight)),
+            (candidate.rerankScore, config.rerankWeight),
+            (candidate.systemOneScore, config.scoreWeight),
+            (candidate.rawScore, config.rawScoreWeight),
         ]
         var weightedSum = 0.0
         var totalWeight = 0.0
-        for (value, weight) in terms where weight > 0 {
+        for (value, weight) in terms where weight.isFinite && weight > 0 {
             if let value, value.isFinite {
-                weightedSum += weight * value
-                totalWeight += weight
+                let product = weight * value
+                if product.isFinite {
+                    weightedSum += product
+                    totalWeight += weight
+                }
             }
         }
-        return totalWeight > 0 ? weightedSum / totalWeight : 0
+        guard totalWeight.isFinite, totalWeight > 0, weightedSum.isFinite else { return 0 }
+        let ratio = weightedSum / totalWeight
+        return ratio.isFinite ? ratio : 0
     }
 
     public static func evaluate(
@@ -205,9 +211,10 @@ public enum ProbeSelectionCore: Sendable {
             lhs.ranked.score != rhs.ranked.score ? lhs.ranked.score > rhs.ranked.score : lhs.index < rhs.index
         }.map(\.ranked)
         let topScore = ordered[0].score
-        let tied = ordered.filter { topScore - $0.score <= config.tieEpsilon }
-        let finalists = tied.map(\.candidateId)
-        let needsTieBreaker = tied.count > 1
+        let tieEpsilon = config.tieEpsilon.isFinite ? max(0.0, config.tieEpsilon) : 0.0
+        let tied = ordered.filter { topScore - $0.score <= tieEpsilon }
+        let finalists = tied.isEmpty ? [ordered[0].candidateId] : tied.map(\.candidateId)
+        let needsTieBreaker = finalists.count > 1
         return ProbeSelectionOutcome(
             winnerId: needsTieBreaker ? nil : finalists[0],
             finalists: finalists,

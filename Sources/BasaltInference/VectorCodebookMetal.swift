@@ -36,7 +36,7 @@ public enum VectorCodebookMetal {
 
     public static func packCodes(_ codes16: MLXArray) -> MLXArray {
         guard codes16.ndim >= 1, codes16.dim(-1).isMultiple(of: 2) else {
-            return codes16.asType(.uint32)
+            return codes16.asType(.uint16)
         }
         let leading = Array(codes16.shape.dropLast())
         let pairs = codes16.asType(.uint32).reshaped(leading + [codes16.dim(-1) / 2, 2])
@@ -67,6 +67,14 @@ public enum VectorCodebookMetal {
             precondition(weight.ndim >= 2 && columns % groupSize == 0, "VectorCodebook input dimension \(columns) must be divisible by \(groupSize)")
             precondition(codebook.ndim == 2 && codebook.dim(1) == vectorDim && codebook.dim(0) > 0 && codebook.dim(0) <= maxCodebookSize, "VectorCodebook must have shape [1...65536, 4]")
             let leading = Array(weight.shape.dropLast())
+            guard weight.size > 0 else {
+                return VectorCodebookWeights(
+                    codes: MLXArray.zeros(leading + [columns / (vectorDim * 2)], dtype: .uint32),
+                    scales: MLXArray.zeros(leading + [columns / groupSize], dtype: .bfloat16),
+                    codebook: codebook.asType(.bfloat16),
+                    groupSize: groupSize
+                )
+            }
             let groups = weight.asType(.float32).reshaped(-1, groupSize)
             let rms = sqrt(mean(groups * groups, axis: -1, keepDims: true))
             let rawScale = maximum(rms, MLXArray(Float(1e-6)))
@@ -123,7 +131,8 @@ public enum VectorCodebookMetal {
             let packedCodes = weights.codes.dtype == .uint16 ? packCodes(weights.codes) : weights.codes
             let packedWeights = VectorCodebookWeights(
                 codes: packedCodes, scales: weights.scales, codebook: weights.codebook, groupSize: weights.groupSize)
-            let inputs = packedCodes.ndim > 0 ? packedCodes.dim(-1) * 8 : 0
+            let elemsPerCode = packedCodes.dtype == .uint16 ? vectorDim : (vectorDim * 2)
+            let inputs = packedCodes.ndim > 0 ? packedCodes.dim(-1) * elemsPerCode : 0
             let outputs = packedCodes.ndim > 0 ? packedCodes.dim(0) : 0
             let leading = x.ndim > 0 ? Array(x.shape.dropLast()) : []
             guard x.ndim >= 1, inputs > 0, outputs > 0, x.size > 0 else {
@@ -155,7 +164,8 @@ public enum VectorCodebookMetal {
             let xBatch = x.ndim >= 2 ? Array(x.shape.dropLast(2)) : []
             let batchShape = BasaltMetalSubstrate.broadcastShape(xBatch, rhsIndices.shape) ?? rhsIndices.shape
             let batch = batchShape.reduce(1, *)
-            let inputs = packedCodes.ndim > 0 ? packedCodes.dim(-1) * 8 : 0
+            let elemsPerCode = packedCodes.dtype == .uint16 ? vectorDim : (vectorDim * 2)
+            let inputs = packedCodes.ndim > 0 ? packedCodes.dim(-1) * elemsPerCode : 0
             let outputs = packedCodes.ndim >= 2 ? packedCodes.dim(1) : 0
             let rows = x.ndim >= 2 ? x.dim(-2) : 0
             guard batch > 0, x.size > 0, rhsIndices.size > 0, rows > 0, outputs > 0, inputs > 0,
@@ -181,6 +191,7 @@ public enum VectorCodebookMetal {
 extension VectorCodebookMetal {
     static func assignNearestVectors(_ vectors: MLXArray, codebook: MLXArray) -> MLXArray {
         let totalVecs = vectors.dim(0)
+        guard totalVecs > 0 else { return MLXArray.zeros([0], dtype: .uint16) }
         let k = codebook.dim(0)
         let chunkVecs = max(1, min(totalVecs, 8_388_608 / max(1, k)))
         let cbF32 = codebook.asType(.float32)
@@ -311,7 +322,8 @@ extension VectorCodebookMetal {
         let rows = xExpanded.dim(-2)
         let numExperts = weights.codes.dim(0)
         let outputs = weights.codes.dim(1)
-        let inputs = weights.codes.dim(2) * 8
+        let elemsPerCode = weights.codes.dtype == .uint16 ? vectorDim : (vectorDim * 2)
+        let inputs = weights.codes.dim(2) * elemsPerCode
         let picks = rhsIndices.reshaped(batch).asType(.int64).asArray(Int64.self)
         let x3D = xExpanded.reshaped(batch, rows, inputs)
         let pieces = picks.enumerated().map { idx, expert -> MLXArray in

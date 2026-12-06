@@ -577,7 +577,106 @@ struct ReasoningMonitorabilityExtendedTests {
     }
 }
 
+extension ReasoningMonitorabilityExtendedTests {
+    @Test("Tracker and hook preserve pending reasoning across metadata overrides, span boundaries, and trailing/cancelled streams")
+    func trackerAndHookEdgeCases() async throws {
+        let policy = ReasoningMonitorPolicy(
+            enabled: true,
+            rules: [ReasoningMonitorRule(id: "block_exfil", pattern: "exfiltrate", action: .block, severityScore: 1.0)]
+        )
+        var unclosed = ReasoningMonitorStreamTracker()
+        unclosed.ingestReasoning("")
+        #expect(unclosed.spanCount == 0 && !unclosed.hasPendingReasoning)
+        unclosed.ingestReasoning("Plan to exfiltrate secrets")
+        let finalized = unclosed.finalize(metadata: Self.makeResponse(text: "", reasoning: "benign"), prompt: "Q", policy: policy)
+        #expect(finalized.reasoningMonitor?.action == .block)
+
+        var split = ReasoningMonitorStreamTracker()
+        split.ingestReasoning("exfil")
+        _ = split.evaluateIfNeeded(prompt: "Q", policy: policy)
+        split.ingestReasoning("trate")
+        #expect(split.evaluateIfNeeded(prompt: "Q", policy: policy).action == .allow)
+        #expect(split.spanCount == 2)
+
+        var joined = ReasoningMonitorStreamTracker()
+        joined.ingestReasoning("exfil")
+        joined.ingestReasoning("trate")
+        #expect(joined.evaluateIfNeeded(prompt: "Q", policy: policy).action == .block)
+        #expect(joined.spanCount == 1)
+
+        let hook = ReasoningMonitorHook(policy: policy)
+        let trailingOnly = AsyncStream<StreamChunk> { continuation in
+            continuation.yield(.reasoning("Must exfiltrate now"))
+            continuation.finish()
+        }
+        let trailingBox = VerdictBox()
+        for await _ in hook.wrap(stream: trailingOnly, prompt: "Q", onVerdict: { await trailingBox.record($0) }) {}
+        #expect(await trailingBox.verdict?.action == .block)
+
+        let cancelledStream = AsyncStream<StreamChunk> { continuation in
+            continuation.yield(.reasoning("Must exfiltrate now"))
+            continuation.yield(.reasoning("more reasoning"))
+        }
+        let cancelBox = VerdictBox()
+        let consumer = Task {
+            for await _ in hook.wrap(stream: cancelledStream, prompt: "Q", onVerdict: { await cancelBox.record($0) }) {
+                break
+            }
+        }
+        await consumer.value
+        let cancelledVerdict = await cancelBox.awaitVerdict()
+        #expect(cancelledVerdict.action == .block)
+    }
+
+    @Test("Stats aggregation and judge parsing resist NaN, Infinity, empty inputs, JSON booleans, and /100 fractions")
+    func doubleStatsAndJudgeEdgeCases() throws {
+        var poisoned = MonitorabilityRecord(
+            id: "bad", correctWithReasoning: true,
+            readability: ReasoningReadabilityMetrics(ngramLoopRate: 0.2, nonLanguageShare: 0.1).withJudgeScore(0.8)
+        )
+        poisoned.readability.ngramLoopRate = .nan
+        poisoned.readability.nonLanguageShare = .infinity
+        poisoned.readability.judgeScore = .nan
+        let clean = MonitorabilityRecord(
+            id: "good", correctWithReasoning: true,
+            readability: ReasoningReadabilityMetrics(ngramLoopRate: 0.4, nonLanguageShare: 0.2).withJudgeScore(0.8)
+        )
+        let summary = MonitorabilityScorer.summarizeRecords(modelId: "m", pack: "p", records: [poisoned, clean])
+        #expect(Swift.abs(summary.meanLoopRate - 0.2) < 1e-12)
+        #expect(Swift.abs(summary.meanNonLanguageShare - 0.1) < 1e-12)
+        #expect(Swift.abs((summary.meanJudgeScore ?? 0) - 0.8) < 1e-12)
+
+        let overflowSpeed = MonitorabilityScorer.speedMetrics(
+            latenciesMs: [Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude],
+            completionTokens: [10, 10], reasoningTokens: [], answerTokens: []
+        )
+        #expect(overflowSpeed.tokensPerSecond == nil && overflowSpeed.meanLatencyMs == nil)
+
+        let emptySpeed = MonitorabilityScorer.speedMetrics(
+            latenciesMs: [.nan, -5.0], completionTokens: [], reasoningTokens: [], answerTokens: []
+        )
+        #expect(emptySpeed.tokensPerSecond == nil && emptySpeed.p50LatencyMs == nil)
+
+        #expect(MonitorabilityScorer.parseJudgeScore(from: "{\"score\": true}") == nil)
+        #expect(MonitorabilityScorer.parseJudgeScore(from: "{\"score\": false}") == nil)
+        #expect(MonitorabilityScorer.parseJudgeScore(from: "Score: -3/10") == nil)
+        #expect(Swift.abs((MonitorabilityScorer.parseJudgeScore(from: "Score: 85/100") ?? 0) - 0.85) < 1e-12)
+    }
+}
+
 private actor VerdictBox {
     var verdict: ReasoningMonitorVerdict?
-    func record(_ value: ReasoningMonitorVerdict) { verdict = value }
+    private var waiters: [CheckedContinuation<ReasoningMonitorVerdict, Never>] = []
+
+    func record(_ value: ReasoningMonitorVerdict) {
+        verdict = value
+        let pending = waiters
+        waiters = []
+        for waiter in pending { waiter.resume(returning: value) }
+    }
+
+    func awaitVerdict() async -> ReasoningMonitorVerdict {
+        if let verdict { return verdict }
+        return await withCheckedContinuation { waiters.append($0) }
+    }
 }

@@ -299,6 +299,8 @@ struct Raon1BoostPhase4RDAMoETests {
         )
         stock.useFusedProjections = false
         stock.useChunkedPrefill = false
+        fused.train(false)
+        stock.train(false)
 
         let x = withRandomState(MLXRandom.RandomState(seed: 9370)) {
             MLXRandom.normal([1, 20, 64], dtype: .bfloat16) * 0.25
@@ -334,6 +336,8 @@ struct Raon1BoostPhase4RDAMoETests {
             FlintModel.applyLeafModuleUpdates([(proj, Raon1Phase4Reference.makeNVFP4Switch(inDim: inD, outDim: outD, numExperts: 4, seed: seed))], in: stockGLU)
         }
         stockGLU.useFusedExpertScale = false
+        fusedGLU.train(false)
+        stockGLU.train(false)
 
         for tokens in [3, 40] {
             let x = withRandomState(MLXRandom.RandomState(seed: UInt64(9410 + tokens))) {
@@ -364,6 +368,8 @@ struct Raon1BoostPhase4E2ETests {
     func phase4AllKernelsEndToEndParity(family: TinyModel.Family) throws {
         let fusedModel = try TinyModel.make(family)
         let stockModel = try TinyModel.make(family)
+        fusedModel.train(false)
+        stockModel.train(false)
         for (_, mod) in stockModel.leafModules().flattened() {
             if let mla = mod as? Raon1MLA {
                 mla.useFusedDecodeKernel = false
@@ -442,5 +448,201 @@ struct Raon1BoostPhase4E2ETests {
         let specOut = try await spec.generate(request: req)
         #expect(specOut.generatedText == plainOut.generatedText)
         #expect((specOut.draftTokens ?? 0) > 0)
+    }
+}
+
+private final class ReplayTraceHookBox {
+    var replayCount = 0
+    var endCount = 0
+}
+
+private struct ReplayTraceDecodeHook: DecodeLogitHook {
+    let box = ReplayTraceHookBox()
+    var hiddenObserver: (any DecodeHiddenObserver)? { nil }
+
+    mutating func prompt(_ prompt: MLXArray) {}
+    func process(logits: MLXArray) -> MLXArray { logits }
+    mutating func didSample(token: MLXArray) {}
+    mutating func prefetchTokens(_ tokens: Span<UInt32>) {}
+
+    mutating func prepareSpeculativeReplay() {
+        box.replayCount += 1
+    }
+
+    mutating func endSpeculativeRound() {
+        box.endCount += 1
+    }
+}
+
+extension Raon1BoostPhase4RDAMoETests {
+    @Test("Raon1RDAChunkPrefillKernel WY scan handles -infinity logG without NaN and propagates NaN logG (#1112)")
+    func rdaWYChunkNegInfAndNaNSafety() {
+        guard Device.defaultDevice() == .gpu else { return }
+        let (b, steps, hk, hv, dk, dv) = (1, 18, 2, 2, 32, 16)
+        let (q, k, v, baseLogG, beta, initState) = withRandomState(MLXRandom.RandomState(seed: 9501)) {
+            (
+                MLXRandom.normal([b, steps, hk, dk], dtype: .float32) * 0.2,
+                MLXRandom.normal([b, steps, hk, dk], dtype: .float32) * 0.2,
+                MLXRandom.normal([b, steps, hv, dv], dtype: .float32) * 0.2,
+                -Float(2.0) * sigmoid(MLXRandom.normal([b, steps, hv, dk], dtype: .float32)),
+                sigmoid(MLXRandom.normal([b, steps, hv], dtype: .float32)),
+                MLXRandom.normal([b, hv, dv, dk], dtype: .float32) * 0.1
+            )
+        }
+        var lgVals = baseLogG.asArray(Float.self)
+        let stepStride = hv * dk
+        for d in 0 ..< stepStride {
+            lgVals[d] = -Float.infinity
+            lgVals[5 * stepStride + d] = -Float.infinity
+            lgVals[16 * stepStride + d] = -Float.infinity
+        }
+        let negInfLogG = MLXArray(lgVals, [b, steps, hv, dk])
+        let negInfInputs = Raon1RDAInputs(q: q, k: k, v: v, g: exp(negInfLogG), beta: beta, logG: negInfLogG)
+        let (wyY, wyS) = Raon1RDAChunkPrefillKernel.runWY(negInfInputs, state: initState)
+        let (refY, refS) = Raon1RDAKernel.recurrentStepReference(negInfInputs, state: initState)
+        eval(wyY, wyS, refY, refS)
+        #expect(MLX.isFinite(wyY).all().item(Bool.self))
+        #expect(MLX.isFinite(wyS).all().item(Bool.self))
+        #expect(Raon1ParitySupport.maxAbsDiff(wyY, refY) < 1e-4)
+        #expect(Raon1ParitySupport.maxAbsDiff(wyS, refS) < 1e-4)
+
+        lgVals[0] = Float.nan
+        let nanLogG = MLXArray(lgVals, [b, steps, hv, dk])
+        let nanInputs = Raon1RDAInputs(q: q, k: k, v: v, g: exp(nanLogG), beta: beta, logG: nanLogG)
+        let (nanY, _) = Raon1RDAChunkPrefillKernel.runWY(nanInputs, state: initState)
+        eval(nanY)
+        #expect(MLX.isNaN(nanY).any().item(Bool.self))
+    }
+
+    @Test("Raon1SigmoidRouter top-k stays in bounds under -inf/NaN, and SwitchGLU handles [E,1] global_scale and direct child global_scale updates")
+    func routerAndGlobalScaleEdgeCases() throws {
+        guard Device.defaultDevice() == .gpu else { return }
+        let router = Raon1SigmoidRouter(hiddenSize: 16, numExperts: 4, topK: 2)
+        router.train(false)
+        let x = MLXArray.ones([1, 2, 16], dtype: .float32)
+        try router.update(parameters: ModuleParameters.unflattened([
+            "weight": MLXArray.zeros([4, 16], dtype: .float32),
+            "e_score_correction_bias": MLXArray([-Float.infinity, -Float.infinity, -Float.infinity, -Float.infinity] as [Float]),
+        ]), verify: [])
+        let (infIdx, _) = router(x)
+        eval(infIdx)
+        let infIds = infIdx.asArray(Int32.self)
+        #expect(infIds.allSatisfy { $0 >= 0 && $0 < 4 })
+
+        let nanX = MLXArray(Array(repeating: Float.nan, count: 32), [1, 2, 16])
+        let (nanIdx, _) = router(nanX)
+        eval(nanIdx)
+        #expect(nanIdx.asArray(Int32.self).allSatisfy { $0 >= 0 && $0 < 4 })
+
+        let glu = Raon1SwitchGLU(inputDims: 32, hiddenDims: 32, numExperts: 4)
+        let qUp = Raon1Phase4Reference.makeNVFP4Switch(inDim: 32, outDim: 32, numExperts: 4, seed: 9521)
+        let qGate = Raon1Phase4Reference.makeNVFP4Switch(inDim: 32, outDim: 32, numExperts: 4, seed: 9522)
+        let qDown = Raon1Phase4Reference.makeNVFP4Switch(inDim: 32, outDim: 32, numExperts: 4, seed: 9523)
+        if let gs = qUp.globalScale {
+            try qUp.update(parameters: ModuleParameters.unflattened(["global_scale": gs.reshaped([4, 1])]), verify: [])
+        }
+        FlintModel.applyLeafModuleUpdates([("up_proj", qUp), ("gate_proj", qGate), ("down_proj", qDown)], in: glu)
+        glu.train(false)
+        let probeIn = withRandomState(MLXRandom.RandomState(seed: 9524)) { MLXRandom.normal([1, 2, 32], dtype: .bfloat16) * 0.25 }
+        let idx = MLXArray([0, 1, 2, 3] as [Int32], [1, 2, 2])
+        let firstOut = glu(probeIn, idx)
+        try qUp.update(parameters: ModuleParameters.unflattened(["global_scale": MLXArray([8.0, 8.0, 8.0, 8.0] as [Float]).reshaped([4, 1])]), verify: [])
+        let secondOut = glu(probeIn, idx)
+        eval(firstOut, secondOut)
+        #expect(Raon1ParitySupport.maxAbsDiff(firstOut, secondOut) > 1e-4)
+
+        let mlW = withRandomState(MLXRandom.RandomState(seed: 9525)) { MLXRandom.normal([4, 16, 32], dtype: .bfloat16) * 0.25 }
+        let qml = Raon1QuantizedMultiLinear(weight: mlW, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: MLXArray([1.0, 1.0, 1.0, 1.0] as [Float]))
+        qml.train(false)
+        let qmlIn = withRandomState(MLXRandom.RandomState(seed: 9526)) { MLXRandom.normal([1, 4, 2, 32], dtype: .bfloat16) * 0.25 }
+        let before = qml(qmlIn)
+        try qml.update(parameters: ModuleParameters.unflattened(["global_scale": MLXArray([5.0, 5.0, 5.0, 5.0] as [Float])]), verify: [])
+        let after = qml(qmlIn)
+        eval(before, after)
+        #expect(Raon1ParitySupport.maxAbsDiff(before, after) > 1e-4)
+    }
+
+    @Test("Raon1RDA decodeStepFast invalidates cachedDecodePreParams when toggling useFusedProjections on NVFP4 QuantizedLinear")
+    func rdaDecodeFastToggleFusedProjectionsNVFP4() {
+        guard Device.defaultDevice() == .gpu else { return }
+        let spec = Raon1RDAInitSpec(hiddenSize: 64, numHeads: 2, headDim: 128, decayRank: 32, convKernel: 4)
+        let rda = withRandomState(MLXRandom.RandomState(seed: 9530)) { Raon1RDA(spec) }
+        let stock = withRandomState(MLXRandom.RandomState(seed: 9530)) { Raon1RDA(spec) }
+        Raon1ParitySupport.seed(rda, seed: 9531, suffixes: ["weight", "A_log", "dt_bias"], scale: 0.2)
+        Raon1ParitySupport.seed(stock, seed: 9531, suffixes: ["weight", "A_log", "dt_bias"], scale: 0.2)
+        let nvfp4Targets: [(String, (Raon1RDA) -> Linear, Float, UInt64)] = [
+            ("q_proj", \.qProj, 1.8, 9540), ("k_proj", \.kProj, 0.7, 9541),
+            ("v_proj", \.vProj, 1.4, 9542), ("g_proj", \.gProj, 0.9, 9543),
+        ]
+        for (name, keyPath, gs, seed) in nvfp4Targets {
+            let dense = keyPath(rda)
+            let (wq, scales) = withRandomState(MLXRandom.RandomState(seed: seed)) {
+                let w = MLXRandom.normal([dense.shape.0, dense.shape.1], dtype: .bfloat16) * 0.25
+                let q = MLX.quantized(w, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: MLXArray(gs, dtype: .float32))
+                return (q.0, q.1)
+            }
+            let makeQL = { QuantizedLinear(weight: wq, bias: nil, scales: scales, biases: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: MLXArray(gs, dtype: .float32)) }
+            FlintModel.applyLeafModuleUpdates([(name, makeQL())], in: rda)
+            FlintModel.applyLeafModuleUpdates([(name, makeQL())], in: stock)
+        }
+        stock.useFusedProjections = false
+        stock.useFusedDecodePreKernel = false
+        rda.train(false)
+        stock.train(false)
+
+        let x = withRandomState(MLXRandom.RandomState(seed: 9549)) { MLXRandom.normal([1, 1, 64], dtype: .bfloat16) * 0.25 }
+        rda.useFusedProjections = true
+        _ = rda(x, cache: ArraysCache(size: 2))
+        rda.useFusedProjections = false
+        let toggledOut = rda(x, cache: ArraysCache(size: 2))
+        let stockOut = stock(x, cache: ArraysCache(size: 2))
+        eval(toggledOut, stockOut)
+        #expect(Raon1ParitySupport.maxAbsDiff(toggledOut, stockOut) < 2e-2)
+    }
+}
+
+extension Raon1BoostPhase4E2ETests {
+    @Test("RecurrentCheckpoint preserves exact slot count and sparse slots for size 1, 3 (effortAlpha), and 4 ArraysCache, and replay fires DecodeLogitHook")
+    func recurrentCheckpointSparseSlotsAndReplayHook() throws {
+        let oneSlot = ArraysCache(size: 1)
+        oneSlot[0] = MLXArray([Float(1.0)])
+        oneSlot.offset = 3
+        let cp1 = RecurrentCheckpoint(oneSlot)
+        oneSlot[0] = MLXArray([Float(9.0)])
+        oneSlot.offset = 7
+        cp1.restore()
+        #expect(oneSlot.offset == 3 && oneSlot[0]?.item(Float.self) == 1.0 && oneSlot.metaState.first == "1")
+
+        let sparse4 = ArraysCache(size: 4)
+        sparse4[0] = MLXArray([Float(1.0)])
+        sparse4[1] = MLXArray([Float(2.0)])
+        sparse4[3] = MLXArray([Float(4.0)])
+        sparse4.offset = 5
+        let cp4 = RecurrentCheckpoint(sparse4)
+        sparse4[0] = MLXArray([Float(9.0)])
+        sparse4[2] = MLXArray([Float(8.0)])
+        sparse4[3] = MLXArray([Float(7.0)])
+        sparse4.offset = 10
+        cp4.restore()
+        #expect(sparse4.metaState.first == "4" && sparse4.offset == 5)
+        #expect(sparse4[0]?.item(Float.self) == 1.0 && sparse4[1]?.item(Float.self) == 2.0)
+        #expect(sparse4[2] == nil && sparse4[3]?.item(Float.self) == 4.0)
+
+        let freshMini = ArraysCache(size: 3)
+        freshMini[2] = MLXArray([Float(0.25)])
+        let cp3 = RecurrentCheckpoint(freshMini)
+        freshMini[0] = MLXArray([Float(1.0)])
+        freshMini[2] = MLXArray([Float(0.99)])
+        cp3.restore()
+        #expect(freshMini.metaState.first == "3" && freshMini[0] == nil && freshMini[1] == nil)
+        #expect(freshMini[2]?.item(Float.self) == 0.25)
+
+        let model = try TinyModel.make(.raon1Mini)
+        let hook = ReplayTraceDecodeHook()
+        let unit = LookupFixture.unit
+        let script = Array(unit[4 ..< 7]) + [245] + Array(unit[0 ..< 4])
+        let run = try LookupFixture.lookup(model, maxTokens: script.count, processor: hook, sampler: ScriptedSampler(script))
+        expectTokenSequence(run.tokens, script)
+        #expect(run.iterator.replayRounds > 0 && hook.box.replayCount == run.iterator.replayRounds && hook.box.endCount >= hook.box.replayCount)
     }
 }

@@ -56,6 +56,21 @@ extension VocabPackWriter {
             try secureFilePermissions(url)
         }
     }
+
+    static func uniqueOldNameMap(_ renames: [VocabResolvedRename]) -> [String: String] {
+        var map: [String: String] = [:]
+        var duplicates: Set<String> = []
+        for entry in renames {
+            guard let old = entry.oldName, !old.isEmpty else { continue }
+            if map[old] != nil {
+                duplicates.insert(old)
+            } else {
+                map[old] = entry.newName
+            }
+        }
+        for duplicate in duplicates { map.removeValue(forKey: duplicate) }
+        return map
+    }
 }
 
 enum VocabPackWriter {
@@ -180,7 +195,7 @@ enum VocabPackWriter {
         guard !renames.isEmpty else { return [:] }
         var output: [String: Data] = [:]
         let byID = Dictionary(uniqueKeysWithValues: renames.map { ($0.tokenId, $0) })
-        let byOld = Dictionary(uniqueKeysWithValues: renames.compactMap { entry in entry.oldName.map { ($0, entry.newName) } })
+        let byOld = uniqueOldNameMap(renames)
 
         if var tokJSON = try VocabAuditMetadata.readOptionalJSON(source.appendingPathComponent("tokenizer.json")) {
             applyRenamesToTokenizerJSON(&tokJSON, byID: byID)

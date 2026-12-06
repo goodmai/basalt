@@ -263,3 +263,54 @@ extension RopeYaRNTests {
         }
     }
 }
+
+extension RopeYaRNTests {
+    @Test("RopeYarnStage enforces 0o700/0o600 permissions, preserves HF symlink extensions, and refuses mixed-case or nested text_config Gemma 4")
+    func stagingPermissionsHFSymlinksAndCaseInsensitiveGemma4() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appending(path: "rope-yarn-hf-\(UUID().uuidString)")
+        let blobs = base.appending(component: "blobs")
+        let snapshot = base.appending(component: "snapshot")
+        let stageRoot = base.appending(component: "stage-root")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let weightBlob = blobs.appending(component: "abcdef0123456789")
+        try Data("weights".utf8).write(to: weightBlob)
+        try fm.createSymbolicLink(at: snapshot.appending(component: "model.safetensors"), withDestinationURL: weightBlob)
+        try JSONSerialization.data(withJSONObject: try Self.tinyQwen35Root(maxPositions: 32), options: [.sortedKeys])
+            .write(to: snapshot.appending(component: "config.json"))
+
+        let staged = try RopeYarnStage.stage(directory: snapshot, modelType: "Qwen3_8", factor: 2, root: stageRoot)
+        let stagedWeight = staged.directory.appending(component: "model.safetensors")
+        #expect(stagedWeight.pathExtension == "safetensors")
+        #expect(stagedWeight.resolvingSymlinksInPath() == weightBlob.resolvingSymlinksInPath())
+
+        let rootMode = try #require(fm.attributesOfItem(atPath: stageRoot.path)[.posixPermissions] as? Int)
+        let dirMode = try #require(fm.attributesOfItem(atPath: staged.directory.path)[.posixPermissions] as? Int)
+        let cfgMode = try #require(fm.attributesOfItem(atPath: staged.directory.appending(component: "config.json").path)[.posixPermissions] as? Int)
+        #expect((rootMode & 0o777) == 0o700)
+        #expect((dirMode & 0o777) == 0o700)
+        #expect((cfgMode & 0o777) == 0o600)
+
+        let gemmaMixed = RopeYarnStage.refusal(modelType: "Gemma4_Unified")
+        #expect(gemmaMixed?.reason.contains("p-RoPE") == true)
+
+        let nestedGemmaDir = try Self.makeDirectory([
+            "text_config": [
+                "model_type": "Gemma4_Unified_Text",
+                "max_position_embeddings": 262_144,
+                "rope_parameters": ["rope_type": "yarn", "factor": 2.0] as [String: Any],
+            ] as [String: Any],
+        ])
+        defer { try? fm.removeItem(at: nestedGemmaDir) }
+        #expect(RopeYarnStage.configuredStatus(at: nestedGemmaDir).ropeLabel == nil)
+        #expect {
+            _ = try RopeYarnStage.stage(directory: nestedGemmaDir, modelType: nil, factor: 2, root: stageRoot)
+        } throws: { error in
+            guard let refusal = error as? RopeYarnStage.Refusal else { return false }
+            return refusal.reason.contains("p-RoPE")
+        }
+    }
+}

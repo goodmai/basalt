@@ -116,6 +116,7 @@ public enum TokenRowSurgery {
         options: VocabHealOptions = VocabHealOptions()
     ) throws(BasaltError) -> [TokenRowInitSummary] {
         try options.validate()
+        try SparseTokenRowAdapter.validateAttachment(attachment, in: model)
         let specMap = try validatedSpecs(specs, plan: attachment.plan)
         let named = model.namedModules()
         var summaries: [TokenRowInitSummary] = []

@@ -102,8 +102,9 @@ struct BenchError: Error, CustomStringConvertible {
 }
 
 func parseIntList(_ raw: String) -> [Int]? {
-    let parsed = raw.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-    guard !parsed.isEmpty, parsed.allSatisfy({ $0 > 0 }) else { return nil }
+    let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+    let parsed = parts.compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+    guard !parsed.isEmpty, parsed.count == parts.count, parsed.allSatisfy({ $0 > 0 }) else { return nil }
     return parsed
 }
 

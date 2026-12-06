@@ -404,3 +404,169 @@ extension MACaQCodebookTests {
         #expect(allFinite && sameArgMax && relGap <= 5e-2, "native container kernel gap=\(gap) relGap=\(relGap)")
     }
 }
+
+extension MACaQCodebookTests {
+    @Test("macaq-vq odd-width uint16 packing, empty weights, N<K, dead clusters, NaN/Inf sanitization, and clamped pvPolish (#929)")
+    func vqOddWidthEmptyAndNonFiniteEdgeCases() {
+        let cb = Self.sampleCodebook(size: 16, dtype: .float32)
+        let oddCodes = MLXArray([UInt16(0), 3, 7, 1, 5, 12, 2, 9, 15, 4, 8, 11], [4, 3])
+        let packedOdd = VectorCodebookMetal.packCodes(oddCodes)
+        #expect(packedOdd.dtype == .uint16 && packedOdd.shape == [4, 3])
+        #expect(VectorCodebookMetal.unpackCodes(packedOdd).asArray(UInt16.self) == oddCodes.asArray(UInt16.self))
+        let oddScales = MLXArray([Float(0.5), 0.75, 1.0, 0.25], [4, 1])
+        let oddWeights = VectorCodebookWeights(codes: packedOdd, scales: oddScales, codebook: cb, groupSize: 12)
+        let denseOdd = VectorCodebookMetal.dequantized(oddWeights, dtype: .float32)
+        let xOdd = Self.detMatrix(rows: 3, cols: 12, scale: 0.4, offset: 0.01)
+        let yOdd = VectorCodebookMetal.matmul(xOdd, weights: oddWeights, training: false)
+        let refOdd = matmul(xOdd, denseOdd.T)
+        eval(yOdd, refOdd)
+        #expect(yOdd.shape == [3, 4] && abs(yOdd - refOdd).max().item(Float.self) < 1e-4)
+
+        let moeOdd = VectorCodebookWeights(
+            codes: stacked([packedOdd, packedOdd], axis: 0),
+            scales: stacked([oddScales, oddScales], axis: 0), codebook: cb, groupSize: 12)
+        let gOut = VectorCodebookMetal.gatherMatmul(
+            xOdd.reshaped(1, 3, 12), weights: moeOdd, rhsIndices: MLXArray([Int32(1)]), training: false)
+        eval(gOut)
+        #expect(gOut.shape == [1, 3, 4] && abs(gOut.squeezed(axis: 0) - refOdd).max().item(Float.self) < 1e-4)
+
+        let emptyW = MLXArray.zeros([0, 64], dtype: .float32)
+        let lvEmpty = LearnedLevelsMetal.quantized(emptyW, levels: LearnedLevelsMetal.fitLevels(emptyW, groupSize: 64), groupSize: 64)
+        let vqEmpty = VectorCodebookMetal.quantized(emptyW, codebook: VectorCodebookMetal.fitCodebook(emptyW, groupSize: 64, codebookSize: 16), groupSize: 64)
+        #expect(lvEmpty.codes.shape == [0, 8] && vqEmpty.codes.shape == [0, 8])
+        #expect(LearnedLevelsMetal.pvPolish(emptyW, initial: lvEmpty, steps: 2).codes.shape == [0, 8])
+        #expect(VectorCodebookMetal.pvPolish(emptyW, initial: vqEmpty, steps: 2).codes.shape == [0, 8])
+
+        let smallW = Self.detMatrix(rows: 2, cols: 32)
+        let smallCB = VectorCodebookMetal.fitCodebook(smallW, groupSize: 32, codebookSize: 64, seed: 3)
+        #expect(smallCB.shape == [16, 4] && smallCB.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite))
+        let zeroCB = VectorCodebookMetal.fitCodebook(MLXArray.zeros([16, 32], dtype: .float32), groupSize: 32, codebookSize: 32, seed: 5)
+        #expect(zeroCB.shape == [32, 4] && zeroCB.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite))
+
+        var poisoned = Self.detMatrix(rows: 16, cols: 32).asArray(Float.self)
+        poisoned[0] = .nan
+        poisoned[1] = .infinity
+        let poisonedW = MLXArray(poisoned, [16, 32])
+        let cleanCB = VectorCodebookMetal.fitCodebook(poisonedW, groupSize: 32, codebookSize: 16, seed: 9).asType(.float32)
+        let cleanLV = LearnedLevelsMetal.fitLevels(poisonedW, groupSize: 32, seed: 9).asType(.float32)
+        eval(cleanCB, cleanLV)
+        #expect(cleanCB.asArray(Float.self).allSatisfy(\.isFinite) && abs(cleanCB).max().item(Float.self) > 1e-3)
+        #expect(cleanLV.asArray(Float.self).allSatisfy(\.isFinite) && (cleanLV.max().item(Float.self) - cleanLV.min().item(Float.self)) > 1e-3)
+
+        let oobCodes = VectorCodebookMetal.packCodes(MLXArray(Array(repeating: UInt16(999), count: 16 * 8), [16, 8]))
+        let oobInit = VectorCodebookWeights(codes: oobCodes, scales: MLXArray.ones([16, 1], dtype: .bfloat16), codebook: cb.asType(.bfloat16), groupSize: 32)
+        let oobPolished = VectorCodebookMetal.pvPolish(Self.detMatrix(rows: 16, cols: 32), initial: oobInit, steps: 1)
+        let oobFinite = VectorCodebookMetal.dequantized(oobPolished, dtype: .float32).asArray(Float.self).allSatisfy(\.isFinite)
+        #expect(oobFinite)
+    }
+
+    @Test("MACaQSwitchLinear masks bias on invalid expert indices and MACaQNativeLoader validates levels/VQ specs and symmetric language_model prefix (#929)")
+    func switchBiasedInvalidExpertsAndLoaderValidation() throws {
+        let experts = 2
+        let outputs = 16
+        let inputs = 32
+        let w = Self.detMatrix(rows: outputs, cols: inputs)
+        let lv = LearnedLevelsMetal.quantized(w, levels: LearnedLevelsMetal.fitLevels(w, groupSize: 32), groupSize: 32)
+        let vq = VectorCodebookMetal.quantized(w, codebook: Self.sampleCodebook(size: 16, dtype: .bfloat16), groupSize: 32)
+        let bias = MLXArray(Array(repeating: Float(2.5), count: experts * outputs), [experts, outputs]).asType(.bfloat16)
+        let pre = MLXArray.ones([experts, inputs], dtype: .bfloat16)
+        let geo = MACaQSwitchGeometry(experts: experts, outputs: outputs, inputs: inputs)
+        var lvSpec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        lvSpec.levels = true
+        lvSpec.hasBias = true
+        var vqSpec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        vqSpec.codebookSize = 16
+        vqSpec.hasBias = true
+        let lvSwitch = MACaQSwitchLinear(
+            geometry: geo,
+            packed: MACaQPackedWeights(
+                weight: stacked([lv.codes, lv.codes], axis: 0), scales: stacked([lv.scales, lv.scales], axis: 0),
+                biases: stacked([lv.biases!, lv.biases!], axis: 0), levels: lv.levels),
+            bias: bias, preScale: pre, spec: lvSpec)
+        let vqSwitch = MACaQSwitchLinear(
+            geometry: geo,
+            packed: MACaQPackedWeights(
+                weight: stacked([vq.codes, vq.codes], axis: 0), scales: stacked([vq.scales, vq.scales], axis: 0),
+                codebook: vq.codebook),
+            bias: bias, preScale: pre, spec: vqSpec)
+        let x = Self.detMatrix(rows: 3, cols: inputs).reshaped(3, 1, inputs).asType(.bfloat16)
+        let idx = MLXArray([Int32(0), Int32(-1), Int32(99)])
+        for sw in [lvSwitch, vqSwitch] {
+            let y = sw(x, idx).asType(.float32)
+            eval(y)
+            #expect(abs(y[1]).max().item(Float.self) == 0 && abs(y[2]).max().item(Float.self) == 0)
+            #expect(abs(y[0]).max().item(Float.self) > 0.1)
+        }
+
+        let model = try TinyModel.make(.qwen3)
+        let targetPath = try #require(model.namedModules().first(where: { $0.0.contains(".mlp.down_proj") })?.0)
+        var badLVBits = MACaQLayerSpec(bits: 2, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        badLVBits.levels = true
+        var badLVMode = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .mxfp4, hadamardBlock: 32)
+        badLVMode.levels = true
+        var badVQMode = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .mxfp4, hadamardBlock: 32)
+        badVQMode.codebookSize = 16
+        for bad in [badLVBits, badLVMode, badVQMode] {
+            #expect(throws: BasaltError.self) { try MACaQNativeLoader.install([targetPath: bad], in: model) }
+        }
+        try MACaQNativeLoader.install(["language_model.\(targetPath)": vqSpec], in: model)
+        #expect(model.namedModules().first(where: { $0.0 == targetPath })?.1 is MACaQQuantizedLinear)
+    }
+}
+
+extension MACaQCodebookTests {
+    @Test("MACaQ CLI/Converter knob validation, draft zero-dequant clamping, deterministic VQ detection, and DiT symlink sidecars (#929, #546)")
+    func validationDeterministicDetectAndDiTSymlinks() async throws {
+        for badArgs in [
+            ["src", "--out", "/tmp/x", "--experimental-macaq", "vq:4096:64", "--pv-tune"],
+            ["src", "--out", "/tmp/x", "--experimental-macaq", "lv:4:64", "--pv-tune"],
+            ["src", "--out", "/tmp/x", "--to", "macaq-vq:4096:64", "--macaq-block", "17"],
+            ["src", "--out", "/tmp/x", "--to", "macaq-lv:4:64", "--macaq-alpha", "2.0"],
+        ] {
+            #expect(throws: (any Error).self) { _ = try ConvertSubcommand.parse(badArgs) }
+        }
+        let tmpRoot = FileManager.default.temporaryDirectory.appending(path: "macaq-r3-audit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        var badReq = ModelConversionRequest(source: tmpRoot.path, outputId: "local/bad", target: .macaqLearnedLevels(groupSize: 64), stream: false)
+        badReq.hadamardBlock = 17
+        await #expect(throws: (any Error).self) {
+            _ = try await UniversalModelConverter.convertToDirectory(request: badReq, sourceURL: tmpRoot, outputURL: tmpRoot.appending(component: "out")) { _ in }
+        }
+
+        var draft = ConversionDraft(sourceId: "goodmai/demo", sourceBytes: 1000)
+        draft.adapterRepoId = "org/lora"
+        draft.adapterMergeMode = .zeroDequant
+        draft.family = .macaqVectorCodebook
+        draft.vqCodebookSize = 4
+        let clamped = draft.clampingBits()
+        #expect(clamped.vqCodebookSize == 16 && clamped.adapterMergeMode == .auto)
+
+        let detDir = tmpRoot.appending(component: "det-vq")
+        try FileManager.default.createDirectory(at: detDir, withIntermediateDirectories: true)
+        let cfg: [String: Any] = [
+            "model_type": "qwen3",
+            "macaq_quantization": [
+                "version": 1, "alpha": 0.75,
+                "modules": [
+                    "a_small": ["bits": 4, "group_size": 64, "mode": "affine", "hadamard_block": 64, "codebook_size": 1024],
+                    "z_large": ["bits": 4, "group_size": 64, "mode": "affine", "hadamard_block": 64, "codebook_size": 65536],
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: cfg).write(to: detDir.appending(component: "config.json"))
+        #expect(try UniversalSourceReader.detect(at: detDir).format == "macaq-vq:65536:64")
+
+        let ditSrc = tmpRoot.appending(component: "dit-src")
+        let ditOut = tmpRoot.appending(component: "dit-out")
+        let blobDir = tmpRoot.appending(component: "blobs")
+        try FileManager.default.createDirectory(at: ditSrc, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blobDir, withIntermediateDirectories: true)
+        let blob = blobDir.appending(component: "abcdef0123456789")
+        try Data(#"{"_class_name":"FluxPipeline"}"#.utf8).write(to: blob)
+        try FileManager.default.createSymbolicLink(at: ditSrc.appending(component: "model_index.json"), withDestinationURL: blob)
+        try Data(#"{"model_type":"flux_klein"}"#.utf8).write(to: ditSrc.appending(component: "config.json"))
+        try save(arrays: ["blocks.0.proj.weight": Self.detMatrix(rows: 32, cols: 64)], url: ditSrc.appending(component: "model.safetensors"))
+        _ = try DiTBlockQuantizer.convertMACaQDirectory(source: ditSrc, output: ditOut, targetMode: .affine(bits: 4, groupSize: 32), hadamardBlock: 32)
+        #expect(FileManager.default.fileExists(atPath: ditOut.appending(component: "model_index.json").path))
+    }
+}

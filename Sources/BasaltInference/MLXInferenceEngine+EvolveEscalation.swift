@@ -84,24 +84,22 @@ extension MLXInferenceEngine {
             config: config
         )
         let verdict = try await commitSteering(commit)
-        try ensureStillIdleAndSameEpoch(epoch, stage: "L2 steering commit")
         guard let overlay = verdict.overlay else {
+            try ensureStillIdleAndSameEpoch(epoch, stage: "L2 steering commit")
             provenance.rollbackPerformed = true
             return EvolveL2EscalationResult(
                 overlay: nil, manifest: nil, contrast: contrastReport,
                 verdict: verdict, selectedScale: scale, provenance: provenance
             )
         }
+        try await ensureOverlayStateClean(overlay.id, epoch: epoch, stage: "L2 steering commit")
         return try await finalizeL2Overlay(
             overlay: overlay,
             contrastReport: contrastReport,
             verdict: verdict,
             scale: scale,
             context: L2FinalizeContext(
-                epoch: epoch,
-                exportPath: exportPath,
-                provenance: provenance,
-                holdoutVerifier: holdoutVerifier
+                epoch: epoch, exportPath: exportPath, provenance: provenance, holdoutVerifier: holdoutVerifier
             )
         )
     }
@@ -130,7 +128,13 @@ extension MLXInferenceEngine {
         let fingerprint = try await pristineParameterFingerprint(in: container, epoch: epoch)
         try ensureStillIdleAndSameEpoch(epoch, stage: "L3 fingerprint")
         let report = try await trainOfflineDPO(dpoConfig)
-        try ensureStillIdleAndSameEpoch(epoch, stage: "L3 DPO training")
+        do throws(BasaltError) {
+            try ensureStillIdleAndSameEpoch(epoch, stage: "L3 DPO training")
+            try ensureNotCancelled(stage: "L3 DPO training")
+        } catch {
+            try? FileManager.default.removeItem(at: adapterURL)
+            throw error
+        }
         let passed = report.gatePassed ?? true
         var provenance = makeProvenance(
             level: .l3DPOAdapter,
@@ -188,13 +192,15 @@ extension MLXInferenceEngine {
                 )
             }
         }
-        guard modelEpoch == context.epoch, launches.isEmpty, leases.isEmpty else {
+        guard modelEpoch == context.epoch, launches.isEmpty, leases.isEmpty, !Task.isCancelled else {
             await rollbackOverlayShielded(overlay.id)
             throw .inferenceError("the model state changed while finalizing L2 steering; overlay rolled back")
         }
         let manifest: OverlayManifest
         do throws(BasaltError) {
             manifest = try await exportOverlay(overlay.id)
+            try ensureStillIdleAndSameEpoch(context.epoch, stage: "L2 overlay export")
+            try ensureNotCancelled(stage: "L2 overlay export")
             if let exportPath = context.exportPath {
                 let json = try manifest.toJSON()
                 try QuantQualityReferenceIO.writeOwnerOnly(Data(json.utf8), to: exportPath)
@@ -211,9 +217,27 @@ extension MLXInferenceEngine {
         )
     }
 
+    private func ensureOverlayStateClean(
+        _ id: OverlayID, epoch: ModelEpoch, stage: String
+    ) async throws(BasaltError) {
+        do throws(BasaltError) {
+            try ensureStillIdleAndSameEpoch(epoch, stage: stage)
+            try ensureNotCancelled(stage: stage)
+        } catch {
+            await rollbackOverlayShielded(id)
+            throw error
+        }
+    }
+
     private func rollbackOverlayShielded(_ id: OverlayID) async {
         await withTaskCancellationShield {
             _ = try? await undo(id)
+        }
+    }
+
+    private func ensureNotCancelled(stage: String) throws(BasaltError) {
+        if Task.isCancelled {
+            throw .inferenceError("evolve escalation cancelled during \(stage)")
         }
     }
 

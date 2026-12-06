@@ -47,6 +47,15 @@ public enum LearnedLevelsMetal {
             precondition(weight.ndim >= 2 && columns % groupSize == 0, "LearnedLevels input dimension \(columns) must be divisible by \(groupSize)")
             precondition(levels.ndim == 1 && levels.dim(0) == levelCount, "LearnedLevels table must have shape [16]")
             let leading = Array(weight.shape.dropLast())
+            guard weight.size > 0 else {
+                return LearnedLevelsWeights(
+                    codes: MLXArray.zeros(leading + [columns / 8], dtype: .uint32),
+                    scales: MLXArray.zeros(leading + [columns / groupSize], dtype: .bfloat16),
+                    biases: MLXArray.zeros(leading + [columns / groupSize], dtype: .bfloat16),
+                    levels: levels.asType(.bfloat16),
+                    groupSize: groupSize
+                )
+            }
             let groups = weight.asType(.float32).reshaped(-1, groupSize)
             let lv = levels.asType(.float32)
             let lvMin = lv.min().item(Float.self)

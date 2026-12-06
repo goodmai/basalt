@@ -24,15 +24,15 @@ extension HarnessExperienceLibrary {
             guard target.status == .staged else {
                 throw HarnessLibraryError.invalidArgument("entry '\(id)' is promoted; demote before discarding")
             }
+            let dirs = try validatedEntryDirectories(domain: target.domain, slug: target.slug)
+            try assertNoSymlinkInsideRoot(dirs.taskDir)
             state.staged.removeAll { $0.domain == target.domain && $0.slug == target.slug }
             try writeOwnerOnlyAtomic(try Self.encoder.encode(state.staged), to: stagedURL)
             if state.hadLegacyStagedInEntries {
                 try writeOwnerOnlyAtomic(try Self.encoder.encode(state.promoted), to: entriesURL)
             }
-            let taskDir = rootDirectory.appendingPathComponent("\(target.domain)/harnesses/\(target.slug)", isDirectory: true)
-            try assertNoSymlinkInsideRoot(taskDir)
-            if FileManager.default.fileExists(atPath: taskDir.path) {
-                try? FileManager.default.removeItem(at: taskDir)
+            if FileManager.default.fileExists(atPath: dirs.taskDir.path) {
+                try? FileManager.default.removeItem(at: dirs.taskDir)
             }
             return target
         } }
@@ -78,20 +78,19 @@ extension HarnessExperienceLibrary {
         guard encodedPromoted.count + encodedStaged.count <= limits.maxLibraryBytes else {
             throw HarnessLibraryError.full("library would exceed \(limits.maxLibraryBytes) bytes")
         }
-        let domainDir = rootDirectory.appendingPathComponent(updated.domain, isDirectory: true)
-        let taskDir = domainDir.appendingPathComponent("harnesses/\(updated.slug)", isDirectory: true)
+        let dirs = try validatedEntryDirectories(domain: updated.domain, slug: updated.slug)
         try writeOwnerOnlyAtomic(encodedPromoted, to: entriesURL)
         try writeOwnerOnlyAtomic(encodedStaged, to: stagedURL)
-        if FileManager.default.fileExists(atPath: taskDir.path) {
+        if FileManager.default.fileExists(atPath: dirs.taskDir.path) {
             try writeOwnerOnlyAtomic(
                 Data(Self.renderExperience(updated).utf8),
-                to: taskDir.appendingPathComponent("EXPERIENCE.md")
+                to: dirs.taskDir.appendingPathComponent("EXPERIENCE.md")
             )
         }
         let domainIndex = Self.renderIndex(domain: updated.domain, entries: promoted.filter { $0.domain == updated.domain })
-        if FileManager.default.fileExists(atPath: domainDir.path) {
+        if FileManager.default.fileExists(atPath: dirs.domainDir.path) {
             do {
-                try writeOwnerOnlyAtomic(Data(domainIndex.utf8), to: domainDir.appendingPathComponent("INDEX.md"))
+                try writeOwnerOnlyAtomic(Data(domainIndex.utf8), to: dirs.domainDir.appendingPathComponent("INDEX.md"))
             } catch {
                 logger.warn("INDEX.md for \(updated.domain) not updated: \(error.localizedDescription)")
             }
@@ -135,13 +134,7 @@ extension HarnessExperienceLibrary {
 
     func loadEntriesFile(at url: URL, quarantineCorrupt: Bool) throws -> [HarnessKnowledgeEntry] {
         try assertNoSymlinkInsideRoot(url)
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch {
-            throw HarnessLibraryError.io("cannot read \(url.path): \(error.localizedDescription)")
-        }
+        guard let data = try Self.readRegularFileNoFollow(at: url) else { return [] }
         if let entries = try? JSONDecoder().decode([HarnessKnowledgeEntry].self, from: data) {
             return entries
         }
@@ -161,6 +154,63 @@ extension HarnessExperienceLibrary {
 }
 
 extension HarnessExperienceLibrary {
+    static func isSafePathSegment(_ component: String) -> Bool {
+        !component.isEmpty
+            && component != "."
+            && component != ".."
+            && !component.contains("/")
+            && !component.contains("\\")
+            && !component.contains("\0")
+    }
+
+    func validatedEntryDirectories(domain: String, slug: String) throws -> (domainDir: URL, taskDir: URL) {
+        guard Self.isSafePathSegment(domain), Self.isSafePathSegment(slug) else {
+            throw HarnessLibraryError.io("refusing unsafe entry path '\(domain)/\(slug)'")
+        }
+        let domainDir = rootDirectory.appendingPathComponent(domain, isDirectory: true)
+        let taskDir = domainDir.appendingPathComponent("harnesses/\(slug)", isDirectory: true)
+        try assertNoSymlinkInsideRoot(taskDir)
+        return (domainDir, taskDir)
+    }
+
+    static func readRegularFileNoFollow(at url: URL) throws -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            if code == ENOENT { return nil }
+            if code == ELOOP {
+                throw HarnessLibraryError.io("refusing symlink inside library at \(url.path)")
+            }
+            throw HarnessLibraryError.io("cannot open \(url.path): errno \(code)")
+        }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0 else {
+            throw HarnessLibraryError.io("cannot stat \(url.path): errno \(errno)")
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw HarnessLibraryError.io("refusing non-regular file at \(url.path)")
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress, raw.count)
+            }
+            if count > 0 {
+                data.append(contentsOf: buffer.prefix(count))
+            } else if count == 0 {
+                return data
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw HarnessLibraryError.io("cannot read \(url.path): errno \(errno)")
+            }
+        }
+    }
+}
+
+extension HarnessExperienceLibrary {
     static func isSymlink(atPath path: String) -> Bool {
         var info = stat()
         guard Darwin.lstat(path, &info) == 0 else { return false }
@@ -170,11 +220,12 @@ extension HarnessExperienceLibrary {
     func assertNoSymlinkInsideRoot(_ target: URL) throws {
         let rootPath = rootDirectory.standardizedFileURL.path
         let targetPath = target.standardizedFileURL.path
-        guard targetPath == rootPath || targetPath.hasPrefix(rootPath + "/") else {
+        let rootPrefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard targetPath == rootPath || targetPath.hasPrefix(rootPrefix) else {
             throw HarnessLibraryError.io("path \(target.path) escapes library root")
         }
         if targetPath != rootPath {
-            let relative = String(targetPath.dropFirst(rootPath.count + 1))
+            let relative = String(targetPath.dropFirst(rootPrefix.count))
             var cursor = rootDirectory.standardizedFileURL
             for component in relative.split(separator: "/") {
                 cursor.appendPathComponent(String(component))
@@ -185,7 +236,8 @@ extension HarnessExperienceLibrary {
         }
         let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL.path
         let canonicalTarget = target.resolvingSymlinksInPath().standardizedFileURL.path
-        guard canonicalTarget == canonicalRoot || canonicalTarget.hasPrefix(canonicalRoot + "/") else {
+        let canonicalPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+        guard canonicalTarget == canonicalRoot || canonicalTarget.hasPrefix(canonicalPrefix) else {
             throw HarnessLibraryError.io("resolved path \(canonicalTarget) escapes library root")
         }
     }
@@ -209,7 +261,7 @@ extension HarnessExperienceLibrary {
         try ensureOwnerOnlyDirectory(dir)
         try assertNoSymlinkInsideRoot(url)
         let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw HarnessLibraryError.io("cannot create \(url.path): errno \(errno)")
         }
@@ -237,11 +289,11 @@ extension HarnessExperienceLibrary {
                 total += wrote
             }
         }
-        let chmodOK = Darwin.fchmod(fd, 0o600) == 0
-        let syncOK = Darwin.fsync(fd) == 0
-        let closeOK = Darwin.close(fd) == 0
+        let chmodErr: Int32? = Darwin.fchmod(fd, 0o600) == 0 ? nil : errno
+        let syncErr: Int32? = Darwin.fsync(fd) == 0 ? nil : errno
+        let closeErr: Int32? = Darwin.close(fd) == 0 ? nil : errno
         if let code = writeErr { return fail("cannot write \(targetPath): errno \(code)") }
-        guard chmodOK, syncOK, closeOK else { return fail("cannot finalize \(targetPath): errno \(errno)") }
+        if let code = chmodErr ?? syncErr ?? closeErr { return fail("cannot finalize \(targetPath): errno \(code)") }
         guard Darwin.rename(tempPath, targetPath) == 0 else { return fail("cannot move \(targetPath): errno \(errno)") }
         return nil
     }

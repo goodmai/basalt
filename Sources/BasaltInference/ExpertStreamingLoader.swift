@@ -119,6 +119,9 @@ struct ExpertPlan {
             try tensor("biases", experts: experts),
             try tensor("bias", experts: experts))
         if let gsArray = sanitized["\(path).global_scale"] {
+            guard gsArray.shape == [experts] else {
+                throw .inferenceError("expert streaming: \(path).global_scale has shape \(gsArray.shape), expected [\(experts)]")
+            }
             if let source = sources[ObjectIdentifier(gsArray)] {
                 dropped[source.shard, default: []].insert(source.key)
             }
@@ -240,11 +243,15 @@ public enum ExpertStreamingLoader {
         let index = directory.appending(component: "model.safetensors.index.json")
         if let data = try? Data(contentsOf: index),
            let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String] {
-            let urls = Set(map.values).sorted().map { directory.appending(component: $0) }
-            if !urls.isEmpty, urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) { return urls }
+            let names = Set(map.values).sorted()
+            let urls = names.map { directory.appending(component: $0) }
+            if !names.isEmpty, names.allSatisfy(ModelFitAnalyzer.isSafeShardName),
+               urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) { return urls }
         }
-        return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        let entries = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "safetensors" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let primary = entries.filter { !ModelFitAnalyzer.isSidecarSafetensorsName($0.lastPathComponent) }
+        return primary.isEmpty ? entries : primary
     }
 
     static func install(_ store: ExpertStore, in model: Module) throws {

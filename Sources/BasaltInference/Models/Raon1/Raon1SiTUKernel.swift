@@ -42,9 +42,8 @@ package struct Raon1SwitchGLUFusedPlan {
     let up: Raon1SwitchQProj
     let gate: Raon1SwitchQProj
     let down: Raon1SwitchQProj?
-    let gateScales: MLXArray
-    let upScales: MLXArray
-    let downScales: MLXArray
+    let numExperts: Int
+    let unitScales: MLXArray
     let foldDown: Bool
 }
 
@@ -215,6 +214,8 @@ private enum Raon1SiTUMetal {
         if (col_base >= hidden) { return; }
 
         const int32_t expert = indices[row];
+        const int32_t num_experts = int32_t(gate_scales_shape[0]);
+        if (expert < 0 || expert >= num_experts) { return; }
         const float gb = betas[0];
         const float ub = betas[1];
         const float gs = gate_scales[expert];
@@ -250,24 +251,29 @@ extension Raon1SwitchGLU {
         else {
             return nil
         }
+        let globalScale = qsw.globalScale ?? params["global_scale"]
+        let numExperts = weight.dim(0)
+        if let globalScale, globalScale.size != 1 && globalScale.size != numExperts {
+            return nil
+        }
         return Raon1SwitchQProj(
             weight: weight,
             scales: scales,
             biases: params["biases"],
-            globalScale: qsw.globalScale ?? params["global_scale"],
+            globalScale: globalScale,
             groupSize: qsw.groupSize,
             bits: qsw.bits,
             mode: qsw.mode
         )
     }
 
-    private static func expertScaleVector(_ proj: Raon1SwitchQProj, numExperts: Int) -> MLXArray {
+    private static func expertScaleVector(_ proj: Raon1SwitchQProj, numExperts: Int, unitScales: MLXArray) -> MLXArray {
         guard let gs = proj.globalScale else {
-            return MLXArray.ones([numExperts], dtype: .float32)
+            return unitScales
         }
         let divided = gs.asType(.float32) / Float(448 * 6)
-        if divided.ndim == 1 && divided.dim(0) == numExperts {
-            return divided
+        if divided.size == numExperts {
+            return divided.reshaped([numExperts])
         }
         return MLX.broadcast(divided.reshaped([1]), to: [numExperts])
     }
@@ -299,10 +305,8 @@ extension Raon1SwitchGLU {
             up: upQ,
             gate: gateQ,
             down: downQ,
-            gateScales: Self.expertScaleVector(gateQ, numExperts: numExperts),
-            upScales: Self.expertScaleVector(upQ, numExperts: numExperts),
-            downScales: (foldDown ? downQ.map { Self.expertScaleVector($0, numExperts: numExperts) } : nil)
-                ?? MLXArray.ones([numExperts], dtype: .float32),
+            numExperts: numExperts,
+            unitScales: MLXArray.ones([numExperts], dtype: .float32),
             foldDown: foldDown
         )
         cachedExpertPlan = built
@@ -327,10 +331,15 @@ extension Raon1SwitchGLU {
             rhsIndices: idx, transpose: true, groupSize: plan.gate.groupSize,
             bits: plan.gate.bits, mode: plan.gate.mode, sortedIndices: sorted
         )
+        let gateScales = Self.expertScaleVector(plan.gate, numExperts: plan.numExperts, unitScales: plan.unitScales)
+        let upScales = Self.expertScaleVector(plan.up, numExperts: plan.numExperts, unitScales: plan.unitScales)
+        let downScales = (plan.foldDown ? plan.down.map {
+            Self.expertScaleVector($0, numExperts: plan.numExperts, unitScales: plan.unitScales)
+        } : nil) ?? plan.unitScales
         let activated = Raon1SiTUKernel.runExpertScaled(
             Raon1SiTUExpertScaleArgs(
                 up: upRaw, gate: gateRaw, indices: idx,
-                gateScales: plan.gateScales, upScales: plan.upScales, outScales: plan.downScales
+                gateScales: gateScales, upScales: upScales, outScales: downScales
             ),
             situ: situ
         )

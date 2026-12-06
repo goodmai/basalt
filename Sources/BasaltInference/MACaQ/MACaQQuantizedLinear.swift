@@ -304,7 +304,11 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         }
         var out = dispatchMatmul(rotated, indices: indices, weight: w, sortedIndices: sortedIndices)
         if case .value(let b)? = params["bias"] {
-            out = out + expandedDimensions(b[indices], axis: -2)
+            let idx64 = indices.asType(.int64)
+            let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
+            let safeIdx = which(valid, idx64, Int64(0)).asType(.int32)
+            let added = out + expandedDimensions(b.take(safeIdx, axis: 0), axis: -2)
+            out = which(valid.reshaped(indices.shape + [1, 1]), added, MLXArray.zeros(added.shape, dtype: added.dtype))
         }
         return out.dtype == x.dtype ? out : out.asType(x.dtype)
     }
@@ -436,11 +440,19 @@ extension MACaQNativeLoader {
                 reason: "invalid MACaQ spec (block=\(spec.hadamardBlock), bits=\(spec.bits), group=\(spec.groupSize))")
         }
         let hasLevels = spec.levels == true || spec.perExpertLevels == true
-        if let cbSize = spec.codebookSize {
-            guard !hasLevels, spec.bits == 4, (1 ... VectorCodebookMetal.maxCodebookSize).contains(cbSize) else {
+        if hasLevels {
+            guard spec.bits == 4, spec.quantizationMode == .affine else {
                 throw .modelConfigurationInvalid(
                     path: path,
-                    reason: "invalid MACaQ vector codebook spec (codebook_size=\(cbSize), bits=\(spec.bits))")
+                    reason: "invalid MACaQ learned-levels spec (bits=\(spec.bits), mode=\(spec.mode))")
+            }
+        }
+        if let cbSize = spec.codebookSize {
+            guard !hasLevels, spec.bits == 4, spec.quantizationMode == .affine,
+                  (1 ... VectorCodebookMetal.maxCodebookSize).contains(cbSize) else {
+                throw .modelConfigurationInvalid(
+                    path: path,
+                    reason: "invalid MACaQ vector codebook spec (codebook_size=\(cbSize), bits=\(spec.bits), mode=\(spec.mode))")
             }
         }
     }

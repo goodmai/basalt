@@ -56,7 +56,15 @@ struct QuantQualityBinaryCursor {
         return text
     }
 
+    func ensureRemainingBytes(count: Int, elementBytes: Int) throws(BasaltError) {
+        let (needed, overflow) = count.multipliedReportingOverflow(by: elementBytes)
+        guard !overflow, needed <= remaining else {
+            throw .invalidRequestStructure(details: "\(label): truncated payload at offset \(offset)")
+        }
+    }
+
     mutating func readInt32Array(count: Int) throws(BasaltError) -> [Int32] {
+        try ensureRemainingBytes(count: count, elementBytes: MemoryLayout<Int32>.size)
         var result: [Int32] = []
         result.reserveCapacity(count)
         for _ in 0 ..< count { result.append(try readInteger(Int32.self)) }
@@ -64,6 +72,7 @@ struct QuantQualityBinaryCursor {
     }
 
     mutating func readFloatArray(count: Int) throws(BasaltError) -> [Float] {
+        try ensureRemainingBytes(count: count, elementBytes: MemoryLayout<UInt32>.size)
         var result: [Float] = []
         result.reserveCapacity(count)
         for _ in 0 ..< count { result.append(Float(bitPattern: try readInteger(UInt32.self))) }
@@ -111,6 +120,7 @@ public enum QuantQualityReferenceCodec {
         var cursor = QuantQualityBinaryCursor(data: payloadSlice, label: label)
         let header = try readHeader(from: &cursor)
         let sampleCount = try cursor.readCount(max: maxSamples)
+        try cursor.ensureRemainingBytes(count: sampleCount, elementBytes: 20)
         var samples: [QuantQualityReferenceSample] = []
         samples.reserveCapacity(sampleCount)
         for _ in 0 ..< sampleCount {
@@ -227,18 +237,27 @@ extension QuantQualityReferenceCodec {
             bosPrepended: false
         )
         header.createdAtISO8601 = "legacy"
-        let samples = rows.map { row in
-            QuantQualityReferenceSample(
+        var samples: [QuantQualityReferenceSample] = []
+        samples.reserveCapacity(rows.count)
+        for row in rows {
+            let promptIDs = try checkedInt32Tokens(row.promptTokens, label: row.id)
+            let contIDs = try checkedInt32Tokens(row.continuationTokens, label: row.id)
+            var topKIDs: [[Int32]] = []
+            topKIDs.reserveCapacity(row.topkIds.count)
+            for topRow in row.topkIds {
+                topKIDs.append(try checkedInt32Tokens(topRow, label: row.id))
+            }
+            samples.append(QuantQualityReferenceSample(
                 id: row.id,
                 category: row.group,
-                promptTokens: row.promptTokens.map(Int32.init),
-                continuationTokens: row.continuationTokens.map(Int32.init),
+                promptTokens: promptIDs,
+                continuationTokens: contIDs,
                 distribution: QuantQualityDistribution(
-                    topKTokenIDs: row.topkIds.map { $0.map(Int32.init) },
+                    topKTokenIDs: topKIDs,
                     topKLogProbs: row.topkLogprobs,
                     targetLogProbs: row.tokenLogprob
                 )
-            )
+            ))
         }
         let artifact = QuantQualityReferenceArtifact(header: header, samples: samples)
         try artifact.validate()
@@ -308,5 +327,19 @@ extension QuantQualityReferenceCodec {
                 targetLogProbs: targetLogProbs
             )
         )
+    }
+}
+
+extension QuantQualityReferenceCodec {
+    private static func checkedInt32Tokens(_ tokens: [Int], label: String) throws(BasaltError) -> [Int32] {
+        var out: [Int32] = []
+        out.reserveCapacity(tokens.count)
+        for token in tokens {
+            guard let id = Int32(exactly: token), id >= 0 else {
+                throw .invalidRequestStructure(details: "quality reference '\(label)': token id \(token) out of Int32 range")
+            }
+            out.append(id)
+        }
+        return out
     }
 }

@@ -155,6 +155,10 @@ public struct ConversionDraft: Sendable, Equatable {
         if !allowed.contains(next.recipe) { next.recipe = allowed.first ?? QuantizationRecipe.rtn.rawValue }
         if !AdapterMethod.allowedRanks.contains(next.loftqRank) { next.loftqRank = 16 }
         next.loftqIterations = min(max(1, next.loftqIterations), 20)
+        next.vqCodebookSize = min(max(16, next.vqCodebookSize), 65_536)
+        if !next.resolvedTarget.supportsZeroDequant && next.adapterMergeMode == .zeroDequant {
+            next.adapterMergeMode = .auto
+        }
         return next
     }
 

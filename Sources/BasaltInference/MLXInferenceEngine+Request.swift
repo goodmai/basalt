@@ -59,10 +59,9 @@ extension MLXInferenceEngine {
         let requestedPolicy = Self.reasoningPolicy(request: request, defaultReasoningEffort: configuration.reasoningEffort)
         let policy = prefill.map { Self.opensThinking($0) ? requestedPolicy : .disabled } ?? requestedPolicy
         let audio = try await checkAudio(request.messages, container: container)
-        let turns = (continued?.turns ?? request.messages).flatMap {
-            $0.isEmpty ? nil : profile.turns(controlTokens.neutralize($0), for: policy)
-        }.map { audio?.marked($0) ?? $0 }
-        try Self.validateVerificationPrecondition(request: request, turns: turns)
+        let rawTurns = (continued?.turns ?? request.messages).flatMap { $0.isEmpty ? nil : controlTokens.neutralize($0) }
+        try Self.validateVerificationPrecondition(request: request, turns: rawTurns)
+        let turns = rawTurns.map { profile.turns($0, for: policy) }.map { audio?.marked($0) ?? $0 }
         let templateContext = profile.templateContext(for: policy).merging(request.templateContext) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
         let budget = request.imageTokenBudget

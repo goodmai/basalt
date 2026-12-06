@@ -239,18 +239,35 @@ enum VocabQuantizedIO {
     private static func resolveGroupSize(layerPrefix: String, config: [String: Any]?) -> Int {
         guard let config else { return 64 }
         let sources: [[String: Any]] = [config] + ((config["text_config"] as? [String: Any]).map { [$0] } ?? [])
+        let candidates = bidirectionalLayerKeys(layerPrefix)
         for source in sources {
             for key in ["quantization", "quantization_config"] {
                 guard let quant = source[key] as? [String: Any] else { continue }
-                if let layer = quant[layerPrefix] as? [String: Any], let g = VocabAuditMetadata.strictInt(layer["group_size"]), g > 0 {
-                    return g
+                for candidate in candidates {
+                    if let layer = quant[candidate] as? [String: Any],
+                       let g = VocabAuditMetadata.strictInt(layer["group_size"]), g > 0 {
+                        return g
+                    }
                 }
+            }
+        }
+        for source in sources {
+            for key in ["quantization", "quantization_config"] {
+                guard let quant = source[key] as? [String: Any] else { continue }
                 if let g = VocabAuditMetadata.strictInt(quant["group_size"]), g > 0 {
                     return g
                 }
             }
         }
         return 64
+    }
+
+    private static func bidirectionalLayerKeys(_ prefix: String) -> [String] {
+        let lmPrefix = "language_model."
+        if prefix.hasPrefix(lmPrefix) {
+            return [prefix, String(prefix.dropFirst(lmPrefix.count))]
+        }
+        return [prefix, lmPrefix + prefix]
     }
 
     static func scanNorms(

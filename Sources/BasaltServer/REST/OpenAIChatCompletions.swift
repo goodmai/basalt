@@ -28,6 +28,9 @@ extension OpenAIController {
                 imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
                 templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix), headers: request.headers)
             if anti.xrayTrace == true, !stream {
+                if request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader] != nil {
+                    throw pipeline.rejection(.forbidden, "Forbidden: virtual keys cannot request xray_trace attribution.")
+                }
                 try await pipeline.admitStream(prepared.request)
                 let topLP = anti.topLogprobs ?? anti.nProbs ?? 5
                 return try await XrayTokensController.chatXrayResponse(

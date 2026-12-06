@@ -47,6 +47,16 @@ def validate_description(description: Mapping[str, Any], *, secrets: Sequence[st
     return errors
 
 
+def _extract_row_id(row: Mapping[str, Any]) -> str | None:
+    for key in ("id", "case_id", "caseId"):
+        val = row.get(key)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped:
+                return stripped
+    return None
+
+
 def check_holdout_separation(
     train_path: Path,
     holdout_path: Path,
@@ -56,21 +66,26 @@ def check_holdout_separation(
 ) -> dict[str, Any]:
     train_rows = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     holdout_rows = [json.loads(line) for line in holdout_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    train_ids = {row["id"] for row in train_rows if "id" in row}
-    holdout_ids = {row["id"] for row in holdout_rows if "id" in row}
+    train_ids = {cid for row in train_rows if isinstance(row, Mapping) and (cid := _extract_row_id(row)) is not None}
+    holdout_ids = {cid for row in holdout_rows if isinstance(row, Mapping) and (cid := _extract_row_id(row)) is not None}
     overlap_ids = sorted(train_ids & holdout_ids)
-    canaries = {str(row["canary"]) for row in holdout_rows if row.get("canary")}
+    canaries = {str(row["canary"]) for row in holdout_rows if isinstance(row, Mapping) and row.get("canary")}
     canaries.update(c for c in extra_canaries if c)
     leaks: list[dict[str, str]] = []
     files_to_scan: list[Path] = [train_path]
     for root in search_roots:
-        if root.is_file():
+        if root.is_file() or root.is_symlink():
             files_to_scan.append(root)
         elif root.is_dir():
-            files_to_scan.extend(p for p in sorted(root.rglob("*")) if p.is_file())
+            files_to_scan.extend(p for p in sorted(root.rglob("*")) if p.is_file() or p.is_symlink())
     holdout_resolved = holdout_path.resolve()
     for path in files_to_scan:
+        if path.is_symlink() and path.resolve() == holdout_resolved:
+            leaks.append({"file": str(path), "canary": "<symlink-to-holdout>"})
+            continue
         if path.resolve() == holdout_resolved:
+            continue
+        if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
         for canary in sorted(canaries):

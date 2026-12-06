@@ -12,11 +12,17 @@ package enum TTSStrictWeightLoader {
         }
     }
 
+    package static func isRegularFile(_ url: URL) -> Bool {
+        let resolved = url.resolvingSymlinksInPath()
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
     package static func loadSafetensors(
         at fileURL: URL,
         family: String
     ) throws(BasaltError) -> [String: MLXArray] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard isRegularFile(fileURL) else {
             throw .weightsCorrupted(
                 path: fileURL.path,
                 reason: "\(family): missing safetensors file '\(fileURL.lastPathComponent)'"
@@ -37,6 +43,12 @@ package enum TTSStrictWeightLoader {
         in directory: URL,
         family: String
     ) throws(BasaltError) -> [String: MLXArray] {
+        guard isRegularFile(indexURL) else {
+            throw .weightsCorrupted(
+                path: indexURL.path,
+                reason: "\(family): missing safetensors index '\(indexURL.lastPathComponent)'"
+            )
+        }
         let indexData: Data
         let decoded: SafetensorsIndex
         do {
@@ -53,7 +65,7 @@ package enum TTSStrictWeightLoader {
             throw .weightsCorrupted(path: indexURL.path, reason: "\(family): safetensors index has empty weight_map")
         }
         for name in shardNames {
-            guard !name.isEmpty, !name.contains("/"), !name.contains("..") else {
+            guard !name.isEmpty, !name.contains("/"), !name.contains("\\"), !name.contains("..") else {
                 throw .weightsCorrupted(path: indexURL.path, reason: "\(family): invalid shard filename '\(name)'")
             }
         }
@@ -69,13 +81,13 @@ package enum TTSStrictWeightLoader {
     ) throws(BasaltError) -> (tensors: [String: MLXArray], sourcePath: String) {
         let fm = FileManager.default
         let indexURL = directory.appending(component: "model.safetensors.index.json")
-        if fm.fileExists(atPath: indexURL.path) {
+        if isRegularFile(indexURL) {
             let tensors = try loadShardedIndex(at: indexURL, in: directory, family: family)
             return (tensors, indexURL.path)
         }
         for name in preferredSingleFiles {
             let candidate = directory.appending(component: name)
-            if fm.fileExists(atPath: candidate.path) {
+            if isRegularFile(candidate) {
                 let tensors = try loadSafetensors(at: candidate, family: family)
                 return (tensors, candidate.path)
             }
@@ -83,7 +95,7 @@ package enum TTSStrictWeightLoader {
         if allowMultiFileFallback {
             let entries = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
             let shards = entries
-                .filter { $0.pathExtension.lowercased() == "safetensors" }
+                .filter { $0.pathExtension.lowercased() == "safetensors" && isRegularFile($0) }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
             if !shards.isEmpty {
                 let tensors = try mergeSafetensors(files: shards, family: family, sourcePath: directory.path)
@@ -115,6 +127,48 @@ package enum TTSStrictWeightLoader {
             }
         }
         return combined
+    }
+}
+
+extension TTSStrictWeightLoader {
+    package static func fuseWeightNorm(
+        g: MLXArray,
+        v: MLXArray,
+        key: String,
+        family: String,
+        path: String
+    ) throws(BasaltError) -> MLXArray {
+        let g32 = g.asType(.float32)
+        let v32 = v.asType(.float32)
+        let compatible = g32.ndim == 0 || (
+            g32.ndim == v32.ndim && zip(g32.shape, v32.shape).allSatisfy { $0 == 1 || $0 == $1 }
+        )
+        guard compatible else {
+            throw .weightsCorrupted(
+                path: path,
+                reason: "\(family): incompatible weight_norm shapes for '\(key)': g=\(g32.shape), v=\(v32.shape)"
+            )
+        }
+        guard v32.ndim > 0 else {
+            return g32 * (v32 / maximum(abs(v32), MLXArray(Float(1e-12))))
+        }
+        let normAxes = weightNormAxes(gShape: g32.shape, vShape: v32.shape)
+        let norm = maximum(
+            sqrt(v32.square().sum(axes: normAxes, keepDims: true)),
+            MLXArray(Float(1e-12))
+        )
+        return g32 * (v32 / norm)
+    }
+
+    private static func weightNormAxes(gShape: [Int], vShape: [Int]) -> [Int] {
+        guard vShape.count > 1 else { return [0] }
+        if gShape.count == vShape.count {
+            let active = gShape.indices.filter { gShape[$0] > 1 }
+            if active.count == 1, let dim = active.first {
+                return (0 ..< vShape.count).filter { $0 != dim }
+            }
+        }
+        return Array(1 ..< vShape.count)
     }
 
     package static func alignConvWeight(

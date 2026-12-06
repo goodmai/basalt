@@ -280,10 +280,49 @@ extension BenchCommand {
             let expanded = (path as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: expanded)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-                throw ValidationError("failed to write monitorability report to '\(url.path)'")
-            }
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try writePrivateRegularFile(data, to: url.path)
         }
+    }
+}
+
+private func writePrivateRegularFile(_ data: Data, to path: String) throws {
+    let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    if fd < 0 {
+        let code = errno
+        let detail = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
+        throw ValidationError("failed to write monitorability report to '\(path)': \(detail)")
+    }
+    var closed = false
+    defer { if !closed { _ = Darwin.close(fd) } }
+    var statBuf = stat()
+    guard Darwin.fstat(fd, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG else {
+        throw ValidationError("failed to write monitorability report to '\(path)': destination must be a regular file")
+    }
+    guard Darwin.fchmod(fd, 0o600) == 0 else {
+        throw ValidationError("failed to set 0600 permissions on '\(path)': \(String(cString: strerror(errno)))")
+    }
+    var writeErr: Int32?
+    data.withUnsafeBytes { rawBuffer in
+        guard let base = rawBuffer.baseAddress else { return }
+        var written = 0
+        while written < rawBuffer.count {
+            let n = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                writeErr = errno
+                return
+            }
+            written += n
+        }
+    }
+    if let writeErr {
+        throw ValidationError("failed to write monitorability report to '\(path)': \(String(cString: strerror(writeErr)))")
+    }
+    guard Darwin.fsync(fd) == 0 else {
+        throw ValidationError("failed to sync monitorability report '\(path)': \(String(cString: strerror(errno)))")
+    }
+    closed = true
+    guard Darwin.close(fd) == 0 else {
+        throw ValidationError("failed to close monitorability report '\(path)': \(String(cString: strerror(errno)))")
     }
 }

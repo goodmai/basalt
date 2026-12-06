@@ -226,6 +226,7 @@ public enum SparseTokenRowTrainer {
         for (index, seq) in sequences.enumerated() where seq.count < 2 {
             throw .invalidRequestStructure(details: "sequence[\(index)] must contain at least 2 tokens")
         }
+        try SparseTokenRowAdapter.validateAttachment(attachment, in: model)
         let prepared = try prepareSequences(sequences, vocabSize: attachment.plan.vocabSize)
         let trainableElements = SparseTokenRowAdapter.trainableParameterCount(in: model)
         let initialLoss = try meanBatchLoss(model: model, prepared: prepared)

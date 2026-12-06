@@ -87,13 +87,15 @@ OUTCOME_RULES: tuple[OutcomeRule, ...] = (
     OutcomeRule("metal_oom_status", frozenset({"apply", "plan", "turn"}), frozenset({507}), None, "target_failed", "basalt", "metal.oom"),
     OutcomeRule("metal_oom_message", frozenset({"apply", "plan", "turn"}), frozenset(), _METAL_OOM_RE, "target_failed", "basalt", "metal.oom"),
     OutcomeRule("compose_schema_invalid", frozenset({"apply", "plan"}), frozenset({400, 422}), None, "candidate_failed", "basalt", "compose.invalid"),
+    OutcomeRule("turn_invalid_request", frozenset({"turn"}), frozenset({400, 422}), None, "candidate_failed", "basalt", "schema.invalid"),
     OutcomeRule("server_busy_503", frozenset({"apply", "plan", "turn"}), frozenset({503}), None, "target_failed", "basalt", "server.busy"),
     OutcomeRule("server_busy_message", frozenset({"apply", "plan", "turn"}), frozenset(), _SERVER_BUSY_RE, "target_failed", "basalt", "server.busy"),
-    OutcomeRule("cloud_rate_limit_429", frozenset({"apply", "turn"}), frozenset({429}), None, "target_failed", "cloud", "rate.limited"),
-    OutcomeRule("cloud_rate_limit_message", frozenset({"apply", "turn"}), frozenset(), _RATE_LIMIT_RE, "target_failed", "cloud", "rate.limited"),
+    OutcomeRule("cloud_rate_limit_429", frozenset({"apply", "plan", "turn"}), frozenset({429}), None, "target_failed", "cloud", "rate.limited"),
+    OutcomeRule("cloud_rate_limit_message", frozenset({"apply", "plan", "turn"}), frozenset(), _RATE_LIMIT_RE, "target_failed", "cloud", "rate.limited"),
     OutcomeRule("http_5xx", frozenset({"apply", "plan", "turn"}), frozenset(range(500, 600)), None, "target_failed", "http", "server.error"),
-    OutcomeRule("turn_invalid_request", frozenset({"turn"}), frozenset({400, 422}), None, "candidate_failed", "basalt", "schema.invalid"),
 )
+
+_PIPELINE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _DEFAULT_SKILL_GLOBS = ("skills/**/*.md", "prompts/**/*.md", "SKILL.md")
 _CONFORMANCE_REPLY = "conformance ok"
@@ -161,8 +163,10 @@ def _parse_endpoint(raw: str) -> tuple[str, str]:
         return "pipeline", "/v1/pipeline"
     if value in ("chat", "/v1/chat/completions"):
         return "chat", "/v1/chat/completions"
-    if value.startswith("/v1/pipelines/") and len(value) > len("/v1/pipelines/"):
-        return "pipeline", value
+    if value.startswith("/v1/pipelines/"):
+        segment = value[len("/v1/pipelines/") :]
+        if segment and segment not in (".", "..") and _PIPELINE_SEGMENT_RE.match(segment):
+            return "pipeline", value
     raise TargetConfigurationError(f"unsupported BASALT_ENDPOINT: {raw!r}")
 
 
@@ -245,6 +249,9 @@ def _load_skills(root: Path, globs: Sequence[str]) -> tuple[str, tuple[str, ...]
     resolved_root = root.resolve()
     matched: dict[str, Path] = {}
     for pattern in globs:
+        pat_path = Path(pattern)
+        if pat_path.is_absolute() or ".." in pat_path.parts:
+            raise ValueError(f"skill glob escapes candidate root: {pattern!r}")
         for path in sorted(resolved_root.glob(pattern)):
             if path.is_file():
                 rel = path.resolve().relative_to(resolved_root).as_posix()

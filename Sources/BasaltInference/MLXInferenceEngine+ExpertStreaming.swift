@@ -16,9 +16,10 @@ extension MLXInferenceEngine {
 
     public var expertTelemetry: ExpertTelemetry? {
         get async {
+            let epoch = modelEpoch
             let keeperSaved = await expertProfiles.keeper?.hasSaved ?? false
+            guard epoch == modelEpoch, let container else { return nil }
             let profileSaved = expertProfiles.saved || keeperSaved
-            guard let container else { return nil }
             return await container.performEvaluating(nonSendable: ()) { context, _ in
                 if let store = ExpertStreamingLoader.store(in: context.model) {
                     return ExpertTelemetry(

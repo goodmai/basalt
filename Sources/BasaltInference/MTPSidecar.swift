@@ -136,7 +136,12 @@ enum MTPSidecar {
             + ["mtp.safetensors", "model-mtp.safetensors", "mtp-4bit.safetensors", "mtp-8bit.safetensors", "mtp/weights.safetensors"]
         return candidates
             .map { directory.appending(path: $0).standardizedFileURL }
-            .first { $0.path.hasPrefix(root) && FileManager.default.fileExists(atPath: $0.path) }
+            .first {
+                var isDir: ObjCBool = false
+                return $0.path.hasPrefix(root)
+                    && FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDir)
+                    && !isDir.boolValue
+            }
     }
 
     static func quantization(of weights: [String: MLXArray], hiddenSize: Int) throws -> (groupSize: Int, bits: Int)? {
@@ -299,7 +304,7 @@ extension MTPSidecar {
 
     static func normalizedMTPKey(_ key: String) -> String? {
         if key.hasPrefix("mtp.") { return key }
-        for prefix in ["language_model.", "model.language_model.", "model."] {
+        for prefix in ["language_model.model.", "language_model.", "model.language_model.", "model."] {
             if key.hasPrefix(prefix + "mtp.") {
                 return String(key.dropFirst(prefix.count))
             }
@@ -366,11 +371,18 @@ extension MTPSidecar {
         }
         let groupSize = origInCols / groups
         let bits = totalBits / origInCols
+        let globalScale = weights["\(path).global_scale"]
         guard isValidQuantization(
             groupSize: groupSize, bits: bits,
             hasBiases: weights["\(path).biases"] != nil,
-            hasGlobalScale: weights["\(path).global_scale"] != nil) else {
+            hasGlobalScale: globalScale != nil) else {
             throw MTPSidecarError.malformed("\(path) quantization (bits=\(bits), group_size=\(groupSize)) is not supported")
+        }
+        if let globalScale {
+            let validShape = unquantized.ndim == 3 ? globalScale.shape == [unquantized.dim(0)] : globalScale.size == 1
+            guard validShape else {
+                throw MTPSidecarError.malformed("\(path).global_scale has invalid shape \(globalScale.shape)")
+            }
         }
     }
 
