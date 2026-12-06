@@ -139,7 +139,9 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         }
         if let probe = activeProbe {
             if state == nil, let probable = model as? any BasaltProbableModel {
-                return probable.forwardWithProbe(input[text: .newAxis].tokens, cache: activeCache, probe: probe)
+                return withBasaltForwardProbe(probe) {
+                    probable.forwardWithProbe(input[text: .newAxis].tokens, cache: activeCache, probe: probe)
+                }
             }
             return withBasaltForwardProbe(probe) {
                 let result = model(input[text: .newAxis], cache: activeCache, state: state)

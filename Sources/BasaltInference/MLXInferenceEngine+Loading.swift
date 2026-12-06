@@ -222,6 +222,7 @@ extension MLXInferenceEngine {
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
+                fusedPrefillD512Plan: FusedPrefillD512Plan.detect(config: modelConfig, nax: PrefillAttentionScratch.deviceHasNAX),
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
                 coDesignHints: CoDesignModelHints(configJSON: modelConfig),
                 reasoningEffortSteering: steering)

@@ -13,7 +13,7 @@ private struct StubSemanticEmbedder: EmbeddingEngine {
         let vecs: [[Float]] = inputs.map { input in
             switch input {
             case .text(let s): table[s] ?? [1.0, 0.0, 0.0]
-            case .tokens: [1.0, 0.0, 0.0]
+            case .tokens, .image: [1.0, 0.0, 0.0]
             }
         }
         return Embeddings(vectors: vecs, promptTokens: inputs.count * 4)

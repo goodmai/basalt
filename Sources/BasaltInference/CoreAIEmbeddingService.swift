@@ -42,20 +42,26 @@ public struct CoreAIEmbeddingService: EmbeddingEngine {
         models = [EmbeddingModelInfo(id: bundle.id, task: .embedding, truncatesDimensions: bundle.matryoshka.count > 1)]
     }
 
+    private func resolvedTokens(for input: EmbeddingInput, upper: Int) throws(BasaltError) -> [Int] {
+        switch input {
+        case .text(let text):
+            return bundle.tokens(tokenizer.encode(text: bundle.documentPrompt + text, addSpecialTokens: false))
+        case .tokens(let ids):
+            guard !ids.isEmpty, ids.allSatisfy({ $0 >= 0 && $0 < upper && (bundle.vocabSize != nil || tokenizer.convertIdToToken($0) != nil) }) else {
+                throw .invalidRequestStructure(details: "every token input needs at least one valid vocabulary token ID")
+            }
+            return bundle.tokens(ids)
+        case .image:
+            throw .invalidRequestStructure(details: "Core AI embedding bundles accept only text or token inputs, not images")
+        }
+    }
+
     public func embed(_ inputs: [EmbeddingInput], dimensions: Int?, yieldingTo gate: GenerationGate?) async throws(BasaltError) -> Embeddings {
         let upper = bundle.vocabSize ?? Int(Int32.max)
         var tokens: [[Int]] = []
         tokens.reserveCapacity(inputs.count)
         for input in inputs {
-            switch input {
-            case .text(let text):
-                tokens.append(bundle.tokens(tokenizer.encode(text: bundle.documentPrompt + text, addSpecialTokens: false)))
-            case .tokens(let ids):
-                guard !ids.isEmpty, ids.allSatisfy({ $0 >= 0 && $0 < upper && (bundle.vocabSize != nil || tokenizer.convertIdToToken($0) != nil) }) else {
-                    throw .invalidRequestStructure(details: "every token input needs at least one valid vocabulary token ID")
-                }
-                tokens.append(bundle.tokens(ids))
-            }
+            tokens.append(try resolvedTokens(for: input, upper: upper))
         }
         let total = tokens.reduce(0) { $0 + $1.count }
         guard total <= EmbeddingLimits.maxTokens else { throw .contextLengthExceeded(maxTokens: EmbeddingLimits.maxTokens, requested: total) }

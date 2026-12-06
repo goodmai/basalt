@@ -4,7 +4,16 @@ import MLXLMCommon
 
 public protocol DecodeHiddenObserver: AnyObject {
     var observedLayer: Int { get }
+    var preservesSequencePositions: Bool { get }
     func observeResidual(_ hidden: MLXArray)
+    func selectSequencePosition(_ index: Int?)
+    func clearObservedState()
+}
+
+extension DecodeHiddenObserver {
+    public var preservesSequencePositions: Bool { false }
+    public func selectSequencePosition(_ index: Int?) {}
+    public func clearObservedState() {}
 }
 
 public enum DecodeHookPlacement: Sendable, Equatable {
@@ -16,12 +25,30 @@ public protocol DecodeLogitHook: LogitProcessor {
     var hiddenObserver: (any DecodeHiddenObserver)? { get }
     var bypassesStochasticFilters: Bool { get }
     var hookPlacement: DecodeHookPlacement { get }
+    var isDKEEmitting: Bool { get }
     mutating func prefetchTokens(_ tokens: Span<UInt32>)
+    mutating func prefetchDraftTokens(last: UInt32, draft: Span<UInt32>)
+    mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int)
+    mutating func endSpeculativeRound()
 }
 
 extension DecodeLogitHook {
     public var bypassesStochasticFilters: Bool { false }
     public var hookPlacement: DecodeHookPlacement { .postPenalty }
+    public var isDKEEmitting: Bool { false }
+
+    public mutating func prefetchDraftTokens(last: UInt32, draft: Span<UInt32>) {
+        var fed: [UInt32] = []
+        fed.reserveCapacity(1 + draft.count)
+        fed.append(last)
+        for index in draft.indices {
+            fed.append(draft[index])
+        }
+        prefetchTokens(fed.span)
+    }
+
+    public mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int) {}
+    public mutating func endSpeculativeRound() {}
 }
 
 private enum BasaltForwardProbeSlot {
@@ -63,7 +90,7 @@ package var currentBasaltForwardProbe: (any ForwardProbe)? {
     BasaltForwardProbeSlot.current
 }
 
-final class DecodeForwardProbe: ForwardProbe {
+final class DecodeForwardProbe: ForwardProbe, WSCResidualBatchResolver {
     private let base: (any ForwardProbe)?
     private let observersByLayer: [Int: [any DecodeHiddenObserver]]
 
@@ -79,11 +106,15 @@ final class DecodeForwardProbe: ForwardProbe {
     func residual(layer: Int, _ hidden: MLXArray) -> MLXArray {
         let current = base?.residual(layer: layer, hidden) ?? hidden
         if let observers = observersByLayer[layer] {
-            let observed = current.ndim == 3 && current.dim(1) > 1
-                ? current[0..., (current.dim(1) - 1)..., 0...]
-                : current
+            var lastOnly: MLXArray?
             for observer in observers {
-                observer.observeResidual(observed)
+                if observer.preservesSequencePositions || current.ndim != 3 || current.dim(1) <= 1 {
+                    observer.observeResidual(current)
+                } else {
+                    let sliced = lastOnly ?? current[0..., (current.dim(1) - 1)..., 0...]
+                    lastOnly = sliced
+                    observer.observeResidual(sliced)
+                }
             }
         }
         return current
@@ -116,6 +147,18 @@ final class DecodeForwardProbe: ForwardProbe {
     func routerTopK(layer: Int, indices: MLXArray, gates: MLXArray) {
         base?.routerTopK(layer: layer, indices: indices, gates: gates)
     }
+
+    func resolveSparseBatch(forTokens tokens: MLXArray, width: Int, n0: Float) -> WSCSparseLookupBatch {
+        let batchSize = tokens.dim(0)
+        let seqLen = tokens.dim(1)
+        guard batchSize == 1,
+              let state = observersByLayer[-1]?.compactMap({ $0 as? WSCResidualRuntimeState }).first
+        else {
+            return .empty(batchSize: batchSize, seqLen: seqLen, width: width)
+        }
+        let ids = tokens.asType(.uint32).asArray(UInt32.self)
+        return state.consumeSparseBatch(forTokens: ids, width: width, n0: n0)
+    }
 }
 
 struct BatchRowProbeInput {
@@ -123,7 +166,7 @@ struct BatchRowProbeInput {
     let observers: [any DecodeHiddenObserver]
 }
 
-final class BatchDecodeForwardProbe: ForwardProbe {
+final class BatchDecodeForwardProbe: ForwardProbe, WSCResidualBatchResolver {
     private let rowBases: [(row: Int, probe: any ForwardProbe)]
     private let observersByLayer: [Int: [(row: Int, observer: any DecodeHiddenObserver)]]
     private let rowCount: Int
@@ -212,6 +255,36 @@ final class BatchDecodeForwardProbe: ForwardProbe {
     func routerTopK(layer: Int, indices: MLXArray, gates: MLXArray) {
         for entry in rowBases { entry.probe.routerTopK(layer: layer, indices: indices, gates: gates) }
     }
+
+    func resolveSparseBatch(forTokens tokens: MLXArray, width: Int, n0: Float) -> WSCSparseLookupBatch {
+        let batchSize = tokens.dim(0)
+        let seqLen = tokens.dim(1)
+        guard batchSize == rowCount,
+              let rowEntries = observersByLayer[-1],
+              !rowEntries.isEmpty
+        else {
+            return .empty(batchSize: batchSize, seqLen: seqLen, width: width)
+        }
+        var rowStates: [Int: WSCResidualRuntimeState] = [:]
+        for entry in rowEntries {
+            if let state = entry.observer as? WSCResidualRuntimeState {
+                rowStates[entry.row] = state
+            }
+        }
+        guard !rowStates.isEmpty else {
+            return .empty(batchSize: batchSize, seqLen: seqLen, width: width)
+        }
+        let flatTokens = tokens.asType(.uint32).asArray(UInt32.self)
+        let perRow = (0 ..< rowCount).map { row -> WSCSparseLookupBatch in
+            guard let state = rowStates[row] else {
+                return .empty(batchSize: 1, seqLen: seqLen, width: width)
+            }
+            let start = row * seqLen
+            let rowTokens = Array(flatTokens[start ..< (start + seqLen)])
+            return state.consumeSparseBatch(forTokens: rowTokens, width: width, n0: n0)
+        }
+        return WSCSparseLookupBatch.concatenateRows(perRow, width: width)
+    }
 }
 
 enum DecodeHookPipeline {
@@ -247,16 +320,26 @@ enum DecodeHookPipeline {
         return DecodeForwardProbe(base: base, observers: found)
     }
 
-    static func prefetch(_ processor: inout (any LogitProcessor)?, tokens: Span<UInt32>) {
-        if var anchored = processor as? PromptAnchoredProcessor {
-            anchored.prefetchTokens(tokens)
-            processor = anchored
+    private static func mutateHook(
+        _ processor: inout (any LogitProcessor)?,
+        _ body: (inout any DecodeLogitHook) -> Void
+    ) {
+        if let anchored = processor as? PromptAnchoredProcessor {
+            var hook: any DecodeLogitHook = anchored
+            body(&hook)
+            if let updated = hook as? PromptAnchoredProcessor { processor = updated }
         } else if var chain = processor as? LogitProcessorChain {
-            chain.prefetchTokens(tokens)
+            chain.mutateDecodeHooks(body)
             processor = chain
         } else if var hook = processor as? any DecodeLogitHook {
-            hook.prefetchTokens(tokens)
+            body(&hook)
             processor = hook
+        }
+    }
+
+    static func prefetch(_ processor: inout (any LogitProcessor)?, tokens: Span<UInt32>) {
+        mutateHook(&processor) { hook in
+            hook.prefetchTokens(tokens)
         }
     }
 
@@ -269,6 +352,16 @@ enum DecodeHookPipeline {
             return
         }
         let ids = promptTokens.asType(.uint32).asArray(UInt32.self)
+        if var chain = processor as? LogitProcessorChain {
+            chain.prefetchPrompt(fullTokens: ids, cachedPrefixCount: 0)
+            processor = chain
+            return
+        }
+        if var wsc = processor as? WSCResidualPrefetchHook {
+            wsc.prefetchPrompt(fullTokens: ids, cachedPrefixCount: 0)
+            processor = wsc
+            return
+        }
         prefetch(&processor, tokens: ids.span)
     }
 
@@ -286,8 +379,36 @@ enum DecodeHookPipeline {
 
     static func prefetchDraft(_ processor: inout (any LogitProcessor)?, last: Int, draft: [Int]) -> [Int] {
         let fed = [last] + draft
-        prefetchTokens(&processor, tokens: fed)
+        guard hasHooks(processor) else { return fed }
+        let draftIDs = draft.map { UInt32(clamping: $0) }
+        mutateHook(&processor) { hook in
+            hook.prefetchDraftTokens(last: UInt32(clamping: last), draft: draftIDs.span)
+        }
         return fed
+    }
+
+    static func advanceSpeculativeStep(_ processor: inout (any LogitProcessor)?, committedToken: Int, position: Int) {
+        guard hasHooks(processor) else { return }
+        let tokenID = UInt32(clamping: committedToken)
+        mutateHook(&processor) { hook in
+            hook.advanceSpeculativeStep(committedToken: tokenID, position: position)
+        }
+    }
+
+    static func endSpeculativeRound(_ processor: inout (any LogitProcessor)?) {
+        guard hasHooks(processor) else { return }
+        mutateHook(&processor) { hook in
+            hook.endSpeculativeRound()
+        }
+    }
+
+    static func isDKEEmitting(_ processor: (any LogitProcessor)?) -> Bool {
+        switch processor {
+        case let anchored as PromptAnchoredProcessor: anchored.isDKEEmitting
+        case let chain as LogitProcessorChain: chain.isDKEEmitting
+        case let hook as any DecodeLogitHook: hook.isDKEEmitting
+        default: false
+        }
     }
 
     static func forwardWithProbe(
@@ -298,7 +419,9 @@ enum DecodeHookPipeline {
         probe: (any ForwardProbe)?
     ) -> MLXArray {
         if let probe, state == nil, let probable = model as? any BasaltProbableModel {
-            return probable.forwardWithProbe(tokens, cache: cache, probe: probe)
+            return withBasaltForwardProbe(probe) {
+                probable.forwardWithProbe(tokens, cache: cache, probe: probe)
+            }
         }
         return withBasaltForwardProbe(probe) {
             let out = model(LMInput.Text(tokens: tokens), cache: cache, state: state)

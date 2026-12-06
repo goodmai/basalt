@@ -39,7 +39,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static var mediaBodyPaths: Set<String> {
-        ["/v1/chat/completions", "/api/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/ocr"]
+        ["/v1/chat/completions", "/api/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/ocr", "/v1/embeddings", "/api/v1/embeddings"]
     }
 
     private static var smallControlPaths: Set<String> {

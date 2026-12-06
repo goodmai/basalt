@@ -174,6 +174,11 @@ public struct FactFSM: Sendable {
     public private(set) var reasoning: ReasoningStreamTracker
     public private(set) var lastObservedScores: [RuleResidualScore] = []
 
+    public var isEmitting: Bool {
+        if case .emitting = state { return true }
+        return false
+    }
+
     public init(rules: [CompiledFactRule], config: DKEInterventionConfig = DKEInterventionConfig()) {
         self.rules = Self.resolveActiveOverlay(rules)
         self.config = config

@@ -111,7 +111,8 @@ extension ServeCommand {
         let lookup = try await provider(url, modelPath, config)
         await engine.configureWSC(config, archive: lookup)
         if lookup != nil {
-            log("WSC Mode A: \(bold(url.path)) (lambda_max=\(config.lambdaMax), H0=\(config.h0), tau_H=\(config.tauH), N0=\(config.n0), in_thinking=\(config.inThinking))")
+            let modeLabel = experimental.wscAdapter ? "WSC Mode A+B" : "WSC Mode A"
+            log("\(modeLabel): \(bold(url.path)) (lambda_max=\(config.lambdaMax), H0=\(config.h0), tau_H=\(config.tauH), N0=\(config.n0), in_thinking=\(config.inThinking))")
         } else {
             log("\(yellow("[warn]")) --wsc \(url.path): archive lookup provider is not wired yet; continuing without WSC fusion")
         }

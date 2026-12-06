@@ -296,13 +296,21 @@ extension MLXInferenceEngine {
     ) async throws {
         let expertRouting = (plan.speculativeLookup || jumpForward) ? await routesExperts(container, epoch: epoch) : true
         options.batch = plan.batchable ? await batchedDecoder(container, epoch: epoch) : nil
+        let wscArchive = wscRuntime.archive
         options.lookup = LookupOptions(
-            speculative: plan.speculativeLookup, recycling: configuration.speculativeRecycling, jumpForward: jumpForward, routesExperts: expertRouting)
+            speculative: plan.speculativeLookup,
+            recycling: configuration.speculativeRecycling,
+            jumpForward: jumpForward,
+            routesExperts: expertRouting,
+            wscArchive: wscArchive,
+            warmsWSCTier1OnCommit: wscArchive != nil)
         (options.kvZones, options.kvHeadMask, options.questTopK, options.kvPrecision) = (plan.kvZones, plan.kvHeadMask, plan.questTopK, plan.kvPrecision)
         (options.attentionBackend, options.mobaTopK, options.nsaWindow) = (plan.attentionBackend, plan.mobaTopK, plan.nsaWindow)
         (options.kEqVRow, options.gaugeRoPE, options.gaugeRoPECodecs) = (plan.kEqVRow, modelFacts.gaugeRoPE, modelFacts.gaugeRoPECodecs)
         (options.mtp, options.mtpBlockSize, options.mtpPrefix) = (plan.drafts, configuration.mtpBlockSize, mtpPrefix)
-        (options.pacer, options.prefillScratch) = (prefillPacer, modelFacts.prefillScratch)
+        (options.pacer, options.prefillScratch, options.fusedPrefillD512Plan) = (
+            prefillPacer, modelFacts.prefillScratch, modelFacts.fusedPrefillD512Plan
+        )
         options.diffusion = configuration.dllm ? BlockDiffusionConfig.live() : nil
         options.ringShards = plan.ringShards
         options.coDesignHints = modelFacts.coDesignHints

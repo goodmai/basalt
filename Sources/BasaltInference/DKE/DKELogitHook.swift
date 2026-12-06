@@ -69,17 +69,30 @@ final class DKEResidualObserver: DecodeHiddenObserver {
     private var wArrayT: MLXArray?
     private var keysMatrixT: MLXArray?
     private var lastHidden: MLXArray?
+    private var selectedPosition: Int?
 
     init(snapshot: CompiledOverlaySnapshot) {
         self.observedLayer = snapshot.layer
         self.snapshot = snapshot
     }
 
+    var preservesSequencePositions: Bool { true }
+    var hasSelectedPosition: Bool { selectedPosition != nil }
+
     func observeResidual(_ hidden: MLXArray) {
         lastHidden = hidden
     }
 
+    func selectSequencePosition(_ index: Int?) {
+        selectedPosition = index
+    }
+
     func clearLastHidden() {
+        lastHidden = nil
+    }
+
+    func clearObservedState() {
+        selectedPosition = nil
         lastHidden = nil
     }
 
@@ -89,9 +102,11 @@ final class DKEResidualObserver: DecodeHiddenObserver {
         guard let muArray, let wArrayT, let keysMatrixT else { return [] }
         let lastRow: MLXArray
         if hidden.ndim == 3 {
-            lastRow = hidden[0 ..< 1, hidden.dim(1) - 1, 0...]
+            let pos = min(max(0, selectedPosition ?? (hidden.dim(1) - 1)), hidden.dim(1) - 1)
+            lastRow = hidden[0 ..< 1, pos, 0...]
         } else if hidden.ndim == 2 {
-            lastRow = hidden[hidden.dim(0) - 1 ..< hidden.dim(0), 0...]
+            let pos = min(max(0, selectedPosition ?? (hidden.dim(0) - 1)), hidden.dim(0) - 1)
+            lastRow = hidden[pos ..< pos + 1, 0...]
         } else {
             lastRow = hidden.reshaped(1, snapshot.hiddenDim)
         }
@@ -157,11 +172,15 @@ public struct DKELogitHook: DecodeLogitHook {
     }
 
     public var bypassesStochasticFilters: Bool {
-        box.lastAction.bypassesStochasticFilters
+        box.lastAction.bypassesStochasticFilters || box.fsm.isEmitting
     }
 
     public var hookPlacement: DecodeHookPlacement {
         .postPenalty
+    }
+
+    public var isDKEEmitting: Bool {
+        box.fsm.isEmitting
     }
 
     public func copy() -> DKELogitHook {
@@ -173,7 +192,7 @@ public struct DKELogitHook: DecodeLogitHook {
         box.lastAction = .none
         box.fsm.reset()
         box.l0Window.reset()
-        observer.clearLastHidden()
+        observer.clearObservedState()
     }
 
     public mutating func prefetchTokens(_ tokens: Span<UInt32>) {
@@ -188,6 +207,25 @@ public struct DKELogitHook: DecodeLogitHook {
         for idx in tokens.indices {
             box.l0Window.advance(tokenID: tokens[idx], vocab: snapshot.vocab, gate: snapshot.gate)
         }
+    }
+
+    public mutating func prefetchDraftTokens(last: UInt32, draft: Span<UInt32>) {
+        observer.selectSequencePosition(0)
+        if !box.promptIngested {
+            let single: InlineArray<1, UInt32> = [last]
+            prefetchTokens(single.span)
+            return
+        }
+        box.l0Window.advance(tokenID: last, vocab: snapshot.vocab, gate: snapshot.gate)
+    }
+
+    public mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int) {
+        observer.selectSequencePosition(position)
+        box.l0Window.advance(tokenID: committedToken, vocab: snapshot.vocab, gate: snapshot.gate)
+    }
+
+    public mutating func endSpeculativeRound() {
+        observer.clearObservedState()
     }
 
     public func process(logits: MLXArray) -> MLXArray {
@@ -232,6 +270,32 @@ public struct DKELogitHook: DecodeLogitHook {
     public mutating func didSample(token: MLXArray) {
         let tokenID = token.item(Int32.self)
         box.fsm.didSample(tokenID: tokenID, executedAction: box.lastAction, vocab: snapshot.vocab)
+        box.lastAction = .none
+        if !observer.hasSelectedPosition {
+            observer.clearLastHidden()
+        }
+    }
+}
+
+extension DKELogitHook: ForcedTokenSource {
+    func takeForcedTokens(limit: Int) -> [Int] {
+        guard limit > 0, !box.fsm.reasoning.isInsideReasoning else { return [] }
+        guard case .emitting(let ruleIndex, let cursor) = box.fsm.state else { return [] }
+        guard ruleIndex >= 0, ruleIndex < box.fsm.rules.count else { return [] }
+        let targets = box.fsm.rules[ruleIndex].targetTokens
+        guard cursor >= 0, cursor < targets.count else { return [] }
+        let end = min(targets.count, cursor + limit)
+        return targets[cursor ..< end].map(Int.init)
+    }
+
+    mutating func didSampleForced(_ token: MLXArray) {
+        let tokenID = token.item(Int32.self)
+        let action: FactFSM.Action = if case .emitting(let ruleIndex, let cursor) = box.fsm.state {
+            .overrideHardMask(ruleIndex: ruleIndex, tokenID: tokenID, cursor: cursor, bypassesStochasticFilters: true)
+        } else {
+            .none
+        }
+        box.fsm.didSample(tokenID: tokenID, executedAction: action, vocab: snapshot.vocab)
         box.lastAction = .none
         observer.clearLastHidden()
     }

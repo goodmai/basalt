@@ -392,10 +392,29 @@ extension MLXInferenceEngine {
     }
 
     func attachingWSCFusion(to components: GenerationComponents) async -> GenerationComponents {
-        guard let config = wscRuntime.config, let archive = wscRuntime.archive else { return components }
-        let spec = await resolvedWSCReasoningSpec(inThinking: config.inThinking)
-        return components.appendingBasaltProcessor {
-            EntropyGatedFusion(archive: archive, config: config, reasoning: spec)
+        guard let archive = wscRuntime.archive else { return components }
+        var updated = components
+        let residualMeta = configuration.experimentalWSCAdapter ? await activeWSCResidualMeta() : nil
+        if let config = wscRuntime.config, config.lambdaMax > 0 || residualMeta == nil {
+            let spec = await resolvedWSCReasoningSpec(inThinking: config.inThinking)
+            updated = updated.appendingBasaltProcessor {
+                EntropyGatedFusion(archive: archive, config: config, reasoning: spec)
+            }
+        }
+        if let residualMeta {
+            updated = updated.appendingBasaltProcessor {
+                WSCResidualPrefetchHook(archive: archive, vocabSize: residualMeta.vocabSize, n0: residualMeta.n0)
+            }
+        }
+        return updated
+    }
+
+    private func activeWSCResidualMeta() async -> (vocabSize: Int, n0: Float)? {
+        let configuredN0 = (activeServedAdapter?.weights as? WSCResidualAdapterContainer)?.configuration.n0
+        guard let container else { return nil }
+        return await container.perform { context in
+            guard let active = WSCResidualApplicator.activeLayer(in: context.model) else { return nil }
+            return (active.layer.adapter.vocabSize, configuredN0 ?? active.layer.residualConfig.n0)
         }
     }
 }

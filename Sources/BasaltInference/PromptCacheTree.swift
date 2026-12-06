@@ -492,6 +492,8 @@ extension PromptCacheTree {
     private static func releaseLayer(_ layer: any KVCache) {
         if type(of: layer) == KVCacheSimple.self, let simple = layer as? KVCacheSimple {
             simple.state = [MLXArray.zeros([1, 1, 0, 1]), MLXArray.zeros([1, 1, 0, 1])]
+        } else if let fused = layer as? FusedPrefillD512KVCache {
+            fused.resetStorage()
         } else if let row = layer as? KEqVRowKVCache {
             row.state = []
         } else if let sharded = layer as? ShardedKVCache {

@@ -264,6 +264,7 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHo
     var chain: LogitProcessorChain
     let prompt: MLXArray
     private var promptPrefetched = false
+    private var cachedPrefixCount = 0
 
     init(base: any LogitProcessor, prompt: MLXArray) {
         self.chain = (base as? LogitProcessorChain) ?? LogitProcessorChain(single: base)
@@ -277,15 +278,18 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHo
 
     var hiddenObserver: (any DecodeHiddenObserver)? { chain.hiddenObservers.first }
     var bypassesStochasticFilters: Bool { chain.bypassesStochasticFilters }
+    var isDKEEmitting: Bool { chain.isDKEEmitting }
 
     func copy() -> PromptAnchoredProcessor {
         var duplicate = PromptAnchoredProcessor(chain: chain.copy(), prompt: prompt)
         duplicate.promptPrefetched = promptPrefetched
+        duplicate.cachedPrefixCount = cachedPrefixCount
         return duplicate
     }
 
     mutating func prompt(_ tail: MLXArray) {
         promptPrefetched = false
+        cachedPrefixCount = max(0, prompt.size - tail.size)
         chain.prompt(prompt)
     }
 
@@ -294,10 +298,37 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHo
         if !promptPrefetched {
             promptPrefetched = true
             let full = prompt.asType(.uint32).asArray(UInt32.self)
-            chain.prefetchTokens(full.span)
+            chain.prefetchPrompt(fullTokens: full, cachedPrefixCount: cachedPrefixCount)
             return
         }
         chain.prefetchTokens(tokens)
+    }
+
+    mutating func prefetchDraftTokens(last: UInt32, draft: Span<UInt32>) {
+        guard chain.hasDecodeHook else { return }
+        if !promptPrefetched {
+            promptPrefetched = true
+            let full = prompt.asType(.uint32).asArray(UInt32.self)
+            chain.prefetchPrompt(fullTokens: full, cachedPrefixCount: cachedPrefixCount)
+            return
+        }
+        chain.mutateDecodeHooks { hook in
+            hook.prefetchDraftTokens(last: last, draft: draft)
+        }
+    }
+
+    mutating func advanceSpeculativeStep(committedToken: UInt32, position: Int) {
+        guard chain.hasDecodeHook else { return }
+        chain.mutateDecodeHooks { hook in
+            hook.advanceSpeculativeStep(committedToken: committedToken, position: position)
+        }
+    }
+
+    mutating func endSpeculativeRound() {
+        guard chain.hasDecodeHook else { return }
+        chain.mutateDecodeHooks { hook in
+            hook.endSpeculativeRound()
+        }
     }
 
     func process(logits: MLXArray) -> MLXArray {
@@ -310,6 +341,10 @@ struct PromptAnchoredProcessor: LogitProcessor, ForcedTokenSource, DecodeLogitHo
 
     mutating func takeForcedTokens(limit: Int) -> [Int] {
         chain.takeForcedTokens(limit: limit)
+    }
+
+    mutating func takeForcedTokens(limit: Int, grammarJumpForward: Bool) -> [Int] {
+        chain.takeForcedTokens(limit: limit, grammarJumpForward: grammarJumpForward)
     }
 
     mutating func didSampleForced(_ token: MLXArray) {

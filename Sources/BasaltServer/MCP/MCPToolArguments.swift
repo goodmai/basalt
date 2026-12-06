@@ -310,6 +310,8 @@ enum ResearchTool: String, Sendable, CaseIterable {
     case tensorUnpack = "tensor_unpack"
     case trainExperts = "train_experts"
     case trainJepa = "train_jepa"
+    case platonicViewSearch = "platonic_view_search"
+    case platonicReason = "platonic_reason"
     case distill
     case steerSearch = "steer_search"
     case steerCommit = "steer_commit"
@@ -320,7 +322,7 @@ enum ResearchTool: String, Sendable, CaseIterable {
         switch self {
         case .modelDescribe, .modelTensors, .modelTensor, .kvInspect, .traceRun: false
         case .intervene, .weightsDelta, .overlaysList, .overlayUndo, .experimentCompare, .adapterApply, .gateCheck: true
-        case .tensorPack, .tensorUnpack, .trainExperts, .trainJepa, .distill, .steerSearch, .steerCommit, .traceTokens, .activationContrast: true
+        case .tensorPack, .tensorUnpack, .trainExperts, .trainJepa, .platonicViewSearch, .platonicReason, .distill, .steerSearch, .steerCommit, .traceTokens, .activationContrast: true
         }
     }
 }
@@ -341,6 +343,8 @@ enum ResearchCall: Sendable, Equatable {
     case pack(PackRequest)
     case train(TrainRequest)
     case trainJepa(LeJEPATrainRequest)
+    case platonicViewSearch(PlatonicViewSearchRequest)
+    case platonicReason(PlatonicReasonRequest)
     case distill(DistillRequest)
     case contrast(ContrastRequest)
     case commitSteering(SteeringCommit)
@@ -365,7 +369,8 @@ enum ResearchCall: Sendable, Equatable {
         case .overlaysList: self = .overlays
         case .overlayUndo: self = .undo(OverlayID(try MCPArguments.required("id", MCPArguments.integer("id", in: args, Self.nonNegative))))
         case .experimentCompare: self = .compare(try CompareRequest(mcp: args))
-        case .adapterApply, .gateCheck, .tensorPack, .tensorUnpack, .trainExperts, .trainJepa, .distill, .steerSearch, .steerCommit, .traceTokens,
+        case .adapterApply, .gateCheck, .tensorPack, .tensorUnpack, .trainExperts, .trainJepa,
+             .platonicViewSearch, .platonicReason, .distill, .steerSearch, .steerCommit, .traceTokens,
              .activationContrast:
             self = try Self(lab: tool, args)
         }
@@ -378,13 +383,22 @@ enum ResearchCall: Sendable, Equatable {
         case .tensorPack: self = .pack(try PackRequest(mcp: args, formats: PackRequest.packFormats))
         case .tensorUnpack: self = .pack(try PackRequest(mcp: args, formats: PackRequest.unpackFormats))
         case .trainExperts: self = .train(try TrainRequest(mcp: args))
-        case .trainJepa: self = .trainJepa(try LeJEPATrainRequest(mcp: args))
+        case .trainJepa, .platonicViewSearch, .platonicReason: self = try Self(jepaLab: tool, args)
         case .distill: self = .distill(try DistillRequest(mcp: args))
         case .steerSearch: self = .contrast(try ContrastRequest(mcp: args))
         case .steerCommit: self = .commitSteering(try SteeringCommit(mcp: args))
         case .traceTokens: self = .traceTokens(try TokenTraceRequest(mcp: args))
         case .activationContrast: self = .activationContrast(try ActivationContrastRequest(mcp: args))
         case .modelDescribe, .modelTensors, .modelTensor, .kvInspect, .traceRun, .intervene, .weightsDelta, .overlaysList, .overlayUndo, .experimentCompare: throw .invalidParams("\(tool.rawValue) is not a lab tool")
+        }
+    }
+
+    private init(jepaLab tool: ResearchTool, _ args: [String: Any]?) throws(MCPFailure) {
+        switch tool {
+        case .trainJepa: self = .trainJepa(try LeJEPATrainRequest(mcp: args))
+        case .platonicViewSearch: self = .platonicViewSearch(try PlatonicViewSearchRequest(mcp: args))
+        case .platonicReason: self = .platonicReason(try PlatonicReasonRequest(mcp: args))
+        default: throw .invalidParams("\(tool.rawValue) is not a JEPA/platonic tool")
         }
     }
 }

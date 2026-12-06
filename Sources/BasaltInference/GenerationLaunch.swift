@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import BasaltCore
+import BasaltWSC
 
 enum FreshCache: Equatable {
     case headSplit(KVHeadMask, HeadSplitKVCache.Zoning?)
@@ -61,6 +62,8 @@ struct LookupOptions {
     var kvQuantization: GenerateParameters?
     var draftConditions: DraftConditions?
     var maxDraftTokens: Int?
+    var wscArchive: (any WSCArchiveLookup)? = nil
+    var warmsWSCTier1OnCommit = false
 
     var requested: Bool { speculative || jumpForward }
 }
@@ -118,6 +121,7 @@ struct LaunchOptions {
     var gaugeRoPE: GaugeRoPELayout?
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
     var prefillScratch: PrefillAttentionScratch?
+    var fusedPrefillD512Plan: FusedPrefillD512Plan? = nil
     var diffusion: BlockDiffusionConfig?
     var ringShards: Int?
     var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
@@ -180,6 +184,7 @@ struct GenerationLauncher {
     var coDesignHints: CoDesignModelHints? = nil
     var servedAdapterWeights: (any ModelAdapter)? = nil
     var promptTokens: [Int] = []
+    var fusedPrefillD512Plan: FusedPrefillD512Plan? = nil
 
     func fresh(_ plan: FreshCache, batch: BatchedDecoder?, lookup: LookupOptions) throws -> MLXInferenceEngine.GenerationLaunch {
         let model = context.model
@@ -220,7 +225,9 @@ struct GenerationLauncher {
         plan.apply(to: fresh)
         defer { plan.restore(fresh) }
         let launchParams = parameters(for: plan)
-        if patchResiduals.isEmpty, classicRuntime == nil, let batch, let layers = BatchedTokenIterator.batchableLayers(fresh),
+        let activeCache = applyingFusedPrefillD512(
+            to: fresh, launchParams: launchParams, classicRuntime: classicRuntime)
+        if patchResiduals.isEmpty, classicRuntime == nil, let batch, let layers = BatchedTokenIterator.batchableLayers(activeCache),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
@@ -232,22 +239,22 @@ struct GenerationLauncher {
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         guard patchResiduals.isEmpty, classicRuntime == nil, lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
-              PromptLookupTokenIterator.supports(fresh, routesExperts: lookup.routesExperts) else {
+              PromptLookupTokenIterator.supports(activeCache, routesExperts: lookup.routesExperts) else {
             let forwardRuntime = (classicRuntime?.requiresCoDesignForward == true) ? classicRuntime : nil
             return try probed(
-                input, cache: fresh, parameters: launchParams.lastRowPrefill,
-                layers: fresh, classicPEFT: forwardRuntime)
+                input, cache: activeCache, parameters: launchParams.lastRowPrefill,
+                layers: activeCache, classicPEFT: forwardRuntime)
         }
         try components.validate(parameters: launchParams)
         var quantizing = lookup
         quantizing.kvQuantization = launchParams.kvBits == nil && launchParams.kvScheme == nil ? nil : launchParams
         return uncached(try PromptLookupTokenIterator(
-            prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: fresh,
+            prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: activeCache,
             decoding: DecodingSettings(
                 processor: components.makeProcessor(parameters: launchParams),
                 parameters: launchParams,
                 forwardProbe: context.probe),
-            lookup: quantizing), layers: fresh)
+            lookup: quantizing), layers: activeCache)
     }
 
     func mtp(_ request: MTPRequest, prompt: CachedPrompt, keepsCache: Bool) throws -> MLXInferenceEngine.GenerationLaunch {
@@ -261,7 +268,8 @@ struct GenerationLauncher {
         var drafterState: MTPDrafterState?
         var kept: (cache: PromptCache, prefix: MTPPrefix)?
         if staged {
-            let layers = try reusable?.cache ?? PromptCache(freshSteeredLayers())
+            let layers = try reusable.map { PromptCache.unwrappedFusedD512($0.cache) }
+                ?? PromptCache(freshSteeredLayers())
             if reused == 0 { applyEffortSteering(to: layers.layers) }
             var state = (reusable != nil ? request.prefix?.state : nil) ?? stateful.makeState(parameters: params)
             if boundary > reused {
@@ -308,11 +316,8 @@ struct GenerationLauncher {
         try components.validate(parameters: params)
         let resolved = try resolvedPromptCache(prompt, rows: rows)
         var (cache, reused) = (resolved.cache, resolved.reused)
-        let capturedSharedA: SharedAPrefillPayload? = if let cap = prompt.sharedACapture, prompt.sharedAHit == nil, !MLXInferenceEngine.carriesMoreThanTokens(input) {
-            try Self.captureSharedPayload(cap, tokens: input.text.tokens.asArray(Int.self), model: context.model)
-        } else {
-            nil
-        }
+        let capturedSharedA = try captureSharedPayloadIfNeeded(prompt)
+        if resolved.prompt.blend != nil { cache = PromptCache.unwrappedFusedD512(cache) }
         let blended = cache.isHybrid ? nil : resolved.prompt.blend.flatMap {
             $0.store.extend(
                 cache, prompt: input.text.tokens.asArray(Int.self), from: reused, namespace: $0.namespace,
@@ -330,6 +335,8 @@ struct GenerationLauncher {
         plan.apply(to: cache.layers)
         defer { plan.restore(cache.layers) }
         let launchParams = parameters(for: plan)
+        cache = applyingFusedPrefillD512(
+            to: cache, launchParams: launchParams, extraPatchResiduals: options?.patchResiduals ?? [:])
         let head = try blended.map { (anchors: [PromptCache](), kept: $0.cache as PromptCache?, start: reused + $0.tokens, state: $0.cache.state) }
             ?? HybridPrefixSnapshot.prefillHead(
                 input.text.tokens, into: cache, plan: resolved.prompt, model: context.model, prefill: launchParams.prefill, media: input)
@@ -381,6 +388,13 @@ extension GenerationLauncher {
         let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1))
         return MLXInferenceEngine.GenerationLaunch(
             stream: stream, task: task, cache: nil, reusedTokens: 0, prefillSeconds: prefill, onyxReasoning: onyx, stateLayers: layers)
+    }
+
+    private func captureSharedPayloadIfNeeded(_ prompt: CachedPrompt) throws -> SharedAPrefillPayload? {
+        guard let cap = prompt.sharedACapture, prompt.sharedAHit == nil, !MLXInferenceEngine.carriesMoreThanTokens(input) else {
+            return nil
+        }
+        return try Self.captureSharedPayload(cap, tokens: input.text.tokens.asArray(Int.self), model: context.model)
     }
 
     private static func captureSharedPayload(
