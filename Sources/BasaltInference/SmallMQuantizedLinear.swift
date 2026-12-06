@@ -15,6 +15,7 @@ enum SmallMQuantizedMatmul {
     static var enabled: Bool { ProcessInfo.processInfo.environment[environmentKey] == "1" }
 
     static func fits(_ layer: QuantizedLinear) -> Bool {
+        if let mac = layer as? MACaQQuantizedLinear, mac.levels != nil || mac.codebook != nil { return false }
         let (outputs, inputs) = layer.shape
         guard outputs > 0, inputs > 0, layer.mode == .affine, layer.bits == 4,
               let biases = layer.biases, layer.globalScale == nil

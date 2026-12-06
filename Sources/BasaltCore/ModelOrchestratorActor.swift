@@ -546,13 +546,12 @@ extension ModelOrchestratorActor {
         return AsyncStream<StreamChunk> { continuation in
             let task = Task { @concurrent in
                 var result: GenerationResponse?
-                var reasoningText = ""
-                var cachedVerdict: ReasoningMonitorVerdict?
+                var monitorTracker = ReasoningMonitorStreamTracker()
                 for await chunk in stream {
                     if Task.isCancelled { break }
                     guard let outgoing = Self.processMonitoredChunk(
                         chunk, prompt: request.prompt, policy: monitorPolicy,
-                        reasoningText: &reasoningText, verdict: &cachedVerdict, finalResult: &result)
+                        tracker: &monitorTracker, finalResult: &result)
                     else { continue }
                     if case .terminated = continuation.yield(outgoing) { break }
                 }

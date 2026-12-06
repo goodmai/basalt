@@ -51,7 +51,7 @@ public actor MLXInferenceEngine: InferenceEngine {
     var batchDecoder: BatchedDecoder?
     var recurrentBaselineNorms: [Int: Double] = [:]
     var loadedWeightBytes: (active: UInt64, drafter: UInt64) = (0, 0)
-    var expertProfiles: ExpertProfileKeeper?
+    var expertProfiles: (keeper: ExpertProfileKeeper?, saved: Bool) = (nil, false)
     var wscRuntime: (config: WSCFusionConfig?, archive: (any WSCArchiveLookup)?) = (nil, nil)
     var wscReasoningSpec: WSCReasoningSpec?
 

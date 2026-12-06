@@ -38,7 +38,7 @@ extension UniversalModelConverter {
         switch target {
         case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .gaugeRoPE:
             return false
-        case .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
             return true
         }
     }

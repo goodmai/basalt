@@ -105,10 +105,10 @@ extension ConvertModelSheet {
             }
             hadamardBlockPicker(draft)
         case .macaqLearnedLevels:
-            Picker("Group Size", selection: binding(draft, \.groupSize, refreshOutput: true)) {
-                ForEach([32, 64, 128], id: \.self) { g in Text("\(g)").tag(g) }
-            }
+            groupSizePicker(draft)
             hadamardBlockPicker(draft)
+        case .macaqVectorCodebook:
+            macaqVectorCodebookParameters(draft)
         case .macaqMoE:
             VStack(alignment: .leading, spacing: 4) {
                 Text("Target Budget: \(String(format: "%.2f", draft.moeBudgetBPW)) bpw")
@@ -125,9 +125,7 @@ extension ConvertModelSheet {
             bitAndGroupPickers(draft, bitOptions: draft.supportedBits)
             recipePicker(draft)
         case .nf4:
-            Picker("Group Size", selection: binding(draft, \.groupSize, refreshOutput: true)) {
-                ForEach([32, 64, 128], id: \.self) { g in Text("\(g)").tag(g) }
-            }
+            groupSizePicker(draft)
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
@@ -155,6 +153,22 @@ extension ConvertModelSheet {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func groupSizePicker(_ draft: ConversionDraft) -> some View {
+        Picker("Group Size", selection: binding(draft, \.groupSize, refreshOutput: true)) {
+            ForEach([32, 64, 128], id: \.self) { g in Text("\(g)").tag(g) }
+        }
+    }
+
+    @ViewBuilder
+    private func macaqVectorCodebookParameters(_ draft: ConversionDraft) -> some View {
+        groupSizePicker(draft)
+        Picker("Codebook Size", selection: binding(draft, \.vqCodebookSize, refreshOutput: true)) {
+            ForEach([256, 4096, 16384, 65536], id: \.self) { k in Text("\(k)").tag(k) }
+        }
+        .pickerStyle(.segmented)
+        hadamardBlockPicker(draft)
     }
 
     private func hadamardBlockPicker(_ draft: ConversionDraft) -> some View {

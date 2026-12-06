@@ -33,7 +33,7 @@ struct VocabNormScan: Sendable {
 struct VocabMatchContext: Sendable {
     let pool: [Int]
     let norms: [Double]
-    let location: VocabTensorLocation
+    let cols: Int
     let deadCos: Double
 }
 
@@ -163,7 +163,8 @@ enum VocabSafetensorsLocator {
         return (entries, 8 + headerLen, fileSize)
     }
 
-    private static func shardFileSize(at resolved: URL) throws(BasaltError) -> Int64 {
+    private static func shardFileSize(at shardURL: URL) throws(BasaltError) -> Int64 {
+        let resolved = shardURL.resolvingSymlinksInPath()
         do {
             let attrs = try FileManager.default.attributesOfItem(atPath: resolved.path)
             return (attrs[.size] as? Int64) ?? (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -289,6 +290,15 @@ enum VocabRowMath {
         return out
     }
 
+    static func unitSketchFromValues(_ values: [Float]) -> InlineArray<16, Float> {
+        var sketch = InlineArray<16, Float>(repeating: 0)
+        for col in 0 ..< values.count {
+            let sign: Float = (((col &* 0x9E37_79B9) >> 16) & 1) == 0 ? 1 : -1
+            sketch[col & 15] += sign * values[col]
+        }
+        return normalizeSketch(sketch)
+    }
+
     static func unitSketch(raw: RawSpan, row: Int, location: VocabTensorLocation) -> InlineArray<16, Float> {
         let start = location.byteOffset + row * location.rowStride
         let rowSpan = raw.extracting(start ..< start + location.rowStride)
@@ -298,6 +308,11 @@ enum VocabRowMath {
             let sign: Float = (((col &* 0x9E37_79B9) >> 16) & 1) == 0 ? 1 : -1
             sketch[col & 15] += sign * value
         }
+        return normalizeSketch(sketch)
+    }
+
+    private static func normalizeSketch(_ input: InlineArray<16, Float>) -> InlineArray<16, Float> {
+        var sketch = input
         var sumSq = 0.0
         for bin in 0 ..< sketchDim {
             let d = Double(sketch[bin])
@@ -334,7 +349,7 @@ enum VocabCosineMatcher {
     static let sketchPrefilter = 0.75
     static let maxBucketReps = 64
 
-    static func compute(raw: RawSpan, context: VocabMatchContext) -> VocabCosineResult {
+    static func compute(reader: VocabRowReader, context: VocabMatchContext) -> VocabCosineResult {
         var result = VocabCosineResult(
             pool: context.pool,
             maxCos: [Double](repeating: 0, count: context.pool.count),
@@ -342,20 +357,20 @@ enum VocabCosineMatcher {
         )
         guard context.pool.count > 1 else { return result }
         if context.pool.count <= exactLimit {
-            exactPairwise(raw: raw, context: context, result: &result)
+            exactPairwise(reader: reader, context: context, result: &result)
         } else {
-            lshPairwise(raw: raw, context: context, result: &result)
+            lshPairwise(reader: reader, context: context, result: &result)
         }
         return result
     }
 
-    private static func exactPairwise(raw: RawSpan, context: VocabMatchContext, result: inout VocabCosineResult) {
+    private static func exactPairwise(reader: VocabRowReader, context: VocabMatchContext, result: inout VocabCosineResult) {
         let count = context.pool.count
-        let cols = context.location.cols
+        let cols = context.cols
         var flat = [Float](repeating: 0, count: count * cols)
         for idx in 0 ..< count {
             let row = context.pool[idx]
-            let unit = VocabRowMath.decodeUnitRow(raw: raw, row: row, norm: context.norms[row], location: context.location)
+            let unit = reader.decodeUnitRow(row: row, norm: context.norms[row])
             let dst = idx * cols
             for col in 0 ..< cols { flat[dst + col] = unit[col] }
         }
@@ -368,12 +383,12 @@ enum VocabCosineMatcher {
         }
     }
 
-    private static func lshPairwise(raw: RawSpan, context: VocabMatchContext, result: inout VocabCosineResult) {
+    private static func lshPairwise(reader: VocabRowReader, context: VocabMatchContext, result: inout VocabCosineResult) {
         let count = context.pool.count
         let dim = VocabRowMath.sketchDim
         var sketches = [Float](repeating: 0, count: count * dim)
         for idx in 0 ..< count {
-            let s = VocabRowMath.unitSketch(raw: raw, row: context.pool[idx], location: context.location)
+            let s = reader.unitSketch(row: context.pool[idx])
             let dst = idx * dim
             for bin in 0 ..< dim { sketches[dst + bin] = s[bin] }
         }
@@ -390,7 +405,7 @@ enum VocabCosineMatcher {
                 buckets[hash].append(idx)
             }
             for bucket in buckets where bucket.count >= 2 {
-                evaluateBucket(bucket, sketches: sketches, raw: raw, context: context, result: &result)
+                evaluateBucket(bucket, sketches: sketches, reader: reader, context: context, result: &result)
             }
         }
     }
@@ -398,7 +413,7 @@ enum VocabCosineMatcher {
     private static func evaluateBucket(
         _ bucket: [Int],
         sketches: [Float],
-        raw: RawSpan,
+        reader: VocabRowReader,
         context: VocabMatchContext,
         result: inout VocabCosineResult
     ) {
@@ -411,7 +426,7 @@ enum VocabCosineMatcher {
             for rep in reps {
                 let sketchCos = VocabRowMath.dotFlat(sketches, offsetA: idx * dim, offsetB: rep.poolIdx * dim, cols: dim)
                 guard sketchCos > sketchPrefilter else { continue }
-                let unit = unitCache ?? VocabRowMath.decodeUnitRow(raw: raw, row: row, norm: context.norms[row], location: context.location)
+                let unit = unitCache ?? reader.decodeUnitRow(row: row, norm: context.norms[row])
                 unitCache = unit
                 let cos = VocabRowMath.dot(unit, rep.unit)
                 recordPair(i: idx, j: rep.poolIdx, cos: cos, result: &result)
@@ -421,7 +436,7 @@ enum VocabCosineMatcher {
                 }
             }
             if !matchedClone && reps.count < maxBucketReps {
-                let unit = unitCache ?? VocabRowMath.decodeUnitRow(raw: raw, row: row, norm: context.norms[row], location: context.location)
+                let unit = unitCache ?? reader.decodeUnitRow(row: row, norm: context.norms[row])
                 reps.append((idx, unit))
             }
         }

@@ -304,6 +304,7 @@ extension MoERWPipeline {
                 case .mxfp4: return .mxfp4
                 case .affine(let b, let g): return .affine(bits: b, groupSize: inF.isMultiple(of: g) ? g : 32)
                 case .learnedLevels(let g): return .learnedLevels(groupSize: inF.isMultiple(of: g) ? g : 32)
+                case .vectorCodebook(let cb, let g): return .vectorCodebook(codebookSize: cb, groupSize: inF.isMultiple(of: g) ? g : 32)
                 }
             }, onStep: onStep)
         let elapsed = ContinuousClock.now - startClock
@@ -379,14 +380,13 @@ extension MoERWPipeline {
         eval(pre)
         let frame = MACaQMath.transformFrame(
             weight: dense, hessian: rawH, preScale: pre, blockSize: blk, ridge: max(0.02, config.ridge))
-        let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, maxIters: config.maxFlipIterations)
+        let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
         var spec = MACaQLayerSpec(bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode, hadamardBlock: blk)
-        spec.scaleDType = "\(enc.s.dtype)"
+        spec.scaleDType = "\(enc.packed.scales.dtype)"
         spec.hasBias = bias != nil
-        if enc.l != nil { spec.levels = true }
-        let layer = MACaQQuantizedLinear(
-            packed: MACaQPackedWeights(weight: enc.w, scales: enc.s, biases: enc.b, levels: enc.l),
-            bias: bias, preScale: pre, spec: spec)
+        if enc.packed.levels != nil { spec.levels = true }
+        if let cb = enc.packed.codebook { spec.codebookSize = cb.dim(0) }
+        let layer = MACaQQuantizedLinear(packed: enc.packed, bias: bias, preScale: pre, spec: spec)
         eval(layer)
         let ratio = enc.res.lossBefore > 0 ? (enc.res.lossAfter / enc.res.lossBefore) : 1.0
         return (layer, spec, enc.res.flips, ratio)
@@ -405,8 +405,8 @@ extension MoERWPipeline {
         let denseAll = extractSwitchDense(item.module)
         let saveDType: DType = .bfloat16
         let blk = item.inFeatures.isMultiple(of: config.hadamardBlock) ? config.hadamardBlock : 32
-        var (wList, sList, bList, lList, preList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
-        var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
+        var frames: [(weight: MLXArray, hessian: MLXArray)] = []
+        var preList: [MLXArray] = []
         for e in 0 ..< item.numExperts {
             let hExp = reservoir.expertHessian(expert: e, estimator: estimator, routerWeight: routerW)?.hessian
                 ?? eye(item.inFeatures, dtype: .float32)
@@ -416,13 +416,22 @@ extension MoERWPipeline {
             ).asType(saveDType)
             eval(pre)
             preList.append(pre)
-            let frame = MACaQMath.transformFrame(
-                weight: wExp, hessian: hExp, preScale: pre, blockSize: blk, ridge: config.ridge)
-            let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, maxIters: config.maxFlipIterations)
-            wList.append(enc.w)
-            sList.append(enc.s)
-            if let b = enc.b { bList.append(b) }
-            if let l = enc.l { lList.append(l) }
+            frames.append(MACaQMath.transformFrame(
+                weight: wExp, hessian: hExp, preScale: pre, blockSize: blk, ridge: config.ridge))
+        }
+        if case .vectorCodebook(let cbSize, let groupSize) = mode {
+            return VectorCodebookMetal.buildSwitchLayer(
+                item: item, frames: frames, preList: preList, bias: p["bias"],
+                vqSpec: (cbSize, groupSize, blk), pvPolishSteps: config.pvPolishSteps)
+        }
+        var (wList, sList, bList, lList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
+        var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
+        for frame in frames {
+            let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
+            wList.append(enc.packed.weight)
+            sList.append(enc.packed.scales)
+            if let b = enc.packed.biases { bList.append(b) }
+            if let l = enc.packed.levels { lList.append(l) }
             flipsSum += enc.res.flips
             beforeSum += enc.res.lossBefore
             afterSum += enc.res.lossAfter
@@ -448,28 +457,31 @@ extension MoERWPipeline {
         frame: (weight: MLXArray, hessian: MLXArray),
         mode: MACaQTargetMode,
         saveDType: DType,
-        maxIters: Int
-    ) -> (w: MLXArray, s: MLXArray, b: MLXArray?, l: MLXArray?, res: MACaQFlipResult) {
+        config: MACaQConfig
+    ) -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
             let scr = MACaQMath.screenMXFP4Exponents(weight: frame.weight, hessianDiag: diagonal(frame.hessian))
             var grid = MACaQGridState(
                 codes: scr.sidx, scaleElem: scr.scaleElem, biasElem: nil,
                 levelTable: MLXArray(MACaQMath.mxfp4SignedLevels), maxLevel: 14)
-            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
+            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: config.maxFlipIterations)
             let pk = MACaQMath.packMXFP4(sidx: grid.codes, e8m0: scr.e8m0)
-            return (pk.weight, pk.scales, nil, nil, res)
+            return (MACaQPackedWeights(weight: pk.weight, scales: pk.scales), res)
         case .affine(let bits, let groupSize):
             let (wq, sc, bi) = MLX.quantized(frame.weight.asType(saveDType), groupSize: groupSize, bits: bits, mode: .affine)
             let pSpec = PVCodeGrid.Spec(groupSize: groupSize, bits: bits, mode: .affine)
             var grid = MACaQMath.makeGridState(packedWeight: wq, scales: sc, biases: bi, spec: pSpec).state
-            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
+            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: config.maxFlipIterations)
             let ok = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
             let finalW = ok ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: bits) : wq
-            return (finalW, sc, bi, nil, res)
+            return (MACaQPackedWeights(weight: finalW, scales: sc, biases: bi), res)
         case .learnedLevels(let groupSize):
-            let lv = LearnedLevelsMetal.quantizeWithFlipRefine(frame: frame, groupSize: groupSize, maxIters: maxIters)
-            return (lv.packed.weight, lv.packed.scales, lv.packed.biases, lv.packed.levels, lv.res)
+            return LearnedLevelsMetal.quantizeWithFlipRefine(
+                frame: frame, groupSize: groupSize, maxIters: config.maxFlipIterations, pvPolishSteps: config.pvPolishSteps)
+        case .vectorCodebook(let cbSize, let groupSize):
+            return VectorCodebookMetal.quantizeWithPVPolish(
+                frame: frame, groupSize: groupSize, codebookSize: cbSize, pvPolishSteps: config.pvPolishSteps)
         }
     }
 }

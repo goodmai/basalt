@@ -203,14 +203,35 @@ public enum SparseTokenRowTrainer {
         var succeeded = false
         defer { if revertAfter || !succeeded { _ = SparseTokenRowAdapter.revert(in: model) } }
 
+        let result = try trainAttachedResident(
+            model: model,
+            attachment: attachment,
+            sequences: sequences,
+            config: config
+        )
+        succeeded = true
+        return result
+    }
+
+    public static func trainAttachedResident(
+        model: any LanguageModel,
+        attachment: SparseTokenRowAttachment,
+        sequences: [[Int]],
+        config: SparseTokenRowTrainConfig = SparseTokenRowTrainConfig()
+    ) throws(BasaltError) -> SparseResidentTrainResult {
+        try config.validate()
+        guard !sequences.isEmpty else {
+            throw .invalidRequestStructure(details: "resident sparse training requires at least one token sequence")
+        }
+        for (index, seq) in sequences.enumerated() where seq.count < 2 {
+            throw .invalidRequestStructure(details: "sequence[\(index)] must contain at least 2 tokens")
+        }
         let prepared = try prepareSequences(sequences, vocabSize: attachment.plan.vocabSize)
         let trainableElements = SparseTokenRowAdapter.trainableParameterCount(in: model)
         let initialLoss = try meanBatchLoss(model: model, prepared: prepared)
         let losses = try runResidentSteps(model: model, prepared: prepared, config: config)
         let finalLoss = try meanBatchLoss(model: model, prepared: prepared)
         let deltas = try SparseTokenRowAdapter.extractDeltas(from: model, attachment: attachment)
-        succeeded = true
-
         return SparseResidentTrainResult(
             deltas: deltas,
             attachment: attachment,
@@ -351,6 +372,9 @@ extension SparseTokenRowTrainer {
         margins: PreparedMargins?,
         config: SparseTokenRowTrainConfig
     ) throws(BasaltError) -> [Float] {
+        let wasTraining = head.training
+        head.train(true)
+        defer { head.train(wasTraining) }
         let optimizer = AdamW(learningRate: config.learningRate, weightDecay: config.weightDecay)
         let stepFn = valueAndGrad(model: head) { module, arrays in
             let logits = module(baseLogits: arrays[0], hidden: arrays[1])
@@ -418,6 +442,9 @@ extension SparseTokenRowTrainer {
         config: SparseTokenRowTrainConfig
     ) throws(BasaltError) -> [Float] {
         let root: Module = model
+        let wasTraining = root.training
+        root.train(true)
+        defer { root.train(wasTraining) }
         let optimizer = AdamW(learningRate: config.learningRate, weightDecay: config.weightDecay)
         let stepFn = valueAndGrad(model: root) { _, arrays in
             let logits = model(arrays[0], cache: nil).asType(.float32)

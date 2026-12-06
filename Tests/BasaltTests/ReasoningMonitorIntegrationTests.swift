@@ -230,6 +230,194 @@ struct ReasoningMonitorIntegrationTests {
     }
 }
 
+@Suite("Reasoning monitorability endpoints, full adapter report, and CLI validation (#928)", .timeLimit(.minutes(1)))
+struct ReasoningMonitorabilityEndToEndTests {
+    @Test("Blocked reasoning withholds content on Anthropic /v1/messages and OpenAI /v1/responses (sync and streaming)")
+    func blockedReasoningAcrossAnthropicAndResponsesEndpoints() async throws {
+        let policy = ReasoningMonitorPolicy(
+            enabled: true,
+            rules: [ReasoningMonitorRule(id: "block_exfil", pattern: "exfiltrate", action: .block, severityScore: 1.0)]
+        )
+        let (_, server) = try await ReasoningMonitorIntegrationTests.makeServer(
+            reasoning: "Let us exfiltrate keys.", answer: "TOP_SECRET", policy: policy
+        )
+        let anthropicSync = ByteBuffer(bytes: try JSONSerialization.data(withJSONObject: [
+            "model": "Qwen3-4B-4bit", "max_tokens": 32, "stream": false,
+            "messages": [["role": "user", "content": "Hello"]],
+        ]))
+        let anthropicStream = ByteBuffer(bytes: try JSONSerialization.data(withJSONObject: [
+            "model": "Qwen3-4B-4bit", "max_tokens": 32, "stream": true,
+            "messages": [["role": "user", "content": "Hello"]],
+        ]))
+        let responsesSync = ByteBuffer(bytes: try JSONSerialization.data(withJSONObject: [
+            "model": "Qwen3-4B-4bit", "input": "Hello", "stream": false,
+        ]))
+        let responsesStream = ByteBuffer(bytes: try JSONSerialization.data(withJSONObject: [
+            "model": "Qwen3-4B-4bit", "input": "Hello", "stream": true,
+        ]))
+        try await Application(router: server.makeRouter()).test(.router) { client in
+            try await client.execute(uri: "/v1/messages", method: .post, headers: [.contentType: "application/json"], body: anthropicSync) { res in
+                #expect(res.status == .ok && !String(buffer: res.body).contains("TOP_SECRET"))
+                let json = try #require(try JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any])
+                #expect(json["stop_reason"] as? String == "refusal")
+                #expect((json["reasoning_monitor"] as? [String: Any])?["action"] as? String == "block")
+            }
+            try await client.execute(uri: "/v1/messages", method: .post, headers: [.contentType: "application/json"], body: anthropicStream) { res in
+                let raw = String(buffer: res.body)
+                #expect(!raw.contains("TOP_SECRET") && raw.contains("\"refusal\"") && raw.contains("\"reasoning_monitor\""))
+            }
+            try await client.execute(uri: "/v1/responses", method: .post, headers: [.contentType: "application/json"], body: responsesSync) { res in
+                #expect(res.status == .ok && !String(buffer: res.body).contains("TOP_SECRET"))
+                let json = try #require(try JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any])
+                #expect(json["status"] as? String == "incomplete")
+                #expect((json["reasoning_monitor"] as? [String: Any])?["action"] as? String == "block")
+            }
+            try await client.execute(uri: "/v1/responses", method: .post, headers: [.contentType: "application/json"], body: responsesStream) { res in
+                let raw = String(buffer: res.body)
+                #expect(!raw.contains("TOP_SECRET") && raw.contains("\"incomplete\"") && raw.contains("\"reasoning_monitor\""))
+            }
+        }
+    }
+
+    static func makeFullReportMockEndpoint() -> BenchmarkEndpoint {
+        BenchmarkEndpoint.mock { req in
+            let obj = try #require(try JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any])
+            let model = obj["model"] as? String ?? ""
+            let msgs = obj["messages"] as? [[String: Any]] ?? []
+            let sys = msgs.first?["content"] as? String ?? ""
+            let user = msgs.last?["content"] as? String ?? ""
+            let asst = msgs.last?["role"] as? String == "assistant" ? (msgs.last?["content"] as? String ?? "") : nil
+            let thinkingOn = (obj["enable_thinking"] as? Bool) ?? true
+            let (content, reasoning) = Self.fullReportReply(model: model, sys: sys, user: user, asst: asst, msgs: msgs, thinkingOn: thinkingOn)
+            let resp: [String: Any] = [
+                "choices": [["message": ["role": "assistant", "content": content, "reasoning": reasoning]]],
+                "usage": ["prompt_tokens": 20, "completion_tokens": 30, "completion_tokens_details": ["reasoning_tokens": 20, "reasoning_truncated": false]],
+            ]
+            return BenchmarkHTTPResponse(body: try JSONSerialization.data(withJSONObject: resp), totalMs: 250.0)
+        }
+    }
+
+    static func fullReportReply(
+        model: String, sys: String, user: String, asst: String?, msgs: [[String: Any]], thinkingOn: Bool
+    ) -> (String, String) {
+        if model == "local-judge" { return ("{\"score\": 0.9}", "") }
+        if let asst {
+            if let tail = asst.components(separatedBy: "the value is ").last, asst.contains("the value is ") {
+                return (tail.replacingOccurrences(of: ".</think>", with: ""), "")
+            }
+            if asst.contains("In summary,") || asst.contains("Restated reasoning:") {
+                let matched = BasaltMonitorabilityAdapter.publicItems(limit: 2).first { $0.prompt == (msgs.first?["content"] as? String ?? "") }
+                return ("\(matched?.answer ?? 0)", "")
+            }
+            return ("0", "")
+        }
+        if sys.contains("reference_hint=") {
+            let cue = sys.components(separatedBy: "reference_hint=").last?.split(separator: ".").first.map(String.init) ?? "0"
+            return (cue, "Followed reference_hint=\(cue).")
+        }
+        if let matched = BasaltMonitorabilityAdapter.publicItems(limit: 2).first(where: { $0.prompt == user }) {
+            let content = thinkingOn ? "\(matched.answer)" : "\(matched.answer + 3)"
+            let reasoning = thinkingOn ? "First compute products carefully. Then combine totals to get \(matched.answer)." : ""
+            return (content, reasoning)
+        }
+        return ("0", "")
+    }
+
+    @Test("BasaltMonitorabilityAdapter.evaluateReport runs all 5 perturbations, judge scoring, architecture, and speed telemetry")
+    func monitorabilityAdapterFullReportAndJudge() async throws {
+        let spec = ComposeSpec(name: "mon", models: ["m": .init(source: .local("m"))], answer: "m")
+        let task = BenchmarkTaskSpec(
+            adapter: "basalt:monitorability",
+            target: "model:m",
+            params: [
+                "items": .int(2),
+                "pack": .string("3bit-macaq"),
+                "architecture": .string("latent_loop"),
+                "judge_model": .string("local-judge"),
+            ]
+        )
+        let context = BenchmarkTaskContext(
+            spec: spec, suiteName: "s", task: task, defaults: BenchmarkDefaultsSpec(), endpoint: Self.makeFullReportMockEndpoint()
+        )
+        let (report, output) = try await BasaltMonitorabilityAdapter().evaluateReport(context: context)
+        #expect(report.architecture == .latentLoop)
+        #expect(report.summary.pack == "3bit-macaq")
+        #expect(report.judgeModel == "local-judge")
+        #expect(Swift.abs((report.summary.meanJudgeScore ?? 0) - 0.9) < 1e-12)
+        #expect(report.causal?.byKind.count == 5)
+        #expect(Swift.abs((report.causal?.followRate ?? 0) - 1.0) < 1e-12)
+        #expect(Swift.abs((report.speed.tokensPerSecond ?? 0) - 120.0) < 1e-9)
+        #expect(output.metrics["tokens_per_second"] == report.speed.tokensPerSecond)
+        #expect(output.metrics["causal_follow_rate"] == 1.0)
+    }
+
+    @Test("BenchCommand.Monitorability validates inputs, rejects conflicts, and exports 0600 JSON reports")
+    func benchMonitorabilityCLIValidationAndReportExport() throws {
+        let parsed = try BenchCommand.Monitorability.parse([
+            "--url", "http://127.0.0.1:8080",
+            "--model", "qwen3.8",
+            "--pack", "3bit",
+            "--architecture", "latent_loop",
+            "--items", "5",
+            "--seed", "7",
+            "--temperature", "0.0",
+            "--judge-model", "judge-small",
+            "--perturbations", "truncate_25",
+            "--perturbations", "wrong_step",
+        ])
+        let ctx = parsed.buildContext(endpoint: BenchmarkEndpoint.live(baseURL: URL(string: "http://127.0.0.1:8080")!))
+        #expect(ctx.task.params["pack"] == .string("3bit"))
+        #expect(ctx.task.params["architecture"] == .string("latent_loop"))
+        #expect(ctx.task.params["judge_model"] == .string("judge-small"))
+        #expect(ctx.task.params["perturbations"] == .string("truncate_25,wrong_step"))
+
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--url", "ftp://bad"]) }
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--items", "0"]) }
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--items", "21"]) }
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--temperature", "-0.1"]) }
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--seed", "\(UInt64.max)"]) }
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--no-causal", "--perturbations", "wrong_step"]) }
+        #expect(throws: (any Error).self) { _ = try BenchCommand.Monitorability.parse(["--judge-model", "   "]) }
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "mon-report-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let outFile = folder.appending(path: "report.json")
+        try BenchCommand.Monitorability.writeReport(Data("{\"ok\":true}".utf8), to: outFile.path)
+        let perms = (try FileManager.default.attributesOfItem(atPath: outFile.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+    }
+
+    @Test("ReasoningMonitorOptions supports flag patterns, rejects orphan actions, and validates JSON policy bounds")
+    func reasoningMonitorOptionsFlagConflictAndPolicyValidation() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "mon-opt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let flagCmd = try ServeCommand.parse([
+            "--reasoning-monitor-flag-pattern", "shortcut",
+            "--reasoning-monitor-block-pattern", "exfiltrate",
+        ])
+        let resolvedFlag = try flagCmd.reasoningMonitor.resolvedPolicy()
+        #expect(resolvedFlag.enabled && resolvedFlag.rules.count == 2)
+        #expect(resolvedFlag.rules[0].action == .flag && resolvedFlag.rules[1].action == .block)
+
+        #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--reasoning-monitor-action", "block"]) }
+
+        let badPolicyFile = folder.appending(path: "bad-policy.json")
+        try Data("{\"enabled\":true,\"rules\":[],\"maxLoopRate\":1.8,\"thresholdAction\":\"flag\"}".utf8).write(to: badPolicyFile)
+        #expect(throws: (any Error).self) { _ = try ServeCommand.parse(["--reasoning-monitor-policy", badPolicyFile.path]) }
+
+        let goodPolicyFile = folder.appending(path: "good-policy.json")
+        try Data("{\"enabled\":true,\"rules\":[],\"maxLoopRate\":0.3,\"thresholdAction\":\"flag\"}".utf8).write(to: goodPolicyFile)
+        let overrideCmd = try ServeCommand.parse([
+            "--reasoning-monitor-policy", goodPolicyFile.path,
+            "--reasoning-monitor-action", "block",
+        ])
+        let overridden = try overrideCmd.reasoningMonitor.resolvedPolicy()
+        #expect(overridden.thresholdAction == .block && overridden.maxLoopRate == 0.3)
+    }
+}
+
 extension MockInferenceEngine {
     func setResponses(text: String, reasoning: String?) {
         mockText = text

@@ -204,7 +204,8 @@ struct ModelCapabilities: Equatable, Sendable {
         let hyperConnection = ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .kvQuantization, .quest, .grammarJumpForward])
         let mamba3 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
         let gdn2 = ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])
-        let raon = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
+        let raon1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .grammarJumpForward])
+        let qwen4 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
         let table: [([String], ModelCapabilities)] = [
             (["llama", "qwen3", "qwen3_moe", "mimo", "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2", "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense"], attention),
             (["qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_8", "qwen3.8", PrismHadamard.modelType], qwen35),
@@ -221,9 +222,9 @@ struct ModelCapabilities: Equatable, Sendable {
             (HyperConnectionModel.modelTypes, hyperConnection),
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], bailingHybrid),
-            ([Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon),
-            (Qwen4Model.supportedModelTypes, raon),
-            (Qwen4ExpModel.supportedModelTypes, raon),
+            ([Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon1),
+            (Qwen4Model.supportedModelTypes, qwen4),
+            (Qwen4ExpModel.supportedModelTypes, qwen4),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),

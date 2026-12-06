@@ -203,6 +203,8 @@ extension ServeConfigFile {
         "serve.reasoning_monitor_max_loop_rate": .number("--reasoning-monitor-max-loop-rate"),
         "serve.reasoning_monitor_max_non_language": .number("--reasoning-monitor-max-non-language"),
         "serve.reasoning_monitor_action": .text("--reasoning-monitor-action"),
+        "serve.reasoning_monitor_flag_patterns": .list("--reasoning-monitor-flag-pattern"),
+        "serve.reasoning_monitor_block_patterns": .list("--reasoning-monitor-block-pattern"),
         "serve.image_fallback": .text("--image-fallback"),
         "serve.image_token_budget": .int("--image-token-budget"),
         "serve.speech_analyzer": .flag(on: "--speech-analyzer", off: nil),

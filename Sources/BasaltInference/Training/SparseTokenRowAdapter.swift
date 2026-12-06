@@ -158,17 +158,6 @@ public final class QuantizedSparseTokenRowEmbedding: QuantizedEmbedding, SparseT
     public var sparsePlan: SparseTokenRowPlan { lookup.plan }
     public var sparseDelta: MLXArray { deltaEmbed }
 
-    public init(base: QuantizedEmbedding, plan: SparseTokenRowPlan) {
-        self.lookup = SparseTokenRowLookup(plan: plan)
-        self._deltaEmbed.wrappedValue = MLXArray.zeros([plan.activeCount, plan.hiddenSize], dtype: .float32)
-        super.init(
-            weight: base.weight, scales: base.scales, biases: base.biases,
-            groupSize: base.groupSize, bits: base.bits, mode: base.mode
-        )
-        train(base.training)
-        freeze()
-    }
-
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
         let local = keys ?? filterMap(filter: Self.filterLocalParameters).flattened().map(\.0)
         let filtered = local.filter { $0 != "delta_embed" }
@@ -190,8 +179,21 @@ public final class QuantizedSparseTokenRowEmbedding: QuantizedEmbedding, SparseT
     public func revertedModule() -> Module {
         QuantizedEmbedding(
             weight: weight, scales: scales, biases: biases,
-            groupSize: groupSize, bits: bits, mode: mode
+            groupSize: groupSize, bits: bits, mode: mode,
+            globalScale: globalScale
         )
+    }
+
+    public init(base: QuantizedEmbedding, plan: SparseTokenRowPlan) {
+        self.lookup = SparseTokenRowLookup(plan: plan)
+        self._deltaEmbed.wrappedValue = MLXArray.zeros([plan.activeCount, plan.hiddenSize], dtype: .float32)
+        super.init(
+            weight: base.weight, scales: base.scales, biases: base.biases,
+            groupSize: base.groupSize, bits: base.bits, mode: base.mode,
+            globalScale: base.globalScale
+        )
+        train(base.training)
+        freeze()
     }
 }
 
@@ -234,24 +236,6 @@ public final class QuantizedSparseTokenRowLinear: QuantizedLinear, SparseTokenRo
     public var sparsePlan: SparseTokenRowPlan { lookup.plan }
     public var sparseDelta: MLXArray { deltaHead }
 
-    public init(base: QuantizedLinear, plan: SparseTokenRowPlan) {
-        self.lookup = SparseTokenRowLookup(plan: plan)
-        self._deltaHead.wrappedValue = MLXArray.zeros([plan.activeCount, plan.hiddenSize], dtype: .float32)
-        if base.mode == .affine {
-            super.init(
-                weight: base.weight, bias: base.bias, scales: base.scales,
-                biases: base.biases, groupSize: base.groupSize, bits: base.bits
-            )
-        } else {
-            super.init(
-                weight: base.weight, scales: base.scales, biases: base.biases,
-                groupSize: base.groupSize, bits: base.bits, mode: base.mode
-            )
-        }
-        train(base.training)
-        freeze()
-    }
-
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
         let local = keys ?? filterMap(filter: Self.filterLocalParameters).flattened().map(\.0)
         let filtered = local.filter { $0 != "delta_head" }
@@ -265,16 +249,23 @@ public final class QuantizedSparseTokenRowLinear: QuantizedLinear, SparseTokenRo
     }
 
     public func revertedModule() -> Module {
-        if mode == .affine {
-            return QuantizedLinear(
-                weight: weight, bias: bias, scales: scales, biases: biases,
-                groupSize: groupSize, bits: bits
-            )
-        }
-        return QuantizedLinear(
-            weight: weight, scales: scales, biases: biases,
-            groupSize: groupSize, bits: bits, mode: mode
+        QuantizedLinear(
+            weight: weight, bias: bias, scales: scales, biases: biases,
+            groupSize: groupSize, bits: bits, mode: mode,
+            globalScale: globalScale
         )
+    }
+
+    public init(base: QuantizedLinear, plan: SparseTokenRowPlan) {
+        self.lookup = SparseTokenRowLookup(plan: plan)
+        self._deltaHead.wrappedValue = MLXArray.zeros([plan.activeCount, plan.hiddenSize], dtype: .float32)
+        super.init(
+            weight: base.weight, bias: base.bias, scales: base.scales,
+            biases: base.biases, groupSize: base.groupSize, bits: base.bits,
+            mode: base.mode, globalScale: base.globalScale
+        )
+        train(base.training)
+        freeze()
     }
 }
 

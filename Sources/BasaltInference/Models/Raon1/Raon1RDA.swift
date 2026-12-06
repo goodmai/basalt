@@ -33,13 +33,29 @@ private let compiledRDAL2Normalize: @Sendable (MLXArray) -> MLXArray = MLX.compi
     return (xf / clamped).asType(x.dtype)
 }
 
-private let compiledRDAOEpilogue: @Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
+private let compiledRDAOEpilogueScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
     shapeless: true
-) { out, weight, gateRaw, epsArr in
+) { args in
+    let (out, weight, gateRaw, epsArr, gateScale, outScale) = (
+        args[0], args[1], args[2], args[3], args[4], args[5]
+    )
     let o32 = out.asType(.float32)
     let inv = rsqrt((o32 * o32).mean(axis: -1, keepDims: true) + epsArr)
     let normed = o32 * inv * weight.asType(.float32)
-    return (normed * sigmoid(gateRaw.asType(.float32))).asType(gateRaw.dtype)
+    let activated = normed * sigmoid(gateRaw.asType(.float32) * gateScale)
+    return [(activated * outScale).asType(gateRaw.dtype)]
+}
+
+private let compiledRDAScaleQKV: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
+    shapeless: true
+) { args in
+    let (q, k, v, sQ, sK, sV) = (args[0], args[1], args[2], args[3], args[4], args[5])
+    let dtype = q.dtype
+    return [concatenated([
+        (q.asType(.float32) * sQ).asType(dtype),
+        (k.asType(.float32) * sK).asType(dtype),
+        (v.asType(.float32) * sV).asType(dtype),
+    ], axis: -1)]
 }
 
 private let compiledRDAGateBounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
@@ -48,14 +64,16 @@ private let compiledRDAGateBounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.c
     let (v, betaRaw, delta, fBReshaped, dt32, aExp, lb) = (
         args[0], args[1], args[2], args[3], args[4], args[5], args[6]
     )
-    let betaF32 = betaRaw.asType(.float32)
-    let deltaF32 = delta.asType(.float32)
+    let (sB, sD, sFB) = (args[7], args[8], args[9])
+    let betaF32 = betaRaw.asType(.float32) * sB
+    let deltaF32 = delta.asType(.float32) * sD
     let ratio = exp(-softplus(-betaF32 - deltaF32) + softplus(-betaF32))
     let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(v.dtype)
-    let decay = (fBReshaped.asType(.float32) + dt32) * aExp
-    let g = exp(lb * sigmoid(decay))
+    let decay = (fBReshaped.asType(.float32) * sFB + dt32) * aExp
+    let logG = lb * sigmoid(decay)
+    let g = exp(logG)
     let beta = sigmoid(betaF32).asType(v.dtype)
-    return [gatedV, g, beta]
+    return [gatedV, g, beta, logG]
 }
 
 private let compiledRDAGateUnbounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
@@ -64,14 +82,16 @@ private let compiledRDAGateUnbounded: @Sendable ([MLXArray]) -> [MLXArray] = MLX
     let (v, betaRaw, delta, fBReshaped, dt32, aExp) = (
         args[0], args[1], args[2], args[3], args[4], args[5]
     )
-    let betaF32 = betaRaw.asType(.float32)
-    let deltaF32 = delta.asType(.float32)
+    let (sB, sD, sFB) = (args[6], args[7], args[8])
+    let betaF32 = betaRaw.asType(.float32) * sB
+    let deltaF32 = delta.asType(.float32) * sD
     let ratio = exp(-softplus(-betaF32 - deltaF32) + softplus(-betaF32))
     let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(v.dtype)
-    let decay = (fBReshaped.asType(.float32) + dt32) * aExp
-    let g = exp(-softplus(decay))
+    let decay = (fBReshaped.asType(.float32) * sFB + dt32) * aExp
+    let logG = -softplus(decay)
+    let g = exp(logG)
     let beta = sigmoid(betaF32).asType(v.dtype)
-    return [gatedV, g, beta]
+    return [gatedV, g, beta, logG]
 }
 
 package struct Raon1RDAInitSpec: Sendable, Equatable {
@@ -215,6 +235,7 @@ package final class Raon1RDA: Module {
     package let invSqrtD: Float
     package var useFusedProjections: Bool = true
     package var useFusedDecodePreKernel: Bool = true
+    package var useChunkedPrefill: Bool = true
 
     @ModuleInfo(key: "q_proj") var qProj: Linear
     @ModuleInfo(key: "k_proj") var kProj: Linear
@@ -360,6 +381,27 @@ package final class Raon1RDA: Module {
 }
 
 extension Raon1RDA {
+    private func projectGeneralQKVG(
+        _ hidden: MLXArray,
+        dtype: DType
+    ) -> (qkvIn: MLXArray, gateRaw: MLXArray, gateScale: MLXArray) {
+        if Device.defaultDevice() == .gpu && dtype != .float64 && !training,
+           let fused = resolvedQKVG() {
+            let stacked = fused.callUnscaled(hidden)
+            if fused.hasAnyGlobalScale {
+                let parts = MLX.split(stacked, parts: 4, axis: -1)
+                let qkvIn = compiledRDAScaleQKV([
+                    parts[0], parts[1], parts[2],
+                    fused.scale(at: 0), fused.scale(at: 1), fused.scale(at: 2),
+                ])[0]
+                return (qkvIn, parts[3], fused.scale(at: 3))
+            }
+            return (stacked[0..., 0..., ..<(3 * projSize)], stacked[0..., 0..., (3 * projSize)...], unitScale.array)
+        }
+        let qkvIn = concatenated([qProj(hidden), kProj(hidden), vProj(hidden)], axis: -1)
+        return (qkvIn, gProj(hidden), unitScale.array)
+    }
+
     private func forwardGeneral(
         hidden: MLXArray,
         batch: Int,
@@ -368,32 +410,15 @@ extension Raon1RDA {
         resolvedMask: MLXArray?,
         cache: ArraysCache?
     ) -> MLXArray {
-        let qkvgFused = (Device.defaultDevice() == .gpu && dtype != .float64) ? resolvedQKVG() : nil
-        let qkvgUnscaled = qkvgFused.flatMap { !$0.hasAnyGlobalScale ? $0.callUnscaled(hidden) : nil }
-        let qkvIn = qkvgUnscaled?[0..., 0..., ..<(3 * projSize)]
-            ?? concatenated([qProj(hidden), kProj(hidden), vProj(hidden)], axis: -1)
+        let (qkvIn, gateRawFlat, gateScale) = projectGeneralQKVG(hidden, dtype: dtype)
         let (qkv, convState) = qkvConv1d(qkvIn, state: cache?[0], mask: resolvedMask, lengths: cache?.currentLengths)
         let parts = MLX.split(qkv, parts: 3, axis: -1)
         let shape = [batch, steps, numHeads, headDim]
         let updateDType: DType = dtype == .float16 ? .float32 : dtype
-        let q: MLXArray
-        let k: MLXArray
-        if Device.defaultDevice() == .gpu && updateDType != .float64 && !training {
-            let prepared = compiledRDAPrepareQK([
-                parts[0].reshaped(shape).asType(updateDType),
-                parts[1].reshaped(shape).asType(updateDType),
-                MLXArray(invSqrtD, dtype: .float32),
-                MLXArray(Float(1e-6), dtype: .float32),
-            ])
-            q = prepared[0]
-            k = prepared[1]
-        } else {
-            q = (Self.l2Normalize(parts[0].reshaped(shape)) * invSqrtD).asType(updateDType)
-            k = Self.l2Normalize(parts[1].reshaped(shape)).asType(updateDType)
-        }
+        let (q, k) = prepareGeneralQK(parts[0], parts[1], shape: shape, updateDType: updateDType)
         let vRaw = parts[2].reshaped(shape).asType(updateDType)
-        let (v, g, beta) = computeGates(hidden: hidden, v: vRaw, batch: batch, steps: steps, updateDType: updateDType)
-        let inputs = Raon1RDAInputs(q: q, k: k, v: v, g: g, beta: beta)
+        let (v, g, beta, logG) = computeGates(hidden: hidden, v: vRaw, batch: batch, steps: steps, updateDType: updateDType)
+        let inputs = Raon1RDAInputs(q: q, k: k, v: v, g: g, beta: beta, logG: useChunkedPrefill && !training ? logG : nil)
         let (out, nextState) = Raon1RDAKernel.run(inputs, state: cache?[1], mask: resolvedMask, isTraining: training)
         if let cache {
             cache[0] = convState
@@ -401,46 +426,107 @@ extension Raon1RDA {
             cache.offset += steps
             cache.advance(steps)
         }
-        let gateRaw = (qkvgUnscaled?[0..., 0..., (3 * projSize)...] ?? gProj(hidden)).reshaped(shape)
-        let gated: MLXArray
-        if Device.defaultDevice() == .gpu && dtype != .float64 && !training {
-            gated = compiledRDAOEpilogue(out, oNorm.weight, gateRaw, MLXArray(oNorm.eps, dtype: .float32))
-        } else {
-            let normed = MLXFast.rmsNorm(out.asType(.float32), weight: oNorm.weight.asType(.float32), eps: oNorm.eps)
-            gated = (normed * sigmoid(gateRaw.asType(.float32))).asType(dtype)
+        return finalizeGeneralOutput(
+            out,
+            gateRaw: gateRawFlat.reshaped(shape),
+            gateScale: gateScale,
+            dtype: dtype,
+            outShape: (batch, steps)
+        )
+    }
+
+    private func prepareGeneralQK(
+        _ qPart: MLXArray,
+        _ kPart: MLXArray,
+        shape: [Int],
+        updateDType: DType
+    ) -> (q: MLXArray, k: MLXArray) {
+        if Device.defaultDevice() == .gpu && updateDType != .float64 && !training {
+            let prepared = compiledRDAPrepareQK([
+                qPart.reshaped(shape).asType(updateDType),
+                kPart.reshaped(shape).asType(updateDType),
+                MLXArray(invSqrtD, dtype: .float32),
+                MLXArray(Float(1e-6), dtype: .float32),
+            ])
+            return (prepared[0], prepared[1])
         }
-        return oProj(gated.reshaped(batch, steps, projSize))
+        return (
+            (Self.l2Normalize(qPart.reshaped(shape)) * invSqrtD).asType(updateDType),
+            Self.l2Normalize(kPart.reshaped(shape)).asType(updateDType)
+        )
+    }
+
+    private func finalizeGeneralOutput(
+        _ out: MLXArray,
+        gateRaw: MLXArray,
+        gateScale: MLXArray,
+        dtype: DType,
+        outShape: (batch: Int, steps: Int)
+    ) -> MLXArray {
+        let useCompiled = Device.defaultDevice() == .gpu && dtype != .float64 && !training
+        if useCompiled {
+            let foldO = Raon1GlobalScaledLinear.canFoldOutputScale(oProj, dtype: dtype)
+            let oScale = foldO ? (Raon1GlobalScaledLinear.globalScaleArray(for: oProj) ?? unitScale.array) : unitScale.array
+            let gated = compiledRDAOEpilogueScaled([
+                out, oNorm.weight, gateRaw, MLXArray(oNorm.eps, dtype: .float32), gateScale, oScale,
+            ])[0].reshaped(outShape.batch, outShape.steps, projSize)
+            return foldO ? (oProj as! Raon1GlobalScaledLinear).callUnscaled(gated) : oProj(gated)
+        }
+        let normed = MLXFast.rmsNorm(out.asType(.float32), weight: oNorm.weight.asType(.float32), eps: oNorm.eps)
+        let gated = (normed * sigmoid(gateRaw.asType(.float32) * gateScale)).asType(dtype)
+        return oProj(gated.reshaped(outShape.batch, outShape.steps, projSize))
     }
 }
 
 extension Raon1RDA {
+    private func projectGateInputs(
+        _ hidden: MLXArray,
+        useCompiled: Bool
+    ) -> (beta: MLXArray, delta: MLXArray, fB: MLXArray, sB: MLXArray, sD: MLXArray, sFB: MLXArray) {
+        if useCompiled, let bwf = resolvedBWF() {
+            let stacked = bwf.callUnscaled(hidden)
+            let chunks = MLX.split(stacked, indices: [numHeads, 2 * numHeads], axis: -1)
+            let (fbOut, fbScale): (MLXArray, MLXArray)
+            if let rgs = fBProj as? Raon1GlobalScaledLinear, rgs.bias == nil {
+                fbOut = rgs.callUnscaled(chunks[2])
+                fbScale = bwf.scale(at: 2) * rgs.globalScale.asType(.float32).reshaped([])
+            } else {
+                let fa = bwf.globalScales[2].map { (chunks[2].asType(.float32) * $0).asType(chunks[2].dtype) } ?? chunks[2]
+                fbOut = fBProj(fa)
+                fbScale = unitScale.array
+            }
+            return (chunks[0], chunks[1], fbOut, bwf.scale(at: 0), bwf.scale(at: 1), fbScale)
+        }
+        return (bProj(hidden), rdaWProj(hidden), fBProj(fAProj(hidden)), unitScale.array, unitScale.array, unitScale.array)
+    }
+
     private func computeGates(
         hidden: MLXArray,
         v: MLXArray,
         batch: Int,
         steps: Int,
         updateDType: DType
-    ) -> (v: MLXArray, g: MLXArray, beta: MLXArray) {
-        let betaRaw = bProj(hidden)
-        let delta = rdaWProj(hidden)
-        let fBReshaped = fBProj(fAProj(hidden)).reshaped(batch, steps, numHeads, headDim)
+    ) -> (v: MLXArray, g: MLXArray, beta: MLXArray, logG: MLXArray) {
+        let useCompiled = Device.defaultDevice() == .gpu && updateDType != .float64 && !training
+        let (betaRaw, delta, fBRaw, sB, sD, sFB) = projectGateInputs(hidden, useCompiled: useCompiled)
+        let fBReshaped = fBRaw.reshaped(batch, steps, numHeads, headDim)
         let (aExp, dt32) = resolvedDecayConstants()
-        if Device.defaultDevice() == .gpu && updateDType != .float64 && !training {
+        if useCompiled {
             if let lowerBound {
                 let lb = MLXArray(lowerBound, dtype: .float32)
-                let res = compiledRDAGateBounded([v, betaRaw, delta, fBReshaped, dt32, aExp, lb])
-                return (res[0], res[1], res[2])
+                let res = compiledRDAGateBounded([v, betaRaw, delta, fBReshaped, dt32, aExp, lb, sB, sD, sFB])
+                return (res[0], res[1], res[2], res[3])
             }
-            let res = compiledRDAGateUnbounded([v, betaRaw, delta, fBReshaped, dt32, aExp])
-            return (res[0], res[1], res[2])
+            let res = compiledRDAGateUnbounded([v, betaRaw, delta, fBReshaped, dt32, aExp, sB, sD, sFB])
+            return (res[0], res[1], res[2], res[3])
         }
-        let decay = (fBReshaped.asType(.float32) + dt32) * aExp
-        let beta32 = betaRaw.asType(.float32)
-        let ratio = exp(-softplus(-beta32 - delta.asType(.float32)) + softplus(-beta32))
+        let decay = (fBReshaped.asType(.float32) * sFB + dt32) * aExp
+        let beta32 = betaRaw.asType(.float32) * sB
+        let ratio = exp(-softplus(-beta32 - delta.asType(.float32) * sD) + softplus(-beta32))
         let gatedV = (v.asType(.float32) * ratio.expandedDimensions(axis: -1)).asType(updateDType)
         let logDecay = lowerBound.map { MLXArray($0, dtype: .float32) * sigmoid(decay) } ?? -softplus(decay)
         let g = exp(logDecay)
         let beta = sigmoid(beta32).asType(updateDType)
-        return (gatedV, g, beta)
+        return (gatedV, g, beta, logDecay)
     }
 }

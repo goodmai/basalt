@@ -36,6 +36,26 @@ extension VocabPackWriter {
         }
         return (existing.resolvingSymlinksInPath().pathComponents + missing).map { $0.lowercased() }
     }
+
+    static func secureDirectoryPermissions(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    static func secureFilePermissions(_ url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    static func secureTreePermissions(at url: URL) throws {
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard values.isSymbolicLink != true else { return }
+        if values.isDirectory == true {
+            try secureDirectoryPermissions(url)
+            let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            for child in children { try secureTreePermissions(at: child) }
+        } else {
+            try secureFilePermissions(url)
+        }
+    }
 }
 
 enum VocabPackWriter {
@@ -46,7 +66,12 @@ enum VocabPackWriter {
         renames: [VocabResolvedRename]
     ) throws(BasaltError) {
         do {
-            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: output,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try secureDirectoryPermissions(output)
         } catch {
             throw .weightsCorrupted(path: output.path, reason: "cannot create output directory: \(error.localizedDescription)")
         }
@@ -93,6 +118,7 @@ enum VocabPackWriter {
         defer { try? fm.removeItem(at: temp) }
         do {
             try fm.copyItem(at: resolved, to: temp)
+            try secureTreePermissions(at: temp)
             try moveAtomically(from: temp, to: dst)
         } catch {
             throw .weightsCorrupted(path: dst.path, reason: "cannot copy '\(src.lastPathComponent)': \(error.localizedDescription)")
@@ -104,7 +130,7 @@ enum VocabPackWriter {
         let temp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).tmp.\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
-            guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
+            guard FileManager.default.createFile(atPath: temp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                 throw CocoaError(.fileWriteUnknown)
             }
             let inHandle = try FileHandle(forReadingFrom: resolved)
@@ -129,7 +155,9 @@ enum VocabPackWriter {
         let temp = dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).tmp.\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
-            try data.write(to: temp)
+            guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             try moveAtomically(from: temp, to: dst)
         } catch {
             throw .weightsCorrupted(path: dst.path, reason: "cannot write '\(dst.lastPathComponent)': \(error.localizedDescription)")

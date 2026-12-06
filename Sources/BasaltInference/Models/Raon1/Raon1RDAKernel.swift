@@ -6,13 +6,22 @@ package struct Raon1RDAInputs {
     package let v: MLXArray
     package let g: MLXArray
     package let beta: MLXArray
+    package let logG: MLXArray?
 
-    package init(q: MLXArray, k: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray) {
+    package init(
+        q: MLXArray,
+        k: MLXArray,
+        v: MLXArray,
+        g: MLXArray,
+        beta: MLXArray,
+        logG: MLXArray? = nil
+    ) {
         self.q = q
         self.k = k
         self.v = v
         self.g = g
         self.beta = beta
+        self.logG = logG
     }
 
     func slice(at step: Int) -> Raon1RDAInputs {
@@ -21,7 +30,8 @@ package struct Raon1RDAInputs {
             k: k[0..., step],
             v: v[0..., step],
             g: g[0..., step],
-            beta: beta[0..., step]
+            beta: beta[0..., step],
+            logG: logG.map { $0[0..., step] }
         )
     }
 }
@@ -104,6 +114,9 @@ package enum Raon1RDAKernel {
     ) -> (output: MLXArray, state: MLXArray) {
         guard !isTraining, canUseKernel(inputs, state: state, mask: mask), inputs.q.dim(1) > 0 else {
             return recurrentStepReference(inputs, state: state, mask: mask)
+        }
+        if Raon1RDAChunkPrefillKernel.canUseWY(inputs, mask: mask) {
+            return Raon1RDAChunkPrefillKernel.runWY(inputs, state: state)
         }
         let batch = inputs.q.dim(0)
         let dk = inputs.q.dim(3)
@@ -254,6 +267,12 @@ extension Raon1RDAKernel {
                 threadGroup: (32, min(8, dv), 1),
                 outputShapes: [[batch, 1, hv, dv], [batch, hv, dv, 128]],
                 outputDTypes: [inDType, .float32]
+            )
+        }
+        if steps > 1 && arrays.count == 6 && dk == 128 && !Raon1RDAChunkPrefillKernel.isDisabled {
+            return Raon1RDAChunkPrefillKernel.runPrefillVec4(
+                arrays: [q, k, v, g, beta, stateIn],
+                inDType: inDType
             )
         }
 

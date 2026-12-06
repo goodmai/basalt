@@ -59,7 +59,7 @@ public struct ExpertRoutingProfile: Sendable, Codable, Equatable {
     }
 
     public var key: ExpertProfileKey? {
-        guard let revision, let quantization else { return nil }
+        guard !modelId.isEmpty, let revision, !revision.isEmpty, let quantization, !quantization.isEmpty else { return nil }
         return ExpertProfileKey(model: modelId, revision: revision, quantization: quantization)
     }
 
@@ -127,9 +127,11 @@ public struct ExpertRoutingProfile: Sendable, Codable, Equatable {
             guard layer.layer >= 0, seenLayers.insert(layer.layer).inserted else {
                 throw .invalidRequestStructure(details: "expert routing profile layer \(layer.layer) is invalid or duplicated")
             }
+            var seenExperts: Set<Int> = []
             for entry in layer.rankedExperts {
-                guard entry.expert >= 0, entry.count >= 0, entry.decayedScore.isFinite, entry.decayedScore >= 0 else {
-                    throw .invalidRequestStructure(details: "expert routing profile has invalid entry for layer \(layer.layer)")
+                guard entry.expert >= 0, seenExperts.insert(entry.expert).inserted,
+                      entry.count >= 0, entry.decayedScore.isFinite, entry.decayedScore >= 0 else {
+                    throw .invalidRequestStructure(details: "expert routing profile has invalid or duplicated entry for layer \(layer.layer)")
                 }
             }
         }

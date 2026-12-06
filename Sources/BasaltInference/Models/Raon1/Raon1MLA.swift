@@ -43,6 +43,7 @@ package final class Raon1MLA: Module {
     package let qLoraRank: Int
     package let scale: Float
     package var useFusedDecodeKernel: Bool = true
+    package var useFusedPrefillKernel: Bool = true
     package var useFusedProjections: Bool = true
 
     @ModuleInfo(key: "q_a_proj") package var qAProj: Linear
@@ -230,12 +231,8 @@ extension Raon1MLA {
             let latentHead = broadcast(latent, to: [p.batch, numHeads, 1, kvLoraRank])
             return Raon1MLAAbsorption.project(unembedOut, latentHead)
         }
-        if p.length == 1 && !training && useFusedDecodeKernel && Self.maskIsNoneOrCausal(mask) {
-            let qAbs = Raon1MLAAbsorption.project(embedQ, p.qNope)
-            if Raon1MLAKernel.canUseKernel(qAbs: qAbs, qExtra: p.qExtra, latent: latent, extra: extra) {
-                let latentOut = Raon1MLAKernel.run(qAbs: qAbs, qExtra: p.qExtra, latent: latent, extra: extra, scale: scale)
-                return Raon1MLAAbsorption.project(unembedOut, latentOut)
-            }
+        if let fusedOut = attendFusedStandard(p, latent: latent, extra: extra, mask: mask) {
+            return fusedOut
         }
         let rawPe = matmul(p.qExtra * scale, extra.swappedAxes(-1, -2))
         let peScores = Self.applyMask(rawPe, mask: mask, queryLength: p.length, keyLength: keyLength)
@@ -251,6 +248,50 @@ extension Raon1MLA {
         return MLXFast.scaledDotProductAttention(
             queries: p.qNope, keys: key, values: value, scale: scale, mask: .array(peScores)
         )
+    }
+
+    private func attendFusedStandard(
+        _ p: Raon1MLAProjection,
+        latent: MLXArray,
+        extra: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray? {
+        guard !training, !Raon1MLAKernel.isDisabled else { return nil }
+        if p.length == 1 && useFusedDecodeKernel && Self.maskIsNoneOrCausal(mask) {
+            let qAbs = Raon1MLAAbsorption.project(embedQ, p.qNope)
+            guard Raon1MLAKernel.canUseKernel(qAbs: qAbs, qExtra: p.qExtra, latent: latent, extra: extra) else {
+                return nil
+            }
+            let latentOut = Raon1MLAKernel.run(qAbs: qAbs, qExtra: p.qExtra, latent: latent, extra: extra, scale: scale)
+            return Raon1MLAAbsorption.project(unembedOut, latentOut)
+        }
+        let allowPrefill = (p.length > 1 && useFusedPrefillKernel) || (p.length == 1 && useFusedDecodeKernel)
+        guard allowPrefill,
+              Raon1MLAKernel.canUsePrefillKernel(
+                  qShape: p.qNope.shape,
+                  qExtraShape: p.qExtra.shape,
+                  latentShape: latent.shape,
+                  extraShape: extra.shape,
+                  dtype: p.qNope.dtype,
+                  mask: mask
+              )
+        else {
+            return nil
+        }
+        let qAbs = Raon1MLAAbsorption.project(embedQ, p.qNope)
+        guard let latentOut = Raon1MLAKernel.runPrefill(
+            Raon1MLAPrefillInputs(
+                qAbs: qAbs,
+                qExtra: p.qExtra,
+                latent: latent,
+                extra: extra,
+                scale: scale,
+                mask: mask
+            ).forcingCausalWithArrayMask(p.length > 1)
+        ) else {
+            return nil
+        }
+        return Raon1MLAAbsorption.project(unembedOut, latentOut)
     }
 
     private func attendQuantized(
@@ -301,7 +342,9 @@ extension Raon1MLA {
             groupSize: cache.groupSize, bits: cache.bits, mode: cache.mode
         ).asType(dtype)
     }
+}
 
+extension Raon1MLA {
     private func finalizeOutput(
         _ out: MLXArray,
         gate: MLXArray?,

@@ -4,6 +4,7 @@ import Foundation
 public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable {
     case macaq
     case macaqLearnedLevels
+    case macaqVectorCodebook
     case macaqMoE
     case flatQuant
     case lirQuant
@@ -23,6 +24,7 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         switch self {
         case .macaq: "MACaQ (Hadamard + Flip)"
         case .macaqLearnedLevels: "MACaQ Learned Levels (16-LUT)"
+        case .macaqVectorCodebook: "MACaQ Vector Codebook (4D VQ)"
         case .macaqMoE: "MACaQ MoE (Router-Weighted)"
         case .flatQuant: "FlatQuant (Kronecker P1⊗P2)"
         case .lirQuant: "LIRQuant (Givens Subspace)"
@@ -47,6 +49,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var groupSize: Int = 64
     public var useMXFP4InMACaQ: Bool = false
     public var hadamardBlock: Int = 64
+    public var vqCodebookSize: Int = 65_536
     public var lirSubspaceDim: Int = 128
     public var moeBudgetBPW: Double = 2.8
     public var qtipRate: Double = 2.5
@@ -97,6 +100,8 @@ public struct ConversionDraft: Sendable, Equatable {
             useMXFP4InMACaQ ? .macaqMXFP4 : .macaqAffine(bits: min(max(bits, 2), 4), groupSize: groupSize)
         case .macaqLearnedLevels:
             .macaqLearnedLevels(groupSize: groupSize)
+        case .macaqVectorCodebook:
+            .macaqVectorCodebook(codebookSize: vqCodebookSize, groupSize: groupSize)
         case .macaqMoE:
             .macaqMoEBudget(bpw: moeBudgetBPW)
         case .flatQuant:
@@ -130,7 +135,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var supportedBits: [Int] {
         switch family {
         case .macaq: [2, 3, 4]
-        case .macaqLearnedLevels: [4]
+        case .macaqLearnedLevels, .macaqVectorCodebook: [4]
         case .flatQuant, .lirQuant: [2, 3, 4, 8]
         case .affine: [2, 3, 4, 5, 6, 8]
         case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .dense, .gaugeRoPE: [bits]
@@ -173,7 +178,7 @@ public struct ConversionDraft: Sendable, Equatable {
             recipe: effectiveRecipe,
             pvTune: pvTune && target.supportsPVTune,
             stream: true)
-        req.hadamardBlock = (family == .macaq || family == .macaqLearnedLevels || family == .macaqMoE) ? hadamardBlock : nil
+        req.hadamardBlock = (family == .macaq || family == .macaqLearnedLevels || family == .macaqVectorCodebook || family == .macaqMoE) ? hadamardBlock : nil
         req.pvPreset = pvPreset
         req.pvTeacher = pvTeacher.isEmpty ? nil : pvTeacher
         applyAdapterAndQuantAlignedFields(to: &req, effectiveRecipe: effectiveRecipe)

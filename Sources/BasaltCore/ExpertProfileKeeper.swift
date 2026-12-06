@@ -1,6 +1,8 @@
 import Foundation
 
 public enum ExpertProfileFile {
+    public static let maxFileBytes: Int64 = 64 << 20
+
     public enum Outcome: Sendable, Equatable {
         case missing
         case refused(String)
@@ -8,8 +10,21 @@ public enum ExpertProfileFile {
     }
 
     public static func load(_ url: URL, key: ExpertProfileKey) -> Outcome {
-        guard let data = FileManager.default.contents(atPath: url.path) else {
-            return FileManager.default.fileExists(atPath: url.path) ? .refused("the file is not readable") : .missing
+        let files = FileManager.default
+        guard (try? files.attributesOfItem(atPath: url.path)) != nil else { return .missing }
+        let resolved = url.resolvingSymlinksInPath()
+        guard let attributes = try? files.attributesOfItem(atPath: resolved.path) else {
+            return .refused("the symlink target does not exist or is not readable")
+        }
+        guard (attributes[.type] as? FileAttributeType) == .typeRegular else {
+            return .refused("the path is not a regular file")
+        }
+        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        guard size >= 0, size <= maxFileBytes else {
+            return .refused("the profile file exceeds the maximum allowed size")
+        }
+        guard let data = try? Data(contentsOf: resolved) else {
+            return .refused("the file is not readable")
         }
         let profile: ExpertRoutingProfile
         do {
@@ -26,10 +41,58 @@ public enum ExpertProfileFile {
     public static func save(_ profile: ExpertRoutingProfile, to url: URL) throws(BasaltError) {
         let data = try profile.encodeJSON()
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: url, options: .atomic)
+            let files = FileManager.default
+            let directory = url.deletingLastPathComponent()
+            if !files.fileExists(atPath: directory.path) {
+                try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            }
+            try writeOwnerOnly(data, to: url)
         } catch {
             throw .inferenceError("expert profile \(url.path) could not be written: \(error.localizedDescription)")
+        }
+    }
+
+    private static func writeOwnerOnly(_ data: Data, to url: URL) throws {
+        let temporary = url.deletingLastPathComponent().appending(component: ".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        func fail(_ code: Int32) -> POSIXError {
+            unlink(temporary.path)
+            return POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        let fd = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if fchmod(fd, 0o600) != 0 {
+            let code = errno
+            close(fd)
+            throw fail(code)
+        }
+        if let writeError = writeAll(data, to: fd) {
+            close(fd)
+            throw fail(writeError)
+        }
+        guard fsync(fd) == 0 else {
+            let code = errno
+            close(fd)
+            throw fail(code)
+        }
+        guard close(fd) == 0 else { throw fail(errno) }
+        guard rename(temporary.path, url.path) == 0 else { throw fail(errno) }
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32) -> Int32? {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            var offset = 0
+            while offset < raw.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                guard written > 0 else { return EIO }
+                offset += written
+            }
+            return nil
         }
     }
 }
@@ -44,6 +107,7 @@ public actor ExpertProfileKeeper {
     private var timer: Task<Void, Never>?
     private var finished = false
     public private(set) var saves = 0
+    public var hasSaved: Bool { saves > 0 }
     private let logger = BasaltLogger(module: "ExpertProfile")
 
     public init(
@@ -79,11 +143,14 @@ public actor ExpertProfileKeeper {
 
     @discardableResult
     public func finish() async -> Bool {
+        guard !finished else { return saves > 0 }
         finished = true
         let running = timer
         timer = nil
-        running?.cancel()
-        await running?.value
-        return await save()
+        return await withTaskCancellationShield {
+            running?.cancel()
+            await running?.value
+            return await save()
+        }
     }
 }

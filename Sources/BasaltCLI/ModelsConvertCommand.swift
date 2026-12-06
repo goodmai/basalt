@@ -30,7 +30,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "New output directory; required unless --register-cache <org/repo> is supplied")
     var out: String = ""
 
-    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, or gaugerope (experimental, #647: weights unchanged plus a calibrated gaugerope.safetensors codec for --kv-bits gaugerope)")
+    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, or gaugerope (experimental, #647: weights unchanged plus a calibrated gaugerope.safetensors codec for --kv-bits gaugerope)")
     var to: String?
 
     @Option(name: .customLong("register-cache"), help: "Register converted model in local Hugging Face cache as <org/repo> (#546)")
@@ -115,7 +115,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
 
     @Option(
         name: .customLong("experimental-macaq"),
-        help: "Experimental (#535): quantize linear weights with MACaQ channel balance, block-Hadamard rotation and Hessian flip-refinement (affine:<2|3|4>:<32|64|128> or mxfp4)"
+        help: "Experimental (#535, #929): quantize linear weights with MACaQ channel balance, block-Hadamard rotation and Hessian flip/codebook refinement (affine:<2|3|4>:<32|64|128>, lv:4:<32|64|128>, vq:<codebook>:<32|64|128>, or mxfp4)"
     )
     var experimentalMacaq: String?
 

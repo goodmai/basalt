@@ -41,6 +41,12 @@ package final class Raon1MultiLinear: Module, Quantizable {
     }
 }
 
+private let compiledMultiLinearScale: @Sendable (MLXArray, MLXArray) -> MLXArray = MLX.compile(
+    shapeless: true
+) { projected, effectiveScale in
+    (projected.asType(.float32) * effectiveScale).asType(projected.dtype)
+}
+
 package final class Raon1QuantizedMultiLinear: Module, Quantized {
     public let groupSize: Int
     public let bits: Int
@@ -50,6 +56,8 @@ package final class Raon1QuantizedMultiLinear: Module, Quantized {
     @ParameterInfo(key: "scales") package var scales: MLXArray
     @ParameterInfo(key: "biases") package var biases: MLXArray?
     @ParameterInfo(key: "global_scale") package var globalScale: MLXArray?
+    private var cachedEffectiveScale: MLXArray?
+    private var effectiveScaleChecked = false
 
     package init(
         weight: MLXArray,
@@ -117,6 +125,46 @@ package final class Raon1QuantizedMultiLinear: Module, Quantized {
         return (MLX.stacked(slices.map(\.0), axis: 0), MLX.stacked(slices.map(\.1), axis: 0), nil)
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        cachedEffectiveScale = nil
+        effectiveScaleChecked = false
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        cachedEffectiveScale = nil
+        effectiveScaleChecked = false
+        try super.updateModule(key: key, value)
+    }
+
+    private func resolvedEffectiveScale() -> MLXArray? {
+        if !training && effectiveScaleChecked {
+            return cachedEffectiveScale
+        }
+        guard let globalScale else {
+            if !training {
+                cachedEffectiveScale = nil
+                effectiveScaleChecked = true
+            }
+            return nil
+        }
+        let shaped = globalScale.ndim == 1
+            ? globalScale.reshaped([1, globalScale.dim(0), 1, 1])
+            : globalScale
+        let built = shaped.asType(.float32) / Float(448 * 6)
+        if !training {
+            cachedEffectiveScale = built
+            effectiveScaleChecked = true
+        }
+        return built
+    }
+
     package func callAsFunction(_ x: MLXArray, transpose: Bool = true) -> MLXArray {
         let projected = quantizedMM(
             x,
@@ -128,11 +176,11 @@ package final class Raon1QuantizedMultiLinear: Module, Quantized {
             bits: bits,
             mode: mode
         )
-        guard let globalScale else { return projected }
-        let shapedScale = globalScale.ndim == 1
-            ? globalScale.reshaped([1, globalScale.dim(0), 1, 1])
-            : globalScale
-        return (projected.asType(.float32) * (shapedScale.asType(.float32) / Float(448 * 6))).asType(projected.dtype)
+        guard let effectiveScale = resolvedEffectiveScale() else { return projected }
+        if Device.defaultDevice() == .gpu && projected.dtype != .float64 && !training {
+            return compiledMultiLinearScale(projected, effectiveScale)
+        }
+        return (projected.asType(.float32) * effectiveScale).asType(projected.dtype)
     }
 }
 

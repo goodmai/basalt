@@ -129,12 +129,74 @@ struct ExpertPlacementCoreTests {
             "--expert-profile", "/tmp/p.json", "--expert-swaps-per-step", "4", "--expert-count-decay", "0.9", "--expert-profile-save-minutes", "1",
         ]).settings
         #expect(tuned == ExpertPlacementSettings(profile: "/tmp/p.json", decay: 0.9, swapsPerStep: 4, saveInterval: .seconds(60)))
+        let saveEvery = try ExpertPlacementOptions.parse([
+            "--expert-profile", "/tmp/p.json", "--expert-profile-save-every", "2.5",
+        ]).settings
+        #expect(saveEvery == ExpertPlacementSettings(profile: "/tmp/p.json", saveInterval: .seconds(150)))
         for arguments in [
-            ["--expert-swaps-per-step", "4"], ["--expert-profile", "auto", "--expert-count-decay", "0"],
+            ["--expert-swaps-per-step", "4"], ["--expert-profile-save-every", "2"],
+            ["--expert-profile", "   "], ["--expert-profile", "auto", "--expert-count-decay", "0"],
             ["--expert-profile", "auto", "--expert-swaps-per-step", "-1"], ["--expert-profile", "auto", "--expert-profile-save-minutes", "0"],
         ] {
             #expect(throws: (any Error).self, "\(arguments)") { try ExpertPlacementOptions.parse(arguments) }
         }
+    }
+
+    @Test("Atomic save sets 0o700 on created directories and 0o600 on profile files without leaving temp files or clobbering existing parent permissions")
+    func profileFilePermissions() throws {
+        let profile = Self.counts().profile(key: Self.key)
+        let url = Self.temporaryFile()
+        let directory = url.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try ExpertProfileFile.save(profile, to: url)
+        let dirMode = (try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.intValue
+        let fileMode = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dirMode == 0o700 && fileMode == 0o600)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        try ExpertProfileFile.save(profile, to: url)
+        let keptDirMode = (try FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)?.intValue
+        let updatedFileMode = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        let siblings = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(keptDirMode == 0o755 && updatedFileMode == 0o600 && siblings == [url.lastPathComponent])
+    }
+
+    @Test("Symlinked extensionless blobs load cleanly, while broken symlinks, directories, mismatched revisions and duplicate experts are refused")
+    func symlinkAndStrictValidation() throws {
+        let root = FileManager.default.temporaryDirectory.appending(component: "expert-profile-sym-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let blob = root.appending(component: "blobs/sha256blob")
+        let link = root.appending(component: "profile.json")
+        let broken = root.appending(component: "broken.json")
+        let profile = Self.counts().profile(key: Self.key)
+        try ExpertProfileFile.save(profile, to: blob)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: blob)
+        try FileManager.default.createSymbolicLink(atPath: broken.path, withDestinationPath: "blobs/missing")
+        #expect(ExpertProfileFile.load(link, key: Self.key) == .loaded(profile))
+        #expect(Self.refused(ExpertProfileFile.load(broken, key: Self.key)))
+        #expect(Self.refused(ExpertProfileFile.load(root, key: Self.key)))
+        var wrongRev = Self.key
+        wrongRev.revision = "def456"
+        #expect(Self.refused(ExpertProfileFile.load(link, key: wrongRev)))
+        let dupJSON = #"{"version":1,"model_id":"Qwen/Qwen3-Coder-Next-4bit","revision":"abc123","quantization":"bits=4,group_size=64","total_tokens":2,"layers":[{"layer":0,"ranked_experts":[{"expert":1,"count":2,"decayed_score":2},{"expert":1,"count":1,"decayed_score":1}]}]}"#
+        try Data(dupJSON.utf8).write(to: blob)
+        #expect(Self.refused(ExpertProfileFile.load(link, key: Self.key)))
+        let decoded = try JSONDecoder().decode(ExpertPlacementStats.self, from: Data(#"{"steps":2,"swaps":1,"swaps_per_step":0.5,"hit_rate":0.75,"profile_loaded":true,"profile_warmed":4}"#.utf8))
+        #expect(decoded.profileLoaded && !decoded.profileSaved && decoded.hitRate == 0.75)
+    }
+
+    @Test("Tie breaking is deterministic across equal scores and duplicate residents never produce duplicate victim evictions")
+    func tieBreakingDeterminism() {
+        var counts = ExpertRoutingCounts(layers: [0, 1], experts: [5, 5], decay: 0.97)
+        counts.record(group: 0, [3, 3, 3, 2, 2, 2])
+        counts.record(group: 1, [4, 4, 4, 1, 1, 1])
+        #expect(counts.ranked(group: 0) == [2, 3])
+        #expect(counts.ranked(group: 1) == [1, 4])
+        let swaps = counts.swaps(resident: [[0, 0, 1], [0, 2]], limit: 3)
+        #expect(swaps == [
+            ExpertSwap(group: 0, promote: 2, evict: 0),
+            ExpertSwap(group: 0, promote: 3, evict: 1),
+            ExpertSwap(group: 1, promote: 1, evict: 0),
+        ])
     }
 }
 
@@ -173,6 +235,28 @@ struct ExpertProfileKeeperTests {
         #expect(await ExpertProfileKeeper(url: url, interval: .seconds(600)) { nil }.finish() == false)
         #expect(!FileManager.default.fileExists(atPath: url.path))
         #expect(await ExpertProfileKeeper(url: url, interval: .seconds(600)) { profile }.finish())
+        #expect(ExpertProfileFile.load(url, key: ExpertPlacementCoreTests.key) == .loaded(profile))
+    }
+
+    @Test("Drain save completes under a cancelled caller task via cancellation shield and is idempotent on repeated finish calls")
+    func cancelledTaskStillSavesOnDrain() async throws {
+        let url = ExpertPlacementCoreTests.temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let profile = ExpertPlacementCoreTests.counts().profile(key: ExpertPlacementCoreTests.key)
+        let keeper = ExpertProfileKeeper(url: url, interval: .seconds(600)) {
+            guard !Task.isCancelled else { return nil }
+            return profile
+        }
+        let saved = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await keeper.finish()
+        }.value
+        let hasSaved = await keeper.hasSaved
+        let firstSaves = await keeper.saves
+        let repeatFinished = await keeper.finish()
+        let secondSaves = await keeper.saves
+        #expect(saved && hasSaved && firstSaves == 1)
+        #expect(repeatFinished && secondSaves == 1)
         #expect(ExpertProfileFile.load(url, key: ExpertPlacementCoreTests.key) == .loaded(profile))
     }
 }
@@ -245,6 +329,31 @@ struct ExpertPlacementStreamingTests {
         #expect(warmedStats.profileLoaded && warmedStats.profileWarmed > 0 && warmedStats.swaps > 0 && warmedStats.swapsPerStep <= 12)
     }
 
+    @Test("Tiny MoE fixtures (lfm2_moe and qwen3_moe) stay bitwise equal with placement off, counting-only, learned promotion and pre-warmed profile",
+          arguments: ["lfm2_moe", "qwen3_moe"])
+    func tinyMoEFamiliesParity(family: String) async throws {
+        let directory = try ExpertStreamingParityTests.source(family)
+        defer { ExpertStreamingParityTests.removeGenerated(directory) }
+        let full = try await ExpertStreamingParityTests.streamed(directory, cache: ByteCount(1 << 30))
+        let total = try #require(await full.perform { ExpertStreamingLoader.store(in: $0.model)?.expertBytes })
+        let off = try await Self.run(directory, cache: total / 2, .off)
+        let learned = try await Self.run(directory, cache: total / 2, .learned)
+        let warmed = try await Self.run(directory, cache: total / 2, .profile(try #require(learned.profile)))
+        let countingOnly = try await ExpertStreamingParityTests.streamed(directory, cache: total / 2).perform { context -> (tokens: [Int], stats: ExpertPlacementStats?) in
+            let store = try #require(ExpertStreamingLoader.store(in: context.model))
+            _ = store.enablePlacement(decay: 0.97, swapsPerStep: 0, profile: nil)
+            let out = try Self.greedy(context, steps: 23)
+            return (out.tokens, store.placementStats)
+        }
+        #expect(learned.tokens == off.tokens && learned.logits == off.logits)
+        #expect(warmed.tokens == off.tokens && warmed.logits == off.logits)
+        #expect(countingOnly.tokens == off.tokens)
+        let countingStats = try #require(countingOnly.stats)
+        #expect(countingStats.steps == 23 && countingStats.swaps == 0 && countingStats.swapsPerStep == 0)
+        let warmedStats = try #require(warmed.stats)
+        #expect(warmedStats.profileLoaded && warmedStats.profileWarmed > 0 && warmedStats.hitRate >= 0 && warmedStats.swapsPerStep <= 12)
+    }
+
     @Test("The engine saves the learned profile on drain, the next launch pre-warms from it, and a profile for another revision is refused")
     func engineSavesOnDrainAndPrewarms() async throws {
         let directory = try ExpertStreamingParityTests.source("qwen3_next")
@@ -263,9 +372,14 @@ struct ExpertPlacementStreamingTests {
             return (engine, container)
         }
         let (first, container) = try await launch()
-        #expect(await first.expertTelemetry?.placement?.profileLoaded == false)
+        let beforeDrain = try #require(await first.expertTelemetry?.placement)
+        #expect(!beforeDrain.profileLoaded && !beforeDrain.profileSaved)
         _ = try await container.perform { context in try Self.greedy(context, steps: 7) }
         await first.persistExpertProfile()
+        let afterDrain = try #require(await first.expertTelemetry?.placement)
+        #expect(afterDrain.profileSaved && afterDrain.hitRate >= 0 && afterDrain.swapsPerStep <= 12)
+        let savedMode = (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(savedMode == 0o600)
         let key = ExpertProfileKey(modelDirectory: directory, config: ModelCache.config(at: directory))
         guard case .loaded(let saved) = ExpertProfileFile.load(url, key: key) else {
             Issue.record("no profile was saved on drain")
@@ -274,7 +388,7 @@ struct ExpertPlacementStreamingTests {
         #expect(saved.totalTokens == 7 && saved.layers.count == 4)
         let (second, _) = try await launch()
         let reloaded = try #require(await second.expertTelemetry?.placement)
-        #expect(reloaded.profileLoaded && reloaded.profileWarmed > 0)
+        #expect(reloaded.profileLoaded && reloaded.profileWarmed > 0 && !reloaded.profileSaved)
         await second.persistExpertProfile()
         var foreign = saved
         foreign.revision = "other"

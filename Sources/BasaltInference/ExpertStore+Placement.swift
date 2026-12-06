@@ -19,7 +19,11 @@ extension ExpertStore {
     }
 
     var placementStats: ExpertPlacementStats? {
-        placement?.stats.reported(hitRate: stats.hitRate)
+        placementStats(profileSaved: false)
+    }
+
+    func placementStats(profileSaved: Bool) -> ExpertPlacementStats? {
+        placement?.stats.reported(hitRate: stats.hitRate, profileSaved: profileSaved)
     }
 
     func observeDecode(group: Int, routed: [Int]) {
@@ -49,12 +53,14 @@ extension ExpertStore {
 
     private func promoteBetweenSteps(pinned: Set<Int>) {
         placement?.counts.advance()
+        self.placement?.stats.steps += 1
         guard let placement, placement.swapsPerStep > 0 else { return }
         let resident = groups.map { modules[$0.entry].table.residents }
         let swaps = placement.counts.swaps(resident: resident, pinned: [pinned], limit: placement.swapsPerStep)
         var batches = [[ExpertReader.Request]](repeating: [], count: groups.count)
         var done = 0
         for swap in swaps {
+            groups[swap.group].inFlight.take()?.finish()
             let before = batches[swap.group].count
             for member in groups[swap.group].modules {
                 guard let load = modules[member].table.replace(swap.evict, with: swap.promote) else { continue }
@@ -64,10 +70,8 @@ extension ExpertStore {
             if batches[swap.group].count > before { done += 1 }
         }
         for (group, batch) in batches.enumerated() where !batch.isEmpty {
-            groups[group].inFlight.take()?.finish()
             groups[group].inFlight = ExpertReader.InFlight(batch)
         }
-        self.placement?.stats.steps += 1
         self.placement?.stats.swaps += done
     }
 }

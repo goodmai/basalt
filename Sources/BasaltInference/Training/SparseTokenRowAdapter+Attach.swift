@@ -154,10 +154,9 @@ public enum SparseTokenRowAdapter {
         return SparseTokenRowLinear(base: linear, plan: plan)
     }
 
-    private static func locateEmbedding(in named: [(String, Module)]) -> (path: String, embedding: Embedding)? {
+    static func locateEmbedding(in named: [(String, Module)]) -> (path: String, embedding: Embedding)? {
         let candidates: [(String, Embedding)] = named.compactMap { path, module in
             guard !path.isEmpty, !isIgnored(path), let emb = module as? Embedding else { return nil }
-            guard (emb as? QuantizedEmbedding)?.globalScale == nil else { return nil }
             let kind = ObjectIdentifier(type(of: module))
             guard kind == ObjectIdentifier(Embedding.self) || kind == ObjectIdentifier(QuantizedEmbedding.self) else { return nil }
             return (path, emb)
@@ -171,12 +170,9 @@ public enum SparseTokenRowAdapter {
         return nil
     }
 
-    private static func locateHead(in named: [(String, Module)], excluding embedPath: String) -> (path: String, linear: Linear)? {
+    static func locateHead(in named: [(String, Module)], excluding embedPath: String) -> (path: String, linear: Linear)? {
         let candidates: [(String, Linear)] = named.compactMap { path, module in
             guard !path.isEmpty, path != embedPath, !isIgnored(path), let linear = module as? Linear else { return nil }
-            if let quantized = linear as? QuantizedLinear {
-                guard quantized.globalScale == nil, quantized.mode == .affine || quantized.bias == nil else { return nil }
-            }
             let kind = ObjectIdentifier(type(of: module))
             guard kind == ObjectIdentifier(Linear.self) || kind == ObjectIdentifier(QuantizedLinear.self) else { return nil }
             return (path, linear)

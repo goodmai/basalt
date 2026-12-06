@@ -101,7 +101,8 @@ struct Raon1PromptCacheTests {
         let naiveNanoHeadExpanded = Double(16 * (128 + 64 + 128)) / 576.0
         let naiveMiniHeadExpanded = Double(40 * (128 + 128)) / 576.0
         #expect(naiveNanoHeadExpanded > 8.8 && naiveMiniHeadExpanded > 17.7)
-        #expect(PrefillAttentionScratch.unfused(config: miniConfig, nax: false)?.heads == 40)
+        #expect(PrefillAttentionScratch.unfused(config: miniConfig, nax: false) == nil)
+        #expect(PrefillAttentionScratch.unfused(config: miniConfig, nax: false, raonFusedPrefill: false)?.heads == 40)
         #expect(KEqVRowLayout(config: miniConfig) == nil)
     }
 
@@ -110,7 +111,7 @@ struct Raon1PromptCacheTests {
     func capabilitiesProfileAndKVBitsRefusal(modelType: String) throws {
         let capabilities = try #require(ModelCapabilities.of(modelType: modelType))
         #expect(capabilities.allows(.promptCacheReuse) && capabilities.allows(.grammarJumpForward))
-        #expect(!capabilities.allows(.speculativeLookup) && !capabilities.allows(.quest))
+        #expect(capabilities.allows(.speculativeLookup) && !capabilities.allows(.quest))
         #expect(!capabilities.allows(.kvQuantization) && !capabilities.allows(.batchedDecode))
         #expect(!capabilities.allows(.kvZones) && !capabilities.allows(.kvHeadSplit))
         #expect(!capabilities.allows(.cacheBlend) && !capabilities.allows(.mtp))
