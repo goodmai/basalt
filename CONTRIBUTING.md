@@ -154,6 +154,25 @@ Measure more than one model family. A claim about speed or quality names the mod
 
   `muter init` writes `muter.conf.yml` (keep it local; check that it runs `swift test`). A surviving mutant is a missing assertion: name it in the PR or add the test.
 
+## Defect journal and anti-recurrence protocol
+
+Every audit, regression fix, spec review, PR review, post-model Gate C run, and test-method audit follows `.claude/skills/defect-journal/SKILL.md` (`jj`-first workflow) and runs through `swift scripts/defect_journal.swift`:
+
+- **Local journal stays gitignored (never committed or pushed):** findings and fixes are recorded via `record` into `.basalt/defect-journal.jsonl`, which is ignored by `.gitignore`. Verify before any push with `swift scripts/defect_journal.swift verify-gitignore`.
+- **Anti-recurrence rules (`DJ-1`–`DJ-7`):** cover full format/bias/scale matrices (`scale != 1.0`, `.mxfp4` + `bias`, `.nvfp4` + `globalScale` / `precision == .source`), single shared helpers (no duplicated `if linear.mode == .affine` or asymmetric `"language_model."` prefix paths), MLX/NIO runtime contracts (`@ParameterInfo`, `resolvingSymlinksInPath()`, `root.train(true)` + `defer`, `SafeHTTP1Server`), `#546` CLI/Compose/MCP parity + conflict matrices, step-0/`gradAccum > 1`/`Double` numerics, `#300` concurrency/cancellation/post-`await` re-validation without `Task.sleep`, and `jj` detached-`HEAD` awareness.
+- **Swift CLI entrypoints for all protocol stages:**
+  ```bash
+  swift scripts/defect_journal.swift verify-gitignore
+  swift scripts/defect_journal.swift checklist --stage spec-review
+  swift scripts/defect_journal.swift checklist --stage code-review
+  swift scripts/defect_journal.swift checklist --stage post-model
+  swift scripts/defect_journal.swift checklist --stage test-methods
+  swift scripts/defect_journal.swift rules
+  swift scripts/defect_journal.swift scan --vcs jj --base main@origin
+  swift scripts/defect_journal.swift record --stage audit --rule DJ-1 --severity p1 --title "..." --files "..." --problem "..." --fix "..." --root-cause "..." --prevention "..."
+  swift scripts/defect_journal.swift report --format markdown
+  ```
+
 ## CI policy & PR queue
 
 - **Draft PRs skip CI completely.** Open work-in-progress changes as Draft pull requests (`gh pr create --draft`). Draft PRs never trigger self-hosted runners or fast-check jobs.

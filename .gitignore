@@ -133,3 +133,7 @@ test_large_models.sh
 
 # Local marketing drafts, never committed
 posts/
+
+# Local audit/fix defect journal (never committed or pushed)
+.basalt/defect-journal/
+.basalt/defect-journal.jsonl
