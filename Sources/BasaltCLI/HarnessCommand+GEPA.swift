@@ -52,8 +52,12 @@ struct HarnessGEPAOptions: ParsableArguments {
             throw ValidationError("--gepa-rollouts, --gepa-minibatch, and --gepa-merge-every must be >= 1")
         }
         if let endpoint {
-            guard let url = URL(string: endpoint), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) else {
-                throw ValidationError("--endpoint must be an http/https URL, got '\(endpoint)'")
+            guard let url = URL(string: endpoint),
+                  let scheme = url.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme),
+                  let host = url.host,
+                  !host.isEmpty else {
+                throw ValidationError("--endpoint must be an http/https URL with a host, got '\(endpoint)'")
             }
         }
     }
@@ -95,15 +99,18 @@ extension HarnessOptimizeCommand {
                     prompt: task ?? "",
                     domain: domain,
                     requiredTerms: requiredTerms
-                )
+                ).withExtras(expectsJSON: expectsJSON)
             ]
         }
-        let config = GEPAConfig(
+        var config = GEPAConfig(
             maxRollouts: gepaOptions.gepaRollouts,
             minibatchSize: gepaOptions.gepaMinibatch,
             mergeEvery: gepaOptions.gepaMergeEvery,
             seed: gepaOptions.seed
         )
+        if let proposerMaxTokens {
+            config.maxProposerTokens = proposerMaxTokens
+        }
         let result = try await GEPAOptimizer(
             orchestrator: orchestrator,
             spec: spec,

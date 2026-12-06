@@ -37,10 +37,12 @@ struct AppServerHubBoundaryTests {
         let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "org/loaded", apiKey: "hub-token"))
             .withModelHub(hubOps)
 
-        try await Application(router: server.makeRouter()).test(.live) { live in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "hub-token")
-            let client = LibraryClient.live(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = LibraryClient.live(endpoint, session: session)
             let progressEvents = Mutex<[(Int64, Int64)]>([])
             try await client.download("org/fresh") { done, total in
                 progressEvents.withLock { $0.append((done, total)) }
@@ -113,10 +115,12 @@ struct AppDuplexVoiceTests {
         let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "org/mock", apiKey: "voice-token"))
             .withSpeechSynthesizer(tts)
 
-        try await Application(router: server.makeRouter()).test(.live) { live in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "voice-token")
-            let client = EngineClient.http(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = EngineClient.http(endpoint, session: session)
             await Self.verifyVoiceStore(client: client)
         }
     }
@@ -162,10 +166,12 @@ struct AppHotComposeSwitchTests {
         let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "org/chat", apiKey: "cmp-token"))
             .withPipelines(nil, compose: control)
 
-        try await Application(router: server.makeRouter()).test(.live) { live in
+        try await Application(router: server.makeRouter(), server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "cmp-token")
-            let client = EngineClient.http(endpoint, session: .isolated)
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = EngineClient.http(endpoint, session: session)
 
             let readiness = try await client.readiness()
             #expect(!readiness.isReady && readiness.status == "loading" && readiness.waiting == ["chat (loading)"])

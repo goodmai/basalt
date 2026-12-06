@@ -72,7 +72,10 @@ extension MLXInferenceEngine {
         var active: String?
         defer {
             let fence = leases.keys.max() ?? 0
-            record(.learned(epoch) { [active] in ($0.adapter, $0.switchingAdapter, $0.cacheFence) = (active, false, max($0.cacheFence, fence)) })
+            record(.learned(epoch) { [active] in
+                ($0.adapter, $0.switchingAdapter, $0.cacheFence) = (active, false, max($0.cacheFence, fence))
+                $0.patchKVResiduals.removeAll()
+            })
         }
         try await Self.labRun(container, "the adapter switch") { context in
             try Self.swapAdapter(current?.weights, for: next?.weights, in: context.model)

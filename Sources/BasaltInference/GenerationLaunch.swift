@@ -212,11 +212,7 @@ struct GenerationLauncher {
             try ClassicPEFTServingRuntime.build(from: $0, model: model, hints: coDesignHints)
         }
         if let classicRuntime {
-            if classicRuntime.prefixKVPairs != nil, params.kvBits != nil || params.kvScheme != nil {
-                throw BasaltError.invalidRequestStructure(
-                    details: "prefix_tuning: compressed or quantized KV caches (--kv-bits) cannot combine with initial KV prefix prefill"
-                )
-            }
+            try classicRuntime.validatePrefixKVCompatibility(parameters: params)
             try classicRuntime.injectPrefixCachesIfNeeded(into: fresh)
         }
         applyEffortSteering(to: fresh)

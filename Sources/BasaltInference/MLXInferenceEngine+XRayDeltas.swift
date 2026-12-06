@@ -86,6 +86,7 @@ extension MLXInferenceEngine {
         record(.learned(modelEpoch) {
             change(&$0)
             $0.cacheFence = fence
+            $0.patchKVResiduals.removeAll()
         })
         dropPromptCaches()
     }

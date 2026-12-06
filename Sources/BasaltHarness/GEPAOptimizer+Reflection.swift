@@ -36,9 +36,11 @@ enum GEPAProposalSupport {
         let response = try await orchestrator.generate(
             request: req.withOrigin(RequestOrigin(source: "harness", endpoint: "gepa_propose", stream: false))
         )
-        let parsed = HarnessProposal.parse(response.generatedText)
-            ?? HarnessProposal.parse(HarnessProposal.replyPrefix + response.generatedText)
-            ?? HarnessSearch.union(fallbackSources)
+        let modelParsed: [String: String]? = response.finishReason == .length
+            ? nil
+            : (HarnessProposal.parse(response.generatedText)
+                ?? HarnessProposal.parse(HarnessProposal.replyPrefix + response.generatedText))
+        let parsed = modelParsed ?? HarnessSearch.union(fallbackSources)
         guard let delta = parsed else { return nil }
         do {
             let admitted = try HarnessProposal.admit(
@@ -92,6 +94,28 @@ enum GEPAProposalSupport {
             if seen.insert(idx).inserted { picked.append(pool[idx]) }
         }
         return picked.isEmpty ? Array(pool.prefix(target)) : picked
+    }
+
+    static func discardCandidate(_ candidateId: String, state: inout GEPAMutableRunState) {
+        state.bestDeliverables.removeValue(forKey: candidateId)
+        state.cachedEvals.removeValue(forKey: candidateId)
+    }
+
+    static func commitAdmitted(
+        meta: GEPAProposeAdmitMeta,
+        admitted: HarnessProposal.Admitted,
+        base: HarnessTree,
+        paretoEval: GEPACandidateEval,
+        failures: [GEPAInstanceTrace],
+        state: inout GEPAMutableRunState
+    ) {
+        let record = admitRecord(
+            meta: meta, tree: admitted.tree, base: base, evalResult: paretoEval, failures: failures
+        )
+        state.pool.admit(record)
+        state.nextGeneration += 1
+        state.siblings.append(admitted.tree)
+        state.warnings += admitted.warnings
     }
 
     static func meanScore(of scores: [String: Double]) -> Double {
@@ -234,6 +258,29 @@ extension GEPAOptimizer {
         return GEPACandidateEval(scores: scores, traces: traces, totalTokens: totalTokens)
     }
 
+    private func runCompleteParetoEval(
+        paretoTasks: [GEPATask],
+        tree: HarnessTree,
+        base: HarnessTree,
+        childId: String,
+        state: inout GEPAMutableRunState
+    ) async throws -> GEPACandidateEval? {
+        guard state.rolloutsUsed + paretoTasks.count <= config.maxRollouts else {
+            GEPAProposalSupport.discardCandidate(childId, state: &state)
+            return nil
+        }
+        let paretoEval = try await evaluateSplit(
+            tasks: paretoTasks, tree: tree, base: base, candidateId: childId, split: .pareto, state: &state
+        )
+        guard paretoEval.scores.count == paretoTasks.count else {
+            GEPAProposalSupport.discardCandidate(childId, state: &state)
+            return nil
+        }
+        return paretoEval
+    }
+}
+
+extension GEPAOptimizer {
     func attemptMutationStep(
         partitioned: (train: [GEPATask], pareto: [GEPATask]),
         base: HarnessTree,
@@ -272,20 +319,22 @@ extension GEPAOptimizer {
         let childMini = try await evaluateSplit(
             tasks: minibatch, tree: admitted.tree, base: base, candidateId: childId, split: .train, state: &state
         )
-        guard !childMini.scores.isEmpty else { return false }
-        guard GEPAProposalSupport.meanScore(of: childMini.scores) >= parentMiniMean + config.scoreGainEpsilon else {
-            state.bestDeliverables.removeValue(forKey: childId)
-            return true
+        guard !childMini.scores.isEmpty,
+              GEPAProposalSupport.meanScore(of: childMini.scores) >= parentMiniMean + config.scoreGainEpsilon else {
+            let hadScores = !childMini.scores.isEmpty
+            GEPAProposalSupport.discardCandidate(childId, state: &state)
+            return hadScores
         }
         state.minibatchAccepted += 1
-        let paretoEval = try await evaluateSplit(
-            tasks: partitioned.pareto, tree: admitted.tree, base: base, candidateId: childId, split: .pareto, state: &state
-        )
+        guard let paretoEval = try await runCompleteParetoEval(
+            paretoTasks: partitioned.pareto, tree: admitted.tree, base: base, childId: childId, state: &state
+        ) else {
+            return false
+        }
         let meta = GEPAProposeAdmitMeta(id: childId, parentIDs: [parent.id], operation: "mutate", generation: state.nextGeneration)
-        state.pool.admit(GEPAProposalSupport.admitRecord(meta: meta, tree: admitted.tree, base: base, evalResult: paretoEval, failures: childMini.traces))
-        state.nextGeneration += 1
-        state.siblings.append(admitted.tree)
-        state.warnings += admitted.warnings
+        GEPAProposalSupport.commitAdmitted(
+            meta: meta, admitted: admitted, base: base, paretoEval: paretoEval, failures: childMini.traces, state: &state
+        )
         return true
     }
 
@@ -296,7 +345,7 @@ extension GEPAOptimizer {
         libraryIndex: String,
         state: inout GEPAMutableRunState
     ) async throws -> Bool {
-        guard state.rolloutsUsed + config.minibatchSize < config.maxRollouts,
+        guard state.rolloutsUsed + config.minibatchSize + partitioned.pareto.count <= config.maxRollouts,
               let pair = state.pool.selectMergePair(using: &state.rng) else { return false }
         state.mergesAttempted += 1
         let sources = [pair.0.delta, pair.1.delta]
@@ -310,24 +359,27 @@ extension GEPAOptimizer {
         guard let admitted = try await GEPAProposalSupport.proposeAndAdmit(
             orchestrator: orchestrator, prompt: prompt, fallbackSources: sources, ctx: ctx
         ) else { return false }
+        guard state.seenCandidateFiles.insert(admitted.tree.files).inserted else { return false }
         let minibatch = GEPAProposalSupport.drawMinibatch(from: partitioned.train, count: config.minibatchSize, using: &state.rng)
         let childId = "c\(state.nextGeneration)"
         let childMini = try await evaluateSplit(
             tasks: minibatch, tree: admitted.tree, base: base, candidateId: childId, split: .train, state: &state
         )
-        let paretoEval = try await evaluateSplit(
-            tasks: partitioned.pareto, tree: admitted.tree, base: base, candidateId: childId, split: .pareto, state: &state
-        )
+        guard let paretoEval = try await runCompleteParetoEval(
+            paretoTasks: partitioned.pareto, tree: admitted.tree, base: base, childId: childId, state: &state
+        ) else {
+            return false
+        }
         let parentAvg = max(pair.0.meanScore, pair.1.meanScore)
-        let accepted = GEPAProposalSupport.meanScore(of: paretoEval.scores) >= parentAvg
-            || GEPAProposalSupport.meanScore(of: childMini.scores) >= parentAvg + config.scoreGainEpsilon
-        guard accepted else { return true }
+        guard GEPAProposalSupport.meanScore(of: paretoEval.scores) >= parentAvg else {
+            GEPAProposalSupport.discardCandidate(childId, state: &state)
+            return true
+        }
         state.mergesAccepted += 1
         let meta = GEPAProposeAdmitMeta(id: childId, parentIDs: [pair.0.id, pair.1.id], operation: "merge", generation: state.nextGeneration)
-        state.pool.admit(GEPAProposalSupport.admitRecord(meta: meta, tree: admitted.tree, base: base, evalResult: paretoEval, failures: childMini.traces))
-        state.nextGeneration += 1
-        state.siblings.append(admitted.tree)
-        state.warnings += admitted.warnings
+        GEPAProposalSupport.commitAdmitted(
+            meta: meta, admitted: admitted, base: base, paretoEval: paretoEval, failures: childMini.traces, state: &state
+        )
         return true
     }
 }

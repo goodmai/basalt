@@ -1,6 +1,7 @@
 import BasaltCore
 
 private struct MCPAdapterOptions {
+    let qaloraGroupSize: Int?
     let adaLoRATargetRank: Int?
     let oftBlock: Int?
     let oftParamText: String?
@@ -13,6 +14,8 @@ private struct MCPAdapterOptions {
     let moeTopK: Int?
     let moeSharedA: Bool?
     let moeLoadBalanceWeight: Float?
+    let veraRank: Int?
+    let veraDInitial: Float?
 
     var hasMoE: Bool {
         moeExperts != nil || moeTopK != nil || moeSharedA != nil || moeLoadBalanceWeight != nil
@@ -23,6 +26,7 @@ extension AdapterMethod {
     static func fromMCP(_ args: [String: Any]?, fallbackRank: Int) throws(MCPFailure) -> AdapterMethod? {
         let methodText = try MCPArguments.string("adapterMethod", in: args)
         let options = MCPAdapterOptions(
+            qaloraGroupSize: try MCPArguments.integer("qaloraGroupSize", in: args, 1...1024),
             adaLoRATargetRank: try MCPArguments.integer("adaloraTargetRank", in: args, Self.allowedRanks),
             oftBlock: try MCPArguments.integer("oftBlockSize", in: args, Self.allowedBlockSizes),
             oftParamText: try MCPArguments.string("oftParameterization", in: args),
@@ -34,7 +38,9 @@ extension AdapterMethod {
             moeExperts: try MCPArguments.integer("moeExperts", in: args, 2...32),
             moeTopK: try MCPArguments.integer("moeTopK", in: args, 1...32),
             moeSharedA: try MCPArguments.optionalBoolean("moeSharedA", in: args),
-            moeLoadBalanceWeight: try MCPArguments.number("moeLoadBalanceWeight", in: args)
+            moeLoadBalanceWeight: try MCPArguments.number("moeLoadBalanceWeight", in: args),
+            veraRank: try MCPArguments.integer("veraRank", in: args, VeRAConfig.allowedRanks),
+            veraDInitial: try MCPArguments.number("veraDInitial", in: args)
         )
         guard let chosen = resolvedMethodName(explicit: methodText, options: options) else {
             return nil
@@ -52,10 +58,25 @@ extension AdapterMethod {
         if let explicit { return explicit }
         if options.hasMoE { return "moe_lora" }
         if options.adaLoRATargetRank != nil { return "adalora" }
+        if options.veraRank != nil || options.veraDInitial != nil { return "vera" }
+        if options.qaloraGroupSize != nil { return "qalora" }
         if options.oftBlock != nil || options.oftParamText != nil || options.oftShared != nil { return "oft" }
         if options.phmDim != nil || options.phmShared != nil { return "phm" }
         if options.loraAlpha != nil || options.useRSLoRA != nil { return "lora" }
         return nil
+    }
+
+    private static func validateCompatibility(chosen: String, options: MCPAdapterOptions) throws(MCPFailure) {
+        let loraScaled = ["lora", "dora", "qalora", "adalora", "moe_lora", "moe-lora", "unipelt"]
+        if (options.loraAlpha != nil || options.useRSLoRA != nil), !loraScaled.contains(chosen) {
+            throw .invalidParams("loraAlpha and useRSLoRA apply to lora, dora, qalora, adalora, moe_lora or unipelt only")
+        }
+        if options.qaloraGroupSize != nil, chosen != "qalora" {
+            throw .invalidParams("qaloraGroupSize applies to qalora only")
+        }
+        if options.hasMoE, chosen != "moe_lora", chosen != "moe-lora" {
+            throw .invalidParams("moeExperts, moeTopK, moeSharedA and moeLoadBalanceWeight apply to moe_lora only")
+        }
     }
 
     private static func buildFromMCP(
@@ -64,15 +85,15 @@ extension AdapterMethod {
         options: MCPAdapterOptions,
         args: [String: Any]?
     ) throws(MCPFailure) -> AdapterMethod {
-        let hasScaleOverride = options.loraAlpha != nil || options.useRSLoRA != nil
-        if options.hasMoE, chosen != "moe_lora", chosen != "moe-lora" {
-            throw .invalidParams("moeExperts, moeTopK, moeSharedA and moeLoadBalanceWeight apply to moe_lora only")
-        }
+        try validateCompatibility(chosen: chosen, options: options)
         switch chosen {
         case "lora":
             return .lora(rank: fallbackRank, scale: try resolveMCPScale(rank: fallbackRank, options: options))
         case "dora":
             return .dora(rank: fallbackRank, scale: try resolveMCPScale(rank: fallbackRank, options: options))
+        case "qalora":
+            let gs = options.qaloraGroupSize ?? 64
+            return .qalora(rank: fallbackRank, groupSize: gs, scale: try resolveMCPScale(rank: fallbackRank, options: options))
         case "adalora":
             return .adalora(
                 initRank: fallbackRank,
@@ -80,14 +101,8 @@ extension AdapterMethod {
                 scale: try resolveMCPScale(rank: fallbackRank, options: options)
             )
         case "phm":
-            if hasScaleOverride {
-                throw .invalidParams("loraAlpha and useRSLoRA apply to lora, dora, adalora or moe_lora only")
-            }
             return .phm(hypercomplexDim: options.phmDim ?? 8, factorRank: fallbackRank, sharedBasis: options.phmShared ?? true)
         case "oft":
-            if hasScaleOverride {
-                throw .invalidParams("loraAlpha and useRSLoRA apply to lora, dora, adalora or moe_lora only")
-            }
             let param = try parseOFTParameterization(options.oftParamText)
             return .oft(blockSize: options.oftBlock ?? 16, parameterization: param, blockShared: options.oftShared ?? false)
         case "moe_lora", "moe-lora":
@@ -129,17 +144,19 @@ private extension AdapterMethod {
         let scale = try MCPArguments.number("adapterScale", in: args)
         switch chosen {
         case "vera":
-            let r = try MCPArguments.integer("veraRank", in: args, VeRAConfig.allowedRanks) ?? fallbackRank
-            let d0 = try MCPArguments.number("veraDInitial", in: args) ?? 0.1
+            let r = options.veraRank ?? fallbackRank
+            let d0 = options.veraDInitial ?? 0.1
             return .vera(VeRAConfig(rank: r, dInitial: d0, scale: scale ?? 1.0, seed: UInt64(seedVal)))
         case "fourierft":
             let n = try MCPArguments.integer("fourierftN", in: args, FourierFTConfig.allowedModeCounts) ?? 1000
             return .fourierFT(FourierFTConfig(n: n, scale: scale ?? 20.0, seed: UInt64(seedVal)))
         case "hira":
-            return .hira(HiRAConfig(rank: fallbackRank, scale: scale ?? 20.0))
+            let allowAll = try MCPArguments.optionalBoolean("hiraAllowAllLayers", in: args) ?? false
+            return .hira(HiRAConfig(rank: fallbackRank, scale: scale ?? 20.0, allowAllLayers: allowAll))
         case "rora":
             let p = try MCPArguments.number("roraRankPower", in: args) ?? 0.5
-            return .rora(RoRAConfig(rank: fallbackRank, scale: scale ?? 20.0, rankScalePower: p))
+            let gamma = try MCPArguments.optionalBoolean("roraGamma", in: args) ?? true
+            return .rora(RoRAConfig(rank: fallbackRank, scale: scale ?? 20.0, rankScalePower: p, learnableResidualScale: gamma))
         case "lrlora":
             let knots = try MCPArguments.integer("lrloraKnots", in: args, LRLoRAConfig.allowedKnots) ?? 4
             return .lrLoRA(LRLoRAConfig(rank: fallbackRank, scale: scale ?? 20.0, numKnots: knots))
@@ -177,7 +194,8 @@ private extension AdapterMethod {
         }
         let l0 = try MCPArguments.number("l0Weight", in: args) ?? 1e-3
         let samples = try MCPArguments.integer("fishmaskSamples", in: args, 1...512) ?? 8
-        let tuning = SparseTuning(maskStrategy: mask, wavelet: wavelet, calibrationSamples: samples, l0Weight: l0)
+        let allowAll = try MCPArguments.optionalBoolean("diffPruningAllowAllLayers", in: args) ?? false
+        let tuning = SparseTuning(maskStrategy: mask, wavelet: wavelet, calibrationSamples: samples, l0Weight: l0, allowAllLayers: allowAll)
         return .sparse(SparseWeightConfig(kind: kind, sparsityCount: count, sparsityRatio: ratio, scale: scale ?? 1.0, seed: seed, tuning: tuning))
     }
 }
@@ -296,13 +314,69 @@ extension TrainRequest {
     }
 }
 
+private enum MCPAlternativeBasisProperties {
+    static var schemaProperties: [String: Any] {
+        [
+            "qaloraGroupSize": [
+                "type": "integer",
+                "enum": Array(QALoRAConfig.allowedGroupSizes).sorted(),
+                "description": "qalora: column grouping size L (32, 64 or 128, default 64)",
+            ],
+            "basisSeed": ["type": "integer", "minimum": 0, "description": "Shared random basis seed for vera, fourierft, shira, waveft, fishmask, or diff_pruning"],
+            "adapterScale": ["type": "number", "description": "Scaling factor alpha for alternative or sparse basis adapters"],
+            "veraRank": [
+                "type": "integer",
+                "minimum": VeRAConfig.allowedRanks.lowerBound,
+                "maximum": VeRAConfig.allowedRanks.upperBound,
+                "description": "vera: shared frozen random projection rank (default 256)",
+            ],
+            "veraDInitial": ["type": "number", "description": "vera: initial non-zero lambda_d vector scale (default 0.1)"],
+            "fourierftN": [
+                "type": "integer",
+                "minimum": FourierFTConfig.allowedModeCounts.lowerBound,
+                "maximum": FourierFTConfig.allowedModeCounts.upperBound,
+                "description": "fourierft: number of learnable 2D spectral modes per matrix (default 1000)",
+            ],
+            "roraRankPower": ["type": "number", "minimum": 0, "maximum": 2, "description": "rora: rank-power exponent p in alpha / r^p (default 0.5)"],
+            "roraGamma": ["type": "boolean", "description": "rora: enable learnable per-layer residual scale gamma (default true)"],
+            "lrloraKnots": [
+                "type": "integer",
+                "minimum": LRLoRAConfig.allowedKnots.lowerBound,
+                "maximum": LRLoRAConfig.allowedKnots.upperBound,
+                "description": "lrlora: learnable shifted-sinc knot count K (default 4)",
+            ],
+            "bitfitMode": [
+                "type": "string",
+                "enum": BitFitMode.allCases.map(\.rawValue),
+                "description": "bitfit: bias tuning mode (inject_missing or existing_only)",
+            ],
+            "sparseCount": ["type": "integer", "minimum": 1, "description": "shira/waveft/fishmask: explicit sparse nonzero coordinate count"],
+            "sparseRatio": ["type": "number", "description": "shira/waveft/fishmask: fraction of weights in (0, 1] to adapt"],
+            "shiraMask": [
+                "type": "string",
+                "enum": SHiRAMaskStrategy.allCases.map(\.rawValue),
+                "description": "shira: sparse mask strategy (random or magnitude_top_k)",
+            ],
+            "waveftWavelet": [
+                "type": "string",
+                "enum": WaveletFamily.allCases.map(\.rawValue),
+                "description": "waveft: 2D wavelet family (haar or db2)",
+            ],
+            "fishmaskSamples": ["type": "integer", "minimum": 1, "maximum": 512, "description": "fishmask: empirical Fisher calibration batch count (default 8)"],
+            "l0Weight": ["type": "number", "minimum": 0, "description": "diff_pruning: Hard-Concrete L0 penalty weight (default 1e-3)"],
+            "hiraAllowAllLayers": ["type": "boolean", "description": "hira: override >3B memory guard when adapting all layers"],
+            "diffPruningAllowAllLayers": ["type": "boolean", "description": "diff_pruning: override >3B memory guard when adapting all layers"],
+        ]
+    }
+}
+
 extension ResearchTool {
     static var adapterMethodProperties: [String: Any] {
         var props: [String: Any] = [
             "adapterMethod": [
                 "type": "string",
                 "enum": [
-                    "lora", "dora", "adalora", "phm", "oft", "moe_lora",
+                    "lora", "dora", "qalora", "adalora", "phm", "oft", "moe_lora",
                     "vera", "fourierft", "hira", "rora", "lrlora", "red",
                     "bitfit", "shira", "waveft", "fishmask", "diff_pruning",
                 ] + MCPClassicPEFTHelper.methodNames,
@@ -412,11 +486,8 @@ extension ResearchTool {
                 "description": "lora/dora/adalora/moe_lora: use rank-stabilized scaling alpha / sqrt(r) (default false)",
             ],
         ]
-        for (key, value) in moeAdapterProperties {
-            props[key] = value
-        }
-        for (key, value) in MCPClassicPEFTHelper.schemaProperties {
-            props[key] = value
+        for extra in [moeAdapterProperties, MCPClassicPEFTHelper.schemaProperties, MCPAlternativeBasisProperties.schemaProperties] {
+            props.merge(extra) { _, rhs in rhs }
         }
         return props
     }

@@ -110,6 +110,9 @@ public final class IA3Linear: Linear, IA3LayerProtocol {
         config: IA3Config = IA3Config()
     ) throws(BasaltError) {
         try config.validate(prefix: "ia3")
+        guard linear.weight.dtype.isFloatingPoint else {
+            throw .invalidRequestStructure(details: "ia3: unsupported non-floating linear type \(type(of: linear))")
+        }
         let (outputDim, inputDim) = linear.shape
         guard outputDim > 0, inputDim > 0 else {
             throw .invalidRequestStructure(details: "ia3: invalid Linear shape (\(outputDim), \(inputDim))")

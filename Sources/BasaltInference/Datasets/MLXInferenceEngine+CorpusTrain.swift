@@ -215,6 +215,9 @@ enum CorpusAdapterRunner {
         steps: AdapterSteps
     ) async throws(BasaltError) -> (DistillRun, String, [String: Int]?) {
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
+        if request.qat != nil {
+            try QATAdapterApplicator.validateCompatibility(method: steps.method, prefix: "train")
+        }
         let (rows, layerCount) = try await steps.read { context in
             TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
                 model: context.model,
@@ -331,33 +334,46 @@ extension CorpusAdapterRunner {
             return try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
                 _ = try QATAdapterApplicator.apply(
                     to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: cfg))
-                if qat.qadEnabled, let qadExamples = input.qadExamples, !qadExamples.isEmpty {
-                    let loss = try QATAdapterApplicator.qadDistillStep(
-                        qadExamples, index: input.stepIndex, optimizer: optimizer, model: context.model, qat: qat)
-                    return DistillStepOutput(loss: loss, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:])
+                return try withULMFiT(input, model: context.model, optimizer: optimizer) {
+                    if qat.qadEnabled, let qadExamples = input.qadExamples, !qadExamples.isEmpty {
+                        let loss = try QATAdapterApplicator.qadDistillStep(
+                            qadExamples, index: input.stepIndex, optimizer: optimizer, model: context.model, qat: qat)
+                        return DistillStepOutput(loss: loss, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:])
+                    }
+                    return try MLXInferenceEngine.distillStepMonitored(
+                        input.rows, index: input.stepIndex, batchSize: input.request.batchSize,
+                        optimizer: optimizer, model: context.model, monitor: input.monitor)
                 }
-                return try MLXInferenceEngine.distillStepMonitored(
-                    input.rows, index: input.stepIndex, batchSize: input.request.batchSize,
-                    optimizer: optimizer, model: context.model, monitor: input.monitor)
             }
         }
         let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
-            let peftKeys = Set(context.model.trainableParameters().flattened().map(\.0))
-            if let ulmfit = input.ulmfitController {
-                ulmfit.prepareStep(input.stepIndex, model: context.model, optimizer: optimizer, peftKeys: peftKeys)
+            try withULMFiT(input, model: context.model, optimizer: optimizer) {
+                try runConfiguredStep(
+                    input: input,
+                    cfg: cfg,
+                    adaCfg: adaCfg,
+                    trackerSnap: trackerSnap,
+                    optimizer: optimizer,
+                    context: context
+                )
             }
-            defer { input.ulmfitController?.restorePEFTUnfrozen(model: context.model, peftKeys: peftKeys) }
-            return try runConfiguredStep(
-                input: input,
-                cfg: cfg,
-                adaCfg: adaCfg,
-                trackerSnap: trackerSnap,
-                optimizer: optimizer,
-                context: context
-            )
         }
         state.adaLoRAStats = nextTracker
         return stepOut
+    }
+
+    private static func withULMFiT<R>(
+        _ input: StepInput,
+        model: LanguageModel,
+        optimizer: TrainingOptimizer,
+        body: () throws -> R
+    ) rethrows -> R {
+        let peftKeys = Set(model.trainableParameters().flattened().map(\.0))
+        if let ulmfit = input.ulmfitController {
+            ulmfit.prepareStep(input.stepIndex, model: model, optimizer: optimizer, peftKeys: peftKeys)
+        }
+        defer { input.ulmfitController?.restorePEFTUnfrozen(model: model, peftKeys: peftKeys) }
+        return try body()
     }
 
     private static func runConfiguredStep(

@@ -12,14 +12,14 @@ extension LoRAUpdate {
         let suffix = ".\(IA3Math.scaleKey)"
         for (key, vector) in arrays where key.hasSuffix(suffix) {
             let base = String(key.dropLast(suffix.count))
-            guard keys[base + ".weight"] != nil else {
+            guard let sourceBase = Self.matchedWeightBase(base, in: keys) else {
                 throw WeightConverter.Failure.malformed("IA3 layer \(base) does not match a weight in the source model")
             }
             guard vector.ndim == 1 else {
                 throw WeightConverter.Failure.malformed("IA3 scale \(key) must be 1D, got \(vector.shape)")
             }
-            let axis = config.axisByModule?[base] ?? config.ia3Parameters.axis(forKey: base)
-            ia3Vectors[base] = (scale: vector, axis: axis)
+            let axis = config.axisByModule?[base] ?? config.axisByModule?[sourceBase] ?? config.ia3Parameters.axis(forKey: base)
+            ia3Vectors[sourceBase] = (scale: vector, axis: axis)
         }
         guard !ia3Vectors.isEmpty else {
             throw WeightConverter.Failure.malformed("\(directory.path) holds no IA3 scale vectors")
@@ -116,6 +116,9 @@ extension WeightConverter {
         let base = isWeight ? String(key.dropLast(".weight".count)) : (isBias ? String(key.dropLast(".bias".count)) : key)
         guard let ia3 = lora?.ia3Vectors[base] else { return nil }
         if isBias, ia3.axis == .output {
+            guard tensor.ndim == 1, ia3.scale.ndim == 1, ia3.scale.dim(0) == tensor.dim(0) else {
+                throw WeightConverter.Failure.malformed("IA3 layer \(base): bias shape \(tensor.shape) does not match scale shape \(ia3.scale.shape)")
+            }
             let scaled = (tensor.asType(.float32) * ia3.scale.asType(.float32)).asType(tensor.dtype)
             return ([key: scaled], false)
         }

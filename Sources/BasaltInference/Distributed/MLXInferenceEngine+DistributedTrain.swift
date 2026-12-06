@@ -214,8 +214,13 @@ extension MLXInferenceEngine {
             request.peerEndpoints.map(\.peerId)
         }
         if !request.clientDatasets.isEmpty {
+            guard request.clientDatasets.count == peerIds.count else {
+                throw .invalidRequestStructure(
+                    details: "distributed train clientDatasets count (\(request.clientDatasets.count)) must match peer count (\(peerIds.count))"
+                )
+            }
             var map: [String: [[Int32]]] = [:]
-            for (idx, path) in request.clientDatasets.enumerated() where idx < peerIds.count {
+            for (idx, path) in request.clientDatasets.enumerated() {
                 var corpusSpec = CorpusSourceSpec(
                     source: path,
                     subset: request.subset,

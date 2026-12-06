@@ -51,6 +51,51 @@ struct AlternativeBasisTrainingOptions: ParsableArguments {
     @Flag(name: .customLong("hira-allow-all-layers"), help: "Override >3B memory guard when training Quantized HiRA across all layers")
     var hiraAllowAllLayers = false
 
+    var hasImpliedBasisFlags: Bool {
+        fourierftN != 1000
+            || basisSeed != 42
+            || basisScale != nil
+            || roraRankPower != 0.5
+            || !roraGamma
+            || lrLoRAKnots != 4
+            || bitfitMode != "inject-missing"
+            || sparseCount != nil
+            || sparseRatio != nil
+            || shiraMask != "random"
+            || waveftWavelet != "haar"
+            || fishmaskSamples != 8
+            || l0Weight != 1e-3
+            || diffPruningAllowAllLayers
+            || hiraAllowAllLayers
+    }
+
+    func validate(adapterMethod: String?) throws {
+        guard hasImpliedBasisFlags else { return }
+        guard let adapterMethod else {
+            throw ValidationError("alternative basis options (--fourierft-n, --basis-seed, --adapter-scale, --waveft-wavelet, etc.) require an explicit --adapter-method")
+        }
+        let sparseMethods = ["shira", "waveft", "fishmask", "diff-pruning"]
+        let seededMethods = ["vera", "fourierft"] + sparseMethods
+        let scaledMethods = ["vera", "fourierft", "hira", "rora", "lrlora", "red"] + sparseMethods
+        let rules: [(Bool, [String], String)] = [
+            (fourierftN != 1000, ["fourierft"], "--fourierft-n applies to --adapter-method fourierft only"),
+            (roraRankPower != 0.5 || !roraGamma, ["rora"], "--rora-rank-power and --no-rora-gamma apply to --adapter-method rora only"),
+            (lrLoRAKnots != 4, ["lrlora"], "--lrlora-knots applies to --adapter-method lrlora only"),
+            (bitfitMode != "inject-missing", ["bitfit"], "--bitfit-mode applies to --adapter-method bitfit only"),
+            (hiraAllowAllLayers, ["hira"], "--hira-allow-all-layers applies to --adapter-method hira only"),
+            (basisSeed != 42, seededMethods, "--basis-seed applies to vera, fourierft, or sparse/wavelet methods only"),
+            (basisScale != nil, scaledMethods, "--adapter-scale applies to vera, fourierft, hira, rora, lrlora, red, or sparse/wavelet methods only"),
+            (sparseCount != nil || sparseRatio != nil, sparseMethods, "--sparse-count and --sparse-ratio apply to shira, waveft, fishmask, or diff-pruning only"),
+            (shiraMask != "random", ["shira"], "--shira-mask applies to --adapter-method shira only"),
+            (waveftWavelet != "haar", ["waveft"], "--waveft-wavelet applies to --adapter-method waveft only"),
+            (fishmaskSamples != 8, ["fishmask"], "--fishmask-samples applies to --adapter-method fishmask only"),
+            (l0Weight != 1e-3 || diffPruningAllowAllLayers, ["diff-pruning"], "--l0-weight and --diff-pruning-allow-all-layers apply to --adapter-method diff-pruning only"),
+        ]
+        for (active, allowed, message) in rules where active && !allowed.contains(adapterMethod) {
+            throw ValidationError(message)
+        }
+    }
+
     func buildMethod(raw: String, fallbackRank: Int) throws -> AdapterMethod? {
         switch raw {
         case "fourierft":

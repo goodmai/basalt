@@ -363,3 +363,84 @@ struct FullRankMergeAndOverlayTests {
         #expect(FileManager.default.fileExists(atPath: sinqOutDir.appending(component: "model.safetensors").path))
     }
 }
+
+@Suite("FullRank gradAccumSteps=2, SINQ norm delta merge, and Compose full_rank_deltas regressions (#1139, #228)", .serialized)
+struct FullRankSINQAndAccumRegressionTests {
+    @Test("SINQ merges full_rank norm weight deltas accurately and ComposeSpec discovers full_rank_deltas directories")
+    func sinqNormDeltaAndComposeDiscovery() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "fullrank-sinq-compose-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let corpusURL = try FullRankTestSupport.writeSampleCorpus(to: scratch, count: 4)
+        let trainedDir = scratch.appending(component: "trained")
+        let engine = try await TinyModel.engine(.qwen3Small)
+        _ = try await engine.trainCorpus(FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: trainedDir, iterations: 1), lease: nil)
+
+        var composeSpec = ComposeSpec(name: "fullrank-compose", models: ["chat": ComposeSpec.Model(source: .local("org/m"))], answer: "chat")
+        var adapterSpec = ComposeAdapterSpec(base: "chat", corpus: CorpusSourceSpec(source: corpusURL.path))
+        adapterSpec.output = trainedDir.path
+        composeSpec.adapters = ["fr": adapterSpec]
+        #expect(composeSpec.adapters(forBase: "chat")["fr"]?.standardizedFileURL == trainedDir.standardizedFileURL)
+
+        let baseDir = scratch.appending(component: "base")
+        let normOnlyDir = scratch.appending(component: "norm-only-adapter")
+        let sinqBaseDir = scratch.appending(component: "sinq-base")
+        let sinqNormDir = scratch.appending(component: "sinq-norm-merged")
+        try FullRankTestSupport.writeBaseCheckpoint(try TinyModel.make(.qwen3Small), family: .qwen3Small, to: baseDir)
+        try FileManager.default.copyItem(at: trainedDir, to: normOnlyDir)
+
+        let baseArrays = try MLX.loadArrays(url: baseDir.appending(component: "model.safetensors"))
+        let normKey = "model.layers.0.input_layernorm.weight"
+        let baseNorm = try #require(baseArrays[normKey])
+        let deltaVal = MLXArray(Array(repeating: Float(0.25), count: baseNorm.size), baseNorm.shape)
+        try MLX.save(arrays: [normKey: deltaVal], url: normOnlyDir.appending(component: FullRankDeltaAdapterContainer.deltasFile))
+
+        _ = try WeightConverter(precision: .affine(bits: 4, groupSize: 32), adapter: nil, recipe: .sinq).run(source: baseDir, output: sinqBaseDir)
+        _ = try WeightConverter(precision: .affine(bits: 4, groupSize: 32), adapter: normOnlyDir, recipe: .sinq).run(source: baseDir, output: sinqNormDir)
+
+        let sinqBaseArrays = try MLX.loadArrays(url: sinqBaseDir.appending(component: "model.safetensors"))
+        let sinqMergedArrays = try MLX.loadArrays(url: sinqNormDir.appending(component: "model.safetensors"))
+        let normBaseOut = try #require(sinqBaseArrays[normKey]).asType(.float32)
+        let normMergedOut = try #require(sinqMergedArrays[normKey]).asType(.float32)
+        eval(normBaseOut, normMergedOut, baseNorm, deltaVal)
+        let colScale = normBaseOut / baseNorm.asType(.float32)
+        let expectedMerged = (baseNorm.asType(.float32) + deltaVal) * colScale
+        #expect(FullRankTestSupport.maxAbsDiff(normMergedOut, expectedMerged) < 1e-3)
+    }
+
+    @Test("FullRankTrainer gradAccumSteps=2 runs MuonClip QK-clipping and masked logit telemetry")
+    func gradAccumTwoMuonClipAndTelemetry() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "fullrank-accum-mc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let corpusURL = try FullRankTestSupport.writeSampleCorpus(to: scratch, count: 6)
+        let outDir = scratch.appending(component: "accum-mc-out")
+        let engine = try await TinyModel.engine(.qwen3Small)
+        let container = try #require(await engine.container)
+        let beforeWeights = await DistillTests.baseWeights(container)
+
+        var req = CorpusTrainRequest(corpus: CorpusSourceSpec(source: corpusURL.path, maxRows: 6))
+        req.fullRank = true
+        req.gradAccumSteps = 2
+        req.batchSize = 2
+        req.iterations = 2
+        req.learningRate = 2e-3
+        req.maxSeqLen = 256
+        req.checkpointEvery = 0
+        req.stabilityTelemetryEvery = 1
+        req.optimizer = .muonclip
+        var opts = TrainingOptimizerOptions(kind: .muonclip)
+        opts.qkClipTau = 1.0
+        opts.qkClipAlpha = 0.5
+        req.optimizerOptions = opts
+        req.output = outDir.path
+
+        let report = try await engine.trainCorpus(req, lease: nil)
+        #expect(report.losses.count == 2 && report.losses.allSatisfy(\.isFinite))
+        #expect(report.provenance?.qkClipCurve?.count == 2)
+        #expect(report.provenance?.stabilitySummary != nil)
+        #expect(await DistillTests.baseWeights(container) == beforeWeights)
+    }
+}

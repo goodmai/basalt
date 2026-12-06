@@ -72,7 +72,20 @@ public struct GEPAOptimizer: Sendable {
         guard !tasks.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "gepa: tasks file '\(url.path)' contains zero tasks")
         }
-        return tasks
+        return deduplicateTaskIds(tasks)
+    }
+
+    static func deduplicateTaskIds(_ tasks: [GEPATask]) -> [GEPATask] {
+        var used: Set<String> = []
+        return tasks.map { task in
+            var candidate = task.id.isEmpty ? "task" : task.id
+            var suffix = 2
+            while !used.insert(candidate).inserted {
+                candidate = "\(task.id.isEmpty ? "task" : task.id)-\(suffix)"
+                suffix += 1
+            }
+            return candidate == task.id ? task : task.withId(candidate)
+        }
     }
 
     public static func partitionTasks(_ tasks: [GEPATask], seed: UInt64) -> (train: [GEPATask], pareto: [GEPATask]) {
@@ -106,8 +119,9 @@ public struct GEPAOptimizer: Sendable {
             throw BasaltError.invalidRequestStructure(details: "gepa: tasks array must not be empty")
         }
         try HarnessLeakGuard.assertClean(harness: base)
+        let uniqueTasks = Self.deduplicateTaskIds(tasks)
         let baseReport = HarnessValidator.validate(base, spec: spec)
-        let partitioned = Self.partitionTasks(tasks, seed: config.seed)
+        let partitioned = Self.partitionTasks(uniqueTasks, seed: config.seed)
         var state = GEPAMutableRunState(
             pool: GEPAParetoPool(paretoTaskIds: partitioned.pareto.map(\.id)),
             rng: SplitMix64(seed: config.seed)
@@ -144,7 +158,7 @@ public struct GEPAOptimizer: Sendable {
             state: &state
         )
         return await GEPAProposalSupport.buildFinalResult(
-            tasks: tasks,
+            tasks: uniqueTasks,
             paretoTasks: partitioned.pareto,
             base: base,
             spec: spec,

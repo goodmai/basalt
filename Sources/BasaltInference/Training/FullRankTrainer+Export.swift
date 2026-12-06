@@ -64,39 +64,9 @@ extension FullRankTrainer {
                 optimizer: session.optimizer, model: model, monitor: monitor
             )
         }
-        try Task.checkCancellation()
-        let sample = monitor.shouldSample(step: step)
-        let before = sample ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
-        let module: Module = model
-        let stepFn = valueAndGrad(model: module) { _, arrays in
-            let logits = model(arrays[0], cache: nil).asType(.float32)
-            let loss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum()
-                / maximum(arrays[2].sum(), 1)
-            return sample ? [loss, stopGradient(logits)] : [loss]
-        }
-        var accum: [String: MLXArray] = [:]
-        var totalLoss: Float = 0
-        var firstLogits: MLXArray?
-        let microSize = min(session.request.batchSize, rows.count)
-        for micro in 0 ..< accumSteps {
-            let batch = (0 ..< microSize).map { rows[((step * accumSteps + micro) * microSize + $0) % rows.count] }
-            let (inputs, targets, mask) = MLXInferenceEngine.distillBatch(batch)
-            let (values, grads) = stepFn(module, [inputs, targets, mask])
-            eval(values)
-            totalLoss += values[0].item(Float.self)
-            if sample && micro == 0 && values.count > 1 { firstLogits = values[1] }
-            for (k, g) in grads.flattened() { accum[k] = accum[k].map { $0 + g } ?? g }
-            eval(Array(accum.values))
-        }
-        let scale = 1.0 / Float(accumSteps)
-        let averaged = ModuleParameters.unflattened(accum.map { ($0.key, $0.value * scale) })
-        session.optimizer.update(model: module, gradients: averaged)
-        eval(module, session.optimizer.innerState())
-        Memory.clearCache()
-        let telemetry = sample ? TrainingStabilityMonitor.computeStepTelemetry(
-            step: step, before: before, after: model.trainableParameters(), gradients: averaged, logits: firstLogits, topK: monitor.topK
-        ) : nil
-        return DistillStepOutput(loss: totalLoss / Float(accumSteps), telemetry: telemetry, qkClip: nil, adaLoRASensitivities: [:])
+        return try executeAccumulatedStep(
+            rows: rows, step: step, accumSteps: accumSteps, session: session, model: model, monitor: monitor
+        )
     }
 
     static func exportDeltas(context: ModelContext, session: FullRankSession) throws {
@@ -141,5 +111,102 @@ extension FullRankTrainer {
         }
         if !batch.isEmpty { eval(batch) }
         return deltas
+    }
+}
+
+private extension FullRankTrainer {
+    struct MicroClipInput {
+        let inputs: MLXArray
+        let validLengths: [Int]
+    }
+
+    static func executeAccumulatedStep(
+        rows: [DistillRow],
+        step: Int,
+        accumSteps: Int,
+        session: FullRankSession,
+        model: any LanguageModel,
+        monitor: TrainingStabilityMonitor
+    ) throws -> DistillStepOutput {
+        try Task.checkCancellation()
+        let usesQKClip = session.optimizer.usesQKClip
+        if usesQKClip { try QKClipController.validateTrainableSupport(for: model, prefix: "train") }
+        let sample = monitor.shouldSample(step: step)
+        let before = sample ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
+        let module: Module = model
+        let stepFn = makeAccumStepFn(model: model, sample: sample)
+        var accum: [String: MLXArray] = [:]
+        var totalLoss: Float = 0
+        var observation: TrainingStabilityMonitor.LogitObservation?
+        var clipInputs: [MicroClipInput] = []
+        let microSize = min(session.request.batchSize, rows.count)
+        let (averaged, qkClip) = try MLXInferenceEngine.withTrainingMode(module) {
+            for micro in 0 ..< accumSteps {
+                try Task.checkCancellation()
+                let batch = (0 ..< microSize).map { rows[((step * accumSteps + micro) * microSize + $0) % rows.count] }
+                let (inputs, targets, mask) = MLXInferenceEngine.distillBatch(batch)
+                if usesQKClip { clipInputs.append(MicroClipInput(inputs: inputs, validLengths: batch.map { max(0, $0.tokens.count - 1) })) }
+                let (values, grads) = stepFn(module, [inputs, targets, mask])
+                eval(values)
+                let stepLoss = (values.count > 1 && values[0].item(Float.self).isFinite) ? values[1].item(Float.self) : values[0].item(Float.self)
+                totalLoss += stepLoss
+                if sample && micro == 0 && values.count > 2 { observation = .init(logits: values[2], mask: mask) }
+                for (k, g) in grads.flattened() { accum[k] = accum[k].map { $0 + g } ?? g }
+                eval(Array(accum.values))
+            }
+            let scale = 1.0 / Float(accumSteps)
+            let averaged = ModuleParameters.unflattened(accum.map { ($0.key, $0.value * scale) })
+            session.optimizer.update(model: module, gradients: averaged)
+            eval(module, session.optimizer.innerState())
+            let clipStats = usesQKClip ? applyAccumQKClip(model: model, batches: clipInputs, options: session.optimizer.options) : nil
+            return (averaged, clipStats)
+        }
+        Memory.clearCache()
+        let telemetry = sample ? TrainingStabilityMonitor.computeStepTelemetry(
+            step: step, before: before, after: model.trainableParameters(), gradients: averaged, logitObservation: observation, topK: monitor.topK
+        ) : nil
+        return DistillStepOutput(loss: totalLoss / Float(accumSteps), telemetry: telemetry, qkClip: qkClip, adaLoRASensitivities: [:])
+    }
+
+    static func makeAccumStepFn(
+        model: any LanguageModel,
+        sample: Bool
+    ) -> (Module, [MLXArray]) -> ([MLXArray], NestedDictionary<String, MLXArray>) {
+        valueAndGrad(model: model as Module) { _, arrays in
+            let ((logits, taskLoss), moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                let logits = model(arrays[0], cache: nil).asType(.float32)
+                let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)
+                return (logits, taskLoss)
+            }
+            let objective = taskLoss + moeAux
+            var out = [objective, stopGradient(taskLoss)]
+            if sample { out.append(stopGradient(logits)) }
+            return out
+        }
+    }
+
+    static func applyAccumQKClip(
+        model: any LanguageModel,
+        batches: [MicroClipInput],
+        options: TrainingOptimizerOptions
+    ) -> QKClipStats {
+        let layers = QKClipController.attentionLayers(of: model)
+        guard !layers.isEmpty, !batches.isEmpty else { return .empty }
+        let probe = QKResidualProbe()
+        var combined: [MLXArray]?
+        for batch in batches where batch.inputs.dim(-1) > 0 {
+            probe.reset()
+            _ = QKClipController.forward(model, inputs: batch.inputs, probe: probe)
+            let cur = QKClipController.layerMaxLogits(
+                model: model, layers: layers, inputs: batch.inputs, probe: probe, isCausal: true, validLengths: batch.validLengths
+            )
+            probe.reset()
+            combined = combined.map { zip($0, cur).map { MLX.maximum($0, $1) } } ?? cur
+        }
+        guard let maxArrays = combined, !maxArrays.isEmpty else { return .empty }
+        eval(maxArrays)
+        return QKClipController.applyClip(
+            model: model, layers: layers, layerMaxLogitArrays: maxArrays, tau: options.qkClipTau, alpha: options.qkClipAlpha
+        )
     }
 }

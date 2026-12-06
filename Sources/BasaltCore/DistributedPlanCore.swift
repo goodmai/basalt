@@ -104,7 +104,14 @@ public struct ClusterPeerEndpoint: Sendable, Equatable, Codable {
 
     public init(peerId: String, scheme: String = "http", host: String, port: Int) throws(ClusterError) {
         let trimmedId = peerId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedId.isEmpty else { throw .invalidEndpoint("peerId must not be empty") }
+        guard !trimmedId.isEmpty,
+              trimmedId != ".",
+              trimmedId != "..",
+              !trimmedId.contains("/"),
+              !trimmedId.contains("\\"),
+              !trimmedId.contains("\0") else {
+            throw .invalidEndpoint("peerId '\(peerId)' is empty or contains unsafe path characters")
+        }
         let normalizedScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard normalizedScheme == "http" || normalizedScheme == "https" || normalizedScheme == "loopback" else {
             throw .invalidEndpoint("unsupported scheme '\(scheme)'")

@@ -84,6 +84,14 @@ package struct ClassicPEFTServingRuntime {
         return nil
     }
 
+    package func validatePrefixKVCompatibility(parameters: GenerateParameters) throws(BasaltError) {
+        if prefixKVPairs != nil, parameters.kvBits != nil || parameters.kvScheme != nil {
+            throw .invalidRequestStructure(
+                details: "prefix_tuning: compressed or quantized KV caches (--kv-bits) cannot combine with initial KV prefix prefill"
+            )
+        }
+    }
+
     package func injectPrefixCachesIfNeeded(into caches: [any KVCache]) throws {
         guard case .prefixTuning(let pairs) = mode else { return }
         try ClassicPEFTCompatibility.validateSimpleKVCaches(caches, methodLabel: "prefix_tuning")

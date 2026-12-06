@@ -28,8 +28,9 @@ package actor ClusterWorkerNodeActor {
     private let secret: String
     private let expectedRunId: String?
     private let computeGate: LoopbackComputeGate
-    private var seenChallengeNonces: Set<Data> = []
+    private var seenChallengeNonces = ClusterFrameAuth.BoundedNonceCache()
     private var sessionKey: Data?
+    private var sessionEpoch: UInt64 = 0
     private var activeChallengerId: String?
     private var inboundReplay = ClusterFrameAuth.ReplayWindow()
     private var nextOutboundSeq: UInt64 = 1
@@ -109,6 +110,7 @@ package actor ClusterWorkerNodeActor {
         }
         let accepted = try ClusterFrameAuth.acceptChallenge(challenge, responder: identity, secret: secret)
         seenChallengeNonces.insert(challenge.nonce)
+        sessionEpoch &+= 1
         sessionKey = accepted.sessionKey
         activeChallengerId = challenge.challengerId
         inboundReplay = ClusterFrameAuth.ReplayWindow()
@@ -120,19 +122,23 @@ package actor ClusterWorkerNodeActor {
         guard let key = sessionKey else {
             throw .unauthenticatedPeer(peerId: identity.peerId)
         }
+        let expectedSessionEpoch = sessionEpoch
         let decoded = try ClusterFrameAuth.openFrame(
             sealedFrame.bytes, sessionKey: key, replayWindow: &inboundReplay)
         guard let request = try? JSONDecoder().decode(ClusterWorkRequest.self, from: decoded.payload) else {
             throw .malformedFrame("unable to decode work request on '\(identity.peerId)'")
         }
         let response = try await computeGate.execute(peerId: identity.peerId, request: request)
+        guard sessionEpoch == expectedSessionEpoch, let activeKey = sessionKey else {
+            throw .unauthenticatedPeer(peerId: identity.peerId)
+        }
         guard let payload = try? JSONEncoder().encode(response) else {
             throw .malformedFrame("unable to encode work response on '\(identity.peerId)'")
         }
         let seq = nextOutboundSeq
         nextOutboundSeq += 1
         return try ClusterFrameAuth.sealFrame(
-            kind: .tensor, epoch: decoded.epoch, sequence: seq, payload: payload, sessionKey: key)
+            kind: .tensor, epoch: decoded.epoch, sequence: seq, payload: payload, sessionKey: activeKey)
     }
 
     package func handleDisconnect(peerId: String) throws(ClusterError) {
@@ -142,6 +148,7 @@ package actor ClusterWorkerNodeActor {
         guard peerId == identity.peerId || peerId == activeChallengerId else {
             throw .unauthenticatedPeer(peerId: peerId)
         }
+        sessionEpoch &+= 1
         sessionKey = nil
         activeChallengerId = nil
     }

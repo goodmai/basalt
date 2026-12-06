@@ -100,12 +100,13 @@ public struct GEPAParetoPool: Codable, Sendable, Equatable {
     }
 
     private func dominates(_ a: GEPACandidateRecord, _ b: GEPACandidateRecord) -> Bool {
+        let tieEps = 1e-12
         var strictlyBetter = false
         for taskId in paretoTaskIds {
             let sa = a.scoresByTask[taskId] ?? 0
             let sb = b.scoresByTask[taskId] ?? 0
-            if sa + 1e-9 < sb { return false }
-            if sa > sb + 1e-9 { strictlyBetter = true }
+            if sa + tieEps < sb { return false }
+            if sa > sb + tieEps { strictlyBetter = true }
         }
         if strictlyBetter { return true }
         if a.totalTokens != b.totalTokens { return a.totalTokens < b.totalTokens }

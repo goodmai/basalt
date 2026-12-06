@@ -271,7 +271,7 @@ public struct SharedALoRACacheStore {
                 materialized.append(materialized[sourceIdx])
             } else {
                 materialized.append(Self.materializeLayer(
-                    prefill: entry.layers[idx], head: tenant.layers[idx], layer: layer, seqLen: tokens.count))
+                    prefill: entry.layers[idx], head: tenant.layers[layer.index], layer: layer, seqLen: tokens.count))
             }
         }
         return materialized

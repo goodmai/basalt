@@ -6,7 +6,7 @@ import Foundation
 struct DistillSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "distill",
-        abstract: "Distill a teacher behind an API into a LoRA for the local model; set BASALT_TEACHER_URL and BASALT_TEACHER_API_KEY for the key"
+        abstract: "Distill a teacher behind an API into an adapter (LoRA, DoRA, QA-LoRA, AdaLoRA, VeRA, PHM, OFT, MoE-LoRA, basis/sparse, or classic PEFT) for the local model; set BASALT_TEACHER_URL and BASALT_TEACHER_API_KEY"
     )
 
     static let generalPrompts = ["Explain what a hash table is in two sentences.", "Write a haiku about autumn.", "What is the capital of Australia?", "Summarize why the sky looks blue."]
@@ -47,7 +47,7 @@ struct DistillSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Training iterations")
     var iterations: Int = 200
 
-    @Option(name: .long, help: "LoRA rank")
+    @Option(name: .long, help: "LoRA rank (or PHM / HiRA / RoRA / LR-LoRA factor rank)")
     var rank: Int = 16
 
     @Option(name: .long, help: "Optimizer learning rate")
@@ -96,6 +96,7 @@ struct DistillSubcommand: AsyncParsableCommand {
     func validate() throws {
         try optimizerOptions.validate()
         try adapter.validate()
+        try basisOptions.validate(adapterMethod: adapter.adapterMethod)
         try classicOptions.validate(adapterMethod: adapter.adapterMethod)
         try moeOptions.validate(adapterMethod: adapter.adapterMethod)
         if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {

@@ -36,8 +36,8 @@ struct FullRankTrainingOptions: ParsableArguments {
         if let method = adapter.adapterMethod {
             throw ValidationError("--full-rank cannot be combined with --adapter-method \(method)")
         }
-        if adapter.hasImpliedOFT || adapter.hasImpliedPHM || adapter.hasImpliedLoRA {
-            throw ValidationError("--full-rank cannot be combined with LoRA, PHM, or OFT adapter flags")
+        if adapter.hasImpliedOFT || adapter.hasImpliedPHM || adapter.hasImpliedLoRA || adapter.hasImpliedQALoRA {
+            throw ValidationError("--full-rank cannot be combined with LoRA, QA-LoRA, PHM, or OFT adapter flags")
         }
         try conflicts.validate()
     }
@@ -51,6 +51,7 @@ struct FullRankConflictContext {
     let hasMoE: Bool
     let hasSpectralOrVeRA: Bool
     let hasQAT: Bool
+    let hasClassicOrBasis: Bool
 
     func validate() throws {
         if adaLoRATargetRank != nil {
@@ -73,6 +74,9 @@ struct FullRankConflictContext {
         }
         if hasQAT {
             throw ValidationError("--full-rank cannot be combined with --qad, --qarl, or --qat-target")
+        }
+        if hasClassicOrBasis {
+            throw ValidationError("--full-rank cannot be combined with classic PEFT or alternative basis options")
         }
     }
 }

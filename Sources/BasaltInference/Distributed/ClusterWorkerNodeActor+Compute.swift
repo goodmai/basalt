@@ -214,6 +214,21 @@ package enum ClusterWorkerComputeMath {
         }
     }
 
+    static func decodeCheckedFloats(
+        _ serialized: SerializedTensor,
+        key: String,
+        activeShapes: [String: [Int]]
+    ) throws(ClusterError) -> (floats: [Float], shape: [Int]) {
+        let decoded = try serialized.decodeFloats()
+        if let expected = activeShapes[key] {
+            guard expected == serialized.shape else {
+                throw .malformedFrame("tensor shape mismatch for '\(key)': expected \(expected), got \(serialized.shape)")
+            }
+            return (decoded, expected)
+        }
+        return (decoded, serialized.shape)
+    }
+
     private static func runSyncParameters(
         model: any LanguageModel,
         fedMode: FederatedPEFTMode?,
@@ -224,8 +239,10 @@ package enum ClusterWorkerComputeMath {
             try PerFedLoRAAggregator.validateWireKeys(wireParams.keys, mode: fedMode, peerId: "coordinator")
         }
         var active = context.params
-        for (key, serialized) in wireParams { active[key] = try serialized.decodeFloats() }
         let activeShapes = context.shapes.isEmpty ? DiLoCoTrainer.extractShapes(from: model) : context.shapes
+        for (key, serialized) in wireParams {
+            active[key] = try decodeCheckedFloats(serialized, key: key, activeShapes: activeShapes).floats
+        }
         DiLoCoTrainer.applyTrainableMap(active, shapes: activeShapes, to: model)
         return (.syncAck(peerId: context.peerId), active)
     }
@@ -242,8 +259,10 @@ package enum ClusterWorkerComputeMath {
         }
         let started = ContinuousClock.now
         var active = context.params
-        for (key, serialized) in wireParams { active[key] = try serialized.decodeFloats() }
         let activeShapes = context.shapes.isEmpty ? DiLoCoTrainer.extractShapes(from: model) : context.shapes
+        for (key, serialized) in wireParams {
+            active[key] = try decodeCheckedFloats(serialized, key: key, activeShapes: activeShapes).floats
+        }
         DiLoCoTrainer.applyTrainableMap(active, shapes: activeShapes, to: model)
         guard let step = DistributedBatchLossMath.computeMaskedLossAndGradients(model: model, samples: resolvedBatches) else {
             throw .malformedFrame("zero2 worker '\(context.peerId)' failed gradient computation on batch")
@@ -306,8 +325,9 @@ enum ClusterWorkerFederatedMath {
         var globalMap: [String: [Float]] = [:]
         var activeShapes = context.shapes.isEmpty ? DiLoCoTrainer.extractShapes(from: model) : context.shapes
         for (key, serialized) in roundSpec.wireGlobal {
-            globalMap[key] = try serialized.decodeFloats()
-            if activeShapes[key] == nil { activeShapes[key] = serialized.shape }
+            let decoded = try ClusterWorkerComputeMath.decodeCheckedFloats(serialized, key: key, activeShapes: activeShapes)
+            globalMap[key] = decoded.floats
+            activeShapes[key] = decoded.shape
         }
         DiLoCoTrainer.applyTrainableMap(globalMap, shapes: activeShapes, to: model)
         let innerOpt = AdamW(learningRate: roundSpec.lr, weightDecay: 0.01)
@@ -319,7 +339,10 @@ enum ClusterWorkerFederatedMath {
         var rawPseudo: [String: SerializedTensor] = [:]
         var packets: [String: PowerSGDLowRankPacket] = [:]
         for key in globalMap.keys.sorted() {
-            guard let gTheta = globalMap[key], let lTheta = updatedLocal[key], gTheta.count == lTheta.count else { continue }
+            guard let gTheta = globalMap[key], let lTheta = updatedLocal[key] else { continue }
+            guard gTheta.count == lTheta.count else {
+                throw .malformedFrame("diloco parameter length mismatch for '\(key)': \(gTheta.count) vs \(lTheta.count)")
+            }
             var delta = [Float](repeating: 0, count: gTheta.count)
             for i in gTheta.indices { delta[i] = gTheta[i] - lTheta[i] }
             let shape = activeShapes[key] ?? [delta.count]
@@ -356,12 +379,11 @@ enum ClusterWorkerFederatedMath {
         var anchorVectors: [String: [Float]] = [:]
         var anchorArrays: [String: MLXArray] = [:]
         for (key, tensor) in roundSpec.wireShared {
-            let decoded = try tensor.decodeFloats()
-            mergedInit[key] = decoded
-            anchorVectors[key] = decoded
-            let shape = activeShapes[key] ?? tensor.shape
-            activeShapes[key] = shape
-            anchorArrays[key] = MLXArray(decoded, shape)
+            let decoded = try ClusterWorkerComputeMath.decodeCheckedFloats(tensor, key: key, activeShapes: activeShapes)
+            mergedInit[key] = decoded.floats
+            anchorVectors[key] = decoded.floats
+            activeShapes[key] = decoded.shape
+            anchorArrays[key] = MLXArray(decoded.floats, decoded.shape)
         }
         DiLoCoTrainer.applyTrainableMap(mergedInit, shapes: activeShapes, to: model)
         let innerOpt = AdamW(learningRate: roundSpec.lr, weightDecay: 0.0)
@@ -478,6 +500,7 @@ extension LoopbackComputeGate {
     }
 
     package func execute(peerId: String, request: ClusterWorkRequest) async throws(ClusterError) -> ClusterWorkResponse {
+        if let hook = consumeExecuteHook() { await hook() }
         let context = ClusterWorkerExecutionContext(
             peerId: peerId, params: peerParameters[peerId] ?? [:], shapes: peerShapes, fallbackBatches: peerBatches[peerId] ?? []
         )
@@ -491,6 +514,9 @@ extension LoopbackComputeGate {
                 model: sharedStandaloneModel, request: request, context: context, efByKey: &efByKey)
         } else if let sharedContainer {
             let outcome = try await executeInContainer(sharedContainer, request: request, context: context, efByKey: efByKey)
+            guard peerParameters[peerId] != nil else {
+                throw .peerDisconnected(peerId: peerId, reason: "rank removed while executing")
+            }
             peerParameters[peerId] = outcome.updatedParams
             peerEF21[peerId] = outcome.efByKey
             return outcome.response

@@ -143,7 +143,7 @@ struct DistributedTrainingOptions: ParsableArguments {
             _ = try ClusterFrameAuth.validateSecret(rawSecret)
             resolvedSecret = rawSecret
         } else if localWorkers != nil {
-            resolvedSecret = "local-loopback-ephemeral-cluster-secret-key"
+            resolvedSecret = try ClusterFrameAuth.randomBytes(count: 32).base64EncodedString()
         } else {
             throw ValidationError("distributed cluster mode requires --cluster-secret, BASALT_CLUSTER_SECRET, or --cluster-config")
         }

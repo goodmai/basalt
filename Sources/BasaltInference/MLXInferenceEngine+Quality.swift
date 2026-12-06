@@ -15,7 +15,9 @@ extension MLXInferenceEngine {
         let kv = parameters
         let hints = modelFacts.coDesignHints
         let patchConfig = configuration.peftKVCoDesign.patchKV
-        let cacheKey = "quality|\(kv.kvBits ?? 0)|\(kv.kvScheme ?? "")"
+        let expectedAdapter = modelFacts.adapter
+        let expectedFence = modelFacts.cacheFence
+        let cacheKey = "quality|\(kv.kvBits ?? 0)|\(kv.kvScheme ?? "")|\(expectedAdapter ?? "")"
         let cachedPatches = modelFacts.patchKVResiduals[cacheKey]
         let epoch = modelEpoch
         let servedWeights = activeServedAdapter?.weights
@@ -40,7 +42,9 @@ extension MLXInferenceEngine {
                     classicRuntime: classicRuntime)
                 return (result, newlyCalibrated)
             }
-            if let calibrated, !calibrated.isEmpty {
+            if let calibrated, !calibrated.isEmpty,
+               self.container === container, modelEpoch == epoch,
+               modelFacts.cacheFence == expectedFence, modelFacts.adapter == expectedAdapter, !modelModified {
                 record(.learned(epoch) { $0.patchKVResiduals[cacheKey] = calibrated })
             }
             return positions
@@ -74,6 +78,7 @@ extension MLXInferenceEngine {
                 path: row.model, reason: "the reference uses token id \(row.maxTokenID), which this model's tokenizer does not have, so it has another tokenizer")
         }
         var cache = try context.model.newCache(parameters: parameters)
+        try classicRuntime?.validatePrefixKVCompatibility(parameters: parameters)
         try classicRuntime?.injectPrefixCachesIfNeeded(into: cache)
         var state: LMOutput.State?
         var positions: [QualityPosition] = []

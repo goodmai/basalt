@@ -207,7 +207,7 @@ extension UniversalSourceReader {
             let factor = (gs.reshaped([count]).asType(.float32) / Float(448 * 6)).reshaped(sliceShape)
             return (deq * factor).asType(outDType)
         }
-        let scalarGS = globalScale.flatMap { $0.size == 1 ? ($0.ndim == 0 ? $0 : $0.reshaped([])) : nil }
+        let scalarGS = globalScale.flatMap { $0.size == 1 ? ($0.ndim == 0 ? $0 : $0.reshaped([])).asType(.float32) : nil }
         return dequantized(
             weight, scales: scales, biases: biases,
             groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode,

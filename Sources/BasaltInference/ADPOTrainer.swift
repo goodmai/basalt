@@ -300,6 +300,7 @@ extension ADPOTrainer {
     ) -> MLXArray {
         let pLen = promptIds.count
         let rLen = responseIds.count
+        guard pLen >= 1, rLen >= 1 else { return MLXArray([Float](), [0]) }
         let full = promptIds + responseIds
         let inputs = MLXArray(full.dropLast().map(Int32.init)).reshaped([1, pLen + rLen - 1])
         let logits = model(inputs, cache: nil)
@@ -316,12 +317,16 @@ extension ADPOTrainer {
         pairs: [TokenizedPreferencePair]
     ) -> Float {
         guard !pairs.isEmpty else { return 0 }
+        let wasTraining = model.training
+        model.train(false)
+        defer { model.train(wasTraining) }
         let chunkSize = 128
         var total: Float = 0
+        var validPairs = 0
         for pair in pairs {
             let pLen = pair.promptIds.count
             let rLen = pair.chosenIds.count
-            guard rLen > 0 else { continue }
+            guard pLen >= 1, rLen >= 1 else { continue }
             let full = pair.promptIds + pair.chosenIds
             let inputs = MLXArray(full.dropLast().map(Int32.init)).reshaped([1, pLen + rLen - 1])
             let logits = model(inputs, cache: nil)
@@ -342,8 +347,9 @@ extension ADPOTrainer {
                 offset = end
             }
             total += sumEnt / Float(rLen)
+            validPairs += 1
         }
-        return total / Float(pairs.count)
+        return validPairs > 0 ? total / Float(validPairs) : 0
     }
 
     public static func measurePassAtKDiversity(

@@ -71,6 +71,7 @@ public struct DiscriminativeLRConfig: Sendable, Codable, Equatable {
         if key.contains("lm_head")
             || key.contains("embed_out")
             || key.contains("soft_prompt")
+            || key.contains("reparam_fc")
             || key.contains("per_layer_projection_norm")
             || key.hasSuffix(".norm.weight")
             || key.hasSuffix(".norm.bias")

@@ -44,7 +44,7 @@ package enum StaticW4A8Calibrator {
 
         func calibratedScales() throws(BasaltError) -> MLXArray {
             let floor = MLXArray(Float(1e-6))
-            let peak = maxAbs ?? MLXArray(Float(448.0e-6)).reshaped(defaultShape)
+            let peak = maxAbs ?? MLXArray.full(defaultShape, values: MLXArray(Float(448.0e-6)), dtype: .float32)
             let scales = maximum(peak / Float(448.0), floor).asType(.float32)
             eval(scales)
             let spec = QATStaticActivationSpec(granularity: granularity, groupSize: groupSize, activationBits: 8)
@@ -113,7 +113,7 @@ package enum StaticW4A8Calibrator {
         var wrapped: [(String, ActScaleObserver)] = []
         var updates: [(String, Module)] = []
         for (path, mod) in root.leafModules().flattened() {
-            guard type(of: mod) == QuantizedLinear.self,
+            guard type(of: mod) == QuantizedLinear.self || mod is SmallMQuantizedLinear,
                   !MACaQRefiner.isExcludedTargetPath(path),
                   let ql = mod as? QuantizedLinear,
                   ql.mode == .affine,

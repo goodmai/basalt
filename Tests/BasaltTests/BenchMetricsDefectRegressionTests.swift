@@ -8,6 +8,7 @@ import Testing
 @testable import BasaltBench
 @testable import BasaltCore
 @testable import BasaltInference
+@testable import BasaltServer
 
 @Suite("BasaltBench metric, comparator, runner, and dataset regressions (A-B5, A-B6, A-B7, A-B8, A-B12)")
 struct BenchMetricsDefectRegressionTests {
@@ -74,7 +75,7 @@ struct BenchMetricsDefectRegressionTests {
             let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"only reasoning\"}}]}\n\ndata: [DONE]\n\n"
             return Response(status: .ok, headers: [.contentType: "text/event-stream"], body: .init(byteBuffer: ByteBuffer(string: sse)))
         }
-        try await Application(router: router).test(.live) { client in
+        try await Application(router: router, server: BasaltHTTPServer.http1()).test(.live) { client in
             let port = try #require(client.port)
             let live = BenchmarkEndpoint.live(baseURL: try #require(URL(string: "http://localhost:\(port)")))
             let (json, reply) = try await live.postJSON("/v1/chat/completions", payload: ["model": "m", "stream": true])

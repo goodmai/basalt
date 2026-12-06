@@ -11,14 +11,14 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
             return URL(fileURLWithPath: expanded)
         }
         if !spec.hasPrefix("/"), !spec.hasPrefix("."), !spec.hasPrefix("~") {
+            if let resolved = ModelCache.resolve(repoId: spec, root: cacheRoot) {
+                return resolved
+            }
             let folder = cacheRoot.appending(path: "models--" + spec.replacingOccurrences(of: "/", with: "--"))
             let snaps = folder.appending(component: "snapshots")
             if let names = try? FileManager.default.contentsOfDirectory(atPath: snaps.path).filter({ !$0.hasPrefix(".") }).sorted(),
                let last = names.last {
                 return snaps.appending(component: last)
-            }
-            if let resolved = ModelCache.resolve(repoId: spec) {
-                return resolved
             }
         }
         throw .modelNotFound(identifier: spec)

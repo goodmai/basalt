@@ -79,7 +79,7 @@ enum RemoteStub {
     static func serve<T: Sendable>(_ body: @Sendable (URL, RemoteStubLog) async throws -> T) async throws -> T {
         let log = RemoteStubLog()
         let (hang, release) = AsyncStream<Void>.makeStream()
-        let app = Application(router: router(log, hang: hang))
+        let app = Application(router: router(log, hang: hang), server: BasaltHTTPServer.http1())
         return try await app.test(.live) { client in
             defer { release.finish() }
             let port = try #require(client.port)

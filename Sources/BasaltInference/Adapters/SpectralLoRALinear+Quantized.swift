@@ -80,7 +80,7 @@ extension QuantizedSpectralLoRALinear {
         return try decomposeForFormat(dense: denseBase, spec: spec)
     }
 
-    private static func resolveQuantizedResidual(
+    static func resolveQuantizedResidual(
         linear: QuantizedLinear,
         scale: Float,
         initMethod: AdapterInitMethod,
@@ -112,6 +112,32 @@ extension QuantizedSpectralLoRALinear {
 }
 
 extension QuantizedSpectralLoRALinear {
+    static func quantizedFusedLinear(layer: QuantizedLinear, mergedDense: MLXArray) -> QuantizedLinear {
+        let computeDType = PEFTLoRAReader.computeType(of: layer)
+        let merged = mergedDense.asType(computeDType)
+        if layer.mode == .nvfp4, layer.globalScale != nil {
+            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: computeDType)
+            return QuantizedLinear(
+                weight: pack.wq,
+                bias: layer.bias,
+                scales: pack.scales,
+                biases: nil,
+                groupSize: layer.groupSize,
+                bits: layer.bits,
+                mode: layer.mode,
+                globalScale: pack.globalScale
+            )
+        }
+        return QuantizedLinear(
+            weight: merged,
+            bias: layer.bias,
+            groupSize: layer.groupSize,
+            bits: layer.bits,
+            mode: layer.mode,
+            globalScale: layer.globalScale
+        )
+    }
+
     public func materializeDeltaWeight() -> MLXArray {
         let residual = SpectralLoRAMath.baseDenseWeight(of: self)
         return (residual + SpectralLoRAMath.factorProduct(a: loraA, b: loraB, scale: scale)) - baseWeightMatrix
@@ -119,29 +145,8 @@ extension QuantizedSpectralLoRALinear {
 
     public func fused() -> Module {
         let residual = SpectralLoRAMath.baseDenseWeight(of: self)
-        let merged = (residual + SpectralLoRAMath.factorProduct(a: loraA, b: loraB, scale: scale))
-            .asType(PEFTLoRAReader.computeType(of: self))
-        if mode == .nvfp4, globalScale != nil {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: PEFTLoRAReader.computeType(of: self))
-            return QuantizedLinear(
-                weight: pack.wq,
-                bias: bias,
-                scales: pack.scales,
-                biases: nil,
-                groupSize: groupSize,
-                bits: bits,
-                mode: mode,
-                globalScale: pack.globalScale
-            )
-        }
-        return QuantizedLinear(
-            weight: merged,
-            bias: bias,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
+        let merged = residual + SpectralLoRAMath.factorProduct(a: loraA, b: loraB, scale: scale)
+        return Self.quantizedFusedLinear(layer: self, mergedDense: merged)
     }
 
     public func reverted() -> Module {

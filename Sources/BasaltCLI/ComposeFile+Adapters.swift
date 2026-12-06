@@ -82,6 +82,10 @@ extension ComposeFile.Walk {
         case "dora":
             guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
             return .dora(rank: rank, scale: scale)
+        case "qalora":
+            guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
+            let groupSize = integer(field["qalora_group_size"], "\(path).qalora_group_size") ?? 64
+            return .qalora(rank: rank, groupSize: groupSize, scale: scale)
         case "adalora":
             guard let scale = resolvedComposeScale(rank: rank, explicit: explicitScale, alpha: loraAlpha, rslora: useRSLoRA, path: path, node: field["lora_alpha"] ?? node) else { return nil }
             let targetRank = integer(field["target_rank"], "\(path).target_rank") ?? max(1, rank / 2)
@@ -123,6 +127,10 @@ extension ComposeFile.Walk {
                 loadBalanceWeight: lbWeight
             ))
         default:
+            if hasScalePolicy && methodName != "unipelt" {
+                issue("\(path).lora_alpha", field["lora_alpha"] ?? node, "lora_alpha and use_rslora apply to lora, dora, qalora, adalora, moe_lora or unipelt only")
+                return nil
+            }
             if let alt = parseAlternativeMethod(methodName, field: field, rank: rank, explicitScale: explicitScale, path: path) {
                 return alt
             }
@@ -204,7 +212,8 @@ extension ComposeFile.Walk {
             if let parsed = TrainingOptimizerKind(rawValue: rawOpt) {
                 out.optimizer = parsed
             } else {
-                issue("\(path).optimizer", field["optimizer"] ?? node, "must be adamw, muon, muonclip or soap")
+                let allowed = TrainingOptimizerKind.allCases.map(\.rawValue).joined(separator: ", ")
+                issue("\(path).optimizer", field["optimizer"] ?? node, "must be one of: \(allowed)")
             }
         }
         if let ratio = number(field["lora_plus_ratio"], "\(path).lora_plus_ratio") {
@@ -332,7 +341,10 @@ private extension ComposeFile.Walk {
             return .red(REDConfig(scale: explicitScale ?? 1.0))
         case "bitfit":
             let rawMode = text(field["bitfit_mode"], "\(path).bitfit_mode") ?? BitFitMode.injectMissing.rawValue
-            let mode = BitFitMode(rawValue: rawMode) ?? .injectMissing
+            guard let mode = BitFitMode(rawValue: rawMode) else {
+                issue("\(path).bitfit_mode", field["bitfit_mode"] ?? Node.scalar(.init("")), "must be inject_missing or existing_only")
+                return nil
+            }
             return .bitFit(BitFitConfig(mode: mode))
         case "shira", "waveft", "fishmask", "diff_pruning":
             return parseComposeSparseMethod(methodName, field: field, explicitScale: explicitScale, seed: seed, path: path)
@@ -350,10 +362,18 @@ private extension ComposeFile.Walk {
     ) -> AdapterMethod? {
         guard let kind = SparseBasisKind(rawValue: methodName) else { return nil }
         let maskRaw = text(field["shira_mask"], "\(path).shira_mask") ?? SHiRAMaskStrategy.random.rawValue
+        guard let mask = SHiRAMaskStrategy(rawValue: maskRaw) else {
+            issue("\(path).shira_mask", field["shira_mask"] ?? Node.scalar(.init("")), "must be random or magnitude_top_k")
+            return nil
+        }
         let waveletRaw = text(field["waveft_wavelet"], "\(path).waveft_wavelet") ?? WaveletFamily.haar.rawValue
+        guard let wavelet = WaveletFamily(rawValue: waveletRaw) else {
+            issue("\(path).waveft_wavelet", field["waveft_wavelet"] ?? Node.scalar(.init("")), "must be haar or db2")
+            return nil
+        }
         let tuning = SparseTuning(
-            maskStrategy: SHiRAMaskStrategy(rawValue: maskRaw) ?? .random,
-            wavelet: WaveletFamily(rawValue: waveletRaw) ?? .haar,
+            maskStrategy: mask,
+            wavelet: wavelet,
             calibrationSamples: integer(field["fishmask_samples"], "\(path).fishmask_samples") ?? 8,
             l0Weight: number(field["l0_weight"], "\(path).l0_weight").map(Float.init) ?? 1e-3,
             allowAllLayers: flag(field["diff_pruning_allow_all_layers"], "\(path).diff_pruning_allow_all_layers") ?? false

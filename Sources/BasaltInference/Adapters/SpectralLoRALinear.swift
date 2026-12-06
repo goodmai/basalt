@@ -182,25 +182,12 @@ public final class SpectralLoRALinear: Linear, SpectralLoRAAdapterLayer {
     public func fused() -> Module {
         let currentBase = residualCustomBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) } ?? weight.asType(.float32)
         let merged = currentBase + SpectralLoRAMath.factorProduct(a: loraA, b: loraB, scale: scale)
-        if let nf4 = residualCustomBase as? NF4Linear {
-            return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
-        }
-        if let rgs = residualCustomBase as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
-            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
-        }
-        if let ql = residualCustomBase as? QuantizedLinear {
-            let dtype = PEFTLoRAReader.computeType(of: ql)
-            if ql.mode == .nvfp4, ql.globalScale != nil {
-                let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: dtype)
-                return QuantizedLinear(
-                    weight: pack.wq, bias: ql.bias, scales: pack.scales, biases: nil,
-                    groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode, globalScale: pack.globalScale
-                )
-            }
-            return QuantizedLinear(weight: merged.asType(dtype), bias: ql.bias, groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode, globalScale: ql.globalScale)
-        }
-        return Linear(weight: merged.asType(originalWeight.dtype), bias: bias)
+        return Self.fusedCustomOrDense(
+            customBase: residualCustomBase,
+            merged: merged,
+            bias: bias,
+            originalDType: originalWeight.dtype
+        )
     }
 
     public func reverted() -> Module {
@@ -220,7 +207,26 @@ public final class SpectralLoRALinear: Linear, SpectralLoRAAdapterLayer {
 }
 
 extension SpectralLoRALinear {
-    private static func resolveBase(
+    static func fusedCustomOrDense(
+        customBase: Linear?,
+        merged: MLXArray,
+        bias: MLXArray?,
+        originalDType: DType
+    ) -> Module {
+        if let nf4 = customBase as? NF4Linear {
+            return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
+        }
+        if let rgs = customBase as? Raon1GlobalScaledLinear {
+            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
+        }
+        if let ql = customBase as? QuantizedLinear {
+            return QuantizedSpectralLoRALinear.quantizedFusedLinear(layer: ql, mergedDense: merged)
+        }
+        return Linear(weight: merged.asType(originalDType), bias: bias)
+    }
+
+    static func resolveBase(
         linear: Linear,
         scale: Float,
         initMethod: AdapterInitMethod,

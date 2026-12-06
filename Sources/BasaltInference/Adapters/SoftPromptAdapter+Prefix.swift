@@ -124,17 +124,27 @@ package enum SoftPromptForward {
         let batch = tokens.dim(0)
         var hidden = graph.embedInput(tokens)
         let uncached = cache == nil
+        let seedEmptyCaches = !uncached && (cache?.first?.offset ?? 0) == 0 && cache?.count == prefixKV.count
         for idx in graph.layers.indices {
             let layer = graph.layers[idx]
             let kv = prefixKV[idx]
             var ctx = CoDesignStepContext()
-            ctx.cache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
+            let layerCache = cache.flatMap { idx < $0.count ? $0[idx] : nil }
+            ctx.cache = layerCache
+            let len = kv.keys.dim(2)
+            let shape = [batch, layer.kvHeads, len, layer.headDim]
             if uncached {
-                let len = kv.keys.dim(2)
-                let shape = [batch, layer.kvHeads, len, layer.headDim]
                 ctx.prefixKeys = broadcast(kv.keys.asType(hidden.dtype), to: shape)
                 ctx.prefixValues = broadcast(kv.values.asType(hidden.dtype), to: shape)
                 ctx.offset = len
+            } else if seedEmptyCaches, let targetCache = layerCache, targetCache.offset == 0 {
+                let kPre = broadcast(kv.keys.asType(hidden.dtype), to: shape)
+                let vPre = broadcast(kv.values.asType(hidden.dtype), to: shape)
+                if let qCache = targetCache as? QuantizedKVCacheProtocol {
+                    _ = qCache.updateQuantized(keys: kPre, values: vPre)
+                } else {
+                    _ = targetCache.update(keys: kPre, values: vPre)
+                }
             }
             hidden = layer.causalLayerAttention(hidden: hidden, context: ctx).hiddenOut
         }

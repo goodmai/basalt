@@ -91,24 +91,31 @@ package struct AdapterWeightMerger {
         return weight
     }
 
-    func transformedBias(_ existingBias: MLXArray, base: String) -> MLXArray? {
-        if let edited = basis?.biasOps[base]?.merged(existing: existingBias, fallbackDType: existingBias.dtype) {
-            return edited
+    func transformedBias(_ existingBias: MLXArray, base: String) throws(WeightConverter.Failure) -> MLXArray? {
+        if let op = basis?.biasOps[base] {
+            return try op.merged(existing: existingBias, fallbackDType: existingBias.dtype, layer: base)
         }
         if let ia3 = legacy?.ia3Vectors[base], ia3.axis == .output {
+            guard existingBias.ndim == 1, ia3.scale.ndim == 1, ia3.scale.dim(0) == existingBias.dim(0) else {
+                throw .malformed("IA3 layer \(base): bias shape \(existingBias.shape) does not match scale shape \(ia3.scale.shape)")
+            }
             return (existingBias.asType(.float32) * ia3.scale.asType(.float32)).asType(existingBias.dtype)
+        }
+        if let delta = legacy?.denseDeltas["\(base).bias"], delta.shape == existingBias.shape {
+            return (existingBias.asType(.float32) + delta.asType(.float32)).asType(existingBias.dtype)
         }
         return nil
     }
 
-    func injectedBias(for base: String, fallbackDType: DType) -> MLXArray? {
-        basis?.biasOps[base]?.merged(existing: nil, fallbackDType: fallbackDType)
+    func injectedBias(for base: String, fallbackDType: DType) throws(WeightConverter.Failure) -> MLXArray? {
+        guard let op = basis?.biasOps[base] else { return nil }
+        return try op.merged(existing: nil, fallbackDType: fallbackDType, layer: base)
     }
 
     func willInjectMissingBiases(existingKeys: [String: URL]) -> Bool {
         guard let biasOps = basis?.biasOps else { return false }
         for (base, op) in biasOps where existingKeys["\(base).bias"] == nil {
-            if op.merged(existing: nil, fallbackDType: .float32) != nil {
+            if (try? op.merged(existing: nil, fallbackDType: .float32, layer: base)) != nil {
                 return true
             }
         }

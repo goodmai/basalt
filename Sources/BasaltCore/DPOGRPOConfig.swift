@@ -480,18 +480,18 @@ public enum GRPOAdvantage {
         guard rewards.allSatisfy(\.isFinite) else {
             return Array(repeating: Float(0), count: rewards.count)
         }
-        let count = Float(rewards.count)
-        let mean = rewards.reduce(Float(0), +) / count
-        let variance = rewards.reduce(Float(0)) { acc, value in
-            let diff = value - mean
+        let count = Double(rewards.count)
+        let mean = rewards.reduce(0.0) { $0 + Double($1) } / count
+        let variance = rewards.reduce(0.0) { acc, value in
+            let diff = Double(value) - mean
             return acc + diff * diff
         } / count
-        let floor = max(eps, 1e-12)
-        guard variance.isFinite, variance >= floor else {
+        let std = variance.squareRoot()
+        let floor = Double(max(eps, 1e-12))
+        guard std.isFinite, std >= floor else {
             return Array(repeating: Float(0), count: rewards.count)
         }
-        let denom = max(variance.squareRoot(), floor)
-        return rewards.map { ($0 - mean) / denom }
+        return rewards.map { Float((Double($0) - mean) / std) }
     }
 
     public static func hasNonZeroVariance(rewards: [Float], eps: Float = 1e-6) -> Bool {

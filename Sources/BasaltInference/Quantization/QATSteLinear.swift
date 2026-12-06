@@ -135,16 +135,18 @@ package enum QATLayerCodec {
         spec: QuantizePackSpec
     ) -> QuantizedLinear {
         if spec.mode == .nvfp4 {
-            let (wq, scales, rawGlobal) = WeightConverter.quantizedNVFP4(weight)
-            let gs: MLXArray?
             if let targetShape = spec.globalShape {
-                let casted = rawGlobal.asType(spec.globalDType ?? .float32)
-                gs = targetShape.isEmpty ? casted.reshaped([]) : casted.reshaped(targetShape)
-            } else {
-                gs = rawGlobal
+                let (wq, scales, rawGlobal) = WeightConverter.quantizedNVFP4(weight)
+                let casted = rawGlobal.asType(.float32)
+                let gs = targetShape.isEmpty ? casted.reshaped([]) : casted.reshaped([1])
+                let ql = QuantizedLinear(
+                    weight: wq, bias: bias, scales: scales, biases: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs)
+                ql.freeze()
+                return ql
             }
+            let (wq, scales, biases) = MLX.quantized(weight.asType(.bfloat16), groupSize: 16, bits: 4, mode: .nvfp4)
             let ql = QuantizedLinear(
-                weight: wq, bias: bias, scales: scales, biases: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs)
+                weight: wq, bias: bias, scales: scales, biases: biases, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: nil)
             ql.freeze()
             return ql
         }
@@ -202,7 +204,7 @@ package final class QATSteLinear: Linear {
             eval(dense)
             self.origin = .nf4
             super.init(weight: dense, bias: nf4.bias)
-        } else if let ql = module as? QuantizedLinear, type(of: ql) == QuantizedLinear.self,
+        } else if let ql = module as? QuantizedLinear, type(of: ql) == QuantizedLinear.self || ql is SmallMQuantizedLinear,
                   let inferred = QATLayerCodec.inferGrid(from: ql) {
             self.grid = inferred
             let dense = QATLayerCodec.dequantizeDense(ql)

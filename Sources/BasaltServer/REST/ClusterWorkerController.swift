@@ -69,7 +69,7 @@ package struct ClusterWorkerController: Sendable {
         logger.logLevel = .warning
         let app = Application(
             router: router,
-            server: .http1(),
+            server: BasaltHTTPServer.http1(),
             configuration: ApplicationConfiguration(address: .hostname(host, port: port)),
             onServerRunning: { [onReady] channel in
                 if let boundPort = channel.localAddress?.port {

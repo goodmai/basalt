@@ -11,10 +11,10 @@ extension LoRAUpdate {
         var pairs: [String: Pair] = [:]
         for (key, a) in arrays where key.hasSuffix(".lora_a") {
             let base = String(key.dropLast(".lora_a".count))
-            guard let b = arrays[base + ".lora_b"], keys[base + ".weight"] != nil else {
+            guard let b = arrays[base + ".lora_b"], let sourceBase = Self.matchedWeightBase(base, in: keys) else {
                 throw WeightConverter.Failure.malformed("QA-LoRA layer \(base) is missing lora_b or matching base weight")
             }
-            pairs[base] = Pair(a: a, b: b, qaGroupSize: groupSize)
+            pairs[sourceBase] = Pair(a: a, b: b, qaGroupSize: groupSize)
         }
         guard !pairs.isEmpty else {
             throw WeightConverter.Failure.malformed("\(directory.path) holds no QA-LoRA weights")
@@ -28,11 +28,11 @@ extension LoRAUpdate {
         var pairs: [String: Pair] = [:]
         for (key, a) in arrays where key.hasSuffix(".lora_a") {
             let base = String(key.dropLast(".lora_a".count))
-            guard let b = arrays[base + ".lora_b"], keys[base + ".weight"] != nil else {
+            guard let b = arrays[base + ".lora_b"], let sourceBase = Self.matchedWeightBase(base, in: keys) else {
                 throw WeightConverter.Failure.malformed("IR-QLoRA layer \(base) is missing lora_b or matching base weight")
             }
             let gamma = configuration.irQloraParameters.enableIRC ? arrays[base + ".irc_gamma"] : nil
-            pairs[base] = Pair(a: a, b: b, ircGamma: gamma)
+            pairs[sourceBase] = Pair(a: a, b: b, ircGamma: gamma)
         }
         guard !pairs.isEmpty else {
             throw WeightConverter.Failure.malformed("\(directory.path) holds no IR-QLoRA weights")

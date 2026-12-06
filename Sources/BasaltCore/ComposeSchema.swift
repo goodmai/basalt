@@ -199,11 +199,12 @@ extension ComposeSchema {
     static let adapterFields: [Field] = [
         Field("base", .string),
         Field("method", .choice([
-            "lora", "dora", "adalora", "phm", "oft", "moe_lora",
+            "lora", "dora", "qalora", "adalora", "phm", "oft", "moe_lora",
             "vera", "fourierft", "hira", "rora", "lrlora", "red",
             "bitfit", "shira", "waveft", "fishmask", "diff_pruning",
             "ia3", "adapter_h", "adapter_p", "prefix_tuning", "prompt_tuning", "p_tuning", "mam", "unipelt",
         ])),
+        Field("qalora_group_size", .integer),
         Field("vera_rank", .integer), Field("vera_d_initial", .number), Field("vera_seed", .integer),
         Field("basis_seed", .integer), Field("fourierft_n", .integer), Field("hira_allow_all_layers", .boolean),
         Field("rora_rank_power", .number), Field("rora_gamma", .boolean), Field("lrlora_knots", .integer),

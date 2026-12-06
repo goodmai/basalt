@@ -297,6 +297,7 @@ enum PEFTLoRAReader {
     static let prefixRewrites: [(from: String, to: String)] = [
         ("", ""), ("model.language_model.", "language_model.model."), ("model.language_model.", "model."),
         ("model.language_model.", "language_model."), ("model.", "language_model.model."),
+        ("", "language_model."), ("language_model.model.", "model."), ("language_model.", ""),
     ]
 
     static func modulePath(_ peftPath: String, in linears: [String: Linear]) -> String? {

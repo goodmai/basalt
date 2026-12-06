@@ -123,6 +123,17 @@ public struct GEPATask: Codable, Sendable, Equatable {
         )
     }
 
+    public func withId(_ newId: String) -> GEPATask {
+        GEPAConfigTaskBuilder(
+            base: self,
+            idOverride: newId,
+            forbiddenTerms: forbiddenTerms,
+            expectsJSON: expectsJSON,
+            requiredJSONKeys: requiredJSONKeys,
+            expected: expected
+        ).build()
+    }
+
     public func withExtras(
         forbiddenTerms: [String] = [],
         expectsJSON: Bool = false,
@@ -140,6 +151,7 @@ public struct GEPATask: Codable, Sendable, Equatable {
 
 private struct GEPAConfigTaskBuilder {
     var base: GEPATask
+    var idOverride: String? = nil
     var forbiddenTerms: [String] = []
     var expectsJSON: Bool = false
     var requiredJSONKeys: [String] = []
@@ -158,7 +170,7 @@ private struct GEPAConfigTaskBuilder {
             let expected: String?
         }
         let wire = WireTask(
-            id: base.id,
+            id: idOverride ?? base.id,
             prompt: base.prompt,
             domain: base.domain,
             split: base.split?.rawValue,

@@ -25,7 +25,7 @@ public final class QuantizedIA3Linear: QuantizedLinear, IA3LayerProtocol {
     }
 
     public func materializeDeltaWeight() -> MLXArray {
-        let base = denseBaseWeight()
+        let base = SpectralLoRAMath.baseDenseWeight(of: self)
         return IA3Math.applyDeltaScale(scaleVector, axis: ia3Axis, toWeight: base)
     }
 
@@ -44,7 +44,7 @@ public final class QuantizedIA3Linear: QuantizedLinear, IA3LayerProtocol {
                 bits: bits
             )
         }
-        let dense = denseBaseWeight()
+        let dense = SpectralLoRAMath.baseDenseWeight(of: self)
         let scaled = IA3Math.applyScale(scaleVector, axis: ia3Axis, toWeight: dense)
             .asType(PEFTLoRAReader.computeType(of: self))
         return QuantizedLinear(
@@ -71,29 +71,18 @@ public final class QuantizedIA3Linear: QuantizedLinear, IA3LayerProtocol {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let baseInput = BasisLayerSupport.quantizedForwardInput(x, scales: scales)
         guard loraEnabled else {
-            return super.callAsFunction(x)
+            return super.callAsFunction(baseInput)
         }
         switch ia3Axis {
         case .input:
-            return super.callAsFunction((x.asType(.float32) * scaleVector.asType(.float32)).asType(x.dtype))
+            let scaled = (baseInput.asType(.float32) * scaleVector.asType(.float32)).asType(baseInput.dtype)
+            return super.callAsFunction(scaled)
         case .output:
-            let y = super.callAsFunction(x)
+            let y = super.callAsFunction(baseInput)
             return (y.asType(.float32) * scaleVector.asType(.float32)).asType(y.dtype)
         }
-    }
-
-    private func denseBaseWeight() -> MLXArray {
-        if let globalScale {
-            return UniversalSourceReader.dequantizeDirectGlobalScale(
-                weight,
-                scales: scales,
-                biases: biases,
-                globalScale: globalScale,
-                quantization: BaseConfiguration.Quantization(groupSize: groupSize, bits: bits, mode: mode)
-            )
-        }
-        return SpectralLoRAMath.baseDenseWeight(of: self)
     }
 
     public convenience init(

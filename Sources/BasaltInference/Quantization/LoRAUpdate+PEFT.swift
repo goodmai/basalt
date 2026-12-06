@@ -124,15 +124,15 @@ struct LoRAUpdate {
         var pairs: [String: Pair] = [:]
         for (key, a) in arrays where key.hasSuffix(".lora_a") {
             let base = String(key.dropLast(".lora_a".count))
-            guard let b = arrays[base + ".lora_b"], keys[base + ".weight"] != nil else {
+            guard let b = arrays[base + ".lora_b"], let sourceBase = Self.matchedWeightBase(base, in: keys) else {
                 throw WeightConverter.Failure.malformed("adapter layer \(base) has no lora_b or is not in the model")
             }
             let mag = try Self.resolveMagnitude(in: arrays, base: base, isDoRA: isDoRA)
-            let overrideScale = perLayerScales?[base].map(Float.init)
-            pairs[base] = Pair(a: a, b: b, m: mag, scaleOverride: overrideScale)
+            let overrideScale = (perLayerScales?[base] ?? perLayerScales?[sourceBase]).map(Float.init)
+            pairs[sourceBase] = Pair(a: a, b: b, m: mag, scaleOverride: overrideScale)
         }
         guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no lora_a/lora_b pairs") }
-        if let orphanM = arrays.keys.first(where: { $0.hasSuffix(".m") && pairs[String($0.dropLast(2))] == nil }) {
+        if let orphanM = arrays.keys.first(where: { $0.hasSuffix(".m") && arrays[String($0.dropLast(2)) + ".lora_a"] == nil }) {
             throw WeightConverter.Failure.malformed("adapter layer \(orphanM) has magnitude m without matching lora_a/lora_b")
         }
         self.scale = configuration.loraParameters.scale
@@ -162,17 +162,15 @@ struct LoRAUpdate {
         var pairs: [String: Pair] = [:]
         for (key, a) in arrays where key.hasSuffix(".lora_a") {
             let base = String(key.dropLast(".lora_a".count))
-            guard let b = arrays[base + ".lora_b"], let e = arrays[base + ".lora_e"], keys[base + ".weight"] != nil else {
+            guard let b = arrays[base + ".lora_b"], let e = arrays[base + ".lora_e"],
+                  let sourceBase = Self.matchedWeightBase(base, in: keys) else {
                 throw WeightConverter.Failure.malformed("AdaLoRA layer \(base) is missing lora_b, lora_e, or matching base weight")
             }
-            let layerScale: Float? = if let explicit = params.perLayerScales?[base] {
-                explicit
-            } else if params.activeRankScaling == true {
-                params.scale * Float(params.initRank) / Float(max(params.allocatedRanks?[base] ?? e.dim(0), 1))
-            } else {
-                nil
-            }
-            pairs[base] = Pair(a: a, b: b, e: e, scaleOverride: layerScale)
+            let explicitScale = params.perLayerScales?[base] ?? params.perLayerScales?[sourceBase]
+            let rankVal = params.allocatedRanks?[base] ?? params.allocatedRanks?[sourceBase] ?? e.dim(0)
+            let layerScale: Float? = explicitScale
+                ?? (params.activeRankScaling == true ? params.scale * Float(params.initRank) / Float(max(rankVal, 1)) : nil)
+            pairs[sourceBase] = Pair(a: a, b: b, e: e, scaleOverride: layerScale)
         }
         guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no AdaLoRA weights") }
         self.scale = params.scale
@@ -191,17 +189,17 @@ struct LoRAUpdate {
         var pairs: [String: Pair] = [:]
         for (key, b) in arrays where key.hasSuffix(".moe_b") {
             let base = String(key.dropLast(".moe_b".count))
-            guard let a = arrays[base + ".moe_a"], keys[base + ".weight"] != nil else {
+            guard let a = arrays[base + ".moe_a"], let sourceBase = Self.matchedWeightBase(base, in: keys) else {
                 throw WeightConverter.Failure.malformed("MoE-LoRA layer \(base) is missing moe_a or matching base weight")
             }
             guard a.ndim == 3, b.ndim == 3, a.dim(0) == expectedARows, b.dim(0) == cfg.numExperts, a.dim(2) == b.dim(1) else {
                 throw WeightConverter.Failure.malformed("MoE-LoRA \(base): incompatible moe_a \(a.shape) and moe_b \(b.shape)")
             }
-            pairs[base] = Pair(a: a, b: b, moeConfig: cfg)
+            pairs[sourceBase] = Pair(a: a, b: b, moeConfig: cfg)
         }
         for key in arrays.keys where key.hasSuffix(".moe_a") {
             let base = String(key.dropLast(".moe_a".count))
-            guard pairs[base] != nil else {
+            guard arrays[base + ".moe_b"] != nil else {
                 throw WeightConverter.Failure.malformed("MoE-LoRA layer \(base) has moe_a without matching moe_b")
             }
         }
@@ -224,13 +222,17 @@ extension LoRAUpdate {
         guard !raw.isEmpty else {
             throw WeightConverter.Failure.malformed("\(directory.path) holds empty \(FullRankDeltaAdapterContainer.deltasFile)")
         }
-        for name in raw.keys.sorted() where keys[name] == nil {
-            throw WeightConverter.Failure.malformed("full_rank delta '\(name)' does not exist in source model")
+        var resolved: [String: MLXArray] = [:]
+        for name in raw.keys.sorted() {
+            guard let sourceName = Self.matchedKey(name, in: keys), let tensor = raw[name] else {
+                throw WeightConverter.Failure.malformed("full_rank delta '\(name)' does not exist in source model")
+            }
+            resolved[sourceName] = tensor
         }
         self.scale = 1.0
         self.pairs = [:]
         self.extras = [:]
-        self.denseDeltas = raw
+        self.denseDeltas = resolved
         self.ia3Vectors = [:]
     }
 }
@@ -247,23 +249,12 @@ extension LoRAUpdate {
         }
         let a = pair.a.asType(.float32)
         let b = pair.b.asType(.float32)
-        let delta: MLXArray
-        if let e = pair.e {
-            let e32 = e.asType(.float32)
-            guard a.ndim == 2, b.ndim == 2, e32.ndim == 1, a.dim(1) == e32.dim(0), b.dim(0) == e32.dim(0) else {
-                throw WeightConverter.Failure.malformed("AdaLoRA \(layer): incompatible triplet shapes \(a.shape), \(e32.shape), \(b.shape)")
-            }
-            delta = matmul(a * e32.reshaped([1, -1]), b).T
-        } else if let qaGroupSize = pair.qaGroupSize {
-            delta = qaLoRADelta(a: a, b: b, qaGroupSize: qaGroupSize)
-        } else {
-            delta = a.ndim == 3 ? matmul(b, a) : matmul(a, b).T
-        }
-        guard delta.shape == weight.shape else {
-            throw WeightConverter.Failure.malformed("adapter \(layer): update \(delta.shape) does not fit weight \(weight.shape)")
-        }
+        let delta = try resolveLoRADelta(weight: weight, a: a, b: b, pair: pair, layer: layer)
         var adapted = weight.asType(.float32) + effectiveScale * delta
         if let ircGamma = pair.ircGamma {
+            guard weight.ndim == 2, ircGamma.ndim == 1, ircGamma.dim(0) == weight.dim(1) else {
+                throw WeightConverter.Failure.malformed("IR-QLoRA \(layer): irc_gamma \(ircGamma.shape) does not fit weight \(weight.shape)")
+            }
             adapted = adapted + IRQLoRAMath.ircDenseMatrix(
                 inputDim: weight.dim(1), outputDim: weight.dim(0), gamma: ircGamma
             )
@@ -277,6 +268,38 @@ extension LoRAUpdate {
         }
         let denom = MLX.maximum(MLXLinalg.norm(adapted, axis: 1), MLXArray(Float(1e-8)))
         return (adapted * (m32 / denom).reshaped([-1, 1])).asType(weight.dtype)
+    }
+
+    private static func resolveLoRADelta(
+        weight: MLXArray, a: MLXArray, b: MLXArray, pair: Pair, layer: String
+    ) throws -> MLXArray {
+        if let e = pair.e {
+            let e32 = e.asType(.float32)
+            guard weight.ndim == 2, a.ndim == 2, b.ndim == 2, e32.ndim == 1,
+                  a.dim(0) == weight.dim(1), b.dim(1) == weight.dim(0), a.dim(1) == e32.dim(0), b.dim(0) == e32.dim(0) else {
+                throw WeightConverter.Failure.malformed("AdaLoRA \(layer): incompatible triplet shapes \(a.shape), \(e32.shape), \(b.shape) for \(weight.shape)")
+            }
+            return matmul(a * e32.reshaped([1, -1]), b).T
+        }
+        if let qaGroupSize = pair.qaGroupSize {
+            let delta = qaLoRADelta(a: a, b: b, qaGroupSize: qaGroupSize)
+            guard delta.shape == weight.shape else {
+                throw WeightConverter.Failure.malformed("QA-LoRA \(layer): update \(delta.shape) does not fit weight \(weight.shape)")
+            }
+            return delta
+        }
+        if weight.ndim == 3, a.ndim == 3, b.ndim == 3, a.dim(0) == weight.dim(0), b.dim(0) == weight.dim(0) {
+            if a.dim(1) == weight.dim(2), b.dim(2) == weight.dim(1), a.dim(2) == b.dim(1) {
+                return matmul(a, b).swappedAxes(-1, -2)
+            }
+            if b.dim(1) == weight.dim(1), a.dim(2) == weight.dim(2), b.dim(2) == a.dim(1) {
+                return matmul(b, a)
+            }
+        }
+        if weight.ndim == 2, a.ndim == 2, b.ndim == 2, a.dim(0) == weight.dim(1), b.dim(1) == weight.dim(0), a.dim(1) == b.dim(0) {
+            return matmul(a, b).T
+        }
+        throw WeightConverter.Failure.malformed("adapter \(layer): incompatible factor shapes \(a.shape), \(b.shape) for \(weight.shape)")
     }
 }
 
@@ -391,11 +414,15 @@ extension LoRAUpdate {
         return resolved
     }
 
-    static func matchedWeightBase(_ peftPath: String, in keys: [String: URL]) -> String? {
+    static func matchedKey(_ key: String, in keys: [String: URL]) -> String? {
         PEFTLoRAReader.prefixRewrites.lazy.compactMap { rewrite -> String? in
-            guard peftPath.hasPrefix(rewrite.from) else { return nil }
-            let candidate = rewrite.to + peftPath.dropFirst(rewrite.from.count)
-            return keys[candidate + ".weight"] == nil ? nil : candidate
+            guard key.hasPrefix(rewrite.from) else { return nil }
+            let candidate = rewrite.to + key.dropFirst(rewrite.from.count)
+            return keys[candidate] == nil ? nil : candidate
         }.first
+    }
+
+    static func matchedWeightBase(_ peftPath: String, in keys: [String: URL]) -> String? {
+        matchedKey(peftPath + ".weight", in: keys).map { String($0.dropLast(".weight".count)) }
     }
 }

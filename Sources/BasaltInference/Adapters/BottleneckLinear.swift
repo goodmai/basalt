@@ -88,6 +88,9 @@ public final class BottleneckLinear: Linear, BottleneckLayerProtocol {
         config: BottleneckAdapterConfig
     ) throws(BasaltError) {
         try config.validate(prefix: "bottleneck")
+        guard linear.weight.dtype.isFloatingPoint else {
+            throw .invalidRequestStructure(details: "bottleneck: unsupported non-floating linear type \(type(of: linear))")
+        }
         let (outputDim, inputDim) = linear.shape
         guard outputDim > 0, inputDim > 0 else {
             throw .invalidRequestStructure(details: "bottleneck: invalid Linear shape (\(outputDim), \(inputDim))")

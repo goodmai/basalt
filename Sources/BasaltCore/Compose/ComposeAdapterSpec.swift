@@ -93,7 +93,7 @@ extension ComposeSpec {
         var result: [String: URL] = [:]
         for (adapterName, spec) in adapters where spec.base == modelName {
             let dir = spec.resolvedDirectory(composeName: name, adapterName: adapterName, home: home)
-            if FileManager.default.fileExists(atPath: dir.appending(component: "adapters.safetensors").path) {
+            if ServedAdapterSource.isAdapterDirectory(dir) {
                 result[adapterName] = dir
             }
         }

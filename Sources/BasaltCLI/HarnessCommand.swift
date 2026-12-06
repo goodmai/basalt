@@ -120,6 +120,7 @@ struct HarnessOptimizeCommand: AsyncParsableCommand {
         }
         let singleTask = task ?? ""
         let orchestrator = try await loadGEPAOrchestrator()
+        defer { await orchestrator.shutdown() }
         let harnessTask = HarnessTask(
             slug: HarnessExperienceLibrary.slugify(slug ?? String(singleTask.prefix(48))),
             prompt: singleTask, domain: domain, requiredTerms: requiredTerms, expectsJSON: expectsJSON

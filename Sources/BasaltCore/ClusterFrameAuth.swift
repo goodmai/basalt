@@ -10,6 +10,39 @@ public enum ClusterFrameAuth: Sendable {
     public static let macByteCount = 32
     public static let envelopeOverheadBytes = 60
     public static let maxPayloadByteCount = 512 * 1_048_576
+    public static let minSecretByteCount = 8
+    public static let allowedNonceByteCount = 16 ... 128
+
+    public struct BoundedNonceCache: Sendable {
+        public let capacity: Int
+        private var seen: Set<Data> = []
+        private var order: [Data] = []
+        private var head = 0
+
+        public init(capacity: Int = 1024) {
+            self.capacity = max(1, capacity)
+        }
+
+        public func contains(_ nonce: Data) -> Bool {
+            seen.contains(nonce)
+        }
+
+        @discardableResult
+        public mutating func insert(_ nonce: Data) -> Bool {
+            guard seen.insert(nonce).inserted else { return false }
+            order.append(nonce)
+            while seen.count > capacity, head < order.count {
+                let evicted = order[head]
+                head += 1
+                seen.remove(evicted)
+            }
+            if head > 256, head * 2 >= order.count {
+                order.removeFirst(head)
+                head = 0
+            }
+            return true
+        }
+    }
 
     public enum FrameKind: UInt16, Sendable, Equatable, Codable {
         case handshake = 1
@@ -197,6 +230,9 @@ extension ClusterFrameAuth {
     public static func validateSecret(_ secret: String) throws(ClusterError) -> Data {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw .emptySecret }
+        guard trimmed.utf8.count >= minSecretByteCount else {
+            throw .malformedFrame("cluster pre-shared secret must be at least \(minSecretByteCount) bytes")
+        }
         return Data(trimmed.utf8)
     }
 
@@ -217,7 +253,9 @@ extension ClusterFrameAuth {
     ) throws(ClusterError) -> HandshakeChallenge {
         let psk = try validateSecret(secret)
         let chalNonce: Data = if let nonce { nonce } else { try randomBytes(count: 32) }
-        guard chalNonce.count >= 16 else { throw .malformedFrame("challenge nonce too short") }
+        guard allowedNonceByteCount.contains(chalNonce.count) else {
+            throw .malformedFrame("challenge nonce length \(chalNonce.count) out of range \(allowedNonceByteCount)")
+        }
         let transcript = challengeTranscript(
             runId: runId, challengerId: challenger.peerId, nonce: chalNonce, publicKey: challenger.publicKeyRaw)
         let tag = Data(HMAC<SHA256>.authenticationCode(for: transcript, using: SymmetricKey(data: psk)))
@@ -236,7 +274,9 @@ extension ClusterFrameAuth {
         responderNonce: Data? = nil
     ) throws(ClusterError) -> (accept: HandshakeAccept, sessionKey: Data) {
         let psk = try validateSecret(secret)
-        guard challenge.nonce.count >= 16 else { throw .malformedFrame("challenge nonce too short") }
+        guard allowedNonceByteCount.contains(challenge.nonce.count) else {
+            throw .malformedFrame("challenge nonce length \(challenge.nonce.count) out of range \(allowedNonceByteCount)")
+        }
         let symKey = SymmetricKey(data: psk)
         let cTranscript = challengeTranscript(
             runId: challenge.runId, challengerId: challenge.challengerId,
@@ -245,7 +285,9 @@ extension ClusterFrameAuth {
             throw .macMismatch
         }
         let rNonce: Data = if let responderNonce { responderNonce } else { try randomBytes(count: 32) }
-        guard rNonce.count >= 16 else { throw .malformedFrame("responder nonce too short") }
+        guard allowedNonceByteCount.contains(rNonce.count) else {
+            throw .malformedFrame("responder nonce length \(rNonce.count) out of range \(allowedNonceByteCount)")
+        }
         let fullTranscript = acceptTranscript(
             challenge: challenge, responderId: responder.peerId,
             responderNonce: rNonce, responderKey: responder.publicKeyRaw)
@@ -276,8 +318,9 @@ extension ClusterFrameAuth {
         guard accept.challengerNonce == challenge.nonce else {
             throw .malformedFrame("handshake challenger nonce mismatch")
         }
-        guard challenge.nonce.count >= 16, accept.responderNonce.count >= 16 else {
-            throw .malformedFrame("handshake nonce too short")
+        guard allowedNonceByteCount.contains(challenge.nonce.count),
+              allowedNonceByteCount.contains(accept.responderNonce.count) else {
+            throw .malformedFrame("handshake nonce length out of range \(allowedNonceByteCount)")
         }
         let symKey = SymmetricKey(data: psk)
         let fullTranscript = acceptTranscript(
@@ -398,14 +441,17 @@ extension ClusterFrameAuth {
         withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
     }
 
+    private static func appendLengthPrefixed(_ bytes: Data, to out: inout Data) {
+        appendLE(UInt32(bytes.count), to: &out)
+        out.append(bytes)
+    }
+
     private static func challengeTranscript(runId: String, challengerId: String, nonce: Data, publicKey: Data) -> Data {
-        var out = Data("basalt-cluster-chal-v1|".utf8)
-        out.append(Data(runId.utf8))
-        out.append(0)
-        out.append(Data(challengerId.utf8))
-        out.append(0)
-        out.append(nonce)
-        out.append(publicKey)
+        var out = Data("basalt-cluster-chal-v2|".utf8)
+        appendLengthPrefixed(Data(runId.utf8), to: &out)
+        appendLengthPrefixed(Data(challengerId.utf8), to: &out)
+        appendLengthPrefixed(nonce, to: &out)
+        appendLengthPrefixed(publicKey, to: &out)
         return out
     }
 
@@ -415,17 +461,14 @@ extension ClusterFrameAuth {
         responderNonce: Data,
         responderKey: Data
     ) -> Data {
-        var out = Data("basalt-cluster-accept-v1|".utf8)
-        out.append(Data(challenge.runId.utf8))
-        out.append(0)
-        out.append(Data(challenge.challengerId.utf8))
-        out.append(0)
-        out.append(Data(responderId.utf8))
-        out.append(0)
-        out.append(challenge.nonce)
-        out.append(responderNonce)
-        out.append(challenge.publicKey)
-        out.append(responderKey)
+        var out = Data("basalt-cluster-accept-v2|".utf8)
+        appendLengthPrefixed(Data(challenge.runId.utf8), to: &out)
+        appendLengthPrefixed(Data(challenge.challengerId.utf8), to: &out)
+        appendLengthPrefixed(Data(responderId.utf8), to: &out)
+        appendLengthPrefixed(challenge.nonce, to: &out)
+        appendLengthPrefixed(responderNonce, to: &out)
+        appendLengthPrefixed(challenge.publicKey, to: &out)
+        appendLengthPrefixed(responderKey, to: &out)
         return out
     }
 

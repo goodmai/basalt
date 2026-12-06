@@ -33,7 +33,7 @@ struct ClassicPEFTTrainingOptions: ParsableArguments {
     @Option(name: .customLong("adapter-scaling"), help: "Residual scaling factor in (0, 64] for bottleneck adapters (default 1.0, MAM 4.0)")
     var adapterScaling: Float?
 
-    @Option(name: .customLong("ia3-targets"), help: "Comma-separated projection suffixes for IA3 scaling (default k_proj,v_proj,down_proj)")
+    @Option(name: .customLong("ia3-targets"), help: "Comma-separated projection suffixes for IA3 scaling (default k_proj,v_proj,down_proj,fc2,w2)")
     var ia3TargetsRaw: String?
 
     var hasImpliedClassicOptions: Bool {

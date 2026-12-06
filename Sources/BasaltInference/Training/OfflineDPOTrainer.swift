@@ -94,6 +94,9 @@ public enum OfflineDPOTrainer {
     ) throws -> OfflineDPOReport {
         let prefix = config.algorithm.rawValue
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
+        if config.qat != nil {
+            try QATAdapterApplicator.validateCompatibility(method: config.method, prefix: prefix)
+        }
         let tokenized = try tokenize(pairs, maxSeqLen: config.maxSeqLen, context: context)
         guard !tokenized.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "\(prefix): no valid tokenized preference pairs within maxSeqLen \(config.maxSeqLen)")

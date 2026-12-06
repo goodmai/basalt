@@ -63,6 +63,13 @@ public enum AdapterMethod: Sendable, Codable, Equatable {
         }
     }
 
+    public var supportsQAT: Bool {
+        switch self {
+        case .lora, .dora: true
+        default: false
+        }
+    }
+
     public static func oftLayerParameterCount(inputDim: Int, blockSize: Int, blockShared: Bool) -> Int {
         guard inputDim > 0, blockSize >= 2, inputDim.isMultiple(of: blockSize) else { return 0 }
         let freePerBlock = blockSize * (blockSize - 1) / 2

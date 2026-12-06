@@ -151,11 +151,6 @@ public enum DiLoCoTrainer {
     }
 
     package static func factor2D(shape: [Int], total: Int) -> (Int, Int) {
-        if shape.count == 2, shape[0] * shape[1] == total {
-            return (shape[0], shape[1])
-        }
-        var r = Int(Double(total).squareRoot())
-        while r > 1 && !total.isMultiple(of: r) { r -= 1 }
-        return (r, max(1, total / r))
+        PowerSGDCompressor.factor2D(shape: shape, total: total)
     }
 }

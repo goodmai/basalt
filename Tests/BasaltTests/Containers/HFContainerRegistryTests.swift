@@ -9,6 +9,7 @@ import Synchronization
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
+@testable import BasaltServer
 
 private final class AtomicIntBox: Sendable {
     let inner = Mutex(0)
@@ -270,11 +271,11 @@ struct HFContainerRegistryTests {
         defer { try? FileManager.default.removeItem(at: tmp) }
         let src = try makeTinySourceDirectory(in: tmp)
 
-        try await Application(router: MockOCIRouter.makeCDNRouter(state: state)).test(.live) { cdn in
+        try await Application(router: MockOCIRouter.makeCDNRouter(state: state), server: BasaltHTTPServer.http1()).test(.live) { cdn in
             let cdnPort = try #require(cdn.port)
             await state.setCDN(url: "http://localhost:\(cdnPort)", redirect: false)
             let regRouter = MockOCIRouter.makeRegistryRouter(state: state, tokenPort: portHolder)
-            try await Application(router: regRouter).test(.live) { reg in
+            try await Application(router: regRouter, server: BasaltHTTPServer.http1()).test(.live) { reg in
                 let regPort = try #require(reg.port)
                 portHolder.inner.withLock { $0 = regPort }
                 let baseURL = try #require(URL(string: "http://localhost:\(regPort)"))

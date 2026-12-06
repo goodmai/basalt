@@ -8,6 +8,7 @@ import SwiftUI
 import Testing
 @testable import BasaltApp
 @testable import BasaltAppCore
+@testable import BasaltServer
 
 enum ImageCanvasTestFixtures {
     static func makeBasaltScenePNG(width: Int, height: Int, neonDusk: Bool) throws -> Data {
@@ -310,10 +311,12 @@ struct AppImageEngineSSETests {
         defer { try? FileManager.default.removeItem(at: mediaDir) }
         let router = Self.makeImageRouter(partialPNG: partialPNG, finalPNG: finalPNG, recordedPaths: recordedPaths)
 
-        try await Application(router: router).test(.live) { live in
+        try await Application(router: router, server: BasaltHTTPServer.http1()).test(.live) { live in
             let port = try #require(live.port)
             let endpoint = EngineEndpoint(base: try #require(URL(string: "http://localhost:\(port)")), token: "img-token")
-            let client = EngineClient.http(endpoint, session: URLSession(configuration: .ephemeral))
+            let session = URLSession.isolated
+            defer { session.invalidateAndCancel() }
+            let client = EngineClient.http(endpoint, session: session)
 
             var events: [ImageStreamEvent] = []
             for try await event in client.streamImageGeneration(prompt: "Basalt prism", model: "Tongyi-MAI/Z-Image-Turbo") {

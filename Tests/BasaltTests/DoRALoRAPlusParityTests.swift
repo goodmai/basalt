@@ -368,9 +368,18 @@ struct DoRALoRAPlusCheckpointTests {
                 weights: trainableShapes, optimizer: stateShapes, trainable: trainableShapes,
                 kind: kind, soapMaxPrecondDim: opts.soapMaxPrecondDim, loraPlusRatio: 1.0
             ) != nil)
-            if kind != .adamw {
+            switch kind {
+            case .adamw:
+                break
+            case .muon, .muonclip:
                 #expect(stateShapes["states.1.states.1.m.m"] == [8])
-                #expect(stateShapes["states.0.states.0.lora_b"] != nil || stateShapes["states.0.states.0.lora_b.m"] != nil)
+                #expect(stateShapes["states.0.states.0.lora_b"] != nil)
+            case .soap:
+                #expect(stateShapes["states.1.states.1.m.m"] == [8])
+                #expect(stateShapes["states.0.states.0.lora_b.m"] != nil)
+            case .galore, .qgalore:
+                #expect(stateShapes["states.1.states.1.m.m"] == [8])
+                #expect(stateShapes["states.0.states.0.lora_b.m_data"] != nil)
             }
             let slowBaseline = DoRALinear(linear: base, rank: 4, scale: 2.0, dropout: 0.0)
             try slowBaseline.update(parameters: dora.trainableParameters(), verify: [])

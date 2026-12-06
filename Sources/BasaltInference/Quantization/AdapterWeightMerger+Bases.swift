@@ -70,7 +70,16 @@ enum BasisWeightOp {
         let inDim = base32.dim(1)
         switch self {
         case .vera(let lambdaD, let lambdaB, let sharedA, let sharedB, let scale):
-            guard lambdaD.ndim == 1, lambdaB.ndim == 1, lambdaB.dim(0) == outDim, inDim <= sharedA.dim(0), outDim <= sharedB.dim(1) else {
+            guard lambdaD.ndim == 1,
+                  lambdaB.ndim == 1,
+                  sharedA.ndim == 2,
+                  sharedB.ndim == 2,
+                  lambdaD.dim(0) > 0,
+                  lambdaD.dim(0) <= sharedA.dim(1),
+                  lambdaD.dim(0) <= sharedB.dim(0),
+                  lambdaB.dim(0) == outDim,
+                  inDim <= sharedA.dim(0),
+                  outDim <= sharedB.dim(1) else {
                 throw .malformed("VeRA adapter \(layer): incompatible scaling shape for [\(outDim), \(inDim)]")
             }
             let sliced = VeRAMath.sliceBasis(sharedA: sharedA, sharedB: sharedB, inputDims: inDim, outputDims: outDim, rank: lambdaD.dim(0))
@@ -99,11 +108,21 @@ enum BiasMergeOp {
     case bitfit(deltaBias: MLXArray)
     case red(lScale: MLXArray, lBias: MLXArray)
 
-    func merged(existing: MLXArray?, fallbackDType: DType) -> MLXArray? {
+    func merged(existing: MLXArray?, fallbackDType: DType, layer: String) throws(WeightConverter.Failure) -> MLXArray? {
+        if let existing, existing.ndim != 1 {
+            throw .malformed("adapter \(layer): expected 1D bias vector, got \(existing.shape)")
+        }
         switch self {
         case .bitfit(let deltaBias):
+            guard deltaBias.ndim == 1, existing == nil || deltaBias.dim(0) == existing?.dim(0) else {
+                throw .malformed("BitFit adapter \(layer): delta_bias shape \(deltaBias.shape) does not match \(existing?.shape ?? [])")
+            }
             return BitFitMath.mergedBias(originalBias: existing, deltaBias: deltaBias, fallbackDType: fallbackDType)
         case .red(let lScale, let lBias):
+            guard lScale.ndim == 1, lBias.ndim == 1, lScale.dim(0) == lBias.dim(0),
+                  existing == nil || lBias.dim(0) == existing?.dim(0) else {
+                throw .malformed("RED adapter \(layer): incompatible bias shapes \(lScale.shape), \(lBias.shape)")
+            }
             return REDMath.mergedBias(baseBias: existing, lScale: lScale, lBias: lBias, targetDType: existing?.dtype ?? fallbackDType)
         }
     }
@@ -134,22 +153,29 @@ enum BasisWeightMergerHelpers: Sendable {
         return arr
     }
 
-    static func adaptedBases(in arrays: [String: MLXArray], keys: [String: URL]) throws(WeightConverter.Failure) -> [String] {
-        var seen: Set<String> = []
+    struct AdaptedBaseMapping {
+        let adapter: String
+        let source: String
+    }
+
+    static func adaptedBases(in arrays: [String: MLXArray], keys: [String: URL]) throws(WeightConverter.Failure) -> [AdaptedBaseMapping] {
+        var seen: [String: String] = [:]
         for tensorKey in arrays.keys {
             guard let dot = tensorKey.lastIndex(of: ".") else {
                 throw .malformed("adapter tensor key '\(tensorKey)' has invalid format")
             }
             let base = String(tensorKey[..<dot])
-            guard keys["\(base).weight"] != nil else {
+            guard let sourceBase = LoRAUpdate.matchedWeightBase(base, in: keys) else {
                 throw .malformed("\(tensorKey) belongs to no linear weight in the source model")
             }
-            seen.insert(base)
+            seen[base] = sourceBase
         }
         guard !seen.isEmpty else {
             throw .malformed("adapter contains no weights matching source model layers")
         }
-        return seen.sorted()
+        return seen.keys.sorted().compactMap { key in
+            seen[key].map { AdaptedBaseMapping(adapter: key, source: $0) }
+        }
     }
 
     static func loadBasisMerge(
@@ -183,7 +209,7 @@ extension BasisWeightMergerHelpers {
     private static func loadVeRA(
         configData: Data,
         arrays: [String: MLXArray],
-        bases: [String],
+        bases: [AdaptedBaseMapping],
         keys: [String: URL],
         quantization: BaseConfiguration.PerLayerQuantization?
     ) throws(WeightConverter.Failure) -> BasisMergePayload {
@@ -197,13 +223,13 @@ extension BasisWeightMergerHelpers {
         } else {
             throw .malformed("adapter_config.json is not a valid VeRA configuration")
         }
-        let (maxIn, maxOut) = inferMaxDimensions(bases: bases, keys: keys, quantization: quantization)
+        let (maxIn, maxOut) = inferMaxDimensions(bases: bases.map(\.source), keys: keys, quantization: quantization)
         let basis = VeRAMath.makeSharedBasis(maxIn: maxIn, maxOut: maxOut, config: cfg)
         var ops: [String: BasisWeightOp] = [:]
-        for base in bases {
-            let ld = try tensor(arrays, layer: base, key: "vera_lambda_d")
-            let lb = try tensor(arrays, layer: base, key: "vera_lambda_b")
-            ops[base] = .vera(lambdaD: ld, lambdaB: lb, sharedA: basis.sharedA, sharedB: basis.sharedB, scale: cfg.scale)
+        for entry in bases {
+            let ld = try tensor(arrays, layer: entry.adapter, key: "vera_lambda_d")
+            let lb = try tensor(arrays, layer: entry.adapter, key: "vera_lambda_b")
+            ops[entry.source] = .vera(lambdaD: ld, lambdaB: lb, sharedA: basis.sharedA, sharedB: basis.sharedB, scale: cfg.scale)
         }
         return BasisMergePayload(weightOps: ops, biasOps: [:])
     }
@@ -213,7 +239,7 @@ extension BasisWeightMergerHelpers {
         keys: [String: URL],
         quantization: BaseConfiguration.PerLayerQuantization?
     ) -> (maxIn: Int, maxOut: Int) {
-        var shapes: [String: [Int]] = [:]
+        var infos: [String: ModelInspector.Tensor] = [:]
         var visited: Set<URL> = []
         for base in bases {
             for suffix in [".weight", ".scales"] {
@@ -222,19 +248,21 @@ extension BasisWeightMergerHelpers {
                 guard visited.insert(resolvedURL).inserted else { continue }
                 let size = (try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size] as? Int64) ?? 0
                 if case .success(let hdr) = ModelInspector.readSafetensors(at: resolvedURL, fileSize: size) {
-                    for (k, info) in hdr.tensors { shapes[k] = info.shape }
+                    for (k, info) in hdr.tensors { infos[k] = info }
                 }
             }
         }
         var maxOut = 1
         var maxIn = 1
         for base in bases {
-            if let q = quantization?.quantization(layer: base), let sc = shapes["\(base).scales"], sc.count == 2 {
+            if let q = quantization?.quantization(layer: base), let sc = infos["\(base).scales"]?.shape, sc.count == 2 {
                 maxOut = max(maxOut, sc[0])
                 maxIn = max(maxIn, sc[1] * q.groupSize)
-            } else if let w = shapes["\(base).weight"], w.count == 2 {
+            } else if let wInfo = infos["\(base).weight"], wInfo.shape.count == 2 {
+                let w = wInfo.shape
                 maxOut = max(maxOut, w[0])
-                maxIn = max(maxIn, shapes["\(base).scales"] != nil ? w[1] * 8 : w[1])
+                let packedStride = wInfo.dtype == "U32" ? 8 : 1
+                maxIn = max(maxIn, infos["\(base).scales"] != nil ? w[1] * packedStride : w[1])
             }
         }
         return (maxIn, maxOut)
@@ -243,7 +271,7 @@ extension BasisWeightMergerHelpers {
     private static func loadPHM(
         configData: Data,
         arrays: [String: MLXArray],
-        bases: [String]
+        bases: [AdaptedBaseMapping]
     ) throws(WeightConverter.Failure) -> BasisMergePayload {
         let cfg: PHMAdapterConfiguration
         do {
@@ -251,15 +279,15 @@ extension BasisWeightMergerHelpers {
         } catch {
             throw .malformed("adapter_config.json is not a PHM config: \(error.localizedDescription)")
         }
-        let sharedBasis = bases.compactMap { arrays["\($0).phm_a"] }.first
+        let sharedBasis = bases.compactMap { arrays["\($0.adapter).phm_a"] }.first
         var ops: [String: BasisWeightOp] = [:]
-        for base in bases {
-            guard let phmA = arrays["\(base).phm_a"] ?? sharedBasis else {
-                throw .malformed("PHM adapter \(base) is missing .phm_a basis")
+        for entry in bases {
+            guard let phmA = arrays["\(entry.adapter).phm_a"] ?? sharedBasis else {
+                throw .malformed("PHM adapter \(entry.adapter) is missing .phm_a basis")
             }
-            let phmS = try tensor(arrays, layer: base, key: "phm_s")
-            let phmT = try tensor(arrays, layer: base, key: "phm_t")
-            ops[base] = .phm(phmA: phmA, phmS: phmS, phmT: phmT, scale: cfg.phmParameters.scale)
+            let phmS = try tensor(arrays, layer: entry.adapter, key: "phm_s")
+            let phmT = try tensor(arrays, layer: entry.adapter, key: "phm_t")
+            ops[entry.source] = .phm(phmA: phmA, phmS: phmS, phmT: phmT, scale: cfg.phmParameters.scale)
         }
         return BasisMergePayload(weightOps: ops, biasOps: [:])
     }
@@ -267,7 +295,7 @@ extension BasisWeightMergerHelpers {
     private static func loadOFT(
         configData: Data,
         arrays: [String: MLXArray],
-        bases: [String]
+        bases: [AdaptedBaseMapping]
     ) throws(WeightConverter.Failure) -> BasisMergePayload {
         let cfg: OFTAdapterConfiguration
         do {
@@ -276,9 +304,9 @@ extension BasisWeightMergerHelpers {
             throw .malformed("adapter_config.json is not an OFT config: \(error.localizedDescription)")
         }
         var ops: [String: BasisWeightOp] = [:]
-        for base in bases {
-            let oftR = try tensor(arrays, layer: base, key: "oft_r")
-            ops[base] = .oft(oftR: oftR, blockSize: cfg.oftParameters.blockSize, parameterization: cfg.oftParameters.parameterization)
+        for entry in bases {
+            let oftR = try tensor(arrays, layer: entry.adapter, key: "oft_r")
+            ops[entry.source] = .oft(oftR: oftR, blockSize: cfg.oftParameters.blockSize, parameterization: cfg.oftParameters.parameterization)
         }
         return BasisMergePayload(weightOps: ops, biasOps: [:])
     }
@@ -288,7 +316,7 @@ extension BasisWeightMergerHelpers {
     private static func loadGenericBasis(
         configData: Data,
         arrays: [String: MLXArray],
-        bases: [String]
+        bases: [AdaptedBaseMapping]
     ) throws(WeightConverter.Failure) -> BasisMergePayload {
         let cfg: GenericBasisAdapterConfiguration
         do {
@@ -298,8 +326,8 @@ extension BasisWeightMergerHelpers {
         }
         var weightOps: [String: BasisWeightOp] = [:]
         var biasOps: [String: BiasMergeOp] = [:]
-        for base in bases {
-            try collectLayerOp(method: cfg.basisParameters.method, arrays: arrays, base: base, weightOps: &weightOps, biasOps: &biasOps)
+        for entry in bases {
+            try collectLayerOp(method: cfg.basisParameters.method, arrays: arrays, entry: entry, weightOps: &weightOps, biasOps: &biasOps)
         }
         return BasisMergePayload(weightOps: weightOps, biasOps: biasOps)
     }
@@ -307,20 +335,22 @@ extension BasisWeightMergerHelpers {
     private static func collectLayerOp(
         method: AdapterMethod,
         arrays: [String: MLXArray],
-        base: String,
+        entry: AdaptedBaseMapping,
         weightOps: inout [String: BasisWeightOp],
         biasOps: inout [String: BiasMergeOp]
     ) throws(WeightConverter.Failure) {
+        let base = entry.adapter
+        let dst = entry.source
         switch method {
         case .fourierFT(let c):
             let seed = BasisLayerSupport.layerSeed(baseSeed: c.seed, path: base)
-            weightOps[base] = .fourierFT(coeffs: try tensor(arrays, layer: base, key: "fourier_coeffs"), config: c, layerSeed: seed)
+            weightOps[dst] = .fourierFT(coeffs: try tensor(arrays, layer: base, key: "fourier_coeffs"), config: c, layerSeed: seed)
         case .hira(let c):
-            weightOps[base] = .hira(loraA: try tensor(arrays, layer: base, key: "lora_a"), loraB: try tensor(arrays, layer: base, key: "lora_b"), scale: c.scale)
+            weightOps[dst] = .hira(loraA: try tensor(arrays, layer: base, key: "lora_a"), loraB: try tensor(arrays, layer: base, key: "lora_b"), scale: c.scale)
         case .rora(let c):
-            weightOps[base] = .rora(loraA: try tensor(arrays, layer: base, key: "lora_a"), loraB: try tensor(arrays, layer: base, key: "lora_b"), gamma: arrays["\(base).rora_gamma"], effectiveScale: c.effectiveScale)
+            weightOps[dst] = .rora(loraA: try tensor(arrays, layer: base, key: "lora_a"), loraB: try tensor(arrays, layer: base, key: "lora_b"), gamma: arrays["\(base).rora_gamma"], effectiveScale: c.effectiveScale)
         case .lrLoRA(let c):
-            weightOps[base] = .lrLoRA(
+            weightOps[dst] = .lrLoRA(
                 loraA: try tensor(arrays, layer: base, key: "lora_a"),
                 loraB: try tensor(arrays, layer: base, key: "lora_b"),
                 knotWeights: try tensor(arrays, layer: base, key: "knot_weights"),
@@ -331,15 +361,15 @@ extension BasisWeightMergerHelpers {
         case .red:
             let lScale = try tensor(arrays, layer: base, key: "l_scale")
             let lBias = try tensor(arrays, layer: base, key: "l_bias")
-            weightOps[base] = .red(lScale: lScale)
-            biasOps[base] = .red(lScale: lScale, lBias: lBias)
+            weightOps[dst] = .red(lScale: lScale)
+            biasOps[dst] = .red(lScale: lScale, lBias: lBias)
         case .bitFit:
-            biasOps[base] = .bitfit(deltaBias: try tensor(arrays, layer: base, key: "delta_bias"))
+            biasOps[dst] = .bitfit(deltaBias: try tensor(arrays, layer: base, key: "delta_bias"))
         case .sparse(let c) where c.kind == .waveft:
             let seed = BasisLayerSupport.layerSeed(baseSeed: c.seed, path: base)
-            weightOps[base] = .waveFT(coeffs: try tensor(arrays, layer: base, key: "wave_coeffs"), config: c, layerSeed: seed)
+            weightOps[dst] = .waveFT(coeffs: try tensor(arrays, layer: base, key: "wave_coeffs"), config: c, layerSeed: seed)
         case .sparse(let c):
-            weightOps[base] = .sparseCOO(
+            weightOps[dst] = .sparseCOO(
                 rows: try tensor(arrays, layer: base, key: "sparse_rows"),
                 cols: try tensor(arrays, layer: base, key: "sparse_cols"),
                 values: try tensor(arrays, layer: base, key: "sparse_values"),

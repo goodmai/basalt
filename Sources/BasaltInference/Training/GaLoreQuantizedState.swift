@@ -92,7 +92,7 @@ public enum GaLoreQuantizedCodec {
             flat = MLX.concatenated([flat, pad], axis: 0)
         }
         let grouped = flat.reshaped([numGroups, groupSize])
-        let globalMax = MLX.maximum(MLX.max(MLX.abs(grouped)), MLXArray(Float(1e-12)))
+        let globalMax = MLX.maximum(MLX.max(MLX.abs(grouped)), MLXArray(Float(1e-30)))
         let globalScale = globalMax / MLXArray(Float(4_194_304.0))
         let normalized = grouped / globalScale
         return packEightBitGroups(
