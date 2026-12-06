@@ -32,6 +32,38 @@ extension MLXInferenceEngine {
     }
 
     func loadContainer(from directory: URL, reserving drafter: ByteCount = .zero) async throws -> ModelContainer {
+        if let special = try await loadNativeQuantizedContainer(from: directory) {
+            return special
+        }
+        let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
+            directory: directory,
+            kvPrecision: configuration.kvPrecision,
+            kvZones: configuration.kvZones
+        )
+        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
+            directory: directory,
+            workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
+            kvBytes: kvBytes,
+            explicit: configuration.expertStreaming,
+            disabled: configuration.disableExpertStreaming
+        )
+        guard let expertStreaming = resolvedStreaming else { return try await residentContainer(directory) }
+        guard let loaded = try await ExpertStreamingLoader.loadContainer(
+            from: directory, streaming: expertStreaming, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
+        ) else {
+            logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
+            return try await residentContainer(directory)
+        }
+        if configuration.pleOnDisk {
+            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
+        }
+        if let capacity = await loaded.perform({ ExpertStreamingLoader.store(in: $0.model)?.capacity }) {
+            logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(capacity.rawValue)) of expert slots")
+        }
+        return loaded
+    }
+
+    private func loadNativeQuantizedContainer(from directory: URL) async throws -> ModelContainer? {
         if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
@@ -63,32 +95,11 @@ extension MLXInferenceEngine {
             logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
             return native
         }
-        let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
-            directory: directory,
-            kvPrecision: configuration.kvPrecision,
-            kvZones: configuration.kvZones
-        )
-        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
-            directory: directory,
-            workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
-            kvBytes: kvBytes,
-            explicit: configuration.expertStreaming,
-            disabled: configuration.disableExpertStreaming
-        )
-        guard let expertStreaming = resolvedStreaming else { return try await residentContainer(directory) }
-        guard let loaded = try await ExpertStreamingLoader.loadContainer(
-            from: directory, streaming: expertStreaming, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
-        ) else {
-            logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
-            return try await residentContainer(directory)
+        if let w4a8 = try await StaticW4A8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("Static W4A8 weights: \(directory.lastPathComponent) runs static FP8 activation + affine weight Metal kernels")
+            return w4a8
         }
-        if configuration.pleOnDisk {
-            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
-        }
-        if let capacity = await loaded.perform({ ExpertStreamingLoader.store(in: $0.model)?.capacity }) {
-            logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(capacity.rawValue)) of expert slots")
-        }
-        return loaded
+        return nil
     }
 
     private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL) async {

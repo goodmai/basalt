@@ -72,6 +72,6 @@ enum GGUFNativeLoader {
                 throw .inferenceError("GGUF native: \(path) is not a linear or embedding layer of this model")
             }
         }
-        model.update(modules: ModuleChildren.unflattened(updates))
+        FlintModel.applyLeafModuleUpdates(updates, in: model)
     }
 }

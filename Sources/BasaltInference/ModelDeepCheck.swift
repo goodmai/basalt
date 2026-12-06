@@ -145,6 +145,11 @@ extension ModelDeepCheck {
             if let switchLayer = module as? SwitchLinear {
                 let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
                 updates.append((path, QuantizedSwitchLinear(switchLayer, groupSize: groupSize, bits: bits, mode: mode, globalScale: placeholder)))
+            } else if let linear = module as? Linear, let actScaleWeight = weights["\(path).act_scales"],
+                      mode == .affine, [4, 8].contains(bits), [32, 64, 128].contains(groupSize) {
+                let placeholder = MLXArray.ones(actScaleWeight.shape, dtype: .float32)
+                updates.append((path, StaticW4A8Linear.placeholder(
+                    replacing: linear, actScales: placeholder, groupSize: groupSize, bits: bits)))
             } else if let linear = module as? Linear, global {
                 updates.append((path, QuantizedLinear(weight: linear.weight, bias: linear.bias, groupSize: groupSize, bits: bits, mode: mode, globalScale: MLXArray(Float(1)))))
             } else if let multi = module as? Raon1MultiLinear {

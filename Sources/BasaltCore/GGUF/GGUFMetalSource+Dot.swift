@@ -112,6 +112,17 @@ extension GGUFMetalSource {
                     sumx += x[j].x + x[j].y + x[j].z + x[j].w;
                 }
                 return gguf_h16(b, 0) * float(s) * dotq - gguf_h16(b, 2) * float(m) * sumx;
+            } else if (Q == 2) {
+                float d = gguf_h16(b, 0);
+                float s = 0.0f, sumx = 0.0f;
+                for (uint j = 0; j < 4; ++j) {
+                    uint word = gguf_u32(b, 2 + 4 * j);
+                    float4 lo = float4(float(word & 15u), float((word >> 8u) & 15u), float((word >> 16u) & 15u), float((word >> 24u) & 15u));
+                    float4 hi = float4(float((word >> 4u) & 15u), float((word >> 12u) & 15u), float((word >> 20u) & 15u), float((word >> 28u) & 15u));
+                    s += dot(lo, x[j]) + dot(hi, x[j + 4]);
+                    sumx += x[j].x + x[j].y + x[j].z + x[j].w + x[j + 4].x + x[j + 4].y + x[j + 4].z + x[j + 4].w;
+                }
+                return d * (s - 8.0f * sumx);
             } else {
                 float y[32];
                 gguf_decode32<Q>(b, g, y, grid);

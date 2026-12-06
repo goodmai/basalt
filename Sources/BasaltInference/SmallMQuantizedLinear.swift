@@ -5,7 +5,7 @@ import BasaltCore
 
 enum SmallMQuantizedMatmul {
     static let environmentKey = "BASALT_SMALLM_KERNEL"
-    static let rows = 2 ... 16
+    static let rows = 5 ... 16
     static let groupSizes: Set<Int> = [32, 64, 128]
     static let chunk = 64
     static let splitK = 4
@@ -74,7 +74,11 @@ enum SmallMQuantizedMatmul {
         let mTiles = (rowCount + 7) / 8
         let result = kernel(
             [x.reshaped(rowCount, inputs), weight, scales, biases],
-            template: [("T", x.dtype), ("M", rowCount), ("MT", mTiles), ("G", groupSize), ("S", splitK), ("NT", tilesPerSimdgroup)],
+            template: [
+                ("T", x.dtype), ("M", rowCount), ("MT", mTiles),
+                ("G", groupSize), ("S", splitK), ("NT", tilesPerSimdgroup),
+                ("HALF_MMA", x.dtype != .float32),
+            ],
             grid: (32, splitK * outputs / (8 * tilesPerSimdgroup), 1),
             threadGroup: (32, splitK, 1),
             outputShapes: [[rowCount, outputs]],
@@ -84,6 +88,8 @@ enum SmallMQuantizedMatmul {
 
     static let source = """
         constexpr int CH = 64;
+        using MatEl = typename sm_if<HALF_MMA, half, float>::type;
+        using MatTile = typename sm_if<HALF_MMA, simdgroup_half8x8, simdgroup_float8x8>::type;
         const int K = int(x_shape[1]);
         const int N = int(w_shape[0]);
         const int KW = K / 8;
@@ -103,30 +109,38 @@ enum SmallMQuantizedMatmul {
         for (int c = sg * CH; c < K; c += S * CH) {
             const int kx = c + 16 * (sm / 2) + (sm % 2);
             const int kw = c + 16 * (sn / 2);
-            float xa[MT][8];
-            float xb[MT][8];
+            MatEl xa[MT][8];
+            MatEl xb[MT][8];
             for (int mt = 0; mt < MT; mt++) {
                 const int r0 = mt * 8 + sn;
+                const bool hasR0 = r0 < M;
+                const bool hasR1 = (r0 + 1) < M;
+                auto p0 = x + size_t(hasR0 ? r0 : 0) * size_t(K) + size_t(kx);
+                auto p1 = x + size_t(hasR1 ? (r0 + 1) : 0) * size_t(K) + size_t(kx);
                 for (int t = 0; t < 8; t++) {
-                    xa[mt][t] = r0 < M ? float(x[size_t(r0) * size_t(K) + size_t(kx + 2 * t)]) : 0.0f;
-                    xb[mt][t] = (r0 + 1) < M ? float(x[size_t(r0 + 1) * size_t(K) + size_t(kx + 2 * t)]) : 0.0f;
+                    xa[mt][t] = hasR0 ? MatEl(p0[2 * t]) : MatEl(0);
+                    xb[mt][t] = hasR1 ? MatEl(p1[2 * t]) : MatEl(0);
                 }
             }
             for (int j = 0; j < NT; j++) {
                 const int n = n0 + 8 * j + sm;
-                const size_t wIdx = size_t(n) * size_t(KW) + size_t(kw / 8);
-                const uint q0 = w[wIdx];
-                const uint q1 = w[wIdx + 1];
-                const float s = scales[size_t(n) * size_t(KG) + size_t(kw / G)];
-                const float b = biases[size_t(n) * size_t(KG) + size_t(kw / G)];
+                const size_t wBase = size_t(n) * size_t(KW) + size_t(c / 8) + size_t((qid & 2) * 2);
+                const uint4 w4 = *(device const packed_uint4*)(w + wBase);
+                const uint q0 = (lane & 1) ? w4.z : w4.x;
+                const uint q1 = (lane & 1) ? w4.w : w4.y;
+                const size_t gIdx = size_t(n) * size_t(KG) + size_t(kw / G);
+                const float s = float(scales[gIdx]);
+                const float b_eff = fma(-1024.0f, s, float(biases[gIdx]));
                 for (int t = 0; t < 8; t++) {
                     const uint word = t < 4 ? q0 : q1;
-                    const uint shift = 8u * uint(t % 4);
-                    simdgroup_float8x8 wt;
-                    wt.thread_elements()[0] = s * float((word >> shift) & 15u) + b;
-                    wt.thread_elements()[1] = s * float((word >> (shift + 4u)) & 15u) + b;
+                    const uint byteVal = (word >> (8u * uint(t & 3))) & 0xFFu;
+                    const uint packedHalf2 = (byteVal & 0x0Fu) | ((byteVal & 0xF0u) << 12u) | 0x64006400u;
+                    const float2 wf = float2(as_type<half2>(packedHalf2));
+                    MatTile wt;
+                    wt.thread_elements()[0] = MatEl(fma(s, wf.x, b_eff));
+                    wt.thread_elements()[1] = MatEl(fma(s, wf.y, b_eff));
                     for (int mt = 0; mt < MT; mt++) {
-                        simdgroup_float8x8 xt;
+                        MatTile xt;
                         xt.thread_elements()[0] = xa[mt][t];
                         xt.thread_elements()[1] = xb[mt][t];
                         simdgroup_multiply_accumulate(acc[mt][j], wt, xt, acc[mt][j]);
@@ -164,31 +178,48 @@ enum SmallMQuantizedMatmul {
 
 private let kernel = MLXFast.metalKernel(
     name: "smallm_affine4_mma", inputNames: ["x", "w", "scales", "biases"], outputNames: ["out"],
-    source: SmallMQuantizedMatmul.source, header: "#include <metal_simdgroup_matrix>\n")
+    source: SmallMQuantizedMatmul.source,
+    header: """
+        #include <metal_simdgroup_matrix>
+        template <bool B, typename T1, typename T2> struct sm_if { using type = T2; };
+        template <typename T1, typename T2> struct sm_if<true, T1, T2> { using type = T1; };
+        """)
 
 final class SmallMQuantizedLinear: QuantizedLinear {
+    private let cachedInputs: Int
+    private let cachedFits: Bool
+    private let cachedScaleDType: DType?
+    private let hasStaticFloat64: Bool
+    private let hasStaticNonStandardDType: Bool
+
     override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let hasF64 = [x, weight, scales, biases, bias, globalScale].contains(where: { $0?.dtype == .float64 })
-        if hasF64 {
+        let xd = x.dtype
+        if hasStaticFloat64 || xd == .float64 {
             return Device.defaultDevice() == .gpu ? Device.withDefaultDevice(.cpu) { float64Fallback(x) } : float64Fallback(x)
         }
-        let inputs = x.ndim > 0 ? x.dim(-1) : 0
-        let outputs = weight.ndim > 0 ? weight.dim(0) : 0
-        guard inputs > 0, outputs > 0, x.size > 0 else {
-            let outShape = (x.ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
-            let zeros = MLXArray.zeros(outShape, dtype: x.dtype)
-            return bias.map { zeros + $0 } ?? zeros
+        let ndim = x.ndim
+        guard !training, ndim > 0, x.size > 0, let expectedScaleDType = cachedScaleDType,
+              xd == expectedScaleDType else {
+            if x.size == 0 {
+                let outputs = weight.ndim > 0 ? weight.dim(0) : 0
+                let outShape = (ndim > 0 ? Array(x.shape.dropLast()) : []) + [outputs]
+                let zeros = MLXArray.zeros(outShape, dtype: xd)
+                return bias.map { zeros + $0 } ?? zeros
+            }
+            if !SmallMQuantizedMatmul.dtypes.contains(xd) || hasStaticNonStandardDType {
+                return float64Fallback(x)
+            }
+            return super.callAsFunction(x)
         }
-        let dts = SmallMQuantizedMatmul.dtypes
-        let needsSafeFallback = !dts.contains(x.dtype)
-            || (mode == .affine && (!dts.contains(scales.dtype) || biases.map { !dts.contains($0.dtype) } == true))
-        if needsSafeFallback {
-            return float64Fallback(x)
+        let inputs = x.dim(-1)
+        let rowCount = inputs > 0 ? x.size / inputs : 0
+        guard SmallMQuantizedMatmul.rows.contains(rowCount),
+              inputs == cachedInputs, cachedFits,
+              let biases, Device.defaultDevice() == .gpu else {
+            return super.callAsFunction(x)
         }
-        guard !training, let biases, SmallMQuantizedMatmul.handles(x, layer: self) else { return super.callAsFunction(x) }
         let result = SmallMQuantizedMatmul.matmul(x, weight: weight, scales: scales, biases: biases, groupSize: groupSize)
-        guard let bias else { return result }
-        return result + bias
+        return bias.map { result + $0 } ?? result
     }
 
     private static func safeFloatOperand(_ array: MLXArray) -> MLXArray {
@@ -221,7 +252,7 @@ final class SmallMQuantizedLinear: QuantizedLinear {
         let diffusionAuto = model is any DiffusionLanguageModel
             && ProcessInfo.processInfo.environment["BASALT_DISABLE_SMALLM_KERNEL"] != "1"
         guard enabled || SmallMQuantizedMatmul.enabled || diffusionAuto else { return }
-        logger.info("Experimental small-M kernel (#208): \(install(in: model)) 4-bit affine linear layers run 2-16 rows through it, the rest stay on stock quantizedMatmul")
+        logger.info("Experimental small-M kernel (#208): \(install(in: model)) 4-bit affine linear layers run 5-16 rows through it, the rest stay on stock quantizedMatmul")
     }
 
     @discardableResult
@@ -246,6 +277,16 @@ final class SmallMQuantizedLinear: QuantizedLinear {
     }
 
     init(replacing layer: QuantizedLinear) {
+        let dts = SmallMQuantizedMatmul.dtypes
+        let sDType = layer.scales.dtype
+        let bDType = layer.biases?.dtype
+        self.cachedInputs = layer.shape.1
+        self.cachedFits = SmallMQuantizedMatmul.fits(layer)
+        self.cachedScaleDType = (dts.contains(sDType) && bDType == sDType) ? sDType : nil
+        self.hasStaticFloat64 = [layer.weight, layer.scales, layer.biases, layer.bias, layer.globalScale]
+            .contains { $0?.dtype == .float64 }
+        self.hasStaticNonStandardDType = layer.mode == .affine
+            && (!dts.contains(sDType) || bDType.map { !dts.contains($0) } == true)
         super.init(
             weight: layer.weight, bias: layer.bias, scales: layer.scales, biases: layer.biases,
             groupSize: layer.groupSize, bits: layer.bits, mode: layer.mode, globalScale: layer.globalScale)

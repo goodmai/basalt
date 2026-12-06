@@ -28,6 +28,22 @@ struct GGUFDequantTests {
         #expect(worst <= 1e-6, "\(name): worst relative gap \(worst)")
     }
 
+    @Test("GGUFDequant.floats decodes q4_0 identically to q4_0Floats")
+    func q4_0DecodeMatchesHelper() {
+        var raw = [UInt8](repeating: 0, count: 36)
+        let d0 = Float16(0.25).bitPattern
+        let d1 = Float16(-0.125).bitPattern
+        (raw[0], raw[1]) = (UInt8(d0 & 0xff), UInt8(d0 >> 8))
+        (raw[18], raw[19]) = (UInt8(d1 & 0xff), UInt8(d1 >> 8))
+        for i in 0 ..< 16 {
+            raw[2 + i] = UInt8((i * 17 + 3) & 0xff)
+            raw[20 + i] = UInt8((i * 31 + 9) & 0xff)
+        }
+        let viaType = GGUFDequant.floats(raw.span.bytes, type: .q4_0, count: 64)
+        let viaHelper = GGUFDequant.q4_0Floats(raw.span.bytes, count: 64)
+        #expect(viaType.map(\.bitPattern) == viaHelper.map(\.bitPattern))
+    }
+
     @Test("A truncated or foreign file is refused before any tensor is read")
     func refusals() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: "gguf-\(UUID().uuidString)")
