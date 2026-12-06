@@ -6,12 +6,20 @@ package struct MACaQPackedWeights {
     package var scales: MLXArray
     package var biases: MLXArray?
     package var levels: MLXArray?
+    package var codebook: MLXArray?
 
-    package init(weight: MLXArray, scales: MLXArray, biases: MLXArray? = nil, levels: MLXArray? = nil) {
+    package init(
+        weight: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray? = nil,
+        levels: MLXArray? = nil,
+        codebook: MLXArray? = nil
+    ) {
         self.weight = weight
         self.scales = scales
         self.biases = biases
         self.levels = levels
+        self.codebook = codebook
     }
 }
 

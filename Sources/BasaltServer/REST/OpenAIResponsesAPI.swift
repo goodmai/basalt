@@ -137,6 +137,7 @@ extension OpenAIController {
         let model: String
         let output: [OutputItem]
         let usage: Usage
+        var reasoningMonitor: ReasoningMonitorVerdict? = nil
 
         struct OutputItem: Codable, Sendable {
             let id: String
@@ -179,22 +180,25 @@ extension OpenAIController {
         enum CodingKeys: String, CodingKey {
             case id, object, status, model, output, usage
             case createdAt = "created_at"
+            case reasoningMonitor = "reasoning_monitor"
         }
     }
 }
 
 extension OpenAIController.ResponsesResponse {
     init(result: GenerationResponse, model: String) {
+        let blocked = result.reasoningMonitor?.action == .block
         self = Self(
             id: "resp_\(UUID().uuidString)", object: "response", createdAt: Int(Date().timeIntervalSince1970),
-            status: "completed", model: model, output: Self.output(for: result),
+            status: blocked ? "incomplete" : "completed", model: model, output: Self.output(for: result),
             usage: Usage(
                 inputTokens: result.promptTokens,
                 inputTokensDetails: OpenAIController.CachedTokens(cachedTokens: result.cachedPromptTokens),
                 outputTokens: result.completionTokens,
                 totalTokens: result.promptTokens + result.completionTokens,
                 outputTokensDetails: OpenAIController.ReasoningTokens(
-                    reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)))
+                    reasoningTokens: result.reasoningTokens ?? 0, reasoningTruncated: result.reasoningTruncated ? true : nil)),
+            reasoningMonitor: result.reasoningMonitor)
     }
 
     static func output(for result: GenerationResponse) -> [OutputItem] {
@@ -202,6 +206,9 @@ extension OpenAIController.ResponsesResponse {
             [OutputItem(id: "rs_\(UUID().uuidString)", type: "reasoning", status: "completed",
                         content: [OutputContent(type: "reasoning_text", text: text)], summary: [])]
         } ?? []
+        if result.reasoningMonitor?.action == .block {
+            return reasoning
+        }
         let message = result.generatedText.isEmpty && result.toolCalls != nil ? [] : [
             OutputItem(id: "msg_\(UUID().uuidString)", type: "message", status: "completed", role: "assistant",
                        content: [OutputContent(type: "output_text", text: result.generatedText)])
@@ -276,12 +283,20 @@ struct OpenAIResponsesStream: EventStreamEncoder {
             ])])
             return out
         }
+        let blocked = final?.reasoningMonitor?.action == .block
         closeReasoning()
-        if messageIndex != nil || !calledTools { _ = openMessage() }
-        closeMessage()
-        send("response.completed", ["response": responseObject(status: "completed", output: completed.map(\.json), extra: [
-            "usage": usage
-        ])])
+        if !blocked {
+            if messageIndex != nil || !calledTools { _ = openMessage() }
+            closeMessage()
+        }
+        var extra: [String: Any] = ["usage": usage]
+        if let monitor = final?.reasoningMonitor,
+           let encoded = try? JSONEncoder().encode(monitor),
+           let object = try? JSONSerialization.jsonObject(with: encoded) {
+            extra["reasoning_monitor"] = object
+        }
+        let status = blocked ? "incomplete" : "completed"
+        send("response.completed", ["response": responseObject(status: status, output: completed.map(\.json), extra: extra)])
         return out
     }
 

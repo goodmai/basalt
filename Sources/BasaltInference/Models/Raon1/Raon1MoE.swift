@@ -2,25 +2,6 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-private let compiledSiTUWithUp: @Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
-    shapeless: true
-) { up, gate, gateBeta, upBeta in
-    let g = gate.asType(.float32)
-    let u = up.asType(.float32)
-    let activatedGate = gateBeta * tanh(g / gateBeta) * sigmoid(g)
-    let boundedUp = upBeta * tanh(u / upBeta)
-    return (activatedGate * boundedUp).asType(up.dtype)
-}
-
-private let compiledSiTUNoUp: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
-    shapeless: true
-) { up, gate, gateBeta in
-    let g = gate.asType(.float32)
-    let u = up.asType(.float32)
-    let activatedGate = gateBeta * tanh(g / gateBeta) * sigmoid(g)
-    return (activatedGate * u).asType(up.dtype)
-}
-
 private let compiledWeightedMoESum: @Sendable (MLXArray, MLXArray) -> MLXArray = MLX.compile(
     shapeless: true
 ) { routed, weights in
@@ -34,31 +15,6 @@ private let compiledWeightedMoESumWithShared: @Sendable (MLXArray, MLXArray, MLX
 ) { routed, weights, shared in
     let routedSum = (routed.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2)
     return (routedSum + shared.asType(.float32)).asType(routed.dtype)
-}
-
-private let compiledSiTUWithUpScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
-    shapeless: true
-) { args in
-    let (gate, up, gb, ub, gScale, uScale, oScale) = (
-        args[0], args[1], args[2], args[3], args[4], args[5], args[6]
-    )
-    let g = gate.asType(.float32) * gScale
-    let u = up.asType(.float32) * uScale
-    let activatedGate = gb * tanh(g / gb) * sigmoid(g)
-    let boundedUp = ub * tanh(u / ub)
-    return [(activatedGate * boundedUp * oScale).asType(up.dtype)]
-}
-
-private let compiledSiTUNoUpScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
-    shapeless: true
-) { args in
-    let (gate, up, gb, gScale, uScale, oScale) = (
-        args[0], args[1], args[2], args[3], args[4], args[5]
-    )
-    let g = gate.asType(.float32) * gScale
-    let u = up.asType(.float32) * uScale
-    let activatedGate = gb * tanh(g / gb) * sigmoid(g)
-    return [(activatedGate * u * oScale).asType(up.dtype)]
 }
 
 private let compiledSwiGLUScaled: @Sendable ([MLXArray]) -> [MLXArray] = MLX.compile(
@@ -79,13 +35,9 @@ package struct Raon1SiTU: Sendable, Equatable {
         self.upBeta = upBeta
     }
 
-    package func callAsFunction(up: MLXArray, gate: MLXArray) -> MLXArray {
-        if Device.defaultDevice() == .gpu && up.dtype != .float64 && gate.dtype != .float64 {
-            let gb = MLXArray(gateBeta, dtype: .float32)
-            if let upBeta {
-                return compiledSiTUWithUp(up, gate, gb, MLXArray(upBeta, dtype: .float32))
-            }
-            return compiledSiTUNoUp(up, gate, gb)
+    package func callAsFunction(up: MLXArray, gate: MLXArray, allowMetalKernel: Bool = true) -> MLXArray {
+        if allowMetalKernel && up.shape == gate.shape && Raon1SiTUKernel.canUse(dtype: up.dtype, upSize: up.size) {
+            return Raon1SiTUKernel.run(up: up, gate: gate, gateBeta: gateBeta, upBeta: upBeta)
         }
         let dtype = up.dtype
         let g = gate.asType(.float32)
@@ -169,7 +121,7 @@ package final class Raon1DenseMLP: Module, UnaryLayer {
         }
         let gate = gateProj(x)
         let up = upProj(x)
-        let activated = useSiTU ? situ(up: up, gate: gate) : (silu(gate) * up)
+        let activated = useSiTU ? situ(up: up, gate: gate, allowMetalKernel: !training) : (silu(gate) * up)
         return downProj(activated)
     }
 
@@ -183,20 +135,30 @@ package final class Raon1DenseMLP: Module, UnaryLayer {
         guard useSiTU else {
             return compiledSwiGLUScaled([gate, up, gateScale, upScale, outScale])[0]
         }
-        let gb = MLXArray(situ.gateBeta, dtype: .float32)
-        if let upBeta = situ.upBeta {
-            return compiledSiTUWithUpScaled([gate, up, gb, MLXArray(upBeta, dtype: .float32), gateScale, upScale, outScale])[0]
+        if Raon1SiTUKernel.canUse(dtype: up.dtype, upSize: up.size) {
+            return Raon1SiTUKernel.runScaled(
+                up: up,
+                gate: gate,
+                situ: situ,
+                scales: (gate: gateScale, up: upScale, out: outScale)
+            )
         }
-        return compiledSiTUNoUpScaled([gate, up, gb, gateScale, upScale, outScale])[0]
+        let g = (gate.asType(.float32) * gateScale).asType(gate.dtype)
+        let u = (up.asType(.float32) * upScale).asType(up.dtype)
+        let act = situ(up: u, gate: g, allowMetalKernel: false)
+        return (act.asType(.float32) * outScale).asType(up.dtype)
     }
 }
 
 package final class Raon1SwitchGLU: Module {
     package let situ: Raon1SiTU
+    package var useFusedExpertScale: Bool = true
 
     @ModuleInfo(key: "up_proj") var upProj: SwitchLinear
     @ModuleInfo(key: "gate_proj") var gateProj: SwitchLinear
     @ModuleInfo(key: "down_proj") var downProj: SwitchLinear
+    var cachedExpertPlan: Raon1SwitchGLUFusedPlan?
+    var expertPlanChecked = false
 
     package init(
         inputDims: Int,
@@ -226,6 +188,24 @@ package final class Raon1SwitchGLU: Module {
         )
     }
 
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        cachedExpertPlan = nil
+        expertPlanChecked = false
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        cachedExpertPlan = nil
+        expertPlanChecked = false
+        try super.updateModule(key: key, value)
+    }
+
     package func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
         var expanded = MLX.expandedDimensions(x, axes: [-2, -3])
         let doSort = indices.size >= 64
@@ -234,9 +214,14 @@ package final class Raon1SwitchGLU: Module {
         if doSort {
             (expanded, idx, inverseOrder) = gatherSort(x: expanded, indices: indices)
         }
-        let up = upProj(expanded, idx, sortedIndices: doSort)
-        let gate = gateProj(expanded, idx, sortedIndices: doSort)
-        var out = downProj(situ(up: up, gate: gate), idx, sortedIndices: doSort)
+        var out: MLXArray
+        if let fused = runFusedGlobalScaled(expanded: expanded, idx: idx, sorted: doSort) {
+            out = fused
+        } else {
+            let up = upProj(expanded, idx, sortedIndices: doSort)
+            let gate = gateProj(expanded, idx, sortedIndices: doSort)
+            out = downProj(situ(up: up, gate: gate, allowMetalKernel: !training), idx, sortedIndices: doSort)
+        }
         if doSort {
             out = scatterUnsort(x: out, invOrder: inverseOrder, shape: indices.shape)
         }

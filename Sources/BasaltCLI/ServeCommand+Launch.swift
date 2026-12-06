@@ -110,6 +110,7 @@ extension ServeCommand {
         configuration.smallMKernel = experimental.smallMKernel
         configuration.q3Kernel = experimental.q3Kernel
         configuration.learnedLevelsKernel = experimental.learnedLevelsKernel
+        configuration.vectorCodebookKernel = experimental.vectorCodebookKernel
         configuration.pleOnDisk = experimental.pleOnDisk
         configuration.kvSharedRow = experimental.kvSharedRow
         configuration.kvUnrotatedKey = experimental.kvUnrotatedKey

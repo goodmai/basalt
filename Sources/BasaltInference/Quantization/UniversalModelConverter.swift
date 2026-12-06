@@ -409,7 +409,7 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: 1, bytesAfter: 0)
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return try await encodeSINQTarget(request: request, workingSource: workingSource, outputURL: outputURL)
-        case .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
             let res = try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
@@ -489,6 +489,10 @@ extension UniversalModelConverter {
             return try await encodeMACaQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL,
                 targetMode: .learnedLevels(groupSize: g), onProgress: onProgress)
+        case .macaqVectorCodebook(let cb, let g):
+            return try await encodeMACaQTarget(
+                request: request, workingSource: workingSource, outputURL: outputURL,
+                targetMode: .vectorCodebook(codebookSize: cb, groupSize: g), onProgress: onProgress)
         case .macaqMXFP4:
             return try await encodeMACaQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL,

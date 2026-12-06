@@ -16,6 +16,15 @@ struct PrefillAttentionScratchTests {
         #expect(PrefillAttentionScratch.unfused(config: ["num_attention_heads": 8, "head_dim": 112], nax: true) == PrefillAttentionScratch(heads: 8))
         #expect(PrefillAttentionScratch.unfused(config: ["head_dim": 512], nax: false) == nil)
         #expect(PrefillAttentionScratch.unfused(config: nil, nax: false) == nil)
+        let raonMini: [String: Any] = [
+            "model_type": Raon1MiniModel.modelType,
+            "num_attention_heads": 40,
+            "head_dim": 128,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+        ]
+        #expect(PrefillAttentionScratch.unfused(config: raonMini, nax: false, raonFusedPrefill: true) == nil)
+        #expect(PrefillAttentionScratch.unfused(config: raonMini, nax: false, raonFusedPrefill: false) == PrefillAttentionScratch(heads: 40))
     }
 
     @Test("NAX follows MLX's rule: architecture generation 17 or later, 18 or later for p parts", arguments: [

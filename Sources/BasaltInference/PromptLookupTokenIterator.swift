@@ -296,6 +296,32 @@ private extension PromptLookupTokenIterator {
     }
 }
 
+private struct RecurrentCheckpoint {
+    let layer: ArraysCache
+    let fullState: [MLXArray]?
+    let slot0: MLXArray?
+    let slot1: MLXArray?
+    let offset: Int
+
+    init(_ layer: ArraysCache) {
+        self.layer = layer
+        self.slot0 = layer[0]
+        self.slot1 = layer[1]
+        self.fullState = (layer[0] != nil && layer[1] != nil) ? layer.state : nil
+        self.offset = layer.offset
+    }
+
+    func restore() {
+        if let fullState {
+            layer.state = fullState
+        } else {
+            layer[0] = slot0
+            layer[1] = slot1
+        }
+        layer.offset = offset
+    }
+}
+
 private extension PromptLookupTokenIterator {
     mutating func speculate(_ plan: WSCDraftPlan) {
         let draft = plan.tokens
@@ -304,8 +330,7 @@ private extension PromptLookupTokenIterator {
         if stagesRounds && round == nil { emitFallbackStep(); return }
         let fed = DecodeHookPipeline.prefetchDraft(&processor, last: history[history.count - 1], draft: draft)
         let savedState = state
-        let recurrent = cache.compactMap { $0 as? MambaCache }
-        let checkpoints = recurrent.map { (conv: $0[0], state: $0[1], offset: $0.offset) }
+        let recurrentCheckpoints = cache.compactMap { $0 as? ArraysCache }.map(RecurrentCheckpoint.init)
         let logits = forward(LMInput.Text(tokens: MLXArray(fed.map(Int32.init))), through: round?.caches)
             .logits[0, 0..., 0...]
 
@@ -325,13 +350,10 @@ private extension PromptLookupTokenIterator {
 
         let acceptedDrafts = emitted.count - 1
         let matchedDrafts = queuedForced.isEmpty ? acceptedDrafts : acceptedDrafts + 1
-        let replays = !recurrent.isEmpty && acceptedDrafts < draft.count
+        let replays = !recurrentCheckpoints.isEmpty && acceptedDrafts < draft.count
         if acceptedDrafts < draft.count { state = savedState }
-        let mambaCheckpoints = zip(recurrent, checkpoints).map {
-            (layer: $0.0, conv: $0.1.conv, state: $0.1.state, offset: $0.1.offset)
-        }
         commitSpeculatedCache(
-            storage: storage, round: round, checkpoints: mambaCheckpoints,
+            storage: storage, round: round, checkpoints: recurrentCheckpoints,
             fed: fed, emitted: emitted, draftCount: draft.count)
         recordSpeculatedRound(
             plan: plan, fedCount: fed.count, emitted: emitted, matchedDrafts: matchedDrafts, replayed: replays)
@@ -340,7 +362,7 @@ private extension PromptLookupTokenIterator {
     mutating func commitSpeculatedCache(
         storage: KVCacheStorage?,
         round: KVCacheRound?,
-        checkpoints: [(layer: MambaCache, conv: MLXArray?, state: MLXArray?, offset: Int)],
+        checkpoints: [RecurrentCheckpoint],
         fed: [Int],
         emitted: [Int],
         draftCount: Int
@@ -354,7 +376,7 @@ private extension PromptLookupTokenIterator {
         } else if replays {
             for layer in cache where layer.isTrimmable { layer.trim(fed.count) }
             for entry in checkpoints {
-                (entry.layer[0], entry.layer[1], entry.layer.offset) = (entry.conv, entry.state, entry.offset)
+                entry.restore()
             }
             let remaining = maxTokens.map { $0 - tokenCount } ?? Int.max
             let fusesNext = !grammarJumpForward && queuedForced.isEmpty && emitted.count < remaining && !DecodeHookPipeline.hasHooks(processor)
@@ -459,8 +481,8 @@ extension PromptLookupTokenIterator {
     }
 
     static func isReplayableHybrid(_ cache: [KVCache]) -> Bool {
-        cache.contains { $0 is MambaCache }
-            && cache.allSatisfy { $0 is MambaCache || $0.holdsWholeContext }
+        cache.contains { $0 is ArraysCache }
+            && cache.allSatisfy { $0 is ArraysCache || $0.holdsWholeContext }
     }
 
     static func routesExperts(_ model: any LanguageModel) -> Bool {

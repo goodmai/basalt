@@ -14,8 +14,7 @@ extension ModelOrchestratorActor {
         _ chunk: StreamChunk,
         prompt: String,
         policy: ReasoningMonitorPolicy,
-        reasoningText: inout String,
-        verdict: inout ReasoningMonitorVerdict?,
+        tracker: inout ReasoningMonitorStreamTracker,
         finalResult: inout GenerationResponse?
     ) -> StreamChunk? {
         guard policy.enabled else {
@@ -24,16 +23,13 @@ extension ModelOrchestratorActor {
         }
         switch chunk {
         case .reasoning(let piece):
-            reasoningText += piece
+            tracker.ingestReasoning(piece)
             return chunk
         case .text, .toolCall:
-            let decision = verdict ?? RuleBasedReasoningMonitor.evaluate(reasoning: reasoningText, prompt: prompt, policy: policy)
-            verdict = decision
+            let decision = tracker.evaluateIfNeeded(prompt: prompt, policy: policy)
             return decision.action == .block ? nil : chunk
         case .metadata(let metadata):
-            let resolved = verdict ?? RuleBasedReasoningMonitor.evaluate(
-                reasoning: metadata.reasoningText ?? reasoningText, prompt: prompt, policy: policy)
-            let checked = metadata.withReasoningMonitor(resolved)
+            let checked = tracker.finalize(metadata: metadata, prompt: prompt, policy: policy)
             finalResult = checked
             return .metadata(checked)
         }

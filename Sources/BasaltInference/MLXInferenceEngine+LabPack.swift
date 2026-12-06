@@ -10,9 +10,13 @@ struct PackedLayer: Sendable {
         let hadamardBlock: Int
         let preScale: MaterializedArray
         let rowScale: MaterializedArray?
+        let levels: MaterializedArray?
+        let codebook: MaterializedArray?
         let activationMode: MACaQActivationMode
         let useSmallMKernel: Bool
         let useQ3Kernel: Bool
+        let useLearnedLevelsKernel: Bool
+        let useVectorCodebookKernel: Bool
     }
 
     enum Kind: Sendable {
@@ -55,9 +59,13 @@ struct PackedLayer: Sendable {
                 hadamardBlock: mac.hadamardBlock,
                 preScale: materialize(mac.preScale),
                 rowScale: mac.rowScale.map { materialize($0) },
+                levels: mac.levels.map { materialize($0) },
+                codebook: mac.codebook.map { materialize($0) },
                 activationMode: mac.activationMode,
                 useSmallMKernel: mac.useSmallMKernel,
-                useQ3Kernel: mac.useQ3Kernel
+                useQ3Kernel: mac.useQ3Kernel,
+                useLearnedLevelsKernel: mac.useLearnedLevelsKernel,
+                useVectorCodebookKernel: mac.useVectorCodebookKernel
             ))
         } else if let quantized = layer as? QuantizedLinear {
             scales = materialize(quantized.scales)
@@ -94,7 +102,12 @@ struct PackedLayer: Sendable {
             var spec = MACaQLayerSpec(bits: bits, groupSize: groupSize, mode: meta.mode, hadamardBlock: meta.hadamardBlock)
             spec.scaleDType = "\(scales.dtype)"
             spec.hasBias = bias != nil
-            let packedWeights = MACaQPackedWeights(weight: packed, scales: scales, biases: live(biases))
+            let liveLevels = live(meta.levels)
+            let liveCodebook = live(meta.codebook)
+            if liveLevels != nil { spec.levels = true }
+            if let liveCodebook { spec.codebookSize = liveCodebook.dim(0) }
+            let packedWeights = MACaQPackedWeights(
+                weight: packed, scales: scales, biases: live(biases), levels: liveLevels, codebook: liveCodebook)
             let restored = MACaQQuantizedLinear(
                 packed: packedWeights,
                 bias: live(bias),
@@ -105,6 +118,8 @@ struct PackedLayer: Sendable {
             )
             restored.useSmallMKernel = meta.useSmallMKernel
             restored.useQ3Kernel = meta.useQ3Kernel
+            restored.useLearnedLevelsKernel = meta.useLearnedLevelsKernel
+            restored.useVectorCodebookKernel = meta.useVectorCodebookKernel
             return restored
         case .smallM:
             guard let scales = live(self.scales) else { return Linear(weight: packed, bias: live(bias)) }
@@ -244,7 +259,11 @@ enum TensorPacker {
     static func describe(_ layer: Linear) -> String {
         if let rgs = layer as? Raon1GlobalScaledLinear { return "\(rgs.bits)-bit nvfp4-global g\(rgs.groupSize)" }
         if let nf4 = layer as? NF4Linear { return "4-bit nf4 g\(nf4.groupSize)" }
-        if let mac = layer as? MACaQQuantizedLinear { return "\(mac.bits)-bit macaq-\(mac.mode.rawValue) g\(mac.groupSize) h\(mac.hadamardBlock)" }
+        if let mac = layer as? MACaQQuantizedLinear {
+            if mac.levels != nil { return "4-bit macaq-lv g\(mac.groupSize) h\(mac.hadamardBlock)" }
+            if let cb = mac.codebook { return "4-bit macaq-vq(\(cb.dim(0))) g\(mac.groupSize) h\(mac.hadamardBlock)" }
+            return "\(mac.bits)-bit macaq-\(mac.mode.rawValue) g\(mac.groupSize) h\(mac.hadamardBlock)"
+        }
         if let smallM = layer as? SmallMQuantizedLinear { return "\(smallM.bits)-bit smallm-\(smallM.mode.rawValue) g\(smallM.groupSize)" }
         return (layer as? QuantizedLinear).map { "\($0.bits)-bit \($0.mode.rawValue) g\($0.groupSize)" } ?? "\(layer.weight.dtype)"
     }

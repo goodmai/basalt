@@ -11,6 +11,7 @@ extension ComposeFile.Walk {
         out.smallMKernel = flag(field["smallm_kernel"], "\(path).smallm_kernel") ?? false
         out.q3Kernel = flag(field["q3_kernel"], "\(path).q3_kernel") ?? false
         out.learnedLevelsKernel = flag(field["learned_levels_kernel"], "\(path).learned_levels_kernel") ?? false
+        out.vectorCodebookKernel = flag(field["vector_codebook_kernel"], "\(path).vector_codebook_kernel") ?? false
         out.pleOnDisk = flag(field["ple_on_disk"], "\(path).ple_on_disk") ?? false
         out.kvSharedRow = flag(field["kv_shared_row"], "\(path).kv_shared_row") ?? false
         out.kvUnrotatedKey = flag(field["kv_unrotated_key"], "\(path).kv_unrotated_key") ?? false

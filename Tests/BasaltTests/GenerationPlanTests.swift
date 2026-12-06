@@ -184,7 +184,7 @@ struct GenerationPlanTests {
         }
         if !capabilities.allows(.quest) { #expect(try !QuestKVCache.modelAttendsThroughCache(model)) }
         if family == .raon1Nano || family == .raon1Mini {
-            #expect(!PromptLookupTokenIterator.supports(cache, routesExperts: false))
+            #expect(PromptLookupTokenIterator.supports(cache, routesExperts: false))
             #expect(try !ZonedKVCache.modelAttendsThroughCache(model))
             #expect(throws: BasaltError.self) {
                 try ModelCapabilities.refuseUnverifiedKVBits(.q4, modelType: modelType, path: modelType)

@@ -81,11 +81,15 @@ extension EditOpExecutor {
     }
 
     private static func transposeMatVecMACaQ(uRow: MLXArray, mac: MACaQQuantizedLinear) -> MLXArray {
+        let computeDType = computeType(of: mac)
+        if mac.levels != nil || mac.codebook != nil {
+            let dense = mac.unrotatedDenseWeight()
+            return matmul(uRow.asType(.float32), dense).squeezed(axis: 0).asType(computeDType)
+        }
         var scaledU = uRow.asType(.float32)
         if let rowScale = mac.rowScale {
             scaledU = scaledU * rowScale.asType(.float32).expandedDimensions(axis: 0)
         }
-        let computeDType = computeType(of: mac)
         let projected = quantizedMM(
             scaledU.asType(computeDType),
             mac.weight,
@@ -147,6 +151,8 @@ extension EditOpExecutor {
         var spec = MACaQLayerSpec(bits: mac.bits, groupSize: mac.groupSize, mode: mac.mode, hadamardBlock: mac.hadamardBlock)
         spec.scaleDType = "\(packed.scales.dtype)"
         spec.hasBias = bias != nil
+        if packed.levels != nil { spec.levels = true }
+        if let cb = packed.codebook { spec.codebookSize = cb.dim(0) }
         let rebuilt = MACaQQuantizedLinear(
             packed: packed,
             bias: bias,
@@ -157,6 +163,8 @@ extension EditOpExecutor {
         )
         rebuilt.useSmallMKernel = mac.useSmallMKernel
         rebuilt.useQ3Kernel = mac.useQ3Kernel
+        rebuilt.useLearnedLevelsKernel = mac.useLearnedLevelsKernel
+        rebuilt.useVectorCodebookKernel = mac.useVectorCodebookKernel
         rebuilt.train(mac.training)
         return rebuilt
     }
@@ -202,6 +210,16 @@ extension EditOpExecutor {
             rotated = rotated / safeRs
         }
         let target = rotated.asType(computeType(of: mac))
+        if let levels = mac.levels {
+            let lv = LearnedLevelsMetal.quantized(target, levels: levels, groupSize: mac.groupSize)
+            let packed = MACaQPackedWeights(weight: lv.codes, scales: lv.scales, biases: lv.biases, levels: lv.levels)
+            return makeMACaQ(from: mac, packed: packed, bias: mac.bias)
+        }
+        if let codebook = mac.codebook {
+            let vq = VectorCodebookMetal.quantized(target, codebook: codebook, groupSize: mac.groupSize)
+            let packed = MACaQPackedWeights(weight: vq.codes, scales: vq.scales, codebook: vq.codebook)
+            return makeMACaQ(from: mac, packed: packed, bias: mac.bias)
+        }
         let (qWeight, qScales, qBiases) = MLX.quantized(
             target, groupSize: mac.groupSize, bits: mac.bits, mode: mac.mode, globalScale: mac.globalScale
         )

@@ -223,6 +223,7 @@ extension AnthropicController {
         let stopReason: String
         let stopSequence: String?
         let usage: Usage
+        var reasoningMonitor: ReasoningMonitorVerdict? = nil
 
         struct Usage: Codable, Sendable {
             let inputTokens: Int
@@ -246,18 +247,25 @@ extension AnthropicController {
             case id, type, role, content, model, usage
             case stopReason = "stop_reason"
             case stopSequence = "stop_sequence"
+            case reasoningMonitor = "reasoning_monitor"
         }
     }
 }
 
 extension AnthropicController.MessagesResponse {
     init(result: GenerationResponse, model: String) {
-        let calls = result.toolCalls ?? []
+        let blocked = result.reasoningMonitor?.action == .block
+        let calls = blocked ? [] : (result.toolCalls ?? [])
+        let content: [AnthropicController.ContentBlock] = blocked
+            ? (result.reasoningText.map { [AnthropicController.ContentBlock(thinking: $0)] } ?? [])
+            : AnthropicController.responseContent(reasoning: result.reasoningText, text: result.generatedText, toolCalls: calls)
+        let stopReason = blocked ? "refusal" : AnthropicController.stopReason(result.finishReason, calledTools: !calls.isEmpty)
         self = Self(
             id: AnthropicController.messageID(), type: "message", role: "assistant",
-            content: AnthropicController.responseContent(reasoning: result.reasoningText, text: result.generatedText, toolCalls: calls),
-            model: model, stopReason: AnthropicController.stopReason(result.finishReason, calledTools: !calls.isEmpty),
-            stopSequence: nil, usage: Usage(result))
+            content: content,
+            model: model, stopReason: stopReason,
+            stopSequence: nil, usage: Usage(result),
+            reasoningMonitor: result.reasoningMonitor)
     }
 }
 

@@ -9,7 +9,7 @@ struct ExpertPlacementOptions: ParsableArguments {
     var profile: String?
 
     @Option(
-        name: .customLong("expert-profile-save-minutes"),
+        name: [.customLong("expert-profile-save-minutes"), .customLong("expert-profile-save-every")],
         help: "With --expert-profile: minutes between profile saves (default 10); the profile is also saved on unload and shutdown"
     )
     var saveMinutes: Double?
@@ -38,11 +38,13 @@ struct ExpertPlacementOptions: ParsableArguments {
     func validate() throws {
         guard let profile else {
             guard saveMinutes == nil, swapsPerStep == nil, decay == nil else {
-                throw ValidationError("--expert-profile-save-minutes, --expert-swaps-per-step and --expert-count-decay need --expert-profile")
+                throw ValidationError("--expert-profile-save-minutes, --expert-profile-save-every, --expert-swaps-per-step and --expert-count-decay need --expert-profile")
             }
             return
         }
-        guard !profile.isEmpty else { throw ValidationError("--expert-profile needs a path or auto") }
+        guard profile.contains(where: { !$0.isWhitespace }) else {
+            throw ValidationError("--expert-profile needs a path or auto")
+        }
         if let saveMinutes, !(saveMinutes > 0 && saveMinutes.isFinite) {
             throw ValidationError("--expert-profile-save-minutes must be positive, got \(saveMinutes)")
         }

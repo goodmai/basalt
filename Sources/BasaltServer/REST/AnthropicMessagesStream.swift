@@ -48,23 +48,31 @@ struct AnthropicMessagesStream: EventStreamEncoder {
             send("error", ["type": "error", "error": ["type": "api_error", "message": ModelsController.generationFailed]])
             return out
         }
+        let blocked = final?.reasoningMonitor?.action == .block
         if let current = openBlock {
             stop(current.index)
             openBlock = nil
-        } else if nextIndex == 0 && !calledTools {
+        } else if nextIndex == 0 && !calledTools && !blocked {
             stop(open("text"))
             openBlock = nil
         }
-        send("message_delta", [
+        let stopReason = blocked ? "refusal" : AnthropicController.stopReason(final?.finishReason ?? .stop, calledTools: calledTools)
+        var deltaPayload: [String: Any] = [
             "type": "message_delta",
-            "delta": ["stop_reason": AnthropicController.stopReason(final?.finishReason ?? .stop, calledTools: calledTools),
+            "delta": ["stop_reason": stopReason,
                       "stop_sequence": NSNull()],
             "usage": [
                 "input_tokens": (final?.promptTokens ?? 0) - (final?.cachedPromptTokens ?? 0),
                 "cache_read_input_tokens": final?.cachedPromptTokens ?? 0,
                 "output_tokens": final?.completionTokens ?? outputTokens
             ]
-        ])
+        ]
+        if let monitor = final?.reasoningMonitor,
+           let encoded = try? JSONEncoder().encode(monitor),
+           let object = try? JSONSerialization.jsonObject(with: encoded) {
+            deltaPayload["reasoning_monitor"] = object
+        }
+        send("message_delta", deltaPayload)
         send("message_stop", ["type": "message_stop"])
         return out
     }

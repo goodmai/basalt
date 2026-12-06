@@ -152,7 +152,7 @@ extension PVTuner {
         path: String, module: Module, maxSwitchExperts: Int
     ) -> PVQuantTarget? {
         if let mac = module as? MACaQQuantizedLinear {
-            guard mac.levels == nil else { return nil }
+            guard mac.levels == nil, mac.codebook == nil else { return nil }
             let valid = ([2, 3, 4].contains(mac.bits) && mac.mode == .affine)
                 || (mac.bits == 4 && mac.mode == .mxfp4)
             guard valid else { return nil }
@@ -168,7 +168,7 @@ extension PVTuner {
                 isSwitch: false, elementCount: mac.weight.dim(0) * (mac.weight.dim(1) * 32 / mac.bits),
                 macaqPreScale: pCopy, macaqBlock: mac.hadamardBlock)
         }
-        guard let macs = module as? MACaQSwitchLinear, macs.levels == nil else { return nil }
+        guard let macs = module as? MACaQSwitchLinear, macs.levels == nil, macs.codebook == nil else { return nil }
         let valid = ([2, 3, 4].contains(macs.bits) && macs.mode == .affine)
             || (macs.bits == 4 && macs.mode == .mxfp4)
         guard valid else { return nil }
@@ -250,6 +250,10 @@ extension PVTuner {
                 codes: mac.weight, scales: mac.scales, biases: mac.biases,
                 levels: levels, groupSize: mac.groupSize)
             dense = LearnedLevelsMetal.dequantized(lvWeights, dtype: .float32)
+        } else if let codebook = mac.codebook {
+            let vqWeights = VectorCodebookWeights(
+                codes: mac.weight, scales: mac.scales, codebook: codebook, groupSize: mac.groupSize)
+            dense = VectorCodebookMetal.dequantized(vqWeights, dtype: .float32)
         } else {
             dense = dequantized(
                 mac.weight, scales: mac.scales, biases: mac.biases,

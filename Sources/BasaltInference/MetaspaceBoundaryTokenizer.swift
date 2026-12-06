@@ -128,10 +128,18 @@ struct MetaspaceBoundaryTokenizer: MLXLMCommon.Tokenizer {
 
     private func decodePreservingLeadingIndent(_ slice: [Int], skipSpecialTokens: Bool) -> String {
         let decoded = base.decode(tokenIds: slice, skipSpecialTokens: skipSpecialTokens)
-        guard !slice.isEmpty,
-              !rule.addedTokenIds.contains(slice[0]),
-              leadingReplacementRun(in: slice, from: 0) > 1,
-              let firstPiece = base.convertIdToToken(slice[0])
+        var startIndex = 0
+        if skipSpecialTokens {
+            while startIndex < slice.count,
+                  rule.addedTokenIds.contains(slice[startIndex]),
+                  base.decode(tokenIds: [slice[startIndex]], skipSpecialTokens: true).isEmpty {
+                startIndex += 1
+            }
+        }
+        guard startIndex < slice.count,
+              !rule.addedTokenIds.contains(slice[startIndex]),
+              leadingReplacementRun(in: slice, from: startIndex) > 1,
+              let firstPiece = base.convertIdToToken(slice[startIndex])
         else { return decoded }
         let marker = rule.replacement
         var remaining = firstPiece[...]
@@ -141,7 +149,7 @@ struct MetaspaceBoundaryTokenizer: MLXLMCommon.Tokenizer {
             remaining = remaining.dropFirst(marker.count)
         }
         guard firstLeading > 0 else { return decoded }
-        let expectedLeadingSpaces = leadingReplacementRun(in: slice, from: 0)
+        let expectedLeadingSpaces = leadingReplacementRun(in: slice, from: startIndex)
         let actualLeadingSpaces = decoded.prefix { $0 == " " }.count
         guard actualLeadingSpaces < expectedLeadingSpaces else { return decoded }
         return String(repeating: " ", count: expectedLeadingSpaces - actualLeadingSpaces) + decoded

@@ -18,13 +18,19 @@ struct ReasoningMonitorOptions: ParsableArguments {
     var maxNonLanguageShare: Double?
 
     @Option(name: .customLong("reasoning-monitor-action"), help: "Action on threshold breach: allow | flag | block (default: flag)")
-    var thresholdAction: ReasoningMonitorVerdict.Action = .flag
+    var explicitThresholdAction: ReasoningMonitorVerdict.Action?
+
+    @Option(name: .customLong("reasoning-monitor-flag-pattern"), help: "Substring pattern in reasoning that triggers a flag verdict (repeatable)")
+    var flagPatterns: [String] = []
 
     @Option(name: .customLong("reasoning-monitor-block-pattern"), help: "Substring pattern in reasoning that triggers a block verdict (repeatable)")
     var blockPatterns: [String] = []
 
+    var thresholdAction: ReasoningMonitorVerdict.Action { explicitThresholdAction ?? .flag }
+
     var hasOverrides: Bool {
-        enabled || policyPath != nil || maxLoopRate != nil || maxNonLanguageShare != nil || !blockPatterns.isEmpty
+        enabled || policyPath != nil || maxLoopRate != nil || maxNonLanguageShare != nil
+            || !flagPatterns.isEmpty || !blockPatterns.isEmpty || explicitThresholdAction != nil
     }
 
     mutating func validate() throws {
@@ -33,6 +39,13 @@ struct ReasoningMonitorOptions: ParsableArguments {
         }
         if let share = maxNonLanguageShare, !(share.isFinite && (0 ... 1).contains(share)) {
             throw ValidationError("--reasoning-monitor-max-non-language must lie in [0, 1], got \(share)")
+        }
+        if explicitThresholdAction != nil,
+           policyPath == nil, maxLoopRate == nil, maxNonLanguageShare == nil {
+            throw ValidationError("--reasoning-monitor-action requires --reasoning-monitor-max-loop-rate, --reasoning-monitor-max-non-language, or --reasoning-monitor-policy")
+        }
+        for pattern in flagPatterns where pattern.isEmpty {
+            throw ValidationError("--reasoning-monitor-flag-pattern must not be empty")
         }
         for pattern in blockPatterns where pattern.isEmpty {
             throw ValidationError("--reasoning-monitor-block-pattern must not be empty")
@@ -43,17 +56,31 @@ struct ReasoningMonitorOptions: ParsableArguments {
     func resolvedPolicy(fallback compose: ReasoningMonitorPolicy? = nil) throws -> ReasoningMonitorPolicy {
         guard hasOverrides else { return compose ?? ReasoningMonitorPolicy() }
         var policy = try policyPath.map(Self.loadPolicy) ?? ReasoningMonitorPolicy(enabled: true)
-        if enabled || maxLoopRate != nil || maxNonLanguageShare != nil || !blockPatterns.isEmpty {
+        if enabled || maxLoopRate != nil || maxNonLanguageShare != nil || !flagPatterns.isEmpty || !blockPatterns.isEmpty {
             policy.enabled = true
         }
         if let maxLoopRate { policy.maxLoopRate = maxLoopRate }
         if let maxNonLanguageShare { policy.maxNonLanguageShare = maxNonLanguageShare }
-        if maxLoopRate != nil || maxNonLanguageShare != nil { policy.thresholdAction = thresholdAction }
+        if let explicitThresholdAction {
+            policy.thresholdAction = explicitThresholdAction
+        } else if maxLoopRate != nil || maxNonLanguageShare != nil, policyPath == nil {
+            policy.thresholdAction = .flag
+        }
+        if !flagPatterns.isEmpty {
+            let cliFlagRules = flagPatterns.enumerated().map { idx, pat in
+                ReasoningMonitorRule(id: "cli_flag_\(idx + 1)", pattern: pat, action: .flag, severityScore: 0.5)
+            }
+            policy.rules.append(contentsOf: cliFlagRules)
+        }
         if !blockPatterns.isEmpty {
-            let cliRules = blockPatterns.enumerated().map { idx, pat in
+            let cliBlockRules = blockPatterns.enumerated().map { idx, pat in
                 ReasoningMonitorRule(id: "cli_block_\(idx + 1)", pattern: pat, action: .block, severityScore: 1.0)
             }
-            policy.rules.append(contentsOf: cliRules)
+            policy.rules.append(contentsOf: cliBlockRules)
+        }
+        let issues = policy.validationIssues()
+        if let first = issues.first {
+            throw ValidationError("invalid reasoning monitor policy (\(first.field)): \(first.message)")
         }
         return policy
     }

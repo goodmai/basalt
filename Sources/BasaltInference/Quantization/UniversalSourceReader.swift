@@ -113,6 +113,10 @@ package enum UniversalSourceReader {
         let mode = (first["mode"] as? String) ?? "affine"
         let bits = (first["bits"] as? Int) ?? 4
         let group = (first["group_size"] as? Int) ?? 64
+        if let cbSize = first["codebook_size"] as? Int, cbSize > 0 {
+            let bpw = 4.0 + 16.0 / Double(max(1, group)) + 0.08
+            return DetectedSourceCheckpoint(format: "macaq-vq:\(cbSize):\(group)", effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
+        }
         let hasLevels = (first["levels"] as? Bool == true) || (first["per_expert_levels"] as? Bool == true)
         let label = hasLevels ? "macaq-lv:\(bits):\(group)" : (mode == "mxfp4" ? "macaq:mxfp4" : "macaq:affine:\(bits):\(group)")
         let bpw = mode == "mxfp4" ? 4.27 : (Double(bits) + 32.0 / Double(max(1, group)))
@@ -487,6 +491,10 @@ extension UniversalSourceReader {
                     codes: wPack[e], scales: msw.scales[e], biases: msw.biases?[e],
                     levels: lv, groupSize: msw.groupSize)
                 deq = LearnedLevelsMetal.dequantized(slice, dtype: .float32)
+            } else if let codebook = msw.codebook {
+                let cb = codebook.ndim == 3 ? codebook[e] : codebook
+                let slice = VectorCodebookWeights(codes: wPack[e], scales: msw.scales[e], codebook: cb, groupSize: msw.groupSize)
+                deq = VectorCodebookMetal.dequantized(slice, dtype: .float32)
             } else {
                 deq = dequantized(
                     wPack[e], scales: msw.scales[e], biases: msw.biases?[e],

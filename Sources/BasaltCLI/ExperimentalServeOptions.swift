@@ -32,6 +32,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     var learnedLevelsKernel = false
 
     @Flag(
+        name: .customLong("experimental-vector-codebook-kernel"),
+        help: "Run MACaQ 4D vector-codebook layers (dense and MoE experts with a .codebook table) through basalt's fused gather-qmv/gather-qmm Metal kernels instead of dequantized matmul (#929). Same as BASALT_VECTOR_CODEBOOK_KERNEL=1"
+    )
+    var vectorCodebookKernel = false
+
+    @Flag(
         name: .customLong("experimental-ple-on-disk"),
         help: "Keep the per-layer token table of Gemma 4 E2B/E4B (embed_tokens_per_layer, larger than the transformer weights) in its safetensors shards and read only the rows of each forward's tokens with pread, as llama.cpp's lazy tensor read does; the dry-run fit check stops counting the table as resident. Unquantized and affine-quantized tables; models without the table load as usual (#940). A failed disk read stops the server, as expert streaming does"
     )

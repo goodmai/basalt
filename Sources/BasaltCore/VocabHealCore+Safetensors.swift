@@ -39,6 +39,13 @@ enum VocabHealTableLocation: Sendable {
         case .quantizedAffine(let loc): loc.cols
         }
     }
+
+    var dtypeLabel: String {
+        switch self {
+        case .dense(let loc): loc.dtype.rawValue
+        case .quantizedAffine(let loc): "Q\(loc.bits)"
+        }
+    }
 }
 
 struct VocabShardPatch: Sendable {
@@ -68,6 +75,22 @@ enum VocabHealSafetensorsIO {
             head = try parseTable(name: headKey, shard: headShard, keyToShard: keyToShard, config: config)
         }
         return (embed, head)
+    }
+
+    static func rowReader(
+        location: VocabHealTableLocation,
+        shardCache: inout [URL: Data]
+    ) throws(BasaltError) -> VocabRowReader {
+        switch location {
+        case .dense(let loc):
+            let data = try cachedShard(loc.shardURL, cache: &shardCache)
+            return .dense(location: loc, data: data)
+        case .quantizedAffine(let loc):
+            let wData = try cachedShard(loc.weightShardURL, cache: &shardCache)
+            let sData = try cachedShard(loc.scales.shardURL, cache: &shardCache)
+            let bData = try cachedShard(loc.biases.shardURL, cache: &shardCache)
+            return .quantizedAffine(location: loc, weightData: wData, scalesData: sData, biasesData: bData)
+        }
     }
 
     static func scanNorms(
@@ -163,7 +186,7 @@ enum VocabHealSafetensorsIO {
     }
 }
 
-private enum VocabQuantizedIO {
+enum VocabQuantizedIO {
     static func parse(
         name: String,
         shard: URL,
@@ -215,13 +238,16 @@ private enum VocabQuantizedIO {
 
     private static func resolveGroupSize(layerPrefix: String, config: [String: Any]?) -> Int {
         guard let config else { return 64 }
-        for key in ["quantization", "quantization_config"] {
-            guard let quant = config[key] as? [String: Any] else { continue }
-            if let layer = quant[layerPrefix] as? [String: Any], let g = VocabAuditMetadata.strictInt(layer["group_size"]), g > 0 {
-                return g
-            }
-            if let g = VocabAuditMetadata.strictInt(quant["group_size"]), g > 0 {
-                return g
+        let sources: [[String: Any]] = [config] + ((config["text_config"] as? [String: Any]).map { [$0] } ?? [])
+        for source in sources {
+            for key in ["quantization", "quantization_config"] {
+                guard let quant = source[key] as? [String: Any] else { continue }
+                if let layer = quant[layerPrefix] as? [String: Any], let g = VocabAuditMetadata.strictInt(layer["group_size"]), g > 0 {
+                    return g
+                }
+                if let g = VocabAuditMetadata.strictInt(quant["group_size"]), g > 0 {
+                    return g
+                }
             }
         }
         return 64

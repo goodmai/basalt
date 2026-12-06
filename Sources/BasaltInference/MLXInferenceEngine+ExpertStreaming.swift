@@ -16,6 +16,8 @@ extension MLXInferenceEngine {
 
     public var expertTelemetry: ExpertTelemetry? {
         get async {
+            let keeperSaved = await expertProfiles.keeper?.hasSaved ?? false
+            let profileSaved = expertProfiles.saved || keeperSaved
             guard let container else { return nil }
             return await container.performEvaluating(nonSendable: ()) { context, _ in
                 if let store = ExpertStreamingLoader.store(in: context.model) {
@@ -23,7 +25,7 @@ extension MLXInferenceEngine {
                         cache: store.stats,
                         capacityBytes: store.capacity.rawValue,
                         layers: store.routing.layers(expertCounts: store.expertCountsByLayer),
-                        placement: store.placementStats
+                        placement: store.placementStats(profileSaved: profileSaved)
                     )
                 }
                 return ResidentExpertRoutingTap.store(in: context.model)?.snapshot()

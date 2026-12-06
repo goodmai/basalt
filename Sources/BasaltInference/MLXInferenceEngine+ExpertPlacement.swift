@@ -23,19 +23,32 @@ extension MLXInferenceEngine {
                 format: "--expert-profile: pre-warmed %d expert slots in hot order from %@ in %.2f s",
                 warmed, url.path, (ContinuousClock.now - started).inSeconds))
         }
+        if let previous = expertProfiles.keeper {
+            expertProfiles.keeper = nil
+            await withTaskCancellationShield { _ = await previous.finish() }
+            guard epoch == modelEpoch else { return }
+        }
+        expertProfiles.saved = false
         let keeper = ExpertProfileKeeper(url: url, interval: settings.saveInterval) { [container] in
             await container.performEvaluating(nonSendable: ()) { context, _ in
                 ExpertStreamingLoader.store(in: context.model)?.placementProfile(key: key)
             }
         }
-        expertProfiles = keeper
+        expertProfiles.keeper = keeper
         await keeper.start()
+        guard epoch == modelEpoch else {
+            if expertProfiles.keeper === keeper { expertProfiles.keeper = nil }
+            await withTaskCancellationShield { _ = await keeper.finish() }
+            return
+        }
     }
 
     public func persistExpertProfile() async {
-        guard let keeper = expertProfiles else { return }
-        expertProfiles = nil
-        guard await keeper.finish() else { return }
+        guard let keeper = expertProfiles.keeper else { return }
+        expertProfiles.keeper = nil
+        let saved = await withTaskCancellationShield { await keeper.finish() }
+        guard saved else { return }
+        expertProfiles.saved = true
         logger.info("--expert-profile: saved the routing profile to \(keeper.url.path)")
     }
 

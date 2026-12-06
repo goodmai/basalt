@@ -32,6 +32,17 @@ package enum DiTBlockQuantizer {
         return false
     }
 
+    private static func rejectUnsupportedDiTMode(_ mode: MACaQTargetMode) throws(BasaltError) {
+        switch mode {
+        case .learnedLevels:
+            throw .invalidRequestStructure(details: "macaq-lv is not supported for DiT checkpoints yet")
+        case .vectorCodebook:
+            throw .invalidRequestStructure(details: "macaq-vq is not supported for DiT checkpoints yet")
+        case .affine, .mxfp4:
+            break
+        }
+    }
+
     package static func convertMACaQDirectory(
         source: URL,
         output: URL,
@@ -40,9 +51,7 @@ package enum DiTBlockQuantizer {
         alpha: Float = 0.75,
         onStep: (@Sendable (String) -> Void)? = nil
     ) throws -> (shards: Int, bytesAfter: Int64) {
-        if case .learnedLevels = targetMode {
-            throw BasaltError.invalidRequestStructure(details: "macaq-lv is not supported for DiT checkpoints yet")
-        }
+        try rejectUnsupportedDiTMode(targetMode)
         let block = [32, 64].contains(hadamardBlock) ? hadamardBlock : 32
         let (weightDir, cfgURL, rawCfg) = try resolveWeightRoot(in: source)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)

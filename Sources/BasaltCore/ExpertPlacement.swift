@@ -120,9 +120,9 @@ public struct ExpertRoutingCounts: Sendable, Equatable {
             let row = scores[group]
             let score = { (expert: Int) in row.indices.contains(expert) ? row[expert] : 0 }
             let keep = pinned.indices.contains(group) ? pinned[group] : []
-            let victims = held.filter { !keep.contains($0) }.sorted { (score($0), $0) < (score($1), $1) }
-            guard let coldest = victims.first else { continue }
             let occupied = Set(held)
+            let victims = occupied.filter { !keep.contains($0) }.sorted { (score($0), $0) < (score($1), $1) }
+            guard let coldest = victims.first else { continue }
             let candidates = row.indices.filter { !occupied.contains($0) && row[$0] > score(coldest) + Self.hysteresis }
                 .sorted { (row[$0], -$0) > (row[$1], -$1) }
             for (promote, evict) in zip(candidates.prefix(limit), victims) where row[promote] > score(evict) + Self.hysteresis {
@@ -137,8 +137,9 @@ public struct ExpertRoutingCounts: Sendable, Equatable {
         for (group, layer) in layers.enumerated() where scores.indices.contains(group) {
             guard let found = profile.layers.first(where: { $0.layer == layer }) else { continue }
             for entry in found.rankedExperts where scores[group].indices.contains(entry.expert) {
+                guard entry.decayedScore.isFinite, entry.decayedScore >= 0 else { continue }
                 scores[group][entry.expert] = entry.decayedScore
-                hits[group][entry.expert] = entry.count
+                hits[group][entry.expert] = max(0, entry.count)
             }
         }
         steps = profile.totalTokens
@@ -162,13 +163,26 @@ public struct ExpertPlacementStats: Sendable, Equatable, Codable {
     public var hitRate = 0.0
     public var profileLoaded = false
     public var profileWarmed = 0
+    public var profileSaved = false
 
     public init() {}
 
-    public func reported(hitRate: Double) -> ExpertPlacementStats {
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        steps = try container.decodeIfPresent(Int.self, forKey: .steps) ?? 0
+        swaps = try container.decodeIfPresent(Int.self, forKey: .swaps) ?? 0
+        swapsPerStep = try container.decodeIfPresent(Double.self, forKey: .swapsPerStep) ?? 0
+        hitRate = try container.decodeIfPresent(Double.self, forKey: .hitRate) ?? 0
+        profileLoaded = try container.decodeIfPresent(Bool.self, forKey: .profileLoaded) ?? false
+        profileWarmed = try container.decodeIfPresent(Int.self, forKey: .profileWarmed) ?? 0
+        profileSaved = try container.decodeIfPresent(Bool.self, forKey: .profileSaved) ?? false
+    }
+
+    public func reported(hitRate: Double, profileSaved: Bool = false) -> ExpertPlacementStats {
         var copy = self
         copy.hitRate = hitRate
         copy.swapsPerStep = steps > 0 ? Double(swaps) / Double(steps) : 0
+        copy.profileSaved = self.profileSaved || profileSaved
         return copy
     }
 
@@ -178,6 +192,7 @@ public struct ExpertPlacementStats: Sendable, Equatable, Codable {
         case hitRate = "hit_rate"
         case profileLoaded = "profile_loaded"
         case profileWarmed = "profile_warmed"
+        case profileSaved = "profile_saved"
     }
 }
 

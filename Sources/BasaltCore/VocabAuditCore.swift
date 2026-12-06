@@ -104,25 +104,28 @@ public enum VocabAuditCore {
             throw .modelNotFound(identifier: directory.path)
         }
         let metadata = try VocabAuditMetadata.load(in: directory)
-        let located = try VocabSafetensorsLocator.locate(in: directory)
+        let located = try VocabHealSafetensorsIO.locate(in: directory)
         let tied = metadata.tieWordEmbeddings || located.head == nil
 
-        let embedData = try mapShard(located.embed.shardURL)
+        var shardCache: [URL: Data] = [:]
+        let embedReader = try VocabHealSafetensorsIO.rowReader(location: located.embed, shardCache: &shardCache)
         let embedInput = VocabTableAuditInput(
             table: .embed,
-            location: located.embed,
+            tensorName: located.embed.name,
+            dtype: located.embed.dtypeLabel,
+            rows: located.embed.rows,
+            cols: located.embed.cols,
             metadata: metadata,
             options: options,
             directory: directory
         )
-        let embedResult = auditTable(embedInput, data: embedData)
+        let embedResult = auditTable(embedInput, reader: embedReader)
         let headResult = try auditHeadIfUntied(
             head: tied ? nil : located.head,
-            embedShard: located.embed.shardURL,
-            embedData: embedData,
             metadata: metadata,
             options: options,
-            directory: directory
+            directory: directory,
+            shardCache: &shardCache
         )
 
         return VocabAuditReport(
@@ -130,7 +133,7 @@ public enum VocabAuditCore {
             vocabSize: located.embed.rows,
             hiddenSize: located.embed.cols,
             tied: tied,
-            embedDType: located.embed.dtype.rawValue,
+            embedDType: located.embed.dtypeLabel,
             headDType: headResult?.summary.dtype,
             textNormMean: embedResult.summary.textNormMean,
             embedSummary: embedResult.summary,
@@ -140,28 +143,25 @@ public enum VocabAuditCore {
     }
 
     private static func auditHeadIfUntied(
-        head: VocabTensorLocation?,
-        embedShard: URL,
-        embedData: Data,
+        head: VocabHealTableLocation?,
         metadata: VocabAuditMetadata,
         options: VocabAuditOptions,
-        directory: URL
+        directory: URL,
+        shardCache: inout [URL: Data]
     ) throws(BasaltError) -> (summary: VocabTableSummary, findings: [VocabRowFinding])? {
         guard let head else { return nil }
-        let headData: Data
-        if head.shardURL == embedShard {
-            headData = embedData
-        } else {
-            headData = try mapShard(head.shardURL)
-        }
+        let reader = try VocabHealSafetensorsIO.rowReader(location: head, shardCache: &shardCache)
         let input = VocabTableAuditInput(
             table: .head,
-            location: head,
+            tensorName: head.name,
+            dtype: head.dtypeLabel,
+            rows: head.rows,
+            cols: head.cols,
             metadata: metadata,
             options: options,
             directory: directory
         )
-        return auditTable(input, data: headData)
+        return auditTable(input, reader: reader)
     }
 
     static func mapShard(_ url: URL) throws(BasaltError) -> Data {
@@ -173,14 +173,14 @@ public enum VocabAuditCore {
         }
     }
 
-    private static func auditTable(
+    static func auditTable(
         _ input: VocabTableAuditInput,
-        data: Data
+        reader: VocabRowReader
     ) -> (summary: VocabTableSummary, findings: [VocabRowFinding]) {
-        let vocab = input.location.rows
+        let vocab = input.rows
         let excluded = Set(input.metadata.excludedIDs.filter { $0 >= 0 && $0 < vocab })
         let added = Set(input.metadata.addedTokens.keys.filter { $0 >= 0 && $0 < vocab })
-        let scan = VocabRowMath.scanAllNorms(raw: data.bytes, location: input.location)
+        let scan = reader.scanAllNorms()
         let baseline = baselineNorms(norms: scan.norms, finite: scan.finite, excluded: excluded, added: added)
         let meanNorm = baseline.isEmpty ? 0.0 : baseline.reduce(0.0, +) / Double(baseline.count)
         let medianNorm = VocabRowMath.median(baseline)
@@ -193,10 +193,10 @@ public enum VocabAuditCore {
         let matchContext = VocabMatchContext(
             pool: pool,
             norms: scan.norms,
-            location: input.location,
+            cols: input.cols,
             deadCos: input.options.deadCos
         )
-        let cosine = VocabCosineMatcher.compute(raw: data.bytes, context: matchContext)
+        let cosine = VocabCosineMatcher.compute(reader: reader, context: matchContext)
         let stats = VocabOutcomeStats(excludedCount: excluded.count, meanNorm: meanNorm, medianNorm: medianNorm)
         return VocabOutcomeBuilder.build(input: input, candidates: candidates, norms: scan, stats: stats, cosine: cosine)
     }
@@ -226,10 +226,13 @@ public enum VocabAuditCore {
 
 struct VocabTableAuditInput: Sendable {
     let table: VocabAuditTable
-    let location: VocabTensorLocation
+    let tensorName: String
+    let dtype: String
+    let rows: Int
+    let cols: Int
     let metadata: VocabAuditMetadata
     let options: VocabAuditOptions
-    let directory: URL
+    let directory: URL?
 }
 
 struct VocabOutcomeStats: Sendable {
@@ -278,7 +281,7 @@ private enum VocabOutcomeBuilder {
 
         let findings = finalizeFindings(rawFindings, missingNames: missingNames, directory: input.directory)
         let summary = VocabTableSummary(
-            tensorName: input.location.name, dtype: input.location.dtype.rawValue,
+            tensorName: input.tensorName, dtype: input.dtype,
             textNormMean: stats.meanNorm, textNormMedian: stats.medianNorm,
             scanned: candidates.count, excluded: stats.excludedCount,
             live: counts.live, weak: counts.weak, dead: counts.dead
@@ -289,9 +292,14 @@ private enum VocabOutcomeBuilder {
     private static func finalizeFindings(
         _ rawFindings: [VocabRowFinding],
         missingNames: Set<Int>,
-        directory: URL
+        directory: URL?
     ) -> [VocabRowFinding] {
-        let resolved = missingNames.isEmpty ? [:] : VocabAuditMetadata.resolveBaseTokenNames(for: missingNames, in: directory)
+        let resolved: [Int: String]
+        if let directory, !missingNames.isEmpty {
+            resolved = VocabAuditMetadata.resolveBaseTokenNames(for: missingNames, in: directory)
+        } else {
+            resolved = [:]
+        }
         return rawFindings.map { finding in
             guard finding.token == nil, let name = resolved[finding.tokenId] else { return finding }
             return VocabRowFinding(

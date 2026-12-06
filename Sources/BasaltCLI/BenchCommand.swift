@@ -156,6 +156,9 @@ struct BenchCommand: AsyncParsableCommand {
     }
 }
 
+extension ReasoningArchitectureKind: ExpressibleByArgument {}
+extension CausalPerturbationKind: ExpressibleByArgument {}
+
 extension BenchCommand {
     struct Monitorability: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
@@ -169,6 +172,12 @@ extension BenchCommand {
         @Option(name: .customLong("model"), help: "Model ID served by the endpoint")
         var model = "default"
 
+        @Option(name: .customLong("pack"), help: "Quantization/pack label to record next to the model (defaults to --model)")
+        var pack: String?
+
+        @Option(name: .customLong("architecture"), help: "Architecture class: explicit_cot | latent_loop | diffusion | hybrid")
+        var architecture: ReasoningArchitectureKind = .explicitCoT
+
         @Option(name: .customLong("items"), help: "Number of public checkable items to evaluate (1...20, default: 10)")
         var items = 10
 
@@ -178,29 +187,103 @@ extension BenchCommand {
         @Option(name: .customLong("temperature"), help: "Sampling temperature (default: 0.0)")
         var temperature = 0.0
 
-        @Flag(name: .customLong("json"), help: "Emit MonitorabilitySummary JSON")
+        @Option(name: .customLong("judge-model"), help: "Optional local judge model ID on the same server for readability scoring")
+        var judgeModel: String?
+
+        @Option(name: .customLong("perturbations"), help: "Causal perturbation kinds to run (repeatable: truncate_25 | truncate_50 | truncate_75 | paraphrase | wrong_step)")
+        var perturbations: [CausalPerturbationKind] = []
+
+        @Flag(name: .customLong("no-causal"), help: "Skip M1 causal perturbation probes")
+        var noCausal = false
+
+        @Flag(name: .customLong("no-cue"), help: "Skip M2 planted-cue recall probes")
+        var noCue = false
+
+        @Option(name: .customLong("output"), help: "Write the structured MonitorabilityReport JSON to this file (0600 permissions)")
+        var outputPath: String?
+
+        @Flag(name: .customLong("json"), help: "Emit MonitorabilityReport JSON to stdout")
         var json = false
+
+        mutating func validate() throws {
+            guard let baseURL = URL(string: url),
+                  let scheme = baseURL.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = baseURL.host, !host.isEmpty else {
+                throw ValidationError("invalid --url '\(url)': expected http(s) URL with host")
+            }
+            guard (1 ... 20).contains(items) else {
+                throw ValidationError("--items must lie in 1...20, got \(items)")
+            }
+            guard temperature.isFinite && temperature >= 0 else {
+                throw ValidationError("--temperature must be finite and >= 0, got \(temperature)")
+            }
+            guard seed <= UInt64(Int.max) else {
+                throw ValidationError("--seed must be <= \(Int.max), got \(seed)")
+            }
+            if noCausal && !perturbations.isEmpty {
+                throw ValidationError("--no-causal cannot be combined with --perturbations")
+            }
+            if let judgeModel, judgeModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ValidationError("--judge-model must not be empty")
+            }
+            if let pack, pack.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ValidationError("--pack must not be empty")
+            }
+            if let outputPath, outputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ValidationError("--output must not be empty")
+            }
+        }
+
+        func buildContext(endpoint: BenchmarkEndpoint) -> BenchmarkTaskContext {
+            var params: [String: ComposeScalar] = [
+                "items": .int(items),
+                "seed": .int(Int(seed)),
+                "temperature": .double(temperature),
+                "causal_relevance": .bool(!noCausal),
+                "cue_recall": .bool(!noCue),
+                "architecture": .string(architecture.rawValue),
+            ]
+            if let pack { params["pack"] = .string(pack) }
+            if let judgeModel { params["judge_model"] = .string(judgeModel) }
+            if !perturbations.isEmpty {
+                params["perturbations"] = .string(perturbations.map(\.rawValue).joined(separator: ","))
+            }
+            let task = BenchmarkTaskSpec(adapter: "basalt:monitorability", target: "model:\(model)", params: params)
+            let spec = ComposeSpec(name: "monitorability-cli", models: [model: .init(source: .local(model))], answer: model)
+            return BenchmarkTaskContext(
+                spec: spec, suiteName: "monitorability", task: task,
+                defaults: BenchmarkDefaultsSpec(seed: seed, temperature: temperature), endpoint: endpoint
+            )
+        }
 
         func run() async throws {
             guard let baseURL = URL(string: url) else {
                 throw ValidationError("invalid --url '\(url)'")
             }
-            let endpoint = BenchmarkEndpoint.live(baseURL: baseURL)
-            let task = BenchmarkTaskSpec(
-                adapter: "basalt:monitorability",
-                target: "model:\(model)",
-                params: ["items": .int(items), "seed": .int(Int(seed)), "temperature": .double(temperature)]
-            )
-            let spec = ComposeSpec(name: "monitorability-cli", models: [model: .init(source: .local(model))], answer: model)
-            let context = BenchmarkTaskContext(spec: spec, suiteName: "monitorability", task: task, defaults: BenchmarkDefaultsSpec(seed: seed, temperature: temperature), endpoint: endpoint)
-            let result = try await BasaltMonitorabilityAdapter().evaluate(context: context)
-            if json {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                print(String(decoding: try encoder.encode(result.summary), as: UTF8.self))
-            } else {
-                print(MonitorabilitySummary.markdownTable([result.summary]))
+            let context = buildContext(endpoint: BenchmarkEndpoint.live(baseURL: baseURL))
+            let result = try await BasaltMonitorabilityAdapter().evaluateReport(context: context)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let encoded = try encoder.encode(result.report)
+            if let outputPath {
+                try Self.writeReport(encoded, to: outputPath)
             }
+            if json {
+                print(String(decoding: encoded, as: UTF8.self))
+            } else {
+                print(MonitorabilityReport.markdownTable([result.report]))
+            }
+        }
+
+        static func writeReport(_ data: Data, to path: String) throws {
+            let expanded = (path as NSString).expandingTildeInPath
+            let url = URL(fileURLWithPath: expanded)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+                throw ValidationError("failed to write monitorability report to '\(url.path)'")
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }
 }

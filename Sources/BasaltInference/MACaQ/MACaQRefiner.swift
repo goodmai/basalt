@@ -7,25 +7,26 @@ import MLXNN
 package enum MACaQTargetMode: Sendable, Equatable {
     case affine(bits: Int, groupSize: Int)
     case learnedLevels(groupSize: Int)
+    case vectorCodebook(codebookSize: Int, groupSize: Int)
     case mxfp4
 
     package var bits: Int {
         switch self {
         case .affine(let bits, _): bits
-        case .learnedLevels, .mxfp4: 4
+        case .learnedLevels, .vectorCodebook, .mxfp4: 4
         }
     }
 
     package var groupSize: Int {
         switch self {
-        case .affine(_, let groupSize), .learnedLevels(let groupSize): groupSize
+        case .affine(_, let groupSize), .learnedLevels(let groupSize), .vectorCodebook(_, let groupSize): groupSize
         case .mxfp4: 32
         }
     }
 
     package var quantizationMode: QuantizationMode {
         switch self {
-        case .affine, .learnedLevels: .affine
+        case .affine, .learnedLevels, .vectorCodebook: .affine
         case .mxfp4: .mxfp4
         }
     }
@@ -34,6 +35,7 @@ package enum MACaQTargetMode: Sendable, Equatable {
         switch self {
         case .affine(let bits, let groupSize): "affine:\(bits):\(groupSize)"
         case .learnedLevels(let groupSize): "lv:4:\(groupSize)"
+        case .vectorCodebook(let cbSize, let groupSize): "vq:\(cbSize):\(groupSize)"
         case .mxfp4: "mxfp4"
         }
     }
@@ -41,19 +43,39 @@ package enum MACaQTargetMode: Sendable, Equatable {
     package static func parse(_ raw: String) throws(WeightConverter.Failure) -> MACaQTargetMode {
         if raw == "mxfp4" { return .mxfp4 }
         if raw == "lv" || raw == "macaq-lv" { return .learnedLevels(groupSize: 64) }
+        if raw == "vq" || raw == "macaq-vq" { return .vectorCodebook(codebookSize: VectorCodebookMetal.defaultCodebookSize, groupSize: 64) }
         let parts = raw.split(separator: ":")
         if (parts.first == "lv" || parts.first == "macaq-lv"),
            (parts.count == 2 || (parts.count == 3 && parts[1] == "4")),
            let group = Int(parts.last!), [32, 64, 128].contains(group) {
             return .learnedLevels(groupSize: group)
         }
+        if let vq = parseVectorCodebook(parts) { return vq }
         guard parts.count == 3, parts[0] == "affine",
               let bits = Int(parts[1]), [2, 3, 4].contains(bits),
               let group = Int(parts[2]), [32, 64, 128].contains(group)
         else {
-            throw .options("--experimental-macaq takes affine:<2|3|4>:<32|64|128>, lv:4:<32|64|128>, or mxfp4, got '\(raw)'")
+            throw .options("--experimental-macaq takes affine:<2|3|4>:<32|64|128>, lv:4:<32|64|128>, vq:<codebook>:<32|64|128>, or mxfp4, got '\(raw)'")
         }
         return .affine(bits: bits, groupSize: group)
+    }
+
+    private static func parseVectorCodebook(_ parts: [Substring]) -> MACaQTargetMode? {
+        guard parts.first == "vq" || parts.first == "macaq-vq" else { return nil }
+        if parts.count == 2, let val = Int(parts[1]) {
+            if [32, 64, 128].contains(val) {
+                return .vectorCodebook(codebookSize: VectorCodebookMetal.defaultCodebookSize, groupSize: val)
+            }
+            if (16 ... VectorCodebookMetal.maxCodebookSize).contains(val) {
+                return .vectorCodebook(codebookSize: val, groupSize: 64)
+            }
+        }
+        if parts.count == 3, let cb = Int(parts[1]), let group = Int(parts[2]),
+           (16 ... VectorCodebookMetal.maxCodebookSize).contains(cb),
+           [32, 64, 128].contains(group) {
+            return .vectorCodebook(codebookSize: cb, groupSize: group)
+        }
+        return nil
     }
 }
 
@@ -63,6 +85,7 @@ package struct MACaQConfig: Sendable, Equatable {
     package var blockGroupSize = 8
     package var maxHessianBytes = 2_400_000_000
     package var maxFlipIterations = 128
+    package var pvPolishSteps = 2
     package var ridge: Float = 1.0
     package var alpha: Float = 0.75
     package var hadamardBlock = 64

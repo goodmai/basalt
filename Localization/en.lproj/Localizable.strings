@@ -245,6 +245,8 @@
 "Format Family" = "Format Family";
 "MACaQ (Hadamard + Flip)" = "MACaQ (Hadamard + Flip)";
 "MACaQ Learned Levels (16-LUT)" = "MACaQ Learned Levels (16-LUT)";
+"MACaQ Vector Codebook (4D VQ)" = "MACaQ Vector Codebook (4D VQ)";
+"Codebook Size" = "Codebook Size";
 "FlatQuant (Kronecker P1⊗P2)" = "FlatQuant (Kronecker P1⊗P2)";
 "LIRQuant (Givens Subspace)" = "LIRQuant (Givens Subspace)";
 "MACaQ MoE (Router-Weighted)" = "MACaQ MoE (Router-Weighted)";

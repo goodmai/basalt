@@ -242,18 +242,17 @@ extension MLXInferenceEngine {
     }
 
     private func prepareLoadedModel(_ loaded: ModelContainer, config: [String: Any]?, modelPath: String) async throws -> UInt64 {
-        let smallM = configuration.smallMKernel
-        let q3 = configuration.q3Kernel
-        let learnedLevels = configuration.learnedLevelsKernel
-        let installExpertTap = configuration.expertRoutingTelemetry && telemetry != nil
+        let cfg = configuration
+        let installExpertTap = cfg.expertRoutingTelemetry && telemetry != nil
         let expertsPerToken = config.flatMap(ActiveWeightEstimator.resolveExpertsPerToken)
         return try await loaded.perform {
             try Self.validateLoadedModel($0.model, modelPath: modelPath)
             try PrismHadamard.prepareLoaded($0.model)
             MACaQSwitchLinear.runInScaleDType($0.model)
-            SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: smallM)
-            ThreeBitQMV.installIfEnabled(in: $0.model, enabled: q3)
-            LearnedLevelsMetal.installIfEnabled(in: $0.model, enabled: learnedLevels)
+            SmallMQuantizedLinear.installIfEnabled(in: $0.model, enabled: cfg.smallMKernel)
+            ThreeBitQMV.installIfEnabled(in: $0.model, enabled: cfg.q3Kernel)
+            LearnedLevelsMetal.installIfEnabled(in: $0.model, enabled: cfg.learnedLevelsKernel)
+            VectorCodebookMetal.installIfEnabled(in: $0.model, enabled: cfg.vectorCodebookKernel)
             let activeBytes = ActiveWeightEstimator.activeBytes(model: $0.model, expertsPerToken: expertsPerToken)
             if installExpertTap {
                 ResidentExpertRoutingTap.installIfNeeded(in: $0.model)
