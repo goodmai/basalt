@@ -24,14 +24,19 @@ package enum GGUFDequant {
             var block = InlineArray<32, Float>(repeating: 0)
             for index in 0 ..< count / 32 {
                 let source = raw.extracting(index * 18 ..< (index + 1) * 18)
-                let d = half(source, 0)
-                for j in 0 ..< 16 {
-                    let q = Int(source[2 + j])
-                    block[j] = d * Float((q & 0xf) - 8)
-                    block[j + 16] = d * Float((q >> 4) - 8)
-                }
+                var target = block.mutableSpan
+                q4_0(source, &target)
                 for offset in 0 ..< 32 { out.append(block[offset]) }
             }
+        }
+    }
+
+    static func q4_0(_ b: RawSpan, _ y: inout MutableSpan<Float>) {
+        let d = half(b, 0)
+        for j in 0 ..< 16 {
+            let q = Int(b[2 + j])
+            y[j] = d * Float((q & 0xf) - 8)
+            y[j + 16] = d * Float((q >> 4) - 8)
         }
     }
 
@@ -40,6 +45,7 @@ package enum GGUFDequant {
         case .f32: y[0] = Float(bitPattern: u32(b, 0))
         case .f16: y[0] = half(b, 0)
         case .bf16: y[0] = Float(bitPattern: UInt32(u16(b, 0)) << 16)
+        case .q4_0: q4_0(b, &y)
         case .q8_0:
             let d = half(b, 0)
             for j in 0 ..< 32 { y[j] = d * Float(Int8(bitPattern: b[2 + j])) }

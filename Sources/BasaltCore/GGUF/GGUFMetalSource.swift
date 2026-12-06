@@ -61,7 +61,14 @@ public enum GGUFMetalSource {
             }
         }
         template <int Q> inline void gguf_decode32(device const uchar* b, uint g, thread float* y, threadgroup const ulong* grid) {
-            if (Q == 8) {
+            if (Q == 2) {
+                float d = gguf_h16(b, 0);
+                for (uint j = 0; j < 16; ++j) {
+                    uint q = b[2 + j];
+                    y[j] = d * float(int(q & 15u) - 8);
+                    y[j + 16] = d * float(int(q >> 4u) - 8);
+                }
+            } else if (Q == 8) {
                 float d = gguf_h16(b, 0);
                 for (uint j = 0; j < 32; ++j) y[j] = d * float(as_type<char>(b[2 + j]));
             } else if (Q == 20) {

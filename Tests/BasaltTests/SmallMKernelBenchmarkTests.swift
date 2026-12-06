@@ -49,7 +49,7 @@ struct SmallMKernelBenchmarkTests {
         for shape in Bench.shapes where shape.name != "lm_head" {
             let (copies, _) = Bench.quantizedCopies(shape, bits: 4)
             var single = Double.nan
-            for m in 1 ... 8 {
+            for m in [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32] {
                 let x = MLXRandom.normal([1, m, shape.inputs], dtype: .bfloat16)
                 let stock = Bench.callMicros(copies, x: x, bits: 4)
                 let kernel = Self.kernelMicros(copies, x: x)

@@ -38,7 +38,7 @@ struct UnifiedDecodeStackWiringTests {
             packed: MACaQPackedWeights(weight: qw, scales: sc, biases: bi),
             bias: nil, preScale: preScale, spec: spec)
 
-        let x = MLXRandom.normal([1, 4, 128]).asType(.bfloat16)
+        let x = MLXRandom.normal([1, 6, 128]).asType(.bfloat16)
         let baseline = layer(x).asType(.float32)
         let installed = SmallMQuantizedLinear.install(in: layer)
         #expect(installed == 1)

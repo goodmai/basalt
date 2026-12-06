@@ -51,10 +51,15 @@ package struct GGUFImporter: Sendable {
         return GGUFQwen35Layout(keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim, prefix: config["text_config"] == nil ? "model." : "language_model.model.")
     }
 
+    struct LayerQuant: Hashable, Sendable {
+        let bits: Int
+        let groupSize: Int
+    }
+
     package func run(output: URL, template: URL) throws -> Summary {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         var writer = ShardWriter(directory: output, maxBytes: 4 << 30, metadata: ["format": "mlx"])
-        var (summary, layers, natives) = (Summary(), [String: Int](), [String: GGUFNativeLoader.Entry]())
+        var (summary, layers, natives) = (Summary(), [String: LayerQuant](), [String: GGUFNativeLoader.Entry]())
         let macaqBlock = Self.macaqHadamardBlock(in: file)
         for tensor in file.tensors {
             if tensor.name.hasSuffix(".pre_scale"),
@@ -70,7 +75,11 @@ package struct GGUFImporter: Sendable {
                 ? file.tensor(String(tensor.name.dropLast(".weight".count)) + ".pre_scale")
                 : nil
             let arrays: [String: MLXArray]
-            if grid == .native, plan.bits != nil, tensor.dims.count == 2, tensor.type.block.elements > 1 {
+            if canDirectRepackQ4_0(tensor, plan, preScale: preTensor) {
+                arrays = try repackQ4_0(tensor, plan, base: base)
+                layers[base] = LayerQuant(bits: GGUFQ4Repacker.bits, groupSize: GGUFQ4Repacker.groupSize)
+                summary.bits[GGUFQ4Repacker.bits, default: 0] += 1
+            } else if grid == .native, plan.bits != nil, tensor.dims.count == 2, tensor.type.block.elements > 1 {
                 var built = packed(tensor, plan, base: base)
                 if let preTensor {
                     built[base + ".pre_scale"] = MLXArray(file.floats(preTensor), [preTensor.count])
@@ -86,7 +95,7 @@ package struct GGUFImporter: Sendable {
                 let bits = grid == .native ? nil : plan.bits.map { max($0, minimumBits) }
                 arrays = convert(tensor, plan, bits: bits, preScale: preTensor, macaqBlock: macaqBlock)
                 if let bits {
-                    layers[base] = bits
+                    layers[base] = LayerQuant(bits: bits, groupSize: groupSize)
                     summary.bits[bits, default: 0] += 1
                 }
             }
@@ -171,7 +180,7 @@ package struct GGUFImporter: Sendable {
         return inverse
     }
 
-    func writeConfig(template: URL, output: URL, layers: [String: Int], natives: [String: GGUFNativeLoader.Entry]) throws {
+    func writeConfig(template: URL, output: URL, layers: [String: LayerQuant], natives: [String: GGUFNativeLoader.Entry]) throws {
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: template.appending(component: "config.json"))) as? [String: Any] ?? [:]
         if layout is GGUFMuseGlimmerLayout {
             if let textConfig = config["text_config"] as? [String: Any] {
@@ -183,9 +192,12 @@ package struct GGUFImporter: Sendable {
         }
         (config["quantization"], config["quantization_config"]) = (nil, nil)
         if !layers.isEmpty {
-            let common = Dictionary(layers.values.map { ($0, 1) }, uniquingKeysWith: +).max { $0.value < $1.value }?.key ?? 4
-            var block: [String: Any] = ["bits": common, "group_size": groupSize, "mode": "affine"]
-            for (layer, bits) in layers where bits != common { block[layer] = ["bits": bits, "group_size": groupSize, "mode": "affine"] }
+            let common = Dictionary(layers.values.map { ($0, 1) }, uniquingKeysWith: +).max { $0.value < $1.value }?.key
+                ?? LayerQuant(bits: 4, groupSize: groupSize)
+            var block: [String: Any] = ["bits": common.bits, "group_size": common.groupSize, "mode": "affine"]
+            for (layer, quant) in layers where quant != common {
+                block[layer] = ["bits": quant.bits, "group_size": quant.groupSize, "mode": "affine"]
+            }
             (config["quantization"], config["quantization_config"]) = (block, block)
         }
         if !natives.isEmpty {
@@ -197,5 +209,50 @@ package struct GGUFImporter: Sendable {
             guard lowered != "config.json", !lowered.hasSuffix(".safetensors"), !lowered.hasSuffix(".safetensors.index.json"), lowered != "readme.md" else { continue }
             try FileManager.default.copyItem(at: template.appending(component: name).resolvingSymlinksInPath(), to: output.appending(component: name))
         }
+    }
+}
+
+extension GGUFImporter {
+    func canDirectRepackQ4_0(_ tensor: GGUFTensor, _ plan: GGUFTensorPlan, preScale: GGUFTensor?) -> Bool {
+        guard tensor.type == .q4_0, tensor.dims.count == 2, preScale == nil, plan.bits == GGUFQ4Repacker.bits,
+              grid == .native || minimumBits <= GGUFQ4Repacker.bits,
+              tensor.rowLength.isMultiple(of: GGUFQ4Repacker.groupSize) else {
+            return false
+        }
+        return switch plan.transform {
+        case .none, .vHeadRows: true
+        case .vHeadColumns: layout.valueHeadDim > 0 && layout.valueHeadDim.isMultiple(of: GGUFQ4Repacker.groupSize)
+        case .subtractOne, .logOfNegated, .convChannels: false
+        }
+    }
+
+    func repackQ4_0(_ tensor: GGUFTensor, _ plan: GGUFTensorPlan, base: String, scaleDType: DType = .float16) throws -> [String: MLXArray] {
+        let cols = tensor.rowLength
+        let rows = tensor.count / cols
+        let raw = file.payload(tensor)
+        let repacked = try GGUFQ4Repacker.repack(raw, rows: rows, columns: cols)
+        var w = MLXArray(repacked.weights, [rows, cols / 8])
+        var s = MLXArray(repacked.scales, [rows, cols / GGUFQ4Repacker.groupSize])
+        var b = MLXArray(repacked.biases, [rows, cols / GGUFQ4Repacker.groupSize])
+        if scaleDType != .float16 {
+            s = s.asType(scaleDType)
+            b = b.asType(scaleDType)
+        }
+        switch plan.transform {
+        case .vHeadRows(let from):
+            let order = layout.tiledToGrouped(rows == layout.valueHeads ? 1 : layout.valueHeadDim)
+            w = Self.regroupRows(w, from: from, order: order)
+            s = Self.regroupRows(s, from: from, order: order)
+            b = Self.regroupRows(b, from: from, order: order)
+        case .vHeadColumns:
+            let wOrder = MLXArray(layout.tiledToGrouped(layout.valueHeadDim / 8).map(Int32.init))
+            let gOrder = MLXArray(layout.tiledToGrouped(layout.valueHeadDim / GGUFQ4Repacker.groupSize).map(Int32.init))
+            w = w.take(wOrder, axis: 1)
+            s = s.take(gOrder, axis: 1)
+            b = b.take(gOrder, axis: 1)
+        case .none, .subtractOne, .logOfNegated, .convChannels:
+            break
+        }
+        return [plan.target: w, base + ".scales": s, base + ".biases": b]
     }
 }

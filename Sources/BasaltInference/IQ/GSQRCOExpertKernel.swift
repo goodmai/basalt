@@ -398,7 +398,7 @@ private enum GSQRCOExpertShaders {
         case .iq2XS: ("threadgroup ulong lut_tg[512];", "iq_load_lut(lut_tg, tid);", ", lut_tg")
         case .iq2XXS: ("threadgroup ulong lut_tg[256];", "iq_load_lut(lut_tg, tid);", ", lut_tg")
         case .iq1S, .iq1M: ("threadgroup ulong lut_tg[2048];", "iq_load_lut(lut_tg, tid);", ", lut_tg")
-        case .f32, .f16, .bf16, .q8_0, .q2K, .q3K, .q4K, .q5K, .q6K, .iq4NL, .iq4XS: ("", "", "")
+        case .f32, .f16, .bf16, .q4_0, .q8_0, .q2K, .q3K, .q4K, .q5K, .q6K, .iq4NL, .iq4XS: ("", "", "")
         }
     }
 

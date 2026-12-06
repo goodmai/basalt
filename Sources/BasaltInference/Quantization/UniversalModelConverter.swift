@@ -164,6 +164,10 @@ extension UniversalModelConverter {
                 return try await exportDenseTarget(
                     request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress)
             }
+            if let direct = try tryDirectGGUFQ4Repack(
+                request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress) {
+                return direct
+            }
             return try await runQuantizedPipeline(
                 request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL,
                 teacherURL: teacherURL, stagingURL: &stagingURL, onProgress: onProgress)
