@@ -56,6 +56,7 @@ from train_domain_adapters import (
     _compute_rubik67_bellman_targets,
     _domain_adapter_step,
     _eval_domain_subset,
+    _generate_domain_online_batch,
     _sample_domain_batch,
     run_domain_adapter_training,
 )
@@ -356,6 +357,33 @@ def test_mixed_online_padding_and_baseline_isolation() -> None:
     ref_res = _eval_domain_subset(DomainAdaptedSolverModel(ref_base, rank=4, alpha=4.0, use_dora=True), bank_s, bank_o, depth_reg, eps, "rubik_6x6_7x7", None, "ref-d", 0, 8, 2)
     assert base_res["overall"]["solve_rate"] == ref_res["overall"]["solve_rate"]
     assert abs(base_res["overall"]["verifier_distance_mae"] - ref_res["overall"]["verifier_distance_mae"]) < 1e-6
+
+
+def test_generate_domain_online_batch_all_domains(tmp_path: Path) -> None:
+    rng = random.Random(123)
+    dev = torch.device("cpu")
+    cached = Path("/content/ts17_cache")
+    cache_dir = cached if (cached / "rubik2x2_bfs_dist.npy").is_file() else tmp_path
+    for dom in ("rubik_2x2", "rubik_3x3_5x5", "draughts100"):
+        out = _generate_domain_online_batch(
+            domain_name=dom,
+            count=4,
+            rng=rng,
+            cache_dir=cache_dir,
+            forbidden_hashes=set(),
+            max_alts=8,
+            device=dev,
+        )
+        assert out is not None, f"Online batch returned None for {dom}"
+        assert out["obs"].shape == (4, OBS_LENGTH)
+        assert out["hs"].shape == (4, OBS_LENGTH)
+        assert out["goal"].shape == (4, GOAL_LENGTH)
+        assert torch.isfinite(out["val"]).all()
+        assert torch.all((out["val"] >= -1.0) & (out["val"] <= 1.0))
+        assert torch.all(out["dist"] >= 0.0)
+        p_sums = out["alt_p"].sum(dim=-1)
+        assert torch.allclose(p_sums, torch.ones_like(p_sums), atol=1e-4)
+        assert torch.all((out["alts"] >= 0).any(dim=-1))
 
 
 def test_run_domain_adapter_training_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

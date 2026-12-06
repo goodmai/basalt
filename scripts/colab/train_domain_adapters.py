@@ -411,24 +411,24 @@ def _generate_domain_online_batch(
                 obs_v = env.encode_obs()
                 if _is_forbidden_obs(obs_v, forbidden_hashes):
                     continue
-                opt = info["optimal_moves"]
-                if not opt:
+                path = info["path"]
+                opt = info["optimal_actions"]
+                if not path or not opt:
                     continue
-                p_uni = 1.0 / float(min(max_alts, len(opt)))
                 fut = env.clone()
-                for a in opt[: min(8, max(1, len(opt) // 2))]:
+                for a in path[: min(len(path), rng.choice((1, 2, 4)))]:
                     fut.step(a)
-                rem = float(info["dist"])
+                rem = float(info["d_star"])
                 items.append(
                     {
                         "obs": obs_v,
-                        "hs": fut.encode_obs() if not fut.is_solved else ([0] * OBS_LENGTH),
+                        "hs": fut.encode_obs(),
                         "goal": env.encode_goal(),
                         "legal": env.legal_actions(),
-                        "alts": opt[:max_alts],
-                        "prob_alts": [(a, p_uni) for a in opt[:max_alts]],
-                        "has_hs": not fut.is_solved,
-                        "val": max(-1.0, 1.0 - 2.0 * rem / 14.0),
+                        "alts": list(opt[:max_alts]),
+                        "prob_alts": list(info["action_probs"])[:max_alts],
+                        "has_hs": True,
+                        "val": float(info["value_target"]),
                         "dist": rem,
                         "is_2p": False,
                         "is_tac": False,
