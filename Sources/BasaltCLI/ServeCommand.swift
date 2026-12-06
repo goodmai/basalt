@@ -194,7 +194,7 @@ struct ServeCommand: AsyncParsableCommand {
                 rateLimitPerMinute: network.rateLimit, rateBurst: network.rateBurst,
                 allowedOrigins: network.allowedOrigins, virtualKeys: network.virtualKeys)
         )
-        config.modelId = model ?? modelPath
+        config.modelId = model ?? target ?? modelPath
         config.maxTokens = maxTokens
         config.logLevel = logLevel
         config.experimentalZeroCopyBody = experimental.zeroCopyBody

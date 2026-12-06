@@ -153,7 +153,7 @@ struct TrainSubcommand: AsyncParsableCommand {
             loraPlusRatio: optimizerOptions.loraPlusRatio,
             hasLongLoRA: longLoRA.longLoRAGroupSize != nil,
             hasMoE: moeOptions.hasImpliedMoE,
-            hasSpectralOrVeRA: spectral.requestsVeRA || spectral.adapterInit != .standard || spectral.loftqIterations != nil || spectral.initialAdapter != nil || spectral.assumeResidualBase || spectral.spectralExport != nil,
+            hasSpectralOrVeRA: spectral.requestsVeRA || spectral.adapterInit != .standard || spectral.initialAdapter != nil || spectral.assumeResidualBase || spectral.spectralExport != .compensated,
             hasQAT: qatOptions.isEnabled
         )
     }
@@ -163,6 +163,9 @@ struct TrainSubcommand: AsyncParsableCommand {
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
             throw ValidationError("Model '\(model)' is not in the local cache; run `basalt models download \(model)` first")
+        }
+        if fullRankOptions.fullRank {
+            try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: modelPath, prefix: "train")
         }
         let resolvedMethod = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: adaLoRATargetRank, moeOptions: moeOptions)
         if let longLoRAConfig = try longLoRA.resolveConfig(), let dataset {

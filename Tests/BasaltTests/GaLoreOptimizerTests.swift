@@ -361,4 +361,52 @@ struct GaLoreOptimizerParityTests {
         let grownRank = try #require(st?.cachedRank)
         #expect(shrunkRank <= 4 && grownRank > shrunkRank)
     }
+
+    @Test("Wide rectangular leftSingularBasis matches full SVD subspace (< 1e-4), handles zero gradients, and CorpusTrainRequest decodes legacy and full-rank JSON")
+    func wideSingularBasisAndCorpusRequestCodable() throws {
+        let rows = 32
+        let cols = 384
+        var values: [Float] = []
+        values.reserveCapacity(rows * cols)
+        for i in 0 ..< rows {
+            for j in 0 ..< cols {
+                let diag: Double = i == j ? 2.0 : 0.0
+                let entry = Foundation.sin(Double((i + 1) * (j + 1)) * 0.31) * 0.4 + Foundation.cos(Double(i * 19 - j * 7) * 0.13) * 0.25 + diag
+                values.append(Float(entry))
+            }
+        }
+        let g = MLXArray(values, [rows, cols])
+        let (uFast, sFast) = GaLoreOptimizer.leftSingularBasis(g)
+        let (uRef, sRef, _) = MLX.svd(g, stream: .cpu)
+        eval(uFast, sFast, uRef, sRef)
+
+        let r = 8
+        let pFast = uFast[0..., 0 ..< r]
+        let pRef = uRef[0..., 0 ..< r]
+        let subDiff = MLX.abs(matmul(pFast, pFast.transposed(1, 0)) - matmul(pRef, pRef.transposed(1, 0))).max().item(Float.self)
+        let sDiff = MLX.abs(sFast[0 ..< r] - sRef[0 ..< r]).max().item(Float.self)
+        #expect(subDiff < 1e-4)
+        #expect(sDiff < 1e-3)
+
+        let zeroG = MLXArray.zeros([16, 384], dtype: .float32)
+        let (uZero, sZero) = GaLoreOptimizer.leftSingularBasis(zeroG)
+        eval(uZero, sZero)
+        #expect(uZero.shape == [16, 16])
+        #expect(GaLoreTestSupport.maxAbsDiff(matmul(uZero, uZero.transposed(1, 0)), MLXArray.eye(16, dtype: .float32)) < 1e-6)
+        #expect(sZero.max().item(Float.self) == 0)
+
+        let legacyJSON = Data("{\"corpus\":{\"source\":\"local.jsonl\",\"maxRows\":16,\"includeReasoning\":true,\"seed\":42}}".utf8)
+        let legacy = try JSONDecoder().decode(CorpusTrainRequest.self, from: legacyJSON)
+        #expect(!legacy.fullRank)
+        #expect(legacy.gradAccumSteps == 1)
+
+        var full = CorpusTrainRequest(corpus: CorpusSourceSpec(source: "local.jsonl"))
+        full.fullRank = true
+        full.gradAccumSteps = 4
+        full.optimizer = .qgalore
+        let roundTripped = try JSONDecoder().decode(CorpusTrainRequest.self, from: JSONEncoder().encode(full))
+        #expect(roundTripped.fullRank)
+        #expect(roundTripped.gradAccumSteps == 4)
+        #expect(roundTripped.optimizer == .qgalore)
+    }
 }

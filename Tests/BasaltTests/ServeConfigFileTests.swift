@@ -145,4 +145,25 @@ struct ServeConfigFileTests {
         #expect(try ServeConfigFile.expand(json) == json)
         #expect(try ServeConfigFile.expand(["chat", "--config", "a.yaml"]) == ["chat", "--config", "a.yaml"])
     }
+
+    @Test("Positional target and local --model paths resolve directly without falling back to defaultModel")
+    func localTargetAndModelPathsResolveDirectly() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "basalt-serve-local-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let positional = try ServeCommand.parse([dir.path])
+        #expect(positional.targetModel == dir.path)
+        #expect(try await positional.resolveModelPath() == dir.path)
+
+        let byModelOption = try ServeCommand.parse(["--model", dir.path])
+        #expect(byModelOption.targetModel == dir.path)
+        #expect(try await byModelOption.resolveModelPath() == dir.path)
+
+        let relative = try ServeCommand.parse(["./local-merged"])
+        #expect(try await relative.resolveModelPath() == "./local-merged")
+
+        let tilde = try ServeCommand.parse(["~/local-merged"])
+        #expect(try await tilde.resolveModelPath() == NSHomeDirectory() + "/local-merged")
+    }
 }

@@ -72,5 +72,9 @@ extension FullRankTrainer {
         if request.qat != nil {
             throw refused("--full-rank cannot be combined with QAT options")
         }
+        if request.spectralOptions != nil || request.loftqIterations != nil
+            || request.initialAdapterPath != nil || request.assumeResidualBase == true {
+            throw refused("--full-rank cannot be combined with spectral, LoftQ, or residual-base options")
+        }
     }
 }

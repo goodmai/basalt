@@ -36,8 +36,34 @@ extension GaLoreOptimizer {
         return (updated, next)
     }
 
+    static func leftSingularBasis(_ gradient: MLXArray) -> (u: MLXArray, s: MLXArray) {
+        let mEff = gradient.dim(0)
+        let nEff = gradient.dim(1)
+        guard nEff > max(mEff, 256) else {
+            let (u, s, _) = MLX.svd(gradient, stream: .cpu)
+            eval(u, s)
+            return (u, s)
+        }
+        let maxAbsArray = MLX.abs(gradient).max().asType(.float32)
+        eval(maxAbsArray)
+        let scale = maxAbsArray.item(Float.self)
+        guard scale.isFinite && scale > 0 else {
+            return (MLXArray.eye(mEff, dtype: .float32), MLXArray.zeros([mEff], dtype: .float32))
+        }
+        let scaled = gradient / MLXArray(scale)
+        let gram = matmul(scaled, scaled.transposed(1, 0))
+        let sym = Float(0.5) * (gram + gram.transposed(1, 0))
+        let (eigvals, eigvecs) = MLXLinalg.eigh(sym, stream: .cpu)
+        let order = argSort(-eigvals, axis: 0)
+        let orderedVecs = take(eigvecs, order, axis: 1)
+        let orderedVals = take(eigvals, order, axis: 0)
+        let s = MLX.sqrt(MLX.maximum(orderedVals, MLXArray(Float(0)))) * MLXArray(scale)
+        eval(orderedVecs, s)
+        return (orderedVecs, s)
+    }
+
     private func refreshProjector(_ entry: inout State, gradient: MLXArray) {
-        let (u, s, _) = MLX.svd(gradient, stream: .cpu)
+        let (u, s) = Self.leftSingularBasis(gradient)
         let mEff = entry.rows
         let maxRank = min(config.rank, mEff)
         let targetRank: Int
@@ -60,7 +86,9 @@ extension GaLoreOptimizer {
         }
         let rawBasis = u[0..., 0 ..< targetRank]
         let canonical = SOAPOptimizer.canonicalizeColumns(rawBasis)
-        entry.projector = GaLoreQuantizedCodec.packProjector(canonical, bits: config.projectorBits)
+        let packed = GaLoreQuantizedCodec.packProjector(canonical, bits: config.projectorBits)
+        eval(packed.innerState())
+        entry.projector = packed
     }
 
     private func stepProjectedMoments(

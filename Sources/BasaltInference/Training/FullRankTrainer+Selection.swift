@@ -96,4 +96,45 @@ extension FullRankTrainer {
         let leaf = path.split(separator: ".").last ?? ""
         return leaf.contains("norm") && module.parameters().flattened().contains { $0.1.ndim == 1 && $0.1.dtype.isFloatingPoint }
     }
+
+    public static func validateModelDirectoryBeforeLoad(atPath path: String, prefix: String = "train") throws(BasaltError) {
+        let url = URL(fileURLWithPath: path)
+        if url.pathExtension.lowercased() == "gguf" {
+            throw BasaltError.invalidRequestStructure(
+                details: "\(prefix): --full-rank requires dense floating-point weights and refuses quantized GGUF models"
+            )
+        }
+        let configURL = url.appending(component: "config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let reason = quantizedConfigMarker(in: json) else {
+            return
+        }
+        throw BasaltError.invalidRequestStructure(
+            details: "\(prefix): --full-rank requires dense floating-point weights and refuses quantized models (config.json \(reason)); omit --full-rank to train LoRA on quantized models"
+        )
+    }
+
+    private static func quantizedConfigMarker(in json: [String: Any]) -> String? {
+        let rootKeys = [
+            "quantization",
+            "quantization_config",
+            "macaq_quantization",
+            "flatquant_quantization",
+            "lirquant_quantization",
+        ]
+        for key in rootKeys {
+            if let dict = json[key] as? [String: Any], !dict.isEmpty {
+                return key
+            }
+        }
+        if let textConfig = json["text_config"] as? [String: Any] {
+            for key in ["quantization", "quantization_config"] {
+                if let dict = textConfig[key] as? [String: Any], !dict.isEmpty {
+                    return "text_config.\(key)"
+                }
+            }
+        }
+        return nil
+    }
 }

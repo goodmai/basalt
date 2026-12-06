@@ -313,4 +313,53 @@ struct FullRankMergeAndOverlayTests {
         #expect(deltas.keys.contains { $0.contains("layers.0.") })
         #expect(!deltas.keys.contains { $0.contains("layers.1.") })
     }
+
+    @Test("Pre-load full-rank directory check refuses quantized configs without loading weights and SINQ merges full_rank_deltas")
+    func preloadQuantizedRefusalAndSINQMerge() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "basalt-preload-sinq-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let ggufURL = root.appending(component: "model.gguf")
+        #expect(throws: BasaltError.self) {
+            try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: ggufURL.path)
+        }
+
+        let quantDir = root.appending(component: "quant-cfg")
+        try FileManager.default.createDirectory(at: quantDir, withIntermediateDirectories: true)
+        try Data("{\"quantization\":{\"bits\":4,\"group_size\":64}}".utf8).write(to: quantDir.appending(component: "config.json"))
+        #expect(throws: BasaltError.self) {
+            try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: quantDir.path)
+        }
+
+        let nestedQuantDir = root.appending(component: "nested-quant-cfg")
+        try FileManager.default.createDirectory(at: nestedQuantDir, withIntermediateDirectories: true)
+        try Data("{\"text_config\":{\"quantization_config\":{\"bits\":4}}}".utf8).write(to: nestedQuantDir.appending(component: "config.json"))
+        #expect(throws: BasaltError.self) {
+            try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: nestedQuantDir.path)
+        }
+
+        let denseDir = root.appending(component: "dense-cfg")
+        try FileManager.default.createDirectory(at: denseDir, withIntermediateDirectories: true)
+        try Data("{\"model_type\":\"qwen3\",\"quantization\":null}".utf8).write(to: denseDir.appending(component: "config.json"))
+        try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: denseDir.path)
+
+        let modelDir = root.appending(component: "base")
+        let adapterDir = root.appending(component: "adapter")
+        let sinqOutDir = root.appending(component: "sinq-merged")
+        let engine = try await TinyModel.engine(.qwen3Small)
+        let container = try #require(await engine.container)
+        let baseWeights = await DistillTests.baseWeights(container)
+        let corpusURL = try FullRankTestSupport.writeSampleCorpus(to: root, count: 6)
+        _ = try await engine.trainCorpus(FullRankTestSupport.qgaloreCorpusRequest(corpusURL: corpusURL, output: adapterDir, iterations: 2), lease: nil)
+        #expect(await DistillTests.baseWeights(container) == baseWeights)
+
+        let baseModel = try TinyModel.make(.qwen3Small)
+        try FullRankTestSupport.writeBaseCheckpoint(baseModel, family: .qwen3Small, to: modelDir)
+        let sinqSummary = try WeightConverter(
+            precision: .affine(bits: 4, groupSize: 32), adapter: adapterDir, recipe: .sinq
+        ).run(source: modelDir, output: sinqOutDir)
+        #expect((sinqSummary.sinq?.absorbedGroups ?? 0) > 0)
+        #expect(FileManager.default.fileExists(atPath: sinqOutDir.appending(component: "model.safetensors").path))
+    }
 }

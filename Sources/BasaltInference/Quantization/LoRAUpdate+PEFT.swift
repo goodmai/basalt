@@ -202,7 +202,9 @@ struct LoRAUpdate {
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
         self.denseDeltas = [:]
     }
+}
 
+extension LoRAUpdate {
     private init(fullRankData: Data, directory: URL, keys: [String: URL]) throws {
         let config = try JSONDecoder().decode(FullRankAdapterConfig.self, from: fullRankData)
         guard config.fineTuneType == "full_rank" else {

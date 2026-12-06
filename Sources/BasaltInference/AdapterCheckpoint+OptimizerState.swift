@@ -24,9 +24,10 @@ extension AdapterCheckpoint {
     ) -> String? {
         guard weights == trainable else {
             let foreign = Set(weights.keys).subtracting(trainable.keys).sorted().prefix(3)
+            let kindLabel = trainable.keys.contains { $0.hasSuffix(".weight") } ? "trainable weights" : "LoRA weights"
             return foreign.isEmpty
                 ? "its weights miss keys or have other shapes"
-                : "it holds keys that are not trainable weights of this run: \(foreign.joined(separator: ", "))"
+                : "it holds keys that are not \(kindLabel) of this run: \(foreign.joined(separator: ", "))"
         }
         guard !optimizer.isEmpty else { return nil }
         let ratio = options.loraPlusRatio

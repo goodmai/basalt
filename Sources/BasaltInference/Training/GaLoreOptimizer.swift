@@ -116,12 +116,23 @@ public final class GaLoreOptimizer: Optimizer {
         guard !flatGrads.isEmpty else { return }
         let params = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
         var updates: [(String, MLXArray)] = []
+        var evalBatch: [MLXArray] = []
         updates.reserveCapacity(flatGrads.count)
         for (key, gradient) in flatGrads {
             guard let parameter = params[key] else { continue }
             let (updated, nextState) = applySingle(gradient: gradient, parameter: parameter, state: states[key])
             states[key] = nextState
             updates.append((key, updated))
+            evalBatch.append(updated)
+            evalBatch.append(contentsOf: nextState.innerState())
+            if evalBatch.count >= 64 {
+                eval(evalBatch)
+                evalBatch.removeAll(keepingCapacity: true)
+                Memory.clearCache()
+            }
+        }
+        if !evalBatch.isEmpty {
+            eval(evalBatch)
         }
         if !updates.isEmpty {
             model.update(parameters: ModuleParameters.unflattened(updates))

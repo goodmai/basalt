@@ -232,7 +232,7 @@ extension WeightConverter {
             return (overridden, false)
         }
         if let fullRankMerged = try convertWithFullRankDelta(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
-            return fullRankMerged
+            return (fullRankMerged, false)
         }
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key

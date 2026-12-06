@@ -15,7 +15,7 @@ extension ServeCommand {
     }
 
     mutating func applyComposeSpec(_ spec: ComposeSpec) throws {
-        if model == nil, modelPath == nil {
+        if model == nil, target == nil, modelPath == nil {
             let source = spec.local(spec.answer) ?? spec.answer
             if source.hasPrefix("/") || source.hasPrefix(".") || source.hasPrefix("~") {
                 modelPath = (source as NSString).expandingTildeInPath
