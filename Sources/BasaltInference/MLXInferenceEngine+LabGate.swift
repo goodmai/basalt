@@ -330,7 +330,9 @@ extension MLXInferenceEngine {
             throw refused("input needs \(inputs) values and output \(outputs), got \(input.count) and \(output.count)")
         }
         guard scale.isFinite, input.allSatisfy(\.isFinite), output.allSatisfy(\.isFinite) else { throw refused("input, output and scale must be finite") }
-        let lora = LoRALinear.from(linear: linear, rank: 1, scale: scale)
+        let lora = withRandomState(MLXRandom.RandomState(seed: 0)) {
+            LoRALinear.from(linear: linear, rank: 1, scale: scale)
+        }
         lora.update(parameters: ModuleParameters.unflattened(["lora_a": MLXArray(input, [inputs, 1]), "lora_b": MLXArray(output, [1, outputs])]))
         try replace(path, with: lora, in: model)
         settle(model)

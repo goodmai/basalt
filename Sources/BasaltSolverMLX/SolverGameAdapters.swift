@@ -239,7 +239,7 @@ public final class GameActionMaskAdapter: Module {
         }
         let (vals, grads) = vg(self, [])
         optimizer.update(model: self, gradients: grads)
-        eval(vals, parameters())
+        eval(vals, optimizer, parameters())
         return vals[0].item(Float.self)
     }
 }
@@ -292,7 +292,7 @@ public final class FrozenBackboneGameAdapter: Module {
         let (vals, grads) = vg(self, [])
         let scaled = Self.scaleLoRAPlusGradients(gradients: grads, ratio: config.loraPlusRatio)
         optimizer.update(model: self, gradients: scaled)
-        eval(vals, parameters())
+        eval(vals, optimizer, parameters())
         return vals[0].item(Float.self)
     }
 }

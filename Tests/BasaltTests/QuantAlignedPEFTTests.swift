@@ -333,4 +333,49 @@ extension QuantAlignedPEFTTests {
             #expect((fusedQL.scales .== refQL.scales).all().item(Bool.self))
         }
     }
+
+    @Test("QALoRALinear.fused preserves QuantizedLinear format and bias on NVFP4 and biased MXFP4")
+    func qaLoRAFusedPreservesQuantizedAndBias() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 1207)) {
+            let denseWeight = (MLXRandom.normal([64, 64], dtype: .float32) * 0.1).asType(.bfloat16)
+            let denseBias = MLXArray.full([64], values: MLXArray(Float(0.25)), dtype: .bfloat16)
+            let x = (MLXRandom.normal([1, 4, 64], dtype: .float32) * 0.25).asType(.bfloat16)
+
+            let nvPack = QuantAlignedQuantizer.quantize(denseWeight, format: .nvfp4, dtype: .bfloat16, directGlobalScale: false)
+            let qNV = QuantizedLinear(
+                weight: nvPack.wq, bias: denseBias, scales: nvPack.scales, biases: nil,
+                groupSize: 16, bits: 4, mode: .nvfp4, globalScale: nvPack.globalScale
+            )
+            let qaNV = try #require(try QALoRALinear.from(linear: qNV, rank: 4, groupSize: 32, scale: 4.0) as? QALoRALinear)
+            qaNV.update(parameters: ModuleParameters.unflattened([
+                "lora_b": MLXArray.ones([4, 64], dtype: qaNV.loraB.dtype) * 0.02,
+            ]))
+            let fusedNV = try #require(qaNV.fused() as? QuantizedLinear)
+            #expect(fusedNV.mode == .nvfp4)
+            #expect(fusedNV.globalScale != nil)
+            #expect(fusedNV.bias != nil)
+            let nvDiff = abs(fusedNV(x).asType(.float32) - qaNV(x).asType(.float32)).max().item(Float.self)
+            #expect(nvDiff.isFinite && nvDiff < 0.5)
+
+            let mxPack = QuantAlignedQuantizer.quantize(denseWeight, format: .mxfp4, dtype: .bfloat16)
+            let qMX = QuantizedLinear(
+                weight: mxPack.wq, bias: denseBias, scales: mxPack.scales, biases: nil,
+                groupSize: 32, bits: 4, mode: .mxfp4
+            )
+            let qaMX = try #require(try QALoRALinear.from(linear: qMX, rank: 4, groupSize: 32, scale: 4.0) as? QALoRALinear)
+            qaMX.update(parameters: ModuleParameters.unflattened([
+                "lora_b": MLXArray.ones([4, 64], dtype: qaMX.loraB.dtype) * 0.02,
+            ]))
+            let fusedMX = try #require(qaMX.fused() as? QuantizedLinear)
+            #expect(fusedMX.mode == .mxfp4)
+            #expect(abs((fusedMX.bias?.asType(.float32) ?? MLXArray(Float(0))) - denseBias.asType(.float32)).max().item(Float.self) < 1e-5)
+
+            let directQA = try QuantizedQALoRALinear(linear: qMX, rank: 4, groupSize: 32, scale: 4.0)
+            let directIRQ = try QuantizedIRQLoRALinear(linear: qMX, rank: 4, scale: 4.0)
+            #expect(directQA.bias != nil && directIRQ.bias != nil)
+            let baseY = qMX(x).asType(.float32)
+            #expect(abs(directQA(x).asType(.float32) - baseY).max().item(Float.self) < 1e-4)
+            #expect(abs(directIRQ(x).asType(.float32) - baseY).max().item(Float.self) < 1e-4)
+        }
+    }
 }

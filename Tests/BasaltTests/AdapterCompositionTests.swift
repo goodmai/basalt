@@ -195,7 +195,7 @@ struct AdapterCompositionEngineTests {
         for _ in 0 ..< 8 {
             let (_, grads) = stepFn(oracleModel as Module, 0)
             opt.update(model: oracleModel as Module, gradients: grads)
-            eval(oracleModel as Module)
+            eval(oracleModel as Module, opt)
         }
         let goodPairs = oracleModel.trainableParameters().flattened().reduce(into: [String: (MLXArray, MLXArray)]()) { acc, entry in
             if entry.0.hasSuffix(".lora_a") {

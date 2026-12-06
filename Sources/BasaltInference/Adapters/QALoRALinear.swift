@@ -144,16 +144,11 @@ public final class QALoRALinear: Linear, QALoRAAdapterLayer {
     }
 
     public func fused() -> Module {
-        let base = customBase.map { SpectralLoRAMath.baseDenseWeight(of: $0) } ?? weight.asType(.float32)
-        let merged = base + materializeDeltaWeight()
-        if let nf4 = customBase as? NF4Linear {
-            return NF4Linear(dense: merged, bias: nf4.bias, groupSize: nf4.groupSize)
-        }
-        if let rgs = customBase as? Raon1GlobalScaledLinear {
-            let pack = QuantAlignedQuantizer.quantize(merged, format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
-            return Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: rgs.bias)
-        }
-        return Linear(weight: merged.asType(weight.dtype), bias: bias)
+        BasisLayerSupport.fusedCustomBaseLinear(
+            linear: self,
+            customBase: customBase,
+            deltaWeight: materializeDeltaWeight()
+        )
     }
 
     public func reverted() -> Module {

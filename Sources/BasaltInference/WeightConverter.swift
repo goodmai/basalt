@@ -179,7 +179,7 @@ package struct WeightConverter: Sendable {
             try converter.copySidecars(from: source, to: output, config: config, hasInjectedBiases: injectedBiases)
             var summary: Summary
             if converter.recipe.emitsInitialAdapter {
-                summary = try converter.streamQuantAligned(layout, lora: lora?.legacy, config: config, to: output)
+                summary = try converter.streamQuantAligned(layout, lora: lora, config: config, to: output)
             } else if converter.recipe == .rtn {
                 summary = try converter.stream(layout, lora: lora, to: output)
             } else {
@@ -281,8 +281,7 @@ extension WeightConverter {
         if mergesWeight, let lora { weight = try lora.mergedWeight(weight, base: base) }
         if let special { return (encodedSpecial(special, weight: weight, base: base), false) }
         guard let target else { return ([key: cast(weight)], false) }
-        let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
-        return (PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq), false)
+        return (encodeQuantizedTarget(weight, target: target, packed: packed, base: base), false)
     }
 
     func targetQuantization(
@@ -503,5 +502,43 @@ extension WeightConverter {
         }
         let experts = (0 ..< weight.dim(0)).map { quantizedNVFP4(weight[$0]) }
         return (stacked(experts.map(\.0)), stacked(experts.map(\.1)), stacked(experts.map(\.2)))
+    }
+
+    static func quantizedDirectGlobalScaleNVFP4(_ weight: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        guard weight.ndim == 3 else {
+            let w32 = weight.asType(.float32)
+            let maxAbs = maximum(abs(w32).max(), MLXArray(Float(1e-12)))
+            let directGS = (maxAbs / Float(448 * 6)).reshaped([])
+            let qDType: DType = weight.dtype.isFloatingPoint && weight.dtype != .float64 ? weight.dtype : .bfloat16
+            let scaled = (w32 / maximum(directGS, MLXArray(Float(1e-12)))).asType(qDType)
+            let (wq, scales, _) = MLX.quantized(scaled, groupSize: 16, bits: 4, mode: .nvfp4)
+            return (wq, scales, directGS)
+        }
+        let experts = (0 ..< weight.dim(0)).map { quantizedDirectGlobalScaleNVFP4(weight[$0]) }
+        return (stacked(experts.map(\.0)), stacked(experts.map(\.1)), stacked(experts.map(\.2)))
+    }
+
+    func encodeQuantizedTarget(
+        _ weight: MLXArray,
+        target: BaseConfiguration.Quantization,
+        packed: PackedWeight?,
+        base: String
+    ) -> [String: MLXArray] {
+        if target.mode == .nvfp4 {
+            if packed?.directGlobalScale == true {
+                let (wq, scales, global) = Self.quantizedDirectGlobalScaleNVFP4(weight)
+                return PackedWeight(
+                    scales: scales, biases: nil, globalScale: global, directGlobalScale: true, quantization: target
+                ).arrays(base, weight: wq)
+            }
+            if packed?.globalScale != nil || precision == .nvfp4 {
+                let (wq, scales, global) = Self.quantizedNVFP4(weight)
+                return PackedWeight(
+                    scales: scales, biases: nil, globalScale: global, quantization: target
+                ).arrays(base, weight: wq)
+            }
+        }
+        let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
+        return PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq)
     }
 }

@@ -75,7 +75,7 @@ public final class SolverAuxiliaryHeads: Module {
         }
         let (vals, grads) = vg(heads, [])
         optimizer.update(model: heads, gradients: grads)
-        eval(vals, heads.parameters())
+        eval(vals, optimizer, heads.parameters())
         return vals[0].item(Float.self)
     }
 }

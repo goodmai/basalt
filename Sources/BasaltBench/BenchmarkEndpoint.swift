@@ -80,7 +80,7 @@ public struct BenchmarkEndpoint: Sendable {
     }
 
     public static func live(
-        baseURL: URL, apiKey: String? = nil, timeoutSeconds: TimeInterval = 600
+        baseURL: URL, apiKey: String? = nil, timeoutSeconds: TimeInterval = 600, session: URLSession = .shared
     ) -> BenchmarkEndpoint {
         BenchmarkEndpoint(baseURL: baseURL) { req in
             let normalized = req.path.hasPrefix("/") ? String(req.path.dropFirst()) : req.path
@@ -94,9 +94,9 @@ public struct BenchmarkEndpoint: Sendable {
             for (k, v) in req.headers { urlReq.setValue(v, forHTTPHeaderField: k) }
             let start = ContinuousClock.now
             if Self.requestsStreaming(req.body) {
-                return try await Self.sendStreaming(urlReq, started: start)
+                return try await Self.sendStreaming(urlReq, started: start, session: session)
             }
-            let (data, response) = try await URLSession.shared.data(for: urlReq)
+            let (data, response) = try await session.data(for: urlReq)
             let elapsed = start.duration(to: ContinuousClock.now)
             let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) * 1e-15
             let http = response as? HTTPURLResponse
@@ -124,9 +124,10 @@ public struct BenchmarkEndpoint: Sendable {
 
     private static func sendStreaming(
         _ urlReq: URLRequest,
-        started: ContinuousClock.Instant
+        started: ContinuousClock.Instant,
+        session: URLSession
     ) async throws -> BenchmarkHTTPResponse {
-        let (bytes, response) = try await URLSession.shared.bytes(for: urlReq)
+        let (bytes, response) = try await session.bytes(for: urlReq)
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         var headers: [String: String] = [:]

@@ -152,7 +152,8 @@ struct DistributedTrainingOptions: ParsableArguments {
 
     func buildRequest(
         modelPath: String,
-        corpusTemplate: CorpusTrainRequest
+        corpusTemplate: CorpusTrainRequest,
+        adapterScale: Float? = nil
     ) throws -> DistributedCorpusTrainRequest {
         guard let distributed else {
             throw ValidationError("missing --distributed mode")
@@ -176,6 +177,11 @@ struct DistributedTrainingOptions: ParsableArguments {
         req.localWorkers = localWorkers
         req.peerEndpoints = cluster.peers
         req.rank = corpusTemplate.rank
+        if let adapterScale {
+            req.scale = adapterScale
+        } else if case .lora(_, let scale)? = corpusTemplate.method {
+            req.scale = scale
+        }
         req.learningRate = corpusTemplate.learningRate
         req.epochs = max(1, corpusTemplate.iterations)
         req.dilocoInnerSteps = dilocoInnerSteps
@@ -214,5 +220,11 @@ struct DistributedTrainingOptions: ParsableArguments {
             return cfg.peers
         }
         return []
+    }
+
+    func validateOptimizerAndLayerConflicts(optimizerOptions: OptimizerTrainingOptions, layers: String?) throws {
+        if optimizerOptions.optimizer != .adamw || optimizerOptions.loraPlusRatio != nil || optimizerOptions.hasGaLoreOverrides || layers != nil {
+            throw ValidationError("--distributed uses AdamW across all layers and cannot be combined with --optimizer, --lora-plus-ratio, --galore-*, or --layers")
+        }
     }
 }

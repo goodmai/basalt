@@ -21,7 +21,7 @@ extension WeightConverter {
 
     func streamQuantAligned(
         _ layout: SourceLayout,
-        lora: LoRAUpdate?,
+        lora: AdapterWeightMerger?,
         config: [String: Any],
         to output: URL
     ) throws -> Summary {
@@ -37,13 +37,17 @@ extension WeightConverter {
             for key in arrays.keys.sorted() where !layout.isCompanion(key) {
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
-                let outputs = try processAlignedTensor(
+                let baseOutputs = try processAlignedTensor(
                     key: key,
                     tensor: tensor,
                     packed: packed,
                     lora: lora,
                     sourceQuantized: layout.quantization != nil,
                     state: &state
+                )
+                let outputs = try Self.appendingInjectedBias(
+                    key: key, outputs: baseOutputs, lora: lora, layout: layout,
+                    biasDType: biasFallbackDType(packed: packed, tensor: tensor)
                 )
                 let inputs = [tensor, packed?.scales, packed?.biases, packed?.globalScale].compactMap { $0 }
                 summary.tensors += inputs.count
@@ -75,30 +79,45 @@ extension WeightConverter {
         key: String,
         tensor: MLXArray,
         packed: PackedWeight?,
-        lora: LoRAUpdate?,
+        lora: AdapterWeightMerger?,
         sourceQuantized: Bool,
         state: inout QuantAlignedStreamState
     ) throws -> [String: MLXArray] {
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
-        let pair = isWeight ? lora?.pairs[base] : nil
+        if key.hasSuffix(".bias"), let lora,
+           let edited = try lora.transformedBias(tensor, base: String(key.dropLast(".bias".count))) {
+            return [key: cast(edited)]
+        }
         let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
+        let extra = isWeight ? lora?.extras[key] : nil
+        let mergesWeight = isWeight && (extra != nil || lora?.hasWeightTransform(for: base) == true)
+        var weight = Self.dense(tensor, packed)
+        if let extra {
+            guard extra.shape == weight.shape else {
+                throw Failure.malformed("LongLoRA extra weight '\(key)' shape \(extra.shape) does not match source \(weight.shape)")
+            }
+            weight = extra.asType(weight.dtype)
+        } else if mergesWeight, let lora {
+            weight = try lora.mergedWeight(weight, base: base)
+        }
         guard let format = resolvedAlignedFormat(special: special, target: target) else {
-            if pair == nil, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
+            if !mergesWeight, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
                 return unchanged
             }
-            var weight = Self.dense(tensor, packed)
-            if let pair, let lora { weight = try LoRAUpdate.merged(weight, pair, scale: lora.scale, layer: base) }
             return [key: cast(weight)]
         }
-        var weight = Self.dense(tensor, packed)
-        if let pair, let lora { weight = try LoRAUpdate.merged(weight, pair, scale: lora.scale, layer: base) }
         let outDtype = preferredAlignedDType(tensor: tensor, packed: packed, fallback: weight.dtype)
         guard weight.ndim == 2, isWeight, let rel = PEFTLoRAReader.layerRelative(base) else {
-            return try encodeFallbackAligned(weight: weight, special: special, target: target, base: base, outDtype: outDtype)
+            return try encodeFallbackAligned(
+                weight: weight, special: special, target: target, packed: packed, base: base, outDtype: outDtype
+            )
         }
-        let encoded = try encodeAdaptedAligned(weight: weight, format: format, base: base, outDtype: outDtype, seedIndex: state.adaptedCount)
+        let encoded = try encodeAdaptedAligned(
+            weight: weight, format: format, base: base, outDtype: outDtype,
+            seedIndex: state.adaptedCount, directGlobalScale: packed?.directGlobalScale == true
+        )
         for (suffix, arr) in encoded.adapter { state.adapterTensors["\(base).\(suffix)"] = arr }
         state.adapterKeys.insert(rel)
         if let idx = Self.layerIndex(of: base) { state.maxLayerIndex = max(state.maxLayerIndex, idx) }
@@ -119,8 +138,13 @@ extension WeightConverter {
             case .nvfp4: return .nvfp4
             }
         }
-        if let target { return .affine(bits: target.bits, groupSize: target.groupSize) }
-        return nil
+        guard let target else { return nil }
+        switch target.mode {
+        case .nvfp4: return .nvfp4
+        case .mxfp4: return .mxfp4
+        case .affine: return .affine(bits: target.bits, groupSize: target.groupSize)
+        case .mxfp8: return nil
+        }
     }
 
     private func preferredAlignedDType(tensor: MLXArray, packed: PackedWeight?, fallback: DType) -> DType {
@@ -134,17 +158,20 @@ extension WeightConverter {
         weight: MLXArray,
         special: SpecialFormat?,
         target: BaseConfiguration.Quantization?,
+        packed: PackedWeight?,
         base: String,
         outDtype: DType
     ) throws -> [String: MLXArray] {
         if recipe == .irQLoRA, weight.ndim == 2, let format = resolvedAlignedFormat(special: special, target: target) {
-            let pack = try IRQLoRAInitializer.elasticQuantize(weight: weight, format: format, config: IRQLoRAConfig(), dtype: outDtype)
+            let pack = try IRQLoRAInitializer.elasticQuantize(
+                weight: weight, format: format, config: IRQLoRAConfig(), dtype: outDtype,
+                directGlobalScale: packed?.directGlobalScale == true
+            )
             return pack.serialized(base: base)
         }
         if let special { return encodedSpecial(special, weight: weight, base: base) }
         guard let target else { return [base + ".weight": cast(weight)] }
-        let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
-        return PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq)
+        return encodeQuantizedTarget(weight, target: target, packed: packed, base: base)
     }
 
     private func encodeAdaptedAligned(
@@ -152,18 +179,25 @@ extension WeightConverter {
         format: QuantAlignedTargetFormat,
         base: String,
         outDtype: DType,
-        seedIndex: Int
+        seedIndex: Int,
+        directGlobalScale: Bool
     ) throws -> (outputs: [String: MLXArray], adapter: [(String, MLXArray)]) {
         switch recipe {
         case .loftq:
-            let out = try LoftQInitializer.decompose(weight: weight, format: format, config: loftqConfig, dtype: outDtype)
+            let out = try LoftQInitializer.decompose(
+                weight: weight, format: format, config: loftqConfig, dtype: outDtype, directGlobalScale: directGlobalScale
+            )
             return (out.packed.serialized(base: base), [("lora_a", out.a), ("lora_b", out.b)])
         case .qpissa:
-            let opts = QuantAlignedDecomposeOptions(rank: loftqConfig.rank, scale: loftqConfig.scale, dtype: outDtype)
+            let opts = QuantAlignedDecomposeOptions(
+                rank: loftqConfig.rank, scale: loftqConfig.scale, dtype: outDtype, directGlobalScale: directGlobalScale
+            )
             let out = try QPiSSAInitializer.decompose(weight: weight, format: format, options: opts)
             return (out.packed.serialized(base: base), [("lora_a", out.a), ("lora_b", out.b)])
         case .irQLoRA:
-            let pack = try IRQLoRAInitializer.elasticQuantize(weight: weight, format: format, config: IRQLoRAConfig(), dtype: outDtype)
+            let pack = try IRQLoRAInitializer.elasticQuantize(
+                weight: weight, format: format, config: IRQLoRAConfig(), dtype: outDtype, directGlobalScale: directGlobalScale
+            )
             let (outDims, inDims) = (weight.dim(0), weight.dim(1))
             let bound = Float(1.0) / Float(max(1, inDims)).squareRoot()
             let seed = UInt64(seedIndex &+ 1) &* 0x9E37_79B9_7F4A_7C15

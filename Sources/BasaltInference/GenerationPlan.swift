@@ -150,20 +150,26 @@ struct GenerationPlan: Equatable, Sendable {
     }
 
     static func make(_ request: GenerationRequest, _ settings: Settings, _ facts: Facts) -> GenerationPlan {
-        let capabilities = settings.capabilities
         let rawPrecision = request.kvPrecision ?? settings.kvPrecision
         let precision = rawPrecision?.isPolar == true
             ? rawPrecision?.resolvingPolar(rotated: settings.polarRotated ?? 0)
             : rawPrecision
         var plan = cache(precision: precision, settings)
-        let tokensOnly = !facts.carriesMoreThanTokens
-        plan.speculativeLookup = tokensOnly && capabilities.allows(.speculativeLookup) && (request.speculativeLookup ?? settings.speculativeLookup)
-        plan.drafts = tokensOnly && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, facts)
-        plan.findsAnchors = tokensOnly && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
-        plan.blends = tokensOnly && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
-        applyCoDesign(to: &plan, tokensOnly: tokensOnly, precision: precision, settings: settings, facts: facts)
-        plan.batchable = capabilities.allows(.batchedDecode) && batchable(plan, request, precision: precision, facts)
+        applySpeculative(to: &plan, request, precision: precision, settings, facts)
+        applyCoDesign(to: &plan, tokensOnly: !facts.carriesMoreThanTokens, precision: precision, settings: settings, facts: facts)
+        plan.batchable = settings.capabilities.allows(.batchedDecode) && batchable(plan, request, precision: precision, facts)
         return plan
+    }
+
+    private static func applySpeculative(
+        to plan: inout GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ settings: Settings, _ facts: Facts
+    ) {
+        let standardTokens = !facts.carriesMoreThanTokens && !settings.adapterUsesCoDesignRuntime
+        let capabilities = settings.capabilities
+        plan.speculativeLookup = standardTokens && capabilities.allows(.speculativeLookup) && (request.speculativeLookup ?? settings.speculativeLookup)
+        plan.drafts = standardTokens && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, facts)
+        plan.findsAnchors = standardTokens && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
+        plan.blends = standardTokens && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
     }
 
     private static func applyCoDesign(
@@ -207,7 +213,10 @@ struct GenerationPlan: Equatable, Sendable {
                 mobaTopK: settings.mobaTopK,
                 nsaWindow: settings.nsaWindow)
         }
-        return GenerationPlan(kEqVRow: settings.kEqVRow, ringShards: settings.ringShards)
+        return GenerationPlan(
+            kEqVRow: settings.kEqVRow,
+            ringShards: settings.adapterUsesCoDesignRuntime ? nil : settings.ringShards
+        )
     }
 
     private static func zones(_ settings: Settings) -> KVZones? {

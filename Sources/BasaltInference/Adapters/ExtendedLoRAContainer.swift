@@ -61,9 +61,13 @@ public struct ExtendedLoRAContainer: ModelAdapter, Sendable {
                     initMethod: .standard
                 )
             } else if configuration.fineTuneType == .dora {
-                DoRALinear.from(linear: linear, rank: configuration.loraParameters.rank, scale: configuration.loraParameters.scale, dropout: configuration.loraParameters.dropout)
+                withRandomState(MLXRandom.RandomState(seed: 0)) {
+                    DoRALinear.from(linear: linear, rank: configuration.loraParameters.rank, scale: configuration.loraParameters.scale, dropout: configuration.loraParameters.dropout)
+                }
             } else {
-                LoRALinear.from(linear: linear, rank: configuration.loraParameters.rank, scale: configuration.loraParameters.scale, dropout: configuration.loraParameters.dropout)
+                withRandomState(MLXRandom.RandomState(seed: 0)) {
+                    LoRALinear.from(linear: linear, rank: configuration.loraParameters.rank, scale: configuration.loraParameters.scale, dropout: configuration.loraParameters.dropout)
+                }
             }
             updates.append((path, wrapped))
         }

@@ -85,7 +85,7 @@ public enum SolverPhaseThreeTrainer {
         }
         let (vals, grads) = vg(regulator, [batch.features])
         optimizer.update(model: regulator, gradients: grads)
-        eval(vals, regulator.parameters())
+        eval(vals, optimizer, regulator.parameters())
         return vals[0].item(Float.self)
     }
 }

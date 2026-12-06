@@ -51,11 +51,20 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
         veraRank != nil || veraDInitial != 0.1 || veraSeed != 42
     }
 
+    var hasCustomInitOrVeRA: Bool {
+        requestsVeRA || adapterInit != .standard || initialAdapter != nil
+    }
+
     func isVeRAMethod(_ adapter: AdapterTrainingOptions) -> Bool {
         adapter.adapterMethod == "vera" || (adapter.adapterMethod == nil && requestsVeRA)
     }
 
-    func validate(adapter: AdapterTrainingOptions, fallbackRank: Int, isPreferenceOrRL: Bool) throws {
+    func validate(
+        adapter: AdapterTrainingOptions,
+        fallbackRank: Int,
+        isPreferenceOrRL: Bool,
+        basisOptions: AlternativeBasisTrainingOptions? = nil
+    ) throws {
         if !(1 ... 20).contains(loftqIterations) {
             throw ValidationError("--loftq-iters must lie in 1...20")
         }
@@ -63,7 +72,7 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
             if initialAdapter != nil {
                 throw ValidationError("--initial-adapter cannot be combined with --adapter-method vera")
             }
-            try validateVeRA(adapter: adapter, fallbackRank: fallbackRank)
+            try validateVeRA(adapter: adapter, fallbackRank: fallbackRank, basisOptions: basisOptions)
             return
         }
         if requestsVeRA {
@@ -75,7 +84,11 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
         try validateSpectralInit(adapter: adapter, isPreferenceOrRL: isPreferenceOrRL)
     }
 
-    private func validateVeRA(adapter: AdapterTrainingOptions, fallbackRank: Int) throws {
+    private func validateVeRA(
+        adapter: AdapterTrainingOptions,
+        fallbackRank: Int,
+        basisOptions: AlternativeBasisTrainingOptions? = nil
+    ) throws {
         if let method = adapter.adapterMethod, method != "vera" {
             throw ValidationError("--vera-* options require --adapter-method vera")
         }
@@ -86,7 +99,7 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
         if adapter.hasImpliedLoRA {
             throw ValidationError("--lora-alpha and --rslora cannot be combined with --adapter-method vera")
         }
-        let config = resolvedVeRAConfig(fallbackRank: fallbackRank)
+        let config = try resolvedVeRAConfig(fallbackRank: fallbackRank, basisOptions: basisOptions)
         do {
             try config.validate(prefix: "vera")
         } catch {
@@ -153,13 +166,20 @@ struct SpectralVeRATrainingOptions: ParsableArguments {
         return opts
     }
 
-    func resolvedVeRAConfig(fallbackRank: Int) -> VeRAConfig {
+    func resolvedVeRAConfig(
+        fallbackRank: Int,
+        basisOptions: AlternativeBasisTrainingOptions? = nil
+    ) throws -> VeRAConfig {
         let _ = fallbackRank
+        let basisSeed = basisOptions?.basisSeed ?? 42
+        if veraSeed != 42, basisSeed != 42, veraSeed != basisSeed {
+            throw ValidationError("--vera-seed and --basis-seed cannot specify different seeds")
+        }
         return VeRAConfig(
             rank: veraRank ?? 256,
             dInitial: veraDInitial,
-            scale: 1.0,
-            seed: veraSeed
+            scale: basisOptions?.basisScale ?? 1.0,
+            seed: veraSeed != 42 ? veraSeed : basisSeed
         )
     }
 

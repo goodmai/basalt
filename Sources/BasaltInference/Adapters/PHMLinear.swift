@@ -60,6 +60,7 @@ enum PHMContraction {
         let tScale = 1.0 / sqrt(Float(max(1, q)))
         let s = MLXArray.zeros([hypercomplexDim, p, factorRank])
         let t = MLXRandom.uniform(low: -tScale, high: tScale, [hypercomplexDim, q, factorRank])
+        eval(s, t)
         return (s, t)
     }
 
@@ -182,6 +183,7 @@ public final class PHMLinear: Linear, ParameterEfficientLayer {
             scale: scale
         )
         let base = Linear(inputDimensions, outputDimensions, bias: bias)
+        eval(base)
         self.init(
             validated: base,
             hypercomplexDim: hypercomplexDim,
@@ -263,68 +265,6 @@ public final class QuantizedPHMLinear: QuantizedLinear, ParameterEfficientLayer 
 
     public var activeBasis: MLXArray { ownedBasis ?? _basisBank.ownerBasis?() ?? _basisBank.basis }
 
-    private init(
-        validated linear: QuantizedLinear,
-        hypercomplexDim: Int,
-        factorRank: Int,
-        scale: Float,
-        basisMode: PHMBasisMode
-    ) {
-        let (outputDims, inputDims) = linear.shape
-        let (bank, owned) = PHMContraction.resolveBasis(basisMode, hypercomplexDim: hypercomplexDim)
-        let (s, t) = PHMContraction.initialFactors(
-            inputDims: inputDims,
-            outputDims: outputDims,
-            hypercomplexDim: hypercomplexDim,
-            factorRank: factorRank
-        )
-        self._basisBank = bank
-        self._ownedBasis.wrappedValue = owned
-        self._factorS.wrappedValue = s
-        self._factorT.wrappedValue = t
-        self.hypercomplexDim = hypercomplexDim
-        self.factorRank = factorRank
-        self.adapterScale = scale
-        if linear.mode == .affine {
-            super.init(weight: linear.weight, bias: linear.bias, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits)
-        } else {
-            super.init(weight: linear.weight, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
-        }
-        if case .owned(let sharedBank) = basisMode {
-            sharedBank.ownerBasis = { [weak self] in self?.ownedBasis }
-        }
-        train(linear.training)
-        freeze()
-    }
-
-    public convenience init(
-        linear: QuantizedLinear,
-        hypercomplexDim: Int,
-        factorRank: Int = 1,
-        scale: Float = 20.0,
-        basisMode: PHMBasisMode = .independent
-    ) throws(BasaltError) {
-        guard linear.globalScale == nil else {
-            throw .invalidRequestStructure(details: "phm: QuantizedLinear with globalScale is not supported")
-        }
-        let (outputDims, inputDims) = linear.shape
-        try PHMContraction.validate(
-            inputDims: inputDims,
-            outputDims: outputDims,
-            hypercomplexDim: hypercomplexDim,
-            factorRank: factorRank,
-            scale: scale
-        )
-        try PHMContraction.validateBank(basisMode, hypercomplexDim: hypercomplexDim)
-        self.init(
-            validated: linear,
-            hypercomplexDim: hypercomplexDim,
-            factorRank: factorRank,
-            scale: scale,
-            basisMode: basisMode
-        )
-    }
-
     public static func from(
         linear: QuantizedLinear,
         hypercomplexDim: Int,
@@ -396,5 +336,76 @@ public final class QuantizedPHMLinear: QuantizedLinear, ParameterEfficientLayer 
         if !loraEnabled { return y }
         let z = PHMContraction.forward(x, basis: activeBasis, factorS: factorS, factorT: factorT)
         return y + (adapterScale * z).asType(y.dtype)
+    }
+
+    private func bindOwnedBasisIfNeeded(_ basisMode: PHMBasisMode) {
+        if case .owned(let sharedBank) = basisMode {
+            sharedBank.ownerBasis = { [weak self] in self?.ownedBasis }
+        }
+    }
+
+    public convenience init(
+        linear: QuantizedLinear,
+        hypercomplexDim: Int,
+        factorRank: Int = 1,
+        scale: Float = 20.0,
+        basisMode: PHMBasisMode = .independent
+    ) throws(BasaltError) {
+        guard linear.globalScale == nil else {
+            throw .invalidRequestStructure(details: "phm: QuantizedLinear with globalScale is not supported")
+        }
+        let (outputDims, inputDims) = linear.shape
+        try PHMContraction.validate(
+            inputDims: inputDims,
+            outputDims: outputDims,
+            hypercomplexDim: hypercomplexDim,
+            factorRank: factorRank,
+            scale: scale
+        )
+        try PHMContraction.validateBank(basisMode, hypercomplexDim: hypercomplexDim)
+        self.init(
+            validated: linear,
+            hypercomplexDim: hypercomplexDim,
+            factorRank: factorRank,
+            scale: scale,
+            basisMode: basisMode
+        )
+    }
+
+    private init(
+        validated linear: QuantizedLinear,
+        hypercomplexDim: Int,
+        factorRank: Int,
+        scale: Float,
+        basisMode: PHMBasisMode
+    ) {
+        let (outputDims, inputDims) = linear.shape
+        let (bank, owned) = PHMContraction.resolveBasis(basisMode, hypercomplexDim: hypercomplexDim)
+        let (s, t) = PHMContraction.initialFactors(
+            inputDims: inputDims,
+            outputDims: outputDims,
+            hypercomplexDim: hypercomplexDim,
+            factorRank: factorRank
+        )
+        self._basisBank = bank
+        self._ownedBasis.wrappedValue = owned
+        self._factorS.wrappedValue = s
+        self._factorT.wrappedValue = t
+        self.hypercomplexDim = hypercomplexDim
+        self.factorRank = factorRank
+        self.adapterScale = scale
+        super.init(
+            weight: linear.weight,
+            bias: linear.bias,
+            scales: linear.scales,
+            biases: linear.biases,
+            groupSize: linear.groupSize,
+            bits: linear.bits,
+            mode: linear.mode,
+            globalScale: linear.globalScale
+        )
+        bindOwnedBasisIfNeeded(basisMode)
+        train(linear.training)
+        freeze()
     }
 }

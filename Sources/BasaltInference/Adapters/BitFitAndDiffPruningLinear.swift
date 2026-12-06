@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXNN
+import Synchronization
 import BasaltCore
 
 public enum BitFitMath: Sendable {
@@ -163,6 +164,7 @@ public enum DiffPruningMath: Sendable {
     public static let tau: Float = 2.0 / 3.0
     public static let l0Offset: Float = (2.0 / 3.0) * log(Float(0.1) / Float(1.1))
     public static let trainableKeys: Set<String> = ["diff_delta", "log_alpha"]
+    private static let stochasticSeed = Mutex<UInt64>(0x9E37_79B9_7F4A_7C15)
 
     public static func deterministicGate(_ logAlpha: MLXArray) -> MLXArray {
         let stretched = sigmoid(logAlpha.asType(.float32)) * (zeta - gamma) + gamma
@@ -170,7 +172,17 @@ public enum DiffPruningMath: Sendable {
     }
 
     public static func stochasticGate(_ logAlpha: MLXArray) -> MLXArray {
-        let u = MLXRandom.uniform(low: Float(1e-6), high: Float(1.0 - 1e-6), logAlpha.shape, dtype: .float32)
+        let seed = stochasticSeed.withLock { current in
+            current &+= 0x9E37_79B9_7F4A_7C15
+            return current
+        }
+        let u = MLXRandom.uniform(
+            low: Float(1e-6),
+            high: Float(1.0 - 1e-6),
+            logAlpha.shape,
+            dtype: .float32,
+            key: MLXRandom.key(seed)
+        )
         let noise = log(u) - log(Float(1.0) - u)
         let s = sigmoid((logAlpha.asType(.float32) + noise) / tau)
         return MLX.clip(s * (zeta - gamma) + gamma, min: Float(0), max: Float(1))
@@ -208,9 +220,9 @@ public enum DiffPruningMath: Sendable {
         return weightedSum / Float(totalElements)
     }
 
-    public static func exportSparseCOO(diffDelta: MLXArray, logAlpha: MLXArray, scale: Float) -> SparseCOOTensor {
+    public static func exportSparseCOO(diffDelta: MLXArray, logAlpha: MLXArray) -> SparseCOOTensor {
         let gate = deterministicGate(logAlpha)
-        let effective = (MLXArray(scale) * diffDelta.asType(.float32) * gate)
+        let effective = diffDelta.asType(.float32) * gate
         let mask = (gate .> Float(0)) .&& (abs(effective) .> Float(0))
         eval(mask, effective)
         let rows = mask.dim(0)
@@ -269,7 +281,7 @@ public final class DiffPruningLinear: Linear, DiffPruningLayer {
     }
 
     public func exportSparseCOO() -> SparseCOOTensor {
-        DiffPruningMath.exportSparseCOO(diffDelta: diffDelta, logAlpha: logAlpha, scale: config.scale)
+        DiffPruningMath.exportSparseCOO(diffDelta: diffDelta, logAlpha: logAlpha)
     }
 
     public func fused() -> Module {
@@ -321,7 +333,7 @@ public final class QuantizedDiffPruningLinear: QuantizedLinear, DiffPruningLayer
     }
 
     public func exportSparseCOO() -> SparseCOOTensor {
-        DiffPruningMath.exportSparseCOO(diffDelta: diffDelta, logAlpha: logAlpha, scale: config.scale)
+        DiffPruningMath.exportSparseCOO(diffDelta: diffDelta, logAlpha: logAlpha)
     }
 
     public func fused() -> Module {

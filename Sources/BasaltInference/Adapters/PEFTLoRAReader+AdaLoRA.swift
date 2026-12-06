@@ -70,9 +70,11 @@ struct HeterogeneousLoRAContainer: ModelAdapter, Sendable {
                 ? try SpectralDoRALinear.wrappedPrepared(linear: quantized, scale: scale, initMethod: .standard, factors: zeroFactors)
                 : try SpectralLoRALinear.wrappedPrepared(linear: quantized, scale: scale, initMethod: .standard, factors: zeroFactors)
         }
-        return fineTuneType == .dora
-            ? DoRALinear.from(linear: linear, rank: rank, scale: scale)
-            : LoRALinear.from(linear: linear, rank: rank, scale: scale)
+        return withRandomState(MLXRandom.RandomState(seed: 0)) {
+            fineTuneType == .dora
+                ? DoRALinear.from(linear: linear, rank: rank, scale: scale)
+                : LoRALinear.from(linear: linear, rank: rank, scale: scale)
+        }
     }
 }
 

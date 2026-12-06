@@ -92,7 +92,10 @@ extension PVTuner {
             var changed = false
             for (key, existing) in arrays {
                 let stripped = key.hasPrefix("language_model.") ? String(key.dropFirst("language_model.".count)) : nil
-                guard let candidate = updated[key] ?? stripped.flatMap({ updated[$0] }) else { continue }
+                let prefixed = key.hasPrefix("language_model.") ? nil : "language_model.\(key)"
+                guard let candidate = updated[key]
+                    ?? stripped.flatMap({ updated[$0] })
+                    ?? prefixed.flatMap({ updated[$0] }) else { continue }
                 let fitsExact = candidate.shape == existing.shape && candidate.dtype == existing.dtype
                 let fitsGlobalScale = key.hasSuffix(".global_scale") && candidate.size == existing.size && candidate.dtype == .float32
                 guard fitsExact || fitsGlobalScale else { continue }

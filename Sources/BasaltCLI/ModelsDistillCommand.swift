@@ -102,7 +102,7 @@ struct DistillSubcommand: AsyncParsableCommand {
         if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
             throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
         }
-        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: false)
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: false, basisOptions: basisOptions)
         if spectral.spectralExport == .residualBase {
             throw ValidationError("--spectral-export residual-base cannot be used with distill, which applies the trained adapter onto the unmodified base model")
         }

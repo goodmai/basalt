@@ -33,6 +33,7 @@ public final class ScalarProjectionHead: Module, UnaryLayer {
             _proj.wrappedValue = Linear(inputDim, 1, bias: true)
         }
         super.init()
+        eval(self)
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {

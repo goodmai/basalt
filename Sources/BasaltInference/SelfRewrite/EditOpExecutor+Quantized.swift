@@ -36,7 +36,9 @@ extension EditOpExecutor {
         scale: Float
     ) -> LoRALayer {
         if MLXInferenceEngine.restorable(base) {
-            let lora = LoRALinear.from(linear: base, rank: loraA.dim(1), scale: scale)
+            let lora = withRandomState(MLXRandom.RandomState(seed: 0)) {
+                LoRALinear.from(linear: base, rank: loraA.dim(1), scale: scale)
+            }
             lora.update(parameters: ModuleParameters.unflattened(["lora_a": loraA, "lora_b": loraB]))
             return lora
         }
@@ -201,7 +203,7 @@ extension EditOpExecutor {
         }
         let target = rotated.asType(computeType(of: mac))
         let (qWeight, qScales, qBiases) = MLX.quantized(
-            target, groupSize: mac.groupSize, bits: mac.bits, mode: mac.mode
+            target, groupSize: mac.groupSize, bits: mac.bits, mode: mac.mode, globalScale: mac.globalScale
         )
         let packed = MACaQPackedWeights(weight: qWeight, scales: qScales, biases: qBiases)
         return makeMACaQ(from: mac, packed: packed, bias: mac.bias)

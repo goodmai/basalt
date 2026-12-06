@@ -322,7 +322,12 @@ private extension ComposeFile.Walk {
         case "vera":
             let r = integer(field["vera_rank"], "\(path).vera_rank") ?? rank
             let d0 = number(field["vera_d_initial"], "\(path).vera_d_initial").map(Float.init) ?? 0.1
-            let vSeed = UInt64(max(0, integer(field["vera_seed"], "\(path).vera_seed") ?? 42))
+            let explicitVeraSeed = integer(field["vera_seed"], "\(path).vera_seed")
+            let explicitBasisSeed = integer(field["basis_seed"], "\(path).basis_seed")
+            if let explicitVeraSeed, let explicitBasisSeed, explicitVeraSeed != explicitBasisSeed, let node = field["vera_seed"] {
+                issue("\(path).vera_seed", node, "vera_seed and basis_seed cannot specify different seeds")
+            }
+            let vSeed = UInt64(max(0, explicitVeraSeed ?? explicitBasisSeed ?? 42))
             return .vera(VeRAConfig(rank: r, dInitial: d0, scale: explicitScale ?? 1.0, seed: vSeed))
         case "fourierft":
             let n = integer(field["fourierft_n"], "\(path).fourierft_n") ?? 1000

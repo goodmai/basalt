@@ -43,6 +43,7 @@ package enum FedMedLoRAMath {
         let la = MLXRandom.normal([inputDims, rank], dtype: .float32) * bound
         let gb = MLXArray.zeros([rank, outputDims], dtype: .float32)
         let lb = MLXArray.zeros([rank, outputDims], dtype: .float32)
+        eval(ga, la, gb, lb)
         return FedMedBranchArrays(globalA: ga, globalB: gb, localA: la, localB: lb, gateAlpha: gateAlpha)
     }
 
@@ -148,111 +149,6 @@ package final class FedMedLoRALinear: Linear, FedMedLoRALayerProtocol {
     }
 }
 
-package final class QuantizedFedMedLoRALinear: QuantizedLinear, FedMedLoRALayerProtocol {
-    @ParameterInfo(key: "global_lora_a") package var globalLoraA: MLXArray
-    @ParameterInfo(key: "global_lora_b") package var globalLoraB: MLXArray
-    @ParameterInfo(key: "local_lora_a") package var localLoraA: MLXArray
-    @ParameterInfo(key: "local_lora_b") package var localLoraB: MLXArray
-    package let rank: Int
-    package let adapterScale: Float
-    package let gateAlpha: Float
-    package var loraEnabled: Bool = true
-
-    private init(validated linear: QuantizedLinear, rank: Int, scale: Float, gateAlpha: Float) {
-        let (outDims, inDims) = linear.shape
-        let initB = FedMedLoRAMath.initialBranches(inputDims: inDims, outputDims: outDims, rank: rank, gateAlpha: gateAlpha)
-        self._globalLoraA.wrappedValue = initB.globalA
-        self._globalLoraB.wrappedValue = initB.globalB
-        self._localLoraA.wrappedValue = initB.localA
-        self._localLoraB.wrappedValue = initB.localB
-        self.rank = rank
-        self.adapterScale = scale
-        self.gateAlpha = gateAlpha
-        if linear.mode == .affine {
-            super.init(
-                weight: linear.weight,
-                bias: linear.bias,
-                scales: linear.scales,
-                biases: linear.biases,
-                groupSize: linear.groupSize,
-                bits: linear.bits
-            )
-        } else {
-            super.init(
-                weight: linear.weight,
-                scales: linear.scales,
-                biases: linear.biases,
-                groupSize: linear.groupSize,
-                bits: linear.bits,
-                mode: linear.mode
-            )
-        }
-        train(linear.training)
-        freeze()
-    }
-
-    package convenience init(
-        linear: QuantizedLinear,
-        rank: Int,
-        scale: Float = 20.0,
-        gateAlpha: Float = 0.5
-    ) throws(BasaltError) {
-        guard linear.globalScale == nil else {
-            throw .invalidRequestStructure(details: "fedmed-lora: QuantizedLinear with globalScale is not supported")
-        }
-        try FedMedLoRAMath.validate(rank: rank, scale: scale, gateAlpha: gateAlpha)
-        self.init(validated: linear, rank: rank, scale: scale, gateAlpha: gateAlpha)
-    }
-
-    package override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
-        let local = keys ?? filterMap(filter: Self.filterLocalParameters).flattened().map(\.0)
-        let filtered = local.filter { !FedMedLoRAMath.trainableKeys.contains($0) }
-        try super.freeze(recursive: recursive, keys: filtered, strict: strict)
-    }
-
-    package func fused() -> Module {
-        let baseWeight = dequantized(
-            weight,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
-        let delta = FedMedLoRAMath.materializedDelta(branches: branches)
-        return QuantizedLinear(
-            weight: baseWeight + (adapterScale * delta).asType(baseWeight.dtype),
-            bias: bias,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
-    }
-
-    package func reverted() -> Module {
-        QuantizedLinear(
-            weight: weight,
-            bias: bias,
-            scales: scales,
-            biases: biases,
-            groupSize: groupSize,
-            bits: bits,
-            mode: mode,
-            globalScale: globalScale
-        )
-    }
-
-    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
-        let y = super.callAsFunction(x.asType(targetDType))
-        if !loraEnabled { return y }
-        let z = FedMedLoRAMath.forward(x, branches: branches)
-        return y + (adapterScale * z).asType(y.dtype)
-    }
-}
-
 package enum FedMedLoRAAttachment {
     package static func attach(
         to model: Module,
@@ -324,5 +220,101 @@ package enum FedMedLoRAAttachment {
             loraParameters: LoRAConfiguration.LoRAParameters(rank: rank * 2, scale: scale, keys: keys.sorted())
         )
         return LoRAContainer(configuration: configuration, parameters: ModuleParameters.unflattened(flat))
+    }
+}
+
+package final class QuantizedFedMedLoRALinear: QuantizedLinear, FedMedLoRALayerProtocol {
+    @ParameterInfo(key: "global_lora_a") package var globalLoraA: MLXArray
+    @ParameterInfo(key: "global_lora_b") package var globalLoraB: MLXArray
+    @ParameterInfo(key: "local_lora_a") package var localLoraA: MLXArray
+    @ParameterInfo(key: "local_lora_b") package var localLoraB: MLXArray
+    package let rank: Int
+    package let adapterScale: Float
+    package let gateAlpha: Float
+    package var loraEnabled: Bool = true
+
+    package override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
+        let local = keys ?? filterMap(filter: Self.filterLocalParameters).flattened().map(\.0)
+        let filtered = local.filter { !FedMedLoRAMath.trainableKeys.contains($0) }
+        try super.freeze(recursive: recursive, keys: filtered, strict: strict)
+    }
+
+    package func fused() -> Module {
+        let baseWeight = dequantized(
+            weight,
+            scales: scales,
+            biases: biases,
+            groupSize: groupSize,
+            bits: bits,
+            mode: mode,
+            globalScale: globalScale
+        )
+        let delta = FedMedLoRAMath.materializedDelta(branches: branches)
+        return QuantizedLinear(
+            weight: baseWeight + (adapterScale * delta).asType(baseWeight.dtype),
+            bias: bias,
+            groupSize: groupSize,
+            bits: bits,
+            mode: mode,
+            globalScale: globalScale
+        )
+    }
+
+    package func reverted() -> Module {
+        QuantizedLinear(
+            weight: weight,
+            bias: bias,
+            scales: scales,
+            biases: biases,
+            groupSize: groupSize,
+            bits: bits,
+            mode: mode,
+            globalScale: globalScale
+        )
+    }
+
+    package override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let targetDType = scales.dtype.isFloatingPoint ? scales.dtype : (x.dtype.isFloatingPoint ? x.dtype : .float32)
+        let y = super.callAsFunction(x.asType(targetDType))
+        if !loraEnabled { return y }
+        let z = FedMedLoRAMath.forward(x, branches: branches)
+        return y + (adapterScale * z).asType(y.dtype)
+    }
+
+    package convenience init(
+        linear: QuantizedLinear,
+        rank: Int,
+        scale: Float = 20.0,
+        gateAlpha: Float = 0.5
+    ) throws(BasaltError) {
+        guard linear.globalScale == nil else {
+            throw .invalidRequestStructure(details: "fedmed-lora: QuantizedLinear with globalScale is not supported")
+        }
+        try FedMedLoRAMath.validate(rank: rank, scale: scale, gateAlpha: gateAlpha)
+        self.init(validated: linear, rank: rank, scale: scale, gateAlpha: gateAlpha)
+    }
+
+    private init(validated linear: QuantizedLinear, rank: Int, scale: Float, gateAlpha: Float) {
+        let (outDims, inDims) = linear.shape
+        let initB = FedMedLoRAMath.initialBranches(inputDims: inDims, outputDims: outDims, rank: rank, gateAlpha: gateAlpha)
+        self._globalLoraA.wrappedValue = initB.globalA
+        self._globalLoraB.wrappedValue = initB.globalB
+        self._localLoraA.wrappedValue = initB.localA
+        self._localLoraB.wrappedValue = initB.localB
+        self.rank = rank
+        self.adapterScale = scale
+        self.gateAlpha = gateAlpha
+        super.init(
+            weight: linear.weight,
+            bias: linear.bias,
+            scales: linear.scales,
+            biases: linear.biases,
+            groupSize: linear.groupSize,
+            bits: linear.bits,
+            mode: linear.mode,
+            globalScale: linear.globalScale
+        )
+        train(linear.training)
+        freeze()
     }
 }
