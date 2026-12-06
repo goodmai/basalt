@@ -181,6 +181,19 @@ extension BasaltMetalSubstrate {
         }
     }
 
+    package static func cpuFP8E4M3QuantDequant(_ v: Float, scale: Float) -> Float {
+        if v.isNaN || scale.isNaN { return .nan }
+        guard scale.isFinite, scale > 0 else { return v.isInfinite ? v : 0 }
+        let sv = min(max(v / scale, -448.0), 448.0)
+        let sgn: Float = sv < 0 ? -1.0 : 1.0
+        let a = abs(sv)
+        if a <= 0.0009765625 { return 0 }
+        let e = min(max(Int((a.bitPattern >> 23) & 255) - 127, -6), 8)
+        let step = scalbnf(1.0, Int32(e - 3))
+        let q = rintf(a / step) * step
+        return sgn * min(q, 448.0) * scale
+    }
+
     package static func cpuFP8E4M3QuantDequantBlock32(_ block: [Float]) -> [Float] {
         precondition(block.count == 32)
         if block.contains(where: \.isNaN) { return [Float](repeating: .nan, count: 32) }
@@ -189,16 +202,7 @@ extension BasaltMetalSubstrate {
         if maxAbs.isInfinite { return block.map { $0.isInfinite ? $0 : 0 } }
         let scale = maxAbs / 448.0
         if !(scale > 0) { return [Float](repeating: 0, count: 32) }
-        return block.map { v in
-            let sv = min(max(v / scale, -448.0), 448.0)
-            let sgn: Float = sv < 0 ? -1.0 : 1.0
-            let a = abs(sv)
-            if a <= 0.0009765625 { return 0 }
-            let e = min(max(Int((a.bitPattern >> 23) & 255) - 127, -6), 8)
-            let step = scalbnf(1.0, Int32(e - 3))
-            let q = rintf(a / step) * step
-            return sgn * min(q, 448.0) * scale
-        }
+        return block.map { cpuFP8E4M3QuantDequant($0, scale: scale) }
     }
 
     package static func broadcastShape(_ a: [Int], _ b: [Int]) -> [Int]? {
