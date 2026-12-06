@@ -105,7 +105,8 @@ public enum KTOTrainer {
         config: OfflineDPOConfig,
         directory: URL,
         family: String?,
-        context: ModelContext
+        context: ModelContext,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
     ) throws -> OfflineDPOReport {
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "kto")
         let tokenized = try tokenize(examples, maxSeqLen: config.maxSeqLen, context: context)
@@ -121,7 +122,9 @@ public enum KTOTrainer {
                 _ = PHMAdapterApplicator.revert(in: context.model)
             }
         }
-        let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
+        let (configuration, cached) = try attachAndCacheReference(
+            tokenized: tokenized, config: config, model: context.model, baseContext: baseContext
+        )
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "kto") }
         let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)).map {
             TokenizedPreferencePair(promptIds: $0.promptIds, chosenIds: $0.completionIds, rejectedIds: $0.completionIds)
@@ -233,11 +236,22 @@ extension KTOTrainer {
     static func attachAndCacheReference(
         tokenized: [(promptIds: [Int], completionIds: [Int], desirable: Bool)],
         config: OfflineDPOConfig,
-        model: any LanguageModel
+        model: any LanguageModel,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
     ) throws -> (ConfiguredAdapter, [CachedKTOExample]) {
         if let initPath = config.initialAdapterPath {
             let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
-            let configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initURL, to: model)
+            let resolved = OfflineDPOTrainer.resolveBaseContext(
+                modelDirectory: nil,
+                initialAdapterURL: initURL,
+                assumeResidualBase: config.assumeResidualBase
+            )
+            let effectiveBase = PEFTBaseContext(
+                quantAlignedInit: baseContext.quantAlignedInit ?? resolved.quantAlignedInit,
+                assumeResidualBase: baseContext.assumeResidualBase || resolved.assumeResidualBase,
+                recomputeSpectralResidual: baseContext.recomputeSpectralResidual || resolved.recomputeSpectralResidual
+            )
+            let configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initURL, to: model, baseContext: effectiveBase)
             let cached = try cacheReference(tokenized, model: model)
             return (configuration, cached)
         }

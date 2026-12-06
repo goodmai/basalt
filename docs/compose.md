@@ -349,6 +349,19 @@ adapters:
     moe_top_k: 2             # active routed experts per token
     moe_shared_a: true       # HydraLoRA shared-A / private-B routing
     moe_load_balance_weight: 0.01  # Switch load-balancing auxiliary loss weight
+    orth_reg_weight: 0.05    # AdaLoRA orthogonality regularizer weight
+    warmup_steps: 20         # AdaLoRA warmup steps before rank pruning
+    prune_interval: 10       # AdaLoRA pruning interval (deltaT)
+    beta1: 0.85              # AdaLoRA sensitivity EMA decay
+    beta2: 0.85              # AdaLoRA uncertainty EMA decay
+    final_fraction: 0.8      # AdaLoRA fraction of steps when final pruning completes
+    adapter_init: standard   # standard | pissa | olora | loftq | qpissa | ir-qlora | eva | corda-ipm | corda-kpm | loram
+    svd_niter: 4             # randomized SVD power iterations (PiSSA / CorDA)
+    calibration_samples: 16  # calibration sequence count for EVA / CorDA
+    eva_redistribute_ranks: false     # redistribute LoRA ranks across layers by EVA variance
+    corda_protected_prompts: ./general.jsonl   # optional protected prompts JSONL for CorDA-KPM
+    loram_energy_select: false        # select top-energy DST-II basis frequencies (LoRAM)
+    spectral_export: compensated      # compensated | svd-compressed | residual-base
     hypercomplex_dim: 8
     factor_rank: 1
     shared_basis: true

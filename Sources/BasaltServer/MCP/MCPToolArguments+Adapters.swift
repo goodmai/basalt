@@ -128,6 +128,63 @@ extension AdapterMethod {
     }
 }
 
+extension AdapterMethod {
+    static func adaLoRAScheduleFromMCP(
+        _ args: [String: Any]?,
+        method: AdapterMethod?,
+        fallbackRank: Int,
+        iterations: Int
+    ) throws(MCPFailure) -> AdaLoRARankScheduleConfig? {
+        guard case .adalora(let initRank, let targetAvg, _) = method ?? .lora(rank: fallbackRank) else {
+            return nil
+        }
+        var cfg = AdaLoRARankScheduler.defaultConfig(
+            initRank: initRank,
+            targetAverageRank: targetAvg,
+            totalSteps: iterations
+        )
+        if let w = try MCPArguments.number("adaloraOrthRegWeight", in: args) { cfg.orthRegWeight = w }
+        if let wu = try MCPArguments.integer("adaloraWarmupSteps", in: args, ResearchCall.nonNegative) { cfg.warmupSteps = wu }
+        if let pi = try MCPArguments.integer("adaloraPruneInterval", in: args, 1...10_000) { cfg.pruneInterval = pi }
+        if let b1 = try MCPArguments.number("adaloraBeta1", in: args) { cfg.importanceBeta = b1 }
+        if let b2 = try MCPArguments.number("adaloraBeta2", in: args) { cfg.uncertaintyBeta = b2 }
+        if let ff = try MCPArguments.number("adaloraFinalFraction", in: args) { cfg.finalPruneFraction = ff }
+        do {
+            try cfg.validate()
+        } catch {
+            throw .invalidParams(error.localizedDescription)
+        }
+        return cfg
+    }
+
+    static func spectralInitFromMCP(
+        _ args: [String: Any]?
+    ) throws(MCPFailure) -> (initMethod: AdapterInitMethod?, options: SpectralInitOptions?) {
+        var initMethod: AdapterInitMethod?
+        if let raw = try MCPArguments.string("adapterInit", in: args) {
+            guard let parsed = AdapterInitMethod(rawValue: raw) else {
+                throw .invalidParams("adapterInit must be one of: \(AdapterInitMethod.allCases.map(\.rawValue).joined(separator: ", "))")
+            }
+            initMethod = parsed
+        }
+        var opts = SpectralInitOptions()
+        var hasOpts = false
+        if let niter = try MCPArguments.integer("svdNiter", in: args, 0...16) { opts.svdNiter = niter; hasOpts = true }
+        if let cal = try MCPArguments.integer("calibrationSamples", in: args, 1...512) { opts.calibrationSamples = cal; hasOpts = true }
+        if let redist = try MCPArguments.optionalBoolean("evaRedistributeRanks", in: args) { opts.evaRedistributeRanks = redist; hasOpts = true }
+        if let prot = try MCPArguments.string("cordaProtectedPrompts", in: args) { opts.cordaProtectedPromptsPath = prot; hasOpts = true }
+        if let sel = try MCPArguments.optionalBoolean("loramEnergySelect", in: args) { opts.loramEnergySelect = sel; hasOpts = true }
+        if let expRaw = try MCPArguments.string("spectralExport", in: args) {
+            guard let exp = SpectralExportMode(rawValue: expRaw) else {
+                throw .invalidParams("spectralExport must be compensated, svd-compressed or residual-base")
+            }
+            opts.exportMode = exp
+            hasOpts = true
+        }
+        return (initMethod, hasOpts ? opts : nil)
+    }
+}
+
 extension TrainRequest {
     static let taskCounts = 2...10_000
 
@@ -141,7 +198,8 @@ extension TrainRequest {
         let count = try MCPArguments.integer("count", in: args, Self.taskCounts) ?? 200
         let seed = try MCPArguments.integer("seed", in: args, ResearchCall.nonNegative) ?? 0
         let file = try MCPArguments.string("file", in: args)
-        self = TrainRequest(tasks: file.map(TrainingTasks.file) ?? .arithmetic(count: count, seed: UInt64(seed)), gate: gate)
+        let trainTasks: TrainingTasks = file.map(TrainingTasks.file) ?? .arithmetic(count: count, seed: UInt64(seed))
+        self = TrainRequest(tasks: trainTasks, gate: gate)
         teacher = try MCPArguments.string("teacher", in: args)
         teacherModel = try MCPArguments.string("teacherModel", in: args)
         layers = try MCPArguments.integers("layers", in: args)
@@ -149,6 +207,10 @@ extension TrainRequest {
         rank = try MCPArguments.integer("rank", in: args, ResearchCall.nonNegative) ?? rank
         method = try AdapterMethod.fromMCP(args, fallbackRank: rank)
         iterations = try MCPArguments.integer("iterations", in: args, ResearchCall.nonNegative) ?? iterations
+        adaLoRASchedule = try AdapterMethod.adaLoRAScheduleFromMCP(args, method: method, fallbackRank: rank, iterations: iterations)
+        let spectral = try AdapterMethod.spectralInitFromMCP(args)
+        adapterInit = spectral.initMethod
+        spectralOptions = spectral.options
         learningRate = try MCPArguments.number("learningRate", in: args) ?? learningRate
         optimizer = try TrainingOptimizerKind.fromMCP(args) ?? optimizer
         optimizerOptions = try TrainingOptimizerOptions.fromMCP(args, kind: optimizer)
@@ -165,6 +227,70 @@ extension ResearchTool {
                 "minimum": AdapterMethod.allowedRanks.lowerBound,
                 "maximum": AdapterMethod.allowedRanks.upperBound,
                 "description": "adalora: target average rank after importance pruning (default rank / 2)",
+            ],
+            "adaloraOrthRegWeight": [
+                "type": "number",
+                "minimum": 0.0,
+                "description": "adalora: orthogonality regularizer weight (default 0.05)",
+            ],
+            "adaloraWarmupSteps": [
+                "type": "integer",
+                "minimum": 0,
+                "description": "adalora: warmup steps before rank pruning begins",
+            ],
+            "adaloraPruneInterval": [
+                "type": "integer",
+                "minimum": 1,
+                "description": "adalora: pruning step interval deltaT",
+            ],
+            "adaloraBeta1": [
+                "type": "number",
+                "minimum": 0.0,
+                "description": "adalora: sensitivity EMA beta1 in [0, 1) (default 0.85)",
+            ],
+            "adaloraBeta2": [
+                "type": "number",
+                "minimum": 0.0,
+                "description": "adalora: uncertainty EMA beta2 in [0, 1) (default 0.85)",
+            ],
+            "adaloraFinalFraction": [
+                "type": "number",
+                "minimum": 0.01,
+                "description": "adalora: fraction of steps where pruning finishes (default 0.8)",
+            ],
+            "adapterInit": [
+                "type": "string",
+                "enum": AdapterInitMethod.allCases.map(\.rawValue),
+                "description": "Adapter initialization: standard, pissa, olora, loftq, qpissa, ir-qlora, eva, corda-ipm, corda-kpm or loram",
+            ],
+            "svdNiter": [
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 16,
+                "description": "Randomized SVD power iterations for PiSSA/CorDA (default 4)",
+            ],
+            "calibrationSamples": [
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 512,
+                "description": "Calibration sample count for EVA/CorDA initialization (default 16)",
+            ],
+            "evaRedistributeRanks": [
+                "type": "boolean",
+                "description": "eva: globally reallocate layer ranks by explained variance ratio",
+            ],
+            "cordaProtectedPrompts": [
+                "type": "string",
+                "description": "corda-kpm: optional JSONL path of protected general-knowledge prompts",
+            ],
+            "loramEnergySelect": [
+                "type": "boolean",
+                "description": "loram: select top-r energy DST-II basis rows via chunked projection",
+            ],
+            "spectralExport": [
+                "type": "string",
+                "enum": SpectralExportMode.allCases.map(\.rawValue),
+                "description": "Spectral export mode: compensated, svd-compressed or residual-base",
             ],
             "oftBlockSize": [
                 "type": "integer",

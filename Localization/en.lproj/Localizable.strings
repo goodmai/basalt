@@ -403,3 +403,12 @@
 "No Hugging Face container repositories found." = "No Hugging Face container repositories found.";
 "Runtime: %@" = "Runtime: %@";
 "owner/model-name or cr.hf.co/org/repo:tag" = "owner/model-name or cr.hf.co/org/repo:tag";
+"Adapter Rank" = "Adapter Rank";
+"Iterations: %lld" = "Iterations: %lld";
+"LoftQ (Residual + Init)" = "LoftQ (Residual + Init)";
+"QPiSSA (SVD Residual)" = "QPiSSA (SVD Residual)";
+"IR-QLoRA (IEQ + Init)" = "IR-QLoRA (IEQ + Init)";
+"Adapter Merge Mode" = "Adapter Merge Mode";
+"Auto" = "Auto";
+"Zero-Dequant" = "Zero-Dequant";
+"Dense Requant" = "Dense Requant";

@@ -15,16 +15,24 @@ extension MLXInferenceEngine {
         let directory = try adapterDirectory(config.output)
         let epoch = modelEpoch
         let family = trainingModelFamily()
+        let baseContext = PEFTBaseContext.fromModelDirectory(
+            modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
+            assumeResidualBase: config.assumeResidualBase ?? false
+        )
         var report: OfflineDPOReport
         if config.algorithm == .kto {
             let examples = try BinaryFeedbackLoader.load(from: config.pairsPath)
             report = try await Self.labRun(container, "KTO training") { context in
-                try KTOTrainer.train(examples: examples, config: config, directory: directory, family: family, context: context)
+                try KTOTrainer.train(
+                    examples: examples, config: config, directory: directory, family: family, context: context, baseContext: baseContext
+                )
             }
         } else {
             let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
             report = try await Self.labRun(container, "offline \(prefix.uppercased()) training") { context in
-                try OfflineDPOTrainer.train(pairs: pairs, config: config, directory: directory, family: family, context: context)
+                try OfflineDPOTrainer.train(
+                    pairs: pairs, config: config, directory: directory, family: family, context: context, baseContext: baseContext
+                )
             }
         }
         guard self.container === container, modelEpoch == epoch else {
@@ -98,7 +106,18 @@ extension MLXInferenceEngine {
     ) async throws(BasaltError) -> GRPOReport {
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "grpo")
         let method = Self.configuredMethod(explicit: config.method, fallbackRank: config.rank)
-        let steps = try adapterSteps(layers: config.layers, method: method, lease: nil, what: "grpo")
+        let initialAdapter = config.initialAdapterPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        let baseContext = PEFTBaseContext.fromModelDirectory(
+            modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
+            assumeResidualBase: config.assumeResidualBase ?? false
+        )
+        let steps = try adapterSteps(
+            layers: config.layers,
+            method: method,
+            lease: nil,
+            what: "grpo",
+            initial: AdapterInitialSource(url: initialAdapter, baseContext: baseContext)
+        )
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
         var state = AdapterState(optimizer: GRPOTrainer.makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate))

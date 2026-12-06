@@ -89,7 +89,8 @@ public enum OfflineDPOTrainer {
         config: OfflineDPOConfig,
         directory: URL,
         family: String?,
-        context: ModelContext
+        context: ModelContext,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
     ) throws -> OfflineDPOReport {
         let prefix = config.algorithm.rawValue
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
@@ -106,7 +107,9 @@ public enum OfflineDPOTrainer {
                 _ = PHMAdapterApplicator.revert(in: context.model)
             }
         }
-        let (configuration, cached) = try attachAndCacheReference(tokenized: tokenized, config: config, model: context.model)
+        let (configuration, cached) = try attachAndCacheReference(
+            tokenized: tokenized, config: config, model: context.model, baseContext: baseContext
+        )
         if let qat = config.qat {
             _ = try QATAdapterApplicator.apply(
                 to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: configuration))
@@ -173,12 +176,23 @@ extension OfflineDPOTrainer {
     static func attachAndCacheReference(
         tokenized: [TokenizedPreferencePair],
         config: OfflineDPOConfig,
-        model: any LanguageModel
+        model: any LanguageModel,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
     ) throws -> (ConfiguredAdapter, [CachedDPOPair]) {
         let skipRef = config.effectiveReferenceFree
         if let initPath = config.initialAdapterPath {
             let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
-            let configuration = try attachInitialAdapter(at: initURL, to: model)
+            let resolved = OfflineDPOTrainer.resolveBaseContext(
+                modelDirectory: nil,
+                initialAdapterURL: initURL,
+                assumeResidualBase: config.assumeResidualBase
+            )
+            let effectiveBase = PEFTBaseContext(
+                quantAlignedInit: baseContext.quantAlignedInit ?? resolved.quantAlignedInit,
+                assumeResidualBase: baseContext.assumeResidualBase || resolved.assumeResidualBase,
+                recomputeSpectralResidual: baseContext.recomputeSpectralResidual || resolved.recomputeSpectralResidual
+            )
+            let configuration = try attachInitialAdapter(at: initURL, to: model, baseContext: effectiveBase)
             let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model)
             return (configuration, cached)
         }
@@ -191,11 +205,35 @@ extension OfflineDPOTrainer {
         return (configuration, cached)
     }
 
-    static func attachInitialAdapter(at directory: URL, to model: any LanguageModel) throws -> ConfiguredAdapter {
+    static func resolveBaseContext(
+        modelDirectory: URL?,
+        initialAdapterURL: URL,
+        assumeResidualBase: Bool?
+    ) -> PEFTBaseContext {
+        let primary = PEFTBaseContext.fromModelDirectory(
+            modelDirectory ?? initialAdapterURL.deletingLastPathComponent(),
+            assumeResidualBase: assumeResidualBase ?? false
+        )
+        return primary
+    }
+
+    static func attachInitialAdapter(
+        at directory: URL,
+        to model: any LanguageModel,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
+    ) throws -> ConfiguredAdapter {
         func refused(_ reason: String) -> BasaltError {
             .invalidRequestStructure(details: "dpo: initial adapter \(directory.path): \(reason)")
         }
         switch MLXInferenceEngine.probeFineTuneType(directory) {
+        case "qalora":
+            let container = try QALoRAAdapterContainer.from(directory: directory)
+            try container.load(into: model)
+            return .qalora(container.configuration)
+        case "ir_qlora":
+            let container = try IRQLoRAAdapterContainer.from(directory: directory)
+            try container.load(into: model)
+            return .irQLoRA(container.configuration)
         case "adalora":
             let container = try AdaLoRAAdapterContainer.from(directory: directory)
             try container.load(into: model)
@@ -213,7 +251,7 @@ extension OfflineDPOTrainer {
             try container.load(into: model)
             return .moeLoRA(container.configuration)
         default:
-            let container = try MLXInferenceEngine.loraContainer(at: directory, for: model, refused)
+            let container = try MLXInferenceEngine.loraContainer(at: directory, for: model, baseContext: baseContext, refused)
             model.freeze()
             _ = try MLXInferenceEngine.attachContainer(container, to: model, refused)
             let trainable = model.trainableParameters().flattened()
@@ -313,7 +351,10 @@ extension OfflineDPOTrainer {
             let (loss, _) = pairLossForAlgorithm(chosenLogProbs: cw, rejectedLogProbs: cl, item: item, config: config)
             pairLosses.append(loss)
         }
-        return [stacked(pairLosses).mean()]
+        let baseLoss = stacked(pairLosses).mean()
+        guard !AdaLoRAMath.modulePaths(in: model).isEmpty else { return [baseLoss] }
+        let orthWeight = config.adaLoRASchedule?.orthRegWeight ?? AdaLoRAMath.defaultOrthRegWeight
+        return [baseLoss + MLXArray(orthWeight) * AdaLoRAMath.orthogonalityLoss(in: model)]
     }
 
     private static func pairLossForAlgorithm(
@@ -374,6 +415,9 @@ extension OfflineDPOTrainer {
         var losses: [Float] = []
         losses.reserveCapacity(config.iterations)
         let checkEvery = max(1, config.entropyCheckEvery)
+        var adaLoRA = try AdaLoRALoopSupport.makeRunner(
+            method: config.method, override: config.adaLoRASchedule, model: model, totalSteps: config.iterations
+        )
         for step in 0 ..< config.iterations {
             try Task.checkCancellation()
             let batch = nextBatch(from: items, batchSize: config.batchSize, order: &order, cursor: &cursor, rng: &rng)
@@ -390,6 +434,7 @@ extension OfflineDPOTrainer {
                 throw BasaltError.inferenceError("\(prefix): loss became non-finite at step \(step)")
             }
             onStepValues?(values)
+            try adaLoRA?.step(model: model, gradients: gradients, completedStep: step + 1)
             if optimizer.usesQKClip {
                 let seqs = batch.compactMap { item -> MLXArray? in
                     let ids = item.promptIds + item.primaryResponseIds

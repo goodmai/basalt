@@ -75,6 +75,22 @@ extension ConvertSubcommand {
         if pvTeacher != nil, !usesPVTune && !experimentalMacaqRefine && !qatRefine {
             throw ValidationError("--pv-teacher requires --pv-tune, --qat-refine, or --experimental-macaq-refine")
         }
+        try validateUnifiedRecipeAndMerge(target: target)
+    }
+}
+
+extension ConvertSubcommand {
+    private func validateUnifiedRecipeAndMerge(target: QuantizationTarget) throws {
+        let fallbackRecipe: SINQRecipe = if case .macaqMoEBudget = target { .moeRW } else { .rtn }
+        let recipe: SINQRecipe = sinq ? .sinq : (aSinq ? .asinq : (quantRecipe ?? fallbackRecipe))
+        if !recipe.supports(target: target) {
+            throw ValidationError("--quant-recipe \(recipe.rawValue) is not supported for target '\(target.specString)'")
+        }
+        try quantAligned.validate(
+            recipe: recipe,
+            supportsZeroDequant: target.supportsZeroDequant && !usesPVTune && !experimentalMacaqRefine,
+            hasAdapter: adapter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        )
     }
 }
 
@@ -101,6 +117,11 @@ extension ConvertSubcommand {
         req.qatLoss = qat.qatLoss
         req.qatActMode = qat.qatActMode
         req.auditSuitePath = auditSuitePath
+        req.adapterInitOutput = quantAligned.adapterInitOut
+        req.loftqIterations = quantAligned.loftqIterations
+        req.loftqRank = quantAligned.loftqRank
+        req.adapterMergeMode = quantAligned.adapterMergeMode
+        req.assumeResidualBase = quantAligned.assumeResidualBase
         return req
     }
 
@@ -151,9 +172,17 @@ extension ConvertSubcommand {
                 format: "  PV-Tune:   valKL %.4f → %.4f, %d code(s) updated",
                 pv.valKLBefore, pv.valKLAfter, pv.updatedCodes))
         }
+        if let merged = result.zeroDequantMergedLayers, merged > 0 {
+            print("  Merge:     zero-dequant updated \(merged) affine layer(s)")
+        }
+        if let initPath = result.adapterInitPath {
+            print("  InitAdptr: \(initPath)")
+        }
         print("  Time:      \(elapsed.formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))")
     }
+}
 
+extension ConvertSubcommand {
     static func copyToCacheSnapshot(from outURL: URL, to snap: URL) throws {
         let srcPath = outURL.standardizedFileURL.resolvingSymlinksInPath().path
         let dstPath = snap.standardizedFileURL.resolvingSymlinksInPath().path

@@ -112,8 +112,10 @@ struct TrainSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("quantized-base-bits"), help: "Quantized base weight bit-width (e.g. 4 or 8) to apply 40x LR scaling policy (#617)")
     var quantizedBaseBits: Int?
 
-    @Option(name: .customLong("adalora-target-rank"), help: "Optional AdaLoRA target average rank for importance-based rank pruning (#617)")
-    var adaLoRATargetRank: Int?
+    @OptionGroup
+    var adaLoRAOptions: AdaLoRATrainingOptions
+
+    var adaLoRATargetRank: Int? { adaLoRAOptions.adaLoRATargetRank }
 
     @Option(name: .customLong("stability-telemetry-every"), help: "Sample training stability telemetry every N steps; 0 disables (#861)")
     var stabilityTelemetryEvery: Int = 0
@@ -132,12 +134,7 @@ struct TrainSubcommand: AsyncParsableCommand {
         try validateAdaLoRAOptions()
         try grpoOptions.validate()
         try ppoOptions.validate()
-        try moeOptions.validate(adapterMethod: adapter.adapterMethod)
-        if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
-            throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
-        }
-        try qatOptions.validate(isSFT: dataset != nil, isPrefOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled)
-        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled)
+        try validateSpectralAndMoEOptions()
     }
 
     private var preferencePath: String? { dpoPairs ?? preference.ktoData }
@@ -151,7 +148,9 @@ struct TrainSubcommand: AsyncParsableCommand {
             try await runLongLoRACorpus(modelPath: modelPath, dataset: dataset, longLoRA: longLoRAConfig, method: resolvedMethod)
             return
         }
-        if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank), let dataset {
+        if let customMode = try spectral.resolveCustomMode(adapter: adapter, fallbackRank: rank),
+           case .vera = customMode,
+           let dataset {
             try await runSpectralOrVeRACorpus(modelPath: modelPath, dataset: dataset, mode: customMode)
             return
         }
@@ -183,8 +182,36 @@ extension TrainSubcommand {
         if usePPO && (dataset != nil || hasPreference || useGRPO) {
             throw ValidationError("--ppo cannot be combined with --dataset, --dpo-pairs, --kto-data, or --grpo/--dapo")
         }
+        try validateResumeFlags(usePPO: usePPO)
+    }
+
+    private func validateResumeFlags(usePPO: Bool) throws {
         if resume && dataset == nil {
             throw ValidationError("--resume requires --dataset")
+        }
+        if resume && spectral.initialAdapter != nil {
+            throw ValidationError("--initial-adapter cannot be combined with --resume")
+        }
+        if usePPO && spectral.initialAdapter != nil {
+            throw ValidationError("--initial-adapter cannot be combined with --ppo")
+        }
+    }
+
+    private func validateSpectralAndMoEOptions() throws {
+        try moeOptions.validate(adapterMethod: adapter.adapterMethod)
+        if moeOptions.hasImpliedMoE && (spectral.requestsVeRA || spectral.adapterInit != .standard) {
+            throw ValidationError("--moe-* options cannot be combined with --vera-* or --adapter-init")
+        }
+        let isAnyPrefOrRL = preferencePath != nil || grpoOptions.isEnabled || ppoOptions.isEnabled
+        try qatOptions.validate(isSFT: dataset != nil, isPrefOrRL: isAnyPrefOrRL)
+        let isStandalonePrefOrRL = grpoOptions.isEnabled || ppoOptions.isEnabled || (preferencePath != nil && dataset == nil)
+        try spectral.validate(adapter: adapter, fallbackRank: rank, isPreferenceOrRL: isStandalonePrefOrRL)
+        guard spectral.spectralExport == .residualBase else { return }
+        if checkGate {
+            throw ValidationError("--spectral-export residual-base writes a standalone residual checkpoint and cannot be combined with --check-gate")
+        }
+        if dataset != nil && preferencePath != nil {
+            throw ValidationError("--spectral-export residual-base cannot be combined with two-stage SFT -> DPO (--dpo-pairs / --kto-data)")
         }
     }
 
@@ -205,15 +232,21 @@ extension TrainSubcommand {
             guard dataset != nil else {
                 throw ValidationError("--adalora-target-rank requires --dataset")
             }
-            _ = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: targetRank)
+            let resolved = try adapter.resolveMethod(fallbackRank: rank, adaLoRATargetRank: targetRank)
+            _ = try adaLoRAOptions.resolveSchedule(method: resolved, fallbackRank: rank, totalSteps: iterations)
         } else if adapter.adapterMethod == "adalora" {
             guard dataset != nil else {
                 throw ValidationError("--adapter-method adalora requires --dataset")
             }
-            _ = try adapter.resolveMethod(fallbackRank: rank)
+            let resolved = try adapter.resolveMethod(fallbackRank: rank)
+            _ = try adaLoRAOptions.resolveSchedule(method: resolved, fallbackRank: rank, totalSteps: iterations)
+        } else if adaLoRAOptions.hasScheduleOverrides {
+            throw ValidationError("--adalora-* schedule flags require AdaLoRA adapter method")
         }
     }
+}
 
+extension TrainSubcommand {
     func buildCorpusRequest(
         dataset: String,
         method: AdapterMethod?,
@@ -234,8 +267,16 @@ extension TrainSubcommand {
         request.dpoPairsPath = preferencePath
         request.quantizedBaseBits = quantizedBaseBits
         request.adaLoRATargetRank = adaLoRATargetRank
+        request.adaLoRASchedule = try? adaLoRAOptions.resolveSchedule(method: method, fallbackRank: rank, totalSteps: iterations)
+        if spectral.adapterInit != .standard {
+            request.adapterInit = spectral.adapterInit
+            request.spectralOptions = spectral.resolvedSpectralOptions(seed: seed)
+        }
         request.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
         request.qat = try? qatOptions.buildConfig()
+        request.loftqIterations = spectral.loftqIterations
+        request.initialAdapterPath = spectral.initialAdapter
+        request.assumeResidualBase = spectral.assumeResidualBase ? true : nil
         return request
     }
 
@@ -267,9 +308,11 @@ extension TrainSubcommand {
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
         config.seed = seed
         config.initialAdapterPath = initialAdapterPath
+        config.assumeResidualBase = spectral.assumeResidualBase ? true : nil
         config.output = outputPath
         config.applyOverlay = checkGate
         config.gate = checkGate ? GateRequest(heldOut: CorpusTrainRequest.defaultHeldOutPrompts) : nil
+        config.adaLoRASchedule = try? adaLoRAOptions.resolveSchedule(method: method, fallbackRank: rank, totalSteps: iterations)
         config.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
         config.maxSharpeningTax = maxSharpeningTax
         config.minEntropy = minEntropy
@@ -287,6 +330,8 @@ extension TrainSubcommand {
         config.applyOverlay = checkGate
         config.stabilityTelemetryEvery = stabilityTelemetryEvery > 0 ? stabilityTelemetryEvery : nil
         config.qat = try? qatOptions.buildConfig()
+        config.initialAdapterPath = spectral.initialAdapter
+        config.assumeResidualBase = spectral.assumeResidualBase ? true : nil
         return config
     }
 }
@@ -313,7 +358,13 @@ extension TrainSubcommand {
 
     private func runOfflineDPO(modelPath: String, pairsPath: String, method: AdapterMethod?) async throws {
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
-        let config = buildDPOConfig(pairsPath: pairsPath, method: method, effectiveLR: effectiveLR, outputPath: output, initialAdapterPath: nil)
+        let config = buildDPOConfig(
+            pairsPath: pairsPath,
+            method: method,
+            effectiveLR: effectiveLR,
+            outputPath: output,
+            initialAdapterPath: spectral.initialAdapter
+        )
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config] in
             let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)

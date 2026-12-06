@@ -20,6 +20,25 @@ struct OnPolicyRun: Sendable {
             )
         }
         var state = AdapterState(optimizer: TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate))
+        let needsAdaLoRA: Bool = if case .adalora = steps.method { true } else { false }
+        if needsAdaLoRA || steps.adapterInit != .standard {
+            try await steps.section(&state) { context, state in
+                let calSeqs: [[Int]] = if steps.adapterInit.requiresCalibration {
+                    Array(plan.train.prefix(steps.spectralOptions.calibrationSamples).map(\.ids))
+                } else { [] }
+                try steps.prepareSpectralInit(&state, context: context, calibrationSequences: calSeqs)
+                let paths = try steps.withAdapter(&state, context: context) { ctx, _, _ in
+                    AdaLoRAMath.modulePaths(in: ctx.model)
+                }
+                try AdaLoRAMath.initializeScheduleIfNeeded(
+                    &state,
+                    method: steps.method,
+                    scheduleOverride: request.adaLoRASchedule,
+                    totalSteps: request.iterations,
+                    modulePaths: paths
+                )
+            }
+        }
         let heldOutRows = try await sampled(plan.heldOut, round: 0, &state)
         let heldOut = try await scored(plan.heldOut, heldOutRows)
         let before = try await steps.trainedAdapter(&state) { context, _, _ in MLXInferenceEngine.meanKL(heldOut, model: context.model) }
@@ -28,10 +47,21 @@ struct OnPolicyRun: Sendable {
         for step in 0 ..< request.iterations {
             let prompts = (0 ..< size).map { plan.train[(step * size + $0) % plan.train.count] }
             let batch = try await scored(prompts, try await sampled(prompts, round: step + 1, &state))
-            losses.append(try await steps.trainedAdapter(&state) { context, optimizer, _ in try MLXInferenceEngine.onPolicyStep(batch, optimizer: optimizer, model: context.model) })
+            let stepLoss = try await steps.section(&state) { context, state in
+                let adaCfg = state.adaLoRA?.config
+                let trackerSnap = state.adaLoRAStats
+                let (outLoss, scores, nextTracker) = try steps.withAdapter(&state, context: context) { ctx, optimizer, _ in
+                    try MLXInferenceEngine.onPolicyStepTracked(batch, adaLoRA: (config: adaCfg, tracker: trackerSnap), optimizer: optimizer, model: ctx.model)
+                }
+                state.adaLoRAStats = nextTracker
+                try AdaLoRAMath.advanceScheduleWithScoresIfNeeded(&state, completedStep: step + 1, scores: scores)
+                return outLoss
+            }
+            losses.append(stepLoss)
         }
+        let spectralSave = steps.saveOptions(for: state)
         let after = try await steps.trainedAdapter(&state) { context, _, configuration in
-            try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
+            try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, spectral: spectralSave, to: directory)
             return MLXInferenceEngine.meanKL(heldOut, model: context.model)
         }
         return OnPolicyOutcome(losses: losses, before: before, after: after)

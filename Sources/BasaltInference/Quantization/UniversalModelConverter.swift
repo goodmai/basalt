@@ -133,6 +133,7 @@ extension UniversalModelConverter {
             throw BasaltError.invalidRequestStructure(details: "convert: --qat-refine is not supported for target '\(request.target.specString)'")
         }
         let detected = try UniversalSourceReader.detect(at: sourceURL)
+        try validateConversionRecipeAndMerge(request: request, detected: detected)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
         if !validatedPeers.isEmpty {
             onProgress(.init(phase: "cluster", completed: 0, total: 4, message: "Validated \(validatedPeers.count) cluster peer(s) for distributed calibration"))
@@ -190,7 +191,11 @@ extension UniversalModelConverter {
         if let adapterPath = request.adapter {
             let summary = try await fuseAdapterIntoDense(
                 sourceURL: sourceURL,
-                adapter: AdapterFuseInput(url: URL(fileURLWithPath: adapterPath), moeFuseMean: request.moeFuseMean),
+                adapter: AdapterFuseInput(
+                    url: URL(fileURLWithPath: adapterPath),
+                    moeFuseMean: request.moeFuseMean,
+                    assumeResidualBase: request.assumeResidualBase
+                ),
                 outputURL: outputURL, dtype: dt, detected: detected, onProgress: onProgress)
             onProgress(.init(phase: "writing", completed: 2, total: 2, message: "Completed fused dense export"))
             return ModelConversionResult(
@@ -250,7 +255,11 @@ extension UniversalModelConverter {
             stagingURL = tmp
             _ = try await fuseAdapterIntoDense(
                 sourceURL: sourceURL,
-                adapter: AdapterFuseInput(url: URL(fileURLWithPath: adapterPath), moeFuseMean: request.moeFuseMean),
+                adapter: AdapterFuseInput(
+                    url: URL(fileURLWithPath: adapterPath),
+                    moeFuseMean: request.moeFuseMean,
+                    assumeResidualBase: request.assumeResidualBase
+                ),
                 outputURL: tmp, dtype: .bfloat16, detected: detected, onProgress: onProgress)
             activeRequest.adapter = nil
             workingSource = tmp
@@ -282,9 +291,20 @@ extension UniversalModelConverter {
             shards: encoded.shards,
             pvTune: postOut.pv)
         result.qat = postOut.qat
+        result.zeroDequantMergedLayers = encoded.zeroDequantMergedLayers > 0 ? encoded.zeroDequantMergedLayers : nil
+        result.adapterInitPath = encoded.adapterInitPath
         return result
     }
 
+    private struct EncodedTargetSummary {
+        let shards: Int
+        let bytesAfter: Int64
+        var zeroDequantMergedLayers: Int = 0
+        var adapterInitPath: String?
+    }
+}
+
+extension UniversalModelConverter {
     private static func applyPostRefinements(
         request: ModelConversionRequest,
         outputURL: URL,
@@ -382,15 +402,16 @@ extension UniversalModelConverter {
         workingSource: URL,
         outputURL: URL,
         onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
-    ) async throws -> (shards: Int, bytesAfter: Int64) {
+    ) async throws -> EncodedTargetSummary {
         switch request.target {
         case .denseBF16, .denseFP16, .gaugeRoPE:
-            return (1, 0)
+            return EncodedTargetSummary(shards: 1, bytesAfter: 0)
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return try await encodeSINQTarget(request: request, workingSource: workingSource, outputURL: outputURL)
         case .macaqAffine, .macaqLearnedLevels, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
-            return try await encodeCalibratedTarget(
+            let res = try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
+            return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
         }
     }
 
@@ -398,7 +419,7 @@ extension UniversalModelConverter {
         request: ModelConversionRequest,
         workingSource: URL,
         outputURL: URL
-    ) async throws -> (shards: Int, bytesAfter: Int64) {
+    ) async throws -> EncodedTargetSummary {
         let rawRecipe = SINQRecipe(rawValue: (request.recipe ?? "rtn").lowercased()) ?? .rtn
         let isDiT = DiTBlockQuantizer.isDiTCheckpoint(workingSource)
         let recipe: SINQRecipe = (isDiT && rawRecipe == .asinq) ? .sinq : rawRecipe
@@ -426,11 +447,25 @@ extension UniversalModelConverter {
         case .nf4(let g):
             prec = .nf4(groupSize: g)
         default:
-            return (1, 0)
+            return EncodedTargetSummary(shards: 1, bytesAfter: 0)
         }
-        let conv = WeightConverter(precision: prec, adapter: adapterURL, recipe: recipe, moeFuseMean: request.moeFuseMean)
+        var conv = WeightConverter(precision: prec, adapter: adapterURL, recipe: recipe, moeFuseMean: request.moeFuseMean)
+        conv.adapterMergeMode = request.adapterMergeMode
+        conv.loftqConfig = LoftQConfig(
+            iterations: recipe == .qpissa ? 1 : (request.loftqIterations ?? 5),
+            rank: request.loftqRank ?? 16
+        )
+        conv.adapterInitOutput = request.adapterInitOutput
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        conv.baseContext = PEFTBaseContext(assumeResidualBase: request.assumeResidualBase)
         let sum = try await conv.runWithSINQ(source: sinqSource, output: outputURL, calibrationText: request.calibrationText)
-        return (sum.shards, Int64(sum.bytesAfter))
+        return EncodedTargetSummary(
+            shards: sum.shards,
+            bytesAfter: Int64(sum.bytesAfter),
+            zeroDequantMergedLayers: sum.zeroDequantMergedLayers,
+            adapterInitPath: sum.adapterInitPath
+        )
     }
 
     private static func encodeCalibratedTarget(

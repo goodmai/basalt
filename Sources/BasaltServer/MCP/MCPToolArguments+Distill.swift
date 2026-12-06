@@ -38,6 +38,10 @@ extension DistillRequest {
         rank = try MCPArguments.integer("rank", in: args, ResearchCall.nonNegative) ?? rank
         method = try AdapterMethod.fromMCP(args, fallbackRank: rank)
         iterations = try MCPArguments.integer("iterations", in: args, ResearchCall.nonNegative) ?? iterations
+        adaLoRASchedule = try AdapterMethod.adaLoRAScheduleFromMCP(args, method: method, fallbackRank: rank, iterations: iterations)
+        let spectral = try AdapterMethod.spectralInitFromMCP(args)
+        adapterInit = spectral.initMethod
+        spectralOptions = spectral.options
         batchSize = try MCPArguments.integer("batchSize", in: args, ResearchCall.nonNegative) ?? batchSize
         learningRate = try MCPArguments.number("learningRate", in: args) ?? learningRate
         quantizedBaseBits = try MCPArguments.integer("quantizedBaseBits", in: args, 2...16) ?? quantizedBaseBits

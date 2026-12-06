@@ -125,6 +125,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var maxGradNorm: Float = 1.0
     public var weightDecay: Float = 0.01
     public var initialAdapterPath: String?
+    public var assumeResidualBase: Bool?
     public var output: String?
     public var applyOverlay: Bool = false
     public var gate: GateRequest?
@@ -134,6 +135,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var entropyCheckEvery: Int = 5
     public var ktoZ0EMADecay: Float? = nil
     public var qat: QATTrainConfig? = nil
+    public var adaLoRASchedule: AdaLoRARankScheduleConfig?
 
     public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
@@ -313,6 +315,8 @@ public struct GRPOConfig: Sendable, Equatable {
     public var optimizerOptions: TrainingOptimizerOptions?
     public var maxGradNorm: Float = 1.0
     public var weightDecay: Float = 0.01
+    public var initialAdapterPath: String?
+    public var assumeResidualBase: Bool?
     public var output: String?
     public var gate: GateRequest = GateRequest(heldOut: CorpusTrainRequest.defaultHeldOutPrompts)
     public var applyOverlay: Bool = false

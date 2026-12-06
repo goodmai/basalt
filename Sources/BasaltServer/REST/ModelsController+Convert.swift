@@ -32,11 +32,16 @@ struct ModelsConvertController: Sendable {
         group.post("/models/convert", use: convertModel)
     }
 
-    static let validRecipes: Set<String> = ["rtn", "sinq", "a-sinq", "moe-rw"]
+    static let validRecipes = Set(QuantizationRecipe.allCases.map(\.rawValue))
 
     private static func isSupportedRecipe(_ raw: String?) -> Bool {
         guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
         return validRecipes.contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private static func parsedRecipe(_ raw: String?) -> QuantizationRecipe {
+        let name = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "rtn"
+        return QuantizationRecipe(rawValue: name) ?? .rtn
     }
 
     private static func validateQATRequest(_ req: ModelConversionRequest) -> String? {
@@ -59,10 +64,12 @@ struct ModelsConvertController: Sendable {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: "Query parameter 'source' is required.", shape: .openAI)
         }
-        if let rawRecipe = request.uri.queryParameters.get("recipe").map({ String($0) }),
-           !Self.isSupportedRecipe(rawRecipe) {
+        let rawRecipe = request.uri.queryParameters.get("recipe").map { String($0) }
+        if !Self.isSupportedRecipe(rawRecipe) {
             return ProviderErrorResponse.response(
-                status: .badRequest, message: "Unsupported recipe '\(rawRecipe)'. Expected rtn, sinq, a-sinq, or moe-rw.", shape: .openAI)
+                status: .badRequest,
+                message: "Unsupported recipe '\(rawRecipe ?? "")'. Expected rtn, sinq, a-sinq, moe-rw, loftq, qpissa, or ir-qlora.",
+                shape: .openAI)
         }
         let rawTarget = request.uri.queryParameters.get("target").map { String($0) } ?? "macaq:affine:4:64"
         let target: QuantizationTarget
@@ -70,6 +77,13 @@ struct ModelsConvertController: Sendable {
             target = try QuantizationTarget.parse(rawTarget)
         } catch {
             return ProviderErrorResponse.response(status: .badRequest, message: error.localizedDescription, shape: .openAI)
+        }
+        let recipe = Self.parsedRecipe(rawRecipe)
+        guard recipe.supports(target: target) else {
+            return ProviderErrorResponse.response(
+                status: .badRequest,
+                message: "Recipe '\(recipe.rawValue)' is not supported for target '\(target.specString)'.",
+                shape: .openAI)
         }
         let budgetGB = request.uri.queryParameters.get("budget_gb").flatMap { Double($0) }
         let pvTune = request.uri.queryParameters.get("pv_tune").map { $0 == "true" || $0 == "1" } ?? false
@@ -107,25 +121,10 @@ struct ModelsConvertController: Sendable {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: "Invalid conversion request JSON: \(error.localizedDescription)", shape: .openAI)
         }
-        guard ModelsController.isRepoId(req.outputId) else {
-            return ProviderErrorResponse.response(
-                status: .badRequest, message: "output_id must be a valid repo id (org/name), e.g. local/model-4bit.", shape: .openAI)
-        }
-        guard Self.isSupportedRecipe(req.recipe) else {
-            return ProviderErrorResponse.response(
-                status: .badRequest, message: "Unsupported recipe '\(req.recipe ?? "")'. Expected rtn, sinq, a-sinq, or moe-rw.", shape: .openAI)
-        }
-        if let qatIssue = Self.validateQATRequest(req) {
-            return ProviderErrorResponse.response(status: .badRequest, message: qatIssue, shape: .openAI)
-        }
-        guard let sourceId = ModelsController.restModel(from: req.source).repoId else {
-            return ProviderErrorResponse.response(
-                status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
-        }
-        var normalized = req
-        normalized.source = sourceId
-        if let err = Self.normalizeConversionTargets(&normalized) {
-            return err
+        let normalized: ModelConversionRequest
+        switch Self.validateAndNormalize(req) {
+        case .success(let valid): normalized = valid
+        case .failure(let errorResponse): return errorResponse.response
         }
         guard let jobId = await operations.conversionCoordinator.tryBegin() else {
             return ProviderErrorResponse.response(
@@ -135,6 +134,76 @@ struct ModelsConvertController: Sendable {
             return await runJSON(normalized, jobId: jobId, converter: converter)
         }
         return runStream(normalized, jobId: jobId, converter: converter)
+    }
+
+    private struct RejectionError: Error {
+        let response: Response
+    }
+
+    private static func validateAndNormalize(_ req: ModelConversionRequest) -> Result<ModelConversionRequest, RejectionError> {
+        guard ModelsController.isRepoId(req.outputId) else {
+            return .failure(RejectionError(response: badRequest("output_id must be a valid repo id (org/name), e.g. local/model-4bit.")))
+        }
+        guard isSupportedRecipe(req.recipe) else {
+            return .failure(RejectionError(response: badRequest("Unsupported recipe '\(req.recipe ?? "")'. Expected rtn, sinq, a-sinq, moe-rw, loftq, qpissa, or ir-qlora.")))
+        }
+        let recipe = parsedRecipe(req.recipe)
+        guard recipe.supports(target: req.target) else {
+            return .failure(RejectionError(response: badRequest("Recipe '\(recipe.rawValue)' is not supported for target '\(req.target.specString)'.")))
+        }
+        if let msg = validateQATRequest(req) ?? validateQuantAlignedFields(req) {
+            return .failure(RejectionError(response: badRequest(msg)))
+        }
+        guard let sourceId = ModelsController.restModel(from: req.source).repoId else {
+            return .failure(RejectionError(response: badRequest(ModelsController.repoIdRequired)))
+        }
+        var normalized = req
+        normalized.source = sourceId
+        if let rawTeacher = req.pvTeacher, !rawTeacher.isEmpty {
+            guard let teacherId = ModelsController.restModel(from: rawTeacher).repoId else {
+                return .failure(RejectionError(response: badRequest(ModelsController.repoIdRequired)))
+            }
+            normalized.pvTeacher = teacherId
+        }
+        if let rawAdapter = req.adapter, !rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines)
+            let stripped = trimmed.hasPrefix(ServedAdapterSource.repositoryPrefix)
+                ? String(trimmed.dropFirst(ServedAdapterSource.repositoryPrefix.count))
+                : trimmed
+            guard let adapterId = ModelsController.restModel(from: stripped).repoId else {
+                return .failure(RejectionError(response: badRequest("Local adapter paths are not permitted over REST; pass a Hugging Face repo id (org/repo) or use `basalt models convert --adapter`.")))
+            }
+            normalized.adapter = ServedAdapterSource.repositoryPrefix + adapterId
+        } else if normalized.moeFuseMean {
+            return .failure(RejectionError(response: badRequest("moe_fuse_mean requires an adapter repository id.")))
+        }
+        return .success(normalized)
+    }
+}
+
+extension ModelsConvertController {
+    private static func badRequest(_ message: String) -> Response {
+        ProviderErrorResponse.response(status: .badRequest, message: message, shape: .openAI)
+    }
+
+    private static func validateQuantAlignedFields(_ req: ModelConversionRequest) -> String? {
+        if let initOut = req.adapterInitOutput?.trimmingCharacters(in: .whitespacesAndNewlines), !initOut.isEmpty {
+            return "Local adapter_init_output paths are not permitted over REST; omit it to write inside the model directory or use `basalt models convert`."
+        }
+        if let rank = req.loftqRank, !AdapterMethod.allowedRanks.contains(rank) {
+            return "loftq_rank must lie in \(AdapterMethod.allowedRanks)."
+        }
+        if let iters = req.loftqIterations, !(1 ... 20).contains(iters) {
+            return "loftq_iterations must lie in 1...20."
+        }
+        if req.adapterMergeMode == .zeroDequant,
+           (req.adapter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            || !req.target.supportsZeroDequant
+            || req.pvTune
+            || req.macaqRefine) {
+            return "adapter_merge_mode zero-dequant requires an adapter repository and unrefined quantized affine target."
+        }
+        return nil
     }
 
     private func runJSON(
@@ -192,32 +261,5 @@ struct ModelsConvertController: Sendable {
                 SSEStream.yieldEvent("error", data: String(decoding: errData, as: UTF8.self), to: continuation)
             }
         }
-    }
-}
-
-extension ModelsConvertController {
-    private static func normalizeConversionTargets(_ normalized: inout ModelConversionRequest) -> Response? {
-        if let rawTeacher = normalized.pvTeacher, !rawTeacher.isEmpty {
-            guard let teacherId = ModelsController.restModel(from: rawTeacher).repoId else {
-                return ProviderErrorResponse.response(
-                    status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
-            }
-            normalized.pvTeacher = teacherId
-        }
-        if let rawAdapter = normalized.adapter, !rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let trimmed = rawAdapter.trimmingCharacters(in: .whitespacesAndNewlines)
-            let stripped = trimmed.hasPrefix(ServedAdapterSource.repositoryPrefix)
-                ? String(trimmed.dropFirst(ServedAdapterSource.repositoryPrefix.count))
-                : trimmed
-            guard let adapterId = ModelsController.restModel(from: stripped).repoId else {
-                return ProviderErrorResponse.response(
-                    status: .badRequest, message: "Local adapter paths are not permitted over REST; pass a Hugging Face repo id (org/repo) or use `basalt models convert --adapter`.", shape: .openAI)
-            }
-            normalized.adapter = ServedAdapterSource.repositoryPrefix + adapterId
-        } else if normalized.moeFuseMean {
-            return ProviderErrorResponse.response(
-                status: .badRequest, message: "moe_fuse_mean requires an adapter repository id.", shape: .openAI)
-        }
-        return nil
     }
 }

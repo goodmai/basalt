@@ -188,13 +188,55 @@ extension ConvertModelSheet {
     }
 
     private func recipePicker(_ draft: ConversionDraft) -> some View {
-        Picker("Normalization Recipe", selection: binding(draft, \.recipe)) {
-            Text("SINQ").tag("sinq")
-            Text("A-SINQ").tag("a-sinq")
-            Text("MoE-RW").tag("moe-rw")
-            Text("RTN").tag("rtn")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Normalization Recipe")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Menu {
+                    ForEach(draft.supportedRecipes, id: \.rawValue) { item in
+                        Button(LocalizedStringKey(recipeTitle(item))) {
+                            var next = draft
+                            next.recipe = item.rawValue
+                            store.send(.updateConvertDraft(next))
+                        }
+                    }
+                } label: {
+                    let current = QuantizationRecipe(rawValue: draft.recipe) ?? .rtn
+                    menuPillLabel(LocalizedStringKey(recipeTitle(current)))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            if QuantizationRecipe(rawValue: draft.recipe)?.emitsInitialAdapter == true {
+                HStack(spacing: 12) {
+                    Picker("Adapter Rank", selection: binding(draft, \.loftqRank)) {
+                        Text("8").tag(8)
+                        Text("16").tag(16)
+                        Text("32").tag(32)
+                    }
+                    .pickerStyle(.segmented)
+                    if draft.recipe == QuantizationRecipe.loftq.rawValue {
+                        Stepper("Iterations: \(draft.loftqIterations)", value: binding(draft, \.loftqIterations), in: 1 ... 20)
+                            .font(.caption)
+                            .fixedSize()
+                    }
+                }
+            }
         }
-        .pickerStyle(.segmented)
+    }
+
+    private func recipeTitle(_ recipe: QuantizationRecipe) -> String {
+        switch recipe {
+        case .rtn: "RTN"
+        case .sinq: "SINQ"
+        case .asinq: "A-SINQ"
+        case .moeRW: "MoE-RW"
+        case .loftq: "LoftQ (Residual + Init)"
+        case .qpissa: "QPiSSA (SVD Residual)"
+        case .irQLoRA: "IR-QLoRA (IEQ + Init)"
+        }
     }
 }
 
@@ -320,7 +362,7 @@ extension ConvertModelSheet {
         }
     }
 
-    fileprivate func binding<V: Equatable>(
+    func binding<V: Equatable>(
         _ draft: ConversionDraft,
         _ keyPath: WritableKeyPath<ConversionDraft, V>,
         refreshOutput: Bool = false

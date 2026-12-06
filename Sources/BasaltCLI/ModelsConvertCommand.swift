@@ -137,7 +137,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     )
     var experimentalLirquant: String?
 
-    @Option(name: .customLong("quant-recipe"), help: "Quantization normalization recipe (#548/#569): rtn (default), sinq (data-free Sinkhorn-Knopp dual-axis normalization absorbed into RMSNorm), a-sinq (activation-calibrated SINQ + EAQuant router invariance), or moe-rw (router-weighted MoE Hessian + EAQuant)")
+    @Option(name: .customLong("quant-recipe"), help: "Quantization recipe (#548/#569/#1131): rtn (default), sinq, a-sinq, moe-rw, loftq, qpissa, or ir-qlora")
     var quantRecipe: SINQRecipe?
 
     @Flag(name: .customLong("sinq"), help: "Shorthand for --quant-recipe sinq (#548): data-free No-overhead SINQ dual-axis normalization")
@@ -145,6 +145,9 @@ struct ConvertSubcommand: AsyncParsableCommand {
 
     @Flag(name: .customLong("a-sinq"), help: "Shorthand for --quant-recipe a-sinq (#548): activation-calibrated No-overhead A-SINQ + EAQuant")
     var aSinq = false
+
+    @OptionGroup
+    var quantAligned: QuantAlignedConvertOptions
 
     @Option(name: .customLong("cluster-peers"), help: "Comma-separated authenticated peer endpoints (host:port) for distributed Hessian and PV-Tuning calibration (#565)")
     var clusterPeers: [String] = []
@@ -161,7 +164,22 @@ struct ConvertSubcommand: AsyncParsableCommand {
         }
         let gsqBPW = try gsqRCOBits()
         try qat.validateLegacyAbsent()
-        _ = try resolvedSINQRecipe()
+        let recipe = try resolvedSINQRecipe()
+        let zeroDequantAllowed = gsqBPW == nil
+            && !isGGUFSource
+            && experimentalMacaq == nil
+            && !hasBasisTransformFlag
+            && experimentalQtip == nil
+            && experimentalQtipBudget == nil
+            && dequantize == nil
+            && format == .mlx
+            && !usesPVTune
+            && !experimentalMacaqRefine
+        try quantAligned.validate(
+            recipe: recipe,
+            supportsZeroDequant: zeroDequantAllowed,
+            hasAdapter: adapter?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        )
         try validatePVOptions(isGSQRCO: gsqBPW != nil)
         try validateUniformQTIP()
         try validateBudgetQTIP(isGSQRCO: gsqBPW != nil)
@@ -310,16 +328,10 @@ extension ConvertSubcommand {
         let sourceURL = try Self.resolveModelDirectory(source)
         let teacherURL = try pvTeacher.map(Self.resolveModelDirectory) ?? sourceURL
         let calibrationText = try readCalibrationText()
-        let recipe = try resolvedSINQRecipe()
-        let converter = WeightConverter(
-            precision: precision, format: format,
-            adapter: try await resolvedAdapterURL(),
-            recipe: recipe,
-            moeFuseMean: moeFuseMean)
+        let converter = try await buildStandardConverter(precision: precision)
         let outURL = URL(fileURLWithPath: (out as NSString).expandingTildeInPath)
         let existedBefore = FileManager.default.fileExists(atPath: outURL.path)
         var createdOutput = false
-
         let start = ContinuousClock.now
         let summary: WeightConverter.Summary
         let pvSummary: PVTuneSummary?
@@ -339,7 +351,34 @@ extension ConvertSubcommand {
             printError(error.localizedDescription)
             throw ExitCode.failure
         }
-        let elapsed = ContinuousClock.now - start
+        printStandardSummary(sourceURL: sourceURL, outURL: outURL, summary: summary, macaq: macaqSummary, pv: pvSummary, elapsed: ContinuousClock.now - start)
+    }
+
+    private func buildStandardConverter(precision: WeightConverter.Precision) async throws -> WeightConverter {
+        let recipe = try resolvedSINQRecipe()
+        var converter = WeightConverter(
+            precision: precision, format: format, adapter: try await resolvedAdapterURL(), recipe: recipe, moeFuseMean: moeFuseMean
+        )
+        converter.adapterMergeMode = quantAligned.adapterMergeMode
+        converter.loftqConfig = LoftQConfig(
+            iterations: recipe == .qpissa ? 1 : quantAligned.loftqIterations,
+            rank: quantAligned.loftqRank
+        )
+        converter.adapterInitOutput = quantAligned.adapterInitOut
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        converter.baseContext = PEFTBaseContext(assumeResidualBase: quantAligned.assumeResidualBase)
+        return converter
+    }
+
+    private func printStandardSummary(
+        sourceURL: URL,
+        outURL: URL,
+        summary: WeightConverter.Summary,
+        macaq: MACaQSummary?,
+        pv: PVTuneSummary?,
+        elapsed: Duration
+    ) {
         printSuccess("Converted \(sourceURL.path) → \(outURL.path)")
         print("  Tensors:   \(summary.tensors) → \(summary.outputTensors) in \(summary.shards) shard(s)")
         print("  Bytes:     \(formatBytes(Int64(summary.bytesBefore))) → \(formatBytes(Int64(summary.bytesAfter)))")
@@ -352,11 +391,17 @@ extension ConvertSubcommand {
                 sinq.absorbedGroups, sinq.normalizedTensors, sinq.routerProjectionsAdjusted,
                 sinq.meanImbalanceBefore, sinq.meanImbalanceAfter))
         }
-        printMACaQRefineSummary(macaqSummary)
-        if let pv = pvSummary {
+        printMACaQRefineSummary(macaq)
+        if let pv {
             print(String(
                 format: "  PV-Tune:   valKL %.4f → %.4f, %d code(s) updated, %d tensor(s) rewritten",
                 pv.valKLBefore, pv.valKLAfter, pv.totalUpdatedCodes, pv.rewrittenTensors))
+        }
+        if summary.zeroDequantMergedLayers > 0 {
+            print("  Merge:     zero-dequant updated \(summary.zeroDequantMergedLayers) affine layer(s)")
+        }
+        if let initPath = summary.adapterInitPath {
+            print("  InitAdptr: \(initPath)")
         }
         print("  Time:      \(elapsed.formatted(.units(allowed: [.minutes, .seconds], width: .abbreviated)))")
     }

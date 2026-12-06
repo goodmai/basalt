@@ -38,6 +38,8 @@ package struct WeightConverter: Sendable {
         package var sinq: SINQSummary?
         package var groupMisfits: [String: GroupMisfit] = [:]
         package var groupFallbacks: [String: BaseConfiguration.Quantization] = [:]
+        package var zeroDequantMergedLayers = 0
+        package var adapterInitPath: String?
     }
 
     package var precision: Precision
@@ -47,7 +49,16 @@ package struct WeightConverter: Sendable {
     package var recipe: SINQRecipe
     package var sinqConfig: SINQConfig
     package var maxShardBytes = 5 << 30
+    package var adapterMergeMode: AdapterMergeMode = .auto
+    package var loftqConfig: LoftQConfig = LoftQConfig()
+    package var adapterInitOutput: URL?
+    package var baseContext: PEFTBaseContext = PEFTBaseContext()
+    package var assumeResidualBase: Bool {
+        get { baseContext.assumeResidualBase }
+        set { baseContext.assumeResidualBase = newValue }
+    }
     var allowsBareStackedExperts = false
+    var requiresCanonicalDecode = false
 
     package init(
         precision: Precision,
@@ -121,9 +132,36 @@ package struct WeightConverter: Sendable {
             sourceConfig
         }
         try checkNF4Source(layout, source: source)
-        let lora = try adapter.map { try LoRAUpdate(directory: $0, keys: layout.shardOf, moeFuseMean: moeFuseMean) }
+        if recipe.emitsInitialAdapter {
+            switch precision {
+            case .source, .dense:
+                throw Failure.refused("\(recipe.rawValue) requires a quantized target")
+            default:
+                break
+            }
+            if let adapterInitOutput {
+                try Self.checkOutput(adapterInitOutput, source: source)
+            }
+        }
+        let effectiveBase = PEFTBaseContext.detect(fromModelDirectory: source, assumeResidualBase: baseContext.assumeResidualBase)
+        let lora = try adapter.map {
+            try LoRAUpdate(directory: $0, keys: layout.shardOf, baseContext: effectiveBase, moeFuseMean: moeFuseMean)
+        }
+        return try executeRun(source: source, output: output, layout: layout, config: config, lora: lora)
+    }
+
+    private func executeRun(
+        source: URL,
+        output: URL,
+        layout: SourceLayout,
+        config: [String: Any],
+        lora: LoRAUpdate?
+    ) throws -> Summary {
         var converter = self
         converter.allowsBareStackedExperts = layout.allowsBareStackedExperts
+        converter.requiresCanonicalDecode = [
+            "macaq_quantization", "flatquant_quantization", "lirquant_quantization", "qtip_quantization", "prism_hadamard",
+        ].contains { config[$0] != nil }
         var bitPlan: BitPlan?
         if case .mixed(var mixed) = precision {
             let made = try converter.plan(layout, mixed)
@@ -135,7 +173,9 @@ package struct WeightConverter: Sendable {
         do {
             try converter.copySidecars(from: source, to: output, config: config)
             var summary: Summary
-            if converter.recipe == .rtn {
+            if converter.recipe.emitsInitialAdapter {
+                summary = try converter.streamQuantAligned(layout, lora: lora, config: config, to: output)
+            } else if converter.recipe == .rtn {
                 summary = try converter.stream(layout, lora: lora, to: output)
             } else {
                 let inInfo = SINQStreamInputs(config: config, lora: lora, activationRMS: [:], calibrationTokens: 0)
@@ -145,6 +185,9 @@ package struct WeightConverter: Sendable {
             return summary
         } catch {
             try? FileManager.default.removeItem(at: output)
+            if let adapterInitOutput, !Self.canonical(adapterInitOutput).starts(with: Self.canonical(output)) {
+                try? FileManager.default.removeItem(at: adapterInitOutput)
+            }
             throw error
         }
     }
@@ -159,7 +202,9 @@ extension WeightConverter {
             for key in arrays.keys.sorted() where !layout.isCompanion(key) {
                 guard let tensor = arrays.removeValue(forKey: key) else { continue }
                 let packed = try layout.packed(key, taking: &arrays)
-                let outputs = try convert(key, tensor, packed: packed, lora: lora, sourceQuantized: layout.quantization != nil)
+                let converted = try convertTracked(key, tensor, packed: packed, lora: lora, sourceQuantized: layout.quantization != nil)
+                let outputs = converted.outputs
+                if converted.zeroDequantMerged { summary.zeroDequantMergedLayers += 1 }
                 noteGroupChoice(key, tensor, packed: packed, sourceQuantized: layout.quantization != nil, into: &summary)
                 let inputs = [tensor, packed?.scales, packed?.biases, packed?.globalScale].compactMap { $0 }
                 summary.tensors += inputs.count
@@ -177,8 +222,14 @@ extension WeightConverter {
     func convert(
         _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: LoRAUpdate?, sourceQuantized: Bool
     ) throws -> [String: MLXArray] {
+        try convertTracked(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized).outputs
+    }
+
+    private func convertTracked(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: LoRAUpdate?, sourceQuantized: Bool
+    ) throws -> (outputs: [String: MLXArray], zeroDequantMerged: Bool) {
         if let overridden = try convertWithLongLoRAExtra(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
-            return overridden
+            return (overridden, false)
         }
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key
@@ -186,14 +237,31 @@ extension WeightConverter {
         let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         if pair == nil, let unchanged = unchangedOutput(key, tensor, packed: packed, special: special, target: target) {
-            return unchanged
+            return (unchanged, false)
+        }
+        if let pair, let lora, adapterMergeMode != .denseRequant {
+            if LoRAUpdate.canMergeZeroDequant(
+                pair: pair,
+                packed: packed,
+                target: target,
+                special: special,
+                requiresCanonicalDecode: requiresCanonicalDecode
+            ) {
+                let merged = try LoRAUpdate.mergeZeroDequant(
+                    tensor: tensor, packed: packed!, pair: pair, scale: lora.scale, base: base
+                )
+                return (merged, true)
+            }
+            if adapterMergeMode == .zeroDequant {
+                throw Failure.refused("zero-dequant merge is not supported on layer \(base); check affine mode, group-size divisibility, and target format")
+            }
         }
         var weight = Self.dense(tensor, packed)
         if let pair, let lora { weight = try LoRAUpdate.merged(weight, pair, scale: lora.scale, layer: base) }
-        if let special { return encodedSpecial(special, weight: weight, base: base) }
-        guard let target else { return [key: cast(weight)] }
+        if let special { return (encodedSpecial(special, weight: weight, base: base), false) }
+        guard let target else { return ([key: cast(weight)], false) }
         let (wq, scales, biases) = MLX.quantized(weight, groupSize: target.groupSize, bits: target.bits, mode: target.mode)
-        return PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq)
+        return (PackedWeight(scales: scales, biases: biases, quantization: target).arrays(base, weight: wq), false)
     }
 
     func targetQuantization(

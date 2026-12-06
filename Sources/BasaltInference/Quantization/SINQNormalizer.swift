@@ -3,12 +3,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 
-package enum SINQRecipe: String, Sendable, CaseIterable, Codable {
-    case rtn
-    case sinq
-    case asinq = "a-sinq"
-    case moeRW = "moe-rw"
-}
+package typealias SINQRecipe = QuantizationRecipe
 
 package struct SINQConfig: Sendable, Equatable {
     package var iterations: Int

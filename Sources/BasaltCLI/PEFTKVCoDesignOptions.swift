@@ -102,7 +102,7 @@ extension TrainSubcommand {
         switch method {
         case nil, .lora: useDoRA = false
         case .dora: useDoRA = true
-        case .adalora, .phm, .oft, .moeLoRA:
+        case .adalora, .qalora, .phm, .oft, .moeLoRA:
             throw ValidationError("--longlora-group-size supports --adapter-method lora or dora")
         }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)

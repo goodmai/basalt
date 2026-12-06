@@ -21,7 +21,8 @@ public enum PHMAdapterApplicator {
         guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
             throw .invalidRequestStructure(details: "adapter: an adapter is already applied; revert it before applying another")
         }
-        let targets = try resolveTargets(in: model, spec: spec, targetSuffixes: targetSuffixes)
+        let allowGlobal: Bool = if case .adalora = spec.method { true } else { false }
+        let targets = try resolveTargets(in: model, spec: spec, targetSuffixes: targetSuffixes, allowGlobalScale: allowGlobal)
         for target in targets {
             let (outputDim, inputDim) = target.linear.shape
             try spec.method.validate(inputDim: inputDim, outputDim: outputDim, prefix: "adapter (\(target.fullPath))")
@@ -105,12 +106,28 @@ extension PHMAdapterApplicator {
     static func resolveTargets(
         in model: Module,
         spec: AdapterSpec,
-        targetSuffixes: [String]?
+        targetSuffixes: [String]?,
+        includeExtendedQuantized: Bool = false,
+        allowGlobalScale: Bool = false
     ) throws(BasaltError) -> [TargetProjection] {
         let blocks = LeJEPABackbone.layers(of: model)
         let explicitSuffixes = targetSuffixes ?? spec.targetSuffixes
+        let useExtended: Bool = if includeExtendedQuantized {
+            true
+        } else if case .qalora = spec.method {
+            true
+        } else {
+            false
+        }
         if !blocks.isEmpty {
-            return try resolveBlockTargets(in: model, blocks: blocks, layers: spec.layers, suffixes: explicitSuffixes)
+            return try resolveBlockTargets(
+                in: model,
+                blocks: blocks,
+                layers: spec.layers,
+                suffixes: explicitSuffixes,
+                includeExtendedQuantized: useExtended,
+                allowGlobalScale: allowGlobalScale
+            )
         }
         if let requested = spec.layers, requested != [0] {
             throw .invalidRequestStructure(details: "adapter: model has no transformer layer array for layers \(requested)")
@@ -119,7 +136,11 @@ extension PHMAdapterApplicator {
             .filter { !$0.0.isEmpty }
             .sorted { $0.0 < $1.0 }
             .compactMap { path, module -> TargetProjection? in
-                guard let linear = module as? Linear, MLXInferenceEngine.restorable(linear) else { return nil }
+                guard let linear = module as? Linear else { return nil }
+                let allowed = useExtended
+                    ? MLXInferenceEngine.restorableForLoRA(linear)
+                    : MLXInferenceEngine.restorable(linear, allowGlobalScale: allowGlobalScale)
+                guard allowed else { return nil }
                 if let explicitSuffixes, !matchesKey(path, suffixes: explicitSuffixes) { return nil }
                 return TargetProjection(fullPath: path, relativeKey: path, linear: linear)
             }
@@ -133,7 +154,9 @@ extension PHMAdapterApplicator {
         in model: Module,
         blocks: [Module],
         layers: [Int]?,
-        suffixes: [String]?
+        suffixes: [String]?,
+        includeExtendedQuantized: Bool = false,
+        allowGlobalScale: Bool = false
     ) throws(BasaltError) -> [TargetProjection] {
         let chosen = (layers ?? Array(blocks.indices)).sorted()
         guard !chosen.isEmpty, chosen.allSatisfy(blocks.indices.contains) else {
@@ -153,8 +176,11 @@ extension PHMAdapterApplicator {
             let blockModules = block.namedModules().filter { !$0.0.isEmpty }.sorted { $0.0 < $1.0 }
             for (key, child) in blockModules {
                 guard matchesKey(key, suffixes: activeSuffixes),
-                      let linear = child as? Linear,
-                      MLXInferenceEngine.restorable(linear) else { continue }
+                      let linear = child as? Linear else { continue }
+                let allowed = includeExtendedQuantized
+                    ? MLXInferenceEngine.restorableForLoRA(linear)
+                    : MLXInferenceEngine.restorable(linear, allowGlobalScale: allowGlobalScale)
+                guard allowed else { continue }
                 let fullPath = prefix.isEmpty ? key : "\(prefix).\(key)"
                 targets.append(TargetProjection(fullPath: fullPath, relativeKey: key, linear: linear))
             }
@@ -177,67 +203,96 @@ extension PHMAdapterApplicator {
     ) throws(BasaltError) -> [(String, Module)] {
         switch method {
         case .lora(let rank, let scale):
-            return targets.map { target in
-                (target.fullPath, LoRALinear.from(linear: target.linear, rank: rank, scale: scale))
-            }
+            return targets.map { ($0.fullPath, LoRALinear.from(linear: $0.linear, rank: rank, scale: scale)) }
         case .dora(let rank, let scale):
-            return targets.map { target in
-                (target.fullPath, DoRALinear.from(linear: target.linear, rank: rank, scale: scale))
-            }
+            return targets.map { ($0.fullPath, DoRALinear.from(linear: $0.linear, rank: rank, scale: scale)) }
+        case .qalora(let rank, let groupSize, let scale):
+            return try mapReplacements(targets) { try QALoRALinear.from(linear: $0.linear, rank: rank, groupSize: groupSize, scale: scale) }
         case .adalora(let initRank, _, let scale):
-            return try buildAdaLoRAReplacements(for: targets, defaultRank: initRank, scale: scale, allocatedRanks: nil, skipRandomInit: false)
+            return try buildAdaLoRAReplacements(for: targets, defaultRank: initRank, scale: scale)
         case .phm(let hypercomplexDim, let factorRank, let sharedBasis, let scale):
-            let sharedBank = sharedBasis ? PHMBasisBank(hypercomplexDim: hypercomplexDim) : nil
-            var replacements: [(String, Module)] = []
-            replacements.reserveCapacity(targets.count)
-            for (offset, target) in targets.enumerated() {
-                let mode: PHMBasisMode = if let sharedBank {
-                    offset == 0 ? .owned(sharedBank) : .borrowed(sharedBank)
-                } else {
-                    .independent
-                }
-                let adapted = try PHMLinear.from(
-                    linear: target.linear,
-                    hypercomplexDim: hypercomplexDim,
-                    factorRank: factorRank,
-                    scale: scale,
-                    basisMode: mode
-                )
-                replacements.append((target.fullPath, adapted))
-            }
-            return replacements
+            return try buildPHMReplacements(for: targets, hypercomplexDim: hypercomplexDim, factorRank: factorRank, sharedBasis: sharedBasis, scale: scale)
         case .oft(let blockSize, let parameterization, let blockShared):
-            var replacements: [(String, Module)] = []
-            replacements.reserveCapacity(targets.count)
-            for target in targets {
-                let adapted = try OFTLinear.from(
-                    linear: target.linear,
-                    blockSize: blockSize,
-                    parameterization: parameterization,
-                    blockShared: blockShared
-                )
-                replacements.append((target.fullPath, adapted))
-            }
-            return replacements
+            return try mapReplacements(targets) { try OFTLinear.from(linear: $0.linear, blockSize: blockSize, parameterization: parameterization, blockShared: blockShared) }
         case .moeLoRA(let moeConfig):
-            var replacements: [(String, Module)] = []
-            replacements.reserveCapacity(targets.count)
-            for target in targets {
-                let adapted = try MoELoRALinear.wrappedModule(linear: target.linear, config: moeConfig)
-                replacements.append((target.fullPath, adapted))
-            }
-            return replacements
+            return try mapReplacements(targets) { try MoELoRALinear.wrappedModule(linear: $0.linear, config: moeConfig) }
         }
     }
 }
 
 extension PHMAdapterApplicator {
+    private static func mapReplacements(
+        _ targets: [TargetProjection],
+        make: (TargetProjection) throws -> Module
+    ) throws(BasaltError) -> [(String, Module)] {
+        var replacements: [(String, Module)] = []
+        replacements.reserveCapacity(targets.count)
+        for target in targets {
+            do {
+                replacements.append((target.fullPath, try make(target)))
+            } catch let err as BasaltError {
+                throw err
+            } catch {
+                throw .invalidRequestStructure(details: MLXInferenceEngine.briefly(error))
+            }
+        }
+        return replacements
+    }
+
+    private static func buildPHMReplacements(
+        for targets: [TargetProjection],
+        hypercomplexDim: Int,
+        factorRank: Int,
+        sharedBasis: Bool,
+        scale: Float
+    ) throws(BasaltError) -> [(String, Module)] {
+        let sharedBank = sharedBasis ? PHMBasisBank(hypercomplexDim: hypercomplexDim) : nil
+        var replacements: [(String, Module)] = []
+        replacements.reserveCapacity(targets.count)
+        for (offset, target) in targets.enumerated() {
+            let mode: PHMBasisMode = if let sharedBank {
+                offset == 0 ? .owned(sharedBank) : .borrowed(sharedBank)
+            } else {
+                .independent
+            }
+            let adapted = try PHMLinear.from(
+                linear: target.linear, hypercomplexDim: hypercomplexDim, factorRank: factorRank, scale: scale, basisMode: mode
+            )
+            replacements.append((target.fullPath, adapted))
+        }
+        return replacements
+    }
+}
+
+extension PHMAdapterApplicator {
+    struct AdaLoRAApplyLayout {
+        var allocatedRanks: [String: Int]?
+        var perLayerScales: [String: Float]?
+        var activeRankScaling: Bool = true
+        var referenceRank: Int?
+        var skipRandomInit: Bool = false
+    }
+
     static func applyAdaLoRA(
         to model: Module,
         spec: AdapterSpec,
         allocatedRanks: [String: Int]? = nil,
         targetSuffixes: [String]? = nil,
         skipRandomInit: Bool = false
+    ) throws(BasaltError) -> [String] {
+        try applyAdaLoRA(
+            to: model,
+            spec: spec,
+            layout: AdaLoRAApplyLayout(allocatedRanks: allocatedRanks, skipRandomInit: skipRandomInit),
+            targetSuffixes: targetSuffixes
+        )
+    }
+
+    static func applyAdaLoRA(
+        to model: Module,
+        spec: AdapterSpec,
+        layout: AdaLoRAApplyLayout,
+        targetSuffixes: [String]? = nil
     ) throws(BasaltError) -> [String] {
         try spec.validate(prefix: "adapter")
         guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
@@ -246,14 +301,17 @@ extension PHMAdapterApplicator {
         guard case .adalora(let initRank, _, let scale) = spec.method else {
             throw .invalidRequestStructure(details: "adapter: applyAdaLoRA requires .adalora method")
         }
-        let targets = try resolveTargets(in: model, spec: spec, targetSuffixes: targetSuffixes)
+        var targets = try resolveTargets(in: model, spec: spec, targetSuffixes: targetSuffixes, allowGlobalScale: true)
+        if let allocated = layout.allocatedRanks {
+            let filtered = targets.filter { allocated[$0.fullPath] != nil }
+            if !filtered.isEmpty { targets = filtered }
+        }
         model.freeze()
         let replacements = try buildAdaLoRAReplacements(
             for: targets,
             defaultRank: initRank,
             scale: scale,
-            allocatedRanks: allocatedRanks,
-            skipRandomInit: skipRandomInit
+            layout: layout
         )
         updateLeafModules(in: model, updates: replacements)
         MLXInferenceEngine.settle(model)
@@ -264,18 +322,20 @@ extension PHMAdapterApplicator {
         for targets: [TargetProjection],
         defaultRank: Int,
         scale: Float,
-        allocatedRanks: [String: Int]?,
-        skipRandomInit: Bool
+        layout: AdaLoRAApplyLayout = AdaLoRAApplyLayout()
     ) throws(BasaltError) -> [(String, Module)] {
         var replacements: [(String, Module)] = []
         replacements.reserveCapacity(targets.count)
         for target in targets {
-            let rank = allocatedRanks?[target.fullPath] ?? defaultRank
+            let rank = layout.allocatedRanks?[target.fullPath] ?? defaultRank
+            let layerScale = layout.perLayerScales?[target.fullPath] ?? scale
             let adapted = try AdaLoRALinear.from(
                 linear: target.linear,
                 rank: rank,
-                scale: scale,
-                skipRandomInit: skipRandomInit
+                scale: layerScale,
+                activeRankScaling: layout.activeRankScaling,
+                referenceRank: layout.referenceRank ?? defaultRank,
+                skipRandomInit: layout.skipRandomInit
             )
             replacements.append((target.fullPath, adapted))
         }

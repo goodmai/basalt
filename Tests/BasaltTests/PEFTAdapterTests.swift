@@ -214,7 +214,7 @@ extension PEFTAdapterTests {
         switch name {
         case "missing_mag": config = config.replacingOccurrences(of: #""use_dora": false"#, with: #""use_dora": true"#)
         case "save": config = config.replacingOccurrences(of: #""modules_to_save": null"#, with: #""modules_to_save": ["lm_head"]"#)
-        case "pattern": config = config.replacingOccurrences(of: #""rank_pattern": {}"#, with: #""rank_pattern": {"q_proj": 8}"#)
+        case "pattern": config = config.replacingOccurrences(of: #""rank_pattern": {}"#, with: #""rank_pattern": {"q_proj": 0}"#)
         case "pissa": config = Self.config(extra: #", "init_lora_weights": "pissa_niter_4""#)
         case "alpha": config = Self.config(alpha: 0)
         case "unmatched": pairs[0] = Pair(path: "model.layers.99.mlp.down_proj", a: pairs[0].a, b: pairs[0].b)

@@ -8,6 +8,14 @@ struct AdapterState {
     var weights: [(String, MLXArray)] = []
     let optimizer: TrainingOptimizer
     var adaLoRA: AdaLoRAScheduleState? = nil
+    var attachedConfiguration: ConfiguredAdapter? = nil
+    var adaLoRAStats: AdaLoRAImportanceTracker? = nil
+    var spectralInit: SpectralInitBundle? = nil
+}
+
+struct SpectralStepConfig: Sendable {
+    var initMethod: AdapterInitMethod = .standard
+    var options: SpectralInitOptions = SpectralInitOptions()
 }
 
 struct AdapterSteps: Sendable {
@@ -20,6 +28,11 @@ struct AdapterSteps: Sendable {
     let method: AdapterMethod
     let lease: StepLease?
     let what: String
+    let initialAdapter: URL?
+    let baseContext: PEFTBaseContext
+    let adapterInit: AdapterInitMethod
+    let spectralOptions: SpectralInitOptions
+    let sourceModelDirectory: URL?
 
     func enter() async throws(BasaltError) -> Int? {
         let ticket = try await lease?.enter()
@@ -108,8 +121,24 @@ struct AdapterSteps: Sendable {
 
     func withAdapter<R>(_ state: inout AdapterState, context: ModelContext, _ body: (ModelContext, TrainingOptimizer, ConfiguredAdapter) throws -> R) throws -> R {
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
-        let configuration = try MLXInferenceEngine.attachConfiguredAdapter(
-            to: context.model, layers: layers, method: method, keys: keys, skipRandomInit: !state.weights.isEmpty)
+        let configuration: ConfiguredAdapter
+        if state.weights.isEmpty, let initialAdapter {
+            configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initialAdapter, to: context.model, baseContext: baseContext)
+            state.attachedConfiguration = configuration
+        } else if !state.weights.isEmpty, let attached = state.attachedConfiguration {
+            if case .lora(let loraCfg) = attached {
+                try ExtendedLoRAContainer.applyStructure(configuration: loraCfg, stateKeys: state.weights.map(\.0), to: context.model)
+            } else {
+                try MLXInferenceEngine.attachStructure(of: attached, to: context.model)
+            }
+            configuration = attached
+        } else if var bundle = state.spectralInit {
+            configuration = .lora(try SpectralLoRAApplicator.applyPrepared(to: context.model, bundle: &bundle))
+            state.spectralInit = bundle
+        } else {
+            configuration = try MLXInferenceEngine.attachConfiguredAdapter(
+                to: context.model, layers: layers, method: method, keys: keys, skipRandomInit: !state.weights.isEmpty)
+        }
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
@@ -135,6 +164,9 @@ struct AdapterSteps: Sendable {
     }
 
     func restore(_ state: inout AdapterState, from adapter: URL, context: ModelContext) throws {
+        if let restoredBundle = try AdapterCheckpoint.restoreSpectralInit(from: adapter) {
+            state.spectralInit = restoredBundle
+        }
         let trainable = try withAdapter(&state, context: context) { context, _, _ in
             Dictionary(uniqueKeysWithValues: context.model.trainableParameters().flattened().map { ($0.0, $0.1.shape) })
         }
@@ -142,23 +174,135 @@ struct AdapterSteps: Sendable {
     }
 }
 
+extension AdapterSteps {
+    func prepareSpectralInit(
+        _ state: inout AdapterState,
+        context: ModelContext,
+        calibrationSequences: [[Int]]
+    ) throws(BasaltError) {
+        guard adapterInit != .standard, state.spectralInit == nil else { return }
+        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: state.optimizer.usesQKClip)
+        let input = SpectralBundlePrepareInput(
+            method: method,
+            layers: layers,
+            keys: keys,
+            initMethod: adapterInit,
+            options: spectralOptions,
+            calibrationSequences: calibrationSequences
+        )
+        state.spectralInit = try SpectralLoRAApplicator.prepareBundle(for: context.model, input: input)
+    }
+
+    func saveOptions(for state: AdapterState) -> SpectralSaveOptions? {
+        guard let bundle = state.spectralInit else { return nil }
+        return SpectralSaveOptions(
+            initMethod: bundle.method,
+            exportMode: spectralOptions.exportMode,
+            perLayerRanks: bundle.perLayerRanks,
+            perLayerScales: bundle.perLayerScales,
+            sourceModelDirectory: sourceModelDirectory
+        )
+    }
+
+    static func calibrationSequences(
+        rows: [DistillRow],
+        initMethod: AdapterInitMethod,
+        options: SpectralInitOptions,
+        context: ModelContext
+    ) throws(BasaltError) -> [[Int]] {
+        guard initMethod.requiresCalibration else { return [] }
+        if initMethod.usesProtectedPrompts, let path = options.cordaProtectedPromptsPath {
+            return try protectedCalibrationSequences(at: path, limit: options.calibrationSamples, context: context)
+        }
+        return Array(rows.prefix(options.calibrationSamples).map(\.tokens))
+    }
+
+    private static func protectedCalibrationSequences(
+        at path: String,
+        limit: Int,
+        context: ModelContext
+    ) throws(BasaltError) -> [[Int]] {
+        let expanded = (path as NSString).expandingTildeInPath
+        let raw: String
+        do {
+            raw = try String(contentsOfFile: expanded, encoding: .utf8)
+        } catch {
+            throw .invalidRequestStructure(details: "corda: cannot read protected prompts file \(expanded): \(error.localizedDescription)")
+        }
+        var sequences: [[Int]] = []
+        for line in raw.split(whereSeparator: \.isNewline) where sequences.count < limit {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty,
+                  let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let prompt = PreferencePairsLoader.extractPrompt(from: obj) else { continue }
+            let ids = (try? MLXInferenceEngine.labPrompt(prompt, context)) ?? context.tokenizer.encode(text: prompt)
+            if !ids.isEmpty { sequences.append(ids) }
+        }
+        guard !sequences.isEmpty else {
+            throw .invalidRequestStructure(details: "corda: protected prompts file \(expanded) yielded no non-empty prompts")
+        }
+        return sequences
+    }
+}
+
+struct AdapterInitialSource: Sendable {
+    var url: URL? = nil
+    var baseContext: PEFTBaseContext = PEFTBaseContext()
+}
+
 extension MLXInferenceEngine {
-    func adapterSteps(layers: [Int]?, rank: Int, lease: StepLease?, what: String) throws(BasaltError) -> AdapterSteps {
+    func adapterSteps(
+        layers: [Int]?,
+        rank: Int,
+        lease: StepLease?,
+        what: String
+    ) throws(BasaltError) -> AdapterSteps {
         try adapterSteps(layers: layers, method: .lora(rank: rank, scale: 10.0), lease: lease, what: what)
     }
 
-    func adapterSteps(layers: [Int]?, method: AdapterMethod, lease: StepLease?, what: String) throws(BasaltError) -> AdapterSteps {
+    func adapterSteps(
+        layers: [Int]?,
+        method: AdapterMethod,
+        lease: StepLease?,
+        what: String,
+        initial: AdapterInitialSource = AdapterInitialSource(),
+        spectral: SpectralStepConfig = SpectralStepConfig()
+    ) throws(BasaltError) -> AdapterSteps {
         guard let container else { throw .modelNotLoaded }
         guard !modelModified else {
             throw .invalidRequestStructure(details: "\(what): an overlay or weights delta changes the live model; undo it before training on the base weights")
         }
         let rankValue: Int = switch method {
-        case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _): r
+        case .lora(let r, _), .dora(let r, _), .adalora(let r, _, _), .qalora(let r, _, _): r
         case .phm(_, let r, _, _): r
         case .oft(let b, _, _): b
         case .moeLoRA(let cfg): cfg.rank
         }
-        return AdapterSteps(engine: self, container: container, epoch: modelEpoch, fingerprint: modelFingerprint ?? modelDescription, layers: layers, rank: rankValue, method: method, lease: lease, what: what)
+        return AdapterSteps(
+            engine: self,
+            container: container,
+            epoch: modelEpoch,
+            fingerprint: modelFingerprint ?? modelDescription,
+            layers: layers,
+            rank: rankValue,
+            method: method,
+            lease: lease,
+            what: what,
+            initialAdapter: initial.url,
+            baseContext: initial.baseContext,
+            adapterInit: spectral.initMethod,
+            spectralOptions: spectral.options,
+            sourceModelDirectory: resolvedSourceDirectory()
+        )
+    }
+
+    func resolvedSourceDirectory() -> URL? {
+        guard !modelDescription.isEmpty else { return nil }
+        if FileManager.default.fileExists(atPath: modelDescription) {
+            return URL(fileURLWithPath: modelDescription)
+        }
+        return ModelCache.resolve(repoId: modelDescription)
     }
 
     func trainsOn(_ epoch: ModelEpoch) -> Bool { modelEpoch == epoch && !modelModified }

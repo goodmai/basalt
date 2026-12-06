@@ -10,13 +10,48 @@ struct LoRAUpdate {
         let m: MLXArray?
         let e: MLXArray?
         let moeConfig: MoELoRAConfig?
+        let qaGroupSize: Int?
+        let ircGamma: MLXArray?
+        let scaleOverride: Float?
 
-        init(a: MLXArray, b: MLXArray, m: MLXArray? = nil, e: MLXArray? = nil, moeConfig: MoELoRAConfig? = nil) {
+        init(
+            a: MLXArray,
+            b: MLXArray,
+            m: MLXArray? = nil,
+            e: MLXArray? = nil,
+            moeConfig: MoELoRAConfig? = nil,
+            scaleOverride: Float? = nil
+        ) {
             self.a = a
             self.b = b
             self.m = m
             self.e = e
             self.moeConfig = moeConfig
+            self.qaGroupSize = nil
+            self.ircGamma = nil
+            self.scaleOverride = scaleOverride
+        }
+
+        init(a: MLXArray, b: MLXArray, qaGroupSize: Int) {
+            self.a = a
+            self.b = b
+            self.m = nil
+            self.e = nil
+            self.moeConfig = nil
+            self.qaGroupSize = qaGroupSize
+            self.ircGamma = nil
+            self.scaleOverride = nil
+        }
+
+        init(a: MLXArray, b: MLXArray, ircGamma: MLXArray?) {
+            self.a = a
+            self.b = b
+            self.m = nil
+            self.e = nil
+            self.moeConfig = nil
+            self.qaGroupSize = nil
+            self.ircGamma = ircGamma
+            self.scaleOverride = nil
         }
     }
 
@@ -30,32 +65,44 @@ struct LoRAUpdate {
         self.extras = extras
     }
 
-    init(directory: URL, keys: [String: URL], moeFuseMean: Bool = false) throws {
+    init(
+        directory: URL,
+        keys: [String: URL],
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
+        moeFuseMean: Bool = false
+    ) throws {
         if PEFTLoRAReader.isPEFT(directory) {
-            self = try LoRAUpdate(peftDirectory: directory, keys: keys)
+            self = try LoRAUpdate(peftDirectory: directory, keys: keys, baseContext: baseContext)
             return
         }
         let configURL = directory.appending(component: "adapter_config.json")
         let configData = try Data(contentsOf: configURL)
-        let probed = MLXInferenceEngine.probeFineTuneType(directory)
-        if probed == "adalora" {
+        switch MLXInferenceEngine.probeFineTuneType(directory) {
+        case "adalora":
             self = try LoRAUpdate(adaLoRAData: configData, directory: directory, keys: keys)
-            return
-        }
-        if probed == "moe_lora" {
+        case "qalora":
+            self = try LoRAUpdate(qaLoRAData: configData, directory: directory, keys: keys)
+        case "ir_qlora":
+            self = try LoRAUpdate(irQLoRAData: configData, directory: directory, keys: keys)
+        case "moe_lora":
             guard moeFuseMean else {
                 throw WeightConverter.Failure.refused(
                     "adapter '\(directory.lastPathComponent)' is a dynamic token-routed MoE-LoRA adapter and cannot be statically folded without collapsing routing; pass --moe-fuse-mean (or moe_fuse_mean: true) to fold the uniform mean expert delta"
                 )
             }
             self = try LoRAUpdate(moeLoRAData: configData, directory: directory, keys: keys)
-            return
+        default:
+            self = try LoRAUpdate(mlxLoRAData: configData, directory: directory, keys: keys, baseContext: baseContext)
         }
-        self = try LoRAUpdate(mlxLoRAData: configData, directory: directory, keys: keys)
     }
 
-    private init(mlxLoRAData: Data, directory: URL, keys: [String: URL]) throws {
+    private init(mlxLoRAData: Data, directory: URL, keys: [String: URL], baseContext: PEFTBaseContext) throws {
         let configuration = try JSONDecoder().decode(LoRAConfiguration.self, from: mlxLoRAData)
+        let jsonObject = (try? JSONSerialization.jsonObject(with: mlxLoRAData)) as? [String: Any]
+        if let refusal = baseContext.basaltSpectralResidualRefusal(in: jsonObject) {
+            throw WeightConverter.Failure.malformed(refusal)
+        }
+        let perLayerScales = jsonObject?["per_layer_scales"] as? [String: Double]
         let arrays = try loadArrays(url: directory.appending(component: "adapters.safetensors"))
         let isDoRA = configuration.fineTuneType == .dora
         var pairs: [String: Pair] = [:]
@@ -65,7 +112,8 @@ struct LoRAUpdate {
                 throw WeightConverter.Failure.malformed("adapter layer \(base) has no lora_b or is not in the model")
             }
             let mag = try Self.resolveMagnitude(in: arrays, base: base, isDoRA: isDoRA)
-            pairs[base] = Pair(a: a, b: b, m: mag)
+            let overrideScale = perLayerScales?[base].map(Float.init)
+            pairs[base] = Pair(a: a, b: b, m: mag, scaleOverride: overrideScale)
         }
         guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no lora_a/lora_b pairs") }
         if let orphanM = arrays.keys.first(where: { $0.hasSuffix(".m") && pairs[String($0.dropLast(2))] == nil }) {
@@ -92,16 +140,24 @@ struct LoRAUpdate {
     private init(adaLoRAData: Data, directory: URL, keys: [String: URL]) throws {
         let configuration = try JSONDecoder().decode(AdaLoRAAdapterConfiguration.self, from: adaLoRAData)
         let arrays = try loadArrays(url: directory.appending(component: "adapters.safetensors"))
+        let params = configuration.adaloraParameters
         var pairs: [String: Pair] = [:]
         for (key, a) in arrays where key.hasSuffix(".lora_a") {
             let base = String(key.dropLast(".lora_a".count))
             guard let b = arrays[base + ".lora_b"], let e = arrays[base + ".lora_e"], keys[base + ".weight"] != nil else {
                 throw WeightConverter.Failure.malformed("AdaLoRA layer \(base) is missing lora_b, lora_e, or matching base weight")
             }
-            pairs[base] = Pair(a: a, b: b, e: e)
+            let layerScale: Float? = if let explicit = params.perLayerScales?[base] {
+                explicit
+            } else if params.activeRankScaling == true {
+                params.scale * Float(params.initRank) / Float(max(params.allocatedRanks?[base] ?? e.dim(0), 1))
+            } else {
+                nil
+            }
+            pairs[base] = Pair(a: a, b: b, e: e, scaleOverride: layerScale)
         }
         guard !pairs.isEmpty else { throw WeightConverter.Failure.malformed("\(directory.path) holds no AdaLoRA weights") }
-        self.scale = configuration.adaloraParameters.scale
+        self.scale = params.scale
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
     }
@@ -134,14 +190,17 @@ struct LoRAUpdate {
         self.pairs = pairs
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
     }
+}
 
+extension LoRAUpdate {
     static func merged(_ weight: MLXArray, _ pair: Pair, scale: Float, layer: String) throws -> MLXArray {
+        let effectiveScale = pair.scaleOverride ?? scale
         if let moeConfig = pair.moeConfig {
             let denseDelta = MoELoRAMath.materializeMeanDelta(loraA: pair.a, loraB: pair.b, config: moeConfig)
             guard denseDelta.shape == weight.shape else {
                 throw WeightConverter.Failure.malformed("adapter \(layer): update \(denseDelta.shape) does not fit weight \(weight.shape)")
             }
-            return (weight.asType(.float32) + MLXArray(scale) * denseDelta.asType(.float32)).asType(weight.dtype)
+            return (weight.asType(.float32) + MLXArray(effectiveScale) * denseDelta.asType(.float32)).asType(weight.dtype)
         }
         let a = pair.a.asType(.float32)
         let b = pair.b.asType(.float32)
@@ -152,13 +211,20 @@ struct LoRAUpdate {
                 throw WeightConverter.Failure.malformed("AdaLoRA \(layer): incompatible triplet shapes \(a.shape), \(e32.shape), \(b.shape)")
             }
             delta = matmul(a * e32.reshaped([1, -1]), b).T
+        } else if let qaGroupSize = pair.qaGroupSize {
+            delta = qaLoRADelta(a: a, b: b, qaGroupSize: qaGroupSize)
         } else {
             delta = a.ndim == 3 ? matmul(b, a) : matmul(a, b).T
         }
         guard delta.shape == weight.shape else {
             throw WeightConverter.Failure.malformed("adapter \(layer): update \(delta.shape) does not fit weight \(weight.shape)")
         }
-        let adapted = weight.asType(.float32) + scale * delta
+        var adapted = weight.asType(.float32) + effectiveScale * delta
+        if let ircGamma = pair.ircGamma {
+            adapted = adapted + IRQLoRAMath.ircDenseMatrix(
+                inputDim: weight.dim(1), outputDim: weight.dim(0), gamma: ircGamma
+            )
+        }
         guard let m = pair.m else {
             return adapted.asType(weight.dtype)
         }
@@ -172,13 +238,13 @@ struct LoRAUpdate {
 }
 
 extension LoRAUpdate {
-    init(peftDirectory directory: URL, keys: [String: URL]) throws {
+    init(peftDirectory directory: URL, keys: [String: URL], baseContext: PEFTBaseContext = PEFTBaseContext()) throws {
         let configuration = try Self.loadPEFTConfig(at: directory)
-        if let refusal = configuration.refusal {
+        if let refusal = configuration.refusal(baseContext: baseContext) {
             throw WeightConverter.Failure.malformed(refusal)
         }
         let raw = try Self.loadPEFTWeights(at: directory)
-        let resolved = try Self.collectPEFTPairs(raw: raw, dora: configuration.dora, keys: keys, directory: directory)
+        let resolved = try Self.collectPEFTPairs(raw: raw, config: configuration, keys: keys, directory: directory)
         self.scale = configuration.scale
         self.pairs = resolved
         self.extras = try Self.loadLongLoRAExtras(in: directory, modelKeys: keys)
@@ -203,58 +269,79 @@ extension LoRAUpdate {
 
     private static func collectPEFTPairs(
         raw: [String: MLXArray],
-        dora: Bool,
+        config: PEFTLoRAConfiguration,
         keys: [String: URL],
         directory: URL
     ) throws -> [String: Pair] {
-        var aByLayer: [String: MLXArray] = [:]
-        var bByLayer: [String: MLXArray] = [:]
-        var mByLayer: [String: MLXArray] = [:]
+        var collected = PEFTCollectedTensors()
         for (key, tensor) in raw {
             guard let parsed = PEFTLoRAReader.parseWeightKey(key) else {
-                throw WeightConverter.Failure.malformed("\(key) is not a lora_A, lora_B, or lora_magnitude_vector weight")
+                throw WeightConverter.Failure.malformed("\(key) is not a recognized PEFT adapter tensor")
             }
-            if parsed.kind == .doraMagnitude && !dora {
+            if parsed.kind == .doraMagnitude && !config.dora {
                 throw WeightConverter.Failure.malformed("\(key) requires use_dora: true")
             }
             guard let matched = matchedWeightBase(parsed.peftPath, in: keys) else {
                 throw WeightConverter.Failure.malformed("\(key) belongs to no linear weight in the source model")
             }
             switch parsed.kind {
-            case .loraA:
-                aByLayer[matched] = tensor.transposed()
-            case .loraB:
-                bByLayer[matched] = tensor.transposed()
+            case .loraA: collected.a[matched] = tensor.transposed()
+            case .loraB: collected.b[matched] = tensor.transposed()
+            case .loraE: collected.e[matched] = PEFTLoRAReader.normalizedAdaLoRAE(tensor, dtype: .float32, key: key)
+            case .rankNum: collected.rankNum[matched] = PEFTLoRAReader.scalarRankNum(tensor)
             case .doraMagnitude:
                 guard let normalized = PEFTLoRAReader.normalizedMagnitude(tensor) else {
                     throw WeightConverter.Failure.malformed("PEFT DoRA magnitude \(key) has unsupported shape \(tensor.shape)")
                 }
-                mByLayer[matched] = normalized
+                collected.m[matched] = normalized
             }
         }
-        return try buildPEFTPairs(aByLayer: aByLayer, bByLayer: bByLayer, mByLayer: mByLayer, dora: dora, directory: directory)
+        return try buildPEFTPairs(layers: collected, config: config, directory: directory)
+    }
+
+    private struct PEFTCollectedTensors {
+        var a: [String: MLXArray] = [:]
+        var b: [String: MLXArray] = [:]
+        var e: [String: MLXArray] = [:]
+        var rankNum: [String: Float] = [:]
+        var m: [String: MLXArray] = [:]
     }
 
     private static func buildPEFTPairs(
-        aByLayer: [String: MLXArray],
-        bByLayer: [String: MLXArray],
-        mByLayer: [String: MLXArray],
-        dora: Bool,
+        layers: PEFTCollectedTensors,
+        config: PEFTLoRAConfiguration,
         directory: URL
     ) throws -> [String: Pair] {
-        let allLayers = Set(aByLayer.keys).union(bByLayer.keys).union(mByLayer.keys)
+        let allLayers = Set(layers.a.keys).union(layers.b.keys).union(layers.m.keys).union(layers.e.keys)
         guard !allLayers.isEmpty else {
             throw WeightConverter.Failure.malformed("\(directory.path) holds no PEFT lora_A/lora_B pairs")
         }
         var resolved: [String: Pair] = [:]
         for layer in allLayers {
-            guard let a = aByLayer[layer], let b = bByLayer[layer] else {
+            guard let a = layers.a[layer], let b = layers.b[layer] else {
                 throw WeightConverter.Failure.malformed("PEFT adapter layer \(layer) has only one of lora_A and lora_B")
             }
-            if dora && mByLayer[layer] == nil {
-                throw WeightConverter.Failure.malformed("PEFT DoRA layer \(layer) is missing lora_magnitude_vector")
+            if config.isAdaLoRA {
+                guard let e = layers.e[layer] else {
+                    throw WeightConverter.Failure.malformed("PEFT AdaLoRA layer \(layer) is missing lora_E")
+                }
+                let effRank = max(Float(1), layers.rankNum[layer] ?? Float(max(1, e.dim(0))))
+                resolved[layer] = Pair(a: a, b: b, e: e, scaleOverride: config.alpha / effRank)
+            } else {
+                if config.dora && layers.m[layer] == nil {
+                    throw WeightConverter.Failure.malformed("PEFT DoRA layer \(layer) is missing lora_magnitude_vector")
+                }
+                if config.hasPatternOverrides {
+                    let expectedRank = config.resolvedRank(for: layer)
+                    guard a.dim(1) == expectedRank else {
+                        throw WeightConverter.Failure.malformed(
+                            "PEFT adapter layer \(layer) has rank \(a.dim(1)), expected \(expectedRank) from rank_pattern"
+                        )
+                    }
+                }
+                let layerScale = config.hasPatternOverrides ? config.resolvedScale(for: layer, rank: a.dim(1)) : nil
+                resolved[layer] = Pair(a: a, b: b, m: config.dora ? layers.m[layer] : nil, scaleOverride: layerScale)
             }
-            resolved[layer] = Pair(a: a, b: b, m: dora ? mByLayer[layer] : nil)
         }
         return resolved
     }

@@ -50,8 +50,14 @@ extension MLXInferenceEngine {
             verdict: AdapterVerdict(overlay: nil, report: nil))
         guard !pairs.isEmpty else { return report }
         guard self.container === container else { throw .inferenceError("the model changed while answers were collected; nothing was trained") }
+        let baseContext = PEFTBaseContext.fromModelDirectory(
+            modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
+            assumeResidualBase: request.assumeResidualBase ?? false
+        )
         let run = try await Self.labRun(container) { [pairs] context in
-            try Self.trainAdapter(pairs, heldOut: heldOut, request: request, directory: directory, context: context)
+            try Self.trainAdapter(
+                pairs, heldOut: heldOut, request: request, directory: directory, context: context, baseContext: baseContext
+            )
         }
         guard self.container === container else { throw .inferenceError("the model changed during training; the adapter in \(directory.path) was not applied") }
         report.losses = run.losses
@@ -82,6 +88,9 @@ extension MLXInferenceEngine {
         if let adpo = request.adpo { try adpo.validate(prefix: "train") }
         if let ema = request.emaDecay {
             guard ema.isFinite, ema > 0, ema < 1 else { throw refused("emaDecay must lie in (0, 1)") }
+        }
+        if request.spectralOptions?.exportMode == .residualBase {
+            throw refused("spectralExport residual-base cannot apply as an overlay onto the unmodified live model")
         }
     }
 
@@ -142,12 +151,19 @@ extension MLXInferenceEngine {
     }
 
     static func trainAdapter(
-        _ pairs: [TrainingTask], heldOut: [TrainingTask], request: TrainRequest, directory: URL, context: ModelContext
+        _ pairs: [TrainingTask],
+        heldOut: [TrainingTask],
+        request: TrainRequest,
+        directory: URL,
+        context: ModelContext,
+        baseContext: PEFTBaseContext = PEFTBaseContext()
     ) throws -> TrainingRun {
         let method = configuredMethod(explicit: request.method, fallbackRank: request.rank)
         let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
         let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
-        let configuration = try attachConfiguredAdapter(to: context.model, layers: request.layers, method: method, keys: keys)
+        let configuration = try attachInitialOrConfiguredAdapter(
+            request: request, method: method, keys: keys, model: context.model, baseContext: baseContext
+        )
         TrainingOptimizerFactory.warnIfUnscaledQuantizedLoRAPlus(
             model: context.model,
             learningRate: request.learningRate,
@@ -164,9 +180,18 @@ extension MLXInferenceEngine {
         let parameters = LoRATrain.Parameters(
             batchSize: min(4, texts.count), iterations: request.iterations, stepsPerReport: 1, stepsPerEval: Int.max, validationBatches: 1)
         let optimizer = TrainingOptimizerFactory.make(options: request.effectiveOptimizerOptions, learningRate: request.learningRate)
-        let (losses, nonFiniteStep, ema) = try runLoRALoop(
-            texts: texts, parameters: parameters, optimizer: optimizer, emaDecay: request.emaDecay, context: context
-        )
+        let (losses, nonFiniteStep, ema) = if case .adalora = method {
+            try AdaLoRALoopSupport.runAdaLoRASFTLoop(
+                texts: texts,
+                config: AdaLoRALoopSupport.makeSFTConfig(method: method, request: request, batchSize: parameters.batchSize),
+                optimizer: optimizer,
+                context: context
+            )
+        } else {
+            try runLoRALoop(
+                texts: texts, parameters: parameters, optimizer: optimizer, emaDecay: request.emaDecay, context: context
+            )
+        }
         try Task.checkCancellation()
         if let step = nonFiniteStep {
             throw BasaltError.modelInferenceError(details: "adapter training diverged with non-finite loss at step \(step)")
@@ -181,6 +206,32 @@ extension MLXInferenceEngine {
         return TrainingRun(losses: reported(losses), accuracyAfter: after, emaApplied: emaApplied)
     }
 
+    private static func attachInitialOrConfiguredAdapter(
+        request: TrainRequest,
+        method: AdapterMethod,
+        keys: [String]?,
+        model: any LanguageModel,
+        baseContext: PEFTBaseContext
+    ) throws -> ConfiguredAdapter {
+        guard let initPath = request.initialAdapterPath else {
+            return try attachConfiguredAdapter(to: model, layers: request.layers, method: method, keys: keys)
+        }
+        let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
+        let effectiveBase = OfflineDPOTrainer.resolveBaseContext(
+            modelDirectory: nil,
+            initialAdapterURL: initURL,
+            assumeResidualBase: request.assumeResidualBase
+        )
+        let mergedBase = PEFTBaseContext(
+            quantAlignedInit: baseContext.quantAlignedInit ?? effectiveBase.quantAlignedInit,
+            assumeResidualBase: baseContext.assumeResidualBase || effectiveBase.assumeResidualBase,
+            recomputeSpectralResidual: baseContext.recomputeSpectralResidual || effectiveBase.recomputeSpectralResidual
+        )
+        return try OfflineDPOTrainer.attachInitialAdapter(at: initURL, to: model, baseContext: mergedBase)
+    }
+}
+
+extension MLXInferenceEngine {
     static func loraBlocks(of model: Module) -> [Module] {
         LeJEPABackbone.layers(of: model)
     }
@@ -240,7 +291,9 @@ extension MLXInferenceEngine {
         model.unfreeze()
         model.invalidateCompiledTraces()
     }
+}
 
+extension MLXInferenceEngine {
     static func labLoss(_ model: any LanguageModel, _ inputs: MLXArray, _ targets: MLXArray, _ lengths: MLXArray) -> (MLXArray, MLXArray) {
         let ((loss, tokens), aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
             let logits = model(inputs, cache: nil).asType(.float32)
