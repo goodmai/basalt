@@ -23,6 +23,7 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "intervene",
         "containers_pull",
         "containers_push",
+        "basalt_mutate",
     ]
 
     public var mutatingTools: Set<String>

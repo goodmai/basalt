@@ -252,15 +252,54 @@ public actor PocketTTSSynthesizer: SpeechSynthesizer {
     public init(directory: URL, modelID: String? = nil) throws(BasaltError) {
         let resolvedID = modelID ?? directory.lastPathComponent
         self.modelID = resolvedID
-        self.codecConfig = .tiny
-        let builtCodec = MimiStreamingCodec(config: .tiny, seed: 580)
-        try ISTFTNetSynthesizer.loadSafetensorsIfPresent(in: directory, into: builtCodec)
-        self.codec = builtCodec
+        let resolvedConfig = try MimiCodecConfig.from(directory: directory)
+        self.codecConfig = resolvedConfig
+        let builtCodec = MimiStreamingCodec(config: resolvedConfig, seed: 580)
         let emb = withRandomState(MLXRandom.RandomState(seed: 581)) {
-            Embedding(embeddingCount: 256, dimensions: builtCodec.config.numCodebooks)
+            Embedding(embeddingCount: 256, dimensions: resolvedConfig.numCodebooks)
         }
+        try Self.loadStrictCheckpoint(in: directory, codec: builtCodec, tokenTable: emb)
         eval(emb)
+        self.codec = builtCodec
         self.tokenTable = emb
+    }
+
+    private static func loadStrictCheckpoint(
+        in directory: URL,
+        codec: MimiStreamingCodec,
+        tokenTable: Embedding
+    ) throws(BasaltError) {
+        let (raw, sourcePath) = try TTSStrictWeightLoader.loadDirectoryTensors(
+            in: directory,
+            preferredSingleFiles: ["pocket_tts.safetensors", "mimi.safetensors", "model.safetensors"],
+            allowMultiFileFallback: true,
+            family: "pocket_tts"
+        )
+        var codecTensors: [String: MLXArray] = [:]
+        var tableWeight: MLXArray?
+        for (key, value) in raw {
+            if key == "token_table.weight" {
+                tableWeight = value
+            } else if key.hasPrefix("codec.") {
+                codecTensors[String(key.dropFirst("codec.".count))] = value
+            } else {
+                codecTensors[key] = value
+            }
+        }
+        if let tableWeight {
+            guard tableWeight.shape == tokenTable.weight.shape else {
+                throw .weightsCorrupted(
+                    path: sourcePath,
+                    reason: "pocket_tts: token_table.weight shape mismatch: expected \(tokenTable.weight.shape), got \(tableWeight.shape)"
+                )
+            }
+            do {
+                try tokenTable.update(parameters: ModuleParameters.unflattened([("weight", tableWeight.asType(.float32))]), verify: .all)
+            } catch {
+                throw .weightsCorrupted(path: sourcePath, reason: "pocket_tts: token_table update failed: \(error.localizedDescription)")
+            }
+        }
+        _ = try MimiWeightLoader.applyStrictDictionary(codecTensors, path: sourcePath, into: codec)
     }
 
     public var voices: [VoiceSpec] {

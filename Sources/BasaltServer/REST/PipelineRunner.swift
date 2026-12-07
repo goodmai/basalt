@@ -48,14 +48,14 @@ struct PipelineRunner: Sendable {
     }
 
     func run(
-        _ request: PipelineRequest, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
+        _ request: PipelineRequest, graph: String = ComposeSpec.defaultPipeline, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
     ) async throws(BasaltError) -> PipelineResponse {
         guard let swap = stages.swap else {
-            return try await runStages(request, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
+            return try await runStages(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
         }
         do {
             return try await swap.serial.boundedExclusively {
-                try await self.runStages(request, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
+                try await self.runStages(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
             }
         } catch {
             throw error as? BasaltError ?? .cancelled
@@ -63,7 +63,7 @@ struct PipelineRunner: Sendable {
     }
 
     func runStages(
-        _ request: PipelineRequest, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
+        _ request: PipelineRequest, graph: String = ComposeSpec.defaultPipeline, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
     ) async throws(BasaltError) -> PipelineResponse {
         let perceivers = await perceivers()
         if let missing = PipelineCore.missingStage(request, perceivers: perceivers, hasDecisions: decisions != nil) { throw .invalidRequestStructure(details: missing) }
@@ -90,7 +90,7 @@ struct PipelineRunner: Sendable {
         receipt.epistemic = decided.epistemic
         if decided.epistemic?.action == .escalate { receipt.escalated = true }
         await chat.sessionLog?.logPipeline(origin: origin, sessionId: sessionId, receipt: receipt)
-        await chat.telemetry.recordPipeline(receipt, questions: request.questions, answers: executed.answers)
+        await chat.telemetry.recordPipeline(receipt, graph: graph, questions: request.questions, answers: executed.answers)
         return PipelineResponse(perceived: perceived, answers: executed.answers, system2: executed.system2, receipt: receipt)
     }
 

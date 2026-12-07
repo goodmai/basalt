@@ -117,6 +117,7 @@ package struct GraphRunner: Sendable {
         )
         response.error = state.cancelledReason
         response.pipelineResponse = projectPipelineResponse(input: validInput, state: state, ms: ms)
+        await chat.telemetry.recordGraphRun(response)
         return response
     }
 

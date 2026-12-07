@@ -17,6 +17,27 @@ struct DPOEvalMetrics: Sendable {
     let klDivergence: Float
 }
 
+struct DPOEvalRunInput {
+    let tokenized: [TokenizedPreferencePair]
+    let cached: [CachedDPOPair]
+    let configuration: ConfiguredAdapter
+    let directory: URL
+    let family: String?
+    let rubricSummary: RubricPairFilterSummary?
+}
+
+struct DPOReportContext: Sendable {
+    let directory: URL
+    let losses: [Float]
+    let before: DPOEvalMetrics
+    let after: DPOEvalMetrics
+    let entropyBefore: Float
+    let entropyAfter: Float
+    let gatePassed: Bool?
+    let stabilitySummary: TrainingStabilitySummary?
+    let rubricSummary: RubricPairFilterSummary?
+}
+
 struct EntropyGuardContext: Sendable {
     let subset: [TokenizedPreferencePair]
     let entropyBefore: Float
@@ -97,7 +118,8 @@ public enum OfflineDPOTrainer {
         if config.qat != nil {
             try QATAdapterApplicator.validateCompatibility(method: config.method, prefix: prefix)
         }
-        let tokenized = try tokenize(pairs, maxSeqLen: config.maxSeqLen, context: context)
+        let (effectivePairs, rubricSummary) = try applyRubricFilter(pairs: pairs, config: config, context: context, prefix: prefix)
+        let tokenized = try tokenize(effectivePairs, maxSeqLen: config.maxSeqLen, context: context)
         guard !tokenized.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "\(prefix): no valid tokenized preference pairs within maxSeqLen \(config.maxSeqLen)")
         }
@@ -118,30 +140,94 @@ public enum OfflineDPOTrainer {
                 to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: configuration))
         }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: prefix) }
-        let evalSubset = Array(tokenized.prefix(min(4, tokenized.count)))
+        return try runEvaluatedDPO(
+            DPOEvalRunInput(
+                tokenized: tokenized,
+                cached: cached,
+                configuration: configuration,
+                directory: directory,
+                family: family,
+                rubricSummary: rubricSummary
+            ),
+            config: config,
+            model: context
+        )
+    }
+
+    private static func runEvaluatedDPO(
+        _ input: DPOEvalRunInput,
+        config: OfflineDPOConfig,
+        model context: ModelContext
+    ) throws -> OfflineDPOReport {
+        let evalSubset = Array(input.tokenized.prefix(min(4, input.tokenized.count)))
         let (entropyBefore, before) = QATAdapterApplicator.withCachedInference(in: context.model) {
-            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: cached, config: config))
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: input.cached, config: config))
         }
         let (losses, stabilitySummary) = try optimizeLoop(
-            items: cached,
+            items: input.cached,
             evalContext: EntropyGuardContext(subset: evalSubset, entropyBefore: entropyBefore),
             config: config,
             model: context.model
         ) { batch in batchObjective(model: context.model, batch: batch, config: config) }
         let (entropyAfter, after) = QATAdapterApplicator.withCachedInference(in: context.model) {
-            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: cached, config: config))
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: input.cached, config: config))
         }
         let gatePassed: Bool? = try config.gate.map { g in
-            try QATAdapterApplicator.withCachedInference(in: context.model) { try MLXInferenceEngine.gate(g, context: context, live: [:], family: family).passed }
+            try QATAdapterApplicator.withCachedInference(in: context.model) { try MLXInferenceEngine.gate(g, context: context, live: [:], family: input.family).passed }
         }
-        try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
-        var report = OfflineDPOReport(outputPath: directory.path)
-        (report.losses, report.meanMarginBefore, report.meanMarginAfter) = (losses, before.meanMargin, after.meanMargin)
-        (report.preferenceAccuracyBefore, report.preferenceAccuracyAfter, report.klDivergence) = (before.accuracy, after.accuracy, after.klDivergence)
-        (report.gatePassed, report.stabilitySummary) = (gatePassed, stabilitySummary)
-        (report.entropyBefore, report.entropyAfter) = (entropyBefore, entropyAfter)
-        report.sharpeningTax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: entropyAfter)
+        try MLXInferenceEngine.saveConfiguredAdapter(input.configuration, model: context.model, to: input.directory)
+        return buildDPOReport(DPOReportContext(
+            directory: input.directory,
+            losses: losses,
+            before: before,
+            after: after,
+            entropyBefore: entropyBefore,
+            entropyAfter: entropyAfter,
+            gatePassed: gatePassed,
+            stabilitySummary: stabilitySummary,
+            rubricSummary: input.rubricSummary
+        ))
+    }
+
+    private static func buildDPOReport(_ ctx: DPOReportContext) -> OfflineDPOReport {
+        var report = OfflineDPOReport(outputPath: ctx.directory.path)
+        (report.losses, report.meanMarginBefore, report.meanMarginAfter) = (ctx.losses, ctx.before.meanMargin, ctx.after.meanMargin)
+        (report.preferenceAccuracyBefore, report.preferenceAccuracyAfter, report.klDivergence) = (ctx.before.accuracy, ctx.after.accuracy, ctx.after.klDivergence)
+        (report.gatePassed, report.stabilitySummary) = (ctx.gatePassed, ctx.stabilitySummary)
+        (report.entropyBefore, report.entropyAfter) = (ctx.entropyBefore, ctx.entropyAfter)
+        report.sharpeningTax = ADPOMetrics.sharpeningTax(before: ctx.entropyBefore, after: ctx.entropyAfter)
+        report.rubricFilteredPairs = ctx.rubricSummary?.filteredCount
+        report.rubricMeanMargin = ctx.rubricSummary?.meanMargin
         return report
+    }
+
+    private static func applyRubricFilter(
+        pairs: [PreferencePair],
+        config: OfflineDPOConfig,
+        context: ModelContext,
+        prefix: String
+    ) throws -> ([PreferencePair], RubricPairFilterSummary?) {
+        let activeRubric: RubricDefinition?
+        if let inline = config.rubric {
+            try inline.validate(prefix: prefix)
+            activeRubric = inline
+        } else if let path = config.rubricPath {
+            activeRubric = try RubricDefinition.load(from: path, prefix: prefix)
+        } else {
+            activeRubric = nil
+        }
+        guard let activeRubric else { return (pairs, nil) }
+        let judge = activeRubric.containsJudgeCriterion ? AutoRubricSynthesizer.makeSyncModelJudge(context: context) : nil
+        let summary = AutoRubricSynthesizer.filterAndScorePairsSync(
+            pairs,
+            rubric: activeRubric,
+            minMargin: config.minRubricMargin ?? 0.0,
+            judge: judge
+        )
+        guard !summary.kept.isEmpty else {
+            throw BasaltError.invalidRequestStructure(details: "\(prefix): rubric filtered out all \(pairs.count) preference pairs")
+        }
+        return (summary.kept, summary)
     }
 }
 

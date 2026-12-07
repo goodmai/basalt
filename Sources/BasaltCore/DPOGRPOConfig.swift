@@ -136,6 +136,9 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var ktoZ0EMADecay: Float? = nil
     public var qat: QATTrainConfig? = nil
     public var adaLoRASchedule: AdaLoRARankScheduleConfig?
+    public var rubricPath: String? = nil
+    public var rubric: RubricDefinition? = nil
+    public var minRubricMargin: Float? = nil
 
     public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
@@ -248,6 +251,13 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
         try qat?.validate(prefix: prefix)
+        if let rubricPath, rubricPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw .invalidRequestStructure(details: "\(prefix): rubricPath cannot be empty")
+        }
+        try rubric?.validate(prefix: prefix)
+        if let minRubricMargin {
+            try ConfigBounds.requireNonNegative(minRubricMargin, max: 1000, name: "minRubricMargin", prefix: prefix)
+        }
     }
 }
 
@@ -264,6 +274,8 @@ public struct OfflineDPOReport: Sendable, Equatable, Codable {
     public var entropyBefore: Float?
     public var entropyAfter: Float?
     public var sharpeningTax: Float?
+    public var rubricFilteredPairs: Int?
+    public var rubricMeanMargin: Float?
 
     public init(outputPath: String = "") {
         self.outputPath = outputPath
@@ -301,6 +313,8 @@ public struct GRPOConfig: Sendable, Equatable {
     public var formatRewardWeight: Float = 0.0
     public var enableThinking: Bool = false
     public var sandboxImage: String?
+    public var rubricPath: String?
+    public var rubric: RubricDefinition?
     public var rounds: Int = 8
     public var ppoEpochs: Int = 2
     public var maxTokens: Int = 64
@@ -394,6 +408,17 @@ public struct GRPOConfig: Sendable, Equatable {
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
         try qat?.validate(prefix: prefix)
+        try validateRubricOptions(prefix: prefix)
+    }
+
+    private func validateRubricOptions(prefix: String) throws(BasaltError) {
+        if let rubricPath, rubricPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw .invalidRequestStructure(details: "\(prefix): rubricPath cannot be empty")
+        }
+        try rubric?.validate(prefix: prefix)
+        if verifier == .rubric, rubric == nil, rubricPath == nil, case .arithmetic = tasks {
+            throw .invalidRequestStructure(details: "\(prefix): verifier 'rubric' requires rubric or rubricPath (or task metadata.rubric)")
+        }
     }
 
     private func validateDAPOOptions(prefix: String) throws(BasaltError) {

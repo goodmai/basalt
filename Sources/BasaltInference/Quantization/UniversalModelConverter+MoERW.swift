@@ -17,6 +17,7 @@ final class MoERouterGateBox {
     let numExperts: Int
     let inFeatures: Int
     let expertScale: MLXArray?
+    let usesProbeLogits: Bool
     var lastInput: MLXArray?
     var lastLogits: MLXArray?
     var lastRouted: (indices: MLXArray, gates: MLXArray)?
@@ -24,16 +25,30 @@ final class MoERouterGateBox {
     var pooledLogits: [MLXArray] = []
     var pooledRows = 0
 
-    init(numExperts: Int, inFeatures: Int, expertScale: MLXArray? = nil) {
+    init(numExperts: Int, inFeatures: Int, expertScale: MLXArray? = nil, usesProbeLogits: Bool = false) {
         self.numExperts = max(1, numExperts)
         self.inFeatures = max(1, inFeatures)
         self.expertScale = expertScale
+        self.usesProbeLogits = usesProbeLogits
     }
 
     func recordRouted(indices: MLXArray, gates: MLXArray) {
         let routed = (indices.reshaped(-1).asType(.int32), gates.reshaped(-1).asType(.float32))
         eval(routed.0, routed.1)
         lastRouted = routed
+    }
+
+    func recordProbeLogits(_ logits: MLXArray) {
+        let rows = logits.size / numExperts
+        guard rows > 0, logits.size == rows * numExperts else { return }
+        let zFlat = logits.reshaped(rows, numExperts).asType(.float32)
+        eval(zFlat)
+        lastLogits = zFlat
+        if pooledRows < 128 {
+            let take = min(rows, 128 - pooledRows)
+            pooledLogits.append(zFlat[0 ..< take])
+            pooledRows += take
+        }
     }
 
     func record(input: MLXArray, logits: MLXArray) {

@@ -77,10 +77,13 @@ enum MoERWPipeline {
                 gateBoxes[bIdx] = MoERouterGateBox(numExperts: experts, inFeatures: 1)
                 continue
             }
-            let gBox = MoERouterGateBox(numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale)
+            let wrapTap = canWrapGateTap(site.module)
+            let gBox = MoERouterGateBox(numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale, usesProbeLogits: !wrapTap)
             gateBoxes[bIdx] = gBox
-            try PVTuner.swapModule(site.path, with: MoERouterGateTap(wrapping: site.module, box: gBox), in: root)
-            swapped.append((site.path, site.module))
+            if wrapTap {
+                try PVTuner.swapModule(site.path, with: MoERouterGateTap(wrapping: site.module, box: gBox), in: root)
+                swapped.append((site.path, site.module))
+            }
         }
         var tappedGroups: Set<String> = []
         for item in targets.linears where tappedGroups.insert(item.groupKey).inserted {
@@ -127,10 +130,13 @@ extension MoERWPipeline {
             for (path, orig) in swapped { try? PVTuner.swapModule(path, with: orig, in: root) }
         }
         for (bIdx, site) in routers.sorted(by: { $0.key < $1.key }) {
-            let gBox = MoERouterGateBox(numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale)
+            let wrapTap = canWrapGateTap(site.module)
+            let gBox = MoERouterGateBox(numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale, usesProbeLogits: !wrapTap)
             gateBoxes[bIdx] = gBox
-            try PVTuner.swapModule(site.path, with: MoERouterGateTap(wrapping: site.module, box: gBox), in: root)
-            swapped.append((site.path, site.module))
+            if wrapTap {
+                try PVTuner.swapModule(site.path, with: MoERouterGateTap(wrapping: site.module, box: gBox), in: root)
+                swapped.append((site.path, site.module))
+            }
         }
         var tappedKeys: Set<String> = []
         for entry in candidates.linears where tappedKeys.insert(entry.groupKey).inserted {
@@ -139,9 +145,9 @@ extension MoERWPipeline {
             try PVTuner.swapModule(entry.path, with: SensitivityTraceTap(wrapping: entry.module, box: box), in: root)
             swapped.append((entry.path, entry.module))
         }
+        let probe = MoERWRouterProbe(boxes: gateBoxes)
         for tokens in batches.prefix(4) where !tokens.isEmpty {
-            let out = model(LMInput.Text(tokens: MLXArray(tokens)[.newAxis]), cache: nil, state: nil)
-            eval(out.logits)
+            eval(MoERWRouterProbe.forward(model, tokens: tokens, probe: probe))
         }
         var items: [DeadZoneBitAllocator.ExpertSensitivity] = []
         for lin in candidates.linears {

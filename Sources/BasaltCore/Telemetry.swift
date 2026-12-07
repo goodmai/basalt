@@ -187,8 +187,12 @@ public actor TelemetryTracker {
     }
 
     public func recordPipeline(
-        _ receipt: PipelineReceipt, questions: [String: SystemOneQuestion] = [:], answers: [String: PipelineAnswer] = [:]
+        _ receipt: PipelineReceipt,
+        graph: String = ComposeSpec.defaultPipeline,
+        questions: [String: SystemOneQuestion] = [:],
+        answers: [String: PipelineAnswer] = [:]
     ) {
+        core.recordPipelineRun(receipt, graph: graph, at: clock())
         for stage in receipt.stages {
             recordStage(ComposeStageSpan(
                 stage: stage.stage, model: stage.model, latencyMs: Double(stage.ms), tokens: stage.tokens, escalated: stage.escalated))
@@ -199,6 +203,14 @@ public actor TelemetryTracker {
             else { continue }
             recordCalibration(confidence: confidence, agreed: predicted == verified)
         }
+    }
+
+    public func recordGraphRun(_ response: GraphRunResponse) {
+        core.recordGraphRun(response, at: clock())
+    }
+
+    public func recordSearchRun(_ run: ComposeSearchRun) {
+        core.recordSearchRun(run)
     }
 
     public func snapshot(profiler: SystemProfiler = SystemProfiler()) async -> ServerTelemetrySnapshot {

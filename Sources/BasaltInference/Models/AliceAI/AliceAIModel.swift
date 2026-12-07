@@ -236,8 +236,10 @@ enum AliceAICheckpoint {
     static func sanitize(_ weights: [String: MLXArray], config: AliceAIConfiguration) -> [String: MLXArray] {
         var out = weights.filter { key, _ in !shouldDrop(key, config: config) }
         canonicalizeBareExperts(&out)
-        canonicalizeStackedExperts(&out, config: config)
-        stackUnfusedExperts(&out, config: config)
+        canonicalizeKDAParameters(&out, config: config)
+        for layerIdx in 0 ..< config.numHiddenLayers {
+            canonicalizeExpertLayout(&out, prefix: "model.layers.\(layerIdx).mlp", expertCount: config.numExperts)
+        }
         canonicalizeShortConvs(&out, kernelSize: config.linearConvKernelDim)
         return out
     }
@@ -266,7 +268,7 @@ enum AliceAICheckpoint {
         return false
     }
 
-    private static func canonicalizeBareExperts(_ out: inout [String: MLXArray]) {
+    static func canonicalizeBareExperts(_ out: inout [String: MLXArray]) {
         for key in Array(out.keys) {
             if key.hasSuffix(".mlp.experts.gate_up_proj") || key.hasSuffix(".mlp.experts.down_proj"),
                let value = out.removeValue(forKey: key)
@@ -276,23 +278,49 @@ enum AliceAICheckpoint {
         }
     }
 
-    private static func canonicalizeStackedExperts(
+    private static func canonicalizeKDAParameters(
         _ out: inout [String: MLXArray],
         config: AliceAIConfiguration
     ) {
-        for layerIdx in 0 ..< config.numHiddenLayers {
-            let expertsPrefix = "model.layers.\(layerIdx).mlp.experts"
-            let switchPrefix = "model.layers.\(layerIdx).mlp.switch_mlp"
-            for part in quantParts {
-                if let fused = out.removeValue(forKey: "\(switchPrefix).gate_up_proj.\(part)") {
-                    out["\(expertsPrefix).gate_up_proj.\(part)"] = fused
+        let kvHeads = config.linearNumKeyHeads
+        let keyDim = kvHeads * config.linearKeyHeadDim
+        for key in Array(out.keys) {
+            if key.hasSuffix(".linear_attn.A_log") || key.hasSuffix(".linear_attn.a_log") {
+                let stem = key.hasSuffix(".A_log") ? ".A_log" : ".a_log"
+                let target = String(key.dropLast(stem.count)) + ".a_log_bias"
+                if let value = out.removeValue(forKey: key), out[target] == nil {
+                    out[target] = value.size == kvHeads && value.ndim != 1 ? value.reshaped([kvHeads]) : value
                 }
-                if let down = out.removeValue(forKey: "\(switchPrefix).down_proj.\(part)") {
-                    out["\(expertsPrefix).down_proj.\(part)"] = down
-                }
-                fuseGateAndUp(&out, sourcePrefix: switchPrefix, targetPrefix: expertsPrefix, part: part)
-                fuseGateAndUp(&out, sourcePrefix: expertsPrefix, targetPrefix: expertsPrefix, part: part)
+            } else if key.hasSuffix(".linear_attn.a_log_bias"), let value = out[key],
+                      value.size == kvHeads, value.ndim != 1
+            {
+                out[key] = value.reshaped([kvHeads])
+            } else if key.hasSuffix(".linear_attn.dt_bias"), let value = out[key],
+                      value.size == keyDim, value.ndim != 1
+            {
+                out[key] = value.reshaped([keyDim])
             }
+        }
+    }
+
+    static func canonicalizeExpertLayout(
+        _ out: inout [String: MLXArray],
+        prefix: String,
+        expertCount: Int
+    ) {
+        let expertsPrefix = "\(prefix).experts"
+        let switchPrefix = "\(prefix).switch_mlp"
+        for part in quantParts {
+            if let fused = out.removeValue(forKey: "\(switchPrefix).gate_up_proj.\(part)") {
+                out["\(expertsPrefix).gate_up_proj.\(part)"] = fused
+            }
+            if let down = out.removeValue(forKey: "\(switchPrefix).down_proj.\(part)") {
+                out["\(expertsPrefix).down_proj.\(part)"] = down
+            }
+            fuseGateAndUp(&out, sourcePrefix: switchPrefix, targetPrefix: expertsPrefix, part: part)
+            fuseGateAndUp(&out, sourcePrefix: expertsPrefix, targetPrefix: expertsPrefix, part: part)
+            stackDownPart(&out, prefix: expertsPrefix, part: part, count: expertCount)
+            stackGateUpPart(&out, prefix: expertsPrefix, part: part, count: expertCount)
         }
     }
 
@@ -307,19 +335,6 @@ enum AliceAICheckpoint {
         guard out[gateKey] != nil, out[upKey] != nil else { return }
         if let gate = out.removeValue(forKey: gateKey), let up = out.removeValue(forKey: upKey) {
             out["\(targetPrefix).gate_up_proj.\(part)"] = concatenated([gate, up], axis: 1)
-        }
-    }
-
-    private static func stackUnfusedExperts(
-        _ out: inout [String: MLXArray],
-        config: AliceAIConfiguration
-    ) {
-        for layerIdx in 0 ..< config.numHiddenLayers {
-            let prefix = "model.layers.\(layerIdx).mlp.experts"
-            for part in quantParts {
-                stackDownPart(&out, prefix: prefix, part: part, count: config.numExperts)
-                stackGateUpPart(&out, prefix: prefix, part: part, count: config.numExperts)
-            }
         }
     }
 

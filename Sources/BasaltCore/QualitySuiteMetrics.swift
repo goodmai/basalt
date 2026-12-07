@@ -105,6 +105,67 @@ public struct QualityScorer: Sendable {
     }
 }
 
+public struct QualityRubricCriterionSummary: Codable, Sendable, Equatable {
+    public var id: String
+    public var weight: Double
+    public var passRate: Double
+    public var meanScore: Double
+
+    public init(id: String, weight: Double, passRate: Double, meanScore: Double) {
+        self.id = id
+        self.weight = weight
+        self.passRate = passRate
+        self.meanScore = meanScore
+    }
+}
+
+public struct QualityRubricReport: Codable, Sendable, Equatable {
+    public var rubricName: String
+    public var prompts: Int
+    public var passRate: Double
+    public var meanNormalizedScore: Double
+    public var meanScalarScore: Double
+    public var criteria: [QualityRubricCriterionSummary]
+
+    public init(
+        rubricName: String,
+        prompts: Int,
+        passRate: Double,
+        meanNormalizedScore: Double,
+        meanScalarScore: Double,
+        criteria: [QualityRubricCriterionSummary]
+    ) {
+        self.rubricName = rubricName
+        self.prompts = prompts
+        self.passRate = passRate
+        self.meanNormalizedScore = meanNormalizedScore
+        self.meanScalarScore = meanScalarScore
+        self.criteria = criteria
+    }
+
+    public var table: String {
+        let header = ["criterion", "weight", "pass rate", "mean score"]
+        var rows: [[String]] = [[
+            "all (\(rubricName))",
+            "-",
+            String(format: "%.2f%%", passRate * 100),
+            String(format: "%.4f", meanNormalizedScore),
+        ]]
+        for item in criteria {
+            rows.append([
+                item.id,
+                String(format: "%.3f", item.weight),
+                String(format: "%.2f%%", item.passRate * 100),
+                String(format: "%.4f", item.meanScore),
+            ])
+        }
+        let widths = header.indices.map { col in ([header] + rows).map { $0[col].count }.max() ?? 0 }
+        return ([header] + rows).map { cells in
+            zip(cells, widths).map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }.joined(separator: "  ")
+        }.joined(separator: "\n")
+    }
+}
+
 public struct QualityReport: Codable, Sendable, Equatable {
     public var pack: String
     public var referenceModel: String
@@ -115,6 +176,7 @@ public struct QualityReport: Codable, Sendable, Equatable {
     public var seconds: Double
     public var overall: QualitySummary
     public var categories: [QualitySummary]
+    public var rubricCompliance: QualityRubricReport?
 
     public init(
         pack: String, reference: QualityReferenceRow, meta: QualityReferenceMeta?, kvBits: String?, tokenizerCheck: String,

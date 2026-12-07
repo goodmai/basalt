@@ -72,12 +72,17 @@ extension MLXInferenceEngine {
         guard RLVRTask.counts.contains(tasks.count) else {
             throw .invalidRequestStructure(details: "train: \(tasks.count) tasks; give \(RLVRTask.counts.lowerBound)...\(RLVRTask.counts.upperBound)")
         }
+        var effectiveAsyncScorer = asyncScorer
+        if effectiveAsyncScorer == nil, scorer == nil, config.verifier == .rubric,
+           let rubric = try AutoRubricSynthesizer.resolveGRPORubric(for: config), rubric.containsCodeCriterion {
+            effectiveAsyncScorer = try AutoRubricSynthesizer.makeGRPOAsyncScorer(config: config)
+        }
         let directory = try adapterDirectory(config.output)
         let epoch = modelEpoch
         let family = trainingModelFamily()
         var report: GRPOReport
-        if let asyncScorer {
-            report = try await runAsyncGRPO(tasks: tasks, config: config, directory: directory, family: family, asyncScorer: asyncScorer)
+        if let effectiveAsyncScorer {
+            report = try await runAsyncGRPO(tasks: tasks, config: config, directory: directory, family: family, asyncScorer: effectiveAsyncScorer)
         } else {
             report = try await Self.labRun(container, "GRPO training") { context in
                 try GRPOTrainer.trainRLVR(tasks: tasks, config: config, directory: directory, family: family, context: context, scorer: scorer)

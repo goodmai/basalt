@@ -191,18 +191,35 @@ final class LFM25AudioBackboneModule: Module {
 
 public actor LFM25AudioSessionRunner {
     public nonisolated let config: LFM25AudioDuplexConfig
+    public nonisolated let loadedTensorCount: Int
     private var codec: MimiStreamingCodec?
     private var backbone: LFM25AudioBackboneModule?
     private var hidden: MLXArray?
+    private var encodeState = MimiStreamingState()
+    private var decodeState = MimiStreamingState()
     private var duplexState: LFM25AudioDuplexState
     private var epoch = 0
 
     public init(config: LFM25AudioDuplexConfig = LFM25AudioDuplexConfig(), seed: UInt64 = 577) {
         self.config = config
+        self.loadedTensorCount = 0
         self.codec = MimiStreamingCodec(config: config.codecConfig, seed: seed)
         self.backbone = LFM25AudioBackboneModule(config, seed: seed &+ 1)
         self.hidden = MLXArray.zeros([1, config.hiddenSize], dtype: .float32)
         self.duplexState = LFM25AudioDuplexState(turnConfig: config.turnConfig)
+    }
+
+    public init(directory: URL, modelID: String? = nil) throws(BasaltError) {
+        let resolved = try LFM25AudioDuplexConfig.from(directory: directory, fallbackID: modelID ?? directory.lastPathComponent)
+        self.config = resolved
+        let builtCodec = MimiStreamingCodec(config: resolved.codecConfig, seed: 577)
+        let builtBackbone = LFM25AudioBackboneModule(resolved, seed: 578)
+        let loadedCount = try Self.loadStrictWeights(in: directory, codec: builtCodec, backbone: builtBackbone)
+        self.loadedTensorCount = loadedCount
+        self.codec = builtCodec
+        self.backbone = builtBackbone
+        self.hidden = MLXArray.zeros([1, resolved.hiddenSize], dtype: .float32)
+        self.duplexState = LFM25AudioDuplexState(turnConfig: resolved.turnConfig)
     }
 
     public func currentState() -> LFM25AudioDuplexState {
@@ -211,6 +228,8 @@ public actor LFM25AudioSessionRunner {
 
     public func reset() {
         duplexState.reset()
+        encodeState.reset()
+        decodeState.reset()
         hidden = MLXArray.zeros([1, config.hiddenSize], dtype: .float32)
     }
 
@@ -219,6 +238,8 @@ public actor LFM25AudioSessionRunner {
         codec = nil
         backbone = nil
         hidden = nil
+        encodeState.reset()
+        decodeState.reset()
         Memory.clearCache()
     }
 
@@ -230,7 +251,8 @@ public actor LFM25AudioSessionRunner {
     ) throws(BasaltError) -> LFM25AudioStepOutput {
         guard let codec, let backbone else { throw .modelNotLoaded }
         let currentEpoch = epoch
-        let inCodes = codec.encode(pcmFrame).first ?? Array(repeating: 0, count: config.codecConfig.numCodebooks)
+        let inCodes = codec.encodeStreaming(pcmFrame, state: &encodeState).first
+            ?? Array(repeating: 0, count: config.codecConfig.numCodebooks)
         let prevText = duplexState.generatedTextTokens.last ?? 1
         let prevHidden = hidden ?? MLXArray.zeros([1, config.hiddenSize], dtype: .float32)
         let forward = backbone.forwardStep(inputCodes: inCodes, prevTextToken: prevText, prevHidden: prevHidden)
@@ -256,7 +278,11 @@ public actor LFM25AudioSessionRunner {
                 sampleRate: rate
             )
         }
-        let synthSamples = codec.decode([forward.audioCodes], expectedSamples: config.codecConfig.frameSamples)
+        let synthSamples = codec.decodeStreaming(
+            [forward.audioCodes],
+            state: &decodeState,
+            expectedSamples: config.codecConfig.frameSamples
+        )
         duplexState.appendGeneratedStep(textToken: forward.textToken, audioCodes: forward.audioCodes)
         return LFM25AudioStepOutput(
             turnDecision: decision,
@@ -265,6 +291,74 @@ public actor LFM25AudioSessionRunner {
             outputAudioCodes: forward.audioCodes,
             synthesizedSamples: synthSamples,
             sampleRate: rate
+        )
+    }
+
+    private static func loadStrictWeights(
+        in directory: URL,
+        codec: MimiStreamingCodec,
+        backbone: LFM25AudioBackboneModule
+    ) throws(BasaltError) -> Int {
+        let (raw, sourcePath) = try TTSStrictWeightLoader.loadDirectoryTensors(
+            in: directory,
+            preferredSingleFiles: ["model.safetensors", "lfm25_audio.safetensors"],
+            allowMultiFileFallback: true,
+            family: "lfm25_audio"
+        )
+        var codecMap: [String: MLXArray] = [:]
+        var backboneMap: [String: MLXArray] = [:]
+        for (key, value) in raw {
+            if key.hasPrefix("codec.") {
+                codecMap[String(key.dropFirst("codec.".count))] = value
+            } else if key.hasPrefix("mimi.") {
+                codecMap[String(key.dropFirst("mimi.".count))] = value
+            } else if key.hasPrefix("backbone.") {
+                backboneMap[String(key.dropFirst("backbone.".count))] = value
+            } else {
+                backboneMap[key] = value
+            }
+        }
+        let mimiReport = try MimiWeightLoader.applyStrictDictionary(codecMap, path: sourcePath, into: codec)
+        let expected = Dictionary(uniqueKeysWithValues: backbone.parameters().flattened())
+        try TTSStrictWeightLoader.applyStrictUpdates(
+            expected: expected,
+            mapped: backboneMap,
+            into: backbone,
+            family: "lfm25_audio",
+            path: sourcePath
+        )
+        return mimiReport.modelParameterCount + expected.count
+    }
+}
+
+extension LFM25AudioDuplexConfig {
+    public static func from(directory: URL, fallbackID: String = "LiquidAI/LFM2.5-Audio-1.5B") throws(BasaltError) -> LFM25AudioDuplexConfig {
+        let url = directory.appending(component: "config.json")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw .modelConfigurationInvalid(path: url.path, reason: "lfm25_audio: missing config.json")
+        }
+        let data: Data
+        let rawObj: Any
+        do {
+            data = try Data(contentsOf: url)
+            rawObj = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw .modelConfigurationInvalid(path: url.path, reason: "lfm25_audio: invalid config.json: \(error.localizedDescription)")
+        }
+        if let direct = try? JSONDecoder().decode(LFM25AudioDuplexConfig.self, from: data) {
+            return direct
+        }
+        guard let dict = rawObj as? [String: Any] else {
+            throw .modelConfigurationInvalid(path: url.path, reason: "lfm25_audio: config.json must be a JSON object")
+        }
+        let codec = try MimiCodecConfig.from(directory: directory)
+        let textVocab = (dict["text_vocab_size"] as? Int) ?? (dict["vocab_size"] as? Int) ?? 2_048
+        let hidden = (dict["hidden_size"] as? Int) ?? 128
+        return LFM25AudioDuplexConfig(
+            modelID: (dict["model_id"] as? String) ?? fallbackID,
+            textVocabSize: textVocab,
+            hiddenSize: hidden,
+            codecConfig: codec
         )
     }
 }

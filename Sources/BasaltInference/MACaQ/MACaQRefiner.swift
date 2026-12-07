@@ -303,6 +303,14 @@ package enum MACaQRefiner {
             || path == "b_proj"
             || path.hasSuffix(".rda_w_proj")
             || path == "rda_w_proj"
+            || path.hasSuffix(".attn_res_proj")
+            || path == "attn_res_proj"
+            || path.hasSuffix(".mlp_res_proj")
+            || path == "mlp_res_proj"
+            || path.hasSuffix(".res_proj")
+            || path == "res_proj"
+            || path.hasSuffix(".shared_expert_gate")
+            || path == "shared_expert_gate"
     }
 
     static func groupedBlocks(in root: Module, stepSize: Int, maxHessianBytes: Int = 3_600_000_000) -> [[Int]] {

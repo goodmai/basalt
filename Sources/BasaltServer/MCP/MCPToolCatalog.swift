@@ -28,7 +28,7 @@ struct MCPToolsList: Encodable, Sendable {
     let tools: [MCPToolDescriptor]
 }
 
-enum MCPToolCatalog {
+package enum MCPToolCatalog {
     static let list = MCPToolsList(tools: [
         MCPToolDescriptor(
             name: "status",
@@ -64,6 +64,24 @@ enum MCPToolCatalog {
             name: "telemetry_query",
             description: "Live aggregates of the serving process, for X-ray-style evaluation without parsing logs: trailing windows (1 m, 5 m, 1 h) with p50/p95 TTFT and tok/s, prompt-cache hit and draft acceptance ratios; per decision model counts, cost and confidence deciles; streamed-expert cache counters and per-layer routing; per-token confidence deciles; prompt-cache tree counters and size; decision calibration bins and ECE; health and memory. Counts and timings only, never text.",
             inputSchema: AnyCodable(["type": "object", "properties": ["sections": ["type": "array", "items": ["type": "string", "enum": TelemetryQuery.sections], "description": "Which parts to return (default: all)"]]])),
+        MCPToolDescriptor(
+            name: "basalt_query",
+            description: "Run a read-only GraphQL query over the unified BasaltReadModel (telemetry, model facts, compose models, graphs, runs, searches). Enforces 16 KiB body limit, depth <= 12, selected fields <= 300, list arguments <= 64, and 2 s timeout.",
+            inputSchema: ResearchTool.object([
+                "query": ["type": "string", "description": "GraphQL query string (query operations only)"],
+                "variables": ["type": "object", "description": "Optional GraphQL variables object"],
+                "operationName": ["type": "string", "description": "Optional operation name"],
+            ], required: ["query"])
+        ),
+        MCPToolDescriptor(
+            name: "basalt_mutate",
+            description: "Run a mutating GraphQL operation against Compose/pipelines (composeApply, runPipeline). Requires HITL approval when governance is active.",
+            inputSchema: ResearchTool.object([
+                "query": ["type": "string", "description": "GraphQL mutation string"],
+                "variables": ["type": "object", "description": "Optional GraphQL variables object"],
+                "operationName": ["type": "string", "description": "Optional operation name"],
+            ], required: ["query"])
+        ),
         MCPToolDescriptor(name: "basalt_add_knowledge", description: addKnowledgeDescription, inputSchema: addKnowledgeSchema),
         MCPToolDescriptor(
             name: "basalt_transcribe",
@@ -222,6 +240,7 @@ extension MCPToolCatalog {
             introspectDescriptor, phasorProbeDescriptor, depthDiagnosticsTool,
             outlierProfileDescriptor, causalSweepDescriptor, selfEditStartDescriptor, selfEditStatusDescriptor,
             overlayExportDescriptor, overlayImportDescriptor, adapterComposeDescriptor,
+            rubricValidateDescriptor, rubricScoreDescriptor, rubricGenerateDescriptor,
         ]
         return MCPToolsList(tools: candidates.filter { descriptor in
             if MCPToolName(rawValue: descriptor.name) != nil {
@@ -232,6 +251,13 @@ extension MCPToolCatalog {
             }
             return filter.allows(descriptor.name, researchTools: researchTools)
         })
+    }
+
+    package static func toolNames(
+        researchTools: Bool = false,
+        filter: MCPToolFilter = .standard
+    ) -> [String] {
+        catalog(researchTools: researchTools, filter: filter).tools.map(\.name)
     }
 }
 

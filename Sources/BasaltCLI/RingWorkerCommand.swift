@@ -17,7 +17,10 @@ struct RingWorkerCommand: AsyncParsableCommand {
     @Option(name: .customLong("model-path"), help: "Explicit local path to model directory")
     var modelPath: String?
 
-    @Option(name: .customLong("experimental-ring-attention"), help: "Number of ring shards (2-64)")
+    @Option(
+        name: [.customLong("experimental-ring-attention"), .customLong("experimental-ring-kv")],
+        help: "Number of ring shards (2-64)"
+    )
     var shards: Int
 
     @Option(name: .customLong("experimental-ring-hostfile"), help: "Path to MLX ring JSON hostfile (falls back to MLX_HOSTFILE)")

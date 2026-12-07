@@ -25,6 +25,7 @@ struct ModelsCommand: AsyncParsableCommand {
             AuditVocabSubcommand.self,
             HealVocabSubcommand.self,
             ComposeAdaptersSubcommand.self,
+            ModelsRubricCommand.self,
         ],
         defaultSubcommand: ListSubcommand.self
     )
@@ -46,7 +47,7 @@ struct ListSubcommand: AsyncParsableCommand {
     var author: String = "mlx-community"
 
     @Option(name: .shortAndLong, help: "Filter by quantization: 4bit | 8bit | bf16")
-    var quant: String? = nil
+    var quant: String?
 
     @Option(name: .shortAndLong, help: "Maximum number of results")
     var limit: Int = 20
@@ -89,10 +90,10 @@ struct DownloadSubcommand: AsyncParsableCommand {
     var author: String = "mlx-community"
 
     @Option(name: .long, help: "HuggingFace token for private/gated models")
-    var token: String? = nil
+    var token: String?
 
     @Option(name: .shortAndLong, help: "Filter picker by quantization: 4bit | 8bit | bf16 | nvfp4 | dq")
-    var quant: String? = nil
+    var quant: String?
 
     @Option(name: .shortAndLong, help: "Search term for interactive picker (e.g. Qwen3 | Qwen2.5-Coder | gemma-4 | Huihui | PRISM)")
     var search: String = ""

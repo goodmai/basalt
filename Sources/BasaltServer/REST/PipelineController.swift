@@ -110,7 +110,7 @@ struct PipelineController: Sendable {
                 return ProviderErrorResponse.response(status: .notFound, message: missing, shape: .openAI)
             }
             let response = try await runner.run(
-                parsed, origin: RequestOrigin(source: "pipeline", endpoint: Self.path, stream: false),
+                parsed, graph: name, origin: RequestOrigin(source: "pipeline", endpoint: Self.path, stream: false),
                 sessionId: GenerationRequest.sessionId(in: request.headers),
                 budgetKey: request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader])
             var buffer = ByteBuffer()

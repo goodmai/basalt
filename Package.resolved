@@ -1,5 +1,5 @@
 {
-  "originHash" : "b922bdc5468a49252d90c30e5904d79f05ce3c97a56063f6cb42c1d472b82b0f",
+  "originHash" : "d0681ba6b746c1b63aabee0349c8cae13be55d85d1e3df64030650c7087d297c",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -17,6 +17,15 @@
       "state" : {
         "revision" : "86b5096ac59ab46e66bd1f6377c604bc1dab0bc2",
         "version" : "1.5.1"
+      }
+    },
+    {
+      "identity" : "graphql",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/GraphQLSwift/GraphQL.git",
+      "state" : {
+        "revision" : "d45529c29041638915c6efc0bc5f9a832ebbb34b",
+        "version" : "4.4.0"
       }
     },
     {

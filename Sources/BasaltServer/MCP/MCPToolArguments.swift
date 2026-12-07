@@ -9,6 +9,8 @@ enum MCPTool: Sendable, Equatable {
     case research(ResearchTool)
     case introspect
     case telemetryQuery
+    case basaltQuery
+    case basaltMutate
     case selfEditStart
     case selfEditStatus
     case containers(ContainerTool)
@@ -27,6 +29,8 @@ enum MCPTool: Sendable, Equatable {
         case "harness_optimize": self = .harnessOptimize
         case "introspect": self = .introspect
         case "telemetry_query": self = .telemetryQuery
+        case "basalt_query": self = .basaltQuery
+        case "basalt_mutate": self = .basaltMutate
         case "selfedit_start": self = .selfEditStart
         case "selfedit_status": self = .selfEditStatus
         default:

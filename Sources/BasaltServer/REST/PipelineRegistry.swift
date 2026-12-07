@@ -5,6 +5,7 @@ package struct PipelineSystem: Sendable {
     package var decisions: (any DecisionEngine)?
     package var stages: PipelineStages
     package var speech: (any SpeechSynthesizer)?
+    package var duplexSpeech: (any DuplexSpeechProvider)? = nil
     package var image: (any ImageSynthesizer)?
     package var music: (any MusicSynthesizer)?
     package var video: (any VideoSynthesizer)?
@@ -36,6 +37,8 @@ package actor PipelineRegistry {
     package var names: [String] { systems.keys.sorted() }
 
     package func system(_ name: String) -> PipelineSystem? { systems[name] }
+
+    package func allSystems() -> [String: PipelineSystem] { systems }
 
     package func replace(_ next: [String: PipelineSystem]) { systems = next }
 }

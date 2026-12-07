@@ -6,7 +6,14 @@ struct GenerateController: Sendable {
 
     let orchestrator: any ModelOrchestrating
     let modelId: String?
+    let readModel: ReadModelSource?
     private let logger = BasaltLogger(module: "GenerateController")
+
+    init(orchestrator: any ModelOrchestrating, modelId: String?, readModel: ReadModelSource? = nil) {
+        self.orchestrator = orchestrator
+        self.modelId = modelId
+        self.readModel = readModel
+    }
 
     @Sendable
     func generate(request: Request, context: BasicRequestContext) async throws -> Response {
@@ -122,7 +129,8 @@ struct GenerateController: Sendable {
     /// GET /api/v1/stats — the serving process's telemetry (same snapshot as `serve --stats` and MCP status).
     @Sendable
     func stats(request: Request, context: BasicRequestContext) async throws -> Response {
-        try jsonResponse(status: .ok, body: await orchestrator.telemetrySnapshot())
+        let source = readModel ?? ReadModelSource(orchestrator: orchestrator, defaultModelId: modelId ?? "")
+        return try jsonResponse(status: .ok, body: await source.snapshot().telemetry)
     }
 
     // MARK: — Helpers

@@ -202,7 +202,7 @@ extension MLXInferenceEngine {
                     directory: directory, assistants: assistants, strict: named != nil, target: context.model, draftHead: draftHead, draftExperts: draftExperts) else {
                     logger.warn(Gemma4AssistantDrafter.drafts(for: context.model)
                         ? Gemma4AssistantDrafter.refusal(named: named, targetPath: modelPath, target: context.model)
-                        : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Qwen4Exp, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")
+                        : "--mtp: \(modelPath) has no MTP head this build can use (a Qwen3.5-family, Qwen4Exp, AliceAI, Nemotron Lightning or Inkling 2 target plus mtp.safetensors or in-shard mtp.* tensors); decoding stays plain")
                     return nil
                 }
                 let effectiveDrafter: any MTPDrafterModel = (context.model is Qwen4ExpModel && ExpertStreamingLoader.isStreamingModel(context.model))

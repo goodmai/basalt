@@ -39,6 +39,9 @@ struct QualitySubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Optional adapter directory to load and activate during quality scoring")
     var adapter: String?
 
+    @Option(name: .long, help: "Optional declarative rubric JSON file for offline compliance reporting alongside KL/PPL (#1177)")
+    var rubric: String?
+
     static func precision(_ setting: KVBitsSetting) -> KVPrecision? {
         setting.fixedPrecision.flatMap { $0.isUniformAffine || $0.turbo ? $0 : nil }
     }
@@ -51,6 +54,13 @@ struct QualitySubcommand: AsyncParsableCommand {
         if patchKV {
             do {
                 try PatchKVConfig(ridgeLambda: patchKVLambda, patchRank: patchKVRank).validate(prefix: "quality")
+            } catch {
+                throw ValidationError(error.localizedDescription)
+            }
+        }
+        if let rubric {
+            do {
+                _ = try RubricDefinition.load(from: rubric, prefix: "quality")
             } catch {
                 throw ValidationError(error.localizedDescription)
             }
@@ -91,8 +101,15 @@ struct QualitySubcommand: AsyncParsableCommand {
         }
         var report = QualityReport(
             pack: model, reference: rows[0], meta: meta, kvBits: precision?.description, tokenizerCheck: check, scorer: scorer)
+        if let rubric {
+            let rubricDef = try RubricDefinition.load(from: rubric, prefix: "quality")
+            report.rubricCompliance = try await engine.evaluateRubric(rubricDef, rows: rows)
+        }
         report.seconds = Date().timeIntervalSince(started)
         print(report.table)
+        if let compliance = report.rubricCompliance {
+            print("\n" + compliance.table)
+        }
         if let json { try Self.write(report, to: json) }
     }
 

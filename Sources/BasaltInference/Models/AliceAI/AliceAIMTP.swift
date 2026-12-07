@@ -269,15 +269,14 @@ public final class AliceAIMTPDraftModel: Module, StatefulMTPDrafterModel {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        let onlyMTP = weights.filter { $0.key.hasPrefix("mtp.") }
-        var out: [String: MLXArray] = [:]
-        out.reserveCapacity(onlyMTP.count)
-        for (key, value) in onlyMTP {
-            if key.hasSuffix(".mlp.experts.gate_up_proj") || key.hasSuffix(".mlp.experts.down_proj") {
-                out[key + ".weight"] = value
-            } else {
-                out[key] = value
-            }
+        var out = weights.filter { $0.key.hasPrefix("mtp.") }
+        AliceAICheckpoint.canonicalizeBareExperts(&out)
+        for layerIdx in 0 ..< mtp.layers.count {
+            AliceAICheckpoint.canonicalizeExpertLayout(
+                &out,
+                prefix: "mtp.layers.\(layerIdx).mlp",
+                expertCount: configuration.numExperts
+            )
         }
         return out
     }

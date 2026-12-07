@@ -329,6 +329,9 @@ extension QTIPQuantizer {
         if let lin = module as? Linear {
             return (lin.weight, lin.bias)
         }
+        if let w = Dictionary(uniqueKeysWithValues: module.parameters().flattened())["weight"], w.ndim == 2 {
+            return (w, nil)
+        }
         preconditionFailure("Unsupported QTIP target module: \(type(of: module))")
     }
 }

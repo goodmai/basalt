@@ -58,6 +58,20 @@ extension ServeCommand {
             throw ExitCode.failure
         }
     }
+
+    func loadDuplexSpeechProvider() async throws -> (any DuplexSpeechProvider)? {
+        guard let duplexModel else { return nil }
+        let path = try await resolvedPath(duplexModel, quant: nil)
+        do {
+            let provider = try await MoshiDuplexProvider(directory: URL(fileURLWithPath: path), modelID: duplexModel)
+            let info = await provider.info
+            log("Serving \(info.modelID) (/v1/audio/duplex, \(info.sampleRate) Hz, \(info.frameSamples) samples/frame)")
+            return provider
+        } catch {
+            log("\(red("[error]")) \(error.localizedDescription)")
+            throw ExitCode.failure
+        }
+    }
 }
 
 extension ServeCommand {
@@ -93,6 +107,7 @@ extension ServeCommand {
             for (name, failure) in await host.failures.sorted(by: { $0.key < $1.key }) { log("\(red("[error]")) \(name): \(failure)") }
         }
         var activeSpeech = try await loadSpeechSynthesizer(gate: boot.orchestrator.gate, memory: memory)
+        let activeDuplex = try await loadDuplexSpeechProvider()
         var activeImage = try await loadImageSynthesizer(gate: boot.orchestrator.gate)
         let activeVideo = try await loadVideoSynthesizer()
         if let host, let system = await host.registry.system(ComposeSpec.defaultPipeline) {
@@ -116,7 +131,7 @@ extension ServeCommand {
                 config: boot.config, startREST: startREST, mcpServer: mcpServer, embeddings: embeddings, decisions: decisions,
                 pipeline: stages, pipelines: host?.registry, compose: host.map(\.control),
                 statsInterval: stats ? min(max(1, statsInterval), 86_400) : nil, canaryInterval: canaryMinutes.map { .seconds($0 * 60) },
-                announceReady: network.announceReady, speechSynthesizer: activeSpeech, imageSynthesizer: activeImage,
+                announceReady: network.announceReady, speechSynthesizer: activeSpeech, duplexSpeech: activeDuplex, imageSynthesizer: activeImage,
                 videoSynthesizer: activeVideo, researchTools: researchTools, toolFilter: try mcpOptions.toolFilter()
             ),
             orchestrator: boot.orchestrator

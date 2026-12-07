@@ -67,7 +67,7 @@ extension MCPServer {
         case .harnessValidate, .harnessLibraryQuery, .harnessOptimize: try await harness(tool, args)
         case .research(let tool): try await research(tool, args)
         case .introspect: try await introspect(args)
-        case .telemetryQuery: try await telemetryQuery(args)
+        case .telemetryQuery, .basaltQuery, .basaltMutate: try await queryOrMutate(tool, args)
         case .selfEditStart, .selfEditStatus: try await selfEdit(tool, args)
         case .media(let tool): try await media(tool, args)
         case .containers(let tool): try await containerTool(tool, args: args)
@@ -159,8 +159,16 @@ extension MCPServer {
     private func status(_ args: [String: Any]?) async -> ToolResult {
         let loaded = await orchestrator.currentModelId
         let health = await orchestrator.healthSnapshot(modelId: loaded.isEmpty ? modelId : loaded)
-        let telemetry = await orchestrator.telemetrySnapshot()
+        let telemetry = await readModelSource.snapshot().telemetry
         return .json(StatusOutput(health: health, loaded: loaded, requested: args?["modelId"] as? String, telemetry: telemetry))
+    }
+
+    private func queryOrMutate(_ tool: MCPTool, _ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+        switch tool {
+        case .telemetryQuery: try await telemetryQuery(args)
+        case .basaltQuery: try await graphQL(args, allowMutations: false)
+        default: try await graphQL(args, allowMutations: true)
+        }
     }
 
     private func telemetryQuery(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
@@ -172,7 +180,35 @@ extension MCPServer {
         guard let sections = TelemetryQuery.validated(requested) else {
             throw .invalidParams("telemetry_query sections are \(TelemetryQuery.sections.joined(separator: ", "))")
         }
-        return .json(TelemetryQuery(await orchestrator.telemetrySnapshot(), sections: sections))
+        return .json(TelemetryQuery(await readModelSource.snapshot().telemetry, sections: sections))
+    }
+
+    private func graphQL(_ args: [String: Any]?, allowMutations: Bool) async throws(MCPFailure) -> ToolResult {
+        guard let query = args?["query"] as? String, !query.isEmpty else {
+            throw .invalidParams("Missing required argument: query")
+        }
+        let rawVars = MCPArguments.present("variables", in: args)
+        guard rawVars == nil || rawVars is [String: Any] else {
+            throw .invalidParams("variables must be a JSON object")
+        }
+        let variables = (rawVars as? [String: Any]) ?? [:]
+        let operationName = try MCPArguments.string("operationName", in: args)
+        let executor = GraphQLExecutor(
+            readModel: readModelSource,
+            orchestrator: orchestrator,
+            pipelines: pipelines,
+            compose: compose
+        )
+        let outcome = await executor.execute(
+            query: query,
+            variables: variables,
+            operationName: operationName,
+            allowMutations: allowMutations
+        )
+        guard outcome.statusCode == 200 else {
+            throw .invalidParams(outcome.errorMessages.joined(separator: "; "))
+        }
+        return .text(String(decoding: outcome.bodyData, as: UTF8.self), isError: !outcome.errorMessages.isEmpty)
     }
 
     private func health() async -> ToolResult {
@@ -293,6 +329,9 @@ extension MCPServer {
         case overlayExport = "overlay_export"
         case overlayImport = "overlay_import"
         case adapterCompose = "adapter_compose"
+        case rubricValidate = "rubric_validate"
+        case rubricScore = "rubric_score"
+        case rubricGenerate = "rubric_generate"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -308,6 +347,9 @@ extension MCPServer {
         case .overlayExport: try await overlayExport(args)
         case .overlayImport: try await overlayImport(args)
         case .adapterCompose: try await adapterCompose(args)
+        case .rubricValidate: try rubricValidate(args)
+        case .rubricScore: try await rubricScore(args)
+        case .rubricGenerate: try rubricGenerate(args)
         }
     }
 

@@ -91,7 +91,7 @@ extension BasisTransformConverter {
         var out: [QTIPTargetEntry] = []
         for (path, mod) in root.namedModules() {
             guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx),
-                  !path.contains("router"), !path.hasSuffix("in_proj_b"), !path.hasSuffix("in_proj_a")
+                  !MACaQRefiner.isExcludedTargetPath(path)
             else { continue }
             if let ql = mod as? QuantizedLinear, type(of: ql) == QuantizedLinear.self, ql.globalScale == nil {
                 let inF = (ql.weight.dim(1) * 32) / ql.bits

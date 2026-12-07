@@ -39,6 +39,7 @@ struct XrayController: Sendable {
     let orchestrator: any ModelOrchestrating
     var researchTools: Bool = false
     var toolFilter: MCPToolFilter = .standard
+    var readModel: ReadModelSource? = nil
 
     func add(to group: RouterGroup<BasicRequestContext>) {
         group.get("/xray/inspect", use: inspect)
@@ -98,15 +99,16 @@ struct XrayController: Sendable {
 
     @Sendable
     func frontierTelemetry(request: Request, context: BasicRequestContext) async throws -> Response {
-        let snapshot = await orchestrator.telemetrySnapshot()
+        let source = readModel ?? ReadModelSource(orchestrator: orchestrator)
+        let snapshot = await source.snapshot()
         let payload = FrontierTelemetryResponse(
-            loaded: await orchestrator.isLoaded,
-            modelId: await orchestrator.currentModelId,
-            servingSLO: snapshot.servingSLO,
-            experts: snapshot.experts,
-            stateHealth: snapshot.stateHealth,
-            reasoning: snapshot.reasoning
-        ).withReasoningMonitor(snapshot.reasoningMonitor)
+            loaded: snapshot.model.loaded,
+            modelId: snapshot.model.id,
+            servingSLO: snapshot.telemetry.servingSLO,
+            experts: snapshot.telemetry.experts,
+            stateHealth: snapshot.telemetry.stateHealth,
+            reasoning: snapshot.telemetry.reasoning
+        ).withReasoningMonitor(snapshot.telemetry.reasoningMonitor)
         return Self.jsonResponse(try JSONEncoder().encode(payload))
     }
 
