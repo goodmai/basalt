@@ -311,9 +311,11 @@ extension ComposeSpec {
     }
 
     public var firstLocalGraphModel: String? {
-        let preferred = graphs[Self.defaultPipeline] ?? graphs.keys.sorted().first.flatMap { graphs[$0] }
-        if let preferred {
-            for step in preferred.steps where step.type == .model {
+        var orderedNames = graphs[Self.defaultPipeline] == nil ? [] : [Self.defaultPipeline]
+        orderedNames += graphs.keys.sorted().filter { $0 != Self.defaultPipeline }
+        for name in orderedNames {
+            guard let graph = graphs[name] else { continue }
+            for step in graph.steps where step.type == .model {
                 if let m = step.model, models[m]?.isCloud == false { return m }
                 for route in step.routes {
                     if models[route.model]?.isCloud == false { return route.model }
@@ -321,7 +323,14 @@ extension ComposeSpec {
                 }
             }
         }
-        return models.keys.sorted().first { models[$0]?.isCloud == false }
+        let excluded = graphDeciderModels
+            .union(graphOCRModels)
+            .union(graphAudioModels)
+            .union(deciderModels)
+            .union(speakerModels)
+            .union(imageGeneratorModels)
+            .union(imagineDecoderModels)
+        return models.keys.sorted().first { models[$0]?.isCloud == false && !excluded.contains($0) }
     }
 
     public func usesOCRModel(_ name: String) -> Bool {

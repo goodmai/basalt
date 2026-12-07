@@ -47,6 +47,17 @@ extension Edge0PackReader {
                 decoded.numExperts = reader.manifest.expertsPerLayer
                 decoded.moeIntermediateSize = reader.manifest.moeIntermediateSize
             }
+            let pleURL = directory.appending(component: "ple-fp8.gguf")
+            if let pleHeader = try? Edge0PLEGGUFHeader.read(from: pleURL) {
+                let raw = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let textRaw = (raw?["text_config"] as? [String: Any]) ?? raw
+                if decoded.pleVocabSize == 0 || textRaw?["ple_vocab_size"] == nil {
+                    decoded.pleVocabSize = pleHeader.totalRows
+                }
+                if textRaw?["ple_embedding_dim"] == nil {
+                    decoded.pleEmbeddingDim = pleHeader.embedDim
+                }
+            }
             return try decoded.validated()
         }
         let dict = try synthesizedConfigDictionary(directory: directory, manifest: reader.manifest)

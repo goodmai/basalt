@@ -84,6 +84,7 @@ final class PackPrefetchFlight {
     private let buffer: UnsafeMutableRawPointer
     private var inFlight: ExpertReader.InFlight?
     private let targets: [PackFieldTarget]
+    private let validRecords: [Bool]
 
     init(
         pack: ContiguousExpertPack,
@@ -103,18 +104,24 @@ final class PackPrefetchFlight {
         self.buffer = ptr
         var reqs: [ExpertReader.Request] = []
         reqs.reserveCapacity(experts.count)
+        var valid = [Bool](repeating: false, count: experts.count)
         let fd = pack.handle.fileDescriptor
         for (idx, expert) in experts.enumerated() {
-            if let range = pack.header.payloadRange(layer: group, expert: expert) {
-                reqs.append(ExpertReader.Request(
-                    descriptor: fd,
-                    offset: range.lowerBound,
-                    destination: ptr + idx * payloadBytes,
-                    count: payloadBytes
-                ))
+            let needsSlot = targets.contains { target in
+                guard let slotList = slotsByModule[target.module], idx < slotList.count else { return false }
+                return slotList[idx] >= 0
             }
+            guard needsSlot, let range = pack.header.payloadRange(layer: group, expert: expert) else { continue }
+            valid[idx] = true
+            reqs.append(ExpertReader.Request(
+                descriptor: fd,
+                offset: range.lowerBound,
+                destination: ptr + idx * payloadBytes,
+                count: payloadBytes
+            ))
         }
-        self.inFlight = ExpertReader.InFlight(reqs)
+        self.validRecords = valid
+        self.inFlight = reqs.isEmpty ? nil : ExpertReader.InFlight(reqs)
     }
 
     func finish(into modules: inout UniqueArray<ModuleSlots>, layouts: [ExpertLayout]) -> ByteCount {
@@ -122,11 +129,13 @@ final class PackPrefetchFlight {
         active.finish()
         var copied: Int64 = 0
         for (idx, expert) in experts.enumerated() {
+            guard validRecords[idx] else { continue }
             let recordBase = buffer + idx * payloadBytes
             for target in targets {
                 guard let slotList = slotsByModule[target.module],
                       idx < slotList.count else { continue }
                 let slot = slotList[idx]
+                guard slot >= 0 else { continue }
                 let src = UnsafeRawPointer(recordBase + target.field.byteOffset)
                 modules[target.module].copyFromPack(
                     bufferIndex: target.bufferIndex,
@@ -167,6 +176,7 @@ extension ModuleSlots {
         source: UnsafeRawPointer,
         byteCount: Int
     ) {
+        guard slot >= 0 else { return }
         if let expertGlobalScales, slot < slotGlobalScales.count {
             slotGlobalScales[slot] = expertGlobalScales[expert]
         }

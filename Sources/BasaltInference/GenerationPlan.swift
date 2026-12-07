@@ -119,7 +119,8 @@ struct GenerationPlan: Equatable, Sendable {
         _ request: GenerationRequest, _ settings: Settings, cacheEnabled: Bool, media: PromptMedia, sameEpoch: Bool,
         reasoningPolicy: ReasoningPolicy? = nil
     ) -> String? {
-        guard sameEpoch, cacheEnabled, !settings.ringDistributed, settings.capabilities.allows(.promptCacheReuse),
+        guard sameEpoch, cacheEnabled, !settings.ringDistributed, !settings.usesTucker3DKV,
+              settings.capabilities.allows(.promptCacheReuse),
               ((request.kvPrecision ?? settings.kvPrecision) == nil || settings.sharedALoRAKV) else { return nil }
         return rawNamespace(request, settings, media: media, reasoningPolicy: reasoningPolicy, includeAdapter: false)
     }
@@ -171,7 +172,7 @@ struct GenerationPlan: Equatable, Sendable {
         let standardTokens = !facts.carriesMoreThanTokens && !settings.adapterUsesCoDesignRuntime
         let capabilities = settings.capabilities
         plan.speculativeLookup = standardTokens && capabilities.allows(.speculativeLookup) && (request.speculativeLookup ?? settings.speculativeLookup)
-        plan.drafts = standardTokens && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, facts)
+        plan.drafts = standardTokens && capabilities.allows(.mtp) && drafts(plan, request, precision: precision, settings: settings, facts)
         plan.findsAnchors = standardTokens && facts.namespace != nil && !plan.drafts && facts.modelHasRecurrentState == true
         plan.blends = standardTokens && capabilities.allows(.cacheBlend) && facts.namespace != nil && facts.modelIsHybrid == false && facts.blendAvailable
     }
@@ -188,8 +189,8 @@ struct GenerationPlan: Equatable, Sendable {
         plan.usesClassicCoDesignRuntime = settings.adapterUsesCoDesignRuntime
     }
 
-    private static func drafts(_ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, _ facts: Facts) -> Bool {
-        return (facts.drafterKeepsState || !facts.penalized) && !facts.constrained && !plan.speculativeLookup && plan.kvZones == nil && precision == nil
+    private static func drafts(_ plan: GenerationPlan, _ request: GenerationRequest, precision: KVPrecision?, settings: Settings, _ facts: Facts) -> Bool {
+        return !settings.usesTucker3DKV && (facts.drafterKeepsState || !facts.penalized) && !facts.constrained && !plan.speculativeLookup && plan.kvZones == nil && precision == nil
             && facts.promptTokens <= MLXInferenceEngine.mtpPromptLimit && facts.hasMTPDrafter
     }
 

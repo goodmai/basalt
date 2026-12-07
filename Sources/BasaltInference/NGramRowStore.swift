@@ -115,7 +115,8 @@ public final class NGramRowStore {
     public private(set) var stats = NGramRowCacheStats()
     var descriptors: UniqueArray<OwnedFileDescriptor>
     var cache: NGramRowLRUCache
-    private var isClosed = false
+    private(set) var isClosed = false
+    var activePrefetches: [WeakNGramPrefetch] = []
 
     internal init(
         preindexed tableIndex: NGramTableIndex,
@@ -141,6 +142,10 @@ public final class NGramRowStore {
     public func close() {
         guard !isClosed else { return }
         isClosed = true
+        for entry in activePrefetches {
+            entry.flight?.inFlight.take()?.finish()
+        }
+        activePrefetches.removeAll()
         while !descriptors.isEmpty {
             let handle = descriptors.removeLast()
             handle.close()
@@ -254,6 +259,7 @@ public final class NGramRowStore {
                 try files.removeItem(at: destinationURL)
             }
             try files.copyItem(at: sourceURL.resolvingSymlinksInPath(), to: destinationURL)
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
             let handle = try FileHandle(forWritingTo: destinationURL)
             defer { try? handle.close() }
             try handle.seek(toOffset: 8)

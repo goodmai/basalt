@@ -172,7 +172,7 @@ extension Qwen4ExpWave10CompletionTests {
 
         let cfg = model.configuration
         let hyper = MLXRandom.normal([1, 1, cfg.base.hcCount * cfg.base.hiddenSize], dtype: .float32)
-        let predicted = router.scores(hyper)
+        let predicted = try #require(router.scores(hyper))
         let mixed = model.model.layers[0].mlpHyperConnection.mix(hyper).mixed
         let moe = try #require(model.model.layers[0].mlp as? Qwen4ExpSparseMoeBlock)
         let direct = moe.gate(mixed)
@@ -381,4 +381,154 @@ extension Qwen4ExpWave10CompletionTests {
         try Data(#"{"model": {"type": "BPE", "vocab": {"<unk>": 0, "a": 1, "b": 2, "ab": 3, " ": 4}, "merges": ["a b"], "unk_token": "<unk>"}, "added_tokens": []}"#.utf8)
             .write(to: directory.appending(component: "tokenizer.json"))
     }
+}
+
+extension Qwen4ExpWave10CompletionTests {
+    @Test("PackPrefetchFlight skips negative slots and out-of-range payload entries without corrupting slots")
+    func packPrefetchSkipsNegativeSlotsAndMissingPayloads() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "pack-flight-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let model = try TinyModel.make(.qwen4Exp) as! Qwen4ExpModel
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        eval(Array(flat.values))
+        let shardURL = dir.appending(component: "model.safetensors")
+        try MLX.save(arrays: flat, url: shardURL)
+        try Data(TinyModel.Family.qwen4Exp.config.utf8).write(to: dir.appending(component: "config.json"))
+        _ = try await ExpertPackWriter.write(from: dir, totalRAMBytes: ByteCount(24) * 1_073_741_824)
+
+        let shard = try SafetensorsShard(url: shardURL)
+        let plan = try ExpertPlan(model: model, shards: [shard], quantization: nil)
+        let store = try ExpertStore(files: [shardURL], layouts: plan.layouts, capacity: ByteCount(2) * 1_048_576)
+        #expect(store.attachExpertPack(in: dir))
+        let pack = try #require(store.packSource)
+        let targets = try #require(pack.targetsByGroup[0])
+        var perModule: [Int: [Int]] = [:]
+        for target in targets { perModule[target.module] = [-1, -1] }
+        let flight = PackPrefetchFlight(pack: pack, group: 0, experts: [0, 999_999], slotsByModule: perModule, targets: targets)
+        #expect(flight.finish(into: &store.modules, layouts: store.layouts) == .zero)
+
+        let oobFlight = PackPrefetchFlight(pack: pack, group: 0, experts: [999_999], slotsByModule: [targets[0].module: [0]], targets: targets)
+        #expect(oobFlight.finish(into: &store.modules, layouts: store.layouts) == .zero)
+    }
+
+    @Test("MTPPrefix preserves Qwen4QSACache and Qwen4ExpModel conforms to SpeculativeCacheRewindModel")
+    func mtpPrefixPreservesQwen4QSACacheAndRewindConformance() throws {
+        let model = try TinyModel.make(.qwen4Exp) as! Qwen4ExpModel
+        #expect((model as any SpeculativeCacheRewindModel).maximumNativeTargetCacheRewind == 16)
+
+        let qsa = Qwen4QSACache(compressRatio: 2)
+        _ = qsa.update(keys: MLXArray.ones([1, 2, 3, 4]), values: MLXArray.ones([1, 2, 3, 4]))
+        _ = qsa.appendIndexerStates(
+            keys: MLXArray.ones([1, 3, 4]),
+            cos: MLXArray.ones([1, 3, 2]),
+            sin: MLXArray.ones([1, 3, 2])
+        ) { blocks, _, _ in blocks.mean(axis: 2) }
+        let state = MTPDrafterState(cache: [qsa], nextPosition: 3, carryHidden: MLXArray.ones([1, 1, 8]))
+        let prefix = try #require(MTPPrefix(state))
+        let restored = prefix.state
+        let restoredQSA = try #require(restored.cache.first as? Qwen4QSACache)
+        #expect(restoredQSA.compressRatio == 2 && restoredQSA.offset == 3)
+        #expect(restoredQSA.compressedKeys?.shape == qsa.compressedKeys?.shape)
+        #expect(restoredQSA.tailKeys?.shape == qsa.tailKeys?.shape)
+    }
+
+    @Test("Qwen4ExpTextModel tracks PLE previous-token window across 1-token decode and speculative trim")
+    func qwen4ExpTextModelPLEWindowAcrossDecodeAndTrim() throws {
+        let trigramJSON = TinyModel.Family.qwen4Exp.config.replacingOccurrences(of: "\"ple_ngram_size\": 1", with: "\"ple_ngram_size\": 3")
+        let model = try Qwen4ExpModel(configurationData: Data(trigramJSON.utf8))
+        let prompt: [Int32] = [3, 12, 27, 8]
+        let step1: Int32 = 19
+        let step2: Int32 = 41
+        let full = model(MLXArray(prompt + [step1, step2]).reshaped(1, 6), cache: nil)
+
+        let cache = try model.newCache(parameters: nil)
+        _ = model(MLXArray(prompt).reshaped(1, 4), cache: cache)
+        let dec1 = model(MLXArray([step1]).reshaped(1, 1), cache: cache)
+        let dec2 = model(MLXArray([step2]).reshaped(1, 1), cache: cache)
+        eval(full, dec1, dec2)
+        #expect(abs(full[0..., 4 ..< 5, 0...].asType(.float32) - dec1.asType(.float32)).max().item(Float.self) < 1e-5)
+        #expect(abs(full[0..., 5 ..< 6, 0...].asType(.float32) - dec2.asType(.float32)).max().item(Float.self) < 1e-5)
+
+        let specCache = try model.newCache(parameters: nil)
+        _ = model(MLXArray(prompt).reshaped(1, 4), cache: specCache)
+        _ = model(MLXArray([step1, Int32(55), Int32(77)]).reshaped(1, 3), cache: specCache)
+        for layer in specCache { #expect(layer.trim(2) == 2) }
+        let postTrim = model(MLXArray([step2]).reshaped(1, 1), cache: specCache)
+        eval(postTrim)
+        #expect(abs(full[0..., 5 ..< 6, 0...].asType(.float32) - postTrim.asType(.float32)).max().item(Float.self) < 1e-5)
+    }
+}
+
+extension Qwen4ExpWave10CompletionTests {
+    @Test("GSQRCOConverter.quantizeFixedGGUF preserves nvfp4 global_scale on QuantizedSwitchLinear")
+    func gsqrcoQ20PreservesSwitchGlobalScale() throws {
+        let model = try TinyModel.make(.qwen4Exp) as! Qwen4ExpModel
+        let sw = SwitchLinear(inputDims: 64, outputDims: 64, numExperts: 8, bias: false)
+        let gs = MLXArray([Float](repeating: 4.0, count: 8), [8])
+        let qsw = QuantizedSwitchLinear(sw, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs)
+        let moe = try #require(model.model.layers[0].mlp as? Qwen4ExpSparseMoeBlock)
+        moe.switchMLP.update(modules: ModuleChildren.unflattened([("up_proj", qsw)]))
+        eval(moe)
+
+        let qParams = Dictionary(uniqueKeysWithValues: qsw.parameters().flattened())
+        let expected = UniversalSourceReader.dequantizeSwitchLinear(
+            qsw, weight: qParams["weight"]!, scales: qParams["scales"]!, biases: nil, dtype: .float32)
+        try GSQRCOConverter.quantizeFixedGGUF(model, type: .q2_0)
+        let encoded = try #require(
+            model.namedModules().first { $0.0 == "model.layers.0.mlp.switch_mlp.up_proj" }?.1 as? GSQRCOSwitchLinear
+        )
+        let x = MLXRandom.normal([1, 1, 64], dtype: .float32)
+        let idx = MLXArray([Int32(0), Int32(1)]).reshaped(1, 1, 2)
+        let got = encoded(x, idx)
+        let ref = matmul(x.expandedDimensions(axis: -2), expected.take(idx, axis: 0).swappedAxes(-1, -2)).squeezed(axis: -2)
+        eval(got, ref)
+        let scaleRatio = abs(got).mean().item(Float.self) / max(1e-6, abs(ref).mean().item(Float.self))
+        #expect(scaleRatio > 0.3 && scaleRatio < 3.0)
+    }
+
+    @Test("NGramRowStore closed guards, 0o600 shard permissions, concurrent scheduler finish, and GGUFNativeLoader bias rejection")
+    func ngramAndGGUFNativeGuards() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "ngram-guards-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let ggufURL = dir.appending(component: "ple.gguf")
+        let payload = Data(GSQRCOBlockEncoder.encodeMatrix([Float](repeating: 0.25, count: 8 * 64), rows: 8, columns: 64, type: .q8_0))
+        try Self.writeMinimalGGUF(to: ggufURL, tensorName: "per_layer_token_embd.weight", type: .q8_0, dims: [64, 8], payload: payload)
+        let store = try NGramRowStore(pleGGUF: ggufURL)
+        let flight = try #require(try store.startPrefetch([0, 1]))
+        store.close()
+        #expect(throws: BasaltError.self) { _ = try store.startPrefetch([0]) }
+        #expect(throws: BasaltError.self) { _ = try store.consumePrefetch(flight) }
+
+        let srcShard = dir.appending(component: "src.safetensors")
+        let dstShard = dir.appending(component: "dst.safetensors")
+        try MLX.save(arrays: ["weight": MLXArray.ones([4, 4], dtype: .float32)], url: srcShard)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: srcShard.path)
+        _ = try NGramRowStore.writeResidentShardDroppingPLE(from: srcShard, to: dstShard)
+        let perms = try FileManager.default.attributesOfItem(atPath: dstShard.path)[.posixPermissions] as? Int
+        #expect(perms == 0o600)
+
+        let finishCalls = TestCounter()
+        let scheduler = NGramPrefetchScheduler(onFinish: {
+            await finishCalls.increment()
+        }) { row in [UInt8(row & 0xff)] }
+        async let f1: Void = scheduler.finish()
+        async let f2: Void = scheduler.finish()
+        _ = await (f1, f2)
+        #expect(await finishCalls.value == 1)
+
+        let biasedModel = Qwen4MLP(hiddenSize: 64, intermediateSize: 128)
+        biasedModel.update(modules: ModuleChildren.unflattened([("gate_proj", Linear(64, 128, bias: true))]))
+        #expect(throws: BasaltError.self) {
+            try GGUFNativeLoader.install(["gate_proj": GGUFNativeLoader.Entry(type: "q2_0")], in: biasedModel)
+        }
+    }
+}
+
+private actor TestCounter {
+    var value = 0
+    func increment() { value += 1 }
 }

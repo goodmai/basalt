@@ -215,7 +215,10 @@ extension ModelSkeletonBuilder {
             return cloned
         }
         if let mac = module as? MACaQQuantizedLinear {
-            let packed = MACaQPackedWeights(weight: mac.weight, scales: mac.scales, biases: mac.biases)
+            let packed = MACaQPackedWeights(
+                weight: mac.weight, scales: mac.scales, biases: mac.biases,
+                levels: mac.levels, codebook: mac.codebook
+            )
             return EditOpExecutor.makeMACaQ(from: mac, packed: packed, bias: mac.bias)
         }
         if let smallM = module as? SmallMQuantizedLinear {
@@ -317,19 +320,7 @@ extension ModelSkeletonBuilder {
 
     static func cloneSwitchSharingArrays(_ module: Module) -> Module? {
         if let mac = module as? MACaQSwitchLinear {
-            let params = Dictionary(mac.parameters().flattened(), uniquingKeysWith: { first, _ in first })
-            guard let weight = params["weight"] else { return nil }
-            let geometry = MACaQSwitchGeometry(experts: weight.dim(0), outputs: weight.dim(1), inputs: mac.scales.dim(2) * mac.groupSize)
-            var spec = MACaQLayerSpec(bits: mac.bits, groupSize: mac.groupSize, mode: mac.mode, hadamardBlock: mac.hadamardBlock)
-            spec.scaleDType = "\(mac.scales.dtype)"
-            spec.hasBias = params["bias"] != nil
-            spec.perExpertPreScale = mac.preScale.ndim == 2
-            let packed = MACaQPackedWeights(weight: weight, scales: mac.scales, biases: mac.biases)
-            let cloned = MACaQSwitchLinear(geometry: geometry, packed: packed, bias: params["bias"], preScale: mac.preScale, spec: spec)
-            cloned.activationDType = mac.activationDType
-            cloned.useQ3Kernel = mac.useQ3Kernel
-            cloned.train(mac.training)
-            return cloned
+            return cloneMACaQSwitch(mac)
         }
         if let nf4 = module as? NF4SwitchLinear {
             let params = Dictionary(nf4.parameters().flattened(), uniquingKeysWith: { first, _ in first })
@@ -365,5 +356,41 @@ extension ModelSkeletonBuilder {
             return cloned
         }
         return nil
+    }
+
+    private static func cloneMACaQSwitch(_ mac: MACaQSwitchLinear) -> MACaQSwitchLinear? {
+        let params = Dictionary(mac.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        guard let weight = params["weight"] else { return nil }
+        let geometry = MACaQSwitchGeometry(experts: weight.dim(0), outputs: weight.dim(1), inputs: mac.scales.dim(2) * mac.groupSize)
+        var spec = MACaQLayerSpec(bits: mac.bits, groupSize: mac.groupSize, mode: mac.mode, hadamardBlock: mac.hadamardBlock)
+        spec.scaleDType = "\(mac.scales.dtype)"
+        spec.hasBias = params["bias"] != nil
+        spec.perExpertPreScale = mac.preScale.ndim == 2
+        if let lv = mac.levels {
+            if lv.ndim == 2 {
+                spec.perExpertLevels = true
+            } else {
+                spec.levels = true
+            }
+        }
+        if let cb = mac.codebook {
+            if cb.ndim == 3 {
+                spec.codebookSize = cb.dim(1)
+                spec.perExpertCodebook = true
+            } else {
+                spec.codebookSize = cb.dim(0)
+            }
+        }
+        let packed = MACaQPackedWeights(
+            weight: weight, scales: mac.scales, biases: mac.biases,
+            levels: mac.levels, codebook: mac.codebook
+        )
+        let cloned = MACaQSwitchLinear(geometry: geometry, packed: packed, bias: params["bias"], preScale: mac.preScale, spec: spec)
+        cloned.activationDType = mac.activationDType
+        cloned.useQ3Kernel = mac.useQ3Kernel
+        cloned.useLearnedLevelsKernel = mac.useLearnedLevelsKernel
+        cloned.useVectorCodebookKernel = mac.useVectorCodebookKernel
+        cloned.train(mac.training)
+        return cloned
     }
 }

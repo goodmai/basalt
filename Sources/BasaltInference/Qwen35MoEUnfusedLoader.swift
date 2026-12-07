@@ -10,7 +10,7 @@ package enum Qwen35MoEUnfusedLoader {
     static let expertProjections: Set<String> = ["gate_proj", "up_proj", "down_proj"]
     static let expertSuffixes: Set<String> = ["weight", "scales", "biases", "bias", "global_scale"]
     static let supportedModelTypes: Set<String> = [
-        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_6_moe_text", "qwen3_8_moe", "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text",
+        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3.6_moe", "qwen3_6_moe_text", "qwen3_8_moe", "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text",
     ]
     static let textMoECandidateTypes: Set<String> = [
         "qwen3_5_text", "qwen3_6_text", "qwen3.6_text", "qwen3_8_text", "qwen3.8_text",
@@ -297,31 +297,74 @@ extension Qwen35MoEUnfusedLoader {
     }
 
     fileprivate static func processorConfigURL(in directory: URL) -> URL? {
-        for name in ["processor_config.json", "preprocessor_config.json"] {
+        for name in ["preprocessor_config.json", "processor_config.json"] {
             let url = directory.appending(component: name)
             if FileManager.default.fileExists(atPath: url.path) { return url }
         }
         return nil
     }
 
-    fileprivate static func buildProcessor(
+    package static func buildProcessor(
         directory: URL,
         model: any LanguageModel,
         configuration: ModelConfiguration,
         tokenizer: any Tokenizer
     ) async throws -> any UserInputProcessor {
-        if model is any VLMModel,
-           let url = processorConfigURL(in: directory),
-           let data = try? Data(contentsOf: url),
-           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-           let processorType = (json["processor_class"] as? String) ?? (json["image_processor_type"] as? String),
-           let vlmProcessor = try? await VLMProcessorTypeRegistry.shared.createModel(
-               configuration: data, processorType: processorType, tokenizer: tokenizer) {
-            return vlmProcessor
+        guard model is any VLMModel else {
+            let generator: any MessageGenerator = (model as? LLMModel)?.messageGenerator(tokenizer: tokenizer)
+                ?? DefaultMessageGenerator()
+            return UnfusedLLMInputProcessor(tokenizer: tokenizer, messageGenerator: generator)
         }
-        let generator: any MessageGenerator = (model as? LLMModel)?.messageGenerator(tokenizer: tokenizer)
-            ?? DefaultMessageGenerator()
-        return UnfusedLLMInputProcessor(tokenizer: tokenizer, messageGenerator: generator)
+        let resolved = try resolveVLMProcessorConfiguration(directory: directory, model: model)
+        return try await VLMProcessorTypeRegistry.shared.createModel(
+            configuration: resolved.data, processorType: resolved.processorType, tokenizer: tokenizer)
+    }
+
+    private static func resolveVLMProcessorConfiguration(
+        directory: URL,
+        model: any LanguageModel
+    ) throws -> VLMProcessorConfiguration {
+        let configData = try? Data(contentsOf: directory.appending(component: "config.json"))
+        let modelType = configData
+            .flatMap { try? JSONDecoder.json5().decode(BaseConfiguration.self, from: $0).modelType } ?? ""
+        let context = VLMProcessorLoadingContext(
+            modelId: directory.lastPathComponent, modelType: modelType, configurationData: configData ?? Data())
+        guard let url = processorConfigURL(in: directory) else {
+            if let fallback = try Qwen3VariantProcessorLoadingResolver().fallbackProcessorConfiguration(for: context)
+                ?? Qwen35ProcessorLoadingResolver().fallbackProcessorConfiguration(for: context) {
+                return fallback
+            }
+            throw BasaltError.modelConfigurationInvalid(
+                path: directory.path,
+                reason: "VLM model requires processor_config.json or preprocessor_config.json")
+        }
+        let data = try Data(contentsOf: url)
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw BasaltError.modelConfigurationInvalid(path: url.path, reason: "invalid processor JSON object")
+        }
+        let declared = (json["processor_class"] as? String) ?? declaredProcessorClass(in: directory)
+        let imageType = json["image_processor_type"] as? String
+        let candidate = declared ?? imageType
+        let resolverType = try Qwen3VariantProcessorLoadingResolver().processorType(
+            for: context, declaredProcessorType: candidate)
+        let processorType = resolverType
+            ?? ((model is MLXVLM.Qwen35 || imageType?.hasPrefix("Qwen2VLImageProcessor") == true)
+                ? "Qwen3VLProcessor" : candidate)
+        guard let processorType, !processorType.isEmpty else {
+            throw BasaltError.modelConfigurationInvalid(
+                path: url.path,
+                reason: "VLM processor configuration is missing processor_class")
+        }
+        return VLMProcessorConfiguration(data: data, processorType: processorType)
+    }
+
+    private static func declaredProcessorClass(in directory: URL) -> String? {
+        let url = directory.appending(component: "processor_config.json")
+        guard let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json["processor_class"] as? String
     }
 }
 

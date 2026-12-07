@@ -69,6 +69,14 @@ public enum ComposeGraphLifter {
                 lines.append(contentsOf: modelYAML(name: name, model: model))
             }
         }
+        if !spec.adapters.isEmpty {
+            lines.append("adapters:")
+            for name in spec.adapters.keys.sorted() {
+                if let adapter = spec.adapters[name] {
+                    lines.append(contentsOf: adapterYAML(name: name, adapter: adapter))
+                }
+            }
+        }
         let graphs = spec.graphs.isEmpty ? lift(spec) : spec.graphs
         lines.append("graphs:")
         for name in graphs.keys.sorted() {
@@ -80,7 +88,7 @@ public enum ComposeGraphLifter {
     }
 }
 
-private extension ComposeGraphLifter {
+extension ComposeGraphLifter {
     static func modelYAML(name: String, model: ComposeSpec.Model) -> [String] {
         var out = ["  \(name):"]
         let sourceText: String = switch model.source {
@@ -120,17 +128,27 @@ private extension ComposeGraphLifter {
             "        type: \(step.type.rawValue)",
         ]
         if !step.needs.isEmpty { out.append("        needs: [\(step.needs.joined(separator: ", "))]") }
+        if let when = step.when {
+            let parts = whenParts(when)
+            if !parts.isEmpty { out.append("        when: { \(parts.joined(separator: ", ")) }") }
+        }
         out += stepTypeYAML(step)
         if !step.inputs.isEmpty {
             let pairs = step.inputs.keys.sorted().map { "\($0): \(graphValueYAML(step.inputs[$0]!))" }
             out.append("        in: { \(pairs.joined(separator: ", ")) }")
         }
         if let outKind = step.out { out.append("        out: \(outKind.rawValue)") }
+        if let timeout = step.timeoutSeconds { out.append("        timeout: \(formatNumber(timeout))s") }
+        if let retry = step.retry { out.append("        retry: { max: \(retry.max) }") }
         if step.onError != .fail { out.append("        on_error: \(step.onError.rawValue)") }
         return out
     }
 
     static func stepTypeYAML(_ step: GraphStepSpec) -> [String] {
+        perceiveAndDecideYAML(step) + modelAndTargetYAML(step)
+    }
+
+    private static func perceiveAndDecideYAML(_ step: GraphStepSpec) -> [String] {
         var out: [String] = []
         if !step.documents.isEmpty { out.append("        documents: [\(step.documents.joined(separator: ", "))]") }
         if !step.audio.isEmpty { out.append("        audio: [\(step.audio.joined(separator: ", "))]") }
@@ -139,17 +157,25 @@ private extension ComposeGraphLifter {
         if let abs = step.abstainBelow { out.append("        abstain_below: \(formatNumber(abs))") }
         if let margin = step.minMargin { out.append("        min_margin: \(formatNumber(margin))") }
         if let ep = step.epistemic { out.append(contentsOf: epistemicYAML(ep)) }
+        return out
+    }
+
+    private static func modelAndTargetYAML(_ step: GraphStepSpec) -> [String] {
+        var out: [String] = []
         if let model = step.model { out.append("        model: \(model)") }
         if let adapter = step.adapter { out.append("        adapter: \(adapter)") }
         if !step.routes.isEmpty { out.append(contentsOf: routesYAML(step.routes)) }
+        if let maxTokens = step.maxTokens { out.append("        max_tokens: \(maxTokens)") }
+        if let temp = step.temperature { out.append("        temperature: \(formatNumber(temp))") }
         if let tool = step.tool { out.append("        tool: \(tool)") }
         if let store = step.store { out.append("        store: \(store)") }
+        if let operation = step.operation { out.append("        operation: \(operation)") }
         if let graph = step.graph { out.append("        graph: \(graph)") }
         return out
     }
 
     static func epistemicYAML(_ ep: EpistemicGateSpec) -> [String] {
-        [
+        var out = [
             "        epistemic:",
             "          enabled: \(ep.enabled)",
             "          support_threshold: \(formatNumber(ep.supportThreshold))",
@@ -158,6 +184,10 @@ private extension ComposeGraphLifter {
             "          on_no_evidence: \(ep.onNoEvidence.rawValue)",
             "          on_conflict: \(ep.onConflict.rawValue)",
         ]
+        if let msg = ep.abstainMessage {
+            out.append("          abstain_message: \(yamlScalar(msg))")
+        }
+        return out
     }
 
     static func routesYAML(_ routes: [AnswerRoute]) -> [String] {
@@ -172,6 +202,11 @@ private extension ComposeGraphLifter {
     }
 
     static func routeWhenSuffix(_ when: AnswerRoute.When) -> String {
+        let parts = whenParts(when)
+        return parts.isEmpty ? "" : ", when: { \(parts.joined(separator: ", ")) }"
+    }
+
+    static func whenParts(_ when: AnswerRoute.When) -> [String] {
         var parts: [String] = []
         if let mod = when.modality { parts.append("modality: \(mod.rawValue)") }
         if !when.decide.isEmpty {
@@ -181,7 +216,7 @@ private extension ComposeGraphLifter {
         if let over = when.promptTokensOver { parts.append("prompt_tokens: { over: \(over) }") }
         if let esc = when.escalated { parts.append("escalated: \(esc)") }
         if let cost = when.costLeft { parts.append("cost_left: \(cost)") }
-        return parts.isEmpty ? "" : ", when: { \(parts.joined(separator: ", ")) }"
+        return parts
     }
 
     static func graphValueYAML(_ value: GraphValue) -> String {

@@ -76,6 +76,7 @@ package struct GraphRunner: Sendable {
         let attempt: Int
         let outputs: [String: GraphStepOutput]
         let replacements: [String: String]
+        let remainingBudget: GraphBudgetSpec?
     }
 
     private struct StepOutcome: Sendable {
@@ -124,13 +125,13 @@ package struct GraphRunner: Sendable {
         return await withTaskGroup(of: StepOutcome.self) { group in
             var inFlight = 0
             while !state.isFinished {
-                state = await skipDisabledReadySteps(state: state, context: context)
-                if state.isFinished { break }
                 if let deadline = context.deadline, ContinuousClock.now >= deadline {
                     state = GraphPlan.reduce(state, .cancelRun(reason: "budget exceeded: max_seconds"))
                     group.cancelAll()
                     break
                 }
+                state = await skipDisabledReadySteps(state: state, context: context)
+                if state.isFinished { break }
                 for index in state.readyStepIndices {
                     let attempt = state.attempts[index]
                     state = GraphPlan.reduce(state, .start(index: index, attempt: attempt))
@@ -139,7 +140,13 @@ package struct GraphRunner: Sendable {
                         break
                     }
                     let step = state.steps[index]
-                    let snapshot = StepSnapshot(index: index, attempt: attempt, outputs: state.outputs, replacements: state.fallbackReplacements)
+                    let snapshot = StepSnapshot(
+                        index: index,
+                        attempt: attempt,
+                        outputs: state.outputs,
+                        replacements: state.fallbackReplacements,
+                        remainingBudget: state.remainingBudget(maxSecondsRemaining: remainingSeconds(deadline: context.deadline))
+                    )
                     inFlight += 1
                     group.addTask {
                         let event = await executeWithTimeout(step: step, snapshot: snapshot, context: context)
@@ -159,6 +166,11 @@ package struct GraphRunner: Sendable {
                 }
                 state = GraphPlan.reduce(state, outcome.event)
                 if state.cancelledReason != nil {
+                    group.cancelAll()
+                    break
+                }
+                if let deadline = context.deadline, ContinuousClock.now >= deadline {
+                    state = GraphPlan.reduce(state, .cancelRun(reason: "budget exceeded: max_seconds"))
                     group.cancelAll()
                     break
                 }
@@ -243,21 +255,29 @@ private extension GraphRunner {
         return ans.noul.map { $0 >= 0.5 ? "true" : "false" }
     }
 
+    func remainingSeconds(deadline: ContinuousClock.Instant?, now: ContinuousClock.Instant = ContinuousClock.now) -> Double? {
+        deadline.map {
+            let comp = ($0 - now).components
+            return Double(comp.seconds) + Double(comp.attoseconds) / 1e18
+        }
+    }
+
     func executeWithTimeout(step: GraphStepSpec, snapshot: StepSnapshot, context: RunContext) async -> GraphPlan.Event {
         let started = ContinuousClock.now
         let stepLimit = step.timeoutSeconds
-        let budgetRemaining: Double? = context.deadline.map {
-            let comp = ($0 - started).components
-            return max(0.001, Double(comp.seconds) + Double(comp.attoseconds) / 1e18)
-        }
+        let budgetRemaining = remainingSeconds(deadline: context.deadline, now: started).map { max(0.001, $0) }
         guard let timeout = [stepLimit, budgetRemaining].compactMap({ $0 }).min() else {
             return await executeStep(step: step, snapshot: snapshot, context: context, started: started)
         }
+        let isBudgetTimeout = budgetRemaining != nil && (stepLimit == nil || budgetRemaining! <= stepLimit!)
         let sleep = services.sleep
         return await withTaskGroup(of: GraphPlan.Event?.self) { group in
             group.addTask { await executeStep(step: step, snapshot: snapshot, context: context, started: started) }
             group.addTask {
                 do { try await sleep(.seconds(timeout)) } catch { return nil }
+                if isBudgetTimeout {
+                    return .cancelRun(reason: "budget exceeded: max_seconds")
+                }
                 let ms = PipelineCore.milliseconds(ContinuousClock.now - started)
                 let receipt = GraphStepReceipt(id: step.id, index: snapshot.index, type: step.type, status: .timeout, attempt: snapshot.attempt, error: "timed out after \(timeout)s")
                     .withMetrics(ms: ms)

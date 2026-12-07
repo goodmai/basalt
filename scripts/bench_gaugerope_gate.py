@@ -496,7 +496,7 @@ def main() -> int:
                         "-m", model_arg,
                         "-p", PROMPT_CHUNK,
                         "--prompt-repeat", str(repeat),
-                        "-n", str(args.decode_tokens),
+                        "--tokens", str(args.decode_tokens),
                         "-i", str(args.iterations),
                         "--temperature", "0",
                         "--reasoning-effort", "none",

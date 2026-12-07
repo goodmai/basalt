@@ -97,7 +97,7 @@ package enum QATDirectoryRefiner {
             container, texts: corpus, count: targetCount, seqLen: fallbackSeq, topK: 64)
     }
 
-    private static func validateDirectory(_ directory: URL) async throws {
+    package static func validateDirectory(_ directory: URL) async throws {
         let cfgURL = directory.appending(component: "config.json")
         guard let raw = try? Data(contentsOf: cfgURL),
               let json = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
@@ -114,6 +114,10 @@ package enum QATDirectoryRefiner {
         ]
         for key in unsupported where json[key] != nil {
             throw BasaltError.invalidRequestStructure(details: "qat-refine: unsupported checkpoint layout (\(key))")
+        }
+        if let macaq = try MACaQNativeLoader.manifest(in: directory),
+           macaq.modules.values.contains(where: { $0.codebookSize != nil }) {
+            throw BasaltError.invalidRequestStructure(details: "qat-refine: unsupported checkpoint layout (macaq-vq)")
         }
         await MLXInferenceEngine.registerAliases()
         var supported = false

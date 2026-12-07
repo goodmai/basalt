@@ -60,6 +60,54 @@ package final class Qwen4ExpPLEEmbedding: Module {
     }
 }
 
+package protocol Qwen4PLEHistoryCache: AnyObject {
+    var pleHistory: Qwen4PLETokenHistory { get set }
+}
+
+package struct Qwen4PLETokenHistory: Sendable {
+    package var rows: [[Int32]] = []
+
+    package init() {}
+
+    package mutating func append(_ tokens: MLXArray, limit: Int) {
+        let normalized = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
+        let batch = normalized.dim(0)
+        let steps = normalized.dim(1)
+        guard batch > 0, steps > 0, limit > 0 else { return }
+        let flat = normalized.asType(.int32).asArray(Int32.self)
+        if rows.count < batch {
+            rows.append(contentsOf: Array(repeating: [], count: batch - rows.count))
+        }
+        for b in 0 ..< batch {
+            let start = b * steps
+            rows[b].append(contentsOf: flat[start ..< (start + steps)])
+            if rows[b].count > limit {
+                rows[b].removeFirst(rows[b].count - limit)
+            }
+        }
+    }
+
+    package mutating func trim(_ n: Int) {
+        guard n > 0 else { return }
+        for b in rows.indices {
+            rows[b].removeLast(min(n, rows[b].count))
+        }
+    }
+
+    package func encodedMeta() -> String? {
+        guard !rows.isEmpty else { return nil }
+        return "ple:" + rows.map { $0.map(String.init).joined(separator: ",") }.joined(separator: ";")
+    }
+
+    package mutating func decodeMeta(from metaState: [String]) {
+        guard let entry = metaState.first(where: { $0.hasPrefix("ple:") }) else { return }
+        let payload = entry.dropFirst(4)
+        rows = payload.split(separator: ";", omittingEmptySubsequences: false).map { row in
+            row.isEmpty ? [] : row.split(separator: ",").compactMap { Int32($0) }
+        }
+    }
+}
+
 package final class Qwen4ExpPLEBlock: Module {
     @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4ExpPLEEmbedding
     @ModuleInfo(key: "ple_proj") var pleProj: Linear
@@ -90,16 +138,16 @@ package final class Qwen4ExpPLEBlock: Module {
         self.rowStore = store
     }
 
-    package func beginStepPrefetch(tokenIds: MLXArray, previousToken: Int32 = 0) {
+    package func beginStepPrefetch(tokenIds: MLXArray, previousToken: Int32 = 0, previousTokens: [[Int32]] = []) {
         guard let rowStore, pendingPrefetch == nil else { return }
         let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
-        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken)
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
         if let flight = try? rowStore.startPrefetch(indices) {
             pendingPrefetch = (indices, flight)
         }
     }
 
-    package func computeRowIndices(tokenIds: MLXArray, previousToken: Int32 = 0) -> [Int] {
+    package func computeRowIndices(tokenIds: MLXArray, previousToken: Int32 = 0, previousTokens: [[Int32]] = []) -> [Int] {
         guard pleVocabSize > 0, tokenIds.size > 0 else { return [] }
         let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
         let batch = normalized.dim(0)
@@ -117,7 +165,12 @@ package final class Qwen4ExpPLEBlock: Module {
         }
         let windowLen = pleNGramSize
         for b in 0 ..< batch {
-            var window = Array(repeating: previousToken, count: windowLen)
+            var window = Self.initialWindow(
+                previousToken: previousToken,
+                previousTokens: previousTokens,
+                batch: b,
+                windowLen: windowLen
+            )
             for t in 0 ..< steps {
                 let cur = raw[b * steps + t]
                 window.removeFirst()
@@ -133,15 +186,30 @@ package final class Qwen4ExpPLEBlock: Module {
         return out
     }
 
+    private static func initialWindow(
+        previousToken: Int32,
+        previousTokens: [[Int32]],
+        batch: Int,
+        windowLen: Int
+    ) -> [Int32] {
+        if previousTokens.isEmpty {
+            return Array(repeating: previousToken, count: windowLen)
+        }
+        let hist = batch < previousTokens.count ? previousTokens[batch] : []
+        let tail = hist.suffix(max(0, windowLen - 1))
+        return Array(repeating: Int32(0), count: max(0, windowLen - tail.count)) + tail
+    }
+
     package func forward(
         tokenIds: MLXArray,
         previousToken: Int32 = 0,
+        previousTokens: [[Int32]] = [],
         dtype: DType
     ) throws(BasaltError) -> MLXArray {
         let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
         let batch = normalized.dim(0)
         let steps = normalized.dim(1)
-        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken)
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
         let rows: MLXArray
         if let rowStore {
             if let pending = pendingPrefetch, pending.indices == indices {
@@ -161,16 +229,17 @@ package final class Qwen4ExpPLEBlock: Module {
     package func callAsFunction(
         _ tokenIds: MLXArray,
         previousToken: Int32 = 0,
+        previousTokens: [[Int32]] = [],
         dtype: DType
     ) -> MLXArray {
         do {
-            return try forward(tokenIds: tokenIds, previousToken: previousToken, dtype: dtype)
+            return try forward(tokenIds: tokenIds, previousToken: previousToken, previousTokens: previousTokens, dtype: dtype)
         } catch {
             BasaltLogger(module: "Qwen4ExpPLE").warn("Falling back to resident table after rowStore error: \(error)")
             let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
             let batch = normalized.dim(0)
             let steps = normalized.dim(1)
-            let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken)
+            let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken, previousTokens: previousTokens)
             let rows = pleEmbedding.ngramEmbedding
                 .lookup(MLXArray(indices.map(Int32.init)))
                 .reshaped(batch, steps, pleEmbeddingDim)

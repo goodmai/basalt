@@ -2,6 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
+import MLXVLM
 import Synchronization
 
 final class BatchedDecoder: Sendable {
@@ -120,11 +121,11 @@ private struct Mailbox {
     }
 }
 
-private typealias BatchDelivery = (id: Int, token: Int, finished: Bool)
+typealias BatchDelivery = (id: Int, token: Int, finished: Bool)
 
 final class BatchCore {
     let decoder: BatchedDecoder
-    fileprivate let model: any LanguageModel
+    let model: any LanguageModel
     private var rows: [BatchRow] = []
     private var typedLayers: [BatchedLayer] = []
     private var layers: [KVCache] = []
@@ -137,16 +138,16 @@ final class BatchCore {
         decoder = BatchedDecoder(slots: slots)
     }
 
-    fileprivate var ids: [Int] { rows.map(\.id) }
+    var ids: [Int] { rows.map(\.id) }
 
-    fileprivate func reset() {
+    func reset() {
         rows = []
         typedLayers = []
         layers = []
         pending = nil
     }
 
-    fileprivate func step(keeping seated: [Bool], admitting arrivals: [BatchRow]) -> [BatchDelivery] {
+    func step(keeping seated: [Bool], admitting arrivals: [BatchRow]) -> [BatchDelivery] {
         let kept = rows.indices.filter { seated[$0] && !rows[$0].finished }
         if kept.count < rows.count { retain(kept) }
         if !arrivals.isEmpty { admit(arrivals) }
@@ -313,7 +314,7 @@ final class BatchSeat {
     deinit { core.decoder.leave(id, from: core) }
 }
 
-private final class BatchRow {
+final class BatchRow {
     let id: Int
     let first: MLXArray
     var layers: [KVCache]
@@ -404,13 +405,30 @@ extension DecodingSettings {
 }
 
 struct BatchedTokenIterator: SelfSerializingTokenIterator {
-    private let seat: BatchSeat
+    private var seat: BatchSeat?
     private var arrival: BatchRow?
+    private var solo: ProbedTokenIterator?
+    private var soloStopTokens: Set<Int> = []
+    private var soloFinished = false
     private(set) var tokenCount = 0
     let maxTokens: Int?
     let promptPrefillTime: TimeInterval
 
-    static func batchableLayers(_ cache: [KVCache]) -> [KVCache]? {
+    var state: LMOutput.State? { solo?.state }
+
+    static func supportsBatchedDecode(_ model: any LanguageModel) -> Bool {
+        !(model is MLXVLM.Qwen35
+            || model is MLXVLM.Qwen3VL
+            || model is MLXVLM.Qwen3VLMoE
+            || model is MLXVLM.Qwen25VL
+            || model is MLXVLM.Qwen2VL
+            || model is MLXVLM.GlmOcr)
+    }
+
+    static func batchableLayers(_ cache: [KVCache], for model: (any LanguageModel)? = nil) -> [KVCache]? {
+        if let model, !supportsBatchedDecode(model) {
+            return nil
+        }
         let isAttn: (KVCache) -> Bool = {
             type(of: $0) == KVCacheSimple.self || $0 is FusedPrefillD512KVCache || type(of: $0) == QuantizedKVCache.self || $0 is PagedKVCache
         }
@@ -426,12 +444,13 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         let started = ContinuousClock.now
         var decoding = decoding
         var layers = layers
+        var prefillState: LMOutput.State?
         decoding.processor?.prompt(input.text.tokens)
         DecodeHookPipeline.prefetchPrompt(&decoding.processor, promptTokens: input.text.tokens)
         let prefillProbe = DecodeHookPipeline.makeProbe(base: decoding.forwardProbe, processor: decoding.processor)
         let first = try seat.core.model.evaluating {
             let logits = try Self.prefillLogits(
-                input: input, model: model, layers: layers, decoding: decoding, probe: prefillProbe)
+                input: input, model: model, layers: layers, state: &prefillState, decoding: decoding, probe: prefillProbe)
             layers = FusedPrefillD512KVCache.unwrapping(layers)
             let last = logits[0..., -1, 0...]
             let first = decoding.sampler.sample(logits: decoding.processor?.process(logits: last) ?? last)
@@ -442,20 +461,22 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
             return first
         }
         decoding.processor?.didSample(token: first)
-        arrival = BatchRow(id: seat.id, first: first, layers: layers, decoding: decoding, stopTokens: stopTokens)
-        self.seat = seat
+        if prefillState != nil {
+            self.seat = nil
+            self.arrival = nil
+            self.solo = ProbedTokenIterator(
+                prefilledToken: first, model: model, cache: layers, state: prefillState, decoding: decoding)
+            self.soloStopTokens = stopTokens
+        } else {
+            self.seat = seat
+            self.arrival = BatchRow(id: seat.id, first: first, layers: layers, decoding: decoding, stopTokens: stopTokens)
+            self.solo = nil
+        }
         self.maxTokens = decoding.maxTokens
         promptPrefillTime = (ContinuousClock.now - started) / .seconds(1)
     }
 
-    fileprivate static func prefillLogits(
-        input: LMInput, model: any LanguageModel, layers: [KVCache], decoding: DecodingSettings, probe: (any ForwardProbe)?
-    ) throws -> MLXArray {
-        var state: LMOutput.State?
-        return try prefillLogits(input: input, model: model, layers: layers, state: &state, decoding: decoding, probe: probe)
-    }
-
-    fileprivate static func prefillLogits(
+    static func prefillLogits(
         input: LMInput, model: any LanguageModel, layers: [KVCache], state: inout LMOutput.State?,
         decoding: DecodingSettings, probe: (any ForwardProbe)?
     ) throws -> MLXArray {
@@ -478,116 +499,17 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
 
     mutating func next() -> Int? {
         if let maxTokens, tokenCount >= maxTokens { return nil }
-        guard let token = seat.core.decoder.take(seat.id, from: seat.core, joining: arrival.take()) else { return nil }
+        if var iterator = solo {
+            guard !soloFinished else { return nil }
+            let token = iterator.model.evaluating { iterator.next() }
+            solo = iterator
+            guard let token else { return nil }
+            tokenCount += 1
+            if soloStopTokens.contains(token) { soloFinished = true }
+            return token
+        }
+        guard let seat, let token = seat.core.decoder.take(seat.id, from: seat.core, joining: arrival.take()) else { return nil }
         tokenCount += 1
         return token
-    }
-}
-
-struct BatchedGenerationOutput {
-    let tokens: [Int]
-    let stoppedByStopToken: Bool
-}
-
-extension BatchedDecoder {
-    static func generateBatch(
-        prompts: [[Int]],
-        model: any LanguageModel,
-        maxTokens: Int,
-        temperature: Float,
-        stopTokenIds: Set<Int>,
-        maxBatchSize: Int = 16
-    ) throws -> [BatchedGenerationOutput]? {
-        guard temperature == 0,
-              prompts.count > 1,
-              prompts.allSatisfy({ !$0.isEmpty }),
-              BatchedTokenIterator.batchableLayers(try model.newCache(parameters: nil)) != nil else {
-            return nil
-        }
-        let tokenLimit = max(1, maxTokens)
-        let batchCap = max(2, maxBatchSize)
-        var results: [BatchedGenerationOutput] = []
-        results.reserveCapacity(prompts.count)
-        for start in stride(from: 0, to: prompts.count, by: batchCap) {
-            try Task.checkCancellation()
-            let chunk = Array(prompts[start ..< min(start + batchCap, prompts.count)])
-            guard let chunkResults = try runBatchChunk(
-                prompts: chunk,
-                model: model,
-                maxTokens: tokenLimit,
-                stopTokenIds: stopTokenIds
-            ) else {
-                return nil
-            }
-            results.append(contentsOf: chunkResults)
-        }
-        return results
-    }
-
-    private static func runBatchChunk(
-        prompts: [[Int]],
-        model: any LanguageModel,
-        maxTokens: Int,
-        stopTokenIds: Set<Int>
-    ) throws -> [BatchedGenerationOutput]? {
-        let core = BatchCore(model: model, slots: prompts.count)
-        defer {
-            core.reset()
-            Memory.clearCache()
-        }
-        let decoding = DecodingSettings(processor: nil, parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0))
-        var arrivals: [BatchRow] = []
-        arrivals.reserveCapacity(prompts.count)
-        for (index, promptIds) in prompts.enumerated() {
-            let prepared = try prepareArrival(id: index, promptIds: promptIds, core: core, decoding: decoding, stopTokenIds: stopTokenIds)
-            if prepared.carriesState {
-                return nil
-            }
-            arrivals.append(prepared.row)
-        }
-        var collected = [[Int]](repeating: [], count: prompts.count)
-        var stopped = [Bool](repeating: false, count: prompts.count)
-        var delivered = core.model.evaluating { core.step(keeping: [], admitting: arrivals) }
-        while !delivered.isEmpty {
-            try Task.checkCancellation()
-            for item in delivered {
-                if stopTokenIds.contains(item.token) {
-                    stopped[item.id] = true
-                } else {
-                    collected[item.id].append(item.token)
-                }
-            }
-            let keeping = Array(repeating: true, count: core.ids.count)
-            delivered = core.model.evaluating { core.step(keeping: keeping, admitting: []) }
-        }
-        return (0 ..< prompts.count).map {
-            BatchedGenerationOutput(tokens: collected[$0], stoppedByStopToken: stopped[$0])
-        }
-    }
-
-    private static func prepareArrival(
-        id: Int,
-        promptIds: [Int],
-        core: BatchCore,
-        decoding: DecodingSettings,
-        stopTokenIds: Set<Int>
-    ) throws -> (row: BatchRow, carriesState: Bool) {
-        try Task.checkCancellation()
-        guard let layers = BatchedTokenIterator.batchableLayers(try core.model.newCache(parameters: nil)) else {
-            throw BasaltError.inferenceError("model cache became unbatchable")
-        }
-        let input = LMInput(tokens: MLXArray(promptIds.map(Int32.init)))
-        var state: LMOutput.State?
-        let first = try core.model.evaluating {
-            let logits = try BatchedTokenIterator.prefillLogits(
-                input: input, model: core.model, layers: layers, state: &state, decoding: decoding, probe: nil
-            )
-            let last = logits[0..., -1, 0...]
-            let firstToken = decoding.sampler.sample(logits: last)
-            eval([firstToken] + layers.flatMap { $0.innerState() })
-            return firstToken
-        }
-        let row = BatchRow(id: id, first: first, layers: layers, decoding: decoding, stopTokens: stopTokenIds)
-        return (row, state != nil)
     }
 }

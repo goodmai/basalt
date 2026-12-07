@@ -20,6 +20,9 @@ public enum ComposeGraphValidator {
         if spec.hasPipeline, spec.graphs[ComposeSpec.defaultPipeline] != nil {
             issues.append(.init("graphs.default", "default is already defined by pipeline"))
         }
+        for name in spec.graphs.keys.sorted() where spec.pipelines[name] != nil {
+            issues.append(.init("graphs.\(name)", "\(name) is already defined by pipelines"))
+        }
         for name in spec.graphs.keys.sorted() {
             guard let graph = spec.graphs[name] else { continue }
             issues += validateGraph(name: name, graph: graph, spec: spec)

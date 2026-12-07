@@ -256,7 +256,8 @@ struct GenerationLauncher {
         let launchParams = parameters(for: plan)
         let activeCache = applyingFusedPrefillD512(
             to: fresh, launchParams: launchParams, classicRuntime: classicRuntime)
-        if patchResiduals.isEmpty, classicRuntime == nil, let batch, let layers = BatchedTokenIterator.batchableLayers(activeCache),
+        if patchResiduals.isEmpty, classicRuntime == nil, !MLXInferenceEngine.carriesMoreThanTokens(input),
+           let batch, let layers = BatchedTokenIterator.batchableLayers(activeCache, for: model),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
@@ -362,12 +363,13 @@ struct GenerationLauncher {
                 onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil, sharedAPrefill: capturedSharedA, pagedUsage: pagedUsage)
         }
         let patchResiduals = options?.patchResiduals ?? [:]
-        if let batch, head.state == nil, patchResiduals.isEmpty, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
+        if let batch, head.state == nil, patchResiduals.isEmpty, !MLXInferenceEngine.carriesMoreThanTokens(tail),
+           let layers = BatchedTokenIterator.batchableLayers(cache.layers, for: context.model),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits, paged: layers.contains { $0 is PagedKVCache }) {
             let iterator = try BatchedTokenIterator(
                 input: tail, model: context.model, layers: layers, decoding: decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat)
-            return launching(iterator, ownsStateLayers: false, pagedUsage: PagedKVCache.summarizeUsage(of: layers))
+            return launching(iterator, ownsStateLayers: iterator.state != nil, pagedUsage: PagedKVCache.summarizeUsage(of: layers))
         }
         if lookup.requested, patchResiduals.isEmpty, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(

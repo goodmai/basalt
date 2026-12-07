@@ -244,7 +244,7 @@ extension ComposeSchema {
         allSections[section]?.first { $0.name == key }?.since ?? 1
     }
 
-    public static var allKeys: Set<String> { Set(sections.values.flatMap { $0.map(\.name) }) }
+    public static var allKeys: Set<String> { Set(allSections.values.flatMap { $0.map(\.name) }) }
 
     static let adapterFields: [Field] = [
         Field("base", .string),
@@ -295,7 +295,7 @@ extension ComposeSchema {
 
     public static var jsonSchema: String {
         var definitions: [String: Any] = [:]
-        for (name, fields) in sections {
+        for (name, fields) in allSections {
             var entry = object(fields)
             if name == "benchmarks" {
                 entry["additionalProperties"] = suiteValueSchema(item: "benchmark_task", section: "benchmark_suite")

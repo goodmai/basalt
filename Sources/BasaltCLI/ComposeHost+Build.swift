@@ -19,6 +19,9 @@ extension ComposeHost {
             )
         }
         for (name, graphSystem) in try graphSystems(for: spec, held: held, defaultDecisions: defaultDecisions) {
+            guard systems[name] == nil else {
+                throw BasaltError.invalidRequestStructure(details: "compose: graph '\(name)' collides with pipeline '\(name)'")
+            }
             systems[name] = graphSystem
         }
         return systems

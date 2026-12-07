@@ -1,4 +1,5 @@
 @testable import BasaltCLI
+@testable import BasaltCloud
 @testable import BasaltCore
 @testable import BasaltInference
 @testable import BasaltServer
@@ -431,5 +432,388 @@ extension SelfRewriteHardeningTests {
         let statusObj = try Self.decodeToolPayload(fromLine: try #require(capturer2.lines.last))
         let sessions = try #require(statusObj["sessions"] as? [[String: Any]])
         #expect((sessions.first?["turnCount"] as? Int) == 1)
+    }
+}
+
+extension SelfRewriteHardeningTests {
+    private static func makeMACaQLevelsLinear(outputs: Int, inputs: Int, bias: MLXArray?) -> MACaQQuantizedLinear {
+        let dense = (MLXRandom.normal([outputs, inputs], key: MLXRandom.key(901)).asType(.float32) * 0.2).asType(.bfloat16)
+        let rotated = MACaQMath.rotateBlocks(dense, blockSize: 32)
+        let levels = LearnedLevelsMetal.fitLevels(rotated, groupSize: 32)
+        let lv = LearnedLevelsMetal.quantized(rotated, levels: levels, groupSize: 32)
+        let packed = MACaQPackedWeights(weight: lv.codes, scales: lv.scales, biases: lv.biases, levels: lv.levels)
+        var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        spec.scaleDType = "\(lv.scales.dtype)"
+        spec.hasBias = bias != nil
+        spec.levels = true
+        let layer = MACaQQuantizedLinear(
+            packed: packed, bias: bias,
+            preScale: MLXArray.ones([inputs], dtype: .bfloat16), spec: spec
+        )
+        eval(layer)
+        return layer
+    }
+
+    private static func makeMACaQVQLinear(outputs: Int, inputs: Int, bias: MLXArray?) -> MACaQQuantizedLinear {
+        let dense = (MLXRandom.normal([outputs, inputs], key: MLXRandom.key(902)).asType(.float32) * 0.2).asType(.bfloat16)
+        let rotated = MACaQMath.rotateBlocks(dense, blockSize: 32)
+        let cb = VectorCodebookMetal.fitCodebook(rotated, groupSize: 32, codebookSize: 16)
+        let vq = VectorCodebookMetal.quantized(rotated, codebook: cb, groupSize: 32)
+        let packed = MACaQPackedWeights(weight: vq.codes, scales: vq.scales, codebook: vq.codebook)
+        var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        spec.scaleDType = "\(vq.scales.dtype)"
+        spec.hasBias = bias != nil
+        spec.codebookSize = cb.dim(0)
+        let layer = MACaQQuantizedLinear(
+            packed: packed, bias: bias,
+            preScale: MLXArray.ones([inputs], dtype: .bfloat16), spec: spec
+        )
+        eval(layer)
+        return layer
+    }
+
+    private static func makeMACaQLevelsSwitch(experts: Int, outputs: Int, inputs: Int) -> MACaQSwitchLinear {
+        let w = (MLXRandom.normal([experts, outputs, inputs], key: MLXRandom.key(903)).asType(.float32) * 0.2).asType(.bfloat16)
+        let lv0 = LearnedLevelsMetal.fitLevels(w[0], groupSize: 32)
+        let perExpertLv = stacked((0 ..< experts).map { e in lv0 * Float(1.0 + 0.05 * Float(e)) }, axis: 0).asType(.bfloat16)
+        var codes: [MLXArray] = []
+        var scales: [MLXArray] = []
+        var biases: [MLXArray] = []
+        for e in 0 ..< experts {
+            let rot = MACaQMath.rotateBlocks(w[e].asType(.float32), blockSize: 32)
+            let q = LearnedLevelsMetal.quantized(rot, levels: perExpertLv[e], groupSize: 32)
+            codes.append(q.codes)
+            scales.append(q.scales)
+            biases.append(q.biases!)
+        }
+        var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        spec.scaleDType = "\(scales[0].dtype)"
+        spec.perExpertLevels = true
+        let packed = MACaQPackedWeights(
+            weight: stacked(codes, axis: 0), scales: stacked(scales, axis: 0),
+            biases: stacked(biases, axis: 0), levels: perExpertLv
+        )
+        let sw = MACaQSwitchLinear(
+            geometry: MACaQSwitchGeometry(experts: experts, outputs: outputs, inputs: inputs),
+            packed: packed, bias: nil, preScale: MLXArray.ones([inputs], dtype: .bfloat16), spec: spec
+        )
+        sw.useLearnedLevelsKernel = false
+        eval(sw)
+        return sw
+    }
+
+    private static func makeMACaQVQSwitch(experts: Int, outputs: Int, inputs: Int) -> MACaQSwitchLinear {
+        let w = (MLXRandom.normal([experts, outputs, inputs], key: MLXRandom.key(904)).asType(.float32) * 0.2).asType(.bfloat16)
+        let cb0 = VectorCodebookMetal.fitCodebook(w[0], groupSize: 32, codebookSize: 16)
+        let perExpertCB = stacked((0 ..< experts).map { e in cb0 * Float(1.0 + 0.05 * Float(e)) }, axis: 0).asType(.bfloat16)
+        var codes: [MLXArray] = []
+        var scales: [MLXArray] = []
+        for e in 0 ..< experts {
+            let rot = MACaQMath.rotateBlocks(w[e].asType(.float32), blockSize: 32)
+            let q = VectorCodebookMetal.quantized(rot, codebook: perExpertCB[e], groupSize: 32)
+            codes.append(q.codes)
+            scales.append(q.scales)
+        }
+        var spec = MACaQLayerSpec(bits: 4, groupSize: 32, mode: .affine, hadamardBlock: 32)
+        spec.scaleDType = "\(scales[0].dtype)"
+        spec.codebookSize = 16
+        spec.perExpertCodebook = true
+        let packed = MACaQPackedWeights(
+            weight: stacked(codes, axis: 0), scales: stacked(scales, axis: 0), codebook: perExpertCB
+        )
+        let sw = MACaQSwitchLinear(
+            geometry: MACaQSwitchGeometry(experts: experts, outputs: outputs, inputs: inputs),
+            packed: packed, bias: nil, preScale: MLXArray.ones([inputs], dtype: .bfloat16), spec: spec
+        )
+        sw.useVectorCodebookKernel = false
+        eval(sw)
+        return sw
+    }
+}
+
+extension SelfRewriteHardeningTests {
+    @Test("EditProgramValidator guards extended multimodal segments, norm clip/rows, and unioned shift coverage")
+    func validatorExtendedMultimodalNormAndUnionedShift() throws {
+        for seg in ["visual", "vision_model", "vision_adapter", "vision_projection"] {
+            let target = "model.\(seg).blocks.0.attn.qkv"
+            let err = #expect(throws: EditValidationError.self) {
+                try EditProgramValidator.validate(EditProgram(ops: [.rank1Damp(module: target, vectorKey: "u", alpha: 0.2)]))
+            }
+            #expect(err == .forbiddenTarget(target: target, kind: .multimodalTower))
+            try EditProgramValidator.validate(
+                EditProgram(ops: [.rank1Damp(module: target, vectorKey: "u", alpha: 0.2)]).withPolicy(targetScope: .includeMultimodal)
+            )
+        }
+
+        let normWeight = "model.layers.0.input_layernorm.weight"
+        let clipNormErr = #expect(throws: EditValidationError.self) {
+            try EditProgramValidator.validate(EditProgram(ops: [.clip(tensor: normWeight, factor: 1.5)]))
+        }
+        if case .wholeTensorRescale(let target, _)? = clipNormErr {
+            #expect(target == normWeight)
+        } else {
+            Issue.record("expected wholeTensorRescale on clip norm, got \(String(describing: clipNormErr))")
+        }
+
+        let rowsNormErr = #expect(throws: EditValidationError.self) {
+            try EditProgramValidator.validate(EditProgram(ops: [.rows(tensor: normWeight, rowIndices: [0], valuesKey: "r")]))
+        }
+        if case .wholeTensorRescale(let target, _)? = rowsNormErr {
+            #expect(target == normWeight)
+        } else {
+            Issue.record("expected wholeTensorRescale on rows norm, got \(String(describing: rowsNormErr))")
+        }
+
+        let shapes: [String: [Int]] = [
+            "model.layers.0.router.per_expert_scale": [8],
+            normWeight: [8],
+            Self.qwenDownWeight: [4, 4],
+        ]
+        let splitExpertProg = EditProgram(ops: [
+            .shift(tensor: "model.layers.0.router.per_expert_scale", start: 0, count: 4, valueKey: "a"),
+            .shift(tensor: "model.layers.0.router.per_expert_scale", start: 4, count: 4, valueKey: "b"),
+        ])
+        let splitExpertErr = #expect(throws: EditValidationError.self) {
+            try EditProgramValidator.validate(splitExpertProg, tensorShapes: shapes)
+        }
+        if case .wholeTensorRescale? = splitExpertErr {} else {
+            Issue.record("expected wholeTensorRescale for unioned per_expert_scale shifts")
+        }
+
+        let splitMatchedProg = EditProgram(ops: [
+            .shift(tensor: "model.layers.0.router.per_expert_scale", start: 0, count: 5, valueKey: "a"),
+            .shiftMatched(pattern: "layers.*.router.per_expert_scale", start: 3, count: 5, valueKey: "b"),
+        ])
+        let splitMatchedErr = #expect(throws: EditValidationError.self) {
+            try EditProgramValidator.validate(splitMatchedProg, tensorShapes: shapes)
+        }
+        if case .wholeTensorRescale? = splitMatchedErr {} else {
+            Issue.record("expected wholeTensorRescale for overlapping shift + shiftMatched")
+        }
+
+        let splitNormProg = EditProgram(ops: [
+            .shift(tensor: normWeight, start: 0, count: 4, valueKey: "a"),
+            .shift(tensor: normWeight, start: 4, count: 4, valueKey: "b"),
+        ])
+        #expect(throws: EditValidationError.self) {
+            try EditProgramValidator.validate(splitNormProg, tensorShapes: shapes)
+        }
+
+        let splitWeightProg = EditProgram(ops: [
+            .shift(tensor: Self.qwenDownWeight, start: 0, count: 8, valueKey: "a"),
+            .shift(tensor: Self.qwenDownWeight, start: 8, count: 8, valueKey: "b"),
+        ])
+        #expect(throws: EditValidationError.self) {
+            try EditProgramValidator.validate(splitWeightProg, tensorShapes: shapes)
+        }
+
+        let repeatedPartialProg = EditProgram(ops: [
+            .shift(tensor: "model.layers.0.router.per_expert_scale", start: 0, count: 4, valueKey: "a"),
+            .shift(tensor: "model.layers.0.router.per_expert_scale", start: 0, count: 4, valueKey: "b"),
+        ])
+        try EditProgramValidator.validate(repeatedPartialProg, tensorShapes: shapes)
+    }
+}
+
+extension SelfRewriteHardeningTests {
+    @Test("EditAdapterMergePayload enforces source safetensors shapes, forbidden/scale/norm guards, and unioned shifts")
+    func editAdapterMergePayloadEnforcesFullValidation() throws {
+        let root = Self.tempDir("hardening-merge-val")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let srcDir = root.appending(component: "src")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+
+        let shardURL = srcDir.appending(component: "model.safetensors")
+        let sourceArrays: [String: MLXArray] = [
+            "model.layers.0.self_attn.o_proj.weight": MLXArray.zeros([8, 8], dtype: .float32),
+            "model.layers.0.input_layernorm.weight": MLXArray.ones([8], dtype: .float32),
+            "model.layers.0.router.per_expert_scale": MLXArray.ones([8], dtype: .float32),
+            "model.layers.0.experts.switch_glu.gate_proj.weight": MLXArray.zeros([2, 8, 8], dtype: .float32),
+            "model.embed_tokens.weight": MLXArray.zeros([16, 8], dtype: .float32),
+            "visual.blocks.0.attn.qkv.weight": MLXArray.zeros([8, 8], dtype: .float32),
+        ]
+        try save(arrays: sourceArrays, url: shardURL)
+        let keys = Dictionary(uniqueKeysWithValues: sourceArrays.keys.map { ($0, shardURL) })
+
+        let invalidPrograms: [(String, EditProgram, [String: MLXArray])] = [
+            ("visual-clip", EditProgram(approval: .approved, ops: [.clip(tensor: "visual.blocks.0.attn.qkv.weight", factor: 1.5)]), [:]),
+            ("embed-rank1", EditProgram(approval: .approved, ops: [.rank1Damp(module: "model.embed_tokens", vectorKey: "u", alpha: 0.2)]), ["u": MLXArray.ones([16])]),
+            ("norm-clip", EditProgram(approval: .approved, ops: [.clip(tensor: "model.layers.0.input_layernorm.weight", factor: 1.5)]), [:]),
+            ("norm-rows", EditProgram(approval: .approved, ops: [.rows(tensor: "model.layers.0.input_layernorm.weight", rowIndices: [0], valuesKey: "r")]), ["r": MLXArray.ones([1])]),
+            ("3d-clip", EditProgram(approval: .approved, ops: [.clip(tensor: "model.layers.0.experts.switch_glu.gate_proj.weight", factor: 1.5)]), [:]),
+            ("full-norm-shift", EditProgram(approval: .approved, ops: [
+                .shift(tensor: "layers.0.input_layernorm.weight", start: 0, count: 4, valueKey: "a"),
+                .shift(tensor: "model.layers.0.input_layernorm.weight", start: 4, count: 4, valueKey: "b"),
+            ]), ["a": MLXArray.ones([4]), "b": MLXArray.ones([4])]),
+            ("full-expert-scale", EditProgram(approval: .approved, ops: [
+                .shift(tensor: "model.layers.0.router.per_expert_scale", start: 0, count: 8, valueKey: "v"),
+            ]), ["v": MLXArray.ones([8])]),
+            ("full-weight-shift", EditProgram(approval: .approved, ops: [
+                .shift(tensor: "model.layers.0.self_attn.o_proj.weight", start: 0, count: 64, valueKey: "w"),
+            ]), ["w": MLXArray.ones([64])]),
+        ]
+
+        for (label, prog, tensors) in invalidPrograms {
+            let dir = root.appending(component: "bad-\(label)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try JSONEncoder().encode(prog).write(to: dir.appending(component: EditAdapter.programFile))
+            let saveArrays = tensors.isEmpty ? [EditAdapter.emptySentinelKey: MLXArray.zeros([1], dtype: .float32)] : tensors
+            try save(arrays: saveArrays, url: dir.appending(component: EditAdapter.weightsFile))
+            #expect(throws: WeightConverter.Failure.self, "\(label)") {
+                _ = try EditAdapterMergePayload.load(directory: dir, keys: keys)
+            }
+        }
+
+        let validDir = root.appending(component: "ok-partial")
+        try EditAdapter(
+            program: EditProgram(approval: .approved, ops: [.shift(tensor: "model.layers.0.router.per_expert_scale", start: 1, count: 2, valueKey: "v")]),
+            tensors: ["v": MLXArray([Float(0.25), Float(-0.25)])]
+        ).save(to: validDir)
+        let okPayload = try EditAdapterMergePayload.load(directory: validDir, keys: keys)
+        #expect(okPayload.tensorOps["model.layers.0.router.per_expert_scale"]?.count == 1)
+    }
+
+    @Test("ModelSkeletonBuilder & EditOpExecutor preserve MACaQ levels, codebook, switch specs, and kernel flags")
+    func macaqLevelsAndVQPreservedInSkeletonAndBiasShift() throws {
+        let bias = MLXArray.zeros([64], dtype: .bfloat16)
+        let lvLinear = Self.makeMACaQLevelsLinear(outputs: 64, inputs: 64, bias: bias)
+        let vqLinear = Self.makeMACaQVQLinear(outputs: 64, inputs: 64, bias: bias)
+        let x2d = MLXRandom.normal([2, 64], dtype: .bfloat16, key: MLXRandom.key(910))
+
+        let lvClone = try #require(ModelSkeletonBuilder.cloneLeafSharingArrays(lvLinear) as? MACaQQuantizedLinear)
+        #expect(lvClone.levels != nil)
+        #expect(Self.maxAbsDiff(lvClone(x2d).asType(.float32).asArray(Float.self), lvLinear(x2d).asType(.float32).asArray(Float.self)) == 0)
+
+        let vqClone = try #require(ModelSkeletonBuilder.cloneLeafSharingArrays(vqLinear) as? MACaQQuantizedLinear)
+        #expect(vqClone.codebook != nil)
+        #expect(Self.maxAbsDiff(vqClone(x2d).asType(.float32).asArray(Float.self), vqLinear(x2d).asType(.float32).asArray(Float.self)) == 0)
+
+        let lvModel = try TinyModel.make(.gemma4)
+        try MLXInferenceEngine.replace(Self.gemmaOProj, with: lvLinear, in: lvModel)
+        var ctx = EditOpExecutor.ExecutionContext()
+        let biasDelta = MLXArray([Float](repeating: 0.5, count: 64))
+        _ = try EditOpExecutor.execute(
+            program: EditProgram(ops: [.shift(tensor: Self.gemmaOProj + ".bias", start: 0, count: 64, valueKey: "bd")]),
+            tensors: ["bd": biasDelta],
+            on: lvModel,
+            context: &ctx
+        )
+        let shiftedLV = try #require(lvModel.namedModules().first(where: { $0.0 == Self.gemmaOProj })?.1 as? MACaQQuantizedLinear)
+        #expect(shiftedLV.levels != nil)
+
+        let lvSwitch = Self.makeMACaQLevelsSwitch(experts: 2, outputs: 32, inputs: 64)
+        let vqSwitch = Self.makeMACaQVQSwitch(experts: 2, outputs: 32, inputs: 64)
+        let sx = MLXRandom.normal([1, 2, 1, 64], dtype: .bfloat16, key: MLXRandom.key(911))
+        let sIdx = MLXArray([Int32(0), 1], [1, 2])
+
+        let lvSwClone = try #require(ModelSkeletonBuilder.cloneSwitchSharingArrays(lvSwitch) as? MACaQSwitchLinear)
+        #expect(lvSwClone.levels?.shape == lvSwitch.levels?.shape)
+        #expect(!lvSwClone.useLearnedLevelsKernel)
+        #expect(Self.maxAbsDiff(lvSwClone(sx, sIdx).asType(.float32).asArray(Float.self), lvSwitch(sx, sIdx).asType(.float32).asArray(Float.self)) == 0)
+
+        let vqSwClone = try #require(ModelSkeletonBuilder.cloneSwitchSharingArrays(vqSwitch) as? MACaQSwitchLinear)
+        #expect(vqSwClone.codebook?.shape == vqSwitch.codebook?.shape)
+        #expect(!vqSwClone.useVectorCodebookKernel)
+        #expect(Self.maxAbsDiff(vqSwClone(sx, sIdx).asType(.float32).asArray(Float.self), vqSwitch(sx, sIdx).asType(.float32).asArray(Float.self)) == 0)
+    }
+}
+
+extension SelfRewriteHardeningTests {
+    @Test("PVTuner.requantizeModel excludes NVFP4 globalScale under affine and computes per-expert globalScale under nvfp4")
+    func pvTunerSwitchNVFP4GlobalScalePreservation() throws {
+        let moeAffine = try TinyModel.make(.gemma4Moe) as Module
+        quantize(model: moeAffine, groupSize: 32, bits: 4, mode: .affine) { path, mod in
+            PVTuner.textBlockIndex(path) != nil && (mod is SwitchLinear || (mod as? Linear)?.shape.1.isMultiple(of: 32) == true)
+        }
+        try PVTuner.requantizeModel(moeAffine, bits: 4, groupSize: 16, mode: .nvfp4)
+        let nvSwitch = try #require(moeAffine.namedModules().first { $0.1 is QuantizedSwitchLinear }?.1 as? QuantizedSwitchLinear)
+        #expect(nvSwitch.mode == .nvfp4 && nvSwitch.globalScale != nil)
+        #expect(nvSwitch.globalScale?.ndim == 1)
+
+        let beforeGS = try #require(nvSwitch.globalScale?.asType(.float32).asArray(Float.self))
+        try PVTuner.requantizeModel(moeAffine, bits: 3, groupSize: 32, mode: .affine)
+        let preservedSwitch = try #require(moeAffine.namedModules().first { $0.1 is QuantizedSwitchLinear }?.1 as? QuantizedSwitchLinear)
+        #expect(preservedSwitch.mode == .nvfp4)
+        #expect(preservedSwitch.globalScale?.asType(.float32).asArray(Float.self) == beforeGS)
+    }
+
+    @Test("QAT STE wrappers and QATDirectoryRefiner reject macaq-vq codebook layers")
+    func qatRejectsMacaqVectorCodebook() async throws {
+        let vqLinear = Self.makeMACaQVQLinear(outputs: 32, inputs: 64, bias: nil)
+        #expect(QATLayerCodec.inferGrid(from: vqLinear) == nil)
+        #expect(QATSteLinear(wrapping: vqLinear) == nil)
+
+        let vqSwitch = Self.makeMACaQVQSwitch(experts: 2, outputs: 32, inputs: 64)
+        #expect(QATSteSwitchLinear(wrapping: vqSwitch, maxExperts: 4) == nil)
+
+        let dir = Self.tempDir("hardening-qat-vq")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var spec = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        spec.codebookSize = 16
+        let manifest = MACaQNativeLoader.Manifest(alpha: 1.0, modules: ["model.layers.0.mlp.down_proj": spec])
+        let cfg: [String: Any] = [
+            "model_type": "qwen3",
+            MACaQNativeLoader.configKey: try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest)),
+        ]
+        try JSONSerialization.data(withJSONObject: cfg).write(to: dir.appending(component: "config.json"))
+        await #expect(throws: BasaltError.self) {
+            try await QATDirectoryRefiner.validateDirectory(dir)
+        }
+    }
+
+    @Test("ServeCommand MCP cloud editor honors request.maxEditorTokens >= 128 and SelfEditCommand defaults match 1024/4096")
+    func editorMaxTokensAlignmentBetweenCLIAndServeMCP() async throws {
+        let dir = Self.tempDir("hardening-tok-align")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let practiceURL = dir.appending(component: "practice.jsonl")
+        try Data((#"{"id":"p1","prompt":"2+2","answer":"4"}"# + "\n").utf8).write(to: practiceURL)
+
+        let localCmd = try SelfEditCommand.parse([
+            "--experimental-self-rewrite", "--model", dir.path, "--practice", practiceURL.path,
+        ])
+        let localPrepared = try localCmd.prepareHarness(sessionId: "loc")
+        let localBuilt = try localCmd.buildLiveRequest(sessionId: "loc", prepared: localPrepared, modelPath: dir.path)
+        #expect(localBuilt.config.session.maxEditorTokens == 1024)
+
+        let cloudCmd = try SelfEditCommand.parse([
+            "--experimental-self-rewrite", "--model", dir.path, "--practice", practiceURL.path,
+            "--editor", "cloud:gemini/gemini-2.5-pro", "--allow-cloud-editor",
+        ])
+        let cloudPrepared = try cloudCmd.prepareHarness(sessionId: "cld")
+        let cloudBuilt = try cloudCmd.buildLiveRequest(
+            sessionId: "cld", prepared: cloudPrepared, modelPath: dir.path,
+            environment: ["GEMINI_API_KEY": "test-key"]
+        )
+        #expect(cloudBuilt.config.session.maxEditorTokens == 4096)
+
+        var req512 = SelfEditRunRequest(
+            sessionId: "mcp-512",
+            split: localPrepared.split,
+            taskMode: .improve,
+            scope: .textBackboneOnly,
+            budget: try SelfRewriteBudget(maxForwardPasses: 4, maxToolCalls: 4),
+            transcriptURL: dir.appending(component: "t.jsonl")
+        )
+        req512.allowCloudEditor = true
+        req512.maxEditorTokens = 512
+        let mcp512 = try #require(
+            ServeCommand.makeMCPCloudEditor(
+                request: req512, editorSpec: "cloud:gemini/gemini-2.5-pro",
+                environment: ["GEMINI_API_KEY": "test-key"]
+            ) as? GeminiCloudEditor
+        )
+        #expect(await mcp512.maxTokensPerTurn == 512)
+
+        var reqSmall = req512
+        reqSmall.maxEditorTokens = 32
+        let mcpSmall = try #require(
+            ServeCommand.makeMCPCloudEditor(
+                request: reqSmall, editorSpec: "cloud:gemini/gemini-2.5-pro",
+                environment: ["GEMINI_API_KEY": "test-key"]
+            ) as? GeminiCloudEditor
+        )
+        #expect(await mcpSmall.maxTokensPerTurn == 128)
     }
 }

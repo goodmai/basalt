@@ -95,7 +95,9 @@ struct ComposeParsingTests {
     func schema() throws {
         let json = try #require(try JSONSerialization.jsonObject(with: Data(ComposeSchema.jsonSchema.utf8)) as? [String: Any])
         let definitions = try #require(json["$defs"] as? [String: Any])
-        #expect(Set(definitions.keys) == Set(ComposeSchema.sections.keys))
+        #expect(Set(definitions.keys) == Set(ComposeSchema.allSections.keys))
+        #expect(definitions["graph"] != nil && definitions["graph_step"] != nil)
+        #expect(ComposeSchema.allKeys.contains("max_model_calls"))
         let docs = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "../../../docs/compose.md").standardizedFileURL, encoding: .utf8)
         for key in ComposeSchema.allKeys.sorted() { #expect(docs.contains("`\(key)`") || docs.contains("\(key):"), "docs/compose.md does not name \(key)") }
         #expect(ComposeSchema.keys("root", version: 1).isDisjoint(with: ["variables", "profiles"]))

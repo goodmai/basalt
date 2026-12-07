@@ -339,6 +339,11 @@ private enum SyntheticGGUFWriter {
         let hcOut = model.model.hyperConnectionMixer.hcNorm.weight.asType(.float32)
         eval(hcOut)
         pairs.append(("hc_out_norm.weight", [hcOut.dim(0)], hcOut.asArray(Float.self)))
+        if let mixer = model.model.layers.first?.mlp as? GroupLatentMoEMixer, let gate = mixer.sharedExpertGate {
+            let gate1D = gate.weight.reshaped(-1).asType(.float32)
+            eval(gate1D)
+            pairs.append(("blk.0.ffn_gate_inp_shexp.weight", [gate1D.dim(0)], gate1D.asArray(Float.self)))
+        }
         try writeGGUF(tensors: pairs, metadata: [("general.architecture", .string("qwen4_exp"))], to: url)
     }
 
@@ -512,5 +517,111 @@ struct Edge0SyntheticPackTests {
         #expect(mapped[4].target == "model.layers.3.self_attn.indexer.index_qk_proj.weight")
         #expect(mapped[5].target == "model.layers.2.ple.ple_proj.weight")
         #expect(mapped[6].target == "model.layers.0.mlp.shared_expert.gate_proj.weight")
+    }
+}
+
+extension Edge0SyntheticPackTests {
+    @Test("GroupLatentMoEMixer streamed single-token decode detects singleToken and LayerRouter guards latent zIn")
+    func groupLatentSingleTokenAndLayerRouterGuard() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "latent-stream-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let model = try TinyModel.make(.qwen4ExpLatent) as! Qwen4ExpModel
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        eval(Array(flat.values))
+        let shardURL = dir.appending(component: "model.safetensors")
+        try MLX.save(arrays: flat, url: shardURL)
+
+        let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        let resolved = LayerRouter.resolve(parent: "model.layers.0.mlp.switch_mlp", modules: modules, parameters: flat)
+        let router = try #require(resolved.router)
+        #expect(router.scores(MLXRandom.normal([1, 1, 2, 1, 32], dtype: .float32)) == nil)
+        #expect(router.scores(MLXRandom.normal([1, 1, 32], dtype: .float32)) == nil)
+
+        let shard = try SafetensorsShard(url: shardURL)
+        let plan = try ExpertPlan(model: model, shards: [shard], quantization: nil)
+        let store = try ExpertStore(files: [shardURL], layouts: plan.layouts, capacity: ByteCount(2) * 1_048_576)
+        store.attachRouters(in: model)
+        try ExpertStreamingLoader.install(store, in: model)
+        model.invalidateCompiledTraces()
+
+        let out = model(MLXArray([Int32(5)]).reshaped(1, 1), cache: nil)
+        eval(out)
+        #expect(store.groups.allSatisfy { $0.singleToken })
+        let allFinite = out.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite)
+        #expect(allFinite)
+    }
+
+    @Test("Edge0PackReader expands 1D shared_expert_gate, backfills PLE config, and rejects overflowing PLE GGUF dims")
+    func edge0LoaderSkeletonGateAndOverflowGuards() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "edge0-backfill-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let baseJSON = TinyModel.Family.qwen4ExpLatent.config
+            .replacingOccurrences(of: "\"latent_size\": 32", with: "\"latent_size\": 256")
+            .replacingOccurrences(of: "\"model_type\": \"qwen4_exp_latent\"", with: "\"model_type\": \"qwen4_edge\"")
+        let seedModel = try Qwen4ExpModel(configurationData: Data(baseJSON.utf8))
+        _ = try Edge0SyntheticPackFixture.makeSyntheticPack(directory: dir, denseFormat: 8, model: seedModel)
+
+        let strippedConfig = """
+            {"model_type": "qwen4_edge", "vocab_size": 256, "hidden_size": 64, "num_hidden_layers": 4,
+             "intermediate_size": 128, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+             "layer_types": ["linear_attention", "linear_attention", "linear_attention", "indexed_attention"],
+             "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 32,
+             "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 64,
+             "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 32, "indexer_budget": 8,
+             "indexer_compress_ratio": 2, "num_experts_per_token": 2, "ple_layer_idx": 2, "ple_ngram_size": 2}
+            """
+        try Data(strippedConfig.utf8).write(to: dir.appending(component: "config.json"))
+        try Data(#"{"tokenizer_class": "LlamaTokenizerFast", "legacy": false}"#.utf8)
+            .write(to: dir.appending(component: "tokenizer_config.json"))
+        try Data(#"{"model": {"type": "BPE", "vocab": {"<unk>": 0, "a": 1}, "merges": [], "unk_token": "<unk>"}, "added_tokens": []}"#.utf8)
+            .write(to: dir.appending(component: "tokenizer.json"))
+
+        let expectedVocab = seedModel.configuration.pleVocabSize
+        let expectedDim = seedModel.configuration.pleEmbeddingDim
+        let container = try #require(await Edge0PackReader.loadContainer(from: dir, streaming: true))
+        let backfilled = await container.perform { context in
+            let q = context.model as? Qwen4ExpModel
+            return q?.configuration.pleVocabSize == expectedVocab
+                && q?.configuration.pleEmbeddingDim == expectedDim
+        }
+        #expect(backfilled)
+        let reader = try Edge0PackReader(directory: dir)
+        defer { reader.close() }
+        #expect(try reader.loadSkeletonWeights()["model.layers.0.mlp.shared_expert_gate.weight"]?.shape == [1, 64])
+
+        let badData = SyntheticGGUFWriter.makePLEHeaderData(dims: [Int.max, 2])
+        #expect(throws: Edge0PackError.self) {
+            _ = try Edge0PLEGGUFHeader.parse(fromHeaderData: badData, fileSize: nil)
+        }
+    }
+}
+
+private extension SyntheticGGUFWriter {
+    static func makePLEHeaderData(dims: [Int]) -> Data {
+        var out = Data()
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        func appendStr(_ text: String) {
+            let bytes = Data(text.utf8)
+            appendLE(UInt64(bytes.count))
+            out.append(bytes)
+        }
+        appendLE(GGUFFile.magic)
+        appendLE(UInt32(3))
+        appendLE(UInt64(1))
+        appendLE(UInt64(0))
+        appendStr(Edge0PLEGGUFHeader.tensorName)
+        appendLE(UInt32(dims.count))
+        for d in dims { appendLE(UInt64(d)) }
+        appendLE(Edge0PLEGGUFHeader.fp8RawType)
+        appendLE(UInt64(0))
+        while !out.count.isMultiple(of: 32) { out.append(0) }
+        return out
     }
 }

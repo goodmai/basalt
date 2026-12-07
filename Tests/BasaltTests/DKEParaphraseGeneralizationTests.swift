@@ -570,3 +570,132 @@ private struct WordPieceTestTokenizer: MLXLMCommon.Tokenizer, Sendable {
         messages.flatMap { encode(text: $0["content"] as? String ?? "", addSpecialTokens: false) }
     }
 }
+
+extension DKEParaphraseGeneralizationTests {
+    @Test("DKEResidualObserver guards empty and mismatched hidden residual shapes without negative slicing")
+    func residualObserverEmptyAndMismatchedShapeGuards() throws {
+        let hiddenDim = 8
+        let vocabSize = 12
+        let snapshot = Self.makeHookTestSnapshot(hiddenDim: hiddenDim, targetToken: 7)
+        var hook = DKELogitHook(snapshot: snapshot, temperature: 0)
+        let promptTokens: [UInt32] = [1]
+        hook.prefetchTokens(promptTokens.span)
+
+        let observer = try #require(hook.hiddenObserver)
+        for badShape in [[1, 0, hiddenDim], [0, 2, hiddenDim], [0, hiddenDim], [1, 1, hiddenDim + 2]] {
+            observer.observeResidual(MLXArray.zeros(badShape, type: Float32.self))
+            let passthrough = MLXArray.ones([1, 2, vocabSize], type: Float32.self)
+            let result = hook.process(logits: passthrough)
+            #expect(result.shape == [1, 2, vocabSize])
+            #expect(result.asArray(Float.self) == passthrough.asArray(Float.self))
+        }
+    }
+
+    @Test("DKELogitHook.process preserves sequence prefixes and batch rows for 3D and 2D logits")
+    func logitHookMultiPosAndMultiBatchPreservation() throws {
+        let hiddenDim = 8
+        let vocabSize = 12
+        let targetToken: Int32 = 7
+        let snapshot = Self.makeHookTestSnapshot(hiddenDim: hiddenDim, targetToken: targetToken)
+        var hook = DKELogitHook(snapshot: snapshot, temperature: 0)
+        let promptTokens: [UInt32] = [1]
+        hook.prefetchTokens(promptTokens.span)
+
+        let observer = try #require(hook.hiddenObserver)
+        var activeResidual = [Float](repeating: 0, count: hiddenDim)
+        activeResidual[0] = 1
+        observer.observeResidual(MLXArray(activeResidual, [1, 1, hiddenDim]))
+
+        let seqInput = MLXArray(Array(0 ..< (2 * 3 * vocabSize)).map(Float.init), [2, 3, vocabSize])
+        let seqOut = hook.process(logits: seqInput)
+        #expect(seqOut.shape == [2, 3, vocabSize])
+        let seqFloats = seqOut.asArray(Float.self)
+        let seqOrig = seqInput.asArray(Float.self)
+        for idx in 0 ..< (2 * vocabSize) {
+            #expect(seqFloats[idx] == seqOrig[idx])
+        }
+        for tok in 0 ..< vocabSize {
+            let val = seqFloats[2 * vocabSize + tok]
+            #expect(Int32(tok) == targetToken ? val == seqOrig[2 * vocabSize + tok] : val == -.infinity)
+        }
+        for idx in (3 * vocabSize) ..< seqOrig.count {
+            #expect(seqFloats[idx] == seqOrig[idx])
+        }
+
+        let batch2DInput = MLXArray(Array(0 ..< (2 * vocabSize)).map(Float.init), [2, vocabSize])
+        let batch2DOut = hook.process(logits: batch2DInput)
+        #expect(batch2DOut.shape == [2, vocabSize])
+        let batch2DFloats = batch2DOut.asArray(Float.self)
+        let batch2DOrig = batch2DInput.asArray(Float.self)
+        for tok in 0 ..< vocabSize {
+            let val = batch2DFloats[tok]
+            #expect(Int32(tok) == targetToken ? val == batch2DOrig[tok] : val == -.infinity)
+        }
+        for idx in vocabSize ..< batch2DOrig.count {
+            #expect(batch2DFloats[idx] == batch2DOrig[idx])
+        }
+    }
+
+    @Test("DKEAnchorCompiler.orthogonalizeAnchor filters non-finite hard negatives and re-orthogonalizes near-collinear pairs via DGKS")
+    func orthogonalizeAnchorNonFiniteAndDGKS() {
+        let dim = 16
+        var anchor = [Float](repeating: 0, count: dim)
+        anchor[0] = 0.6
+        anchor[1] = 0.3
+        anchor[2] = 0.74
+
+        var h1 = [Float](repeating: 0, count: dim)
+        h1[0] = 0.8
+        h1[1] = 0.6
+        var h2 = [Float](repeating: 0, count: dim)
+        h2[0] = 0.8 * 25.0
+        h2[1] = (0.6 + 2e-4) * 25.0
+        var h3 = [Float](repeating: 0, count: dim)
+        h3[0] = 0.8 * 1e-4
+        h3[1] = 0.6 * 1e-4
+        h3[3] = 2e-7
+        var nanNeg = [Float](repeating: 0, count: dim)
+        nanNeg[0] = .nan
+        var infNeg = [Float](repeating: 0, count: dim)
+        infNeg[0] = .infinity
+        let zeroNeg = [Float](repeating: 0, count: dim)
+
+        let orth = DKEAnchorCompiler.orthogonalizeAnchor(
+            anchor,
+            against: [nanNeg, infNeg, zeroNeg, h1, h2, h3],
+            minSelfDot: 0.40)
+        let allFinite = orth.allSatisfy(\.isFinite)
+        #expect(allFinite)
+        #expect(abs(dot(orth, normalize(h1))) < 1e-4)
+        #expect(abs(dot(orth, normalize(h2))) < 1e-4)
+        #expect(dot(orth, normalize(anchor)) >= 0.40)
+    }
+
+    private static func makeHookTestSnapshot(hiddenDim: Int, targetToken: Int32) -> CompiledOverlaySnapshot {
+        let projDim = 4
+        var wWhit = [Float](repeating: 0, count: projDim * hiddenDim)
+        wWhit[0] = 1
+        let rule = FactEditRule(
+            subjectAliases: ["Alpha"],
+            calibrationPrompts: ["Alpha"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "X", boundaryPolicy: .exact, mode: .override, cooldownTokens: 2))
+        let compiled = CompiledFactRule(rule: rule, targetTokens: [targetToken], threshold: 0.5)
+        var tokenBytes = [[UInt8]](repeating: [0x20], count: 16)
+        tokenBytes[1] = Array("Alpha".utf8)
+        return CompiledOverlaySnapshot(
+            generation: 1,
+            overlayNames: ["hook-shape-test"],
+            layer: 0,
+            hiddenDim: hiddenDim,
+            projectedDim: projDim,
+            mu: [Float](repeating: 0, count: hiddenDim),
+            wWhit: wWhit,
+            rules: [compiled],
+            keysFP16Bits: [Float16(1), Float16(0), Float16(0), Float16(0)].map(\.bitPattern),
+            gate: AhoCorasickGate(ruleAliases: [["Alpha"]]),
+            vocab: VocabRawBytesTable(tokenBytes: tokenBytes),
+            interventionConfig: DKEInterventionConfig(),
+            cacheKeySummary: "hook-shape-test")
+    }
+}

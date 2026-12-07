@@ -156,7 +156,8 @@ extension MLXInferenceEngine {
             let modelConfig = ModelCache.config(at: directory)
             let computedActiveBytes = try await prepareLoadedModel(loaded, config: modelConfig, modelPath: modelPath)
             try await probe(loaded, directory: source, modelPath: modelPath)
-            let capabilities = ModelCapabilities.of(modelType: modelType)
+            let supportsBatch = await loaded.perform { BatchedTokenIterator.supportsBatchedDecode($0.model) }
+            let capabilities = ModelCapabilities.of(modelType: modelType)?.resolving(supportsBatchedDecode: supportsBatch)
             let drafts = await loadMTPDrafterIfEnabled(for: loaded, directory: source, modelPath: modelPath, capabilities: capabilities, plan: assistantPlan)
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
@@ -245,9 +246,11 @@ extension MLXInferenceEngine {
     ) async {
         record(.loadStarted(path: modelDescription))
         let steering = await Self.reasoningEffortSteering(in: container)
+        let supportsBatch = await container.perform { BatchedTokenIterator.supportsBatchedDecode($0.model) }
+        let capabilities = ModelCapabilities.unrestricted.resolving(supportsBatchedDecode: supportsBatch)
         attach(container, facts: ModelFacts(
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
-            fingerprint: fingerprint, description: modelDescription,
+            fingerprint: fingerprint, description: modelDescription, capabilities: capabilities,
             reasoningEffortSteering: steering), epoch: modelEpoch)
     }
 }

@@ -26,12 +26,17 @@ private enum AliasPatternExpander {
         for alias in aliases {
             let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let normalized = String(decoding: TextNormalization.normalizeToUTF8(trimmed), as: UTF8.self)
-            add(normalized)
-            let folded = foldSpanishAccents(normalized)
-            add(folded)
-            expandMorphology(normalized, add: add)
-            if folded != normalized { expandMorphology(folded, add: add) }
+            let nfc = trimmed.precomposedStringWithCanonicalMapping
+            let nfd = trimmed.decomposedStringWithCanonicalMapping
+            let forms = nfc.utf8.elementsEqual(nfd.utf8) ? [nfc] : [nfc, nfd]
+            for form in forms {
+                let normalized = String(decoding: TextNormalization.normalizeToUTF8(form), as: UTF8.self)
+                add(normalized)
+                let folded = foldSpanishAccents(normalized)
+                add(folded)
+                expandMorphology(normalized, add: add)
+                if folded != normalized { expandMorphology(folded, add: add) }
+            }
         }
         return out
     }
@@ -228,7 +233,8 @@ public struct AhoCorasickGate: Sendable {
 
     private func emitScalar(_ scalar: UInt32, state: inout AhoCorasickStreamState, onHit: (UInt32) -> Void) {
         var isFirst = true
-        let isWord = TextNormalization.isWordScalar(scalar)
+        let preservesPrevWord = TextNormalization.isCombiningMarkScalar(scalar)
+        let isWord = preservesPrevWord ? state.prevWasWord : TextNormalization.isWordScalar(scalar)
         let prevWord = state.prevWasWord
         TextNormalization.forEachNormalizedByte(ofScalar: scalar) { normByte in
             state.recordBoundary(isBoundary: isFirst ? !prevWord : false)

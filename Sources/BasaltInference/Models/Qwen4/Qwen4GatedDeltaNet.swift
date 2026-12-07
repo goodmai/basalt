@@ -3,7 +3,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-public final class Qwen4GDNCache: KVCache {
+public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     public static let maximumRewind = 16
 
     private struct Checkpoint {
@@ -13,6 +13,7 @@ public final class Qwen4GDNCache: KVCache {
 
     private var slots: [MLXArray?] = [nil, nil]
     private var checkpoints: [Checkpoint] = []
+    package var pleHistory = Qwen4PLETokenHistory()
     public var offset: Int = 0
     public var maxSize: Int? { nil }
 
@@ -61,6 +62,7 @@ public final class Qwen4GDNCache: KVCache {
         guard let restored = checkpoints.last else { return 0 }
         slots = restored.slots
         offset = restored.offset
+        pleHistory.trim(n)
         return n
     }
 
@@ -80,11 +82,12 @@ public final class Qwen4GDNCache: KVCache {
     }
 
     public var metaState: [String] {
-        get { [String(offset)] }
+        get { [String(offset)] + (pleHistory.encodedMeta().map { [$0] } ?? []) }
         set {
             if let first = newValue.first, let parsed = Int(first) {
                 offset = parsed
             }
+            pleHistory.decodeMeta(from: newValue)
         }
     }
 
@@ -96,6 +99,7 @@ public final class Qwen4GDNCache: KVCache {
         let copied = Qwen4GDNCache()
         copied.slots = slots
         copied.offset = offset
+        copied.pleHistory = pleHistory
         return copied
     }
 }

@@ -43,14 +43,19 @@ public enum ModelFamilyAliases {
         await registerFastWeightModels()
     }
 
+    private static let registerQwen3ProcessorResolver: Void = {
+        VLMProcessorLoadingRegistry.shared.register(Qwen3VariantProcessorLoadingResolver())
+    }()
+
     private static func registerQwen3Variants(
         llm: ModelTypeRegistry<LanguageModel>, vlm: ModelTypeRegistry<LanguageModel>, decoder: JSONDecoder
     ) async {
+        _ = registerQwen3ProcessorResolver
         for type in ["qwen3_8", "qwen3.8", "qwen3_6", "qwen3.6"] {
             await llm.registerModelType(type) { MLXLLM.Qwen35Model(try decoder.decode(MLXLLM.Qwen35Configuration.self, from: $0)) }
             await vlm.registerModelType(type) { MLXVLM.Qwen35(try decoder.decode(MLXVLM.Qwen35Configuration.self, from: $0)) }
         }
-        for type in ["qwen3_8_moe", "qwen3.8_moe", "qwen3_6_moe"] {
+        for type in ["qwen3_8_moe", "qwen3.8_moe", "qwen3_6_moe", "qwen3.6_moe"] {
             await llm.registerModelType(type) { MLXLLM.Qwen35MoEModel(try decoder.decode(MLXLLM.Qwen35Configuration.self, from: $0)) }
             await vlm.registerModelType(type) { MLXVLM.Qwen35MoE(try decoder.decode(MLXVLM.Qwen35Configuration.self, from: $0)) }
         }
@@ -129,6 +134,16 @@ struct ModelCapabilities: Equatable, Sendable {
         modelType.flatMap { families[$0.lowercased()] }
     }
 
+    func resolving(for model: any LanguageModel) -> ModelCapabilities {
+        resolving(supportsBatchedDecode: BatchedTokenIterator.supportsBatchedDecode(model))
+    }
+
+    func resolving(supportsBatchedDecode: Bool) -> ModelCapabilities {
+        supportsBatchedDecode
+            ? self
+            : ModelCapabilities(verified: verified.subtracting([.batchedDecode]))
+    }
+
     static let diffusionModelTypes: Set<String> = [LLaDAModel.modelType]
 
     static func refuseDiffusionWithoutFlag(dllm: Bool, modelType: String?, path: String) throws(BasaltError) {
@@ -171,7 +186,7 @@ struct ModelCapabilities: Equatable, Sendable {
     ]
 
     static let qwen35MoEModelTypes: [String] = [
-        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_6_moe_text",
+        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3.6_moe", "qwen3_6_moe_text",
         "qwen3_8_moe", "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text",
     ]
 
@@ -253,4 +268,41 @@ struct ModelCapabilities: Equatable, Sendable {
         ]
         return Dictionary(uniqueKeysWithValues: table.flatMap { types, capabilities in types.map { ($0, capabilities) } })
     }()
+}
+
+package struct Qwen3VariantProcessorLoadingResolver: VLMProcessorLoadingResolver {
+    static let denseVLMTypes: Set<String> = ["qwen3_6", "qwen3.6", "qwen3_8", "qwen3.8"]
+    static let moeVLMTypes: Set<String> = ["qwen3_6_moe", "qwen3.6_moe", "qwen3_8_moe", "qwen3.8_moe"]
+    static let allQwen35VLMTypes: Set<String> = denseVLMTypes.union(moeVLMTypes).union(["qwen3_5", "qwen3_5_moe"])
+
+    package init() {}
+
+    package func fallbackProcessorConfiguration(
+        for context: VLMProcessorLoadingContext
+    ) throws -> VLMProcessorConfiguration? {
+        let lowered = context.modelType.lowercased()
+        let canonical: String
+        if Self.denseVLMTypes.contains(lowered) {
+            canonical = "qwen3_5"
+        } else if Self.moeVLMTypes.contains(lowered) {
+            canonical = "qwen3_5_moe"
+        } else {
+            return nil
+        }
+        let remapped = VLMProcessorLoadingContext(
+            modelId: context.modelId, modelType: canonical, configurationData: context.configurationData)
+        return try Qwen35ProcessorLoadingResolver().fallbackProcessorConfiguration(for: remapped)
+    }
+
+    package func processorType(
+        for context: VLMProcessorLoadingContext,
+        declaredProcessorType: String?
+    ) throws -> String? {
+        guard Self.allQwen35VLMTypes.contains(context.modelType.lowercased()) else { return nil }
+        if let declaredProcessorType, !declaredProcessorType.isEmpty,
+           !declaredProcessorType.hasPrefix("Qwen2VLImageProcessor") {
+            return declaredProcessorType
+        }
+        return "Qwen3VLProcessor"
+    }
 }

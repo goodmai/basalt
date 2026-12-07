@@ -40,6 +40,7 @@ public struct GeminiCloudEditorConfig: Sendable {
 public actor GeminiCloudEditor: EditSessionEditor {
     public nonisolated let editorLabel: String
     private let config: GeminiCloudEditorConfig
+    package var maxTokensPerTurn: Int { config.maxTokensPerTurn }
     private let apiClient: CloudAPIClient
     private let cloudGate: CloudGate?
     private let privateStrings: Set<String>

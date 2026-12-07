@@ -263,8 +263,9 @@ extension BasisTransformConverter {
         let decodeCtx = ShardDecodeContext(
             fqModules: fqManifest?.modules,
             lirModules: lirManifest?.modules,
-            perLayer: perLayer,
-            directGlobalScaled: SourceLayout.directGlobalScaledLayers(in: cfgJSON))
+            untouched: UntouchedQuantizedContext(
+                perLayer: perLayer,
+                directGlobalScaled: SourceLayout.directGlobalScaledLayers(in: cfgJSON)))
         var companions = ShardCompanions(shards: shardNames.map { source.appending(component: $0) })
         for name in shardNames {
             let shard = source.appending(component: name)
@@ -287,11 +288,15 @@ extension BasisTransformConverter {
         return summary
     }
 
+    struct UntouchedQuantizedContext {
+        var perLayer: BaseConfiguration.PerLayerQuantization?
+        var directGlobalScaled: Set<String> = []
+    }
+
     private struct ShardDecodeContext {
         var fqModules: [String: FlatQuantLayerSpec]?
         var lirModules: [String: LIRQuantLayerSpec]?
-        var perLayer: BaseConfiguration.PerLayerQuantization?
-        var directGlobalScaled: Set<String> = []
+        var untouched: UntouchedQuantizedContext
     }
 
     private static let companionSuffixes = [
@@ -342,18 +347,18 @@ extension BasisTransformConverter {
         }
         if let scales = arrays["\(base).scales"] {
             return decodeUntouchedQuantized(
-                base: base, tensor: tensor, scales: scales, arrays: arrays, dtype: dtype, context: context)
+                base: base, tensor: tensor, scales: scales, arrays: arrays, dtype: dtype, context: context.untouched)
         }
         return (tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor, 1)
     }
 
-    private static func decodeUntouchedQuantized(
+    static func decodeUntouchedQuantized(
         base: String,
         tensor: MLXArray,
         scales: MLXArray,
         arrays: [String: MLXArray],
         dtype: DType,
-        context: ShardDecodeContext
+        context: UntouchedQuantizedContext
     ) -> (MLXArray, Int) {
         let alt = base.hasPrefix("language_model.") ? String(base.dropFirst("language_model.".count)) : "language_model.\(base)"
         let biases = arrays["\(base).biases"]

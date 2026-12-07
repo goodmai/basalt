@@ -21,6 +21,18 @@ package struct MACaQPackedWeights {
         self.levels = levels
         self.codebook = codebook
     }
+
+    package static func quantized(
+        _ weight: MLXArray,
+        groupSize: Int,
+        bits: Int,
+        mode: QuantizationMode,
+        scaleDType: DType
+    ) -> MACaQPackedWeights {
+        let source = mode == .affine ? weight.asType(scaleDType) : weight.asType(.bfloat16)
+        let q = MLX.quantized(source, groupSize: groupSize, bits: bits, mode: mode)
+        return MACaQPackedWeights(weight: q.wq, scales: q.scales, biases: q.biases)
+    }
 }
 
 package enum MACaQFusedKernels {

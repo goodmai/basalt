@@ -226,6 +226,7 @@ public actor NGramPrefetchScheduler {
     private var nextWaiterID: UInt64 = 0
     private var waiters: [UInt64: (epoch: UInt64, slot: WaiterSlot)] = [:]
     private var isFinished = false
+    private var finishTask: Task<Void, Never>?
 
     public init(
         maxCachedRows: Int = NGramPrefetchReducer.defaultMaxCachedRows,
@@ -314,7 +315,10 @@ public actor NGramPrefetchScheduler {
     }
 
     public func finish() async {
-        guard !isFinished else { return }
+        if let existing = finishTask {
+            await withTaskCancellationShield { await existing.value }
+            return
+        }
         isFinished = true
         let tasks = Array(inFlightTasks.values)
         let finishHandler = onFinish
@@ -322,10 +326,14 @@ public actor NGramPrefetchScheduler {
         for task in tasks { task.cancel() }
         reducer.cancel()
         resumeAllWaiters()
-        await withTaskCancellationShield {
-            for task in tasks { await task.value }
-            if let finishHandler { await finishHandler() }
+        let runner = Task {
+            await withTaskCancellationShield {
+                for task in tasks { await task.value }
+                if let finishHandler { await finishHandler() }
+            }
         }
+        finishTask = runner
+        await withTaskCancellationShield { await runner.value }
     }
 }
 

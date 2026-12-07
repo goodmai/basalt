@@ -180,3 +180,81 @@ extension AhoCorasickGateTests {
         #endif
     }
 }
+
+extension AhoCorasickGateTests {
+    @Test("Decomposed NFD combining marks preserve prevWasWord and avoid false mid-word boundaries")
+    func combiningMarksPreserveWordContinuity() {
+        let vocab = VocabRawBytesTable(tokenStrings: [
+            "re\u{0301}sume",
+            "re\u{0300}acme",
+            "ka\u{0903}acme",
+            "a\u{20DD}acme",
+            " \u{0301}acme",
+            "re",
+            "\u{0301}",
+            "acme",
+        ])
+        let gate = AhoCorasickGate(ruleAliases: [["sume"], ["acme"]])
+        var state = AhoCorasickStreamState()
+
+        #expect(gate.advanceCollectingHits(tokenID: 0, vocab: vocab, state: &state).isEmpty)
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 1, vocab: vocab, state: &state).isEmpty)
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 2, vocab: vocab, state: &state).isEmpty)
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 3, vocab: vocab, state: &state).isEmpty)
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 4, vocab: vocab, state: &state) == [1])
+
+        state.reset()
+        var splitHits: [UInt32] = []
+        for id in [UInt32(5), 6, 7] {
+            splitHits.append(contentsOf: gate.advanceCollectingHits(tokenID: id, vocab: vocab, state: &state))
+        }
+        #expect(splitHits.isEmpty)
+    }
+
+    @Test("NFD and NFC accented aliases outside esFoldTable match consistently across token boundaries")
+    func nfdAndNfcConsistencyOutsideEsFoldTable() {
+        let vocab = VocabRawBytesTable(tokenStrings: [
+            "La ",
+            "Cre",
+            "\u{0300}me",
+            " Crème",
+            " Dvor\u{030C}ák",
+            " И\u{0306}ошкар",
+            " subcre\u{0300}me",
+            " r\u{030C}ák",
+        ])
+        let gate = AhoCorasickGate(ruleAliases: [
+            ["Crème"],
+            ["Cre\u{0300}me"],
+            ["Dvořák"],
+            ["Йошкар"],
+            ["r\u{030C}ák"],
+        ])
+        var state = AhoCorasickStreamState()
+
+        var splitNfdHits: [UInt32] = []
+        for id in [UInt32(0), 1, 2] {
+            splitNfdHits.append(contentsOf: gate.advanceCollectingHits(tokenID: id, vocab: vocab, state: &state))
+        }
+        #expect(Set(splitNfdHits) == [0, 1])
+
+        state.reset()
+        #expect(Set(gate.advanceCollectingHits(tokenID: 3, vocab: vocab, state: &state)) == [0, 1])
+
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 4, vocab: vocab, state: &state) == [2])
+
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 5, vocab: vocab, state: &state) == [3])
+
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 6, vocab: vocab, state: &state).isEmpty)
+
+        state.reset()
+        #expect(gate.advanceCollectingHits(tokenID: 7, vocab: vocab, state: &state) == [4])
+    }
+}

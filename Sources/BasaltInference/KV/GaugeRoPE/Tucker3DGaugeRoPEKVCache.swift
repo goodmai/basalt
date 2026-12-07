@@ -102,10 +102,10 @@ final class Tucker3DGaugeRoPEKVCache: KVCacheAttentionProtocol {
         scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
-        guard queries.dim(0) == 1, keys.dim(0) == 1 else {
-            let (fullK, fullV) = update(keys: keys, values: values)
-            return MLXFast.scaledDotProductAttention(queries: queries, keys: fullK, values: fullV, scale: scale, mask: mask)
-        }
+        precondition(
+            queries.dim(0) == 1 && keys.dim(0) == 1 && values.dim(0) == 1,
+            "Tucker3DGaugeRoPEKVCache requires batch size 1"
+        )
         appendLatent(keys: keys, values: values)
         compressedAttentionSteps += 1
         let qLen = queries.dim(2)
@@ -140,6 +140,7 @@ extension Tucker3DGaugeRoPEKVCache {
     }
 
     private func appendLatent(keys: MLXArray, values: MLXArray) {
+        precondition(keys.dim(0) == 1 && values.dim(0) == 1, "Tucker3DGaugeRoPEKVCache requires batch size 1")
         let dtype = keys.dtype
         storageDType = dtype
         let kTok = GaugeRoPEKVCache.tokenMajor(keys)
@@ -154,21 +155,27 @@ extension Tucker3DGaugeRoPEKVCache {
     }
 
     private func writeRows(existing: MLXArray?, incoming: MLXArray, count: Int) -> MLXArray {
-        let length = incoming.dim(0)
-        let width = incoming.dim(1)
-        let cap = ((max(1, length) + Self.bufferStep - 1) / Self.bufferStep) * Self.bufferStep
+        let (length, width) = (incoming.dim(0), incoming.dim(1))
+        let required = count + length
+        let alignedCap = ((max(1, required) + Self.bufferStep - 1) / Self.bufferStep) * Self.bufferStep
         let buffer: MLXArray
-        if let prev = existing, prev.dtype == incoming.dtype, prev.dim(1) == width {
-            if count + length > prev.dim(0) {
-                let tail = MLXArray.zeros([cap, width], dtype: incoming.dtype)
-                buffer = concatenated([prev[0 ..< count], tail], axis: 0)
-            } else {
+        if let prev = existing, prev.dim(1) == width {
+            if prev.dtype == incoming.dtype, required <= prev.dim(0) {
                 buffer = prev
+            } else {
+                let targetCap = max(prev.dim(0), alignedCap)
+                let tail = MLXArray.zeros([targetCap - count, width], dtype: incoming.dtype)
+                if count > 0 {
+                    let head = prev.dtype == incoming.dtype ? prev[0 ..< count] : prev[0 ..< count].asType(incoming.dtype)
+                    buffer = concatenated([head, tail], axis: 0)
+                } else {
+                    buffer = tail
+                }
             }
         } else {
-            buffer = MLXArray.zeros([cap, width], dtype: incoming.dtype)
+            buffer = MLXArray.zeros([alignedCap, width], dtype: incoming.dtype)
         }
-        buffer[count ..< (count + length)] = incoming
+        buffer[count ..< required] = incoming
         return buffer
     }
 

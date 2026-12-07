@@ -123,8 +123,9 @@ public enum TextNormalization {
     public static func normalizeToUTF8(_ text: String) -> [UInt8] {
         var decoder = UTF8AssemblyBuffer()
         var result: [UInt8] = []
-        result.reserveCapacity(text.utf8.count)
-        for byte in text.utf8 {
+        let decomposed = text.decomposedStringWithCanonicalMapping
+        result.reserveCapacity(decomposed.utf8.count)
+        for byte in decomposed.utf8 {
             if let scalar = decoder.push(byte: byte) {
                 forEachNormalizedByte(ofScalar: scalar) { normalizedByte in
                     result.append(normalizedByte)
@@ -132,6 +133,16 @@ public enum TextNormalization {
             }
         }
         return result
+    }
+
+    public static func isCombiningMarkScalar(_ scalar: UInt32) -> Bool {
+        guard scalar >= 0x0300, let unicode = Unicode.Scalar(scalar) else { return false }
+        switch unicode.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark:
+            return true
+        default:
+            return false
+        }
     }
 
     public static func isWordScalar(_ scalar: UInt32) -> Bool {
@@ -166,7 +177,7 @@ public enum TextNormalization {
             return
         }
         guard let unicode = Unicode.Scalar(raw) else { return }
-        let normalized = String(unicode).precomposedStringWithCompatibilityMapping.lowercased()
+        let normalized = String(unicode).decomposedStringWithCompatibilityMapping.lowercased()
         for b in normalized.utf8 { body(b) }
     }
 
@@ -177,18 +188,26 @@ public enum TextNormalization {
         return fastFoldLatinAndWidth(raw)
     }
 
-    private static func fastFoldCyrillic(_ raw: UInt32) -> UInt32 {
-        if raw >= 0x0410, raw <= 0x042F { return raw &+ 0x20 }
+    private static func fastFoldCyrillic(_ raw: UInt32) -> UInt32? {
         if raw == 0x0401 || raw == 0x0451 { return 0x0435 }
-        if raw >= 0x0400, raw <= 0x040F { return raw &+ 0x50 }
-        return raw == 0x0490 ? 0x0491 : raw
+        if raw >= 0x0410, raw <= 0x042F, raw != 0x0419 { return raw &+ 0x20 }
+        if raw >= 0x0430, raw <= 0x044F, raw != 0x0439 { return raw }
+        if raw == 0x0490 || raw == 0x0491 { return 0x0491 }
+        switch raw {
+        case 0x0402, 0x0404, 0x0405, 0x0406, 0x0408 ... 0x040B, 0x040F:
+            return raw &+ 0x50
+        case 0x0452, 0x0454, 0x0455, 0x0456, 0x0458 ... 0x045B, 0x045F:
+            return raw
+        default:
+            return nil
+        }
     }
 
     private static func fastFoldLatinAndWidth(_ raw: UInt32) -> UInt32? {
         switch raw {
-        case 0x00C0 ... 0x00D6, 0x00D8 ... 0x00DE:
+        case 0x00C6, 0x00D0, 0x00D8, 0x00DE:
             return raw &+ 0x20
-        case 0x00E0 ... 0x00F6, 0x00F8 ... 0x00FF:
+        case 0x00E6, 0x00F0, 0x00F8, 0x00FE, 0x00D7, 0x00F7:
             return raw
         case 0xFF01 ... 0xFF5E:
             let ascii = raw &- 0xFEE0

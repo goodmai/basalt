@@ -132,9 +132,8 @@ package final class QATSteSwitchLinear: SwitchLinear {
                 biases: biases,
                 levels: levels)
         }
-        let src = qMode == .affine ? w.asType(scaleDType) : w.asType(.bfloat16)
-        let q = MLX.quantized(src, groupSize: grid.groupSize, bits: grid.bits, mode: qMode)
-        return MACaQPackedWeights(weight: q.wq, scales: q.scales, biases: q.biases)
+        return MACaQPackedWeights.quantized(
+            w, groupSize: grid.groupSize, bits: grid.bits, mode: qMode, scaleDType: scaleDType)
     }
 
     private static func fakeQuantizeMACaQ(
@@ -164,6 +163,7 @@ package final class QATSteSwitchLinear: SwitchLinear {
     }
 
     private static func inferMACaQGrid(_ macs: MACaQSwitchLinear) -> QATGridSpec? {
+        guard macs.codebook == nil else { return nil }
         if macs.levels != nil {
             return QATGridSpec(kind: .macaqLearnedLevels, bits: 4, groupSize: macs.groupSize, hadamardBlock: macs.hadamardBlock)
         }

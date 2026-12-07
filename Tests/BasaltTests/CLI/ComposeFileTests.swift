@@ -190,3 +190,83 @@ struct ComposeFileTests {
         #expect(cascade.stages.prefix(2).allSatisfy { $0 is GuardedDecisionEngine })
     }
 }
+
+extension ComposeFileTests {
+    @Test("v3 perceive step with speech-analyzer sets usesSpeechAnalyzer and --experimental-speech-analyzer")
+    func v3PerceiveSpeechAnalyzer() throws {
+        let yaml = """
+            version: 3
+            name: v3-speech
+            models:
+              chat:
+                source: org/chat
+            graphs:
+              default:
+                steps:
+                  - { id: read, type: perceive, audio: [speech-analyzer], in: { files: $input.attachments }, out: text }
+                  - { id: ans, type: model, needs: [read], model: chat, in: { prompt: "{{read}}" } }
+                output: ans
+            """
+        let spec = try ComposeFile.parse(yaml, file: "v3s.yaml")
+        #expect(spec.usesSpeechAnalyzer)
+        #expect(spec.serveArguments.contains("--experimental-speech-analyzer"))
+    }
+
+    @Test("v3 firstLocalGraphModel picks .model step across graphs excluding decider/OCR/audio roles and ServeCommand guards empty source")
+    func v3ModelSelectionAndServeGuard() throws {
+        let crossGraph = """
+            version: 3
+            name: v3-pick
+            models:
+              asr:
+                source: org/asr
+              ocr:
+                source: org/ocr
+              dec:
+                source: org/decider
+              cloud_ans:
+                source: cloud:openrouter/anthropic/claude-haiku-5.5
+                api_key_env: HOME
+              local_ans:
+                source: org/local-chat
+            graphs:
+              default:
+                steps:
+                  - { id: read, type: perceive, documents: [ocr], audio: [asr], in: { files: $input.attachments } }
+                  - { id: route, type: decide, cascade: [dec], in: { state: $input.text } }
+                  - { id: ans, type: model, needs: [read, route], model: cloud_ans, in: { prompt: "{{$input.text}}" } }
+                output: ans
+              fallback-graph:
+                steps:
+                  - { id: ans, type: model, model: local_ans, in: { prompt: "{{$input.text}}" } }
+                output: ans
+            """
+        let spec = try ComposeFile.parse(crossGraph, file: "pick.yaml")
+        #expect(spec.firstLocalGraphModel == "local_ans")
+
+        let cloudOnly = """
+            version: 3
+            name: v3-cloud-only
+            models:
+              asr:
+                source: org/asr
+              cloud_ans:
+                source: cloud:openrouter/anthropic/claude-haiku-5.5
+                api_key_env: HOME
+            graphs:
+              default:
+                steps:
+                  - { id: read, type: perceive, audio: [asr], in: { files: $input.attachments } }
+                  - { id: ans, type: model, needs: [read], model: cloud_ans, in: { prompt: "{{$input.text}}" } }
+                output: ans
+            """
+        let cloudSpec = try ComposeFile.parse(cloudOnly, file: "cloud.yaml")
+        #expect(cloudSpec.firstLocalGraphModel == nil)
+        var serve = try ServeCommand.parse([])
+        try serve.applyComposeSpec(cloudSpec)
+        #expect(serve.model == nil && serve.modelPath == nil)
+        var localServe = try ServeCommand.parse([])
+        try localServe.applyComposeSpec(spec)
+        #expect(localServe.model == "org/local-chat")
+    }
+}

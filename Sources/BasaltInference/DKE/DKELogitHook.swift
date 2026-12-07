@@ -137,18 +137,14 @@ final class DKEResidualObserver: DecodeHiddenObserver {
     }
 
     func scoreActiveResidual() -> [Float] {
-        guard let hidden = lastHidden, totalAnchors > 0 else { return [] }
+        guard let hidden = lastHidden, totalAnchors > 0, snapshot.hiddenDim > 0 else { return [] }
         ensureTensors()
         guard let muArray, let wArrayT, let keysMatrixT else { return [] }
-        let lastRow: MLXArray
-        if hidden.ndim == 3 {
-            let pos = min(max(0, selectedPosition ?? (hidden.dim(1) - 1)), hidden.dim(1) - 1)
-            lastRow = hidden[0 ..< 1, pos, 0...]
-        } else if hidden.ndim == 2 {
-            let pos = min(max(0, selectedPosition ?? (hidden.dim(0) - 1)), hidden.dim(0) - 1)
-            lastRow = hidden[pos ..< pos + 1, 0...]
-        } else {
-            lastRow = hidden.reshaped(1, snapshot.hiddenDim)
+        guard let lastRow = Self.extractResidualRow(
+            from: hidden,
+            selectedPosition: selectedPosition,
+            hiddenDim: snapshot.hiddenDim) else {
+            return []
         }
         let centered = lastRow.asType(.float32) - muArray
         let projected = matmul(centered, wArrayT)
@@ -159,9 +155,33 @@ final class DKEResidualObserver: DecodeHiddenObserver {
         return scores.asArray(Float.self)
     }
 
+    private static func extractResidualRow(
+        from hidden: MLXArray,
+        selectedPosition: Int?,
+        hiddenDim: Int
+    ) -> MLXArray? {
+        guard hidden.ndim >= 1, hidden.dim(-1) == hiddenDim else { return nil }
+        if hidden.ndim == 3 {
+            guard hidden.dim(0) > 0, hidden.dim(1) > 0 else { return nil }
+            let pos = min(max(0, selectedPosition ?? (hidden.dim(1) - 1)), hidden.dim(1) - 1)
+            return hidden[0 ..< 1, pos, 0...]
+        }
+        if hidden.ndim == 2 {
+            guard hidden.dim(0) > 0 else { return nil }
+            let pos = min(max(0, selectedPosition ?? (hidden.dim(0) - 1)), hidden.dim(0) - 1)
+            return hidden[pos ..< pos + 1, 0...]
+        }
+        guard hidden.size == hiddenDim else { return nil }
+        return hidden.reshaped(1, hiddenDim)
+    }
+
     private func ensureTensors() {
         guard muArray == nil,
               totalAnchors > 0,
+              snapshot.hiddenDim > 0,
+              snapshot.projectedDim > 0,
+              snapshot.mu.count == snapshot.hiddenDim,
+              snapshot.wWhit.count == snapshot.projectedDim * snapshot.hiddenDim,
               snapshot.keysFP16Bits.count >= totalAnchors * snapshot.projectedDim else {
             return
         }
@@ -273,7 +293,10 @@ public struct DKELogitHook: DecodeLogitHook {
     }
 
     public func process(logits: MLXArray) -> MLXArray {
-        guard !snapshot.rules.isEmpty, !box.fsm.reasoning.isInsideReasoning else {
+        guard !snapshot.rules.isEmpty,
+              !box.fsm.reasoning.isInsideReasoning,
+              logits.ndim >= 1,
+              !logits.shape.contains(0) else {
             box.lastAction = .none
             return logits
         }
@@ -293,7 +316,7 @@ public struct DKELogitHook: DecodeLogitHook {
             }
         }
 
-        let row = (logits.ndim >= 3 ? logits[0..., -1, 0...] : logits).reshaped(-1).asType(.float32)
+        let row = Self.extractTargetRow(from: logits).asType(.float32)
         eval(row)
         var values = row.asArray(Float.self)
         let action = box.fsm.planAction(
@@ -307,8 +330,47 @@ public struct DKELogitHook: DecodeLogitHook {
             return logits
         case .overrideHardMask, .overrideSoftAdd, .suppressHardMask, .suppressSoftSubtract:
             box.fsm.applyAction(action, to: &values)
-            return MLXArray(values).reshaped(logits.shape).asType(logits.dtype)
+            return Self.replaceTargetRow(values, in: logits)
         }
+    }
+
+    private static func extractTargetRow(from logits: MLXArray) -> MLXArray {
+        if logits.ndim >= 3 {
+            let seq = logits.dim(-2)
+            let vocab = logits.dim(-1)
+            let batch = logits.size / (seq * vocab)
+            let view3D = logits.ndim == 3 ? logits : logits.reshaped(batch, seq, vocab)
+            return view3D[0, -1, 0...]
+        }
+        if logits.ndim == 2 {
+            return logits[0, 0...]
+        }
+        return logits
+    }
+
+    private static func replaceTargetRow(_ values: [Float], in logits: MLXArray) -> MLXArray {
+        if logits.ndim >= 3 {
+            let seq = logits.dim(-2)
+            let vocab = logits.dim(-1)
+            let batch = logits.size / (seq * vocab)
+            let view3D = logits.ndim == 3 ? logits : logits.reshaped(batch, seq, vocab)
+            let patchedSlice = MLXArray(values, [1, 1, vocab]).asType(logits.dtype)
+            let patchedRow0 = seq == 1
+                ? patchedSlice
+                : concatenated([view3D[0 ..< 1, 0 ..< (seq - 1), 0...], patchedSlice], axis: 1)
+            let updated3D = batch == 1
+                ? patchedRow0
+                : concatenated([patchedRow0, view3D[1..., 0..., 0...]], axis: 0)
+            return logits.ndim == 3 ? updated3D : updated3D.reshaped(logits.shape)
+        }
+        if logits.ndim == 2 {
+            let vocab = logits.dim(1)
+            let patchedRow0 = MLXArray(values, [1, vocab]).asType(logits.dtype)
+            return logits.dim(0) == 1
+                ? patchedRow0
+                : concatenated([patchedRow0, logits[1..., 0...]], axis: 0)
+        }
+        return MLXArray(values, logits.shape).asType(logits.dtype)
     }
 
     public mutating func didSample(token: MLXArray) {

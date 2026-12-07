@@ -70,6 +70,33 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         self.promptPrefillTime = (ContinuousClock.now - started).inSeconds
     }
 
+    package init(
+        prefilledToken: MLXArray,
+        model: any LanguageModel,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        decoding: DecodingSettings
+    ) {
+        self.model = model
+        self.state = state
+        self.y = LMInput.Text(tokens: prefilledToken)
+        self.cache = cache
+        self.processor = decoding.processor
+        self.sampler = decoding.sampler
+        self.maxTokens = decoding.maxTokens
+        self.kvBits = decoding.kvBits
+        self.kvGroupSize = decoding.kvGroupSize
+        self.quantizedKVStart = decoding.quantizedKVStart
+        self.kvScheme = decoding.kvScheme
+        self.hasDecodeHook = DecodeHookPipeline.hasHooks(decoding.processor)
+        self.activeProbe = DecodeHookPipeline.makeProbe(base: decoding.forwardProbe, processor: decoding.processor)
+        self.patchGraph = decoding.patchKV?.graph
+        self.patchResiduals = decoding.patchKV?.residuals ?? [:]
+        self.classicPEFT = nil
+        self.promptPrefillTime = 0
+        asyncEval(self.y.tokens)
+    }
+
     private mutating func prepare(
         input: LMInput,
         prefill: PrefillParameters,
@@ -163,7 +190,9 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         state = result.state
         return result.logits
     }
+}
 
+extension ProbedTokenIterator {
     private mutating func quantizeCache() {
         guard kvBits != nil || kvScheme != nil else { return }
         maybeQuantizeKVCache(

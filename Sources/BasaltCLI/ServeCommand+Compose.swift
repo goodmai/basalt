@@ -16,11 +16,14 @@ extension ServeCommand {
 
     mutating func applyComposeSpec(_ spec: ComposeSpec) throws {
         if model == nil, target == nil, modelPath == nil {
-            let source = spec.local(spec.answer) ?? spec.answer
-            if source.hasPrefix("/") || source.hasPrefix(".") || source.hasPrefix("~") {
-                modelPath = (source as NSString).expandingTildeInPath
-            } else {
-                model = source
+            let entryModel = spec.answer.isEmpty ? (spec.firstLocalGraphModel ?? "") : spec.answer
+            let source = spec.local(entryModel) ?? entryModel
+            if !source.isEmpty {
+                if source.hasPrefix("/") || source.hasPrefix(".") || source.hasPrefix("~") {
+                    modelPath = (source as NSString).expandingTildeInPath
+                } else {
+                    model = source
+                }
             }
         }
         applyComposeExperimental(spec.experimental, usesSpeech: spec.usesSpeechAnalyzer)
@@ -147,7 +150,9 @@ extension ServeCommand {
             throw ExitCode.failure
         }
     }
+}
 
+extension ServeCommand {
     func composeHost(
         _ spec: ComposeSpec,
         start: ComposeStart,

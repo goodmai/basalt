@@ -79,7 +79,14 @@ extension GSQRCOConverter {
         let dense: MLXArray
         if let qsw = sw as? QuantizedSwitchLinear,
            let w = params["weight"], let s = params["scales"] {
-            dense = dequantized(w, scales: s, biases: params["biases"], groupSize: qsw.groupSize, bits: qsw.bits, mode: qsw.mode)
+            dense = UniversalSourceReader.dequantizeWithGlobalScale(
+                w,
+                scales: s,
+                biases: params["biases"],
+                globalScale: qsw.globalScale ?? params["global_scale"],
+                quantization: BaseConfiguration.Quantization(groupSize: qsw.groupSize, bits: qsw.bits, mode: qsw.mode),
+                dtype: .float32
+            )
         } else if let w = params["weight"] {
             dense = w
         } else {
