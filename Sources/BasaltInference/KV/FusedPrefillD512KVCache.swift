@@ -8,9 +8,10 @@ struct FusedPrefillD512Plan: Sendable, Equatable {
 
     static func detect(
         config: [String: Any]?,
-        nax: Bool = PrefillAttentionScratch.deviceHasNAX
+        nax: Bool = PrefillAttentionScratch.deviceHasNAX,
+        optIn: Bool = FusedPrefillD512Kernel.isEnabled
     ) -> Self? {
-        guard FusedPrefillD512Kernel.shouldFuseRuntime(nax: nax) else { return nil }
+        guard FusedPrefillD512Kernel.shouldFuseRuntime(nax: nax, optIn: optIn) else { return nil }
         let text = config?["text_config"] as? [String: Any] ?? config ?? [:]
         guard let hiddenLayers = text["num_hidden_layers"] as? Int, hiddenLayers > 0 else {
             return nil
