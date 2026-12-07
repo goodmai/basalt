@@ -37,8 +37,11 @@ package enum AliceAIBlockAttnRes {
         if let quantized = projection as? QuantizedLinear {
             let inputDType = quantized.scales.dtype.isFloatingPoint ? quantized.scales.dtype : .float32
             scores = projection(keys.asType(inputDType)).asType(.float32).squeezed(axis: -1)
-        } else {
+        } else if type(of: projection) == Linear.self {
             scores = matmul(keys, projection.weight.asType(.float32).T).squeezed(axis: -1)
+        } else {
+            let inputDType = projection.weight.dtype.isFloatingPoint ? projection.weight.dtype : .float32
+            scores = projection(keys.asType(inputDType)).asType(.float32).squeezed(axis: -1)
         }
         let weights = softmax(scores, axis: 0, precise: true).asType(stacked.dtype)
         return (stacked * weights.expandedDimensions(axis: -1)).sum(axis: 0)

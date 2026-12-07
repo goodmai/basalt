@@ -290,14 +290,15 @@ final class ExpertStore {
             globalScale: MLXArray(scales, [scales.count]).asType(.float32))
     }
 
-    func step(module: Int, x: MLXArray, indices: MLXArray) -> [Int] {
+    func step(module: Int, x: MLXArray, indices: MLXArray, sortedIndices: Bool = false) -> [Int] {
         let state = groups[groupOfModule[module]]
         guard module == state.entry else {
             finishInFlight(state)
             return indices.asType(.int32).asArray(Int32.self).map(Int.init)
         }
-        let tokenCount = indices.size > 0 ? indices.shape.dropLast().reduce(1, *) : 0
-        let single = tokenCount == 1
+        let single = !sortedIndices && indices.size > 0 && (
+            indices.ndim > 1 ? indices.shape.dropLast().reduce(1, *) == 1 : x.size == x.dim(-1)
+        )
         state.singleToken = single
         guard single else {
             drainAllInFlight()
@@ -507,7 +508,7 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
 
     override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
         let layout = store.layouts[module]
-        let routed = store.step(module: module, x: x, indices: indices)
+        let routed = store.step(module: module, x: x, indices: indices, sortedIndices: sortedIndices)
         let ids = Array(Set(routed)).sorted()
         let sorted = Self.residentKernel(sorted: sortedIndices, assignments: indices.size, experts: layout.numExperts, quantized: layout.quantization != nil)
         let output: MLXArray

@@ -79,6 +79,7 @@ extension MLXInferenceEngine {
         await registerAliceAIAliases()
         await registerRaonAliases()
         await registerQwen4Aliases()
+        await registerMoshiAliases()
     }
 
     private static func registerRaonAliases() async {

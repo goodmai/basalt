@@ -15,13 +15,13 @@ public struct MCPToolFilter: Sendable, Equatable {
         public var tools: Set<String> {
             switch self {
             case .serving:
-                ["status", "check_hardware", "inspect_model", "switch_model", "basalt_generate", "basalt_status", "telemetry_query"]
+                ["status", "check_hardware", "inspect_model", "switch_model", "basalt_generate", "basalt_status", "telemetry_query", "basalt_query", "basalt_mutate"]
             case .gemma:
                 ["gemma_generate", "gemma_status", "gemma_add_knowledge"]
             case .media:
                 ["basalt_transcribe", "basalt_systemone_decide", "basalt_ocr", "basalt_pipeline", "basalt_generate_image", "basalt_edit_image", "video_generate"]
             case .harness:
-                ["basalt_add_knowledge", "harness_validate", "harness_optimize", "harness_library_query"]
+                ["basalt_add_knowledge", "harness_validate", "harness_optimize", "harness_library_query", "rubric_validate", "rubric_score", "rubric_generate"]
             case .xray:
                 ["model_describe", "model_tensors", "model_tensor", "kv_inspect", "trace_run"]
             case .surgery:

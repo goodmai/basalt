@@ -60,6 +60,12 @@ struct ServeCommand: AsyncParsableCommand {
     var ttsModel: String?
 
     @Option(
+        name: .customLong("duplex-model"),
+        help: "Full-duplex speech-to-speech model served on /v1/audio/duplex and /v1/audio/duplex/models: repo ID or local path (Moshi-7B + Mimi)"
+    )
+    var duplexModel: String?
+
+    @Option(
         name: .customLong("image-model"),
         help: "Image generation and editing model served on /v1/images/generations and /v1/images/edits: repo ID or local path (FLUX.2/3-klein, Z-Image-Turbo, Iris-3B, SANA-1.5, Bonsai-4B, Step1X-Edit)"
     )

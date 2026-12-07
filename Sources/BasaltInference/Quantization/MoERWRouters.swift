@@ -20,6 +20,10 @@ extension MoERWPipeline {
         path.contains("router") || routerSuffixes.contains(where: path.hasSuffix)
     }
 
+    static func canWrapGateTap(_ module: Module) -> Bool {
+        module is NF4Linear || module is QuantizedLinear || module is Linear
+    }
+
     static func discoverRouters(in root: Module) -> [Int: RouterSite] {
         var out: [Int: RouterSite] = [:]
         let modules = root.namedModules()
@@ -32,6 +36,8 @@ extension MoERWPipeline {
                 (ql.weight.dim(0), (ql.weight.dim(1) * 32) / max(1, ql.bits))
             } else if let lin = mod as? Linear {
                 lin.shape
+            } else if let w = Dictionary(uniqueKeysWithValues: mod.parameters().flattened())["weight"], w.ndim == 2 {
+                (w.dim(0), w.dim(1))
             } else {
                 nil
             }
@@ -58,7 +64,11 @@ final class MoERWRouterProbe: ForwardProbe {
     func attentionWeights(layer: Int, _ weights: MLXArray) {}
     func wantsAttention(layer: Int) -> Bool { false }
     func headMask(layer: Int) -> MLXArray? { nil }
-    func routerLogits(layer: Int, _ logits: MLXArray) {}
+    func routerLogits(layer: Int, _ logits: MLXArray) {
+        if let box = boxes[layer], box.usesProbeLogits {
+            box.recordProbeLogits(logits)
+        }
+    }
     func expertMask(layer: Int) -> MLXArray? { nil }
 
     func routerTopK(layer: Int, indices: MLXArray, gates: MLXArray) {

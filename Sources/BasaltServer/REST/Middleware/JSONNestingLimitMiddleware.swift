@@ -54,6 +54,10 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         ["/v1/audio/speech", "/v1/audio/music"]
     }
 
+    private static var audioDuplexPaths: Set<String> {
+        ["/v1/audio/duplex"]
+    }
+
     private static var oneMBPaths: Set<String> {
         ["/api/v1/generate", "/api/v1/generate/stream", "/v1/models/load"]
     }
@@ -67,26 +71,52 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static var composeControlPaths: Set<String> {
-        ["/v1/compose/apply", "/v1/compose/diff", "/v1/compose/plan", "/api/v1/compose/apply", "/api/v1/compose/diff", "/api/v1/compose/plan"]
+        [
+            "/v1/compose/apply", "/v1/compose/diff", "/v1/compose/plan", "/v1/compose/generate", "/v1/compose/search",
+            "/api/v1/compose/apply", "/api/v1/compose/diff", "/api/v1/compose/plan", "/api/v1/compose/generate", "/api/v1/compose/search",
+        ]
+    }
+
+    private static var graphQLPaths: Set<String> {
+        ["/v1/graphql", "/api/v1/graphql"]
+    }
+
+    private static func isRubricPath(_ normalized: String) -> Bool {
+        normalized.hasPrefix("/v1/models/rubric") || normalized.hasPrefix("/api/v1/models/rubric")
     }
 
     private static func isPipelinePath(_ normalized: String) -> Bool {
         normalized.hasPrefix("/v1/pipeline") || normalized.hasPrefix("/v1/graph") || normalized == "/v1/systemone"
     }
 
-    static func bodyLimit(for path: String) -> Int {
-        let normalized = APIKeyAuthenticator<Context>.normalizedPath(path)
+    private static var exactBodyLimitGroups: [(Set<String>, Int)] {
+        [
+            (mediaBodyPaths, Self.bodyLimit),
+            (smallControlPaths, ModelsHubController.bodyLimit),
+            (containerTransferPaths, ContainersController.bodyLimit),
+            (audioSynthesisPaths, AudioSpeechController.bodyLimit),
+            (audioDuplexPaths, AudioDuplexController.bodyLimit),
+            (convertPaths, ModelsConvertController.bodyLimit),
+            (composeAdapterPaths, ModelsComposeController.bodyLimit),
+            (composeControlPaths, ComposeController.bodyLimit),
+            (graphQLPaths, GraphQLController.bodyLimit),
+            (oneMBPaths, 1024 * 1024),
+        ]
+    }
+
+    private static func prefixBodyLimit(for normalized: String) -> Int? {
         if normalized.hasPrefix("/v1/images/") { return ImagesController.bodyLimit }
         if normalized.hasPrefix("/v1/videos/") { return VideoGenerationController.bodyLimit }
         if isPipelinePath(normalized) { return PipelineController.bodyLimit }
-        if mediaBodyPaths.contains(normalized) { return Self.bodyLimit }
-        if smallControlPaths.contains(normalized) || normalized.hasPrefix("/v1/mcp/approvals") { return ModelsHubController.bodyLimit }
-        if containerTransferPaths.contains(normalized) { return ContainersController.bodyLimit }
-        if audioSynthesisPaths.contains(normalized) { return AudioSpeechController.bodyLimit }
-        if convertPaths.contains(normalized) { return ModelsConvertController.bodyLimit }
-        if composeAdapterPaths.contains(normalized) { return ModelsComposeController.bodyLimit }
-        if composeControlPaths.contains(normalized) { return ComposeController.bodyLimit }
-        if oneMBPaths.contains(normalized) { return 1024 * 1024 }
+        if normalized.hasPrefix("/v1/mcp/approvals") { return ModelsHubController.bodyLimit }
+        if isRubricPath(normalized) { return ModelsRubricController.bodyLimit }
+        return nil
+    }
+
+    static func bodyLimit(for path: String) -> Int {
+        let normalized = APIKeyAuthenticator<Context>.normalizedPath(path)
+        if let limit = prefixBodyLimit(for: normalized) { return limit }
+        if let match = exactBodyLimitGroups.first(where: { $0.0.contains(normalized) }) { return match.1 }
         return 4 * 1024 * 1024
     }
 

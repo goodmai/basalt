@@ -8,7 +8,7 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, deepseekV1, aliceAI, raon1Nano, raon1Mini
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi
 
         var decodesTokenByToken: Bool { self != .llada }
 
@@ -28,7 +28,7 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -68,7 +68,7 @@ enum TinyModel {
         var weightScale: Float {
             switch self {
             case .qwen3Small, .gemma3: 4
-            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini: 1
+            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi: 1
             case .gigachatAudio: 1
             }
         }
@@ -213,7 +213,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent:
+            case .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .moshi:
                 extendedConfig
             case .gigachatAudio: Self.deepseekV3.config
             }
@@ -394,7 +394,7 @@ extension TinyModel.Family {
             """
         case .gemma4Vision: TinyGemma4Unified.visionConfig
         case .gemma4KEqV512: Self.gemma4KEqV.config.replacingOccurrences(of: "\"global_head_dim\": 64", with: "\"global_head_dim\": 512")
-        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent:
+        case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .moshi:
             recurrentConfig
         default:
             fastWeightConfig
@@ -416,27 +416,26 @@ extension TinyModel.Family {
         .rwkv7: 825, .retnet: 816, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
         .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982, .raon1Nano: 1055, .raon1Mini: 1056, .qwen4: 1084, .qwen4Exp: 639, .qwen4ExpLatent: 643,
-        .gigachatAudio: 897,
+        .gigachatAudio: 897, .moshi: 826,
     ]
 }
 
 extension TinyModel.Family {
+    private static let recurrentFactories: [Self: @Sendable (Data) throws -> any LanguageModel] = [
+        .xlstm: { try XLSTMModel(configurationData: $0) }, .mhc: { try HyperConnectionModel(configurationData: $0) }, .mamba3Siso: { try Mamba3Model(configurationData: $0) },
+        .mamba3Mimo: { try Mamba3Model(configurationData: $0) }, .gdn2: { try GatedDeltaNet2Model(configurationData: $0) }, .lfm3: { LFM3Model(try JSONDecoder.json5().decode(LFM3Configuration.self, from: $0)) },
+        .aliceAI: { try AliceAIModel(configurationData: $0) }, .retnet: { try RetNetModel(configurationData: $0) }, .raon1Nano: { try Raon1NanoModel(configurationData: $0) },
+        .raon1Mini: { try Raon1MiniModel(configurationData: $0) }, .moshi: { try MoshiModel(configurationData: $0) },
+    ]
+
     func recurrentModel(_ config: Data) throws -> (any LanguageModel)? {
-        switch self {
-        case .xlstm: return try XLSTMModel(configurationData: config)
-        case .mhc: return try HyperConnectionModel(configurationData: config)
-        case .mamba3Siso, .mamba3Mimo: return try Mamba3Model(configurationData: config)
-        case .gdn2: return try GatedDeltaNet2Model(configurationData: config)
-        case .lfm3: return LFM3Model(try JSONDecoder.json5().decode(LFM3Configuration.self, from: config))
-        case .lfm3VL: return try lfm3VLModel(config)
-        case .lfm3Audio: return try lfm3AudioModel(config)
-        case .lfm3Omni: return try lfm3OmniModel(config)
-        case .aliceAI: return try AliceAIModel(configurationData: config)
-        case .retnet: return try RetNetModel(configurationData: config)
-        case .raon1Nano: return try Raon1NanoModel(configurationData: config)
-        case .raon1Mini: return try Raon1MiniModel(configurationData: config)
-        case .qwen4, .qwen4Exp, .qwen4ExpLatent: return try qwen4FamilyModel(config)
-        default: return nil
+        if let factory = Self.recurrentFactories[self] { return try factory(config) }
+        return switch self {
+        case .lfm3VL: try lfm3VLModel(config)
+        case .lfm3Audio: try lfm3AudioModel(config)
+        case .lfm3Omni: try lfm3OmniModel(config)
+        case .qwen4, .qwen4Exp, .qwen4ExpLatent: try qwen4FamilyModel(config)
+        default: nil
         }
     }
 
@@ -478,7 +477,7 @@ extension TinyModel.Family {
         case .lfm3VL: Self.lfm3VLConfig
         case .lfm3Audio: Self.lfm3AudioConfig
         case .lfm3Omni: Self.lfm3OmniConfig
-        case .aliceAI: Self.aliceAIConfig
+        case .aliceAI, .moshi: self == .moshi ? Self.moshiConfig : Self.aliceAIConfig
         case .retnet: """
             {"model_type": "retnet", "vocab_size": 256, "hidden_size": 64, "num_hidden_layers": 3,
              "num_heads": 4, "num_kv_heads": null, "expand_k": 1, "expand_v": 2, "hidden_ratio": 2,

@@ -121,6 +121,12 @@ extension GRPOTrainer {
     typealias SyncScorer = (RLVRTask, String) -> RLVRScore
 
     static func defaultRLVRScorer(for config: GRPOConfig) -> RLVRScorer {
+        if config.verifier == .rubric, let rubric = try? AutoRubricSynthesizer.resolveGRPORubric(for: config) {
+            let formatWeight = config.formatRewardWeight
+            return { task, output in
+                RubricEvaluator(rubric: rubric, formatWeight: formatWeight).scoreSync(task: task, response: output)
+            }
+        }
         if let builtIn = RLVRCoreVerifiers.builtIn(for: config.verifier, formatWeight: config.formatRewardWeight) {
             return { task, output in builtIn.scoreSync(task: task, response: output) }
         }
@@ -136,7 +142,13 @@ extension GRPOTrainer {
         context: ModelContext,
         scorer: SyncScorer? = nil
     ) throws -> GRPOReport {
-        let score = scorer ?? defaultRLVRScorer(for: config)
+        let score: SyncScorer = if let scorer {
+            scorer
+        } else if config.verifier == .rubric {
+            try AutoRubricSynthesizer.makeGRPOSyncScorer(config: config, context: context)
+        } else {
+            defaultRLVRScorer(for: config)
+        }
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "grpo")
         if config.qat != nil {
             try QATAdapterApplicator.validateCompatibility(method: config.method, prefix: "grpo")

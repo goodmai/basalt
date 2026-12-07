@@ -132,3 +132,92 @@ extension MLXInferenceEngine {
         }
     }
 }
+
+extension MLXInferenceEngine {
+    public func evaluateRubric(
+        _ rubric: RubricDefinition,
+        rows: [QualityReferenceRow],
+        maxTokens: Int = 128
+    ) async throws(BasaltError) -> QualityRubricReport {
+        try rubric.validate(prefix: "quality")
+        guard let container else { throw .modelNotLoaded }
+        guard !rows.isEmpty else {
+            return QualityRubricReport(rubricName: rubric.name, prompts: 0, passRate: 0, meanNormalizedScore: 0, meanScalarScore: 0, criteria: [])
+        }
+        do {
+            if rubric.containsCodeCriterion {
+                let samples = try await container.performEvaluating(nonSendable: ()) { context, _ in
+                    try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
+                }
+                var evals: [RubricEvaluationResult] = []
+                evals.reserveCapacity(samples.count)
+                let evaluator = RubricEvaluator(rubric: rubric)
+                for sample in samples {
+                    evals.append(await evaluator.evaluate(task: RLVRTask(prompt: sample.prompt, answer: ""), response: sample.completion))
+                }
+                return Self.summarizeRubricEvaluations(rubric: rubric, results: evals)
+            }
+            return try await container.performEvaluating(nonSendable: ()) { context, _ in
+                let samples = try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
+                let judge = rubric.containsJudgeCriterion ? AutoRubricSynthesizer.makeSyncModelJudge(context: context) : nil
+                let evaluator = RubricEvaluator(rubric: rubric)
+                let evals = samples.map { sample in
+                    evaluator.evaluateSync(task: RLVRTask(prompt: sample.prompt, answer: ""), response: sample.completion, judgeOverride: judge)
+                }
+                return Self.summarizeRubricEvaluations(rubric: rubric, results: evals)
+            }
+        } catch let error as BasaltError {
+            throw error
+        } catch is CancellationError {
+            throw .cancelled
+        } catch {
+            throw .inferenceError("quality rubric: \(Self.briefly(error))")
+        }
+    }
+
+    private static func generateQualitySamples(
+        rows: [QualityReferenceRow],
+        context: ModelContext,
+        maxTokens: Int
+    ) throws -> [(prompt: String, completion: String)] {
+        let stops = stopTokenIds(context)
+        return try rows.map { row in
+            try Task.checkCancellation()
+            let budget = max(1, max(maxTokens, row.continuationTokens.count))
+            let generated = try greedy(row.promptTokens, context: context, probe: nil, maxTokens: budget, stops: stops)
+            let promptText = context.tokenizer.decode(tokenIds: row.promptTokens, skipSpecialTokens: true)
+            let completionText = context.tokenizer.decode(tokenIds: generated.filter { !stops.contains($0) }, skipSpecialTokens: true)
+            return (promptText, completionText)
+        }
+    }
+
+    private static func summarizeRubricEvaluations(
+        rubric: RubricDefinition,
+        results: [RubricEvaluationResult]
+    ) -> QualityRubricReport {
+        let count = Double(max(1, results.count))
+        let passCount = results.filter(\.rlvrScore.passed).count
+        let meanNorm = results.reduce(0.0) { $0 + $1.normalizedScore } / count
+        let meanScalar = results.reduce(0.0) { $0 + Double($1.rlvrScore.scalar) } / count
+        let criteria = rubric.criteria.enumerated().map { idx, criterion in
+            let hits = results.filter { idx < $0.criteria.count && $0.criteria[idx].passed }.count
+            let scoreSum = results.reduce(0.0) { acc, res in
+                acc + (idx < res.criteria.count ? res.criteria[idx].score : 0.0)
+            }
+            return QualityRubricCriterionSummary(
+                id: criterion.id,
+                weight: criterion.weight,
+                passRate: Double(hits) / count,
+                meanScore: scoreSum / count
+            )
+        }
+        return QualityRubricReport(
+            rubricName: rubric.name,
+            prompts: results.count,
+            passRate: Double(passCount) / count,
+            meanNormalizedScore: meanNorm,
+            meanScalarScore: meanScalar,
+            criteria: criteria
+        )
+    }
+}

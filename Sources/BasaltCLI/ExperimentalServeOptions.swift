@@ -56,8 +56,8 @@ struct ExperimentalServeOptions: ParsableArguments {
     var kvUnrotatedKey = false
 
     @Option(
-        name: .customLong("experimental-ring-attention"),
-        help: "Ring Attention (#1000): keep the KV of each full-attention layer in this many sequence shards (1-64) and merge per-shard partial attention with an exact online softmax instead of one attention pass over the whole cache. Without --experimental-ring-hostfile all shards live in this process; with a hostfile each rank owns 1/S of every full-attention KV cache and exchanges partials over MLX ring allGather. Works on dense, hybrid (Qwen 3.5/3.6/3.8) and non-KV-shared Gemma 4 (12B, 26B-A4B, 31B); KV-shared Gemma 4 (E2B, E4B) and MLA latent caches keep the stock cache. Does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k, --attention-backend, the Gemma 4 K=V row flags or --mtp"
+        name: [.customLong("experimental-ring-attention"), .customLong("experimental-ring-kv")],
+        help: "Ring Attention (#1000): keep the KV of each full-attention layer in this many sequence shards (1-64) and merge per-shard partial attention with an exact online softmax instead of one attention pass over the whole cache. Without --experimental-ring-hostfile all shards live in this process; with a hostfile each rank owns 1/S of every full-attention KV cache and exchanges partials over MLX ring allGather. Works on dense, hybrid (Qwen 3.5/3.6/3.8) and non-KV-shared Gemma 4 (12B, 26B-A4B, 31B); KV-shared Gemma 4 (E2B, E4B) and MLA latent caches keep the stock cache. Does not combine with --kv-bits, --kv-zones, --kv-head-split, --quest-top-k, --attention-backend, the Gemma 4 K=V row flags or --mtp (--experimental-ring-kv is kept as an alias)"
     )
     var ringAttention: Int?
 

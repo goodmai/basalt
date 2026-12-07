@@ -85,4 +85,27 @@ public enum BasaltError: Error, Sendable, LocalizedError {
     }
 
     public var httpStatus: Int { wire.status }
+
+    public var graphQLCode: String {
+        switch self {
+        case .modelNotFound: "modelNotFound"
+        case .weightsCorrupted: "weightsCorrupted"
+        case .modelConfigurationInvalid: "modelConfigurationInvalid"
+        case .modelProbeFailed: "modelProbeFailed"
+        case .outOfMemory: "outOfMemory"
+        case .inferenceHardwareFailure: "inferenceHardwareFailure"
+        case .invalidRequestStructure: "invalidRequestStructure"
+        case .contextLengthExceeded: "contextLengthExceeded"
+        case .rateLimitExceeded: "rateLimitExceeded"
+        case .authenticationFailed: "authenticationFailed"
+        case .modelInferenceError: "modelInferenceError"
+        case .nonFiniteLogits: "nonFiniteLogits"
+        case .inferenceError: "inferenceError"
+        case .modelNotCached: "modelNotCached"
+        case .modelNotLoaded: "modelNotLoaded"
+        case .modelSwitching: "modelSwitching"
+        case .serverBusy: "serverBusy"
+        case .memoryPressure: "memoryPressure"
+        }
+    }
 }

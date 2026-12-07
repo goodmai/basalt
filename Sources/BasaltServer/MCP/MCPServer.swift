@@ -12,6 +12,7 @@ public final class MCPServer: Service, Sendable {
         var decisions: (any DecisionEngine)?
         var pipeline = PipelineStages()
         var pipelines: PipelineRegistry?
+        var compose: ComposeControl?
         var imageSynthesizer: (any ImageSynthesizer)?
         var imageStoreDirectory: URL?
         var videoSynthesizer: (any VideoSynthesizer)?
@@ -40,6 +41,7 @@ public final class MCPServer: Service, Sendable {
     var decisions: (any DecisionEngine)? { options.decisions }
     var pipeline: PipelineStages { options.pipeline }
     var pipelines: PipelineRegistry? { options.pipelines }
+    var compose: ComposeControl? { options.compose }
     var imageSynthesizer: (any ImageSynthesizer)? { options.imageSynthesizer }
     var imageStoreDirectory: URL? { options.imageStoreDirectory }
     var videoSynthesizer: (any VideoSynthesizer)? { options.videoSynthesizer }
@@ -157,6 +159,16 @@ public final class MCPServer: Service, Sendable {
         var next = options
         next.pipelines = registry
         return MCPServer(self, options: next)
+    }
+
+    package func withCompose(_ compose: ComposeControl?) -> MCPServer {
+        var next = options
+        next.compose = compose
+        return MCPServer(self, options: next)
+    }
+
+    var readModelSource: ReadModelSource {
+        ReadModelSource(orchestrator: orchestrator, defaultModelId: modelId ?? "", pipelines: pipelines, compose: compose, harnessLibrary: library)
     }
 
     public func withDecisions(_ engine: (any DecisionEngine)?) -> MCPServer {

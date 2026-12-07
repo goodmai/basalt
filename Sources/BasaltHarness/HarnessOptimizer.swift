@@ -381,6 +381,7 @@ public struct HarnessOptimizer: Sendable {
     public func optimize(
         task: HarnessTask, base: HarnessTree, k: Int = 1, skipped: [HarnessSkippedFile] = []
     ) async throws -> HarnessOptimizationResult {
+        let started = ContinuousClock.now
         try HarnessLeakGuard.assertClean(task.prompt)
         try HarnessLeakGuard.assertClean(harness: base)
         var search = try HarnessSearch(
@@ -408,7 +409,9 @@ public struct HarnessOptimizer: Sendable {
         }
         let selection = try await select(search.runs, task: task, warnings: &search.warnings)
         let verdict = search.verdict(selection: selection)
-        let librarySlug = await storeLesson(verdict, task: task, warnings: &search.warnings)
+        let diff = ContinuousClock.now - started
+        let elapsedSeconds = Double(diff.components.seconds) + Double(diff.components.attoseconds) / 1e18
+        let librarySlug = await persistOutcome(verdict, search: &search, elapsedSeconds: elapsedSeconds)
         return search.result(verdict: verdict, librarySlug: librarySlug)
     }
 
@@ -503,24 +506,6 @@ public struct HarnessOptimizer: Sendable {
             reply = ""
         }
         return ContrastiveSelector.selection(finalists: finalists, candidates: candidates, reply: reply)
-    }
-
-    private func storeLesson(_ verdict: HarnessVerdict, task: HarnessTask, warnings: inout [String]) async -> String? {
-        guard let library else { return nil }
-        do {
-            return try await library.addKnowledge(HarnessKnowledgeDraft(
-                topic: task.slug,
-                content: verdict.lesson,
-                domain: task.domain,
-                cue: String(HarnessExperienceLibrary.singleLine(task.prompt).prefix(library.limits.maxCueChars)),
-                confidence: verdict.confidence,
-                attributions: verdict.attributions,
-                delta: verdict.delta
-            )).slug
-        } catch {
-            warnings.append("lesson not stored in the Experience Library: \(error)")
-            return nil
-        }
     }
 
     private func generate(

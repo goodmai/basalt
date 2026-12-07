@@ -195,8 +195,13 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var stateHealth: RecurrentStateHealthSnapshot?
     public private(set) var reasoning = ThinkingTelemetryReducer()
     public private(set) var reasoningMonitor = ReasoningMonitorTelemetry()
+    public private(set) var runReceipts: [ComposeRunReceipt] = []
+    public private(set) var searchRuns: [ComposeSearchRun] = []
+    private var nextRunSequence: UInt64 = 0
     private var confidenceEvery = 0
     private var confidenceCounter = 0
+
+    public static let maxRunReceipts = 64
 
     public init() {}
 
@@ -341,6 +346,54 @@ extension TelemetryCore {
 
     public mutating func recordReasoning(_ turn: ReasoningTurnRecord) {
         reasoning.record(turn)
+    }
+
+    public mutating func recordPipelineRun(
+        _ receipt: PipelineReceipt,
+        graph: String = ComposeSpec.defaultPipeline,
+        at date: Date = Date()
+    ) {
+        nextRunSequence += 1
+        let steps = receipt.stages.map(ComposeRunStepReceipt.init)
+        let started = date.addingTimeInterval(-Double(max(0, receipt.ms)) / 1000.0)
+        appendRunReceipt(ComposeRunReceipt(
+            id: "run-\(nextRunSequence)",
+            graph: graph,
+            startedAt: started,
+            ms: receipt.ms,
+            status: "ok",
+            steps: steps
+        ))
+    }
+
+    public mutating func recordGraphRun(_ response: GraphRunResponse, at date: Date = Date()) {
+        nextRunSequence += 1
+        let orderedSteps = response.steps.sorted { $0.index < $1.index }.map(ComposeRunStepReceipt.init)
+        let hasFailure = response.steps.contains { $0.status == .failed || $0.status == .timeout }
+        let status = response.cancelled ? "cancelled" : (hasFailure ? "failed" : "ok")
+        let started = date.addingTimeInterval(-Double(max(0, response.ms)) / 1000.0)
+        appendRunReceipt(ComposeRunReceipt(
+            id: "run-\(nextRunSequence)",
+            graph: response.graph,
+            startedAt: started,
+            ms: response.ms,
+            status: status,
+            steps: orderedSteps
+        ))
+    }
+
+    public mutating func recordSearchRun(_ run: ComposeSearchRun) {
+        searchRuns.append(run)
+        if searchRuns.count > Self.maxRunReceipts {
+            searchRuns.removeFirst(searchRuns.count - Self.maxRunReceipts)
+        }
+    }
+
+    private mutating func appendRunReceipt(_ receipt: ComposeRunReceipt) {
+        runReceipts.append(receipt)
+        if runReceipts.count > Self.maxRunReceipts {
+            runReceipts.removeFirst(runReceipts.count - Self.maxRunReceipts)
+        }
     }
 
     mutating func recordReasoningIfPresent(from response: GenerationResponse) {

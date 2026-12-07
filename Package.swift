@@ -45,6 +45,7 @@ let package = Package(
         .package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2"),
         .package(url: "https://github.com/ibireme/yyjson.git", exact: "0.13.0"),
         .package(url: "https://github.com/apple/swift-numerics", from: "1.1.1"),
+        .package(url: "https://github.com/GraphQLSwift/GraphQL.git", exact: "4.4.0"),
     ],
     targets: [
         .target(
@@ -150,6 +151,7 @@ let package = Package(
                 .product(name: "CoreMetrics",   package: "swift-metrics"),
                 .product(name: "NIOFoundationEssentialsCompat", package: "swift-nio"),
                 .product(name: "yyjson",        package: "yyjson"),
+                .product(name: "GraphQL",       package: "GraphQL"),
             ],
             path: "Sources/BasaltServer",
             swiftSettings: swiftSettings

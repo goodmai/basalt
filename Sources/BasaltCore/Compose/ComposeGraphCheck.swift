@@ -5,7 +5,7 @@ public enum ComposeGraphValidator {
     static let validInputFields: Set<String> = ["text", "attachments", "questions", "task", "pages", "state"]
     static var templatePattern: Regex<(Substring, Substring)> { /\{\{([^}]+)\}\}/ }
 
-    static func validate(_ spec: ComposeSpec) -> [ComposeSpec.Issue] {
+    public static func validate(_ spec: ComposeSpec) -> [ComposeSpec.Issue] {
         var issues: [ComposeSpec.Issue] = []
         if spec.version < 3, !spec.graphs.isEmpty {
             issues.append(.init("graphs", "needs version: 3"))
@@ -31,7 +31,7 @@ public enum ComposeGraphValidator {
         return issues
     }
 
-    static func validateGraph(name: String, graph: ComposeGraphSpec, spec: ComposeSpec) -> [ComposeSpec.Issue] {
+    public static func validateGraph(name: String, graph: ComposeGraphSpec, spec: ComposeSpec) -> [ComposeSpec.Issue] {
         let prefix = "graphs.\(name)"
         var issues: [ComposeSpec.Issue] = []
         if name != ComposeSpec.defaultPipeline, !name.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" }) {
@@ -406,7 +406,9 @@ private extension ComposeGraphValidator {
         }
         return []
     }
+}
 
+extension ComposeGraphValidator {
     static func validateGraphCalls(_ graphs: [String: ComposeGraphSpec]) -> [ComposeSpec.Issue] {
         var issues: [ComposeSpec.Issue] = []
         var memoDepth: [String: Int] = [:]

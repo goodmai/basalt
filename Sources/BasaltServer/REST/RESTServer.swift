@@ -15,6 +15,7 @@ package struct RESTServer: Sendable {
     private(set) var pipelines: PipelineRegistry?
     private(set) var compose: ComposeControl?
     private(set) var speechSynthesizer: (any SpeechSynthesizer)?
+    private(set) var duplexSpeechProvider: (any DuplexSpeechProvider)?
     private(set) var imageSynthesizer: (any ImageSynthesizer)?
     private(set) var musicSynthesizer: (any MusicSynthesizer)?
     private(set) var imageStoreDirectory: URL?
@@ -143,17 +144,32 @@ package struct RESTServer: Sendable {
         log("Swagger: http://\(config.host):\(config.restPort)/swagger")
     }
 
+    private func log(_ message: String) {
+        fputs("[REST] \(message)\n", stderr)
+    }
+}
+
+extension RESTServer {
     func makeRouter() -> Router<BasicRequestContext> {
         let defaultId = config.modelId ?? config.modelPath.split(separator: "/").last.map { String($0) } ?? "basalt"
         let router = Router(context: BasicRequestContext.self)
         addMiddleware(to: router)
         let orchestrator = orchestrator
+        let registry = pipelines ?? PipelineRegistry([ComposeSpec.defaultPipeline: PipelineSystem(decisions: decisions, stages: pipeline)])
+        let readModel = ReadModelSource(
+            orchestrator: orchestrator,
+            defaultModelId: defaultId,
+            pipelines: registry,
+            compose: compose,
+            harnessLibrary: graphServices?.harnessLibrary
+        )
         router.get("/metrics") { _, _ in await Self.metricsResponse(orchestrator) }
-        addNativeRoutes(to: router.group("/api/v1"), GenerateController(orchestrator: orchestrator, modelId: defaultId))
+        addNativeRoutes(to: router.group("/api/v1"), GenerateController(orchestrator: orchestrator, modelId: defaultId, readModel: readModel), readModel: readModel)
         addModelRoutes(
             to: router.group("/v1"),
-            ModelsController(orchestrator: orchestrator, defaultModelId: defaultId, embeddingModels: embeddings?.models ?? []))
-        addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId)
+            ModelsController(orchestrator: orchestrator, defaultModelId: defaultId, embeddingModels: embeddings?.models ?? []),
+            readModel: readModel)
+        addGenerationRoutes(to: router.group("/v1"), defaultId: defaultId, registry: registry, readModel: readModel)
         addDocumentationRoutes(to: router)
         return router
     }
@@ -176,25 +192,25 @@ package struct RESTServer: Sendable {
         router.add(middleware: RetryAfterMiddleware())
     }
 
-    private func addNativeRoutes(to v1: RouterGroup<BasicRequestContext>, _ controller: GenerateController) {
+    private func addNativeRoutes(to v1: RouterGroup<BasicRequestContext>, _ controller: GenerateController, readModel: ReadModelSource) {
         let orchestrator = orchestrator
         v1.get("/health") { try await controller.health(request: $0, context: $1) }
         v1.get("/stats") { try await controller.stats(request: $0, context: $1) }
         v1.get("/metrics") { _, _ in await Self.metricsResponse(orchestrator) }
         v1.post("/generate", use: controller.generate)
         v1.post("/generate/stream", use: controller.generateStream)
-        addNativeSubcontrollers(to: v1)
+        addNativeSubcontrollers(to: v1, readModel: readModel)
     }
 
-    private func addModelRoutes(to oai: RouterGroup<BasicRequestContext>, _ controller: ModelsController) {
+    private func addModelRoutes(to oai: RouterGroup<BasicRequestContext>, _ controller: ModelsController, readModel: ReadModelSource) {
         oai.get("/models") { try await controller.listModels(request: $0, context: $1) }
         oai.get("/models/current") { try await controller.currentModel(request: $0, context: $1) }
         oai.get("/models/preview") { try await controller.previewModel(request: $0, context: $1) }
         oai.post("/models/load", use: controller.loadModel)
-        addModelSubcontrollers(to: oai)
+        addModelSubcontrollers(to: oai, readModel: readModel)
     }
 
-    private func addGenerationRoutes(to oai: RouterGroup<BasicRequestContext>, defaultId: String) {
+    private func addGenerationRoutes(to oai: RouterGroup<BasicRequestContext>, defaultId: String, registry: PipelineRegistry, readModel: ReadModelSource) {
         let openAI = OpenAIController(orchestrator: orchestrator, modelId: defaultId, zeroCopyBody: config.experimentalZeroCopyBody, harnessRouting: config.harnessRouting)
         let embedding = EmbeddingsController(engine: embeddings, gate: orchestrator.gate)
         oai.post("/chat/completions", use: openAI.chatCompletions)
@@ -205,25 +221,25 @@ package struct RESTServer: Sendable {
         oai.post("/messages", use: AnthropicController(orchestrator: orchestrator, modelId: defaultId, zeroCopyBody: config.experimentalZeroCopyBody, harnessRouting: config.harnessRouting).messages)
         oai.post("/embeddings", use: embedding.embeddings)
         oai.post("/rerank", use: embedding.rerank)
-        let registry = pipelines ?? PipelineRegistry([ComposeSpec.defaultPipeline: PipelineSystem(decisions: decisions, stages: pipeline)])
         oai.post("/systemone", use: SystemOneController(engine: { await registry.system(ComposeSpec.defaultPipeline)?.decisions }, log: orchestrator.sessionLog, telemetry: orchestrator.telemetry).decide)
         oai.post("/audio/transcriptions", use: TranscriptionsController(orchestrator: orchestrator).transcriptions)
         AudioSpeechController(synthesizer: speechSynthesizer, pipelines: registry).add(to: oai)
+        AudioDuplexController(provider: duplexSpeechProvider, pipelines: registry).add(to: oai)
         AudioMusicController(synthesizer: musicSynthesizer, pipelines: registry).add(to: oai)
         ImagesController(synthesizer: imageSynthesizer, pipelines: registry, storeDirectory: imageStoreDirectory).add(to: oai)
         VideoGenerationController(synthesizer: videoSynthesizer, pipelines: registry, storeDirectory: videoStoreDirectory).add(to: oai)
         oai.post("/ocr", use: OCRController(orchestrator: orchestrator).ocr)
-        let pipelineController = PipelineController(registry: registry, chat: orchestrator, graphServices: resolvedGraphServices(defaultId: defaultId, registry: registry))
+        let graphServices = resolvedGraphServices(defaultId: defaultId, registry: registry)
+        let pipelineController = PipelineController(registry: registry, chat: orchestrator, graphServices: graphServices)
         oai.post("/pipeline", use: pipelineController.pipeline)
         oai.post("/pipelines/{name}", use: pipelineController.pipeline)
         oai.post("/graph", use: pipelineController.pipeline)
         oai.post("/graphs/{name}", use: pipelineController.pipeline)
-        if let compose { ComposeController(control: compose).add(to: oai) }
+        if let compose { ComposeController(control: compose, readModel: readModel).add(to: oai) }
+        ComposeGenerateController(orchestrator: orchestrator, defaultModelId: defaultId, compose: compose, toolNames: MCPToolCatalog.toolNames(researchTools: researchTools, filter: toolFilter)).add(to: oai)
+        ComposeSearchController(orchestrator: orchestrator, registry: registry, services: graphServices).add(to: oai)
+        GraphQLController(executor: GraphQLExecutor(readModel: readModel, orchestrator: orchestrator, pipelines: registry, compose: compose, graphServices: graphServices)).add(to: oai)
         HealthRoutes(orchestrator: orchestrator, compose: compose).add(to: oai)
-    }
-
-    private func log(_ message: String) {
-        fputs("[REST] \(message)\n", stderr)
     }
 }
 
@@ -319,6 +335,7 @@ extension RESTServer {
             .withDecisions(decisions)
             .withPipeline(pipeline)
             .withPipelines(registry)
+            .withCompose(compose)
             .withResearchTools(researchTools)
             .withToolFilter(toolFilter)
             .withHITLApprovals(hitlApprovals)
@@ -375,6 +392,9 @@ extension RESTServer {
         "/v1/models/preview":      { "get":  { "summary": "Memory a model would need, without loading it (?model_id=&context=), or the compute plan of a pipeline preset (?pipeline_preset=document-qa|voice-agent|support-triage&pipeline_memory=auto|resident|sequential)" } },
         "/v1/models/load":         { "post": { "summary": "Hot-swap model at runtime" } },
         "/v1/models/compose":      { "post": { "summary": "Compose cached LoRA/DoRA adapters (block-stack, task-arithmetic, ties, dare-linear, dare-ties, cat, moe)" } },
+        "/v1/models/rubric/validate": { "post": { "summary": "Validate a declarative weighted Auto-Rubric JSON schema" } },
+        "/v1/models/rubric/score":    { "post": { "summary": "Score a response against a declarative weighted rubric" } },
+        "/v1/models/rubric/generate": { "post": { "summary": "Synthesize or recalibrate a weighted rubric from preference pairs or failure traces" } },
         "/v1/models/download":     { "post": { "summary": "Download a Hugging Face model into the server's cache, streaming SSE progress events" } },
         "/v1/models/{id}":         { "delete": { "summary": "Remove an unloaded cached Hugging Face model from the server's cache" } },
         "/v1/chat/completions":    { "post": { "summary": "OpenAI-compatible chat completions" } },
@@ -390,6 +410,8 @@ extension RESTServer {
         "/v1/audio/transcriptions": { "post": { "summary": "OpenAI-compatible speech to text (multipart: file, model, language, response_format, temperature)" } },
         "/v1/audio/speech":        { "post": { "summary": "OpenAI-compatible text to speech (JSON: model, input, voice, response_format wav|pcm|pcm_24k, speed, stream_format audio|sse, language, instruct, exaggeration, prefer_ane)" } },
         "/v1/audio/voices":        { "get":  { "summary": "List available speech synthesis voices across configured TTS backends" } },
+        "/v1/audio/duplex":        { "post": { "summary": "Full-duplex 80 ms frame speech-to-speech session (JSON: audio base64 wav|pcm|pcm_24k, stream_format sse|audio|json)" } },
+        "/v1/audio/duplex/models": { "get":  { "summary": "List configured full-duplex speech models" } },
         "/v1/images/generations":  { "post": { "summary": "OpenAI-compatible image generation (JSON + SSE stream: true with partial_image and completed events)" } },
         "/v1/images/edits":        { "post": { "summary": "OpenAI-compatible multi-reference image & audio editing (JSON or multipart/form-data)" } },
         "/v1/images/content/{id}": { "get":  { "summary": "Fetch persisted generated image artifact by SHA-256 asset id" } },
@@ -402,8 +424,18 @@ extension RESTServer {
         "/v1/pipelines/{name}":    { "post": { "summary": "The same request as /v1/pipeline, for a named pipeline of the compose file served with basalt compose up" } },
         "/v1/compose":             { "get":  { "summary": "Status of the compose system: pipelines, and per model whether it is loaded, the last use and idle unload of an on-demand model, and cloud spend today (basalt compose ps)" } },
         "/v1/compose/apply":       { "post": { "summary": "Apply a changed compose file to the running system ({\"yaml\": ...}): loads added models, reloads changed ones, unloads removed ones and swaps the pipelines; refuses changes that need a restart (basalt compose up on a running system)" } },
-        "/v1/compose/plan":        { "post": { "summary": "Dry-run compute plan for a compose YAML ({\"yaml\", \"budget_gb\"?, \"assume_size_gb\"?}): checks local sizes without downloading or loading models" } }
+        "/v1/compose/plan":        { "post": { "summary": "Dry-run compute plan for a compose YAML ({\"yaml\", \"budget_gb\"?, \"assume_size_gb\"?}): checks local sizes without downloading or loading models" } },
+        "/v1/graphql":             { "post": { "summary": "GraphQL API over unified BasaltReadModel (telemetry, model facts, compose models/graphs/runs/searches, and compose/pipeline mutations; admin-only)" } },
+        "/v1/graphql/schema":      { "get":  { "summary": "GraphQL SDL schema text (admin-only)" } }
       }
     }
     """
+}
+
+extension RESTServer {
+    package func withDuplexSpeech(_ provider: (any DuplexSpeechProvider)?) -> RESTServer {
+        var server = self
+        server.duplexSpeechProvider = provider
+        return server
+    }
 }

@@ -3,43 +3,6 @@ import Hummingbird
 import ServiceLifecycle
 import BasaltCore
 
-package struct ComposeModelStatus: Codable, Sendable, Equatable {
-    package var name: String
-    package var source: String
-    package var keep: String
-    package var state: ComposeModelState
-    package var lastUsed: Date?
-    package var idleUnload: Int?
-    package var spentToday: Double?
-    package var limit: Double?
-    package var refusal: String?
-
-    package init(name: String, source: String, keep: String, state: ComposeModelState) {
-        (self.name, self.source, self.keep, self.state) = (name, source, keep, state)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case name, source, keep, state, limit, refusal
-        case lastUsed = "last_used", idleUnload = "idle_unload", spentToday = "spent_today"
-    }
-}
-
-package struct ComposeStatus: Codable, Sendable, Equatable {
-    package var name: String
-    package var pipelines: [String]
-    package var models: [ComposeModelStatus]
-    package var spentToday: Double
-
-    package init(name: String, pipelines: [String], models: [ComposeModelStatus], spentToday: Double) {
-        (self.name, self.pipelines, self.models, self.spentToday) = (name, pipelines, models, spentToday)
-    }
-
-    enum CodingKeys: String, CodingKey {
-        case name, pipelines, models
-        case spentToday = "spent_today"
-    }
-}
-
 package struct ComposeApply: Codable, Sendable, Equatable {
     package var yaml: String
     package var base: String?
@@ -56,6 +19,7 @@ package struct ComposeControl: Sendable {
     package let apply: @Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff
     package var preview: @Sendable (ComposeApply) async throws(BasaltError) -> ComposeDiff = { _ throws(BasaltError) in throw .invalidRequestStructure(details: "compose diff is not available") }
     package var plan: @Sendable (ComposePlanRequest) async throws(BasaltError) -> ComposePlanResponse = { _ throws(BasaltError) in throw .invalidRequestStructure(details: "compose plan is not available") }
+    package var parseSpec: (@Sendable (ComposeApply) async throws(BasaltError) -> ComposeSpec)?
     package var events: ComposeEvents?
     package var heartbeat = Duration.seconds(15)
 
@@ -68,9 +32,15 @@ struct ComposeController: Sendable {
     static let bodyLimit = 256 << 10
 
     let control: ComposeControl
+    var readModel: ReadModelSource?
 
     func add(to group: RouterGroup<BasicRequestContext>) {
-        group.get("/compose") { _, _ in Self.json(await control.status()) }
+        group.get("/compose") { _, _ in
+            if let readModel, let status = await readModel.snapshot().compose?.status {
+                return Self.json(status)
+            }
+            return Self.json(await control.status())
+        }
         group.post("/compose/apply") { request, _ in await Self.change(request, path: "/v1/compose/apply", control.apply) }
         group.post("/compose/diff") { request, _ in await Self.change(request, path: "/v1/compose/diff", control.preview) }
         group.post("/compose/plan") { request, _ in await Self.plan(request, control.plan) }

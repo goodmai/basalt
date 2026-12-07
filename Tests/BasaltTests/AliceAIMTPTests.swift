@@ -121,4 +121,47 @@ struct AliceAIMTPTests {
         }
         #expect(actual == expected)
     }
+
+    @Test("AliceAI engine reuses prompt cache and MTP prefix across turns and supports draft-expert pruning (#982)")
+    func engineTwoTurnPromptCacheReuseWithMTPAndPruning() async throws {
+        let (target, drafter) = try Self.makeTinyTargetAndDrafter()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("alice-mtp-prune-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(TinyModel.Family.aliceAI.config.utf8).write(to: dir.appendingPathComponent("config.json"))
+        var mtpWeights: [String: MLXArray] = [:]
+        for (key, value) in drafter.parameters().flattened() {
+            if key.hasSuffix(".mlp.experts.gate_up_proj.weight") || key.hasSuffix(".mlp.experts.down_proj.weight") {
+                mtpWeights[String(key.dropLast(".weight".count))] = value
+            } else {
+                mtpWeights[key] = value
+            }
+        }
+        try save(arrays: mtpWeights, url: dir.appendingPathComponent("mtp.safetensors"))
+        let pruned = try #require(try MTPSidecar.load(directory: dir, target: target, draftExperts: 1) as? GreedyDraftingMTPDrafter)
+        let inner = try #require(pruned.inner as? AliceAIMTPDraftModel)
+        #expect(inner.mtp.layers[0].mlp.gate.topK == 1)
+
+        let aliceConfig = target.configuration
+        func makeEngine() async throws -> MLXInferenceEngine {
+            let engine = MLXInferenceEngine(EngineConfiguration(promptCacheBytes: 1 << 30, mtp: true))
+            let container = try TinyModel.container(.aliceAI)
+            await engine.attach(container, profile: AliceAIProfile())
+            await engine.useMTPDrafter(in: container) { _ in
+                withRandomState(MLXRandom.RandomState(seed: 9824)) {
+                    GreedyDraftingMTPDrafter(AliceAIMTPDraftModel(aliceConfig))
+                }
+            }
+            return engine
+        }
+        let warm = try await makeEngine()
+        let first = try await warm.generate(request: greedy(Conversation.firstTurn, key: "alice-mtp", maxTokens: 16))
+        let reused = try await warm.generate(request: greedy(Conversation.afterToolCall, key: "alice-mtp", maxTokens: 16))
+        let cold = try await makeEngine().generate(request: greedy(Conversation.afterToolCall, key: nil, maxTokens: 16))
+        #expect(first.cachedPromptTokens == 0)
+        #expect(reused.cachedPromptTokens > 0)
+        #expect((reused.draftTokens ?? 0) > 0)
+        #expect(reused.generatedText == cold.generatedText)
+        #expect(reused.acceptedDraftTokens == cold.acceptedDraftTokens)
+    }
 }

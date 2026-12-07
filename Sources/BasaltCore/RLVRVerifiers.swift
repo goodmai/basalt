@@ -7,6 +7,7 @@ public enum RLVRVerifierKind: String, Sendable, Equatable, Codable, CaseIterable
     case draughts100
     case rubik
     case code
+    case rubric
 }
 
 public struct RLVRTask: Sendable, Equatable, Codable {
@@ -227,7 +228,7 @@ public enum RLVRCoreVerifiers {
         switch kind {
         case .arithmetic: ArithmeticRLVRVerifier(formatWeight: formatWeight)
         case .math: MathRLVRVerifier(formatWeight: formatWeight)
-        case .chess, .draughts100, .rubik, .code: nil
+        case .chess, .draughts100, .rubik, .code, .rubric: nil
         }
     }
 }
@@ -236,7 +237,7 @@ extension GRPOConfig: Codable {
     private enum CodingKeys: String, CodingKey {
         case groupSize, betaKL, clipEpsilon, clipEpsilonHigh, lossType, dynamicSampling
         case maxDynamicResampleAttempts, samePromptRetries, overlongCacheLength, overlongMaxLength
-        case advantageEstimator, verifier, formatRewardWeight, enableThinking, sandboxImage
+        case advantageEstimator, verifier, formatRewardWeight, enableThinking, sandboxImage, rubricPath, rubric
         case rounds, ppoEpochs, maxTokens, temperature, learningRate, seed, tasks
         case rank, layers, method, optimizer, optimizerOptions, maxGradNorm, weightDecay
         case initialAdapterPath, assumeResidualBase, output, gate, applyOverlay, stabilityTelemetryEvery, qat
@@ -260,6 +261,8 @@ extension GRPOConfig: Codable {
         self.formatRewardWeight = try c.decodeIfPresent(Float.self, forKey: .formatRewardWeight) ?? d.formatRewardWeight
         self.enableThinking = try c.decodeIfPresent(Bool.self, forKey: .enableThinking) ?? d.enableThinking
         self.sandboxImage = try c.decodeIfPresent(String.self, forKey: .sandboxImage)
+        self.rubricPath = try c.decodeIfPresent(String.self, forKey: .rubricPath)
+        self.rubric = try c.decodeIfPresent(RubricDefinition.self, forKey: .rubric)
         self.rounds = try c.decodeIfPresent(Int.self, forKey: .rounds) ?? d.rounds
         self.ppoEpochs = try c.decodeIfPresent(Int.self, forKey: .ppoEpochs) ?? d.ppoEpochs
         self.maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? d.maxTokens
@@ -300,6 +303,8 @@ extension GRPOConfig: Codable {
         try c.encode(formatRewardWeight, forKey: .formatRewardWeight)
         try c.encode(enableThinking, forKey: .enableThinking)
         try c.encodeIfPresent(sandboxImage, forKey: .sandboxImage)
+        try c.encodeIfPresent(rubricPath, forKey: .rubricPath)
+        try c.encodeIfPresent(rubric, forKey: .rubric)
         try c.encode(rounds, forKey: .rounds)
         try c.encode(ppoEpochs, forKey: .ppoEpochs)
         try c.encode(maxTokens, forKey: .maxTokens)

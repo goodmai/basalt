@@ -47,6 +47,10 @@ struct RingAttentionWiringTests {
         #expect(command.experimental.ringAttention == 3)
         let engine = try command.makeEngine()
         #expect(await engine.configuration.ringShards == 3)
+        let alias = try ServeCommand.parse(["--experimental-ring-kv", "4"])
+        #expect(alias.experimental.ringAttention == 4)
+        let aliasEngine = try alias.makeEngine()
+        #expect(await aliasEngine.configuration.ringShards == 4)
     }
 
     @Test("The flag refuses a shard count outside 1...64", arguments: ["0", "65"])
@@ -86,6 +90,10 @@ struct RingAttentionWiringTests {
             yaml: "version: 1\ndefaults:\n  serve:\n    experimental_ring_attention: 3\n", file: "basalt.yaml", cli: [])
         #expect(tokens == ["\(Self.flag)=3"])
         #expect(try ServeCommand.parse(tokens).experimental.ringAttention == 3)
+        let kvTokens = try ServeConfigFile.tokens(
+            yaml: "version: 1\ndefaults:\n  serve:\n    experimental_ring_kv: 4\n", file: "basalt.yaml", cli: [])
+        #expect(kvTokens == ["\(Self.flag)=4"])
+        #expect(try ServeCommand.parse(kvTokens).experimental.ringAttention == 4)
     }
 
     @Test("The plan shards only a request that keeps the stock full-precision cache: a quantized request and Quest keep their own caches, and without the setting nothing is sharded")
@@ -189,6 +197,10 @@ struct RingAttentionWiringTests {
             "--model-path", scratch.path, Self.flag, "2", Self.hostfileFlag, hostfile.path, "--rank", "1",
         ])
         #expect(worker.shards == 2 && worker.rank == 1 && worker.hostfile == hostfile.path)
+        let workerAlias = try RingWorkerCommand.parse([
+            "--model-path", scratch.path, "--experimental-ring-kv", "2", Self.hostfileFlag, hostfile.path, "--rank", "1",
+        ])
+        #expect(workerAlias.shards == 2 && workerAlias.rank == 1 && workerAlias.hostfile == hostfile.path)
         #expect(throws: (any Error).self) {
             _ = try RingWorkerCommand.parse(["--model-path", scratch.path, Self.flag, "2", Self.hostfileFlag, hostfile.path, "--rank", "0"])
         }
