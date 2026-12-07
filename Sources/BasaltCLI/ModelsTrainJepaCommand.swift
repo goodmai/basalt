@@ -70,6 +70,17 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
         guard sourceCount == 1 else {
             throw ValidationError("Pass exactly one of --dataset, --views-from-qrels, and --pvs")
         }
+        try validatePVSOptions()
+        do {
+            try MLXInferenceEngine.validate(try makeRequest(datasetPath: dataset ?? viewsFromQrels ?? pvs ?? "-"))
+        } catch let error as ValidationError {
+            throw error
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
+    }
+
+    private func validatePVSOptions() throws {
         if pvs == nil, (pvsStrategies != nil || pvsViewsOut != nil || pvsProbeAnchors != nil || pvsProbeTexts != nil) {
             throw ValidationError("--pvs-strategies, --pvs-views-out, --pvs-probe-anchors and --pvs-probe-texts require --pvs")
         }

@@ -117,6 +117,9 @@ public enum DKEAnchorCompiler {
         isExplicit: Bool,
         config: DKEThresholdConfig
     ) -> Float? {
+        guard selfScore.isFinite, selfScore > 0.02 else {
+            return isExplicit ? Float(0.992) : nil
+        }
         let hardMargin = max(config.hardNegativeMargin, 0.03)
         let hardLimit = estimate.hardNegativeMax.isFinite
             ? estimate.hardNegativeMax + hardMargin

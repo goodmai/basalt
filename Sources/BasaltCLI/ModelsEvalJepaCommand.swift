@@ -46,15 +46,36 @@ struct EvalJepaSubcommand: AsyncParsableCommand {
     var json: Bool = false
 
     func validate() throws {
-        guard iterations >= 1 else { throw ValidationError("--iterations must be >= 1") }
-        guard rank >= 1 else { throw ValidationError("--rank must be >= 1") }
-        guard !parsedLists().isEmpty else { throw ValidationError("--lists must contain at least one positive integer") }
-        guard learningRate.isFinite && learningRate > 0 else { throw ValidationError("--learning-rate must be > 0") }
-        guard servedSigreg.isFinite && servedSigreg >= 0 else { throw ValidationError("--served-sigreg must be >= 0") }
+        _ = try parseLists()
+        var req = LeJEPATrainRequest(datasetPath: "-", iterations: iterations)
+        req.rank = rank
+        req.loraTopLayers = loraTopLayers
+        req.batchSize = batchSize
+        req.maxSeqLen = maxSeqLen
+        req.learningRate = learningRate
+        req.servedSigReg = servedSigreg
+        do {
+            try MLXInferenceEngine.validate(req)
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
     }
 
-    func parsedLists() -> [Int] {
-        lists.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }.filter { $0 >= 1 }
+    func parseLists() throws -> [Int] {
+        let tokens = lists.split(separator: ",", omittingEmptySubsequences: false)
+        var parsed: [Int] = []
+        parsed.reserveCapacity(tokens.count)
+        for token in tokens {
+            let trimmed = token.trimmingCharacters(in: .whitespaces)
+            guard let value = Int(trimmed), value >= 1 else {
+                throw ValidationError("--lists must contain only positive comma-separated integers (invalid token: '\(trimmed)')")
+            }
+            parsed.append(value)
+        }
+        guard !parsed.isEmpty else {
+            throw ValidationError("--lists must contain at least one positive integer")
+        }
+        return parsed
     }
 
     func makeEvalRequest() -> LeJEPAEvalRequest {
@@ -66,7 +87,7 @@ struct EvalJepaSubcommand: AsyncParsableCommand {
         req.maxSeqLen = maxSeqLen
         req.learningRate = learningRate
         req.servedSigReg = servedSigreg
-        req.listCounts = parsedLists()
+        req.listCounts = (try? parseLists()) ?? []
         req.beirDirectory = beir
         req.outputAdapterDirectory = outputAdapter
         return req

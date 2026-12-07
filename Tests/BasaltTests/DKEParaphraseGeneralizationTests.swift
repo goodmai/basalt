@@ -264,6 +264,50 @@ extension DKEParaphraseGeneralizationTests {
         return values.map { Float(Double($0) / max(norm, 1e-12)) }
     }
 
+    @Test("parsePrompt handles degenerate 'The of' and expanding Unicode inputs without crashing")
+    func parsePromptDegenerateAndUnicodeSafety() {
+        #expect(DKEParaphraseExpander.parsePrompt("The of Mars is") == nil)
+        let unicodeTheOf = DKEParaphraseExpander.parsePrompt("The İİ of X")
+        #expect(unicodeTheOf?.subject == "X")
+        #expect(unicodeTheOf?.relation == "İİ")
+        let unicodeSubject = String(repeating: "İ", count: 15)
+        let unicodeVerbal = DKEParaphraseExpander.parsePrompt(unicodeSubject + " speaks")
+        #expect(unicodeVerbal?.subject == unicodeSubject)
+        #expect(unicodeVerbal?.kind == .language)
+    }
+
+    @Test("calibratedAnchorThreshold rejects degenerate non-positive or non-finite selfScore")
+    func calibratedAnchorThresholdDegenerateSelfScoreGuard() {
+        let est = DKEThresholdEstimate(
+            threshold: 0.50,
+            evtQuantileUCL: 0.48,
+            evtPointEstimate: 0.45,
+            hardNegativeMax: 0.30,
+            exceedanceThresholdU: 0.25,
+            xi: 0,
+            sigma: 0.04,
+            usedFallback: false)
+        let config = DKEThresholdConfig()
+        for badScore in [0.0, -0.5, Double.nan] {
+            let explicitTau = DKEAnchorCompiler.calibratedAnchorThreshold(
+                estimate: est,
+                bgMax: 0.40,
+                bgQuantile: 0.38,
+                selfScore: badScore,
+                isExplicit: true,
+                config: config)
+            #expect(explicitTau == Float(0.992))
+            let synthTau = DKEAnchorCompiler.calibratedAnchorThreshold(
+                estimate: est,
+                bgMax: 0.40,
+                bgQuantile: 0.38,
+                selfScore: badScore,
+                isExplicit: false,
+                config: config)
+            #expect(synthTau == nil)
+        }
+    }
+
     private func dot(_ lhs: [Float], _ rhs: [Float]) -> Double {
         zip(lhs, rhs).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
     }

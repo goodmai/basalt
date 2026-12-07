@@ -26,6 +26,7 @@ public enum LeJEPAEvalHarness {
         modelName: String,
         request: LeJEPAEvalRequest = .init()
     ) async throws -> LeJEPAEvalReport {
+        try validateRequest(request, modelDirectory: modelDirectory)
         let corpus = try loadCorpus(beirDirectory: request.beirDirectory)
         let tempRoot = FileManager.default.temporaryDirectory
             .appending(component: "basalt-jepa-eval-\(UUID().uuidString)")
@@ -64,7 +65,39 @@ public enum LeJEPAEvalHarness {
     }
 }
 
-private extension LeJEPAEvalHarness {
+extension LeJEPAEvalHarness {
+    static let maxBEIRTextChars = 400
+
+    static func makeTrainRequest(
+        datasetPath: String,
+        adapterPath: String,
+        request: LeJEPAEvalRequest
+    ) -> LeJEPATrainRequest {
+        var trainReq = LeJEPATrainRequest(datasetPath: datasetPath, iterations: request.iterations)
+        trainReq.output = adapterPath
+        trainReq.rank = request.rank
+        trainReq.loraTopLayers = request.loraTopLayers
+        trainReq.batchSize = request.batchSize
+        trainReq.maxSeqLen = request.maxSeqLen
+        trainReq.learningRate = request.learningRate
+        trainReq.servedSigReg = request.servedSigReg
+        return trainReq
+    }
+
+    static func validateRequest(_ request: LeJEPAEvalRequest, modelDirectory: URL) throws {
+        guard !request.listCounts.isEmpty, request.listCounts.allSatisfy({ $0 >= 1 }) else {
+            throw BasaltError.invalidRequestStructure(details: "eval-jepa: listCounts must contain at least one positive integer")
+        }
+        guard request.lloydEpochs >= 1 else {
+            throw BasaltError.invalidRequestStructure(details: "eval-jepa: lloydEpochs must be >= 1")
+        }
+        try MLXInferenceEngine.validate(makeTrainRequest(datasetPath: "-", adapterPath: "-", request: request))
+        if let output = request.outputAdapterDirectory {
+            _ = try MLXInferenceEngine.resolveEmbedderAdapterDirectory(
+                output: output, modelDirectory: modelDirectory.resolvingSymlinksInPath())
+        }
+    }
+
     static func loadCorpus(beirDirectory: String?) throws -> LeJEPAEvalCorpus {
         guard let beirDirectory else { return LeJEPAEvalCorpus.defaultCorpus() }
         let root = URL(fileURLWithPath: (beirDirectory as NSString).expandingTildeInPath)
@@ -78,12 +111,15 @@ private extension LeJEPAEvalHarness {
         let trainQrels = BEIRData.qrels(tsv: trainQrelsText)
         let evalQrels = BEIRData.qrels(tsv: evalQrelsText)
         let passages = corpusMap.keys.sorted().map { id in
-            LeJEPAEvalPassage(id: id, topic: "beir", text: String(corpusMap[id, default: ""].prefix(400)))
+            LeJEPAEvalPassage(id: id, topic: "beir", text: String(corpusMap[id, default: ""].prefix(maxBEIRTextChars)))
         }
         let queries = evalQrels.keys.sorted().compactMap { qid -> LeJEPAEvalQuery? in
             guard let text = queryMap[qid], !text.isEmpty else { return nil }
-            let relevant = evalQrels[qid, default: [:]].filter { $0.value > 0 && corpusMap[$0.key] != nil }.keys.sorted()
-            return relevant.isEmpty ? nil : LeJEPAEvalQuery(id: qid, text: text, relevantIds: relevant)
+            let relevance = evalQrels[qid, default: [:]].filter { $0.value > 0 && corpusMap[$0.key] != nil }
+            return relevance.isEmpty ? nil : LeJEPAEvalQuery(
+                id: qid,
+                text: String(text.prefix(maxBEIRTextChars)),
+                relevance: relevance)
         }
         let scenes = BEIRData.viewPairs(queries: queryMap, corpus: corpusMap, qrels: trainQrels)
         guard !passages.isEmpty, !queries.isEmpty, !scenes.isEmpty else {
@@ -92,20 +128,13 @@ private extension LeJEPAEvalHarness {
         return LeJEPAEvalCorpus(passages: passages, queries: queries, trainingScenes: scenes)
     }
 
-    static func runTraining(
+    private static func runTraining(
         modelDirectory: URL,
         datasetPath: String,
         adapterPath: String,
         request: LeJEPAEvalRequest
     ) async throws -> LeJEPATrainReport {
-        var trainReq = LeJEPATrainRequest(datasetPath: datasetPath, iterations: request.iterations)
-        trainReq.output = adapterPath
-        trainReq.rank = request.rank
-        trainReq.loraTopLayers = request.loraTopLayers
-        trainReq.batchSize = request.batchSize
-        trainReq.maxSeqLen = request.maxSeqLen
-        trainReq.learningRate = request.learningRate
-        trainReq.servedSigReg = request.servedSigReg
+        let trainReq = makeTrainRequest(datasetPath: datasetPath, adapterPath: adapterPath, request: request)
         if MLXInferenceEngine.isEmbedderOnlyModel(at: modelDirectory) {
             return try await MLXInferenceEngine.trainEmbedderJEPA(trainReq, modelDirectory: modelDirectory)
         }
@@ -116,7 +145,7 @@ private extension LeJEPAEvalHarness {
         return try await engine.trainJEPA(trainReq)
     }
 
-    static func embedCorpus(
+    private static func embedCorpus(
         _ corpus: LeJEPAEvalCorpus,
         modelDirectory: URL,
         modelName: String,
@@ -241,10 +270,11 @@ private extension LeJEPAEvalHarness {
             brute.store(key: passage.id, tenantId: "eval", embedding: passageVectors[idx], response: passage.text, now: 0)
             coarse.store(key: passage.id, tenantId: "eval", embedding: passageVectors[idx], response: passage.text, now: 0)
         }
+        let snapshot = coarse.entriesSnapshot(forTenant: "eval")
         let dim = passageVectors[0].count
         let matrix = MLXArray(passageVectors.flatMap { $0 }, [passageVectors.count, dim])
         let index = try EMeans.invertedFile(matrix, config: EMeansConfig(clusters: clusters, epochs: 2.5, seed: seed))
-        coarse.setCoarseIndex(index, forTenant: "eval")
+        coarse.setCoarseIndex(index, forTenant: "eval", expectedGeneration: snapshot.generation)
 
         var bruteKeys: [String?] = []
         let bStart = ContinuousClock.now

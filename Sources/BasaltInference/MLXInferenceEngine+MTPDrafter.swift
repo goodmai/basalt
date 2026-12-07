@@ -145,17 +145,20 @@ extension MLXInferenceEngine {
         if candidates.isEmpty, explicitModel || !text.enableMoEBlock { return .plain }
         let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
             directory: source, kvPrecision: configuration.kvPrecision, kvZones: configuration.kvZones)
+        let budget = workingSet ?? PromptCacheBudget.gpuWorkingSet()
+        let perLayerTableOnDisk = configuration.pleOnDisk || ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(
+            directory: source, workingSetBudget: budget, kvBytes: kvBytes)
         let admission = Gemma4AssistantAdmission.evaluate(Gemma4AssistantAdmission.Request(
             directory: source,
             isMoE: text.enableMoEBlock,
             drafterBytes: Self.drafterBytes(candidates),
             explicitModel: explicitModel,
-            workingSet: workingSet ?? PromptCacheBudget.gpuWorkingSet(),
+            workingSet: budget,
             kvBytes: kvBytes,
             explicitStreaming: configuration.expertStreaming,
             disableStreaming: configuration.disableExpertStreaming,
             environment: ProcessInfo.processInfo.environment,
-            perLayerTableOnDisk: configuration.pleOnDisk
+            perLayerTableOnDisk: perLayerTableOnDisk
         ))
         if let warning = admission.warning(modelPath: modelPath) { logger.warn(warning) }
         return MTPAssistantPlan(

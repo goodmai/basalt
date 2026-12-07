@@ -59,7 +59,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    static func validate(_ request: LeJEPATrainRequest) throws(BasaltError) {
+    public static func validate(_ request: LeJEPATrainRequest) throws(BasaltError) {
         func refused(_ reason: String) -> BasaltError { .invalidRequestStructure(details: "train_jepa: \(reason)") }
         guard trainingRanks.contains(request.rank) else { throw refused("rank must be in \(trainingRanks)") }
         guard trainingIterations.contains(request.iterations) else { throw refused("iterations must be in \(trainingIterations)") }
@@ -127,7 +127,8 @@ extension MLXInferenceEngine {
         model: Module,
         tokenizer: any MLXLMCommon.Tokenizer
     ) throws -> LeJEPATrainReport {
-        let collator = GoodViewCollator(maxSeqLen: request.maxSeqLen)
+        let effectiveMaxSeqLen = (model as? any EmbeddingModel)?.maxPositionEmbeddings.map { min(request.maxSeqLen, $0) } ?? request.maxSeqLen
+        let collator = GoodViewCollator(maxSeqLen: effectiveMaxSeqLen)
         let encode: (String) -> [Int] = { tokenizer.encode(text: $0, addSpecialTokens: true) }
         var rng = SplitMix64(seed: 0)
         let probe = try collator.collate(scenes: jepaScenes(dataset.scenes, batchSize: request.batchSize, step: 0), encode: encode, rng: &rng)

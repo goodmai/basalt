@@ -101,6 +101,7 @@ public struct SemanticCacheStore: Sendable, Equatable {
     public var config: SemanticCacheConfig
     private var entriesByTenant: [String: [SemanticCacheEntry]]
     private var coarseIndexByTenant: [String: InvertedFileIndex]
+    private var generationByTenant: [String: UInt64]
     public private(set) var hits: Int
     public private(set) var misses: Int
     public private(set) var evictions: Int
@@ -109,6 +110,7 @@ public struct SemanticCacheStore: Sendable, Equatable {
         self.config = config
         self.entriesByTenant = [:]
         self.coarseIndexByTenant = [:]
+        self.generationByTenant = [:]
         self.hits = 0
         self.misses = 0
         self.evictions = 0
@@ -119,20 +121,35 @@ public struct SemanticCacheStore: Sendable, Equatable {
         return SemanticCacheMetrics(hits: hits, misses: misses, evictions: evictions, entryCount: count)
     }
 
-    public mutating func setCoarseIndex(_ index: InvertedFileIndex?, forTenant tenantId: String) {
+    @discardableResult
+    public mutating func setCoarseIndex(
+        _ index: InvertedFileIndex?,
+        forTenant tenantId: String,
+        expectedGeneration: UInt64? = nil
+    ) -> Bool {
+        let currentGeneration = generationByTenant[tenantId] ?? 0
+        if let expectedGeneration, expectedGeneration != currentGeneration {
+            return false
+        }
         guard let index else {
             coarseIndexByTenant.removeValue(forKey: tenantId)
-            return
+            return true
         }
-        if let list = entriesByTenant[tenantId], index.count == list.count {
-            coarseIndexByTenant[tenantId] = index
-        } else {
-            coarseIndexByTenant.removeValue(forKey: tenantId)
+        guard let list = entriesByTenant[tenantId],
+              index.count == list.count,
+              list.allSatisfy({ $0.embedding.count == index.dimensions }) else {
+            return false
         }
+        coarseIndexByTenant[tenantId] = index
+        return true
     }
 
     public func entries(forTenant tenantId: String) -> [SemanticCacheEntry] {
         entriesByTenant[tenantId] ?? []
+    }
+
+    public func entriesSnapshot(forTenant tenantId: String) -> (entries: [SemanticCacheEntry], generation: UInt64) {
+        (entries: entriesByTenant[tenantId] ?? [], generation: generationByTenant[tenantId] ?? 0)
     }
 
     public static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Float {
@@ -186,14 +203,21 @@ public struct SemanticCacheStore: Sendable, Equatable {
     private func candidateIndices(forTenant tenantId: String, embedding: [Float], count: Int) -> [Int] {
         guard let nprobe = config.coarseIndexNprobe, nprobe > 0,
               let index = coarseIndexByTenant[tenantId],
+              nprobe < index.lists.count,
               index.count == count,
-              embedding.count == index.dimensions else {
+              embedding.count == index.dimensions,
+              var scores = Self.centroidCosineScores(
+                  query: embedding,
+                  centroids: index.centroids,
+                  listCount: index.lists.count,
+                  dimensions: index.dimensions) else {
             return Array(0 ..< count)
         }
-        let probed = InvertedFileIndex.nearest(
-            InvertedFileIndex.distances(embedding, rows: index.centroids, candidates: index.lists.indices, dimensions: index.dimensions),
-            nprobe)
-        return probed.flatMap { index.lists[$0.index] }
+        scores.sort {
+            if $0.similarity != $1.similarity { return $0.similarity > $1.similarity }
+            return $0.index < $1.index
+        }
+        return scores.prefix(nprobe).flatMap { index.lists[$0.index] }
     }
 
     public mutating func store(
@@ -218,6 +242,7 @@ public struct SemanticCacheStore: Sendable, Equatable {
         ))
         entriesByTenant[tenantId] = list
         coarseIndexByTenant.removeValue(forKey: tenantId)
+        generationByTenant[tenantId, default: 0] &+= 1
     }
 
     public mutating func invalidate(tenantId: String) {
@@ -225,6 +250,7 @@ public struct SemanticCacheStore: Sendable, Equatable {
             evictions += removed.count
         }
         coarseIndexByTenant.removeValue(forKey: tenantId)
+        generationByTenant[tenantId, default: 0] &+= 1
     }
 
     private mutating func pruneExpired(tenantId: String, now: Double) {
@@ -235,8 +261,41 @@ public struct SemanticCacheStore: Sendable, Equatable {
         evictions += removed
         if removed > 0 {
             coarseIndexByTenant.removeValue(forKey: tenantId)
+            generationByTenant[tenantId, default: 0] &+= 1
         }
         entriesByTenant[tenantId] = list.isEmpty ? nil : list
+    }
+}
+
+private extension SemanticCacheStore {
+    static func centroidCosineScores(
+        query: [Float],
+        centroids: [Float],
+        listCount: Int,
+        dimensions: Int
+    ) -> [(index: Int, similarity: Float)]? {
+        var queryNormSq: Float = 0
+        for v in query { queryNormSq += v * v }
+        let queryNorm = Foundation::sqrt(queryNormSq)
+        guard queryNorm.isFinite, queryNorm > 0 else { return nil }
+        var scores: [(index: Int, similarity: Float)] = []
+        scores.reserveCapacity(listCount)
+        for row in 0 ..< listCount {
+            let base = row * dimensions
+            var dot: Float = 0
+            var centroidNormSq: Float = 0
+            for offset in 0 ..< dimensions {
+                let c = centroids[base + offset]
+                dot += query[offset] * c
+                centroidNormSq += c * c
+            }
+            let denom = queryNorm * Foundation::sqrt(centroidNormSq)
+            let sim: Float = (denom.isFinite && denom > 1e-8 && dot.isFinite)
+                ? min(1.0, max(-1.0, dot / denom))
+                : -Float.infinity
+            scores.append((index: row, similarity: sim))
+        }
+        return scores
     }
 }
 
@@ -279,7 +338,16 @@ public actor SemanticCacheActor {
         store.invalidate(tenantId: tenantId)
     }
 
-    public func setCoarseIndex(_ index: InvertedFileIndex?, forTenant tenantId: String) {
-        store.setCoarseIndex(index, forTenant: tenantId)
+    public func entriesSnapshot(forTenant tenantId: String) -> (entries: [SemanticCacheEntry], generation: UInt64) {
+        store.entriesSnapshot(forTenant: tenantId)
+    }
+
+    @discardableResult
+    public func setCoarseIndex(
+        _ index: InvertedFileIndex?,
+        forTenant tenantId: String,
+        expectedGeneration: UInt64? = nil
+    ) -> Bool {
+        store.setCoarseIndex(index, forTenant: tenantId, expectedGeneration: expectedGeneration)
     }
 }

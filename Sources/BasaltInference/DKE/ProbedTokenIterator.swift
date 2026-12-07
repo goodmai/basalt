@@ -66,11 +66,15 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
         self.patchResiduals = decoding.patchKV?.residuals ?? [:]
         self.classicPEFT = classicPEFT
         let started = ContinuousClock.now
-        try prepare(input: input, prefill: decoding.prefill)
+        try prepare(input: input, prefill: decoding.prefill, scratch: decoding.prefillScratch)
         self.promptPrefillTime = (ContinuousClock.now - started).inSeconds
     }
 
-    private mutating func prepare(input: LMInput, prefill: PrefillParameters) throws {
+    private mutating func prepare(
+        input: LMInput,
+        prefill: PrefillParameters,
+        scratch: PrefillAttentionScratch? = nil
+    ) throws {
         processor?.prompt(input.text.tokens)
         if hasDecodeHook {
             DecodeHookPipeline.prefetchPrompt(&processor, promptTokens: input.text.tokens)
@@ -88,9 +92,15 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
             }
             return
         }
+        var prepareState = state
         let prepared = try withBasaltForwardProbe(activeProbe) {
-            try model.prepare(input, cache: cache, state: state, prefill: prefill)
+            if let scratch {
+                return try scratch.prepare(
+                    model: model, input: input, cache: cache, state: &prepareState, prefill: prefill)
+            }
+            return try model.prepare(input, cache: cache, state: prepareState, prefill: prefill)
         }
+        state = prepareState
         switch prepared {
         case .tokens(let tokens):
             let remaining = tokens.tokens.ndim == 0 ? 0 : tokens.tokens.dim(-1)

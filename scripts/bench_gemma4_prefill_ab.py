@@ -280,6 +280,20 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _stop_server(server: subprocess.Popen[Any]) -> None:
+    if server.poll() is not None:
+        return
+    server.terminate()
+    try:
+        server.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def run_basalt_serve(
     basalt_bin: Path,
     model_dir: Path,
@@ -289,26 +303,27 @@ def run_basalt_serve(
 ) -> list[ArmResult]:
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
-    server = subprocess.Popen(
-        [
-            str(basalt_bin),
-            "serve",
-            str(model_dir),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--reasoning-effort",
-            "none",
-            "--prompt-cache-mb",
-            "0",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+    server: subprocess.Popen[Any] | None = None
     results: list[ArmResult] = []
     try:
+        server = subprocess.Popen(
+            [
+                str(basalt_bin),
+                "serve",
+                str(model_dir),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--reasoning-effort",
+                "none",
+                "--prompt-cache-mb",
+                "0",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
         deadline = time.monotonic() + 180.0
         ready = False
         while time.monotonic() < deadline:
@@ -322,7 +337,10 @@ def run_basalt_serve(
             except Exception:
                 time.sleep(0.5)
         if not ready:
-            err = (server.stderr.read() if server.stderr else "")[-400:]
+            _stop_server(server)
+            stderr_file.flush()
+            stderr_file.seek(0)
+            err = stderr_file.read().strip()[-400:]
             for ctx, _ in prompts:
                 snap = sample_host_memory()
                 results.append(
@@ -349,16 +367,16 @@ def run_basalt_serve(
             before = sample_host_memory()
             payload = json.dumps(
                 {
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": prompt_text}],
-                    "max_tokens": max_tokens,
+                    "prompt": prompt_text,
+                    "maxTokens": max_tokens,
                     "temperature": 0,
                     "seed": 1,
-                    "stream": False,
+                    "enableThinking": False,
+                    "reasoningEffort": "none",
                 }
             ).encode("utf-8")
             req = urllib.request.Request(
-                f"{base_url}/v1/chat/completions",
+                f"{base_url}/api/v1/generate",
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -371,21 +389,25 @@ def run_basalt_serve(
                 stats = json.loads(stats_resp.read().decode("utf-8"))
             after = sample_host_memory()
 
-            usage = body.get("usage", {})
-            prompt_tokens = int(usage.get("prompt_tokens", ctx))
-            completion_tokens = int(usage.get("completion_tokens", max_tokens))
-            timings = body.get("timings", {})
-            ttft = float(timings.get("prompt_ms", elapsed * 1000.0)) / 1000.0
-            decode_tps = float(timings.get("predicted_per_second", 0.0))
+            prompt_tokens = int(body.get("promptTokens") or ctx)
+            completion_tokens = int(body.get("completionTokens") or max_tokens)
+            ttft = float(body.get("timeToFirstToken") or 0.0)
+            if ttft <= 0.0:
+                ttft = elapsed
+            decode_tps = float(body.get("tokensPerSecond") or 0.0)
             if decode_tps <= 0.0 and elapsed > ttft and completion_tokens > 1:
                 decode_tps = (completion_tokens - 1) / max(elapsed - ttft, 1e-6)
             prefill_tps = round(prompt_tokens / ttft, 1) if ttft > 0 else 0.0
-            mem = stats.get("memory", {})
-            peak_gb = round(mem["peakBytes"] / (1024**3), 2) if "peakBytes" in mem else None
-            active_gb = round(mem["activeBytes"] / (1024**3), 2) if "activeBytes" in mem else None
-            content = (
-                body.get("choices", [{}])[0].get("message", {}).get("content", "").strip().replace("\n", " ")[:120]
-            )
+            mem = body.get("memory") or {}
+            peak_bytes = mem.get("peakBytes")
+            if peak_bytes is None or peak_bytes <= 0:
+                peak_bytes = stats.get("gpuPeakBytes")
+            active_bytes = mem.get("activeBytes")
+            if active_bytes is None or active_bytes <= 0:
+                active_bytes = stats.get("gpuActiveBytes")
+            peak_gb = round(float(peak_bytes) / (1024**3), 2) if peak_bytes is not None else None
+            active_gb = round(float(active_bytes) / (1024**3), 2) if active_bytes is not None else None
+            content = (body.get("generatedText") or "").strip().replace("\n", " ")[:120]
             results.append(
                 ArmResult(
                     engine="basalt-serve",
@@ -405,11 +427,9 @@ def run_basalt_serve(
                 )
             )
     finally:
-        server.terminate()
-        try:
-            server.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            server.kill()
+        if server is not None:
+            _stop_server(server)
+        stderr_file.close()
     return results
 
 
@@ -640,7 +660,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--iterations", type=int, default=1, help="Timed iterations per context for PerformanceBenchmark (default: 1)")
     parser.add_argument("--perf-bin", default=None, help="Path to Release PerformanceBenchmark binary")
     parser.add_argument("--basalt-bin", default=None, help="Path to Release Basalt binary (for --include-serve)")
-    parser.add_argument("--include-serve", action="store_true", help="Also benchmark Basalt serve /v1/chat/completions")
+    parser.add_argument("--include-serve", action="store_true", help="Also benchmark Basalt serve /api/v1/generate")
     parser.add_argument("--include-mlx-lm", action="store_true", help="Also probe mlx_lm on the same prompts")
     parser.add_argument("--skip-basalt", action="store_true", help="Skip Basalt arms")
     parser.add_argument("--skip-mlx-vlm", action="store_true", help="Skip mlx_vlm arm")

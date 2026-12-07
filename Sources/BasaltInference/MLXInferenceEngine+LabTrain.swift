@@ -303,7 +303,7 @@ extension MLXInferenceEngine {
             if !update.isEmpty { block.update(modules: .unflattened(update)) }
         }
         model.unfreeze()
-        for (_, module) in model.namedModules() where module is Quantized { module.freeze(recursive: false) }
+        PHMAdapterApplicator.reFreezeQuantizedModules(in: model)
         model.invalidateCompiledTraces()
     }
 }

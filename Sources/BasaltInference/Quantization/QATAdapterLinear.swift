@@ -148,6 +148,22 @@ package final class QATAdapterLinear: Linear, LoRALayer {
         backing.cache.layer = nil
     }
 
+    package func invalidateInferenceCache() {
+        backing.cache.layer = nil
+    }
+
+    @discardableResult
+    package override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        _ = try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+        invalidateInferenceCache()
+        return self
+    }
+
     private func cachedInferenceLayer() -> Module {
         if let existing = backing.cache.layer {
             return existing

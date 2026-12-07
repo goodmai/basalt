@@ -250,6 +250,9 @@ extension SpectralLoRALinear {
             let base = try makeCustomBase(from: pack, original: linear)
             return (base, base.weight)
         }
+        if !initMethod.modifiesBaseWeight, isQuantizedCustomBase(linear) {
+            return (linear, linear.weight)
+        }
         if let customMeta = QuantAlignedTargetFormat.from(linear: linear), usesCustomBaseWrapper(linear) {
             let base: Linear
             if initMethod.modifiesBaseWeight {
@@ -291,6 +294,11 @@ extension SpectralLoRALinear {
     static func usesCustomBaseWrapper(_ linear: Linear) -> Bool {
         guard let ql = linear as? QuantizedLinear else { return true }
         return ql.globalScale != nil || (ql.bias != nil && ql.mode != .affine)
+    }
+
+    private static func isQuantizedCustomBase(_ linear: Linear) -> Bool {
+        usesCustomBaseWrapper(linear)
+            && (linear is QuantizedLinear || linear is NF4Linear || linear is Raon1GlobalScaledLinear)
     }
 
     private static func makeCustomBase(from pack: QuantizedTensorPack, original: Linear) throws(BasaltError) -> Linear {

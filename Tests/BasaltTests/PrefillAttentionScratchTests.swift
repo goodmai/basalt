@@ -56,7 +56,7 @@ struct PrefillAttentionScratchTests {
         #expect(parameters.capped(for: model, promptTokens: 37_553).prefill.stepSize == parameters.prefill.stepSize)
     }
 
-    @Test("Blocked D=512 prefill selects 1024-row remainder chunks from 1,025 through 32,768 tokens for 16 heads and falls back to stepCap above 32K or when gated (#997)")
+    @Test("Blocked D=512 prefill selects 1024-row remainder chunks only when the remainder fits the 256 MB budget and splits unsafe remainders into two phases (#997)")
     func blockedD512ChunkSelection() throws {
         let model = try TinyModel.make(.gemma4Unified)
         let scratch16 = PrefillAttentionScratch(heads: 16, blockedD512: true)
@@ -69,11 +69,12 @@ struct PrefillAttentionScratchTests {
         #expect(short.prefill.stepSize == nil)
         #expect(short.prefill.chunking == .balanced)
 
-        for length in [1_025, 2_366, 4_127, 8_192, 16_322, 32_768] {
+        for length in [1_025, 2_366, 4_127, 16_385, 31_745] {
             let blocked = base.capped(for: model, promptTokens: length, newTokens: length, scratch: scratch16, allowBlockedD512: true)
             #expect(blocked.prefill.stepSize == 1_024)
             #expect(blocked.prefill.chunking == .remainder)
             #expect(blocked.prefill.chunkLength(forChunking: length - 1) == 1_024)
+            #expect(scratch16.blockedD512PrefixCount(keys: length, newTokens: length) == 0)
         }
 
         let over32K = base.capped(for: model, promptTokens: 37_553, newTokens: 37_553, scratch: scratch16, allowBlockedD512: true)
@@ -84,9 +85,14 @@ struct PrefillAttentionScratchTests {
         #expect(warmSmallTail.prefill.stepSize == 256)
         #expect(warmSmallTail.prefill.chunking == .balanced)
 
-        let warmLargeTail = base.capped(for: model, promptTokens: 16_322, newTokens: 12_226, scratch: scratch16, allowBlockedD512: true)
-        #expect(warmLargeTail.prefill.stepSize == 1_024)
-        #expect(warmLargeTail.prefill.chunking == .remainder)
+        let warmSafeTail = base.capped(for: model, promptTokens: 16_322, newTokens: 12_289, scratch: scratch16, allowBlockedD512: true)
+        #expect(warmSafeTail.prefill.stepSize == 1_024)
+        #expect(warmSafeTail.prefill.chunking == .remainder)
+
+        let warmUnsafeTail = base.capped(for: model, promptTokens: 16_322, newTokens: 12_226, scratch: scratch16, allowBlockedD512: true)
+        #expect(warmUnsafeTail.prefill.stepSize == 256)
+        #expect(warmUnsafeTail.prefill.chunking == .balanced)
+        #expect(scratch16.blockedD512PrefixCount(keys: 16_322, newTokens: 12_226) == 11_264)
 
         let paced = base.paced(by: PrefillPacer(directive: { .paced }))
             .capped(for: model, promptTokens: 8_192, newTokens: 8_192, scratch: scratch16, allowBlockedD512: true)
@@ -152,5 +158,117 @@ struct PrefillAttentionScratchTests {
         let balancedTokens = Array(try TokenIterator(input: input, model: model, cache: try model.newCache(parameters: nil), parameters: balancedParams.lastRowPrefill))
         let remainderTokens = Array(try TokenIterator(input: input, model: model, cache: try model.newCache(parameters: nil), parameters: remainderParams.lastRowPrefill))
         #expect(remainderTokens == balancedTokens)
+    }
+}
+
+extension PrefillAttentionScratchTests {
+    @Test("Unsafe blocked D=512 remainders like 32,768 and 16,322 never exceed the 256 MB scratch budget and split into 1024-row prefix plus capped tail (#997)")
+    func blockedD512RemainderSafetyAndTwoPhasePlan() {
+        let scratch = PrefillAttentionScratch(heads: 16, blockedD512: true)
+        let base = PrefillParameters()
+
+        let cases: [(keys: Int, newTokens: Int, expectedPrefix: Int, expectedStep: Int?)] = [
+            (8_192, 8_192, 7_168, nil),
+            (16_322, 16_322, 15_360, 256),
+            (32_768, 32_768, 31_744, 128),
+            (32_768, 768, 0, 128),
+            (16_322, 640, 0, 256),
+        ]
+
+        for item in cases {
+            let single = scratch.applying(
+                to: base, keys: item.keys, newTokens: item.newTokens, allowBlockedD512: true)
+            #expect(single.chunking == .balanced)
+            #expect(single.stepSize == item.expectedStep)
+
+            let singleRows = single.resolvedStepSize()
+            let singleBytes = MemoryLayout<Float>.size * scratch.heads * singleRows * item.keys
+            #expect(singleBytes <= PrefillAttentionScratch.budgetBytes)
+
+            let prefix = scratch.blockedD512PrefixCount(keys: item.keys, newTokens: item.newTokens)
+            #expect(prefix == item.expectedPrefix)
+            #expect(prefix % PrefillAttentionScratch.blockedD512MinQuery == 0)
+
+            let tailTokens = item.newTokens - prefix
+            let tailPrefill = scratch.applying(
+                to: base, keys: item.keys, newTokens: tailTokens, allowBlockedD512: false)
+            let tailRows = min(tailTokens, tailPrefill.resolvedStepSize())
+            let tailBytes = MemoryLayout<Float>.size * scratch.heads * tailRows * item.keys
+            #expect(tailBytes <= PrefillAttentionScratch.budgetBytes)
+        }
+    }
+
+    @Test("supportsBlockedD512 rejects explicit FP32, head-aware oversized sliding windows, and D=512 sliding-window layers (#997)")
+    func supportsBlockedD512Guards() {
+        let fp32Configs: [[String: Any]] = [
+            ["text_config": ["num_attention_heads": 16, "head_dim": 256, "global_head_dim": 512, "dtype": "float32"]],
+            ["text_config": ["num_attention_heads": 16, "head_dim": 256, "global_head_dim": 512, "torch_dtype": "FP32"]],
+            ["dtype": "fp32", "text_config": ["num_attention_heads": 16, "head_dim": 256, "global_head_dim": 512]],
+            ["torch_dtype": "FLOAT32", "text_config": ["num_attention_heads": 16, "head_dim": 256, "global_head_dim": 512]],
+        ]
+        for config in fp32Configs {
+            #expect(PrefillAttentionScratch.unfused(config: config, nax: false) == PrefillAttentionScratch(heads: 16, blockedD512: false))
+        }
+
+        let bf16Config: [String: Any] = [
+            "torch_dtype": "bfloat16",
+            "text_config": ["num_attention_heads": 16, "head_dim": 256, "global_head_dim": 512, "sliding_window": 1_024],
+        ]
+        #expect(PrefillAttentionScratch.unfused(config: bf16Config, nax: false) == PrefillAttentionScratch(heads: 16, blockedD512: true))
+
+        let wide32Heads: [String: Any] = [
+            "text_config": ["num_attention_heads": 32, "head_dim": 256, "global_head_dim": 512, "sliding_window": 2_048],
+        ]
+        #expect(PrefillAttentionScratch.unfused(config: wide32Heads, nax: false) == PrefillAttentionScratch(heads: 32, blockedD512: false))
+
+        let fit32Heads: [String: Any] = [
+            "text_config": ["num_attention_heads": 32, "head_dim": 256, "global_head_dim": 512, "sliding_window": 1_024],
+        ]
+        #expect(PrefillAttentionScratch.unfused(config: fit32Heads, nax: false) == PrefillAttentionScratch(heads: 32, blockedD512: true))
+
+        let d512Sliding: [String: Any] = [
+            "text_config": ["num_attention_heads": 16, "head_dim": 512, "sliding_window": 1_024],
+        ]
+        #expect(PrefillAttentionScratch.unfused(config: d512Sliding, nax: false) == PrefillAttentionScratch(heads: 16, blockedD512: false))
+
+        let d512FullOnly: [String: Any] = [
+            "text_config": ["num_attention_heads": 16, "head_dim": 512],
+        ]
+        #expect(PrefillAttentionScratch.unfused(config: d512FullOnly, nax: false) == PrefillAttentionScratch(heads: 16, blockedD512: true))
+    }
+
+    @Test("Two-phase blocked D=512 prepare and hybrid prefix snapshots match balanced greedy decoding bit-for-bit (#997)",
+          arguments: [TinyModel.Family.gemma4, TinyModel.Family.gemma4Unified])
+    func twoPhaseBlockedD512PrepareParity(family: TinyModel.Family) throws {
+        let model = try TinyModel.make(family)
+        let tokens = MLXArray((0 ..< 1_536).map { Int32(($0 * 31 + 7) % 256) })
+        let input = LMInput(tokens: tokens)
+        let scratch = PrefillAttentionScratch(heads: 128, blockedD512: true)
+        #expect(scratch.blockedD512PrefixCount(keys: 1_536, newTokens: 1_536) == 1_024)
+
+        var referenceParams = GenerateParameters(maxTokens: 6, temperature: 0)
+        referenceParams.prefill = PrefillParameters(stepSize: 256, chunking: .balanced)
+        let expected = Array(try ProbedTokenIterator(
+            input: input, model: model, cache: try model.newCache(parameters: nil),
+            decoding: DecodingSettings(processor: nil, parameters: referenceParams.lastRowPrefill)))
+
+        var twoPhaseDecoding = DecodingSettings(
+            processor: nil, parameters: GenerateParameters(maxTokens: 6, temperature: 0).lastRowPrefill)
+        twoPhaseDecoding.prefillScratch = scratch
+        let twoPhase = Array(try ProbedTokenIterator(
+            input: input, model: model, cache: try model.newCache(parameters: nil),
+            decoding: twoPhaseDecoding))
+        #expect(twoPhase == expected)
+
+        let promptCache = PromptCache(try model.newCache(parameters: nil))
+        let plan = CachedPrompt(cuts: [1_200], boundary: 1_400, prefillScratch: scratch)
+        let head = try HybridPrefixSnapshot.prefillHead(
+            tokens, into: promptCache, plan: plan, model: model, prefill: GenerateParameters().prefill)
+        #expect(head.start == 1_400)
+        let tailInput = LMInput(tokens: tokens[head.start...])
+        let hybrid = Array(try ProbedTokenIterator(
+            input: tailInput, model: model, cache: promptCache.layers, state: head.state,
+            decoding: twoPhaseDecoding))
+        #expect(hybrid == expected)
     }
 }

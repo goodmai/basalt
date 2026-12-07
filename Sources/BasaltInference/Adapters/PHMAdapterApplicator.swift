@@ -58,8 +58,16 @@ public enum PHMAdapterApplicator {
         }
         updateLeafModules(in: model, updates: updates)
         model.unfreeze()
+        reFreezeQuantizedModules(in: model)
         MLXInferenceEngine.settle(model)
         return updates.map(\.0)
+    }
+
+    static func reFreezeQuantizedModules(in model: Module) {
+        for (_, module) in model.namedModules()
+        where module is Quantized || module is NF4Linear || module is NF4SwitchLinear {
+            module.freeze(recursive: false)
+        }
     }
 
     @discardableResult

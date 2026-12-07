@@ -15,6 +15,7 @@ struct AdapterState {
     var spectralInit: SpectralInitBundle? = nil
     var calibrationBatches: [MLXArray] = []
     var sparseMasks: [String: (rows: MLXArray, cols: MLXArray)] = [:]
+    var referenceSnapshot: GRPOReferenceSnapshot? = nil
 }
 
 struct SpectralStepConfig: Sendable {

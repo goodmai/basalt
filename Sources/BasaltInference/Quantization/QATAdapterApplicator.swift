@@ -187,6 +187,14 @@ package enum QATAdapterApplicator {
 }
 
 extension QATAdapterApplicator {
+    package static func invalidateInferenceCache(in model: Module) {
+        for (_, mod) in model.namedModules() {
+            if let layer = mod as? QATAdapterLinear {
+                layer.invalidateInferenceCache()
+            }
+        }
+    }
+
     package static func withCachedInference<T>(in model: Module, body: () throws -> T) rethrows -> T {
         let qatLayers = model.namedModules().compactMap { $0.1 as? QATAdapterLinear }
         for layer in qatLayers { layer.setInferenceCaching(true) }

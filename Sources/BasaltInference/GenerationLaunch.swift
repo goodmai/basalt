@@ -97,6 +97,7 @@ struct CachedPrompt {
     var blend: (store: CacheBlendStore, namespace: String)?
     var sharedAHit: SharedAPrefillHit? = nil
     var sharedACapture: SharedAPrefillCapture? = nil
+    var prefillScratch: PrefillAttentionScratch? = nil
 }
 
 struct LaunchOptions {
@@ -200,6 +201,7 @@ struct GenerationLauncher {
     var servedAdapterWeights: (any ModelAdapter)? = nil
     var promptTokens: [Int] = []
     var fusedPrefillD512Plan: FusedPrefillD512Plan? = nil
+    var blockedD512Prefill: PrefillAttentionScratch? = nil
 
     func fresh(_ plan: FreshCache, batch: BatchedDecoder?, lookup: LookupOptions) throws -> MLXInferenceEngine.GenerationLaunch {
         let model = context.model
@@ -247,10 +249,9 @@ struct GenerationLauncher {
             try components.validate(parameters: launchParams)
             return uncached(try BatchedTokenIterator(
                 input: input, model: model, layers: layers,
-                decoding: DecodingSettings(
+                decoding: decodingSettings(
                     processor: components.makeProcessor(parameters: launchParams),
-                    parameters: launchParams.lastRowPrefill,
-                    forwardProbe: context.probe),
+                    parameters: launchParams.lastRowPrefill),
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat))
         }
         guard patchResiduals.isEmpty, classicRuntime == nil, lookup.requested, !MLXInferenceEngine.carriesMoreThanTokens(input),
@@ -265,10 +266,9 @@ struct GenerationLauncher {
         quantizing.kvQuantization = launchParams.kvBits == nil && launchParams.kvScheme == nil ? nil : launchParams
         return uncached(try PromptLookupTokenIterator(
             prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: activeCache,
-            decoding: DecodingSettings(
+            decoding: decodingSettings(
                 processor: components.makeProcessor(parameters: launchParams),
-                parameters: launchParams.lastRowPrefill,
-                forwardProbe: context.probe),
+                parameters: launchParams.lastRowPrefill),
             lookup: quantizing), layers: activeCache)
     }
 
@@ -304,27 +304,6 @@ struct GenerationLauncher {
         return MLXInferenceEngine.GenerationLaunch(
             stream: stream, task: task, cache: kept?.cache, reusedTokens: TokenCount(staged ? reused : 0),
             prefillSeconds: prefill, mtpPrefix: kept?.prefix, onyxReasoning: onyx)
-    }
-
-    func stage(
-        _ prompt: PromptCache, drafter: any StatefulMTPDrafterModel, state: inout MTPDrafterState, tokens: Range<Int>
-    ) -> (cache: PromptCache, prefix: MTPPrefix)? {
-        let head = input.text.tokens[.ellipsis, tokens]
-        var emit = LMOutput.State()
-        emit[mtpEmitFlagKey] = true
-        let output = context.model(LMInput.Text(tokens: head)[text: .newAxis], cache: prompt.layers, state: emit)
-        if let hidden = output.state?[mtpLastHiddenStatesKey] {
-            drafter.prepareDrafterState(
-                target: context.model, input: MTPPrefillInput(promptTokens: head, targetHidden: hidden, firstBonus: nil),
-                state: &state, sampler: ArgMaxSampler())
-        }
-        eval(prompt.layers.flatMap { $0.innerState() } + state.cache.flatMap { $0.innerState() })
-        return MTPPrefix(state).map { (prompt.snapshot(at: tokens.upperBound, state: nil), $0) }
-    }
-
-    func freshLayers(rows: KEqVRowLayout?) throws -> [any KVCache] {
-        let layers = try context.model.newCache(parameters: params)
-        return rows.map { KEqVRowKVCache.replacingFullAttention(layers, model: context.model, layout: $0) } ?? layers
     }
 
     func cached(_ prompt: CachedPrompt, batch: BatchedDecoder?, lookup: LookupOptions, options: LaunchOptions? = nil, rows: KEqVRowLayout? = nil) throws -> MLXInferenceEngine.GenerationLaunch {
@@ -373,7 +352,7 @@ struct GenerationLauncher {
         let patchResiduals = options?.patchResiduals ?? [:]
         if let batch, head.state == nil, patchResiduals.isEmpty, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
            let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
-            let decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
+            let decoding = decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill)
             return launching(try BatchedTokenIterator(
                 input: tail, model: context.model, layers: layers, decoding: decoding,
                 stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
@@ -382,11 +361,11 @@ struct GenerationLauncher {
             return launching(try PromptLookupTokenIterator(
                 prompt: PromptLookupTokenIterator.Prompt(input: tail, history: input.text.tokens.asArray(Int.self)), model: context.model,
                 cache: cache.layers, state: head.state,
-                decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe),
+                decoding: decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
                 lookup: lookup))
         }
         let patchGraph = patchResiduals.isEmpty ? nil : CoDesignModelGraph(context.model, hints: options?.coDesignHints)
-        var decoding = DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe)
+        var decoding = decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill)
         decoding.patchKV = patchGraph.map { PatchKVRuntime(graph: $0, residuals: patchResiduals) }
         return launching(try ProbedTokenIterator(
             input: tail, model: context.model, cache: cache.layers, state: head.state, decoding: decoding))
@@ -394,6 +373,36 @@ struct GenerationLauncher {
 }
 
 extension GenerationLauncher {
+    func stage(
+        _ prompt: PromptCache, drafter: any StatefulMTPDrafterModel, state: inout MTPDrafterState, tokens: Range<Int>
+    ) -> (cache: PromptCache, prefix: MTPPrefix)? {
+        let head = input.text.tokens[.ellipsis, tokens]
+        var emit = LMOutput.State()
+        emit[mtpEmitFlagKey] = true
+        let output = context.model(LMInput.Text(tokens: head)[text: .newAxis], cache: prompt.layers, state: emit)
+        if let hidden = output.state?[mtpLastHiddenStatesKey] {
+            drafter.prepareDrafterState(
+                target: context.model, input: MTPPrefillInput(promptTokens: head, targetHidden: hidden, firstBonus: nil),
+                state: &state, sampler: ArgMaxSampler())
+        }
+        eval(prompt.layers.flatMap { $0.innerState() } + state.cache.flatMap { $0.innerState() })
+        return MTPPrefix(state).map { (prompt.snapshot(at: tokens.upperBound, state: nil), $0) }
+    }
+
+    func freshLayers(rows: KEqVRowLayout?) throws -> [any KVCache] {
+        let layers = try context.model.newCache(parameters: params)
+        return rows.map { KEqVRowKVCache.replacingFullAttention(layers, model: context.model, layout: $0) } ?? layers
+    }
+
+    func decodingSettings(
+        processor: (any LogitProcessor)?,
+        parameters: GenerateParameters
+    ) -> DecodingSettings {
+        var settings = DecodingSettings(processor: processor, parameters: parameters, forwardProbe: context.probe)
+        settings.prefillScratch = blockedD512Prefill
+        return settings
+    }
+
     func handing(_ iterator: some TokenIteratorProtocol, promptTokens: Int) -> (AsyncStream<Generation>, Task<Void, Never>, TimeInterval, OnyxReasoningBox?) {
         MLXInferenceEngine.handOffWithOnyx(
             promptTokenCount: promptTokens, context: context, iterator: iterator, tools: tools, toolCallPolicy: params.toolCallPolicy, since: started)
@@ -432,10 +441,9 @@ extension GenerationLauncher {
     ) throws -> MLXInferenceEngine.GenerationLaunch {
         try components.validate(parameters: parameters)
         let resolvedCache = try cache ?? context.model.newCache(parameters: parameters)
-        var decoding = DecodingSettings(
+        var decoding = decodingSettings(
             processor: components.makeProcessor(parameters: parameters),
-            parameters: parameters,
-            forwardProbe: context.probe)
+            parameters: parameters)
         if !patchResiduals.isEmpty, let patchGraph = CoDesignModelGraph(context.model, hints: coDesignHints) {
             decoding.patchKV = PatchKVRuntime(graph: patchGraph, residuals: patchResiduals)
         }

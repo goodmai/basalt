@@ -172,3 +172,62 @@ struct TranslationBenchmarkAdapterTests {
         #expect((out.metrics["chrf_pp_zh_en"] ?? 0) > 99.0 && out.metrics["chrf_pp_en_fr"] == nil)
     }
 }
+
+extension TranslationBenchmarkAdapterTests {
+    private static let mixedCaseProbeItems: [TranslationProbeItem] = [
+        TranslationProbeItem(
+            id: "upper-en-ru", source: "The weather is clear and cold this morning.",
+            reference: "Сегодня утром погода ясная и холодная.",
+            targetLang: "RU", targetName: "Russian", targetNative: "Русский"
+        ).withSource(lang: "EN", name: "English"),
+        TranslationProbeItem(
+            id: "lower-en-ru", source: "Good morning.", reference: "Доброе утро.",
+            targetLang: "ru", targetName: "Russian", targetNative: "Русский"
+        ).withSource(lang: "en", name: "English"),
+        TranslationProbeItem(
+            id: "upper-zh-en", source: "今天天气很好。", reference: "The weather is very nice today.",
+            targetLang: "EN", targetName: "English", targetNative: "English"
+        ).withSource(lang: "ZH", name: "Chinese"),
+    ]
+
+    @Test("TranslationBenchmarkAdapter ignores whitespace-only pairs/locales filters and normalizes mixed-case langPair metric keys (#920)")
+    func whitespacePairsFilterAndMixedCaseLangPairMetrics() async throws {
+        let items = Self.mixedCaseProbeItems
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "hymt3-ws-case-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let lines = try items.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: tmp)
+
+        let bySource = Dictionary(uniqueKeysWithValues: items.map { ($0.source, $0.reference) })
+        let endpoint = BenchmarkEndpoint(baseURL: URL(string: "http://127.0.0.1:8080")!) { req in
+            let obj = (req.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            let msgs = (obj["messages"] as? [[String: Any]]) ?? []
+            let replyText = bySource[(msgs.last?["content"] as? String) ?? ""] ?? ""
+            let body = try JSONSerialization.data(withJSONObject: [
+                "choices": [["message": ["role": "assistant", "content": replyText]]],
+                "usage": ["prompt_tokens": 16, "completion_tokens": 10],
+            ])
+            return BenchmarkHTTPResponse(body: body, ttftMs: 5, totalMs: 15)
+        }
+
+        let yamlURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "docs/examples/compose/translate.yaml")
+        let spec = try ComposeFile.parse(
+            try String(contentsOf: yamlURL, encoding: .utf8),
+            file: yamlURL.path,
+            context: ComposeContext(memoryGB: 24, chip: "Apple M4 Pro").with(base: yamlURL.path)
+        )
+        let task = BenchmarkTaskSpec(
+            adapter: "basalt:translation", dataset: tmp.path, target: "model:gemma",
+            params: ["mode": .string("full"), "qe_mode": .string("proxy"), "pairs": .string("   "), "locales": .string(" , ")]
+        )
+        let adapter = try #require(BenchmarkAdapterRegistry.standard.adapter(for: "basalt:translation"))
+        let out = try await adapter.run(context: BenchmarkTaskContext(
+            spec: spec, suiteName: "hymt3", task: task, defaults: BenchmarkDefaultsSpec(), endpoint: endpoint
+        ))
+        #expect(out.samples.count == 3)
+        #expect((out.metrics["chrf_pp_en_ru"] ?? 0) > 99.0 && (out.metrics["chrf_pp_zh_en"] ?? 0) > 99.0)
+        #expect(out.metrics["chrf_pp_EN_RU"] == nil && out.metrics["chrf_pp_ZH_EN"] == nil)
+    }
+}

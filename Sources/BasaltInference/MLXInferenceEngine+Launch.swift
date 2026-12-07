@@ -90,14 +90,19 @@ extension MLXInferenceEngine {
         let reusedTokens = max(prompt.reuse?.reusedTokens ?? 0, prompt.sharedAHit?.reusedTokens ?? 0)
         let allowBlocked = PrefillAttentionScratch.allowsBlockedD512(
             options: options, prompt: prompt, carriesMedia: carriesMoreThanTokens(input), hasProbe: context.probe != nil)
-        let launchParams = options.params.reportingPrefill.paced(by: options.pacer).capped(
+        let baseParams = options.params.reportingPrefill.paced(by: options.pacer)
+        let blockedD512Scratch = (allowBlocked && activeScratch?.blockedD512 == true
+            && baseParams.prefill.stepSize == nil && baseParams.prefill.chunking != .unchunked)
+            ? activeScratch : nil
+        let launchParams = baseParams.capped(
             for: context.model, promptTokens: promptTokens, newTokens: max(0, promptTokens - reusedTokens),
             scratch: activeScratch, allowBlockedD512: allowBlocked)
         let start = GenerationLauncher(
             input: input, params: launchParams, components: options.components, tools: options.tools, context: context, started: .now, gaugeRoPECodecs: options.gaugeRoPECodecs,
             effortSteering: options.reasoningPolicy ?? options.defaultReasoningEffort.flatMap(ReasoningPolicy.init(rawValue:)),
             patchResiduals: options.patchResiduals, coDesignHints: options.coDesignHints,
-            servedAdapterWeights: options.servedAdapterWeights, fusedPrefillD512Plan: options.fusedPrefillD512Plan)
+            servedAdapterWeights: options.servedAdapterWeights, fusedPrefillD512Plan: options.fusedPrefillD512Plan,
+            blockedD512Prefill: blockedD512Scratch)
         if let diffusion = options.diffusion, let model = context.model as? any DiffusionLanguageModel {
             return start.uncached(try DiffusionTokenIterator(
                 model: model, input: input, maxTokens: options.params.maxTokens, config: diffusion,
@@ -110,7 +115,9 @@ extension MLXInferenceEngine {
         }
         if let shards = options.ringShards, !carriesMoreThanTokens(input) { return try start.sharded(prompt, shards: shards, keepsCache: options.keepsCache) }
         guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
-        return try start.cached(prompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
+        var cachedPrompt = prompt
+        cachedPrompt.prefillScratch = blockedD512Scratch
+        return try start.cached(cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
     }
 
     static func carriesMoreThanTokens(_ input: LMInput) -> Bool {
