@@ -1,6 +1,6 @@
 ---
 name: defect-journal
-description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-7` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
+description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-10` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
 ---
 
 # Defect Journal & Anti-Recurrence Protocol (`jj` + Swift CLI)
@@ -45,7 +45,7 @@ swift scripts/defect_journal.swift checklist --stage post-model
 swift scripts/defect_journal.swift checklist --stage test-methods
 swift scripts/defect_journal.swift checklist --stage all
 
-# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-7`)
+# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-10`)
 swift scripts/defect_journal.swift rules
 swift scripts/defect_journal.swift rules --id DJ-2 --json
 
@@ -72,12 +72,12 @@ swift scripts/defect_journal.swift report --stage audit --rule DJ-1 --format jso
 
 ---
 
-## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-7`) with Swift Examples
+## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-10`) with Swift Examples
 
 *(Remember `CONTRIBUTING.md`: production Swift files and Swift scripts contain zero `//`, `///`, or `/* */` comments.)*
 
 ### `DJ-1` — Combinatorial Format / Bias / Scale / Source-Precision Matrix
-Parallel implementations frequently test only the default happy path (`affine:4:64`, `bias == nil`, `scale == 1.0`, `BF16 -> affine`). Every adapter, quantizer, and converter path must preserve `(mode, bias, globalScale, directGlobalScale, scale != 1.0, precision == .source)`.
+Parallel implementations frequently test only the default happy path (`affine:4:64`, `bias == nil`, `scale == 1.0`, `BF16 -> affine`). Every adapter, quantizer, and converter path must preserve `(mode, bias, globalScale, directGlobalScale, scale != 1.0, precision == .source)` — including biased `.mxfp8` `QuantizedLinear` in `resolveBase` (never falling through to dense `Linear` on packed `uint32` weights) — and re-freeze `Quantized`, `NF4Linear`, and `NF4SwitchLinear` (neither NF4 type conforms to `Quantized`) via `reFreezeQuantizedModules(in: model)` after `model.unfreeze()`.
 
 **Avoid:**
 ```swift
@@ -86,7 +86,8 @@ if let q = MLX.quantized(weight, groupSize: groupSize, bits: bits, mode: mode) {
 }
 ```
 ```swift
-let exported = sparseValues * scale
+model.unfreeze()
+for (_, module) in model.namedModules() where module is Quantized { module.freeze(recursive: false) }
 ```
 
 **Do:**
@@ -99,11 +100,12 @@ let encoded = WeightConverter.encodeQuantizedTarget(
 )
 ```
 ```swift
-let exported = unscaledSparseDelta
+model.unfreeze()
+reFreezeQuantizedModules(in: model)
 ```
 
 ### `DJ-2` — Single Shared Helper & Bidirectional Key/Format Resolution
-Copy-pasted `if linear.mode == .affine` branches, duplicate `"language_model."` prefix stripping without insertion, and stale `lora?.legacy` converter paths diverge silently across waves. Extract one shared helper and route every caller through it.
+Copy-pasted `if linear.mode == .affine` branches, duplicate `"language_model."` prefix stripping without insertion, unverified `config.json` keys (e.g., checking nonexistent `"qtip"`, `"static_w4a8"`, `"nf4_quantization"` instead of native loader keys `"qtip_quantization"`, `"qat_static_activations"`, `"quantization_config"`), and stale `lora?.legacy` converter paths diverge silently across waves. Extract one shared helper and verify every `config.json` key against the native loader that writes/reads it.
 
 **Avoid:**
 ```swift
@@ -221,6 +223,69 @@ await withTaskCancellationShield {
 ### `DJ-7` — `jj` Audit & Consolidation Discipline
 Keep worker workspaces isolated per domain, run `swift scripts/defect_journal.swift scan --vcs jj`, verify changed-line coverage and pure-CPU TSan (never `--sanitize=thread` on Metal kernels), delete finished `.build/` folders immediately to protect SSD headroom, and exit self-fixing audit loops as soon as a full round reports zero real defects.
 
+### `DJ-8` — Unicode-Safe String Slicing & Index Ownership
+Never reuse a `String.Index` or `Range<String.Index>` obtained from `.lowercased()` (or any transformed `String`) to subscript the original `String`. Multi-scalar case folding (e.g. Turkish `İ` `U+0130` -> `i\u{0307}`) changes UTF-8 offsets and traps out-of-bounds, and fixed prefix offsets can invert ranges on short inputs (`"The of Mars is"`).
+
+**Avoid:**
+```swift
+let lower = core.lowercased()
+guard lower.hasPrefix("the "), let ofRange = lower.range(of: " of ") else { return nil }
+let relStart = core.index(core.startIndex, offsetBy: 4)
+let relation = String(core[relStart ..< ofRange.lowerBound])
+```
+
+**Do:**
+```swift
+guard let prefixRange = core.range(of: "the ", options: [.anchored, .caseInsensitive]),
+      let ofRange = core.range(of: " of ", options: .caseInsensitive, range: prefixRange.upperBound ..< core.endIndex)
+else { return nil }
+let relation = String(core[prefixRange.upperBound ..< ofRange.lowerBound])
+```
+
+### `DJ-9` — Subprocess Pipe Safety for Spawned Servers
+Never spawn a long-lived `Basalt serve` process in `scripts/` with undrained `subprocess.PIPE` or Foundation `Pipe()` (filling the 64 KB pipe buffer deadlocks the server), and never call `stderr.read()` or `availableData` before `terminate()` + `wait()` (blocks indefinitely until EOF).
+
+**Avoid:**
+```python
+server = subprocess.Popen([basalt_bin, "serve", ...], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if not ready:
+    err = server.stderr.read()[-400:]
+```
+
+**Do:**
+```python
+with open(log_path, "wb") as log_file:
+    server = subprocess.Popen([basalt_bin, "serve", ...], stdout=log_file, stderr=log_file)
+    ...
+    if not ready:
+        server.terminate()
+        server.wait(timeout=10)
+```
+
+### `DJ-10` — Fail-Closed Safety Guards & Cache Invalidation on Weight Swaps
+Safety and collapse guards must fail closed: never let `try?` convert a thrown collapse/numerical error into `nil` that returns `false` ("OK"). Whenever training code temporarily swaps or restores trainable weights inside `withCachedInference` (e.g., `ADPOTrainer.restoreTrainable` / `withTrainableWeights` under `--qarl`), explicitly invalidate every `QATAdapterLinear` inference cache so KL/reference evaluations never read stale cached weights. Combine with `DJ-1` (`reFreezeQuantizedModules`) so `NF4Linear`/`NF4SwitchLinear` are never left unfrozen after `model.unfreeze()`.
+
+**Avoid:**
+```swift
+guard let effectiveRank = try? computeEffectiveRank(representations) else {
+    return false
+}
+```
+```swift
+model.update(parameters: savedTrainable)
+```
+
+**Do:**
+```swift
+guard let effectiveRank = try? computeEffectiveRank(representations) else {
+    return true
+}
+```
+```swift
+model.update(parameters: savedTrainable)
+QATAdapterLinear.invalidateAllInferenceCaches(in: model)
+```
+
 ---
 
 ## 4. Checklists by Stage
@@ -228,30 +293,34 @@ Keep worker workspaces isolated per domain, run `swift scripts/defect_journal.sw
 Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or emit JSON for any stage below.
 
 ### Stage 1: Spec / Issue Review (`spec-review`)
-- [ ] **DJ-1**: Explicit support matrix for quantization modes (`affine`, `mxfp4`, `nvfp4`, `macaq-lv`, `sinq`, `precision: .source`), `bias != nil`, and non-unit `scale` / `loraAlpha`.
-- [ ] **DJ-2**: Shared seam protocols/types frozen up front (single helper/format converter instead of per-worker copies).
+- [ ] **DJ-1**: Explicit support matrix for quantization modes (`affine`, `mxfp4`, `mxfp8`, `nvfp4`, `nf4`, `macaq-lv`, `sinq`, `precision: .source`), `bias != nil`, and non-unit `scale` / `loraAlpha`.
+- [ ] **DJ-2**: Shared seam protocols/types and native `config.json` keys frozen up front (single helper/format converter instead of per-worker copies).
 - [ ] **DJ-4**: Complete `#546` surface list named (`QuantizationTarget`, CLI flags, Compose schema, REST, MCP, BasaltApp + EN/RU L10n, and conflict/refusal rules).
 - [ ] **DJ-3 / #228**: Real acceptance criteria specify `TinyModel.Family` parity gates and objective M4 Pro real-model GO/NO-GO thresholds.
 - [ ] **DJ-7**: Workspace ownership and file boundaries partition cleanly for `jj` parallel execution.
 
 ### Stage 2: Code / PR Review (`code-review`)
-- [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, non-affine `bias` + `globalScale` propagation, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding`, converter fast paths require `recipe == .rtn && !qatRefine`, odd-width `uint16` codebook packs preserve dtype, `SwitchLinear` masks `bias` on invalid expert indices, re-freeze `Quantized` modules after `model.unfreeze()`, validate `[numExperts]` `global_scale` & `0..<E` presence, handle both PyTorch NCHW and MLX NHWC checkpoints).
-- [ ] **DJ-2**: Zero duplicate `if linear.mode == .affine` branches, bidirectional key/prefix resolution (`path`, stripped, `"language_model."` including `group_size` overrides), updated converter/native-loader paths, shared `encodeWithBOS` helper, and shared FP32 `fuseWeightNorm`.
-- [ ] **DJ-3**: No `@ParameterInfo` direct assignment crashes, safe `stopGradient` sqrt epsilons, `train(true)` + `defer` (and `train(false)` in inference-kernel parity tests), pad `valueAndGrad` training sequence batches to width `>= 8` with `mask == 0` on padded slots (avoids MLX SDPA vector-kernel VJP fatal error on 2-token rows), keep new custom Metal kernels opt-in until real-model wall-time beats stock unfused on target GPU, preserve logical `.pathExtension` before `.resolvingSymlinksInPath()` on extensionless HF blobs, `O_NOFOLLOW` + `fstat(S_IFREG)` + safe path segments before reads/deletes, `startIndex`-safe `Data` slicing & `ensureRemainingBytes` before `reserveCapacity`, streaming shard compaction (no 2x RAM buffer), exclude `model-mtp.safetensors` sidecars, never restore sparse `ArraysCache` via `.state = ...`, EXIF + per-axis image bounds + per-image `eval`, `BasaltHTTPServer.http1()`.
-- [ ] **DJ-4**: CLI/Compose/MCP options propagate resolved scales/seeds end-to-end; audit BOTH `APIKeyAuthenticator.adminExactPaths` and inline privileged fields (`xray_trace: true`); sync `JSONNestingLimitMiddleware.bodyLimit(for:)` with every controller; validate caller preconditions before profile prompt synthesis; fail-fast feature-flag checks before loading weights; `0o700` dirs / `0o600` regular files; validate safe path segments & YAML scalars; trim holdout IDs & check symlinks; local JSON editor turns preserve special tokens (`skipSpecialTokens: false`), strip `<think>` + `<|channel>thought`, and evaluate pending stream reasoning before `.metadata`/cancellation.
-- [ ] **DJ-5**: Step-0 guards (`stepCount > 0`), `gradAccumSteps > 1` parity, `Double` stats precision (filtering non-finite inputs), `p > 0` + `NaN`-preserving KLD (`0 * -inf != 0.0`), cast to `.float32` BEFORE `l2Normalized()` and audio/STFT/GRN/AdaIN/causal-attention, apply `* log2(e)` only AFTER max-subtraction in Metal softmax, clamp non-NaN `log_g` (`[-120, 0]`) before subtraction in WY scan, use `maximum(sqrt(sumSq), 1e-12)` (not `sqrt(sumSq + 1e-12)`), guard empty `[0, K]` tensors, materialize (`eval`) random-init trainable modules with explicit `MLXRandom.key` before `vjp`, preserve pre-mutation argmax before in-place residual zeroing.
-- [ ] **DJ-6**: Post-`await` state/epoch/adapter re-checks, `withTaskCancellationShield` teardown & rollback for `WiredMemoryTicket`/leases/admissions/overlays/adapters, share one shielded drain `Task` for concurrent `finish()`, `consuming close()`, never re-read shared source after `clonefile` (map private clone + `chmod 0o600`), keep speculative hooks open through `MambaCache` replay (`prepareSpeculativeReplay`), zero banned primitives (`#300`).
+- [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, biased `.mxfp4`/`.mxfp8`/`.nvfp4` in `resolveBase`, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding`, converter fast paths require `recipe == .rtn && !qatRefine`, odd-width `uint16` codebook packs preserve dtype, `SwitchLinear` masks `bias` on invalid expert indices, re-freeze `Quantized` + `NF4Linear`/`NF4SwitchLinear` via `reFreezeQuantizedModules` after `model.unfreeze()`, validate `[numExperts]` `global_scale` & `0..<E` presence, handle both PyTorch NCHW and MLX NHWC checkpoints).
+- [ ] **DJ-2**: Zero duplicate `if linear.mode == .affine` branches, bidirectional key/prefix resolution (`path`, stripped, `"language_model."` including `group_size` overrides), verified native loader `config.json` keys (`"qtip_quantization"`, `"qat_static_activations"`, `"quantization_config"`), updated converter/native-loader paths, shared `encodeWithBOS` helper, and shared FP32 `fuseWeightNorm`.
+- [ ] **DJ-3**: No `@ParameterInfo` direct assignment crashes, safe `stopGradient` sqrt epsilons, `train(true)` + `defer` (and `train(false)` in inference-kernel parity tests), pad `valueAndGrad` training sequence batches to width `>= 8` with `mask == 0` on padded slots, enforce FP32 & head-aware sliding checks plus remainder scratch bounds on prefill (`stepSize=1024`), keep new custom Metal kernels opt-in until real-model wall-time beats stock unfused on target GPU, preserve logical `.pathExtension` before `.resolvingSymlinksInPath()` on extensionless HF blobs, `O_NOFOLLOW` + `fstat(S_IFREG)` + safe path segments before reads/deletes, `startIndex`-safe `Data` slicing & `ensureRemainingBytes` before `reserveCapacity`, streaming shard compaction (no 2x RAM buffer), exclude `model-mtp.safetensors` sidecars, never restore sparse `ArraysCache` via `.state = ...`, EXIF + per-axis image bounds + per-image `eval`, `BasaltHTTPServer.http1()`.
+- [ ] **DJ-4**: CLI/Compose/MCP options propagate resolved scales/seeds end-to-end without deprecated Optional `@Option` defaults (`var x: T? = ...`); audit BOTH `APIKeyAuthenticator.adminExactPaths` and inline privileged fields (`xray_trace: true`); sync `JSONNestingLimitMiddleware.bodyLimit(for:)` with every controller; validate caller preconditions before profile prompt synthesis; fail-fast feature-flag checks before loading weights; `0o700` dirs / `0o600` regular files; validate safe path segments & YAML scalars; trim holdout IDs & check symlinks; local JSON editor turns preserve special tokens (`skipSpecialTokens: false`), strip `<think>` + `<|channel>thought`, and evaluate pending stream reasoning before `.metadata`/cancellation.
+- [ ] **DJ-5**: Step-0 guards (`stepCount > 0`), `gradAccumSteps > 1` parity, `Double` stats precision (filtering non-finite inputs), `p > 0` + `NaN`-preserving KLD (`0 * -inf != 0.0`), cast to `.float32` BEFORE `l2Normalized()` and audio/STFT/GRN/AdaIN/causal-attention, apply `* log2(e)` only AFTER max-subtraction in Metal softmax, clamp non-NaN `log_g` (`[-120, 0]`) before subtraction in WY scan, use `maximum(sqrt(sumSq), 1e-12)` (not `sqrt(sumSq + 1e-12)`), keep DKE anchor/threshold margins above background noise, suffix-match multi-token `endTokenSequences` without leaking closing nudge onto answer token 0, guard empty `[0, K]` tensors, materialize (`eval`) random-init trainable modules with explicit `MLXRandom.key` before `vjp`, preserve pre-mutation argmax before in-place residual zeroing.
+- [ ] **DJ-6**: Post-`await` state/epoch/adapter re-checks, monotonic epoch/generation tokens on LRU/eviction stores (never `count`-only checks like `SemanticCacheStore.setCoarseIndex`), `withTaskCancellationShield` teardown & rollback for `WiredMemoryTicket`/leases/admissions/overlays/adapters, share one shielded drain `Task` for concurrent `finish()`, `consuming close()`, never re-read shared source after `clonefile` (map private clone + `chmod 0o600`), keep speculative hooks open through `MambaCache` replay (`prepareSpeculativeReplay`), zero banned primitives (`#300`).
 - [ ] **DJ-7**: Zero comments (`check_no_new_comments.swift`), size/CCN limits OK, `swift scripts/defect_journal.swift scan --vcs jj` clean, journal `.basalt/defect-journal.jsonl` gitignored, and skill/checklists updated after consolidated PR merge.
+- [ ] **DJ-8**: Unicode-safe String slicing — never reuse `Range<String.Index>` from `.lowercased()` on the original `String`; use `.caseInsensitive` `range(of:)` anchored on the original `String`.
+- [ ] **DJ-9**: Spawned `Basalt serve` scripts redirect stdout/stderr to a log file or `/dev/null` (no undrained `subprocess.PIPE` or `Pipe()`) and call `terminate()` + `wait()` before reading diagnostics.
+- [ ] **DJ-10**: Safety/collapse guards fail closed (never `try? -> nil` returning `false`/"OK"), and every parameter/adapter swap inside `withCachedInference` invalidates `QATAdapterLinear` inference caches.
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
 - [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
-- [ ] **DJ-1 / DJ-4**: Exercise real non-default recipes (`--dora --qad`, `--qarl`, `mxfp4`/`nvfp4` with `bias != nil`, non-unit `--adapter-scale`, `--sinq`, `serve` + `X-Basalt-*` headers) and verify `models inspect --json` `intact: true`.
+- [ ] **DJ-1 / DJ-4**: Exercise real non-default recipes (`--dora --qad`, `--qarl`, `mxfp4`/`mxfp8`/`nvfp4` with `bias != nil`, `nf4` revert, non-unit `--adapter-scale`, `--sinq`, `serve` + `X-Basalt-*` headers) and verify `models inspect --json` `intact: true`.
 - [ ] **DJ-3 / Telemetry**: Capture `/api/v1/stats` and `/v1/telemetry/frontier` (`total_non_finite_count == 0`, no recurrent saturation, sane TTFT/tok/s), verify baseline vs method perplexity/metrics run on the identical forward kernel path (no batch-`qmm` vs single-token-`qmv` comparison drift on quantized checkpoints), and confirm new Metal kernels beat unfused wall-time before enabling by default.
 - [ ] **DJ-4**: Verify negative paths (non-admin virtual keys on `/v1/models/compose` & `/v1/xray/tokens`, oversized bodies, disabled experimental flags) return clean HTTP 400/403/413 or CLI exit 64 refusals without traps or weight mutations.
+- [ ] **DJ-9**: Confirm every benchmark/gate script launching `Basalt serve` redirects stdout/stderr to log files or `/dev/null` and terminates before reading logs.
 
 ### Stage 4: Test Methods Audit (`test-methods`)
-- [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.nvfp4`/StaticW4A8 + invalid MoE indices `[-1, E]`, `precision == .source`, quantized `Embedding` + `revert()` freeze state, odd-width `uint16` packing, both PyTorch NCHW and MLX NHWC layouts, extensionless HF symlink blobs, and read-only `0o400` CoW files.
-- [ ] **DJ-5**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, `train(false)` on inference-kernel parity suites, empty `[0, K]` & `NaN` inputs, zero-row gradient `NaN` checks, `0 * -inf` KLD edge cases, FP16 high-norm L2/audio/STFT overflow, `-Float.greatestFiniteMagnitude` Metal additive masks & `-INFINITY` `log_g`, non-zero `Data` slice `startIndex`, forged `.npy`/`BQRF` headers, and speculative residual collapse + sparse `ArraysCache` / `MambaCache` replay.
-- [ ] **DJ-6**: Zero `Task.sleep` in `Tests/`; uses injected `Clock`, deterministic continuations, ST-0024 `--maximum-repetitions 5..10 --repeat-until fail`, concurrent `finish()` / cancellation rollback tests, and pure-CPU `--sanitize=thread` (never TSan on Metal kernels).
+- [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.mxfp8`/`.nvfp4`/StaticW4A8 + invalid MoE indices `[-1, E]`, `precision == .source`, quantized `Embedding` + `NF4Linear`/`NF4SwitchLinear` `revert()` freeze state, odd-width `uint16` packing, both PyTorch NCHW and MLX NHWC layouts, extensionless HF symlink blobs, and read-only `0o400` CoW files.
+- [ ] **DJ-5 / DJ-8 / DJ-10**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, `train(false)` on inference-kernel parity suites, empty `[0, K]` & `NaN` inputs, zero-row gradient `NaN` checks, `0 * -inf` KLD edge cases, FP16 high-norm L2/audio/STFT overflow, `-Float.greatestFiniteMagnitude` Metal additive masks & `-INFINITY` `log_g`, Unicode `İ` & `"The of ..."` slicing (`DJ-8`), fail-closed collapse errors & QAT inference-cache invalidation on weight swaps (`DJ-10`), non-zero `Data` slice `startIndex`, forged `.npy`/`BQRF` headers, and speculative residual collapse + sparse `ArraysCache` / `MambaCache` replay.
+- [ ] **DJ-6**: Zero `Task.sleep` in `Tests/`; uses injected `Clock`, deterministic continuations, count-preserving LRU epoch invalidation tests, ST-0024 `--maximum-repetitions 5..10 --repeat-until fail`, concurrent `finish()` / cancellation rollback tests, and pure-CPU `--sanitize=thread` (never TSan on Metal kernels).
 - [ ] **DJ-4**: Assert actual resolved config/telemetry/artifact values, admin middleware & inline-flag (`xray_trace`) refusals, path-traversal/YAML/holdout isolation refusals, and mutual-exclusion conflict matrices (not just exit `0`).
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.

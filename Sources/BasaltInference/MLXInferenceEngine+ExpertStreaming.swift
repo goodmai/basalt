@@ -87,12 +87,7 @@ extension MLXInferenceEngine {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio
         }
-        let usePLE = configuration.pleOnDisk || autoPLEOnDisk
-        if let macaq = try await MACaQNativeLoader.loadContainer(
-            from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: usePLE
-        ) {
-            logger.info("Experimental MACaQ native weights: \(directory.lastPathComponent) runs fused Hadamard + channel-balanced low-bit decode on basalt's Metal kernels")
-            if usePLE { await logPerLayerDiskStatus(in: macaq, directory: directory, automatic: !configuration.pleOnDisk) }
+        if let macaq = try await loadMACaQContainer(from: directory, autoPLEOnDisk: autoPLEOnDisk) {
             return macaq
         }
         if let basis = try await BasisTransformNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
@@ -116,6 +111,33 @@ extension MLXInferenceEngine {
             return w4a8
         }
         return nil
+    }
+
+    private func loadMACaQContainer(from directory: URL, autoPLEOnDisk: Bool) async throws -> ModelContainer? {
+        let loaded: (container: ModelContainer, usedPLE: Bool)?
+        if !configuration.pleOnDisk && autoPLEOnDisk {
+            do {
+                loaded = try await MACaQNativeLoader.loadContainer(
+                    from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: true
+                ).map { ($0, true) }
+            } catch {
+                logger.warn("Per-layer table on disk (auto) skipped for \(directory.lastPathComponent): \(error.localizedDescription); loading resident")
+                loaded = try await MACaQNativeLoader.loadContainer(
+                    from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: false
+                ).map { ($0, false) }
+            }
+        } else {
+            let usePLE = configuration.pleOnDisk
+            loaded = try await MACaQNativeLoader.loadContainer(
+                from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: usePLE
+            ).map { ($0, usePLE) }
+        }
+        guard let loaded else { return nil }
+        logger.info("Experimental MACaQ native weights: \(directory.lastPathComponent) runs fused Hadamard + channel-balanced low-bit decode on basalt's Metal kernels")
+        if loaded.usedPLE {
+            await logPerLayerDiskStatus(in: loaded.container, directory: directory, automatic: !configuration.pleOnDisk)
+        }
+        return loaded.container
     }
 
     private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL, automatic: Bool = false) async {

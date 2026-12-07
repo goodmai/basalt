@@ -128,7 +128,7 @@ enum LeJEPABackbone {
                 return (output.pooledOutput ?? MLXArray.zeros([1, 1])).asType(.float32)
             }
             let h = hiddenStates.asType(.float32)
-            let m = (mask ?? MLXArray.ones([h.dim(0), h.dim(1)], type: Float.self)).asType(.float32)
+            let m = (alignedMask(mask, to: hiddenStates) ?? MLXArray.ones([h.dim(0), h.dim(1)], type: Float.self)).asType(.float32)
             let expanded = m.expandedDimensions(axes: [-1])
             let masked = MLX.where(expanded .> MLXArray(Float(0)), h * expanded, MLXArray(Float(0)))
             let denom = MLX.maximum(MLX.sum(m, axis: -1, keepDims: true), MLXArray(Float(1e-9)))
@@ -145,7 +145,7 @@ enum LeJEPABackbone {
             guard let hiddenStates = output.hiddenStates else {
                 return (output.pooledOutput ?? MLXArray.zeros([1, 1])).asType(.float32)
             }
-            let maskArray = mask ?? MLXArray.ones([hiddenStates.dim(0), hiddenStates.dim(1)], type: Int32.self)
+            let maskArray = alignedMask(mask, to: hiddenStates) ?? MLXArray.ones([hiddenStates.dim(0), hiddenStates.dim(1)], type: Int32.self)
             let tokenCounts = MLX.sum(maskArray.asType(.int32), axis: -1)
             let tokenIndices = MLX.maximum(tokenCounts - MLXArray(Int32(1)), MLXArray(Int32(0)))
             let indices = tokenIndices.expandedDimensions(axes: [1, 2])
@@ -156,7 +156,7 @@ enum LeJEPABackbone {
                 return (output.pooledOutput ?? MLXArray.zeros([1, 1])).asType(.float32)
             }
             let h = hiddenStates.asType(.float32)
-            guard let mask else {
+            guard let mask = alignedMask(mask, to: hiddenStates) else {
                 return MLX.max(h, axis: 1)
             }
             let keep = mask.asType(.float32).expandedDimensions(axes: [-1]) .> MLXArray(Float(0))
@@ -199,6 +199,15 @@ enum LeJEPABackbone {
 }
 
 extension LeJEPABackbone {
+    fileprivate static func alignedMask(_ mask: MLXArray?, to hiddenStates: MLXArray) -> MLXArray? {
+        guard let mask else { return nil }
+        let seqLen = hiddenStates.dim(1)
+        if mask.ndim >= 2, mask.dim(1) > seqLen {
+            return mask[0..., ..<seqLen]
+        }
+        return mask
+    }
+
     fileprivate static func childModule(of module: Module, key: String) -> Module? {
         if case .value(let child) = module.children()[key] { return child }
         return nil

@@ -287,6 +287,16 @@ extension Benchmark {
         if let ropeYarn, !(ropeYarn.isFinite && ropeYarn > 1 && ropeYarn <= 64) {
             throw ValidationError("--rope-yarn takes a factor in (1, 64]")
         }
+        try validateReasoningControls()
+    }
+
+    private func validateReasoningControls() throws {
+        if let threshold = reasoningLoopThreshold, !ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) {
+            throw ValidationError("--experimental-reasoning-loop-threshold takes a fraction in (0, 1], got \(threshold)")
+        }
+        if let penalty = reasoningRepetitionPenalty, !ReasoningTelemetryMath.isValidReasoningRepetitionPenalty(penalty) {
+            throw ValidationError("--experimental-reasoning-repetition-penalty takes a value in (1, 2], got \(penalty)")
+        }
     }
 }
 

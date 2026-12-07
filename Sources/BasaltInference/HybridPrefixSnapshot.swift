@@ -69,7 +69,14 @@ enum HybridPrefixSnapshot {
         func advance(_ range: Range<Int>) throws -> PromptCache {
             let first = range.lowerBound == 0
             let slice = LMInput(text: LMInput.Text(tokens: prompt[.ellipsis, range]), image: first ? media?.image : nil, audio: first ? media?.audio : nil)
-            switch try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill) {
+            let prepared: PrepareResult
+            if let scratch = plan.prefillScratch {
+                prepared = try scratch.prepare(
+                    model: model, input: slice, cache: cache.layers, state: &state, prefill: headPrefill)
+            } else {
+                prepared = try model.prepare(slice, cache: cache.layers, state: state, prefill: headPrefill)
+            }
+            switch prepared {
             case .tokens(let rest):
                 if rest.tokens.size > 0 {
                     state = model(rest[text: .newAxis], cache: cache.layers, state: state).state ?? state

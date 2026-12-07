@@ -256,7 +256,7 @@ public struct TranslationBenchmarkAdapter: BenchmarkAdapter {
                 score.metricX24 = judged.metricX24
             }
             chrfValues.append(score.chrfPP)
-            pairChrf[item.langPair, default: []].append(score.chrfPP)
+            pairChrf[item.langPair.lowercased(), default: []].append(score.chrfPP)
             cometValues.append(score.comet)
             metricXValues.append(score.metricX24)
             fidelityValues.append(score.techFidelity)
@@ -339,11 +339,11 @@ extension TranslationBenchmarkAdapter {
             items = Self.builtinProbes
         }
         if let pairsRaw = context.task.params["pairs"]?.stringValue {
-            let allowedPairs = Set(pairsRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
+            let allowedPairs = Set(pairsRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
             if !allowedPairs.isEmpty { items = items.filter { allowedPairs.contains($0.langPair.lowercased()) } }
         }
         if let filterRaw = context.task.params["locales"]?.stringValue {
-            let allowed = Set(filterRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
+            let allowed = Set(filterRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
             if !allowed.isEmpty { items = items.filter { allowed.contains($0.targetLang) } }
         }
         let defaultLimit = isFull ? items.count : min(4, items.count)

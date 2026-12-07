@@ -19,6 +19,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -337,6 +338,7 @@ def main(argv: list[str]) -> int:
         return 2
 
     serve_proc: subprocess.Popen[bytes] | None = None
+    serve_stderr: Any = None
     base_url = args.url
     try:
         if args.spawn_serve:
@@ -345,7 +347,8 @@ def main(argv: list[str]) -> int:
             if "30B" in args.model or args.expert_cache_gb is not None:
                 cache_gb = args.expert_cache_gb if args.expert_cache_gb is not None else 10.5
                 cmd += ["--experimental-expert-streaming", "--expert-cache-gb", str(cache_gb)]
-            serve_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            serve_stderr = tempfile.TemporaryFile()
+            serve_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=serve_stderr)
             wait_for_server(base_url, serve_proc)
 
         records, summary = evaluate_rows(
@@ -362,12 +365,17 @@ def main(argv: list[str]) -> int:
                 encoding="utf-8",
             )
     finally:
-        if serve_proc is not None and serve_proc.poll() is None:
-            serve_proc.send_signal(signal.SIGTERM)
-            try:
-                serve_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                serve_proc.kill()
+        try:
+            if serve_proc is not None and serve_proc.poll() is None:
+                serve_proc.send_signal(signal.SIGTERM)
+                try:
+                    serve_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    serve_proc.kill()
+                    serve_proc.wait(timeout=5)
+        finally:
+            if serve_stderr is not None:
+                serve_stderr.close()
     return 0
 
 

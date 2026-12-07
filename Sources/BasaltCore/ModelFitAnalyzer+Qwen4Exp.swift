@@ -159,19 +159,24 @@ extension ModelFitAnalyzer {
         return onDisk.fitsResident
     }
 
-    private static func supportsDiskPerLayerTable(in directory: URL) -> Bool {
+    private static let unsupportedDiskPLEKeys = [
+        "gguf_quantization",
+        "qtip_quantization",
+        "flatquant_quantization",
+        "lirquant_quantization",
+        "qat_static_activations",
+    ]
+
+    package static func supportsDiskPerLayerTable(in directory: URL) -> Bool {
         guard let config = ModelCache.config(at: directory) else { return true }
-        let unsupportedNative = config["gguf_quantization"] != nil
-            || config["qtip"] != nil
-            || config["flatquant_quantization"] != nil
-            || config["lirquant_quantization"] != nil
-            || config["nf4_quantization"] != nil
-            || config["static_w4a8"] != nil
-        guard !unsupportedNative else { return false }
-        if let quant = config["quantization"] as? [String: Any],
-           let mode = perLayerQuantMode(in: quant),
-           mode != "affine" {
-            return false
+        guard !Self.unsupportedDiskPLEKeys.contains(where: { config[$0] != nil }) else { return false }
+        if let quant = (config["quantization"] as? [String: Any]) ?? (config["quantization_config"] as? [String: Any]) {
+            if let method = quant["quant_method"] as? String, method != "mlx" {
+                return false
+            }
+            if let mode = perLayerQuantMode(in: quant), mode != "affine" {
+                return false
+            }
         }
         return true
     }

@@ -356,6 +356,7 @@ package struct DecodingSettings {
     package var forwardProbe: (any ForwardProbe)? = nil
     package var patchKV: PatchKVRuntime? = nil
     package var sampling: SamplingSpecification? = nil
+    package var prefillScratch: PrefillAttentionScratch? = nil
 }
 
 extension DecodingSettings {
@@ -409,7 +410,7 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         let prefillProbe = DecodeHookPipeline.makeProbe(base: decoding.forwardProbe, processor: decoding.processor)
         let first = try seat.core.model.evaluating {
             let logits = try Self.prefillLogits(
-                input: input, model: model, layers: layers, prefill: decoding.prefill, probe: prefillProbe)
+                input: input, model: model, layers: layers, decoding: decoding, probe: prefillProbe)
             layers = FusedPrefillD512KVCache.unwrapping(layers)
             let last = logits[0..., -1, 0...]
             let first = decoding.sampler.sample(logits: decoding.processor?.process(logits: last) ?? last)
@@ -427,14 +428,18 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
     }
 
     fileprivate static func prefillLogits(
-        input: LMInput, model: any LanguageModel, layers: [KVCache], prefill: PrefillParameters, probe: (any ForwardProbe)?
+        input: LMInput, model: any LanguageModel, layers: [KVCache], decoding: DecodingSettings, probe: (any ForwardProbe)?
     ) throws -> MLXArray {
+        var state: LMOutput.State?
         let prepared = try withBasaltForwardProbe(probe) {
-            try model.prepare(input, cache: layers, state: nil, prefill: prefill)
+            if let scratch = decoding.prefillScratch {
+                return try scratch.prepare(
+                    model: model, input: input, cache: layers, state: &state, prefill: decoding.prefill)
+            }
+            return try model.prepare(input, cache: layers, state: state, prefill: decoding.prefill)
         }
         switch prepared {
         case .tokens(let rest):
-            var state: LMOutput.State?
             return DecodeHookPipeline.forwardWithProbe(
                 model: model, tokens: rest[text: .newAxis].tokens, cache: layers, state: &state, probe: probe)
         case .logits(let output):
@@ -537,7 +542,7 @@ extension BatchedDecoder {
         let input = LMInput(tokens: MLXArray(promptIds.map(Int32.init)))
         let first = try core.model.evaluating {
             let logits = try BatchedTokenIterator.prefillLogits(
-                input: input, model: core.model, layers: layers, prefill: decoding.prefill, probe: nil
+                input: input, model: core.model, layers: layers, decoding: decoding, probe: nil
             )
             let last = logits[0..., -1, 0...]
             let firstToken = decoding.sampler.sample(logits: last)

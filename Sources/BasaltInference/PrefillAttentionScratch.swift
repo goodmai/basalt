@@ -1,9 +1,10 @@
 import BasaltCore
 import Foundation
 import Metal
+import MLX
 import MLXLMCommon
 
-struct PrefillAttentionScratch: Sendable, Equatable {
+package struct PrefillAttentionScratch: Sendable, Equatable {
     static let budgetBytes = 256 << 20
     static let minimumStep = 64
     static let blockedD512HeadDim = 512
@@ -20,8 +21,12 @@ struct PrefillAttentionScratch: Sendable, Equatable {
         self.blockedD512 = blockedD512
     }
 
+    func unfusedRowLimit(keys: Int) -> Int {
+        max(Self.minimumStep, Self.budgetBytes / MemoryLayout<Float>.size / max(heads, 1) / max(keys, 1))
+    }
+
     func stepCap(keys: Int) -> Int? {
-        let cap = max(Self.minimumStep, Self.budgetBytes / MemoryLayout<Float>.size / max(heads, 1) / max(keys, 1))
+        let cap = unfusedRowLimit(keys: keys)
         return cap < PrefillParameters.defaultStepSize ? cap : nil
     }
 
@@ -29,11 +34,32 @@ struct PrefillAttentionScratch: Sendable, Equatable {
         Self.budgetBytes / (MemoryLayout<UInt16>.size * Self.blockedD512BlockRows * max(heads, 1))
     }
 
-    func usesBlockedD512(keys: Int, newTokens: Int) -> Bool {
+    static func maxUnfusedRemainder(newTokens: Int) -> Int {
+        guard newTokens > blockedD512MinQuery else { return max(newTokens, 0) }
+        let rem = (newTokens - 1) % blockedD512MinQuery
+        if rem == 0 { return 1 }
+        return min(rem + 1, blockedD512MinQuery - 1)
+    }
+
+    func canUseBlockedD512Blocks(keys: Int, newTokens: Int) -> Bool {
         blockedD512
             && newTokens > Self.blockedD512MinQuery
             && keys > Self.blockedD512MinQuery
             && keys <= blockedD512MaxKeys()
+    }
+
+    func usesBlockedD512(keys: Int, newTokens: Int) -> Bool {
+        canUseBlockedD512Blocks(keys: keys, newTokens: newTokens)
+            && Self.maxUnfusedRemainder(newTokens: newTokens) <= unfusedRowLimit(keys: keys)
+    }
+
+    func blockedD512PrefixCount(keys: Int, newTokens: Int) -> Int {
+        guard canUseBlockedD512Blocks(keys: keys, newTokens: newTokens),
+              Self.maxUnfusedRemainder(newTokens: newTokens) > unfusedRowLimit(keys: keys)
+        else {
+            return 0
+        }
+        return ((newTokens - 1) / Self.blockedD512MinQuery) * Self.blockedD512MinQuery
     }
 
     func applying(
@@ -112,17 +138,34 @@ struct PrefillAttentionScratch: Sendable, Equatable {
         return ([rank + rope], false)
     }
 
+    private static func isExplicitFP32(config: [String: Any]?, text: [String: Any]) -> Bool {
+        let dtypes = [text["dtype"], text["torch_dtype"], config?["dtype"], config?["torch_dtype"]]
+            .compactMap { ($0 as? String)?.lowercased() }
+        return dtypes.contains("float32") || dtypes.contains("fp32")
+    }
+
     private static func supportsBlockedD512(
         dims: [Int],
         fused: Set<Int>,
-        text: [String: Any],
-        nax: Bool
+        heads: Int,
+        config: [String: Any]?,
+        text: [String: Any]
     ) -> Bool {
-        guard !nax, dims.contains(blockedD512HeadDim) else { return false }
+        guard dims.contains(blockedD512HeadDim),
+              !isExplicitFP32(config: config, text: text),
+              dims.allSatisfy({ $0 == blockedD512HeadDim || fused.contains($0) })
+        else {
+            return false
+        }
+        if (text["head_dim"] as? Int) == blockedD512HeadDim, text["sliding_window"] != nil {
+            return false
+        }
         let slidingWindow = (text["sliding_window"] as? Int) ?? 1_024
-        return slidingWindow > 0
-            && slidingWindow <= maxBlockedD512SlidingWindow
-            && dims.allSatisfy { $0 == blockedD512HeadDim || fused.contains($0) }
+        guard slidingWindow > 0, slidingWindow <= maxBlockedD512SlidingWindow else {
+            return false
+        }
+        let perHeadWindowBytes = MemoryLayout<Float>.size * blockedD512MinQuery * (slidingWindow + blockedD512MinQuery)
+        return heads <= budgetBytes / perHeadWindowBytes
     }
 
     static func unfused(
@@ -138,7 +181,7 @@ struct PrefillAttentionScratch: Sendable, Equatable {
         if mla.unfused { return Self(heads: heads) }
         dims.append(contentsOf: mla.dims)
         guard dims.contains(where: { !fused.contains($0) }) else { return nil }
-        let blocked = supportsBlockedD512(dims: dims, fused: fused, text: text, nax: nax)
+        let blocked = !nax && supportsBlockedD512(dims: dims, fused: fused, heads: heads, config: config, text: text)
         return Self(heads: heads, blockedD512: blocked)
     }
 
@@ -149,6 +192,75 @@ struct PrefillAttentionScratch: Sendable, Equatable {
 
     static var deviceHasNAX: Bool {
         MTLCreateSystemDefaultDevice().map { naxAvailable(architecture: $0.architecture.name) } ?? false
+    }
+}
+
+extension PrefillAttentionScratch {
+    func prepare(
+        model: any LanguageModel,
+        input: LMInput,
+        cache: [any KVCache],
+        state: inout LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        guard blockedD512, !MLXInferenceEngine.carriesMoreThanTokens(input) else {
+            return try model.prepare(input, cache: cache, state: state, prefill: prefill)
+        }
+        let tokens = input.text.tokens
+        let newTokens = tokens.ndim == 0 ? 0 : tokens.dim(-1)
+        let totalKeys = (cache.map(\.offset).max() ?? 0) + newTokens
+        let singleRow = tokens.ndim == 1 || (tokens.ndim == 2 && tokens.dim(0) == 1)
+        var cleanBase = prefill
+        cleanBase.stepSize = nil
+        cleanBase.chunking = .balanced
+        guard singleRow else {
+            let safe = applying(to: cleanBase, keys: totalKeys, newTokens: newTokens, allowBlockedD512: false)
+            return try model.prepare(input, cache: cache, state: state, prefill: safe)
+        }
+        let prefixCount = blockedD512PrefixCount(keys: totalKeys, newTokens: newTokens)
+        guard prefixCount > 0 else {
+            let planned = applying(to: cleanBase, keys: totalKeys, newTokens: newTokens, allowBlockedD512: true)
+            return try model.prepare(input, cache: cache, state: state, prefill: planned)
+        }
+        try prefillBlockedD512Prefix(
+            model: model, tokens: tokens, prefixCount: prefixCount, cache: cache, state: &state, prefill: prefill)
+        var tailBase = cleanBase
+        if let originalProgress = prefill.progress {
+            tailBase.progress = { tailProcessed, _ in
+                originalProgress(prefixCount + tailProcessed, newTokens)
+            }
+        }
+        let tailInput = LMInput(text: LMInput.Text(tokens: tokens[.ellipsis, prefixCount...]))
+        let tailPrefill = applying(
+            to: tailBase, keys: totalKeys, newTokens: newTokens - prefixCount, allowBlockedD512: false)
+        return try model.prepare(tailInput, cache: cache, state: state, prefill: tailPrefill)
+    }
+
+    private func prefillBlockedD512Prefix(
+        model: any LanguageModel,
+        tokens: MLXArray,
+        prefixCount: Int,
+        cache: [any KVCache],
+        state: inout LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws {
+        let flat = tokens.ndim == 2 ? tokens[0] : tokens
+        let totalTokens = flat.dim(0)
+        let activeCache = cache.isEmpty ? nil : cache
+        var processed = 0
+        while processed < prefixCount {
+            try Task.checkCancellation()
+            autoreleasepool {
+                let end = processed + Self.blockedD512MinQuery
+                let chunk = LMInput.Text(tokens: flat[processed ..< end])[text: .newAxis]
+                let output = model(chunk, cache: activeCache, state: state)
+                state = output.state ?? state
+                if !cache.isEmpty { asyncEval(cache) }
+                processed = end
+                prefill.progress?(processed, totalTokens)
+            }
+        }
+        if !cache.isEmpty { eval(cache) }
     }
 }
 

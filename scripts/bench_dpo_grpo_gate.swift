@@ -210,21 +210,35 @@ func runTrain(label: String, args: [String]) throws -> CmdOutput {
 }
 
 func verifyAdapterReload(model: String, adapterDir: String, port: Int, tag: String) throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+    let outFile = tmpDir.appending(component: "dpo-grpo-reload-out-\(UUID().uuidString).txt")
+    let errFile = tmpDir.appending(component: "dpo-grpo-reload-err-\(UUID().uuidString).txt")
+    FileManager.default.createFile(atPath: outFile.path, contents: nil)
+    FileManager.default.createFile(atPath: errFile.path, contents: nil)
+    let outHandle = try FileHandle(forWritingTo: outFile)
+    let errHandle = try FileHandle(forWritingTo: errFile)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: releaseBin)
     proc.arguments = [
         "serve", "--model", model, "--rest", "--port", "\(port)",
         "--adapter", "aligned=\(adapterDir)", "--default-adapter", "aligned",
     ]
-    let outPipe = Pipe()
-    let errPipe = Pipe()
-    proc.standardOutput = outPipe
-    proc.standardError = errPipe
-    try proc.run()
+    proc.standardOutput = outHandle
+    proc.standardError = errHandle
+    var launched = false
+    var waited = false
     defer {
-        if proc.isRunning { proc.terminate() }
-        proc.waitUntilExit()
+        if launched && !waited {
+            if proc.isRunning { proc.terminate() }
+            proc.waitUntilExit()
+        }
+        try? outHandle.close()
+        try? errHandle.close()
+        try? FileManager.default.removeItem(at: outFile)
+        try? FileManager.default.removeItem(at: errFile)
     }
+    try proc.run()
+    launched = true
     let baseURL = "http://127.0.0.1:\(port)"
     var ready = false
     for _ in 0 ..< 120 {
@@ -236,18 +250,16 @@ func verifyAdapterReload(model: String, adapterDir: String, port: Int, tag: Stri
         Thread.sleep(forTimeInterval: 1.0)
     }
     guard ready else {
-        let err = String(decoding: errPipe.fileHandleForReading.availableData, as: UTF8.self)
+        if proc.isRunning { proc.terminate() }
+        proc.waitUntilExit()
+        waited = true
+        try? errHandle.close()
+        let err = (try? String(contentsOf: errFile, encoding: .utf8)) ?? ""
         throw GateError(description: "Serve failed to start for \(tag): \(err.suffix(400))")
     }
     let payload = #"{"model":"\#(model)","messages":[{"role":"user","content":"Compute (17 * 23) + 19. Reply with the integer only."}],"max_tokens":16,"temperature":0.0}"#
-    let chat = try runSync("/usr/bin/curl", [
-        "-sf", "-X", "POST", "\(baseURL)/v1/chat/completions",
-        "-H", "Content-Type: application/json",
-        "-d", payload,
-    ])
-    guard chat.status == 0 else {
-        throw GateError(description: "Reload chat probe failed on \(tag): \(chat.stderr)")
-    }
+    let chat = try runSync("/usr/bin/curl", ["-sf", "-X", "POST", "\(baseURL)/v1/chat/completions", "-H", "Content-Type: application/json", "-d", payload])
+    guard chat.status == 0 else { throw GateError(description: "Reload chat probe failed on \(tag): \(chat.stderr)") }
     let stats = try runSync("/usr/bin/curl", ["-sf", "\(baseURL)/api/v1/stats"])
     guard stats.status == 0 else { throw GateError(description: "Failed to read /api/v1/stats for \(tag)") }
     logLine("RELOAD OK \(tag) | statsBytes=\(stats.stdout.count)")

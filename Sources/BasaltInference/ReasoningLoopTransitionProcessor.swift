@@ -321,7 +321,11 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
 extension ReasoningLoopTransitionProcessor {
     private var needsImmediateTracking: Bool {
         if case .forcing = phase { return true }
-        return repetitionPenalty.isEnabled
+        if repetitionPenalty.isEnabled { return true }
+        return phase == .observingReasoning
+            && closingNudgeMaxBias > 0
+            && singleTokenCloserId != nil
+            && detector.nudgeProgress > 0
     }
 
     private var singleTokenCloserId: Int? {
@@ -340,6 +344,10 @@ extension ReasoningLoopTransitionProcessor {
                 }
             }
             if triggerPending { break }
+        }
+        if !triggerPending, keep > 0, needsImmediateTracking, !deferredTokens.isEmpty {
+            drainDeferred(keep: 0)
+            return
         }
         if triggerPending {
             engageTransition()
@@ -371,7 +379,7 @@ extension ReasoningLoopTransitionProcessor {
 
     private mutating func observeReasoning(_ tokenId: Int) {
         pending.append(tokenId)
-        if endTokenSequences.contains(pending) {
+        if matchesEndSequence(pending) {
             pending.removeAll(keepingCapacity: true)
             repetitionPenalty.reset()
             phase = .finished
@@ -431,10 +439,14 @@ extension ReasoningLoopTransitionProcessor {
 }
 
 extension ReasoningLoopTransitionProcessor {
+    private func matchesEndSequence(_ buffer: [Int]) -> Bool {
+        endTokenSequences.contains { buffer.count >= $0.count && buffer.suffix($0.count).elementsEqual($0) }
+    }
+
     private mutating func advanceBoundary(_ tokenId: Int, inside: inout Bool) {
         pending.append(tokenId)
         if inside {
-            if endTokenSequences.contains(pending) {
+            if matchesEndSequence(pending) {
                 pending.removeAll(keepingCapacity: true)
                 inside = false
             } else {

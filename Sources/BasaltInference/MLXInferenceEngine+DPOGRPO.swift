@@ -124,19 +124,14 @@ extension MLXInferenceEngine {
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
         var state = AdapterState(optimizer: GRPOTrainer.makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate))
-        let setup = try await prepareAsyncGRPO(practice: practice, heldOut: heldOut, config: config, steps: steps)
+        let setup = try await prepareAsyncGRPO(practice: practice, heldOut: heldOut, config: config, steps: steps, state: &state)
         let accuracyBefore = await Self.scoreHeldOutAsync(heldOut, texts: setup.heldOutBeforeTexts, scorer: asyncScorer)
-        try await steps.section(&state) { context, activeState in
-            try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
-                try steps.withAdapter(&activeState, context: context) { _, _, _ in }
-            }
-        }
         let outcome = try await runAsyncGRPORounds(practice: practice, setup: setup, config: config, steps: steps, state: &state, asyncScorer: asyncScorer)
         let (afterTexts, gatePassed) = try await steps.trainedAdapter(&state) { context, _, configuration in
             let texts = try GRPOTrainer.generateHeldOutTexts(heldOut, config: config, context: context)
-            let gate = try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family)
+            let passed = config.applyOverlay ? false : try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family).passed
             try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
-            return (texts, gate.passed)
+            return (texts, passed)
         }
         let accuracyAfter = await Self.scoreHeldOutAsync(heldOut, texts: afterTexts, scorer: asyncScorer)
         return GRPOTrainer.buildReport(directory: directory, outcome: outcome, accuracyBefore: accuracyBefore, accuracyAfter: accuracyAfter, gatePassed: gatePassed)
@@ -146,17 +141,28 @@ extension MLXInferenceEngine {
         practice: [RLVRTask],
         heldOut: [RLVRTask],
         config: GRPOConfig,
-        steps: AdapterSteps
+        steps: AdapterSteps,
+        state: inout sending AdapterState
     ) async throws(BasaltError) -> RLVRSamplingData {
-        try await steps.read { context in
+        try await steps.section(&state) { context, activeState in
             if config.effectiveOptimizerOptions.kind == .muonclip {
                 try QKClipController.validateModelSupport(for: context.model, prefix: "grpo")
             }
-            let stops = MLXInferenceEngine.stopTokenIds(context)
-            let vocab = MLXInferenceEngine.vocabularySize(context.model)
-            let promptCache = try practice.map { try MLXInferenceEngine.labPrompt($0.prompt, context, thinking: config.enableThinking) }
-            let beforeTexts = try GRPOTrainer.generateHeldOutTexts(heldOut, config: config, context: context)
-            return RLVRSamplingData(stops: stops, vocab: vocab, promptCache: promptCache, heldOutBeforeTexts: beforeTexts)
+            return try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
+                var capturedRef: GRPOReferenceSnapshot?
+                let data = try steps.withAdapter(&activeState, context: context) { context, _, _ in
+                    if config.initialAdapterPath != nil {
+                        capturedRef = GRPOReferenceSnapshot(weights: ADPOTrainer.cloneTrainable(context.model))
+                    }
+                    let stops = MLXInferenceEngine.stopTokenIds(context)
+                    let vocab = MLXInferenceEngine.vocabularySize(context.model)
+                    let promptCache = try practice.map { try MLXInferenceEngine.labPrompt($0.prompt, context, thinking: config.enableThinking) }
+                    let beforeTexts = try GRPOTrainer.generateHeldOutTexts(heldOut, config: config, context: context)
+                    return RLVRSamplingData(stops: stops, vocab: vocab, promptCache: promptCache, heldOutBeforeTexts: beforeTexts)
+                }
+                activeState.referenceSnapshot = capturedRef
+                return data
+            }
         }
     }
 
@@ -188,8 +194,11 @@ extension MLXInferenceEngine {
             pool.recordOutcome(draw: draw, hadVariance: hasSignal)
             guard hasSignal else { continue }
             let batch = RLVRRolloutBatch(promptIds: promptIds, samples: samples, computed: computed, stepIndex: tracker.klCount)
-            if let step = try await steps.trainedAdapter(&state, { context, optimizer, _ in
-                try GRPOTrainer.applyGroupStep(batch, config: config, optimizer: optimizer, context: context, monitor: monitor)
+            if let step = try await steps.section(&state, { context, activeState in
+                let initialRef = activeState.referenceSnapshot
+                return try steps.withAdapter(&activeState, context: context) { context, optimizer, _ in
+                    try GRPOTrainer.applyGroupStep(batch, config: config, optimizer: optimizer, context: context, monitor: monitor, reference: initialRef)
+                }
             }) {
                 tracker.recordStep(loss: step.loss, kl: step.kl, updates: step.updates, clipped: step.clippedTokens, tokens: step.totalTokens, telemetry: step.telemetry)
             }

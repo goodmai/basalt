@@ -219,3 +219,99 @@ extension DiskEmbeddingTests {
         }
     }
 }
+
+extension DiskEmbeddingTests {
+    private static func copyWithConfigPatch(from source: URL, label: String, patch: (inout [String: Any]) -> Void) throws -> URL {
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("ple-\(label)-\(UUID().uuidString)")
+        try FileManager.default.copyItem(at: source, to: target)
+        let configURL = target.appending(component: "config.json")
+        var config = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any])
+        patch(&config)
+        try JSONSerialization.data(withJSONObject: config).write(to: configURL)
+        return target
+    }
+
+    @Test("supportsDiskPerLayerTable, shouldAutoEnablePLEOnDisk and MemoryEvaluator reject incompatible quantization configs (#940)")
+    func rejectsIncompatibleQuantizationConfigs() async throws {
+        let base = try Self.checkpoint(quantized: false)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let shard = base.appending(component: "model.safetensors")
+        let totalBytes = try #require(FileManager.default.attributesOfItem(atPath: shard.path)[.size] as? Int64)
+        let pleBytes = ModelFitAnalyzer.perLayerTableBytes(in: base).rawValue
+        let tightBudget = ByteCount(totalBytes - pleBytes / 2)
+        let localSize = OrchestratorPolicy.resolvedDirectorySize(at: base)
+        let gpuBudget = (Int64(Double(localSize - pleBytes) * 1.15) + Int64(Double(localSize) * 1.15)) / 2
+        let resources = SystemProfiler.SystemResources(
+            totalRAM: gpuBudget * 2, availableRAM: gpuBudget, cpuCores: 8,
+            gpuName: "Apple M4", gpuMemory: gpuBudget, diskSpace: 0, osVersion: "15", chipModel: "M4")
+
+        let incompatiblePatches: [(String, (inout [String: Any]) -> Void)] = [
+            ("mxfp4-qcfg", { $0["quantization_config"] = ["group_size": 32, "bits": 4, "mode": "mxfp4"] }),
+            ("nf4-method", { $0["quantization"] = ["quant_method": "nf4", "group_size": 64, "bits": 4] }),
+            ("qtip", { $0["qtip_quantization"] = ["bpw": 2.0] }),
+            ("qat-static", { $0["qat_static_activations"] = ["version": 1] }),
+        ]
+        for (label, patch) in incompatiblePatches {
+            let dir = try Self.copyWithConfigPatch(from: base, label: label, patch: patch)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            #expect(!ModelFitAnalyzer.supportsDiskPerLayerTable(in: dir))
+            #expect(!ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: dir, workingSetBudget: tightBudget))
+            let assessment = await MemoryEvaluator(perLayerTableOnDisk: false).evaluate(directory: dir, resources: resources, contextLength: 0)
+            #expect(!assessment.fitsInMemory)
+            #expect(assessment.recommendation == nil)
+        }
+
+        let mlxAffine = try Self.copyWithConfigPatch(from: base, label: "mlx-affine") {
+            $0["quantization_config"] = ["quant_method": "mlx", "group_size": 64, "bits": 4, "mode": "affine"]
+        }
+        defer { try? FileManager.default.removeItem(at: mlxAffine) }
+        #expect(ModelFitAnalyzer.supportsDiskPerLayerTable(in: mlxAffine))
+        #expect(ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: mlxAffine, workingSetBudget: tightBudget))
+        let compatibleAssessment = await MemoryEvaluator(perLayerTableOnDisk: false).evaluate(directory: mlxAffine, resources: resources, contextLength: 0)
+        #expect(compatibleAssessment.recommendation?.contains("--experimental-ple-on-disk") == true)
+    }
+
+    @Test("Gemma4AssistantAdmission and mtpAssistantPlan skip drafter that overcommits an auto-PLE tight budget (#940)")
+    func mtpAssistantAdmissionRespectsAutoPLETightBudget() async throws {
+        let directory = try Self.checkpoint(quantized: false, family: .gemma4Unified)
+        let assistant = try Gemma4AssistantMTPTests.checkpoint()
+        defer {
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: assistant)
+        }
+        let shard = directory.appending(component: "model.safetensors")
+        let totalBytes = try #require(FileManager.default.attributesOfItem(atPath: shard.path)[.size] as? Int64)
+        let pleBytes = ModelFitAnalyzer.perLayerTableBytes(in: directory).rawValue
+        let kvBytes = ModelFitAnalyzer.estimatedKVBytes(directory: directory)
+        let drafterBytes = MLXInferenceEngine.drafterBytes([assistant])
+        #expect(pleBytes > 2 && drafterBytes.rawValue > 1)
+
+        let headroom = min(pleBytes / 2, max(Int64(1), drafterBytes.rawValue - 1))
+        let tightBudget = ByteCount(totalBytes - pleBytes + kvBytes.rawValue + headroom)
+        #expect(ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: directory, workingSetBudget: tightBudget, kvBytes: kvBytes))
+
+        let skipped = Gemma4AssistantAdmission.evaluate(Gemma4AssistantAdmission.Request(
+            directory: directory, isMoE: false, drafterBytes: drafterBytes, explicitModel: true,
+            workingSet: tightBudget, kvBytes: kvBytes, explicitStreaming: nil, disableStreaming: false,
+            environment: [:], perLayerTableOnDisk: true))
+        #expect(skipped == .skipExceedsWorkingSet(drafterBytes: drafterBytes, workingSet: tightBudget))
+        #expect(!skipped.admitsDrafter && skipped.reserveBytes == .zero)
+
+        let smallDrafter = ByteCount(max(1, headroom / 2))
+        let admitted = Gemma4AssistantAdmission.evaluate(Gemma4AssistantAdmission.Request(
+            directory: directory, isMoE: false, drafterBytes: smallDrafter, explicitModel: true,
+            workingSet: tightBudget, kvBytes: kvBytes, explicitStreaming: nil, disableStreaming: false,
+            environment: [:], perLayerTableOnDisk: true))
+        #expect(admitted == .admit(reserving: smallDrafter))
+
+        let engine = MLXInferenceEngine(EngineConfiguration(mtp: true, mtpModel: assistant.path))
+        let tightPlan = await engine.mtpAssistantPlan(
+            target: directory, source: directory, modelPath: directory.path, workingSet: tightBudget)
+        #expect(tightPlan.skipDrafterLoad && tightPlan.assistants.isEmpty && tightPlan.reserveBytes == .zero)
+
+        let roomyBudget = ByteCount(totalBytes + drafterBytes.rawValue + kvBytes.rawValue * 4 + 1_048_576)
+        let roomyPlan = await engine.mtpAssistantPlan(
+            target: directory, source: directory, modelPath: directory.path, workingSet: roomyBudget)
+        #expect(!roomyPlan.skipDrafterLoad && roomyPlan.assistants.map(\.path) == [assistant.path] && roomyPlan.reserveBytes == drafterBytes)
+    }
+}

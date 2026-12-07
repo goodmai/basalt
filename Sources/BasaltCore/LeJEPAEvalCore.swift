@@ -15,12 +15,23 @@ public struct LeJEPAEvalPassage: Sendable, Codable, Equatable {
 public struct LeJEPAEvalQuery: Sendable, Codable, Equatable {
     public let id: String
     public let text: String
-    public let relevantIds: [String]
+    public let relevance: [String: Int]
 
-    public init(id: String, text: String, relevantIds: [String]) {
+    public var relevantIds: [String] {
+        relevance.filter { $0.value > 0 }.keys.sorted()
+    }
+
+    public init(id: String, text: String, relevance: [String: Int]) {
         self.id = id
         self.text = text
-        self.relevantIds = relevantIds
+        self.relevance = relevance
+    }
+
+    public init(id: String, text: String, relevantIds: [String]) {
+        var scores: [String: Int] = [:]
+        scores.reserveCapacity(relevantIds.count)
+        for docId in relevantIds { scores[docId] = 1 }
+        self.init(id: id, text: text, relevance: scores)
     }
 }
 
@@ -37,10 +48,9 @@ public struct LeJEPAEvalCorpus: Sendable, Codable, Equatable {
 
     public func qrels() -> [String: [String: Int]] {
         var result: [String: [String: Int]] = [:]
+        result.reserveCapacity(queries.count)
         for query in queries {
-            var map: [String: Int] = [:]
-            for docId in query.relevantIds { map[docId] = 1 }
-            result[query.id] = map
+            result[query.id] = query.relevance
         }
         return result
     }
@@ -271,18 +281,21 @@ public enum LeJEPAEvalCore {
         effectiveBefore: Double?,
         effectiveAfter: Double?
     ) -> Bool {
-        if let after = projectedAfter {
-            if after <= 1 { return true }
-            if let before = projectedBefore, before > 2, after * 2 < before {
-                return true
-            }
-        }
-        if let after = effectiveAfter {
-            if !after.isFinite || after <= 1.0 { return true }
-            if let before = effectiveBefore, before.isFinite, before > 2.0, after < before * 0.5 {
-                return true
-            }
-        }
+        projectedCollapsed(before: projectedBefore, after: projectedAfter)
+            || effectiveCollapsed(before: effectiveBefore, after: effectiveAfter)
+    }
+
+    private static func projectedCollapsed(before: Int?, after: Int?) -> Bool {
+        guard let after else { return before != nil }
+        if after <= 1 { return true }
+        if let before, before > 2, after * 2 < before { return true }
+        return false
+    }
+
+    private static func effectiveCollapsed(before: Double?, after: Double?) -> Bool {
+        guard let after else { return before != nil }
+        if !after.isFinite || after <= 1.0 { return true }
+        if let before, before.isFinite, before > 2.0, after < before * 0.5 { return true }
         return false
     }
 }

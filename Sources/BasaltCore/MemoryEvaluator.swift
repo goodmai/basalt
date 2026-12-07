@@ -311,7 +311,8 @@ extension MemoryEvaluator {
         kvBytes: ByteCount,
         resources: SystemProfiler.SystemResources
     ) -> String? {
-        guard !perLayerTableOnDisk, !isEdge0 else { return nil }
+        guard !perLayerTableOnDisk, !isEdge0,
+              ModelFitAnalyzer.supportsDiskPerLayerTable(in: directory) else { return nil }
         let pleBytes = ModelFitAnalyzer.perLayerTableBytes(in: directory)
         guard pleBytes > .zero else { return nil }
         let budget = Self.memoryBudget(resources)

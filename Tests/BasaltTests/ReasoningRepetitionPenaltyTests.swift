@@ -495,4 +495,81 @@ extension ReasoningRepetitionIntegrationTests {
         })
         #expect(disabledPenalized.generatedText == disabledPlain.generatedText)
     }
+
+    @Test("Threshold-only closing nudge disarms on token 0 of the final answer immediately after </think>")
+    func thresholdOnlyClosingNudgeDisarmsImmediatelyOnAnswerTokenZero() {
+        let detector = ReasoningLoopDetector(threshold: 0.40, minReasoningTokens: 16, windowSize: 32, ngramSize: 4, recentWindowSize: 32, confirmationTokens: 4)
+        let spec = ReasoningLoopTransitionProcessor.Spec(
+            detector: detector,
+            transitionTokenIds: [100, 251],
+            startTokenIds: [250],
+            endTokenSequences: [[251]],
+            startsInReasoning: true
+        ).withDampening(repetitionPenalty: .disabled, closingNudgeMaxBias: 3.0)
+        let base = MLXArray([Float](repeating: 1.0, count: 256)).reshaped(1, 256)
+
+        var activeNudge = ReasoningLoopTransitionProcessor(spec)
+        for token in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9] {
+            activeNudge.didSample(token: MLXArray(Int32(token)))
+        }
+        #expect(activeNudge.phase == .observingReasoning)
+        #expect(activeNudge.detector.nudgeProgress > 0)
+        #expect(!arrayEqual(activeNudge.process(logits: base), base).item(Bool.self))
+
+        activeNudge.didSample(token: MLXArray(Int32(251)))
+        #expect(activeNudge.phase == .finished)
+        #expect(arrayEqual(activeNudge.process(logits: base), base).item(Bool.self))
+
+        var boundaryOnset = ReasoningLoopTransitionProcessor(spec)
+        for token in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6] {
+            boundaryOnset.didSample(token: MLXArray(Int32(token)))
+        }
+        #expect(boundaryOnset.phase == .observingReasoning)
+        #expect(boundaryOnset.detector.nudgeProgress == 0.0)
+
+        boundaryOnset.didSample(token: MLXArray(Int32(251)))
+        #expect(boundaryOnset.phase == .finished)
+        #expect(arrayEqual(boundaryOnset.process(logits: base), base).item(Bool.self))
+    }
+
+    @Test("Multi-closer matches shorter closing sequence after prefix of longer closer during decode and prompt scanning")
+    func multiCloserMatchesShorterSequenceAfterLongerPrefix() {
+        let detector = ReasoningLoopDetector(threshold: 0.0)
+        let penalty = IntraReasoningRepetitionPenalty(penalty: 1.25, windowSize: 32, protectedTokenIds: [250, 10, 20, 251])
+        let spec = ReasoningLoopTransitionProcessor.Spec(
+            detector: detector,
+            transitionTokenIds: [],
+            startTokenIds: [250],
+            endTokenSequences: [[10, 20], [251]],
+            startsInReasoning: false
+        ).withDampening(repetitionPenalty: penalty, closingNudgeMaxBias: 0)
+        let logits = MLXArray([Float](repeating: 2.0, count: 256)).reshaped(1, 256)
+
+        var decodeProcessor = ReasoningLoopTransitionProcessor(spec)
+        decodeProcessor.didSample(token: MLXArray(Int32(250)))
+        decodeProcessor.didSample(token: MLXArray(Int32(42)))
+        decodeProcessor.didSample(token: MLXArray(Int32(10)))
+        #expect(decodeProcessor.phase == .observingReasoning)
+        #expect(decodeProcessor.repetitionPenalty.trackedTokenCount == 1)
+
+        decodeProcessor.didSample(token: MLXArray(Int32(251)))
+        #expect(decodeProcessor.phase == .finished)
+        #expect(decodeProcessor.repetitionPenalty.trackedTokenCount == 0)
+        #expect(arrayEqual(decodeProcessor.process(logits: logits), logits).item(Bool.self))
+
+        var promptProcessor = ReasoningLoopTransitionProcessor(spec)
+        promptProcessor.didSample(token: MLXArray(Int32(250)))
+        promptProcessor.didSample(token: MLXArray(Int32(42)))
+        #expect(promptProcessor.repetitionPenalty.trackedTokenCount == 1)
+
+        promptProcessor.prompt(MLXArray([Int32(250), 42, 10, 251]))
+        #expect(promptProcessor.phase == .awaitingStart)
+        #expect(promptProcessor.repetitionPenalty.trackedTokenCount == 0)
+        #expect(arrayEqual(promptProcessor.process(logits: logits), logits).item(Bool.self))
+
+        promptProcessor.didSample(token: MLXArray(Int32(42)))
+        #expect(promptProcessor.phase == .awaitingStart)
+        #expect(promptProcessor.repetitionPenalty.trackedTokenCount == 0)
+        #expect(arrayEqual(promptProcessor.process(logits: logits), logits).item(Bool.self))
+    }
 }

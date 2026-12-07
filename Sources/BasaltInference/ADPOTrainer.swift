@@ -170,6 +170,7 @@ public enum ADPOTrainer {
         }
         eval(restored.map(\.1))
         model.update(parameters: .unflattened(restored))
+        QATAdapterApplicator.invalidateInferenceCache(in: model)
         eval(model.trainableParameters().flattened().map(\.1))
         model.invalidateCompiledTraces()
     }
@@ -539,10 +540,11 @@ extension ADPOTrainer {
         options: ADPOOptimizeOptions
     ) throws -> (losses: [Float], margins: [Float], ema: EMAWeightShadow?, guardTriggered: Bool, earlyStep: Int?, stabilitySummary: TrainingStabilitySummary?) {
         let optimizer = TrainingOptimizerFactory.make(options: options.effectiveOptimizerOptions, learningRate: options.learningRate)
-        if optimizer.usesQKClip {
-            try QKClipController.validateTrainableSupport(for: model, prefix: "train")
-        }
+        if optimizer.usesQKClip { try QKClipController.validateTrainableSupport(for: model, prefix: "train") }
         var ema = options.emaDecay.map { EMAWeightShadow(decay: $0, model: model) }
+        let wasTraining = model.training
+        model.train(true)
+        defer { model.train(wasTraining) }
         eval(model as Module)
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
             let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
@@ -577,9 +579,7 @@ extension ADPOTrainer {
                 }
                 QKClipController.measureAndClipSequences(model: model, sequences: seqs, options: optimizer.options)
             }
-            if monitor.shouldSample(step: step) {
-                monitor.recordStep(step: step, before: Dictionary(uniqueKeysWithValues: safeWeights), after: model.trainableParameters(), gradients: gradients, into: &stability)
-            }
+            if monitor.shouldSample(step: step) { monitor.recordStep(step: step, before: Dictionary(uniqueKeysWithValues: safeWeights), after: model.trainableParameters(), gradients: gradients, into: &stability) }
             losses.append(loss); margins.append(margin)
             let currentEntropy = policyEntropy(model: model, pairs: evalSubset)
             if ADPOMetrics.isEntropyCollapsed(before: entropyBefore, current: currentEntropy, config: config) {

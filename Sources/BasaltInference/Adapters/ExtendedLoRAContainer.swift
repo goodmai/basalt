@@ -36,7 +36,8 @@ public struct ExtendedLoRAContainer: ModelAdapter, Sendable {
     static func applyStructure(
         configuration: LoRAConfiguration,
         stateKeys: [String],
-        to model: Module
+        to model: Module,
+        settle: Bool = true
     ) throws {
         guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
             throw BasaltError.invalidRequestStructure(details: "adapter: another adapter is applied; undo it first")
@@ -72,7 +73,7 @@ public struct ExtendedLoRAContainer: ModelAdapter, Sendable {
             updates.append((path, wrapped))
         }
         PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
-        MLXInferenceEngine.settle(model)
+        if settle { MLXInferenceEngine.settle(model) }
     }
 
     static func apply(
@@ -80,32 +81,12 @@ public struct ExtendedLoRAContainer: ModelAdapter, Sendable {
         parameters: ModuleParameters,
         to model: Module
     ) throws {
-        guard !model.namedModules().contains(where: { $0.1 is LoRALayer }) else {
-            throw BasaltError.invalidRequestStructure(details: "adapter: another adapter is applied; undo it first")
-        }
-        let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-        var targetPaths: Set<String> = []
-        let flat = parameters.flattened()
-        for (key, _) in flat where key.hasSuffix(".lora_a") || key.hasSuffix(".lora_b") {
-            let ownerPath = key.split(separator: ".").dropLast().joined(separator: ".")
-            targetPaths.insert(ownerPath)
-        }
-        var updates: [(String, Module)] = []
-        updates.reserveCapacity(targetPaths.count)
-        model.freeze()
-        for path in targetPaths.sorted() {
-            guard let linear = modules[path] as? Linear else {
-                throw BasaltError.invalidRequestStructure(details: "adapter: \(path) is not a linear layer")
-            }
-            let wrapped = try SpectralLoRALinear.wrappedModule(
-                linear: linear,
-                rank: configuration.loraParameters.rank,
-                scale: configuration.loraParameters.scale,
-                initMethod: .standard
-            )
-            updates.append((path, wrapped))
-        }
-        PHMAdapterApplicator.updateLeafModules(in: model, updates: updates)
+        try applyStructure(
+            configuration: configuration,
+            stateKeys: parameters.flattened().map(\.0),
+            to: model,
+            settle: false
+        )
         do {
             try model.update(parameters: parameters, verify: [.noUnusedKeys, .shapeMismatch])
             eval(model.trainableParameters().flattened().map(\.1))

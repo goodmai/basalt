@@ -127,9 +127,11 @@ public enum DKEParaphraseExpander {
 
     private static func stripTrailingClause(_ text: String) -> String {
         var core = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for suffix in trailingClauses where core.lowercased().hasSuffix(suffix) {
-            core = String(core.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            break
+        for suffix in trailingClauses {
+            if let range = core.range(of: suffix, options: [.caseInsensitive, .anchored, .backwards]) {
+                core = String(core[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
         }
         return core
     }
@@ -138,10 +140,14 @@ public enum DKEParaphraseExpander {
 extension DKEParaphraseExpander {
     private static func parseTheOfForm(_ prompt: String) -> DKEParsedPrompt? {
         let core = stripTrailingClause(prompt)
-        let lower = core.lowercased()
-        guard lower.hasPrefix("the "), let ofRange = lower.range(of: " of ") else { return nil }
-        let relStart = core.index(core.startIndex, offsetBy: 4)
-        let relation = String(core[relStart ..< ofRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard let theRange = core.range(of: "the ", options: [.caseInsensitive, .anchored]),
+              let ofRange = core.range(
+                  of: " of ",
+                  options: .caseInsensitive,
+                  range: theRange.upperBound ..< core.endIndex) else {
+            return nil
+        }
+        let relation = String(core[theRange.upperBound ..< ofRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         let rawSubject = String(core[ofRange.upperBound...]).trimmingCharacters(in: .whitespaces)
         return makeParsed(rawSubject: rawSubject, relation: relation)
     }
@@ -157,25 +163,27 @@ extension DKEParaphraseExpander {
     private static func parseQuestionForm(_ prompt: String) -> DKEParsedPrompt? {
         var core = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if core.hasSuffix("?") { core = String(core.dropLast()).trimmingCharacters(in: .whitespaces) }
-        let lower = core.lowercased()
-        if lower.hasPrefix("where is ") {
-            var rest = String(core.dropFirst(9)).trimmingCharacters(in: .whitespaces)
-            for tail in [" located", " situated", " based", " headquartered"] where rest.lowercased().hasSuffix(tail) {
-                rest = String(rest.dropLast(tail.count)).trimmingCharacters(in: .whitespaces)
-                let rel = tail.contains("headquarter") || tail.contains("based") ? "headquarters" : "location"
-                return makeParsed(rawSubject: rest, relation: rel)
+        if let whereRange = core.range(of: "where is ", options: [.caseInsensitive, .anchored]) {
+            let rest = String(core[whereRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            for tail in [" located", " situated", " based", " headquartered"] {
+                if let tailRange = rest.range(of: tail, options: [.caseInsensitive, .anchored, .backwards]) {
+                    let subject = String(rest[..<tailRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+                    let rel = tail.contains("headquarter") || tail.contains("based") ? "headquarters" : "location"
+                    return makeParsed(rawSubject: subject, relation: rel)
+                }
             }
             return makeParsed(rawSubject: rest, relation: "location")
         }
-        for prefix in ["what is ", "who is "] where lower.hasPrefix(prefix) {
-            let rest = String(core.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
-            return parseTheOfForm(rest)
+        for prefix in ["what is ", "who is "] {
+            if let prefixRange = core.range(of: prefix, options: [.caseInsensitive, .anchored]) {
+                let rest = String(core[prefixRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                return parseTheOfForm(rest)
+            }
         }
         return nil
     }
 
     private static func parseVerbalForm(_ prompt: String, aliases: [String]) -> DKEParsedPrompt? {
-        let lower = prompt.lowercased()
         let patterns: [(marker: String, relation: String)] = [
             (" is headquartered in", "headquarters"),
             (" is based in", "headquarters"),
@@ -194,14 +202,14 @@ extension DKEParaphraseExpander {
             (" speaks", "language"),
         ]
         for (marker, rel) in patterns {
-            guard let range = lower.range(of: marker) else { continue }
+            guard let range = prompt.range(of: marker, options: .caseInsensitive) else { continue }
             let rawSubject = String(prompt[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
             if let parsed = makeParsed(rawSubject: rawSubject, relation: rel) {
                 return parsed
             }
         }
         if let alias = aliases.first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
-           lower.hasSuffix(" is in") {
+           prompt.range(of: " is in", options: [.caseInsensitive, .anchored, .backwards]) != nil {
             return makeParsed(rawSubject: alias, relation: "location")
         }
         return nil
@@ -211,9 +219,12 @@ extension DKEParaphraseExpander {
         let cleanedRel = relation.trimmingCharacters(in: .whitespacesAndNewlines)
         let withArticle = rawSubject.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanedRel.isEmpty, !withArticle.isEmpty else { return nil }
-        let bare = withArticle.lowercased().hasPrefix("the ")
-            ? String(withArticle.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-            : withArticle
+        let bare: String
+        if let theRange = withArticle.range(of: "the ", options: [.caseInsensitive, .anchored]) {
+            bare = String(withArticle[theRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+        } else {
+            bare = withArticle
+        }
         guard !bare.isEmpty else { return nil }
         return DKEParsedPrompt(
             subject: bare,

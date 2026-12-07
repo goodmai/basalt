@@ -84,7 +84,7 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
             self.wscDrafter = nil
         }
         let start = Date()
-        try prepare(input: prompt.input, prefill: decoding.prefill)
+        try prepare(input: prompt.input, prefill: decoding.prefill, scratch: decoding.prefillScratch)
         promptPrefillTime = Date().timeIntervalSince(start)
     }
 
@@ -108,12 +108,25 @@ struct PromptLookupTokenIterator: TokenIteratorProtocol {
 }
 
 private extension PromptLookupTokenIterator {
-    mutating func prepare(input: LMInput, prefill: PrefillParameters) throws {
+    mutating func prepare(
+        input: LMInput,
+        prefill: PrefillParameters,
+        scratch: PrefillAttentionScratch? = nil
+    ) throws {
         processor?.prompt(input.text.tokens)
         DecodeHookPipeline.prefetchPrompt(&processor, promptTokens: input.text.tokens)
         let probe = activeDecodeProbe
         let logits: MLXArray
-        switch try withBasaltForwardProbe(probe, { try model.prepare(input, cache: cache, state: state, prefill: prefill) }) {
+        var prepareState = state
+        let prepared = try withBasaltForwardProbe(probe) {
+            if let scratch {
+                return try scratch.prepare(
+                    model: model, input: input, cache: cache, state: &prepareState, prefill: prefill)
+            }
+            return try model.prepare(input, cache: cache, state: prepareState, prefill: prefill)
+        }
+        state = prepareState
+        switch prepared {
         case .tokens(let rest):
             let output = forward(rest)
             logits = output.logits
