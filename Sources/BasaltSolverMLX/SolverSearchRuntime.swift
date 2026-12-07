@@ -80,7 +80,7 @@ public actor SolverLatentActor {
     var bankO: OnlineSphericalEMeansBank?
     var subgoalVector: MLXArray?
     var globalGoalCond: MLXArray?
-    private var globalGoalRaw: MLXArray?
+    var globalGoalRaw: MLXArray?
     private var epoch: UInt64 = 0
 
     public init(

@@ -3,7 +3,7 @@ import BasaltCore
 
 struct ExpertPlacementOptions: ParsableArguments {
     @Option(
-        name: .customLong("expert-profile"),
+        name: [.customLong("expert-profile"), .customLong("dump-routing")],
         help: "With expert streaming: count router hits per (layer, expert) with a per-decode-step decay, promote the hottest non-resident experts between decode steps, and keep the counts in this JSON file (`auto`: basalt-expert-profile-<revision>-<quantization>.json beside the model's Hugging Face cache entry, outside the verified snapshot, or beside a local model folder). A profile saved for the same model, revision and quantization pre-warms the expert cache in hot order before the first token; any other is ignored with a warning (#957)"
     )
     var profile: String?

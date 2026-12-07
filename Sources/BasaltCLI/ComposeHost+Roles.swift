@@ -95,7 +95,12 @@ extension ComposeHost {
     }
 
     func ensureSelfDecider(_ spec: ComposeSpec) async throws {
-        guard selfDecider == nil, spec.views.contains(where: { $0.spec.cascade.contains(spec.answer) }) else { return }
+        guard selfDecider == nil, !spec.answer.isEmpty else { return }
+        let inViews = spec.views.contains(where: { $0.spec.cascade.contains(spec.answer) })
+        let inGraphs = spec.graphs.values.contains { graph in
+            graph.steps.contains { $0.type == .decide && $0.cascade.contains(spec.answer) }
+        }
+        guard inViews || inGraphs else { return }
         selfDecider = try await services.decider("self")
     }
 

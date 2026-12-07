@@ -166,8 +166,8 @@ struct RCOSensitivityAllocatorTests {
     @Test("IQBlockDescriptor covers all 9 IQ formats and 6 K-quant anchors with exact block geometry")
     func descriptorTableCompleteness() {
         #expect(IQBlockDescriptor.iqFormats.count == 9)
-        #expect(IQBlockDescriptor.kQuantAnchors.count == 6)
-        #expect(IQBlockDescriptor.all.count == 15)
+        #expect(IQBlockDescriptor.kQuantAnchors.count == 7)
+        #expect(IQBlockDescriptor.all.count == 16)
         #expect(IQBlockDescriptor.iq1S.bitsPerWeight == 1.5625)
         #expect(IQBlockDescriptor.iq1M.bitsPerWeight == 1.75)
         #expect(IQBlockDescriptor.iq2XXS.bitsPerWeight == 2.0625)

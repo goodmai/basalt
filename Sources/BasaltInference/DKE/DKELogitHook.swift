@@ -152,7 +152,7 @@ final class DKEResidualObserver: DecodeHiddenObserver {
         }
         let centered = lastRow.asType(.float32) - muArray
         let projected = matmul(centered, wArrayT)
-        let norm = MLX.sqrt((projected * projected).sum(axis: -1, keepDims: true) + MLXArray(Float(1e-12)))
+        let norm = MLX.maximum(MLX.sqrt((projected * projected).sum(axis: -1, keepDims: true)), MLXArray(Float(1e-12)))
         let unit = (projected / norm).asType(.float16)
         let scores = matmul(unit, keysMatrixT).asType(.float32).reshaped(-1)
         eval(scores)

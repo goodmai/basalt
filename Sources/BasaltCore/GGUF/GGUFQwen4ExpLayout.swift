@@ -3,7 +3,7 @@ import Foundation
 public struct GGUFQwen4ExpLayout: GGUFTensorLayout, Equatable {
     public static let modelType = "qwen4_exp"
     public static let latentModelType = "qwen4_exp_latent"
-    public static let ggufArchitectures: Set<String> = ["qwen4exp", "qwen4_exp", "qwen4-exp", "edge0"]
+    public static let ggufArchitectures: Set<String> = ["qwen4exp", "qwen4_exp", "qwen4-exp", "edge0", "qwen4_edge"]
 
     public let valueHeads: Int
     public let valueHeadDim: Int

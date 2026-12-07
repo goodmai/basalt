@@ -257,9 +257,15 @@
 "QTIP Trellis" = "QTIP Trellis";
 "QTIP Mixed Budget" = "QTIP Mixed Budget";
 "GSQ-RCO Mixed" = "GSQ-RCO Mixed";
+"GGUF Q2_0 (64-Block 2-Bit)" = "GGUF Q2_0 (64-Block 2-Bit)";
+"Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels." = "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels.";
 "Dense (BF16 / FP16)" = "Dense (BF16 / FP16)";
 "GaugeRoPE KV Codec (Weights Unchanged)" = "GaugeRoPE KV Codec (Weights Unchanged)";
 "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)." = "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8).";
+"Tucker-3D + GaugeRoPE Surgery" = "Tucker-3D + GaugeRoPE Surgery";
+"Latent KV Heads" = "Latent KV Heads";
+"1 (3D-MLA)" = "1 (3D-MLA)";
+"Converts GQA heads via Hessian-weighted Tucker-3D + GaugeRoPE surgery and stores latent KV codecs." = "Converts GQA heads via Hessian-weighted Tucker-3D + GaugeRoPE surgery and stores latent KV codecs.";
 "Use OCP MXFP4 Microscaling (E2M1 + E8M0)" = "Use OCP MXFP4 Microscaling (E2M1 + E8M0)";
 "Bit-width" = "Bit-width";
 "Group Size" = "Group Size";

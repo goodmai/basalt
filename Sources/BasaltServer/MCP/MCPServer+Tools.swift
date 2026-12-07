@@ -35,7 +35,7 @@ extension MCPServer {
         }
     }
 
-    private func enforceHITLApproval(toolName: String, args: [String: Any]?) async throws(MCPFailure) {
+    func enforceHITLApproval(toolName: String, args: [String: Any]?) async throws(MCPFailure) {
         guard let approvals = hitlApprovals, await approvals.requiresApproval(toolName: toolName) else { return }
         let requestId = UUID().uuidString
         let summary = args.flatMap { try? JSONSerialization.data(withJSONObject: $0) }
@@ -57,7 +57,7 @@ extension MCPServer {
         }
     }
 
-    private func result(of tool: MCPTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+    func result(of tool: MCPTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         switch tool {
         case .status, .checkHardware, .health: await serverInfo(tool, args)
         case .inspectModel: try await inspectModel(args)
@@ -285,7 +285,7 @@ extension MCPServer {
         }
     }
 
-    private enum ExtraDiagnosticTool: String {
+    enum ExtraDiagnosticTool: String {
         case phasorProbe = "phasor_probe"
         case depthDiagnostics = "depth_diagnostics"
         case outlierProfile = "outlier_profile"
@@ -295,11 +295,11 @@ extension MCPServer {
         case adapterCompose = "adapter_compose"
     }
 
-    private static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
+    static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
         ExtraDiagnosticTool(rawValue: name)
     }
 
-    private func runExtraDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+    func runExtraDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         switch tool {
         case .phasorProbe: try await phasorProbe(args)
         case .depthDiagnostics: try await depthDiagnostics(args)

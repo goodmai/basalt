@@ -2,6 +2,38 @@ import BasaltCore
 import Foundation
 
 extension IQMetalShaders {
+    static let q2_0Functions = """
+        inline float iq_dot32(device const uchar* b, uint g, thread const float4* xr) {
+            uint base = 2u + g * 8u;
+            float s = 0.0f;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint q = uint(b[base + j]);
+                float4 wv = float4(
+                    float(int(q & 3u) - 1),
+                    float(int((q >> 2u) & 3u) - 1),
+                    float(int((q >> 4u) & 3u) - 1),
+                    float(int((q >> 6u) & 3u) - 1)
+                );
+                s += dot(wv, xr[j]);
+            }
+            return iq_h16(b, 0u) * s;
+        }
+        inline float iq_unpack32(device const uchar* b, uint g, thread float4* wv) {
+            uint base = 2u + g * 8u;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint q = uint(b[base + j]);
+                wv[j] = float4(
+                    float(int(q & 3u) - 1),
+                    float(int((q >> 2u) & 3u) - 1),
+                    float(int((q >> 4u) & 3u) - 1),
+                    float(int((q >> 6u) & 3u) - 1)
+                );
+            }
+            return iq_h16(b, 0u);
+        }
+
+        """
+
     static let q2KFunctions = """
         inline float iq_dot32(device const uchar* b, uint g, thread const float4* xr) {
             float d = iq_h16(b, 80u), dmin = iq_h16(b, 82u);

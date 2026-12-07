@@ -10,7 +10,10 @@ package enum Qwen35MoEUnfusedLoader {
     static let expertProjections: Set<String> = ["gate_proj", "up_proj", "down_proj"]
     static let expertSuffixes: Set<String> = ["weight", "scales", "biases", "bias", "global_scale"]
     static let supportedModelTypes: Set<String> = [
-        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_8_moe", "qwen3.8_moe",
+        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_6_moe_text", "qwen3_8_moe", "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text",
+    ]
+    static let textMoECandidateTypes: Set<String> = [
+        "qwen3_5_text", "qwen3_6_text", "qwen3.6_text", "qwen3_8_text", "qwen3.8_text",
     ]
 
     package struct UnfusedExpertKey: Sendable, Equatable {
@@ -163,7 +166,7 @@ extension Qwen35MoEUnfusedLoader {
         let textType = (textConfig["model_type"] as? String)?.lowercased() ?? ""
         if supportedModelTypes.contains(textType) { return true }
         let numExperts = textConfig["num_experts"] as? Int ?? 0
-        return (modelType == "qwen3_5_text" || textType == "qwen3_5_text") && numExperts > 0
+        return (textMoECandidateTypes.contains(modelType) || textMoECandidateTypes.contains(textType)) && numExperts > 0
     }
 
     package static func hasUnfusedExperts(in directory: URL) -> Bool {

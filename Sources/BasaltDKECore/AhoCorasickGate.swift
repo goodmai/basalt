@@ -43,8 +43,12 @@ private enum AliasPatternExpander {
         if words.count > 1, let firstStem = stemWord(words[0], minScalars: 3, isCyrillicOnly: true) {
             let tail = words.dropFirst().joined(separator: " ")
             add("\(firstStem) \(tail)")
+            let lastStem = words.count == 2 ? stemWord(words[1], minScalars: 4, isCyrillicOnly: true) : nil
             for ending in ruInteriorEndings {
                 add("\(firstStem)\(ending) \(tail)")
+                if let lastStem {
+                    add("\(firstStem)\(ending) \(lastStem)")
+                }
             }
         }
         if words.count > 1, words[0].unicodeScalars.count >= 5, !containsCyrillic(words[0]) {

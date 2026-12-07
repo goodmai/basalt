@@ -8,6 +8,7 @@ package struct PipelineSystem: Sendable {
     package var image: (any ImageSynthesizer)?
     package var music: (any MusicSynthesizer)?
     package var video: (any VideoSynthesizer)?
+    package var graph: GraphRuntimeSystem? = nil
 
     package init(
         decisions: (any DecisionEngine)?,
@@ -17,7 +18,13 @@ package struct PipelineSystem: Sendable {
         music: (any MusicSynthesizer)? = nil,
         video: (any VideoSynthesizer)? = nil
     ) {
-        (self.decisions, self.stages, self.speech, self.image, self.music, self.video) = (decisions, stages, speech, image, music, video)
+        (self.decisions, self.stages, self.speech, self.image, self.music, self.video) = (
+            decisions, stages, speech, image, music, video
+        )
+    }
+
+    package init(decisions: (any DecisionEngine)?, stages: PipelineStages, graph: GraphRuntimeSystem) {
+        (self.decisions, self.stages, self.graph) = (decisions, stages, graph)
     }
 }
 

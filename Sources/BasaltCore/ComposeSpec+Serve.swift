@@ -7,7 +7,8 @@ extension ComposeSpec {
     }
 
     public var serveArguments: [String] {
-        var arguments = Self.modelFlag(local(answer) ?? answer)
+        let entryModel = answer.isEmpty ? (firstLocalGraphModel ?? "") : answer
+        var arguments = entryModel.isEmpty ? [] : Self.modelFlag(local(entryModel) ?? entryModel)
         for (name, model, idle) in [(ocr, "--pipeline-ocr-model", "--pipeline-ocr-idle-unload"), (speech, "--pipeline-audio-model", "--pipeline-audio-idle-unload")] {
             guard let name, let source = local(name) else { continue }
             arguments += [model, source]
@@ -58,16 +59,26 @@ extension ComposeSpec {
             }
             return size
         }
-        var workloads = [Workload(name: answer, role: "chat", unit: .gpu, kind: .decode, residentBytes: bytes(answer))]
-        for name in [ocr, speech].compactMap({ $0 }) {
+        var workloads: [Workload] = []
+        var seen: Set<String> = []
+        if !answer.isEmpty {
+            workloads.append(Workload(name: answer, role: "chat", unit: .gpu, kind: .decode, residentBytes: bytes(answer)))
+            seen.insert(answer)
+        }
+        for name in [ocr, speech].compactMap({ $0 }) + graphOCRModels.sorted() + graphAudioModels.sorted() where !seen.contains(name) {
+            seen.insert(name)
             let keep: KeepPolicy = models[name]?.keep == .sequential ? .sequential : .resident
             workloads.append(Workload(name: name, role: Workload.perceiveRole, unit: .gpu, kind: .encoder, residentBytes: bytes(name), keep: keep))
         }
         var routed: [String] = []
         for view in views.map(\.spec) {
-            for name in view.answerModels where name != answer && local(name) != nil && !routed.contains(name) { routed.append(name) }
+            for name in view.answerModels where !seen.contains(name) && local(name) != nil && !routed.contains(name) { routed.append(name) }
+        }
+        for name in graphAnswerModels.sorted() where !seen.contains(name) && local(name) != nil && !routed.contains(name) {
+            routed.append(name)
         }
         for name in routed {
+            seen.insert(name)
             workloads.append(Workload(name: name, role: "answer", unit: .gpu, kind: .decode, residentBytes: bytes(name)))
         }
         workloads += auxWorkloads(sizes, bytes: bytes)

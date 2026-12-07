@@ -110,6 +110,7 @@ package enum QATDirectoryRefiner {
             BasisTransformNativeLoader.lirQuantConfigKey,
             "qtip_quantization",
             "gguf_quantization",
+            Tucker3DGaugeConfig.configKey,
         ]
         for key in unsupported where json[key] != nil {
             throw BasaltError.invalidRequestStructure(details: "qat-refine: unsupported checkpoint layout (\(key))")

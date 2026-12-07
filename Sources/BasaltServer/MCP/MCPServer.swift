@@ -22,6 +22,7 @@ public final class MCPServer: Service, Sendable {
         var containerOps = ContainerOperations.live()
         var selfEditGPULock: (@Sendable (@escaping @Sendable () async throws -> SelfEditRunOutcome) async throws -> SelfEditRunOutcome)?
         var selfEditEditor: (any EditSessionEditor)?
+        var selfEditEditorFactory: (@Sendable (SelfEditRunRequest, String) throws -> (any EditSessionEditor)?)?
     }
 
     let orchestrator: any ModelOrchestrating
@@ -51,6 +52,9 @@ public final class MCPServer: Service, Sendable {
         options.selfEditGPULock
     }
     var selfEditEditor: (any EditSessionEditor)? { options.selfEditEditor }
+    var selfEditEditorFactory: (@Sendable (SelfEditRunRequest, String) throws -> (any EditSessionEditor)?)? {
+        options.selfEditEditorFactory
+    }
 
     public init(
         orchestrator: any ModelOrchestrating,
@@ -138,6 +142,14 @@ public final class MCPServer: Service, Sendable {
     package func withSelfEditEditor(_ editor: (any EditSessionEditor)?) -> MCPServer {
         var next = options
         next.selfEditEditor = editor
+        return MCPServer(self, options: next)
+    }
+
+    public func withSelfEditEditorFactory(
+        _ factory: @escaping @Sendable (SelfEditRunRequest, String) throws -> (any EditSessionEditor)?
+    ) -> MCPServer {
+        var next = options
+        next.selfEditEditorFactory = factory
         return MCPServer(self, options: next)
     }
 

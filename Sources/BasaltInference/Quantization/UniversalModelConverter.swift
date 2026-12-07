@@ -54,7 +54,8 @@ package struct UniversalModelConverter: ModelConversionService, Sendable {
         if case .mixed = target, let budgetGB, budgetGB > 0 {
             estBytes = Int64(budgetGB * 1_000_000_000)
         } else {
-            let ratio = target == .gaugeRoPE ? 1 : target.effectiveBitsPerWeight / srcBPW
+            let isSurgery = if case .tucker3dGaugeRoPE = target { true } else { false }
+            let ratio = (target == .gaugeRoPE || isSurgery) ? 1 : target.effectiveBitsPerWeight / srcBPW
             estBytes = max(1_048_576, Int64((Double(detected.totalBytes) * ratio).rounded()))
         }
         let resources = await SystemProfiler().detectResources()
@@ -133,6 +134,7 @@ extension UniversalModelConverter {
             throw BasaltError.invalidRequestStructure(details: "convert: --qat-refine is not supported for target '\(request.target.specString)'")
         }
         try validateMACaQParameters(request)
+        try validateSurgeryRequest(request)
         let detected = try UniversalSourceReader.detect(at: sourceURL)
         try validateConversionRecipeAndMerge(request: request, detected: detected)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
@@ -281,6 +283,10 @@ extension UniversalModelConverter {
         let effectiveTeacher = refinementTeacher(teacherURL, source: sourceURL, working: workingSource)
         let postOut = try await applyPostRefinements(
             request: activeRequest, outputURL: outputURL, teacherURL: effectiveTeacher, onProgress: onProgress)
+        if activeRequest.expertPack {
+            onProgress(.init(phase: "expert_pack", completed: 3, total: 4, message: "Writing 16 KiB aligned contiguous expert pack"))
+            _ = try await ExpertPackWriter.write(from: outputURL)
+        }
         let finalBytes = UniversalSourceReader.directoryWeightBytes(outputURL)
         onProgress(.init(
             phase: "writing", completed: 4, total: 4, message: "Finished \(request.outputId)",
@@ -380,6 +386,27 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
+    fileprivate static func validateSurgeryRequest(_ request: ModelConversionRequest) throws(BasaltError) {
+        if let surgery = request.surgery {
+            guard surgery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Tucker3DGaugeConfig.cliSurgeryName else {
+                throw .invalidRequestStructure(details: "convert: unsupported surgery '\(surgery)'; expected \(Tucker3DGaugeConfig.cliSurgeryName)")
+            }
+            guard case .tucker3dGaugeRoPE = request.target else {
+                throw .invalidRequestStructure(details: "convert: --surgery \(Tucker3DGaugeConfig.cliSurgeryName) requires target \(Tucker3DGaugeConfig.cliSurgeryName)")
+            }
+        }
+        if case .tucker3dGaugeRoPE(let rH, let rr, let rv) = request.target {
+            let cfg = Tucker3DGaugeConfig(
+                latentHeads: request.surgeryLatentHeads ?? rH,
+                ropeRank: request.surgeryRopeRank ?? rr,
+                nopeRank: request.surgeryNopeRank,
+                valueRank: request.surgeryValueRank ?? rv,
+                inputRank: request.surgeryInputRank
+            )
+            try cfg.validate()
+        }
+    }
+
     fileprivate static func validateMACaQParameters(_ request: ModelConversionRequest) throws(BasaltError) {
         if let block = request.hadamardBlock, ![32, 64].contains(block) {
             throw .invalidRequestStructure(details: "convert: hadamard_block must be 32 or 64, got \(block)")
@@ -419,7 +446,7 @@ extension UniversalModelConverter {
             return EncodedTargetSummary(shards: 1, bytesAfter: 0)
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return try await encodeSINQTarget(request: request, workingSource: workingSource, outputURL: outputURL)
-        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .tucker3dGaugeRoPE:
             let res = try await encodeCalibratedTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
             return EncodedTargetSummary(shards: res.shards, bytesAfter: res.bytesAfter)
@@ -478,7 +505,9 @@ extension UniversalModelConverter {
             adapterInitPath: sum.adapterInitPath
         )
     }
+}
 
+extension UniversalModelConverter {
     private static func encodeCalibratedTarget(
         request: ModelConversionRequest,
         workingSource: URL,
@@ -517,71 +546,22 @@ extension UniversalModelConverter {
             return try await encodeMoERWBudgetDirectory(
                 request: request, workingSource: workingSource, outputURL: outputURL,
                 targetBPW: bpw, onProgress: onProgress)
+        case .tucker3dGaugeRoPE(let rH, let rr, let rv):
+            let cfg = Tucker3DGaugeConfig(
+                latentHeads: request.surgeryLatentHeads ?? rH,
+                ropeRank: request.surgeryRopeRank ?? rr,
+                nopeRank: request.surgeryNopeRank,
+                valueRank: request.surgeryValueRank ?? rv,
+                inputRank: request.surgeryInputRank
+            )
+            let res = try await Tucker3DSurgeryConverter.convertDirectory(
+                source: workingSource, output: outputURL, config: cfg,
+                calibrationText: request.calibrationText
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+            return (res.shards, Int64(res.bytesAfter))
         default:
             return try await encodeTrellisOrGSQTarget(
                 request: request, workingSource: workingSource, outputURL: outputURL, onProgress: onProgress)
-        }
-    }
-}
-
-extension UniversalModelConverter {
-    private static func encodeMACaQTarget(
-        request: ModelConversionRequest,
-        workingSource: URL,
-        outputURL: URL,
-        targetMode: MACaQTargetMode,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
-    ) async throws -> (shards: Int, bytesAfter: Int64) {
-        var cfg = MACaQConfig()
-        if let blk = request.hadamardBlock { cfg.hadamardBlock = blk }
-        if let alpha = request.alpha { cfg.alpha = alpha }
-        if DiTBlockQuantizer.isDiTCheckpoint(workingSource) {
-            return try DiTBlockQuantizer.convertMACaQDirectory(
-                source: workingSource, output: outputURL,
-                targetMode: targetMode,
-                hadamardBlock: request.hadamardBlock ?? 32,
-                alpha: cfg.alpha
-            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
-        }
-        if request.recipe?.lowercased() == SINQRecipe.moeRW.rawValue {
-            return try await encodeMACaQWithMoERWDirectory(
-                request: request, workingSource: workingSource, outputURL: outputURL,
-                targetMode: targetMode, onProgress: onProgress)
-        }
-        let res = try await MACaQRefiner.convertDirectory(
-            source: workingSource, output: outputURL, targetMode: targetMode,
-            calibrationText: request.calibrationText, config: cfg
-        ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
-        return (res.shards, Int64(res.bytesAfter))
-    }
-
-    private static func encodeTrellisOrGSQTarget(
-        request: ModelConversionRequest,
-        workingSource: URL,
-        outputURL: URL,
-        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
-    ) async throws -> (shards: Int, bytesAfter: Int64) {
-        switch request.target {
-        case .qtip(let bpw):
-            guard let rate = QTIPRate(bpw: bpw) else {
-                throw BasaltError.invalidRequestStructure(details: "convert: invalid QTIP bpw \(bpw)")
-            }
-            let res = try await QTIPNativeLoader.convertDirectory(
-                source: workingSource, output: outputURL, rate: rate, calibrationText: request.calibrationText
-            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
-            return (res.shards, Int64(res.bytesAfter))
-        case .qtipBudget(let bpw):
-            let res = try await GSQRCOConverter.convertQTIPBudgetDirectory(
-                source: workingSource, output: outputURL, targetBPW: bpw, calibrationText: request.calibrationText
-            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
-            return (res.shards, Int64(res.bytesAfter))
-        case .gsqRCO(let bpw):
-            let res = try await GSQRCOConverter.convertDirectory(
-                source: workingSource, output: outputURL, targetBPW: bpw, calibrationText: request.calibrationText
-            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
-            return (res.shards, Int64(res.bytesAfter))
-        default:
-            return (1, 0)
         }
     }
 }

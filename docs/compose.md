@@ -255,7 +255,7 @@ mcp:
   image_dirs: [./images]
 ```
 
-- **`experimental`:** lowers to the matching `serve` flags (`zero_copy_body`, `smallm_kernel`, `q3_kernel`, `learned_levels_kernel`, `ple_on_disk`, `kv_shared_row`, `kv_unrotated_key`, `speech_analyzer`, `image_fallback`, `image_token_budget`, `ane_vision_tower`, `telemetry_confidence_every`, `adaptive_thinking_budget`, `reasoning_loop_threshold`, `samplers`, `mtp_draft_head`, `mtp_draft_experts`, `expert_streaming`, `expert_cache_gb`, `kv_head_split`, `quest_top_k`, `rope_yarn`, `expert_routing_telemetry`), validated with exact YAML line numbers (`telemetry_confidence_every` >= 0, `reasoning_loop_threshold` in `(0, 1]`, `image_fallback` `ocr`, `image_token_budget` one of 70, 140, 280, 560, 1120, `ane_vision_tower` containing `metadata.json` and `tower.aimodel`, `mtp_draft_experts` >= 1, `expert_cache_gb` > 0 with `expert_streaming: true`, `kv_head_split` in `0.05...1`, `quest_top_k` in `1...4096`, `rope_yarn` in `(1, 64]`). Relative paths (`./`, `../`, `~`) resolve against the compose file's folder.
+- **`experimental`:** lowers to the matching `serve` flags (`zero_copy_body`, `smallm_kernel`, `q3_kernel`, `learned_levels_kernel`, `ple_on_disk`, `kv_shared_row`, `kv_unrotated_key`, `speech_analyzer`, `image_fallback`, `image_token_budget`, `ane_vision_tower`, `telemetry_confidence_every`, `adaptive_thinking_budget`, `reasoning_loop_threshold`, `reasoning_repetition_penalty`, `samplers`, `mtp_draft_head`, `mtp_draft_experts`, `expert_streaming`, `expert_cache_gb`, `kv_head_split`, `quest_top_k`, `rope_yarn`, `expert_routing_telemetry`), validated with exact YAML line numbers (`telemetry_confidence_every` >= 0, `reasoning_loop_threshold` in `(0, 1]`, `image_fallback` `ocr`, `image_token_budget` one of 70, 140, 280, 560, 1120, `ane_vision_tower` containing `metadata.json` and `tower.aimodel`, `mtp_draft_experts` >= 1, `expert_cache_gb` > 0 with `expert_streaming: true`, `kv_head_split` in `0.05...1`, `quest_top_k` in `1...4096`, `rope_yarn` in `(1, 64]`). Relative paths (`./`, `../`, `~`) resolve against the compose file's folder.
 - **`experimental.paged_kv`:** lowers to `--experimental-paged-kv` (`paged_kv: true`): a request that reuses a cached prefix shares the prompt cache's KV blocks instead of copying them (#999). It is bound to the engine configuration at start, so changing it needs a restart.
 - **`mcp`:** configures the MCP stdio transport (`enabled`, `rest`, `research_tools`, `enable`, `disable`, `image_dirs`) using the same group and tool selectors as `--mcp-enable` / `--mcp-disable` (`serving`, `gemma`, `media`, `harness`, `xray`, `surgery`, `research`, `all`, or individual tool names; `disable` always wins).
 - **Hot reload vs restart:** `speech_analyzer`, `image_fallback`, `telemetry_confidence_every`, `adaptive_thinking_budget`, and `reasoning_monitor` update live on `compose up` (`POST /v1/compose/apply`, printed under `experimental:`). Engine- and transport-bound flags (`zero_copy_body`, `smallm_kernel`, `q3_kernel`, `learned_levels_kernel`, `ple_on_disk`, `kv_shared_row`, `kv_unrotated_key`, `image_token_budget`, `ane_vision_tower`, `reasoning_loop_threshold`, `samplers`, `mtp_draft_head`, `mtp_draft_experts`, `expert_streaming`, `expert_cache_gb`, `kv_head_split`, `quest_top_k`, `rope_yarn`, `expert_routing_telemetry` and `mcp`) report `needs a restart` in `compose diff` and are refused on live `apply`.
@@ -544,3 +544,31 @@ containers:
 ```
 
 Container memory limits are clamped alongside `MemoryEvaluator.memoryBudget` so Linux micro-VMs cannot push MLX beyond Metal's wired working set, and containers default to `network: none` with cancellation-shielded teardown.
+
+## Schema `version: 3` Step Graphs (`#898`)
+
+Compose `version: 3` (a superset of `version: 2`) adds `graphs:` alongside `pipeline:`/`pipelines:`. Each graph defines an ordered list of typed `steps`, an optional `budget`, optional `profiles`, and an `output` step ID:
+
+```yaml
+version: 3
+name: research-desk
+models:
+  chat: { source: mlx-community/gemma-4-12B-it-qat-4bit }
+  jev:  { source: "cloud:openrouter/~typesafe/jev-latest", api_key_env: OPENROUTER_API_KEY }
+graphs:
+  default:
+    budget: { max_model_calls: 8, max_tokens: 6000, max_seconds: 120, usd_max: 0.05 }
+    steps:
+      - { id: read,   type: perceive, in: { files: $input.attachments }, out: text }
+      - { id: route,  type: decide, cascade: [jev, chat], escalate_below: 0.6, in: { state: $input.text } }
+      - { id: facts,  type: memory, store: semantic_cache, operation: lookup, in: { query: $input.text }, out: text }
+      - { id: ocr2,   type: tool, tool: basalt_ocr, needs: [read], out: json, timeout: 30s, retry: { max: 1 }, on_error: skip }
+      - { id: ok,     type: approve, needs: [route], when: { decide: { kind: code } }, timeout: 5m }
+      - { id: answer, type: model, model: chat, needs: [read, route, facts],
+          in: { prompt: "{{read}}\n{{facts}}\n{{$input.text}}" }, out: text, max_tokens: 512, temperature: 0.2 }
+    output: answer
+```
+
+- **Step fields:** `id`, `type` (`perceive`, `decide`, `model`, `tool`, `memory`, `approve`, `graph`), `needs` (earlier step IDs only), `when`, `in` (`$input.*` and `{{step}}` templates), `out` (`text`, `json`, `decision`, `approval`), `timeout`, `retry` (`max`), and `on_error` (`fail`, `skip`, or a later fallback step ID).
+- **Per-type options:** `perceive` (`documents`, `audio`); `decide` (`cascade`, `escalate_below`, `abstain_below`, `min_margin`, `epistemic`); `model` (`model`, `adapter`, `routes`, `max_tokens`, `temperature`); `tool` (in-process MCP tool `tool`); `memory` (`store`: `semantic_cache` or `harness_library`, `operation`: `lookup` or `store`); `graph` (another graph in the same file, depth `<= 4`).
+- **Lift v2 pipelines:** `basalt compose config --lift -f <file>` prints a `version: 1` or `version: 2` pipeline as the equivalent `version: 3` graph YAML.

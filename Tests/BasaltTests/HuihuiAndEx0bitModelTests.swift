@@ -3,6 +3,7 @@ import Foundation
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 @testable import BasaltCore
 @testable import BasaltInference
 @testable import BasaltCloud
@@ -62,23 +63,30 @@ struct HuihuiAndEx0bitModelTests {
         #expect(qwen35B?.quantization == "NVFP4")
     }
 
-    // MARK: - LLMTypeRegistry Aliases Tests
-
-    @Test("MLXInferenceEngine registers type aliases in LLMTypeRegistry")
-    func testTypeAliasesRegistration() async {
+    @Test("MLXInferenceEngine registers type aliases in LLMTypeRegistry and VLMTypeRegistry")
+    func testTypeAliasesRegistration() async throws {
         await MLXInferenceEngine.registerAliases()
 
         let registry = LLMTypeRegistry.shared
-        #expect(await registry.contains("qwen3_8"))
-        #expect(await registry.contains("qwen3.8"))
-        #expect(await registry.contains("qwen3_8_moe"))
-        #expect(await registry.contains("qwen3_6"))
-        #expect(await registry.contains("qwen3.6"))
-        #expect(await registry.contains("qwen3_6_moe"))
-        #expect(await registry.contains("minimax_m2"))
-        #expect(await registry.contains("minimax-m2"))
-        #expect(await registry.contains("qwen3_5"))
-        #expect(await registry.contains("gemma4"))
-        #expect(await registry.contains("olmo3"))
+        let vlmRegistry = VLMTypeRegistry.shared
+        for type in ["qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text", "qwen3_8_moe", "qwen3_8_moe_text", "qwen3_6", "qwen3.6", "qwen3_6_text", "qwen3_6_moe", "minimax_m2", "minimax-m2", "qwen3_5", "gemma4", "olmo3"] {
+            #expect(await registry.contains(type))
+        }
+        for vlmType in ["qwen3_8", "qwen3.8", "qwen3_8_moe", "qwen3_6", "qwen3.6", "qwen3_6_moe"] {
+            #expect(await vlmRegistry.contains(vlmType))
+        }
+        let textConfig = Data(TinyModel.Family.qwen35.config.utf8)
+        let qwen38Text = try await registry.createModel(configuration: textConfig, modelType: "qwen3_8_text")
+        #expect(qwen38Text is Qwen35TextModel)
+        let qwen38WrapperConfig = Data("""
+            {"model_type":"qwen3_8","text_config":\(TinyModel.Family.qwen35.config),
+             "vision_config":{"model_type":"qwen3_5","depth":1,"hidden_size":16,"intermediate_size":32,
+              "out_hidden_size":64,"num_heads":2,"patch_size":2,"spatial_merge_size":2,
+              "temporal_patch_size":2,"num_position_embeddings":16}}
+            """.utf8)
+        let qwen38VLM = try await vlmRegistry.createModel(configuration: qwen38WrapperConfig, modelType: "qwen3_8")
+        #expect(qwen38VLM is MLXVLM.Qwen35)
+        #expect(Qwen35MoEUnfusedLoader.isQwen35MoEConfig(["model_type": "qwen3_8_text", "num_experts": 8]))
+        #expect(Qwen35MoEUnfusedLoader.isQwen35MoEConfig(["model_type": "qwen3_8_moe_text"]))
     }
 }

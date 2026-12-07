@@ -4,6 +4,16 @@ import MLXLMCommon
 import MLXNN
 
 public final class Qwen4QSACache: KVCache {
+    public static let maximumRewind = 16
+
+    private struct Checkpoint {
+        let offset: Int
+        let compressedKeys: MLXArray?
+        let tailKeys: MLXArray?
+        let tailCos: MLXArray?
+        let tailSin: MLXArray?
+    }
+
     public let compressRatio: Int
     public var offset: Int = 0
     public var maxSize: Int? { nil }
@@ -12,6 +22,7 @@ public final class Qwen4QSACache: KVCache {
     private(set) var tailKeys: MLXArray?
     private(set) var tailCos: MLXArray?
     private(set) var tailSin: MLXArray?
+    private var checkpoints: [Checkpoint] = []
 
     public init(compressRatio: Int = 16) {
         self.compressRatio = max(1, compressRatio)
@@ -30,8 +41,62 @@ public final class Qwen4QSACache: KVCache {
 
     public var isTrimmable: Bool { false }
 
+    public func isTrimmable(after positions: Int) -> Bool {
+        positions >= 0 && positions <= Self.maximumRewind
+    }
+
+    func prepareStepCheckpoints(tokenCount: Int, pastOffset: Int) {
+        if tokenCount == 1 {
+            if checkpoints.isEmpty {
+                resetCheckpoints(savingCurrent: true)
+            }
+            return
+        }
+        let recordStep = tokenCount <= Self.maximumRewind && pastOffset > 0
+        resetCheckpoints(savingCurrent: recordStep)
+    }
+
+    func resetCheckpoints(savingCurrent: Bool) {
+        checkpoints.removeAll(keepingCapacity: true)
+        if savingCurrent {
+            checkpoints.append(Checkpoint(
+                offset: offset,
+                compressedKeys: compressedKeys,
+                tailKeys: tailKeys,
+                tailCos: tailCos,
+                tailSin: tailSin
+            ))
+        }
+    }
+
+    func pushCheckpoint(at stepOffset: Int? = nil) {
+        checkpoints.append(Checkpoint(
+            offset: stepOffset ?? offset,
+            compressedKeys: compressedKeys,
+            tailKeys: tailKeys,
+            tailCos: tailCos,
+            tailSin: tailSin
+        ))
+        let limit = Self.maximumRewind + 1
+        if checkpoints.count > limit {
+            checkpoints.removeFirst(checkpoints.count - limit)
+        }
+    }
+
     @discardableResult
-    public func trim(_: Int) -> Int { 0 }
+    public func trim(_ n: Int) -> Int {
+        guard n > 0, checkpoints.count > n else { return 0 }
+        let trimmed = kv.trim(n)
+        guard trimmed == n else { return 0 }
+        checkpoints.removeLast(n)
+        guard let restored = checkpoints.last else { return 0 }
+        offset = restored.offset
+        compressedKeys = restored.compressedKeys
+        tailKeys = restored.tailKeys
+        tailCos = restored.tailCos
+        tailSin = restored.tailSin
+        return trimmed
+    }
 
     public func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         kv.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
@@ -71,6 +136,7 @@ public final class Qwen4QSACache: KVCache {
             } else {
                 (tailKeys, tailCos, tailSin) = (nil, nil, nil)
             }
+            checkpoints.removeAll()
         }
     }
 
@@ -86,6 +152,26 @@ public final class Qwen4QSACache: KVCache {
     }
 
     func appendIndexerStates(
+        keys: MLXArray,
+        cos: MLXArray,
+        sin: MLXArray,
+        compressBlock: (MLXArray, MLXArray, MLXArray) -> MLXArray
+    ) -> MLXArray? {
+        if let baseCheckpoint = checkpoints.last, !checkpoints.isEmpty {
+            let steps = keys.dim(1)
+            for idx in 0 ..< steps {
+                let kSlice = keys[0..., idx ..< (idx + 1), 0...]
+                let cSlice = cos[0..., idx ..< (idx + 1), 0...]
+                let sSlice = sin[0..., idx ..< (idx + 1), 0...]
+                _ = appendIndexerChunk(keys: kSlice, cos: cSlice, sin: sSlice, compressBlock: compressBlock)
+                pushCheckpoint(at: baseCheckpoint.offset + idx + 1)
+            }
+            return compressedKeys
+        }
+        return appendIndexerChunk(keys: keys, cos: cos, sin: sin, compressBlock: compressBlock)
+    }
+
+    private func appendIndexerChunk(
         keys: MLXArray,
         cos: MLXArray,
         sin: MLXArray,
@@ -328,6 +414,9 @@ package final class Qwen4Attention: Module {
         let kRot = Qwen4RotaryEmbedding.apply(to: kNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
 
         let pastOffset = cache?.offset ?? 0
+        if let qsaCache = cache as? Qwen4QSACache {
+            qsaCache.prepareStepCheckpoints(tokenCount: s, pastOffset: pastOffset)
+        }
         let (keys, values) = cache?.update(keys: kRot, values: v) ?? (kRot, v)
         let qsaMask = indexer.selectMask(
             hiddenStates: hiddenStates,

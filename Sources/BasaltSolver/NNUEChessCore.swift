@@ -70,7 +70,7 @@ public struct ChessPositionRecord: Sendable, Codable, Equatable {
         self.fen = fen
         self.evalCentipawns = evalCentipawns
         self.qSearchCentipawns = qSearchCentipawns
-        self.outcomeZ = min(1.0, max(0.0, outcomeZ))
+        self.outcomeZ = outcomeZ.isFinite ? min(1.0, max(0.0, outcomeZ)) : outcomeZ
         self.pieceCount = pieceCount
         self.tags = tags
     }
@@ -205,6 +205,11 @@ public enum NNUEChessDatasetFilter {
     ) -> RoutedRecord {
         if config.excludeComposedMateStudies && record.isComposedMateStudy {
             return .rejectedComposed
+        }
+        guard record.evalCentipawns.isFinite,
+              record.qSearchCentipawns.isFinite,
+              record.outcomeZ.isFinite else {
+            return .rejectedNoisy
         }
         let isQuiet = record.absEvalQSearchDiff <= config.maxEvalQSearchDiffCp
         if let dtz = record.naturalEndgameDistance, config.endgameDistanceRange.contains(dtz) {

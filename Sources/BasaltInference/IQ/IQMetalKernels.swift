@@ -5,7 +5,7 @@ import MLX
 package enum IQMetalKernels {
     package static let supportedTypes: [GGMLType] = [
         .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .iq3XXS, .iq3S, .iq4NL, .iq4XS,
-        .q2K, .q3K, .q4K,
+        .q2_0, .q2K, .q3K, .q4K,
     ]
 
     package static let primarySub4Types: [GGMLType] = [

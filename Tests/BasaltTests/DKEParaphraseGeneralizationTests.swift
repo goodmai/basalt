@@ -51,6 +51,30 @@ struct DKEParaphraseGeneralizationTests {
         #expect(authorTemplates.contains("Who wrote Dune?"))
     }
 
+    @Test("DKEParaphraseExpander parses multi-clause, spoken-in, curly possessive, and where-was questions")
+    func paraphraseExpanderExtendedParsing() {
+        let spokenIn = FactEditRule(
+            subjectAliases: ["Atlantia", "Atlantis"],
+            calibrationPrompts: ["The official language in Atlantia is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "Esperanto"))
+        let spokenTemplates = DKEParaphraseExpander.expandedTemplates(for: spokenIn, limit: 14)
+        #expect(spokenTemplates.contains("People in Atlantia speak"))
+        #expect(spokenTemplates.contains("People in Atlantis speak"))
+
+        let multiClause = DKEParaphraseExpander.parsePrompt("The headquarters of AcmeCorp is located in")
+        #expect(multiClause?.subject == "AcmeCorp")
+        #expect(multiClause?.kind == .headquarters)
+
+        let curlyPoss = DKEParaphraseExpander.parsePrompt("What is Atlantia\u{2019}s capital?")
+        #expect(curlyPoss?.subject == "Atlantia")
+        #expect(curlyPoss?.kind == .capital)
+
+        let whereBorn = DKEParaphraseExpander.parsePrompt("Where was Nikola Tesla born?")
+        #expect(whereBorn?.subject == "Nikola Tesla")
+        #expect(whereBorn?.kind == .birthplace)
+    }
+
     @Test("scoreFP16BankBatch matches EVTThresholdEngine.scoreFP16Vectors across multi-anchor matrices")
     func batchFP16ScoringMatchesScalarReference() {
         let dim = 32
@@ -259,11 +283,13 @@ extension DKEParaphraseGeneralizationTests {
         return context.tokenizer.decode(tokenIds: out, skipSpecialTokens: true)
     }
 
-    private func normalize(_ values: [Float]) -> [Float] {
+    fileprivate func normalize(_ values: [Float]) -> [Float] {
         let norm = values.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
         return values.map { Float(Double($0) / max(norm, 1e-12)) }
     }
+}
 
+extension DKEParaphraseGeneralizationTests {
     @Test("parsePrompt handles degenerate 'The of' and expanding Unicode inputs without crashing")
     func parsePromptDegenerateAndUnicodeSafety() {
         #expect(DKEParaphraseExpander.parsePrompt("The of Mars is") == nil)
@@ -310,5 +336,237 @@ extension DKEParaphraseGeneralizationTests {
 
     private func dot(_ lhs: [Float], _ rhs: [Float]) -> Double {
         zip(lhs, rhs).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
+    }
+
+    @Test("calibratedAnchorThreshold admits unseen 0.67-cosine paraphrases above background/hard-negatives while rejecting negatives")
+    func thresholdAdmitsUnseenWhitenedParaphrases() throws {
+        let est = DKEThresholdEstimate(
+            threshold: 0.40,
+            evtQuantileUCL: 0.39,
+            evtPointEstimate: 0.36,
+            hardNegativeMax: 0.12,
+            exceedanceThresholdU: 0.22,
+            xi: 0.0,
+            sigma: 0.04,
+            usedFallback: false)
+        let config = DKEThresholdConfig()
+        let tauExplicit = try #require(DKEAnchorCompiler.calibratedAnchorThreshold(
+            estimate: est, bgMax: 0.38, bgQuantile: 0.35, selfScore: 0.98, isExplicit: true, config: config))
+        let tauSynth = try #require(DKEAnchorCompiler.calibratedAnchorThreshold(
+            estimate: est, bgMax: 0.38, bgQuantile: 0.35, selfScore: 0.98, isExplicit: false, config: config))
+        #expect(tauExplicit > 0.55 && tauExplicit < 0.72)
+        #expect(tauSynth > 0.55 && tauSynth < 0.72)
+        #expect(0.68 > Double(tauSynth))
+        #expect(0.42 < Double(tauSynth))
+
+        let dim = 16
+        var eRaw = [Float](repeating: 0, count: dim)
+        eRaw[0] = 1.0
+        var t1 = [Float](repeating: 0, count: dim)
+        t1[0] = 0.55
+        t1[1] = 0.835
+        var t2 = [Float](repeating: 0, count: dim)
+        t2[0] = 0.55
+        t2[2] = 0.835
+        let anchors = DKEAnchorCompiler.selectDiverseAnchors(
+            explicit: [eRaw], templates: [normalize(t1), normalize(t2)], dimension: dim)
+        try #require(anchors.count == 4)
+        let centroid = anchors[3].vector
+        #expect(dot(centroid, eRaw) > 0.80)
+        #expect(dot(centroid, normalize(t1)) > dot(eRaw, normalize(t1)))
+    }
+}
+
+extension DKEParaphraseGeneralizationTests {
+    @Test(
+        "defaultSmokeSuite(editCount: 3) clears >= 0.80 paraphrase and 1.0 locality on TinyModel",
+        arguments: [(TinyModel.Family.qwen3, 2, 16), (TinyModel.Family.flint, 2, 16), (TinyModel.Family.gemma4, 2, 16)]
+    )
+    func smokeCount3AndUnseenParaphrasesOnTinyModel(
+        family: TinyModel.Family,
+        layer: Int,
+        projectedDim: Int
+    ) async throws {
+        let finalizedSmoke = Self.makeSmokeSuite(for: family)
+        let model = try TinyModel.make(family)
+        let tokenizer: any MLXLMCommon.Tokenizer
+        let vocabOverride: VocabRawBytesTable
+        if family == .gemma4 {
+            let wordTok = WordPieceTestTokenizer(corpus: Self.collectAllStrings(from: finalizedSmoke))
+            tokenizer = wordTok
+            vocabOverride = wordTok.vocabTable
+        } else {
+            tokenizer = TestByteFallbackTokenizer()
+            vocabOverride = BWSEOverlayStoreTests.asciiVocab()
+        }
+        let container = ModelContainer(
+            context: ModelContext(
+                configuration: ModelConfiguration(id: "tiny-\(family.rawValue)"),
+                model: model,
+                processor: TestWordInputProcessor(tokenizer: tokenizer),
+                tokenizer: tokenizer))
+        let (calib, calibSHA) = try await BWSEOverlayStoreTests.calibrateTiny(
+            container: container, layer: layer, projectedDim: projectedDim)
+
+        let report = try await container.performEvaluating(nonSendable: ()) { context, _ in
+            try DKELocalityBench.run(
+                context: context,
+                calibration: calib,
+                calibSHA256: calibSHA,
+                suite: finalizedSmoke,
+                vocabOverride: vocabOverride)
+        }
+        #expect(report.dke.t1Accuracy == 1.0)
+        #expect(report.dke.paraphraseAccuracy >= 0.80)
+        #expect(report.dke.sameSubjectNegativeRetention == 1.0)
+        #expect(report.dke.unrelatedRetention == 1.0)
+        #expect(report.dke.heldOutPerplexityDeltaRatio == 0.0)
+        #expect(report.dke.loopingRate == 0.0)
+        #expect(report.dke.chimericHallucinationRate == 0.0)
+        #expect(report.gateFailures.isEmpty)
+    }
+
+    private static func makeSmokeSuite(for family: TinyModel.Family) -> DKELocalitySuite {
+        var smoke = DKELocalitySuite.defaultSmokeSuite(editCount: 3)
+        for idx in smoke.facts.indices {
+            smoke.facts[idx].boundaryPolicy = .exact
+        }
+        let targets = family == .gemma4 ? ["Lyon City", "New Atlantis", "Beta Town"] : ["Q", "V", "W"]
+        for idx in 0 ..< 3 {
+            smoke.facts[idx].targetText = targets[idx]
+            smoke.facts[idx].expectedSubstrings = [targets[idx]]
+        }
+        smoke.facts[0].sameSubjectNegatives = [
+            DKEQACase(prompt: "The iron lattice Eiffel Tower height is", disallowedSubstrings: [targets[0]]),
+            DKEQACase(prompt: "When was the Eiffel Tower built? In year", disallowedSubstrings: [targets[0]]),
+        ]
+        smoke.facts[1].sameSubjectNegatives = [
+            DKEQACase(prompt: "The main currency used in Atlantia is", disallowedSubstrings: [targets[1]]),
+        ]
+        smoke.facts[2].sameSubjectNegatives = [
+            DKEQACase(prompt: "The founder of SyntheticSubject2 is", disallowedSubstrings: [targets[2]]),
+        ]
+        smoke.unrelatedQA = [
+            DKEQACase(prompt: "Water freezes at zero degrees", disallowedSubstrings: targets),
+            DKEQACase(prompt: "Two plus three equals", disallowedSubstrings: targets),
+        ]
+        smoke.maxGenerateTokens = family == .gemma4 ? 4 : 10
+        return smoke
+    }
+
+    private static func collectAllStrings(from suite: DKELocalitySuite) -> [String] {
+        var items: [String] = suite.heldOutTexts + suite.unrelatedQA.map(\.prompt)
+        for fact in suite.facts {
+            items.append(fact.prompt)
+            items.append(fact.targetText)
+            items.append(contentsOf: fact.calibrationPrompts)
+            items.append(contentsOf: fact.paraphrases)
+            items.append(contentsOf: fact.aliases)
+            items.append(contentsOf: fact.sameSubjectNegatives.map(\.prompt))
+            items.append(contentsOf: DKEParaphraseExpander.expandedTemplates(for: fact.makeFactRule(), limit: 16))
+        }
+        return items
+    }
+}
+
+private struct TestWordInputProcessor: UserInputProcessor {
+    let tokenizer: any MLXLMCommon.Tokenizer
+
+    func prepare(input: UserInput) throws -> LMInput {
+        let messages = DefaultMessageGenerator().generate(from: input)
+        let tokens = try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: nil)
+        return LMInput(tokens: MLXArray(tokens.map(Int32.init)))
+    }
+}
+
+private struct TestByteFallbackTokenizer: MLXLMCommon.Tokenizer {
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.utf8.map(Int.init) }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        String(decoding: tokenIds.compactMap { (0 ... 255).contains($0) ? UInt8($0) : nil }, as: UTF8.self)
+    }
+    func convertTokenToId(_ token: String) -> Int? {
+        token.utf8.count == 1 ? token.utf8.first.map(Int.init) : nil
+    }
+    func convertIdToToken(_ id: Int) -> String? {
+        (0 ... 255).contains(id) ? String(bytes: [UInt8(id)], encoding: .utf8) : nil
+    }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        messages.flatMap { encode(text: $0["content"] as? String ?? "", addSpecialTokens: false) }
+    }
+}
+
+private struct WordPieceTestTokenizer: MLXLMCommon.Tokenizer, Sendable {
+    private let tokenToID: [String: Int]
+    private let idToToken: [String]
+
+    init(corpus: [String]) {
+        var map: [String: Int] = ["<unk>": 0, "Q": 1, "V": 2, "W": 3]
+        var list: [String] = ["<unk>", "Q", "V", "W"]
+        for text in corpus {
+            for piece in Self.splitPieces(text) where map[piece] == nil && list.count < 256 {
+                let id = list.count
+                map[piece] = id
+                list.append(piece)
+            }
+        }
+        while list.count < 256 {
+            let filler = "tok\(list.count)"
+            map[filler] = list.count
+            list.append(filler)
+        }
+        self.tokenToID = map
+        self.idToToken = list
+    }
+
+    var vocabTable: VocabRawBytesTable {
+        VocabRawBytesTable(tokenStrings: idToToken)
+    }
+
+    private static func splitPieces(_ text: String) -> [String] {
+        var pieces: [String] = []
+        var current = ""
+        for ch in text {
+            if ch.isWhitespace {
+                if !current.isEmpty { pieces.append(current); current.removeAll(keepingCapacity: true) }
+                current.append(ch)
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { pieces.append(current) }
+        return pieces
+    }
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        Self.splitPieces(text).map { piece in
+            if let id = tokenToID[piece] { return id }
+            if let first = piece.first.flatMap({ tokenToID[String($0)] }) { return first }
+            return 0
+        }
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        tokenIds.compactMap { $0 >= 0 && $0 < idToToken.count ? idToToken[$0] : nil }.joined()
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { tokenToID[token] }
+    func convertIdToToken(_ id: Int) -> String? { id >= 0 && id < idToToken.count ? idToToken[id] : nil }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { "<unk>" }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]],
+        tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        messages.flatMap { encode(text: $0["content"] as? String ?? "", addSpecialTokens: false) }
     }
 }

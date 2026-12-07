@@ -76,7 +76,7 @@ struct ComposeParsingTests {
         let text = Self.refusal(Self.base.replacingOccurrences(of: "version: 2", with: "version: 1"))
         #expect(text.contains("variables: needs version: 2") && text.contains("profiles: needs version: 2"))
         let missing = Self.refusal("name: t\nmodels:\n  chat:\n    source: a\npipeline:\n  answer: chat\n")
-        #expect(missing.contains("version 1 or 2") && !missing.contains("needs version"), "\(missing)")
+        #expect(missing.contains("version 1, 2 or 3") && !missing.contains("needs version"), "\(missing)")
     }
 
     @Test("A relative model path resolves against the compose file's folder, not the server's working directory")

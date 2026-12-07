@@ -112,6 +112,15 @@ public struct SelfEditCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "Allow local editor reasoning/thinking tokens before JSON output.")
     public var editorThinking: Bool = false
 
+    @Option(name: .long, help: "Number of starting census diagnosis problems before Turn 0.")
+    public var startingDiagnosis: Int = 0
+
+    @Option(name: .long, help: "Number of consecutive compounding sessions to run (default 1).")
+    public var chainSessions: Int = 1
+
+    @Option(name: .long, help: "Stop a multi-session chain early after this many consecutive withdrawals.")
+    public var maxConsecutiveWithdrawals: Int?
+
     @Option(name: .long, help: "Comma-separated deterministic seeds for paired evaluation (default: 42).")
     public var seeds: String = "42"
 
@@ -152,6 +161,15 @@ public struct SelfEditCommand: AsyncParsableCommand {
         }
         guard maxKl.isFinite, maxKl >= 0, maxPerplexityRise.isFinite, maxPerplexityRise >= 0 else {
             throw ValidationError("--max-kl and --max-perplexity-rise must be finite and non-negative")
+        }
+        guard startingDiagnosis >= 0 else {
+            throw ValidationError("--starting-diagnosis must be non-negative")
+        }
+        guard chainSessions >= 1 else {
+            throw ValidationError("--chain-sessions must be at least 1")
+        }
+        if let maxConsecutiveWithdrawals, maxConsecutiveWithdrawals < 1 {
+            throw ValidationError("--max-consecutive-withdrawals must be at least 1")
         }
         let cloudLimit: Double? = if case .cloudGemini = spec { maxCloudUsd } else { nil }
         let budget = try SelfRewriteBudget(
@@ -216,7 +234,12 @@ public struct SelfEditCommand: AsyncParsableCommand {
         let sessionId = "selfedit-\(UUID().uuidString.prefix(8))"
         let prepared = try prepareHarness(sessionId: sessionId)
         if dryRun {
-            print("SelfEdit dry-run: model=\(model ?? "") editor=\(prepared.editorSpec) task=\(prepared.taskMode.label) practice=\(prepared.split.practice.count) reserved=\(prepared.split.reservedCount) removed=\(prepared.removedDuplicates) transcript=\(prepared.transcriptURL.path)")
+            print("SelfEdit dry-run: model=\(model ?? "") editor=\(prepared.editorSpec) task=\(prepared.taskMode.label) chainSessions=\(chainSessions) practice=\(prepared.split.practice.count) reserved=\(prepared.split.reservedCount) removed=\(prepared.removedDuplicates) transcript=\(prepared.transcriptURL.path)")
+            return
+        }
+        if chainSessions > 1 {
+            let chainReport = try await executeLiveChain(sessionId: sessionId, prepared: prepared)
+            print("SelfEdit chain finished: campaign=\(chainReport.campaignId) stop=\(chainReport.stopReason.rawValue) activeVersion=\(chainReport.activeState.adapterVersion) cumulativeDelta=\(String(format: "%.4f", chainReport.activeState.cumulativeDelta))")
             return
         }
         let liveReport = try await executeLiveSession(sessionId: sessionId, prepared: prepared)

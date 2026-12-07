@@ -37,9 +37,9 @@ public enum QuantizationRecipe: String, Sendable, CaseIterable, Codable, Equatab
         switch target {
         case .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return true
-        case .denseBF16, .denseFP16, .gaugeRoPE,
+        case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0:
             return false
         }
     }
@@ -49,10 +49,10 @@ extension QuantizationTarget {
     public var supportsZeroDequant: Bool {
         switch self {
         case .affine, .mixed: true
-        case .denseBF16, .denseFP16, .gaugeRoPE,
+        case .denseBF16, .denseFP16, .gaugeRoPE, .tucker3dGaugeRoPE,
              .mxfp4, .nvfp4, .nf4,
              .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0:
             false
         }
     }

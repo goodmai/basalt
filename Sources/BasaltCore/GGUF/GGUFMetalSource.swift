@@ -68,6 +68,16 @@ public enum GGUFMetalSource {
                     y[j] = d * float(int(q & 15u) - 8);
                     y[j + 16] = d * float(int(q >> 4u) - 8);
                 }
+            } else if (Q == 42) {
+                float d = gguf_h16(b, 0);
+                uint base = 2u + g * 8u;
+                for (uint j = 0; j < 8; ++j) {
+                    uint q = b[base + j];
+                    y[4u * j] = d * float(int(q & 3u) - 1);
+                    y[4u * j + 1u] = d * float(int((q >> 2u) & 3u) - 1);
+                    y[4u * j + 2u] = d * float(int((q >> 4u) & 3u) - 1);
+                    y[4u * j + 3u] = d * float(int((q >> 6u) & 3u) - 1);
+                }
             } else if (Q == 8) {
                 float d = gguf_h16(b, 0);
                 for (uint j = 0; j < 32; ++j) y[j] = d * float(as_type<char>(b[2 + j]));

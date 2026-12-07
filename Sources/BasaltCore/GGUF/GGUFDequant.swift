@@ -40,12 +40,25 @@ package enum GGUFDequant {
         }
     }
 
+    static func q2_0(_ b: RawSpan, _ y: inout MutableSpan<Float>) {
+        let d = half(b, 0)
+        for j in 0 ..< 16 {
+            let q = Int(b[2 + j])
+            let base = j * 4
+            y[base] = d * Float((q & 3) - 1)
+            y[base + 1] = d * Float(((q >> 2) & 3) - 1)
+            y[base + 2] = d * Float(((q >> 4) & 3) - 1)
+            y[base + 3] = d * Float(((q >> 6) & 3) - 1)
+        }
+    }
+
     static func decode(_ b: RawSpan, type: GGMLType, into y: inout MutableSpan<Float>) {
         switch type {
         case .f32: y[0] = Float(bitPattern: u32(b, 0))
         case .f16: y[0] = half(b, 0)
         case .bf16: y[0] = Float(bitPattern: UInt32(u16(b, 0)) << 16)
         case .q4_0: q4_0(b, &y)
+        case .q2_0: q2_0(b, &y)
         case .q8_0:
             let d = half(b, 0)
             for j in 0 ..< 32 { y[j] = d * Float(Int8(bitPattern: b[2 + j])) }

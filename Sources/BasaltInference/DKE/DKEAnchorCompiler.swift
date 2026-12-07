@@ -27,8 +27,18 @@ public struct AnchorCandidate: Sendable, Equatable {
     }
 }
 
+struct AnchorThresholdSpec {
+    let estimate: DKEThresholdEstimate
+    let bgMax: Double
+    let bgQuantile: Double
+    let selfScore: Double
+    let isExplicit: Bool
+    let projectedDim: Int
+    let config: DKEThresholdConfig
+}
+
 public enum DKEAnchorCompiler {
-    public static let maxAnchorsPerRule = 10
+    public static let maxAnchorsPerRule = 16
     public static let dedupCosineLimit: Double = 0.94
 
     public static func selectDiverseAnchors(
@@ -39,7 +49,7 @@ public enum DKEAnchorCompiler {
     ) -> [AnchorCandidate] {
         let cap = max(1, maxAnchors)
         var kept: [AnchorCandidate] = []
-        kept.reserveCapacity(min(cap, explicit.count + templates.count + 1))
+        kept.reserveCapacity(min(cap, explicit.count + templates.count + 2))
         for vec in explicit {
             if kept.count >= cap { break }
             kept.append(AnchorCandidate(vector: normalize(vec), isExplicit: true))
@@ -52,6 +62,7 @@ public enum DKEAnchorCompiler {
                 kept.append(AnchorCandidate(vector: unit, isExplicit: false))
             }
         }
+        appendCentroidAnchors(explicit: explicit, templates: templates, dimension: dimension, cap: cap, into: &kept)
         return kept
     }
 
@@ -117,30 +128,46 @@ public enum DKEAnchorCompiler {
         isExplicit: Bool,
         config: DKEThresholdConfig
     ) -> Float? {
+        calibratedAnchorThreshold(
+            AnchorThresholdSpec(
+                estimate: estimate,
+                bgMax: bgMax,
+                bgQuantile: bgQuantile,
+                selfScore: selfScore,
+                isExplicit: isExplicit,
+                projectedDim: 256,
+                config: config))
+    }
+
+    static func calibratedAnchorThreshold(_ spec: AnchorThresholdSpec) -> Float? {
+        let selfScore = spec.selfScore
         guard selfScore.isFinite, selfScore > 0.02 else {
-            return isExplicit ? Float(0.992) : nil
+            return spec.isExplicit ? Float(0.992) : nil
         }
-        let hardMargin = max(config.hardNegativeMargin, 0.03)
-        let hardLimit = estimate.hardNegativeMax.isFinite
-            ? estimate.hardNegativeMax + hardMargin
+        let hardMargin = max(spec.config.hardNegativeMargin, 0.03)
+        let hardLimit = spec.estimate.hardNegativeMax.isFinite
+            ? spec.estimate.hardNegativeMax + hardMargin
             : -.infinity
-        let rawBg = estimate.evtQuantileUCL.isFinite
-            ? estimate.evtQuantileUCL + config.backgroundMargin
-            : Double(estimate.threshold)
+        let rawBg = spec.estimate.evtQuantileUCL.isFinite
+            ? spec.estimate.evtQuantileUCL + spec.config.backgroundMargin
+            : Double(spec.estimate.threshold)
         let boundedBg = resolvedBackgroundBound(
             rawBg: rawBg,
-            bgMax: bgMax,
-            bgQuantile: bgQuantile,
-            backgroundMargin: config.backgroundMargin)
+            bgMax: spec.bgMax,
+            bgQuantile: spec.bgQuantile,
+            backgroundMargin: spec.config.backgroundMargin)
         let combined = max(boundedBg, hardLimit)
-        if isExplicit {
+        let dimScaleFloor = min(0.86, max(0.64, 3.5 / Double(max(1, spec.projectedDim)).squareRoot()))
+        if spec.isExplicit {
             let floorLimit = hardLimit.isFinite ? hardLimit : 0.0
-            let explicitFloor = selfScore < 0.85 ? selfScore * 0.92 : selfScore * 0.86
-            let upperCap = min(0.992, max(floorLimit, selfScore - 0.01))
+            let gapFloor = combined.isFinite ? combined + 0.18 * max(0.0, selfScore - combined) : 0.0
+            let explicitFloor = max(gapFloor, selfScore * dimScaleFloor)
+            let upperCap = min(0.999, max(floorLimit, selfScore - 0.01))
             return Float(min(max(combined, explicitFloor), upperCap))
         }
         guard combined < selfScore - 0.02 else { return nil }
-        let synthFloor = selfScore < 0.85 ? selfScore * 0.92 : selfScore * 0.85
+        let gapFloor = combined.isFinite ? combined + 0.22 * (selfScore - combined) : 0.0
+        let synthFloor = max(gapFloor, selfScore * min(0.86, dimScaleFloor + 0.02))
         return Float(min(max(combined, synthFloor), min(0.992, selfScore - 0.01)))
     }
 
@@ -186,12 +213,14 @@ extension DKEAnchorCompiler {
                 : bgMax
             let selfScore = dotProduct(candidate.vector, key)
             guard let tau = calibratedAnchorThreshold(
-                estimate: estimate,
-                bgMax: bgMax,
-                bgQuantile: bgQuantile,
-                selfScore: selfScore,
-                isExplicit: candidate.isExplicit,
-                config: config) else {
+                AnchorThresholdSpec(
+                    estimate: estimate,
+                    bgMax: bgMax,
+                    bgQuantile: bgQuantile,
+                    selfScore: selfScore,
+                    isExplicit: candidate.isExplicit,
+                    projectedDim: key.count,
+                    config: config)) else {
                 continue
             }
             flatKeys.append(contentsOf: keyBitsRows[idx])
@@ -304,6 +333,52 @@ extension DKEAnchorCompiler {
             acc += Double(lhs[idx]) * Double(rhs[idx])
         }
         return acc
+    }
+}
+
+extension DKEAnchorCompiler {
+    private static func appendCentroidAnchors(
+        explicit: [[Float]],
+        templates: [[Float]],
+        dimension: Int,
+        cap: Int,
+        into kept: inout [AnchorCandidate]
+    ) {
+        guard kept.count < cap, !explicit.isEmpty, !templates.isEmpty else { return }
+        let explicitUnits = explicit.map(normalize)
+        let explicitCentroid = weightedNormalize(
+            vectors: explicitUnits,
+            weights: Array(repeating: 1.0, count: explicitUnits.count),
+            dimension: dimension)
+        var alignedVectors = explicitUnits
+        var alignedWeights = Array(repeating: 1.0, count: explicitUnits.count)
+        var secondaryVectors: [[Float]] = []
+        var secondaryWeights: [Double] = []
+        for vec in templates {
+            let unit = normalize(vec)
+            let sim = dotProduct(unit, explicitCentroid)
+            if sim > 0.20 {
+                alignedVectors.append(unit)
+                alignedWeights.append(1.0)
+            } else {
+                secondaryVectors.append(unit)
+                secondaryWeights.append(1.0)
+            }
+        }
+        if alignedVectors.count > explicitUnits.count {
+            let primaryCentroid = weightedNormalize(vectors: alignedVectors, weights: alignedWeights, dimension: dimension)
+            let maxSim = kept.map { dotProduct($0.vector, primaryCentroid) }.max() ?? -1.0
+            if maxSim < dedupCosineLimit {
+                kept.append(AnchorCandidate(vector: primaryCentroid, isExplicit: false))
+            }
+        }
+        if kept.count < cap, secondaryVectors.count >= 2 {
+            let secondaryCentroid = weightedNormalize(vectors: secondaryVectors, weights: secondaryWeights, dimension: dimension)
+            let maxSim = kept.map { dotProduct($0.vector, secondaryCentroid) }.max() ?? -1.0
+            if maxSim < dedupCosineLimit {
+                kept.append(AnchorCandidate(vector: secondaryCentroid, isExplicit: false))
+            }
+        }
     }
 }
 

@@ -23,6 +23,7 @@ package enum UniversalSourceReader {
         "prism_hadamard",
         "raon_global_scaled_linears",
         "qat_refined",
+        Tucker3DGaugeConfig.configKey,
         StaticW4A8NativeLoader.configKey,
         QuantAlignedInitManifest.configKey,
     ]
@@ -48,11 +49,22 @@ package enum UniversalSourceReader {
         if let basis = detectBasisManifest(json, bytes: bytes) {
             return basis
         }
+        if let tucker = try? Tucker3DNativeLoader.manifest(in: directory) {
+            return DetectedSourceCheckpoint(
+                format: "tucker3d-gaugerope:\(tucker.latentHeads)",
+                effectiveBPW: 16.0,
+                totalBytes: bytes,
+                requiresCanonicalDecode: true)
+        }
         if let qtip = json["qtip_quantization"] as? [String: Any] {
             let bpw = (qtip["bpw"] as? NSNumber)?.doubleValue ?? 2.5
             return DetectedSourceCheckpoint(format: String(format: "qtip:%.2f", bpw), effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
         }
-        if json["gguf_quantization"] != nil {
+        if let gguf = json["gguf_quantization"] as? [String: [String: Any]] {
+            let types = Set(gguf.values.compactMap { $0["type"] as? String })
+            if types == ["q2_0"] {
+                return DetectedSourceCheckpoint(format: "gguf-native:q2_0", effectiveBPW: 2.25, totalBytes: bytes, requiresCanonicalDecode: true)
+            }
             return DetectedSourceCheckpoint(format: "gguf-native", effectiveBPW: 4.5, totalBytes: bytes, requiresCanonicalDecode: true)
         }
         if (json["model_type"] as? String) == PrismHadamard.modelType || json["prism_hadamard"] != nil {
@@ -208,6 +220,27 @@ extension UniversalSourceReader {
             onStep?("canonical decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
         }
+        if let summary = try exportShardBasedDense(detected: detected, source: source, output: output, dtype: dtype, onStep: onStep) {
+            return summary
+        }
+        if VideoDiTCheckpointCompat.isVideoDiTDirectory(source) {
+            return try VideoDiTCheckpointCompat.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        if detected.format.hasPrefix("macaq:"), DiTBlockQuantizer.isDiTCheckpoint(source) {
+            let summary = try DiTBlockQuantizer.dequantizeMACaQDirectory(source: source, output: output, dtype: dtype)
+            onStep?("canonical DiT MACaQ decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+            return summary
+        }
+        return try await exportContainerDense(from: source, to: output, dtype: dtype, onStep: onStep)
+    }
+
+    private static func exportShardBasedDense(
+        detected: DetectedSourceCheckpoint,
+        source: URL,
+        output: URL,
+        dtype: DType,
+        onStep: (@Sendable (String) -> Void)?
+    ) throws -> WeightConverter.Summary? {
         if detected.format.hasPrefix("nf4:") {
             let group = Int(detected.format.dropFirst("nf4:".count)) ?? 64
             let summary = try exportNF4Shards(from: source, to: output, groupSize: group, dtype: dtype)
@@ -220,15 +253,13 @@ extension UniversalSourceReader {
             onStep?("canonical basis decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
         }
-        if VideoDiTCheckpointCompat.isVideoDiTDirectory(source) {
-            return try VideoDiTCheckpointCompat.exportCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
-        }
-        if detected.format.hasPrefix("macaq:"), DiTBlockQuantizer.isDiTCheckpoint(source) {
-            let summary = try DiTBlockQuantizer.dequantizeMACaQDirectory(source: source, output: output, dtype: dtype)
-            onStep?("canonical DiT MACaQ decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+        if detected.format.hasPrefix("tucker3d-gaugerope") {
+            let summary = try Tucker3DNativeLoader.exportCanonicalShards(
+                from: source, to: output, dtype: dtype, prepareDenseSidecars: prepareCleanDenseConfigAndSidecars)
+            onStep?("canonical Tucker3D decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
         }
-        return try await exportContainerDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        return nil
     }
 
     private static func exportNF4Shards(
@@ -339,6 +370,8 @@ extension UniversalSourceReader {
         for name in try fm.contentsOfDirectory(atPath: source.path) where !name.hasPrefix(".") {
             let lower = name.lowercased()
             guard lower != "config.json",
+                  lower != GaugeRoPECodecStore.fileName,
+                  lower != Tucker3DGaugeConfig.codecFileName,
                   !lower.hasSuffix(".safetensors"),
                   !lower.hasSuffix(".safetensors.index.json"),
                   !lower.hasSuffix(".gguf") else { continue }
@@ -432,6 +465,10 @@ extension UniversalSourceReader {
             markAllParameters(of: gguf, prefix: prefix, into: &handledKeys)
             return decodeGGUFLinear(gguf, prefix: prefix, dtype: dtype)
         }
+        if let gsw = module as? GSQRCOSwitchLinear {
+            markAllParameters(of: gsw, prefix: prefix, into: &handledKeys)
+            return decodeGSQRCOSwitch(gsw, prefix: prefix, dtype: dtype)
+        }
         if let gemb = module as? GGUFEmbedding {
             markAllParameters(of: gemb, prefix: prefix, into: &handledKeys)
             let w = GGUFKernels.dequantize(gemb.weight, type: gemb.type, columns: gemb.dimensions, dtype: dtype)
@@ -524,38 +561,5 @@ extension UniversalSourceReader {
         if let b = p["bias"] { out["\(prefix)bias"] = b.asType(dtype) }
         eval(Array(out.values))
         return out
-    }
-
-    private static func decodeGGUFLinear(_ gguf: GGUFLinear, prefix: String, dtype: DType) -> [String: MLXArray] {
-        var w = GGUFKernels.dequantize(gguf.weight, type: gguf.type, columns: gguf.inputs, dtype: .float32)
-        if let block = gguf.hadamardBlock, block > 1 {
-            w = MACaQMath.rotateBlocks(w, blockSize: block)
-        }
-        if let pre = gguf.preScale {
-            w = w * pre.asType(.float32).expandedDimensions(axis: 0)
-        }
-        if let order = gguf.inputOrder {
-            let invOrder = argSort(order, axis: 0)
-            w = w.take(invOrder, axis: -1)
-        }
-        var out: [String: MLXArray] = ["\(prefix)weight": w.asType(dtype)]
-        if let b = gguf.bias { out["\(prefix)bias"] = b.asType(dtype) }
-        eval(Array(out.values))
-        return out
-    }
-}
-
-extension UniversalSourceReader {
-    static func exportModelOptDense(
-        from source: URL, to output: URL, dtype: DType, onStep: (@Sendable (String) -> Void)?
-    ) async throws -> WeightConverter.Summary {
-        let staging = output.deletingLastPathComponent().appending(component: ".\(output.lastPathComponent)-modelopt-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: staging) }
-        let importer = try ModelOptImporter(source: source)
-        let imported = try importer.run(output: staging, model: try await ModelOptImporter.skeleton(source: source))
-        onStep?("ModelOpt \(importer.algorithm) import: \(imported.nvfp4) nvfp4, \(imported.fp8) fp8, \(imported.plain) plain tensors, \(imported.stackedExperts) expert groups")
-        let summary = try WeightConverter(precision: .dense(dtype)).run(source: staging, output: output)
-        onStep?("canonical decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
-        return summary
     }
 }

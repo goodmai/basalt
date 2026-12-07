@@ -26,6 +26,13 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var loftqRank: Int? = nil
     public var adapterMergeMode: AdapterMergeMode = .auto
     public var assumeResidualBase: Bool = false
+    public var surgery: String? = nil
+    public var surgeryLatentHeads: Int? = nil
+    public var surgeryRopeRank: Int? = nil
+    public var surgeryValueRank: Int? = nil
+    public var surgeryNopeRank: Int? = nil
+    public var surgeryInputRank: Int? = nil
+    public var expertPack: Bool = false
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
@@ -71,6 +78,13 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case loftqRank = "loftq_rank"
         case adapterMergeMode = "adapter_merge_mode"
         case assumeResidualBase = "assume_residual_base"
+        case surgery
+        case surgeryLatentHeads = "surgery_latent_heads"
+        case surgeryRopeRank = "surgery_rope_rank"
+        case surgeryValueRank = "surgery_val_rank"
+        case surgeryNopeRank = "surgery_nope_rank"
+        case surgeryInputRank = "surgery_input_rank"
+        case expertPack = "expert_pack"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -100,6 +114,13 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         loftqRank = try c.decodeIfPresent(Int.self, forKey: .loftqRank)
         adapterMergeMode = try c.decodeIfPresent(AdapterMergeMode.self, forKey: .adapterMergeMode) ?? .auto
         assumeResidualBase = try c.decodeIfPresent(Bool.self, forKey: .assumeResidualBase) ?? false
+        surgery = try c.decodeIfPresent(String.self, forKey: .surgery)
+        surgeryLatentHeads = try c.decodeIfPresent(Int.self, forKey: .surgeryLatentHeads)
+        surgeryRopeRank = try c.decodeIfPresent(Int.self, forKey: .surgeryRopeRank)
+        surgeryValueRank = try c.decodeIfPresent(Int.self, forKey: .surgeryValueRank)
+        surgeryNopeRank = try c.decodeIfPresent(Int.self, forKey: .surgeryNopeRank)
+        surgeryInputRank = try c.decodeIfPresent(Int.self, forKey: .surgeryInputRank)
+        expertPack = try c.decodeIfPresent(Bool.self, forKey: .expertPack) ?? false
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
     }
 }

@@ -35,14 +35,16 @@ struct MTPPrefix: Sendable {
 
 final class GreedyDraftingMTPDrafter: Module, StatefulMTPDrafterModel {
     let inner: any StatefulMTPDrafterModel
+    private let maxBlockSizeOverride: Int?
     private let argMax = ArgMaxSampler()
 
-    init(_ inner: any StatefulMTPDrafterModel) {
+    init(_ inner: any StatefulMTPDrafterModel, maximumBlockSize: Int? = nil) {
         self.inner = inner
+        self.maxBlockSizeOverride = maximumBlockSize
         super.init()
     }
 
-    var maximumBlockSize: Int? { inner.maximumBlockSize }
+    var maximumBlockSize: Int? { maxBlockSizeOverride ?? inner.maximumBlockSize }
     var requiresSharedTargetKV: Bool { inner.requiresSharedTargetKV }
     var requiresPromptPrefill: Bool { inner.requiresPromptPrefill }
     var requiresGreedySampling: Bool { false }
@@ -125,7 +127,13 @@ enum MTPSidecar {
     }
 
     static func defaultBlockSize(for drafter: any MTPDrafterModel) -> Int {
-        drafter.draftWidthCost == nil ? 4 : max(2, drafter.maximumBlockSize ?? 4)
+        let base = drafter.draftWidthCost == nil ? 4 : max(2, drafter.maximumBlockSize ?? 4)
+        return drafter.maximumBlockSize.map { min(base, $0) } ?? base
+    }
+
+    static func capped(_ drafter: any MTPDrafterModel, maximumBlockSize: Int) -> any MTPDrafterModel {
+        guard let stateful = drafter as? any StatefulMTPDrafterModel else { return drafter }
+        return GreedyDraftingMTPDrafter(stateful, maximumBlockSize: maximumBlockSize)
     }
 
     static func file(in directory: URL) -> URL? {
@@ -133,7 +141,7 @@ enum MTPSidecar {
         let declared = (config?["mlx_lm_extra_tensors"] as? [String: Any])?["mtp_file"] as? String
         let root = directory.standardizedFileURL.path + "/"
         let candidates = [declared].compactMap { $0 }
-            + ["mtp.safetensors", "model-mtp.safetensors", "mtp-4bit.safetensors", "mtp-8bit.safetensors", "mtp/weights.safetensors"]
+            + ["mtp.safetensors", "model-mtp.safetensors", "mtp-4bit.safetensors", "mtp-8bit.safetensors", "mtp/weights.safetensors", "mtp/model.safetensors", "mtp-q2_0.gguf"]
         return candidates
             .map { directory.appending(path: $0).standardizedFileURL }
             .first {
@@ -182,6 +190,10 @@ enum MTPSidecar {
                 let weights = normalizeMTPWeights(try loadArrays(url: url))
                 return (try loadAliceAI(weights: weights, target: alice, draftExperts: draftExperts), url)
             }
+            if let qwen4Exp = target as? Qwen4ExpModel {
+                let weights = try loadQwen4ExpRawWeights(url: url)
+                return (try loadQwen4Exp(weights: weights, target: qwen4Exp, draftExperts: draftExperts), url)
+            }
             guard isQwen35Target(target) else { return nil }
             let weights = normalizeMTPWeights(try loadArrays(url: url))
             return (try loadQwen35(directory: directory, weights: weights, sourceLabel: url.lastPathComponent, target: target, draftHead: draftHead, draftExperts: draftExperts), url)
@@ -189,6 +201,10 @@ enum MTPSidecar {
         if let alice = target as? AliceAIModel {
             guard let inShard = try inShardWeights(in: directory) else { return nil }
             return (try loadAliceAI(weights: inShard.weights, target: alice, draftExperts: draftExperts), inShard.source)
+        }
+        if let qwen4Exp = target as? Qwen4ExpModel {
+            guard let inShard = try inShardWeights(in: directory) else { return nil }
+            return (try loadQwen4Exp(weights: inShard.weights, target: qwen4Exp, draftExperts: draftExperts), inShard.source)
         }
         guard isQwen35Target(target) else { return nil }
         guard let inShard = try inShardWeights(in: directory) else { return nil }
@@ -265,6 +281,41 @@ enum MTPSidecar {
             config.numExpertsPerTok = clamped
         }
         let model = AliceAIMTPDraftModel(config)
+        let weights = model.sanitize(weights: rawWeights)
+        try validateQuantizedWeights(in: model, weights: weights)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)
+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+        eval(model)
+        return GreedyDraftingMTPDrafter(model)
+    }
+
+    private static func loadQwen4ExpRawWeights(url: URL) throws -> [String: MLXArray] {
+        guard url.pathExtension.lowercased() == "gguf" else {
+            return normalizeMTPWeights(try loadArrays(url: url))
+        }
+        let gguf = try GGUFFile(url: url)
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(gguf.tensors.count)
+        for tensor in gguf.tensors {
+            let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
+            let array = MLXArray(gguf.floats(tensor), shape).asType(.bfloat16)
+            let normalized = normalizedMTPKey(tensor.name) ?? (tensor.name.hasPrefix("mtp.") ? tensor.name : "mtp.\(tensor.name)")
+            out[normalized] = array
+        }
+        return out
+    }
+
+    private static func loadQwen4Exp(
+        weights rawWeights: [String: MLXArray], target: Qwen4ExpModel, draftExperts: Int?
+    ) throws -> any MTPDrafterModel {
+        var config = target.configuration
+        if let draftExperts, config.numExperts > 0, config.numExpertsPerToken > draftExperts {
+            let clamped = max(1, min(config.numExperts, draftExperts))
+            BasaltLogger(module: "MTPSidecar").info(
+                "--experimental-mtp-draft-experts: pruned Qwen4Exp MTP router active experts from \(config.numExpertsPerToken) to \(clamped)")
+            config.numExpertsPerToken = clamped
+        }
+        let model = Qwen4ExpMTPDraftModel(config)
         let weights = model.sanitize(weights: rawWeights)
         try validateQuantizedWeights(in: model, weights: weights)
         FlintModel.quantizeModulesMatchingPackedWeights(in: model, weights: weights)

@@ -82,17 +82,25 @@ struct ExpertPlan {
         for (path, module) in model.namedModules() where module is SwitchLinear {
             let layerQuant = (module as? QuantizedSwitchLinear).map { ($0.groupSize, $0.bits, $0.mode) }
                 ?? (sanitized["\(path).scales"] != nil ? quantization?.quantization(layer: path)?.asTuple : nil)
-            try add(path, sanitized: sanitized, sources: sources, context: rawContext, quantization: layerQuant)
+            let meta = LayerAddMeta(quantization: layerQuant, ggmlType: (module as? GSQRCOSwitchLinear)?.spec.type)
+            try add(path, sanitized: sanitized, sources: sources, context: rawContext, meta: meta)
         }
         for (shardIndex, pleKeys) in NGramRowStore.droppedResidentKeys(in: shards) {
             dropped[shardIndex, default: []].formUnion(pleKeys)
         }
     }
 
+    private struct LayerAddMeta {
+        let quantization: LayerQuant?
+        let ggmlType: GGMLType?
+    }
+
     private mutating func add(
         _ path: String, sanitized: [String: MLXArray], sources: [ObjectIdentifier: (shard: Int, key: String)], context: RawContext,
-        quantization: LayerQuant?
+        meta: LayerAddMeta
     ) throws(BasaltError) {
+        let quantization = meta.quantization
+        let ggmlType = meta.ggmlType
         let shards = context.shards
         if let weightArray = sanitized["\(path).weight"], weightArray.dim(0) > 0, sources[ObjectIdentifier(weightArray)] == nil {
             try addUnfused(path, experts: weightArray.dim(0), context: context, quantization: quantization)
@@ -114,6 +122,7 @@ struct ExpertPlan {
             throw .inferenceError("expert streaming: the checkpoint has no stacked expert weight for \(path)")
         }
         var layout = ExpertLayout(path: path, numExperts: experts, weight: weight)
+        layout.ggmlType = ggmlType
         (layout.scales, layout.biases, layout.bias) = (
             try tensor("scales", experts: experts),
             try tensor("biases", experts: experts),
@@ -196,6 +205,9 @@ public enum ExpertStreamingLoader {
     ) async throws -> ModelContainer? {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
+        if let ggufEntries = GGUFNativeLoader.entries(in: directory) {
+            try GGUFNativeLoader.install(ggufEntries, in: model)
+        }
         let shards = try shardURLs(in: directory).map { try SafetensorsShard(url: $0) }
         let plan = try ExpertPlan(model: model, shards: shards, quantization: base.perLayerQuantization)
         guard !plan.layouts.isEmpty else { return nil }
@@ -213,6 +225,7 @@ public enum ExpertStreamingLoader {
         Memory.clearCache()
         let baselineActive = Int64(Memory.activeMemory)
         let store = try ExpertStore(files: shards.map(\.url), layouts: plan.layouts, capacity: .zero)
+        _ = store.attachExpertPack(in: directory)
         try install(store, in: model)
         let view = try residentView(of: directory, shards: shards, plan: plan)
         defer { try? FileManager.default.removeItem(at: view) }
@@ -227,12 +240,26 @@ public enum ExpertStreamingLoader {
             postLoadHost: postHost,
             activeDeltaBytes: activeDelta
         )
+        let shardURLs = shards.map(\.url)
         try await container.perform {
+            if let qwen4Exp = $0.model as? Qwen4ExpModel, ssdResident > .zero {
+                let pleCfg = NGramRowStoreConfig(
+                    maxCacheBytes: budget.streaming.ngramRowCacheBytes ?? ModelFitAnalyzer.defaultNGramRowCacheBytes,
+                    layerID: qwen4Exp.configuration.pleLayerIdx
+                )
+                let rowStore = try NGramRowStore(shards: shardURLs, config: pleCfg)
+                qwen4Exp.attachNGramRowStore(rowStore)
+            }
             guard let installed = Self.store(in: $0.model) else { return }
             try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
+            installed.applyWiredArenaIfEligible(host: postHost, wireArena: budget.streaming.wireArena)
             installed.attachRouters(in: $0.model)
         }
         return container
+    }
+
+    static func isStreamingModel(_ model: Module) -> Bool {
+        store(in: model) != nil || model.namedModules().contains { $0.1 is Edge0StreamedSwitchMLP }
     }
 
     static func store(in model: Module) -> ExpertStore? {
@@ -263,6 +290,7 @@ public enum ExpertStreamingLoader {
             }
             try parent.update(modules: ModuleChildren.unflattened([(key, StreamedSwitchLinear(store: store, module: index))]), verify: .noUnusedKeys)
         }
+        model.invalidateCompiledTraces()
     }
 
     static func residentView(of directory: URL, shards: [SafetensorsShard], plan: ExpertPlan, in scratch: URL? = nil) throws -> URL {

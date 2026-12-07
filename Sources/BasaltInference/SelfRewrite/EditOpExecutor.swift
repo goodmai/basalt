@@ -127,8 +127,7 @@ enum EditOpExecutor {
     private static func undoEntry(_ entry: EditUndoEntry, in model: Module, loraScales: inout [String: Float]) throws {
         switch entry {
         case .loraModule(let path):
-            let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-            if let lora = modules[path] as? LoRALayer {
+            if let lora = MLXInferenceEngine.resolveModule(at: path, in: model) as? LoRALayer {
                 try MLXInferenceEngine.replace(path, with: lora.reverted(), in: model)
             }
             loraScales.removeValue(forKey: path)
@@ -140,6 +139,7 @@ enum EditOpExecutor {
         case .floatTensor(let name, let original):
             let restored = original.reshaped(original.shape)
             _ = try model.update(parameters: ModuleParameters.unflattened([(name, restored)]), verify: .none)
+            model.invalidateCompiledTraces()
             eval(restored)
         }
     }
@@ -152,11 +152,11 @@ enum EditOpExecutor {
         in model: Module,
         loraScales: inout [String: Float]
     ) throws {
-        let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
-        let baseLinear: Linear? = if let current = modules[path] as? LoRALayer {
+        let resolved = MLXInferenceEngine.resolveModule(at: path, in: model)
+        let baseLinear: Linear? = if let current = resolved as? LoRALayer {
             current.reverted() as? Linear
         } else {
-            modules[path] as? Linear
+            resolved as? Linear
         }
         guard let base = baseLinear else { return }
         let restored = wrapRankOne(
@@ -231,7 +231,7 @@ extension EditOpExecutor {
         on model: Module,
         context: inout ExecutionContext
     ) throws -> SingleOpOutcome {
-        let (baseLinear, existingLoRA) = try resolveLinearOrLoRA(modulePath, in: model)
+        let (baseLinear, existingLoRA) = try resolveLinearOrLoRA(modulePath, in: model, context: context)
         let (outputs, inputs) = baseLinear.shape
         let flatU = vector.flattened()
         guard flatU.size == outputs else {
@@ -247,8 +247,7 @@ extension EditOpExecutor {
         let baseInputVector = transposeMatVec(uRow: uRow, linear: baseLinear)
         let inputVector: MLXArray
         if let existing = existingLoRA {
-            let prevScale = context.loraScales[modulePath] ?? 1.0
-            let prev = prevScale * matmul(matmul(uRow.asType(.float32), existing.loraB.T.asType(.float32)), existing.loraA.T.asType(.float32)).squeezed(axis: 0)
+            let prev = existing.scale * matmul(matmul(uRow.asType(.float32), existing.loraB.T.asType(.float32)), existing.loraA.T.asType(.float32)).squeezed(axis: 0)
             inputVector = baseInputVector.asType(.float32) + prev
         } else {
             inputVector = baseInputVector
@@ -266,7 +265,7 @@ extension EditOpExecutor {
         on model: Module,
         context: inout ExecutionContext
     ) throws -> SingleOpOutcome {
-        let (baseLinear, existingLoRA) = try resolveLinearOrLoRA(spec.modulePath, in: model)
+        let (baseLinear, existingLoRA) = try resolveLinearOrLoRA(spec.modulePath, in: model, context: context)
         let (outputs, inputs) = baseLinear.shape
         let flatOut = spec.output.flattened()
         let flatIn = spec.input.flattened()
@@ -282,10 +281,12 @@ extension EditOpExecutor {
 }
 
 extension EditOpExecutor {
+    typealias ExistingLoRABinding = (loraA: MLXArray, loraB: MLXArray, scale: Float)
+
     private static func installRankOne(
         _ spec: RankOneSpec,
         baseLinear: Linear,
-        existingLoRA: (loraA: MLXArray, loraB: MLXArray)?,
+        existingLoRA: ExistingLoRABinding?,
         on model: Module,
         context: inout ExecutionContext
     ) throws -> SingleOpOutcome {
@@ -297,7 +298,7 @@ extension EditOpExecutor {
         let effectiveScale: Float
         let undoEntry: EditUndoEntry
         if let existing = existingLoRA {
-            let prevScale = context.loraScales[spec.modulePath] ?? 1.0
+            let prevScale = existing.scale
             undoEntry = .previousLoRA(path: spec.modulePath, loraA: materialize(existing.loraA), loraB: materialize(existing.loraB), scale: prevScale)
             let mergedA = concatenated([existing.loraA.asType(dtype), newA], axis: 1)
             let mergedB = concatenated([(existing.loraB.asType(.float32) * prevScale).asType(dtype), (newB.asType(.float32) * spec.scale).asType(dtype)], axis: 0)
@@ -326,9 +327,10 @@ extension EditOpExecutor {
 
     private static func resolveLinearOrLoRA(
         _ path: String,
-        in model: Module
-    ) throws -> (base: Linear, existingLoRA: (loraA: MLXArray, loraB: MLXArray)?) {
-        guard let module = model.namedModules().first(where: { $0.0 == path })?.1 else {
+        in model: Module,
+        context: ExecutionContext
+    ) throws -> (base: Linear, existingLoRA: (loraA: MLXArray, loraB: MLXArray, scale: Float)?) {
+        guard let module = MLXInferenceEngine.resolveModule(at: path, in: model) else {
             throw WeightCopyError.invalidOperation("module '\(path)' not found")
         }
         if let lora = module as? LoRALayer, let base = lora.reverted() as? Linear, supportsRankOne(base) {
@@ -336,7 +338,8 @@ extension EditOpExecutor {
             guard let loraA = params["lora_a"], let loraB = params["lora_b"] else {
                 throw WeightCopyError.invalidOperation("module '\(path)' carries a non-LoRA adapter")
             }
-            return (base, (loraA, loraB))
+            let scale = context.loraScales[path] ?? ModelSkeletonBuilder.loraScale(of: lora) ?? 1.0
+            return (base, (loraA, loraB, scale))
         }
         guard let linear = module as? Linear, supportsRankOne(linear) else {
             throw WeightCopyError.invalidOperation("module '\(path)' is not a supported linear layer")

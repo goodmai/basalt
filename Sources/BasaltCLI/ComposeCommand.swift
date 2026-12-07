@@ -72,12 +72,19 @@ struct ComposeCommand: AsyncParsableCommand {
 
         @OptionGroup var source: Source
 
+        @Flag(name: .customLong("lift"), help: "Lift a v1/v2 pipeline into an equivalent v3 step-graph YAML")
+        var lift = false
+
         func run() async throws {
-            let (_, text, name, context) = try source.load()
+            let (spec, text, name, context) = try source.load()
             let resolved = ComposeFile.resolve(text, root: try? ComposeFile.compose(text, file: name), context: context)
             let on = resolved.active.sorted().joined(separator: ", ")
             ComposeCommand.log("profiles on: \(on.isEmpty ? "none" : on) (declared: \(resolved.declared.sorted().joined(separator: ", ")))")
-            print(resolved.text)
+            if lift {
+                print(ComposeGraphLifter.liftYAML(spec), terminator: "")
+            } else {
+                print(resolved.text)
+            }
         }
     }
 

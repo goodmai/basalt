@@ -69,6 +69,7 @@ package final class Qwen4ExpPLEBlock: Module {
     let pleNGramSize: Int
     let pleEmbeddingDim: Int
     private var rowStore: NGramRowStore?
+    private var pendingPrefetch: (indices: [Int], flight: NGramRowInFlight)?
 
     package init(_ config: Qwen4ExpConfiguration) {
         self.pleVocabSize = config.pleVocabSize
@@ -85,7 +86,17 @@ package final class Qwen4ExpPLEBlock: Module {
     }
 
     package func attachRowStore(_ store: NGramRowStore?) {
+        self.pendingPrefetch = nil
         self.rowStore = store
+    }
+
+    package func beginStepPrefetch(tokenIds: MLXArray, previousToken: Int32 = 0) {
+        guard let rowStore, pendingPrefetch == nil else { return }
+        let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
+        let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken)
+        if let flight = try? rowStore.startPrefetch(indices) {
+            pendingPrefetch = (indices, flight)
+        }
     }
 
     package func computeRowIndices(tokenIds: MLXArray, previousToken: Int32 = 0) -> [Int] {
@@ -133,7 +144,13 @@ package final class Qwen4ExpPLEBlock: Module {
         let indices = computeRowIndices(tokenIds: normalized, previousToken: previousToken)
         let rows: MLXArray
         if let rowStore {
-            rows = try rowStore.lookup(indices).reshaped(batch, steps, pleEmbeddingDim)
+            if let pending = pendingPrefetch, pending.indices == indices {
+                pendingPrefetch = nil
+                rows = try rowStore.consumePrefetch(pending.flight).reshaped(batch, steps, pleEmbeddingDim)
+            } else {
+                pendingPrefetch = nil
+                rows = try rowStore.lookup(indices).reshaped(batch, steps, pleEmbeddingDim)
+            }
         } else {
             let idxArray = MLXArray(indices.map(Int32.init))
             rows = pleEmbedding.ngramEmbedding.lookup(idxArray).reshaped(batch, steps, pleEmbeddingDim)

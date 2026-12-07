@@ -3,7 +3,7 @@ import Foundation
 
 package enum GSQRCOBlockEncoder {
     package static let encodableTypes: [GGMLType] = [
-        .iq2XXS, .iq2XS, .q2K, .iq3XXS, .iq3S, .q3K, .iq4XS, .iq4NL, .q4K, .q8_0,
+        .iq2XXS, .iq2XS, .q2_0, .q2K, .iq3XXS, .iq3S, .q3K, .iq4XS, .iq4NL, .q4K, .q8_0,
     ]
 
     package static func supports(_ type: GGMLType) -> Bool {
@@ -28,6 +28,7 @@ package enum GSQRCOBlockEncoder {
     ) {
         switch type {
         case .q8_0: encodeQ8_0(x, v0: valStart, into: &out, b0: outStart)
+        case .q2_0: encodeQ2_0(x, v0: valStart, into: &out, b0: outStart)
         case .iq4NL: encodeIQ4NL(x, v0: valStart, into: &out, b0: outStart)
         case .iq4XS: encodeIQ4XS(x, v0: valStart, into: &out, b0: outStart)
         case .q4K: encodeQ4K(x, v0: valStart, into: &out, b0: outStart)
@@ -99,6 +100,26 @@ extension GSQRCOBlockEncoder {
         for j in 0 ..< 32 {
             let q = clampInt(x[v0 + j] * inv, -127, 127)
             out[b0 + 2 + j] = UInt8(bitPattern: Int8(q))
+        }
+    }
+
+    static func encodeQ2_0(_ x: [Float], v0: Int, into out: inout [UInt8], b0: Int) {
+        var maxPos: Float = 0
+        var maxNeg: Float = 0
+        for j in 0 ..< 64 {
+            let v = x[v0 + j]
+            if v > maxPos { maxPos = v }
+            if -v > maxNeg { maxNeg = -v }
+        }
+        let d = putHalf(max(maxPos / 2.0, maxNeg), into: &out, at: b0)
+        let inv: Float = d > 0 ? (1.0 / d) : 0.0
+        for j in 0 ..< 16 {
+            var packed: UInt8 = 0
+            for k in 0 ..< 4 {
+                let q = d > 0 ? clampInt((x[v0 + j * 4 + k] * inv).rounded(), -1, 2) + 1 : 1
+                packed |= UInt8(q & 3) << (2 * k)
+            }
+            out[b0 + 2 + j] = packed
         }
     }
 

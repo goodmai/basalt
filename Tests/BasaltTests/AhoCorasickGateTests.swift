@@ -98,6 +98,23 @@ struct AhoCorasickGateTests {
         state.reset()
         #expect(gate.advanceCollectingHits(tokenID: 15, vocab: vocab, state: &state).isEmpty)
     }
+
+    @Test("Russian dual-word alias matches inflected adjective and noun cases across token boundaries")
+    func russianDualWordInflection() {
+        let vocab = VocabRawBytesTable(tokenStrings: [
+            "В ",
+            "Республике ",
+            "Атлантии",
+            " столицей является",
+        ])
+        let gate = AhoCorasickGate(ruleAliases: [["Atlantia", "Республика Атлантия"]])
+        var state = AhoCorasickStreamState()
+        var hits: [UInt32] = []
+        for id in UInt32(0) ..< UInt32(4) {
+            hits.append(contentsOf: gate.advanceCollectingHits(tokenID: id, vocab: vocab, state: &state))
+        }
+        #expect(Set(hits) == [0])
+    }
 }
 
 extension AhoCorasickGateTests {

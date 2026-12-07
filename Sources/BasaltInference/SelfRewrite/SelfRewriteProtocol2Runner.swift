@@ -537,7 +537,7 @@ extension SelfRewriteSessionDriver {
             throw WeightCopyError.invalidOperation("registerSVD requires a .weight tensor name, got '\(tensorName)'")
         }
         let path = String(tensorName.dropLast(".weight".count))
-        guard let module = model.namedModules().first(where: { $0.0 == path })?.1 else {
+        guard let module = MLXInferenceEngine.resolveModule(at: path, in: model) else {
             throw WeightCopyError.invalidOperation("module '\(path)' not found")
         }
         if let lora = module as? LoRALayer, let base = lora.reverted() as? Linear {

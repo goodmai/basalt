@@ -31,8 +31,8 @@ extension ConvertSubcommand {
         if outEmpty, registerCache == nil {
             throw ValidationError("specify --out <directory> or --register-cache <org/repo>")
         }
-        if outEmpty, to == nil, !hasBasisTransformFlag {
-            throw ValidationError("--register-cache without --out requires --to, --experimental-flatquant, or --experimental-lirquant; pass --out <directory> for legacy conversion modes")
+        if outEmpty, to == nil, !hasBasisTransformFlag, !surgeryOptions.hasSurgeryFlag {
+            throw ValidationError("--register-cache without --out requires --to, --surgery, --experimental-flatquant, or --experimental-lirquant; pass --out <directory> for legacy conversion modes")
         }
         if let repo = registerCache {
             let parts = repo.split(separator: "/", omittingEmptySubsequences: false)
@@ -43,7 +43,6 @@ extension ConvertSubcommand {
     }
 
     func validateUnifiedToOptions() throws {
-        guard let to else { return }
         let legacyConflict = [
             quantize != nil,
             dequantize != nil,
@@ -57,12 +56,18 @@ extension ConvertSubcommand {
         if legacyConflict {
             throw ValidationError("--to replaces --quantize, --dequantize, --experimental-macaq, --experimental-flatquant, --experimental-lirquant, --experimental-qtip and --experimental-qtip-budget")
         }
-        let target: QuantizationTarget
-        do {
-            target = try QuantizationTarget.parse(to)
-        } catch {
-            throw ValidationError(error.localizedDescription)
+        let parsedTo: QuantizationTarget?
+        if let to {
+            do {
+                parsedTo = try QuantizationTarget.parse(to)
+            } catch {
+                throw ValidationError(error.localizedDescription)
+            }
+        } else {
+            parsedTo = nil
         }
+        try surgeryOptions.validate(toTarget: parsedTo, hasLegacyConflicts: legacyConflict)
+        guard let target = surgeryOptions.resolvedTarget(toTarget: parsedTo) else { return }
         if case .mixed = target {
             guard let budgetGb, budgetGb.isFinite, budgetGb > 0 else {
                 throw ValidationError("--to mixed:<lo>:<hi>:<g> requires --budget-gb")
@@ -131,12 +136,14 @@ extension ConvertSubcommand {
         req.loftqRank = quantAligned.loftqRank
         req.adapterMergeMode = quantAligned.adapterMergeMode
         req.assumeResidualBase = quantAligned.assumeResidualBase
+        surgeryOptions.apply(to: &req)
+        req.expertPack = expertPack
         return req
     }
 
     func runUnifiedConversion() async throws {
-        guard let rawTo = to else { return }
-        let target = try QuantizationTarget.parse(rawTo)
+        let parsedTo = try to.map { try QuantizationTarget.parse($0) }
+        guard let target = surgeryOptions.resolvedTarget(toTarget: parsedTo) else { return }
         let sourceURL = try Self.resolveModelDirectory(source)
         let req = buildUnifiedRequest(target: target, calText: try readCalibrationText())
 

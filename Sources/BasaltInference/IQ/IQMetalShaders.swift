@@ -174,6 +174,7 @@ enum IQMetalShaders {
         .iq2XXS: iq2XXSFunctions,
         .iq1S: iq1SFunctions,
         .iq1M: iq1MFunctions,
+        .q2_0: q2_0Functions,
         .q2K: q2KFunctions,
         .q3K: q3KFunctions,
         .q4K: q4KFunctions,

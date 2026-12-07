@@ -20,8 +20,18 @@ struct ExpertStreamingOptions: ParsableArguments {
     )
     var cacheGB: Double?
 
+    @Flag(
+        name: .customLong("no-wire-arena"),
+        help: "Disable mlock wiring of hot expert arena slot buffers on 64 GB+ systems (#639)"
+    )
+    var noWireArena = false
+
     var setting: ExpertStreaming? {
-        enabled && !disabled ? ExpertStreaming(cacheBytes: cacheGB.map { ByteCount(Int64($0 * 1_073_741_824)) }) : nil
+        enabled && !disabled
+            ? ExpertStreaming(
+                cacheBytes: cacheGB.map { ByteCount(Int64($0 * 1_073_741_824)) },
+                wireArena: !noWireArena)
+            : nil
     }
 
     func validate() throws {

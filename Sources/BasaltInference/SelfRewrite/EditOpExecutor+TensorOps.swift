@@ -19,7 +19,7 @@ extension EditOpExecutor {
         }
         let ownerPath = parentModulePath(of: spec.tensorName)
         let leafKey = String(spec.tensorName.split(separator: ".").last ?? "")
-        let ownerModule = model.namedModules().first(where: { $0.0 == ownerPath })?.1
+        let ownerModule = MLXInferenceEngine.resolveModule(at: ownerPath, in: model)
         guard MLXInferenceEngine.writableDeltaTypes.contains(existing.dtype) else {
             throw WeightCopyError.invalidOperation("shift requires a float tensor; '\(spec.tensorName)' is \(existing.dtype)")
         }
@@ -45,6 +45,7 @@ extension EditOpExecutor {
         }
         let backup = materialize(existing)
         try model.update(parameters: ModuleParameters.unflattened([(spec.tensorName, updated)]), verify: .none)
+        model.invalidateCompiledTraces()
         eval(model)
         return SingleOpOutcome(
             metrics: EditOpMetrics(opIndex: spec.index, target: spec.tensorName),
@@ -182,12 +183,12 @@ extension EditOpExecutor {
             throw WeightCopyError.invalidOperation("'\(tensorName)' must name a .weight tensor of a linear layer")
         }
         let path = String(tensorName.dropLast(".weight".count))
-        guard let module = model.namedModules().first(where: { $0.0 == path })?.1 else {
+        guard let module = MLXInferenceEngine.resolveModule(at: path, in: model) else {
             throw WeightCopyError.invalidOperation("module '\(path)' not found")
         }
         if let lora = module as? LoRALayer, let base = lora.reverted() as? Linear, supportsRankOne(base) {
             let params = Dictionary(lora.parameters().flattened(), uniquingKeysWith: { first, _ in first })
-            let scale = context.loraScales[path] ?? 1.0
+            let scale = context.loraScales[path] ?? ModelSkeletonBuilder.loraScale(of: lora) ?? 1.0
             let dense: MLXArray
             let backup: [EditUndoEntry]
             if let a = params["lora_a"], let b = params["lora_b"] {

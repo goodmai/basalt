@@ -94,6 +94,10 @@ extension MLXInferenceEngine {
             logger.info("Experimental FlatQuant/LIRQuant native weights: \(directory.lastPathComponent) runs Kronecker/Givens prologue decode on basalt's Metal kernels")
             return basis
         }
+        if let tucker3d = try await Tucker3DNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            logger.info("Tucker-3D + GaugeRoPE surgery weights: \(directory.lastPathComponent) runs latent 3D-head KV compression")
+            return tucker3d
+        }
         if let qtip = try await QTIPNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Experimental QTIP native weights: \(directory.lastPathComponent) runs bitshift trellis blocks on basalt's Metal decode kernel")
             return qtip
@@ -105,6 +109,14 @@ extension MLXInferenceEngine {
         if let native = try await GGUFNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
             return native
+        }
+        if let edge0 = try await Edge0PackReader.loadContainer(
+            from: directory,
+            streaming: shouldStreamEdge0Pack(in: directory),
+            tokenizerLoader: DefaultTokenizerLoader()
+        ) {
+            logger.info("Edge0 pack: \(directory.lastPathComponent) runs group-latent MoE experts with SSD-resident PLE")
+            return edge0
         }
         if let w4a8 = try await StaticW4A8NativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("Static W4A8 weights: \(directory.lastPathComponent) runs static FP8 activation + affine weight Metal kernels")
@@ -149,13 +161,20 @@ extension MLXInferenceEngine {
         }
     }
 
+    private func shouldStreamEdge0Pack(in directory: URL) -> Bool {
+        if configuration.expertStreaming != nil { return true }
+        if configuration.disableExpertStreaming { return false }
+        guard let summary = ModelFitAnalyzer.edge0PackSummary(in: directory) else { return true }
+        let total = summary.residentWeights + summary.expertBytes
+        return total > PromptCacheBudget.gpuWorkingSet()
+    }
+
     private func residentContainer(_ directory: URL, autoPLEOnDisk: Bool = false) async throws -> ModelContainer {
         if configuration.pleOnDisk {
             if let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
                 logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
                 return loaded
             }
-            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
         } else if autoPLEOnDisk {
             do {
                 if let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
@@ -166,13 +185,28 @@ extension MLXInferenceEngine {
                 logger.warn("Per-layer table on disk (auto) skipped for \(directory.lastPathComponent): \(error.localizedDescription); loading resident")
             }
         }
+        let container: ModelContainer
         if let injected = try await InjectedBiasLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            return injected
+            container = injected
+        } else if let unfused = try await Qwen35MoEUnfusedLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+            container = unfused
+        } else {
+            container = try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
         }
-        if let unfused = try await Qwen35MoEUnfusedLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            return unfused
+        if configuration.pleOnDisk || autoPLEOnDisk {
+            let attached = await container.perform { context -> Bool in
+                guard let qwen4Exp = context.model as? Qwen4ExpModel,
+                      let rowStore = try? NGramRowStore(directory: directory) else { return false }
+                qwen4Exp.attachNGramRowStore(rowStore)
+                return true
+            }
+            if attached {
+                logger.info("Per-layer n-gram row store: \(directory.lastPathComponent) streams PLE rows via NGramRowStore")
+            } else if configuration.pleOnDisk {
+                logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
+            }
         }
-        return try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
+        return container
     }
 
     static func expertReserve(_ container: ModelContainer) async -> ByteCount {

@@ -43,6 +43,7 @@ struct ModelFacts: Sendable {
     var ropeStatus = ModelRoPEStatus.empty
     var gaugeRoPE: GaugeRoPELayout?
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
+    var tucker3dCodecs: [Int: Tucker3DLayerCodec] = [:]
     var coDesignHints: CoDesignModelHints?
     var patchKVResiduals: [String: [Int: PatchKVLowRankResidual]] = [:]
     var reasoningEffortSteering: Raon1SteeringConfiguration?

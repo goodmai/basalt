@@ -38,7 +38,7 @@ package final class Qwen4DecoderLayer: Module {
         let attnMix = attnHyperConnection.mix(hyperStates)
         let attnOut: MLXArray
         if let linearAttn {
-            attnOut = linearAttn(attnMix.mixed, cache: cache as? MambaCache, useKernel: useKernel)
+            attnOut = linearAttn(attnMix.mixed, cache: cache, useKernel: useKernel)
         } else if let selfAttn {
             attnOut = selfAttn(attnMix.mixed, cos: cos, sin: sin, cache: cache)
         } else {

@@ -70,11 +70,15 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         ["/v1/compose/apply", "/v1/compose/diff", "/v1/compose/plan", "/api/v1/compose/apply", "/api/v1/compose/diff", "/api/v1/compose/plan"]
     }
 
+    private static func isPipelinePath(_ normalized: String) -> Bool {
+        normalized.hasPrefix("/v1/pipeline") || normalized.hasPrefix("/v1/graph") || normalized == "/v1/systemone"
+    }
+
     static func bodyLimit(for path: String) -> Int {
         let normalized = APIKeyAuthenticator<Context>.normalizedPath(path)
         if normalized.hasPrefix("/v1/images/") { return ImagesController.bodyLimit }
         if normalized.hasPrefix("/v1/videos/") { return VideoGenerationController.bodyLimit }
-        if normalized.hasPrefix("/v1/pipeline") || normalized == "/v1/systemone" { return PipelineController.bodyLimit }
+        if isPipelinePath(normalized) { return PipelineController.bodyLimit }
         if mediaBodyPaths.contains(normalized) { return Self.bodyLimit }
         if smallControlPaths.contains(normalized) || normalized.hasPrefix("/v1/mcp/approvals") { return ModelsHubController.bodyLimit }
         if containerTransferPaths.contains(normalized) { return ContainersController.bodyLimit }

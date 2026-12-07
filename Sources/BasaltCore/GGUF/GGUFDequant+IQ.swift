@@ -12,7 +12,7 @@ extension GGUFDequant {
         case .iq2XXS: iq2XXS(b, &y)
         case .iq1S: iq1S(b, &y)
         case .iq1M: iq1M(b, &y)
-        case .f32, .f16, .bf16, .q4_0, .q8_0, .q2K, .q3K, .q4K, .q5K, .q6K: decode(b, type: type, into: &y)
+        case .f32, .f16, .bf16, .q4_0, .q8_0, .q2_0, .q2K, .q3K, .q4K, .q5K, .q6K: decode(b, type: type, into: &y)
         }
     }
 

@@ -189,7 +189,7 @@ struct Edge0RuntimeAndParityTests {
     }
 }
 
-private enum Edge0SyntheticPackFixture {
+enum Edge0SyntheticPackFixture {
     static func makeSyntheticPack(
         directory: URL,
         denseFormat: Int,

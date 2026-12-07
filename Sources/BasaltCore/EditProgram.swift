@@ -266,6 +266,18 @@ public struct EditProgram: Sendable, Codable, Equatable {
         self.ops = ops
     }
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.formatVersion = try container.decodeIfPresent(Int.self, forKey: .formatVersion) ?? Self.currentFormatVersion
+        self.sessionId = try container.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.baseModelFingerprint = try container.decodeIfPresent(String.self, forKey: .baseModelFingerprint) ?? ""
+        self.approval = try container.decodeIfPresent(EditApprovalStatus.self, forKey: .approval) ?? .pending
+        self.pairedTest = try container.decodeIfPresent(PairedTestSummary.self, forKey: .pairedTest)
+        self.targetScope = try container.decodeIfPresent(EditTargetScope.self, forKey: .targetScope)
+        self.maxAlpha = try container.decodeIfPresent(Float.self, forKey: .maxAlpha)
+        self.ops = try container.decode([EditOp].self, forKey: .ops)
+    }
+
     public func withPolicy(targetScope: EditTargetScope? = nil, maxAlpha: Float? = nil) -> EditProgram {
         var copy = self
         if let targetScope { copy.targetScope = targetScope }
@@ -356,6 +368,28 @@ extension EditEditorTurn {
             result = result.replacingOccurrences(of: token, with: "")
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func normalizeShorthandAction(
+        _ actionDict: [String: Any],
+        fallbackRationale: String? = nil
+    ) -> [String: Any] {
+        var normalized = actionDict
+        for (key, value) in normalized where value is NSNull {
+            normalized[key] = [String: Any]()
+        }
+        if let applyDict = normalized["applyEdit"] as? [String: Any], applyDict["_0"] == nil {
+            normalized["applyEdit"] = ["_0": applyDict]
+        }
+        for key in ["submit", "withdraw"] {
+            if let reason = normalized[key] as? String {
+                normalized[key] = ["rationale": reason]
+            } else if var dict = normalized[key] as? [String: Any], dict["rationale"] == nil {
+                dict["rationale"] = fallbackRationale ?? key
+                normalized[key] = dict
+            }
+        }
+        return normalized
     }
 
     public static func parseLocalEditorTurn(from content: String) throws(SelfRewriteSessionError) -> EditEditorTurn {

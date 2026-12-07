@@ -15,8 +15,10 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
     case qtip
     case qtipBudget
     case gsqRCO
+    case ggufQ2_0
     case dense
     case gaugeRoPE
+    case tucker3dGaugeRoPE
 
     public var id: String { rawValue }
 
@@ -35,8 +37,10 @@ public enum ConversionTargetFamily: String, Sendable, CaseIterable, Identifiable
         case .qtip: "QTIP Trellis"
         case .qtipBudget: "QTIP Mixed Budget"
         case .gsqRCO: "GSQ-RCO Mixed"
+        case .ggufQ2_0: "GGUF Q2_0 (64-Block 2-Bit)"
         case .dense: "Dense (BF16 / FP16)"
         case .gaugeRoPE: "GaugeRoPE KV Codec (Weights Unchanged)"
+        case .tucker3dGaugeRoPE: "Tucker-3D + GaugeRoPE Surgery"
         }
     }
 }
@@ -55,6 +59,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var qtipRate: Double = 2.5
     public var budgetBPW: Double = 3.0
     public var denseFP16: Bool = false
+    public var tuckerLatentHeads: Int = 2
     public var recipe: String = "sinq"
     public var loftqRank: Int = 16
     public var loftqIterations: Int = 5
@@ -125,10 +130,14 @@ public struct ConversionDraft: Sendable, Equatable {
             .qtipBudget(bpw: budgetBPW)
         case .gsqRCO:
             .gsqRCO(bpw: budgetBPW)
+        case .ggufQ2_0:
+            .ggufQ2_0
         case .dense:
             denseFP16 ? .denseFP16 : .denseBF16
         case .gaugeRoPE:
             .gaugeRoPE
+        case .tucker3dGaugeRoPE:
+            .tucker3dGaugeRoPE(latentHeads: max(1, tuckerLatentHeads), ropeRank: nil, valueRank: nil)
         }
     }
 
@@ -138,7 +147,7 @@ public struct ConversionDraft: Sendable, Equatable {
         case .macaqLearnedLevels, .macaqVectorCodebook: [4]
         case .flatQuant, .lirQuant: [2, 3, 4, 8]
         case .affine: [2, 3, 4, 5, 6, 8]
-        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .dense, .gaugeRoPE: [bits]
+        case .macaqMoE, .mxfp4, .nvfp4, .nf4, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE: [bits]
         }
     }
 
@@ -183,6 +192,10 @@ public struct ConversionDraft: Sendable, Equatable {
             pvTune: pvTune && target.supportsPVTune,
             stream: true)
         req.hadamardBlock = (family == .macaq || family == .macaqLearnedLevels || family == .macaqVectorCodebook || family == .macaqMoE) ? hadamardBlock : nil
+        if family == .tucker3dGaugeRoPE {
+            req.surgery = Tucker3DGaugeConfig.cliSurgeryName
+            req.surgeryLatentHeads = max(1, tuckerLatentHeads)
+        }
         req.pvPreset = pvPreset
         req.pvTeacher = pvTeacher.isEmpty ? nil : pvTeacher
         applyAdapterAndQuantAlignedFields(to: &req, effectiveRecipe: effectiveRecipe)

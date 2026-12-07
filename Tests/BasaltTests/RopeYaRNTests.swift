@@ -196,7 +196,7 @@ extension RopeYaRNTests {
             _ = try RopeYarnStage.rewritten(conflict, factor: 2)
         }
 
-        for alias in ["qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3_6_moe", "qwen3_8", "qwen3.8", "qwen3_8_moe"] {
+        for alias in ["qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3_6_text", "qwen3_6_moe", "qwen3_6_moe_text", "qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text", "qwen3_8_moe", "qwen3_8_moe_text"] {
             #expect(RopeYarnStage.refusal(modelType: alias) == nil)
         }
 

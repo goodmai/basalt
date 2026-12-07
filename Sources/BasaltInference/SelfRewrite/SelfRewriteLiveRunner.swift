@@ -90,6 +90,31 @@ public struct SelfRewriteLiveReport: Sendable, Codable, Equatable {
     }
 }
 
+public struct SelfRewriteLiveChainRequest: Sendable {
+    public let chainConfig: SelfRewriteChainConfig
+    public let sessionConfig: SelfRewriteSessionConfig
+    public let evalConfig: PairedTestRunConfig
+    public let split: PairedDatasetSplit
+    public let grader: any PairedAnswerGrader
+    public let adaptersDirectory: URL?
+
+    public init(
+        chainConfig: SelfRewriteChainConfig,
+        sessionConfig: SelfRewriteSessionConfig,
+        evalConfig: PairedTestRunConfig,
+        split: PairedDatasetSplit,
+        grader: any PairedAnswerGrader,
+        adaptersDirectory: URL? = nil
+    ) {
+        self.chainConfig = chainConfig
+        self.sessionConfig = sessionConfig
+        self.evalConfig = evalConfig
+        self.split = split
+        self.grader = grader
+        self.adaptersDirectory = adaptersDirectory
+    }
+}
+
 extension SelfRewriteSessionDriver {
     static func generateLocalTurn(
         state: SessionRunState,
@@ -236,6 +261,37 @@ extension MLXInferenceEngine {
         return tokenizer.encode(text: text)
     }
 
+    static func makeEvalSpec(
+        context: ModelContext,
+        evalConfig baseEvalConfig: PairedTestRunConfig,
+        sessionConfig: SelfRewriteSessionConfig,
+        grader: any PairedAnswerGrader
+    ) -> PairedEvaluationSpec {
+        let stops = stopTokenIds(context)
+        let evalConfig = PairedTestRunConfig(
+            seeds: baseEvalConfig.seeds,
+            maxTokens: baseEvalConfig.maxTokens,
+            temperature: baseEvalConfig.temperature,
+            stopTokenIds: stops.union(baseEvalConfig.stopTokenIds),
+            budgetCost: baseEvalConfig.budgetCost
+        ).withArtifactDirectory(
+            baseEvalConfig.artifactDirectory ?? sessionConfig.artifactDirectory ?? sessionConfig.outputDirectory
+        )
+        let tokenizer = context.tokenizer
+        let thinking = sessionConfig.editorSampling.enableThinking
+        return PairedEvaluationSpec(
+            encode: { text in Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: false) },
+            decode: { ids in tokenizer.decode(tokenIds: ids, skipSpecialTokens: true) },
+            grader: grader,
+            config: evalConfig
+        ).withEditorEncode { text in
+            Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: thinking)
+        }.withEditorDecode { ids in
+            tokenizer.decode(tokenIds: ids, skipSpecialTokens: false)
+        }.withEditorSampling(sessionConfig.editorSampling)
+            .withTokenizer(tokenizer)
+    }
+
     public func runSelfRewrite(
         config: SelfRewriteLiveConfig,
         split: PairedDatasetSplit,
@@ -247,29 +303,12 @@ extension MLXInferenceEngine {
         let report: SelfRewriteLiveReport
         do {
             report = try await container.perform { context in
-                let stops = Self.stopTokenIds(context)
-                let evalConfig = PairedTestRunConfig(
-                    seeds: config.evalConfig.seeds,
-                    maxTokens: config.evalConfig.maxTokens,
-                    temperature: config.evalConfig.temperature,
-                    stopTokenIds: stops.union(config.evalConfig.stopTokenIds),
-                    budgetCost: config.evalConfig.budgetCost
-                ).withArtifactDirectory(
-                    config.evalConfig.artifactDirectory ?? config.session.artifactDirectory ?? config.session.outputDirectory
+                let evalSpec = Self.makeEvalSpec(
+                    context: context,
+                    evalConfig: config.evalConfig,
+                    sessionConfig: config.session,
+                    grader: grader
                 )
-                let tokenizer = context.tokenizer
-                let thinking = config.session.editorSampling.enableThinking
-                let evalSpec = PairedEvaluationSpec(
-                    encode: { text in Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: false) },
-                    decode: { ids in tokenizer.decode(tokenIds: ids, skipSpecialTokens: true) },
-                    grader: grader,
-                    config: evalConfig
-                ).withEditorEncode { text in
-                    Self.encodeChatPrompt(text, tokenizer: tokenizer, enableThinking: thinking)
-                }.withEditorDecode { ids in
-                    tokenizer.decode(tokenIds: ids, skipSpecialTokens: false)
-                }.withEditorSampling(config.session.editorSampling)
-                    .withTokenizer(tokenizer)
                 return try await SelfRewriteSessionDriver.runLive(
                     config: config,
                     split: split,
@@ -288,15 +327,59 @@ extension MLXInferenceEngine {
         return report
     }
 
-    public func runSelfEdit(
-        _ request: SelfEditRunRequest,
-        editor: (any EditSessionEditor)?,
-        onProgress: @escaping @Sendable (SelfEditProgressUpdate) async -> Void
-    ) async throws(BasaltError) -> SelfEditRunOutcome {
-        let topology = modelDescription.isEmpty
-            ? nil
-            : Self.loadGemma4Topology(fromModelDirectory: URL(fileURLWithPath: modelDescription))
-        let sessionConfig = SelfRewriteSessionConfig(
+    public func runSelfRewriteChain(
+        request: SelfRewriteLiveChainRequest,
+        editorFactory: @escaping @Sendable (Int, SelfRewriteChainActiveState) -> (any EditSessionEditor)? = { _, _ in nil }
+    ) async throws(BasaltError) -> SelfRewriteChainReport {
+        guard let container else { throw .modelNotLoaded }
+        let report: SelfRewriteChainReport
+        do {
+            report = try await container.perform { context in
+                let evalSpec = Self.makeEvalSpec(
+                    context: context,
+                    evalConfig: request.evalConfig,
+                    sessionConfig: request.sessionConfig,
+                    grader: request.grader
+                )
+                var preloaded = try SelfRewriteSessionDriver.loadAndApplyBaseAdapters(
+                    at: request.sessionConfig.baseAdapterURLs,
+                    to: context.model
+                )
+                defer { SelfRewriteSessionDriver.unloadBaseAdapters(&preloaded, from: context.model) }
+                let liveRequest = SelfRewriteChainLiveRequest(
+                    chainConfig: request.chainConfig,
+                    baseSessionConfig: request.sessionConfig,
+                    split: request.split,
+                    evalSpec: evalSpec,
+                    adaptersDirectory: request.adaptersDirectory
+                )
+                return try await SelfRewriteChainRunner.runOnModel(
+                    request: liveRequest,
+                    editorFactory: editorFactory,
+                    original: context.model
+                )
+            }
+        } catch {
+            throw Self.labFailure(error, "self-rewrite chain")
+        }
+        guard self.container === container else {
+            throw .inferenceError("the model changed during self-rewrite chain")
+        }
+        return report
+    }
+}
+
+extension MLXInferenceEngine {
+    private func makeLiveSessionConfig(for request: SelfEditRunRequest) -> SelfRewriteSessionConfig {
+        let resolvedDir: URL? = if modelDescription.isEmpty {
+            nil
+        } else if FileManager.default.fileExists(atPath: modelDescription) {
+            URL(fileURLWithPath: modelDescription)
+        } else {
+            ModelCache.resolve(repoId: modelDescription)
+        }
+        let topology = resolvedDir.flatMap { Self.loadGemma4Topology(fromModelDirectory: $0) }
+        return SelfRewriteSessionConfig(
             sessionId: request.sessionId,
             targetScope: request.scope,
             maxAlpha: request.maxAlpha,
@@ -305,24 +388,40 @@ extension MLXInferenceEngine {
             topology: topology
         )
         .withTranscriptURL(request.transcriptURL)
-        .withEditorSampling(EditorSamplingConfig(enableThinking: false))
+        .withMaxEditorTokens(request.maxEditorTokens)
+        .withStartingDiagnosisCount(request.startingDiagnosisCount)
+        .withEditorSampling(EditorSamplingConfig(enableThinking: request.editorThinking))
         .withBaseAdapterURLs(request.baseAdapterPaths.map { URL(fileURLWithPath: $0) })
         .withGateRequest(request.gateRequest)
         .withLineageURL(request.lineageURL)
+    }
+
+    public func runSelfEdit(
+        _ request: SelfEditRunRequest,
+        editor: (any EditSessionEditor)?,
+        onProgress: @escaping @Sendable (SelfEditProgressUpdate) async -> Void
+    ) async throws(BasaltError) -> SelfEditRunOutcome {
+        if request.editorName.hasPrefix("cloud:"), editor == nil {
+            throw .invalidRequestStructure(details: "cloud selfedit editor '\(request.editorName)' is not configured on this server")
+        }
         let evalConfig = PairedTestRunConfig(
             seeds: request.seeds,
             maxTokens: max(16, request.maxEvalTokens),
             temperature: 0.0
         )
         let liveConfig = SelfRewriteLiveConfig(
-            session: sessionConfig,
+            session: makeLiveSessionConfig(for: request),
             taskMode: request.taskMode,
             evalConfig: evalConfig
         )
+        let selectedGrader: any PairedAnswerGrader = switch request.grader {
+        case .math: MathAnswerGrader()
+        case .translation: TranslationPairedGrader()
+        }
         let report = try await runSelfRewrite(
             config: liveConfig,
             split: request.split,
-            grader: MathAnswerGrader(),
+            grader: selectedGrader,
             editor: editor,
             onProgress: onProgress
         )

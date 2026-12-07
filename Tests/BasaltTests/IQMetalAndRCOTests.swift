@@ -130,7 +130,7 @@ struct IQMetalSpecializedKernelAdmissionTests {
 struct RCOMixedRateAllocatorTests {
     @Test("IQQuantFormat and IQBlockDescriptor expose exact block geometry, LUT flags, and fused kernel support")
     func quantFormatMetadata() {
-        #expect(IQQuantFormat.allCases.count == 11)
+        #expect(IQQuantFormat.allCases.count == 12)
         for fmt in IQQuantFormat.allCases {
             let desc = fmt.descriptor
             #expect(desc.quantFormat == fmt)

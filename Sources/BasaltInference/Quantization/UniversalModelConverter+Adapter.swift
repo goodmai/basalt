@@ -38,7 +38,7 @@ extension UniversalModelConverter {
         switch target {
         case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4, .gaugeRoPE:
             return false
-        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO:
+        case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget, .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .tucker3dGaugeRoPE:
             return true
         }
     }
@@ -76,5 +76,35 @@ extension UniversalModelConverter {
         var converter = WeightConverter(precision: .dense(dtype), adapter: adapter.url, moeFuseMean: adapter.moeFuseMean)
         converter.assumeResidualBase = adapter.assumeResidualBase
         return try converter.run(source: mergeSource, output: outputURL)
+    }
+
+    static func encodeMACaQTarget(
+        request: ModelConversionRequest,
+        workingSource: URL,
+        outputURL: URL,
+        targetMode: MACaQTargetMode,
+        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+    ) async throws -> (shards: Int, bytesAfter: Int64) {
+        var cfg = MACaQConfig()
+        if let blk = request.hadamardBlock { cfg.hadamardBlock = blk }
+        if let alpha = request.alpha { cfg.alpha = alpha }
+        if DiTBlockQuantizer.isDiTCheckpoint(workingSource) {
+            return try DiTBlockQuantizer.convertMACaQDirectory(
+                source: workingSource, output: outputURL,
+                targetMode: targetMode,
+                hadamardBlock: request.hadamardBlock ?? 32,
+                alpha: cfg.alpha
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+        }
+        if request.recipe?.lowercased() == SINQRecipe.moeRW.rawValue {
+            return try await encodeMACaQWithMoERWDirectory(
+                request: request, workingSource: workingSource, outputURL: outputURL,
+                targetMode: targetMode, onProgress: onProgress)
+        }
+        let res = try await MACaQRefiner.convertDirectory(
+            source: workingSource, output: outputURL, targetMode: targetMode,
+            calibrationText: request.calibrationText, config: cfg
+        ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+        return (res.shards, Int64(res.bytesAfter))
     }
 }

@@ -152,6 +152,13 @@ extension MCPToolCatalog {
                 "gateCheck": ["type": "boolean", "description": "Run ModelProbe/KL gate_check during pairedReserved and before submit"],
                 "maxKL": ["type": "number", "minimum": 0, "description": "Maximum KL divergence allowed by gateCheck (default 0.5)"],
                 "maxPerplexityRise": ["type": "number", "minimum": 0, "description": "Maximum perplexity rise allowed by gateCheck (default 0.1)"],
+                "grader": ["type": "string", "description": "Answer grader: 'math' (default) or 'translation'"],
+                "maxAlpha": ["type": "number", "description": "Optional research alpha cap (<= 10.0)"],
+                "maxEvalTokens": ["type": "integer", "minimum": 16, "description": "Max generation tokens per paired-test answer (default 512)"],
+                "maxEditorTokens": ["type": "integer", "minimum": 16, "description": "Max generation tokens per editor turn (default 1024 local, 4096 cloud)"],
+                "editorThinking": ["type": "boolean", "description": "Allow local editor reasoning/thinking tokens before JSON output"],
+                "startingDiagnosisCount": ["type": "integer", "minimum": 0, "description": "Number of starting census diagnosis problems before Turn 0"],
+                "seeds": ["type": "array", "items": ["type": "integer"], "description": "Deterministic evaluation seeds (default [42])"],
             ],
             required: ["experimentalSelfRewrite", "practicePath"]
         )
@@ -168,8 +175,19 @@ extension MCPToolCatalog {
 }
 
 extension MCPServer {
+    private struct SelfEditStartTuning {
+        let grader: SelfRewriteGraderKind
+        let maxAlpha: Float?
+        let maxEvalTokens: Int
+        let maxEditorTokens: Int
+        let editorThinking: Bool
+        let startingDiagnosisCount: Int
+        let seeds: [UInt64]
+    }
+
     private struct SelfEditStartParams {
         let editor: String
+        let allowCloudEditor: Bool
         let taskMode: SelfRewriteTaskMode
         let scope: EditTargetScope
         let budget: SelfRewriteBudget
@@ -177,6 +195,7 @@ extension MCPServer {
         let removedDuplicates: Int
         let baseAdapterPaths: [String]
         let gateRequest: GateRequest?
+        let tuning: SelfEditStartTuning
     }
 
     func selfEdit(_ tool: MCPTool, _ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
@@ -229,6 +248,15 @@ extension MCPServer {
         runRequest.lineageURL = lineageURL
         runRequest.baseAdapterPaths = params.baseAdapterPaths
         runRequest.gateRequest = params.gateRequest
+        runRequest.maxAlpha = params.tuning.maxAlpha
+        runRequest.grader = params.tuning.grader
+        runRequest.maxEvalTokens = params.tuning.maxEvalTokens
+        runRequest.maxEditorTokens = params.tuning.maxEditorTokens
+        runRequest.editorThinking = params.tuning.editorThinking
+        runRequest.startingDiagnosisCount = params.tuning.startingDiagnosisCount
+        runRequest.seeds = params.tuning.seeds
+        runRequest.editorName = params.editor
+        runRequest.allowCloudEditor = params.allowCloudEditor
         let task = launchSelfEditTask(request: runRequest, epoch: epoch)
         await selfEditSessions.attachTask(task, sessionId: sessionId, epoch: epoch)
         return .json(record)
@@ -238,7 +266,8 @@ extension MCPServer {
         let orchestrator = self.orchestrator
         let sessions = self.selfEditSessions
         let gpuLock = self.selfEditGPULock
-        let editor = self.selfEditEditor
+        let fixedEditor = self.selfEditEditor
+        let editorFactory = self.selfEditEditorFactory
         return Task(priority: .background) {
             defer {
                 await withTaskCancellationShield {
@@ -246,9 +275,10 @@ extension MCPServer {
                 }
             }
             do {
+                let resolvedEditor = try fixedEditor ?? editorFactory?(request, request.editorName)
                 let runBody: @Sendable () async throws -> SelfEditRunOutcome = {
                     try await orchestrator.research { model throws(BasaltError) in
-                        try await ResearchCall.lab(model).runSelfEdit(request, editor: editor) { progress in
+                        try await ResearchCall.lab(model).runSelfEdit(request, editor: resolvedEditor) { progress in
                             await sessions.updateProgress(sessionId: request.sessionId, epoch: epoch, update: progress)
                         }
                     }
@@ -317,6 +347,7 @@ extension MCPServer {
         }
         let baseAdapters = try Self.parseBaseAdapters(args, allowedRoots: allowedRoots)
         let gateRequest = try Self.parseGateRequest(args)
+        let tuning = try Self.parseSelfEditTuning(args, editor: editor)
         let splitInfo = try Self.loadSelfEditSplit(
             practiceURL: practiceURL,
             decontamURL: decontamURL,
@@ -324,13 +355,15 @@ extension MCPServer {
         )
         return SelfEditStartParams(
             editor: editor,
+            allowCloudEditor: allowCloud,
             taskMode: taskMode,
             scope: scope,
             budget: budget,
             split: splitInfo.split,
             removedDuplicates: splitInfo.removedDuplicates,
             baseAdapterPaths: baseAdapters,
-            gateRequest: gateRequest
+            gateRequest: gateRequest,
+            tuning: tuning
         )
     }
 
@@ -351,6 +384,40 @@ extension MCPServer {
         }
         let transcripts = Self.scanSelfEditTranscripts(in: selfEditDirectory, filterId: filterId)
         return .json(SelfEditStatusOutput(sessions: sessions, transcripts: transcripts))
+    }
+
+    private static func parseSelfEditTuning(_ args: [String: Any]?, editor: String) throws(MCPFailure) -> SelfEditStartTuning {
+        let graderRaw = (try MCPArguments.string("grader", in: args)) ?? SelfRewriteGraderKind.math.rawValue
+        guard let grader = SelfRewriteGraderKind(rawValue: graderRaw) else {
+            throw .invalidParams("invalid grader '\(graderRaw)' (expected 'math' or 'translation')")
+        }
+        let maxAlphaRaw = try MCPArguments.double("maxAlpha", in: args)
+        if let maxAlphaRaw, (!maxAlphaRaw.isFinite || maxAlphaRaw <= 0 || maxAlphaRaw > Double(EditProgramValidator.maxAllowedResearchAlpha)) {
+            throw .invalidParams("maxAlpha must be finite in (0, \(EditProgramValidator.maxAllowedResearchAlpha)]")
+        }
+        let maxEvalTokens = (try MCPArguments.integer("maxEvalTokens", in: args, 16 ... 16_384)) ?? 512
+        let defaultEditorTokens = editor.hasPrefix("cloud:") ? 4096 : 1024
+        let maxEditorTokens = (try MCPArguments.integer("maxEditorTokens", in: args, 16 ... 32_768)) ?? defaultEditorTokens
+        let editorThinking = (try MCPArguments.optionalBoolean("editorThinking", in: args)) ?? false
+        let startingDiagnosis = (try MCPArguments.integer("startingDiagnosisCount", in: args, 0 ... 10_000)) ?? 0
+        let seeds = try parseSeeds(args)
+        return SelfEditStartTuning(
+            grader: grader,
+            maxAlpha: maxAlphaRaw.map(Float.init),
+            maxEvalTokens: maxEvalTokens,
+            maxEditorTokens: maxEditorTokens,
+            editorThinking: editorThinking,
+            startingDiagnosisCount: startingDiagnosis,
+            seeds: seeds
+        )
+    }
+
+    private static func parseSeeds(_ args: [String: Any]?) throws(MCPFailure) -> [UInt64] {
+        guard let raw = args?["seeds"] else { return [42] }
+        guard let ints = raw as? [Int], !ints.isEmpty, ints.allSatisfy({ $0 >= 0 }) else {
+            throw .invalidParams("seeds must be a non-empty array of non-negative integers")
+        }
+        return ints.map(UInt64.init)
     }
 
     private static func validateSelfEditEditor(_ editor: String, allowCloud: Bool) throws(MCPFailure) {
