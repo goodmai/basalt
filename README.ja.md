@@ -12,6 +12,8 @@
 
 📖 **モノグラフ 2：** [大規模ニューラルネットワークのファインチューニング手法の編年史的進化（2018–2027）](docs/monograph/README.md)（著者 Aleksei Boklag、国連 6 公用語版）· **問題集：** basalt がすでに実行できる内容のチェックリスト [#1075](https://github.com/goodmai/basalt/issues/1075)
 
+📖 **モノグラフ 3：** [加法モデルと特徴量相互作用：機械学習の解釈可能性（2006–2027）](docs/monograph/README.md)（著者 Aleksei Boklag、国連 6 公用語版）· **問題集：** basalt がすでに実行できる内容のチェックリスト [#1175](https://github.com/goodmai/basalt/issues/1175)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.16.0](https://img.shields.io/badge/release-v0.16.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.16.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

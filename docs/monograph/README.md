@@ -36,6 +36,23 @@ The Russian text is the original. The other five official UN languages are trans
 
 Also on the [website](https://bas-alt.vercel.app/monograph/finetune/) and tracked in problem-book issue [#1075](https://github.com/goodmai/basalt/issues/1075).
 
-**What basalt supports.** Appendix C (`Приложение В` / `Приложение C`) of each monograph maps its mechanisms to `basalt`: supported, partial, not yet, or out of scope, with the file, flag, or issue for each. Problem-book checklists live in [#816](https://github.com/goodmai/basalt/issues/816) (Monograph 1) and [#1075](https://github.com/goodmai/basalt/issues/1075) (Monograph 2).
+## 3. Interpretability of machine learning via feature interactions and additive models (2006–2027)
+
+Analytical monograph covering post-hoc XAI and glass-box IML from `RuleFit` and SHAP to `Faith-SHAP`, `k-SII`, `PolySHAP`, `OddSHAP`, `ProxySHAP`, `TN-SHAP`, EBM/NAM/`ORSF`/`ANOVA-TPNN`/`GAMformer`/`CALM`, generalized fANOVA (`Amari-ANOVA`, `DIP`), `PatternGAM` and Rashomon sets, computational complexity theorems ($\Sigma_2^P$-hardness), causal `do-Shapley`, domain extensions (`FIxLIP`, `TextGenSHAP`, `OrdShap`, `GraphSHAP-IQ`), and generative/alignment interpretability (`PC`/`CPC`, `CB-LLM`/`CB-AE`, `SARM`, `SHAP-RM`, and `Auto-Rubric` / Rubrics-as-Rewards), with a 28-row `basalt` implementation matrix (Appendix C, tracked in problem-book issue [#1175](https://github.com/goodmai/basalt/issues/1175)) and 74 numbered sources.
+
+| Language | File |
+|---|---|
+| Русский (original) | [additive.ru.md](additive.ru.md) |
+| English | [additive.en.md](additive.en.md) |
+| Français | [additive.fr.md](additive.fr.md) |
+| Español | [additive.es.md](additive.es.md) |
+| 中文 | [additive.zh.md](additive.zh.md) |
+| العربية | [additive.ar.md](additive.ar.md) |
+
+The Russian text is the original. The other five official UN languages are translations made with AI assistance; where they differ, the Russian version is authoritative.
+
+Tracked in problem-book issue [#1175](https://github.com/goodmai/basalt/issues/1175).
+
+**What basalt supports.** Appendix C (`Приложение В` / `Приложение C`) of each monograph maps its mechanisms to `basalt`: supported, partial, not yet, or out of scope, with the file, flag, or issue for each. Problem-book checklists live in [#816](https://github.com/goodmai/basalt/issues/816) (Monograph 1), [#1075](https://github.com/goodmai/basalt/issues/1075) (Monograph 2), and [#1175](https://github.com/goodmai/basalt/issues/1175) (Monograph 3).
 
 **License.** Text: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Code listings in Appendix B: MIT, like the rest of the repository.

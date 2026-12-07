@@ -12,6 +12,8 @@
 
 📖 **Monograph 2:** [Chronological evolution of neural network fine-tuning methods, 2018–2027](docs/monograph/finetune.en.md) by Aleksei Boklag, in the six UN languages ([all](docs/monograph/README.md)) · **problem book:** what basalt already runs from it, checklist [#1075](https://github.com/goodmai/basalt/issues/1075)
 
+📖 **Monograph 3:** [Interpretability via feature interactions and additive models, 2006–2027](docs/monograph/additive.en.md) by Aleksei Boklag, in the six UN languages ([all](docs/monograph/README.md)) · **problem book:** what basalt already runs from it, checklist [#1175](https://github.com/goodmai/basalt/issues/1175)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.16.0](https://img.shields.io/badge/release-v0.16.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.16.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)

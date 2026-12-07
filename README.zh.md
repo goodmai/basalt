@@ -12,6 +12,8 @@
 
 📖 **专著 2：**[大型神经网络微调方法的编年体演化（2018–2027）](docs/monograph/finetune.zh.md)，作者 Aleksei Boklag，提供联合国六种官方语言版本（[全部](docs/monograph/README.md)）· **习题集：** basalt 已能运行的内容，清单见 [#1075](https://github.com/goodmai/basalt/issues/1075)
 
+📖 **专著 3：**[加性模型与特征交互：机器学习可解释性（2006–2027）](docs/monograph/additive.zh.md)，作者 Aleksei Boklag，提供联合国六种官方语言版本（[全部](docs/monograph/README.md)）· **习题集：** basalt 已能运行的内容，清单见 [#1175](https://github.com/goodmai/basalt/issues/1175)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.16.0](https://img.shields.io/badge/release-v0.16.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.16.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
