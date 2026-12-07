@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-07
+
+Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
+
+### Performance, kernels & quantization
+- **Raon-1 Boost (#1112, #1163, #1165).** Fused absorbed-MLA prefill kernel (`Raon1MLAPrefillKernel`), 4D RDA chunked prefill (`Raon1RDAChunkPrefillKernel`), fused SiTU MoE (`Raon1SiTUKernel`), and rewindable `ArraysCache` speculative lookup. Verified vs `v0.15.0` (`-i 2 -t 64 --temperature 0 --seed 1`):
+  - `KRAFTON/Raon-1-nano-mlx`: `63.39 → 94.44` tok/s (**+49.0%**), TTFT `0.055 → 0.043 s` (`92.59` tok/s / `0.034 s` TTFT with `--speculative-lookup`).
+  - `KRAFTON/Raon-1-mini-mlx`: `38.86 → 46.56` tok/s (**+19.8%**; **`47.19`** tok/s with `--speculative-lookup`, **+21.4%**), TTFT `0.143 → 0.113 s`.
+  - `goodmai/Raon-1-mini-PV-MACaQ-4bit-Affine-MLX`: `38.24 → 42.65` tok/s (**+11.5%**), TTFT `0.134 → 0.115 s`.
+- **MACaQ `e-means` codebooks (`macaq-lv` & `macaq-vq`) & `#546` parity (#929, #1163, #1165).** Learned 16-level scalar tables (`macaq-lv:4:64`) and vector codebooks (`macaq-vq:256:64`) wired across `QuantizationTarget`, `UniversalModelConverter`, CLI/REST, and `BasaltMac` (EN/RU L10n). On `ai-sage/GigaEdge-LLM` (BF16 reference, `#958`), `macaq-lv:4:64` cuts `mean_kld` **3.21×** vs stock `affine:4:64` (`0.0573` vs `0.1838`, `p99_kld` `0.655` vs `1.975`, `ppl_ratio` `1.081` vs `1.287`, `391.8` tok/s).
+- **Quantization quality suite (`basalt quality reference|score`, #958, #1163, #1165).** Compact `.bqrf` top-k log-prob reference codec and teacher-forced scoring (`mean_kld`, `p99_kld`, `ppl_ratio`, top-1 agreement) over weight packs and serving KV precisions (`gemma-4-12B-it-qat-4bit` `--chunk-size 16 --quantized-kv-start 0`: `fp16` `0.0000`, `kv-bits 8` `0.000729` KLD / `1.0019` PPL ratio, `kv-bits 4` `0.005272` KLD / `1.0092` PPL ratio).
+- **Deterministic MoE expert cache sizing & persistent routing profiles (#925, #957, #1163, #1164, #1165).** Working-set-bounded expert cache with live OpenMetrics gauges (`basalt_expert_cache_capacity_bytes = 10.50 GiB`, `working_set_cap = 14.00 GiB`) and `--expert-profile` (`0o600` persistence across restarts). On `Xylolabs/Hy-MT3-30B-A3B-MLX-4bit`: `96.0%` cache hit rate (`161,157` hits / `6,753` misses), `100%` greedy parity across cold/warm reload, and resident `gemma-4-26B-A4B-it-qat-4bit` unaffected (`49.56` tok/s).
+- **SmallMQuantizedLinear 0x6400 + uint4 + HALF_MMA, Q4_0 SoA repack & Static W4A8 (#1145, #1151).** Opt-in `BASALT_EXPERIMENTAL_FUSED_PREFILL_D512=1` Metal D=512 prefill kernel with exact parity (#768, #1160, #1167).
+
+### New models, TTS, vision & long context
+- **Real-weight Kokoro-82M, CosyVoice 3 & F5-TTS (#821, #1164, #1165).** Replaced random-init scaffolds with strict safetensors loaders (`TTSStrictWeightLoader`, `KokoroWeightLoader`, `CosyVoice3WeightLoader`, `VocosVocoder`, `F5TTSSynthesizer`). Verified on `mlx-community/Kokoro-82M-bf16` (`459/459` tensors, `184` voices, **`RTF = 0.034–0.062`**, **16×–29× faster than real-time**, **`0.000` WER** on 3/3 sentences transcribed with `mlx-community/whisper-large-v3-turbo`), plus strict real-weight load on `lucasnewman/f5-tts-mlx` (`364/364`) and `Misha24-10/F5-TTS_RUSSIAN` (`F5TTS_v1_Base_v2`).
+- **Sage-A1.5 unfused `qwen3_5_moe` & `chat_template_kwargs.verification` (#980, #1164, #1165).** Streams per-expert unfused checkpoints and `model-mtp.safetensors` sidecars on 24 GB (`goodmai/Sage-A1.5-PV-MACaQ-3bit-Mixed-MLX` at **`50.48` tok/s**), validating `verification: true` (`400` without system message, `200` `'PASS'` with system message).
+- **Opt-in YaRN for Qwen 3.5/3.6/3.8 & Gemma 4 p-RoPE refusal (#729, #1164, #1165).** `--rope-yarn 2` extends `Qwen3.8-27B-3bit-MLX-TextOnly` to `524,288` effective context (`18.992 → 18.884` tok/s, `-0.57%`, TTFT `0.391 → 0.392 s`) while `gemma-4-12B-it-qat-4bit` warns and falls back cleanly to stock RoPE.
+- **Edge0-120B/145B group-latent MoE runtime (#643, #1128), Hugging Face Container Repos (`cr.hf.co`, #1122, #1125) & DINOv3/SigLIP 2 image embeddings (#827, #1160, #1161).**
+
+### Training, surgery, Self-Rewriting v3, WSC/DKE, Platonic & Evolve
+- **Self-Rewriting v3 (`basalt selfedit --experimental-self-rewrite`, #1070, #1072, #1127, #1158, #1161).** Protocol-2 candidate compare, ablation, lineage, KL/PPL gate checks, compact model census, and Gemma 4 / Qwen `<think>` stripping; verified with **0 parser errors** on `gemma-4-12B-it-qat-4bit` (`phase=submitted`, 11 turns, 1 op, `originalFingerprintVerified=true`) and `Qwen3.8-27B-3bit-MLX-TextOnly` (`phase=withdrawn` cleanly at budget, 12 turns).
+- **BasaltWSC Mode A/B & Tier-1 speculative drafting (#1035–#1038, #1158, #1160, #1161, #1167).** Entropy-gated Mode A (`gemma-4-12B` `19.31 → 18.55` tok/s, `Qwen3.8-27B` `15.45 → 15.17` tok/s, `-29.97%` to `-42.33%` held-out PPL drop), Tier-1 `.bwst` lossless speculative drafting (`33.3%` edit acceptance), and Mode B co-trained residual adapter (`basalt wsc train-adapter` on `GigaEdge-LLM`: held-out eval loss `9.6809 → 9.6696`, `0` empty-table degradation, `--experimental-wsc-adapter` gate).
+- **BasaltDKE CoW `.bwse` store & recompiler (#1033, #1158, #1161, #1167).** `dke edit`, `dke recompile --in` (`6.55 s` / `7.90 s`), and `dke bench` (`t1=1.0`, `sameSubject=1.0`, `unrelated=1.0`, symmetric `pplDelta=0.0000` on `gemma-4-12B` and `-0.0050` on `Qwen3.8-27B`).
+- **Heal untrained token rows (`basalt models audit-vocab` / `heal-vocab`, #981, #1163, #1165).** Zero-load safetensors audit on BF16 (`0.07 s`) & Q4 (`2.61 s`) checkpoints and anchor-centroid row surgery (`GigaEdge-LLM` `dead: 46 → 44`, `live: 169 → 170`).
+- **Platonic Reasoning (`basalt platonic generate-views|fit-bridge|reason`, #1101, #1160, #1161).** Unpaired PVS + closed-form rectangular Ridge-Procrustes cross-modal bridge (`bge-small` `384d → GigaEdge` `1024d`, `mean_cosine=0.997944`, `0.9 s`).
+- **CoT Monitorability (`basalt bench monitorability` & `--reasoning-monitor`, #928, #1163, #1165).** Live M0/M1/M2 scoring on `Raon-1-nano-mlx` (`69.5` tok/s, `reasoningForShow=true`) and `gemma-4-e2b-it-4bit` (`116.5` tok/s, `causalSensitivity=1.0`, `reasoningForShow=false`).
+- **Evolution Campaigns 1–4 (`integrations/evolution/`, #975–#979, #1163–#1165).** Live `conformance.py`, `x-basalt-receipt: 1` + deterministic `seed`, `POST /v1/compose/plan`, `scripts/probe_prefix_bench.swift`, opt-in `PromptCacheTree+PrefixPin`, quarantine, and L2 steering / L3 DPO escalation (`30 passed, 17 subtests passed`).
+- **Full Monograph 2 training waves (#1130–#1141, #1142–#1154).** Multi-grid STE QAT/QAD/QARL, LoftQ/QA-LoRA/QPiSSA/IR-QLoRA, GaLore/Q-GaLore, ZeRO-2/DiLoCo/Per-FedLoRA/GEPA, FourierFT/WaveFT/SHiRA/BitFit/DiffPruning/OFT/PHM, ULMFiT/(IA)3/Soft Prompts/Bottlenecks, RLVR (RLOO/GDPO), and shared-backbone PPO-ptx.
+
+### Reliability, security & engineering hygiene
+- **Self-Fix Audit Rounds 1–3 & Gate C Hardening (#1155, #1157, #1159, #1161, #1162, #1165, #1166, #1167).** Resolved **120+ defects** across quantization, PEFT, concurrency, security (`O_NOFOLLOW`, `0o600`/`0o700`, `APIKeyAuthenticator`, `JSONNestingLimitMiddleware`), numerics, and real-model Gate C, codified in `.claude/skills/defect-journal/SKILL.md` and `scripts/defect_journal.swift`.
+
 ## 0.15.0 — 2026-12-04
 
 Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
