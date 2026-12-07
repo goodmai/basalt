@@ -268,8 +268,9 @@ extension FusedPrefillD512Tests {
                 "layer_types": (0 ..< 12).map { ($0 % 6 == 5) ? "full_attention" : "sliding_attention" },
             ],
         ]
-        #expect(FusedPrefillD512Plan.detect(config: gemma12B, nax: true) == nil)
-        let plan = try #require(FusedPrefillD512Plan.detect(config: gemma12B, nax: false))
+        #expect(FusedPrefillD512Plan.detect(config: gemma12B, nax: true, optIn: true) == nil)
+        #expect(FusedPrefillD512Plan.detect(config: gemma12B, nax: false, optIn: false) == nil)
+        let plan = try #require(FusedPrefillD512Plan.detect(config: gemma12B, nax: false, optIn: true))
         #expect(plan.layerIndices == Set([5, 11]))
         #expect(plan.coversAllD512Layers)
 
@@ -296,7 +297,7 @@ extension FusedPrefillD512Tests {
             "num_kv_shared_layers": 4,
             "layer_types": (0 ..< 12).map { ($0 % 4 == 3) ? "full_attention" : "sliding_attention" },
         ]
-        let sharedPlan = try #require(FusedPrefillD512Plan.detect(config: sharedGlobal, nax: false))
+        let sharedPlan = try #require(FusedPrefillD512Plan.detect(config: sharedGlobal, nax: false, optIn: true))
         #expect(sharedPlan.layerIndices == Set([3]))
         #expect(!sharedPlan.coversAllD512Layers)
         var sharedOptions = LaunchOptions(params: GenerateParameters(maxTokens: 16))
@@ -435,7 +436,7 @@ extension FusedPrefillD512Tests {
             "num_kv_shared_layers": 2,
             "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
         ]
-        #expect(FusedPrefillD512Plan.detect(config: singleFullDonor, nax: false) == nil)
+        #expect(FusedPrefillD512Plan.detect(config: singleFullDonor, nax: false, optIn: true) == nil)
 
         let twoFullWithShared: [String: Any] = [
             "num_hidden_layers": 6,
@@ -444,7 +445,7 @@ extension FusedPrefillD512Tests {
             "num_kv_shared_layers": 1,
             "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention", "sliding_attention", "full_attention"],
         ]
-        let mixedPlan = try #require(FusedPrefillD512Plan.detect(config: twoFullWithShared, nax: false))
+        let mixedPlan = try #require(FusedPrefillD512Plan.detect(config: twoFullWithShared, nax: false, optIn: true))
         #expect(mixedPlan.layerIndices == Set([1]))
         #expect(!mixedPlan.coversAllD512Layers)
 
@@ -455,7 +456,7 @@ extension FusedPrefillD512Tests {
             "global_head_dim": 256,
             "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
         ]
-        #expect(FusedPrefillD512Plan.detect(config: slidingOnly512, nax: false) == nil)
+        #expect(FusedPrefillD512Plan.detect(config: slidingOnly512, nax: false, optIn: true) == nil)
 
         let both512WithSliding: [String: Any] = [
             "num_hidden_layers": 4,
@@ -464,7 +465,7 @@ extension FusedPrefillD512Tests {
             "global_head_dim": 512,
             "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "full_attention"],
         ]
-        let bothPlan = try #require(FusedPrefillD512Plan.detect(config: both512WithSliding, nax: false))
+        let bothPlan = try #require(FusedPrefillD512Plan.detect(config: both512WithSliding, nax: false, optIn: true))
         #expect(bothPlan.layerIndices == Set([1, 3]))
         #expect(!bothPlan.coversAllD512Layers)
 

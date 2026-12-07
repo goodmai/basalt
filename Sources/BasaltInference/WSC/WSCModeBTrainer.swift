@@ -120,6 +120,8 @@ public struct WSCModeBTrainResult: Sendable, Codable, Equatable {
 }
 
 struct WSCPreparedSequenceBatch {
+    static let minimumTrainingWidth = 8
+
     let inputs: MLXArray
     let targets: MLXArray
     let mask: MLXArray
@@ -130,7 +132,7 @@ struct WSCPreparedSequenceBatch {
             let limit = min(row.count, maxSeqLen + 1)
             return Array(row.prefix(limit))
         }
-        let width = max(1, (clamped.map(\.count).max() ?? 2) - 1)
+        let width = max(Self.minimumTrainingWidth, (clamped.map(\.count).max() ?? 2) - 1)
         var inputFlat: [Int32] = []
         var targetFlat: [Int32] = []
         var maskFlat: [Float] = []

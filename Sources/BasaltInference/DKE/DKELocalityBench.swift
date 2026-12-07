@@ -449,49 +449,38 @@ extension DKELocalityBench {
         for text in texts {
             let ids = WhiteningCalibrator.encodeWithBOS(text, tokenizer: context.tokenizer)
             guard ids.count >= 2 else { continue }
-            if var activeHook = hook {
-                try accumulateDKENLL(ids: ids, context: context, hook: &activeHook, totalNLL: &totalNLL, totalCount: &totalCount)
-            } else {
-                let logp = try MLXInferenceEngine.logProbabilities(ids, from: 0, context: context, probe: probe)
-                let targets = MLXArray(ids.dropFirst().map(Int32.init))[0..., .newAxis]
-                let nll = -takeAlong(logp, targets, axis: -1).sum()
-                eval(nll)
-                totalNLL += Double(nll.item(Float.self))
-                totalCount += ids.count - 1
-            }
+            try accumulateStepNLL(ids: ids, context: context, hook: hook, probe: probe, totalNLL: &totalNLL, totalCount: &totalCount)
         }
-        guard totalCount > 0 else { return 0 }
-        return exp(totalNLL / Double(totalCount))
+        return totalCount > 0 ? exp(totalNLL / Double(totalCount)) : 0
     }
 
-    private static func accumulateDKENLL(
+    private static func accumulateStepNLL(
         ids: [Int],
         context: ModelContext,
-        hook: inout DKELogitHook,
+        hook: DKELogitHook?,
+        probe: (any ForwardProbe)?,
         totalNLL: inout Double,
         totalCount: inout Int
     ) throws {
-        var mutableHook = hook.copy()
-        let promptTensor = MLXArray(ids.map(Int32.init))
-        mutableHook.prompt(promptTensor)
-        let activeProbe = DecodeHookPipeline.makeProbe(base: nil, processor: mutableHook)
+        var mutableHook = hook?.copy()
+        if mutableHook != nil { mutableHook?.prompt(MLXArray(ids.map(Int32.init))) }
+        let activeProbe: (any ForwardProbe)? = mutableHook.map { DecodeHookPipeline.makeProbe(base: probe, processor: $0) } ?? probe
         let cache = try context.model.newCache(parameters: nil)
         for idx in 0 ..< (ids.count - 1) {
             let tok = ids[idx]
-            let tokU32 = UInt32(truncatingIfNeeded: tok)
-            mutableHook.prefetchTokens([tokU32].span)
+            mutableHook?.prefetchTokens([UInt32(truncatingIfNeeded: tok)].span)
             let logits = withBasaltForwardProbe(activeProbe) {
                 context.model(LMInput.Text(tokens: MLXArray([Int32(tok)]).reshaped(1, 1)), cache: cache, state: nil).logits
             }
             let last = logits[0..., -1, 0...]
-            let processed = mutableHook.process(logits: last).reshaped(-1).asType(.float32)
+            let processed = (mutableHook?.process(logits: last) ?? last).reshaped(-1).asType(.float32)
             let logp = processed - logSumExp(processed, axis: -1, keepDims: true)
             let target = MLXArray(Int32(ids[idx + 1]))
             let nll = -logp[target]
             eval(nll)
             totalNLL += Double(nll.item(Float.self))
             totalCount += 1
-            mutableHook.didSample(token: target)
+            mutableHook?.didSample(token: target)
         }
     }
 }

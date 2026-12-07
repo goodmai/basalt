@@ -17,14 +17,22 @@ enum FusedPrefillD512Kernel {
 
     static let headDim = 512
     static let blockQ = 16
+    static let enableEnvKey = "BASALT_EXPERIMENTAL_FUSED_PREFILL_D512"
     static let disableEnvKey = "BASALT_DISABLE_FUSED_PREFILL_D512"
 
     static var isDisabled: Bool {
         ProcessInfo.processInfo.environment[disableEnvKey] == "1"
     }
 
-    static func shouldFuseRuntime(nax: Bool = PrefillAttentionScratch.deviceHasNAX) -> Bool {
-        !nax && !isDisabled
+    static var isEnabled: Bool {
+        ProcessInfo.processInfo.environment[enableEnvKey] == "1" && !isDisabled
+    }
+
+    static func shouldFuseRuntime(
+        nax: Bool = PrefillAttentionScratch.deviceHasNAX,
+        optIn: Bool = isEnabled
+    ) -> Bool {
+        !nax && optIn && !isDisabled
     }
 
     static func isEligible(
