@@ -19,10 +19,17 @@ struct GateOptions {
 
 struct StatsPayload: Decodable {
     struct CacheInfo: Decodable {
-        let bytes: Int64?
-        let tokens: Int?
+        let cachedBytes: Int64?
+        let cachedTokens: Int?
         let hits: Int?
         let misses: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case cachedBytes = "cached_bytes"
+            case cachedTokens = "cached_tokens"
+            case hits
+            case misses
+        }
     }
     let gpuPeakBytes: Int64?
     let gpuActiveBytes: Int64?
@@ -277,8 +284,8 @@ func runVariant(opts: GateOptions, variant: String, paged: Bool, prefix: String,
             completionTokens: replies.reduce(0) { $0 + $1.0 },
             reusedTokens: replies.map(\.1),
             peakGPUMB: Double(stats.gpuPeakBytes ?? 0) / 1_048_576.0,
-            cacheBytes: stats.cache?.bytes ?? 0,
-            cacheTokens: stats.cache?.tokens ?? 0,
+            cacheBytes: stats.cache?.cachedBytes ?? 0,
+            cacheTokens: stats.cache?.cachedTokens ?? 0,
             digests: replies.map(\.2)))
     }
     return results
@@ -302,6 +309,17 @@ func printSummary(stock: [RoundMetrics], paged: [RoundMetrics], targetRatio: Dou
     return allPass
 }
 
+func runGate(opts: GateOptions) async throws -> Bool {
+    try acquireGPULock()
+    defer { releaseGPULock() }
+    let logDir = "\(FileManager.default.currentDirectoryPath)/logs"
+    try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+    let prefix = sharedPrefixText(targetTokens: opts.prefixTokens)
+    let stock = try await runVariant(opts: opts, variant: "stock-batched", paged: false, prefix: prefix, logDir: logDir)
+    let paged = try await runVariant(opts: opts, variant: "paged-batched", paged: true, prefix: prefix, logDir: logDir)
+    return printSummary(stock: stock, paged: paged, targetRatio: opts.targetRatio)
+}
+
 do {
     let opts = try parseOptions(CommandLine.arguments)
     let maxSlots = max(2, opts.concurrency.max() ?? 1)
@@ -311,14 +329,7 @@ do {
         print("paged args: \(serverArguments(opts: opts, maxSlots: maxSlots, paged: true).joined(separator: " "))")
         exit(0)
     }
-    try acquireGPULock()
-    defer { releaseGPULock() }
-    let logDir = "\(FileManager.default.currentDirectoryPath)/logs"
-    try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
-    let prefix = sharedPrefixText(targetTokens: opts.prefixTokens)
-    let stock = try await runVariant(opts: opts, variant: "stock-batched", paged: false, prefix: prefix, logDir: logDir)
-    let paged = try await runVariant(opts: opts, variant: "paged-batched", paged: true, prefix: prefix, logDir: logDir)
-    let passed = printSummary(stock: stock, paged: paged, targetRatio: opts.targetRatio)
+    let passed = try await runGate(opts: opts)
     exit(passed ? 0 : 1)
 } catch {
     fputs("FAIL: \(error)\n", stderr)

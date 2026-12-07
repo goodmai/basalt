@@ -67,7 +67,7 @@ package struct GGUFImporter: Sendable {
             }
             return GGUFQwen3NextLayout(
                 keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim,
-                fullAttentionInterval: interval, prefix: prefix)
+                fullAttentionInterval: interval, prefix: prefix).withHiddenLayers(text["num_hidden_layers"] as? Int)
         }
         return GGUFQwen35Layout(keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim, prefix: prefix)
     }
@@ -113,7 +113,7 @@ package struct GGUFImporter: Sendable {
                     preScale: preTensor != nil ? true : nil)
                 summary.types[tensor.type.name, default: 0] += 1
             } else {
-                let bits = grid == .native ? nil : plan.bits.map { max($0, minimumBits) }
+                let bits = (grid == .native && tensor.dims.count != 3) ? nil : plan.bits.map { max($0, minimumBits) }
                 arrays = convert(tensor, plan, bits: bits, preScale: preTensor, macaqBlock: macaqBlock)
                 if let bits {
                     layers[base] = LayerQuant(bits: bits, groupSize: groupSize)
@@ -199,8 +199,7 @@ package struct GGUFImporter: Sendable {
         case .vHeadColumns:
             return weight.take(MLXArray(layout.tiledToGrouped(layout.valueHeadDim).map(Int32.init)), axis: 1)
         case .convChannels(let from):
-            let flat = (weight.ndim == 3 && weight.dim(1) == 1) ? weight.squeezed(axis: 1) : weight
-            return Self.regroupRows(flat, from: from, order: layout.tiledToGrouped(layout.valueHeadDim)).expandedDimensions(axis: -1)
+            return Self.regroupRows(Self.squeezeConvWeight(weight), from: from, order: layout.tiledToGrouped(layout.valueHeadDim)).expandedDimensions(axis: -1)
         }
     }
 
@@ -249,15 +248,23 @@ extension GGUFImporter {
         }
     }
 
+    static func squeezeConvWeight(_ weight: MLXArray) -> MLXArray {
+        guard weight.ndim == 3 else { return weight }
+        if weight.dim(1) == 1 { return weight.squeezed(axis: 1) }
+        if weight.dim(2) == 1 { return weight.squeezed(axis: 2) }
+        return weight
+    }
+
     func canDirectRepackQ4_0(_ tensor: GGUFTensor, _ plan: GGUFTensorPlan, preScale: GGUFTensor?) -> Bool {
-        guard tensor.type == .q4_0, tensor.dims.count == 2, preScale == nil, plan.bits == GGUFQ4Repacker.bits,
+        guard tensor.type == .q4_0, tensor.dims.count == 2 || tensor.dims.count == 3, preScale == nil, plan.bits == GGUFQ4Repacker.bits,
               grid == .native || minimumBits <= GGUFQ4Repacker.bits,
               tensor.rowLength.isMultiple(of: GGUFQ4Repacker.groupSize) else {
             return false
         }
         return switch plan.transform {
-        case .none, .vHeadRows: true
-        case .vHeadColumns: layout.valueHeadDim > 0 && layout.valueHeadDim.isMultiple(of: GGUFQ4Repacker.groupSize)
+        case .none: true
+        case .vHeadRows: tensor.dims.count == 2
+        case .vHeadColumns: tensor.dims.count == 2 && layout.valueHeadDim > 0 && layout.valueHeadDim.isMultiple(of: GGUFQ4Repacker.groupSize)
         case .subtractOne, .logOfNegated, .convChannels: false
         }
     }
@@ -267,9 +274,10 @@ extension GGUFImporter {
         let rows = tensor.count / cols
         let raw = file.payload(tensor)
         let repacked = try GGUFQ4Repacker.repack(raw, rows: rows, columns: cols)
-        var w = MLXArray(repacked.weights, [rows, cols / 8])
-        var s = MLXArray(repacked.scales, [rows, cols / GGUFQ4Repacker.groupSize])
-        var b = MLXArray(repacked.biases, [rows, cols / GGUFQ4Repacker.groupSize])
+        let leading = Array(tensor.dims.dropFirst().reversed())
+        var w = MLXArray(repacked.weights, leading + [cols / 8])
+        var s = MLXArray(repacked.scales, leading + [cols / GGUFQ4Repacker.groupSize])
+        var b = MLXArray(repacked.biases, leading + [cols / GGUFQ4Repacker.groupSize])
         if scaleDType != .float16 {
             s = s.asType(scaleDType)
             b = b.asType(scaleDType)

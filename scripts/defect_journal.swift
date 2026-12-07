@@ -61,76 +61,19 @@ enum ProcessRunner {
 
 enum RulesCatalog {
     static let all: [ProtocolRule] = [
-        ProtocolRule(
-            id: "DJ-1", title: "Combinatorial Format, Bias, Scale & Source-Precision Matrix",
-            prevention: "Preserve quantization mode (including biased .mxfp4/.mxfp8/.nvfp4 in resolveBase), bias, globalScale, directGlobalScale, non-unit scale, precision == .source, and NF4Linear/NF4SwitchLinear re-freeze after model.unfreeze() across converters, adapters, and mergers.",
-            badPattern: "MLX.quantized(weight, groupSize: g, bits: b, mode: .nvfp4), sparseValues * scale on export, or unfreeze() re-freezing only Quantized without NF4Linear",
-            goodPattern: "WeightConverter.encodeQuantizedTarget(..., packed: packed, base: base), unscaled SparseCOO export, and reFreezeQuantizedModules(in: model)",
-            checkStages: ["spec-review", "code-review", "post-model", "test-methods"]
-        ),
-        ProtocolRule(
-            id: "DJ-2", title: "Single Shared Helper & Bidirectional Key/Format Resolution",
-            prevention: "Never copy-paste if linear.mode == .affine branches, asymmetric language_model. prefix lookups, stale legacy converter paths, or unverified config.json keys; verify exact config keys against native loaders (qtip_quantization, qat_static_activations, quantization_config).",
-            badPattern: "if linear.mode == .affine { super.init(..., bias: linear.bias) } else { super.init(...) } or checking invented config.json keys",
-            goodPattern: "Unconditional super.init(..., bias: linear.bias, ..., globalScale: linear.globalScale), symmetric key candidates, and native loader config key constants",
-            checkStages: ["spec-review", "code-review"]
-        ),
-        ProtocolRule(
-            id: "DJ-3", title: "MLX-Swift, Foundation & SwiftNIO Runtime Contracts",
-            prevention: "Avoid @ParameterInfo post-init .bias = mutation, clamp DoRA normSq >= 1e-16 inside stopGradient, force root.train(true) with defer, resolve HF symlinks, install injected biases in all native loaders, enforce FP32/head-aware sliding & remainder scratch bounds on prefill, and use BasaltHTTPServer.http1().",
-            badPattern: "layer.bias = linear.bias, FileManager.default.attributesOfItem(atPath: shardURL.path), or remainder chunking bypassing scratch limits",
-            goodPattern: "StaticW4A8Linear(replacing: QuantizedLinear(..., bias: linear.bias), ...) and shardURL.resolvingSymlinksInPath()",
-            checkStages: ["spec-review", "code-review", "post-model"]
-        ),
-        ProtocolRule(
-            id: "DJ-4", title: "End-to-End Surface Wiring & Conflict Matrices (#546)",
-            prevention: "Wire every option consistently across CLI, Compose, REST, MCP, BasaltApp/L10n, and Engine requests without hardcoded overrides like scale: 20.0 or deprecated Optional @Option defaults (var x: T? = ...), and test explicit mutual exclusions.",
-            badPattern: "AdapterTemplate.lora(rank: rank, scale: 20.0) or @Option(...) var x: Int? = nil",
-            goodPattern: "distributed.buildRequest(..., adapterScale: try adapter.resolvedLoRAScale(rank: rank)) and @Option(...) var x: Int?",
-            checkStages: ["spec-review", "code-review", "post-model", "test-methods"]
-        ),
-        ProtocolRule(
-            id: "DJ-5", title: "Step-0 Initialization, GradAccum & Floating-Point Numerics",
-            prevention: "Guard lazy step-0 buffers with stepCount > 0, test gradAccumSteps > 1 parity, accumulate normalization stats in Double, keep DKE anchor/tau margins above background noise, and suffix-match multi-token endTokenSequences cleanly.",
-            badPattern: "let hasEMA = config.emaDecay != nil or full-array equality on endTokenSequences",
-            goodPattern: "let hasEMA = config.emaDecay != nil && stepCount > 0 and suffix matching on endTokenSequences",
-            checkStages: ["code-review", "test-methods"]
-        ),
-        ProtocolRule(
-            id: "DJ-6", title: "Concurrency (#300), Cancellation & Deterministic Time",
-            prevention: "Re-validate monotonic epoch/adapter/cacheFence (not count alone) after every await or LRU eviction, wrap critical teardown in withTaskCancellationShield, release resources via consuming close(), inject Clock instead of Task.sleep, and run pure-CPU TSan.",
-            badPattern: "try await Task.sleep(for: .milliseconds(25)) in Tests/, unshielded release, or count-only cache staleness checks",
-            goodPattern: "Injected Clock in Tests/, monotonic epoch/generation checks on LRU stores, withTaskCancellationShield teardowns, and swift test --sanitize=thread",
-            checkStages: ["code-review", "test-methods"]
-        ),
-        ProtocolRule(
-            id: "DJ-7", title: "Jujutsu (jj) Audit & Consolidation Discipline",
-            prevention: "Use isolated jj workspaces, account for detached git HEAD inside jj when scanning diffs, clean worker .build/ folders before Release consolidation, keep .basalt/defect-journal.jsonl gitignored, and exit early when a round hits zero defects.",
-            badPattern: "git diff origin/main...HEAD inside jj workspace or committing local audit notes",
-            goodPattern: "swift scripts/defect_journal.swift scan --vcs jj --base main@origin && swift scripts/defect_journal.swift verify-gitignore",
-            checkStages: ["spec-review", "code-review"]
-        ),
-        ProtocolRule(
-            id: "DJ-8", title: "Unicode-Safe String Slicing & Index Ownership",
-            prevention: "Never reuse a String.Index or Range<String.Index> from .lowercased() (or any transformed String) to subscript the original String; multi-scalar case folding like Turkish dotted I (U+0130) traps OOB and prefix offsets can invert ranges.",
-            badPattern: "let lower = core.lowercased(); guard let r = lower.range(of: \" of \") else { return nil }; core[r.upperBound...]",
-            goodPattern: "guard let r = core.range(of: \" of \", options: .caseInsensitive) else { return nil }; core[r.upperBound...]",
-            checkStages: ["code-review", "test-methods"]
-        ),
-        ProtocolRule(
-            id: "DJ-9", title: "Subprocess Pipe Safety for Spawned Servers",
-            prevention: "Never spawn Basalt serve with undrained subprocess.PIPE or Foundation Pipe() (64 KB buffer deadlock), and never call stderr.read()/availableData before terminate() + wait(); redirect stdout/stderr to a log file or /dev/null.",
-            badPattern: "subprocess.Popen([bin, \"serve\", ...], stdout=subprocess.PIPE, stderr=subprocess.PIPE); server.stderr.read()",
-            goodPattern: "Redirect serve stdout/stderr to a log FileHandle or DEVNULL/nullDevice; call terminate() + wait() before reading diagnostics",
-            checkStages: ["code-review", "post-model"]
-        ),
-        ProtocolRule(
-            id: "DJ-10", title: "Fail-Closed Safety Guards & Cache Invalidation on Weight Swaps",
-            prevention: "Never let try? swallow collapse/safety errors into nil that returns false (OK); always invalidate QATAdapterLinear inference caches inside withCachedInference on every restoreTrainable/withTrainableWeights swap.",
-            badPattern: "guard let metric = try? evaluateCollapse() else { return false } or restoreTrainable without invalidating QATAdapterLinear caches",
-            goodPattern: "Fail closed (return collapsed/true or propagate throw) on guard errors and call invalidateInferenceCache() on every QAT parameter swap",
-            checkStages: ["code-review", "test-methods"]
-        )
+        ProtocolRule(id: "DJ-1", title: "Combinatorial Format, Bias, Scale & Source-Precision Matrix", prevention: "Preserve quantization mode (including biased .mxfp4/.mxfp8/.nvfp4 in resolveBase), bias, globalScale, directGlobalScale, non-unit scale, precision == .source, and NF4Linear/NF4SwitchLinear re-freeze after model.unfreeze() across converters, adapters, and mergers.", badPattern: "MLX.quantized(weight, groupSize: g, bits: b, mode: .nvfp4), sparseValues * scale on export, or unfreeze() re-freezing only Quantized without NF4Linear", goodPattern: "WeightConverter.encodeQuantizedTarget(..., packed: packed, base: base), unscaled SparseCOO export, and reFreezeQuantizedModules(in: model)", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-2", title: "Single Shared Helper & Bidirectional Key/Format Resolution", prevention: "Never copy-paste if linear.mode == .affine branches, asymmetric language_model. prefix lookups, stale legacy converter paths, or unverified config.json keys; verify exact config keys against native loaders (qtip_quantization, qat_static_activations, quantization_config).", badPattern: "if linear.mode == .affine { super.init(..., bias: linear.bias) } else { super.init(...) } or checking invented config.json keys", goodPattern: "Unconditional super.init(..., bias: linear.bias, ..., globalScale: linear.globalScale), symmetric key candidates, and native loader config key constants", checkStages: ["spec-review", "code-review"]),
+        ProtocolRule(id: "DJ-3", title: "MLX-Swift, Foundation & SwiftNIO Runtime Contracts", prevention: "Avoid @ParameterInfo post-init .bias = mutation, clamp DoRA normSq >= 1e-16 inside stopGradient, force root.train(true) with defer, resolve HF symlinks, install injected biases in all native loaders, enforce FP32/head-aware sliding & remainder scratch bounds on prefill, and use BasaltHTTPServer.http1().", badPattern: "layer.bias = linear.bias, FileManager.default.attributesOfItem(atPath: shardURL.path), or remainder chunking bypassing scratch limits", goodPattern: "StaticW4A8Linear(replacing: QuantizedLinear(..., bias: linear.bias), ...) and shardURL.resolvingSymlinksInPath()", checkStages: ["spec-review", "code-review", "post-model"]),
+        ProtocolRule(id: "DJ-4", title: "End-to-End Surface Wiring & Conflict Matrices (#546)", prevention: "Wire every option consistently across CLI, Compose, REST, MCP, BasaltApp/L10n, and Engine requests without hardcoded overrides like scale: 20.0 or deprecated Optional @Option defaults (var x: T? = ...), and test explicit mutual exclusions.", badPattern: "AdapterTemplate.lora(rank: rank, scale: 20.0) or @Option(...) var x: Int? = nil", goodPattern: "distributed.buildRequest(..., adapterScale: try adapter.resolvedLoRAScale(rank: rank)) and @Option(...) var x: Int?", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-5", title: "Step-0 Initialization, GradAccum & Floating-Point Numerics", prevention: "Guard lazy step-0 buffers with stepCount > 0, test gradAccumSteps > 1 parity, accumulate normalization stats in Double, keep DKE anchor/tau margins above background noise, and suffix-match multi-token endTokenSequences cleanly.", badPattern: "let hasEMA = config.emaDecay != nil or full-array equality on endTokenSequences", goodPattern: "let hasEMA = config.emaDecay != nil && stepCount > 0 and suffix matching on endTokenSequences", checkStages: ["code-review", "test-methods"]),
+        ProtocolRule(id: "DJ-6", title: "Concurrency (#300), Cancellation & Deterministic Time", prevention: "Re-validate monotonic epoch/adapter/cacheFence (not count alone) after every await or LRU eviction, wrap critical teardown in withTaskCancellationShield, release resources via consuming close(), inject Clock instead of Task.sleep, and run pure-CPU TSan.", badPattern: "try await Task.sleep(for: .milliseconds(25)) in Tests/, unshielded release, or count-only cache staleness checks", goodPattern: "Injected Clock in Tests/, monotonic epoch/generation checks on LRU stores, withTaskCancellationShield teardowns, and swift test --sanitize=thread", checkStages: ["code-review", "test-methods"]),
+        ProtocolRule(id: "DJ-7", title: "Jujutsu (jj) Audit & Consolidation Discipline", prevention: "Use isolated jj workspaces, account for detached git HEAD inside jj when scanning diffs, clean worker .build/ folders before Release consolidation, keep .basalt/defect-journal.jsonl gitignored, and exit early when a round hits zero defects.", badPattern: "git diff origin/main...HEAD inside jj workspace or committing local audit notes", goodPattern: "swift scripts/defect_journal.swift scan --vcs jj --base main@origin && swift scripts/defect_journal.swift verify-gitignore", checkStages: ["spec-review", "code-review"]),
+        ProtocolRule(id: "DJ-8", title: "Unicode-Safe String Slicing & Index Ownership", prevention: "Never reuse a String.Index or Range<String.Index> from .lowercased() (or any transformed String) to subscript the original String; multi-scalar case folding like Turkish dotted I (U+0130) traps OOB and prefix offsets can invert ranges.", badPattern: "let lower = core.lowercased(); guard let r = lower.range(of: \" of \") else { return nil }; core[r.upperBound...]", goodPattern: "guard let r = core.range(of: \" of \", options: .caseInsensitive) else { return nil }; core[r.upperBound...]", checkStages: ["code-review", "test-methods"]),
+        ProtocolRule(id: "DJ-9", title: "Subprocess Pipe Safety for Spawned Servers", prevention: "Never spawn Basalt serve with undrained subprocess.PIPE or Foundation Pipe() (64 KB buffer deadlock), and never call stderr.read()/availableData before terminate() + wait(); redirect stdout/stderr to a log file or /dev/null.", badPattern: "subprocess.Popen([bin, \"serve\", ...], stdout=subprocess.PIPE, stderr=subprocess.PIPE); server.stderr.read()", goodPattern: "Redirect serve stdout/stderr to a log FileHandle or DEVNULL/nullDevice; call terminate() + wait() before reading diagnostics", checkStages: ["code-review", "post-model"]),
+        ProtocolRule(id: "DJ-10", title: "Fail-Closed Safety Guards & Cache Invalidation on Weight Swaps", prevention: "Never let try? swallow collapse/safety errors into nil that returns false (OK); always invalidate QATAdapterLinear inference caches inside withCachedInference on every restoreTrainable/withTrainableWeights swap.", badPattern: "guard let metric = try? evaluateCollapse() else { return false } or restoreTrainable without invalidating QATAdapterLinear caches", goodPattern: "Fail closed (return collapsed/true or propagate throw) on guard errors and call invalidateInferenceCache() on every QAT parameter swap", checkStages: ["code-review", "test-methods"]),
+        ProtocolRule(id: "DJ-11", title: "Canonical Directory GPU Lock & No C exit() Inside defer Cleanup Scope", prevention: "Acquire /private/tmp/basalt-gpu.lock via atomic directory mkdir plus owner PID file (never open(\"w\") + flock), pass an isolated child BASALT_GPU_LOCK when spawning swift test, and never call exit(...) inside a scope that registered defer cleanup (C exit() skips defer).", badPattern: "open(GPU_LOCK_PATH, \"w\") + fcntl.flock(...) on basalt-gpu.lock, or defer { releaseGPULock() } followed by exit(1) in the same scope", goodPattern: "os.mkdir(\"/private/tmp/basalt-gpu.lock\") + write owner PID file, isolated child BASALT_GPU_LOCK for swift test, and return Int32 from main() before calling exit() outside defer", checkStages: ["code-review", "post-model"]),
+        ProtocolRule(id: "DJ-12", title: "No Mirror Closure Casts, No ObjectIdentifier Content Keys & Metal Constant-Address-Space Safety", prevention: "Never cast reflected Swift function closures via Mirror(reflecting:) (as? (MLXArray) -> MLXArray triggers Swift 6.4 thunk SIGBUS); never use ObjectIdentifier as an immutable content key on mutable cache nodes (use monotonic UInt64 generation IDs); in MLX metal_kernel C++ helpers, never hardcode const device T* for inputs that can have < 8 elements (MLX binds < 8 elements to constant address space — template pointer params or pass guaranteed >= 8-element buffers).", badPattern: "child.value as? (MLXArray) -> MLXArray, ObjectIdentifier(node) as content cache key, or helper(const device T* ptr) called on < 8-element MLX input", goodPattern: "Protocol/typed property lookup instead of Mirror closure casts, monotonic UInt64 generation IDs on cache nodes, and template <typename P> helper(P ptr) or >= 8-element buffers", checkStages: ["code-review", "test-methods"]),
+        ProtocolRule(id: "DJ-13", title: "LMOutput.state Threading, Path-Resolved Layer Swaps & Trace Invalidation + Live Freshness", prevention: "Thread LMOutput.state across prefill/warmup/decode loops (MLXVLM.Qwen35 traps without ropeDeltas); never hold [(_, Module)] references across layer-swap loops on 26B-35B models (resolve by [String] path per layer so ARC frees old weights before Memory.clearCache()); always call root.invalidateCompiledTraces() after update(modules:) swaps and verify live module identity plus tensor handle freshness before temporary swaps.", badPattern: "Ignoring LMOutput.state across decode loops, retaining all [(path, module)] across 35B layer swaps, or calling update(modules:) without invalidateCompiledTraces() and handle checks", goodPattern: "Pass output.state into subsequent model calls, resolve each layer by path before swapping, call root.invalidateCompiledTraces(), and verify live module + weight.ctx.ctx handles before temporary swaps", checkStages: ["code-review", "test-methods"])
     ]
 
     static func matching(id: String?) throws -> [ProtocolRule] {
@@ -158,15 +101,20 @@ enum ChecklistsCatalog {
         ChecklistItem(id: "CR-8", stage: "code-review", ruleId: "DJ-8", prompt: "Verify Unicode-safe String slicing: never subscript an original String with Range<String.Index> from .lowercased(); use .caseInsensitive range(of:) on the original String.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "CR-9", stage: "code-review", ruleId: "DJ-9", prompt: "Verify spawned Basalt serve processes in scripts/ redirect stdout/stderr to a log file or /dev/null (no undrained PIPE/Pipe()) and call terminate() + wait() before reading stderr.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "CR-10", stage: "code-review", ruleId: "DJ-10", prompt: "Verify fail-closed safety/collapse guards (no try? -> nil returning false/OK) and QATAdapterLinear inference-cache invalidation on every restoreTrainable/withTrainableWeights swap.", command: "swift scripts/defect_journal.swift rules --id DJ-10"),
+        ChecklistItem(id: "CR-11", stage: "code-review", ruleId: "DJ-11", prompt: "Verify canonical directory GPU lock (/private/tmp/basalt-gpu.lock via mkdir + owner PID file, isolated child BASALT_GPU_LOCK when spawning swift test) and zero exit(...) calls inside defer cleanup scopes.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-12", stage: "code-review", ruleId: "DJ-12", prompt: "Verify zero Mirror closure casts (.value as? (...) -> ...), monotonic UInt64 generation IDs instead of ObjectIdentifier content keys on mutable cache nodes, and templated/padded pointer params in MLX metal_kernel helpers for < 8-element inputs.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-13", stage: "code-review", ruleId: "DJ-13", prompt: "Verify LMOutput.state threading across prefill/warmup/decode loops, path-based per-layer resolution (no retained [(_, Module)] across 26B-35B layer swaps), invalidateCompiledTraces() after update(modules:), and live module + tensor handle freshness before temporary swaps.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "PM-1", stage: "post-model", ruleId: "DJ-3", prompt: "Run sequential Release checks under GPU lock on >= 2 model families plus Gemma 4 with symlinked HF snapshots.", command: "swift build -c release -Xswiftc -warnings-as-errors"),
         ChecklistItem(id: "PM-2", stage: "post-model", ruleId: "DJ-1", prompt: "Exercise non-default recipes (dora+qad, qarl, biased mxfp4/mxfp8/nvfp4, nf4 revert, scale != 1, sinq) and verify models inspect --json.", command: "swift scripts/defect_journal.swift rules --id DJ-1"),
         ChecklistItem(id: "PM-3", stage: "post-model", ruleId: "DJ-3", prompt: "Capture /api/v1/stats and /v1/telemetry/frontier confirming total_non_finite_count == 0 and no recurrent saturation.", command: "swift scripts/defect_journal.swift checklist --stage post-model"),
         ChecklistItem(id: "PM-4", stage: "post-model", ruleId: "DJ-4", prompt: "Verify negative HTTP/CLI paths return clean HTTP 400 or CLI exit 64 refusals without traps.", command: "swift scripts/defect_journal.swift rules --id DJ-4"),
         ChecklistItem(id: "PM-5", stage: "post-model", ruleId: "DJ-9", prompt: "Verify benchmark/gate scripts launching Basalt serve redirect stdout/stderr to log files or /dev/null and terminate before collecting diagnostics.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "PM-6", stage: "post-model", ruleId: "DJ-11", prompt: "Verify benchmark/gate scripts acquire /private/tmp/basalt-gpu.lock via directory mkdir + owner PID file, pass isolated child BASALT_GPU_LOCK to swift test, and never call exit() inside a defer cleanup scope.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "TM-1", stage: "test-methods", ruleId: "DJ-1", prompt: "Include parameterized matrix cases for scale = 2.5, biased .mxfp4/.mxfp8/.nvfp4, NF4Linear/NF4SwitchLinear revert freeze, precision == .source, and symlinked shards.", command: "swift scripts/defect_journal.swift rules --id DJ-1"),
         ChecklistItem(id: "TM-2", stage: "test-methods", ruleId: "DJ-5", prompt: "Test step == 0 lazy initialization/rebalance, gradAccumSteps > 1, zero-row NaN safety, Unicode I-dot / inverted-range slicing (DJ-8), fail-closed collapse errors (DJ-10), and QAT cache invalidation on weight swaps.", command: "swift scripts/defect_journal.swift rules --id DJ-5"),
         ChecklistItem(id: "TM-3", stage: "test-methods", ruleId: "DJ-6", prompt: "Avoid Task.sleep; use injected Clock, deterministic continuations, count-preserving LRU epoch invalidation tests, --maximum-repetitions, and pure-CPU --sanitize=thread.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
-        ChecklistItem(id: "TM-4", stage: "test-methods", ruleId: "DJ-4", prompt: "Assert exact serialized config/artifact/telemetry values plus invalid-flag refusals, and verify changed coverage >= 60%.", command: "swift scripts/check_changed_coverage.swift \"$(swift test --show-codecov-path)\" origin/main")
+        ChecklistItem(id: "TM-4", stage: "test-methods", ruleId: "DJ-4", prompt: "Assert exact serialized config/artifact/telemetry values plus invalid-flag refusals, and verify changed coverage >= 60%.", command: "swift scripts/check_changed_coverage.swift \"$(swift test --show-codecov-path)\" origin/main"),
+        ChecklistItem(id: "TM-5", stage: "test-methods", ruleId: "DJ-12", prompt: "Test monotonic UInt64 cache generation IDs on mutable nodes, < 8-element metal_kernel inputs, LMOutput.state threading on MLXVLM.Qwen35, and live module/tensor-handle bypass on swaps & in-place updates (DJ-13).", command: "swift scripts/defect_journal.swift rules --id DJ-12")
     ]
 
     static func forStage(_ stage: String) throws -> [ChecklistItem] {
@@ -183,7 +131,7 @@ struct ScanLineContext {
     let lines: [String]
     let index: Int
     let trimmed, forwardWindow, surroundingWindow: String
-    let hasNVFP4: Bool
+    let hasNVFP4, hasMirror, hasGPULock, hasInvalidateCompiledTraces: Bool
 }
 
 enum JournalScanner {
@@ -191,6 +139,10 @@ enum JournalScanner {
     static let varRangeOfRx = try! Regex("(?:let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([A-Za-z_][A-Za-z0-9_]*)\\.range\\(of:")
     static let lowerAssignRx = try! Regex("(?:let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*[^=\\n]*\\.lowercased\\(\\)")
     static let optionalOptionRx = try! Regex("\\bvar\\s+[A-Za-z_][A-Za-z0-9_]*\\s*:\\s*[A-Za-z0-9_.<>\\[\\],\\s]+\\?\\s*=")
+    static let mirrorClosureCastRx = try! Regex("\\bas[?!]\\s*\\(*\\s*\\([^)]*\\)\\s*(?:async\\s+)?(?:throws\\s+)?->")
+    static let deferStartRx = try! Regex("\\bdefer\\s*\\{")
+    static let exitCallRx = try! Regex("(?:^|[^A-Za-z0-9_.])(?:(?:Darwin|Foundation|Glibc)\\.)?exit\\s*\\(")
+    static let funcDeclRx = try! Regex("\\b(?:func|init)\\b")
 
     static func runScan(vcs: ScanVCS, base: String?, explicitFiles: [String], in root: String) throws -> [ScanFinding] {
         let targets = explicitFiles.isEmpty ? try discoverFiles(vcs: vcs, base: base, in: root) : explicitFiles
@@ -229,17 +181,27 @@ enum JournalScanner {
         let inTests = path.hasPrefix("Tests/") || path.contains("/Tests/")
         let inSources = path.hasPrefix("Sources/") || (isExplicit && !inTests && !inScripts)
         let hasNVFP4 = content.contains(".nvfp4")
+        let hasMirror = content.contains("Mirror(")
+        let hasGPULock = content.contains("basalt-gpu.lock")
+        let hasInvalidateCompiledTraces = content.contains("invalidateCompiledTraces")
         var findings: [ScanFinding] = []
         for index in lines.indices {
             let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
             let forwardWindow = lines[index ..< min(lines.count, index + 6)].joined(separator: " ")
             let surroundingWindow = lines[max(0, index - 6) ..< min(lines.count, index + 6)].joined(separator: " ")
-            let ctx = ScanLineContext(path: path, lines: lines, index: index, trimmed: trimmed, forwardWindow: forwardWindow, surroundingWindow: surroundingWindow, hasNVFP4: hasNVFP4)
+            let ctx = ScanLineContext(
+                path: path, lines: lines, index: index, trimmed: trimmed,
+                forwardWindow: forwardWindow, surroundingWindow: surroundingWindow,
+                hasNVFP4: hasNVFP4, hasMirror: hasMirror, hasGPULock: hasGPULock,
+                hasInvalidateCompiledTraces: hasInvalidateCompiledTraces)
             if inSources, let finding = scanSourceLine(ctx) { findings.append(finding) }
             if inScripts, let finding = scanSwiftScriptLine(ctx) { findings.append(finding) }
             if inTests && trimmed.contains("Task.sleep(") {
                 findings.append(ScanFinding(ruleId: "DJ-6", file: path, line: index + 1, message: "Avoid Task.sleep in unit tests; inject Clock or deterministic continuations.", excerpt: trimmed))
             }
+        }
+        if inScripts {
+            findings.append(contentsOf: scanSwiftScriptExitInDefer(path: path, lines: lines))
         }
         return findings
     }
@@ -255,7 +217,9 @@ enum JournalScanner {
             (ctx.trimmed.contains("positionEmbedding.weight."), "DJ-1", "Do not read positionEmbedding.weight directly; call positionEmbedding(indices) so QuantizedEmbedding dequantizes."),
             (isIncompleteUnfreezeRefreeze(ctx), "DJ-1", "Re-freeze Quantized, NF4Linear, and NF4SwitchLinear modules (or call reFreezeQuantizedModules) after model.unfreeze()."),
             (isLowercasedIndexReuse(ctx), "DJ-8", "Never subscript an original String with Range<String.Index> from .lowercased(); use range(of:options:.caseInsensitive) on the original String."),
-            (isOptionalOptionDefault(ctx), "DJ-4", "Avoid @Option on an Optional property with a default value ('var x: T? = ...'); deprecated in ArgumentParser under -warnings-as-errors.")
+            (isOptionalOptionDefault(ctx), "DJ-4", "Avoid @Option on an Optional property with a default value ('var x: T? = ...'); deprecated in ArgumentParser under -warnings-as-errors."),
+            (isMirrorClosureCast(ctx), "DJ-12", "[dj12-mirror-closure-cast] Never cast reflected Mirror child .value to a Swift function closure; triggers Swift 6.4 thunk SIGBUS."),
+            (isSwapWithoutInvalidate(ctx), "DJ-13", "[dj13-swap-without-invalidate] Call root.invalidateCompiledTraces() after update(modules:) swaps in BasaltInference.")
         ]
         for (matched, ruleId, message) in checks where matched {
             return ScanFinding(ruleId: ruleId, file: ctx.path, line: ctx.index + 1, message: message, excerpt: ctx.trimmed)
@@ -264,6 +228,9 @@ enum JournalScanner {
     }
 
     private static func scanSwiftScriptLine(_ ctx: ScanLineContext) -> ScanFinding? {
+        if ctx.hasGPULock && isSwiftFileGPULock(ctx.trimmed) {
+            return ScanFinding(ruleId: "DJ-11", file: ctx.path, line: ctx.index + 1, message: "[dj11-file-gpu-lock] Use canonical directory GPU lock (/private/tmp/basalt-gpu.lock via mkdir + owner PID file), never open()/flock() on basalt-gpu.lock.", excerpt: ctx.trimmed)
+        }
         let wideWindow = ctx.lines[max(0, ctx.index - 12) ..< min(ctx.lines.count, ctx.index + 12)].joined(separator: " ")
         if ctx.trimmed.contains("Pipe()"), wideWindow.contains("\"serve\""),
            !wideWindow.contains("readabilityHandler"), !wideWindow.contains("readDataToEndOfFile") {
@@ -274,9 +241,14 @@ enum JournalScanner {
 
     private static func scanPythonScript(path: String, lines: [String], content: String, isExplicit: Bool) -> [ScanFinding] {
         guard path.hasPrefix("scripts/") || path.contains("/scripts/") || isExplicit else { return [] }
+        let hasGPULock = content.contains("basalt-gpu.lock")
         var findings: [ScanFinding] = []
         for index in lines.indices {
             let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            if hasGPULock && isPythonFileGPULock(trimmed) {
+                findings.append(ScanFinding(ruleId: "DJ-11", file: path, line: index + 1, message: "[dj11-file-gpu-lock] Use canonical directory GPU lock (/private/tmp/basalt-gpu.lock via mkdir + owner PID file), never open()/flock() on basalt-gpu.lock.", excerpt: trimmed))
+                continue
+            }
             let popenWindow = lines[max(0, index - 16) ..< min(lines.count, index + 6)].joined(separator: " ")
             if trimmed.contains("subprocess.PIPE"), popenWindow.contains("Popen("),
                popenWindow.contains("\"serve\"") || popenWindow.contains("'serve'") || popenWindow.contains("serve_proc") {
@@ -291,6 +263,72 @@ enum JournalScanner {
             }
         }
         return findings
+    }
+}
+
+extension JournalScanner {
+    private static func isSwiftFileGPULock(_ trimmed: String) -> Bool {
+        if trimmed.contains("flock(") { return true }
+        guard trimmed.contains("basalt-gpu.lock"), !trimmed.contains("owner") else { return false }
+        return trimmed.contains("open(") || trimmed.contains("createFile(atPath:") || trimmed.contains("FileHandle(forWritingAtPath:")
+    }
+
+    private static func isPythonFileGPULock(_ trimmed: String) -> Bool {
+        if trimmed.contains("fcntl.flock(") || trimmed.contains(".flock(") { return true }
+        guard trimmed.contains("open("), !trimmed.contains("owner") else { return false }
+        return trimmed.contains("basalt-gpu.lock") || trimmed.contains("GPU_LOCK") || trimmed.contains("lock_path") || trimmed.contains("lock_file")
+    }
+
+    private static func stripStringLiterals(_ line: String) -> String {
+        var result = "", inString = false, escaped = false
+        for ch in line {
+            if inString {
+                if escaped { escaped = false } else if ch == "\\" { escaped = true } else if ch == "\"" { inString = false }
+            } else if ch == "\"" { inString = true } else { result.append(ch) }
+        }
+        return result
+    }
+
+    private static func scanSwiftScriptExitInDefer(path: String, lines: [String]) -> [ScanFinding] {
+        var findings: [ScanFinding] = [], scopeHasDefer = [false], funcStartDepths = [0], pendingFuncBrace = false
+        for index in lines.indices {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            let cleaned = stripStringLiterals(trimmed)
+            if cleaned.firstMatch(of: funcDeclRx) != nil { pendingFuncBrace = true }
+            if cleaned.firstMatch(of: deferStartRx) != nil { scopeHasDefer[scopeHasDefer.count - 1] = true }
+            if cleaned.firstMatch(of: exitCallRx) != nil, scopeHasDefer[(funcStartDepths.last ?? 0)...].contains(true) {
+                findings.append(ScanFinding(ruleId: "DJ-11", file: path, line: index + 1, message: "[dj11-exit-in-defer-scope] Avoid calling exit() inside a scope with defer cleanup (C exit() skips defer); return an exit status and call exit() outside the defer scope.", excerpt: trimmed))
+            }
+            for ch in cleaned {
+                if ch == "{" {
+                    if pendingFuncBrace { funcStartDepths.append(scopeHasDefer.count); pendingFuncBrace = false }
+                    scopeHasDefer.append(false)
+                } else if ch == "}" {
+                    if scopeHasDefer.count > 1 { scopeHasDefer.removeLast() }
+                    while funcStartDepths.count > 1 && (funcStartDepths.last ?? 0) >= scopeHasDefer.count { funcStartDepths.removeLast() }
+                }
+            }
+        }
+        return findings
+    }
+
+    private static func isMirrorClosureCast(_ ctx: ScanLineContext) -> Bool {
+        guard ctx.hasMirror, ctx.trimmed.firstMatch(of: mirrorClosureCastRx) != nil else { return false }
+        return ctx.trimmed.contains(".value") || ctx.surroundingWindow.contains(".children") || ctx.surroundingWindow.contains("Mirror(")
+    }
+
+    private static func isSwapWithoutInvalidate(_ ctx: ScanLineContext) -> Bool {
+        let inInference = ctx.path.hasPrefix("Sources/BasaltInference/") || ctx.path.contains("/Sources/BasaltInference/")
+        guard inInference, ctx.trimmed.contains("update(modules:") else { return false }
+        if ctx.lines[ctx.index ..< min(ctx.lines.count, ctx.index + 25)].joined(separator: "\n").contains("invalidateCompiledTraces") { return false }
+        for cursor in stride(from: ctx.index, through: max(0, ctx.index - 45), by: -1) {
+            let line = ctx.lines[cursor].trimmingCharacters(in: .whitespaces)
+            if line.contains("init(") || line.contains("init?(") { return false }
+            if line.contains("func ") {
+                return !((line.hasPrefix("private ") || line.hasPrefix("fileprivate ")) && ctx.hasInvalidateCompiledTraces)
+            }
+        }
+        return true
     }
 
     private static func isBareNVFP4Quantize(_ ctx: ScanLineContext) -> Bool {

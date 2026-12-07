@@ -122,7 +122,7 @@ package struct GroupLatentLayer {
     }
 }
 
-package final class GroupLatentSwitchGLU: SwitchGLU, UntracedModule {
+package final class GroupLatentSwitchGLU: SwitchGLU {
     package let factorized: GroupLatentLayer
     private let activationFn: (MLXArray) -> MLXArray
 

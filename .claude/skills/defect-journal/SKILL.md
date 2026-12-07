@@ -1,6 +1,6 @@
 ---
 name: defect-journal
-description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-10` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
+description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-13` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
 ---
 
 # Defect Journal & Anti-Recurrence Protocol (`jj` + Swift CLI)
@@ -45,7 +45,7 @@ swift scripts/defect_journal.swift checklist --stage post-model
 swift scripts/defect_journal.swift checklist --stage test-methods
 swift scripts/defect_journal.swift checklist --stage all
 
-# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-10`)
+# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-13`)
 swift scripts/defect_journal.swift rules
 swift scripts/defect_journal.swift rules --id DJ-2 --json
 
@@ -72,7 +72,7 @@ swift scripts/defect_journal.swift report --stage audit --rule DJ-1 --format jso
 
 ---
 
-## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-10`) with Swift Examples
+## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-13`) with Swift Examples
 
 *(Remember `CONTRIBUTING.md`: production Swift files and Swift scripts contain zero `//`, `///`, or `/* */` comments.)*
 
@@ -286,6 +286,82 @@ model.update(parameters: savedTrainable)
 QATAdapterLinear.invalidateAllInferenceCaches(in: model)
 ```
 
+### `DJ-11` — Canonical Directory GPU Lock & No C `exit()` Inside `defer` Scopes
+Acquire `/private/tmp/basalt-gpu.lock` via atomic directory `mkdir` plus an `owner` PID file (never `open("w")` + `flock`, which corrupts or collides with the canonical directory lock used by `GPULock` and sibling agents). When a gate script holding the lock spawns `swift test`, pass an isolated child `BASALT_GPU_LOCK` so child tests do not deadlock against their parent. Never call C `exit(...)` inside a scope that registered `defer` cleanup (`exit()` terminates immediately without running `defer`); return an exit code from `main()` and call `exit()` only outside every `defer` scope.
+
+**Avoid:**
+```python
+GPU_LOCK_PATH = Path("/private/tmp/basalt-gpu.lock")
+lock_file = open(GPU_LOCK_PATH, "w")
+fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+```
+```swift
+try acquireGPULock()
+defer { releaseGPULock() }
+if failed { exit(1) }
+```
+
+**Do:**
+```python
+os.mkdir("/private/tmp/basalt-gpu.lock")
+with open("/private/tmp/basalt-gpu.lock/owner", "w") as f:
+    f.write(str(os.getpid()))
+```
+```swift
+func run() throws -> Int32 {
+    try acquireGPULock()
+    defer { releaseGPULock() }
+    return failed ? 1 : 0
+}
+exit(try run())
+```
+
+### `DJ-12` — No `Mirror` Closure Casts, No `ObjectIdentifier` Content Keys & Metal `constant` Address Space
+Never cast reflected Swift function closures via `Mirror(reflecting:)` (`child.value as? (MLXArray) -> MLXArray` triggers a Swift 6.4 reabstraction thunk `SIGBUS`); expose a protocol or typed property instead. Never use `ObjectIdentifier` as an immutable content key on mutable cache nodes (pointer/identity stays constant across in-place mutations or address reuse — use monotonic `UInt64` generation IDs). In MLX `metal_kernel` C++ helpers, never hardcode `const device T*` for inputs that can have `< 8` elements: MLX binds `< 8`-element inputs to the `constant` address space, causing Metal shader compile/runtime mismatches — template pointer parameters (`template <typename P>`) or pass guaranteed `>= 8`-element contiguous buffers.
+
+**Avoid:**
+```swift
+for child in Mirror(reflecting: module).children {
+    if let fn = child.value as? (MLXArray) -> MLXArray { return fn }
+}
+```
+```cpp
+inline float load_param(const device float* p, int i) { return p[i]; }
+```
+
+**Do:**
+```swift
+if let provider = module as? any ActivationProvider { return provider.activation }
+```
+```cpp
+template <typename Ptr>
+inline float load_param(Ptr p, int i) { return p[i]; }
+```
+
+### `DJ-13` — `LMOutput.state` Threading, Path-Resolved Layer Swaps & Trace Invalidation + Live Freshness
+Always thread `LMOutput.state` across prefill, warmup, and decode loops (`MLXVLM.Qwen35` traps when `ropeDeltas` in `LMOutput.state` is dropped). Never hold `[(_, Module)]` references across layer-swap loops on 26B–35B models; resolve each layer by `[String]` path per iteration so ARC releases replaced weights before `Memory.clearCache()`. Always call `root.invalidateCompiledTraces()` after `update(modules:)` swaps, and before any temporary module swap verify both live module identity (`current === originalModule`) and snapshotted tensor handles (`weight.ctx.ctx`, `scales?.ctx.ctx`, `biases?.ctx.ctx`, `globalScale?.ctx.ctx`) so stale wrappers fail safe without clobbering `owner`.
+
+**Avoid:**
+```swift
+let layers = model.namedModules().filter { ... }
+for (path, layer) in layers {
+    layer.update(modules: ...)
+    Memory.clearCache()
+}
+```
+
+**Do:**
+```swift
+let layerPaths = collectLayerPaths(in: model)
+for path in layerPaths {
+    if let layer = resolveModule(at: path, in: model) {
+        layer.update(modules: ...)
+        model.invalidateCompiledTraces()
+    }
+    Memory.clearCache()
+}
+```
+
 ---
 
 ## 4. Checklists by Stage
@@ -310,17 +386,20 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-8**: Unicode-safe String slicing — never reuse `Range<String.Index>` from `.lowercased()` on the original `String`; use `.caseInsensitive` `range(of:)` anchored on the original `String`.
 - [ ] **DJ-9**: Spawned `Basalt serve` scripts redirect stdout/stderr to a log file or `/dev/null` (no undrained `subprocess.PIPE` or `Pipe()`) and call `terminate()` + `wait()` before reading diagnostics.
 - [ ] **DJ-10**: Safety/collapse guards fail closed (never `try? -> nil` returning `false`/"OK"), and every parameter/adapter swap inside `withCachedInference` invalidates `QATAdapterLinear` inference caches.
+- [ ] **DJ-11**: Benchmark/gate scripts use the canonical directory GPU lock (`/private/tmp/basalt-gpu.lock` via `mkdir` + `owner` PID file, never `open("w")` + `flock`), isolate child `BASALT_GPU_LOCK` when spawning `swift test`, and never call `exit(...)` inside a scope that registered `defer` cleanup.
+- [ ] **DJ-12**: Zero `Mirror(reflecting:)` closure casts (`.value as? (...) -> ...`), monotonic `UInt64` generation IDs instead of `ObjectIdentifier` content keys on mutable cache nodes, and templated pointer params or guaranteed `>= 8`-element buffers in MLX `metal_kernel` C++ helpers.
+- [ ] **DJ-13**: `LMOutput.state` threaded across prefill/warmup/decode loops (`MLXVLM.Qwen35`), per-layer `[String]` path resolution (no retained `[(_, Module)]` across 26B–35B layer swaps), `root.invalidateCompiledTraces()` after every `update(modules:)` swap, and live module + tensor handle freshness verification before temporary swaps.
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
 - [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
 - [ ] **DJ-1 / DJ-4**: Exercise real non-default recipes (`--dora --qad`, `--qarl`, `mxfp4`/`mxfp8`/`nvfp4` with `bias != nil`, `nf4` revert, non-unit `--adapter-scale`, `--sinq`, `serve` + `X-Basalt-*` headers) and verify `models inspect --json` `intact: true`.
 - [ ] **DJ-3 / Telemetry**: Capture `/api/v1/stats` and `/v1/telemetry/frontier` (`total_non_finite_count == 0`, no recurrent saturation, sane TTFT/tok/s), verify baseline vs method perplexity/metrics run on the identical forward kernel path (no batch-`qmm` vs single-token-`qmv` comparison drift on quantized checkpoints), and confirm new Metal kernels beat unfused wall-time before enabling by default.
 - [ ] **DJ-4**: Verify negative paths (non-admin virtual keys on `/v1/models/compose` & `/v1/xray/tokens`, oversized bodies, disabled experimental flags) return clean HTTP 400/403/413 or CLI exit 64 refusals without traps or weight mutations.
-- [ ] **DJ-9**: Confirm every benchmark/gate script launching `Basalt serve` redirects stdout/stderr to log files or `/dev/null` and terminates before reading logs.
+- [ ] **DJ-9 / DJ-11**: Confirm every benchmark/gate script launching `Basalt serve` redirects stdout/stderr to log files or `/dev/null`, acquires `/private/tmp/basalt-gpu.lock` as a directory (`mkdir` + `owner`), isolates child `BASALT_GPU_LOCK` when spawning `swift test`, and never calls `exit()` inside a `defer` cleanup scope.
 
 ### Stage 4: Test Methods Audit (`test-methods`)
 - [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.mxfp8`/`.nvfp4`/StaticW4A8 + invalid MoE indices `[-1, E]`, `precision == .source`, quantized `Embedding` + `NF4Linear`/`NF4SwitchLinear` `revert()` freeze state, odd-width `uint16` packing, both PyTorch NCHW and MLX NHWC layouts, extensionless HF symlink blobs, and read-only `0o400` CoW files.
-- [ ] **DJ-5 / DJ-8 / DJ-10**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, `train(false)` on inference-kernel parity suites, empty `[0, K]` & `NaN` inputs, zero-row gradient `NaN` checks, `0 * -inf` KLD edge cases, FP16 high-norm L2/audio/STFT overflow, `-Float.greatestFiniteMagnitude` Metal additive masks & `-INFINITY` `log_g`, Unicode `İ` & `"The of ..."` slicing (`DJ-8`), fail-closed collapse errors & QAT inference-cache invalidation on weight swaps (`DJ-10`), non-zero `Data` slice `startIndex`, forged `.npy`/`BQRF` headers, and speculative residual collapse + sparse `ArraysCache` / `MambaCache` replay.
+- [ ] **DJ-5 / DJ-8 / DJ-10 / DJ-12 / DJ-13**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, `train(false)` on inference-kernel parity suites, empty `[0, K]` & `NaN` inputs, zero-row gradient `NaN` checks, `0 * -inf` KLD edge cases, FP16 high-norm L2/audio/STFT overflow, `-Float.greatestFiniteMagnitude` Metal additive masks & `-INFINITY` `log_g`, Unicode `İ` & `"The of ..."` slicing (`DJ-8`), fail-closed collapse errors & QAT inference-cache invalidation on weight swaps (`DJ-10`), monotonic `UInt64` cache generation IDs & `< 8`-element `metal_kernel` inputs (`DJ-12`), `LMOutput.state` threading & live module/tensor-handle bypass on module swap and in-place parameter update (`DJ-13`), non-zero `Data` slice `startIndex`, forged `.npy`/`BQRF` headers, and speculative residual collapse + sparse `ArraysCache` / `MambaCache` replay.
 - [ ] **DJ-6**: Zero `Task.sleep` in `Tests/`; uses injected `Clock`, deterministic continuations, count-preserving LRU epoch invalidation tests, ST-0024 `--maximum-repetitions 5..10 --repeat-until fail`, concurrent `finish()` / cancellation rollback tests, and pure-CPU `--sanitize=thread` (never TSan on Metal kernels).
 - [ ] **DJ-4**: Assert actual resolved config/telemetry/artifact values, admin middleware & inline-flag (`xray_trace`) refusals, path-traversal/YAML/holdout isolation refusals, and mutual-exclusion conflict matrices (not just exit `0`).
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.

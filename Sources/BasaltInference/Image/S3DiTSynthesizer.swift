@@ -73,19 +73,23 @@ package final class S3DiTModule: Module {
     }
 
     func modulatedProbe(latent: MLXArray, condVec: MLXArray, timestep: Float, guidance: Float) -> MLXArray {
-        let patched = patchIn(latent)
+        let modelDType = patchIn.weight.dtype
+        let latentIn = (modelDType.isFloatingPoint && latent.dtype != modelDType) ? latent.asType(modelDType) : latent
+        let patched = patchIn(latentIn)
         let flat = patched.reshaped(1, patched.dim(1) * patched.dim(2), config.hiddenSize)
         let gates = probeAdaLN.gates(timestep: timestep, guidance: guidance, condVec: condVec)
         return probeNorm(flat) * (1.0 + gates.scaleMSA) + gates.shiftMSA
     }
 
     func predictVelocity(_ input: FluxForwardInput) -> MLXArray {
-        let patched = patchIn(input.latent)
+        let modelDType = patchIn.weight.dtype
+        let latentIn = (modelDType.isFloatingPoint && input.latent.dtype != modelDType) ? input.latent.asType(modelDType) : input.latent
+        let patched = patchIn(latentIn)
         let tokH = patched.dim(1)
         let tokW = patched.dim(2)
         var img = patched.reshaped(1, tokH * tokW, config.hiddenSize)
         if let bbox = input.bboxGrid {
-            img = img + bbox.bias
+            img = img + bbox.bias.asType(img.dtype)
         }
         var cond = input.condTokens
         let rope = RoPE2D.frequencies(gridH: tokH, gridW: tokW, headDim: config.headDim)
@@ -106,7 +110,7 @@ package final class S3DiTModule: Module {
         let baseDecoded = vae.decode(latent, includeAlpha: includeAlpha)
         guard includeAlpha, let alphaRefiner else { return baseDecoded }
         let rgb = baseDecoded[0..., 0..., 0..., ..<3]
-        let prior = PatchVAECodec.subjectMattePrior(height: baseDecoded.dim(1), width: baseDecoded.dim(2))
+        let prior = PatchVAECodec.subjectMattePrior(height: baseDecoded.dim(1), width: baseDecoded.dim(2)).asType(baseDecoded.dtype)
         let refinedLogit = 0.35 * alphaRefiner(baseDecoded) + prior
         let alpha = sigmoid(refinedLogit)
         return concatenated([rgb, alpha], axis: 3)
@@ -421,7 +425,8 @@ extension S3DiTSynthesizer {
         guard let module, let session = sessions[sessionID], epoch == session.epoch else {
             throw .modelNotLoaded
         }
-        let decoded = module.decodeNativeRGBA(session.state, includeAlpha: session.wantsAlpha)
+        let rawDecoded = module.decodeNativeRGBA(session.state, includeAlpha: session.wantsAlpha)
+        let decoded = rawDecoded[0..., ..<session.request.height, ..<session.request.width, 0...]
         let composited = ImageRunnerCore.compositeMaskedPixels(
             generated: decoded,
             reference: session.primaryRefImage,
@@ -489,7 +494,9 @@ extension S3DiTSynthesizer {
 
     private static func referenceS3Velocity(module: S3DiTModule, input: FluxForwardInput) -> MLXArray {
         let cfg = module.config
-        let patched = module.patchIn(input.latent)
+        let modelDType = module.patchIn.weight.dtype
+        let latentIn = (modelDType.isFloatingPoint && input.latent.dtype != modelDType) ? input.latent.asType(modelDType) : input.latent
+        let patched = module.patchIn(latentIn)
         let tokH = patched.dim(1)
         let tokW = patched.dim(2)
         var img = patched.reshaped(1, tokH * tokW, cfg.hiddenSize)

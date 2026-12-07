@@ -414,3 +414,93 @@ struct ClusteredOutputHeadSpeculativeTests {
         #expect(ResolvedOutputHead.resolve(in: assistant)?.weight != nil)
     }
 }
+
+@Suite("Clustered output head freshness guards, fail-safe bypass on swaps/updates, and drafter wrapping guards (#937, DJ-10)", .serialized)
+struct ClusteredOutputHeadFreshnessTests {
+    @Test("withDraftModule bypasses stale clustered draft when lm_head module is replaced and never clobbers the live module")
+    func withDraftModuleBypassesAfterModuleSwap() throws {
+        let target = try TinyModel.make(.qwen35)
+        let resolved = try #require(ResolvedOutputHead.resolve(in: target as Module, isTargetHead: true))
+        let weight = try #require(resolved.weight)
+        let head = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 3))
+        let draft = resolved.makeDraftModule(head)
+        let replacement = Linear(weight: MLXArray.ones([weight.rows, weight.dimensions]), bias: nil)
+        eval(replacement)
+        target.update(modules: ModuleChildren.unflattened([(resolved.path, replacement)]))
+        target.invalidateCompiledTraces()
+        var observedDuringBody: Module?
+        resolved.withDraftModule(draft, target: target) {
+            observedDuringBody = resolved.liveModule()
+        }
+        #expect(observedDuringBody === replacement)
+        #expect(resolved.liveModule() === replacement)
+    }
+
+    @Test("withDraftModule detects in-place parameter updates via tensor handle snapshot and bypasses stale draft")
+    func withDraftModuleBypassesAfterInPlaceParameterUpdate() throws {
+        let target = try TinyModel.make(.qwen35)
+        let resolved = try #require(ResolvedOutputHead.resolve(in: target as Module, isTargetHead: true))
+        let weight = try #require(resolved.weight)
+        let head = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 5))
+        let draft = resolved.makeDraftModule(head)
+        var beforeUpdate: Module?
+        resolved.withDraftModule(draft, target: target) {
+            beforeUpdate = resolved.liveModule()
+        }
+        #expect(beforeUpdate === draft)
+        let updatedWeight = MLXArray.full([weight.rows, weight.dimensions], values: MLXArray(Float(2.0)))
+        eval(updatedWeight)
+        target.update(parameters: ModuleParameters.unflattened(["\(resolved.path).weight": updatedWeight]))
+        target.invalidateCompiledTraces()
+        #expect(resolved.liveFreshModule(for: target) == nil)
+        var afterUpdate: Module?
+        resolved.withDraftModule(draft, target: target) {
+            afterUpdate = resolved.liveModule()
+        }
+        #expect(afterUpdate === resolved.originalModule)
+        #expect(resolved.liveModule() === resolved.originalModule)
+    }
+
+    @Test("Target-head resolved wrapper bypasses draft when called with a different target model")
+    func withDraftModuleBypassesOnTargetMismatch() throws {
+        let targetA = try TinyModel.make(.qwen35)
+        let targetB = try TinyModel.make(.qwen35)
+        let resolved = try #require(ResolvedOutputHead.resolve(in: targetA as Module, isTargetHead: true))
+        let weight = try #require(resolved.weight)
+        let head = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 7))
+        let draft = resolved.makeDraftModule(head)
+        var observedDuringBody: Module?
+        resolved.withDraftModule(draft, target: targetB) {
+            observedDuringBody = resolved.liveModule()
+        }
+        #expect(observedDuringBody === resolved.originalModule)
+        #expect(resolved.liveFreshModule(for: targetA) === resolved.originalModule)
+        #expect(resolved.liveFreshModule(for: targetB) == nil)
+    }
+
+    @Test("draftOutputHead unwraps GreedyDraftingMTPDrafter and ProbingMTPDrafter to refuse Qwen35 drafters with draftHead, and wrap refuses mismatched head shapes")
+    func draftOutputHeadRefusesDraftHeadAndWrapRefusesShapeMismatch() throws {
+        let target = try TinyModel.make(.qwen35)
+        let configuration = try JSONDecoder.json5().decode(Qwen35TextConfiguration.self, from: Data(TinyModel.Family.qwen35.config.utf8))
+        let baseDrafter = withRandomState(MLXRandom.RandomState(seed: 13)) { Qwen35MTPDraftModel(configuration) }
+        eval(baseDrafter)
+        let greedy = GreedyDraftingMTPDrafter(baseDrafter)
+        let probing = ProbingMTPDrafter(greedy, probe: ConfidenceProbe())
+        let resolved = try #require(ClusteredOutputHead.draftOutputHead(for: probing, target: target))
+        let weight = try #require(resolved.weight)
+        let wrongRowsHead = try ClusteredOutputHead.build(
+            ClusteredHeadWeight(dense: MLXArray.ones([weight.rows + 1, weight.dimensions])),
+            config: ClusteredHeadConfig(clusters: 4, probes: 2, seed: 1))
+        let wrongDimsHead = try ClusteredOutputHead.build(
+            ClusteredHeadWeight(dense: MLXArray.ones([weight.rows, weight.dimensions + 4])),
+            config: ClusteredHeadConfig(clusters: 4, probes: 2, seed: 1))
+        #expect(ClusteredOutputHead.wrap(drafter: probing, head: wrongRowsHead, target: target) == nil)
+        #expect(ClusteredOutputHead.wrap(drafter: probing, head: wrongDimsHead, target: target) == nil)
+        #expect(baseDrafter.useDraftHead(of: target))
+        #expect(ClusteredOutputHead.draftOutputHead(for: baseDrafter, target: target) == nil)
+        #expect(ClusteredOutputHead.draftOutputHead(for: greedy, target: target) == nil)
+        #expect(ClusteredOutputHead.draftOutputHead(for: probing, target: target) == nil)
+        let matchingHead = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 1))
+        #expect(ClusteredOutputHead.wrap(drafter: probing, head: matchingHead, target: target) == nil)
+    }
+}

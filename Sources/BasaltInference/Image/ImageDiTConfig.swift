@@ -123,7 +123,11 @@ extension ImageDiTConfig {
         applyQwen3TextConfig(raw: textEncoderJSON ?? (rootJSON?["qwen3_text"] as? [String: Any]))
         applyCLIPTextConfig(raw: textEncoderJSON ?? (rootJSON?["clip_text"] as? [String: Any]))
         applyT5TextConfig(raw: textEncoder2JSON ?? (rootJSON?["t5_text"] as? [String: Any]))
-        applyVAEConfig(vaeJSON: vaeJSON ?? (rootJSON?["vae"] as? [String: Any]), supportsNativeRGBA: supportsNativeRGBA)
+        applyVAEConfig(
+            vaeJSON: vaeJSON ?? (rootJSON?["vae"] as? [String: Any]),
+            rootJSON: rootJSON,
+            supportsNativeRGBA: supportsNativeRGBA
+        )
     }
 
     private mutating func applySchedulerConfig(rootJSON: [String: Any]?, schedulerJSON: [String: Any]?) {
@@ -155,9 +159,13 @@ extension ImageDiTConfig {
             numAttentionHeads: heads,
             numKeyValueHeads: kvHeads
         )
+        if let explicitHeadDim = raw["head_dim"] as? Int, explicitHeadDim >= 4 {
+            parsed.headDim = explicitHeadDim
+        }
         if let eps = Self.readFloat(raw["rms_norm_eps"]), eps > 0 { parsed.rmsNormEps = eps }
         if let theta = Self.readFloat(raw["rope_theta"]), theta > 0 { parsed.ropeTheta = theta }
-        if let maxLen = raw["max_sequence_length"] as? Int, maxLen >= 4 { parsed.maxSequenceLength = maxLen }
+        let rawMaxLen = (raw["max_sequence_length"] as? Int) ?? (raw["max_position_embeddings"] as? Int)
+        if let maxLen = rawMaxLen, maxLen >= 4 { parsed.maxSequenceLength = min(512, maxLen) }
         qwen3Text = parsed
     }
 
@@ -198,12 +206,22 @@ extension ImageDiTConfig {
             numHeads: heads,
             relativeAttentionNumBuckets: buckets
         )
-        if let maxLen = raw["max_sequence_length"] as? Int, maxLen >= 4 { parsed.maxSequenceLength = maxLen }
+        let rawMaxLen = (raw["max_sequence_length"] as? Int) ?? (raw["max_position_embeddings"] as? Int)
+        if let maxLen = rawMaxLen, maxLen >= 4 { parsed.maxSequenceLength = min(512, maxLen) }
         t5Text = parsed
     }
+}
 
-    private mutating func applyVAEConfig(vaeJSON: [String: Any]?, supportsNativeRGBA: Bool) {
+extension ImageDiTConfig {
+    private mutating func applyVAEConfig(
+        vaeJSON: [String: Any]?,
+        rootJSON: [String: Any]?,
+        supportsNativeRGBA: Bool
+    ) {
         _ = supportsNativeRGBA
+        reconcilePackedLatentChannels(vaeJSON: vaeJSON, rootJSON: rootJSON)
+        let isDiffusersKL = (vaeJSON?["_class_name"] as? String)?.lowercased().contains("autoencoderkl") == true
+            || vaeJSON?["up_block_types"] != nil
         if let blockOut = vaeJSON?["block_out_channels"] as? [Int], blockOut.count == 4 {
             let inCh = vaeJSON?["in_channels"] as? Int ?? 3
             let outCh = vaeJSON?["out_channels"] as? Int ?? 3
@@ -218,20 +236,48 @@ extension ImageDiTConfig {
                 layersPerBlock: layers,
                 normNumGroups: groups
             )
-            if let sf = Self.readFloat(vaeJSON?["scaling_factor"]), sf > 0 { parsed.scalingFactor = sf }
-            if let sh = Self.readFloat(vaeJSON?["shift_factor"]) { parsed.shiftFactor = sh }
+            applyVAEExtras(vaeJSON: vaeJSON, isDiffusersKL: isDiffusersKL, into: &parsed)
             vaeConfig = parsed
             return
         }
-        vaeConfig = DiffusionVAEConfig.tiny(
-            latentChannels: latentChannels,
+        let latCh = vaeJSON?["latent_channels"] as? Int ?? latentChannels
+        var parsed = DiffusionVAEConfig.tiny(
+            latentChannels: latCh,
             decoderChannels: decoderBaseChannels,
             includeAlphaChannel: false
         )
-        if let inCh = vaeJSON?["in_channels"] as? Int { vaeConfig.inChannels = max(3, min(4, inCh)) }
-        if let outCh = vaeJSON?["out_channels"] as? Int { vaeConfig.outChannels = max(3, min(4, outCh)) }
-        if let sf = Self.readFloat(vaeJSON?["scaling_factor"]), sf > 0 { vaeConfig.scalingFactor = sf }
-        if let sh = Self.readFloat(vaeJSON?["shift_factor"]) { vaeConfig.shiftFactor = sh }
+        if let inCh = vaeJSON?["in_channels"] as? Int { parsed.inChannels = max(3, min(4, inCh)) }
+        if let outCh = vaeJSON?["out_channels"] as? Int { parsed.outChannels = max(3, min(4, outCh)) }
+        applyVAEExtras(vaeJSON: vaeJSON, isDiffusersKL: false, into: &parsed)
+        vaeConfig = parsed
+    }
+
+    private mutating func reconcilePackedLatentChannels(vaeJSON: [String: Any]?, rootJSON: [String: Any]?) {
+        guard let vaeLat = vaeJSON?["latent_channels"] as? Int, vaeLat >= 4 else { return }
+        let packed = vaeLat * patchSize * patchSize
+        let rawIn = rootJSON?["in_channels"] as? Int
+        if rootJSON?["latent_channels"] == nil, (rawIn == packed || latentChannels == packed) {
+            latentChannels = vaeLat
+        }
+    }
+
+    private func applyVAEExtras(
+        vaeJSON: [String: Any]?,
+        isDiffusersKL: Bool,
+        into parsed: inout DiffusionVAEConfig
+    ) {
+        if let sf = Self.readFloat(vaeJSON?["scaling_factor"]), sf > 0 { parsed.scalingFactor = sf }
+        if let sh = Self.readFloat(vaeJSON?["shift_factor"]) { parsed.shiftFactor = sh }
+        if let explicitDoubleZ = vaeJSON?["double_z"] as? Bool {
+            parsed.doubleZ = explicitDoubleZ
+        } else if isDiffusersKL {
+            parsed.doubleZ = true
+        }
+        if let decLayers = vaeJSON?["decoder_layers_per_block"] as? Int, decLayers >= 1 {
+            parsed.decoderLayersPerBlock = decLayers
+        } else if isDiffusersKL {
+            parsed.decoderLayersPerBlock = parsed.layersPerBlock + 1
+        }
     }
 
     private static func readFloat(_ raw: Any?) -> Float? {

@@ -29,7 +29,9 @@ package enum RoPE2D {
         let first = x[0..., 0..., 0..., ..<half]
         let second = x[0..., 0..., 0..., half...]
         let rotated = concatenated([-second, first], axis: -1)
-        return x * cos + rotated * sin
+        let cosTyped = cos.dtype == x.dtype ? cos : cos.asType(x.dtype)
+        let sinTyped = sin.dtype == x.dtype ? sin : sin.asType(x.dtype)
+        return x * cosTyped + rotated * sinTyped
     }
 }
 
@@ -59,7 +61,7 @@ final class AdaLNZeroModulation: Module {
     }
 
     func gates(timestep: Float, guidance: Float, condVec: MLXArray) -> AdaLNGates {
-        let tEmb = Self.sinusoidalPair(timestep: timestep, guidance: guidance)
+        let tEmb = Self.sinusoidalPair(timestep: timestep, guidance: guidance, dtype: condVec.dtype)
         let h = MLXNN.silu(timeOut(MLXNN.silu(timeIn(tEmb))) + condProj(condVec))
         let raw = gateProj(h).expandedDimensions(axis: 1)
         let d = dimensions
@@ -80,14 +82,15 @@ final class AdaLNZeroModulation: Module {
         condVec: MLXArray
     ) -> MLXArray {
         let freqs = MLXArray((0 ..< 8).map { Float(pow(2.0, Double($0))) * Float.pi }).reshaped(1, 1, 8)
-        let tExp = tokenTimesteps.expandedDimensions(axis: -1)
+        let tExp = tokenTimesteps.asType(.float32).expandedDimensions(axis: -1)
         let gArr = broadcast(MLXArray(guidance).reshaped(1, 1, 1), to: [tExp.dim(0), tExp.dim(1), 8])
         let b = tExp.dim(0)
         let n = tExp.dim(1)
         let tPair = stacked([MLX.sin(tExp * freqs), MLX.cos(tExp * freqs)], axis: -1).reshaped(b, n, 16)
         let gPair = stacked([MLX.sin(gArr * 0.25 * freqs), MLX.cos(gArr * 0.25 * freqs)], axis: -1).reshaped(b, n, 16)
-        let emb = concatenated([tPair, gPair], axis: -1)
-        let condExpanded = condProj(condVec).expandedDimensions(axis: 1)
+        let emb = concatenated([tPair, gPair], axis: -1).asType(normed.dtype)
+        let condTyped = condVec.dtype == normed.dtype ? condVec : condVec.asType(normed.dtype)
+        let condExpanded = condProj(condTyped).expandedDimensions(axis: 1)
         let h = MLXNN.silu(timeOut(MLXNN.silu(timeIn(emb))) + condExpanded)
         let raw = gateProj(h)
         let d = dimensions
@@ -96,7 +99,7 @@ final class AdaLNZeroModulation: Module {
         return normed * (1.0 + scale) + shift
     }
 
-    static func sinusoidalPair(timestep: Float, guidance: Float) -> MLXArray {
+    static func sinusoidalPair(timestep: Float, guidance: Float, dtype: DType = .float32) -> MLXArray {
         var vals: [Float] = []
         vals.reserveCapacity(32)
         for idx in 0 ..< 8 {
@@ -109,7 +112,8 @@ final class AdaLNZeroModulation: Module {
             vals.append(sin(guidance * freq))
             vals.append(cos(guidance * freq))
         }
-        return MLXArray(vals).reshaped(1, 32)
+        let arr = MLXArray(vals).reshaped(1, 32)
+        return dtype == .float32 ? arr : arr.asType(dtype)
     }
 }
 
@@ -373,7 +377,7 @@ final class LinearAttentionSanaBlock: Module {
         let kv = matmul(phiK.transposed(0, 1, 3, 2), val)
         let kSum = sum(phiK, axis: 2, keepDims: true)
         let numer = matmul(phiQ, kv)
-        let denom = maximum(sum(phiQ * kSum, axis: -1, keepDims: true), MLXArray(Float(1e-4)))
+        let denom = maximum(sum(phiQ * kSum, axis: -1, keepDims: true), MLXArray(Float(1e-4)).asType(phiQ.dtype))
         let agg = (numer / denom).transposed(0, 2, 1, 3).reshaped(b, n, dimensions)
         return outProj(agg)
     }
@@ -492,7 +496,7 @@ final class PatchVAECodec: Module {
         }
         let rgb = sigmoid(rawRGBA[0..., 0..., 0..., ..<3])
         guard includeAlpha else { return rgb }
-        let prior = Self.subjectMattePrior(height: rawRGBA.dim(1), width: rawRGBA.dim(2))
+        let prior = Self.subjectMattePrior(height: rawRGBA.dim(1), width: rawRGBA.dim(2)).asType(rawRGBA.dtype)
         let alpha = sigmoid(rawRGBA[0..., 0..., 0..., 3...] + prior)
         return concatenated([rgb, alpha], axis: 3)
     }

@@ -16,7 +16,7 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
     private var physicalSlot: [BlockID: Int] = [:]
     private var freePhysicalSlots: [Int] = []
     private var nextPhysicalSlot = 0
-    private var primarySourceID: ObjectIdentifier?
+    private var primarySourceID: UInt64?
     private var primarySharedK: MLXArray?
     private var primarySharedV: MLXArray?
     private var primaryBlockByIndex: [Int: BlockID] = [:]
@@ -90,7 +90,7 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
         ingestStep(keys: keys, values: values)
-        if queries.dim(2) == 1, Self.isDecodeMask(mask), let pk = poolK, let pv = poolV {
+        if queries.dim(2) == 1, Self.isDecodeMask(mask), let pk = poolK, let pv = poolV, pk.shape == pv.shape {
             let (bt, lens, maxLen) = buildBlockTable()
             let shared: PagedAttentionMetal.KVBuffers? = if let sk = primarySharedK, let sv = primarySharedV {
                 PagedAttentionMetal.KVBuffers(keys: sk, values: sv)
@@ -105,8 +105,13 @@ final class BatchPagedKVCache: KVCacheAttentionProtocol {
                     blockTable: bt, seqLens: lens, maxSeqLen: maxLen, blockTokens: blockTokens),
                 scale: scale,
                 kEqV: allKeysEqualValues)
-            if PagedAttentionMetal.supports(inputs) { metalDecodeSteps += 1 }
-            return PagedAttentionMetal.decode(inputs)
+            if PagedAttentionMetal.supports(inputs) {
+                metalDecodeSteps += 1
+                return PagedAttentionMetal.decode(inputs)
+            }
+            if Device.defaultDevice() != .gpu {
+                return PagedAttentionMetal.decode(inputs)
+            }
         }
         let (allK, allV) = gatheredDenseBatch()
         return MLXFast.scaledDotProductAttention(
@@ -238,7 +243,7 @@ extension BatchPagedKVCache {
                 let kSlice = kBack[.ellipsis, origin.range, 0...]
                 let vSlice = vBack[.ellipsis, origin.range, 0...]
                 let slot = allocatePhysicalSlot(for: blockID)
-                ensurePoolCapacity(nextPhysicalSlot, template: kSlice)
+                ensurePoolCapacity(nextPhysicalSlot, kTemplate: kSlice, vTemplate: vSlice)
                 writeBlockSlice(slot: slot, at: 0, keys: kSlice, values: vSlice)
                 secondaryBlockByOrigin[origin] = blockID
                 secondaryOriginByBlock[blockID] = origin
@@ -299,7 +304,7 @@ extension BatchPagedKVCache {
             pendingFreed.append(contentsOf: change.freed)
         }
 
-        ensurePoolCapacity(nextPhysicalSlot, template: keys)
+        ensurePoolCapacity(nextPhysicalSlot, kTemplate: keys, vTemplate: values)
         for copy in cowCopies { copyIntoPhysicalSlot(from: copy.from, dstSlot: copy.dstSlot, tokens: copy.tokens) }
         reclaim(pendingFreed)
 
@@ -334,7 +339,7 @@ extension BatchPagedKVCache {
                 fills.append((slot: slot, at: at, source: source))
             }
         }
-        ensurePoolCapacity(nextPhysicalSlot, template: keys)
+        ensurePoolCapacity(nextPhysicalSlot, kTemplate: keys, vTemplate: values)
         for copy in cowCopies { copyIntoPhysicalSlot(from: copy.from, dstSlot: copy.dstSlot, tokens: copy.tokens) }
         reclaim(change.freed)
         for fill in fills {
@@ -357,14 +362,17 @@ extension BatchPagedKVCache {
         return slot
     }
 
-    private func ensurePoolCapacity(_ needed: Int, template: MLXArray) {
+    private func ensurePoolCapacity(_ needed: Int, kTemplate: MLXArray, vTemplate: MLXArray) {
         let current = poolK?.dim(0) ?? 0
         guard needed > current else { return }
         let growChunk = max(8, sequences.count * 2)
         let target = ((needed + growChunk - 1) / growChunk) * growChunk
-        let extraShape = [target - current, template.dim(1), blockTokens, template.dim(3)]
-        let kExtra = MLXArray.zeros(extraShape, dtype: template.dtype)
-        let vExtra = MLXArray.zeros(extraShape, dtype: template.dtype)
+        let kExtra = MLXArray.zeros(
+            [target - current, kTemplate.dim(1), blockTokens, kTemplate.dim(3)],
+            dtype: kTemplate.dtype)
+        let vExtra = MLXArray.zeros(
+            [target - current, vTemplate.dim(1), blockTokens, vTemplate.dim(3)],
+            dtype: vTemplate.dtype)
         if let existingK = poolK, let existingV = poolV {
             poolK = nil
             poolV = nil
@@ -510,4 +518,62 @@ extension BatchPagedKVCache {
         }
         return problems
     }
+
+    static func modelAttendsThroughCache(_ model: any LanguageModel) throws -> Bool {
+        let caches = try model.newCache(parameters: nil).map {
+            type(of: $0) == KVCacheSimple.self ? PagedAttentionProbeCache() : $0
+        }
+        let probes = caches.compactMap { $0 as? PagedAttentionProbeCache }
+        guard !probes.isEmpty, !model.usesLatentMLACache, LeJEPABackbone.ownsAllLayerCaches(model, caches: caches) else {
+            return false
+        }
+        _ = model(LMInput.Text(tokens: MLXArray([Int32(0)]).reshaped(1, 1)), cache: caches, state: nil)
+        return probes.allSatisfy { !$0.materializedForCaller && $0.attendedThroughCache }
+    }
+}
+
+private final class PagedAttentionProbeCache: KVCacheAttentionProtocol {
+    private let base = KVCacheSimple()
+    private(set) var materializedForCaller = false
+    private(set) var attendedThroughCache = false
+
+    var requiresAttentionThroughCache: Bool { true }
+    var offset: Int { base.offset }
+    var maxSize: Int? { nil }
+    var isTrimmable: Bool { true }
+
+    func innerState() -> [MLXArray] { base.innerState() }
+
+    var state: [MLXArray] {
+        get { base.state }
+        set { base.state = newValue }
+    }
+
+    var metaState: [String] {
+        get { base.metaState }
+        set { base.metaState = newValue }
+    }
+
+    func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        base.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+    }
+
+    func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        materializedForCaller = true
+        return base.update(keys: keys, values: values)
+    }
+
+    func updateAndAttend(
+        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode
+    ) -> MLXArray {
+        attendedThroughCache = true
+        let (k, v) = base.update(keys: keys, values: values)
+        return MLXFast.scaledDotProductAttention(queries: queries, keys: k, values: v, scale: scale, mask: mask)
+    }
+
+    @discardableResult
+    func trim(_ n: Int) -> Int { base.trim(n) }
+
+    func copy() -> any KVCache { PagedAttentionProbeCache() }
 }

@@ -109,9 +109,10 @@ extension DiffusionPromptTokenizer {
 
     private func encodeVocabPieces(_ text: String, budget: Int) -> [Int32] {
         guard budget > 0 else { return [] }
+        let normalized = usesCLIPWordSuffix ? text.lowercased() : text
         var out: [Int32] = []
-        out.reserveCapacity(min(budget, text.utf8.count))
-        let words = text.split(whereSeparator: \.isWhitespace)
+        out.reserveCapacity(min(budget, normalized.utf8.count))
+        let words = normalized.split(whereSeparator: \.isWhitespace)
         for (wordIdx, rawWord) in words.enumerated() where out.count < budget {
             let word = String(rawWord)
             if let direct = lookupWord(word, isFirst: wordIdx == 0) {
@@ -162,15 +163,28 @@ extension DiffusionPromptTokenizer {
                 ids.append(matchedID)
                 cursor += matchedLen
             } else {
-                let scalarBytes = Array(String(scalars[cursor]).utf8)
-                let usable = max(1, vocabSize - 4)
-                for byte in scalarBytes where ids.count < remaining {
-                    ids.append(Int32(4 + (Int(byte) % usable)))
-                }
+                let fallback = resolveOOVScalar(scalars[cursor], remaining: remaining - ids.count)
+                ids.append(contentsOf: fallback)
                 cursor += 1
             }
         }
         return ids
+    }
+
+    private func resolveOOVScalar(_ scalar: UnicodeScalar, remaining: Int) -> [Int32] {
+        guard remaining > 0 else { return [] }
+        let scalarBytes = Array(String(scalar).utf8)
+        var byteIDs: [Int32] = []
+        byteIDs.reserveCapacity(scalarBytes.count)
+        for byte in scalarBytes {
+            let upperKey = String(format: "<0x%02X>", byte)
+            let lowerKey = String(format: "<0x%02x>", byte)
+            guard let id = pieceToID[upperKey] ?? pieceToID[lowerKey] else {
+                return [unkTokenID]
+            }
+            byteIDs.append(id)
+        }
+        return Array(byteIDs.prefix(remaining))
     }
 
     private func matchSlice(_ slice: String, isFirstWord: Bool, isWordStart: Bool, isWordEnd: Bool) -> Int32? {
@@ -213,8 +227,14 @@ extension DiffusionPromptTokenizer {
         let configJSON = readJSONObject(at: directory.appending(component: "tokenizer_config.json"))
         let maxID = vocab.values.max().map { Int($0) + 1 } ?? fallbackVocabSize
         let resolvedVocabSize = max(fallbackVocabSize, maxID)
+        let resolvedBOS: Int32?
+        if let rawBOS = configJSON?["bos_token"] {
+            resolvedBOS = rawBOS is NSNull ? nil : (resolveSpecialTokenID(rawBOS, vocab: vocab) ?? defaults.bos)
+        } else {
+            resolvedBOS = defaults.bos
+        }
         let specials = SpecialTokens(
-            bos: resolveSpecialTokenID(configJSON?["bos_token"], vocab: vocab) ?? defaults.bos,
+            bos: resolvedBOS,
             eos: resolveSpecialTokenID(configJSON?["eos_token"], vocab: vocab) ?? defaults.eos,
             pad: resolveSpecialTokenID(configJSON?["pad_token"], vocab: vocab) ?? defaults.pad,
             unk: resolveSpecialTokenID(configJSON?["unk_token"], vocab: vocab) ?? defaults.unk

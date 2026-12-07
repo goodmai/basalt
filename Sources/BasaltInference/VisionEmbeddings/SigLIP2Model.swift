@@ -61,16 +61,31 @@ enum SigLIP2Sanitizer {
         let hasVisionPrefix = weights.keys.contains(where: { $0.hasPrefix("vision_model.") })
         var result: [String: MLXArray] = [:]
         result.reserveCapacity(weights.count)
-        for (rawKey, rawValue) in weights {
-            guard let key = resolvedKey(rawKey, visionOnly: visionOnly, hasVisionPrefix: hasVisionPrefix) else {
+        for rawKey in weights.keys.sorted() {
+            guard let rawValue = weights[rawKey],
+                  let key = resolvedKey(rawKey, visionOnly: visionOnly, hasVisionPrefix: hasVisionPrefix) else {
                 continue
             }
-            if insertSplitAttentionProj(key: key, value: rawValue, into: &result) {
+            if insertSplitAttentionProj(rawKey: rawKey, key: key, value: rawValue, into: &result) {
                 continue
             }
-            result[key] = transformedWeight(key: key, value: rawValue, isMLXFormat: isMLXFormat)
+            let transformed = transformedWeight(key: key, value: rawValue, isMLXFormat: isMLXFormat)
+            insert(key: key, rawKey: rawKey, value: transformed, into: &result)
         }
         return result
+    }
+
+    private static func insert(
+        key: String,
+        rawKey: String,
+        value: MLXArray,
+        into result: inout [String: MLXArray]
+    ) {
+        if result[key] != nil {
+            result["__collision__.\(rawKey)"] = value
+        } else {
+            result[key] = value
+        }
     }
 
     private static func resolvedKey(_ rawKey: String, visionOnly: Bool, hasVisionPrefix: Bool) -> String? {
@@ -86,6 +101,7 @@ enum SigLIP2Sanitizer {
     }
 
     private static func insertSplitAttentionProj(
+        rawKey: String,
         key: String,
         value: MLXArray,
         into result: inout [String: MLXArray]
@@ -94,16 +110,16 @@ enum SigLIP2Sanitizer {
         let dim = value.dim(0) / 3
         if key.hasSuffix(".head.attention.in_proj_weight") {
             let prefix = String(key.dropLast("in_proj_weight".count))
-            result[prefix + "q_proj.weight"] = value[0 ..< dim, 0...]
-            result[prefix + "k_proj.weight"] = value[dim ..< (2 * dim), 0...]
-            result[prefix + "v_proj.weight"] = value[(2 * dim) ..< (3 * dim), 0...]
+            insert(key: prefix + "q_proj.weight", rawKey: rawKey, value: value[0 ..< dim, 0...], into: &result)
+            insert(key: prefix + "k_proj.weight", rawKey: rawKey, value: value[dim ..< (2 * dim), 0...], into: &result)
+            insert(key: prefix + "v_proj.weight", rawKey: rawKey, value: value[(2 * dim) ..< (3 * dim), 0...], into: &result)
             return true
         }
         if key.hasSuffix(".head.attention.in_proj_bias") {
             let prefix = String(key.dropLast("in_proj_bias".count))
-            result[prefix + "q_proj.bias"] = value[0 ..< dim]
-            result[prefix + "k_proj.bias"] = value[dim ..< (2 * dim)]
-            result[prefix + "v_proj.bias"] = value[(2 * dim) ..< (3 * dim)]
+            insert(key: prefix + "q_proj.bias", rawKey: rawKey, value: value[0 ..< dim], into: &result)
+            insert(key: prefix + "k_proj.bias", rawKey: rawKey, value: value[dim ..< (2 * dim)], into: &result)
+            insert(key: prefix + "v_proj.bias", rawKey: rawKey, value: value[(2 * dim) ..< (3 * dim)], into: &result)
             return true
         }
         return false

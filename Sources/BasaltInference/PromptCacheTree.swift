@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import BasaltCore
+import Synchronization
 
 final class PromptCache {
     let layers: [KVCache]
@@ -27,8 +28,17 @@ final class PromptCache {
 }
 
 final class PromptCacheNode {
+    private static let nextLayersID = Synchronization::Atomic<UInt64>(1)
+
+    static func allocateLayersID() -> UInt64 {
+        nextLayersID.wrappingAdd(1, ordering: .relaxed).oldValue
+    }
+
     var tokens: [Int]
-    var layers: [[MLXArray]]
+    var layers: [[MLXArray]] {
+        didSet { layersID = Self.allocateLayersID() }
+    }
+    private(set) var layersID: UInt64
     var snapshot: RecurrentSnapshot?
     var children: [Int: PromptCacheNode] = [:]
     weak var parent: PromptCacheNode?
@@ -39,6 +49,7 @@ final class PromptCacheNode {
     init(tokens: [Int], layers: [[MLXArray]], lastUse: Int) {
         self.tokens = tokens
         self.layers = layers
+        self.layersID = Self.allocateLayersID()
         self.lastUse = lastUse
     }
 

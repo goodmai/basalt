@@ -8,25 +8,28 @@ public struct GGUFQwen3NextLayout: GGUFTensorLayout, Equatable {
     public let keyHeads, valueHeads, keyHeadDim, valueHeadDim, fullAttentionInterval: Int
     public let prefix: String
     public private(set) var normOffset: Float
+    public private(set) var hiddenLayers: Int?
 
     public init(
         keyHeads: Int, valueHeads: Int, keyHeadDim: Int, valueHeadDim: Int,
         fullAttentionInterval: Int = 4, prefix: String = "model."
     ) {
         (self.keyHeads, self.valueHeads, self.keyHeadDim, self.valueHeadDim) = (keyHeads, valueHeads, keyHeadDim, valueHeadDim)
-        (self.fullAttentionInterval, self.prefix, self.normOffset) = (fullAttentionInterval, prefix, 0)
+        (self.fullAttentionInterval, self.prefix, self.normOffset, self.hiddenLayers) = (fullAttentionInterval, prefix, 0, nil)
     }
 
     public init(config: Config, prefix: String = "model.", normOffset: Float = 0) {
         (self.keyHeads, self.valueHeads) = (config.linearNumKeyHeads, config.linearNumValueHeads)
         (self.keyHeadDim, self.valueHeadDim) = (config.linearKeyHeadDim, config.linearValueHeadDim)
-        (self.fullAttentionInterval, self.prefix, self.normOffset) = (config.fullAttentionInterval, prefix, normOffset)
+        (self.fullAttentionInterval, self.prefix, self.normOffset, self.hiddenLayers) = (config.fullAttentionInterval, prefix, normOffset, config.hiddenLayers)
     }
 
     public func withNormOffset(_ offset: Float) -> Self {
-        var copy = self
-        copy.normOffset = offset
-        return copy
+        var copy = self; copy.normOffset = offset; return copy
+    }
+
+    public func withHiddenLayers(_ count: Int?) -> Self {
+        var copy = self; copy.hiddenLayers = count; return copy
     }
 
     public var qkChannels: Int {
@@ -166,6 +169,7 @@ extension GGUFQwen3NextLayout {
         default: break
         }
         guard let (block, suffix) = parseBlockTensor(ggufName),
+              hiddenLayers.map({ block < $0 }) ?? true,
               let targetSuffix = resolveBlockSuffix(suffix, layerKind: layerKind ?? self.layerKind(for: block)) else { return nil }
         return "\(prefix)layers.\(block).\(targetSuffix)"
     }
@@ -173,6 +177,7 @@ extension GGUFQwen3NextLayout {
     public func spec(for tensor: GGUFTensor, layerKind: LayerKind? = nil) -> TensorSpec? {
         if let global = globalSpec(for: tensor) { return global }
         guard let (block, suffix) = parseBlockTensor(tensor.name) else { return nil }
+        if let hiddenLayers, block >= hiddenLayers { return nil }
         let kind = layerKind ?? self.layerKind(for: block)
         guard let targetSuffix = resolveBlockSuffix(suffix, layerKind: kind) else { return nil }
         let isExpertBank = Self.expertBankSuffixes.contains(suffix)
@@ -193,15 +198,9 @@ extension GGUFQwen3NextLayout {
         var (skipped, hasSplitQKVZ, hasSplitBA) = ([String](), false, false)
         for tensor in tensors {
             let parsed = parseBlockTensor(tensor.name)
-            if let config, let block = parsed?.block, block >= config.hiddenLayers {
-                skipped.append(tensor.name)
-                continue
-            }
+            if let limit = config?.hiddenLayers ?? hiddenLayers, let block = parsed?.block, block >= limit { skipped.append(tensor.name); continue }
             let kind = parsed.map { config?.layerKind(for: $0.block) ?? layerKind(for: $0.block) }
-            guard let item = spec(for: tensor, layerKind: kind) else {
-                skipped.append(tensor.name)
-                continue
-            }
+            guard let item = spec(for: tensor, layerKind: kind) else { skipped.append(tensor.name); continue }
             if item.target.hasSuffix("linear_attn.in_proj_qkv.weight") || item.target.hasSuffix("linear_attn.in_proj_z.weight") { hasSplitQKVZ = true }
             if item.target.hasSuffix("linear_attn.in_proj_a.weight") || item.target.hasSuffix("linear_attn.in_proj_b.weight") { hasSplitBA = true }
             planned.append(item)

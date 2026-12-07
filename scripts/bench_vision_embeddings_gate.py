@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import glob
 import http.server
 import json
@@ -29,11 +30,14 @@ import threading
 import time
 import urllib.request
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_SIGLIP2_MODEL = "google/siglip2-base-patch16-224"
 DEFAULT_MIN_COSINE_PARITY = 0.999
+GPU_LOCK_PATH = pathlib.Path("/private/tmp/basalt-gpu.lock")
+MAX_L2_NORM_ERROR = 1e-3
 
 
 @dataclass(frozen=True)
@@ -263,9 +267,28 @@ def evaluate_zero_shot(
     }
 
 
+def list_safetensor_shards(model_dir: pathlib.Path) -> list[pathlib.Path]:
+    index_path = model_dir / "model.safetensors.index.json"
+    if index_path.exists():
+        try:
+            weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
+        except Exception:
+            return []
+        if not isinstance(weight_map, dict) or not weight_map:
+            return []
+        shard_names: set[str] = set()
+        for shard in weight_map.values():
+            if not isinstance(shard, str) or not shard:
+                return []
+            shard_names.add(shard)
+        shards = sorted(model_dir / shard for shard in shard_names)
+        return shards if all(p.is_file() for p in shards) else []
+    return sorted(p for p in model_dir.glob("*.safetensors") if p.is_file())
+
+
 def read_safetensors_scalars(model_dir: pathlib.Path, names: tuple[str, ...]) -> dict[str, float]:
     out: dict[str, float] = {}
-    for sf_path in sorted(glob.glob(str(model_dir / "*.safetensors"))):
+    for sf_path in list_safetensor_shards(model_dir):
         with open(sf_path, "rb") as fh:
             hdr_len = struct.unpack("<Q", fh.read(8))[0]
             header = json.loads(fh.read(hdr_len))
@@ -289,16 +312,7 @@ def read_safetensors_scalars(model_dir: pathlib.Path, names: tuple[str, ...]) ->
 
 
 def has_weight_files(model_dir: pathlib.Path) -> bool:
-    if glob.glob(str(model_dir / "*.safetensors")):
-        return True
-    index_path = model_dir / "model.safetensors.index.json"
-    if not index_path.exists():
-        return False
-    try:
-        weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
-    except Exception:
-        return False
-    return bool(weight_map) and all((model_dir / shard).exists() for shard in set(weight_map.values()))
+    return bool(list_safetensor_shards(model_dir))
 
 
 def resolve_model_directory(model_spec: str, allow_download: bool) -> pathlib.Path:
@@ -327,7 +341,7 @@ def inspect_checkpoint(model_dir: pathlib.Path) -> dict[str, Any]:
     config = json.loads(config_path.read_text(encoding="utf-8"))
     preproc_path = model_dir / "preprocessor_config.json"
     preproc = json.loads(preproc_path.read_text(encoding="utf-8")) if preproc_path.exists() else {}
-    shards = sorted(glob.glob(str(model_dir / "*.safetensors")))
+    shards = list_safetensor_shards(model_dir)
     total_bytes = sum(os.path.getsize(os.path.realpath(p)) for p in shards)
     scalars = read_safetensors_scalars(model_dir, ("logit_scale", "logit_bias"))
     return {
@@ -339,6 +353,75 @@ def inspect_checkpoint(model_dir: pathlib.Path) -> dict[str, Any]:
         "logit_scale": scalars.get("logit_scale"),
         "logit_bias": scalars.get("logit_bias"),
     }
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _read_lock_owner(lock_dir: pathlib.Path) -> str:
+    try:
+        return (lock_dir / "owner").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+@contextlib.contextmanager
+def acquire_gpu_lock(
+    lock_dir: pathlib.Path = GPU_LOCK_PATH,
+    poll_interval_s: float = 0.5,
+    timeout_s: float = 3600.0,
+) -> Iterator[None]:
+    pid_str = str(os.getpid())
+    owner_path = lock_dir / "owner"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.mkdir(lock_dir)
+            try:
+                owner_path.write_text(pid_str, encoding="utf-8")
+            except OSError:
+                try:
+                    os.rmdir(lock_dir)
+                except OSError:
+                    pass
+                raise
+            break
+        except FileExistsError:
+            owner = _read_lock_owner(lock_dir)
+            if owner.isdigit() and not _pid_is_alive(int(owner)):
+                try:
+                    if _read_lock_owner(lock_dir) == owner:
+                        owner_path.unlink(missing_ok=True)
+                        os.rmdir(lock_dir)
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for GPU lock at {lock_dir} (owner={owner or 'unknown'})"
+                )
+            time.sleep(poll_interval_s)
+    try:
+        yield
+    finally:
+        if _read_lock_owner(lock_dir) == pid_str:
+            try:
+                owner_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                os.rmdir(lock_dir)
+            except OSError:
+                pass
 
 
 def pick_free_port() -> int:
@@ -432,10 +515,13 @@ def compute_torch_reference(
             img_feats = img_feats.pooler_output
         img_vecs = torch.nn.functional.normalize(img_feats.float(), p=2, dim=-1).cpu().tolist()
 
+        text_max_length = int(
+            getattr(getattr(model.config, "text_config", None), "max_position_embeddings", 64) or 64
+        )
         txt_inputs = processor(
             text=[s.prompt for s in samples],
             padding="max_length",
-            max_length=64,
+            max_length=text_max_length,
             truncation=True,
             return_tensors="pt",
         )
@@ -478,7 +564,6 @@ def evaluate_live_endpoint(
         single_latencies_ms.append(dt_ms)
     repeat_vec, _, _ = post_embeddings(base_url, [image_inputs[0]])
     det_diff = max(abs(a - b) for a, b in zip(img_vecs[0], repeat_vec[0]))
-    norm_err = max(abs(l2_norm(v) - 1.0) for v in img_vecs)
 
     txt_vecs: list[list[float]] = []
     txt_batch_ms: float | None = None
@@ -494,6 +579,8 @@ def evaluate_live_endpoint(
             logit_scale=scale,
             logit_bias=bias,
         )
+    all_vecs = img_vecs + txt_vecs
+    norm_err = max((abs(l2_norm(v) - 1.0) for v in all_vecs), default=0.0)
 
     parity: dict[str, Any] = {"status": "skipped"}
     if run_reference:
@@ -597,6 +684,19 @@ def render_markdown_table(results: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def result_failures(res: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    if res.get("parity", {}).get("status") == "fail":
+        reasons.append("parity_fail")
+    non_finite = res.get("server_stats", {}).get("total_non_finite_count", 0)
+    if isinstance(non_finite, (int, float)) and non_finite > 0:
+        reasons.append(f"total_non_finite_count={non_finite}")
+    norm_err = res.get("max_l2_norm_error", 0.0)
+    if not isinstance(norm_err, (int, float)) or not math.isfinite(norm_err) or norm_err > MAX_L2_NORM_ERROR:
+        reasons.append(f"max_l2_norm_error={norm_err}")
+    return reasons
+
+
 def run_self_test() -> int:
     samples = build_synthetic_dataset(size=32)
     assert len(samples) == 6
@@ -623,10 +723,37 @@ def run_self_test() -> int:
             }
         ).encode("utf-8")
         sf_bytes = struct.pack("<Q", len(hdr)) + hdr + struct.pack("<ff", 2.5, -10.0)
-        (model_dir / "model.safetensors").write_bytes(sf_bytes)
+        shards_dir = model_dir / "shards"
+        shards_dir.mkdir(parents=True, exist_ok=True)
+        (shards_dir / "part-00001.safetensors").write_bytes(sf_bytes)
+        (model_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"logit_scale": "shards/part-00001.safetensors", "logit_bias": "shards/part-00001.safetensors"}}),
+            encoding="utf-8",
+        )
+        assert has_weight_files(model_dir)
         scalars = read_safetensors_scalars(model_dir, ("logit_scale", "logit_bias"))
         assert abs(scalars["logit_scale"] - 2.5) < 1e-5
         assert abs(scalars["logit_bias"] - (-10.0)) < 1e-5
+        info = inspect_checkpoint(model_dir)
+        assert info["shard_count"] == 1
+        assert info["weight_mib"] >= 0.0
+
+        incomplete_dir = pathlib.Path(tmpdir) / "incomplete"
+        incomplete_dir.mkdir()
+        (incomplete_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"a": "shards/missing.safetensors"}}),
+            encoding="utf-8",
+        )
+        assert not has_weight_files(incomplete_dir)
+
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait()
+        stale_lock = pathlib.Path(tmpdir) / "gpu.lock"
+        stale_lock.mkdir()
+        (stale_lock / "owner").write_text(str(dead_proc.pid), encoding="utf-8")
+        with acquire_gpu_lock(lock_dir=stale_lock, poll_interval_s=0.05, timeout_s=2.0):
+            assert _read_lock_owner(stale_lock) == str(os.getpid())
+        assert not stale_lock.exists()
 
         label_by_url = {s.data_url: idx for idx, s in enumerate(samples)}
         label_by_prompt = {s.prompt: idx for idx, s in enumerate(samples)}
@@ -684,11 +811,14 @@ def run_self_test() -> int:
         assert res["zero_shot"]["top1_accuracy"] == 1.0
         assert res["max_l2_norm_error"] < 1e-5
         assert res["determinism_max_abs_diff"] == 0.0
+        assert result_failures(res) == []
+        assert result_failures({**res, "server_stats": {"total_non_finite_count": 2}})
+        assert result_failures({**res, "max_l2_norm_error": 2e-3})
         table = render_markdown_table([res])
         assert "mock/siglip2-self-test" in table
         assert "6/6 (100.0%)" in table
 
-    print("SELF-TEST PASS: PNG encoder, safetensors scalars, zero-shot math, mock /v1/embeddings flow, and Markdown report verified.")
+    print("SELF-TEST PASS: PNG encoder, safetensors subdir shards/scalars, GPU lock, failure gates, zero-shot math, mock /v1/embeddings flow, and Markdown report verified.")
     return 0
 
 
@@ -744,28 +874,29 @@ def main(argv: list[str] | None = None) -> int:
     results: list[dict[str, Any]] = []
     for spec, is_dino in targets:
         model_dir = resolve_model_directory(spec, allow_download=args.download)
-        if args.base_url:
-            res = evaluate_live_endpoint(
-                base_url=args.base_url,
-                model_name=spec,
-                model_dir=model_dir,
-                samples=samples,
-                is_dinov3=is_dino,
-                run_reference=not args.no_reference,
-                min_cosine_parity=args.min_cosine_parity,
-            )
-        else:
-            port = args.port or pick_free_port()
-            res = run_with_spawned_server(
-                basalt_bin=args.basalt_bin,
-                model_name=spec,
-                model_dir=model_dir,
-                port=port,
-                samples=samples,
-                is_dinov3=is_dino,
-                run_reference=not args.no_reference,
-                min_cosine_parity=args.min_cosine_parity,
-            )
+        with acquire_gpu_lock():
+            if args.base_url:
+                res = evaluate_live_endpoint(
+                    base_url=args.base_url,
+                    model_name=spec,
+                    model_dir=model_dir,
+                    samples=samples,
+                    is_dinov3=is_dino,
+                    run_reference=not args.no_reference,
+                    min_cosine_parity=args.min_cosine_parity,
+                )
+            else:
+                port = args.port or pick_free_port()
+                res = run_with_spawned_server(
+                    basalt_bin=args.basalt_bin,
+                    model_name=spec,
+                    model_dir=model_dir,
+                    port=port,
+                    samples=samples,
+                    is_dinov3=is_dino,
+                    run_reference=not args.no_reference,
+                    min_cosine_parity=args.min_cosine_parity,
+                )
         results.append(res)
 
     print(render_markdown_table(results))
@@ -774,8 +905,12 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps({"results": results}, indent=2), encoding="utf-8")
 
-    failed = [r["model"] for r in results if r.get("parity", {}).get("status") == "fail"]
-    return 1 if failed else 0
+    failed = {r["model"]: reasons for r in results if (reasons := result_failures(r))}
+    if failed:
+        for model, reasons in failed.items():
+            print(f"GATE FAIL [{model}]: {', '.join(reasons)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

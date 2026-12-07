@@ -10,11 +10,17 @@ package struct Qwen3TextEncoderConfig: Sendable, Codable, Equatable {
     package var numHiddenLayers: Int
     package var numAttentionHeads: Int
     package var numKeyValueHeads: Int
+    package var headDim: Int?
     package var rmsNormEps: Float
     package var ropeTheta: Float
     package var maxSequenceLength: Int
 
-    package var headDim: Int { max(4, hiddenSize / max(1, numAttentionHeads)) }
+    package var resolvedHeadDim: Int {
+        if let headDim, headDim >= 4 {
+            return ((headDim + 1) / 2) * 2
+        }
+        return max(4, ((max(4, hiddenSize / max(1, numAttentionHeads)) + 1) / 2) * 2)
+    }
 
     package init(
         vocabSize: Int = 320,
@@ -26,11 +32,11 @@ package struct Qwen3TextEncoderConfig: Sendable, Codable, Equatable {
     ) {
         let heads = max(1, numAttentionHeads)
         let kvHeads = max(1, min(heads, numKeyValueHeads))
-        let alignedHead = max(4, ((max(4, hiddenSize / heads) + 1) / 2) * 2)
         self.vocabSize = max(16, vocabSize)
         self.numAttentionHeads = heads
         self.numKeyValueHeads = heads.isMultiple(of: kvHeads) ? kvHeads : heads
-        self.hiddenSize = heads * alignedHead
+        self.hiddenSize = max(4, hiddenSize)
+        self.headDim = nil
         self.intermediateSize = max(16, intermediateSize)
         self.numHiddenLayers = max(1, numHiddenLayers)
         self.rmsNormEps = 1e-6
@@ -150,7 +156,7 @@ final class Qwen3TextTransformerLayer: Module {
         let d = config.hiddenSize
         let h = config.numAttentionHeads
         let kvh = config.numKeyValueHeads
-        let hd = config.headDim
+        let hd = config.resolvedHeadDim
         self.numHeads = h
         self.numKVHeads = kvh
         self.headDim = hd
@@ -350,7 +356,7 @@ final class T5EncoderBlock: Module {
         let hd = d / h
         self.numHeads = h
         self.headDim = hd
-        self.scale = 1.0 / Float(hd).squareRoot()
+        self.scale = 1.0
         self.numBuckets = config.relativeAttentionNumBuckets
         self._attnNorm.wrappedValue = RMSNorm(dimensions: d, eps: 1e-6)
         self._qProj.wrappedValue = Linear(d, d, bias: false)

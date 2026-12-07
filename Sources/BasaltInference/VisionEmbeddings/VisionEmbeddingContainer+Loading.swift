@@ -22,7 +22,7 @@ extension VisionEmbeddingContainer {
         tokenizer: (any MLXLMCommon.Tokenizer)?
     ) async throws(BasaltError) -> (VisionPreprocessorConfig, LoadedModel) {
         let configPath = resolvedDirectory.appending(path: "config.json").path
-        let baseConfig = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
+        let baseConfig = try decodeBaseConfig(configData, path: configPath)
         switch kind {
         case .dinov3:
             let config = try decodeDINOv3Config(configData, path: configPath)
@@ -53,6 +53,14 @@ extension VisionEmbeddingContainer {
         }
     }
 
+    static func decodeBaseConfig(_ data: Data, path: String) throws(BasaltError) -> BaseConfiguration {
+        do {
+            return try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
+        } catch {
+            throw .modelConfigurationInvalid(path: path, reason: "invalid quantization or base config.json: \(error.localizedDescription)")
+        }
+    }
+
     static func decodeDINOv3Config(_ data: Data, path: String) throws(BasaltError) -> DINOv3ViTConfiguration {
         let config: DINOv3ViTConfiguration
         do {
@@ -65,8 +73,8 @@ extension VisionEmbeddingContainer {
     }
 
     static func loadTokenizerIfPresent(from directory: URL) async throws(BasaltError) -> (any MLXLMCommon.Tokenizer)? {
-        let candidates = ["tokenizer.json", "tokenizer_config.json", "spiece.model", "tokenizer.model"]
-        let hasTokenizer = candidates.contains {
+        let required = ["tokenizer.json", "tokenizer_config.json"]
+        let hasTokenizer = required.allSatisfy {
             FileManager.default.fileExists(atPath: directory.appending(path: $0).path)
         }
         guard hasTokenizer else { return nil }
@@ -81,7 +89,7 @@ extension VisionEmbeddingContainer {
         directory: URL,
         model: BaseLanguageModel,
         modelId: String,
-        baseConfig: BaseConfiguration?
+        baseConfig: BaseConfiguration
     ) async throws(BasaltError) {
         guard hasWeightFiles(in: directory) else {
             throw .weightsCorrupted(path: directory.path, reason: "no .safetensors weight files found for '\(modelId)'")
@@ -90,7 +98,7 @@ extension VisionEmbeddingContainer {
             try await MLXLMCommon.loadWeights(
                 modelDirectory: directory,
                 model: model,
-                perLayerQuantization: baseConfig?.perLayerQuantization)
+                perLayerQuantization: baseConfig.perLayerQuantization)
         } catch {
             throw .weightsCorrupted(path: directory.path, reason: "failed to load weights for '\(modelId)': \(error.localizedDescription)")
         }

@@ -68,7 +68,7 @@ for stage in stages {
 
 let rulesAll = try runCLI(["rules", "--json"])
 let rulesDecoded = (try? JSONSerialization.jsonObject(with: Data(rulesAll.stdout.utf8)) as? [[String: Any]]) ?? []
-expect(rulesAll.status == 0 && rulesDecoded.count == 10, "rules count == 10", rulesAll.stderr)
+expect(rulesAll.status == 0 && rulesDecoded.count == 13, "rules count == 13", rulesAll.stderr)
 
 let ruleDJ3 = try runCLI(["rules", "--id", "DJ-3", "--json"])
 expect(ruleDJ3.status == 0 && ruleDJ3.stdout.contains("resolvingSymlinksInPath"), "rules filter DJ-3")
@@ -78,6 +78,12 @@ let ruleDJ9 = try runCLI(["rules", "--id", "DJ-9", "--json"])
 expect(ruleDJ9.status == 0 && ruleDJ9.stdout.contains("subprocess.PIPE"), "rules filter DJ-9")
 let ruleDJ10 = try runCLI(["rules", "--id", "DJ-10", "--json"])
 expect(ruleDJ10.status == 0 && ruleDJ10.stdout.contains("QATAdapterLinear"), "rules filter DJ-10")
+let ruleDJ11 = try runCLI(["rules", "--id", "DJ-11", "--json"])
+expect(ruleDJ11.status == 0 && ruleDJ11.stdout.contains("basalt-gpu.lock"), "rules filter DJ-11")
+let ruleDJ12 = try runCLI(["rules", "--id", "DJ-12", "--json"])
+expect(ruleDJ12.status == 0 && ruleDJ12.stdout.contains("ObjectIdentifier"), "rules filter DJ-12")
+let ruleDJ13 = try runCLI(["rules", "--id", "DJ-13", "--json"])
+expect(ruleDJ13.status == 0 && ruleDJ13.stdout.contains("invalidateCompiledTraces"), "rules filter DJ-13")
 
 let tempRoot = FileManager.default.temporaryDirectory.appending(path: "defect-journal-test-\(UUID().uuidString)")
 try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -162,6 +168,15 @@ struct BadAdapter {
         guard let ofRange = lower.range(of: " of ") else { return nil }
         return String(core[ofRange.upperBound...])
     }
+    func reflectClosure(_ module: Any) -> ((Int) -> Int)? {
+        for child in Mirror(reflecting: module).children {
+            if let fn = child.value as? (Int) -> Int { return fn }
+        }
+        return nil
+    }
+    func swapWithoutInvalidate(_ owner: FakeModel, _ draft: FakeModel) {
+        owner.update(modules: ModuleChildren.unflattened([("lm_head", draft)]))
+    }
 }
 """.write(to: badAdapter, atomically: true, encoding: .utf8)
 
@@ -181,11 +196,24 @@ func start() throws {
     p.standardOutput = out
     try p.run()
 }
+func lockAndExit(_ failed: Bool) throws {
+    let fd = open("/private/tmp/basalt-gpu.lock", O_CREAT)
+    flock(fd, LOCK_EX)
+    defer { releaseGPULock() }
+    if failed {
+        exit(1)
+    }
+}
 """.write(to: badSwiftScript, atomically: true, encoding: .utf8)
 
 let badPyScript = scriptsDir.appending(path: "bad_serve.py")
 try """
+import fcntl
 import subprocess
+from pathlib import Path
+GPU_LOCK_PATH = Path("/private/tmp/basalt-gpu.lock")
+lock_file = open(GPU_LOCK_PATH, "w")
+fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
 server = subprocess.Popen(["Basalt", "serve", "--port", "8080"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 err = server.stderr.read()
 """.write(to: badPyScript, atomically: true, encoding: .utf8)
@@ -197,6 +225,9 @@ struct CleanAdapter {
     var quant: String?
     @Option(help: "ok default")
     var limit: Int = 20
+    init(_ owner: FakeModel, _ layer: FakeModel) {
+        owner.update(modules: ModuleChildren.unflattened([("layer", layer)]))
+    }
     func statResolved(_ u: URL) throws {
         let resolved = u.resolvingSymlinksInPath()
         _ = try FileManager.default.attributesOfItem(atPath: resolved.path)
@@ -209,12 +240,49 @@ struct CleanAdapter {
         guard let ofRange = core.range(of: " of ", options: .caseInsensitive) else { return nil }
         return String(core[ofRange.upperBound...])
     }
+    func reflectInt(_ module: Any) -> Int? {
+        for child in Mirror(reflecting: module).children {
+            if let value = child.value as? Int { return value }
+        }
+        return nil
+    }
+    func swapClean(_ owner: FakeModel, _ draft: FakeModel) {
+        replaceLeaf(owner, draft)
+        owner.invalidateCompiledTraces()
+    }
+    private func replaceLeaf(_ owner: FakeModel, _ draft: FakeModel) {
+        owner.update(modules: ModuleChildren.unflattened([("lm_head", draft)]))
+    }
 }
 """.write(to: cleanFile, atomically: true, encoding: .utf8)
 
+let cleanSwiftScript = scriptsDir.appending(path: "clean_gate.swift")
+try """
+func main(_ dryRun: Bool, _ failed: Bool) throws -> Int32 {
+    if dryRun {
+        exit(0)
+    }
+    let lockDir = "/private/tmp/basalt-gpu.lock"
+    try FileManager.default.createDirectory(atPath: lockDir, withIntermediateDirectories: false)
+    defer { releaseGPULock() }
+    return failed ? 1 : 0
+}
+do {
+    let code = try main(false, false)
+    if code != 0 { exit(code) }
+} catch {
+    exit(2)
+}
+""".write(to: cleanSwiftScript, atomically: true, encoding: .utf8)
+
 let cleanPyScript = scriptsDir.appending(path: "clean_serve.py")
 try """
+import os
 import subprocess
+lock_dir = "/private/tmp/basalt-gpu.lock"
+os.mkdir(lock_dir)
+with open(os.path.join(lock_dir, "owner"), "w") as owner_file:
+    owner_file.write(str(os.getpid()))
 with open("/tmp/serve.log", "wb") as log:
     server = subprocess.Popen(["Basalt", "serve", "--port", "8080"], stdout=log, stderr=log)
     server.terminate()
@@ -225,13 +293,16 @@ let badScan = try runCLI(["scan", "--files", badAdapter.path, badTest.path, badS
 expect(
     badScan.status == 1 && badScan.stdout.contains("DJ-1") && badScan.stdout.contains("DJ-2")
         && badScan.stdout.contains("DJ-3") && badScan.stdout.contains("DJ-4") && badScan.stdout.contains("DJ-5")
-        && badScan.stdout.contains("DJ-6") && badScan.stdout.contains("DJ-8") && badScan.stdout.contains("DJ-9"),
-    "scan catches DJ-1/2/3/4/5/6/8/9 violations",
+        && badScan.stdout.contains("DJ-6") && badScan.stdout.contains("DJ-8") && badScan.stdout.contains("DJ-9")
+        && badScan.stdout.contains("DJ-11") && badScan.stdout.contains("DJ-12") && badScan.stdout.contains("DJ-13")
+        && badScan.stdout.contains("dj11-file-gpu-lock") && badScan.stdout.contains("dj11-exit-in-defer-scope")
+        && badScan.stdout.contains("dj12-mirror-closure-cast") && badScan.stdout.contains("dj13-swap-without-invalidate"),
+    "scan catches DJ-1/2/3/4/5/6/8/9/11/12/13 violations and all 4 new scanners",
     badScan.stdout
 )
 
-let cleanScan = try runCLI(["scan", "--files", cleanFile.path, cleanPyScript.path], in: tempRoot.path)
-expect(cleanScan.status == 0, "scan accepts clean Swift and Python files", cleanScan.stdout)
+let cleanScan = try runCLI(["scan", "--files", cleanFile.path, cleanSwiftScript.path, cleanPyScript.path], in: tempRoot.path)
+expect(cleanScan.status == 0, "scan accepts clean Swift, Swift script, and Python files", cleanScan.stdout)
 
 let gitScan = try runCLI(["scan", "--vcs", "git", "--base", "main", "--json"], in: tempRoot.path)
 expect(

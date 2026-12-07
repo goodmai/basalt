@@ -12,6 +12,12 @@ package struct DiffusionVAEConfig: Sendable, Codable, Equatable {
     package var normNumGroups: Int
     package var scalingFactor: Float
     package var shiftFactor: Float
+    package var doubleZ: Bool
+    package var decoderLayersPerBlock: Int?
+
+    package var resolvedDecoderLayersPerBlock: Int {
+        max(1, decoderLayersPerBlock ?? layersPerBlock)
+    }
 
     package static let defaultBlockOutChannels: [Int] = [16, 24, 24, 24]
 
@@ -34,6 +40,8 @@ package struct DiffusionVAEConfig: Sendable, Codable, Equatable {
         self.normNumGroups = max(1, normNumGroups)
         self.scalingFactor = 0.3611
         self.shiftFactor = 0.1159
+        self.doubleZ = false
+        self.decoderLayersPerBlock = nil
     }
 
     package static func tiny(
@@ -227,12 +235,13 @@ package final class DiffusionAutoencoderKL: Module {
         self._encMidAttn.wrappedValue = VAEMidAttentionBlock(channels: lastCh, normGroups: g)
         self._encMidRes2.wrappedValue = VAEResnetBlock(inChannels: lastCh, outChannels: lastCh, normGroups: g)
         self._encNormOut.wrappedValue = Self.makeGroupNorm(channels: lastCh, requestedGroups: g)
-        self._encConvOut.wrappedValue = Conv2d(inputChannels: lastCh, outputChannels: config.latentChannels, kernelSize: 3, padding: 1)
+        let encOutChannels = config.doubleZ ? (config.latentChannels * 2) : config.latentChannels
+        self._encConvOut.wrappedValue = Conv2d(inputChannels: lastCh, outputChannels: encOutChannels, kernelSize: 3, padding: 1)
         self._decConvIn.wrappedValue = Conv2d(inputChannels: config.latentChannels, outputChannels: lastCh, kernelSize: 3, padding: 1)
         self._decMidRes1.wrappedValue = VAEResnetBlock(inChannels: lastCh, outChannels: lastCh, normGroups: g)
         self._decMidAttn.wrappedValue = VAEMidAttentionBlock(channels: lastCh, normGroups: g)
         self._decMidRes2.wrappedValue = VAEResnetBlock(inChannels: lastCh, outChannels: lastCh, normGroups: g)
-        self._upBlocks.wrappedValue = Self.makeUpBlocks(channels: chs, layers: config.layersPerBlock, normGroups: g)
+        self._upBlocks.wrappedValue = Self.makeUpBlocks(channels: chs, layers: config.resolvedDecoderLayersPerBlock, normGroups: g)
         self._decNormOut.wrappedValue = Self.makeGroupNorm(channels: firstCh, requestedGroups: g)
         self._decConvOut.wrappedValue = Conv2d(inputChannels: firstCh, outputChannels: config.outChannels, kernelSize: 3, padding: 1)
         super.init()
@@ -287,20 +296,25 @@ package final class DiffusionAutoencoderKL: Module {
 
     package func encode(_ image: MLXArray) -> MLXArray {
         let nhwc = image.ndim == 3 ? image[.newAxis] : image
-        let prepared = alignInputChannels(nhwc)
+        let aligned = alignInputChannels(nhwc)
+        let targetDType = encConvIn.weight.dtype
+        let prepared = (targetDType.isFloatingPoint && aligned.dtype != targetDType) ? aligned.asType(targetDType) : aligned
         var h = encConvIn(prepared * 2.0 - 1.0)
         for block in downBlocks {
             h = block(h)
         }
         h = encMidRes2(encMidAttn(encMidRes1(h)))
-        let latent = encConvOut(MLXNN.silu(encNormOut(h)))
+        let rawLatent = encConvOut(MLXNN.silu(encNormOut(h)))
+        let latent = config.doubleZ ? rawLatent[0..., 0..., 0..., ..<config.latentChannels] : rawLatent
         return (latent - config.shiftFactor) * config.scalingFactor
     }
 
     package func decode(_ latents: MLXArray, includeAlpha: Bool, tileLatentSize: Int = 32) -> MLXArray {
         let nhwc = latents.ndim == 3 ? latents[.newAxis] : latents
         let invScale = config.scalingFactor != 0 ? (1.0 / config.scalingFactor) : 1.0
-        let unscaled = nhwc * invScale + config.shiftFactor
+        let targetDType = decConvIn.weight.dtype
+        let typed = (targetDType.isFloatingPoint && nhwc.dtype != targetDType) ? nhwc.asType(targetDType) : nhwc
+        let unscaled = typed * invScale + config.shiftFactor
         let raw: MLXArray
         if unscaled.dim(1) <= tileLatentSize && unscaled.dim(2) <= tileLatentSize {
             raw = decodeRawTile(unscaled)
@@ -309,7 +323,7 @@ package final class DiffusionAutoencoderKL: Module {
         }
         let rgb = clip((raw[0..., 0..., 0..., ..<3] + 1.0) * 0.5, min: 0.0, max: 1.0)
         guard includeAlpha else { return rgb }
-        let prior = PatchVAECodec.subjectMattePrior(height: raw.dim(1), width: raw.dim(2))
+        let prior = PatchVAECodec.subjectMattePrior(height: raw.dim(1), width: raw.dim(2)).asType(raw.dtype)
         let alphaLogit = raw.dim(3) >= 4
             ? (raw[0..., 0..., 0..., 3...] + prior)
             : (mean(raw[0..., 0..., 0..., ..<3], axis: 3, keepDims: true) * 0.25 + prior)
@@ -347,7 +361,9 @@ package final class DiffusionAutoencoderKL: Module {
             var c = 0
             while c < wLat {
                 let cEnd = min(wLat, c + tileSize)
-                colTiles.append(decodeRawTile(z[0..., r ..< rEnd, c ..< cEnd, 0...]))
+                let tile = decodeRawTile(z[0..., r ..< rEnd, c ..< cEnd, 0...])
+                eval(tile)
+                colTiles.append(tile)
                 c = cEnd
             }
             rowStrips.append(concatenated(colTiles, axis: 2))

@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
-import fcntl
 import glob
 import json
 import os
@@ -23,6 +22,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -194,10 +194,10 @@ def chrf_pp(hypothesis: str, reference: str, char_order: int = 6, word_order: in
 
 
 def extract_technical_tokens(text: str) -> list[str]:
-    patterns = (r"`[^`\n]+`", r"https?://[^\s)\]>.,]+", r"__BASALT_PH_\d+__")
+    patterns = (r"`[^`\n]+`", r"https?://[^\s)\]>]+", r"__BASALT_PH_\d+__")
     found: list[str] = []
     for pat in patterns:
-        found.extend(re.findall(pat, text))
+        found.extend(tok.rstrip(".,;:!?") for tok in re.findall(pat, text))
     return found
 
 
@@ -249,18 +249,47 @@ def read_log_tail(log_path: pathlib.Path, max_lines: int = 30) -> str:
 
 
 @contextlib.contextmanager
-def gpu_lock(lock_path: pathlib.Path, enabled: bool) -> Any:
+def gpu_lock(lock_path: pathlib.Path, enabled: bool, poll_interval: float = 0.25) -> Any:
     if not enabled:
         yield
         return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+")
+    owner_path = lock_path / "owner"
+    pid_str = str(os.getpid())
+    while True:
+        try:
+            os.mkdir(lock_path, 0o755)
+            owner_path.write_text(pid_str, encoding="utf-8")
+            break
+        except FileExistsError:
+            try:
+                raw_owner = owner_path.read_text(encoding="utf-8").strip()
+                holder_pid = int(raw_owner)
+            except (OSError, ValueError):
+                time.sleep(poll_interval)
+                continue
+            try:
+                os.kill(holder_pid, 0)
+            except ProcessLookupError:
+                try:
+                    if owner_path.read_text(encoding="utf-8").strip() == raw_owner:
+                        owner_path.unlink(missing_ok=True)
+                        os.rmdir(lock_path)
+                except OSError:
+                    pass
+                continue
+            except PermissionError:
+                pass
+            time.sleep(poll_interval)
     try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         yield
     finally:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        fh.close()
+        try:
+            if owner_path.read_text(encoding="utf-8").strip() == pid_str:
+                owner_path.unlink(missing_ok=True)
+                os.rmdir(lock_path)
+        except OSError:
+            pass
 
 
 @contextlib.contextmanager
@@ -324,19 +353,36 @@ def managed_serve(
             log_file.close()
 
 
-def fetch_server_metrics(base_url: str) -> dict[str, Any]:
-    _, stats, _ = http_json(base_url, "/api/v1/stats", payload=None, timeout=15.0)
-    _, frontier, _ = http_json(base_url, "/v1/stats/frontier", payload=None, timeout=15.0)
+def parse_server_metrics(
+    stats: dict[str, Any],
+    frontier_code: int,
+    frontier: dict[str, Any],
+) -> dict[str, Any]:
     gpu_peak_bytes = stats.get("gpuPeakBytes") or stats.get("peak_memory_bytes") or 0
+    frontier_ok = frontier_code == 200 and isinstance(frontier, dict)
+    slo = stats.get("servingSLO") or (frontier.get("servingSLO") if frontier_ok else None) or {}
+    if not isinstance(slo, dict):
+        slo = {}
+    non_finite_count: int | None = None
+    if frontier_ok:
+        state_health = frontier.get("stateHealth")
+        if isinstance(state_health, dict) and "total_non_finite_count" in state_health:
+            non_finite_count = state_health["total_non_finite_count"]
     return {
         "peak_gpu_mb": round(float(gpu_peak_bytes) / (1024.0 * 1024.0), 1) if gpu_peak_bytes else None,
-        "ttft_s": stats.get("ttftP50Seconds") or stats.get("ttft_p50"),
-        "prefill_tok_s": stats.get("prefillTokensPerSecond") or stats.get("prefill_tokens_per_second"),
-        "decode_tok_s": stats.get("tokensPerSecond") or stats.get("tokens_per_second"),
-        "non_finite_count": (frontier.get("stateHealth") or {}).get("total_non_finite_count", 0),
+        "ttft_s": slo.get("ttft_p50_seconds") or stats.get("timeToFirstToken"),
+        "prefill_tok_s": slo.get("prefill_tokens_per_second"),
+        "decode_tok_s": slo.get("decode_tokens_per_second") or stats.get("tokensPerSecond"),
+        "non_finite_count": non_finite_count,
         "stats_raw": stats,
         "frontier_raw": frontier,
     }
+
+
+def fetch_server_metrics(base_url: str) -> dict[str, Any]:
+    _, stats, _ = http_json(base_url, "/api/v1/stats", payload=None, timeout=15.0)
+    frontier_code, frontier, _ = http_json(base_url, "/v1/telemetry/frontier", payload=None, timeout=15.0)
+    return parse_server_metrics(stats, frontier_code, frontier)
 
 
 def extract_tool_call(body: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
@@ -361,6 +407,16 @@ def extract_tool_call(body: dict[str, Any]) -> tuple[str | None, dict[str, Any] 
     return name, None
 
 
+def parse_perf_bench_output(text: str) -> tuple[float | None, float | None]:
+    decode_m = re.search(r"TPS\s+avg=([0-9]+(?:\.[0-9]+)?)", text)
+    ttft_m = re.search(r"TTFT\s+avg=([0-9]+(?:\.[0-9]+)?).*?\b(ms|s)\b", text, flags=re.IGNORECASE)
+    ttft_s = None
+    if ttft_m:
+        val = float(ttft_m.group(1))
+        ttft_s = round(val / 1000.0, 3) if ttft_m.group(2).lower() == "ms" else round(val, 3)
+    return (float(decode_m.group(1)) if decode_m else None), ttft_s
+
+
 def run_perf_bench(
     bench_bin: pathlib.Path | None,
     model_id: str,
@@ -374,15 +430,10 @@ def run_perf_bench(
     with log_path.open("wb") as fh:
         proc = subprocess.run(cmd, stdout=fh, stderr=fh, timeout=600)
     text = log_path.read_text(encoding="utf-8", errors="replace")
-    decode_m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*tok/s", text)
-    ttft_m = re.search(r"TTFT[:\s]+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)", text, flags=re.IGNORECASE)
-    ttft_s = None
-    if ttft_m:
-        val = float(ttft_m.group(1))
-        ttft_s = round(val / 1000.0, 3) if ttft_m.group(2).lower() == "ms" else round(val, 3)
+    decode_tok_s, ttft_s = parse_perf_bench_output(text)
     return {
         "returncode": proc.returncode,
-        "decode_tok_s": float(decode_m.group(1)) if decode_m else None,
+        "decode_tok_s": decode_tok_s,
         "ttft_s": ttft_s,
     }
 
@@ -615,7 +666,7 @@ def render_markdown(results: dict[str, dict[str, Any]]) -> str:
     ]
     if "642" in results:
         r = results["642"]
-        qual = f"XML tools {r.get('xml_tool_passed', 0)}/{r.get('xml_tool_total', 0)}, non_finite={r.get('non_finite_count', 0)}"
+        qual = f"XML tools {r.get('xml_tool_passed', 0)}/{r.get('xml_tool_total', 0)}, non_finite={fmt_num(r.get('non_finite_count'))}"
         lines.append(
             f"| #642 | `{r['model']}` | {fmt_num(r.get('ttft_s'))} | {fmt_num(r.get('prefill_tok_s'))} | "
             f"{fmt_num(r.get('decode_tok_s'))} | {fmt_num(r.get('peak_gpu_mb'))} | {qual} |"
@@ -691,12 +742,79 @@ def run_self_test() -> int:
     for item in TRANSLATION_EVAL_ITEMS:
         assert abs(tech_fidelity_score(item["source"], item["reference"]) - 1.0) < 1e-9
     assert tech_fidelity_score(TRANSLATION_EVAL_ITEMS[0]["source"], "missing everything") == 0.0
+    tech_tokens = extract_technical_tokens(TRANSLATION_EVAL_ITEMS[0]["source"])
+    assert "https://example.org/docs/rest-api" in tech_tokens
+    assert "https://example" not in tech_tokens
+    assert extract_technical_tokens("See https://a.b.c/x.y; (https://d.e/f?k=1)!") == [
+        "https://a.b.c/x.y",
+        "https://d.e/f?k=1",
+    ]
     pk = build_passkey_prompt(4096, 371828, 0.5)
     assert "371828 is the pass key." in pk and pk.endswith("Reply with the number only.")
     name, parsed = extract_tool_call(
         {"choices": [{"message": {"tool_calls": [{"function": {"name": "read_file", "arguments": '{"path":"README.md"}'}}]}}]}
     )
     assert name == "read_file" and parsed == {"path": "README.md"}
+
+    perf_sample = (
+        "  TPS         avg=144.250   min=140.100   max=148.400   σ=4.150     tok/s\n"
+        "  TTFT        avg=0.273     min=0.250     max=0.296     σ=0.023     s\n"
+        "  GenTime     avg=0.444     min=0.431     max=0.457     σ=0.013     s\n"
+    )
+    tps, ttft = parse_perf_bench_output(perf_sample)
+    assert tps == 144.25 and ttft == 0.273
+    tps_ms, ttft_ms = parse_perf_bench_output(
+        "  TPS         avg=58.500    min=55.000    max=62.000    σ=3.500     tok/s\n"
+        "  TTFT        avg=412.500   min=400.000   max=425.000   σ=12.500    ms\n"
+    )
+    assert tps_ms == 58.5 and ttft_ms == 0.412
+
+    m_ok = parse_server_metrics(
+        {"gpuPeakBytes": 1024 * 1024 * 512, "timeToFirstToken": 0.9, "tokensPerSecond": 20.0},
+        200,
+        {
+            "servingSLO": {
+                "ttft_p50_seconds": 0.42,
+                "prefill_tokens_per_second": 510.5,
+                "decode_tokens_per_second": 48.2,
+            },
+            "stateHealth": {"total_non_finite_count": 0},
+        },
+    )
+    assert m_ok["ttft_s"] == 0.42 and m_ok["prefill_tok_s"] == 510.5 and m_ok["decode_tok_s"] == 48.2
+    assert m_ok["non_finite_count"] == 0 and m_ok["peak_gpu_mb"] == 512.0
+    m_fail = parse_server_metrics(
+        {"timeToFirstToken": 1.25, "tokensPerSecond": 15.0},
+        404,
+        {"stateHealth": {"total_non_finite_count": 0}},
+    )
+    assert m_fail["non_finite_count"] is None and m_fail["ttft_s"] == 1.25 and m_fail["decode_tok_s"] == 15.0
+    m_missing_health = parse_server_metrics({}, 200, {"loaded": True})
+    assert m_missing_health["non_finite_count"] is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        lock_dir = pathlib.Path(tmp) / "gpu.lock"
+        with gpu_lock(lock_dir, enabled=True, poll_interval=0.01):
+            assert lock_dir.is_dir()
+            assert (lock_dir / "owner").read_text(encoding="utf-8").strip() == str(os.getpid())
+        assert not lock_dir.exists()
+
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_pid = dead_proc.pid
+        dead_proc.wait()
+        os.mkdir(lock_dir, 0o755)
+        (lock_dir / "owner").write_text(str(dead_pid), encoding="utf-8")
+        with gpu_lock(lock_dir, enabled=True, poll_interval=0.01):
+            assert (lock_dir / "owner").read_text(encoding="utf-8").strip() == str(os.getpid())
+        assert not lock_dir.exists()
+
+        with gpu_lock(lock_dir, enabled=True, poll_interval=0.01):
+            (lock_dir / "owner").write_text("99999999", encoding="utf-8")
+        assert lock_dir.is_dir() and (lock_dir / "owner").read_text(encoding="utf-8") == "99999999"
+
+    default_args = parse_args(["--self-test"])
+    assert default_args.gpu_lock == pathlib.Path("/private/tmp/basalt-gpu.lock")
+
     table = render_markdown(
         {
             "642": {"model": MODELS["642"], "ttft_s": 7.6, "prefill_tok_s": 44.3, "decode_tok_s": 11.8, "peak_gpu_mb": 13957.0, "xml_tool_passed": 2, "xml_tool_total": 2, "non_finite_count": 0},
@@ -720,7 +838,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--bench-bin", default=None)
     parser.add_argument("--port", type=int, default=18970)
     parser.add_argument("--out-dir", type=pathlib.Path, default=pathlib.Path("logs/w9-cached-moe-gate"))
-    parser.add_argument("--gpu-lock", type=pathlib.Path, default=pathlib.Path("/tmp/basalt-gpu.lock"))
+    parser.add_argument("--gpu-lock", type=pathlib.Path, default=pathlib.Path("/private/tmp/basalt-gpu.lock"))
     parser.add_argument("--no-gpu-lock", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--skip-perf-bench", action="store_true")

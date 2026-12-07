@@ -201,3 +201,45 @@ struct GaugeRoPECodecStoreTests {
         #expect(!FileManager.default.fileExists(atPath: output.path))
     }
 }
+
+extension GaugeRoPECodecStoreTests {
+    @Test("Stored tensor validation rejects zero-head or zero-carrier-rank basis tensors and negative layer indices (#647)")
+    func rejectsEmptyBasisAndNegativeLayerIndex() throws {
+        let layout = Cache.layout(carrierRank: 1, codeRank: 16)
+        let zeroHeadTensors = GaugeRoPECodec.StoredTensors(
+            basis: MLXArray.zeros([Cache.rotaryDims / 2, 0, 0], dtype: .float32),
+            encoder: MLXArray.zeros([0, 1], dtype: .float32),
+            decoder: MLXArray.zeros([1, 0], dtype: .float32),
+            mean: MLXArray.zeros([0], dtype: .float32))
+        #expect(GaugeRoPECodec.stored(zeroHeadTensors, layout: layout, keyDim: 16, valueDim: 16) == nil)
+        let zeroCarrierTensors = GaugeRoPECodec.StoredTensors(
+            basis: MLXArray.zeros([Cache.rotaryDims / 2, 2, 0], dtype: .float32),
+            encoder: MLXArray.zeros([64, 16], dtype: .float32),
+            decoder: MLXArray.zeros([16, 64], dtype: .float32),
+            mean: MLXArray.zeros([64], dtype: .float32))
+        #expect(GaugeRoPECodec.stored(zeroCarrierTensors, layout: layout, keyDim: 16, valueDim: 16) == nil)
+        let directory = try Self.temporary()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("weights".utf8).write(to: directory.appending(component: "model.safetensors"))
+        let fingerprint = GaugeRoPECodecStore.fingerprint(modelDirectory: directory)
+        let arrays: [String: MLXArray] = [
+            "layers.-1.carrier_basis": MLXArray.zeros([Cache.rotaryDims / 2, 2, 1], dtype: .float32),
+            "layers.-1.encoder": MLXArray.zeros([64, 16], dtype: .float32),
+            "layers.-1.decoder": MLXArray.zeros([16, 64], dtype: .float32),
+            "layers.-1.mean": MLXArray.zeros([64], dtype: .float32),
+        ]
+        let metadata = [
+            "format_version": GaugeRoPECodecStore.formatVersion,
+            "fingerprint": fingerprint,
+            "rope_base": String(layout.ropeBase),
+            "rotary_dims": String(layout.rotaryDims),
+            "key_dim": "16",
+            "value_dim": "16",
+            "carrier_rank": String(layout.carrierRank),
+        ]
+        try MLX.save(arrays: arrays, metadata: metadata, url: directory.appending(component: GaugeRoPECodecStore.fileName))
+        #expect(throws: BasaltError.self) {
+            _ = try GaugeRoPECodecStore.load(from: directory, layout: layout, fingerprint: fingerprint)
+        }
+    }
+}

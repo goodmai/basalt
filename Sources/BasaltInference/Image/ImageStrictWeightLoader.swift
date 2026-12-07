@@ -20,6 +20,12 @@ package enum ImageStrictWeightLoader {
         }
     }
 
+    struct ComponentBatch {
+        let label: String
+        let path: String
+        var tensors: [String: MLXArray]
+    }
+
     package static func loadStrict(
         directory: URL,
         into module: Module,
@@ -27,21 +33,24 @@ package enum ImageStrictWeightLoader {
         externalDecoderDirectory: URL? = nil,
         family: String
     ) throws(BasaltError) -> ImageStrictLoadReport {
-        try installMACaQManifestIfPresent(in: directory, into: module)
-        if let externalDecoderDirectory, let vaeModule {
-            try installMACaQManifestIfPresent(in: externalDecoderDirectory, into: vaeModule)
-        }
-        let expectedAll = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
-        let (rawTensors, sourcePaths) = try collectComponentTensors(
+        let (batches, sourcePaths) = try collectComponentBatches(
             directory: directory,
             externalDecoderDirectory: externalDecoderDirectory,
             family: family
         )
-        let (mapped, transposedCount) = try remapAndValidate(
-            raw: rawTensors,
+        let scaleModulePaths = collectScaleModulePaths(batches: batches)
+        try installQuantizationIfPresent(
+            directory: directory,
+            into: module,
+            vaeModule: vaeModule,
+            externalDecoderDirectory: externalDecoderDirectory,
+            scaleModulePaths: scaleModulePaths
+        )
+        let expectedAll = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
+        let (mapped, rawCount, transposedCount) = try remapAndValidate(
+            batches: batches,
             expected: expectedAll,
-            family: family,
-            path: directory.path
+            family: family
         )
         try applyVerifiedParameters(
             expected: expectedAll,
@@ -51,7 +60,7 @@ package enum ImageStrictWeightLoader {
             path: directory.path
         )
         return ImageStrictLoadReport(
-            checkpointKeyCount: rawTensors.count,
+            checkpointKeyCount: rawCount,
             modelParameterCount: expectedAll.count,
             loadedParameterCount: mapped.count,
             transposedConv2dCount: transposedCount,
@@ -59,67 +68,74 @@ package enum ImageStrictWeightLoader {
         )
     }
 
-    private static func installMACaQManifestIfPresent(in directory: URL, into module: Module) throws(BasaltError) {
-        let candidates = [directory.appending(component: "transformer"), directory]
-        for candidate in candidates {
-            if let manifest = try MACaQNativeLoader.manifest(in: candidate) {
-                try MACaQNativeLoader.install(manifest.modules, in: module)
-                return
-            }
-        }
-    }
-
-    private static func collectComponentTensors(
+    private static func collectComponentBatches(
         directory: URL,
         externalDecoderDirectory: URL?,
         family: String
-    ) throws(BasaltError) -> (tensors: [String: MLXArray], paths: [String]) {
-        var combined: [String: MLXArray] = [:]
+    ) throws(BasaltError) -> (batches: [ComponentBatch], paths: [String]) {
+        var batches: [ComponentBatch] = []
         var paths: [String] = []
-        let hasRootWeights = hasCheckpointFiles(in: directory)
+        var seenKeys: Set<String> = []
+        if hasCheckpointFiles(in: directory) {
+            let (rootTensors, rootPath) = try loadDirectoryTensors(in: directory, family: family)
+            let prefixed = try prefixWithoutDuplicates(rootTensors, prefix: "", seen: &seenKeys, family: family, sourcePath: rootPath)
+            batches.append(ComponentBatch(label: "root", path: rootPath, tensors: prefixed))
+            paths.append(rootPath)
+        }
         let componentDirs: [(subpath: String, prefix: String)] = [
             ("transformer", ""),
             ("text_encoder", "text_enc."),
             ("text_encoder_2", "text_enc.t5."),
             ("vae", "vae."),
         ]
-        var loadedAnyComponent = false
-        if hasRootWeights {
-            let (rootTensors, rootPath) = try loadDirectoryTensors(in: directory, family: family)
-            try mergeWithoutDuplicates(rootTensors, prefix: "", into: &combined, family: family, sourcePath: rootPath)
-            paths.append(rootPath)
-            loadedAnyComponent = true
-        }
         for (subpath, prefix) in componentDirs {
             if subpath == "vae" && externalDecoderDirectory != nil { continue }
             let compDir = directory.appending(component: subpath)
             guard hasCheckpointFiles(in: compDir) else { continue }
             let (compTensors, compPath) = try loadDirectoryTensors(in: compDir, family: family)
             let effectivePrefix = resolveComponentPrefix(subpath: subpath, defaultPrefix: prefix, keys: compTensors.keys)
-            try mergeWithoutDuplicates(compTensors, prefix: effectivePrefix, into: &combined, family: family, sourcePath: compPath)
+            let prefixed = try prefixWithoutDuplicates(compTensors, prefix: effectivePrefix, seen: &seenKeys, family: family, sourcePath: compPath)
+            batches.append(ComponentBatch(label: subpath, path: compPath, tensors: prefixed))
             paths.append(compPath)
-            loadedAnyComponent = true
         }
         if let externalDecoderDirectory {
-            let vaeDir = hasCheckpointFiles(in: externalDecoderDirectory.appending(component: "vae"))
-                ? externalDecoderDirectory.appending(component: "vae")
-                : externalDecoderDirectory
-            let (vaeTensors, vaePath) = try loadDirectoryTensors(in: vaeDir, family: "\(family).vae")
-            for key in combined.keys where key.hasPrefix("vae.") {
-                combined.removeValue(forKey: key)
-            }
-            let vaePrefix = vaeTensors.keys.allSatisfy({ $0.hasPrefix("vae.") }) ? "" : "vae."
-            try mergeWithoutDuplicates(vaeTensors, prefix: vaePrefix, into: &combined, family: "\(family).vae", sourcePath: vaePath)
-            paths.append(vaePath)
-            loadedAnyComponent = true
+            let extBatch = try loadExternalVAEBatch(
+                externalDecoderDirectory: externalDecoderDirectory,
+                batches: &batches,
+                seen: &seenKeys,
+                family: family
+            )
+            batches.append(extBatch)
+            paths.append(extBatch.path)
         }
-        guard loadedAnyComponent, !combined.isEmpty else {
+        guard batches.contains(where: { !$0.tensors.isEmpty }) else {
             throw .weightsCorrupted(
                 path: directory.path,
                 reason: "\(family): missing safetensors checkpoint (refusing random initialization)"
             )
         }
-        return (combined, paths)
+        return (batches, paths)
+    }
+
+    private static func loadExternalVAEBatch(
+        externalDecoderDirectory: URL,
+        batches: inout [ComponentBatch],
+        seen: inout Set<String>,
+        family: String
+    ) throws(BasaltError) -> ComponentBatch {
+        let vaeDir = hasCheckpointFiles(in: externalDecoderDirectory.appending(component: "vae"))
+            ? externalDecoderDirectory.appending(component: "vae")
+            : externalDecoderDirectory
+        let (vaeTensors, vaePath) = try loadDirectoryTensors(in: vaeDir, family: "\(family).vae")
+        for idx in batches.indices {
+            for key in Array(batches[idx].tensors.keys) where key.hasPrefix("vae.") {
+                batches[idx].tensors.removeValue(forKey: key)
+                seen.remove(key)
+            }
+        }
+        let vaePrefix = vaeTensors.keys.allSatisfy({ $0.hasPrefix("vae.") }) ? "" : "vae."
+        let prefixed = try prefixWithoutDuplicates(vaeTensors, prefix: vaePrefix, seen: &seen, family: "\(family).vae", sourcePath: vaePath)
+        return ComponentBatch(label: "external_vae", path: vaePath, tensors: prefixed)
     }
 
     private static func resolveComponentPrefix<C: Collection>(
@@ -138,6 +154,28 @@ package enum ImageStrictWeightLoader {
             return "text_enc."
         }
         return defaultPrefix
+    }
+
+    private static func prefixWithoutDuplicates(
+        _ incoming: [String: MLXArray],
+        prefix: String,
+        seen: inout Set<String>,
+        family: String,
+        sourcePath: String
+    ) throws(BasaltError) -> [String: MLXArray] {
+        var prefixed: [String: MLXArray] = [:]
+        prefixed.reserveCapacity(incoming.count)
+        for (rawKey, tensor) in incoming {
+            let fullKey = prefix.isEmpty ? rawKey : (prefix + rawKey)
+            guard seen.insert(fullKey).inserted else {
+                throw .weightsCorrupted(
+                    path: sourcePath,
+                    reason: "\(family): duplicate tensor key '\(fullKey)' across checkpoint shards"
+                )
+            }
+            prefixed[fullKey] = tensor
+        }
+        return prefixed
     }
 
     private static func mergeWithoutDuplicates(
@@ -163,8 +201,10 @@ package enum ImageStrictWeightLoader {
 extension ImageStrictWeightLoader {
     package static func isRegularFile(_ url: URL) -> Bool {
         let resolved = url.resolvingSymlinksInPath()
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir) && !isDir.boolValue
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey]) else {
+            return false
+        }
+        return values.isRegularFile == true
     }
 
     private static func hasCheckpointFiles(in directory: URL) -> Bool {
@@ -257,30 +297,86 @@ extension ImageStrictWeightLoader {
 
 extension ImageStrictWeightLoader {
     private static func remapAndValidate(
-        raw: [String: MLXArray],
+        batches: [ComponentBatch],
+        expected: [String: MLXArray],
+        family: String
+    ) throws(BasaltError) -> (mapped: [String: MLXArray], rawCount: Int, transposedConv2dCount: Int) {
+        var mapped: [String: MLXArray] = [:]
+        mapped.reserveCapacity(expected.count)
+        var rawCount = 0
+        var transposedCount = 0
+        for batch in batches {
+            rawCount += batch.tensors.count
+            var entries: [(key: String, tensor: MLXArray)] = []
+            entries.reserveCapacity(batch.tensors.count)
+            var batchKeys: Set<String> = []
+            for key in batch.tensors.keys.sorted() {
+                if isIgnoredMetadataKey(key) { continue }
+                guard let source = batch.tensors[key] else { continue }
+                let targetKey = expected[key] != nil ? key : remapDiffusersKey(key)
+                guard mapped[targetKey] == nil && batchKeys.insert(targetKey).inserted else {
+                    throw .weightsCorrupted(path: batch.path, reason: "\(family): duplicate mapped tensor '\(targetKey)'")
+                }
+                entries.append((targetKey, source))
+            }
+            let transposeConv2d = try inferConv2dShouldTranspose(
+                entries: entries,
+                expected: expected,
+                family: family,
+                path: batch.path
+            )
+            for entry in entries {
+                if let target = expected[entry.key],
+                   transposeConv2d,
+                   shouldTransposeConv2d(entry.tensor, targetShape: target.shape, key: entry.key) {
+                    mapped[entry.key] = entry.tensor.transposed(0, 2, 3, 1)
+                    transposedCount += 1
+                } else {
+                    mapped[entry.key] = entry.tensor
+                }
+            }
+        }
+        return (mapped, rawCount, transposedCount)
+    }
+
+    private static func inferConv2dShouldTranspose(
+        entries: [(key: String, tensor: MLXArray)],
         expected: [String: MLXArray],
         family: String,
         path: String
-    ) throws(BasaltError) -> (mapped: [String: MLXArray], transposedConv2dCount: Int) {
-        var mapped: [String: MLXArray] = [:]
-        mapped.reserveCapacity(expected.count)
-        var transposedCount = 0
-        for key in raw.keys.sorted() {
-            if isIgnoredMetadataKey(key) { continue }
-            guard let source = raw[key] else { continue }
-            let targetKey = expected[key] != nil ? key : remapDiffusersKey(key)
-            guard mapped[targetKey] == nil else {
-                throw .weightsCorrupted(path: path, reason: "\(family): duplicate mapped tensor '\(targetKey)'")
+    ) throws(BasaltError) -> Bool {
+        var sawOHWI = false
+        var sawNCHW = false
+        for entry in entries {
+            guard entry.key.hasSuffix(".weight"),
+                  entry.tensor.ndim == 4,
+                  let target = expected[entry.key],
+                  target.ndim == 4 else {
+                continue
             }
-            if let target = expected[targetKey] {
-                let (aligned, didTranspose) = alignConv2dIfNeeded(source, targetShape: target.shape, key: targetKey)
-                if didTranspose { transposedCount += 1 }
-                mapped[targetKey] = aligned
-            } else {
-                mapped[targetKey] = source
-            }
+            let matchesOHWI = entry.tensor.shape == target.shape
+            let matchesNCHW = [entry.tensor.dim(0), entry.tensor.dim(2), entry.tensor.dim(3), entry.tensor.dim(1)] == target.shape
+            if matchesOHWI && !matchesNCHW { sawOHWI = true }
+            if matchesNCHW && !matchesOHWI { sawNCHW = true }
         }
-        return (mapped, transposedCount)
+        if sawOHWI && sawNCHW {
+            throw .weightsCorrupted(
+                path: path,
+                reason: "\(family): mixed Conv2d layouts (both OHWI and NCHW) in checkpoint"
+            )
+        }
+        return sawNCHW
+    }
+
+    private static func shouldTransposeConv2d(
+        _ tensor: MLXArray,
+        targetShape: [Int],
+        key: String
+    ) -> Bool {
+        guard key.hasSuffix(".weight"), tensor.ndim == 4, targetShape.count == 4 else {
+            return false
+        }
+        return [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(1)] == targetShape
     }
 
     private static func applyVerifiedParameters(
@@ -321,20 +417,6 @@ extension ImageStrictWeightLoader {
         eval(module)
     }
 
-    private static func alignConv2dIfNeeded(
-        _ tensor: MLXArray,
-        targetShape: [Int],
-        key: String
-    ) -> (MLXArray, Bool) {
-        guard key.hasSuffix(".weight"), tensor.ndim == 4, tensor.shape != targetShape else {
-            return (tensor, false)
-        }
-        if [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(1)] == targetShape {
-            return (tensor.transposed(0, 2, 3, 1), true)
-        }
-        return (tensor, false)
-    }
-
     private static func castPreservingQuantized(
         _ source: MLXArray,
         targetDtype: DType,
@@ -344,42 +426,11 @@ extension ImageStrictWeightLoader {
     ) throws(BasaltError) -> MLXArray {
         if source.dtype == targetDtype { return source }
         if targetDtype.isFloatingPoint && source.dtype.isFloatingPoint {
-            return source.asType(targetDtype)
+            return source
         }
         throw .weightsCorrupted(
             path: path,
             reason: "\(family): dtype mismatch for '\(key)': expected \(targetDtype), got \(source.dtype)"
         )
-    }
-
-    private static func isIgnoredMetadataKey(_ key: String) -> Bool {
-        key.hasSuffix(".position_ids") || key.hasSuffix(".inv_freq") || key == "initted" || key == "step"
-    }
-
-    private static func remapDiffusersKey(_ key: String) -> String {
-        let rules: [(from: String, to: String)] = [
-            ("transformer_blocks.", "dual_blocks."),
-            ("single_transformer_blocks.", "single_blocks."),
-            ("context_embedder.", "text_enc.txt_in."),
-            ("text_enc.model.", "text_enc."),
-            ("text_enc.clip.text_model.embeddings.", "text_enc.clip."),
-            ("text_enc.clip.text_model.encoder.", "text_enc.clip."),
-            ("text_enc.clip.text_model.", "text_enc.clip."),
-            ("text_enc.t5.encoder.block.", "text_enc.t5.blocks."),
-            ("text_enc.t5.encoder.", "text_enc.t5."),
-            ("vae.encoder.conv_in.", "vae.enc_conv_in."),
-            ("vae.encoder.down_blocks.", "vae.down_blocks."),
-            ("vae.encoder.conv_norm_out.", "vae.enc_norm_out."),
-            ("vae.encoder.conv_out.", "vae.enc_conv_out."),
-            ("vae.decoder.conv_in.", "vae.dec_conv_in."),
-            ("vae.decoder.up_blocks.", "vae.up_blocks."),
-            ("vae.decoder.conv_norm_out.", "vae.dec_norm_out."),
-            ("vae.decoder.conv_out.", "vae.dec_conv_out."),
-        ]
-        var current = key
-        for rule in rules where current.hasPrefix(rule.from) {
-            current = rule.to + current.dropFirst(rule.from.count)
-        }
-        return current
     }
 }

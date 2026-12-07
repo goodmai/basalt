@@ -87,7 +87,9 @@ extension FluxKleinSynthesizer {
 private enum FluxExplicitReference {
     static func velocity(module: FluxKleinDiTModule, input: FluxForwardInput) -> MLXArray {
         let cfg = module.config
-        let patched = module.patchIn(input.latent)
+        let modelDType = module.patchIn.weight.dtype
+        let latentIn = (modelDType.isFloatingPoint && input.latent.dtype != modelDType) ? input.latent.asType(modelDType) : input.latent
+        let patched = module.patchIn(latentIn)
         let tokH = patched.dim(1)
         let tokW = patched.dim(2)
         var img = patched.reshaped(1, tokH * tokW, cfg.hiddenSize)
@@ -102,7 +104,7 @@ private enum FluxExplicitReference {
         }
         var normedOut = module.finalNorm(img)
         if let bbox = input.bboxGrid {
-            normedOut = normedOut + 0.65 * bbox.bias
+            normedOut = normedOut + 0.65 * bbox.bias.asType(normedOut.dtype)
         }
         return module.unpatchify(module.velocityHead(normedOut), tokH: tokH, tokW: tokW)
     }

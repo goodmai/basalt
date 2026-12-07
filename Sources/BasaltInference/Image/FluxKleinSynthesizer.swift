@@ -61,12 +61,13 @@ final class FiboPerceiverResampler: Module {
         let nQ = queries.dim(1)
         let nCtx = context.dim(1)
         let headDim = dimensions / heads
-        let q = qProj(norm(queries)).reshaped(b, nQ, heads, headDim).transposed(0, 2, 1, 3)
+        let qIn = queries.dtype == context.dtype ? queries : queries.asType(context.dtype)
+        let q = qProj(norm(qIn)).reshaped(b, nQ, heads, headDim).transposed(0, 2, 1, 3)
         let kv = kvProj(norm(context)).reshaped(b, nCtx, 2, heads, headDim).transposed(2, 0, 3, 1, 4)
         let attended = MLXFast.scaledDotProductAttention(
             queries: q, keys: kv[0], values: kv[1], scale: scale, mask: .none
         ).transposed(0, 2, 1, 3).reshaped(b, nQ, dimensions)
-        return queries + outProj(attended)
+        return qIn + outProj(attended)
     }
 }
 
@@ -129,14 +130,18 @@ package final class FluxKleinDiTModule: Module {
     }
 
     func modulatedProbe(latent: MLXArray, condVec: MLXArray, timestep: Float, guidance: Float) -> MLXArray {
-        let patched = patchIn(latent)
+        let modelDType = patchIn.weight.dtype
+        let latentIn = (modelDType.isFloatingPoint && latent.dtype != modelDType) ? latent.asType(modelDType) : latent
+        let patched = patchIn(latentIn)
         let flat = patched.reshaped(1, patched.dim(1) * patched.dim(2), config.hiddenSize)
         let gates = probeAdaLN.gates(timestep: timestep, guidance: guidance, condVec: condVec)
         return probeNorm(flat) * (1.0 + gates.scaleMSA) + gates.shiftMSA
     }
 
     func predictVelocity(_ input: FluxForwardInput) -> MLXArray {
-        let patched = patchIn(input.latent)
+        let modelDType = patchIn.weight.dtype
+        let latentIn = (modelDType.isFloatingPoint && input.latent.dtype != modelDType) ? input.latent.asType(modelDType) : input.latent
+        let patched = patchIn(latentIn)
         let tokH = patched.dim(1)
         let tokW = patched.dim(2)
         var img = patched.reshaped(1, tokH * tokW, config.hiddenSize)
@@ -148,7 +153,7 @@ package final class FluxKleinDiTModule: Module {
                 guidance: input.guidance,
                 condVec: input.condVec
             )
-            img = img + 0.45 * modulated + bbox.bias
+            img = img + 0.45 * modulated + bbox.bias.asType(img.dtype)
         }
         var txt = input.condTokens
         let rope = RoPE2D.frequencies(gridH: tokH, gridW: tokW, headDim: config.headDim)
@@ -163,7 +168,7 @@ package final class FluxKleinDiTModule: Module {
         }
         var normedOut = finalNorm(img)
         if let bbox = input.bboxGrid {
-            normedOut = normedOut + 0.65 * bbox.bias
+            normedOut = normedOut + 0.65 * bbox.bias.asType(normedOut.dtype)
         }
         return unpatchify(velocityHead(normedOut), tokH: tokH, tokW: tokW)
     }
@@ -263,7 +268,7 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
         )
         self.t5Tokenizer = DiffusionPromptTokenizer.load(
             in: directory,
-            subdirectories: ["tokenizer_2", "text_encoder_2", "tokenizer"],
+            subdirectories: ["tokenizer_2", "text_encoder_2"],
             fallbackVocabSize: resolvedCfg.t5Text.vocabSize,
             defaults: DiffusionPromptTokenizer.SpecialTokens(bos: nil, eos: 1, pad: 0)
         )
@@ -549,7 +554,8 @@ extension FluxKleinSynthesizer {
         guard let module, let session = sessions[sessionID], epoch == session.epoch else {
             throw .modelNotLoaded
         }
-        let decoded = module.vae.decode(session.state, includeAlpha: session.wantsAlpha)
+        let rawDecoded = module.vae.decode(session.state, includeAlpha: session.wantsAlpha)
+        let decoded = rawDecoded[0..., ..<session.request.height, ..<session.request.width, 0...]
         let composited = ImageRunnerCore.compositeMaskedPixels(
             generated: decoded,
             reference: session.primaryRefImage,

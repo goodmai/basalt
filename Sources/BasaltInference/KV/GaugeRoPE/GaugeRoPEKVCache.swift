@@ -162,12 +162,13 @@ extension GaugeRoPEKVCache {
     private func appendEncoded(keys: MLXArray, values: MLXArray, codec: GaugeRoPECodec) {
         let storageDType = keys.dtype
         let quantDType: DType = storageDType == .float16 ? .float16 : .bfloat16
-        let proj = projections(for: codec, dtype: storageDType)
+        let projDType: DType = (codec.usesQuantizedJoint || codec.usesQuantizedCarrier) ? quantDType : storageDType
+        let proj = projections(for: codec, dtype: projDType)
         let kTok = Self.tokenMajor(keys)
         let vTok = Self.tokenMajor(values)
         let (n, heads, r) = (kTok.dim(0), kTok.dim(1), codec.carrier.rotaryDims)
         let carrierCode = codec.carrier.encode(kTok)
-        let carrierFlat = carrierCode.reshaped([n, codec.carrier.elementsPerToken]).asType(storageDType)
+        let carrierFlat = carrierCode.reshaped([n, codec.carrier.elementsPerToken]).asType(projDType)
         let carrierQuantized: GaugeRoPEQuantizedRows?
         let effectiveCarrier: MLXArray
         if codec.usesQuantizedCarrier {
@@ -192,7 +193,7 @@ extension GaugeRoPEKVCache {
         }
         parts.append(vTok.reshaped([n, heads * codec.valueDim]).asType(.float32))
         let matrix = concatenated(parts, axis: -1)
-        let joint = matmul((matrix - proj.meanJoint).asType(storageDType), proj.encoder)
+        let joint = matmul((matrix - proj.meanJoint).asType(projDType), proj.encoder)
         let jointQuantized: GaugeRoPEQuantizedRows?
         if codec.usesQuantizedJoint {
             let q = MLX.quantized(
@@ -225,12 +226,12 @@ extension GaugeRoPEKVCache {
         for qStart in stride(from: 0, to: totalQ, by: chunkSize) {
             let qEnd = min(totalQ, qStart + chunkSize)
             let qLen = qEnd - qStart
-            let qSlice = queries[0, 0..., qStart ..< qEnd, 0...].asType(storageDType)
+            let qSlice = (queries[0, 0..., qStart ..< qEnd, 0...].asType(.float32) * scale).asType(storageDType)
             let qCar = codec.carrier.absorbQueries(qSlice, basisView: proj.carrierBasisView)
             let qHeadsGrouped = qSlice.reshaped([kvHeads, group * qLen, codec.keyDim])
             let qRKV = matmul(qHeadsGrouped, proj.decoderK).reshaped([qHeads * qLen, codec.codeRank])
-            let rawScores = (buffer.scoreCarrier(qCar) + buffer.scoreJoint(qRKV))
-                .reshaped([1, qHeads, qLen, totalK]).asType(.float32) * scale
+            let rawScores = (buffer.scoreCarrier(qCar).asType(.float32) + buffer.scoreJoint(qRKV).asType(.float32))
+                .reshaped([1, qHeads, qLen, totalK])
             let masked = Self.applyMask(scores: rawScores, mask: mask, qStart: qStart, totalQ: totalQ, totalK: totalK)
             let probs = softmax(masked, axis: -1, precise: true).reshaped([qHeads * qLen, totalK]).asType(storageDType)
             let zOut = buffer.aggregateJoint(probs).reshaped([kvHeads, group * qLen, codec.codeRank])
@@ -245,7 +246,7 @@ extension GaugeRoPEKVCache {
         scores: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, qStart: Int, totalQ: Int, totalK: Int
     ) -> MLXArray {
         let qLen = scores.dim(2)
-        let negInf = MLXArray(-Float.infinity, dtype: .float32)
+        let negInf = MLXArray(-Float.greatestFiniteMagnitude, dtype: .float32)
         switch mask {
         case .none:
             return scores

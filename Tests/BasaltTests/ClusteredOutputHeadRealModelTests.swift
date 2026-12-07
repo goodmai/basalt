@@ -157,44 +157,70 @@ private enum ClusteredGateHarness {
         }
     }
 
+    private static func stepDrafterForCapture(
+        _ drafter: any MTPDrafterModel,
+        model: any LanguageModel,
+        states: [TargetStates]
+    ) {
+        let sampler = ArgMaxSampler()
+        if let stateful = drafter as? any StatefulMTPDrafterModel {
+            let blockSize = max(2, min(MTPSidecar.defaultBlockSize(for: stateful), stateful.maximumBlockSize ?? 16))
+            let steps = max(1, 16 / max(1, blockSize - 1))
+            for prompt in states {
+                var state = stateful.makeState(parameters: nil)
+                stateful.prepareDrafterState(
+                    target: model,
+                    input: MTPPrefillInput(promptTokens: prompt.tokens, targetHidden: prompt.hidden, firstBonus: prompt.bonus),
+                    state: &state,
+                    sampler: sampler)
+                let lastHidden = prompt.hidden[0..., (-1)..., 0...]
+                var token = prompt.bonus.reshaped(-1)[(-1)...]
+                for _ in 0 ..< steps {
+                    let input = MTPDraftInput(
+                        lastToken: token, lastHidden: lastHidden, sharedKV: [:],
+                        queryOffset: state.nextPosition, blockSize: blockSize)
+                    let drafted = stateful.draftBlock(target: model, input: input, state: &state, sampler: sampler)
+                    eval(drafted)
+                    token = drafted.reshaped(-1)[(-1)...]
+                }
+            }
+            return
+        }
+        let blockSize = min(16, drafter.maximumBlockSize ?? 16)
+        for prompt in states {
+            let input = MTPDraftInput(
+                lastToken: prompt.bonus.reshaped(-1), lastHidden: prompt.hidden[0..., (-1)..., 0...],
+                sharedKV: prompt.sharedKV, queryOffset: prompt.tokens.dim(-1), blockSize: blockSize)
+            eval(drafter.draftBlock(target: model, input: input, sampler: sampler))
+        }
+    }
+
     static func captureDrafterHidden(
         _ drafter: any MTPDrafterModel,
         resolved: ResolvedOutputHead,
         model: any LanguageModel,
         states: [TargetStates]
-    ) -> MLXArray {
-        guard ClusteredOutputHead.unwrappedAssistant(of: drafter) != nil else {
-            let hidden = concatenated(states.map(\.hidden), axis: 1)
-            eval(hidden)
-            return hidden
-        }
-        let sampler = ArgMaxSampler()
-        var rows: [MLXArray] = []
+    ) throws -> MLXArray {
+        let rows: [MLXArray]
         switch resolved.slot {
         case .tiedEmbedding(_, let table):
             let tap = HiddenTapEmbedding(wrapping: table)
-            resolved.withDraftModule(tap) {
-                for prompt in states {
-                    let input = MTPDraftInput(
-                        lastToken: prompt.bonus.reshaped(-1), lastHidden: prompt.hidden[0..., (-1)..., 0...],
-                        sharedKV: prompt.sharedKV, queryOffset: prompt.tokens.dim(-1), blockSize: 16)
-                    eval(drafter.draftBlock(target: model, input: input, sampler: sampler))
-                }
+            resolved.withDraftModule(tap, target: model) {
+                stepDrafterForCapture(drafter, model: model, states: states)
             }
             rows = tap.captured
         case .linear(_, let linear):
             let tap = HiddenTapLinear(wrapping: linear)
-            resolved.withDraftModule(tap) {
-                for prompt in states {
-                    let input = MTPDraftInput(
-                        lastToken: prompt.bonus.reshaped(-1), lastHidden: prompt.hidden[0..., (-1)..., 0...],
-                        sharedKV: prompt.sharedKV, queryOffset: prompt.tokens.dim(-1), blockSize: 16)
-                    eval(drafter.draftBlock(target: model, input: input, sampler: sampler))
-                }
+            resolved.withDraftModule(tap, target: model) {
+                stepDrafterForCapture(drafter, model: model, states: states)
             }
             rows = tap.captured
         }
-        let hidden = concatenated(rows, axis: 1)
+        let nonEmpty = rows.filter { $0.size > 0 }
+        try #require(!nonEmpty.isEmpty, "drafter did not invoke the resolved output head")
+        let dim = resolved.weight?.dimensions ?? nonEmpty[0].dim(-1)
+        let normalized = nonEmpty.map { $0.reshaped(1, -1, dim) }
+        let hidden = concatenated(normalized, axis: 1)
         eval(hidden)
         return hidden
     }
@@ -330,9 +356,11 @@ struct ClusteredOutputHeadRealModelTests {
             log.record("skip", "unsupported head type \(found.typeName): its forward is not a plain matmul over its stored rows")
             return
         }
-        let encodedPrompts = prompts.map { Array(context.tokenizer.encode(text: $0).prefix(ClusteredGateHarness.promptTokens)) }
+        let encodedPrompts = prompts.map {
+            Array(WhiteningCalibrator.encodeWithBOS($0, tokenizer: context.tokenizer).prefix(ClusteredGateHarness.promptTokens))
+        }
         let states = try encodedPrompts.map { try ClusteredGateHarness.targetStates(model, ids: $0) }
-        let hidden = ClusteredGateHarness.captureDrafterHidden(drafter, resolved: found, model: model, states: states)
+        let hidden = try ClusteredGateHarness.captureDrafterHidden(drafter, resolved: found, model: model, states: states)
         let projection = ClusteredGateHarness.medianMicros { eval(found.project(hidden[0..., (-1)..., 0...])) }
         let draftStep = ClusteredGateHarness.draftStepMicros(drafter, model: model, prompt: states[0])
         let sharePercent = 100 * projection / draftStep

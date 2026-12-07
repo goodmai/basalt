@@ -70,9 +70,9 @@ func applyFlag(_ flag: String, to opts: inout CLIOptions) -> Bool {
 func applyValueOption(_ flag: String, value: String, to opts: inout CLIOptions) {
     switch flag {
     case "--root": opts.root = URL(fileURLWithPath: value)
-    case "--endpoint": opts.endpoint = value
+    case "--endpoint": opts.endpoint = normalizedEndpoint(value)
     case "--model": opts.model = value
-    case "--escalate-endpoint": opts.escalateEndpoint = value
+    case "--escalate-endpoint": opts.escalateEndpoint = normalizedEndpoint(value)
     case "--escalate-model": opts.escalateModel = value
     case "--xray-max-tokens":
         if let parsed = Int(value) { opts.xrayMaxTokens = max(1, min(256, parsed)) }
@@ -195,9 +195,22 @@ func translationSystemPrompt(for locale: String) throws -> String {
     return "You are a technical documentation translator for Basalt (Apple Silicon MLX). Translate English Markdown into natural \(meta.english) (\(meta.native)). Preserve every __BASALT_PH_N__ placeholder, Markdown syntax, product names, CLI flags, and model IDs verbatim. Output only translated Markdown."
 }
 
+func normalizedEndpoint(_ endpoint: String) -> String {
+    var trimmed = endpoint
+    while trimmed.hasSuffix("/") { trimmed.removeLast() }
+    return trimmed
+}
+
+func writeStderr(_ message: String) {
+    if let data = message.data(using: .utf8) {
+        FileHandle.standardError.write(data)
+    }
+}
+
 func callEndpoint(endpoint: String, model: String, locale: String, text: String) async throws -> String {
     let system = try translationSystemPrompt(for: locale)
-    guard let url = URL(string: "\(endpoint)/chat/completions") else {
+    let base = normalizedEndpoint(endpoint)
+    guard let url = URL(string: "\(base)/chat/completions") else {
         throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid endpoint \(endpoint)"])
     }
     let body: [String: Any] = [
@@ -210,6 +223,7 @@ func callEndpoint(endpoint: String, model: String, locale: String, text: String)
     ]
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
+    req.timeoutInterval = 300
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     let (data, response) = try await URLSession.shared.data(for: req)
@@ -228,11 +242,13 @@ struct XrayTranslationResult {
     let text: String
     let belnapState: String
     let highRiskCount: Int
+    let completionTokens: Int
 }
 
 func callXrayBelnap(endpoint: String, locale: String, text: String, maxTokens: Int) async throws -> XrayTranslationResult {
     let system = try translationSystemPrompt(for: locale)
-    guard let url = URL(string: "\(endpoint)/xray/tokens") else {
+    let base = normalizedEndpoint(endpoint)
+    guard let url = URL(string: "\(base)/xray/tokens") else {
         throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid xray endpoint \(endpoint)"])
     }
     let body: [String: Any] = [
@@ -248,6 +264,7 @@ func callXrayBelnap(endpoint: String, locale: String, text: String, maxTokens: I
     ]
     var req = URLRequest(url: url)
     req.httpMethod = "POST"
+    req.timeoutInterval = 300
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = try JSONSerialization.data(withJSONObject: body)
     let (data, response) = try await URLSession.shared.data(for: req)
@@ -260,7 +277,8 @@ func callXrayBelnap(endpoint: String, locale: String, text: String, maxTokens: I
         throw NSError(domain: "TranslateDocs", code: code, userInfo: [NSLocalizedDescriptionKey: "Xray Belnap request failed (HTTP \(code))"])
     }
     let highRisk = (summary["high_risk_token_indices"] as? [Any])?.count ?? 0
-    return XrayTranslationResult(text: generated, belnapState: belnap, highRiskCount: highRisk)
+    let completionTokens = json["completion_tokens"] as? Int ?? 0
+    return XrayTranslationResult(text: generated, belnapState: belnap, highRiskCount: highRisk, completionTokens: completionTokens)
 }
 
 func missingPlaceholders(in reply: String, expected: [String: String]) -> [String] {
@@ -269,24 +287,40 @@ func missingPlaceholders(in reply: String, expected: [String: String]) -> [Strin
 
 func translateChunk(_ masked: String, tokens: [String: String], locale: String, opts: CLIOptions) async throws -> String {
     var reply: String
-    var flaggedBelnap: String? = nil
-    if opts.xrayBelnap, masked.count <= opts.xrayMaxTokens * 3 {
-        let xray = try await callXrayBelnap(endpoint: opts.endpoint, locale: locale, text: masked, maxTokens: opts.xrayMaxTokens)
-        reply = xray.text
-        if xray.belnapState != "true" { flaggedBelnap = xray.belnapState }
+    var reasons: [String] = []
+    let xrayLimit = max(1, min(256, opts.xrayMaxTokens))
+    if opts.xrayBelnap, masked.count <= xrayLimit * 3 {
+        let xray = try await callXrayBelnap(endpoint: opts.endpoint, locale: locale, text: masked, maxTokens: xrayLimit)
+        if xray.completionTokens >= xrayLimit {
+            writeStderr("  WARN [\(locale)] xray hit max_tokens (\(xray.completionTokens)/\(xrayLimit)); falling back to /chat/completions\n")
+            reply = try await callEndpoint(endpoint: opts.endpoint, model: opts.model, locale: locale, text: masked)
+        } else {
+            reply = xray.text
+            if xray.belnapState != "true" { reasons.append("belnap=\(xray.belnapState)") }
+            if xray.highRiskCount > 0 { reasons.append("high_risk=\(xray.highRiskCount)") }
+        }
     } else {
         reply = try await callEndpoint(endpoint: opts.endpoint, model: opts.model, locale: locale, text: masked)
     }
     let missing = missingPlaceholders(in: reply, expected: tokens)
-    if let escEndpoint = opts.escalateEndpoint, flaggedBelnap != nil || !missing.isEmpty {
-        let reason = flaggedBelnap.map { "belnap=\($0)" } ?? "missing_placeholders=\(missing.count)"
-        print("  ESCALATE [\(locale)] \(reason) -> \(escEndpoint)")
-        reply = try await callEndpoint(
-            endpoint: escEndpoint,
-            model: opts.escalateModel ?? opts.model,
-            locale: locale,
-            text: masked
-        )
+    if !missing.isEmpty { reasons.append("missing_placeholders=\(missing.count)") }
+    if !reasons.isEmpty {
+        let reason = reasons.joined(separator: ",")
+        if let escEndpoint = opts.escalateEndpoint {
+            let target = normalizedEndpoint(escEndpoint)
+            print("  ESCALATE [\(locale)] \(reason) -> \(target)")
+            reply = try await callEndpoint(endpoint: target, model: opts.escalateModel ?? opts.model, locale: locale, text: masked)
+            let postMissing = missingPlaceholders(in: reply, expected: tokens)
+            if !postMissing.isEmpty {
+                throw NSError(
+                    domain: "TranslateDocs",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Escalation [\(locale)] dropped placeholders: \(postMissing.joined(separator: ", "))"]
+                )
+            }
+        } else {
+            writeStderr("  WARN [\(locale)] flagged (\(reason)) without --escalate-endpoint; keeping primary translation\n")
+        }
     }
     for key in tokens.keys.sorted() {
         if let orig = tokens[key] { reply = reply.replacingOccurrences(of: key, with: orig) }
