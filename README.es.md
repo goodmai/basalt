@@ -12,6 +12,8 @@
 
 📖 **Monografía 2:** [Evolución cronológica de los métodos de ajuste fino de grandes redes neuronales, 2018–2027](docs/monograph/finetune.es.md), de Aleksei Boklag, en los seis idiomas de la ONU ([todos](docs/monograph/README.md)) · **libro de ejercicios:** lo que basalt ya ejecuta de ella, lista [#1075](https://github.com/goodmai/basalt/issues/1075)
 
+📖 **Monografía 3:** [Modelos aditivos e interacciones de características: interpretabilidad en ML, 2006–2027](docs/monograph/additive.es.md), de Aleksei Boklag, en los seis idiomas de la ONU ([todos](docs/monograph/README.md)) · **libro de ejercicios:** lo que basalt ya ejecuta de ella, lista [#1175](https://github.com/goodmai/basalt/issues/1175)
+
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
 [![Release v0.16.0](https://img.shields.io/badge/release-v0.16.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.16.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
