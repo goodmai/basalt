@@ -14,6 +14,7 @@ extension GaugeRoPECodec {
     static func stored(_ tensors: StoredTensors, layout: GaugeRoPELayout, keyDim: Int, valueDim: Int) -> GaugeRoPECodec? {
         guard tensors.basis.ndim == 3, tensors.encoder.ndim == 2, tensors.decoder.ndim == 2, tensors.mean.ndim == 1,
               tensors.basis.dim(0) * 2 == layout.rotaryDims,
+              tensors.basis.dim(1) > 0, tensors.basis.dim(2) > 0,
               tensors.basis.dim(2) == min(max(1, layout.carrierRank), tensors.basis.dim(1)),
               keyDim >= layout.rotaryDims, valueDim > 0 else { return nil }
         let jointWidth = tensors.basis.dim(1) * (keyDim + valueDim)
@@ -98,7 +99,7 @@ enum GaugeRoPECodecStore {
         var codecs: [Int: GaugeRoPECodec] = [:]
         for (key, encoder) in arrays where key.hasSuffix(".encoder") {
             let parts = key.split(separator: ".")
-            guard parts.count == 3, parts[0] == "layers", let index = Int(parts[1]),
+            guard parts.count == 3, parts[0] == "layers", let index = Int(parts[1]), index >= 0,
                   let basis = arrays["layers.\(index).carrier_basis"],
                   let decoder = arrays["layers.\(index).decoder"],
                   let mean = arrays["layers.\(index).mean"],

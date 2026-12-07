@@ -22,7 +22,7 @@ struct PagedMetalCase: Sendable, CustomTestStringConvertible {
     }
 }
 
-private enum BatchPagedFixture {
+enum BatchPagedFixture {
     static func buildSyntheticInputs(_ spec: PagedMetalCase, dtype: DType, seed: UInt64) -> (
         inputs: PagedAttentionMetal.Inputs, denseKeys: [MLXArray], denseValues: [MLXArray]
     ) {
@@ -119,7 +119,7 @@ private enum BatchPagedFixture {
         suffixes: [[Int32]],
         paged: Bool
     ) throws -> (layers: [KVCache], firstTokens: [Int]) {
-        let routePaged = LeJEPABackbone.ownsAllLayerCaches(model, caches: try model.newCache(parameters: nil))
+        let routePaged = try BatchPagedKVCache.modelAttendsThroughCache(model)
         var rows: [[KVCache]] = []
         var firsts: [Int] = []
         for suffix in suffixes {
@@ -349,7 +349,7 @@ extension BatchPagedKVCacheTests {
             model: model, stock: stock.layers, paged: paged.layers,
             initialTokens: stock.firstTokens, steps: 10, evictStep: 5, evictKept: [0, 2, 3], label: family.rawValue))
         if Device.defaultDevice() == .gpu,
-           LeJEPABackbone.ownsAllLayerCaches(model, caches: try model.newCache(parameters: nil)) {
+           try BatchPagedKVCache.modelAttendsThroughCache(model) {
             #expect(pagedLayers.allSatisfy { $0.metalDecodeSteps > 0 })
         }
         BatchPagedFixture.filterLayers(paged.layers, keeping: [])

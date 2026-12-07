@@ -479,6 +479,26 @@ extension ExpertStore {
         let gs = layout.globalScales.map { table in MLXArray(ids.map { table[$0] }, [ids.count]).asType(.float32) }
         return ExpertArrays(weight: parts[0]!, scales: parts[1], biases: parts[2], bias: parts[3], globalScale: gs)
     }
+
+    func readBias(module: Int) -> MLXArray? {
+        let layout = layouts[module]
+        guard let tensor = layout.bias, layout.numExperts > 0, tensor.expertBytes > 0 else { return nil }
+        let totalBytes = layout.numExperts * tensor.expertBytes
+        let padded = SlotBuffer.padded(totalBytes)
+        let pointer = UnsafeMutableRawPointer.allocate(byteCount: padded, alignment: SlotBuffer.page)
+        let loadRequests = (0 ..< layout.numExperts).map { id -> ExpertReader.Request in
+            let loc = tensor.location(expert: id)
+            return ExpertReader.Request(
+                descriptor: files[loc.file].fileDescriptor,
+                offset: loc.offset,
+                destination: pointer + id * tensor.expertBytes,
+                count: tensor.expertBytes)
+        }
+        stats.bytesRead += ByteCount(Int64(totalBytes))
+        ExpertReader.read(loadRequests)
+        let flat = MLXArray(rawPointer: pointer, [padded], dtype: .uint8) { pointer.deallocate() }
+        return flat[0 ..< totalBytes].view(dtype: tensor.dtype).reshaped([layout.numExperts] + tensor.shape)
+    }
 }
 
 final class StreamedSwitchLinear: SwitchLinear, UntracedModule {

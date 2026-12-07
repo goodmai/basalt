@@ -93,7 +93,7 @@ package enum RectifiedFlowSchedule: Sendable {
             let inv = Float(1.0 / normSq.squareRoot())
             for i in folded.indices { folded[i] *= inv }
         }
-        return condVec + Float(0.2) * MLXArray(folded, [1, dim])
+        return condVec + Float(0.2) * MLXArray(folded, [1, dim]).asType(condVec.dtype)
     }
 
     package static func scoreConditionedPixels(

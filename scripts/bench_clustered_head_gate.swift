@@ -269,7 +269,18 @@ func main() throws {
     if options.dryRun {
         for pair in resolvedPairs {
             print("DRY-RUN \(pair.model) -> \(pair.path)")
-            print("  BASALT_E2E=1 BASALT_E2E_CLUSTERED_HEAD_MODEL_PATH=\"\(pair.path)\" BASALT_E2E_CLUSTERED_HEAD_CLUSTERS=\"\(options.clusters)\" BASALT_E2E_CLUSTERED_HEAD_PROBES=\"\(options.probes)\" BASALT_E2E_CLUSTERED_HEAD_DECODE_TOKENS=\"\(options.decodeTokens)\" swift test -c \(options.configuration) --filter ClusteredOutputHeadRealModelTests")
+            var envParts = [
+                "BASALT_E2E=1",
+                "BASALT_E2E_CLUSTERED_HEAD_MODEL_PATH=\"\(pair.path)\"",
+                "BASALT_E2E_CLUSTERED_HEAD_CLUSTERS=\"\(options.clusters)\"",
+                "BASALT_E2E_CLUSTERED_HEAD_PROBES=\"\(options.probes)\"",
+                "BASALT_E2E_CLUSTERED_HEAD_REDUCTIONS=\"\(options.reductions)\"",
+                "BASALT_E2E_CLUSTERED_HEAD_DECODE_TOKENS=\"\(options.decodeTokens)\"",
+            ]
+            if let assistantPath = options.assistantPath {
+                envParts.append("BASALT_E2E_CLUSTERED_HEAD_ASSISTANT_PATH=\"\(assistantPath)\"")
+            }
+            print("  \(envParts.joined(separator: " ")) swift test -c \(options.configuration) --filter ClusteredOutputHeadRealModelTests")
         }
         return
     }

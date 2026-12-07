@@ -130,6 +130,7 @@ final class BatchCore {
     private var layers: [KVCache] = []
     private var pending: MLXArray?
     private var steps = 0
+    private var cachedRoutePaged: Bool?
 
     init(model: any LanguageModel, slots: Int) {
         self.model = model
@@ -204,7 +205,8 @@ final class BatchCore {
 
     private func admit(_ arrivals: [BatchRow]) {
         if typedLayers.isEmpty {
-            let routePaged = LeJEPABackbone.ownsAllLayerCaches(model, caches: arrivals[0].layers)
+            let needsPagedProbe = arrivals[0].layers.contains { $0 is PagedKVCache }
+            let routePaged = needsPagedProbe ? resolveRoutePaged() : false
             typedLayers = arrivals[0].layers.map { BatchedLayer.make($0, routePaged: routePaged) }
             layers = typedLayers.map(\.raw)
         }
@@ -212,6 +214,13 @@ final class BatchCore {
         for row in arrivals { row.layers = [] }
         pending = concatenated((pending.map { [$0] } ?? []) + arrivals.map(\.first))
         rows += arrivals
+    }
+
+    private func resolveRoutePaged() -> Bool {
+        if let cached = cachedRoutePaged { return cached }
+        let attends = (try? BatchPagedKVCache.modelAttendsThroughCache(model)) ?? false
+        cachedRoutePaged = attends
+        return attends
     }
 
     static func batchLayer(_ row: KVCache) -> KVCache {

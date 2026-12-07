@@ -18,6 +18,7 @@ struct GateOptions {
         "Tongyi-MAI/Z-Image-Turbo",
         "black-forest-labs/FLUX.1-schnell",
     ]
+    var chatModel = "mlx-community/Qwen3-0.6B-4bit"
     var size = "1024x1024"
     var steps = 8
     var seed: UInt64 = 42
@@ -51,6 +52,8 @@ func applyOption(_ arg: String, args: [String], index: inout Int, opts: inout Ga
     case "--models":
         let raw = try nextArgValue(args, index: &index, flag: arg)
         opts.models = raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    case "--model":
+        opts.chatModel = try nextArgValue(args, index: &index, flag: arg)
     case "--size":
         opts.size = try nextArgValue(args, index: &index, flag: arg)
     case "--steps":
@@ -128,6 +131,9 @@ func runSync(_ exe: String, _ args: [String]) throws -> CmdOutput {
 
 func withGPULock<T>(_ body: () throws -> T) throws -> T {
     let ci = try runSync("/usr/bin/env", ["-u", "GITHUB_TOKEN", "gh", "run", "list", "-L", "2", "--workflow=Unit Tests", "--json", "status", "-q", ".[].status"])
+    guard ci.status == 0 else {
+        throw GateError(description: "CI Unit Tests guard failed (exit \(ci.status)): \(ci.stderr.trimmingCharacters(in: .whitespacesAndNewlines))")
+    }
     if ci.stdout.contains("in_progress") || ci.stdout.contains("queued") {
         throw GateError(description: "CI Unit Tests is active; refusing GPU lock")
     }
@@ -234,10 +240,10 @@ func cosineSimilarity(_ lhs: [Double], _ rhs: [Double]) -> Double? {
     return denom > 1e-12 ? (dot / denom) : nil
 }
 
-func measureCLIPScore(clipModel: String, prompt: String, imageBase64: String, port: Int) throws -> Double? {
+func measureCLIPScore(clipModel: String, chatModel: String, prompt: String, imageBase64: String, port: Int) throws -> Double? {
     let baseURL = "http://127.0.0.1:\(port)"
     return try withManagedServer(
-        args: ["serve", "--model", clipModel, "--rest", "--port", "\(port)"],
+        args: ["serve", "--model", chatModel, "--embedding-model", clipModel, "--rest", "--port", "\(port)", "--no-model-probe"],
         healthURL: "\(baseURL)/api/v1/stats",
         timeoutSeconds: 90,
         label: "CLIP/SigLIP server"
@@ -270,7 +276,7 @@ func runSingleModelGate(model: String, port: Int, opts: GateOptions) throws {
     }
     let baseURL = "http://127.0.0.1:\(port)"
     let result: (loadSec: Double, genSec: Double, dims: (Int, Int), bytes: Int, b64: String) = try withManagedServer(
-        args: ["serve", "--image-model", model, "--rest", "--port", "\(port)"],
+        args: ["serve", "--model", opts.chatModel, "--image-model", model, "--rest", "--port", "\(port)", "--no-model-probe"],
         healthURL: "\(baseURL)/v1/images/models",
         timeoutSeconds: 180,
         label: "Strict image serve (\(model))"
@@ -297,7 +303,7 @@ func runSingleModelGate(model: String, port: Int, opts: GateOptions) throws {
     }
     var clipNote = "clip=skipped"
     if let clipModel = opts.clipModel {
-        if let score = try measureCLIPScore(clipModel: clipModel, prompt: opts.prompt, imageBase64: result.b64, port: port + 1) {
+        if let score = try measureCLIPScore(clipModel: clipModel, chatModel: opts.chatModel, prompt: opts.prompt, imageBase64: result.b64, port: port + 1) {
             clipNote = String(format: "clip=%.4f", score)
         } else {
             clipNote = "clip=unavailable"
@@ -312,14 +318,14 @@ func runSingleModelGate(model: String, port: Int, opts: GateOptions) throws {
 func run() throws {
     let opts = try parseOptions(CommandLine.arguments)
     if opts.dryRun {
-        print("bench_image_gen_gate.swift dry-run OK | models=\(opts.models.joined(separator: ",")) | size=\(opts.size) | steps=\(opts.steps) | clip=\(opts.clipModel ?? "none")")
+        print("bench_image_gen_gate.swift dry-run OK | models=\(opts.models.joined(separator: ",")) | chat_model=\(opts.chatModel) | size=\(opts.size) | steps=\(opts.steps) | clip=\(opts.clipModel ?? "none")")
         return
     }
     guard FileManager.default.isExecutableFile(atPath: releaseBin) else {
         throw GateError(description: "Release binary missing at \(releaseBin); build Release first")
     }
-    try withGPULock {
-        for (idx, model) in opts.models.enumerated() {
+    for (idx, model) in opts.models.enumerated() {
+        try withGPULock {
             try runSingleModelGate(model: model, port: opts.port + idx * 4, opts: opts)
         }
     }

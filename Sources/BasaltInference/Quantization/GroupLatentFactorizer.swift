@@ -35,10 +35,8 @@ package struct GroupLatentConfig: Sendable, Equatable {
     }
 
     package func resolvedLatentRank(hiddenSize: Int) -> Int {
-        if let latentRank {
-            return min(max(1, latentRank), hiddenSize)
-        }
-        let raw = min(max(1, Int((Float(hiddenSize) * latentRatio).rounded())), hiddenSize)
+        let target = latentRank ?? Int((Float(hiddenSize) * latentRatio).rounded())
+        let raw = min(max(1, target), hiddenSize)
         guard let coreQuantization else { return raw }
         return GroupLatentByteBudget.alignedLatentRank(
             rawRank: raw,
@@ -134,41 +132,6 @@ package enum GroupLatentFactorizer {
         let relativeError: Float
     }
 
-    package static func extractActivation(from switchGLU: SwitchGLU) -> (MLXArray) -> MLXArray {
-        guard let readers = extractReaders(from: switchGLU) else { return MLXNN.silu }
-        let d = readers.gate.inputDims
-        let probe = MLXArray((0 ..< d).map { Float((($0 * 37) % 19) - 9) * 0.25 }, [1, d])
-        let idx = MLXArray([Int32(0)], [1, 1])
-        let actual = switchGLU(probe, idx).reshaped([d]).asType(.float32)
-        var gateVal = matmul(probe, readers.gate.expert(0).T)
-        var upVal = matmul(probe, readers.up.expert(0).T)
-        if let gb = readers.gate.bias { gateVal = gateVal + gb[0].asType(.float32) }
-        if let ub = readers.up.bias { upVal = upVal + ub[0].asType(.float32) }
-        let downW = readers.down.expert(0)
-        let downBias = readers.down.bias?[0].asType(.float32)
-        let candidates: [(MLXArray) -> MLXArray] = [
-            MLXNN.silu,
-            MLXNN.geluApproximate,
-            MLXNN.gelu,
-            MLXNN.geluFastApproximate,
-            MLXNN.relu,
-        ]
-        var bestIndex = 0
-        var bestGap = Float.infinity
-        for (i, fn) in candidates.enumerated() {
-            var pred = matmul(fn(gateVal) * upVal, downW.T).reshaped([d])
-            if let downBias { pred = pred + downBias }
-            let gap = abs(pred - actual).max()
-            eval(gap)
-            let val = gap.item(Float.self)
-            if val.isFinite, val < bestGap {
-                bestGap = val
-                bestIndex = i
-            }
-        }
-        return candidates[bestIndex]
-    }
-
     package static func normalizedWhiteningPair(
         hessian: MLXArray,
         damping: Float = 1e-4
@@ -248,9 +211,9 @@ package enum GroupLatentFactorizer {
             numExperts: readers.gate.numExperts,
             intermediateSize: readers.gate.outputDims,
             hiddenSize: readers.gate.inputDims,
-            gateBias: readers.gate.bias?.asType(.float32),
-            upBias: readers.up.bias?.asType(.float32),
-            downBias: readers.down.bias?.asType(.float32),
+            gateBias: readers.gate.bias?.asType(config.basisDType),
+            upBias: readers.up.bias?.asType(config.basisDType),
+            downBias: readers.down.bias?.asType(config.basisDType),
             originalBytes: origBytes)
         return factorizeExperts(geometry: geometry, config: config, calibration: calibration) { expert in
             ExpertWeights(
@@ -268,6 +231,43 @@ package enum GroupLatentFactorizer {
         }
     }
 
+    package static func switchGLUPaths(in root: Module) -> [String] {
+        root.namedModules().compactMap { path, mod in
+            guard !path.contains("vision"), !path.contains("audio"),
+                  mod is SwitchGLU, !(mod is GroupLatentSwitchGLU) else { return nil }
+            return path
+        }
+    }
+
+    package static func resolveSwitchGLU(at path: String, in root: Module) -> SwitchGLU? {
+        for (modPath, mod) in root.namedModules() where modPath == path {
+            guard let glu = mod as? SwitchGLU, !(mod is GroupLatentSwitchGLU) else { return nil }
+            return glu
+        }
+        return nil
+    }
+
+    package static func factorizeAndSwap(
+        path: String,
+        in root: Module,
+        config: GroupLatentConfig,
+        calibration: GroupLatentLayerCalibration
+    ) throws -> GroupLatentMetrics? {
+        let replacement: GroupLatentSwitchGLU
+        let metrics: GroupLatentMetrics
+        do {
+            guard let glu = resolveSwitchGLU(at: path, in: root),
+                  let layer = factorize(switchGLU: glu, config: config, calibration: calibration) else {
+                return nil
+            }
+            let activation = extractActivation(from: glu)
+            replacement = GroupLatentSwitchGLU(factorized: layer, activation: activation)
+            metrics = layer.metrics
+        }
+        try PVTuner.swapModule(path, with: replacement, in: root)
+        return metrics
+    }
+
     package static func factorizeModel(
         _ root: Module,
         config: GroupLatentConfig = GroupLatentConfig(),
@@ -283,31 +283,14 @@ package enum GroupLatentFactorizer {
         calibrationByPath: [String: GroupLatentLayerCalibration]
     ) throws -> [String: GroupLatentMetrics] {
         var results: [String: GroupLatentMetrics] = [:]
-        for (path, glu) in switchGLUModules(in: root) {
+        for path in switchGLUPaths(in: root) {
             let cal = calibrationByPath[path] ?? GroupLatentLayerCalibration()
-            guard let layer = factorize(switchGLU: glu, config: config, calibration: cal) else { continue }
-            let activation = extractActivation(from: glu)
-            try PVTuner.swapModule(path, with: GroupLatentSwitchGLU(factorized: layer, activation: activation), in: root)
-            results[path] = layer.metrics
+            if let metrics = try factorizeAndSwap(path: path, in: root, config: config, calibration: cal) {
+                results[path] = metrics
+            }
+            Memory.clearCache()
         }
         return results
-    }
-}
-
-extension GroupLatentFactorizer {
-    fileprivate static func extractReaders(
-        from switchGLU: SwitchGLU
-    ) -> (gate: SwitchLinearReader, up: SwitchLinearReader, down: SwitchLinearReader)? {
-        let children = Dictionary(switchGLU.namedModules(), uniquingKeysWith: { first, _ in first })
-        guard let gateMod = children["gate_proj"], let upMod = children["up_proj"], let downMod = children["down_proj"],
-              let gate = SwitchLinearReader(module: gateMod),
-              let up = SwitchLinearReader(module: upMod),
-              let down = SwitchLinearReader(module: downMod) else { return nil }
-        guard gate.numExperts > 0, gate.outputDims > 0, gate.inputDims > 0,
-              up.numExperts == gate.numExperts, down.numExperts == gate.numExperts,
-              up.outputDims == gate.outputDims, down.inputDims == gate.outputDims,
-              up.inputDims == gate.inputDims, down.outputDims == gate.inputDims else { return nil }
-        return (gate, up, down)
     }
 }
 
@@ -497,7 +480,9 @@ extension GroupLatentFactorizer {
             ? stacked(bases.outputBases, axis: 0).asType(config.basisDType)
             : MLXArray.zeros([0, geometry.hiddenSize, 0], dtype: config.basisDType)
         let groupIndices = MLXArray(labels.map(Int32.init))
-        eval(inputBases, outputBases, groupIndices)
+        let evalTargets = [inputBases, outputBases, groupIndices]
+            + [geometry.gateBias, geometry.upBias, geometry.downBias].compactMap { $0 }
+        eval(evalTargets)
         let origParams = 3 * geometry.numExperts * geometry.intermediateSize * geometry.hiddenSize
         let factParams = config.compressOutput
             ? (3 * geometry.numExperts * geometry.intermediateSize * latentRank + 2 * groups * latentRank * geometry.hiddenSize)

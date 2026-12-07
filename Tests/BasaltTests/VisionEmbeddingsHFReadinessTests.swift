@@ -193,6 +193,121 @@ extension VisionEmbeddingsHFReadinessTests {
         #expect(abs(sim.logits[0][0] - expectedLogit) < 1e-3)
         #expect(abs(sim.probabilities[0][0] - expectedProb) < 1e-4)
     }
+
+    @Test("SigLIPTextRuntimeConfig prefers tokenizer_config pad_token over stale text_config pad_token_id")
+    func siglip2TokenizerConfigPadPrecedesTextConfigPadId() throws {
+        let resavedData = Data(#"{"model_type":"siglip","vision_config":{"model_type":"siglip_vision_model"},"text_config":{"model_type":"siglip_text_model","vocab_size":256000,"pad_token_id":1,"eos_token_id":1}}"#.utf8)
+        let textConfig = try #require(try SigLIP2Configuration.decode(from: resavedData, path: "resaved-siglip2", kind: .siglip).text)
+        let gemmaTok = StubVocabTokenizer(vocab: ["<pad>": 0, "<eos>": 1, "<unk>": 3], unk: "<unk>", eos: "<eos>")
+        let resolved = SigLIPTextRuntimeConfig.resolve(
+            textConfig: textConfig,
+            kind: .siglip,
+            tokenizer: gemmaTok,
+            tokenizerConfigObject: ["pad_token": "<pad>", "eos_token": "<eos>", "model_input_names": ["input_ids", "attention_mask"]])
+        #expect(resolved.padTokenId == 0)
+        #expect(resolved.useAttentionMask)
+
+        let fallback = SigLIPTextRuntimeConfig.resolve(
+            textConfig: textConfig,
+            kind: .siglip,
+            tokenizer: gemmaTok,
+            tokenizerConfigObject: ["eos_token": "<eos>", "model_input_names": ["input_ids"]])
+        #expect(fallback.padTokenId == 1)
+        #expect(!fallback.useAttentionMask)
+    }
+
+    @Test("SentencePiece-only SigLIP 1 loads for image and token embeddings while corrupt paired tokenizer files fail closed")
+    func sentencePieceOnlyTokenizerAndCorruptTokenizerPair() async throws {
+        let spDir = try Self.makeTempDir("siglip1-spiece-only")
+        let corruptDir = try Self.makeTempDir("siglip1-corrupt-tok")
+        defer {
+            try? FileManager.default.removeItem(at: spDir)
+            try? FileManager.default.removeItem(at: corruptDir)
+        }
+        let fixture = try SigLIP2ParityFixture.create(at: spDir, naFlex: false)
+        try FileManager.default.removeItem(at: spDir.appending(component: "tokenizer.json"))
+        try Data([0x0A, 0x00]).write(to: spDir.appending(component: "spiece.model"))
+        try Data(#"{"tokenizer_class":"SiglipTokenizer","eos_token":"</s>","pad_token":"</s>"}"#.utf8)
+            .write(to: spDir.appending(component: "tokenizer_config.json"))
+
+        let service = try await EmbeddingService(embeddingModel: (id: "hf/siglip1-spiece", directory: spDir), rerankModel: nil)
+        let red = try VisionParityReference.solidPNG(width: 8, height: 8, rgb: (0.85, 0.10, 0.15))
+        let out = try await service.embed([.image(try ImageInput(url: red.url)), .tokens([2, 1])], dimensions: nil, yieldingTo: nil)
+        #expect(out.vectors.count == 2)
+        #expect(Self.maxAbsDiff(out.vectors[0], try fixture.referenceImageEmbedding(imageData: red.data)) < 1e-4)
+        #expect(Self.maxAbsDiff(out.vectors[1], fixture.referenceTextEmbedding(tokens: [2, 1])) < 1e-4)
+        await Self.expectBasaltError(matching: { if case .invalidRequestStructure = $0 { true } else { false } }) {
+            _ = try await service.embed([.text("a")], dimensions: nil, yieldingTo: nil)
+        }
+
+        _ = try SigLIP2ParityFixture.create(at: corruptDir, naFlex: false)
+        try Data("{not-valid-json".utf8).write(to: corruptDir.appending(component: "tokenizer.json"))
+        await Self.expectBasaltError(matching: { if case .modelConfigurationInvalid = $0 { true } else { false } }) {
+            _ = try await EmbeddingService(embeddingModel: (id: "hf/siglip1-corrupt-tok", directory: corruptDir), rerankModel: nil)
+        }
+    }
+
+    @Test("DINOv3 rejects non-empty register_tokens when num_register_tokens is zero and rejects prefix collisions")
+    func dinov3NonEmptyRegistersAndPrefixCollisionFailClosed() async throws {
+        let regDir = try Self.makeTempDir("dinov3-nonempty-reg")
+        let colDir = try Self.makeTempDir("dinov3-prefix-collision")
+        defer {
+            try? FileManager.default.removeItem(at: regDir)
+            try? FileManager.default.removeItem(at: colDir)
+        }
+        _ = try DINOv3ParityFixture.create(at: regDir, numRegisterTokens: 0, useGatedMlp: false)
+        let regWeightsURL = regDir.appending(component: "model.safetensors")
+        var regTensors = try MLX.loadArrays(url: regWeightsURL, stream: .cpu)
+        regTensors["embeddings.register_tokens"] = zeros([1, 4, 16])
+        try MLX.save(arrays: regTensors, url: regWeightsURL)
+        await Self.expectBasaltError(matching: { if case .weightsCorrupted = $0 { true } else { false } }) {
+            _ = try await EmbeddingService(embeddingModel: (id: "hf/dinov3-nonempty-reg", directory: regDir), rerankModel: nil)
+        }
+
+        _ = try DINOv3ParityFixture.create(at: colDir, numRegisterTokens: 0, useGatedMlp: false)
+        let colWeightsURL = colDir.appending(component: "model.safetensors")
+        var colTensors = try MLX.loadArrays(url: colWeightsURL, stream: .cpu)
+        colTensors["model.norm.weight"] = ones([16])
+        try MLX.save(arrays: colTensors, url: colWeightsURL)
+        let cfgData = try Data(contentsOf: colDir.appending(component: "config.json"))
+        let dinoConfig = try VisionEmbeddingContainer.decodeDINOv3Config(cfgData, path: "config.json")
+        let sanitized = DINOv3ViTModel(dinoConfig).sanitize(weights: colTensors)
+        #expect(sanitized["__collision__.norm.weight"] != nil)
+        await Self.expectBasaltError(matching: { if case .weightsCorrupted = $0 { true } else { false } }) {
+            _ = try await EmbeddingService(embeddingModel: (id: "hf/dinov3-collision", directory: colDir), rerankModel: nil)
+        }
+    }
+
+    @Test("SigLIP 2 split-attention key collision fails closed and malformed quantization config throws modelConfigurationInvalid")
+    func siglip2CollisionAndMalformedQuantizationFailClosed() async throws {
+        let colDir = try Self.makeTempDir("siglip2-attn-collision")
+        let badQuantDir = try Self.makeTempDir("dinov3-bad-quant")
+        defer {
+            try? FileManager.default.removeItem(at: colDir)
+            try? FileManager.default.removeItem(at: badQuantDir)
+        }
+        _ = try SigLIP2ParityFixture.create(at: colDir, naFlex: false)
+        let colWeightsURL = colDir.appending(component: "model.safetensors")
+        var colTensors = try MLX.loadArrays(url: colWeightsURL, stream: .cpu)
+        colTensors["vision_model.head.attention.q_proj.weight"] = ones([16, 16])
+        try MLX.save(arrays: colTensors, url: colWeightsURL)
+        let sanitized = SigLIP2Sanitizer.sanitize(colTensors, metadata: [:], visionOnly: false)
+        #expect(sanitized["__collision__.vision_model.head.attention.q_proj.weight"] != nil)
+        await Self.expectBasaltError(matching: { if case .weightsCorrupted = $0 { true } else { false } }) {
+            _ = try await EmbeddingService(embeddingModel: (id: "hf/siglip2-collision", directory: colDir), rerankModel: nil)
+        }
+
+        _ = try DINOv3ParityFixture.create(at: badQuantDir, numRegisterTokens: 0, useGatedMlp: false)
+        let cfgURL = badQuantDir.appending(component: "config.json")
+        let rawCfgData = try Data(contentsOf: cfgURL)
+        let parsedCfg = try JSONSerialization.jsonObject(with: rawCfgData)
+        var cfgObj = try #require(parsedCfg as? [String: Any])
+        cfgObj["quantization"] = ["group_size": 32, "bits": "invalid"]
+        try JSONSerialization.data(withJSONObject: cfgObj).write(to: cfgURL)
+        await Self.expectBasaltError(matching: { if case .modelConfigurationInvalid = $0 { true } else { false } }) {
+            _ = try await EmbeddingService(embeddingModel: (id: "hf/dinov3-bad-quant", directory: badQuantDir), rerankModel: nil)
+        }
+    }
 }
 
 private extension VisionEmbeddingsHFReadinessTests {
@@ -308,5 +423,19 @@ private extension VisionEmbeddingsHFReadinessTests {
 
     static func maxAbsDiff(_ a: [Float], _ b: [Float]) -> Float {
         zip(a, b).map { abs($0 - $1) }.max() ?? .infinity
+    }
+
+    static func expectBasaltError(
+        matching predicate: (BasaltError) -> Bool,
+        _ operation: () async throws -> Void
+    ) async {
+        do {
+            try await operation()
+            Issue.record("expected BasaltError")
+        } catch let error as BasaltError {
+            #expect(predicate(error), "unexpected BasaltError: \(error)")
+        } catch {
+            Issue.record("expected BasaltError, got \(error)")
+        }
     }
 }

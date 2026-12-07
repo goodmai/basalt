@@ -100,6 +100,12 @@ enum ImageRunnerCore {
             schedulerJSON: schedulerJSON,
             supportsNativeRGBA: descriptor.supportsNativeRGBA
         )
+        if descriptor.usesVAE && config.latentChannels != config.vaeConfig.latentChannels {
+            throw .modelConfigurationInvalid(
+                path: directory.path,
+                reason: "latent channel mismatch: DiT latent_channels=\(config.latentChannels) != VAE latent_channels=\(config.vaeConfig.latentChannels)"
+            )
+        }
         return (descriptor, config)
     }
 

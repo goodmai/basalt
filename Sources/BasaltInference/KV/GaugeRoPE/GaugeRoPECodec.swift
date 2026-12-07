@@ -290,7 +290,7 @@ extension GaugeRoPECodec {
         var sInvNope: [MLXArray] = []
         if nope > 0, let nopeGram = metric.nopeGram {
             for h in 0 ..< heads {
-                let pair = InputWhitenedSVD.computeWhiteningPair(hessian: nopeGram[h] / qNorm, epsilonFloor: whiteningEpsilonFloor)
+                let pair = nopeWhiteningPair(nopeGram[h] / qNorm)
                 sNope.append(pair.s)
                 sInvNope.append(pair.sInv)
             }
@@ -309,6 +309,20 @@ extension GaugeRoPECodec {
         let valEye = MLXArray.eye(valWidth, dtype: .float32)
         s[keyWidth ..< total, keyWidth ..< total] = valEye * vScale
         sInv[keyWidth ..< total, keyWidth ..< total] = valEye * (Float(1.0) / vScale)
+        return (s, sInv)
+    }
+
+    private static func nopeWhiteningPair(_ hNorm: MLXArray) -> (s: MLXArray, sInv: MLXArray) {
+        let h = hNorm.asType(.float32)
+        let dim = h.dim(0)
+        let sym = 0.5 * (h + h.T)
+        let (eigVals, eigVecs) = MLXLinalg.eigh(sym, stream: .cpu)
+        let clamped = MLX.maximum(eigVals, whiteningEpsilonFloor)
+        let sqrtVals = MLX.sqrt(clamped)
+        let invSqrtVals = MLX.reciprocal(sqrtVals)
+        let s = eigVecs * sqrtVals.reshaped([1, dim])
+        let sInv = invSqrtVals.reshaped([dim, 1]) * eigVecs.T
+        eval(s, sInv)
         return (s, sInv)
     }
 

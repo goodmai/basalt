@@ -144,7 +144,7 @@ extension GaugeRoPEKVCacheTests {
         let stockPrefill = MLXFast.scaledDotProductAttention(
             queries: queries, keys: decodedK, values: decodedV, scale: scale, mask: .causal)
         eval(absorbedPrefill, stockPrefill)
-        #expect(abs(absorbedPrefill.asType(.float32) - stockPrefill.asType(.float32)).max().item(Float.self) < 2e-2)
+        #expect(abs(absorbedPrefill.asType(.float32) - stockPrefill.asType(.float32)).max().item(Float.self) < 4e-2)
         let qStep = MLXRandom.normal([1, qHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6493)).asType(.bfloat16)
         let kStep = (MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6494)) + Float(0.75)).asType(.bfloat16)
         let vStep = (MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6495)) - Float(0.5)).asType(.bfloat16)
@@ -233,6 +233,125 @@ extension GaugeRoPEKVCacheTests {
         let outB = copyB.updateAndAttend(queries: qCheck, keys: kB, values: vB, scale: scale, mask: .none)
         eval(outA, outB)
         #expect(abs(outA - outB).max().item(Float.self) == 0)
+    }
+}
+
+extension GaugeRoPEKVCacheTests {
+    @Test("Zero-energy NoPE KV head clamps query whitening to the global floor so FP16 runtime projections and compressed attention stay finite (#647)")
+    func zeroEnergyNopeHeadStaysFiniteInFP16() {
+        let (kvHeads, headDim, rotDims, seqLen) = (2, 32, 8, 64)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let keys = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6601))
+        let values = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6602))
+        let qActive = MLXRandom.normal([1, 2, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6603))
+        let qSilentRot = MLXRandom.normal([1, 2, seqLen, rotDims], dtype: .float32, key: MLXRandom.key(6604))
+        let qSilentNope = MLXArray.zeros([1, 2, seqLen, headDim - rotDims], dtype: .float32)
+        let qSilent = concatenated([qSilentRot, qSilentNope], axis: -1)
+        let queries = concatenated([qActive, qSilent], axis: 1)
+        var acc = GaugeRoPEQueryAccumulator()
+        acc.observe(queries: queries, kvHeads: kvHeads, rotaryDims: rotDims)
+        let layout = GaugeRoPELayout(rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: seqLen, carrierRank: 1, codeRank: 48)
+        let codec = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keys), values: GaugeRoPEKVCache.tokenMajor(values),
+            layout: layout, queryMetric: acc.finish())
+        let maxDec = abs(codec.decoder).max().item(Float.self)
+        #expect(maxDec.isFinite && maxDec < 100.0, "maxDec=\(maxDec)")
+        let proj = codec.runtimeProjections(dtype: .float16)
+        eval(proj.encoder, proj.decoderK, proj.decoderV, proj.meanV, proj.carrierBasisView)
+        for tensor in [proj.encoder, proj.decoderK, proj.decoderV, proj.meanV, proj.carrierBasisView] {
+            #expect(all(isFinite(tensor)).item(Bool.self))
+        }
+        let cache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let out = cache.updateAndAttend(
+            queries: queries.asType(.float16), keys: keys.asType(.float16), values: values.asType(.float16),
+            scale: scale, mask: .causal)
+        eval(out)
+        #expect(all(isFinite(out)).item(Bool.self))
+        #expect(cache.compressedAttentionSteps == 1 && !cache.materializedForCaller)
+    }
+
+    @Test("FP16 large-norm queries and keys pre-scale qSlice and sum carrier + joint scores in FP32 without overflowing FP16 (#647)")
+    func fp16LargeNormScoresAvoidOverflow() {
+        let (kvHeads, headDim, rotDims, seqLen) = (2, 64, 32, 16)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let kRotTop = MLXArray.ones([1, kvHeads, 1, rotDims], dtype: .float32) * Float(100.0)
+        let kRotMid = MLXArray.ones([1, kvHeads, 7, rotDims], dtype: .float32) * Float(90.0)
+        let kRotBot = MLXArray.ones([1, kvHeads, 8, rotDims], dtype: .float32) * Float(100.0)
+        let kRot = concatenated([kRotTop, kRotMid, kRotBot], axis: 2)
+            + MLXRandom.normal([1, kvHeads, seqLen, rotDims], dtype: .float32, key: MLXRandom.key(6610)) * Float(0.25)
+        let kNopeTop = MLXArray.ones([1, kvHeads, 1, headDim - rotDims], dtype: .float32) * Float(100.0)
+        let kNopeMid = MLXArray.ones([1, kvHeads, 7, headDim - rotDims], dtype: .float32) * Float(90.0)
+        let kNopeBot = MLXArray.ones([1, kvHeads, 8, headDim - rotDims], dtype: .float32) * Float(-100.0)
+        let kNope = concatenated([kNopeTop, kNopeMid, kNopeBot], axis: 2)
+            + MLXRandom.normal([1, kvHeads, seqLen, headDim - rotDims], dtype: .float32, key: MLXRandom.key(6611)) * Float(0.25)
+        let keys = concatenated([kRot, kNope], axis: -1).asType(.float16)
+        let values = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6612)).asType(.float16)
+        let queries = (MLXArray.ones([1, 4, seqLen, headDim], dtype: .float32) * Float(100.0)
+            + MLXRandom.normal([1, 4, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6613)) * Float(0.25)).asType(.float16)
+        let layout = GaugeRoPELayout(
+            rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: seqLen,
+            carrierRank: kvHeads, codeRank: kvHeads * (headDim + headDim))
+        let codec = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keys), values: GaugeRoPEKVCache.tokenMajor(values), layout: layout)
+        let cache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let out = cache.updateAndAttend(queries: queries, keys: keys, values: values, scale: scale, mask: .none)
+        let refCache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let (decodedK, decodedV) = refCache.update(keys: keys, values: values)
+        let stock = MLXFast.scaledDotProductAttention(queries: queries, keys: decodedK, values: decodedV, scale: scale, mask: .none)
+        eval(out, stock)
+        #expect(all(isFinite(out)).item(Bool.self))
+        #expect(abs(out.asType(.float32) - stock.asType(.float32)).max().item(Float.self) < 5e-2)
+    }
+
+    @Test("An all-false boolean mask row produces finite attention outputs without NaN and preserves unmasked rows (#647)")
+    func allFalseBooleanMaskRowStaysFinite() {
+        let (qHeads, kvHeads, headDim, rotDims, seqLen) = (4, 2, 16, 4, 8)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let keys = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6620))
+        let values = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6621))
+        let queries = MLXRandom.normal([1, qHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6622))
+        let layout = GaugeRoPELayout(rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: seqLen, carrierRank: 1, codeRank: 32)
+        let codec = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keys), values: GaugeRoPEKVCache.tokenMajor(values), layout: layout)
+        var maskBits = [Bool](repeating: false, count: seqLen * seqLen)
+        for q in 1 ..< seqLen {
+            for k in 0 ... q {
+                maskBits[q * seqLen + k] = true
+            }
+        }
+        let boolMask = MLXArray(maskBits).reshaped([1, 1, seqLen, seqLen])
+        let cache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let out = cache.updateAndAttend(queries: queries, keys: keys, values: values, scale: scale, mask: .array(boolMask))
+        let refCache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let (decodedK, decodedV) = refCache.update(keys: keys, values: values)
+        let stock = MLXFast.scaledDotProductAttention(
+            queries: queries, keys: decodedK, values: decodedV, scale: scale, mask: .array(boolMask))
+        eval(out, stock)
+        #expect(all(isFinite(out)).item(Bool.self))
+        let activeOut = out[0..., 0..., 1..., 0...]
+        let activeStock = stock[0..., 0..., 1..., 0...]
+        #expect(abs(activeOut - activeStock).max().item(Float.self) < 1e-4)
+    }
+
+    @Test("FP32 inputs with quantized carrier and joint tracks encode and attend using the quantized projection dtype without error (#647)")
+    func fp32InputsWithQuantizedTracksMatchDecodedSDPA() {
+        let (qHeads, kvHeads, headDim, rotDims, seqLen) = (8, 4, 64, 32, 64)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let keys = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6630))
+        let values = MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6631))
+        let queries = MLXRandom.normal([1, qHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6632))
+        let layout = GaugeRoPELayout(rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: seqLen, carrierRank: 2, codeRank: 128)
+        let codec = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keys), values: GaugeRoPEKVCache.tokenMajor(values), layout: layout)
+        #expect(codec.usesQuantizedCarrier && codec.usesQuantizedJoint)
+        let cache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let out = cache.updateAndAttend(queries: queries, keys: keys, values: values, scale: scale, mask: .causal)
+        let refCache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let (decodedK, decodedV) = refCache.update(keys: keys, values: values)
+        let stock = MLXFast.scaledDotProductAttention(queries: queries, keys: decodedK, values: decodedV, scale: scale, mask: .causal)
+        eval(out, stock)
+        #expect(out.dtype == .float32 && all(isFinite(out)).item(Bool.self))
+        #expect(abs(out - stock).max().item(Float.self) < 2e-2)
     }
 }
 

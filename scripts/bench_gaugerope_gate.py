@@ -18,12 +18,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
-import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,111 @@ class SpeedMetrics:
     ttft_seconds: float
     active_mem_mb: int
     swap_delta_mb: float
+
+
+def _read_lock_owner(lock_path: Path) -> str | None:
+    try:
+        return (lock_path / "owner").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _reclaim_stale_gpu_lock(lock_path: Path) -> bool:
+    reclaim_dir = Path(f"{lock_path}.reclaim")
+    try:
+        os.mkdir(reclaim_dir, 0o755)
+    except FileExistsError:
+        return False
+    try:
+        if not lock_path.exists():
+            return True
+        if not lock_path.is_dir():
+            return False
+        holder = _read_lock_owner(lock_path)
+        if not holder:
+            return False
+        try:
+            holder_pid = int(holder)
+        except ValueError:
+            return False
+        if holder_pid <= 0:
+            return False
+        try:
+            os.kill(holder_pid, 0)
+            return False
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return False
+        (lock_path / "owner").unlink(missing_ok=True)
+        try:
+            lock_path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        return True
+    finally:
+        try:
+            reclaim_dir.rmdir()
+        except OSError:
+            pass
+
+
+def acquire_gpu_lock(lock_path: Path, timeout_seconds: float = 300.0, poll_seconds: float = 0.2) -> None:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        try:
+            os.mkdir(lock_path, 0o755)
+        except FileExistsError:
+            if _reclaim_stale_gpu_lock(lock_path):
+                continue
+            if time.monotonic() >= deadline:
+                holder = _read_lock_owner(lock_path) or "unknown"
+                raise TimeoutError(f"Timed out waiting for GPU lock {lock_path} (held by {holder})")
+            time.sleep(poll_seconds)
+            continue
+        tmp_owner = lock_path / f".owner.{pid}.tmp"
+        try:
+            tmp_owner.write_text(str(pid), encoding="utf-8")
+            os.replace(tmp_owner, lock_path / "owner")
+        except Exception:
+            tmp_owner.unlink(missing_ok=True)
+            try:
+                lock_path.rmdir()
+            except OSError:
+                pass
+            raise
+        return
+
+
+def release_gpu_lock(lock_path: Path) -> None:
+    if _read_lock_owner(lock_path) != str(os.getpid()):
+        return
+    (lock_path / "owner").unlink(missing_ok=True)
+    (lock_path / ".flock").unlink(missing_ok=True)
+    try:
+        lock_path.rmdir()
+    except OSError:
+        pass
+
+
+def swap_directory(staging_dir: Path, target_dir: Path, stamp: str) -> None:
+    if not target_dir.exists():
+        os.rename(staging_dir, target_dir)
+        return
+    backup_dir = target_dir.parent / f".{target_dir.name}.old-{os.getpid()}-{stamp}"
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    os.rename(target_dir, backup_dir)
+    try:
+        os.rename(staging_dir, target_dir)
+    except Exception:
+        if not target_dir.exists() and backup_dir.exists():
+            os.rename(backup_dir, target_dir)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def run_logged(
@@ -295,11 +401,11 @@ def main() -> int:
     basalt_bin = repo_root / ".build/release/Basalt"
     bench_bin = repo_root / ".build/release/PerformanceBenchmark"
 
-    lock_file = None
+    gpu_lock_path = Path(os.environ.get("BASALT_GPU_LOCK", str(GPU_LOCK_PATH)))
+    lock_acquired = False
     if not args.dry_run:
-        GPU_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-        lock_file = open(GPU_LOCK_PATH, "w")
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        acquire_gpu_lock(gpu_lock_path)
+        lock_acquired = True
 
     try:
         if not args.skip_build:
@@ -324,31 +430,52 @@ def main() -> int:
 
         sidecar = args.stored_dir / "gaugerope.safetensors"
         if args.recalibrate or not sidecar.exists():
+            use_staging = not args.dry_run and (args.recalibrate or args.stored_dir.exists())
+            target_dir = args.stored_dir.resolve()
+            convert_out = (
+                target_dir.parent / f".{target_dir.name}.staging-{os.getpid()}-{stamp}"
+                if use_staging
+                else args.stored_dir
+            )
+            if use_staging:
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                shutil.rmtree(convert_out, ignore_errors=True)
             rc = run_logged(
-                [str(basalt_bin), "models", "convert", args.model, "--to", "gaugerope", "--out", str(args.stored_dir)],
+                [str(basalt_bin), "models", "convert", args.model, "--to", "gaugerope", "--out", str(convert_out)],
                 run_dir / "convert_gaugerope.log",
                 cwd=repo_root,
                 dry_run=args.dry_run,
             )
             if rc != 0:
+                if use_staging:
+                    shutil.rmtree(convert_out, ignore_errors=True)
                 print(f"GaugeRoPE conversion failed (exit {rc}); see {run_dir / 'convert_gaugerope.log'}", file=sys.stderr)
                 return rc
+            if use_staging:
+                swap_directory(convert_out, target_dir, stamp)
 
         quality: dict[str, QualityMetrics] = {}
         if not args.skip_quality:
+            child_lock = Path(f"/private/tmp/basalt-gpu-child-{os.getpid()}.lock")
             q_env = dict(os.environ)
             q_env["BASALT_E2E"] = "1"
             q_env["BASALT_E2E_GAUGEROPE_STORED_PATH"] = str(args.stored_dir)
             q_env["BASALT_E2E_KV_CORPUS"] = str(args.corpus)
             q_env["BASALT_E2E_GAUGEROPE_CONTEXT"] = str(args.quality_context)
+            q_env["BASALT_GPU_LOCK"] = str(child_lock)
             q_log = run_dir / "quality_ppl_kld.log"
-            rc = run_logged(
-                ["swift", "test", "-c", "release", "--filter", "GaugeRoPEStoredRealModelTests"],
-                q_log,
-                env=q_env,
-                cwd=repo_root,
-                dry_run=args.dry_run,
-            )
+            try:
+                rc = run_logged(
+                    ["swift", "test", "-c", "release", "--filter", "GaugeRoPEStoredRealModelTests"],
+                    q_log,
+                    env=q_env,
+                    cwd=repo_root,
+                    dry_run=args.dry_run,
+                )
+            finally:
+                if not args.dry_run:
+                    shutil.rmtree(child_lock, ignore_errors=True)
+                    Path(f"{child_lock}.reclaim").unlink(missing_ok=True)
             if rc != 0:
                 print(f"Quality run failed (exit {rc}); see {q_log}", file=sys.stderr)
                 return rc
@@ -404,9 +531,8 @@ def main() -> int:
         print(markdown)
         return 0 if gate["verdict"] == "GO" else 2
     finally:
-        if lock_file is not None:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            lock_file.close()
+        if lock_acquired:
+            release_gpu_lock(gpu_lock_path)
 
 
 if __name__ == "__main__":

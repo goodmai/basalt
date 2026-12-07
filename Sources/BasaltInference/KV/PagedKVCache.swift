@@ -8,7 +8,7 @@ final class PagedKVPool {
     typealias SequenceID = KVBlockTable.SequenceID
 
     struct SharedOrigin: Equatable, Hashable {
-        let sourceID: ObjectIdentifier
+        let sourceID: UInt64
         let range: Range<Int>
     }
 
@@ -17,14 +17,12 @@ final class PagedKVPool {
         case owned(keys: MLXArray, values: MLXArray, length: Int)
     }
 
-    private final class SegmentToken {}
     private typealias Run = (segment: Int?, block: BlockID, range: Range<Int>)
 
     private(set) var table: KVBlockTable
     private var blocks: [BlockID: [MLXArray]] = [:]
     private var lent: [[MLXArray]] = []
-    private var lentSources: [(id: ObjectIdentifier, arrays: [MLXArray])] = []
-    private var sourceTokens: [SegmentToken] = []
+    private var lentSources: [(id: UInt64, arrays: [MLXArray])] = []
     private var origins: [BlockID: (segment: Int, range: Range<Int>)] = [:]
     private(set) var copiedTokens = 0
 
@@ -120,7 +118,7 @@ final class PagedKVPool {
 
     func borrow(
         _ segments: [[MLXArray]],
-        sourceIDs: [ObjectIdentifier]? = nil,
+        sourceIDs: [UInt64]? = nil,
         backing: [[MLXArray]]? = nil,
         into sequence: SequenceID
     ) {
@@ -129,13 +127,11 @@ final class PagedKVPool {
         let base = lent.count
         lent += segments
         for index in segments.indices {
-            let id: ObjectIdentifier
+            let id: UInt64
             if let sourceIDs, index < sourceIDs.count {
                 id = sourceIDs[index]
             } else {
-                let token = SegmentToken()
-                sourceTokens.append(token)
-                id = ObjectIdentifier(token)
+                id = PromptCacheNode.allocateLayersID()
             }
             let raw = backing.flatMap { index < $0.count ? $0[index] : nil } ?? segments[index]
             lentSources.append((id: id, arrays: raw))
@@ -271,7 +267,7 @@ final class PagedKVCache: KVCache {
         guard !path.isEmpty, path.allSatisfy({ $0.node.layers.indices.contains(layer) && $0.node.layers[layer].count == 2 }) else { return nil }
         let cache = PagedKVCache(blockTokens: blockTokens)
         let segments = path.map { step in step.node.layers[layer].map { $0[.ellipsis, ..<step.used, 0...] } }
-        let sourceIDs = path.map { ObjectIdentifier($0.node) }
+        let sourceIDs = path.map(\.node.layersID)
         let backing = path.map { $0.node.layers[layer] }
         cache.pool.borrow(segments, sourceIDs: sourceIDs, backing: backing, into: cache.sequence)
         return cache

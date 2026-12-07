@@ -29,15 +29,11 @@ package struct SwitchLinearReader {
             self.numExperts = layout.numExperts
             self.outputDims = dims.output
             self.inputDims = dims.input
-            self.exactByteSize = layout.totalBytes.rawValue
+            let globalScaleBytes = Int64((layout.globalScales?.count ?? 0) * MemoryLayout<Float>.stride)
+            self.exactByteSize = layout.totalBytes.rawValue + globalScaleBytes
             self.streamed = streamedModule
             (self.weight, self.scales, self.biases, self.globalScale) = (nil, nil, nil, nil)
-            if layout.bias != nil {
-                let all = streamedModule.store.read(module: streamedModule.module, Array(0 ..< layout.numExperts))
-                self.bias = all.bias
-            } else {
-                self.bias = nil
-            }
+            self.bias = streamedModule.store.readBias(module: streamedModule.module)
             if let q = layout.quantization {
                 (self.groupSize, self.bits, self.mode, self.isQuantized) = (q.groupSize, q.bits, q.mode, true)
             } else {
@@ -58,6 +54,7 @@ package struct SwitchLinearReader {
             self.inputDims = scales.dim(2) * quantized.groupSize
             self.exactByteSize = Int64(weight.nbytes + scales.nbytes + (biases?.nbytes ?? 0) + (gs?.nbytes ?? 0) + (bias?.nbytes ?? 0))
         } else {
+            guard type(of: module) == SwitchLinear.self, weight.dtype.isFloatingPoint else { return nil }
             (self.scales, self.biases, self.globalScale) = (nil, nil, nil)
             (self.groupSize, self.bits, self.mode, self.isQuantized) = (0, 0, .affine, false)
             self.inputDims = weight.dim(2)
@@ -71,7 +68,7 @@ package struct SwitchLinearReader {
         case .affine: return .affine(bits: bits, groupSize: groupSize)
         case .mxfp4: return .mxfp4
         case .nvfp4: return .nvfp4
-        default: return .affine(bits: bits, groupSize: groupSize)
+        default: return nil
         }
     }
 
@@ -339,21 +336,22 @@ package enum GroupLatentCalibration {
         let root = model as Module
         root.train(false)
         let routers = MoERWPipeline.discoverRouters(in: root)
-        let allGLUs = GroupLatentFactorizer.switchGLUModules(in: root)
-        let blocks = Set(allGLUs.compactMap { PVTuner.textBlockIndex($0.path) }).sorted().prefix(maxLayers)
+        let allPaths = GroupLatentFactorizer.switchGLUPaths(in: root)
+        let blocks = Set(allPaths.compactMap { PVTuner.textBlockIndex($0) }).sorted().prefix(maxLayers)
         var results: [String: GroupLatentMetrics] = [:]
         for block in blocks {
-            let blockGLUs = allGLUs.filter { PVTuner.textBlockIndex($0.path) == block }
-            guard !blockGLUs.isEmpty else { continue }
-            let cal = try captureBlockCalibration(
-                block: block, model: model, routers: routers, batches: batches) ?? GroupLatentLayerCalibration()
-            for (path, glu) in blockGLUs {
-                guard let layer = GroupLatentFactorizer.factorize(switchGLU: glu, config: config, calibration: cal) else {
-                    continue
+            let blockPaths = allPaths.filter { PVTuner.textBlockIndex($0) == block }
+            guard !blockPaths.isEmpty else { continue }
+            do {
+                let cal = try captureBlockCalibration(
+                    block: block, model: model, routers: routers, batches: batches) ?? GroupLatentLayerCalibration()
+                for path in blockPaths {
+                    if let metrics = try GroupLatentFactorizer.factorizeAndSwap(
+                        path: path, in: root, config: config, calibration: cal
+                    ) {
+                        results[path] = metrics
+                    }
                 }
-                let activation = GroupLatentFactorizer.extractActivation(from: glu)
-                try PVTuner.swapModule(path, with: GroupLatentSwitchGLU(factorized: layer, activation: activation), in: root)
-                results[path] = layer.metrics
             }
             Memory.clearCache()
         }
@@ -366,11 +364,12 @@ package enum GroupLatentCalibration {
         groupSize: Int = 64,
         maxLayers: Int = .max
     ) throws -> (originalBytes: Int64, quantizedBytes: Int64, layers: Int) {
-        let allGLUs = GroupLatentFactorizer.switchGLUModules(in: root)
-        let blocks = Set(allGLUs.compactMap { PVTuner.textBlockIndex($0.path) }).sorted().prefix(maxLayers)
+        let allPaths = GroupLatentFactorizer.switchGLUPaths(in: root)
+        let blocks = Set(allPaths.compactMap { PVTuner.textBlockIndex($0) }).sorted().prefix(maxLayers)
         var (origTotal, quantTotal, count) = (Int64(0), Int64(0), 0)
         for block in blocks {
-            for (path, glu) in allGLUs where PVTuner.textBlockIndex(path) == block {
+            for path in allPaths where PVTuner.textBlockIndex(path) == block {
+                guard let glu = GroupLatentFactorizer.resolveSwitchGLU(at: path, in: root) else { continue }
                 let children = Dictionary(glu.namedModules(), uniquingKeysWith: { first, _ in first })
                 var updates: [(String, Module)] = []
                 for key in ["gate_proj", "up_proj", "down_proj"] {
@@ -387,6 +386,7 @@ package enum GroupLatentCalibration {
             }
             Memory.clearCache()
         }
+        if count > 0 { root.invalidateCompiledTraces() }
         return (origTotal, quantTotal, count)
     }
 
@@ -481,17 +481,20 @@ extension GroupLatentCalibration {
     ) throws -> Double {
         guard !prompt.isEmpty, decodeTokens > 0 else { return 0.0 }
         let cache = try model.newCache(parameters: nil)
-        let prefill = model(LMInput.Text(tokens: MLXArray(prompt)[.newAxis]), cache: cache, state: nil).logits
-        var nextToken = argMax(prefill[0, -1], axis: -1).item(Int32.self)
+        let prefill = model(LMInput.Text(tokens: MLXArray(prompt)[.newAxis]), cache: cache, state: nil)
+        var state = prefill.state
+        var nextToken = argMax(prefill.logits[0, -1], axis: -1).item(Int32.self)
         let warmup = min(2, decodeTokens)
         for _ in 0 ..< warmup {
-            let step = model(LMInput.Text(tokens: MLXArray([nextToken])[.newAxis]), cache: cache, state: nil).logits
-            nextToken = argMax(step[0, -1], axis: -1).item(Int32.self)
+            let step = model(LMInput.Text(tokens: MLXArray([nextToken])[.newAxis]), cache: cache, state: state)
+            state = step.state
+            nextToken = argMax(step.logits[0, -1], axis: -1).item(Int32.self)
         }
         let start = ContinuousClock.now
         for _ in 0 ..< decodeTokens {
-            let step = model(LMInput.Text(tokens: MLXArray([nextToken])[.newAxis]), cache: cache, state: nil).logits
-            nextToken = argMax(step[0, -1], axis: -1).item(Int32.self)
+            let step = model(LMInput.Text(tokens: MLXArray([nextToken])[.newAxis]), cache: cache, state: state)
+            state = step.state
+            nextToken = argMax(step.logits[0, -1], axis: -1).item(Int32.self)
         }
         let elapsed = ContinuousClock.now - start
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
@@ -511,7 +514,7 @@ extension GroupLatentCalibration {
         return (val.isFinite ? val : Double.infinity, count)
     }
 
-    private static func compareBatchLogits(
+    package static func compareBatchLogits(
         teacher: MLXArray, student: MLXArray, tokens: [Int32]
     ) -> (klSum: Double, nllSum: Double, top1Hits: Int, positions: Int, nllCount: Int) {
         let tF = teacher.asType(.float32)
@@ -519,9 +522,12 @@ extension GroupLatentCalibration {
         let logP = tF - logSumExp(tF, axis: -1, keepDims: true)
         let logQ = sF - logSumExp(sF, axis: -1, keepDims: true)
         let p = exp(logP)
-        let klTerms = MLX.where(p .> Float(0), p * (logP - logQ), MLXArray(Float(0)))
-        let klTotal = maximum(sum(klTerms, axis: -1), Float(0)).sum()
-        let hits = (argMax(tF, axis: -1) .== argMax(sF, axis: -1)).asType(.int32).sum()
+        let klMask = (p .> Float(0)) .|| isNaN(p) .|| isNaN(logQ)
+        let klTerms = MLX.where(klMask, p * (logP - logQ), MLXArray(Float(0)))
+        let rowKL = sum(klTerms, axis: -1)
+        let klTotal = MLX.where(isNaN(rowKL), rowKL, maximum(rowKL, Float(0))).sum()
+        let finiteRows = all(isFinite(tF), axis: -1) .&& all(isFinite(sF), axis: -1)
+        let hits = (finiteRows .&& (argMax(tF, axis: -1) .== argMax(sF, axis: -1))).asType(.int32).sum()
         eval(klTotal, hits)
         let nll = batchNLL(logits: sF, tokens: tokens)
         let klVal = Double(klTotal.item(Float.self))

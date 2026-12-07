@@ -95,8 +95,8 @@ struct SigLIPTextRuntimeConfig: Sendable, Equatable {
         let padName = Self.tokenString(tokenizerConfigObject?["pad_token"])
         let eosName = Self.tokenString(tokenizerConfigObject?["eos_token"])
         let candidates: [Int?] = [
-            textConfig.padTokenId,
             padName.flatMap { Self.exactTokenId($0, tokenizer: tokenizer) },
+            textConfig.padTokenId,
             Self.exactTokenId("<pad>", tokenizer: tokenizer),
             Self.exactTokenId("</s>", tokenizer: tokenizer),
             kind == .siglip ? min(1, max(0, vocab - 1)) : 0,

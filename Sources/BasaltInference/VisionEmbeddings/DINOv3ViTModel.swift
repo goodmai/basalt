@@ -203,29 +203,45 @@ final class DINOv3ViTModel: Module, BaseLanguageModel {
         let isMLXFormat = metadata["format"] == "mlx"
         var result: [String: MLXArray] = [:]
         result.reserveCapacity(weights.count)
-        for (rawKey, rawValue) in weights {
-            var key = rawKey
-            if key.hasPrefix("dinov3.") {
-                key = String(key.dropFirst("dinov3.".count))
-            }
-            while key.hasPrefix("model.") {
-                key = String(key.dropFirst("model.".count))
-            }
-            if key == "embeddings.mask_token"
-                || key.hasPrefix("rope_embeddings.")
-                || (key == "embeddings.register_tokens" && config.numRegisterTokens == 0) {
+        for rawKey in weights.keys.sorted() {
+            guard let rawValue = weights[rawKey] else { continue }
+            let key = Self.normalizedKey(rawKey)
+            if shouldSkipWeight(key: key, value: rawValue) {
                 continue
             }
-            if key == "embeddings.patch_embeddings.weight", rawValue.ndim == 4 {
-                let isAlreadyNHWC = rawValue.dim(1) == config.patchSize
-                    && rawValue.dim(2) == config.patchSize
-                    && rawValue.dim(3) == config.numChannels
-                    && (config.patchSize != config.numChannels || isMLXFormat)
-                result[key] = isAlreadyNHWC ? rawValue : rawValue.transposed(0, 2, 3, 1)
+            let transformed = transformedWeight(key: key, value: rawValue, isMLXFormat: isMLXFormat)
+            if result[key] != nil {
+                result["__collision__.\(rawKey)"] = transformed
             } else {
-                result[key] = rawValue
+                result[key] = transformed
             }
         }
         return result
+    }
+
+    private static func normalizedKey(_ rawKey: String) -> String {
+        var key = rawKey
+        if key.hasPrefix("dinov3.") {
+            key = String(key.dropFirst("dinov3.".count))
+        }
+        while key.hasPrefix("model.") {
+            key = String(key.dropFirst("model.".count))
+        }
+        return key
+    }
+
+    private func shouldSkipWeight(key: String, value: MLXArray) -> Bool {
+        key == "embeddings.mask_token"
+            || key.hasPrefix("rope_embeddings.")
+            || (key == "embeddings.register_tokens" && config.numRegisterTokens == 0 && value.size == 0)
+    }
+
+    private func transformedWeight(key: String, value: MLXArray, isMLXFormat: Bool) -> MLXArray {
+        guard key == "embeddings.patch_embeddings.weight", value.ndim == 4 else { return value }
+        let isAlreadyNHWC = value.dim(1) == config.patchSize
+            && value.dim(2) == config.patchSize
+            && value.dim(3) == config.numChannels
+            && (config.patchSize != config.numChannels || isMLXFormat)
+        return isAlreadyNHWC ? value : value.transposed(0, 2, 3, 1)
     }
 }
