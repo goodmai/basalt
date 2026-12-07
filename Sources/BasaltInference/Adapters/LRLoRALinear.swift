@@ -90,6 +90,7 @@ public final class LRLoRALinear: Linear, ParameterEfficientLayer {
         super.init(weight: linear.weight, bias: linear.bias)
         train(linear.training)
         freeze()
+        eval(self)
     }
 
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {
@@ -149,6 +150,7 @@ public final class QuantizedLRLoRALinear: QuantizedLinear, ParameterEfficientLay
         super.init(weight: linear.weight, scales: linear.scales, biases: linear.biases, groupSize: linear.groupSize, bits: linear.bits, mode: linear.mode)
         train(linear.training)
         freeze()
+        eval(self)
     }
 
     public override func freeze(recursive: Bool = true, keys: [String]? = nil, strict: Bool = false) throws {

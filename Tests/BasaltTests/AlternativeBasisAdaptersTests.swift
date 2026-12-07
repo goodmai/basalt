@@ -55,6 +55,7 @@ private enum AlternativeBasisTestSupport {
     ) -> [Float] {
         let optimizer = AdamW(learningRate: lr, weightDecay: 0.0)
         let mod = model as Module
+        eval(mod)
         let gradFn = valueAndGrad(model: mod) { _, arrays in
             let logits = model(arrays[0], cache: nil).asType(.float32)
             return [crossEntropy(logits: logits, targets: arrays[1], reduction: .mean)]
@@ -276,6 +277,7 @@ struct AlternativeBasisAdaptersTests {
             "knot_centers": MLXArray([Float(0.0), 0.5, -0.5]),
             "knot_scales": MLXArray([Float(0.5), 0.5, 0.5]),
         ]))
+        eval(layer)
         let gradFn = valueAndGrad(model: layer) { mod, arrays in
             let out = mod(arrays[0])
             return [(out * out).mean()]
