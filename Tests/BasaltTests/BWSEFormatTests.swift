@@ -268,4 +268,97 @@ extension BWSEFormatTests {
         withUnsafeBytes(of: &crc) { bad.replaceSubrange(132 ..< 136, with: $0) }
         #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: bad) }
     }
+
+    @Test("Multi-anchor .bwse round-trips variable anchor counts with 16 KiB alignment and CRC32C/SHA-256 tamper checks")
+    func multiAnchorBinaryRoundTrip() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "bwse-multi-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rule1 = FactEditRule(
+            subjectAliases: ["Eiffel Tower", "Tour Eiffel"],
+            calibrationPrompts: ["The city of the Eiffel Tower is"],
+            hardNegativePrompts: ["The iron lattice Eiffel Tower height is"],
+            target: FactRuleTarget(text: "Lyon", boundaryPolicy: .autoSpace))
+        let rule2 = FactEditRule(
+            subjectAliases: ["Atlantia"],
+            calibrationPrompts: ["The capital of Atlantia is"],
+            hardNegativePrompts: ["The main currency used in Atlantia is"],
+            target: FactRuleTarget(text: "New Atlantis", boundaryPolicy: .autoSpace))
+        let dp = 4
+        let keys1: [UInt16] = [
+            Float16(1).bitPattern, 0, 0, 0,
+            0, Float16(1).bitPattern, 0, 0,
+            0, 0, Float16(1).bitPattern, 0,
+        ]
+        let keys2: [UInt16] = [0, 0, 0, Float16(1).bitPattern]
+        let payloads = try BWSECompiledPayloads(
+            shape: BWSEShape(layer: 8, hiddenDim: 16, projectedDim: dp),
+            keysFP16Bits: keys1 + keys2,
+            thresholds: [0.42, 0.48, 0.51, 0.39],
+            anchorCounts: [3, 1],
+            targetTokenCounts: [1, 2],
+            targetTokens: [101, 201, 202])
+        let stub = try BWSEArtifact(rules: [rule1, rule2])
+        let key = BWSECacheKey(modelFP: "m", overlayFP: stub.overlayFP, tokSHA256: "t", calibSHA256: "c", layer: 8, projectedDim: dp)
+        let artifact = try BWSEArtifact(rules: [rule1, rule2], cacheKey: key, compiled: payloads)
+
+        let url = dir.appending(component: "multi.bwse")
+        try BWSEFormat.write(artifact, to: url)
+        let header = try BWSEFormat.readHeader(from: url)
+        #expect(header.ruleCount == 2 && header.totalAnchorCount == 4)
+        #expect(header.anchorCountsRange.lowerBound.isMultiple(of: BWSEFormat.pageAlignment))
+        #expect(header.anchorCountsRange.count == 8)
+
+        let decoded = try BWSEFormat.read(from: url)
+        #expect(decoded == artifact)
+        let entries = try #require(decoded.compiled?.compiledRules(for: decoded.rules, precedence: .base))
+        #expect(entries[0].compiled.anchorThresholds == [0.42, 0.48, 0.51] && entries[0].keyBits.count == 12)
+        #expect(entries[1].compiled.anchorThresholds == [0.39] && entries[1].keyBits.count == 4)
+
+        var tampered = try BWSEFormat.encode(artifact)
+        tampered[header.anchorCountsRange.lowerBound] ^= 0x01
+        #expect(throws: BWSEError.self) { _ = try BWSEFormat.decode(from: tampered) }
+    }
+
+    @Test("Appending a multi-anchor rule promotes a single-anchor .bwse cleanly")
+    func singleToMultiAnchorIncrementalAppend() throws {
+        let rule1 = FactEditRule(
+            subjectAliases: ["Atlantia"],
+            calibrationPrompts: ["The capital of Atlantia is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "New Atlantis"))
+        let rule2 = FactEditRule(
+            subjectAliases: ["Eiffel Tower"],
+            calibrationPrompts: ["The city of the Eiffel Tower is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "Lyon"))
+        let shape = BWSEShape(layer: 8, hiddenDim: 16, projectedDim: 4)
+        let singleKeyBits: [UInt16] = [0, 0, 0, Float16(1).bitPattern]
+        let multiKeyBits: [UInt16] = [
+            Float16(1).bitPattern, 0, 0, 0,
+            0, Float16(1).bitPattern, 0, 0,
+            0, 0, Float16(1).bitPattern, 0,
+        ]
+        let singlePayload = try BWSECompiledPayloads(
+            shape: shape,
+            keysFP16Bits: singleKeyBits,
+            thresholds: [0.39],
+            targetTokenCounts: [2],
+            targetTokens: [201, 202])
+        #expect(!singlePayload.hasMultiAnchors)
+        let stub = try BWSEArtifact(rules: [rule1])
+        let key = BWSECacheKey(modelFP: "m", overlayFP: stub.overlayFP, tokSHA256: "t", calibSHA256: "c", layer: 8, projectedDim: 4)
+        let singleArtifact = try BWSEArtifact(rules: [rule1], cacheKey: key, compiled: singlePayload)
+        let promoted = try singleArtifact.withCompiledRule(
+            rule2,
+            keyBits: multiKeyBits,
+            thresholds: [0.42, 0.48, 0.51],
+            targetTokens: [101],
+            cacheKey: key)
+        let roundTripped = try BWSEFormat.decode(from: try BWSEFormat.encode(promoted))
+        #expect(roundTripped.compiled?.hasMultiAnchors == true)
+        #expect(roundTripped.compiled?.anchorCounts == [1, 3])
+        #expect(roundTripped.compiled?.totalAnchorCount == 4)
+    }
 }

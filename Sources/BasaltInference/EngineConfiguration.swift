@@ -51,6 +51,7 @@ public struct EngineConfiguration: Sendable {
     public var expertRoutingTelemetry = false
     public var ropeYarn: Double?
     public var reasoningLoopThreshold: Double? = nil
+    public var reasoningRepetitionPenalty: Double? = nil
     public var peftKVCoDesign = PEFTKVCoDesignConfig()
     public var wscFusion: WSCFusionConfig? = nil
     public var wscArchiveLookup: (any WSCArchiveLookup)? = nil

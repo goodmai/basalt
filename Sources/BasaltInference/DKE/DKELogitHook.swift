@@ -65,6 +65,8 @@ extension VocabRawBytesTable {
 final class DKEResidualObserver: DecodeHiddenObserver {
     let observedLayer: Int
     private let snapshot: CompiledOverlaySnapshot
+    private let ruleAnchorRanges: [Range<Int>]
+    private let totalAnchors: Int
     private var muArray: MLXArray?
     private var wArrayT: MLXArray?
     private var keysMatrixT: MLXArray?
@@ -74,6 +76,16 @@ final class DKEResidualObserver: DecodeHiddenObserver {
     init(snapshot: CompiledOverlaySnapshot) {
         self.observedLayer = snapshot.layer
         self.snapshot = snapshot
+        var ranges: [Range<Int>] = []
+        ranges.reserveCapacity(snapshot.rules.count)
+        var offset = 0
+        for rule in snapshot.rules {
+            let count = max(0, rule.anchorThresholds.count)
+            ranges.append(offset ..< (offset + count))
+            offset += count
+        }
+        self.ruleAnchorRanges = ranges
+        self.totalAnchors = offset
     }
 
     var preservesSequencePositions: Bool { true }
@@ -96,8 +108,36 @@ final class DKEResidualObserver: DecodeHiddenObserver {
         lastHidden = nil
     }
 
+    func scoreActiveRules(l0Window: AhoCorasickWindowState) -> [RuleResidualScore] {
+        let anchorScores = scoreActiveResidual()
+        guard !anchorScores.isEmpty else { return [] }
+        var ruleScores: [RuleResidualScore] = []
+        ruleScores.reserveCapacity(snapshot.rules.count)
+        for (idx, rule) in snapshot.rules.enumerated() where l0Window.isRuleActive(idx) {
+            let range = ruleAnchorRanges[idx]
+            guard !range.isEmpty, range.upperBound <= anchorScores.count else { continue }
+            if range.count == 1 {
+                ruleScores.append(RuleResidualScore(ruleIndex: idx, score: anchorScores[range.lowerBound]))
+                continue
+            }
+            var bestMargin = -Double.infinity
+            for localIdx in 0 ..< range.count {
+                let score = Double(anchorScores[range.lowerBound + localIdx])
+                guard score.isFinite else { continue }
+                let tau = Double(rule.anchorThresholds[localIdx])
+                let margin = score - tau
+                if margin > bestMargin { bestMargin = margin }
+            }
+            guard bestMargin.isFinite else { continue }
+            let raw = Float(Double(rule.threshold) + bestMargin)
+            let effective = bestMargin >= 0 ? max(raw, rule.threshold) : min(raw, rule.threshold.nextDown)
+            ruleScores.append(RuleResidualScore(ruleIndex: idx, score: effective))
+        }
+        return ruleScores
+    }
+
     func scoreActiveResidual() -> [Float] {
-        guard let hidden = lastHidden, !snapshot.rules.isEmpty else { return [] }
+        guard let hidden = lastHidden, totalAnchors > 0 else { return [] }
         ensureTensors()
         guard let muArray, let wArrayT, let keysMatrixT else { return [] }
         let lastRow: MLXArray
@@ -120,11 +160,15 @@ final class DKEResidualObserver: DecodeHiddenObserver {
     }
 
     private func ensureTensors() {
-        guard muArray == nil else { return }
+        guard muArray == nil,
+              totalAnchors > 0,
+              snapshot.keysFP16Bits.count >= totalAnchors * snapshot.projectedDim else {
+            return
+        }
         muArray = MLXArray(snapshot.mu, [snapshot.hiddenDim])
         wArrayT = MLXArray(snapshot.wWhit, [snapshot.projectedDim, snapshot.hiddenDim]).transposed(1, 0)
-        let keyFloats = snapshot.keysFP16Bits.map { Float16(bitPattern: $0) }
-        keysMatrixT = MLXArray(keyFloats, [snapshot.rules.count, snapshot.projectedDim]).transposed(1, 0)
+        let keyFloats = snapshot.keysFP16Bits.prefix(totalAnchors * snapshot.projectedDim).map { Float16(bitPattern: $0) }
+        keysMatrixT = MLXArray(keyFloats, [totalAnchors, snapshot.projectedDim]).transposed(1, 0)
     }
 }
 
@@ -241,12 +285,12 @@ public struct DKELogitHook: DecodeLogitHook {
 
         var ruleScores: [RuleResidualScore] = []
         if box.fsm.state == .idle {
-            let rawScores = observer.scoreActiveResidual()
-            ruleScores.reserveCapacity(rawScores.count)
-            for (idx, score) in rawScores.enumerated() where box.l0Window.isRuleActive(idx) {
-                ruleScores.append(RuleResidualScore(ruleIndex: idx, score: score))
-            }
+            ruleScores = observer.scoreActiveRules(l0Window: box.l0Window)
             box.fsm.observeResidual(ruleScores)
+            guard box.fsm.hasWinningRule(l0Window: box.l0Window, scores: ruleScores) else {
+                box.lastAction = .none
+                return logits
+            }
         }
 
         let row = (logits.ndim >= 3 ? logits[0..., -1, 0...] : logits).reshaped(-1).asType(.float32)

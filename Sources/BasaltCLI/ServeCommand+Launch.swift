@@ -120,6 +120,7 @@ extension ServeCommand {
         configuration.dllm = experimental.dllm
         configuration.expertRoutingTelemetry = experimental.expertRoutingTelemetry
         configuration.reasoningLoopThreshold = experimental.reasoningLoopThreshold
+        configuration.reasoningRepetitionPenalty = experimental.reasoningRepetitionPenalty
         configuration.experimentalWSCAdapter = experimental.wscAdapter
         return MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
     }

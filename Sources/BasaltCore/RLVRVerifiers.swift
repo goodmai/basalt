@@ -239,7 +239,7 @@ extension GRPOConfig: Codable {
         case advantageEstimator, verifier, formatRewardWeight, enableThinking, sandboxImage
         case rounds, ppoEpochs, maxTokens, temperature, learningRate, seed, tasks
         case rank, layers, method, optimizer, optimizerOptions, maxGradNorm, weightDecay
-        case output, gate, applyOverlay, stabilityTelemetryEvery
+        case initialAdapterPath, assumeResidualBase, output, gate, applyOverlay, stabilityTelemetryEvery, qat
     }
 
     public init(from decoder: any Decoder) throws {
@@ -274,10 +274,13 @@ extension GRPOConfig: Codable {
         self.optimizerOptions = try c.decodeIfPresent(TrainingOptimizerOptions.self, forKey: .optimizerOptions)
         self.maxGradNorm = try c.decodeIfPresent(Float.self, forKey: .maxGradNorm) ?? d.maxGradNorm
         self.weightDecay = try c.decodeIfPresent(Float.self, forKey: .weightDecay) ?? d.weightDecay
+        self.initialAdapterPath = try c.decodeIfPresent(String.self, forKey: .initialAdapterPath)
+        self.assumeResidualBase = try c.decodeIfPresent(Bool.self, forKey: .assumeResidualBase)
         self.output = try c.decodeIfPresent(String.self, forKey: .output)
         self.gate = try c.decodeIfPresent(GateRequest.self, forKey: .gate) ?? d.gate
         self.applyOverlay = try c.decodeIfPresent(Bool.self, forKey: .applyOverlay) ?? d.applyOverlay
         self.stabilityTelemetryEvery = try c.decodeIfPresent(Int.self, forKey: .stabilityTelemetryEvery)
+        self.qat = try c.decodeIfPresent(QATTrainConfig.self, forKey: .qat)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -311,10 +314,13 @@ extension GRPOConfig: Codable {
         try c.encodeIfPresent(optimizerOptions, forKey: .optimizerOptions)
         try c.encode(maxGradNorm, forKey: .maxGradNorm)
         try c.encode(weightDecay, forKey: .weightDecay)
+        try c.encodeIfPresent(initialAdapterPath, forKey: .initialAdapterPath)
+        try c.encodeIfPresent(assumeResidualBase, forKey: .assumeResidualBase)
         try c.encodeIfPresent(output, forKey: .output)
         try c.encode(gate, forKey: .gate)
         try c.encode(applyOverlay, forKey: .applyOverlay)
         try c.encodeIfPresent(stabilityTelemetryEvery, forKey: .stabilityTelemetryEvery)
+        try c.encodeIfPresent(qat, forKey: .qat)
     }
 }
 

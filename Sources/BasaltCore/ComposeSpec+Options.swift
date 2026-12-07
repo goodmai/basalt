@@ -18,6 +18,7 @@ extension ComposeSpec {
         public var telemetryConfidenceEvery: Int?
         public var adaptiveThinkingBudget = false
         public var reasoningLoopThreshold: Double?
+        public var reasoningRepetitionPenalty: Double?
         public var samplers = false
         public var mtpDraftHead = false
         public var mtpDraftExperts: Int?
@@ -58,6 +59,10 @@ extension ComposeSpec {
         if let threshold = experimental.reasoningLoopThreshold,
            !ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) {
             issues.append(Issue("experimental.reasoning_loop_threshold", "must lie in (0, 1]"))
+        }
+        if let penalty = experimental.reasoningRepetitionPenalty,
+           !ReasoningTelemetryMath.isValidReasoningRepetitionPenalty(penalty) {
+            issues.append(Issue("experimental.reasoning_repetition_penalty", "must lie in (1, 2]"))
         }
         if let tower = experimental.aneVisionTower, !Self.isVisionTowerBundle(tower) {
             issues.append(Issue("experimental.ane_vision_tower", "\(tower) is not a Core AI vision tower bundle (metadata.json and tower.aimodel)"))
@@ -152,6 +157,9 @@ extension ComposeSpec {
         if let threshold = experimental.reasoningLoopThreshold {
             arguments += ["--experimental-reasoning-loop-threshold", String(threshold)]
         }
+        if let penalty = experimental.reasoningRepetitionPenalty {
+            arguments += ["--experimental-reasoning-repetition-penalty", String(penalty)]
+        }
         if let cacheGB = experimental.expertCacheGB { arguments += ["--expert-cache-gb", String(cacheGB)] }
         if let split = experimental.kvHeadSplit { arguments += ["--kv-head-split", String(split)] }
         if let topK = experimental.questTopK { arguments += ["--quest-top-k", String(topK)] }
@@ -197,6 +205,7 @@ extension ComposeSpec {
             (experimental.mtpDraftHead != next.experimental.mtpDraftHead, "experimental.mtp_draft_head is bound to the engine configuration at start"),
             (experimental.mtpDraftExperts != next.experimental.mtpDraftExperts, "experimental.mtp_draft_experts is bound to the engine configuration at start"),
             (experimental.reasoningLoopThreshold != next.experimental.reasoningLoopThreshold, "experimental.reasoning_loop_threshold is bound to the engine configuration at start"),
+            (experimental.reasoningRepetitionPenalty != next.experimental.reasoningRepetitionPenalty, "experimental.reasoning_repetition_penalty is bound to the engine configuration at start"),
             (experimental.expertStreaming != next.experimental.expertStreaming || experimental.expertCacheGB != next.experimental.expertCacheGB,
              "experimental.expert_streaming is bound to the engine configuration at start"),
             (experimental.expertRoutingTelemetry != next.experimental.expertRoutingTelemetry,

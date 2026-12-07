@@ -572,6 +572,9 @@ extension TrainSubcommand {
         if let before = report.entropyBefore, let after = report.entropyAfter, let tax = report.sharpeningTax {
             print("\(label) entropy: \(String(format: "%.3f", before)) -> \(String(format: "%.3f", after)), sharpening tax: \(String(format: "%.3f", tax))")
         }
+        if let gatePassed = report.gatePassed {
+            print("\(label) gate: \(gatePassed ? "passed" : "failed")")
+        }
         if let stability = report.stabilitySummary { print(stability.formattedSummaryLine()) }
         print("adapter: \(report.outputPath)")
     }

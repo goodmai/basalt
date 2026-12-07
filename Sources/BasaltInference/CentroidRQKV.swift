@@ -1,6 +1,17 @@
 import BasaltCore
 import MLX
 
+enum CentroidCodebookTrainer: Sendable, Equatable {
+    case kMeansPlusPlus(iterations: Int = 4)
+    case eMeans(epochs: Double = 2.5, finalizer: EMeansFinalizer = .lastEpochMean)
+}
+
+struct CentroidTrainerComparison: Sendable, Equatable {
+    let clusters: Int
+    let lloyd: QuantizerTrainerStats
+    let eMeans: QuantizerTrainerStats
+}
+
 struct CentroidCodebook {
     let clusters: Int
     private(set) var centroids: MLXArray
@@ -48,7 +59,12 @@ struct CentroidCodebook {
         return CentroidCodebook(clusters: clusters, centroids: centers, counts: memberCounts)
     }
 
-    mutating func updateOnline(_ keys: MLXArray, decay: Float = 1.0, reviveDeadThreshold: Float? = nil) {
+    mutating func updateOnline(
+        _ keys: MLXArray,
+        decay: Float = 1.0,
+        reviveDeadThreshold: Float? = nil,
+        seed: UInt64? = nil
+    ) {
         precondition(decay.isFinite && decay > 0 && decay <= 1, "RQ-KV decay must lie in (0, 1]")
         guard keys.dim(2) > 0 else { return }
         let x = keys.asType(.float32)
@@ -64,8 +80,11 @@ struct CentroidCodebook {
         centroids = which(updated, blended, centroids)
         counts = which(updated, totalCounts, maximum(priorCounts, MLXArray(Float(1e-3))))
         eval(centroids, counts)
-        if let threshold = reviveDeadThreshold, threshold.isFinite && threshold > 0 {
-            var rng = SplitMix64(seed: UInt64(clusters) &* 0x9E37_79B9_7F4A_7C15 ^ UInt64(keys.dim(2)))
+        if let threshold = reviveDeadThreshold,
+           threshold.isFinite && threshold > 0,
+           centroids.dim(3) > EMeansConfig.noRevivalMaxDimensions {
+            let resolvedSeed = seed ?? (UInt64(clusters) &* 0x9E37_79B9_7F4A_7C15 ^ UInt64(keys.dim(2)))
+            var rng = SplitMix64(seed: resolvedSeed)
             let revived = EMeans.reviveBatched(
                 centroids: centroids, counts: counts, sums: nil,
                 threshold: threshold, delta: EMeansConfig.defaultRevivalDelta, rng: &rng)
@@ -73,6 +92,48 @@ struct CentroidCodebook {
             counts = revived.counts
             eval(centroids, counts)
         }
+    }
+
+    static func compareTrainers(
+        keys: MLXArray,
+        clusters: Int = 8,
+        lloydIterations: Int = 4,
+        eMeansEpochs: Double = 2.5,
+        finalizer: EMeansFinalizer = .lastEpochMean,
+        seed: UInt64 = 0
+    ) -> CentroidTrainerComparison {
+        let x = keys.asType(.float32)
+        eval(x)
+        let lloyd = measureFit(keys: x, clusters: clusters) {
+            fitKMeansPlusPlus(keys: x, clusters: clusters, iterations: lloydIterations, seed: seed)
+        }
+        let eMeans = measureFit(keys: x, clusters: clusters) {
+            fitEMeans(keys: x, clusters: clusters, epochs: eMeansEpochs, finalizer: finalizer, seed: seed)
+        }
+        return CentroidTrainerComparison(clusters: clusters, lloyd: lloyd, eMeans: eMeans)
+    }
+
+    private static func measureFit(
+        keys: MLXArray,
+        clusters: Int,
+        fit: () -> CentroidCodebook
+    ) -> QuantizerTrainerStats {
+        let start = ContinuousClock.now
+        let book = fit()
+        eval(book.centroids, book.counts)
+        let elapsedMS = (ContinuousClock.now - start) / .milliseconds(1)
+        let assign = nearestIndices(keys: keys, centroids: book.centroids)
+        let recon = book.gather(assign)
+        let mse = (keys - recon).square().mean()
+        let clusterIds = MLXArray((0 ..< clusters).map(Int32.init)).reshaped(1, 1, clusters, 1)
+        let counts = (expandedDimensions(assign, axis: 2) .== clusterIds).asType(.int32).sum(axis: -1)
+        let dead = (counts .== MLXArray(Int32(0))).sum()
+        eval(mse, dead)
+        return QuantizerTrainerStats(
+            mse: Double(mse.item(Float.self)),
+            elapsedMS: elapsedMS,
+            deadClusters: Int(dead.item(Int32.self))
+        )
     }
 
     private static func seedKMeansPlusPlus(keys x: MLXArray, clusters: Int, seed: UInt64) -> MLXArray {
@@ -135,6 +196,7 @@ struct CentroidRQKVRows {
     let clusters: Int
     let iterations: Int
     let seed: UInt64
+    let trainer: CentroidCodebookTrainer
     private let pinnedCodebook: CentroidCodebook?
     private(set) var codebook: CentroidCodebook?
     private(set) var assignments: MLXArray?
@@ -148,8 +210,23 @@ struct CentroidRQKVRows {
         self.clusters = clusters
         self.iterations = iterations
         self.seed = seed
+        self.trainer = .kMeansPlusPlus(iterations: iterations)
         self.pinnedCodebook = codebook
         self.codebook = codebook
+        self.residual = .affine(ZonedKVCache.QuantizedRows(bits: bits, groupSize: groupSize))
+    }
+
+    init(
+        clusters: Int = 8, bits: Int = 2, groupSize: Int = 64,
+        trainer: CentroidCodebookTrainer, seed: UInt64 = 0
+    ) {
+        precondition(Self.supportedClusters.contains(clusters), "RQ-KV supports 4, 8, or 16 centroids")
+        self.clusters = clusters
+        self.iterations = if case .kMeansPlusPlus(let count) = trainer { count } else { 4 }
+        self.seed = seed
+        self.trainer = trainer
+        self.pinnedCodebook = nil
+        self.codebook = nil
         self.residual = .affine(ZonedKVCache.QuantizedRows(bits: bits, groupSize: groupSize))
     }
 
@@ -161,8 +238,23 @@ struct CentroidRQKVRows {
         self.clusters = clusters
         self.iterations = iterations
         self.seed = seed
+        self.trainer = .kMeansPlusPlus(iterations: iterations)
         self.pinnedCodebook = codebook
         self.codebook = codebook
+        self.residual = .polar(polar)
+    }
+
+    init(
+        clusters: Int = 8, polar: PolarKeyRows,
+        trainer: CentroidCodebookTrainer, seed: UInt64 = 0
+    ) {
+        precondition(Self.supportedClusters.contains(clusters), "RQ-KV supports 4, 8, or 16 centroids")
+        self.clusters = clusters
+        self.iterations = if case .kMeansPlusPlus(let count) = trainer { count } else { 4 }
+        self.seed = seed
+        self.trainer = trainer
+        self.pinnedCodebook = nil
+        self.codebook = nil
         self.residual = .polar(polar)
     }
 
@@ -178,8 +270,7 @@ struct CentroidRQKVRows {
 
     mutating func append(_ rows: MLXArray) {
         guard rows.dim(2) > 0 else { return }
-        let active = codebook ?? CentroidCodebook.fitKMeansPlusPlus(
-            keys: rows, clusters: clusters, iterations: iterations, seed: seed)
+        let active = codebook ?? fitCodebook(rows)
         codebook = active
         let codes = CentroidCodebook.nearestIndices(keys: rows.asType(.float32), centroids: active.centroids).asType(.uint8)
         let chosen = active.gather(codes)
@@ -192,6 +283,15 @@ struct CentroidRQKVRows {
         case .polar(var stage):
             stage.append(residualRows)
             residual = .polar(stage)
+        }
+    }
+
+    private func fitCodebook(_ rows: MLXArray) -> CentroidCodebook {
+        switch trainer {
+        case .kMeansPlusPlus(let count):
+            CentroidCodebook.fitKMeansPlusPlus(keys: rows, clusters: clusters, iterations: count, seed: seed)
+        case .eMeans(let epochs, let finalizer):
+            CentroidCodebook.fitEMeans(keys: rows, clusters: clusters, epochs: epochs, finalizer: finalizer, seed: seed)
         }
     }
 

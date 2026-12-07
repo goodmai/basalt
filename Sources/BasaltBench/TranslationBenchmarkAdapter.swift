@@ -8,6 +8,12 @@ public struct TranslationProbeItem: Sendable, Codable, Equatable {
     public var targetLang: String
     public var targetName: String
     public var targetNative: String
+    public var sourceLang: String?
+    public var sourceName: String?
+
+    public var effectiveSourceLang: String { sourceLang ?? "en" }
+    public var effectiveSourceName: String { sourceName ?? "English" }
+    public var langPair: String { "\(effectiveSourceLang)-\(targetLang)" }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -16,6 +22,8 @@ public struct TranslationProbeItem: Sendable, Codable, Equatable {
         case targetLang = "target_lang"
         case targetName = "target_name"
         case targetNative = "target_native"
+        case sourceLang = "source_lang"
+        case sourceName = "source_name"
     }
 
     public init(
@@ -32,6 +40,15 @@ public struct TranslationProbeItem: Sendable, Codable, Equatable {
         self.targetLang = targetLang
         self.targetName = targetName
         self.targetNative = targetNative
+        self.sourceLang = nil
+        self.sourceName = nil
+    }
+
+    public func withSource(lang: String, name: String) -> TranslationProbeItem {
+        var copy = self
+        copy.sourceLang = lang
+        copy.sourceName = name
+        return copy
     }
 }
 
@@ -226,45 +243,28 @@ public struct TranslationBenchmarkAdapter: BenchmarkAdapter {
 
         var samples: [BenchmarkSampleRecord] = []
         var chrfValues: [Double] = []
+        var pairChrf: [String: [Double]] = [:]
         var cometValues: [Double] = []
         var metricXValues: [Double] = []
         var fidelityValues: [Double] = []
 
         for item in items {
-            let (hyp, reply, usage) = try await translate(item: item, context: context)
-            var score = TranslationMetrics.scoreProxy(source: item.source, hypothesis: hyp, reference: item.reference)
-            if qeMode == "llm_judge", let judged = try? await judgeQE(item: item, hypothesis: hyp, judgeModel: judgeModel, context: context) {
+            let outcome = try await translate(item: item, context: context)
+            var score = TranslationMetrics.scoreProxy(source: item.source, hypothesis: outcome.hypothesis, reference: item.reference)
+            if qeMode == "llm_judge", let judged = try? await judgeQE(item: item, hypothesis: outcome.hypothesis, judgeModel: judgeModel, context: context) {
                 score.comet = judged.comet
                 score.metricX24 = judged.metricX24
             }
             chrfValues.append(score.chrfPP)
+            pairChrf[item.langPair, default: []].append(score.chrfPP)
             cometValues.append(score.comet)
             metricXValues.append(score.metricX24)
             fidelityValues.append(score.techFidelity)
-
-            let passed = score.chrfPP >= 35.0 && score.techFidelity >= 90.0
-            var record = BenchmarkSampleRecord(
-                id: item.id, adapter: id, model: context.resolvedModelName,
-                prompt: item.source, answer: hyp, score: score.chrfPP / 100.0
-            )
-            record.dataset = context.task.dataset ?? "builtin-\(mode)"
-            record.latencyMs = reply.totalMs
-            record.ttftMs = reply.ttftMs
-            record.promptTokens = usage.prompt
-            record.completionTokens = usage.completion
-            record.passed = passed
-            record.metadata["target_lang"] = item.targetLang
-            record.metadata["lang_pair"] = "en-\(item.targetLang)"
-            record.metadata["reference"] = item.reference
-            record.metadata["chrf_pp"] = String(format: "%.2f", score.chrfPP)
-            record.metadata["comet"] = String(format: "%.4f", score.comet)
-            record.metadata["metricx24"] = String(format: "%.2f", score.metricX24)
-            record.metadata["tech_fidelity"] = String(format: "%.1f", score.techFidelity)
-            samples.append(record)
+            samples.append(makeSampleRecord(item: item, outcome: outcome, score: score, context: context, mode: mode))
         }
 
         let count = Double(max(1, samples.count))
-        let metrics: [String: Double] = [
+        var metrics: [String: Double] = [
             "chrf_pp": chrfValues.reduce(0, +) / count,
             "comet": cometValues.reduce(0, +) / count,
             "metricx24": metricXValues.reduce(0, +) / count,
@@ -272,7 +272,48 @@ public struct TranslationBenchmarkAdapter: BenchmarkAdapter {
             "accuracy": Double(samples.filter(\.passed).count) / count,
             "p50_ms": BenchmarkStats.percentile(samples.map(\.latencyMs), 0.5),
         ]
+        for (pair, values) in pairChrf where !values.isEmpty {
+            let key = "chrf_pp_\(pair.replacingOccurrences(of: "-", with: "_"))"
+            metrics[key] = values.reduce(0, +) / Double(values.count)
+        }
         return BenchmarkAdapterOutput(samples: samples, metrics: metrics)
+    }
+}
+
+private struct TranslationTurnOutcome {
+    let hypothesis: String
+    let reply: BenchmarkHTTPResponse
+    let promptTokens: Int
+    let completionTokens: Int
+}
+
+extension TranslationBenchmarkAdapter {
+    private func makeSampleRecord(
+        item: TranslationProbeItem,
+        outcome: TranslationTurnOutcome,
+        score: TranslationScore,
+        context: BenchmarkTaskContext,
+        mode: String
+    ) -> BenchmarkSampleRecord {
+        var record = BenchmarkSampleRecord(
+            id: item.id, adapter: id, model: context.resolvedModelName,
+            prompt: item.source, answer: outcome.hypothesis, score: score.chrfPP / 100.0
+        )
+        record.dataset = context.task.dataset ?? "builtin-\(mode)"
+        record.latencyMs = outcome.reply.totalMs
+        record.ttftMs = outcome.reply.ttftMs
+        record.promptTokens = outcome.promptTokens
+        record.completionTokens = outcome.completionTokens
+        record.passed = score.chrfPP >= 35.0 && score.techFidelity >= 90.0
+        record.metadata["source_lang"] = item.effectiveSourceLang
+        record.metadata["target_lang"] = item.targetLang
+        record.metadata["lang_pair"] = item.langPair
+        record.metadata["reference"] = item.reference
+        record.metadata["chrf_pp"] = String(format: "%.2f", score.chrfPP)
+        record.metadata["comet"] = String(format: "%.4f", score.comet)
+        record.metadata["metricx24"] = String(format: "%.2f", score.metricX24)
+        record.metadata["tech_fidelity"] = String(format: "%.1f", score.techFidelity)
+        return record
     }
 
     private func loadItems(context: BenchmarkTaskContext, isFull: Bool) throws -> [TranslationProbeItem] {
@@ -297,6 +338,10 @@ public struct TranslationBenchmarkAdapter: BenchmarkAdapter {
         } else {
             items = Self.builtinProbes
         }
+        if let pairsRaw = context.task.params["pairs"]?.stringValue {
+            let allowedPairs = Set(pairsRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
+            if !allowedPairs.isEmpty { items = items.filter { allowedPairs.contains($0.langPair.lowercased()) } }
+        }
         if let filterRaw = context.task.params["locales"]?.stringValue {
             let allowed = Set(filterRaw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) })
             if !allowed.isEmpty { items = items.filter { allowed.contains($0.targetLang) } }
@@ -309,20 +354,34 @@ public struct TranslationBenchmarkAdapter: BenchmarkAdapter {
     private func translate(
         item: TranslationProbeItem,
         context: BenchmarkTaskContext
-    ) async throws -> (String, BenchmarkHTTPResponse, (prompt: Int, completion: Int)) {
-        let sys = "Translate English Markdown into natural \(item.targetName) (\(item.targetNative)). Preserve code spans, CLI flags, URLs, and product names verbatim. Output only the translation."
-        let payload: [String: Any] = [
-            "model": context.resolvedModelName,
-            "messages": [
+    ) async throws -> TranslationTurnOutcome {
+        let promptStyle = context.task.params["prompt_style"]?.stringValue ?? "markdown"
+        let messages: [[String: String]]
+        if promptStyle == "hymt3" {
+            let content = "Translate the following text into \(item.targetName). Note that you should only output the translated result without any additional explanation:\n\n\(item.source)"
+            messages = [["role": "user", "content": content]]
+        } else {
+            let sys = "Translate \(item.effectiveSourceName) Markdown into natural \(item.targetName) (\(item.targetNative)). Preserve code spans, CLI flags, URLs, and product names verbatim. Output only the translation."
+            messages = [
                 ["role": "system", "content": sys],
                 ["role": "user", "content": item.source],
-            ],
+            ]
+        }
+        let payload: [String: Any] = [
+            "model": context.resolvedModelName,
+            "messages": messages,
             "max_tokens": context.task.params["max_tokens"]?.intValue ?? 512,
             "temperature": context.temperature,
             "seed": context.seed,
         ]
         let (json, reply) = try await context.endpoint.postJSON("/v1/chat/completions", payload: payload)
-        return (BenchmarkStats.extractChatContent(json), reply, BenchmarkStats.extractUsage(json))
+        let usage = BenchmarkStats.extractUsage(json)
+        return TranslationTurnOutcome(
+            hypothesis: BenchmarkStats.extractChatContent(json),
+            reply: reply,
+            promptTokens: usage.prompt,
+            completionTokens: usage.completion
+        )
     }
 
     private func judgeQE(
@@ -333,7 +392,7 @@ public struct TranslationBenchmarkAdapter: BenchmarkAdapter {
     ) async throws -> (comet: Double, metricX24: Double)? {
         let prompt = """
         Score the translation quality strictly as JSON {"comet": <0.0-1.0 higher is better>, "metricx24": <0.0-25.0 lower is better>}.
-        Source (en): \(item.source)
+        Source (\(item.effectiveSourceLang)): \(item.source)
         Reference (\(item.targetLang)): \(item.reference)
         Hypothesis (\(item.targetLang)): \(hypothesis)
         """

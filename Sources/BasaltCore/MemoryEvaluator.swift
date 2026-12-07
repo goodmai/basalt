@@ -288,10 +288,36 @@ extension MemoryEvaluator {
                 activeParameters: ModelDefinition.inferActiveParameters(id: id, name: "", total: total), kv: kvBytes)
             footprint.admitsStreaming = expertStreaming != nil
         }
+        let recommendation = Self.pleDiskRecommendation(
+            directory: directory,
+            perLayerTableOnDisk: perLayerTableOnDisk,
+            isEdge0: edge0 != nil,
+            workingSize: workingSize,
+            kvBytes: kvBytes,
+            resources: resources
+        )
         return Self.assessment(
             id: id, name: id.components(separatedBy: "/").last ?? id,
             footprint: footprint,
             resources: resources,
-            subject: "Model files (\(formatRAMBytes(localSize)))", recommendation: nil)
+            subject: "Model files (\(formatRAMBytes(localSize)))", recommendation: recommendation)
+    }
+
+    private static func pleDiskRecommendation(
+        directory: URL,
+        perLayerTableOnDisk: Bool,
+        isEdge0: Bool,
+        workingSize: Int64,
+        kvBytes: ByteCount,
+        resources: SystemProfiler.SystemResources
+    ) -> String? {
+        guard !perLayerTableOnDisk, !isEdge0 else { return nil }
+        let pleBytes = ModelFitAnalyzer.perLayerTableBytes(in: directory)
+        guard pleBytes > .zero else { return nil }
+        let budget = Self.memoryBudget(resources)
+        let diskWorking = max(Int64(0), workingSize - pleBytes.rawValue)
+        let diskRequired = ByteCount(Int64(Double(diskWorking) * 1.15)) + kvBytes
+        guard Self.fitLevel(required: diskRequired, budget: budget).fitsResident else { return nil }
+        return "Pass --experimental-ple-on-disk to keep embed_tokens_per_layer (\(formatRAMBytes(pleBytes.rawValue))) on disk and fit within \(formatRAMBytes(budget.rawValue))."
     }
 }

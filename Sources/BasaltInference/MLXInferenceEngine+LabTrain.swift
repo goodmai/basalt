@@ -252,33 +252,44 @@ extension MLXInferenceEngine {
         guard let first = chosen.min(), chosen.allSatisfy(blocks.indices.contains) else {
             throw .invalidRequestStructure(details: "train: layers must be a non-empty subset of 0..<\(blocks.count)")
         }
+        let isPlainLoRA = fineTuneType == .lora
         let defaultKeys = (model as? LoRAModel)?.loraDefaultKeys
-            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { ($0.1 is Linear && restorable($0.1)) ? $0.0 : nil }))
+            ?? Array(Set(blocks.flatMap { $0.namedModules() }.compactMap { ($0.1 is Linear && (isPlainLoRA ? restorableForLoRA($0.1) : restorable($0.1))) ? $0.0 : nil }))
         let targetKeys = (keys ?? defaultKeys).sorted()
         let parameters = LoRAConfiguration.LoRAParameters(rank: rank, scale: scale, keys: targetKeys)
         model.freeze()
-        replaceLoRA(in: blocks, indices: Set(chosen), parameters: parameters, fineTuneType: fineTuneType)
+        try replaceLoRA(in: blocks, indices: Set(chosen), parameters: parameters, fineTuneType: fineTuneType)
         model.invalidateCompiledTraces()
-        guard !model.trainableParameters().flattened().isEmpty else {
+        let trainable = model.trainableParameters().flattened()
+        guard !trainable.isEmpty else {
             detachLoRA(from: model, blocks: blocks)
             throw .invalidRequestStructure(details: "train: the chosen layers have no plain or quantized linear projection to adapt")
         }
+        eval(trainable.map(\.1))
         return LoRAConfiguration(numLayers: blocks.count - first, fineTuneType: fineTuneType, loraParameters: parameters)
     }
 
     static func replaceLoRA(
         in blocks: [Module], indices: Set<Int>, parameters: LoRAConfiguration.LoRAParameters,
         fineTuneType: LoRAConfiguration.FineTuneType = .lora
-    ) {
+    ) throws(BasaltError) {
         let keys = parameters.keys ?? []
+        let isPlainLoRA = fineTuneType == .lora
         for index in indices where blocks.indices.contains(index) {
-            let update: [(String, Module)] = blocks[index].namedModules().compactMap { key, module -> (String, Module)? in
-                guard keys.contains(key), let linear = module as? Linear, restorable(linear) else { return nil }
+            var update: [(String, Module)] = []
+            for (key, module) in blocks[index].namedModules() {
+                guard keys.contains(key), let linear = module as? Linear,
+                      isPlainLoRA ? restorableForLoRA(linear) : restorable(linear) else { continue }
                 let replacement: Module = switch fineTuneType {
-                case .lora: LoRALinear.from(linear: linear, rank: parameters.rank, scale: parameters.scale, dropout: parameters.dropout)
+                case .lora:
+                    if ExtendedLoRAContainer.isExtendedLinear(linear) {
+                        try SpectralLoRALinear.wrappedModule(linear: linear, rank: parameters.rank, scale: parameters.scale, initMethod: .standard)
+                    } else {
+                        LoRALinear.from(linear: linear, rank: parameters.rank, scale: parameters.scale, dropout: parameters.dropout)
+                    }
                 case .dora: DoRALinear.from(linear: linear, rank: parameters.rank, scale: parameters.scale, dropout: parameters.dropout)
                 }
-                return (key, replacement)
+                update.append((key, replacement))
             }
             if !update.isEmpty { blocks[index].update(modules: .unflattened(update)) }
         }
@@ -292,6 +303,7 @@ extension MLXInferenceEngine {
             if !update.isEmpty { block.update(modules: .unflattened(update)) }
         }
         model.unfreeze()
+        for (_, module) in model.namedModules() where module is Quantized { module.freeze(recursive: false) }
         model.invalidateCompiledTraces()
     }
 }

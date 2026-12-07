@@ -36,6 +36,10 @@ struct GRPOTaskSlot: Sendable {
     let taskIndex: Int
 }
 
+struct GRPOReferenceSnapshot {
+    let weights: [(String, MLXArray)]
+}
+
 struct GRPORoundsOutcome: Sendable {
     let losses: [Float]
     let meanRewards: [Float]
@@ -194,7 +198,8 @@ extension GRPOTrainer {
         rollouts: [GRPORollout],
         advantages: [Float],
         model: any LanguageModel,
-        computeRef: Bool = true
+        computeRef: Bool = true,
+        reference: GRPOReferenceSnapshot? = nil
     ) -> PreparedGRPOGroup {
         let active = zip(rollouts, advantages).filter { !$0.0.responseIds.isEmpty }
         guard !active.isEmpty else {
@@ -207,8 +212,9 @@ extension GRPOTrainer {
             Memory.clearCache()
             return vals
         }
-        let refList: [[Float]] = computeRef
-            ? ADPOTrainer.withReferencePolicy(in: model) {
+        let refList: [[Float]]
+        if computeRef {
+            let compute: () -> [[Float]] = {
                 active.map { rollout, _ in
                     let lp = ADPOTrainer.tokenLogProbs(model: model, promptIds: promptIds, responseIds: rollout.responseIds)
                     eval(lp)
@@ -217,7 +223,14 @@ extension GRPOTrainer {
                     return vals
                 }
             }
-            : active.map { rollout, _ in Array(repeating: Float(0), count: rollout.responseIds.count) }
+            if let reference {
+                refList = ADPOTrainer.withTrainableWeights(reference.weights, in: model, compute)
+            } else {
+                refList = ADPOTrainer.withReferencePolicy(in: model, compute)
+            }
+        } else {
+            refList = active.map { rollout, _ in Array(repeating: Float(0), count: rollout.responseIds.count) }
+        }
         var prepared: [PreparedGRPORollout] = []
         prepared.reserveCapacity(active.count)
         for idx in active.indices {
@@ -244,6 +257,10 @@ extension GRPOTrainer {
         if let trainingOpt = optimizer as? TrainingOptimizer, trainingOpt.usesQKClip {
             try QKClipController.validateTrainableSupport(for: model, prefix: "grpo")
         }
+        let wasTraining = model.training
+        model.train(true)
+        defer { model.train(wasTraining) }
+        eval(model as Module)
         let epochs = max(1, config.ppoEpochs)
         let trackClip = monitor.isEnabled
         let singleStepFn = valueAndGrad(model: model as Module) { _, item in

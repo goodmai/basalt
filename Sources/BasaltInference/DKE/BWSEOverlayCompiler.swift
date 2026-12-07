@@ -61,8 +61,21 @@ public struct DKERuleCompiler: Sendable {
         runner: any PartialForwardCapable,
         tokenizer: any MLXLMCommon.Tokenizer
     ) throws -> (keyBits: [UInt16], threshold: Float, targetTokens: [Int32]) {
+        let anchors = try compileRuleAnchors(rule, runner: runner, tokenizer: tokenizer)
+        let firstKey = Array(anchors.keyBits.prefix(calibration.projectedDim))
+        return (firstKey, anchors.thresholds.first ?? 0, anchors.targetTokens)
+    }
+
+    public func compileRuleAnchors(
+        _ rule: FactEditRule,
+        runner: any PartialForwardCapable,
+        tokenizer: any MLXLMCommon.Tokenizer
+    ) throws -> CompiledRuleAnchors {
         if rule.tombstone {
-            return ([UInt16](repeating: 0, count: calibration.projectedDim), 0, [])
+            return CompiledRuleAnchors(
+                keyBits: [UInt16](repeating: 0, count: calibration.projectedDim),
+                thresholds: [0],
+                targetTokens: [])
         }
         guard !rule.calibrationPrompts.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "DKE rule \(rule.id) requires at least one calibration prompt")
@@ -77,7 +90,9 @@ public struct DKERuleCompiler: Sendable {
         let transform = WhiteningCalibrator.transform(for: calibration)
         let explicitPrompts = rule.calibrationPrompts
         let syntheticPrompts = Self.expandedSyntheticTemplates(for: rule)
-        let hardPrompts = rule.hardNegativePrompts
+        let hardPrompts = rule.hardNegativePrompts.isEmpty
+            ? DKEParaphraseExpander.syntheticContrastiveNegatives(for: rule)
+            : rule.hardNegativePrompts
         let allProjected = try projectPromptsBatched(
             explicitPrompts + syntheticPrompts + hardPrompts,
             runner: runner,
@@ -88,29 +103,21 @@ public struct DKERuleCompiler: Sendable {
         let explicitVecs = Array(allProjected[0 ..< explicitEnd])
         let templateVecs = Array(allProjected[explicitEnd ..< syntheticEnd])
         let unitHards = Array(allProjected[syntheticEnd...])
-        let unitKey = try Self.buildDiscriminativeKey(
+        let compiled = try DKEAnchorCompiler.compileAnchors(
             explicit: explicitVecs,
             templates: templateVecs,
             hardNegatives: unitHards,
-            dimension: calibration.projectedDim)
-        let (est, bgMax) = try WhiteningCalibrator.estimateBoundedThreshold(
-            artifact: calibration,
-            projectedUnitKey: unitKey,
-            projectedUnitHardNegatives: unitHards,
+            calibration: calibration,
             config: thresholdConfig)
-        let threshold = Self.calibratedThreshold(
-            estimate: est,
-            empiricalBackgroundMax: bgMax,
-            explicitVecs: explicitVecs,
-            unitKey: unitKey,
-            config: thresholdConfig)
-        let keyBits = unitKey.map { Float16($0).bitPattern }
-        return (keyBits, threshold, targetTokens)
+        return CompiledRuleAnchors(
+            keyBits: compiled.keyBits,
+            thresholds: compiled.thresholds,
+            targetTokens: targetTokens)
     }
 
     public func makeSingleRuleArtifact(
         _ rule: FactEditRule,
-        compiled: (keyBits: [UInt16], threshold: Float, targetTokens: [Int32]),
+        compiled: CompiledRuleAnchors,
         defaultPrecedence: OverlayPrecedence = .base
     ) throws -> BWSEArtifact {
         let fp = try BWSEArtifact.computeOverlayFingerprint(for: [rule])
@@ -121,7 +128,8 @@ public struct DKERuleCompiler: Sendable {
                 hiddenDim: calibration.hiddenDim,
                 projectedDim: calibration.projectedDim),
             keysFP16Bits: compiled.keyBits,
-            thresholds: [compiled.threshold],
+            thresholds: compiled.thresholds,
+            anchorCounts: [UInt32(compiled.anchorCount)],
             targetTokenCounts: [UInt32(compiled.targetTokens.count)],
             targetTokens: compiled.targetTokens)
         return try BWSEArtifact(
@@ -130,7 +138,9 @@ public struct DKERuleCompiler: Sendable {
             cacheKey: key,
             compiled: payloads)
     }
+}
 
+extension DKERuleCompiler {
     public func compileArtifact(
         _ artifact: BWSEArtifact,
         runner: any PartialForwardCapable,
@@ -189,7 +199,7 @@ public struct DKERuleCompiler: Sendable {
         tokenizer: any MLXLMCommon.Tokenizer
     ) throws -> (artifact: BWSEArtifact, latencyMs: Double) {
         let started = ContinuousClock.now
-        let compiledSingle = try compileRule(rule, runner: runner, tokenizer: tokenizer)
+        let compiledSingle = try compileRuleAnchors(rule, runner: runner, tokenizer: tokenizer)
         let updated: BWSEArtifact
         if let existing,
            existing.cacheHit(
@@ -202,7 +212,7 @@ public struct DKERuleCompiler: Sendable {
             updated = try existing.withCompiledRule(
                 rule,
                 keyBits: compiledSingle.keyBits,
-                threshold: compiledSingle.threshold,
+                thresholds: compiledSingle.thresholds,
                 targetTokens: compiledSingle.targetTokens,
                 cacheKey: nextKey)
         } else if existing == nil || existing?.rules.isEmpty == true {
@@ -227,18 +237,21 @@ extension DKERuleCompiler {
     ) throws -> (payloads: BWSECompiledPayloads, nonTombstoneCount: Int) {
         var keys: [UInt16] = []
         var thresholds: [Float] = []
+        var anchorCounts: [UInt32] = []
         var counts: [UInt32] = []
         var tokens: [Int32] = []
-        keys.reserveCapacity(rules.count * calibration.projectedDim)
-        thresholds.reserveCapacity(rules.count)
+        keys.reserveCapacity(rules.count * calibration.projectedDim * 4)
+        thresholds.reserveCapacity(rules.count * 4)
+        anchorCounts.reserveCapacity(rules.count)
         counts.reserveCapacity(rules.count)
         var nonTombstones = 0
 
         for (index, rule) in rules.enumerated() {
             try Task.checkCancellation()
-            let single = try compileRule(rule, runner: runner, tokenizer: tokenizer)
+            let single = try compileRuleAnchors(rule, runner: runner, tokenizer: tokenizer)
             keys.append(contentsOf: single.keyBits)
-            thresholds.append(single.threshold)
+            thresholds.append(contentsOf: single.thresholds)
+            anchorCounts.append(UInt32(single.anchorCount))
             counts.append(UInt32(single.targetTokens.count))
             tokens.append(contentsOf: single.targetTokens)
             if !rule.tombstone { nonTombstones += 1 }
@@ -250,6 +263,7 @@ extension DKERuleCompiler {
             shape: BWSEShape(layer: calibration.layer, hiddenDim: calibration.hiddenDim, projectedDim: calibration.projectedDim),
             keysFP16Bits: keys,
             thresholds: thresholds,
+            anchorCounts: anchorCounts,
             targetTokenCounts: counts,
             targetTokens: tokens)
         return (payloads, nonTombstones)
@@ -334,135 +348,21 @@ extension DKERuleCompiler {
 }
 
 extension DKERuleCompiler {
-    private static let trailingClauses = [" is", " was", " are", " were", " in", " at", " on", " of", " to", ":"]
-    private static let locationRelations: Set<String> = [
-        "city", "location", "country", "capital", "place", "region", "state", "hq", "headquarters",
-    ]
-
     static func expandedSyntheticTemplates(for rule: FactEditRule) -> [String] {
-        guard let primary = rule.calibrationPrompts.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !primary.isEmpty else { return [] }
-        var seen = Set(rule.calibrationPrompts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-        var templates: [String] = []
-        func appendUnique(_ candidate: String) {
-            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
-            templates.append(trimmed)
-        }
-        appendAliasSubstitutions(primary: primary, aliases: rule.subjectAliases, append: appendUnique)
-        if rule.calibrationPrompts.count < 4 {
-            appendStructuralRewrites(primary: primary, append: appendUnique)
-        }
-        return Array(templates.prefix(6))
+        DKEParaphraseExpander.expandedTemplates(for: rule)
     }
 
-    private static func appendAliasSubstitutions(
-        primary: String,
-        aliases: [String],
-        append: (String) -> Void
-    ) {
-        let cleaned = aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard cleaned.count >= 2 else { return }
-        guard let matchedAlias = cleaned.first(where: { primary.range(of: $0, options: .caseInsensitive) != nil }),
-              let matchRange = primary.range(of: matchedAlias, options: .caseInsensitive) else { return }
-        for alias in cleaned where alias.caseInsensitiveCompare(matchedAlias) != .orderedSame {
-            var replaced = primary
-            replaced.replaceSubrange(matchRange, with: alias)
-            append(replaced)
-        }
-    }
-
-    private static func appendStructuralRewrites(primary: String, append: (String) -> Void) {
-        var core = primary
-        for suffix in trailingClauses where core.lowercased().hasSuffix(suffix) {
-            core = String(core.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            break
-        }
-        guard core.count >= 4 else { return }
-        append("\(core):")
-        append("What is \(core)?")
-        let lowerCore = core.lowercased()
-        guard lowerCore.hasPrefix("the "), let ofRange = lowerCore.range(of: " of ") else { return }
-        let relStart = core.index(core.startIndex, offsetBy: 4)
-        let relation = String(core[relStart ..< ofRange.lowerBound]).trimmingCharacters(in: .whitespaces)
-        var subject = String(core[ofRange.upperBound...]).trimmingCharacters(in: .whitespaces)
-        if subject.lowercased().hasPrefix("the ") {
-            subject = String(subject.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-        }
-        guard !relation.isEmpty, !subject.isEmpty else { return }
-        append("\(subject)'s \(relation) is")
-        if locationRelations.contains(relation.lowercased()) {
-            append("\(subject) is in")
-        }
-    }
-}
-
-extension DKERuleCompiler {
     static func buildDiscriminativeKey(
         explicit: [[Float]],
         templates: [[Float]],
         hardNegatives: [[Float]],
         dimension: Int
     ) throws -> [Float] {
-        guard !explicit.isEmpty else {
-            throw BasaltError.invalidRequestStructure(details: "DKE rule calibration prompts produced zero vectors")
-        }
-        let explicitCentroid = weightedNormalize(vectors: explicit, weights: Array(repeating: 1.0, count: explicit.count), dimension: dimension)
-        var positiveVectors = explicit
-        var positiveWeights = Array(repeating: 1.0, count: explicit.count)
-        for vec in templates {
-            let sim = dotProduct(vec, explicitCentroid)
-            if sim > 0.15 {
-                positiveVectors.append(vec)
-                positiveWeights.append(0.5 * sim)
-            }
-        }
-        let baseKey = weightedNormalize(vectors: positiveVectors, weights: positiveWeights, dimension: dimension)
-        return orthogonalizeAgainstHardNegatives(baseKey: baseKey, explicit: explicit, hardNegatives: hardNegatives)
-    }
-
-    private static func orthogonalizeAgainstHardNegatives(
-        baseKey: [Float],
-        explicit: [[Float]],
-        hardNegatives: [[Float]]
-    ) -> [Float] {
-        let aligned = hardNegatives.filter { dotProduct($0, baseKey) > 0.05 }
-        guard !aligned.isEmpty else { return baseKey }
-        var basis: [[Float]] = []
-        for vec in aligned {
-            var v = vec.map(Double.init)
-            for q in basis {
-                let proj = zip(v, q).reduce(0.0) { $0 + $1.0 * Double($1.1) }
-                for idx in v.indices { v[idx] -= proj * Double(q[idx]) }
-            }
-            let norm = v.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
-            if norm > 1e-4 {
-                basis.append(v.map { Float($0 / norm) })
-            }
-        }
-        guard !basis.isEmpty else { return baseKey }
-        var projection = [Double](repeating: 0, count: baseKey.count)
-        for q in basis {
-            let coeff = dotProduct(baseKey, q)
-            for idx in projection.indices { projection[idx] += coeff * Double(q[idx]) }
-        }
-        for beta in [0.85, 0.65, 0.45, 0.25] {
-            var shifted = [Double](repeating: 0, count: baseKey.count)
-            var normSq = 0.0
-            for idx in shifted.indices {
-                let val = Double(baseKey[idx]) - beta * projection[idx]
-                shifted[idx] = val
-                normSq += val * val
-            }
-            guard normSq > 1e-12 else { continue }
-            let inv = 1.0 / normSq.squareRoot()
-            let candidate = shifted.map { Float($0 * inv) }
-            let minExplicit = explicit.map { dotProduct($0, candidate) }.min() ?? 0
-            if minExplicit >= 0.72 {
-                return candidate
-            }
-        }
-        return baseKey
+        try DKEAnchorCompiler.buildDiscriminativeKey(
+            explicit: explicit,
+            templates: templates,
+            hardNegatives: hardNegatives,
+            dimension: dimension)
     }
 
     static func calibratedThreshold(
@@ -472,41 +372,12 @@ extension DKERuleCompiler {
         unitKey: [Float],
         config: DKEThresholdConfig
     ) -> Float {
-        let hardLimit = estimate.hardNegativeMax.isFinite
-            ? estimate.hardNegativeMax + config.hardNegativeMargin
-            : -.infinity
-        let rawBg = estimate.evtQuantileUCL.isFinite
-            ? estimate.evtQuantileUCL + config.backgroundMargin
-            : Double(estimate.threshold)
-        let boundedBg: Double = if empiricalBackgroundMax.isFinite {
-            min(rawBg, empiricalBackgroundMax + max(0.05, config.backgroundMargin))
-        } else {
-            rawBg
-        }
-        let combined = max(boundedBg, hardLimit)
-        let minExplicit = explicitVecs.map { dotProduct($0, unitKey) }.min() ?? 1.0
-        let upperCap = min(0.992, max(hardLimit.isFinite ? hardLimit : 0.0, minExplicit - 0.01))
-        return Float(min(combined, upperCap))
-    }
-
-    private static func weightedNormalize(vectors: [[Float]], weights: [Double], dimension: Int) -> [Float] {
-        var sum = [Double](repeating: 0, count: dimension)
-        for (vec, w) in zip(vectors, weights) {
-            for idx in 0 ..< min(dimension, vec.count) {
-                sum[idx] += Double(vec[idx]) * w
-            }
-        }
-        let normSq = sum.reduce(0.0) { $0 + $1 * $1 }
-        let invNorm = 1.0 / max(normSq, 1e-24).squareRoot()
-        return sum.map { Float($0 * invNorm) }
-    }
-
-    private static func dotProduct(_ lhs: [Float], _ rhs: [Float]) -> Double {
-        var acc = 0.0
-        for idx in 0 ..< min(lhs.count, rhs.count) {
-            acc += Double(lhs[idx]) * Double(rhs[idx])
-        }
-        return acc
+        DKEAnchorCompiler.calibratedLegacyThreshold(
+            estimate: estimate,
+            empiricalBackgroundMax: empiricalBackgroundMax,
+            explicitVecs: explicitVecs,
+            unitKey: unitKey,
+            config: config)
     }
 }
 

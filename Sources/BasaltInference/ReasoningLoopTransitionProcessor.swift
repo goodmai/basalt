@@ -4,38 +4,79 @@ import MLXLMCommon
 import BasaltCore
 
 public struct ReasoningLoopDetector: Sendable, Equatable {
-    public static let defaultMinReasoningTokens = 64
+    public static let defaultMinReasoningTokens = 128
     public static let defaultWindowSize = 512
+    public static let defaultRecentWindowSize = 128
     public static let defaultNGramSize = 4
+    public static let defaultConfirmationTokens = 4
+    public static let defaultMaxTrailingFreshTokens = 16
 
     public let threshold: Double
     public let minReasoningTokens: Int
     public let windowSize: Int
+    public let recentWindowSize: Int
     public let ngramSize: Int
+    public let confirmationTokens: Int
     public private(set) var reasoningTokenCount = 0
+    public private(set) var consecutiveAboveThreshold = 0
+    public private(set) var trailingFreshTokens = 0
     private var window: [Int] = []
 
     public init(
         threshold: Double,
         minReasoningTokens: Int = defaultMinReasoningTokens,
         windowSize: Int = defaultWindowSize,
-        ngramSize: Int = defaultNGramSize
+        ngramSize: Int = defaultNGramSize,
+        recentWindowSize: Int = defaultRecentWindowSize,
+        confirmationTokens: Int = defaultConfirmationTokens
     ) {
         self.threshold = threshold
         self.ngramSize = max(1, ngramSize)
         self.minReasoningTokens = max(1, minReasoningTokens)
         self.windowSize = max(self.ngramSize + 1, windowSize)
+        self.recentWindowSize = min(self.windowSize, max(self.ngramSize + 1, recentWindowSize))
+        self.confirmationTokens = max(1, confirmationTokens)
     }
 
     public var currentLoopRate: Double {
         ReasoningTelemetryMath.nGramRepetitionRate(tokens: window, n: ngramSize)
     }
 
+    public var recentLoopRate: Double {
+        guard window.count >= recentWindowSize else { return 0.0 }
+        return ReasoningTelemetryMath.nGramRepetitionRate(
+            tokens: Array(window.suffix(recentWindowSize)),
+            n: ngramSize
+        )
+    }
+
+    public var effectiveLoopRate: Double {
+        guard recentWindowSize < window.count else { return currentLoopRate }
+        return max(currentLoopRate, recentLoopRate)
+    }
+
+    public var isActivelyLooping: Bool {
+        trailingFreshTokens <= Self.defaultMaxTrailingFreshTokens
+    }
+
+    public var nudgeProgress: Double {
+        guard reasoningTokenCount >= minReasoningTokens,
+              ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold),
+              isActivelyLooping
+        else { return 0.0 }
+        let onset = threshold * 0.5
+        let rate = effectiveLoopRate
+        guard rate >= onset else { return 0.0 }
+        return min(1.0, (rate - onset) / max(threshold - onset, 1e-9))
+    }
+
     public var shouldTransition: Bool {
         guard reasoningTokenCount >= minReasoningTokens,
-              ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold)
+              ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold),
+              isActivelyLooping,
+              consecutiveAboveThreshold >= confirmationTokens
         else { return false }
-        return currentLoopRate >= threshold
+        return effectiveLoopRate >= threshold
     }
 
     public mutating func record(_ tokenId: Int) {
@@ -44,21 +85,66 @@ public struct ReasoningLoopDetector: Sendable, Equatable {
         if window.count > windowSize {
             window.removeFirst(window.count - windowSize)
         }
+        let repeatedTail = window.count > ngramSize && latestNGramRepeatedInWindow()
+        if window.count > ngramSize {
+            trailingFreshTokens = repeatedTail ? 0 : (trailingFreshTokens + 1)
+        }
+        if ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold),
+           isActivelyLooping,
+           effectiveLoopRate >= threshold {
+            if repeatedTail {
+                consecutiveAboveThreshold += 1
+            }
+        } else {
+            consecutiveAboveThreshold = 0
+        }
     }
 
     public mutating func reset() {
         reasoningTokenCount = 0
+        consecutiveAboveThreshold = 0
+        trailingFreshTokens = 0
         window.removeAll(keepingCapacity: true)
+    }
+
+    private func latestNGramRepeatedInWindow() -> Bool {
+        let count = window.count
+        guard count > ngramSize else { return false }
+        let tailStart = count - ngramSize
+        let first = window[tailStart]
+        for start in 0 ..< tailStart where window[start] == first {
+            var matched = true
+            for offset in 1 ..< ngramSize where window[start + offset] != window[tailStart + offset] {
+                matched = false
+                break
+            }
+            if matched { return true }
+        }
+        return false
     }
 }
 
 public struct ReasoningLoopTransitionProcessor: LogitProcessor {
+    public static let defaultClosingNudgeMaxBias: Float = 2.5
+
     public struct Spec: Sendable, Equatable {
         public let detector: ReasoningLoopDetector
         public let transitionTokenIds: [Int]
         public let startTokenIds: [Int]
         public let endTokenSequences: [[Int]]
         public let startsInReasoning: Bool
+        public var repetitionPenalty: IntraReasoningRepetitionPenalty = .disabled
+        public var closingNudgeMaxBias: Float = 0
+
+        public func withDampening(
+            repetitionPenalty: IntraReasoningRepetitionPenalty = .disabled,
+            closingNudgeMaxBias: Float = 0
+        ) -> Spec {
+            var copy = self
+            copy.repetitionPenalty = repetitionPenalty
+            copy.closingNudgeMaxBias = max(0, closingNudgeMaxBias.isFinite ? closingNudgeMaxBias : 0)
+            return copy
+        }
     }
 
     public enum Phase: Equatable, Sendable {
@@ -72,7 +158,9 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
     public let endTokenSequences: [[Int]]
     public let transitionTokenIds: [Int]
     public let startsInReasoning: Bool
+    public let closingNudgeMaxBias: Float
     public private(set) var detector: ReasoningLoopDetector
+    public private(set) var repetitionPenalty: IntraReasoningRepetitionPenalty
     public private(set) var phase: Phase
     public private(set) var didTriggerTransition = false
     private var pending: [Int] = []
@@ -80,13 +168,15 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
     private var recentTokens: [Int] = []
 
     public init(_ spec: Spec) {
-        self.init(
-            detector: spec.detector,
-            transitionTokenIds: spec.transitionTokenIds,
-            startTokenIds: spec.startTokenIds,
-            endTokenSequences: spec.endTokenSequences,
-            startsInReasoning: spec.startsInReasoning
-        )
+        self.detector = spec.detector
+        self.transitionTokenIds = spec.transitionTokenIds
+        self.startTokenIds = spec.startTokenIds
+        self.endTokenSequences = spec.endTokenSequences.filter { !$0.isEmpty }
+        self.startsInReasoning = spec.startsInReasoning
+        self.repetitionPenalty = spec.repetitionPenalty
+        self.closingNudgeMaxBias = max(0, spec.closingNudgeMaxBias.isFinite ? spec.closingNudgeMaxBias : 0)
+        let active = !spec.transitionTokenIds.isEmpty || spec.repetitionPenalty.isEnabled
+        self.phase = active ? (spec.startsInReasoning ? .observingReasoning : .awaitingStart) : .finished
     }
 
     public init(
@@ -96,12 +186,13 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
         endTokenSequences: [[Int]],
         startsInReasoning: Bool = true
     ) {
-        self.detector = detector
-        self.transitionTokenIds = transitionTokenIds
-        self.startTokenIds = startTokenIds
-        self.endTokenSequences = endTokenSequences.filter { !$0.isEmpty }
-        self.startsInReasoning = startsInReasoning
-        self.phase = transitionTokenIds.isEmpty ? .finished : (startsInReasoning ? .observingReasoning : .awaitingStart)
+        self.init(Spec(
+            detector: detector,
+            transitionTokenIds: transitionTokenIds,
+            startTokenIds: startTokenIds,
+            endTokenSequences: endTokenSequences,
+            startsInReasoning: startsInReasoning
+        ))
     }
 
     public init(
@@ -111,22 +202,26 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
         endTokenId: Int,
         startsInReasoning: Bool = true
     ) {
-        self.init(
+        self.init(Spec(
             detector: detector,
             transitionTokenIds: transitionTokenIds,
             startTokenIds: startTokenId.map { [$0] } ?? [],
             endTokenSequences: [[endTokenId]],
             startsInReasoning: startsInReasoning
-        )
+        ))
     }
 
     public static func makeSpec(
         detector: ReasoningLoopDetector,
         reasoning: ReasoningConfig,
-        transition: ReasoningBudgetTransition,
-        tokenizer: any MLXLMCommon.Tokenizer
+        transition: ReasoningBudgetTransition?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        repetitionPenalty: Double? = nil,
+        closingNudgeMaxBias: Float = defaultClosingNudgeMaxBias
     ) -> Spec? {
-        guard ReasoningTelemetryMath.isValidReasoningLoopThreshold(detector.threshold) else { return nil }
+        let loopEnabled = ReasoningTelemetryMath.isValidReasoningLoopThreshold(detector.threshold)
+        let penaltyEnabled = repetitionPenalty.map(ReasoningTelemetryMath.isValidReasoningRepetitionPenalty) == true
+        guard loopEnabled || penaltyEnabled else { return nil }
         let startIds = tokenizer.encode(text: reasoning.startDelimiter, addSpecialTokens: false)
         var endSequences: [[Int]] = []
         for delimiter in [reasoning.endDelimiter] + reasoning.implicitEndDelimiters {
@@ -134,26 +229,45 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
             if !ids.isEmpty, !endSequences.contains(ids) { endSequences.append(ids) }
         }
         guard !endSequences.isEmpty else { return nil }
-        let forcedText = transition.beforeEndDelimiter + reasoning.endDelimiter + transition.afterEndDelimiter
-        let transitionIds = tokenizer.encode(text: forcedText, addSpecialTokens: false)
-        guard !transitionIds.isEmpty, transitionIds.allSatisfy({ $0 >= 0 && $0 <= Int(Int32.max) }) else { return nil }
+        var transitionIds: [Int] = []
+        if loopEnabled {
+            guard let transition else { return nil }
+            let forcedText = transition.beforeEndDelimiter + reasoning.endDelimiter + transition.afterEndDelimiter
+            transitionIds = tokenizer.encode(text: forcedText, addSpecialTokens: false)
+            guard !transitionIds.isEmpty, transitionIds.allSatisfy({ $0 >= 0 && $0 <= Int(Int32.max) }) else { return nil }
+        }
+        let protected = Set(startIds + endSequences.flatMap { $0 })
+        let penaltyState = repetitionPenalty.map {
+            IntraReasoningRepetitionPenalty(penalty: $0, protectedTokenIds: protected)
+        } ?? .disabled
         return Spec(
             detector: detector,
             transitionTokenIds: transitionIds,
             startTokenIds: startIds,
             endTokenSequences: endSequences,
             startsInReasoning: false
+        ).withDampening(
+            repetitionPenalty: penaltyState,
+            closingNudgeMaxBias: loopEnabled ? closingNudgeMaxBias : 0
         )
     }
 
     public static func make(
         detector: ReasoningLoopDetector,
         reasoning: ReasoningConfig,
-        transition: ReasoningBudgetTransition,
-        tokenizer: any MLXLMCommon.Tokenizer
+        transition: ReasoningBudgetTransition?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        repetitionPenalty: Double? = nil,
+        closingNudgeMaxBias: Float = defaultClosingNudgeMaxBias
     ) -> ReasoningLoopTransitionProcessor? {
-        makeSpec(detector: detector, reasoning: reasoning, transition: transition, tokenizer: tokenizer)
-            .map(ReasoningLoopTransitionProcessor.init)
+        makeSpec(
+            detector: detector,
+            reasoning: reasoning,
+            transition: transition,
+            tokenizer: tokenizer,
+            repetitionPenalty: repetitionPenalty,
+            closingNudgeMaxBias: closingNudgeMaxBias
+        ).map(ReasoningLoopTransitionProcessor.init)
     }
 
     public func copy() -> ReasoningLoopTransitionProcessor {
@@ -162,11 +276,12 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
 
     public mutating func prompt(_ prompt: MLXArray) {
         detector.reset()
+        repetitionPenalty.reset()
         pending.removeAll(keepingCapacity: true)
         deferredTokens.removeAll(keepingCapacity: true)
         recentTokens.removeAll(keepingCapacity: true)
         didTriggerTransition = false
-        guard !transitionTokenIds.isEmpty else {
+        guard !transitionTokenIds.isEmpty || repetitionPenalty.isEnabled else {
             phase = .finished
             return
         }
@@ -179,8 +294,21 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
     }
 
     public func process(logits: MLXArray) -> MLXArray {
-        guard case .forcing(let index) = phase, index < transitionTokenIds.count else { return logits }
-        return Self.constrain(logits, to: transitionTokenIds[index])
+        switch phase {
+        case .forcing(let index) where index < transitionTokenIds.count:
+            return Self.constrain(logits, to: transitionTokenIds[index])
+        case .observingReasoning:
+            var adjusted = repetitionPenalty.apply(to: logits)
+            if closingNudgeMaxBias > 0, let closerId = singleTokenCloserId {
+                let progress = detector.nudgeProgress
+                if progress > 0 {
+                    adjusted = Self.addBias(to: adjusted, tokenId: closerId, bias: closingNudgeMaxBias * Float(progress))
+                }
+            }
+            return adjusted
+        case .awaitingStart, .forcing, .finished:
+            return logits
+        }
     }
 
     public mutating func didSample(token: MLXArray) {
@@ -193,7 +321,11 @@ public struct ReasoningLoopTransitionProcessor: LogitProcessor {
 extension ReasoningLoopTransitionProcessor {
     private var needsImmediateTracking: Bool {
         if case .forcing = phase { return true }
-        return false
+        return repetitionPenalty.isEnabled
+    }
+
+    private var singleTokenCloserId: Int? {
+        endTokenSequences.first(where: { $0.count == 1 })?.first
     }
 
     private mutating func drainDeferred(keep: Int) {
@@ -231,7 +363,7 @@ extension ReasoningLoopTransitionProcessor {
             if inside { phase = .observingReasoning }
         case .observingReasoning:
             observeReasoning(tokenId)
-            if phase == .observingReasoning, pending.isEmpty, detector.shouldTransition {
+            if phase == .observingReasoning, pending.isEmpty, !transitionTokenIds.isEmpty, detector.shouldTransition {
                 triggerPending = true
             }
         }
@@ -241,6 +373,7 @@ extension ReasoningLoopTransitionProcessor {
         pending.append(tokenId)
         if endTokenSequences.contains(pending) {
             pending.removeAll(keepingCapacity: true)
+            repetitionPenalty.reset()
             phase = .finished
             return
         }
@@ -249,6 +382,7 @@ extension ReasoningLoopTransitionProcessor {
         for index in 0 ..< committedCount {
             let committed = pending[index]
             detector.record(committed)
+            repetitionPenalty.record(committed)
             recordRecent(committed)
         }
         pending = held
@@ -265,7 +399,8 @@ extension ReasoningLoopTransitionProcessor {
                 }
             }
         }
-        guard phase == .observingReasoning, pending.isEmpty, detector.shouldTransition else { return }
+        guard phase == .observingReasoning, pending.isEmpty, !transitionTokenIds.isEmpty, detector.shouldTransition else { return }
+        repetitionPenalty.reset()
         let matched = matchedTransitionPrefixLength()
         if matched >= transitionTokenIds.count {
             phase = .finished
@@ -293,7 +428,9 @@ extension ReasoningLoopTransitionProcessor {
         }
         return 0
     }
+}
 
+extension ReasoningLoopTransitionProcessor {
     private mutating func advanceBoundary(_ tokenId: Int, inside: inout Bool) {
         pending.append(tokenId)
         if inside {
@@ -338,5 +475,16 @@ extension ReasoningLoopTransitionProcessor {
             logits.shape, values: MLXArray.maskFill(for: logits.dtype), dtype: logits.dtype)
         let allowed = MLXArray.zeros(indexShape, dtype: logits.dtype)
         return putAlong(masked, indices, values: allowed, axis: -1)
+    }
+
+    private static func addBias(to logits: MLXArray, tokenId: Int, bias: Float) -> MLXArray {
+        guard logits.ndim >= 1, bias.isFinite, bias != 0 else { return logits }
+        let vocabularySize = logits.dim(-1)
+        guard tokenId >= 0, tokenId < vocabularySize else { return logits }
+        let indexShape = Array(logits.shape.dropLast()) + [1]
+        let indices = MLXArray.full(indexShape, values: MLXArray(Int32(tokenId)), dtype: .int32)
+        let current = takeAlong(logits, indices, axis: -1).asType(.float32)
+        let boosted = (current + MLXArray(bias, dtype: .float32)).asType(logits.dtype)
+        return putAlong(logits, indices, values: boosted, axis: -1)
     }
 }

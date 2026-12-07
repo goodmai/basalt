@@ -335,6 +335,7 @@ extension FusedPrefillD512Tests {
     @Test("TinyModel .gemma4KEqV512 prefill+decode token parity and KEqVRowKVCache D=512 parity (#228)")
     func tinyModelGemma4D512AndKEqVParity() throws {
         let model = try TinyModel.make(.gemma4KEqV512)
+        model.train(false)
         let prompt = (0 ..< 64).map { Int32(5 + ($0 * 7) % 120) }
         let stockCaches = try model.newCache(parameters: nil)
         let rawWrappedBase = try model.newCache(parameters: nil)

@@ -149,11 +149,26 @@ extension GenerateParameters {
         return reporting
     }
 
-    func capped(for model: any LanguageModel, promptTokens: Int, scratch: PrefillAttentionScratch? = nil) -> GenerateParameters {
-        guard let cap = (model as? Inkling2Model)?.prefillStepCap(keys: promptTokens) ?? scratch?.stepCap(keys: promptTokens) else { return self }
-        var capped = self
-        capped.prefill.stepSize = min(prefill.stepSize ?? PrefillParameters.defaultStepSize, cap)
-        return capped
+    func capped(
+        for model: any LanguageModel,
+        promptTokens: Int,
+        newTokens: Int? = nil,
+        scratch: PrefillAttentionScratch? = nil,
+        allowBlockedD512: Bool = false
+    ) -> GenerateParameters {
+        if let cap = (model as? Inkling2Model)?.prefillStepCap(keys: promptTokens) {
+            var capped = self
+            capped.prefill.stepSize = min(prefill.stepSize ?? PrefillParameters.defaultStepSize, cap)
+            return capped
+        }
+        guard let scratch else { return self }
+        var adjusted = self
+        adjusted.prefill = scratch.applying(
+            to: prefill,
+            keys: promptTokens,
+            newTokens: newTokens ?? promptTokens,
+            allowBlockedD512: allowBlockedD512)
+        return adjusted
     }
 
     var lastRowPrefill: GenerateParameters {
@@ -252,7 +267,7 @@ struct GenerationLauncher {
             prompt: PromptLookupTokenIterator.Prompt(input: input, history: input.text.tokens.asArray(Int.self)), model: model, cache: activeCache,
             decoding: DecodingSettings(
                 processor: components.makeProcessor(parameters: launchParams),
-                parameters: launchParams,
+                parameters: launchParams.lastRowPrefill,
                 forwardProbe: context.probe),
             lookup: quantizing), layers: activeCache)
     }
@@ -367,7 +382,7 @@ struct GenerationLauncher {
             return launching(try PromptLookupTokenIterator(
                 prompt: PromptLookupTokenIterator.Prompt(input: tail, history: input.text.tokens.asArray(Int.self)), model: context.model,
                 cache: cache.layers, state: head.state,
-                decoding: DecodingSettings(processor: processor, parameters: launchParams, forwardProbe: context.probe),
+                decoding: DecodingSettings(processor: processor, parameters: launchParams.lastRowPrefill, forwardProbe: context.probe),
                 lookup: lookup))
         }
         let patchGraph = patchResiduals.isEmpty ? nil : CoDesignModelGraph(context.model, hints: options?.coDesignHints)

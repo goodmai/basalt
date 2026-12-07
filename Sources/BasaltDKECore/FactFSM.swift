@@ -223,6 +223,13 @@ public struct FactFSM: Sendable {
         lastObservedScores = scores
     }
 
+    public func hasWinningRule(
+        l0Window: AhoCorasickWindowState?,
+        scores: [RuleResidualScore]
+    ) -> Bool {
+        winningRuleIndex(l0Window: l0Window, scores: scores) != nil
+    }
+
     public func planAction(
         logits: Span<Float>,
         l0Window: AhoCorasickWindowState?,

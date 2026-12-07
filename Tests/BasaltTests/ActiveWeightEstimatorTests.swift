@@ -96,5 +96,22 @@ struct ActiveWeightEstimatorEmbeddingTests {
         let expected = UInt64((total - position + position / 24).rounded())
         #expect(ActiveWeightEstimator.activeBytes(model: model, expertsPerToken: nil) == expected)
     }
+
+    @Test("A disk-backed per-layer token table (DiskEmbedding) and its placeholder are excluded from active resident bytes (#940)", arguments: [false, true])
+    func diskBackedPerLayerTableExcluded(quantized: Bool) async throws {
+        let directory = try DiskEmbeddingTests.checkpoint(quantized: quantized)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let resident = try await loadModelContainer(from: directory, using: ByteTokenizerLoader())
+        let disk = try await DiskEmbeddingTests.onDisk(directory)
+        let (residentActive, pleRowBytes) = try await resident.perform { (context: ModelContext) throws -> (UInt64, Double) in
+            let params = Self.parameters(context.model)
+            let rows = try #require(params["model.\(DiskEmbeddingLoader.tableName).weight"]).dim(0)
+            let tableBytes = Double(params.filter { $0.key.hasPrefix("model.\(DiskEmbeddingLoader.tableName).") }.values.reduce(0) { $0 + $1.nbytes })
+            return (ActiveWeightEstimator.activeBytes(model: context.model, expertsPerToken: nil), tableBytes / Double(rows))
+        }
+        let diskActive = await disk.perform { ActiveWeightEstimator.activeBytes(model: $0.model, expertsPerToken: nil) }
+        #expect(diskActive == UInt64((Double(residentActive) - pleRowBytes).rounded()))
+        #expect(diskActive < residentActive)
+    }
 }
 

@@ -65,26 +65,39 @@ public enum EVTThresholdEngine {
         return scores
     }
 
+    public static func highQuantile(of scores: [Float], probability: Double) -> Double {
+        let valid = scores.filter(\.isFinite).sorted()
+        guard !valid.isEmpty else { return -.infinity }
+        let clamped = min(max(probability, 0.0), 1.0)
+        let index = min(valid.count - 1, max(0, Int((Double(valid.count - 1) * clamped).rounded(.down))))
+        return Double(valid[index])
+    }
+
     public static func estimateThreshold(
         backgroundScores: [Float],
         hardNegativeScores: [Float],
         config: DKEThresholdConfig = DKEThresholdConfig()
     ) -> DKEThresholdEstimate {
-        let validBg = backgroundScores.filter(\.isFinite).map(Double.init).sorted()
+        let validBg = backgroundScores.filter(\.isFinite).sorted()
         let hardMax = hardNegativeScores.filter(\.isFinite).map(Double.init).max() ?? -.infinity
         let hardLimit = hardMax.isFinite ? hardMax + config.hardNegativeMargin : -.infinity
 
-        guard let empiricalMax = validBg.last else {
+        guard let rawMax = validBg.last else {
             return DKEThresholdEstimate(
                 threshold: hardLimit.isFinite ? Float(hardLimit) : 0,
                 evtQuantileUCL: -.infinity, evtPointEstimate: -.infinity, hardNegativeMax: hardMax,
                 exceedanceThresholdU: -.infinity, xi: 0, sigma: 0, usedFallback: true)
         }
+        let empiricalMax = Double(rawMax)
 
         let n = validBg.count
         let tailCount = min(n - 1, max(config.minExceedances, Int((Double(n) * config.exceedanceFraction).rounded(.down))))
-        let u = validBg[max(0, n - tailCount - 1)]
-        let exceedances = validBg[(max(0, n - tailCount - 1) + 1)...].map { $0 - u }.filter { $0 > 0 }
+        let thresholdIndex = max(0, n - tailCount - 1)
+        let u = Double(validBg[thresholdIndex])
+        let exceedances = validBg[(thresholdIndex + 1)...].compactMap { value -> Double? in
+            let diff = Double(value) - u
+            return diff > 0 ? diff : nil
+        }
         let zetaU = Double(exceedances.count) / Double(n)
 
         guard exceedances.count >= 10, config.tailProbability > 0, config.tailProbability < 1, zetaU > config.tailProbability else {

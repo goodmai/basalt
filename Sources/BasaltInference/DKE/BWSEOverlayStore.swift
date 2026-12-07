@@ -21,6 +21,10 @@ public struct CompiledOverlaySnapshot: Sendable, Equatable {
     public let interventionConfig: DKEInterventionConfig
     public let cacheKeySummary: String
 
+    public var totalAnchorCount: Int {
+        rules.reduce(0) { $0 + $1.anchorThresholds.count }
+    }
+
     public static func == (lhs: CompiledOverlaySnapshot, rhs: CompiledOverlaySnapshot) -> Bool {
         lhs.generation == rhs.generation
             && lhs.overlayNames == rhs.overlayNames
@@ -211,7 +215,7 @@ public actor BWSEOverlayStore {
         let started = ContinuousClock.now
         let compiledSingle = try await container.performEvaluating(nonSendable: ()) { context, _ in
             let runner = PartialForwardRunner(model: context.model, modelDirectory: modelDirectory)
-            return try compiler.compileRule(rule, runner: runner, tokenizer: context.tokenizer)
+            return try compiler.compileRuleAnchors(rule, runner: runner, tokenizer: context.tokenizer)
         }
         let existingEntry = overlays[name]
         let updated: BWSEArtifact
@@ -225,7 +229,7 @@ public actor BWSEOverlayStore {
             updated = try latest.withCompiledRule(
                 rule,
                 keyBits: compiledSingle.keyBits,
-                threshold: compiledSingle.threshold,
+                thresholds: compiledSingle.thresholds,
                 targetTokens: compiledSingle.targetTokens,
                 cacheKey: compiler.makeCacheKey(overlayFP: latest.overlayFP))
         } else if existingEntry == nil || existingEntry?.artifact.rules.isEmpty == true {

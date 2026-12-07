@@ -116,6 +116,19 @@ public final class SpectralLoRALinear: Linear, SpectralLoRAAdapterLayer {
         loftqIterations: Int = 5
     ) throws(BasaltError) {
         let dtype = PEFTLoRAReader.computeType(of: linear)
+        if initMethod == .standard, Self.usesCustomBaseWrapper(linear) {
+            let (outDims, inDims) = linear.shape
+            let bound = Float(1.0) / Float(max(1, inDims)).squareRoot()
+            let a = MLXRandom.uniform(low: -bound, high: bound, [inDims, rank], dtype: .float32)
+            let b = MLXArray.zeros([rank, outDims], dtype: .float32)
+            try self.init(
+                linear: linear,
+                scale: scale,
+                initMethod: .standard,
+                factors: SpectralPreparedFactors(a: a, b: b)
+            )
+            return
+        }
         if let customMeta = QuantAlignedTargetFormat.from(linear: linear), Self.usesCustomBaseWrapper(linear) {
             let dense = SpectralLoRAMath.baseDenseWeight(of: linear)
             let spec = SpectralDecomposeSpec(

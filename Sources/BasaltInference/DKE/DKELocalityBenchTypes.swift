@@ -202,11 +202,22 @@ public struct DKELocalitySuite: Sendable, Codable, Equatable {
             let prompt = row.prompt
             let target = row.target ?? row.targetNew ?? ""
             guard !prompt.isEmpty, !target.isEmpty else { continue }
-            let aliases = subj.isEmpty ? [prompt] : [subj]
-            let paras = [row.paraphrase, row.rephrase].compactMap { $0 }.filter { !$0.isEmpty }
+            var aliases = (row.aliases ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if aliases.isEmpty {
+                aliases = subj.isEmpty ? [prompt] : [subj]
+            } else if !subj.isEmpty, !aliases.contains(where: { $0.caseInsensitiveCompare(subj) == .orderedSame }) {
+                aliases.insert(subj, at: 0)
+            }
+            var paras = [row.paraphrase, row.rephrase].compactMap { $0 }.filter { !$0.isEmpty }
+            for extra in (row.paraphrases ?? []) + (row.rephrases ?? []) where !extra.isEmpty && !paras.contains(extra) {
+                paras.append(extra)
+            }
             var negatives: [DKEQACase] = []
             if let sameNeg = row.sameSubjectLocality, !sameNeg.isEmpty {
                 negatives.append(DKEQACase(prompt: sameNeg, disallowedSubstrings: [target]))
+            }
+            for extraNeg in row.sameSubjectNegatives ?? [] where !extraNeg.isEmpty {
+                negatives.append(DKEQACase(prompt: extraNeg, disallowedSubstrings: [target]))
             }
             facts.append(
                 DKELocalityFactCase(
@@ -218,7 +229,7 @@ public struct DKELocalitySuite: Sendable, Codable, Equatable {
                 ).withEvaluation(
                     paraphrases: paras,
                     sameSubjectNegatives: negatives))
-            if let loc = row.locality, !loc.isEmpty {
+            if let loc = row.locality ?? row.localityPrompt, !loc.isEmpty {
                 unrelated.append(DKEQACase(prompt: loc, expectedSubstrings: row.localityGroundTruth.map { [$0] } ?? [], disallowedSubstrings: [target]))
             }
         }
@@ -231,25 +242,35 @@ public struct DKELocalitySuite: Sendable, Codable, Equatable {
 
 private struct WikiBigEditRow: Codable {
     let subject: String?
+    let aliases: [String]?
     let prompt: String
     let target: String?
     let targetNew: String?
     let paraphrase: String?
     let rephrase: String?
+    let paraphrases: [String]?
+    let rephrases: [String]?
     let locality: String?
+    let localityPrompt: String?
     let localityGroundTruth: String?
     let sameSubjectLocality: String?
+    let sameSubjectNegatives: [String]?
 
     enum CodingKeys: String, CodingKey {
         case subject
+        case aliases
         case prompt
         case target
         case targetNew = "target_new"
         case paraphrase
         case rephrase
+        case paraphrases
+        case rephrases
         case locality
+        case localityPrompt = "locality_prompt"
         case localityGroundTruth = "locality_ground_truth"
         case sameSubjectLocality = "same_subject_locality"
+        case sameSubjectNegatives = "same_subject_negatives"
     }
 }
 

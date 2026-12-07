@@ -444,6 +444,11 @@ public struct LeJEPATrainReport: Sendable, Codable, Equatable {
     public var servedSigRegLosses: [Float]?
     public var embeddingRankBefore: Int?
     public var embeddingRankAfter: Int?
+    public var servedEffectiveRankBefore: Double?
+    public var servedEffectiveRankAfter: Double?
+    public var servedEppsPulleyBefore: Double?
+    public var servedEppsPulleyAfter: Double?
+    public var rankCollapseGuardTriggered: Bool?
     public var adapterDirectory: String?
     public var projectorPath: String?
 

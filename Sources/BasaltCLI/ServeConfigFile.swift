@@ -197,6 +197,7 @@ extension ServeConfigFile {
         "serve.speculative.experimental_mtp_draft_experts": .int("--experimental-mtp-draft-experts"),
         "serve.experimental_adaptive_thinking_budget": .flag(on: "--experimental-adaptive-thinking-budget", off: nil),
         "serve.experimental_reasoning_loop_threshold": .number("--experimental-reasoning-loop-threshold"),
+        "serve.experimental_reasoning_repetition_penalty": .number("--experimental-reasoning-repetition-penalty"),
         "serve.experimental_wsc_adapter": .flag(on: "--experimental-wsc-adapter", off: nil),
         "serve.reasoning_monitor": .flag(on: "--reasoning-monitor", off: nil),
         "serve.reasoning_monitor_policy": .text("--reasoning-monitor-policy"),

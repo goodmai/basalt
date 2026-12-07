@@ -186,7 +186,7 @@ enum LeJEPABackbone {
             scale: container.configuration.loraParameters.scale,
             dropout: container.configuration.loraParameters.dropout,
             keys: keys)
-        MLXInferenceEngine.replaceLoRA(
+        try MLXInferenceEngine.replaceLoRA(
             in: blocks, indices: indices, parameters: params, fineTuneType: container.configuration.fineTuneType)
         do {
             try model.update(parameters: container.parameters, verify: [.noUnusedKeys, .shapeMismatch])
@@ -303,6 +303,28 @@ extension LeJEPABackbone {
             if cv.item(Float.self) >= 1e-3 { return false }
         }
         return sawKeyNorm
+    }
+
+    static func makeBertEncoder(
+        configData: Data, weights: [String: MLXArray] = [:]
+    ) throws(BasaltError) -> MLXEmbedders::BertModel {
+        let model: MLXEmbedders::BertModel
+        do {
+            let config = try JSONDecoder.json5().decode(MLXEmbedders::BertConfiguration.self, from: configData)
+            model = MLXEmbedders::BertModel(config)
+        } catch {
+            throw .modelConfigurationInvalid(path: "config.json", reason: error.localizedDescription)
+        }
+        if !weights.isEmpty {
+            let sanitized = model.sanitize(weights: weights)
+            model.update(parameters: ModuleParameters.unflattened(sanitized))
+        }
+        eval(model)
+        return model
+    }
+
+    static func isEmbedderOnlyModelType(_ modelType: String) -> Bool {
+        ["bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert"].contains(modelType.lowercased())
     }
 }
 

@@ -127,6 +127,72 @@ extension ModelFitAnalyzer {
     }
 }
 
+extension ModelFitAnalyzer {
+    public static func perLayerTableBytes(in directory: URL) -> ByteCount {
+        let shards = safetensorsShards(in: directory)
+        var total: Int64 = 0
+        for url in shards {
+            guard let parsed = inspectShardPartition(at: url) else { continue }
+            total += parsed.perLayerTableBytes
+        }
+        return ByteCount(total)
+    }
+
+    public static func shouldAutoEnablePLEOnDisk(
+        directory: URL,
+        workingSetBudget: ByteCount,
+        kvBytes: ByteCount = .zero
+    ) -> Bool {
+        guard workingSetBudget > .zero,
+              perLayerTableBytes(in: directory) > .zero,
+              stackedExperts(in: directory) == nil,
+              supportsDiskPerLayerTable(in: directory) else {
+            return false
+        }
+        let resident = classifyDirectory(
+            directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, perLayerTableOnDisk: false
+        ).fitLevel
+        guard !resident.fitsResident else { return false }
+        let onDisk = classifyDirectory(
+            directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, perLayerTableOnDisk: true
+        ).fitLevel
+        return onDisk.fitsResident
+    }
+
+    private static func supportsDiskPerLayerTable(in directory: URL) -> Bool {
+        guard let config = ModelCache.config(at: directory) else { return true }
+        let unsupportedNative = config["gguf_quantization"] != nil
+            || config["qtip"] != nil
+            || config["flatquant_quantization"] != nil
+            || config["lirquant_quantization"] != nil
+            || config["nf4_quantization"] != nil
+            || config["static_w4a8"] != nil
+        guard !unsupportedNative else { return false }
+        if let quant = config["quantization"] as? [String: Any],
+           let mode = perLayerQuantMode(in: quant),
+           mode != "affine" {
+            return false
+        }
+        return true
+    }
+
+    private static func perLayerQuantMode(in quant: [String: Any]) -> String? {
+        for key in [
+            "model.embed_tokens_per_layer",
+            "language_model.model.embed_tokens_per_layer",
+            "embed_tokens_per_layer",
+        ] {
+            if let layer = quant[key] as? [String: Any] {
+                return layer["mode"] as? String ?? "affine"
+            }
+            if let enabled = quant[key] as? Bool, !enabled {
+                return nil
+            }
+        }
+        return quant["mode"] as? String
+    }
+}
+
 extension MemoryEvaluator {
     public static func qwen4ExpRecommendation(for tier: ComposeMemoryTier) -> Qwen4ExpTierRecommendation {
         let spec = qwen4ExpTierSpec(for: tier)

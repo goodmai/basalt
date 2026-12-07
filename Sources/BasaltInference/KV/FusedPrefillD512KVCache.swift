@@ -193,17 +193,19 @@ final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
+        let freshSharedKV = base.offset == 0 && keys === values
         let (allKeys, allValues) = base.update(keys: keys, values: values)
+        let activeValues = freshSharedKV ? allKeys : allValues
         if !FusedPrefillD512Kernel.isDisabled,
            queries.dim(2) > 1,
            let out = FusedPrefillD512Kernel.attention(
-               queries: queries, keys: allKeys, values: allValues, scale: scale, mask: mask)
+               queries: queries, keys: allKeys, values: activeValues, scale: scale, mask: mask)
         {
             fusedInvocationCount += 1
             return out
         }
         return MLXFast.scaledDotProductAttention(
-            queries: queries, keys: allKeys, values: allValues, scale: scale, mask: mask)
+            queries: queries, keys: allKeys, values: activeValues, scale: scale, mask: mask)
     }
 
     static func unwrapping(_ caches: [any KVCache]) -> [any KVCache] {

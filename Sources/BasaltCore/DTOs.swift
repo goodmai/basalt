@@ -101,6 +101,7 @@ public struct GenerationRequest: Codable, Sendable {
     public var repetitionPenalty: Double?
     public var thinkingBudget: Int?
     public var reasoningLoopThreshold: Double? = nil
+    public var reasoningRepetitionPenalty: Double? = nil
     public private(set) var answerTokenLimit: Int? = nil
     public var responseFormat: ResponseFormat?
     public private(set) var sessionId: String? = nil
@@ -140,7 +141,7 @@ public struct GenerationRequest: Codable, Sendable {
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
         case logprobs
         case topLogprobs = "top_logprobs"
-        case reasoningLoopThreshold
+        case reasoningLoopThreshold, reasoningRepetitionPenalty
     }
 
     public init(
@@ -222,12 +223,6 @@ public struct GenerationRequest: Codable, Sendable {
         return copy
     }
 
-    public func withMessages(_ messages: [ChatMessageInput]?) -> GenerationRequest {
-        var copy = self
-        copy.messages = messages
-        return copy
-    }
-
     public static let maximumTokens = 131_072
     public static let thinkingTransitionHeadroom = 64
     public static let maximumSequenceBreakers = 32
@@ -256,6 +251,7 @@ public struct GenerationRequest: Codable, Sendable {
         try Self.require(repetitionPenalty, in: Double.leastNonzeroMagnitude...2.0, "repetition_penalty must be in (0.0, 2.0]")
         try Self.require(thinkingBudget, in: 0...Self.maximumTokens, "thinking_budget must be in [0, \(Self.maximumTokens)]")
         try Self.require(reasoningLoopThreshold, in: Double.leastNonzeroMagnitude...1.0, "reasoningLoopThreshold must be in (0.0, 1.0]")
+        try Self.require(reasoningRepetitionPenalty, in: (1.0).nextUp...2.0, "reasoningRepetitionPenalty must be in (1.0, 2.0]")
         try Self.require(dryMultiplier, in: 0.0...Double.greatestFiniteMagnitude, "dry_multiplier must be >= 0")
         try Self.require(dryBase, in: 1.0...Double.greatestFiniteMagnitude, "dry_base must be >= 1")
         try Self.require(dryAllowedLength, in: 1...Int.max, "dry_allowed_length must be >= 1")
@@ -289,6 +285,12 @@ public struct GenerationRequest: Codable, Sendable {
 
 extension GenerationRequest {
     public static let defaultThinkingBudget = 8192
+
+    public func withMessages(_ messages: [ChatMessageInput]?) -> GenerationRequest {
+        var copy = self
+        copy.messages = messages
+        return copy
+    }
 
     public func reservingThinking() -> GenerationRequest {
         guard answerTokenLimit == nil, let answer = maxTokens, 1...Self.maximumTokens ~= answer,

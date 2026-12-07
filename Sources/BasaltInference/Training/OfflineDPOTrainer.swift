@@ -401,6 +401,7 @@ extension OfflineDPOTrainer {
         let wasTraining = model.training
         model.train(true)
         defer { model.train(wasTraining) }
+        eval(model as Module)
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
             let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
                 batchObjective(batch)

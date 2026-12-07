@@ -36,6 +36,7 @@ enum DiskEmbeddingLoader {
     static let defaultRowCacheBytes = ByteCount(32 * 1_048_576)
 
     static func loadContainer(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws -> ModelContainer? {
+        await MLXInferenceEngine.registerAliases()
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         var failure: (any Error)?
@@ -57,12 +58,7 @@ enum DiskEmbeddingLoader {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
         guard let view = try prepare(for: model, in: directory, base: base) else { return nil }
         defer { try? FileManager.default.removeItem(at: view) }
-        if InjectedBiasLoader.hasInjectedBiases(in: directory) {
-            try InjectedBiasLoader.installInjectedBiases(
-                biasKeys: InjectedBiasLoader.safetensorsBiasKeys(in: directory),
-                in: model
-            )
-        }
+        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
         return try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
     }
@@ -113,13 +109,14 @@ enum DiskEmbeddingLoader {
     ) throws -> NGramQuantization? {
         guard quantized else { return nil }
         let perLayer = base.perLayerQuantization
-        let resolved: BaseConfiguration.Quantization? = if let perLayer, perLayer.perLayerQuantization[path] != nil {
-            perLayer.quantization(layer: path)
-        } else if let perLayer, let sourcePrefix, perLayer.perLayerQuantization[sourcePrefix] != nil {
-            perLayer.quantization(layer: sourcePrefix)
-        } else {
-            perLayer?.quantization(layer: path)
+        let stripped = path.hasPrefix("language_model.")
+            ? String(path.dropFirst("language_model.".count)) : path
+        let prefixed = path.hasPrefix("language_model.") ? path : "language_model.\(path)"
+        let candidates = [path, sourcePrefix, stripped, prefixed].compactMap { $0 }
+        let matchedKey = perLayer.flatMap { table in
+            candidates.first { table.perLayerQuantization[$0] != nil }
         }
+        let resolved = perLayer?.quantization(layer: matchedKey ?? path)
         guard let (groupSize, bits, mode) = resolved?.asTuple, mode == .affine else {
             throw BasaltError.inferenceError("--experimental-ple-on-disk: \(path) is quantized without an affine quantization config; only unquantized and affine tables are read from disk — drop --experimental-ple-on-disk to load resident")
         }

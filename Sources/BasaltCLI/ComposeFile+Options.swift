@@ -23,6 +23,7 @@ extension ComposeFile.Walk {
         out.telemetryConfidenceEvery = integer(field["telemetry_confidence_every"], "\(path).telemetry_confidence_every")
         out.adaptiveThinkingBudget = flag(field["adaptive_thinking_budget"], "\(path).adaptive_thinking_budget") ?? false
         out.reasoningLoopThreshold = number(field["reasoning_loop_threshold"], "\(path).reasoning_loop_threshold")
+        out.reasoningRepetitionPenalty = number(field["reasoning_repetition_penalty"], "\(path).reasoning_repetition_penalty")
         out.samplers = flag(field["samplers"], "\(path).samplers") ?? false
         out.mtpDraftHead = flag(field["mtp_draft_head"], "\(path).mtp_draft_head") ?? false
         out.mtpDraftExperts = integer(field["mtp_draft_experts"], "\(path).mtp_draft_experts")
