@@ -13,7 +13,7 @@ enum VisionPreparedItem {
 actor VisionEmbeddingContainer {
     enum LoadedModel {
         case dinov3(DINOv3ViTModel)
-        case siglip2(SigLIP2Model, textConfig: SigLIP2TextConfiguration, tokenizer: (any MLXLMCommon.Tokenizer)?)
+        case siglip2(SigLIP2Model, textRuntime: SigLIPTextRuntimeConfig, tokenizer: (any MLXLMCommon.Tokenizer)?)
         case siglip2Vision(SigLIP2VisionModel)
     }
 

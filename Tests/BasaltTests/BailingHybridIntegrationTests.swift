@@ -296,3 +296,76 @@ extension BailingHybridIntegrationTests {
         return out
     }
 }
+
+extension BailingHybridIntegrationTests {
+    @Test("Long 576-token multi-chunk prefill (128/256 chunks and LLMModel.prepare) matches single-shot logits, greedy ids, KDA states, and absorbed MLA caches (#672)",
+          arguments: [128, 256])
+    func longChunkedPrefillMatchesSingleForwardAndStates(chunkSize: Int) throws {
+        let model = try #require(try TinyModel.make(.bailingHybrid) as? BailingHybridModel)
+        model.train(false)
+        let length = 576
+        let tokens: [Int32] = (0 ..< length).map { Int32(($0 * 37 + 13) % 256) }
+        let inputRow = MLXArray(tokens)[.newAxis]
+
+        let singleCache = try model.newCache(parameters: nil)
+        let full = model(inputRow, cache: singleCache).asType(.float32)
+        eval([full] + singleCache.flatMap { $0.innerState() })
+
+        let chunkedCache = try model.newCache(parameters: nil)
+        var pieces: [MLXArray] = []
+        for start in stride(from: 0, to: length, by: chunkSize) {
+            let end = min(length, start + chunkSize)
+            pieces.append(model(inputRow[0..., start ..< end], cache: chunkedCache).asType(.float32))
+        }
+        let chunked = concatenated(pieces, axis: 1)
+        eval([chunked] + chunkedCache.flatMap { $0.innerState() })
+
+        let logitGap = abs(chunked - full).max().item(Float.self)
+        #expect(logitGap < 1e-4, "chunkSize \(chunkSize) logit gap \(logitGap)")
+        #expect(argMax(chunked, axis: -1).asArray(Int32.self) == argMax(full, axis: -1).asArray(Int32.self))
+        try Self.assertHybridCachesMatch(chunkedCache, expected: singleCache, expectedOffset: length, tolerance: 1e-4)
+
+        let preparedCache = try model.newCache(parameters: nil)
+        let prepared = try model.prepare(
+            LMInput(tokens: MLXArray(tokens)),
+            cache: preparedCache,
+            state: nil,
+            prefill: PrefillParameters(stepSize: chunkSize)
+        )
+        guard case .tokens(let tail) = prepared else {
+            Issue.record("Expected .tokens remainder from LLMModel.prepare")
+            return
+        }
+        let tailLogits = model(tail.tokens[.newAxis], cache: preparedCache).asType(.float32)
+        eval([tailLogits] + preparedCache.flatMap { $0.innerState() })
+        let tailLast = tailLogits[0..., (-1)..., 0...]
+        let fullLast = full[0..., (-1)..., 0...]
+        let tailGap = abs(tailLast - fullLast).max().item(Float.self)
+        #expect(tailGap < 1e-4, "prepare(stepSize: \(chunkSize)) tail gap \(tailGap)")
+        #expect(argMax(tailLast, axis: -1).asArray(Int32.self) == argMax(fullLast, axis: -1).asArray(Int32.self))
+        try Self.assertHybridCachesMatch(preparedCache, expected: singleCache, expectedOffset: length, tolerance: 1e-4)
+    }
+
+    static func assertHybridCachesMatch(
+        _ actual: [any KVCache],
+        expected: [any KVCache],
+        expectedOffset: Int,
+        tolerance: Float
+    ) throws {
+        #expect(actual.count == expected.count)
+        for (layerIdx, pair) in zip(actual, expected).enumerated() {
+            if pair.0 is KVCacheSimple {
+                #expect(pair.0.offset == expectedOffset, "layer \(layerIdx) offset \(pair.0.offset) != \(expectedOffset)")
+            }
+            #expect(pair.0.offset == pair.1.offset, "layer \(layerIdx) offset mismatch \(pair.0.offset) vs \(pair.1.offset)")
+            let actualState = pair.0.state
+            let expectedState = pair.1.state
+            #expect(actualState.count == expectedState.count, "layer \(layerIdx) state slot count mismatch")
+            for (slot, arrays) in zip(actualState, expectedState).enumerated() {
+                #expect(arrays.0.shape == arrays.1.shape, "layer \(layerIdx) slot \(slot) shape mismatch")
+                let gap = abs(arrays.0.asType(.float32) - arrays.1.asType(.float32)).max().item(Float.self)
+                #expect(gap < tolerance, "layer \(layerIdx) slot \(slot) gap \(gap) >= \(tolerance)")
+            }
+        }
+    }
+}

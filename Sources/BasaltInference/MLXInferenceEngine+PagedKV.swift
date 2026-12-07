@@ -33,6 +33,6 @@ extension MLXInferenceEngine {
         guard layers.paged > 0 else {
             return logger.warn("--experimental-paged-kv does not apply: the model has no full-attention KV cache layer, and sliding-window or recurrent state is not paged; the KV cache stays stock")
         }
-        logger.info("Paged KV (experimental, #999): a request that reuses a cached prefix leases \(layers.paged) of \(layers.total) cache layers as shared \(KVBlockTable.defaultBlockTokens)-token blocks instead of copying them and copies only the block it appends into; the other \(layers.total - layers.paged) layers (sliding-window or recurrent state) and requests without a cached prefix keep the stock cache; a paged request decodes outside the batch, without speculative lookup or grammar jump-forward, and gathers its blocks with stock concatenation on every step")
+        logger.info("Paged KV (experimental, #999): a request that reuses a cached prefix leases \(layers.paged) of \(layers.total) cache layers as shared \(KVBlockTable.defaultBlockTokens)-token blocks instead of copying them and copies only the partial tail block it appends into; batched decode shares prefix blocks zero-copy across concurrent rows via the Metal paged-decode kernel; the other \(layers.total - layers.paged) layers (sliding-window or recurrent state) and cold requests keep the stock cache")
     }
 }

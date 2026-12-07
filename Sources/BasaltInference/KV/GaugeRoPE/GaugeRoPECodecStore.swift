@@ -4,20 +4,36 @@ import Foundation
 import MLX
 
 extension GaugeRoPECodec {
-    static func stored(basis: MLXArray, projection: MLXArray, layout: GaugeRoPELayout, keyDim: Int, valueDim: Int) -> GaugeRoPECodec? {
-        guard basis.ndim == 3, projection.ndim == 2, basis.dim(0) * 2 == layout.rotaryDims,
-              basis.dim(2) == min(max(1, layout.carrierRank), basis.dim(1)), keyDim >= layout.rotaryDims, valueDim > 0,
-              projection.dim(0) == basis.dim(1) * (keyDim + valueDim), projection.dim(1) > 0 else { return nil }
+    struct StoredTensors {
+        let basis: MLXArray
+        let encoder: MLXArray
+        let decoder: MLXArray
+        let mean: MLXArray
+    }
+
+    static func stored(_ tensors: StoredTensors, layout: GaugeRoPELayout, keyDim: Int, valueDim: Int) -> GaugeRoPECodec? {
+        guard tensors.basis.ndim == 3, tensors.encoder.ndim == 2, tensors.decoder.ndim == 2, tensors.mean.ndim == 1,
+              tensors.basis.dim(0) * 2 == layout.rotaryDims,
+              tensors.basis.dim(2) == min(max(1, layout.carrierRank), tensors.basis.dim(1)),
+              keyDim >= layout.rotaryDims, valueDim > 0 else { return nil }
+        let jointWidth = tensors.basis.dim(1) * (keyDim + valueDim)
+        guard tensors.encoder.dim(0) == jointWidth, tensors.encoder.dim(1) > 0,
+              tensors.decoder.dim(0) == tensors.encoder.dim(1), tensors.decoder.dim(1) == jointWidth,
+              tensors.mean.dim(0) == jointWidth else { return nil }
         return GaugeRoPECodec(
             carrier: GaugeRoPECarrier(
-                basis: basis.asType(.float32).materialized(), rotaryDims: layout.rotaryDims, numKVHeads: basis.dim(1), carrierHeads: basis.dim(2)),
-            projection: projection.asType(.float32).materialized(), ropeBase: layout.ropeBase, keyDim: keyDim, valueDim: valueDim)
+                basis: tensors.basis.asType(.float32).materialized(), rotaryDims: layout.rotaryDims,
+                numKVHeads: tensors.basis.dim(1), carrierHeads: tensors.basis.dim(2)),
+            encoder: tensors.encoder.asType(.float32).materialized(),
+            decoder: tensors.decoder.asType(.float32).materialized(),
+            mean: tensors.mean.asType(.float32).materialized(),
+            ropeBase: layout.ropeBase, keyDim: keyDim, valueDim: valueDim)
     }
 }
 
 enum GaugeRoPECodecStore {
     static let fileName = "gaugerope.safetensors"
-    static let formatVersion = "1"
+    static let formatVersion = "2"
 
     static func fingerprint(modelDirectory: URL) -> String {
         var hasher = SHA256()
@@ -42,13 +58,16 @@ enum GaugeRoPECodecStore {
         var arrays: [String: MLXArray] = [:]
         for (index, codec) in codecs {
             arrays["layers.\(index).carrier_basis"] = codec.carrier.basis
-            arrays["layers.\(index).projection"] = codec.projection
+            arrays["layers.\(index).encoder"] = codec.encoder
+            arrays["layers.\(index).decoder"] = codec.decoder
+            arrays["layers.\(index).mean"] = codec.mean
         }
         let metadata = [
             "format_version": formatVersion, "fingerprint": fingerprint,
             "rope_base": String(layout.ropeBase), "rotary_dims": String(layout.rotaryDims),
             "key_dim": String(first.keyDim), "value_dim": String(first.valueDim),
-            "carrier_rank": String(layout.carrierRank), "calibration_tokens": String(max(layout.calibrationTokens, GaugeRoPECalibration.storedCalibrationTokens)),
+            "carrier_rank": String(layout.carrierRank),
+            "calibration_tokens": String(max(layout.calibrationTokens, GaugeRoPECalibration.storedCalibrationTokens)),
         ]
         do {
             try MLX.save(arrays: arrays, metadata: metadata, url: url)
@@ -77,10 +96,15 @@ enum GaugeRoPECodecStore {
             throw refusal("does not match this model's RoPE layout (\(layout.rotaryDims) rotary dims, base \(layout.ropeBase), carrier rank \(layout.carrierRank))")
         }
         var codecs: [Int: GaugeRoPECodec] = [:]
-        for (key, projection) in arrays where key.hasSuffix(".projection") {
+        for (key, encoder) in arrays where key.hasSuffix(".encoder") {
             let parts = key.split(separator: ".")
-            guard parts.count == 3, parts[0] == "layers", let index = Int(parts[1]), let basis = arrays["layers.\(index).carrier_basis"],
-                  let codec = GaugeRoPECodec.stored(basis: basis, projection: projection, layout: layout, keyDim: keyDim, valueDim: valueDim) else {
+            guard parts.count == 3, parts[0] == "layers", let index = Int(parts[1]),
+                  let basis = arrays["layers.\(index).carrier_basis"],
+                  let decoder = arrays["layers.\(index).decoder"],
+                  let mean = arrays["layers.\(index).mean"],
+                  let codec = GaugeRoPECodec.stored(
+                    GaugeRoPECodec.StoredTensors(basis: basis, encoder: encoder, decoder: decoder, mean: mean),
+                    layout: layout, keyDim: keyDim, valueDim: valueDim) else {
                 throw refusal("has a layer entry '\(key)' whose tensors do not fit the stored dimensions")
             }
             codecs[index] = codec

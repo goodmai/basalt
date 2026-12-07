@@ -81,12 +81,12 @@ struct FluxForwardInput {
     var singleRefKV: [CachedReferenceLayerKV] = []
 }
 
-final class FluxKleinDiTModule: Module {
-    let config: ImageDiTConfig
-    let usePerceiver: Bool
-    @ModuleInfo(key: "text_enc") var textEncoder: TextConditioningEncoder
-    @ModuleInfo(key: "perceiver") var perceiver: FiboPerceiverResampler
-    @ModuleInfo(key: "vae") var vae: PatchVAECodec
+package final class FluxKleinDiTModule: Module {
+    package let config: ImageDiTConfig
+    package let usePerceiver: Bool
+    @ModuleInfo(key: "text_enc") var textEncoder: FluxDualTextEncoderModule
+    @ModuleInfo(key: "perceiver") var perceiver: FiboPerceiverResampler?
+    @ModuleInfo(key: "vae") var vae: DiffusionAutoencoderKL
     @ModuleInfo(key: "patch_in") var patchIn: Conv2d
     @ModuleInfo(key: "ref_patch_in") var refPatchIn: Conv2d
     @ModuleInfo(key: "probe_adaln") var probeAdaLN: AdaLNZeroModulation
@@ -98,27 +98,34 @@ final class FluxKleinDiTModule: Module {
     @ModuleInfo(key: "final_norm") var finalNorm: LayerNorm
     @ModuleInfo(key: "vel_head") var velocityHead: Linear
 
-    init(config: ImageDiTConfig, usePerceiver: Bool) {
+    package init(config: ImageDiTConfig, usePerceiver: Bool) {
         self.config = config
         self.usePerceiver = usePerceiver
         let d = config.hiddenSize
         let p = config.patchSize
         let latCh = config.latentChannels
-        self._textEncoder.wrappedValue = TextConditioningEncoder(hiddenDim: d, sharedInputDim: config.textEmbedDim)
-        self._perceiver.wrappedValue = FiboPerceiverResampler(dimensions: d, heads: config.numHeads)
-        self._vae.wrappedValue = PatchVAECodec(latentChannels: latCh, decoderChannels: config.decoderBaseChannels)
+        self._textEncoder.wrappedValue = FluxDualTextEncoderModule(
+            clipConfig: config.clipText,
+            t5Config: config.t5Text,
+            outputDim: d
+        )
+        self._perceiver.wrappedValue = usePerceiver ? FiboPerceiverResampler(dimensions: d, heads: config.numHeads) : nil
+        self._vae.wrappedValue = DiffusionAutoencoderKL(config.vaeConfig)
         self._patchIn.wrappedValue = Conv2d(inputChannels: latCh, outputChannels: d, kernelSize: IntOrPair(p), stride: IntOrPair(p))
         self._refPatchIn.wrappedValue = Conv2d(inputChannels: latCh, outputChannels: d, kernelSize: IntOrPair(p), stride: IntOrPair(p))
         self._probeAdaLN.wrappedValue = AdaLNZeroModulation(dimensions: d)
         self._probeNorm.wrappedValue = LayerNorm(dimensions: d, affine: false)
         self._bboxAdaLN.wrappedValue = AdaLNZeroModulation(dimensions: d)
         self._bboxNorm.wrappedValue = LayerNorm(dimensions: d, affine: false)
-        let dualCount = max(1, config.numLayers / 2)
-        let singleCount = max(1, config.numLayers - dualCount + 1)
-        self._dualBlocks.wrappedValue = (0 ..< dualCount).map { _ in JointDiTBlock(dimensions: d, heads: config.numHeads) }
-        self._singleBlocks.wrappedValue = (0 ..< singleCount).map { _ in SingleStreamS3DiTBlock(dimensions: d, heads: config.numHeads) }
+        self._dualBlocks.wrappedValue = (0 ..< config.resolvedDualLayers).map { _ in
+            JointDiTBlock(dimensions: d, heads: config.numHeads)
+        }
+        self._singleBlocks.wrappedValue = (0 ..< config.resolvedSingleLayers).map { _ in
+            SingleStreamS3DiTBlock(dimensions: d, heads: config.numHeads)
+        }
         self._finalNorm.wrappedValue = LayerNorm(dimensions: d)
         self._velocityHead.wrappedValue = Linear(d, p * p * latCh)
+        super.init()
     }
 
     func modulatedProbe(latent: MLXArray, condVec: MLXArray, timestep: Float, guidance: Float) -> MLXArray {
@@ -174,7 +181,7 @@ final class FluxKleinDiTModule: Module {
 public actor FluxKleinSynthesizer: ImageStepRunner {
     struct ActiveSession {
         let request: ImageGenerationRequest
-        let promptVector: [Float]
+        let sigmas: [Float]
         let seed: UInt64
         let epoch: Int
         let wantsAlpha: Bool
@@ -199,6 +206,9 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
     public nonisolated let modelIdentifier: String
     public nonisolated let descriptor: ImageModelDescriptor
     nonisolated let config: ImageDiTConfig
+    package nonisolated let strictLoadReport: ImageStrictLoadReport?
+    let clipTokenizer: DiffusionPromptTokenizer
+    let t5Tokenizer: DiffusionPromptTokenizer
     private let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
     private(set) var module: FluxKleinDiTModule?
     private var referenceKVCache = ReferenceImageKVCache(capacity: 8)
@@ -209,11 +219,19 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
     package init(
         descriptor: ImageModelDescriptor = .flux2Klein4B(),
         config: ImageDiTConfig = .tiny(modelID: "black-forest-labs/FLUX.2-klein-4B"),
-        sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil
+        sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil,
+        clipTokenizer: DiffusionPromptTokenizer? = nil,
+        t5Tokenizer: DiffusionPromptTokenizer? = nil
     ) {
         self.modelIdentifier = descriptor.id
         self.descriptor = descriptor
         self.config = config
+        self.strictLoadReport = nil
+        self.clipTokenizer = clipTokenizer ?? DiffusionPromptTokenizer(vocabSize: config.clipText.vocabSize)
+        self.t5Tokenizer = t5Tokenizer ?? DiffusionPromptTokenizer(
+            vocabSize: config.t5Text.vocabSize,
+            specials: DiffusionPromptTokenizer.SpecialTokens(bos: nil, eos: 1, pad: 0)
+        )
         self.sharedTextEmbedder = sharedTextEmbedder
         let usePerceiver = descriptor.family == .fiboPerceiver
         let built = withRandomState(MLXRandom.RandomState(seed: config.initSeed)) {
@@ -238,15 +256,27 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
         self.descriptor = resolvedDesc
         self.config = resolvedCfg
         self.sharedTextEmbedder = sharedTextEmbedder
+        self.clipTokenizer = DiffusionPromptTokenizer.load(
+            in: directory,
+            subdirectories: ["tokenizer", "text_encoder"],
+            fallbackVocabSize: resolvedCfg.clipText.vocabSize
+        )
+        self.t5Tokenizer = DiffusionPromptTokenizer.load(
+            in: directory,
+            subdirectories: ["tokenizer_2", "text_encoder_2", "tokenizer"],
+            fallbackVocabSize: resolvedCfg.t5Text.vocabSize,
+            defaults: DiffusionPromptTokenizer.SpecialTokens(bos: nil, eos: 1, pad: 0)
+        )
         let usePerceiver = resolvedDesc.family == .fiboPerceiver
-        let built = withRandomState(MLXRandom.RandomState(seed: resolvedCfg.initSeed)) {
-            FluxKleinDiTModule(config: resolvedCfg, usePerceiver: usePerceiver)
-        }
-        try ImageRunnerCore.loadSafetensorsIfPresent(in: directory, into: built)
-        if let externalDecoderDirectory {
-            try ImageRunnerCore.loadSafetensorsIfPresent(in: externalDecoderDirectory, into: built.vae)
-        }
-        eval(built)
+        let built = FluxKleinDiTModule(config: resolvedCfg, usePerceiver: usePerceiver)
+        let report = try ImageStrictWeightLoader.loadStrict(
+            directory: directory,
+            into: built,
+            vaeModule: built.vae,
+            externalDecoderDirectory: externalDecoderDirectory,
+            family: "flux"
+        )
+        self.strictLoadReport = report
         self.module = built
     }
 
@@ -266,9 +296,8 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
         try request.validate()
         guard module != nil else { throw BasaltError.modelNotLoaded }
         let capturedEpoch = epoch
-        let vectors = try await ImageRunnerCore.resolvePromptVectors(
+        let vectors = try await ImageRunnerCore.resolveOptionalSharedVectors(
             request: request,
-            embedDim: config.textEmbedDim,
             sharedEmbedder: sharedTextEmbedder
         )
         guard module != nil, epoch == capturedEpoch else { throw BasaltError.modelNotLoaded }
@@ -306,19 +335,31 @@ extension FluxKleinSynthesizer {
         let startState = refState.primaryLatent.map { 0.55 * $0 + 0.45 * noise } ?? noise
         let mergedBoxes = request.config.bboxLayout + FourierTextEmbedder.parseInlineJSONBoundingBoxes(request.effectivePrompt)
         let (condTokens, condVec) = buildPositiveConditioning(
-            module: module, request: request, boxes: mergedBoxes, positiveVector: promptVectors.positive
+            module: module,
+            request: request,
+            boxes: mergedBoxes,
+            sharedPositive: promptVectors.hasSharedVector ? promptVectors.positive : nil
         )
         let (uncondTokens, uncondVec) = buildNegativeConditioning(
-            module: module, negativePrompt: request.negativePrompt, negativeVector: promptVectors.negative
+            module: module,
+            negativePrompt: request.negativePrompt,
+            sharedNegative: promptVectors.hasSharedVector ? promptVectors.negative : nil
         )
         let latentMask = pixelMask.map { TinyAutoencoderPreview.upsampleBilinearGrid($0[0], height: hLat, width: wLat)[.newAxis] }
         let bboxGrid = ImageRunnerCore.spatialBBoxModulation(
-            boxes: mergedBoxes, gridH: hLat / config.patchSize, gridW: wLat / config.patchSize, hiddenDim: config.hiddenSize
+            boxes: mergedBoxes, gridH: hLat / p, gridW: wLat / p, hiddenDim: config.hiddenSize
+        )
+        let imageSeqLen = (hLat / p) * (wLat / p)
+        let sigmas = RectifiedFlowSchedule.fluxSigmas(
+            steps: request.steps,
+            imageSeqLen: imageSeqLen,
+            baseShift: config.fluxBaseShift,
+            maxShift: config.fluxMaxShift
         )
         eval(startState, condTokens, condVec)
         nextSessionID += 1
         sessions[nextSessionID] = ActiveSession(
-            request: request, promptVector: promptVectors.positive, seed: seed, epoch: expectedEpoch,
+            request: request, sigmas: sigmas, seed: seed, epoch: expectedEpoch,
             wantsAlpha: ImageRunnerCore.wantsNativeAlpha(request: request, descriptor: descriptor),
             state: startState, initialNoise: noise,
             primaryRefLatent: refState.primaryLatent, primaryRefImage: refState.primaryImage,
@@ -384,34 +425,42 @@ extension FluxKleinSynthesizer {
         module: FluxKleinDiTModule,
         request: ImageGenerationRequest,
         boxes: [ImageBoundingBox],
-        positiveVector: [Float]
+        sharedPositive: [Float]?
     ) -> (MLXArray, MLXArray) {
-        let posInput = TextConditioningInput(
-            prompt: request.effectivePrompt, sharedVector: positiveVector,
-            bboxLayout: boxes, vglSceneJSON: request.config.vglSceneJSON
-        )
-        var (condTokens, condVec) = module.textEncoder.encode(posInput)
-        if module.usePerceiver {
-            condTokens = module.perceiver(condTokens)
+        var parts = [request.effectivePrompt]
+        if !boxes.isEmpty {
+            parts.append(boxes.prefix(16).map(\.label).joined(separator: ", "))
+        }
+        if let vgl = request.config.vglSceneJSON, !vgl.isEmpty {
+            parts.append(vgl)
+        }
+        let promptText = parts.joined(separator: " ")
+        let clipTok = clipTokenizer.encode(promptText, maxLength: min(77, config.clipText.maxPositionEmbeddings))
+        let t5Tok = t5Tokenizer.encode(promptText, maxLength: config.t5Text.maxSequenceLength)
+        var (condTokens, condVec) = module.textEncoder.encode(clipTokens: clipTok, t5Tokens: t5Tok)
+        if let perceiver = module.perceiver {
+            condTokens = perceiver(condTokens)
             condVec = mean(condTokens, axis: 1)
         }
-        return (condTokens, condVec)
+        return (condTokens, ImageRunnerCore.applySharedVectorBias(condVec, sharedVector: sharedPositive))
     }
 
     fileprivate func buildNegativeConditioning(
         module: FluxKleinDiTModule,
         negativePrompt: String?,
-        negativeVector: [Float]?
+        sharedNegative: [Float]?
     ) -> (MLXArray?, MLXArray?) {
-        guard let negativePrompt, let negativeVector else { return (nil, nil) }
-        var (uTok, uVec) = module.textEncoder.encode(
-            TextConditioningInput(prompt: negativePrompt, sharedVector: negativeVector)
-        )
-        if module.usePerceiver {
-            uTok = module.perceiver(uTok)
+        guard let negativePrompt, !negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (nil, nil)
+        }
+        let clipTok = clipTokenizer.encode(negativePrompt, maxLength: min(77, config.clipText.maxPositionEmbeddings))
+        let t5Tok = t5Tokenizer.encode(negativePrompt, maxLength: config.t5Text.maxSequenceLength)
+        var (uTok, uVec) = module.textEncoder.encode(clipTokens: clipTok, t5Tokens: t5Tok)
+        if let perceiver = module.perceiver {
+            uTok = perceiver(uTok)
             uVec = mean(uTok, axis: 1)
         }
-        return (uTok, uVec)
+        return (uTok, ImageRunnerCore.applySharedVectorBias(uVec, sharedVector: sharedNegative))
     }
 }
 
@@ -424,18 +473,17 @@ extension FluxKleinSynthesizer {
         guard let module, var session = sessions[sessionID], epoch == session.epoch else {
             throw .modelNotLoaded
         }
-        let total = Float(max(1, session.request.steps))
-        let t0 = Float(step) / total
-        let t1 = Float(step + 1) / total
+        let sigma = session.sigmas[min(step, session.sigmas.count - 1)]
+        let sigmaNext = session.sigmas[min(step + 1, session.sigmas.count - 1)]
         let guidance = Float(max(0.0, session.request.config.guidanceScale))
         let probe = module.modulatedProbe(
-            latent: session.state, condVec: session.condVec, timestep: t0, guidance: guidance
+            latent: session.state, condVec: session.condVec, timestep: sigma, guidance: guidance
         )
-        let stepVel = evaluateStepVelocity(module: module, session: &session, step: step, t0: t0, guidance: guidance, probe: probe)
-        var nextLatent = session.state + (t1 - t0) * stepVel
+        let stepVel = evaluateStepVelocity(module: module, session: &session, step: step, sigma: sigma, guidance: guidance, probe: probe)
+        var nextLatent = RectifiedFlowSchedule.eulerStep(latent: session.state, velocity: stepVel, sigma: sigma, sigmaNext: sigmaNext)
         if let refLat = session.primaryRefLatent, let lMask = session.latentMask {
-            let refAtT = (1.0 - t1) * session.initialNoise + t1 * refLat
-            nextLatent = lMask * nextLatent + (1.0 - lMask) * refAtT
+            let refAtSigma = sigmaNext * session.initialNoise + (1.0 - sigmaNext) * refLat
+            nextLatent = lMask * nextLatent + (1.0 - lMask) * refAtSigma
         }
         eval(nextLatent)
         session.state = nextLatent
@@ -450,7 +498,7 @@ extension FluxKleinSynthesizer {
         module: FluxKleinDiTModule,
         session: inout ActiveSession,
         step: Int,
-        t0: Float,
+        sigma: Float,
         guidance: Float,
         probe: MLXArray
     ) -> MLXArray {
@@ -461,7 +509,7 @@ extension FluxKleinSynthesizer {
             let vPos = module.predictVelocity(
                 FluxForwardInput(
                     latent: curState, condTokens: cTok, condVec: cVec,
-                    timestep: t0, guidance: guidance, bboxGrid: bGrid,
+                    timestep: sigma, guidance: guidance, bboxGrid: bGrid,
                     dualRefKV: dualKV, singleRefKV: singleKV
                 )
             )
@@ -469,7 +517,7 @@ extension FluxKleinSynthesizer {
             let vNeg = module.predictVelocity(
                 FluxForwardInput(
                     latent: curState, condTokens: uTok, condVec: uVec,
-                    timestep: t0, guidance: 1.0, bboxGrid: nil,
+                    timestep: sigma, guidance: 1.0, bboxGrid: nil,
                     dualRefKV: dualKV, singleRefKV: singleKV
                 )
             )
@@ -519,11 +567,11 @@ extension FluxKleinSynthesizer {
             format: session.request.outputFormat,
             forceOpaque: !session.wantsAlpha
         )
-        let score = FourierTextEmbedder.scoreImageAlignment(
+        let score = ImageRunnerCore.scoreConditionedPixels(
             pixels: pixels,
             dimensions: dims,
             channels: channels,
-            promptVector: session.promptVector
+            condVec: session.condVec
         )
         var outcome = CandidateOutcome(
             encoded: encoded,

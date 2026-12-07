@@ -18,13 +18,13 @@ final class BatchedDecoder: Sendable {
         mailbox.withLock { $0.checkInvariants(slots: slots) }
     }
 
-    func seat(in context: ModelContext, kvBits: Int? = nil) -> BatchSeat? {
-        context.batch.flatMap { seat(on: $0, kvBits: kvBits) }
+    func seat(in context: ModelContext, kvBits: Int? = nil, paged: Bool = false) -> BatchSeat? {
+        context.batch.flatMap { seat(on: $0, kvBits: kvBits, paged: paged) }
     }
 
-    func seat(on core: BatchCore, kvBits: Int? = nil) -> BatchSeat? {
+    func seat(on core: BatchCore, kvBits: Int? = nil, paged: Bool = false) -> BatchSeat? {
         guard core.decoder === self else { return nil }
-        return mailbox.withLock { $0.seat(within: slots, kvBits: kvBits) }.map { BatchSeat(core: core, id: $0) }
+        return mailbox.withLock { $0.seat(within: slots, kvBits: kvBits, paged: paged) }.map { BatchSeat(core: core, id: $0) }
     }
 
     fileprivate func leave(_ id: Int, from core: BatchCore) {
@@ -60,17 +60,23 @@ private struct Mailbox {
         var finished = false
     }
 
+    struct Mode: Equatable {
+        var kvBits: Int?
+        var paged: Bool
+    }
+
     var seated = 0
     var admitted = 0
     var issued = 0
-    var activeKVBits: Int??
+    var activeMode: Mode?
     var rows: [Int: Mail] = [:]
 
-    mutating func seat(within slots: Int, kvBits: Int?) -> Int? {
+    mutating func seat(within slots: Int, kvBits: Int?, paged: Bool = false) -> Int? {
         guard seated < slots else { return nil }
+        let mode = Mode(kvBits: kvBits, paged: paged)
         if seated == 0 {
-            activeKVBits = .some(kvBits)
-        } else if activeKVBits != .some(kvBits) {
+            activeMode = mode
+        } else if activeMode != mode {
             return nil
         }
         seated += 1
@@ -81,7 +87,7 @@ private struct Mailbox {
     mutating func leave(_ id: Int) -> Bool {
         seated -= 1
         rows[id] = nil
-        if seated == 0 { activeKVBits = nil }
+        if seated == 0 { activeMode = nil }
         return seated == 0
     }
 
@@ -198,7 +204,8 @@ final class BatchCore {
 
     private func admit(_ arrivals: [BatchRow]) {
         if typedLayers.isEmpty {
-            typedLayers = arrivals[0].layers.map(BatchedLayer.make)
+            let routePaged = LeJEPABackbone.ownsAllLayerCaches(model, caches: arrivals[0].layers)
+            typedLayers = arrivals[0].layers.map { BatchedLayer.make($0, routePaged: routePaged) }
             layers = typedLayers.map(\.raw)
         }
         for (index, layer) in typedLayers.enumerated() { layer.join(arrivals.map { $0.layers[index] }) }
@@ -208,7 +215,7 @@ final class BatchCore {
     }
 
     static func batchLayer(_ row: KVCache) -> KVCache {
-        BatchedLayer.make(row).raw
+        BatchedLayer.make(row, routePaged: true).raw
     }
 
     static func join(_ joining: [KVCache], into layer: KVCache) {
@@ -217,6 +224,7 @@ final class BatchCore {
             for case let row as ArraysCache in joining where row !== recurrent { recurrent.extend(other: row) }
         case let rotating as BatchRotatingKVCache: rotating.append(joining.compactMap { $0 as? RotatingKVCache })
         case let quantized as BatchQuantizedKVCache: quantized.append(joining)
+        case let paged as BatchPagedKVCache: paged.append(joining)
         case let batch as BatchKVCache: batch.append(FusedPrefillD512KVCache.unwrapping(joining).compactMap { $0 as? KVCacheSimple })
         default: break
         }
@@ -225,16 +233,19 @@ final class BatchCore {
 
 private enum BatchedLayer {
     case kv(BatchKVCache)
+    case paged(BatchPagedKVCache)
     case quantized(BatchQuantizedKVCache)
     case rotating(BatchRotatingKVCache)
     case recurrent(ArraysCache)
 
-    static func make(_ row: KVCache) -> BatchedLayer {
+    static func make(_ row: KVCache, routePaged: Bool = true) -> BatchedLayer {
         switch row {
         case let recurrent as ArraysCache: .recurrent(recurrent)
         case let rotating as RotatingKVCache: .rotating(BatchRotatingKVCache(window: rotating.maxSize ?? 0))
         case let quantized as QuantizedKVCache:
             .quantized(BatchQuantizedKVCache(groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode))
+        case let paged as PagedKVCache:
+            .paged(BatchPagedKVCache(blockTokens: paged.pool.table.blockTokens, requiresAttentionThroughCache: routePaged))
         default: .kv(BatchKVCache())
         }
     }
@@ -242,6 +253,7 @@ private enum BatchedLayer {
     var raw: any KVCache {
         switch self {
         case .kv(let cache): cache
+        case .paged(let cache): cache
         case .quantized(let cache): cache
         case .rotating(let cache): cache
         case .recurrent(let cache): cache
@@ -251,6 +263,7 @@ private enum BatchedLayer {
     func innerState() -> [MLXArray] {
         switch self {
         case .kv(let cache): cache.innerState()
+        case .paged(let cache): cache.innerState()
         case .quantized(let cache): cache.innerState()
         case .rotating(let cache): cache.innerState()
         case .recurrent(let cache): cache.innerState()
@@ -260,6 +273,7 @@ private enum BatchedLayer {
     func filter(rows kept: [Int], batchIndices: MLXArray) {
         switch self {
         case .kv(let cache): cache.filter(rows: kept)
+        case .paged(let cache): cache.filter(rows: kept)
         case .quantized(let cache): cache.filter(rows: kept)
         case .rotating(let cache): cache.filter(rows: kept)
         case .recurrent(let cache): cache.filter(batchIndices: batchIndices)
@@ -269,6 +283,7 @@ private enum BatchedLayer {
     func join(_ joining: [KVCache]) {
         switch self {
         case .kv(let cache): cache.append(FusedPrefillD512KVCache.unwrapping(joining).compactMap { $0 as? KVCacheSimple })
+        case .paged(let cache): cache.append(joining)
         case .quantized(let cache): cache.append(joining)
         case .rotating(let cache): cache.append(joining.compactMap { $0 as? RotatingKVCache })
         case .recurrent(let cache):
@@ -387,14 +402,11 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
     let promptPrefillTime: TimeInterval
 
     static func batchableLayers(_ cache: [KVCache]) -> [KVCache]? {
-        let hasAttention = cache.contains {
-            type(of: $0) == KVCacheSimple.self || $0 is FusedPrefillD512KVCache || type(of: $0) == QuantizedKVCache.self
+        let isAttn: (KVCache) -> Bool = {
+            type(of: $0) == KVCacheSimple.self || $0 is FusedPrefillD512KVCache || type(of: $0) == QuantizedKVCache.self || $0 is PagedKVCache
         }
-        let batchable = !cache.isEmpty && hasAttention
-            && cache.allSatisfy {
-                type(of: $0) == KVCacheSimple.self || $0 is FusedPrefillD512KVCache || type(of: $0) == QuantizedKVCache.self
-                    || $0 is ArraysCache || BatchRotatingKVCache.admits($0)
-            }
+        let batchable = !cache.isEmpty && cache.contains(where: isAttn)
+            && cache.allSatisfy { isAttn($0) || $0 is ArraysCache || BatchRotatingKVCache.admits($0) }
         return batchable ? cache : nil
     }
 

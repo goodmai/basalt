@@ -105,7 +105,12 @@ enum VisionImagePreprocessor {
 
     static func patchify(pixelValuesHWC: MLXArray, patchSize: Int, gridHeight: Int, gridWidth: Int) -> MLXArray {
         let channels = pixelValuesHWC.dim(2)
-        return pixelValuesHWC
+        let usedHeight = gridHeight * patchSize
+        let usedWidth = gridWidth * patchSize
+        let cropped = (pixelValuesHWC.dim(0) == usedHeight && pixelValuesHWC.dim(1) == usedWidth)
+            ? pixelValuesHWC
+            : pixelValuesHWC[0 ..< usedHeight, 0 ..< usedWidth, 0...]
+        return cropped
             .reshaped(gridHeight, patchSize, gridWidth, patchSize, channels)
             .transposed(0, 2, 1, 3, 4)
             .reshaped(gridHeight * gridWidth, patchSize * patchSize * channels)

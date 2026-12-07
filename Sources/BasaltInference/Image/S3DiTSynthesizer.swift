@@ -31,12 +31,13 @@ final class Step1XReasonEditAdapter: Module {
     }
 }
 
-final class S3DiTModule: Module {
-    let config: ImageDiTConfig
-    let useReasonAdapter: Bool
-    @ModuleInfo(key: "text_enc") var textEncoder: TextConditioningEncoder
-    @ModuleInfo(key: "reason_adapter") var reasonAdapter: Step1XReasonEditAdapter
-    @ModuleInfo(key: "vae") var vae: PatchVAECodec
+package final class S3DiTModule: Module {
+    package let config: ImageDiTConfig
+    package let useReasonAdapter: Bool
+    package let supportsNativeRGBA: Bool
+    @ModuleInfo(key: "text_enc") var textEncoder: Qwen3TextEncoderModule
+    @ModuleInfo(key: "reason_adapter") var reasonAdapter: Step1XReasonEditAdapter?
+    @ModuleInfo(key: "vae") var vae: DiffusionAutoencoderKL
     @ModuleInfo(key: "patch_in") var patchIn: Conv2d
     @ModuleInfo(key: "ref_patch_in") var refPatchIn: Conv2d
     @ModuleInfo(key: "probe_adaln") var probeAdaLN: AdaLNZeroModulation
@@ -44,17 +45,18 @@ final class S3DiTModule: Module {
     @ModuleInfo(key: "blocks") var blocks: [SingleStreamS3DiTBlock]
     @ModuleInfo(key: "final_norm") var finalNorm: LayerNorm
     @ModuleInfo(key: "vel_head") var velocityHead: Linear
-    @ModuleInfo(key: "alpha_refiner") var alphaRefiner: Conv2d
+    @ModuleInfo(key: "alpha_refiner") var alphaRefiner: Conv2d?
 
-    init(config: ImageDiTConfig, useReasonAdapter: Bool) {
+    package init(config: ImageDiTConfig, useReasonAdapter: Bool, supportsNativeRGBA: Bool = false) {
         self.config = config
         self.useReasonAdapter = useReasonAdapter
+        self.supportsNativeRGBA = supportsNativeRGBA
         let d = config.hiddenSize
         let p = config.patchSize
         let latCh = config.latentChannels
-        self._textEncoder.wrappedValue = TextConditioningEncoder(hiddenDim: d, sharedInputDim: config.textEmbedDim)
-        self._reasonAdapter.wrappedValue = Step1XReasonEditAdapter(dimensions: d)
-        self._vae.wrappedValue = PatchVAECodec(latentChannels: latCh, decoderChannels: config.decoderBaseChannels)
+        self._textEncoder.wrappedValue = Qwen3TextEncoderModule(config: config.qwen3Text, outputDim: d)
+        self._reasonAdapter.wrappedValue = useReasonAdapter ? Step1XReasonEditAdapter(dimensions: d) : nil
+        self._vae.wrappedValue = DiffusionAutoencoderKL(config.vaeConfig)
         self._patchIn.wrappedValue = Conv2d(inputChannels: latCh, outputChannels: d, kernelSize: IntOrPair(p), stride: IntOrPair(p))
         self._refPatchIn.wrappedValue = Conv2d(inputChannels: latCh, outputChannels: d, kernelSize: IntOrPair(p), stride: IntOrPair(p))
         self._probeAdaLN.wrappedValue = AdaLNZeroModulation(dimensions: d)
@@ -64,7 +66,10 @@ final class S3DiTModule: Module {
         }
         self._finalNorm.wrappedValue = LayerNorm(dimensions: d)
         self._velocityHead.wrappedValue = Linear(d, p * p * latCh)
-        self._alphaRefiner.wrappedValue = Conv2d(inputChannels: 4, outputChannels: 1, kernelSize: 3, padding: 1)
+        self._alphaRefiner.wrappedValue = supportsNativeRGBA
+            ? Conv2d(inputChannels: 4, outputChannels: 1, kernelSize: 3, padding: 1)
+            : nil
+        super.init()
     }
 
     func modulatedProbe(latent: MLXArray, condVec: MLXArray, timestep: Float, guidance: Float) -> MLXArray {
@@ -99,7 +104,7 @@ final class S3DiTModule: Module {
 
     func decodeNativeRGBA(_ latent: MLXArray, includeAlpha: Bool) -> MLXArray {
         let baseDecoded = vae.decode(latent, includeAlpha: includeAlpha)
-        guard includeAlpha else { return baseDecoded }
+        guard includeAlpha, let alphaRefiner else { return baseDecoded }
         let rgb = baseDecoded[0..., 0..., 0..., ..<3]
         let prior = PatchVAECodec.subjectMattePrior(height: baseDecoded.dim(1), width: baseDecoded.dim(2))
         let refinedLogit = 0.35 * alphaRefiner(baseDecoded) + prior
@@ -111,7 +116,7 @@ final class S3DiTModule: Module {
 public actor S3DiTSynthesizer: ImageStepRunner {
     struct ActiveSession {
         let request: ImageGenerationRequest
-        let promptVector: [Float]
+        let sigmas: [Float]
         let seed: UInt64
         let epoch: Int
         let wantsAlpha: Bool
@@ -134,6 +139,8 @@ public actor S3DiTSynthesizer: ImageStepRunner {
     public nonisolated let modelIdentifier: String
     public nonisolated let descriptor: ImageModelDescriptor
     nonisolated let config: ImageDiTConfig
+    package nonisolated let strictLoadReport: ImageStrictLoadReport?
+    private let tokenizer: DiffusionPromptTokenizer
     private let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
     private var module: S3DiTModule?
     private var referenceKVCache = ReferenceImageKVCache(capacity: 8)
@@ -144,15 +151,18 @@ public actor S3DiTSynthesizer: ImageStepRunner {
     package init(
         descriptor: ImageModelDescriptor = .zImageTurbo(),
         config: ImageDiTConfig = .tiny(modelID: "Tongyi-MAI/Z-Image-Turbo"),
-        sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil
+        sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil,
+        tokenizer: DiffusionPromptTokenizer? = nil
     ) {
         self.modelIdentifier = descriptor.id
         self.descriptor = descriptor
         self.config = config
+        self.strictLoadReport = nil
+        self.tokenizer = tokenizer ?? DiffusionPromptTokenizer(vocabSize: config.qwen3Text.vocabSize)
         self.sharedTextEmbedder = sharedTextEmbedder
         let useReason = descriptor.family == .step1XReasonEdit
         let built = withRandomState(MLXRandom.RandomState(seed: config.initSeed)) {
-            S3DiTModule(config: config, useReasonAdapter: useReason)
+            S3DiTModule(config: config, useReasonAdapter: useReason, supportsNativeRGBA: descriptor.supportsNativeRGBA)
         }
         eval(built)
         self.module = built
@@ -173,15 +183,25 @@ public actor S3DiTSynthesizer: ImageStepRunner {
         self.descriptor = resolvedDesc
         self.config = resolvedCfg
         self.sharedTextEmbedder = sharedTextEmbedder
+        self.tokenizer = DiffusionPromptTokenizer.load(
+            in: directory,
+            subdirectories: ["tokenizer", "text_encoder"],
+            fallbackVocabSize: resolvedCfg.qwen3Text.vocabSize
+        )
         let useReason = resolvedDesc.family == .step1XReasonEdit
-        let built = withRandomState(MLXRandom.RandomState(seed: resolvedCfg.initSeed)) {
-            S3DiTModule(config: resolvedCfg, useReasonAdapter: useReason)
-        }
-        try ImageRunnerCore.loadSafetensorsIfPresent(in: directory, into: built)
-        if let externalDecoderDirectory {
-            try ImageRunnerCore.loadSafetensorsIfPresent(in: externalDecoderDirectory, into: built.vae)
-        }
-        eval(built)
+        let built = S3DiTModule(
+            config: resolvedCfg,
+            useReasonAdapter: useReason,
+            supportsNativeRGBA: resolvedDesc.supportsNativeRGBA
+        )
+        let report = try ImageStrictWeightLoader.loadStrict(
+            directory: directory,
+            into: built,
+            vaeModule: built.vae,
+            externalDecoderDirectory: externalDecoderDirectory,
+            family: "z_image_turbo"
+        )
+        self.strictLoadReport = report
         self.module = built
     }
 
@@ -197,9 +217,8 @@ public actor S3DiTSynthesizer: ImageStepRunner {
         try request.validate()
         guard module != nil else { throw BasaltError.modelNotLoaded }
         let capturedEpoch = epoch
-        let vectors = try await ImageRunnerCore.resolvePromptVectors(
+        let vectors = try await ImageRunnerCore.resolveOptionalSharedVectors(
             request: request,
-            embedDim: config.textEmbedDim,
             sharedEmbedder: sharedTextEmbedder
         )
         guard module != nil, epoch == capturedEpoch else { throw BasaltError.modelNotLoaded }
@@ -227,48 +246,31 @@ extension S3DiTSynthesizer {
         let (refSnapshot, uncachedRefLatents, primaryImg, pixelMask, cacheHit) = try resolveS3References(module: module, request: request)
         let primaryLatent = refSnapshot?.primaryLatent ?? uncachedRefLatents.first
         let startState = primaryLatent.map { 0.55 * $0 + 0.45 * noise } ?? noise
-        let inlineBoxes = FourierTextEmbedder.parseInlineJSONBoundingBoxes(request.effectivePrompt)
-        let mergedBoxes = request.config.bboxLayout + inlineBoxes
+        let mergedBoxes = request.config.bboxLayout + FourierTextEmbedder.parseInlineJSONBoundingBoxes(request.effectivePrompt)
         let (condTokens, condVec) = buildS3Conditioning(
-            module: module,
-            request: request,
-            boxes: mergedBoxes,
-            positiveVector: promptVectors.positive,
+            module: module, request: request, boxes: mergedBoxes,
+            sharedPositive: promptVectors.hasSharedVector ? promptVectors.positive : nil,
             refLatents: refSnapshot == nil ? uncachedRefLatents : []
         )
-        let (uncondTokens, uncondVec): (MLXArray?, MLXArray?) = if let neg = request.negativePrompt, let nVec = promptVectors.negative {
-            module.textEncoder.encode(TextConditioningInput(prompt: neg, sharedVector: nVec))
-        } else {
-            (nil, nil)
-        }
+        let (uncondTokens, uncondVec) = buildNegativeS3Conditioning(
+            module: module, negativePrompt: request.negativePrompt,
+            sharedNegative: promptVectors.hasSharedVector ? promptVectors.negative : nil
+        )
         let latentMask = pixelMask.map { TinyAutoencoderPreview.upsampleBilinearGrid($0[0], height: hLat, width: wLat)[.newAxis] }
         let bboxGrid = ImageRunnerCore.spatialBBoxModulation(
-            boxes: mergedBoxes,
-            gridH: hLat / config.patchSize,
-            gridW: wLat / config.patchSize,
-            hiddenDim: config.hiddenSize
+            boxes: mergedBoxes, gridH: hLat / p, gridW: wLat / p, hiddenDim: config.hiddenSize
         )
+        let sigmas = RectifiedFlowSchedule.zImageSigmas(steps: request.steps, shift: config.flowShift)
         eval(startState, condTokens, condVec)
         nextSessionID += 1
         sessions[nextSessionID] = ActiveSession(
-            request: request,
-            promptVector: promptVectors.positive,
-            seed: seed,
-            epoch: expectedEpoch,
+            request: request, sigmas: sigmas, seed: seed, epoch: expectedEpoch,
             wantsAlpha: ImageRunnerCore.wantsNativeAlpha(request: request, descriptor: descriptor),
-            state: startState,
-            initialNoise: noise,
-            primaryRefLatent: primaryLatent,
-            primaryRefImage: refSnapshot?.primaryImage ?? primaryImg,
-            pixelMask: pixelMask,
-            latentMask: latentMask,
-            condTokens: condTokens,
-            condVec: condVec,
-            uncondTokens: uncondTokens,
-            uncondVec: uncondVec,
-            bboxGrid: bboxGrid,
-            singleRefKV: refSnapshot?.singleLayerKV ?? [],
-            referenceKVReused: cacheHit,
+            state: startState, initialNoise: noise,
+            primaryRefLatent: primaryLatent, primaryRefImage: refSnapshot?.primaryImage ?? primaryImg,
+            pixelMask: pixelMask, latentMask: latentMask,
+            condTokens: condTokens, condVec: condVec, uncondTokens: uncondTokens, uncondVec: uncondVec,
+            bboxGrid: bboxGrid, singleRefKV: refSnapshot?.singleLayerKV ?? [], referenceKVReused: cacheHit,
             teaCache: TeaCacheState(totalSteps: request.steps, threshold: request.config.teacacheThreshold)
         )
         return nextSessionID
@@ -308,16 +310,12 @@ extension S3DiTSynthesizer {
         module: S3DiTModule,
         request: ImageGenerationRequest,
         boxes: [ImageBoundingBox],
-        positiveVector: [Float],
+        sharedPositive: [Float]?,
         refLatents: [MLXArray]
     ) -> (MLXArray, MLXArray) {
-        let input = TextConditioningInput(
-            prompt: request.effectivePrompt,
-            sharedVector: positiveVector,
-            bboxLayout: boxes,
-            vglSceneJSON: request.config.vglSceneJSON
-        )
-        let (txtTokens, _) = module.textEncoder.encode(input)
+        let promptText = composePromptText(base: request.effectivePrompt, boxes: boxes, vglSceneJSON: request.config.vglSceneJSON)
+        let tokenized = tokenizer.encode(promptText, maxLength: config.qwen3Text.maxSequenceLength)
+        let (txtTokens, txtPooled) = module.textEncoder.encode(tokenized)
         let refTok: MLXArray? = if refLatents.isEmpty {
             nil
         } else {
@@ -330,14 +328,39 @@ extension S3DiTSynthesizer {
             )
         }
         let unifiedCond: MLXArray
-        if module.useReasonAdapter {
-            unifiedCond = module.reasonAdapter(textTokens: txtTokens, refTokens: refTok)
+        if let adapter = module.reasonAdapter {
+            unifiedCond = adapter(textTokens: txtTokens, refTokens: refTok)
         } else if let refTok {
             unifiedCond = concatenated([txtTokens, refTok], axis: 1)
         } else {
             unifiedCond = txtTokens
         }
-        return (unifiedCond, mean(unifiedCond, axis: 1))
+        let baseVec = refTok == nil ? txtPooled : mean(unifiedCond, axis: 1)
+        return (unifiedCond, ImageRunnerCore.applySharedVectorBias(baseVec, sharedVector: sharedPositive))
+    }
+
+    private func buildNegativeS3Conditioning(
+        module: S3DiTModule,
+        negativePrompt: String?,
+        sharedNegative: [Float]?
+    ) -> (MLXArray?, MLXArray?) {
+        guard let negativePrompt, !negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return (nil, nil)
+        }
+        let tokenized = tokenizer.encode(negativePrompt, maxLength: config.qwen3Text.maxSequenceLength)
+        let (tokens, pooled) = module.textEncoder.encode(tokenized)
+        return (tokens, ImageRunnerCore.applySharedVectorBias(pooled, sharedVector: sharedNegative))
+    }
+
+    private func composePromptText(base: String, boxes: [ImageBoundingBox], vglSceneJSON: String?) -> String {
+        var parts = [base]
+        if !boxes.isEmpty {
+            parts.append(boxes.prefix(16).map(\.label).joined(separator: ", "))
+        }
+        if let vgl = vglSceneJSON, !vgl.isEmpty {
+            parts.append(vgl)
+        }
+        return parts.joined(separator: " ")
     }
 }
 
@@ -350,15 +373,13 @@ extension S3DiTSynthesizer {
         guard let module, var session = sessions[sessionID], epoch == session.epoch else {
             throw .modelNotLoaded
         }
-        let total = Float(max(1, session.request.steps))
-        let t0 = Float(step) / total
-        let t1 = Float(step + 1) / total
-        let dt = t1 - t0
+        let sigma = session.sigmas[min(step, session.sigmas.count - 1)]
+        let sigmaNext = session.sigmas[min(step + 1, session.sigmas.count - 1)]
         let guidance = Float(max(0.0, session.request.config.guidanceScale))
         let probe = module.modulatedProbe(
             latent: session.state,
             condVec: session.condVec,
-            timestep: t0,
+            timestep: sigma,
             guidance: guidance
         )
         let curState = session.state
@@ -370,18 +391,18 @@ extension S3DiTSynthesizer {
         let refKVs = session.singleRefKV
         let velocity = session.teaCache.resolveVelocity(step: step, modulatedInput: probe) {
             let vPos = module.predictVelocity(
-                FluxForwardInput(latent: curState, condTokens: cTok, condVec: cVec, timestep: t0, guidance: guidance, bboxGrid: bGrid, singleRefKV: refKVs)
+                FluxForwardInput(latent: curState, condTokens: cTok, condVec: cVec, timestep: sigma, guidance: guidance, bboxGrid: bGrid, singleRefKV: refKVs)
             )
             guard let uTok, let uVec, guidance > 1.0 else { return vPos }
             let vNeg = module.predictVelocity(
-                FluxForwardInput(latent: curState, condTokens: uTok, condVec: uVec, timestep: t0, guidance: 1.0, bboxGrid: nil, singleRefKV: refKVs)
+                FluxForwardInput(latent: curState, condTokens: uTok, condVec: uVec, timestep: sigma, guidance: 1.0, bboxGrid: nil, singleRefKV: refKVs)
             )
             return vNeg + guidance * (vPos - vNeg)
         }
-        var nextLatent = session.state + dt * velocity
+        var nextLatent = RectifiedFlowSchedule.eulerStep(latent: session.state, velocity: velocity, sigma: sigma, sigmaNext: sigmaNext)
         if let refLat = session.primaryRefLatent, let lMask = session.latentMask {
-            let refAtT = (1.0 - t1) * session.initialNoise + t1 * refLat
-            nextLatent = lMask * nextLatent + (1.0 - lMask) * refAtT
+            let refAtSigma = sigmaNext * session.initialNoise + (1.0 - sigmaNext) * refLat
+            nextLatent = lMask * nextLatent + (1.0 - lMask) * refAtSigma
         }
         eval(nextLatent)
         session.state = nextLatent
@@ -418,11 +439,11 @@ extension S3DiTSynthesizer {
             format: session.request.outputFormat,
             forceOpaque: !session.wantsAlpha
         )
-        let score = FourierTextEmbedder.scoreImageAlignment(
+        let score = ImageRunnerCore.scoreConditionedPixels(
             pixels: pixels,
             dimensions: dims,
             channels: channels,
-            promptVector: session.promptVector
+            condVec: session.condVec
         )
         var outcome = CandidateOutcome(
             encoded: encoded,
@@ -442,13 +463,20 @@ extension S3DiTSynthesizer {
 }
 
 extension S3DiTSynthesizer {
+    package func debugEncodePrompt(_ prompt: String) throws(BasaltError) -> (tokenIDs: [Int32], pooled: [Float]) {
+        guard let module else { throw .modelNotLoaded }
+        let tokenized = tokenizer.encode(prompt, maxLength: config.qwen3Text.maxSequenceLength)
+        let (_, pooled) = module.textEncoder.encode(tokenized)
+        let vec = pooled.asType(.float32).reshaped(-1)
+        eval(vec)
+        return (tokenized.ids, vec.asArray(Float.self))
+    }
+
     package func debugVelocityParity(seed: UInt64 = 77) throws(BasaltError) -> (mlxVelocity: [Float], referenceVelocity: [Float]) {
         guard let module else { throw .modelNotLoaded }
         let latent = MLXRandom.normal([1, 8, 8, config.latentChannels], dtype: .float32, key: MLXRandom.key(seed))
-        let pVec = FourierTextEmbedder.embed("S3-DiT parity check", dimension: config.textEmbedDim)
-        let (condTokens, condVec) = module.textEncoder.encode(
-            TextConditioningInput(prompt: "S3-DiT parity check", sharedVector: pVec)
-        )
+        let tokenized = tokenizer.encode("S3-DiT parity check", maxLength: config.qwen3Text.maxSequenceLength)
+        let (condTokens, condVec) = module.textEncoder.encode(tokenized)
         let input = FluxForwardInput(latent: latent, condTokens: condTokens, condVec: condVec, timestep: 0.4, guidance: 2.0, bboxGrid: nil)
         let fastVel = module.predictVelocity(input)
         let refVel = Self.referenceS3Velocity(module: module, input: input)
@@ -475,8 +503,10 @@ extension S3DiTSynthesizer {
             let mod = block.norm(unified) * (1.0 + gates.scaleMSA) + gates.shiftMSA
             let headDim = block.dimensions / block.heads
             let p = block.qkv(mod).reshaped(1, nC + nI, 3, block.heads, headDim).transposed(2, 0, 3, 1, 4)
-            let q = concatenated([p[0][0..., 0..., ..<nC, 0...], RoPE2D.apply(p[0][0..., 0..., nC..., 0...], cos: rope.cos, sin: rope.sin)], axis: 2)
-            let k = concatenated([p[1][0..., 0..., ..<nC, 0...], RoPE2D.apply(p[1][0..., 0..., nC..., 0...], cos: rope.cos, sin: rope.sin)], axis: 2)
+            let qAll = block.qNorm(p[0])
+            let kAll = block.kNorm(p[1])
+            let q = concatenated([qAll[0..., 0..., ..<nC, 0...], RoPE2D.apply(qAll[0..., 0..., nC..., 0...], cos: rope.cos, sin: rope.sin)], axis: 2)
+            let k = concatenated([kAll[0..., 0..., ..<nC, 0...], RoPE2D.apply(kAll[0..., 0..., nC..., 0...], cos: rope.cos, sin: rope.sin)], axis: 2)
             let weights = softmax(matmul(q, k.transposed(0, 1, 3, 2)) * block.scale, axis: -1)
             let attn = matmul(weights, p[2]).transposed(0, 2, 1, 3).reshaped(1, nC + nI, block.dimensions)
             let swiglu = MLXNN.silu(block.mlpGate(mod)) * block.mlpUp(mod)

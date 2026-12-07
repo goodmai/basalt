@@ -3,78 +3,6 @@ import MLX
 import MLXNN
 import BasaltCore
 
-package struct ImageDiTConfig: Sendable, Codable, Equatable {
-    package var modelID: String
-    package var hiddenSize: Int
-    package var numHeads: Int
-    package var numLayers: Int
-    package var latentChannels: Int
-    package var patchSize: Int
-    package var vaeScale: Int
-    package var decoderBaseChannels: Int
-    package var textEmbedDim: Int
-    package var quantizationBits: Int
-    package var initSeed: UInt64
-
-    package var headDim: Int { hiddenSize / numHeads }
-
-    package init(
-        modelID: String = "black-forest-labs/FLUX.2-klein-4B",
-        hiddenSize: Int = 64,
-        numHeads: Int = 4,
-        numLayers: Int = 2,
-        latentChannels: Int = 16,
-        patchSize: Int = 2
-    ) {
-        let heads = max(1, numHeads)
-        let rawHead = max(4, hiddenSize / heads)
-        let alignedHead = ((rawHead + 3) / 4) * 4
-        self.modelID = modelID
-        self.numHeads = heads
-        self.hiddenSize = heads * alignedHead
-        self.numLayers = max(1, numLayers)
-        self.latentChannels = max(4, latentChannels)
-        self.patchSize = max(1, patchSize)
-        self.vaeScale = 8
-        self.decoderBaseChannels = 24
-        self.textEmbedDim = 256
-        self.quantizationBits = 8
-        self.initSeed = 517
-    }
-
-    package static func tiny(modelID: String = "tiny-dit", hiddenSize: Int = 64) -> ImageDiTConfig {
-        ImageDiTConfig(
-            modelID: modelID,
-            hiddenSize: hiddenSize,
-            numHeads: 4,
-            numLayers: 2,
-            latentChannels: 16,
-            patchSize: 2
-        )
-    }
-}
-
-package struct DiTStepContext {
-    package let condVec: MLXArray
-    package let ropeCos: MLXArray
-    package let ropeSin: MLXArray
-    package let timestep: Float
-    package let guidance: Float
-
-    package init(
-        condVec: MLXArray,
-        rope: (cos: MLXArray, sin: MLXArray),
-        timestep: Float,
-        guidance: Float
-    ) {
-        self.condVec = condVec
-        self.ropeCos = rope.cos
-        self.ropeSin = rope.sin
-        self.timestep = timestep
-        self.guidance = guidance
-    }
-}
-
 package enum RoPE2D {
     package static func frequencies(
         gridH: Int,
@@ -197,6 +125,10 @@ final class JointDiTBlock: Module {
     @ModuleInfo(key: "txt_norm2") var txtNorm2: LayerNorm
     @ModuleInfo(key: "img_qkv") var imgQKV: Linear
     @ModuleInfo(key: "txt_qkv") var txtQKV: Linear
+    @ModuleInfo(key: "img_q_norm") var imgQNorm: RMSNorm
+    @ModuleInfo(key: "img_k_norm") var imgKNorm: RMSNorm
+    @ModuleInfo(key: "txt_q_norm") var txtQNorm: RMSNorm
+    @ModuleInfo(key: "txt_k_norm") var txtKNorm: RMSNorm
     @ModuleInfo(key: "img_out") var imgOut: Linear
     @ModuleInfo(key: "txt_out") var txtOut: Linear
     @ModuleInfo(key: "img_mlp1") var imgMLP1: Linear
@@ -207,9 +139,10 @@ final class JointDiTBlock: Module {
     init(dimensions: Int, heads: Int) {
         let d = max(16, dimensions)
         let h = max(1, heads)
+        let headDim = d / h
         self.dimensions = d
         self.heads = h
-        self.scale = 1.0 / Float(d / h).squareRoot()
+        self.scale = 1.0 / Float(headDim).squareRoot()
         self._imgAdaLN.wrappedValue = AdaLNZeroModulation(dimensions: d)
         self._txtAdaLN.wrappedValue = AdaLNZeroModulation(dimensions: d)
         self._imgNorm1.wrappedValue = LayerNorm(dimensions: d, affine: false)
@@ -218,6 +151,10 @@ final class JointDiTBlock: Module {
         self._txtNorm2.wrappedValue = LayerNorm(dimensions: d, affine: false)
         self._imgQKV.wrappedValue = Linear(d, d * 3)
         self._txtQKV.wrappedValue = Linear(d, d * 3)
+        self._imgQNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
+        self._imgKNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
+        self._txtQNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
+        self._txtKNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
         self._imgOut.wrappedValue = Linear(d, d)
         self._txtOut.wrappedValue = Linear(d, d)
         self._imgMLP1.wrappedValue = Linear(d, d * 2)
@@ -256,8 +193,8 @@ final class JointDiTBlock: Module {
         let nRef = mRef.dim(1)
         let headDim = dimensions / heads
         let parts = imgQKV(mRef).reshaped(b, nRef, 3, heads, headDim).transposed(2, 0, 3, 1, 4)
-        let qRef = RoPE2D.apply(parts[0], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
-        let kRef = RoPE2D.apply(parts[1], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let qRef = RoPE2D.apply(imgQNorm(parts[0]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let kRef = RoPE2D.apply(imgKNorm(parts[1]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
         let vRef = parts[2]
         let attended = MLXFast.scaledDotProductAttention(queries: qRef, keys: kRef, values: vRef, scale: scale, mask: .none)
             .transposed(0, 2, 1, 3)
@@ -280,13 +217,15 @@ final class JointDiTBlock: Module {
         let headDim = dimensions / heads
         let iParts = imgQKV(mImg).reshaped(b, nImg, 3, heads, headDim).transposed(2, 0, 3, 1, 4)
         let tParts = txtQKV(mTxt).reshaped(b, nTxt, 3, heads, headDim).transposed(2, 0, 3, 1, 4)
-        let qImg = RoPE2D.apply(iParts[0], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
-        let kImg = RoPE2D.apply(iParts[1], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
-        let q = concatenated([tParts[0], qImg], axis: 2)
+        let qImg = RoPE2D.apply(imgQNorm(iParts[0]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let kImg = RoPE2D.apply(imgKNorm(iParts[1]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let qTxt = txtQNorm(tParts[0])
+        let kTxt = txtKNorm(tParts[1])
+        let q = concatenated([qTxt, qImg], axis: 2)
         let k = if let refKV {
-            concatenated([refKV.keys, tParts[1], kImg], axis: 2)
+            concatenated([refKV.keys, kTxt, kImg], axis: 2)
         } else {
-            concatenated([tParts[1], kImg], axis: 2)
+            concatenated([kTxt, kImg], axis: 2)
         }
         let v = if let refKV {
             concatenated([refKV.values, tParts[2], iParts[2]], axis: 2)
@@ -307,6 +246,8 @@ final class SingleStreamS3DiTBlock: Module {
     @ModuleInfo(key: "adaln") var adaLN: AdaLNZeroModulation
     @ModuleInfo(key: "norm") var norm: LayerNorm
     @ModuleInfo(key: "qkv") var qkv: Linear
+    @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
     @ModuleInfo(key: "mlp_gate") var mlpGate: Linear
     @ModuleInfo(key: "mlp_up") var mlpUp: Linear
     @ModuleInfo(key: "fused_out") var fusedOut: Linear
@@ -314,12 +255,15 @@ final class SingleStreamS3DiTBlock: Module {
     init(dimensions: Int, heads: Int) {
         let d = max(16, dimensions)
         let h = max(1, heads)
+        let headDim = d / h
         self.dimensions = d
         self.heads = h
-        self.scale = 1.0 / Float(d / h).squareRoot()
+        self.scale = 1.0 / Float(headDim).squareRoot()
         self._adaLN.wrappedValue = AdaLNZeroModulation(dimensions: d)
         self._norm.wrappedValue = LayerNorm(dimensions: d, affine: false)
         self._qkv.wrappedValue = Linear(d, d * 3)
+        self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
+        self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
         self._mlpGate.wrappedValue = Linear(d, d * 2)
         self._mlpUp.wrappedValue = Linear(d, d * 2)
         self._fusedOut.wrappedValue = Linear(d * 3, d)
@@ -340,10 +284,12 @@ final class SingleStreamS3DiTBlock: Module {
         let total = nCond + nImg
         let headDim = dimensions / heads
         let parts = qkv(mod).reshaped(b, total, 3, heads, headDim).transposed(2, 0, 3, 1, 4)
-        let qCond = parts[0][0..., 0..., ..<nCond, 0...]
-        let kCond = parts[1][0..., 0..., ..<nCond, 0...]
-        let qImg = RoPE2D.apply(parts[0][0..., 0..., nCond..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
-        let kImg = RoPE2D.apply(parts[1][0..., 0..., nCond..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let qAll = qNorm(parts[0])
+        let kAll = kNorm(parts[1])
+        let qCond = qAll[0..., 0..., ..<nCond, 0...]
+        let kCond = kAll[0..., 0..., ..<nCond, 0...]
+        let qImg = RoPE2D.apply(qAll[0..., 0..., nCond..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let kImg = RoPE2D.apply(kAll[0..., 0..., nCond..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
         let q = concatenated([qCond, qImg], axis: 2)
         let k = if let refKV {
             concatenated([refKV.keys, kCond, kImg], axis: 2)
@@ -373,8 +319,8 @@ final class SingleStreamS3DiTBlock: Module {
         let mod = norm(refTokens) * (1.0 + gates.scaleMSA) + gates.shiftMSA
         let headDim = dimensions / heads
         let parts = qkv(mod).reshaped(b, nRef, 3, heads, headDim).transposed(2, 0, 3, 1, 4)
-        let qRef = RoPE2D.apply(parts[0], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
-        let kRef = RoPE2D.apply(parts[1], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let qRef = RoPE2D.apply(qNorm(parts[0]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
+        let kRef = RoPE2D.apply(kNorm(parts[1]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)
         let vRef = parts[2]
         let attn = MLXFast.scaledDotProductAttention(queries: qRef, keys: kRef, values: vRef, scale: scale, mask: .none)
             .transposed(0, 2, 1, 3)

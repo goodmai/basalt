@@ -180,21 +180,17 @@ public final class GroupLatentExpertMixer: Module {
         }
         if let quantized = layer as? QuantizedSwitchLinear, let scales = params["scales"] {
             let resolved = targetDType.isFloatingPoint ? targetDType : .float32
-            let deq = MLX.dequantized(
+            let q = BaseConfiguration.Quantization(
+                groupSize: quantized.groupSize,
+                bits: quantized.bits,
+                mode: quantized.mode)
+            return UniversalSourceReader.dequantizeWithGlobalScale(
                 weight,
                 scales: scales,
                 biases: params["biases"],
-                groupSize: quantized.groupSize,
-                bits: quantized.bits,
-                mode: quantized.mode,
-                dtype: resolved
-            )
-            guard let globalScale = quantized.globalScale ?? params["global_scale"] else { return deq }
-            let factor = globalScale.asType(.float32) / Float(448 * 6)
-            let shaped = (globalScale.ndim >= 1 && globalScale.dim(0) == weight.dim(0))
-                ? factor.reshaped(weight.dim(0), 1, 1)
-                : factor.reshaped([])
-            return (deq.asType(.float32) * shaped).asType(resolved)
+                globalScale: quantized.globalScale ?? params["global_scale"],
+                quantization: q,
+                dtype: resolved)
         }
         return weight
     }

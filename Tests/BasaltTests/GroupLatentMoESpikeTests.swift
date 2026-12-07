@@ -51,63 +51,16 @@ enum GroupLatentSpectrum {
     }
 
     static func subspaceBasis(_ rows: MLXArray, rank: Int, probe: MLXArray) -> MLXArray {
-        let first = MLXLinalg.qr(matmul(rows.T, matmul(rows, probe)), stream: .cpu).0
-        let q = MLXLinalg.qr(matmul(rows.T, matmul(rows, first)), stream: .cpu).0
-        let projected = matmul(rows, q)
-        let vectors = MLXLinalg.eigh(matmul(projected.T, projected), stream: .cpu).1
-        let k = vectors.dim(1)
-        return matmul(q, vectors[0..., (k - rank) ..< k]).T
+        GroupLatentFactorizer.subspaceBasis(rows: rows, rank: rank, probe: probe)
     }
 
     static func subspaceSimilarity(_ bases: [MLXArray]) -> MLXArray {
-        let (count, rank) = (bases.count, bases[0].dim(0))
-        let stacked = concatenated(bases, axis: 0)
-        let overlap = matmul(stacked, stacked.T)
-        return (overlap * overlap).reshaped(count, rank, count, rank).sum(axes: [1, 3])
+        GroupLatentFactorizer.subspaceCosineSimilarity(bases)
     }
 
     static func equalSizeKMeans(similarity: MLXArray, groups: Int, iterations: Int = 16) -> [Int] {
-        let count = similarity.dim(0)
-        guard groups > 1, count >= groups else { return [Int](repeating: 0, count: count) }
-        var centers = [0]
-        while centers.count < groups {
-            let nearest = similarity.take(MLXArray(centers.map { Int32($0) }), axis: 1).max(axis: 1)
-            centers.append(argMin(nearest).item(Int.self))
-        }
-        let toCenters = -similarity.take(MLXArray(centers.map { Int32($0) }), axis: 1)
-        var labels = balancedAssign(cost: toCenters.asArray(Float.self), groups: groups)
-        for _ in 0 ..< iterations {
-            let next = balancedAssign(cost: kernelCost(similarity, labels: labels, groups: groups), groups: groups)
-            if next == labels { break }
-            labels = next
-        }
-        return labels
-    }
-
-    static func kernelCost(_ similarity: MLXArray, labels: [Int], groups: Int) -> [Float] {
-        let ids = MLXArray(labels.map { Int32($0) }).reshaped(-1, 1)
-        let members = (ids .== MLXArray((0 ..< groups).map { Int32($0) }).reshaped(1, -1)).asType(.float32)
-        let sizes = maximum(members.sum(axis: 0), Float(1))
-        let toGroup = matmul(similarity, members)
-        let within = (members * toGroup).sum(axis: 0) / (sizes * sizes)
-        return (within.reshaped(1, -1) - toGroup * Float(2) / sizes.reshaped(1, -1)).asArray(Float.self)
-    }
-
-    static func balancedAssign(cost: [Float], groups: Int) -> [Int] {
-        let count = cost.count / groups
-        var capacity = (0 ..< groups).map { count / groups + ($0 < count % groups ? 1 : 0) }
-        let order = (0 ..< count).map { item -> (item: Int, ranked: [Int], margin: Float) in
-            let ranked = (0 ..< groups).sorted { cost[item * groups + $0] < cost[item * groups + $1] }
-            let margin = groups > 1 ? cost[item * groups + ranked[1]] - cost[item * groups + ranked[0]] : 0
-            return (item, ranked, margin)
-        }.sorted { $0.margin > $1.margin }
-        var labels = [Int](repeating: 0, count: count)
-        for entry in order {
-            guard let group = entry.ranked.first(where: { capacity[$0] > 0 }) else { continue }
-            labels[entry.item] = group
-            capacity[group] -= 1
-        }
-        return labels
+        GroupLatentFactorizer.balancedKernelKMeans(
+            similarity: similarity, groups: groups, iterations: iterations, seed: 0, restarts: 4)
     }
 
     static func retainedEnergy(_ groupings: [GroupLatentGrouping], dim: Int, ranks: [Int], rows: (Int) -> MLXArray) -> [[Float]] {
@@ -127,16 +80,18 @@ enum GroupLatentSpectrum {
     }
 
     static func spectrumEnergy(_ grams: [MLXArray], ranks: [Int]) -> [Float] {
-        var kept = [Float](repeating: 0, count: ranks.count)
-        var total: Float = 0
+        var kept = [Double](repeating: 0, count: ranks.count)
+        var total = 0.0
         for gram in grams {
-            let values = MLXLinalg.eigvalsh(gram, stream: .cpu).asArray(Float.self)
-            total += values.reduce(0, +)
+            let sym = (gram + gram.T) * Float(0.5)
+            let values = MLXLinalg.eigvalsh(sym, stream: .cpu).asArray(Float.self)
+                .map { $0.isFinite ? max(Double($0), 0.0) : 0.0 }
+            total += values.reduce(0.0, +)
             for (index, rank) in ranks.enumerated() {
-                kept[index] += values.suffix(rank).reduce(0, +)
+                kept[index] += values.suffix(rank).reduce(0.0, +)
             }
         }
-        return kept.map { $0 / max(total, 1e-12) }
+        return kept.map { Float($0 / max(total, 1e-12)) }
     }
 }
 
@@ -162,7 +117,7 @@ enum GroupLatentCapture {
         _ block: Int, model: any LanguageModel, routers: [Int: MoERWPipeline.RouterSite], batches: [[Int32]]
     ) throws -> [GroupLatentRow]? {
         let root = model as Module
-        let switches = MoERWPipeline.collectCandidateTargets(root, blocks: [block]).switches
+        let switches = GroupLatentCalibration.collectBlockSwitchEntries(root, block: block)
         let inputs = switches.filter { !$0.path.hasSuffix("down_proj") }
         let inputReaders = inputs.compactMap { expertReader($0.module) }
         guard let first = inputs.first, inputReaders.count == inputs.count,
@@ -181,7 +136,7 @@ enum GroupLatentCapture {
         }
         let whiteners = (0 ..< down.numExperts).map { expert in
             routedHessian(outReservoir, expert: expert, estimator: estimator).map {
-                InputWhitenedSVD.computeWhiteningPair(hessian: $0).s
+                GroupLatentFactorizer.normalizedWhiteningPair(hessian: $0).s
             }
         }
         let output = GroupLatentSpectrum.energies(count: down.numExperts, dim: down.outFeatures, key: key) { expert in
@@ -195,18 +150,8 @@ enum GroupLatentCapture {
     }
 
     static func expertReader(_ module: Module) -> ((Int) -> MLXArray)? {
-        let params = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
-        guard let weight = params["weight"], weight.ndim == 3 else { return nil }
-        if let quantized = module as? QuantizedSwitchLinear, let scales = params["scales"] {
-            let biases = params["biases"]
-            return { expert in
-                dequantized(
-                    weight[expert], scales: scales[expert], biases: biases.map { $0[expert] },
-                    groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode, dtype: .float32)
-            }
-        }
-        guard type(of: module) == SwitchLinear.self else { return nil }
-        return { weight[$0].asType(.float32) }
+        guard let reader = SwitchLinearReader(module: module) else { return nil }
+        return { reader.expert($0) }
     }
 
     static func routedHessian(_ reservoir: MoERWSwitchReservoir, expert: Int, estimator: MoERouterWeightedHessian) -> MLXArray? {
@@ -229,7 +174,7 @@ enum GroupLatentCapture {
             eval(sum)
             total = sum
         }
-        return total.map { InputWhitenedSVD.computeWhiteningPair(hessian: $0).s }
+        return total.map { GroupLatentFactorizer.normalizedWhiteningPair(hessian: $0).s }
     }
 
     static func summarize(_ rows: [GroupLatentRow], log: ModelRunLog) {
@@ -308,6 +253,32 @@ struct GroupLatentMoESpikeTests {
             #expect(Self.recovers(found[g4].labels, groups: groups, perGroup: perGroup))
             #expect(energies[g4][0] >= 0.97)
             #expect(energies[0][0] < energies[g4][0] - 0.05)
+        }
+    }
+
+    @Test("S0 expertReader preserves NVFP4 per-expert globalScale across experts")
+    func s0ExpertReaderPreservesNVFP4GlobalScale() throws {
+        try withRandomState(MLXRandom.RandomState(seed: 6442)) {
+            let (experts, outDims, inDims) = (4, 16, 64)
+            let base = SwitchLinear(inputDims: inDims, outputDims: outDims, numExperts: experts, bias: false)
+            let raw = MLXRandom.normal([experts, outDims, inDims], dtype: .float32) * Float(0.25)
+            try base.update(parameters: ModuleParameters.unflattened(["weight": raw]), verify: .all)
+            let gs = MLXArray([0.2, 1.5, 4.0, 0.8] as [Float], [experts]).asType(.float32)
+            let quantized = QuantizedSwitchLinear(base, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: gs)
+            let reader = try #require(GroupLatentCapture.expertReader(quantized))
+            let params = Dictionary(uniqueKeysWithValues: quantized.parameters().flattened())
+            let expectedAll = UniversalSourceReader.dequantizeSwitchLinear(
+                quantized,
+                weight: try #require(params["weight"]),
+                scales: try #require(params["scales"]),
+                biases: nil,
+                dtype: .float32)
+            eval(expectedAll)
+            for e in 0 ..< experts {
+                let slice = reader(e)
+                eval(slice)
+                #expect(abs(slice - expectedAll[e]).max().item(Float.self) < 1e-5)
+            }
         }
     }
 

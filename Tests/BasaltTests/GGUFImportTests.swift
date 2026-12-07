@@ -143,4 +143,40 @@ struct GGUFImportTests {
         await #expect(throws: (any Error).self) { try await command.run() }
         #expect(!FileManager.default.fileExists(atPath: folder.appending(path: "o").path))
     }
+
+    @Test("A qwen3_next template selects GGUFQwen3NextLayout and converts 1D shared_expert_gate, 2D/3D conv1d, and ssm_a (#642)")
+    func qwen3NextLayoutAndTransforms() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "gguf-qwen3next-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data(TinyModel.Family.qwen3Next.config.utf8).write(to: folder.appending(path: "config.json"))
+        let layout = try #require(try GGUFImporter.layout(template: folder) as? GGUFQwen3NextLayout)
+        #expect(layout == GGUFQwen3NextLayout(keyHeads: 2, valueHeads: 4, keyHeadDim: 16, valueHeadDim: 16, fullAttentionInterval: 4, prefix: "model."))
+
+        let badInterval = TinyModel.Family.qwen3Next.config.replacingOccurrences(of: #""full_attention_interval": 4"#, with: #""full_attention_interval": 0"#)
+        let badFolder = folder.appending(path: "bad")
+        try FileManager.default.createDirectory(at: badFolder, withIntermediateDirectories: true)
+        try Data(badInterval.utf8).write(to: badFolder.appending(path: "config.json"))
+        #expect(throws: BasaltError.self) { _ = try GGUFImporter.layout(template: badFolder) }
+
+        let tensors = [
+            Tensor(name: "blk.0.ssm_conv1d.weight", type: .f32, dims: [4, 128], bytes: Self.floats([Float](repeating: 0.25, count: 4 * 128))),
+            Tensor(name: "blk.1.ssm_conv1d.weight", type: .f32, dims: [4, 1, 128], bytes: Self.floats([Float](repeating: 0.5, count: 4 * 128))),
+            Tensor(name: "blk.0.ffn_gate_inp_shexp.weight", type: .f32, dims: [64], bytes: Self.floats([Float](repeating: 0.1, count: 64))),
+            Tensor(name: "blk.0.ssm_a", type: .f32, dims: [4], bytes: Self.floats([-1.0, -2.0, -4.0, -8.0])),
+        ]
+        let fileURL = folder.appending(path: "qwen3next.gguf")
+        try Self.gguf(tensors).write(to: fileURL)
+        let importer = GGUFImporter(file: try GGUFFile(url: fileURL), layout: layout)
+        var converted: [String: MLXArray] = [:]
+        for tensor in importer.file.tensors {
+            let plan = try #require(layout.plan(tensor))
+            converted.merge(importer.convert(tensor, plan, bits: nil, dense: .float32)) { $1 }
+        }
+        #expect(converted["model.layers.0.linear_attn.conv1d.weight"]?.shape == [128, 4, 1])
+        #expect(converted["model.layers.1.linear_attn.conv1d.weight"]?.shape == [128, 4, 1])
+        #expect(converted["model.layers.0.mlp.shared_expert_gate.weight"]?.shape == [1, 64])
+        let aLog = try #require(converted["model.layers.0.linear_attn.A_log"]).asArray(Float.self)
+        #expect(abs(aLog[0] - 0.0) < 1e-5 && abs(aLog[1] - log(Float(2.0))) < 1e-5)
+    }
 }

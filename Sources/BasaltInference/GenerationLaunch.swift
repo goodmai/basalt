@@ -341,21 +341,21 @@ struct GenerationLauncher {
             PromptAnchoredProcessor(base: $0, prompt: input.text.tokens)
         }
         let hybrid = cache.isHybrid
-        func launching(_ iterator: some TokenIteratorProtocol, ownsStateLayers: Bool = true) -> MLXInferenceEngine.GenerationLaunch {
+        func launching(_ iterator: some TokenIteratorProtocol, ownsStateLayers: Bool = true, pagedUsage: PagedKVUsage? = nil) -> MLXInferenceEngine.GenerationLaunch {
             let keepable = iterator.state == nil || hybrid
             let (stream, task, prefill, onyx) = handing(iterator, promptTokens: input.text.tokens.dim(-1) - reused)
             return MLXInferenceEngine.GenerationLaunch(
                 stream: stream, task: task, cache: keepable ? head.kept : nil, anchors: keepable ? head.anchors : [],
                 reusedTokens: TokenCount(reused), exactTokens: TokenCount(blended?.exactPrefix ?? Int.max), prefillSeconds: prefill,
-                onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil, sharedAPrefill: capturedSharedA)
+                onyxReasoning: onyx, stateLayers: ownsStateLayers ? cache.layers : nil, sharedAPrefill: capturedSharedA, pagedUsage: pagedUsage)
         }
         let patchResiduals = options?.patchResiduals ?? [:]
         if let batch, head.state == nil, patchResiduals.isEmpty, let layers = BatchedTokenIterator.batchableLayers(cache.layers),
-           let seat = batch.seat(in: context, kvBits: launchParams.kvBits) {
-            let decoding = decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill)
-            return launching(try BatchedTokenIterator(
-                input: tail, model: context.model, layers: layers, decoding: decoding,
-                stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat), ownsStateLayers: false)
+           let seat = batch.seat(in: context, kvBits: launchParams.kvBits, paged: layers.contains { $0 is PagedKVCache }) {
+            let iterator = try BatchedTokenIterator(
+                input: tail, model: context.model, layers: layers, decoding: decodingSettings(processor: processor, parameters: launchParams.lastRowPrefill),
+                stopTokens: MLXInferenceEngine.batchStopTokens(context), seat: seat)
+            return launching(iterator, ownsStateLayers: false, pagedUsage: PagedKVCache.summarizeUsage(of: layers))
         }
         if lookup.requested, patchResiduals.isEmpty, PromptLookupTokenIterator.supports(cache.layers, routesExperts: lookup.routesExperts) {
             return launching(try PromptLookupTokenIterator(

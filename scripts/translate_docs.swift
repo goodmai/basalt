@@ -11,6 +11,10 @@ struct CLIOptions {
     var dryRun: Bool = false
     var syncManifest: Bool = false
     var force: Bool = false
+    var xrayBelnap: Bool = false
+    var escalateEndpoint: String? = nil
+    var escalateModel: String? = nil
+    var xrayMaxTokens: Int = 256
 }
 
 struct ManifestEntry: Codable {
@@ -51,30 +55,41 @@ let canonicalSources: [String] = [
     "docs/rest-api.md",
 ]
 
+func applyFlag(_ flag: String, to opts: inout CLIOptions) -> Bool {
+    switch flag {
+    case "--check": opts.checkOnly = true
+    case "--dry-run": opts.dryRun = true
+    case "--sync-manifest": opts.syncManifest = true
+    case "--force": opts.force = true
+    case "--xray-belnap": opts.xrayBelnap = true
+    default: return false
+    }
+    return true
+}
+
+func applyValueOption(_ flag: String, value: String, to opts: inout CLIOptions) {
+    switch flag {
+    case "--root": opts.root = URL(fileURLWithPath: value)
+    case "--endpoint": opts.endpoint = value
+    case "--model": opts.model = value
+    case "--escalate-endpoint": opts.escalateEndpoint = value
+    case "--escalate-model": opts.escalateModel = value
+    case "--xray-max-tokens":
+        if let parsed = Int(value) { opts.xrayMaxTokens = max(1, min(256, parsed)) }
+    case "--locales":
+        opts.locales = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+    default: break
+    }
+}
+
 func parseArgs(_ args: [String]) -> CLIOptions {
     var opts = CLIOptions()
     var i = 1
     while i < args.count {
-        switch args[i] {
-        case "--check": opts.checkOnly = true
-        case "--dry-run": opts.dryRun = true
-        case "--sync-manifest": opts.syncManifest = true
-        case "--force": opts.force = true
-        case "--root":
+        let arg = args[i]
+        if !applyFlag(arg, to: &opts), i + 1 < args.count {
             i += 1
-            if i < args.count { opts.root = URL(fileURLWithPath: args[i]) }
-        case "--endpoint":
-            i += 1
-            if i < args.count { opts.endpoint = args[i] }
-        case "--model":
-            i += 1
-            if i < args.count { opts.model = args[i] }
-        case "--locales":
-            i += 1
-            if i < args.count {
-                opts.locales = args[i].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-            }
-        default: break
+            applyValueOption(arg, value: args[i], to: &opts)
         }
         i += 1
     }
@@ -173,11 +188,18 @@ func splitMarkdown(_ markdown: String) -> [(protected: Bool, text: String)] {
     return out
 }
 
-func callEndpoint(endpoint: String, model: String, locale: String, text: String) async throws -> String {
-    guard let meta = localeMeta[locale], let url = URL(string: "\(endpoint)/chat/completions") else {
-        throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid endpoint or locale \(locale)"])
+func translationSystemPrompt(for locale: String) throws -> String {
+    guard let meta = localeMeta[locale] else {
+        throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid locale \(locale)"])
     }
-    let system = "You are a technical documentation translator for Basalt (Apple Silicon MLX). Translate English Markdown into natural \(meta.english) (\(meta.native)). Preserve every __BASALT_PH_N__ placeholder, Markdown syntax, product names, CLI flags, and model IDs verbatim. Output only translated Markdown."
+    return "You are a technical documentation translator for Basalt (Apple Silicon MLX). Translate English Markdown into natural \(meta.english) (\(meta.native)). Preserve every __BASALT_PH_N__ placeholder, Markdown syntax, product names, CLI flags, and model IDs verbatim. Output only translated Markdown."
+}
+
+func callEndpoint(endpoint: String, model: String, locale: String, text: String) async throws -> String {
+    let system = try translationSystemPrompt(for: locale)
+    guard let url = URL(string: "\(endpoint)/chat/completions") else {
+        throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid endpoint \(endpoint)"])
+    }
     let body: [String: Any] = [
         "model": model,
         "temperature": 0.1,
@@ -200,6 +222,76 @@ func callEndpoint(endpoint: String, model: String, locale: String, text: String)
         throw NSError(domain: "TranslateDocs", code: code, userInfo: [NSLocalizedDescriptionKey: "Translation request failed (HTTP \(code))"])
     }
     return content
+}
+
+struct XrayTranslationResult {
+    let text: String
+    let belnapState: String
+    let highRiskCount: Int
+}
+
+func callXrayBelnap(endpoint: String, locale: String, text: String, maxTokens: Int) async throws -> XrayTranslationResult {
+    let system = try translationSystemPrompt(for: locale)
+    guard let url = URL(string: "\(endpoint)/xray/tokens") else {
+        throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid xray endpoint \(endpoint)"])
+    }
+    let body: [String: Any] = [
+        "messages": [
+            ["role": "system", "content": system],
+            ["role": "user", "content": text],
+        ],
+        "max_tokens": max(1, min(256, maxTokens)),
+        "temperature": 0.0,
+        "top_logprobs": 5,
+        "top_heads": 4,
+        "include_logit_lens": false,
+    ]
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.httpBody = try JSONSerialization.data(withJSONObject: body)
+    let (data, response) = try await URLSession.shared.data(for: req)
+    let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+    guard (200 ..< 300).contains(code),
+          let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let generated = json["generated_text"] as? String,
+          let summary = json["summary"] as? [String: Any],
+          let belnap = summary["belnap_state"] as? String else {
+        throw NSError(domain: "TranslateDocs", code: code, userInfo: [NSLocalizedDescriptionKey: "Xray Belnap request failed (HTTP \(code))"])
+    }
+    let highRisk = (summary["high_risk_token_indices"] as? [Any])?.count ?? 0
+    return XrayTranslationResult(text: generated, belnapState: belnap, highRiskCount: highRisk)
+}
+
+func missingPlaceholders(in reply: String, expected: [String: String]) -> [String] {
+    expected.keys.sorted().filter { !reply.contains($0) }
+}
+
+func translateChunk(_ masked: String, tokens: [String: String], locale: String, opts: CLIOptions) async throws -> String {
+    var reply: String
+    var flaggedBelnap: String? = nil
+    if opts.xrayBelnap, masked.count <= opts.xrayMaxTokens * 3 {
+        let xray = try await callXrayBelnap(endpoint: opts.endpoint, locale: locale, text: masked, maxTokens: opts.xrayMaxTokens)
+        reply = xray.text
+        if xray.belnapState != "true" { flaggedBelnap = xray.belnapState }
+    } else {
+        reply = try await callEndpoint(endpoint: opts.endpoint, model: opts.model, locale: locale, text: masked)
+    }
+    let missing = missingPlaceholders(in: reply, expected: tokens)
+    if let escEndpoint = opts.escalateEndpoint, flaggedBelnap != nil || !missing.isEmpty {
+        let reason = flaggedBelnap.map { "belnap=\($0)" } ?? "missing_placeholders=\(missing.count)"
+        print("  ESCALATE [\(locale)] \(reason) -> \(escEndpoint)")
+        reply = try await callEndpoint(
+            endpoint: escEndpoint,
+            model: opts.escalateModel ?? opts.model,
+            locale: locale,
+            text: masked
+        )
+    }
+    for key in tokens.keys.sorted() {
+        if let orig = tokens[key] { reply = reply.replacingOccurrences(of: key, with: orig) }
+    }
+    return reply
 }
 
 struct StaleItem {
@@ -260,10 +352,7 @@ func translateItem(_ item: StaleItem, opts: CLIOptions, manifest: inout Manifest
             continue
         }
         let (masked, tokens) = maskInline(seg.text)
-        var reply = try await callEndpoint(endpoint: opts.endpoint, model: opts.model, locale: item.locale, text: masked)
-        for key in tokens.keys.sorted() {
-            if let orig = tokens[key] { reply = reply.replacingOccurrences(of: key, with: orig) }
-        }
+        let reply = try await translateChunk(masked, tokens: tokens, locale: item.locale, opts: opts)
         translatedParts.append(reply)
     }
     let dstURL = opts.root.appending(path: item.target)

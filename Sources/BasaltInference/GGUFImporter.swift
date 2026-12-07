@@ -30,25 +30,46 @@ package struct GGUFImporter: Sendable {
         let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         let text = config["text_config"] as? [String: Any] ?? config
         let modelType = (text["model_type"] as? String ?? config["model_type"] as? String)?.lowercased()
-        if modelType == FlintModel.modelType {
-            return GGUFFlintLayout(prefix: config["text_config"] == nil ? "model." : "language_model.model.")
+        let prefix = config["text_config"] == nil ? "model." : "language_model.model."
+        if let specialized = specializedLayout(modelType: modelType, prefix: prefix) {
+            return specialized
         }
+        return try linearAttentionLayout(modelType: modelType, text: text, prefix: prefix, path: template.path)
+    }
+
+    private static func specializedLayout(modelType: String?, prefix: String) -> (any GGUFTensorLayout)? {
+        if modelType == FlintModel.modelType { return GGUFFlintLayout(prefix: prefix) }
         if modelType == RicursiveModel.modelType || modelType == RicursiveModel.aliasModelType {
-            return GGUFRicursiveLayout(prefix: config["text_config"] == nil ? "model." : "language_model.model.")
+            return GGUFRicursiveLayout(prefix: prefix)
         }
         if modelType == MuseGlimmerTextModel.multimodalModelType
             || modelType == MuseGlimmerTextModel.modelType
             || modelType == "muse-glimmer" {
             return GGUFMuseGlimmerLayout(prefix: "model.")
         }
+        return nil
+    }
+
+    private static func linearAttentionLayout(
+        modelType: String?, text: [String: Any], prefix: String, path: String
+    ) throws -> any GGUFTensorLayout {
         guard let keys = text["linear_num_key_heads"] as? Int, let values = text["linear_num_value_heads"] as? Int,
               let keyDim = text["linear_key_head_dim"] as? Int, let valueDim = text["linear_value_head_dim"] as? Int else {
-            throw BasaltError.modelConfigurationInvalid(path: template.path, reason: "the template is not a supported qwen3_5 or flint checkpoint")
+            throw BasaltError.modelConfigurationInvalid(path: path, reason: "the template is not a supported qwen3_5, qwen3_next or flint checkpoint")
         }
         guard keys > 0, values > 0, keyDim > 0, valueDim > 0, values % keys == 0 else {
-            throw BasaltError.modelConfigurationInvalid(path: template.path, reason: "linear attention heads must be positive and value heads a multiple of key heads (\(keys) key, \(values) value)")
+            throw BasaltError.modelConfigurationInvalid(path: path, reason: "linear attention heads must be positive and value heads a multiple of key heads (\(keys) key, \(values) value)")
         }
-        return GGUFQwen35Layout(keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim, prefix: config["text_config"] == nil ? "model." : "language_model.model.")
+        if modelType == GGUFQwen3NextLayout.modelType {
+            let interval = (text["full_attention_interval"] as? Int) ?? 4
+            guard interval > 0 else {
+                throw BasaltError.modelConfigurationInvalid(path: path, reason: "full_attention_interval must be positive (\(interval))")
+            }
+            return GGUFQwen3NextLayout(
+                keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim,
+                fullAttentionInterval: interval, prefix: prefix)
+        }
+        return GGUFQwen35Layout(keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim, prefix: prefix)
     }
 
     struct LayerQuant: Hashable, Sendable {
@@ -149,14 +170,7 @@ package struct GGUFImporter: Sendable {
             }
             weight = weight * pArr
         }
-        switch plan.transform {
-        case .none: break
-        case .subtractOne: weight = weight - 1
-        case .logOfNegated: weight = Self.regroupRows(log(-weight), from: 0, order: layout.tiledToGrouped(1))
-        case .vHeadRows(let from): weight = Self.regroupRows(weight, from: from, order: layout.tiledToGrouped(tensor.dims.count == 1 || rows == layout.valueHeads ? 1 : layout.valueHeadDim))
-        case .vHeadColumns: weight = weight.take(MLXArray(layout.tiledToGrouped(layout.valueHeadDim).map(Int32.init)), axis: 1)
-        case .convChannels(let from): weight = Self.regroupRows(weight, from: from, order: layout.tiledToGrouped(layout.valueHeadDim)).expandedDimensions(axis: -1)
-        }
+        weight = applyTransform(weight, plan: plan, tensor: tensor, rows: rows)
         let targetDense: DType = plan.target.hasSuffix(".softmax_offset")
             || plan.target.hasSuffix(".expert_bias")
             || plan.target.hasSuffix(".value_res_lambda") ? .float32 : dense
@@ -166,6 +180,28 @@ package struct GGUFImporter: Sendable {
         var arrays = [plan.target: wq, base + ".scales": scales]
         if let biases { arrays[base + ".biases"] = biases }
         return arrays
+    }
+
+    private func applyTransform(_ weight: MLXArray, plan: GGUFTensorPlan, tensor: GGUFTensor, rows: Int) -> MLXArray {
+        switch plan.transform {
+        case .none:
+            if weight.ndim == 1, plan.target.hasSuffix(".mlp.shared_expert_gate.weight") {
+                return weight.expandedDimensions(axis: 0)
+            }
+            return weight
+        case .subtractOne:
+            return weight - 1
+        case .logOfNegated:
+            return Self.regroupRows(log(-weight), from: 0, order: layout.tiledToGrouped(1))
+        case .vHeadRows(let from):
+            let order = layout.tiledToGrouped(tensor.dims.count == 1 || rows == layout.valueHeads ? 1 : layout.valueHeadDim)
+            return Self.regroupRows(weight, from: from, order: order)
+        case .vHeadColumns:
+            return weight.take(MLXArray(layout.tiledToGrouped(layout.valueHeadDim).map(Int32.init)), axis: 1)
+        case .convChannels(let from):
+            let flat = (weight.ndim == 3 && weight.dim(1) == 1) ? weight.squeezed(axis: 1) : weight
+            return Self.regroupRows(flat, from: from, order: layout.tiledToGrouped(layout.valueHeadDim)).expandedDimensions(axis: -1)
+        }
     }
 
     static func regroupRows(_ weight: MLXArray, from: Int, order: [Int]) -> MLXArray {
@@ -179,7 +215,9 @@ package struct GGUFImporter: Sendable {
         for (index, value) in order.enumerated() { inverse[value] = index }
         return inverse
     }
+}
 
+extension GGUFImporter {
     func writeConfig(template: URL, output: URL, layers: [String: LayerQuant], natives: [String: GGUFNativeLoader.Entry]) throws {
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: template.appending(component: "config.json"))) as? [String: Any] ?? [:]
         if layout is GGUFMuseGlimmerLayout {
@@ -210,9 +248,7 @@ package struct GGUFImporter: Sendable {
             try FileManager.default.copyItem(at: template.appending(component: name).resolvingSymlinksInPath(), to: output.appending(component: name))
         }
     }
-}
 
-extension GGUFImporter {
     func canDirectRepackQ4_0(_ tensor: GGUFTensor, _ plan: GGUFTensorPlan, preScale: GGUFTensor?) -> Bool {
         guard tensor.type == .q4_0, tensor.dims.count == 2, preScale == nil, plan.bits == GGUFQ4Repacker.bits,
               grid == .native || minimumBits <= GGUFQ4Repacker.bits,

@@ -200,20 +200,20 @@ final class DINOv3ViTModel: Module, BaseLanguageModel {
     }
 
     func sanitize(weights: [String: MLXArray], metadata: [String: String]) -> [String: MLXArray] {
-        let hasDirectKeys = weights.keys.contains(where: { $0.hasPrefix("embeddings.") || $0.hasPrefix("layer.") })
         let isMLXFormat = metadata["format"] == "mlx"
         var result: [String: MLXArray] = [:]
         result.reserveCapacity(weights.count)
         for (rawKey, rawValue) in weights {
             var key = rawKey
-            if !hasDirectKeys {
-                if key.hasPrefix("dinov3.") {
-                    key = String(key.dropFirst("dinov3.".count))
-                } else if key.hasPrefix("model.") {
-                    key = String(key.dropFirst("model.".count))
-                }
+            if key.hasPrefix("dinov3.") {
+                key = String(key.dropFirst("dinov3.".count))
             }
-            if key == "embeddings.mask_token" || key.hasPrefix("rope_embeddings.") {
+            while key.hasPrefix("model.") {
+                key = String(key.dropFirst("model.".count))
+            }
+            if key == "embeddings.mask_token"
+                || key.hasPrefix("rope_embeddings.")
+                || (key == "embeddings.register_tokens" && config.numRegisterTokens == 0) {
                 continue
             }
             if key == "embeddings.patch_embeddings.weight", rawValue.ndim == 4 {

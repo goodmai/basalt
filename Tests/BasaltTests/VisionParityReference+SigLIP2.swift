@@ -78,7 +78,7 @@ struct SigLIP2ParityFixture {
         ]
         try JSONSerialization.data(withJSONObject: root).write(to: directory.appending(component: "config.json"))
         let preproc: [String: Any] = naFlex
-            ? ["image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "patch_size": 4, "max_num_patches": 16, "resample": 2]
+            ? ["image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "patch_size": 4, "max_num_patches": 6, "resample": 2]
             : ["image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "size": ["height": 8, "width": 8], "resample": 2]
         try JSONSerialization.data(withJSONObject: preproc).write(to: directory.appending(component: "preprocessor_config.json"))
         try Data(#"{"tokenizer_class": "LlamaTokenizerFast", "legacy": false}"#.utf8)
@@ -198,7 +198,7 @@ extension SigLIP2ParityFixture {
 
     func referenceTextEmbedding(tokens: [Int]) -> [Float] {
         let padded = tokens + Array(repeating: padTokenId, count: maxPos - tokens.count)
-        let keyMask: [Bool]? = naFlex ? (0 ..< maxPos).map { $0 < tokens.count } : nil
+        let keyMask: [Bool]? = nil
         let tokW = raw["text_model.embeddings.token_embedding.weight"] ?? []
         let posW = raw["text_model.embeddings.position_embedding.weight"] ?? []
         var hidden = padded.enumerated().map { pos, tok -> [Float] in

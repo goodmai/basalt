@@ -6,6 +6,11 @@ import BasaltCore
 struct PromptVectorPair: Sendable {
     let positive: [Float]
     let negative: [Float]?
+    var hasSharedVector: Bool = false
+
+    static func tokenizedOnly() -> PromptVectorPair {
+        PromptVectorPair(positive: [], negative: nil, hasSharedVector: false)
+    }
 }
 
 struct CandidateOutcome: Sendable {
@@ -75,9 +80,26 @@ enum ImageRunnerCore {
                 directory.appending(path: "vae/config.json"),
             ].compactMap { $0 }
         )
+        let textEncoderJSON = try readFirstJSONObject(
+            at: [directory.appending(path: "text_encoder/config.json")]
+        )
+        let textEncoder2JSON = try readFirstJSONObject(
+            at: [directory.appending(path: "text_encoder_2/config.json")]
+        )
+        let schedulerJSON = try readFirstJSONObject(
+            at: [directory.appending(path: "scheduler/scheduler_config.json")]
+        )
         let descriptor = ImageModelDescriptor.detect(identifier: identifier, configJSON: rawJSON)
         var config = buildDiTConfig(raw: rawJSON, identifier: identifier, descriptor: descriptor)
         config.decoderBaseChannels = resolveDecoderChannels(vaeJSON: vaeJSON ?? rawJSON)
+        config.applyComponentConfigs(
+            rootJSON: rawJSON,
+            vaeJSON: vaeJSON,
+            textEncoderJSON: textEncoderJSON,
+            textEncoder2JSON: textEncoder2JSON,
+            schedulerJSON: schedulerJSON,
+            supportsNativeRGBA: descriptor.supportsNativeRGBA
+        )
         return (descriptor, config)
     }
 
@@ -109,14 +131,14 @@ enum ImageRunnerCore {
         identifier: String,
         descriptor: ImageModelDescriptor
     ) -> ImageDiTConfig {
-        let heads = raw?["num_attention_heads"] as? Int ?? raw?["num_heads"] as? Int ?? 4
+        let heads = max(1, raw?["num_attention_heads"] as? Int ?? raw?["num_heads"] as? Int ?? 4)
         let derivedHidden = (raw?["attention_head_dim"] as? Int).map { $0 * heads }
         let rawHidden = raw?["hidden_size"] as? Int ?? raw?["dim"] as? Int ?? derivedHidden ?? 64
-        let cappedHidden = min(256, max(32, rawHidden))
-        let baseLayers = raw?["num_hidden_layers"] as? Int ?? raw?["num_layers"] as? Int ?? 2
-        let singleLayers = raw?["num_single_layers"] as? Int ?? 0
-        let layers = min(6, max(1, baseLayers + singleLayers))
-        let latentCh = min(32, max(4, raw?["latent_channels"] as? Int ?? raw?["in_channels"] as? Int ?? 16))
+        let hidden = max(16, rawHidden)
+        let baseLayers = max(1, raw?["num_hidden_layers"] as? Int ?? raw?["num_layers"] as? Int ?? 2)
+        let explicitSingle = raw?["num_single_layers"] as? Int
+        let totalLayers = explicitSingle.map { max(1, baseLayers + $0) } ?? baseLayers
+        let latentCh = max(4, raw?["latent_channels"] as? Int ?? raw?["in_channels"] as? Int ?? 16)
         let defaultPatch: Int = switch descriptor.family {
         case .pixelDiT: 16
         case .linearSana: 1
@@ -125,12 +147,16 @@ enum ImageRunnerCore {
         let patch = raw?["patch_size"] as? Int ?? defaultPatch
         var cfg = ImageDiTConfig(
             modelID: raw?["model_id"] as? String ?? identifier,
-            hiddenSize: cappedHidden,
+            hiddenSize: hidden,
             numHeads: heads,
-            numLayers: layers,
+            numLayers: totalLayers,
             latentChannels: latentCh,
             patchSize: patch
         )
+        if let explicitSingle {
+            cfg.numDualLayers = baseLayers
+            cfg.numSingleLayers = max(1, explicitSingle)
+        }
         cfg.vaeScale = descriptor.family == .linearSana ? 32 : (descriptor.usesVAE ? 8 : 1)
         let macaqDict = raw?["macaq_quantization"] as? [String: Any]
         let moduleBits = (macaqDict?["modules"] as? [String: [String: Any]])?.values.compactMap { $0["bits"] as? Int }.min()
@@ -196,6 +222,42 @@ enum ImageRunnerCore {
 }
 
 extension ImageRunnerCore {
+    static func resolveOptionalSharedVectors(
+        request: ImageGenerationRequest,
+        sharedEmbedder: (@Sendable (String) async throws -> [Float])?
+    ) async throws -> PromptVectorPair {
+        guard let sharedEmbedder else {
+            return .tokenizedOnly()
+        }
+        let positive = try await sharedEmbedder(request.effectivePrompt)
+        let negative: [Float]?
+        if let negText = request.negativePrompt, !negText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            negative = try await sharedEmbedder(negText)
+        } else {
+            negative = nil
+        }
+        return PromptVectorPair(positive: positive, negative: negative, hasSharedVector: true)
+    }
+
+    static func applySharedVectorBias(_ condVec: MLXArray, sharedVector: [Float]?) -> MLXArray {
+        RectifiedFlowSchedule.applySharedVectorBias(condVec, sharedVector: sharedVector)
+    }
+
+    static func scoreConditionedPixels(
+        pixels: [Float],
+        dimensions: ImageDimensions,
+        channels: Int,
+        condVec: MLXArray
+    ) -> Float {
+        RectifiedFlowSchedule.scoreConditionedPixels(
+            pixels: pixels,
+            width: dimensions.width,
+            height: dimensions.height,
+            channels: channels,
+            condVec: condVec
+        )
+    }
+
     static func resolvePromptVectors(
         request: ImageGenerationRequest,
         embedDim: Int,

@@ -20,21 +20,21 @@ extension VisionEmbeddingContainer {
                 let item = try VisionImagePreprocessor.preprocess(image, config: preprocessor)
                 prepared.images.append((index, item))
             case .text(let text):
-                guard case .siglip2(_, let textConfig, let tokenizer) = model else {
+                guard case .siglip2(_, let textRuntime, let tokenizer) = model else {
                     throw .invalidRequestStructure(details: "vision-only model '\(modelId)' accepts only image inputs; load a dual-encoder model such as SigLIP 2 for text embeddings")
                 }
                 guard let tokenizer else {
                     throw .invalidRequestStructure(details: "'\(modelId)' was loaded without tokenizer files; send token IDs or images, or include tokenizer.json in the checkpoint directory")
                 }
                 let ids = tokenizer.encode(text: text, addSpecialTokens: true)
-                try validateTokens(ids, config: textConfig)
+                try validateTokens(ids, runtime: textRuntime)
                 totalTextTokens += ids.count
                 prepared.texts.append((index, ids))
             case .tokens(let ids):
-                guard case .siglip2(_, let textConfig, _) = model else {
+                guard case .siglip2(_, let textRuntime, _) = model else {
                     throw .invalidRequestStructure(details: "vision-only model '\(modelId)' accepts only image inputs; load a dual-encoder model such as SigLIP 2 for token embeddings")
                 }
-                try validateTokens(ids, config: textConfig)
+                try validateTokens(ids, runtime: textRuntime)
                 totalTextTokens += ids.count
                 prepared.texts.append((index, ids))
             }
@@ -45,14 +45,14 @@ extension VisionEmbeddingContainer {
         return prepared
     }
 
-    private func validateTokens(_ ids: [Int], config: SigLIP2TextConfiguration) throws(BasaltError) {
+    private func validateTokens(_ ids: [Int], runtime: SigLIPTextRuntimeConfig) throws(BasaltError) {
         guard !ids.isEmpty else {
             throw .invalidRequestStructure(details: "every text or token input must contain at least one token")
         }
-        guard ids.count <= config.maxPositionEmbeddings else {
-            throw .contextLengthExceeded(maxTokens: config.maxPositionEmbeddings, requested: ids.count)
+        guard ids.count <= runtime.maxPositionEmbeddings else {
+            throw .contextLengthExceeded(maxTokens: runtime.maxPositionEmbeddings, requested: ids.count)
         }
-        let upper = config.vocabSize
+        let upper = runtime.vocabSize
         guard ids.allSatisfy({ $0 >= 0 && $0 < upper }) else {
             throw .invalidRequestStructure(details: "every token ID must be in 0 ..< \(upper)")
         }
@@ -95,12 +95,9 @@ extension VisionEmbeddingContainer {
         yieldingTo gate: GenerationGate?,
         into vectors: inout [[Float]]
     ) async throws(BasaltError) -> Int {
-        guard !items.isEmpty, case .siglip2(let net, let textConfig, let tokenizer) = model else { return 0 }
+        guard !items.isEmpty, case .siglip2(let net, let textRuntime, _) = model else { return 0 }
         var pending = EmbeddingService.microBatches(items.map { $0.tokens.count })
         var totalTokens = 0
-        let rawPadId = textConfig.padTokenId ?? tokenizer?.convertTokenToId("<pad>") ?? 0
-        let padId = (0 ..< textConfig.vocabSize).contains(rawPadId) ? rawPadId : 0
-        let stickyEOS = textConfig.eosTokenId != nil && textConfig.eosTokenId == padId
         while !pending.isEmpty {
             do { try Task.checkCancellation() } catch { throw BasaltError.cancelled }
             var batchIndices = pending.removeFirst()
@@ -109,12 +106,7 @@ extension VisionEmbeddingContainer {
                 batchIndices = [batchIndices[0]]
             }
             let batchTokens = batchIndices.map { items[$0].tokens }
-            let rows = encodeNormalizedTexts(
-                batchTokens,
-                model: net,
-                maxPositionEmbeddings: textConfig.maxPositionEmbeddings,
-                padId: padId,
-                useMask: !stickyEOS)
+            let rows = encodeNormalizedTexts(batchTokens, model: net, runtime: textRuntime)
             for (row, listIndex) in batchIndices.enumerated() {
                 vectors[items[listIndex].index] = rows[row]
                 totalTokens += items[listIndex].tokens.count
@@ -142,16 +134,16 @@ private extension VisionEmbeddingContainer {
     private func encodeNormalizedTexts(
         _ batch: [[Int]],
         model: SigLIP2Model,
-        maxPositionEmbeddings: Int,
-        padId: Int,
-        useMask: Bool
+        runtime: SigLIPTextRuntimeConfig
     ) -> [[Float]] {
+        let maxLen = runtime.maxPositionEmbeddings
+        let padId = runtime.padTokenId
         let ids = MLXArray(batch.flatMap { tokens in
-            tokens + Array(repeating: padId, count: maxPositionEmbeddings - tokens.count)
-        }).reshaped(batch.count, maxPositionEmbeddings)
-        let mask: MLXArray? = useMask ? MLXArray(batch.flatMap { tokens in
-            Array(repeating: Int32(1), count: tokens.count) + Array(repeating: Int32(0), count: maxPositionEmbeddings - tokens.count)
-        }).reshaped(batch.count, maxPositionEmbeddings) : nil
+            tokens + Array(repeating: padId, count: maxLen - tokens.count)
+        }).reshaped(batch.count, maxLen)
+        let mask: MLXArray? = runtime.useAttentionMask ? MLXArray(batch.flatMap { tokens in
+            Array(repeating: Int32(1), count: tokens.count) + Array(repeating: Int32(0), count: maxLen - tokens.count)
+        }).reshaped(batch.count, maxLen) : nil
         let pooled = model.encodeText(inputIds: ids, attentionMask: mask)
         return extractNormalizedRows(pooled, count: batch.count)
     }

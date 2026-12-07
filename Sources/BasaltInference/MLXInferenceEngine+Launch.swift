@@ -81,6 +81,7 @@ extension MLXInferenceEngine {
         var reasoningConfig: ReasoningConfig?
         var ringFailure: RingFailureAlarm? = nil
         var sharedAPrefill: SharedAPrefillPayload? = nil
+        var pagedUsage: PagedKVUsage? = nil
     }
 
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {

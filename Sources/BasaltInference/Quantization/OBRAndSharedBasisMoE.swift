@@ -92,7 +92,7 @@ package final class SharedBasisSwitchLinear: Module {
         precondition(!expertWeights.isEmpty)
         let k = expertWeights[0].dim(1)
         let r = min(max(1, rank), k)
-        let (s, sInv) = InputWhitenedSVD.computeWhiteningPair(hessian: hessian, epsilonFloor: epsilonFloor)
+        let (s, sInv) = GroupLatentFactorizer.normalizedWhiteningPair(hessian: hessian, damping: epsilonFloor)
         let stacked = concatenated(expertWeights.map { $0.asType(.float32) }, axis: 0)
         let (_, _, vt) = MLXLinalg.svd(matmul(stacked, s), stream: .cpu)
         eval(vt)
@@ -111,6 +111,9 @@ package final class SharedBasisSwitchLinear: Module {
         let safeDType = targetDType.isFloatingPoint ? targetDType : origType
         let hShared = sharedBasis(x.asType(safeDType))
         let tokens = hShared.size / rank
+        guard tokens > 0 else {
+            return MLXArray.zeros(Array(x.shape.dropLast()) + [expertCores.dim(1)], dtype: origType)
+        }
         let topK = routerIndices.dim(-1)
         let flatH = hShared.reshaped(tokens, 1, 1, rank)
         let gatheredCores = expertCores.take(routerIndices.reshaped(tokens * topK), axis: 0)

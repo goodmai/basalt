@@ -1,6 +1,9 @@
 import Foundation
 import MLX
+import MLXLLM
+import MLXLMCommon
 import MLXNN
+import MLXVLM
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
@@ -63,36 +66,94 @@ enum ClusteredHeadFixture {
         }
         return result
     }
-}
 
-@Suite("Clustered output head for draft tokens: e-means clusters of the output rows, exact logits only inside the top slots (#937)", .serialized)
-struct ClusteredOutputHeadTests {
     enum HeadKind: String, CaseIterable, Sendable {
         case dense
+        case denseBF16
         case affine4Bit
+        case affine8Bit
+        case mxfp4
+        case mxfp8
+        case nvfp4
         case nvfp4GlobalScale
+        case nvfp4GlobalScaleBF16Vector
+        case raon1GlobalScale
         case tiedDense
         case tiedAffine4Bit
+        case tiedMXFP4
+
+        var usesBF16Query: Bool {
+            switch self {
+            case .denseBF16, .affine8Bit, .mxfp4, .mxfp8, .nvfp4, .nvfp4GlobalScaleBF16Vector, .raon1GlobalScale, .tiedMXFP4:
+                true
+            case .dense, .affine4Bit, .nvfp4GlobalScale, .tiedDense, .tiedAffine4Bit:
+                false
+            }
+        }
+
+        var isDense: Bool { self == .dense || self == .denseBF16 || self == .tiedDense }
+
+        var hasGlobalScale: Bool {
+            self == .nvfp4GlobalScale || self == .nvfp4GlobalScaleBF16Vector || self == .raon1GlobalScale
+        }
     }
 
     static func head(_ kind: HeadKind, rows: MLXArray) -> (project: (MLXArray) -> MLXArray, weight: ClusteredHeadWeight?) {
         let filler = Embedding(embeddingCount: 2, dimensions: rows.dim(1))
-        let linear: Linear
         switch kind {
-        case .dense:
-            linear = Linear(weight: rows, bias: nil)
-        case .affine4Bit:
-            linear = QuantizedLinear(weight: rows, bias: nil, groupSize: 64, bits: 4)
-        case .nvfp4GlobalScale:
-            let globalScale = MLXArray(Float(448 * 6) / rows.abs().max().item(Float.self))
-            linear = QuantizedLinear(weight: rows, bias: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: globalScale)
-        case .tiedDense, .tiedAffine4Bit:
-            let table: Embedding = kind == .tiedDense ? Embedding(weight: rows) : QuantizedEmbedding(weight: rows, groupSize: 64, bits: 4)
+        case .tiedDense:
+            let table = Embedding(weight: rows)
             return ({ table.asLinear($0) }, ClusteredHeadWeight(head: nil, embedding: table))
+        case .tiedAffine4Bit:
+            let table = QuantizedEmbedding(weight: rows, groupSize: 64, bits: 4)
+            return ({ table.asLinear($0) }, ClusteredHeadWeight(head: nil, embedding: table))
+        case .tiedMXFP4:
+            let table = QuantizedEmbedding(weight: rows.asType(.bfloat16), groupSize: 32, bits: 4, mode: .mxfp4)
+            return ({ table.asLinear($0) }, ClusteredHeadWeight(head: nil, embedding: table))
+        default:
+            let linear = makeQuantizedHead(kind, rows: rows)
+            return ({ linear($0) }, ClusteredHeadWeight(head: linear, embedding: filler))
         }
-        return ({ linear($0) }, ClusteredHeadWeight(head: linear, embedding: filler))
     }
 
+    static func makeQuantizedHead(_ kind: HeadKind, rows: MLXArray) -> Linear {
+        switch kind {
+        case .dense:
+            return Linear(weight: rows, bias: nil)
+        case .denseBF16:
+            return Linear(weight: rows.asType(.bfloat16), bias: nil)
+        case .affine4Bit:
+            return QuantizedLinear(weight: rows, bias: nil, groupSize: 64, bits: 4)
+        case .affine8Bit:
+            return QuantizedLinear(weight: rows.asType(.bfloat16), bias: nil, groupSize: 64, bits: 8)
+        case .mxfp4:
+            return QuantizedLinear(weight: rows.asType(.bfloat16), bias: nil, groupSize: 32, bits: 4, mode: .mxfp4)
+        case .mxfp8:
+            return QuantizedLinear(weight: rows.asType(.bfloat16), bias: nil, groupSize: 32, bits: 8, mode: .mxfp8)
+        case .nvfp4:
+            return QuantizedLinear(weight: rows.asType(.bfloat16), bias: nil, groupSize: 16, bits: 4, mode: .nvfp4)
+        case .nvfp4GlobalScale:
+            let globalScale = MLXArray(Float(448 * 6) / rows.abs().max().item(Float.self))
+            return QuantizedLinear(weight: rows, bias: nil, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: globalScale)
+        case .nvfp4GlobalScaleBF16Vector:
+            let bf16Rows = rows.asType(.bfloat16)
+            let (wq, sc, rawGS) = WeightConverter.quantizedNVFP4(bf16Rows)
+            return QuantizedLinear(
+                weight: wq, bias: nil, scales: sc, biases: nil, groupSize: 16, bits: 4, mode: .nvfp4,
+                globalScale: rawGS.asType(.bfloat16).reshaped([1]))
+        case .raon1GlobalScale:
+            let bf16Rows = rows.asType(.bfloat16)
+            let (wq, sc, rawGS) = WeightConverter.quantizedNVFP4(bf16Rows)
+            let directGS = (rawGS.asType(.float32) / Float(448 * 6)).reshaped([])
+            return Raon1GlobalScaledLinear(weight: wq, scales: sc, globalScale: directGS, bias: nil)
+        case .tiedDense, .tiedAffine4Bit, .tiedMXFP4:
+            preconditionFailure("Tied kinds use Embedding")
+        }
+    }
+}
+
+@Suite("Clustered output head for draft tokens: e-means clusters of the output rows, exact logits only inside the top slots (#937)", .serialized)
+struct ClusteredOutputHeadTests {
     @Test("The layout groups token ids by cluster in ascending order, and a cluster wider than the mean size spans several slots padded with -1")
     func layoutGroupsTokensIntoPaddedSlots() {
         let layout = ClusteredVocabularyLayout(assignments: [2, 0, 2, 1, 0, 2, 2], clusters: 4)
@@ -107,18 +168,20 @@ struct ClusteredOutputHeadTests {
         #expect(ClusteredHeadFixture.assignments(layout) == [2, 0, 2, 1, 0, 2, 2])
     }
 
-    @Test("Probing every slot scores every token exactly once and reproduces the module's own forward logits and argmax, for a plain, 4-bit affine and nvfp4 head and a tied plain and 4-bit embedding", arguments: HeadKind.allCases)
-    func allSlotsReproduceTheFullHead(kind: HeadKind) throws {
+    @Test("Probing every slot scores every token exactly once and reproduces the module's own forward logits and argmax across dense, affine 4/8-bit, MXFP4/8, NVFP4, Raon1 globalScale, and tied embeddings", arguments: ClusteredHeadFixture.HeadKind.allCases)
+    func allSlotsReproduceTheFullHead(kind: ClusteredHeadFixture.HeadKind) throws {
         var rng = SplitMix64(seed: 11)
         let topics = ClusteredHeadFixture.topics(8, dimensions: 128, rng: &rng)
         let rows = ClusteredHeadFixture.vocabulary(topics: topics, perTopic: 60, normSpread: 0.25, rng: &rng)
-        let output = Self.head(kind, rows: rows)
+        let output = ClusteredHeadFixture.head(kind, rows: rows)
         let weight = try #require(output.weight)
-        #expect((weight.scales == nil) == (kind == .dense || kind == .tiedDense))
-        #expect((weight.globalScale == nil) == (kind != .nvfp4GlobalScale))
+        #expect((weight.scales == nil) == kind.isDense)
+        #expect((weight.globalScale == nil) == !kind.hasGlobalScale)
         var head = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16))
         head.probes = head.slotCount
-        for query in ClusteredHeadFixture.queries(topics: topics, count: 4, rng: &rng) {
+        let tolerance: Float = kind.usesBF16Query ? 2e-2 : 1e-4
+        for rawQuery in ClusteredHeadFixture.queries(topics: topics, count: 4, rng: &rng) {
+            let query = kind.usesBF16Query ? rawQuery.asType(.bfloat16) : rawQuery
             let full = output.project(query).reshaped(-1).asType(.float32)
             let (tokens, logits) = head.candidates(query)
             let ids = tokens.asArray(Int32.self)
@@ -128,7 +191,10 @@ struct ClusteredOutputHeadTests {
             let valid = ids.indices.filter { ids[$0] >= 0 }
             #expect(valid.map { ids[$0] }.sorted() == Array(0 ..< Int32(rows.dim(0))))
             #expect(ids.indices.filter { ids[$0] < 0 }.allSatisfy { values[$0] == -Float.infinity })
-            #expect(valid.allSatisfy { abs(values[$0] - reference[Int(ids[$0])]) <= 1e-4 * scale })
+            #expect(valid.allSatisfy { abs(values[$0] - reference[Int(ids[$0])]) <= tolerance * scale })
+            let sparse = head.sparseLogits(query).reshaped(-1).asArray(Float.self)
+            #expect(sparse.count == reference.count)
+            #expect(sparse.indices.allSatisfy { abs(sparse[$0] - reference[$0]) <= tolerance * scale })
             #expect(head.argMax(query).item(Int32.self) == Int32(full.argMax().item(UInt32.self)))
         }
     }
@@ -156,7 +222,7 @@ struct ClusteredOutputHeadTests {
         }
     }
 
-    @Test("Heads whose forward transforms the input before the matmul are refused, and the small-M kernel head, whose forward is the stock matmul, is accepted")
+    @Test("Heads whose forward transforms the input before the matmul are refused, and the small-M and Raon1 global-scaled heads are accepted")
     func onlyStockForwardHeadsAreAccepted() throws {
         let values: [Float] = (0 ..< 1024).map { (index: Int) -> Float in Float((index * 37) % 23) / 23 - 0.5 }
         let rows = MLXArray(values, [16, 64])
@@ -166,24 +232,50 @@ struct ClusteredOutputHeadTests {
         let hadamard = HadamardQuantizedLinear(replacing: Linear(weight: rows, bias: nil), quantization: quantization, rotation: rotation)
         let hadamardTable = HadamardQuantizedEmbedding(replacing: Embedding(weight: rows), quantization: quantization, rotation: rotation)
         let smallM = SmallMQuantizedLinear(replacing: QuantizedLinear(weight: rows, bias: nil, groupSize: 32, bits: 4))
+        let (wq, sc, rawGS) = WeightConverter.quantizedNVFP4(rows.asType(.bfloat16))
+        let raon = Raon1GlobalScaledLinear(weight: wq, scales: sc, globalScale: rawGS.asType(.float32) / Float(448 * 6), bias: nil)
+        let biasedRaon = Raon1GlobalScaledLinear(
+            weight: wq, scales: sc, globalScale: rawGS.asType(.float32) / Float(448 * 6), bias: MLXArray.zeros([16]))
         #expect(ClusteredHeadWeight(head: hadamard, embedding: filler) == nil)
         #expect(ClusteredHeadWeight(head: nil, embedding: hadamardTable) == nil)
         #expect(ClusteredHeadWeight(head: Linear(weight: rows, bias: MLXArray.zeros([16])), embedding: filler) == nil)
+        #expect(ClusteredHeadWeight(head: biasedRaon, embedding: filler) == nil)
         #expect(ClusteredHeadWeight(head: smallM, embedding: filler) != nil)
+        #expect(ClusteredHeadWeight(head: raon, embedding: filler)?.directGlobalScale == true)
     }
 
-    @Test("With the default 32 probes over 512 clusters (1024 of 16384 tokens scored), the clustered argmax equals the exact argmax for at least 95% of topic queries")
-    func defaultSettingsRecallTheExactArgmax() throws {
+    @Test("With the default 32 probes over 512 clusters (1024 of 16384 tokens scored), top-1 and top-8 recall reach >= 95% and improve monotonically with probe count")
+    func defaultSettingsRecallTheExactArgmaxAndTopK() throws {
         var rng = SplitMix64(seed: 23)
         let topics = ClusteredHeadFixture.topics(64, dimensions: 64, rng: &rng)
         let rows = ClusteredHeadFixture.vocabulary(topics: topics, perTopic: 256, normSpread: 0.25, rng: &rng)
-        let head = try ClusteredOutputHead.build(ClusteredHeadWeight(dense: rows), config: ClusteredHeadConfig(clusters: 512))
+        var head = try ClusteredOutputHead.build(ClusteredHeadWeight(dense: rows), config: ClusteredHeadConfig(clusters: 512))
         #expect(head.layout.slotWidth == 32)
         let queries = ClusteredHeadFixture.queries(topics: topics, count: 128, rng: &rng)
-        let hits = queries.filter { query in
-            head.argMax(query).item(Int32.self) == Int32(matmul(query, rows.T).argMax().item(UInt32.self))
-        }.count
-        #expect(Double(hits) / Double(queries.count) >= 0.95, "recall \(hits) of \(queries.count)")
+        let exactTop8: [[Int32]] = queries.map { query in
+            let logits = matmul(query, rows.T).reshaped(-1)
+            let top = argPartition(-logits, kth: 7, axis: -1)[..<8]
+            let ranked = top.take(argSort(-logits.take(top, axis: 0), axis: -1), axis: 0)
+            return ranked.asType(.int32).asArray(Int32.self)
+        }
+        var priorTop1 = 0.0
+        for probes in [4, 16, 32] {
+            head.probes = probes
+            var (top1Hits, top8Hits) = (0, 0)
+            for (query, exact) in zip(queries, exactTop8) {
+                let members = Set(head.candidates(query).tokens.asArray(Int32.self))
+                if members.contains(exact[0]) { top1Hits += 1 }
+                top8Hits += exact.filter { members.contains($0) }.count
+            }
+            let top1 = Double(top1Hits) / Double(queries.count)
+            #expect(top1 >= priorTop1)
+            priorTop1 = top1
+            if probes == 32 {
+                let top8 = Double(top8Hits) / Double(queries.count * 8)
+                #expect(top1 >= 0.95, "top1 \(top1)")
+                #expect(top8 >= 0.90, "top8 \(top8)")
+            }
+        }
     }
 
     @Test("Dequantizing and assigning a 4-bit head in chunks of 7 rows gives the same token order and centroids as one chunk, for every reduction", arguments: ClusteredHeadReduction.allCases)
@@ -214,5 +306,111 @@ struct ClusteredOutputHeadTests {
             errors.append((matmul(queries, rows.T) - matmul(queries, members.T)).square().mean().item(Float.self))
         }
         #expect(errors[0] < errors[1], "raw \(errors[0]) normalized \(errors[1])")
+    }
+}
+
+@Suite("Clustered output head sparse logits, edge cases, and lossless speculative target verification (#937, #228)", .serialized)
+struct ClusteredOutputHeadSpeculativeTests {
+    @Test("sparseLogits never lets -1 slot padding overwrite token 0, masks unselected tokens to -infinity, and handles multi-row inputs")
+    func sparseLogitsPreservesTokenZeroAndMultiRow() throws {
+        let layout = ClusteredVocabularyLayout(assignments: [0, 1, 2, 0, 0], clusters: 3)
+        let rows = MLXArray([10, 0, 0, 1, 0, 2, 0, 3, 0, 4] as [Float], [5, 2])
+        let centroids = MLXArray([10, 0, 0, 1, 0, 2] as [Float], [3, 2])
+        let head = ClusteredOutputHead(weight: ClusteredHeadWeight(dense: rows), centroids: centroids, layout: layout, probes: 2)
+        let multi = MLXArray([1, 0, 0, 1, 1, 1] as [Float], [1, 3, 2])
+        let sparse = head.sparseLogits(multi)
+        #expect(sparse.shape == [1, 3, 5])
+        let firstRow = sparse[0, 0].asArray(Float.self)
+        #expect(abs(firstRow[0] - 10) < 1e-5)
+        let draftLinear = ClusteredDraftHeadLinear(head)
+        #expect(draftLinear.shape == (5, 2))
+        let fromLinear = draftLinear(multi)
+        #expect(fromLinear.shape == [1, 3, 5])
+        #expect(fromLinear[0, 0, 0].item(Float.self) == firstRow[0])
+        let baseEmbedding = Embedding(weight: rows)
+        let draftEmbedding = ClusteredDraftEmbedding(wrapping: baseEmbedding, clusteredHead: head)
+        let lookup = draftEmbedding(MLXArray([Int32(0), 2]))
+        #expect(lookup.allClose(baseEmbedding(MLXArray([Int32(0), 2])), rtol: 1e-6, atol: 1e-6).item(Bool.self))
+        #expect(draftEmbedding.asLinear(multi)[0, 0, 0].item(Float.self) == firstRow[0])
+    }
+
+    @Test("build rejects invalid cluster counts, probes, chunkRows, and sampleRows with typed EMeansError and handles K = 1 and K = N")
+    func buildValidationAndBoundaryClusterCounts() throws {
+        let rows = MLXArray((0 ..< 32).map(Float.init), [8, 4])
+        let weight = ClusteredHeadWeight(dense: rows)
+        #expect(throws: EMeansError.invalidClusterCount(clusters: 0, points: 8)) {
+            _ = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 0))
+        }
+        #expect(throws: EMeansError.invalidClusterCount(clusters: 9, points: 8)) {
+            _ = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 9))
+        }
+        #expect(throws: EMeansError.invalidParameter("probes must be >= 1")) {
+            _ = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 2, probes: 0))
+        }
+        #expect(throws: EMeansError.invalidParameter("chunkRows must be >= 1")) {
+            _ = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 2, chunkRows: 0))
+        }
+        #expect(throws: EMeansError.invalidParameter("sampleRows must be >= 1")) {
+            _ = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 2, sampleRows: 0))
+        }
+        let oneCluster = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 1, probes: 1))
+        let allClusters = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 8, probes: 8))
+        let query = MLXArray([1, 2, 3, 4] as [Float], [1, 4])
+        let exact = Int32(matmul(query, rows.T).argMax().item(UInt32.self))
+        #expect(oneCluster.argMax(query).item(Int32.self) == exact)
+        #expect(allClusters.argMax(query).item(Int32.self) == exact)
+    }
+
+    @Test("Qwen3.5 MTP drafting through a clustered head (dense and 4-bit quantized, low probes) is 100% lossless against plain decoding at T = 0 and seeded T = 0.7",
+          arguments: [false, true], [Float(0), 0.7])
+    func qwen35ClusteredDraftingIsLossless(quantizedTarget: Bool, temperature: Float) throws {
+        let target = try TinyModel.make(.qwen35)
+        if quantizedTarget {
+            quantize(model: target, groupSize: 64, bits: 4)
+            eval(target)
+        }
+        let configuration = try JSONDecoder.json5().decode(Qwen35TextConfiguration.self, from: Data(TinyModel.Family.qwen35.config.utf8))
+        let baseDrafter = withRandomState(MLXRandom.RandomState(seed: 7)) { Qwen35MTPDraftModel(configuration) }
+        eval(baseDrafter)
+        let resolved = try #require(ClusteredOutputHead.draftOutputHead(for: baseDrafter, target: target))
+        let weight = try #require(resolved.weight)
+        let clustered = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 3))
+        let wrapped = try #require(ClusteredOutputHead.wrap(drafter: GreedyDraftingMTPDrafter(baseDrafter), head: clustered, target: target))
+        let prompt = LMInput(tokens: MLXArray([5, 9, 5, 9, 5, 9, 5].map(Int32.init)))
+        let parameters = GenerateParameters(maxTokens: 16, temperature: temperature, topP: temperature > 0 ? 0.9 : 1, seed: 19)
+        let plain = Array(IteratorSequence(try TokenIterator(input: prompt, model: target, parameters: parameters)))
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: target, drafter: wrapped, parameters: parameters, blockSize: 4)
+        var tokens: [Int] = []
+        while let token = iterator.next() { tokens.append(token) }
+        expectTokenSequence(tokens, plain)
+        #expect(iterator.proposedCount > 0)
+        #expect(ResolvedOutputHead.resolve(in: target as Module)?.weight != nil)
+    }
+
+    @Test("Gemma 4 assistant drafting through a clustered tied embedding head (low probes) is 100% lossless against plain decoding at T = 0 and seeded T = 0.7",
+          arguments: [Float(0), 0.7])
+    func gemma4AssistantClusteredDraftingIsLossless(temperature: Float) throws {
+        let target = try TinyModel.make(.gemma4Unified)
+        let assistantConfig = try JSONDecoder.json5().decode(
+            Gemma4AssistantConfiguration.self, from: Data(Gemma4AssistantMTPTests.drafterConfig.utf8))
+        let assistant = withRandomState(MLXRandom.RandomState(seed: 935)) { Gemma4AssistantDraftModel(assistantConfig) }
+        eval(assistant)
+        let greedy = GreedySharedKVDrafter(assistant)
+        let resolved = try #require(ClusteredOutputHead.draftOutputHead(for: greedy, target: target))
+        let weight = try #require(resolved.weight)
+        let clustered = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: 16, probes: 2, seed: 5))
+        let wrapped = try #require(ClusteredOutputHead.wrap(drafter: greedy, head: clustered, target: target))
+        let prompt = LMInput(tokens: MLXArray(TinyModel.tokens(Conversation.firstTurn).map(Int32.init)))
+        let parameters = GenerateParameters(maxTokens: 20, temperature: temperature, topP: temperature > 0 ? 0.9 : 1, seed: 11)
+        let plain = Array(IteratorSequence(try TokenIterator(input: prompt, model: target, parameters: parameters)))
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: prompt, mainModel: target, drafter: wrapped, parameters: parameters, blockSize: 4)
+        var tokens: [Int] = []
+        while let token = iterator.next() { tokens.append(token) }
+        expectTokenSequence(tokens, plain)
+        #expect(iterator.passthroughReason == nil)
+        #expect(iterator.proposedCount > 0)
+        #expect(ResolvedOutputHead.resolve(in: assistant)?.weight != nil)
     }
 }

@@ -69,6 +69,28 @@ enum VisionActivation: String, Sendable, Equatable {
     }
 }
 
+enum VisionIntOrPair {
+    static func decode<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K,
+        defaultValue: Int
+    ) throws -> Int {
+        guard container.contains(key) else { return defaultValue }
+        if try container.decodeNil(forKey: key) { return defaultValue }
+        if let scalar = try? container.decode(Int.self, forKey: key) {
+            return scalar
+        }
+        let pair = try container.decode([Int].self, forKey: key)
+        guard pair.count == 2, pair[0] == pair[1] else {
+            throw DecodingError.dataCorruptedError(
+                forKey: key,
+                in: container,
+                debugDescription: "expected an integer or equal [height, width] pair")
+        }
+        return pair[0]
+    }
+}
+
 struct DINOv3ViTConfiguration: Decodable, Sendable, Equatable {
     let modelType: String
     let hiddenSize: Int
@@ -120,8 +142,8 @@ struct DINOv3ViTConfiguration: Decodable, Sendable, Equatable {
         numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 12
         numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 6
         numChannels = try c.decodeIfPresent(Int.self, forKey: .numChannels) ?? 3
-        imageSize = try c.decodeIfPresent(Int.self, forKey: .imageSize) ?? 224
-        patchSize = try c.decodeIfPresent(Int.self, forKey: .patchSize) ?? 16
+        imageSize = try VisionIntOrPair.decode(from: c, forKey: .imageSize, defaultValue: 224)
+        patchSize = try VisionIntOrPair.decode(from: c, forKey: .patchSize, defaultValue: 16)
         hiddenAct = try c.decodeIfPresent(String.self, forKey: .hiddenAct) ?? "gelu"
         layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-5
         layerScaleValue = try c.decodeIfPresent(Float.self, forKey: .layerScaleValue) ?? 1.0
@@ -167,6 +189,9 @@ struct DINOv3ViTConfiguration: Decodable, Sendable, Equatable {
 }
 
 struct SigLIP2VisionConfiguration: Decodable, Sendable, Equatable {
+    static let defaultNaFlexNumPatches = 256
+
+    let modelType: String?
     let hiddenSize: Int
     let intermediateSize: Int
     let numHiddenLayers: Int
@@ -176,9 +201,10 @@ struct SigLIP2VisionConfiguration: Decodable, Sendable, Equatable {
     let patchSize: Int
     let hiddenAct: String
     let layerNormEps: Float
-    let numPatches: Int?
+    var numPatches: Int?
 
     enum CodingKeys: String, CodingKey {
+        case modelType = "model_type"
         case hiddenSize = "hidden_size"
         case intermediateSize = "intermediate_size"
         case numHiddenLayers = "num_hidden_layers"
@@ -193,16 +219,26 @@ struct SigLIP2VisionConfiguration: Decodable, Sendable, Equatable {
 
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        modelType = try c.decodeIfPresent(String.self, forKey: .modelType)
         hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 768
         intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 3072
         numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 12
         numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 12
         numChannels = try c.decodeIfPresent(Int.self, forKey: .numChannels) ?? 3
-        imageSize = try c.decodeIfPresent(Int.self, forKey: .imageSize) ?? 224
-        patchSize = try c.decodeIfPresent(Int.self, forKey: .patchSize) ?? 16
+        imageSize = try VisionIntOrPair.decode(from: c, forKey: .imageSize, defaultValue: 224)
+        patchSize = try VisionIntOrPair.decode(from: c, forKey: .patchSize, defaultValue: 16)
         hiddenAct = try c.decodeIfPresent(String.self, forKey: .hiddenAct) ?? "gelu_pytorch_tanh"
         layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-6
         numPatches = try c.decodeIfPresent(Int.self, forKey: .numPatches)
+    }
+
+    func resolvingDefaults(for kind: VisionEmbeddingModelKind) -> SigLIP2VisionConfiguration {
+        guard numPatches == nil, kind.isNaFlexDefault || modelType == "siglip2_vision_model" else {
+            return self
+        }
+        var copy = self
+        copy.numPatches = Self.defaultNaFlexNumPatches
+        return copy
     }
 
     var activation: VisionActivation {
@@ -239,8 +275,8 @@ struct SigLIP2VisionConfiguration: Decodable, Sendable, Equatable {
             guard numPatches > 0, side * side == numPatches else {
                 throw .modelConfigurationInvalid(path: path, reason: "SigLIP vision num_patches (\(numPatches)) must be a positive square integer")
             }
-        } else if imageSize % patchSize != 0 {
-            throw .modelConfigurationInvalid(path: path, reason: "SigLIP vision image_size (\(imageSize)) must be divisible by patch_size (\(patchSize))")
+        } else if imageSize < patchSize {
+            throw .modelConfigurationInvalid(path: path, reason: "SigLIP vision image_size (\(imageSize)) must be at least patch_size (\(patchSize))")
         }
         _ = try VisionActivation.parse(hiddenAct, path: path, field: "vision_config.hidden_act")
     }

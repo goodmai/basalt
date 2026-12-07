@@ -91,7 +91,7 @@ extension PagedKVCacheTests {
         #expect(tree.checkInvariants() == [])
     }
 
-    @Test("Caches that cannot be paged keep their own class: Gemma 4 K=V rows lease as rows, and a paged lease is refused by speculative lookup and by the batch")
+    @Test("Caches that cannot be paged keep their own class: Gemma 4 K=V rows lease as rows, and a paged lease is refused by speculative lookup while admitted by batched decode")
     func fallbacks() throws {
         let model = try TinyModel.make(.gemma4KEqV)
         let prompt: [Int32] = [5, 19, 42, 7, 88, 13]
@@ -112,6 +112,6 @@ extension PagedKVCacheTests {
         #expect(PromptLookupTokenIterator.supports(stock, routesExperts: false))
         #expect(!PromptLookupTokenIterator.supports(paged, routesExperts: false))
         #expect(BatchedTokenIterator.batchableLayers(stock) != nil)
-        #expect(BatchedTokenIterator.batchableLayers(paged) == nil)
+        #expect(BatchedTokenIterator.batchableLayers(paged) != nil)
     }
 }

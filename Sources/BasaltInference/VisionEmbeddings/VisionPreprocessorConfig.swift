@@ -90,7 +90,7 @@ struct VisionPreprocessorConfig: Sendable, Equatable {
             patchSize: config.patchSize,
             maxNumPatches: (config.imageSize / config.patchSize) * (config.imageSize / config.patchSize),
             isNaFlex: false,
-            resample: .bicubic)
+            resample: .bilinear)
     }
 
     static func defaultSigLIP(_ config: SigLIP2Configuration) -> VisionPreprocessorConfig {
@@ -105,7 +105,7 @@ struct VisionPreprocessorConfig: Sendable, Equatable {
             patchSize: config.vision.patchSize,
             maxNumPatches: max(1, defaultPatches),
             isNaFlex: isNaFlex,
-            resample: .bilinear)
+            resample: isNaFlex ? .bilinear : .bicubic)
     }
 
     static func load(directory: URL, defaults: VisionPreprocessorConfig) throws(BasaltError) -> VisionPreprocessorConfig {
@@ -148,11 +148,18 @@ struct VisionPreprocessorConfig: Sendable, Equatable {
         guard patchSize > 0, maxNumPatches > 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "patch_size and max_num_patches must be positive")
         }
-        let isNaFlex = defaults.isNaFlex || raw.maxNumPatches != nil
-        if !isNaFlex, (targetH % patchSize != 0 || targetW % patchSize != 0) {
+        let isNaFlex: Bool
+        if raw.maxNumPatches != nil {
+            isNaFlex = true
+        } else if raw.size != nil {
+            isNaFlex = false
+        } else {
+            isNaFlex = defaults.isNaFlex
+        }
+        if !isNaFlex, (targetH < patchSize || targetW < patchSize) {
             throw .modelConfigurationInvalid(
                 path: path,
-                reason: "target image size \(targetH)x\(targetW) must be divisible by patch_size (\(patchSize))")
+                reason: "target image size \(targetH)x\(targetW) must be at least patch_size (\(patchSize))")
         }
         let resample = try VisionResampleMode.resolve(raw.resample, defaultMode: defaults.resample, path: path)
         return VisionPreprocessorConfig(
@@ -194,25 +201,22 @@ extension VisionPreprocessorConfig {
         guard isNaFlex else { return (targetHeight, targetWidth) }
         let p = max(1, patchSize)
         let maxP = max(1, maxNumPatches)
-        let nativeH = max(1, Int((Double(originalHeight) / Double(p)).rounded()))
-        let nativeW = max(1, Int((Double(originalWidth) / Double(p)).rounded()))
-        if nativeH * nativeW <= maxP {
-            return (nativeH * p, nativeW * p)
+        let eps = 1e-5
+        func scaledSize(_ scale: Double, _ size: Int) -> Int {
+            max(p, Int(ceil(Double(size) * scale / Double(p))) * p)
         }
-        var lo = 0.0
-        var hi = 1.0
-        var best = (1, 1)
-        for _ in 0 ..< 40 {
+        var lo = eps / 10.0
+        var hi = 100.0
+        while (hi - lo) >= eps {
             let mid = 0.5 * (lo + hi)
-            let gH = max(1, Int((Double(originalHeight) * mid / Double(p)).rounded(.down)))
-            let gW = max(1, Int((Double(originalWidth) * mid / Double(p)).rounded(.down)))
-            if gH * gW <= maxP {
-                best = (gH, gW)
+            let h = scaledSize(mid, originalHeight)
+            let w = scaledSize(mid, originalWidth)
+            if (h / p) * (w / p) <= maxP {
                 lo = mid
             } else {
                 hi = mid
             }
         }
-        return (best.0 * p, best.1 * p)
+        return (scaledSize(lo, originalHeight), scaledSize(lo, originalWidth))
     }
 }

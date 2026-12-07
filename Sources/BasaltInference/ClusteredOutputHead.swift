@@ -1,5 +1,6 @@
 import BasaltCore
 import MLX
+import MLXLMCommon
 import MLXNN
 
 enum ClusteredHeadReduction: String, Sendable, CaseIterable {
@@ -63,11 +64,20 @@ struct ClusteredVocabularyLayout: Sendable, Equatable {
 }
 
 struct ClusteredHeadWeight {
+    struct Layout: Sendable, Equatable {
+        let groupSize: Int
+        let bits: Int
+        let mode: QuantizationMode
+
+        static let dense = Layout(groupSize: 0, bits: 0, mode: .affine)
+    }
+
     let weight: MLXArray
     let scales: MLXArray?
     let biases: MLXArray?
     let globalScale: MLXArray?
-    let layout: (groupSize: Int, bits: Int, mode: QuantizationMode)
+    let directGlobalScale: Bool
+    let layout: Layout
 
     var groupSize: Int { layout.groupSize }
     var bits: Int { layout.bits }
@@ -79,48 +89,78 @@ struct ClusteredHeadWeight {
 
     func denseRows(_ range: Range<Int>) -> MLXArray {
         guard let scales else { return weight[range] }
-        return dequantized(
-            weight[range], scales: scales[range], biases: biases?[range], groupSize: groupSize, bits: bits,
-            mode: mode, globalScale: globalScale)
+        let quantization = BaseConfiguration.Quantization(groupSize: groupSize, bits: bits, mode: mode)
+        let slicedScale = slicedGlobalScale(range)
+        if directGlobalScale {
+            return UniversalSourceReader.dequantizeDirectGlobalScale(
+                weight[range], scales: scales[range], biases: biases?[range],
+                globalScale: slicedScale, quantization: quantization, dtype: .float32)
+        }
+        return UniversalSourceReader.dequantizeWithGlobalScale(
+            weight[range], scales: scales[range], biases: biases?[range],
+            globalScale: slicedScale, quantization: quantization, dtype: nil)
     }
 
     func gathered(_ ids: MLXArray) -> ClusteredHeadWeight {
-        ClusteredHeadWeight(
+        let gatheredScale: MLXArray?
+        if let globalScale, UniversalSourceReader.isPerLeadingSliceGlobalScale(globalScale, count: rows) {
+            gatheredScale = globalScale.take(ids, axis: 0)
+        } else {
+            gatheredScale = globalScale
+        }
+        return ClusteredHeadWeight(
             weight: weight.take(ids, axis: 0), scales: scales?.take(ids, axis: 0), biases: biases?.take(ids, axis: 0),
-            globalScale: globalScale, layout: layout)
+            globalScale: gatheredScale, directGlobalScale: directGlobalScale, layout: layout)
     }
 
     func logits(_ x: MLXArray) -> MLXArray {
         guard let scales else { return matmul(x, weight.T) }
+        let alignedX = (scales.dtype.isFloatingPoint && x.dtype != scales.dtype) ? x.asType(scales.dtype) : x
         let out = quantizedMM(
-            x, weight, scales: scales, biases: biases, transpose: true, groupSize: groupSize, bits: bits, mode: mode)
+            alignedX, weight, scales: scales, biases: biases, transpose: true, groupSize: groupSize, bits: bits, mode: mode)
         guard let globalScale else { return out }
-        return (out * (globalScale / (448 * 6))).asType(out.dtype)
+        let scaleF32 = globalScale.size == 1 ? globalScale.asType(.float32).reshaped([]) : globalScale.asType(.float32).reshaped(1, -1)
+        let factor = directGlobalScale ? scaleF32 : (scaleF32 / Float(448 * 6))
+        return (out.asType(.float32) * factor).asType(out.dtype)
+    }
+
+    private func slicedGlobalScale(_ range: Range<Int>) -> MLXArray? {
+        guard let globalScale else { return nil }
+        return UniversalSourceReader.isPerLeadingSliceGlobalScale(globalScale, count: rows) ? globalScale[range] : globalScale
     }
 }
 
 extension ClusteredHeadWeight {
     init(dense: MLXArray) {
-        self.init(weight: dense, scales: nil, biases: nil, globalScale: nil, layout: (0, 0, .affine))
+        self.init(weight: dense, scales: nil, biases: nil, globalScale: nil, directGlobalScale: false, layout: .dense)
     }
 
-    init?(head: Linear?, embedding: Embedding) {
+    init?(head: Linear?, embedding: Embedding? = nil) {
         if let head {
             guard head.bias == nil else { return nil }
             if type(of: head) == Linear.self {
                 self.init(dense: head.weight)
+            } else if let direct = head as? Raon1GlobalScaledLinear, type(of: direct) == Raon1GlobalScaledLinear.self {
+                let layout = Layout(groupSize: direct.groupSize, bits: direct.bits, mode: direct.mode)
+                self.init(
+                    weight: direct.weight, scales: direct.scales, biases: nil,
+                    globalScale: direct.globalScale, directGlobalScale: true, layout: layout)
             } else if let quantized = head as? QuantizedLinear,
-                      type(of: quantized) == QuantizedLinear.self || quantized is SmallMQuantizedLinear {
-                let layout = (groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
-                self.init(weight: quantized.weight, scales: quantized.scales, biases: quantized.biases, globalScale: quantized.globalScale, layout: layout)
+                      type(of: quantized) == QuantizedLinear.self || type(of: quantized) == SmallMQuantizedLinear.self {
+                let layout = Layout(groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
+                self.init(
+                    weight: quantized.weight, scales: quantized.scales, biases: quantized.biases,
+                    globalScale: quantized.globalScale, directGlobalScale: false, layout: layout)
             } else {
                 return nil
             }
-        } else if type(of: embedding) == Embedding.self {
+        } else if let embedding, type(of: embedding) == Embedding.self {
             self.init(dense: embedding.weight)
         } else if let quantized = embedding as? QuantizedEmbedding, type(of: quantized) == QuantizedEmbedding.self {
-            let layout = (groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
-            self.init(weight: quantized.weight, scales: quantized.scales, biases: quantized.biases, globalScale: quantized.globalScale, layout: layout)
+            let layout = Layout(groupSize: quantized.groupSize, bits: quantized.bits, mode: quantized.mode)
+            self.init(
+                weight: quantized.weight, scales: quantized.scales, biases: quantized.biases,
+                globalScale: quantized.globalScale, directGlobalScale: false, layout: layout)
         } else {
             return nil
         }
@@ -152,7 +192,10 @@ struct ClusteredOutputHead {
     var slotCount: Int { slotCluster.dim(0) }
 
     func probedSlots(_ hidden: MLXArray) -> (slots: MLXArray, wholeClusters: MLXArray) {
-        let order = argSort(-matmul(hidden.reshaped(1, -1), centroids.T).reshaped(-1), axis: -1)
+        let query = hidden.reshaped(1, -1)
+        let aligned = query.dtype == centroids.dtype ? query : query.asType(centroids.dtype)
+        let scores = matmul(aligned, centroids.T).reshaped(-1).asType(.float32)
+        let order = argSort(-scores, axis: -1)
         let sizes = clusterSlots.take(order, axis: 0)
         let before = cumsum(sizes, axis: 0, inclusive: false)
         let key = before.take(argSort(order, axis: -1).take(slotCluster, axis: 0), axis: 0) + slotWithin
@@ -173,25 +216,87 @@ struct ClusteredOutputHead {
         let (tokens, logits) = candidates(hidden)
         return tokens.take(logits.argMax(), axis: 0).reshaped(1)
     }
+
+    func sparseLogits(_ hidden: MLXArray) -> MLXArray {
+        let dim = weight.dimensions
+        let vocab = weight.rows
+        let outShape = (hidden.ndim > 0 ? Array(hidden.shape.dropLast()) : []) + [vocab]
+        guard hidden.size > 0, dim > 0 else {
+            return MLXArray.zeros(outShape, dtype: .float32)
+        }
+        let rowCount = hidden.size / dim
+        if rowCount == 1 {
+            return singleRowSparseLogits(hidden.reshaped(1, dim)).reshaped(outShape)
+        }
+        let flat = hidden.reshaped(rowCount, dim)
+        let rows = (0 ..< rowCount).map { singleRowSparseLogits(flat[$0 ..< ($0 + 1)]) }
+        return stacked(rows, axis: 0).reshaped(outShape)
+    }
+
+    private func singleRowSparseLogits(_ row: MLXArray) -> MLXArray {
+        let (tokens, scores) = candidates(row)
+        let vocab = weight.rows
+        let safeIndex = which(tokens .>= MLXArray(Int32(0)), tokens, MLXArray(Int32(vocab)))
+        let base = MLXArray.full([vocab + 1], values: MLXArray(-Float.infinity))
+        return putAlong(base, safeIndex, values: scores, axis: 0)[..<vocab]
+    }
 }
 
 extension ClusteredOutputHead {
     static func build(_ weight: ClusteredHeadWeight, config: ClusteredHeadConfig = .init()) throws(EMeansError) -> ClusteredOutputHead {
-        let chunkRows = max(1, config.chunkRows)
+        try validateBuild(weight: weight, config: config)
+        let chunkRows = config.chunkRows
         let maxNorm = config.reduction == .innerProductAugmented ? maximumRowNorm(weight, chunkRows: chunkRows) : 0
         let reduce = { (rows: MLXArray) -> MLXArray in Self.reduced(rows, reduction: config.reduction, maxNorm: maxNorm) }
-        var rng = SplitMix64(seed: config.seed)
-        let picks = EMeansCore.sampleUniqueIndices(
-            count: weight.rows, k: min(weight.rows, max(config.clusters, config.sampleRows)), rng: &rng)
-        let sample = reduce(weight.gathered(MLXArray(picks)).denseRows(0 ..< picks.count).asType(.float32))
-        let fit = try EMeans.fit(sample, config: EMeansConfig(clusters: config.clusters, seed: config.seed))
-        let assigned = assign(weight, centroids: fit.centroids, chunkRows: chunkRows, reduce: reduce)
+        let fitted = try fitCentroids(weight, config: config, chunkRows: chunkRows, reduce: reduce)
+        let assigned = assign(weight, centroids: fitted, chunkRows: chunkRows, reduce: reduce)
         let means = assigned.means.asType(weight.denseRows(0 ..< 1).dtype)
         eval(means)
         return ClusteredOutputHead(
             weight: weight, centroids: means,
             layout: ClusteredVocabularyLayout(assignments: assigned.assignments, clusters: config.clusters),
             probes: config.probes)
+    }
+
+    private static func validateBuild(weight: ClusteredHeadWeight, config: ClusteredHeadConfig) throws(EMeansError) {
+        guard weight.rows >= 1, config.clusters >= 1, config.clusters <= weight.rows else {
+            throw .invalidClusterCount(clusters: config.clusters, points: weight.rows)
+        }
+        guard weight.dimensions >= 1 else {
+            throw .invalidDimension(weight.dimensions)
+        }
+        guard config.probes >= 1 else {
+            throw .invalidParameter("probes must be >= 1")
+        }
+        guard config.chunkRows >= 1 else {
+            throw .invalidParameter("chunkRows must be >= 1")
+        }
+        guard config.sampleRows >= 1 else {
+            throw .invalidParameter("sampleRows must be >= 1")
+        }
+    }
+
+    private static func fitCentroids(
+        _ weight: ClusteredHeadWeight,
+        config: ClusteredHeadConfig,
+        chunkRows: Int,
+        reduce: (MLXArray) -> MLXArray
+    ) throws(EMeansError) -> MLXArray {
+        var rng = SplitMix64(seed: config.seed)
+        let picks = EMeansCore.sampleUniqueIndices(
+            count: weight.rows, k: min(weight.rows, max(config.clusters, config.sampleRows)), rng: &rng)
+        var chunks: [MLXArray] = []
+        for start in stride(from: 0, to: picks.count, by: chunkRows) {
+            let slice = Array(picks[start ..< min(picks.count, start + chunkRows)])
+            let reducedChunk = reduce(weight.gathered(MLXArray(slice)).denseRows(0 ..< slice.count).asType(.float32))
+            eval(reducedChunk)
+            chunks.append(reducedChunk)
+        }
+        let sample = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 0)
+        eval(sample)
+        let fit = try EMeans.fit(sample, config: EMeansConfig(clusters: config.clusters, seed: config.seed))
+        eval(fit.centroids)
+        return fit.centroids
     }
 
     static func reduced(_ rows: MLXArray, reduction: ClusteredHeadReduction, maxNorm: Float) -> MLXArray {
@@ -223,12 +328,13 @@ extension ClusteredOutputHead {
         reduce: (MLXArray) -> MLXArray
     ) -> (assignments: [Int32], means: MLXArray) {
         let clusters = centroids.dim(0)
+        let effectiveChunk = min(chunkRows, max(1, 4_194_304 / max(1, clusters)))
         var sums = MLXArray.zeros([clusters, weight.dimensions], dtype: .float32)
         var counts = MLXArray.zeros([clusters], dtype: .float32)
         var assignments: [Int32] = []
         assignments.reserveCapacity(weight.rows)
-        for start in stride(from: 0, to: weight.rows, by: chunkRows) {
-            let rows = weight.denseRows(start ..< min(weight.rows, start + chunkRows)).asType(.float32)
+        for start in stride(from: 0, to: weight.rows, by: effectiveChunk) {
+            let rows = weight.denseRows(start ..< min(weight.rows, start + effectiveChunk)).asType(.float32)
             let nearest = EMeans.nearestIndices(points: reduce(rows), centroids: centroids)
             sums = sums.at[nearest].add(rows)
             counts = counts.at[nearest].add(MLXArray(Float(1)))
