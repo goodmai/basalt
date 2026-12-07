@@ -511,7 +511,7 @@ def _generate_rubik_medium_online_items(
         if _is_forbidden_obs(obs_v, forbidden_hashes):
             continue
         sol = _normalize_unified_moves(inv_sol, sz) or inv_sol
-        if sz == 3 and len(sol) >= 8:
+        if sz == 3 and len(sol) >= 6:
             k_sol = solve_rubik_3x3_complete(env.stickers, target_length=21)
             if k_sol and len(k_sol) < len(sol):
                 sol = k_sol
@@ -538,11 +538,35 @@ def _generate_rubik_medium_online_items(
                 "dist": rem,
                 "is_2p": False,
                 "is_tac": False,
-                "domain_id": sz - 2,
+                "domain_id": (7 if sz == 6 else (8 if sz == 7 else sz - 2)),
                 "has_dist": True,
             }
         )
     return items
+
+
+def _build_rubik_hard_tail_replay(
+    domain_name: str,
+    n_samples: int,
+    forbidden_hashes: set[int],
+    seed: int,
+    device: torch.device,
+) -> dict[str, torch.Tensor] | None:
+    sz_map = {"rubik_3x3": 3, "rubik_4x4": 4, "rubik_5x5": 5, "rubik_6x6": 6, "rubik_7x7": 7}
+    sz = sz_map.get(domain_name)
+    if sz is None or n_samples <= 0:
+        return None
+    rng = random.Random(seed)
+    n_hard = max(8, int(round(0.75 * n_samples)))
+    n_easy = max(4, n_samples - n_hard)
+    items_h = _generate_rubik_medium_online_items((sz,), {sz: (5, 9)}, n_hard, rng, forbidden_hashes, V6_ALT_WIDTH)
+    items_e = _generate_rubik_medium_online_items((sz,), {sz: (1, 5)}, n_easy, rng, forbidden_hashes, V6_ALT_WIDTH)
+    merged = items_h + items_e
+    if not merged:
+        return None
+    out = _items_to_batch_tensors(merged, max_alts=V6_ALT_WIDTH, device=device)
+    _align_rubik_value_targets(out, domain_name)
+    return out
 
 
 def _close_stockfish_engine(eng: Any) -> None:
@@ -1339,8 +1363,19 @@ def _prepare_v9_domain_data(
         if int(m_good.sum().item()) >= 512:
             data = {k: v[m_good] for k, v in data.items()}
         _align_rubik_value_targets(data, domain_name)
+        ht_n = int(getattr(args, "hard_tail_samples", 0))
         if v9_mix < 1.0:
-            if domain_name in ("rubik_6x6", "rubik_7x7") and has_67_in_corpus:
+            if ht_n > 0 and domain_name in ("rubik_3x3", "rubik_4x4", "rubik_5x5", "rubik_6x6", "rubik_7x7"):
+                replay_data = _build_rubik_hard_tail_replay(
+                    domain_name=domain_name,
+                    n_samples=ht_n,
+                    forbidden_hashes=forbidden67_hashes,
+                    seed=int(args.seed) + 9100 + len(domain_name),
+                    device=device,
+                )
+                if replay_data is not None:
+                    replay_frac = 1.0 - v9_mix
+            elif domain_name in ("rubik_6x6", "rubik_7x7") and has_67_in_corpus:
                 sz = 6 if domain_name == "rubik_6x6" else 7
                 replay_data = _build_rubik67_dataset(
                     4096,
@@ -1918,12 +1953,24 @@ def run_domain_adapter_training(args: argparse.Namespace) -> dict[str, Any]:
         v10_7b_rate: float | None = None
         cmp_v10_dir = str(getattr(args, "compare_v10_dir", "") or "").strip()
         if cmp_v10_dir:
+            cmp_rank = args.rank
+            cmp_alpha = args.alpha
+            for src_v10 in cmp_v10_dir.split(","):
+                cfg_p = Path(src_v10.strip()) / "domain_adapters_config.json"
+                if cfg_p.is_file():
+                    try:
+                        cfg_d = json.loads(cfg_p.read_text(encoding="utf-8"))
+                        cmp_rank = int(cfg_d.get("rank", cmp_rank))
+                        cmp_alpha = float(cfg_d.get("alpha", cmp_alpha))
+                        break
+                    except Exception:
+                        pass
             v10_base, _, _, _, _ = load_checkpoint(resume_p, device=device)
             v10_model = DomainAdaptedSolverModel(
                 base_model=v10_base,
                 layout="fine",
-                rank=args.rank,
-                alpha=args.alpha,
+                rank=cmp_rank,
+                alpha=cmp_alpha,
                 use_dora=bool(args.use_dora),
             ).to(device)
             for src_v10 in cmp_v10_dir.split(","):
@@ -2074,6 +2121,7 @@ def main() -> None:
     parser.add_argument("--rubik67-samples", type=int, default=24_000)
     parser.add_argument("--rubik67-max-depth", type=int, default=12)
     parser.add_argument("--rubik67-replay-online-frac", type=float, default=0.15)
+    parser.add_argument("--hard-tail-samples", type=int, default=0)
     parser.add_argument("--load-existing-adapters", default="")
     parser.add_argument("--warm-start-v9", action="store_true")
     parser.add_argument("--warm-start-map", default="")

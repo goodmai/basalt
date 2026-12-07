@@ -787,13 +787,37 @@ class DomainAdaptedSolverModel(nn.Module):
         }
 
     @torch.no_grad()
-    def load_adapter_state(self, state: dict[str, torch.Tensor]) -> int:
+    def load_adapter_state(
+        self,
+        state: dict[str, torch.Tensor],
+        source_alpha: float | None = None,
+        source_rank: int | None = None,
+    ) -> int:
         own = dict(self.named_parameters())
         loaded = 0
         for k, ten in state.items():
-            if k in own:
-                own[k].data.copy_(ten.to(device=own[k].device, dtype=own[k].dtype))
+            if k not in own:
+                continue
+            dst_p = own[k]
+            src_t = ten.to(device=dst_p.device, dtype=dst_p.dtype)
+            if src_t.shape == dst_p.shape:
+                dst_p.data.copy_(src_t)
                 loaded += 1
+            elif src_t.ndim == 2 and dst_p.ndim == 2:
+                if k.endswith(".lora_a") and src_t.shape[1] == dst_p.shape[1] and src_t.shape[0] < dst_p.shape[0]:
+                    r_old = src_t.shape[0]
+                    dst_p.data[:r_old, :].copy_(src_t)
+                    loaded += 1
+                elif k.endswith(".lora_b") and src_t.shape[0] == dst_p.shape[0] and src_t.shape[1] < dst_p.shape[1]:
+                    r_old = src_t.shape[1]
+                    src_r = float(source_rank) if source_rank is not None else float(r_old)
+                    src_a = float(source_alpha) if source_alpha is not None else src_r
+                    dst_scale = self.alpha / math.sqrt(float(self.rank))
+                    src_scale = src_a / math.sqrt(max(1.0, src_r))
+                    scale_ratio = src_scale / max(1e-8, dst_scale)
+                    dst_p.data[:, r_old:].zero_()
+                    dst_p.data[:, :r_old].copy_(src_t * scale_ratio)
+                    loaded += 1
         return loaded
 
     def save_domain_adapters(
@@ -815,6 +839,8 @@ class DomainAdaptedSolverModel(nn.Module):
             "adapter_layout": self.layout,
             "saved_domains": json.dumps(list(sel)),
             "identity_bypass_adapters": json.dumps(byp_sel),
+            "rank": str(self.rank),
+            "alpha": str(self.alpha),
         }
         weights_path = out / filename
         save_safetensors(tensors, str(weights_path), metadata=st_meta)
@@ -842,7 +868,20 @@ class DomainAdaptedSolverModel(nn.Module):
         respect_bypass: bool = True,
     ) -> int:
         raw_state = load_safetensors(str(file_path), device="cpu")
-        total = self.load_adapter_state(raw_state)
+        st_meta = _read_safetensors_meta(file_path)
+        src_rank: int | None = int(st_meta["rank"]) if "rank" in st_meta else None
+        src_alpha: float | None = float(st_meta["alpha"]) if "alpha" in st_meta else None
+        cfg_path = file_path.parent / "domain_adapters_config.json"
+        if (src_rank is None or src_alpha is None) and cfg_path.is_file():
+            try:
+                cfg_meta = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if src_rank is None and "rank" in cfg_meta:
+                    src_rank = int(cfg_meta["rank"])
+                if src_alpha is None and "alpha" in cfg_meta:
+                    src_alpha = float(cfg_meta["alpha"])
+            except Exception:
+                pass
+        total = self.load_adapter_state(raw_state, source_alpha=src_alpha, source_rank=src_rank)
         if warm_start_map:
             for dst_name, src_name in warm_start_map.items():
                 if dst_name not in self.adapter_names or src_name == dst_name:
@@ -860,10 +899,9 @@ class DomainAdaptedSolverModel(nn.Module):
                     if (f".adapters.{dst_name}." in k) or k.endswith(f".deltas.{dst_name}") or k.endswith(f".pos_deltas.{dst_name}")
                 }
                 if filtered:
-                    total += self.load_adapter_state(filtered)
+                    total += self.load_adapter_state(filtered, source_alpha=src_alpha, source_rank=src_rank)
 
         if respect_bypass:
-            st_meta = _read_safetensors_meta(file_path)
             saved_domains: list[str] = []
             byp_set: set[str] | None = None
             if "identity_bypass_adapters" in st_meta and "saved_domains" in st_meta:
@@ -873,9 +911,9 @@ class DomainAdaptedSolverModel(nn.Module):
                 except Exception:
                     saved_domains = []
                     byp_set = None
-            elif file_path.name == "domain_adapters.safetensors" and (file_path.parent / "domain_adapters_config.json").is_file():
+            elif file_path.name == "domain_adapters.safetensors" and cfg_path.is_file():
                 try:
-                    cfg = json.loads((file_path.parent / "domain_adapters_config.json").read_text(encoding="utf-8"))
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                     if "identity_bypass_adapters" in cfg:
                         saved_domains = [str(x) for x in cfg.get("adapter_names", [])]
                         byp_set = {str(x) for x in cfg["identity_bypass_adapters"]}

@@ -26,6 +26,7 @@ from domain_adapters import (
     route_domain_adapter_name,
 )
 from envs_unified import (
+    ChessEnv,
     ENV_CHESS,
     ENV_DRAUGHTS100,
     ENV_RUBIK,
@@ -46,6 +47,7 @@ from envs_unified import (
     encode_rubik_packed_stickers,
     rubik_inverse_action,
 )
+from eval_metrics_10 import _search_board_puct_gpu, _solve_rubik_weighted_astar_gpu
 from rubik_complete_solver import _normalize_unified_moves, commuting_first_moves
 from solver_model import (
     DepthRegulatorModule,
@@ -60,6 +62,7 @@ from train_domain_adapters import (
     DEFAULT_V11_GENTLE_LRS,
     _align_rubik_value_targets,
     _build_rubik67_dataset,
+    _build_rubik_hard_tail_replay,
     _compute_rubik67_bellman_targets,
     _domain_adapter_step,
     _eval_domain_subset,
@@ -765,3 +768,77 @@ def test_v11_corpus_v9_gentle_helpers_and_sharpen() -> None:
         sharpen_rubik_pow=4.0,
     )
     assert all(torch.isfinite(torch.tensor(v)) for v in rep_r.values())
+
+
+def test_v12_rank_expansion_parity_and_hard_tail_replay(tmp_path: Path) -> None:
+    b_lo, bank_s, bank_o, depth_reg = _tiny_model_and_banks(seed=101)
+    m_lo = DomainAdaptedSolverModel(b_lo, layout="fine", rank=4, alpha=4.0, use_dora=True)
+    obs = torch.tensor([RubikEnv(4).encode_obs(), RubikEnv(6).encode_obs()], dtype=torch.long)
+    goal = torch.tensor([RubikEnv(4).encode_goal(), RubikEnv(6).encode_goal()], dtype=torch.long)
+    legal_mask = torch.ones((2, m_lo.config.action_count), dtype=torch.bool)
+    mot = torch.tensor([[0.6, 0.2, 0.0], [0.6, 0.2, 0.0]], dtype=torch.float32)
+
+    m_lo.train()
+    opt_lo = torch.optim.SGD(m_lo.configure_trainable_domain("rubik_4x4"), lr=0.2)
+    with m_lo.active_domain("rubik_4x4"):
+        for _ in range(3):
+            opt_lo.zero_grad()
+            zc = m_lo.phase1.cond_encoder(obs)
+            zg = rms_norm0(m_lo.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+            out = m_lo.forward_step(zc, m_lo.project_goal_to_condition_space(zg), zg, mot, bank_s, bank_o, True)
+            lg, _ = m_lo.decode_policy(out["operator_vector"], legal_mask)
+            (out["value"].pow(2).mean() + 0.1 * lg[:, :8].pow(2).mean()).backward()
+            opt_lo.step()
+    save_dir = tmp_path / "r4_saved"
+    m_lo.save_domain_adapters(save_dir, names=["rubik_4x4"], filename="adapter_rubik_4x4.safetensors")
+
+    b_hi, _, _, _ = _tiny_model_and_banks(seed=101)
+    m_hi = DomainAdaptedSolverModel(b_hi, layout="fine", rank=8, alpha=8.0, use_dora=True)
+    loaded = m_hi.load_domain_adapters(save_dir / "adapter_rubik_4x4.safetensors", respect_bypass=True)
+    assert loaded > 0
+    m_lo.eval()
+    m_hi.eval()
+    with torch.no_grad():
+        with m_lo.active_domain("rubik_4x4"):
+            zg_lo = rms_norm0(m_lo.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+            o_lo = m_lo.forward_step(m_lo.phase1.cond_encoder(obs), m_lo.project_goal_to_condition_space(zg_lo), zg_lo, mot, bank_s, bank_o, True)
+            l_lo, _ = m_lo.decode_policy(o_lo["operator_vector"], legal_mask)
+        with m_hi.active_domain("rubik_4x4"):
+            zg_hi = rms_norm0(m_hi.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+            o_hi = m_hi.forward_step(m_hi.phase1.cond_encoder(obs), m_hi.project_goal_to_condition_space(zg_hi), zg_hi, mot, bank_s, bank_o, True)
+            l_hi, _ = m_hi.decode_policy(o_hi["operator_vector"], legal_mask)
+        assert torch.max(torch.abs(o_lo["value"] - o_hi["value"])).item() < 1e-5
+        assert torch.max(torch.abs(l_lo - l_hi)).item() < 1e-5
+
+    m_hi.train()
+    opt_hi = torch.optim.SGD(m_hi.configure_trainable_domain("rubik_4x4"), lr=0.1)
+    with m_hi.active_domain("rubik_4x4"):
+        opt_hi.zero_grad()
+        zg_hi = rms_norm0(m_hi.phase1.goal_encoder.encode_goal_tokens(goal).mean(dim=1))
+        o_hi = m_hi.forward_step(m_hi.phase1.cond_encoder(obs), m_hi.project_goal_to_condition_space(zg_hi), zg_hi, mot, bank_s, bank_o, True)
+        (o_hi["value"] - 0.5).pow(2).mean().backward()
+        opt_hi.step()
+    b_tail_max = max(
+        float(p.detach()[:, 4:].abs().max().item())
+        for n, p in m_hi._adapter_named_params("rubik_4x4", include_ema=False)
+        if n.endswith(".lora_b")
+    )
+    assert b_tail_max > 0.0
+
+    ht6 = _build_rubik_hard_tail_replay("rubik_6x6", 12, set(), seed=55, device=torch.device("cpu"))
+    assert ht6 is not None and set(ht6["dom"].tolist()) == {7}
+    ht3 = _build_rubik_hard_tail_replay("rubik_3x3", 12, set(), seed=56, device=torch.device("cpu"))
+    assert ht3 is not None and set(ht3["dom"].tolist()) == {1}
+
+    m_hi.eval()
+    with m_hi.active_domain("rubik_4x4"):
+        r_ast = _solve_rubik_weighted_astar_gpu(m_hi, bank_s, bank_o, depth_reg, RubikEnv(4), max_steps=6, max_eval_nodes=16)
+        assert "solved" in r_ast
+    c_env = ChessEnv()
+    c_goal = torch.tensor([c_env.encode_goal(solver_to_move=True)], dtype=torch.long)
+    c_zg = rms_norm0(m_hi.phase1.goal_encoder.encode_goal_tokens(c_goal).mean(dim=1))
+    with m_hi.active_domain("chess"):
+        c_res = _search_board_puct_gpu(
+            m_hi, bank_s, bank_o, depth_reg, c_env, m_hi.project_goal_to_condition_space(c_zg), c_zg, 0.7, 0.2, 0.0, max_sims_cap=12, use_gumbel_muzero=True
+        )
+        assert int(c_res["action"]) in c_env.legal_actions()

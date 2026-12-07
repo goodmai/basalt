@@ -125,6 +125,7 @@ class TreeNode:
     d_loss: float = 0.0
     curiosity: float = 0.0
     status: str = "unexpanded"
+    solver_to_move: bool = True
 
 
 def _terminal_value(outcome: str) -> float | None:
@@ -842,7 +843,7 @@ def _solve_rubik_weighted_astar_gpu(
     max_eval_nodes: int = 256,
     wave_size: int = 8,
     top_acts: int | None = None,
-    w_heur: float = 1.35,
+    w_heur: float = 1.80,
     v_prune: float = -0.9,
 ) -> dict[str, Any]:
     device = next(model.parameters()).device
@@ -954,10 +955,13 @@ def _solve_rubik_weighted_astar_gpu(
                 continue
             acts = cur_st.legal_actions()
             last_a = cur_path[-1] if cur_path else None
-            inv_last = rubik_inverse_action(last_a) if last_a is not None else None
-            cand_acts = [a for a in acts if a != inv_last] if inv_last is not None else list(acts)
+            if last_a is not None:
+                lk = last_a // 3
+                cand_acts = [a for a in acts if (a // 3) != lk]
+            else:
+                cand_acts = list(acts)
             cand_acts.sort(key=lambda a: cur_priors.get(a, 0.0), reverse=True)
-            branch_k = top_acts if top_acts is not None else (12 if len(acts) > 24 else 18)
+            branch_k = top_acts if top_acts is not None else (8 if len(acts) <= 18 else 14)
             for act in cand_acts[:branch_k]:
                 ch = cur_st.clone()
                 ch.step(act)
@@ -1233,6 +1237,7 @@ def _search_board_puct_gpu(
                 state_hash=ch_hash,
                 status="terminal" if tv is not None else "unexpanded",
                 value=tv if tv is not None else 0.0,
+                solver_to_move=(not pnode.solver_to_move if chg else pnode.solver_to_move),
             )
             children_idx.append(len(nodes))
             nodes.append(node)
@@ -1324,7 +1329,7 @@ def _search_board_puct_gpu(
                 max_considered_actions=8,
                 num_simulations=sims,
                 c_visit=50.0,
-                c_scale=0.1,
+                c_scale=0.35,
                 gumbel_scale=0.0,
             )
             comp = compute_completed_q(rv_arr, v_arr, p_arr, q_arr, legal_mask=m_arr, normalize=True)
@@ -1332,8 +1337,13 @@ def _search_board_puct_gpu(
             out_scores: dict[int, float] = {}
             for pos, ci in enumerate(cands_idx):
                 nd = nodes[ci]
-                tac_b = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
-                out_scores[ci] = float(l_arr[0, pos] + sig[pos]) + tac_b
+                if nd.status == "terminal" and nd.q_edge >= 0.99:
+                    out_scores[ci] = 1e6 + nd.q_edge
+                elif nd.status == "dead" or (nd.status == "terminal" and nd.q_edge <= -0.99):
+                    out_scores[ci] = -1e6 + nd.q_edge
+                else:
+                    tac_b = 0.15 if (state.is_tactical(nd.action) and nd.q_edge > -0.2) else 0.0
+                    out_scores[ci] = float(l_arr[0, pos] + sig[pos]) + tac_b
             return out_scores
         out_scores = {}
         for ci in cands_idx:
@@ -1424,7 +1434,7 @@ def _search_board_puct_gpu(
                 leaf.curiosity = float(novs[row])
                 sign = -1.0 if leaf.side_changed else 1.0
                 parent_persp = sign * lv
-                if parent_persp < v_prune and leaf.parent_idx != 0:
+                if leaf.parent_idx != 0 and nodes[leaf.parent_idx].solver_to_move and parent_persp < v_prune:
                     leaf.status = "dead"
                     leaf.visits += 1
                     pruned += 1
