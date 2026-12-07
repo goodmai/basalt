@@ -188,7 +188,9 @@ struct DKELocalityAndCalibrationRegressionTests {
         let templates = DKERuleCompiler.expandedSyntheticTemplates(for: rule)
         #expect(templates.contains("The capital of Республика Атлантия is"))
         #expect(templates.contains("Atlantia's capital is"))
-        #expect(templates.contains("What is The capital of Atlantia?"))
+        #expect(templates.contains("Atlantia's seat of government is"))
+        #expect(templates.contains("What is the capital of Atlantia?"))
+        #expect(templates.contains("В Республике Атлантия главным городом является"))
 
         let dim = 8
         let explicit = [normalize([0.7, 0.7, 0.1, 0, 0, 0, 0, 0])]

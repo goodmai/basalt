@@ -406,6 +406,7 @@ extension ResearchTool {
             "output": ["type": "string", "description": "Output directory for the adapter and projector (default: ~/.basalt/adapters)"],
             "rank": ["type": "integer", "minimum": 1, "maximum": 64, "description": "LoRA rank (default: 16)"],
             "layers": ["type": "array", "items": ["type": "integer", "minimum": 0], "description": "Transformer layers to adapt (default: all)"],
+            "loraTopLayers": ["type": "integer", "minimum": 1, "description": "Adapt only the top N transformer layers (exclusive with layers)"],
             "batchSize": ["type": "integer", "minimum": 1, "maximum": 1024, "description": "Scenes per batch, eight views each (default: 256)"],
             "maxSeqLen": ["type": "integer", "minimum": 4, "maximum": 512, "description": "Maximum tokens per view (default: 64)"],
             "iterations": ["type": "integer", "minimum": 1, "maximum": 10000, "description": "Training iterations (default: 100)"],
@@ -415,6 +416,7 @@ extension ResearchTool {
             "lambda": ["type": "number", "description": "SIGReg weight (default: 0.02)"],
             "maxGradNorm": ["type": "number", "description": "Gradient clipping max norm (default: 1.0)"],
             "isCausal": ["type": "boolean", "description": "Causal encoding (default: false)"],
+            "servedSigReg": ["type": "number", "minimum": 0, "description": "Weight of SIGReg on served mean-pooled L2-normalized embeddings (default: 0)"],
         ].merging(optimizerProperties) { $1 }
     }
 

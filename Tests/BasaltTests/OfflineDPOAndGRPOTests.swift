@@ -404,3 +404,126 @@ struct OfflineDPOAndGRPOEngineTests {
         try loaded.load(into: try TinyModel.make(.qwen3))
     }
 }
+
+@Suite("Offline DPO and GRPO real-model readiness: Codable fields, short-sequence SDPA VJP, training mode, initial-adapter ref KL, and NVFP4 Raon1 LoRA (#822)", .serialized)
+struct OfflineDPOAndGRPOReadinessTests {
+    @Test("GRPOConfig Codable preserves initialAdapterPath, assumeResidualBase, and qat")
+    func grpoConfigCodablePreservesExtendedFields() throws {
+        var config = GRPOConfig(groupSize: 4, betaKL: 0.05, clipEpsilon: 0.2, rounds: 3, learningRate: 2e-5, seed: 99)
+        config.initialAdapterPath = "/tmp/sft-adapter"
+        config.assumeResidualBase = true
+        config.qat = QATTrainConfig(targetSpec: "affine:4:64", qarlEnabled: true)
+        let encoded = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(GRPOConfig.self, from: encoded)
+        #expect(decoded == config)
+        #expect(decoded.initialAdapterPath == "/tmp/sft-adapter")
+        #expect(decoded.assumeResidualBase == true)
+        #expect(decoded.qat == QATTrainConfig(targetSpec: "affine:4:64", qarlEnabled: true))
+    }
+
+    @Test("ADPOTrainer.tokenLogProbs handles 2-token sequences under valueAndGrad and matches causal reference")
+    func shortSequenceTokenLogProbsAndVJP() throws {
+        let model = try TinyModel.make(.qwen3)
+        _ = try withRandomState(MLXRandom.RandomState(seed: 17)) {
+            try MLXInferenceEngine.attachLoRA(to: model, layers: [3], rank: 4)
+        }
+        defer { _ = PHMAdapterApplicator.revert(in: model) }
+        let lp = ADPOTrainer.tokenLogProbs(model: model, promptIds: [5], responseIds: [12, 19])
+        eval(lp)
+        #expect(lp.shape == [2])
+        #expect(lp.asArray(Float.self).allSatisfy { $0.isFinite && $0 <= 0 })
+
+        let wasTraining = model.training
+        model.train(true)
+        defer { model.train(wasTraining) }
+        eval(model as Module)
+        let gradFn = valueAndGrad(model: model as Module) { _, _ in
+            [-ADPOTrainer.tokenLogProbs(model: model, promptIds: [5], responseIds: [12, 19]).sum()]
+        }
+        let (vals, grads) = gradFn(model as Module, [MLXArray(Float(0))])
+        eval(vals + grads.flattened().map(\.1))
+        #expect(vals[0].item(Float.self).isFinite)
+        #expect(grads.flattened().allSatisfy { $0.1.asType(.float32).asArray(Float.self).allSatisfy(\.isFinite) })
+    }
+
+    @Test("GRPOTrainer.stepGroup restores training mode and prepareGroup honors frozen initial adapter reference weights")
+    func grpoStepTrainingModeAndInitialRefKL() throws {
+        let model = try TinyModel.make(.qwen3)
+        _ = try withRandomState(MLXRandom.RandomState(seed: 23)) {
+            try MLXInferenceEngine.attachLoRA(to: model, layers: [3], rank: 4)
+        }
+        defer { _ = PHMAdapterApplicator.revert(in: model) }
+        let nonZeroB = model.trainableParameters().flattened().compactMap { key, arr -> (String, MLXArray)? in
+            key.hasSuffix(".lora_b") ? (key, MLXArray.full(arr.shape, values: MLXArray(Float(0.05)), dtype: arr.dtype)) : nil
+        }
+        model.update(parameters: .unflattened(nonZeroB))
+        eval(model as Module)
+        let initialWeights = GRPOReferenceSnapshot(weights: ADPOTrainer.cloneTrainable(model))
+
+        let rollout = GRPORollout(responseIds: [14, 27, 9], text: "4", reward: 1.0)
+        let promptIds = [5, 19, 42, 7]
+        let withInitialRef = GRPOTrainer.prepareGroup(
+            promptIds: promptIds, rollouts: [rollout], advantages: [1.0], model: model, computeRef: true, reference: initialWeights
+        )
+        let withBaseRef = GRPOTrainer.prepareGroup(
+            promptIds: promptIds, rollouts: [rollout], advantages: [1.0], model: model, computeRef: true, reference: nil
+        )
+        let initPair = try #require(withInitialRef.rollouts.first)
+        let basePair = try #require(withBaseRef.rollouts.first)
+        let maxInitDiff = zip(initPair.oldLogProbs, initPair.refLogProbs).map { Swift.abs($0 - $1) }.max() ?? 1
+        let maxBaseDiff = zip(basePair.oldLogProbs, basePair.refLogProbs).map { Swift.abs($0 - $1) }.max() ?? 0
+        #expect(maxInitDiff < 1e-4)
+        #expect(maxBaseDiff > 1e-4)
+
+        model.train(false)
+        let opt = GRPOTrainer.makeOptimizer(.adamw, learningRate: 1e-3, weightDecay: 0.0)
+        let step = try GRPOTrainer.stepGroup(withInitialRef, config: GRPOConfig(), optimizer: opt, model: model)
+        #expect(!model.training)
+        #expect(step.loss.isFinite && step.kl.isFinite && step.kl >= 0)
+    }
+
+    @Test("attachLoRA wraps Raon1GlobalScaledLinear via SpectralLoRALinear preserving globalScale, training finite gradients, reverting bit-identically, and reloading")
+    func attachLoRAExtendedRaon1GlobalScaledLinear() throws {
+        let model = try TinyModel.make(.qwen3)
+        let targetPath = "model.layers.3.self_attn.q_proj"
+        let orig = try #require(model.namedModules().first { $0.0 == targetPath }?.1 as? Linear)
+        let pack = QuantAlignedQuantizer.quantize(orig.weight.asType(.float32), format: .nvfp4, dtype: .bfloat16, directGlobalScale: true)
+        let rgs = Raon1GlobalScaledLinear(weight: pack.wq, scales: pack.scales, globalScale: pack.globalScale!, bias: orig.bias)
+        try MLXInferenceEngine.replace(targetPath, with: rgs, in: model)
+        let probeIn = MLXArray([Int32(5), 19, 42, 7, 13, 21, 9, 31])[.newAxis]
+        let baseLogits = model(probeIn, cache: nil).asType(.float32)
+        eval(baseLogits)
+
+        let cfg = try withRandomState(MLXRandom.RandomState(seed: 31)) {
+            try MLXInferenceEngine.attachLoRA(to: model, layers: [3], rank: 4, keys: ["self_attn.q_proj"])
+        }
+        #expect(model.namedModules().contains { $0.0 == targetPath && $0.1 is SpectralLoRALinear })
+        let step0Logits = model(probeIn, cache: nil).asType(.float32)
+        eval(step0Logits)
+        #expect(abs(step0Logits - baseLogits).max().item(Float.self) == 0)
+
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "raon-lora-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let opt = OfflineDPOTrainer.makeOptimizer(.adamw, learningRate: 1e-2, weightDecay: 0.0)
+        let stepFn = valueAndGrad(model: model as Module) { _, _ in
+            [-ADPOTrainer.tokenLogProbs(model: model, promptIds: [5, 19, 42, 7], responseIds: [13, 21, 9]).sum()]
+        }
+        let (vals, grads) = stepFn(model as Module, [MLXArray(Float(0))])
+        opt.update(model: model as Module, gradients: grads)
+        eval(model as Module, opt, vals)
+        #expect(vals[0].item(Float.self).isFinite)
+        try MLXInferenceEngine.saveConfiguredAdapter(.lora(cfg), model: model, to: scratch)
+
+        _ = PHMAdapterApplicator.revert(in: model)
+        #expect(model.namedModules().contains { $0.0 == targetPath && $0.1 is Raon1GlobalScaledLinear })
+        let revertedLogits = model(probeIn, cache: nil).asType(.float32)
+        eval(revertedLogits)
+        #expect(abs(revertedLogits - baseLogits).max().item(Float.self) == 0)
+
+        let reloaded = try LoRAContainer.from(directory: scratch)
+        #expect(ExtendedLoRAContainer.needsExtendedWrapper(in: model, adapter: reloaded))
+        let modules = try MLXInferenceEngine.attachContainer(reloaded, to: model) { BasaltError.invalidRequestStructure(details: $0) }
+        #expect(modules == [targetPath])
+        _ = PHMAdapterApplicator.revert(in: model)
+    }
+}

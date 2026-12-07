@@ -58,4 +58,24 @@ struct Gemma4SharedLayerPrefillTests {
         #expect(full.count == 12)
         #expect(try greedy(parameters.lastRowPrefill) == full)
     }
+
+    @Test("PromptLookupTokenIterator with lastRowPrefill matches stock TokenIterator greedy tokens on tiny Gemma 4 and Gemma 4 Unified",
+          arguments: [TinyModel.Family.gemma4, TinyModel.Family.gemma4Unified])
+    func promptLookupLastRowPrefillMatchesStock(family: TinyModel.Family) throws {
+        let model = try TinyModel.make(family)
+        let ids = (0 ..< 48).map { ($0 * 31 + 7) % 256 }
+        let input = LMInput(tokens: MLXArray(ids.map(Int32.init)))
+        var params = GenerateParameters(maxTokens: 10, temperature: 0)
+        params.prefill = PrefillParameters(stepSize: 16, chunking: .remainder)
+        let stock = Array(try TokenIterator(input: input, model: model, cache: try model.newCache(parameters: nil), parameters: params))
+        var iterator = try PromptLookupTokenIterator(
+            prompt: PromptLookupTokenIterator.Prompt(input: input, history: ids),
+            model: model,
+            cache: try model.newCache(parameters: nil),
+            decoding: DecodingSettings(processor: nil, parameters: params.lastRowPrefill, forwardProbe: nil),
+            lookup: LookupOptions(speculative: true))
+        var lookup: [Int] = []
+        while let token = iterator.next() { lookup.append(token) }
+        #expect(lookup == stock)
+    }
 }

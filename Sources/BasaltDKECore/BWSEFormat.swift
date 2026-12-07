@@ -146,21 +146,27 @@ public struct BWSECompiledPayloads: Equatable, Sendable {
     public let shape: BWSEShape
     public let keysFP16Bits: [UInt16]
     public let thresholds: [Float]
+    public let anchorCounts: [UInt32]
     public let targetTokenCounts: [UInt32]
     public let targetTokens: [Int32]
 
     public var layer: Int { shape.layer }
     public var hiddenDim: Int { shape.hiddenDim }
     public var projectedDim: Int { shape.projectedDim }
+    public var ruleCount: Int { targetTokenCounts.count }
+    public var totalAnchorCount: Int { thresholds.count }
+    public var hasMultiAnchors: Bool { anchorCounts.contains { $0 != 1 } }
 
     public init(
         shape: BWSEShape,
         keysFP16Bits: [UInt16],
         thresholds: [Float],
+        anchorCounts: [UInt32]? = nil,
         targetTokenCounts: [UInt32],
         targetTokens: [Int32]
     ) throws(BWSEError) {
-        let ruleCount = thresholds.count
+        let ruleCount = targetTokenCounts.count
+        let resolvedAnchors = anchorCounts ?? [UInt32](repeating: 1, count: ruleCount)
         guard shape.layer >= 0, shape.hiddenDim > 0, shape.projectedDim > 0, shape.projectedDim <= shape.hiddenDim else {
             throw .invalidDimensions(
                 layer: shape.layer,
@@ -168,28 +174,38 @@ public struct BWSECompiledPayloads: Equatable, Sendable {
                 projectedDim: shape.projectedDim,
                 ruleCount: ruleCount)
         }
-        let (expectedKeys, keyOverflow) = ruleCount.multipliedReportingOverflow(by: shape.projectedDim)
+        guard resolvedAnchors.count == ruleCount else {
+            throw .invalidBounds(section: "anchorCounts")
+        }
+        let totalAnchors = try Self.checkedSum(resolvedAnchors)
+        guard thresholds.count == totalAnchors else {
+            throw .invalidBounds(section: "thresholds")
+        }
+        let (expectedKeys, keyOverflow) = totalAnchors.multipliedReportingOverflow(by: shape.projectedDim)
         guard !keyOverflow else { throw .integerOverflow }
         guard keysFP16Bits.count == expectedKeys else {
             throw .invalidBounds(section: "keys")
         }
-        guard targetTokenCounts.count == ruleCount else {
-            throw .invalidBounds(section: "targetCounts")
-        }
-        var totalTokens = 0
-        for count in targetTokenCounts {
-            let (next, overflow) = totalTokens.addingReportingOverflow(Int(count))
-            guard !overflow else { throw .integerOverflow }
-            totalTokens = next
-        }
+        let totalTokens = try Self.checkedSum(targetTokenCounts)
         guard targetTokens.count == totalTokens else {
             throw .invalidBounds(section: "targetTokens")
         }
         self.shape = shape
         self.keysFP16Bits = keysFP16Bits
         self.thresholds = thresholds
+        self.anchorCounts = resolvedAnchors
         self.targetTokenCounts = targetTokenCounts
         self.targetTokens = targetTokens
+    }
+
+    private static func checkedSum(_ counts: [UInt32]) throws(BWSEError) -> Int {
+        var total = 0
+        for count in counts {
+            let (next, overflow) = total.addingReportingOverflow(Int(count))
+            guard !overflow else { throw .integerOverflow }
+            total = next
+        }
+        return total
     }
 
     public func compiledRules(
@@ -199,15 +215,27 @@ public struct BWSECompiledPayloads: Equatable, Sendable {
         var result: [(CompiledFactRule, ArraySlice<UInt16>)] = []
         result.reserveCapacity(rules.count)
         var tokenOffset = 0
+        var anchorOffset = 0
         for (idx, rule) in rules.enumerated() {
             let count = idx < targetTokenCounts.count ? Int(targetTokenCounts[idx]) : 0
-            let nextOffset = min(targetTokens.count, tokenOffset + count)
-            let tokens = Array(targetTokens[tokenOffset ..< nextOffset])
-            tokenOffset = nextOffset
-            let keyStart = idx * projectedDim
-            let keyEnd = min(keysFP16Bits.count, keyStart + projectedDim)
-            let threshold = idx < thresholds.count ? thresholds[idx] : 0
-            let entry = CompiledFactRule(rule: rule, targetTokens: tokens, threshold: threshold, precedence: precedence)
+            let nextTokenOffset = min(targetTokens.count, tokenOffset + count)
+            let tokens = Array(targetTokens[tokenOffset ..< nextTokenOffset])
+            tokenOffset = nextTokenOffset
+
+            let anchors = idx < anchorCounts.count ? Int(anchorCounts[idx]) : 0
+            let nextAnchorOffset = min(thresholds.count, anchorOffset + anchors)
+            let ruleThresholds = Array(thresholds[anchorOffset ..< nextAnchorOffset])
+            let keyStart = anchorOffset * projectedDim
+            let keyEnd = min(keysFP16Bits.count, nextAnchorOffset * projectedDim)
+            anchorOffset = nextAnchorOffset
+
+            let primaryThreshold = ruleThresholds.first ?? 0
+            let entry = CompiledFactRule(
+                rule: rule,
+                targetTokens: tokens,
+                threshold: primaryThreshold,
+                anchorThresholds: ruleThresholds,
+                precedence: precedence)
             result.append((entry, keysFP16Bits[keyStart ..< keyEnd]))
         }
         return result
@@ -221,11 +249,13 @@ public struct BWSEHeader: Equatable, Sendable {
     public let hiddenDim: Int
     public let projectedDim: Int
     public let ruleCount: Int
+    public let totalAnchorCount: Int
     public let rulesRange: Range<Int>
     public let keysRange: Range<Int>
     public let thresholdsRange: Range<Int>
     public let targetCountsRange: Range<Int>
     public let targetTokensRange: Range<Int>
+    public let anchorCountsRange: Range<Int>
     public let metaRange: Range<Int>
     public let payloadCRC32C: UInt32
     public let headerCRC32C: UInt32
@@ -247,8 +277,8 @@ public struct BWSEArtifact: Equatable, Sendable {
         compiled: BWSECompiledPayloads? = nil
     ) throws(BWSEError) {
         if let compiled {
-            guard compiled.thresholds.count == rules.count else {
-                throw .invalidBounds(section: "thresholds")
+            guard compiled.ruleCount == rules.count else {
+                throw .invalidBounds(section: "targetCounts")
             }
         }
         let fp = try Self.computeOverlayFingerprint(for: rules)
@@ -290,7 +320,7 @@ public struct BWSEArtifact: Equatable, Sendable {
             && cacheKey.projectedDim == projectedDim
             && compiled.layer == layer
             && compiled.projectedDim == projectedDim
-            && compiled.thresholds.count == rules.count
+            && compiled.ruleCount == rules.count
     }
 
     public func withUncompiledRule(_ rule: FactEditRule) throws(BWSEError) -> BWSEArtifact {
@@ -306,10 +336,25 @@ public struct BWSEArtifact: Equatable, Sendable {
         targetTokens: [Int32],
         cacheKey newCacheKey: BWSECacheKey
     ) throws(BWSEError) -> BWSEArtifact {
+        try withCompiledRule(
+            rule,
+            keyBits: keyBits,
+            thresholds: [threshold],
+            targetTokens: targetTokens,
+            cacheKey: newCacheKey)
+    }
+
+    public func withCompiledRule(
+        _ rule: FactEditRule,
+        keyBits: [UInt16],
+        thresholds newThresholds: [Float],
+        targetTokens: [Int32],
+        cacheKey newCacheKey: BWSECacheKey
+    ) throws(BWSEError) -> BWSEArtifact {
         guard let existing = compiled,
               existing.layer == newCacheKey.layer,
               existing.projectedDim == newCacheKey.projectedDim,
-              keyBits.count == existing.projectedDim else {
+              keyBits.count == newThresholds.count * existing.projectedDim else {
             throw .invalidBounds(section: "compiled")
         }
         var nextRules = rules
@@ -325,7 +370,8 @@ public struct BWSEArtifact: Equatable, Sendable {
         let nextPayloads = try BWSECompiledPayloads(
             shape: BWSEShape(layer: existing.layer, hiddenDim: existing.hiddenDim, projectedDim: existing.projectedDim),
             keysFP16Bits: existing.keysFP16Bits + keyBits,
-            thresholds: existing.thresholds + [threshold],
+            thresholds: existing.thresholds + newThresholds,
+            anchorCounts: existing.anchorCounts + [UInt32(newThresholds.count)],
             targetTokenCounts: existing.targetTokenCounts + [UInt32(targetTokens.count)],
             targetTokens: existing.targetTokens + targetTokens)
         return try BWSEArtifact(

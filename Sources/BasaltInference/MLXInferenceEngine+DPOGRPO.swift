@@ -19,19 +19,22 @@ extension MLXInferenceEngine {
             modelDescription.isEmpty ? nil : URL(fileURLWithPath: modelDescription),
             assumeResidualBase: config.assumeResidualBase ?? false
         )
+        var adjustedConfig = config
+        if config.applyOverlay { adjustedConfig.gate = nil }
+        let trainConfig = adjustedConfig
         var report: OfflineDPOReport
         if config.algorithm == .kto {
             let examples = try BinaryFeedbackLoader.load(from: config.pairsPath)
             report = try await Self.labRun(container, "KTO training") { context in
                 try KTOTrainer.train(
-                    examples: examples, config: config, directory: directory, family: family, context: context, baseContext: baseContext
+                    examples: examples, config: trainConfig, directory: directory, family: family, context: context, baseContext: baseContext
                 )
             }
         } else {
             let pairs = try PreferencePairsLoader.load(from: config.pairsPath)
             report = try await Self.labRun(container, "offline \(prefix.uppercased()) training") { context in
                 try OfflineDPOTrainer.train(
-                    pairs: pairs, config: config, directory: directory, family: family, context: context, baseContext: baseContext
+                    pairs: pairs, config: trainConfig, directory: directory, family: family, context: context, baseContext: baseContext
                 )
             }
         }
@@ -184,10 +187,9 @@ extension MLXInferenceEngine {
             let hasSignal = computed.advantages.contains { $0 != 0 } && samples.contains { !$0.tokenIds.isEmpty }
             pool.recordOutcome(draw: draw, hadVariance: hasSignal)
             guard hasSignal else { continue }
-            let batch = RLVRRolloutBatch(promptIds: promptIds, samples: samples, computed: computed)
-            let stepIndex = tracker.klCount
+            let batch = RLVRRolloutBatch(promptIds: promptIds, samples: samples, computed: computed, stepIndex: tracker.klCount)
             if let step = try await steps.trainedAdapter(&state, { context, optimizer, _ in
-                try GRPOTrainer.applyGroupStep(batch, config: config, optimizer: optimizer, context: context, monitor: monitor, stepIndex: stepIndex)
+                try GRPOTrainer.applyGroupStep(batch, config: config, optimizer: optimizer, context: context, monitor: monitor)
             }) {
                 tracker.recordStep(loss: step.loss, kl: step.kl, updates: step.updates, clipped: step.clippedTokens, tokens: step.totalTokens, telemetry: step.telemetry)
             }

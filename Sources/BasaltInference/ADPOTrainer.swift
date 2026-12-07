@@ -174,6 +174,17 @@ public enum ADPOTrainer {
         model.invalidateCompiledTraces()
     }
 
+    static func withTrainableWeights<R>(
+        _ weights: [(String, MLXArray)],
+        in model: Module,
+        _ body: () throws -> R
+    ) rethrows -> R {
+        let saved = cloneTrainable(model)
+        restoreTrainable(weights, into: model)
+        defer { restoreTrainable(saved, into: model) }
+        return try body()
+    }
+
     public static func withReferencePolicy<R>(in model: Module, _ body: () throws -> R) rethrows -> R {
         let saved = cloneTrainable(model)
         let toggleStates: [(LoRALayer, Bool)] = model.namedModules().compactMap { _, module in
@@ -302,7 +313,9 @@ extension ADPOTrainer {
         let rLen = responseIds.count
         guard pLen >= 1, rLen >= 1 else { return MLXArray([Float](), [0]) }
         let full = promptIds + responseIds
-        let inputs = MLXArray(full.dropLast().map(Int32.init)).reshaped([1, pLen + rLen - 1])
+        var seq = full.dropLast().map(Int32.init)
+        if seq.count < 8 { seq.append(contentsOf: repeatElement(Int32(0), count: 8 - seq.count)) }
+        let inputs = MLXArray(seq).reshaped([1, seq.count])
         let logits = model(inputs, cache: nil)
         let responseLogits = logits[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...]
             .reshaped([rLen, logits.dim(-1)])
@@ -530,6 +543,7 @@ extension ADPOTrainer {
             try QKClipController.validateTrainableSupport(for: model, prefix: "train")
         }
         var ema = options.emaDecay.map { EMAWeightShadow(decay: $0, model: model) }
+        eval(model as Module)
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
             let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
                 batchObjective(model: model, batch: batch, config: config)

@@ -4,15 +4,18 @@ public struct SemanticCacheConfig: Sendable, Codable, Equatable {
     public var minSimilarity: Float
     public var maxEntriesPerTenant: Int
     public var ttlSeconds: Double
+    public var coarseIndexNprobe: Int?
 
     public init(
         minSimilarity: Float = 0.94,
         maxEntriesPerTenant: Int = 512,
-        ttlSeconds: Double = 3600
+        ttlSeconds: Double = 3600,
+        coarseIndexNprobe: Int? = nil
     ) {
         self.minSimilarity = minSimilarity
         self.maxEntriesPerTenant = maxEntriesPerTenant
         self.ttlSeconds = ttlSeconds
+        self.coarseIndexNprobe = coarseIndexNprobe
     }
 
     public func validate() throws(BasaltError) {
@@ -25,12 +28,16 @@ public struct SemanticCacheConfig: Sendable, Codable, Equatable {
         guard ttlSeconds.isFinite, ttlSeconds > 0 else {
             throw .invalidRequestStructure(details: "semantic cache: ttlSeconds must be positive")
         }
+        if let nprobe = coarseIndexNprobe, nprobe < 1 {
+            throw .invalidRequestStructure(details: "semantic cache: coarseIndexNprobe must be >= 1")
+        }
     }
 
     enum CodingKeys: String, CodingKey {
         case minSimilarity = "min_similarity"
         case maxEntriesPerTenant = "max_entries_per_tenant"
         case ttlSeconds = "ttl_seconds"
+        case coarseIndexNprobe = "coarse_index_nprobe"
     }
 }
 
@@ -93,6 +100,7 @@ public struct SemanticCacheHit: Sendable, Equatable {
 public struct SemanticCacheStore: Sendable, Equatable {
     public var config: SemanticCacheConfig
     private var entriesByTenant: [String: [SemanticCacheEntry]]
+    private var coarseIndexByTenant: [String: InvertedFileIndex]
     public private(set) var hits: Int
     public private(set) var misses: Int
     public private(set) var evictions: Int
@@ -100,6 +108,7 @@ public struct SemanticCacheStore: Sendable, Equatable {
     public init(config: SemanticCacheConfig = .init()) {
         self.config = config
         self.entriesByTenant = [:]
+        self.coarseIndexByTenant = [:]
         self.hits = 0
         self.misses = 0
         self.evictions = 0
@@ -108,6 +117,22 @@ public struct SemanticCacheStore: Sendable, Equatable {
     public var metrics: SemanticCacheMetrics {
         let count = entriesByTenant.values.reduce(0) { $0 + $1.count }
         return SemanticCacheMetrics(hits: hits, misses: misses, evictions: evictions, entryCount: count)
+    }
+
+    public mutating func setCoarseIndex(_ index: InvertedFileIndex?, forTenant tenantId: String) {
+        guard let index else {
+            coarseIndexByTenant.removeValue(forKey: tenantId)
+            return
+        }
+        if let list = entriesByTenant[tenantId], index.count == list.count {
+            coarseIndexByTenant[tenantId] = index
+        } else {
+            coarseIndexByTenant.removeValue(forKey: tenantId)
+        }
+    }
+
+    public func entries(forTenant tenantId: String) -> [SemanticCacheEntry] {
+        entriesByTenant[tenantId] ?? []
     }
 
     public static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Float {
@@ -137,9 +162,10 @@ public struct SemanticCacheStore: Sendable, Equatable {
             misses += 1
             return nil
         }
+        let candidates = candidateIndices(forTenant: tenantId, embedding: embedding, count: list.count)
         var bestIdx: Int?
         var bestSim: Float = config.minSimilarity
-        for idx in list.indices {
+        for idx in candidates {
             guard let sim = Self.validCosineSimilarity(list[idx].embedding, embedding) else { continue }
             if sim >= bestSim {
                 bestSim = sim
@@ -155,6 +181,19 @@ public struct SemanticCacheStore: Sendable, Equatable {
         entriesByTenant[tenantId] = list
         hits += 1
         return SemanticCacheHit(key: chosen.key, response: chosen.response, similarity: bestSim)
+    }
+
+    private func candidateIndices(forTenant tenantId: String, embedding: [Float], count: Int) -> [Int] {
+        guard let nprobe = config.coarseIndexNprobe, nprobe > 0,
+              let index = coarseIndexByTenant[tenantId],
+              index.count == count,
+              embedding.count == index.dimensions else {
+            return Array(0 ..< count)
+        }
+        let probed = InvertedFileIndex.nearest(
+            InvertedFileIndex.distances(embedding, rows: index.centroids, candidates: index.lists.indices, dimensions: index.dimensions),
+            nprobe)
+        return probed.flatMap { index.lists[$0.index] }
     }
 
     public mutating func store(
@@ -178,19 +217,25 @@ public struct SemanticCacheStore: Sendable, Equatable {
             key: key, tenantId: tenantId, embedding: embedding, response: response, createdAt: now, lastAccessedAt: now
         ))
         entriesByTenant[tenantId] = list
+        coarseIndexByTenant.removeValue(forKey: tenantId)
     }
 
     public mutating func invalidate(tenantId: String) {
         if let removed = entriesByTenant.removeValue(forKey: tenantId) {
             evictions += removed.count
         }
+        coarseIndexByTenant.removeValue(forKey: tenantId)
     }
 
     private mutating func pruneExpired(tenantId: String, now: Double) {
         guard var list = entriesByTenant[tenantId] else { return }
         let before = list.count
         list.removeAll { now - $0.createdAt > config.ttlSeconds }
-        evictions += before - list.count
+        let removed = before - list.count
+        evictions += removed
+        if removed > 0 {
+            coarseIndexByTenant.removeValue(forKey: tenantId)
+        }
         entriesByTenant[tenantId] = list.isEmpty ? nil : list
     }
 }
@@ -232,5 +277,9 @@ public actor SemanticCacheActor {
 
     public func invalidate(tenantId: String) {
         store.invalidate(tenantId: tenantId)
+    }
+
+    public func setCoarseIndex(_ index: InvertedFileIndex?, forTenant tenantId: String) {
+        store.setCoarseIndex(index, forTenant: tenantId)
     }
 }

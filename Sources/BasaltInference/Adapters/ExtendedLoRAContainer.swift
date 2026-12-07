@@ -17,7 +17,7 @@ public struct ExtendedLoRAContainer: ModelAdapter, Sendable {
 
     static func isExtendedLinear(_ module: Module) -> Bool {
         if module is NF4Linear || module is Raon1GlobalScaledLinear { return true }
-        if let ql = module as? QuantizedLinear, ql.globalScale != nil { return true }
+        if let ql = module as? QuantizedLinear, ql.globalScale != nil || (ql.bias != nil && ql.mode != .affine) { return true }
         return false
     }
 

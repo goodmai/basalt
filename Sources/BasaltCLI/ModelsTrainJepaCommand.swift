@@ -106,6 +106,7 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
 
     mutating func run() async throws {
         let modelPath = try PlatonicCLIHelper.resolveModelPath(model)
+        let modelURL = URL(fileURLWithPath: modelPath)
         let views = try viewsFromQrels.map(Self.writeViews)
         let pvsTemp = pvs != nil && pvsViewsOut == nil
             ? FileManager.default.temporaryDirectory.appending(path: "basalt-pvs-views-\(UUID().uuidString).jsonl").path
@@ -114,22 +115,48 @@ struct TrainJepaSubcommand: AsyncParsableCommand {
             if let views { try? FileManager.default.removeItem(atPath: views) }
             if let pvsTemp { try? FileManager.default.removeItem(atPath: pvsTemp) }
         }
-        let engine = MLXInferenceEngine()
-        let orchestrator = ModelOrchestratorActor(engine: engine)
-        defer { await orchestrator.shutdown() }
-        try await orchestrator.loadModel(path: modelPath)
-        let pvsDataset = try await runPVSIfRequested(engine: engine, tempPath: pvsTemp)
-        let datasetPath = pvsDataset ?? views ?? dataset ?? ""
+        let report: LeJEPATrainReport
+        if MLXInferenceEngine.isEmbedderOnlyModel(at: modelURL) {
+            guard pvs == nil else {
+                throw ValidationError("--pvs requires a generative model; pass --dataset or --views-from-qrels for BERT/encoder embedding models")
+            }
+            let request = try makeRequest(datasetPath: views ?? dataset ?? "")
+            report = try await MLXInferenceEngine.trainEmbedderJEPA(request, modelDirectory: modelURL)
+        } else {
+            let engine = MLXInferenceEngine()
+            let orchestrator = ModelOrchestratorActor(engine: engine)
+            defer { await orchestrator.shutdown() }
+            try await orchestrator.loadModel(path: modelPath)
+            let pvsDataset = try await runPVSIfRequested(engine: engine, tempPath: pvsTemp)
+            let request = try makeRequest(datasetPath: pvsDataset ?? views ?? dataset ?? "")
+            report = try await engine.trainJEPA(request)
+        }
+        Self.printReport(report)
+    }
+
+    private func makeRequest(datasetPath: String) throws -> LeJEPATrainRequest {
         var request = LeJEPATrainRequest(datasetPath: datasetPath, iterations: iterations)
         (request.output, request.rank, request.batchSize, request.maxSeqLen, request.optimizer) = (output, rank, batchSize, maxSeqLen, optimizer)
         (request.loraTopLayers, request.servedSigReg) = (loraTopLayers, servedSigreg)
         request.optimizerOptions = try optimizerOptions.resolve(weightDecay: request.weightDecay)
-        let report = try await engine.trainJEPA(request)
+        return request
+    }
+
+    private static func printReport(_ report: LeJEPATrainReport) {
         print("adapter: \(report.adapterDirectory ?? "-")")
         print("projector: \(report.projectorPath ?? "-")")
         print("loss: \(report.losses.first ?? .nan) -> \(report.losses.last ?? .nan)")
         if let served = report.servedSigRegLosses { print("served SIGReg: \(served.first ?? .nan) -> \(served.last ?? .nan)") }
         print("embedding rank: \(report.embeddingRankBefore.map(String.init) ?? "-") -> \(report.embeddingRankAfter.map(String.init) ?? "-")")
+        if let before = report.servedEffectiveRankBefore, let after = report.servedEffectiveRankAfter {
+            print("served effective rank: \(String(format: "%.2f", before)) -> \(String(format: "%.2f", after))")
+        }
+        if let before = report.servedEppsPulleyBefore, let after = report.servedEppsPulleyAfter {
+            print("served Epps-Pulley: \(String(format: "%.4f", before)) -> \(String(format: "%.4f", after))")
+        }
+        if let triggered = report.rankCollapseGuardTriggered {
+            print("rank-collapse guard: \(triggered ? "triggered" : "ok")")
+        }
     }
 
     private func runPVSIfRequested(engine: MLXInferenceEngine, tempPath: String?) async throws -> String? {

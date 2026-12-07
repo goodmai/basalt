@@ -21,6 +21,7 @@ struct RLVRRolloutBatch: Sendable {
     let promptIds: [Int]
     let samples: [RLVRRawSample]
     let computed: (advantages: [Float], effectiveRewards: [Float])
+    let stepIndex: Int
 }
 
 struct RLVRStepResult: Sendable {
@@ -144,21 +145,6 @@ extension GRPOTrainer {
         if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "grpo") }
         let heldOut = Array(tasks.suffix(max(1, tasks.count / 5)))
         let practice = Array(tasks.dropLast(heldOut.count))
-        let accuracyBefore = try evaluateHeldOutRLVR(heldOut, config: config, context: context, score: score)
-        let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
-        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
-        let configuration: ConfiguredAdapter
-        if let initPath = config.initialAdapterPath {
-            let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
-            let baseContext = OfflineDPOTrainer.resolveBaseContext(
-                modelDirectory: nil, initialAdapterURL: initURL, assumeResidualBase: config.assumeResidualBase
-            )
-            configuration = try OfflineDPOTrainer.attachInitialAdapter(at: initURL, to: context.model, baseContext: baseContext)
-        } else {
-            configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
-                try MLXInferenceEngine.attachConfiguredAdapter(to: context.model, layers: config.layers, method: method, keys: keys)
-            }
-        }
         var qkRestore: QKClipTrainableRestore?
         defer {
             withTaskCancellationShield {
@@ -166,20 +152,46 @@ extension GRPOTrainer {
                 _ = PHMAdapterApplicator.revert(in: context.model)
             }
         }
+        let configuration = try attachGRPOAdapter(config: config, usesQKClip: usesQKClip, model: context.model)
         if let qat = config.qat {
             _ = try QATAdapterApplicator.apply(
                 to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: configuration))
         }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "grpo") }
+        let initialRef = config.initialAdapterPath != nil ? GRPOReferenceSnapshot(weights: ADPOTrainer.cloneTrainable(context.model)) : nil
+        let accuracyBefore = try QATAdapterApplicator.withCachedInference(in: context.model) {
+            try evaluateHeldOutRLVR(heldOut, config: config, context: context, score: score)
+        }
         let optimizer = makeOptimizer(config.effectiveOptimizerOptions, learningRate: config.learningRate)
-        let outcome = try runRoundsRLVR(practice: practice, config: config, optimizer: optimizer, context: context, score: score)
-        let (accuracyAfter, gateReport) = try QATAdapterApplicator.withCachedInference(in: context.model) {
+        let outcome = try runRoundsRLVR(
+            practice: practice, config: config, optimizer: optimizer, context: context, score: score, reference: initialRef
+        )
+        let (accuracyAfter, gatePassed) = try QATAdapterApplicator.withCachedInference(in: context.model) {
             let acc = try evaluateHeldOutRLVR(heldOut, config: config, context: context, score: score)
-            let gate = try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family)
-            return (acc, gate)
+            let passed = config.applyOverlay ? false : try MLXInferenceEngine.gate(config.gate, context: context, live: [:], family: family).passed
+            return (acc, passed)
         }
         try MLXInferenceEngine.saveConfiguredAdapter(configuration, model: context.model, to: directory)
-        return buildReport(directory: directory, outcome: outcome, accuracyBefore: accuracyBefore, accuracyAfter: accuracyAfter, gatePassed: gateReport.passed)
+        return buildReport(directory: directory, outcome: outcome, accuracyBefore: accuracyBefore, accuracyAfter: accuracyAfter, gatePassed: gatePassed)
+    }
+
+    private static func attachGRPOAdapter(
+        config: GRPOConfig,
+        usesQKClip: Bool,
+        model: any LanguageModel
+    ) throws -> ConfiguredAdapter {
+        if let initPath = config.initialAdapterPath {
+            let initURL = URL(fileURLWithPath: (initPath as NSString).expandingTildeInPath)
+            let baseContext = OfflineDPOTrainer.resolveBaseContext(
+                modelDirectory: nil, initialAdapterURL: initURL, assumeResidualBase: config.assumeResidualBase
+            )
+            return try OfflineDPOTrainer.attachInitialAdapter(at: initURL, to: model, baseContext: baseContext)
+        }
+        let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
+        let keys = QKClipController.targetKeysIfNeeded(for: model, usesQKClip: usesQKClip)
+        return try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
+            try MLXInferenceEngine.attachConfiguredAdapter(to: model, layers: config.layers, method: method, keys: keys)
+        }
     }
 
     static func buildReport(
@@ -211,7 +223,8 @@ extension GRPOTrainer {
         config: GRPOConfig,
         optimizer: any Optimizer,
         context: ModelContext,
-        score: SyncScorer
+        score: SyncScorer,
+        reference: GRPOReferenceSnapshot? = nil
     ) throws -> GRPORoundsOutcome {
         let stops = MLXInferenceEngine.stopTokenIds(context)
         let vocab = MLXInferenceEngine.vocabularySize(context.model)
@@ -233,14 +246,14 @@ extension GRPOTrainer {
             let hasSignal = computed.advantages.contains { $0 != 0 } && rawSamples.contains { !$0.tokenIds.isEmpty }
             pool.recordOutcome(draw: draw, hadVariance: hasSignal)
             guard hasSignal else { continue }
-            let batch = RLVRRolloutBatch(promptIds: promptIds, samples: rawSamples, computed: computed)
+            let batch = RLVRRolloutBatch(promptIds: promptIds, samples: rawSamples, computed: computed, stepIndex: tracker.klCount)
             if let step = try applyGroupStep(
                 batch,
                 config: config,
                 optimizer: optimizer,
                 context: context,
                 monitor: monitor,
-                stepIndex: tracker.klCount
+                reference: reference
             ) {
                 tracker.recordStep(
                     loss: step.loss,
@@ -288,16 +301,23 @@ extension GRPOTrainer {
         optimizer: any Optimizer,
         context: ModelContext,
         monitor: TrainingStabilityMonitor,
-        stepIndex: Int
+        reference: GRPOReferenceSnapshot? = nil
     ) throws -> RLVRStepResult? {
         let rollouts = zip(batch.samples, batch.computed.effectiveRewards).map { sample, reward in
             GRPORollout(responseIds: sample.tokenIds, text: sample.text, reward: reward)
         }
         let group = QATAdapterApplicator.withCachedInference(in: context.model) {
-            prepareGroup(promptIds: batch.promptIds, rollouts: rollouts, advantages: batch.computed.advantages, model: context.model, computeRef: config.betaKL > 0)
+            prepareGroup(
+                promptIds: batch.promptIds,
+                rollouts: rollouts,
+                advantages: batch.computed.advantages,
+                model: context.model,
+                computeRef: config.betaKL > 0,
+                reference: reference
+            )
         }
         guard !group.rollouts.isEmpty else { return nil }
-        let step = try stepGroup(group, config: config, optimizer: optimizer, model: context.model, monitor: monitor, stepIndex: stepIndex)
+        let step = try stepGroup(group, config: config, optimizer: optimizer, model: context.model, monitor: monitor, stepIndex: batch.stepIndex)
         return RLVRStepResult(
             loss: step.loss,
             kl: step.kl,
@@ -327,7 +347,9 @@ extension GRPOTrainer {
         }
         return samples
     }
+}
 
+extension GRPOTrainer {
     static func generateHeldOutTexts(
         _ tasks: [RLVRTask],
         config: GRPOConfig,

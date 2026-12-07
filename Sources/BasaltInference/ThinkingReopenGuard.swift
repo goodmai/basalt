@@ -118,7 +118,10 @@ extension MLXInferenceEngine {
                 return (result.components, result.attached, adjusted)
             }
         }
-        let threshold = request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold
+        let loopSettings = ReasoningLoopSettings(
+            threshold: request.reasoningLoopThreshold ?? configuration.reasoningLoopThreshold,
+            repetitionPenalty: request.reasoningRepetitionPenalty ?? configuration.reasoningRepetitionPenalty
+        )
         return try await container.perform { context in
             let reasoning = context.configuration.reasoningConfig ?? Self.reasoningProtocol(for: profile)
             let adjusted = Self.effectiveParameters(
@@ -127,10 +130,10 @@ extension MLXInferenceEngine {
             let keepsCeiling = Self.keepsThinkingCeiling(
                 endsWithThinking: endsWithThinking, policy: policy, reasoning: reasoning, suppressedFromStart: false)
             guard policy != .disabled, keepsCeiling || request.answerTokenLimit == nil,
-                  request.effectiveThinkingBudget != nil || threshold != nil
+                  request.effectiveThinkingBudget != nil || loopSettings.isEnabled
             else { return (components, false, adjusted) }
             let (controlled, closes) = try Self.applyingReasoningControls(
-                request, loopThreshold: threshold, to: components, parameters: adjusted, context: context, profile: profile)
+                request, loopSettings: loopSettings, to: components, parameters: adjusted, context: context, profile: profile)
             return (controlled, closes, adjusted)
         }
     }

@@ -3,6 +3,7 @@ import MLX
 import MLXNN
 import MLXLLM
 import MLXLMCommon
+import MLXEmbedders
 import MLXOptimizers
 import BasaltCore
 
@@ -12,6 +13,12 @@ extension MLXInferenceEngine {
     static let jepaSlices = 1024
     static let jepaBatchScenes = 1...1024
     static let jepaSequence = 4...512
+
+    public static func isEmbedderOnlyModel(at directory: URL) -> Bool {
+        let resolved = directory.resolvingSymlinksInPath()
+        let modelType = ModelCache.config(at: resolved)?["model_type"] as? String ?? ""
+        return LeJEPABackbone.isEmbedderOnlyModelType(modelType)
+    }
 
     public func trainJEPA(_ request: LeJEPATrainRequest) async throws(BasaltError) -> LeJEPATrainReport {
         guard let container else { throw .modelNotLoaded }
@@ -23,6 +30,33 @@ extension MLXInferenceEngine {
         }
         guard self.container === container else { throw .inferenceError("the model changed during JEPA training; the adapter in \(directory.path) is saved but belongs to the previous model") }
         return report
+    }
+
+    public static func trainEmbedderJEPA(
+        _ request: LeJEPATrainRequest,
+        modelDirectory: URL
+    ) async throws(BasaltError) -> LeJEPATrainReport {
+        try Self.validate(request)
+        let dataset = try GoodViewDataset.load(from: request.datasetPath)
+        let resolvedDir = modelDirectory.resolvingSymlinksInPath()
+        let directory = try resolveEmbedderAdapterDirectory(output: request.output, modelDirectory: resolvedDir)
+        let container: EmbedderModelContainer
+        do {
+            container = try await EmbedderModelFactory.shared.loadContainer(from: resolvedDir, using: DefaultTokenizerLoader())
+        } catch {
+            throw .modelConfigurationInvalid(path: resolvedDir.path, reason: error.localizedDescription)
+        }
+        do {
+            return try await container.perform { context in
+                try withError {
+                    try Self.trainJEPAModel(
+                        request, dataset: dataset, directory: directory,
+                        model: context.model, tokenizer: context.tokenizer)
+                }
+            }
+        } catch {
+            throw labFailure(error, "JEPA training")
+        }
     }
 
     static func validate(_ request: LeJEPATrainRequest) throws(BasaltError) {
@@ -53,56 +87,85 @@ extension MLXInferenceEngine {
         let size = min(batchSize, scenes.count)
         return (0 ..< size).map { scenes[(step * size + $0) % scenes.count] }
     }
+}
+
+extension MLXInferenceEngine {
+    struct JEPAProbeTelemetry {
+        let projectedRank: Int?
+        let servedEffectiveRank: Double?
+        let servedEppsPulley: Double?
+    }
 
     static func embeddingRank(_ head: JEPAHead, _ batch: GoodViewBatch) -> Int? {
-        let projected = head(batch.inputIds, attentionMask: batch.attentionMask).projected
-        eval(projected)
-        return (try? WeightSpectrum.measure(rows: projected.dim(0), columns: projected.dim(1)) { projected[$0] })?.rank
+        probeTelemetry(head, batch).projectedRank
+    }
+
+    static func probeTelemetry(_ head: JEPAHead, _ batch: GoodViewBatch) -> JEPAProbeTelemetry {
+        let (embeddings, projected) = head(batch.inputIds, attentionMask: batch.attentionMask)
+        eval(embeddings, projected)
+        let projectedRank = (try? WeightSpectrum.measure(rows: projected.dim(0), columns: projected.dim(1)) { projected[$0] })?.rank
+        let norms = MLX.maximum(MLX.sqrt(MLX.sum(embeddings * embeddings, axis: -1, keepDims: true)), MLXArray(Float(1e-9)))
+        let unitServed = embeddings / norms
+        eval(unitServed)
+        let isotropy = try? EmbeddingIsotropy.measure(unitServed, sliceCount: min(jepaSlices, 256), seed: 42)
+        return JEPAProbeTelemetry(
+            projectedRank: projectedRank,
+            servedEffectiveRank: isotropy?.effectiveRank,
+            servedEppsPulley: isotropy?.eppsPulley)
     }
 
     static func trainJEPA(
         _ request: LeJEPATrainRequest, dataset: GoodViewDataset, directory: URL, context: ModelContext
     ) throws -> LeJEPATrainReport {
+        try trainJEPAModel(request, dataset: dataset, directory: directory, model: context.model, tokenizer: context.tokenizer)
+    }
+
+    static func trainJEPAModel(
+        _ request: LeJEPATrainRequest,
+        dataset: GoodViewDataset,
+        directory: URL,
+        model: Module,
+        tokenizer: any MLXLMCommon.Tokenizer
+    ) throws -> LeJEPATrainReport {
         let collator = GoodViewCollator(maxSeqLen: request.maxSeqLen)
-        let encode: (String) -> [Int] = { context.tokenizer.encode(text: $0, addSpecialTokens: true) }
+        let encode: (String) -> [Int] = { tokenizer.encode(text: $0, addSpecialTokens: true) }
         var rng = SplitMix64(seed: 0)
         let probe = try collator.collate(scenes: jepaScenes(dataset.scenes, batchSize: request.batchSize, step: 0), encode: encode, rng: &rng)
-        guard let hidden = LeJEPABackbone.encode(model: context.model, inputIds: probe.inputIds[0 ..< 1], isCausal: request.isCausal).hiddenStates else {
+        guard let hidden = LeJEPABackbone.encode(
+            model: model, inputIds: probe.inputIds[0 ..< 1],
+            attentionMask: probe.attentionMask[0 ..< 1], isCausal: request.isCausal
+        ).hiddenStates else {
             throw BasaltError.invalidRequestStructure(details: "train_jepa: this architecture has no attention-only encoder path (hybrid and recurrent layers are not supported)")
         }
         let usesQKClip = request.effectiveOptimizerOptions.kind == .muonclip
-        if usesQKClip { try QKClipController.validateModelSupport(for: context.model, prefix: "train_jepa") }
-        let keys = QKClipController.targetKeysIfNeeded(for: context.model, usesQKClip: usesQKClip)
-        let configuration = try attachLoRA(to: context.model, layers: loraLayers(request, model: context.model), rank: request.rank, keys: keys)
+        if usesQKClip { try QKClipController.validateModelSupport(for: model, prefix: "train_jepa") }
+        let keys = QKClipController.targetKeysIfNeeded(for: model, usesQKClip: usesQKClip)
+        let configuration = try attachLoRA(to: model, layers: loraLayers(request, model: model), rank: request.rank, keys: keys)
         var qkRestore: QKClipTrainableRestore?
         defer {
             qkRestore?.restore()
-            detachLoRA(from: context.model)
+            detachLoRA(from: model)
         }
-        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: "train_jepa") }
+        if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: model, prefix: "train_jepa") }
         let head = JEPAHead(
-            backbone: context.model, inputDim: hidden.dim(-1), hiddenDim: jepaHidden, outputDim: jepaProjection,
+            backbone: model, inputDim: hidden.dim(-1), hiddenDim: jepaHidden, outputDim: jepaProjection,
             isCausal: request.isCausal, poolingStrategy: .mean)
+        eval(head)
         head.projector.train(false)
-        let rankBefore = embeddingRank(head, probe)
+        let before = probeTelemetry(head, probe)
         head.projector.train()
         var history = try jepaSteps(request, dataset: dataset, collator: collator, encode: encode, head: head)
         head.projector.train(false)
-        history.embeddingRankBefore = rankBefore
-        history.embeddingRankAfter = embeddingRank(head, probe)
-        try withTaskCancellationShield {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode(configuration).write(to: directory.appending(component: "adapter_config.json"))
-            try JSONEncoder().encode(LeJEPAAdapterMode(isCausal: request.isCausal))
-                .write(to: directory.appending(component: LeJEPAAdapterMode.fileName))
-            try LoRATrain.saveLoRAWeights(model: context.model, url: directory.appending(component: "adapters.safetensors"))
-            try MLX.save(arrays: Dictionary(uniqueKeysWithValues: head.projector.parameters().flattened()), url: directory.appending(component: "jepa_projector.safetensors"))
-        }
+        let after = probeTelemetry(head, probe)
+        applyProbeTelemetry(&history, before: before, after: after)
+        try saveJEPAArtifacts(model: model, head: head, configuration: configuration, isCausal: request.isCausal, directory: directory)
         history.adapterDirectory = directory.path
         history.projectorPath = directory.appending(component: "jepa_projector.safetensors").path
         return history
     }
+}
 
+extension MLXInferenceEngine {
     static func jepaSteps(
         _ request: LeJEPATrainRequest, dataset: GoodViewDataset, collator: GoodViewCollator, encode: (String) -> [Int], head: JEPAHead
     ) throws -> LeJEPATrainReport {
@@ -156,9 +219,56 @@ extension MLXInferenceEngine {
         result.servedSigRegLosses = served.isEmpty ? nil : reported(served)
         return result
     }
-}
 
-extension MLXInferenceEngine {
+    static func applyProbeTelemetry(
+        _ history: inout LeJEPATrainReport,
+        before: JEPAProbeTelemetry,
+        after: JEPAProbeTelemetry
+    ) {
+        history.embeddingRankBefore = before.projectedRank
+        history.embeddingRankAfter = after.projectedRank
+        history.servedEffectiveRankBefore = before.servedEffectiveRank
+        history.servedEffectiveRankAfter = after.servedEffectiveRank
+        history.servedEppsPulleyBefore = before.servedEppsPulley
+        history.servedEppsPulleyAfter = after.servedEppsPulley
+        history.rankCollapseGuardTriggered = LeJEPAEvalCore.evaluateRankCollapseGuard(
+            projectedBefore: before.projectedRank,
+            projectedAfter: after.projectedRank,
+            effectiveBefore: before.servedEffectiveRank,
+            effectiveAfter: after.servedEffectiveRank)
+    }
+
+    static func saveJEPAArtifacts(
+        model: Module,
+        head: JEPAHead,
+        configuration: LoRAConfiguration,
+        isCausal: Bool,
+        directory: URL
+    ) throws {
+        try withTaskCancellationShield {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(configuration).write(to: directory.appending(component: "adapter_config.json"))
+            try JSONEncoder().encode(LeJEPAAdapterMode(isCausal: isCausal))
+                .write(to: directory.appending(component: LeJEPAAdapterMode.fileName))
+            try LoRATrain.saveLoRAWeights(model: model, url: directory.appending(component: "adapters.safetensors"))
+            try MLX.save(arrays: Dictionary(uniqueKeysWithValues: head.projector.parameters().flattened()), url: directory.appending(component: "jepa_projector.safetensors"))
+        }
+    }
+
+    static func resolveEmbedderAdapterDirectory(output: String?, modelDirectory: URL) throws(BasaltError) -> URL {
+        let fingerprint = PromptCacheDiskStore.fingerprint(modelDirectory: modelDirectory)
+        let stamp = String(Int(Date().timeIntervalSince1970 * 1000))
+        let directory = output.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".basalt/adapters/\(fingerprint)/\(stamp)")
+        guard !Self.isInside(directory, modelDirectory) else {
+            throw .invalidRequestStructure(details: "train: the adapter is never written next to the source weights; choose an output outside \(modelDirectory.path)")
+        }
+        guard !FileManager.default.fileExists(atPath: directory.path) else {
+            throw .invalidRequestStructure(details: "train: \(directory.path) already exists; the adapter goes to a new directory, nothing is overwritten")
+        }
+        return directory
+    }
+
     static func loraLayers(_ request: LeJEPATrainRequest, model: Module) -> [Int]? {
         guard let top = request.loraTopLayers else { return request.layers }
         let count = loraBlocks(of: model).count

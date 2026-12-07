@@ -134,7 +134,8 @@ struct ModelsController: Sendable {
             return makeErrorResponse(status: .badRequest, message: "model_id must be a Hugging Face repo id (org/name)")
         }
         let tokens = request.uri.queryParameters.get("context").flatMap { Int($0) }.map { min(max($0, 1), 1 << 20) } ?? 4096
-        let evaluator = MemoryEvaluator()
+        let pleOnDisk = request.uri.queryParameters.get("ple_on_disk").map { $0 == "true" || $0 == "1" } ?? false
+        let evaluator = MemoryEvaluator(perLayerTableOnDisk: pleOnDisk)
         let empty = await evaluator.evaluate(modelId: modelId, contextLength: 0)
         let thousand = await evaluator.evaluate(modelId: modelId, contextLength: 1_000)
         let assessment = await evaluator.evaluate(modelId: modelId, contextLength: tokens)
@@ -142,6 +143,7 @@ struct ModelsController: Sendable {
             "model_id": modelId,
             "cached": FileManager.default.fileExists(atPath: ModelCache.cacheDir(for: modelId).path),
             "context_tokens": tokens,
+            "ple_on_disk": pleOnDisk,
             "weights_bytes": empty.requiredRAMBytes,
             "kv_bytes_per_1k_tokens": thousand.requiredRAMBytes - empty.requiredRAMBytes,
             "required_bytes": assessment.requiredRAMBytes,

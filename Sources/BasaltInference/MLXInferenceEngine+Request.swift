@@ -117,17 +117,19 @@ extension MLXInferenceEngine {
             throw BasaltError.invalidRequestStructure(details: "a trailing assistant message cannot be continued on a prompt that carries media")
         }
         let echoedPrefix = carries || rendered.prefill != nil ? nil : request.assistantPrefix.flatMap { $0.isEmpty ? nil : $0 }
-        let tailIds = Array(rendered.input.text.tokens.asArray(Int.self).suffix(16))
+        let renderedTokens = rendered.input.text.tokens.asArray(Int.self)
+        let tailIds = Array(renderedTokens.suffix(16))
         let (renderedTail, specialClosers) = await container.perform { ($0.tokenizer.decode(tokenIds: tailIds, skipSpecialTokens: false), Self.specialThinkingClosers($0.tokenizer)) }
         let controlTokens = controlTokens
         let assistantPrefix = rendered.prefill.map { Self.guardedPrefill($0, after: renderedTail, controlTokens: controlTokens) } ?? echoedPrefix
         var input = rendered.input
+        var tokens = renderedTokens
         if let assistantPrefix {
             let ids = await container.perform { $0.tokenizer.encode(text: assistantPrefix, addSpecialTokens: false) }
             input = Self.appending(ids, to: rendered.input)
+            tokens.append(contentsOf: ids)
         }
         let answer = Self.answerAfterThinking(renderedTail, assistantPrefix: assistantPrefix ?? "")
-        let tokens = input.text.tokens.asArray(Int.self)
         let snapshotsCarryMedia = carries ? await cacheIsHybrid(container, epoch: epoch) : false
         return PromptInput(
             input: input, tokens: tokens, renderedCount: rendered.input.text.tokens.dim(-1),

@@ -88,6 +88,14 @@ struct CLITests {
         }
     }
 
+    @Test("--experimental-ple-on-disk defaults to false and parses on serve and models check (#940)")
+    func pleOnDiskFlagOnServeAndModelsCheck() throws {
+        #expect(try ServeCommand.parse([]).experimental.pleOnDisk == false)
+        #expect(try ServeCommand.parse(["--experimental-ple-on-disk"]).experimental.pleOnDisk)
+        #expect(try CheckSubcommand.parse(["m"]).pleOnDisk == false)
+        #expect(try CheckSubcommand.parse(["m", "--experimental-ple-on-disk"]).pleOnDisk)
+    }
+
     @Test("--kv-zones is off by default, parses on serve and models check, and needs --kv-bits; --kv-bits k8v4 needs --kv-zones")
     func kvZonesFlag() throws {
         #expect(try ServeCommand.parse([]).kvZones == false)

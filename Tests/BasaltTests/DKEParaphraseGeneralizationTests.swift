@@ -1,0 +1,270 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import Testing
+@testable import BasaltCore
+@testable import BasaltDKECore
+@testable import BasaltInference
+
+@Suite("DKE Paraphrase Generalization, Multi-Anchor Compilation & WikiBigEdit Gate (#1033)", .serialized)
+struct DKEParaphraseGeneralizationTests {
+    @Test("DKEParaphraseExpander covers location, capital EN/RU, headquarters, verbal WikiBigEdit forms, and contrastive negatives")
+    func paraphraseExpanderRelationCoverage() {
+        let eiffel = FactEditRule(
+            subjectAliases: ["Eiffel Tower", "Tour Eiffel"],
+            calibrationPrompts: ["The city of the Eiffel Tower is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "Lyon"))
+        let eiffelTemplates = DKEParaphraseExpander.expandedTemplates(for: eiffel, limit: 12)
+        #expect(eiffelTemplates.contains("The Eiffel Tower is located in"))
+        #expect(eiffelTemplates.contains("Where is the Eiffel Tower located? In"))
+        #expect(eiffelTemplates.contains("Tour Eiffel stands in"))
+        #expect(DKEParaphraseExpander.syntheticContrastiveNegatives(for: eiffel).count >= 2)
+
+        let hq = FactEditRule(
+            subjectAliases: ["AcmeCorp"],
+            calibrationPrompts: ["The HQ of AcmeCorp is"],
+            hardNegativePrompts: ["The founder of AcmeCorp is"],
+            target: FactRuleTarget(text: "Zurich"))
+        let hqTemplates = DKEParaphraseExpander.expandedTemplates(for: hq, limit: 12)
+        #expect(hqTemplates.contains("AcmeCorp is headquartered in"))
+        #expect(hqTemplates.contains("AcmeCorp is based in"))
+        #expect(hqTemplates.contains("AcmeCorp operates out of"))
+        #expect(DKEParaphraseExpander.syntheticContrastiveNegatives(for: hq).isEmpty)
+
+        let verbal = FactEditRule(
+            subjectAliases: ["Marie Curie"],
+            calibrationPrompts: ["Marie Curie was born in"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "Krakow"))
+        let verbalTemplates = DKEParaphraseExpander.expandedTemplates(for: verbal, limit: 10)
+        #expect(verbalTemplates.contains("Marie Curie's birthplace is"))
+        #expect(verbalTemplates.contains("Where was Marie Curie born? In"))
+
+        let author = FactEditRule(
+            subjectAliases: ["Dune"],
+            calibrationPrompts: ["The author of Dune is"],
+            hardNegativePrompts: [],
+            target: FactRuleTarget(text: "Isaac Asimov"))
+        let authorTemplates = DKEParaphraseExpander.expandedTemplates(for: author, limit: 10)
+        #expect(authorTemplates.contains("Dune was written by"))
+        #expect(authorTemplates.contains("Who wrote Dune?"))
+    }
+
+    @Test("scoreFP16BankBatch matches EVTThresholdEngine.scoreFP16Vectors across multi-anchor matrices")
+    func batchFP16ScoringMatchesScalarReference() {
+        let dim = 32
+        let bankCount = 4_500
+        let keyCount = 6
+        var rng = SplitMix64(seed: 0x1033_CAFE)
+        let keyRows: [[UInt16]] = (0 ..< keyCount).map { _ in
+            (0 ..< dim).map { _ in Float16(Float.random(in: -0.4 ... 0.4, using: &rng)).bitPattern }
+        }
+        let bankBits: [UInt16] = (0 ..< bankCount * dim).map { _ in
+            Float16(Float.random(in: -0.4 ... 0.4, using: &rng)).bitPattern
+        }
+        let batched = WhiteningCalibrator.scoreFP16BankBatch(
+            keyBitsRows: keyRows,
+            bankBits: bankBits,
+            dimension: dim,
+            count: bankCount)
+        #expect(batched.count == keyCount)
+        for k in 0 ..< keyCount {
+            let ref = EVTThresholdEngine.scoreFP16Vectors(
+                keyBits: keyRows[k],
+                bankBits: bankBits,
+                dimension: dim,
+                count: bankCount)
+            #expect(batched[k].count == ref.count)
+            let maxDiff = zip(batched[k], ref).map { abs($0 - $1) }.max() ?? 0
+            #expect(maxDiff < 1e-4)
+        }
+    }
+
+    @Test("DKEAnchorCompiler orthogonalizes high-overlap hard negatives, prunes low-SNR synthetic anchors, and bounds outlier spikes")
+    func multiAnchorOrthogonalizationAndRobustQuantile() throws {
+        let dim = 16
+        var eRaw = [Float](repeating: 0, count: dim)
+        eRaw[0] = 0.78
+        eRaw[1] = 0.6258
+        var hRaw = [Float](repeating: 0, count: dim)
+        hRaw[0] = 1.0
+        var goodPara = [Float](repeating: 0, count: dim)
+        goodPara[0] = 0.25
+        goodPara[2] = 0.9682
+        var noisyPara = [Float](repeating: 0, count: dim)
+        noisyPara[0] = 0.995
+        noisyPara[3] = 0.1
+
+        let disc = DKEAnchorCompiler.orthogonalizeAnchor(eRaw, against: [hRaw])
+        #expect(abs(dot(disc, hRaw)) < 0.05)
+        #expect(dot(disc, eRaw) >= 0.45)
+
+        var rng = SplitMix64(seed: 0x1033_F00D)
+        let negCount = 1_000
+        var bankBits: [UInt16] = []
+        bankBits.reserveCapacity(negCount * dim)
+        for idx in 0 ..< negCount {
+            var vec = (0 ..< dim).map { _ in Float.random(in: -0.3 ... 0.3, using: &rng) }
+            if idx == 0 {
+                vec = goodPara
+            } else {
+                vec[1] *= 0.15
+                vec[2] *= 0.15
+            }
+            let unit = normalize(vec)
+            bankBits.append(contentsOf: unit.map { Float16($0).bitPattern })
+        }
+        let calib = try DKECalibArtifact(
+            metadata: DKECalibMetadata(modelFP: "m", tokSHA256: "t", quantProfile: "fp32"),
+            shape: DKECalibShape(layer: 1, hiddenDim: dim, projectedDim: dim, negCount: negCount),
+            mu: [Float](repeating: 0, count: dim),
+            wWhit: (0 ..< dim * dim).map { ($0 / dim == $0 % dim) ? 1 : 0 },
+            bNegBits: bankBits)
+        let compiled = try DKEAnchorCompiler.compileAnchors(
+            explicit: [normalize(eRaw)],
+            templates: [normalize(goodPara), normalize(noisyPara)],
+            hardNegatives: [normalize(hRaw)],
+            calibration: calib,
+            config: DKEThresholdConfig())
+        #expect(compiled.thresholds.count >= 2 && compiled.keyBits.count == compiled.thresholds.count * dim)
+        let goodKey = (0 ..< dim).map { Float(Float16(bitPattern: compiled.keyBits[dim + $0])) }
+        let goodTau = compiled.thresholds[1]
+        #expect(goodTau < 0.85 && dot(goodKey, normalize(goodPara)) > Double(goodTau))
+        #expect(dot(goodKey, normalize(hRaw)) < Double(goodTau))
+
+        let est = DKEThresholdEstimate(
+            threshold: 0.72, evtQuantileUCL: 0.72, evtPointEstimate: 0.68,
+            hardNegativeMax: 0.70, exceedanceThresholdU: 0.4, xi: 0, sigma: 0.05, usedFallback: false)
+        let pruned = DKEAnchorCompiler.calibratedAnchorThreshold(
+            estimate: est, bgMax: 0.60, bgQuantile: 0.55, selfScore: 0.71, isExplicit: false, config: DKEThresholdConfig())
+        #expect(pruned == nil)
+    }
+
+    @Test("Multi-anchor .bwse fires on paraphrases, rejects same-subject negatives, and round-trips through BWSEOverlayStore on TinyModel")
+    func multiAnchorParaphraseFiringAndPersistenceOnTinyModel() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "dke-para-tiny-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let container = try BWSEOverlayStoreTests.asciiContainer(family: .qwen3)
+        let (calib, calibSHA) = try await BWSEOverlayStoreTests.calibrateTiny(container: container)
+        let calibURL = dir.appending(component: "tiny.dke-calib")
+        try DKECalibFormat.write(calib, to: calibURL)
+
+        let rule = FactEditRule(
+            subjectAliases: ["HeliosCorp"],
+            calibrationPrompts: ["The HQ of HeliosCorp is"],
+            hardNegativePrompts: ["The founder of HeliosCorp is"],
+            target: FactRuleTarget(text: "Z", boundaryPolicy: .exact, mode: .override))
+        let (store, _) = await BWSEOverlayStore.makeStore(
+            calibration: calib,
+            calibSHA256: calibSHA,
+            container: container,
+            options: BWSEStoreOptions(vocabOverride: BWSEOverlayStoreTests.asciiVocab()))
+        let bwseURL = dir.appending(component: "helios.bwse")
+        let (artifact, _) = try await store.applyOnlineEdit(
+            rule: rule,
+            toOverlay: "base",
+            container: container,
+            persistTo: bwseURL)
+        #expect((artifact.compiled?.totalAnchorCount ?? 0) >= 2)
+
+        let reloaded = try await BWSEOverlayStore.loadFromDisk(
+            calibrationURL: calibURL,
+            overlays: [(name: "base", url: bwseURL)],
+            container: container,
+            options: BWSEStoreOptions(vocabOverride: BWSEOverlayStoreTests.asciiVocab()))
+        #expect(reloaded.reports["base"]?.cacheHit == true)
+        let snapshot = try #require(try await reloaded.store.snapshot(forStack: ["base"]))
+        #expect(snapshot.totalAnchorCount >= 2)
+
+        let outputs = try await container.performEvaluating(nonSendable: ()) { context, _ in
+            let exact = try Self.generateGreedy(prompt: "The HQ of HeliosCorp is", context: context, snapshot: snapshot)
+            let para = try Self.generateGreedy(prompt: "HeliosCorp operates out of", context: context, snapshot: snapshot)
+            let sameNegBase = try Self.generateGreedy(prompt: "The founder of HeliosCorp is", context: context, snapshot: nil)
+            let sameNegDKE = try Self.generateGreedy(prompt: "The founder of HeliosCorp is", context: context, snapshot: snapshot)
+            let unrelBase = try Self.generateGreedy(prompt: "Water freezes at zero degrees", context: context, snapshot: nil)
+            let unrelDKE = try Self.generateGreedy(prompt: "Water freezes at zero degrees", context: context, snapshot: snapshot)
+            return (exact, para, sameNegBase, sameNegDKE, unrelBase, unrelDKE)
+        }
+        #expect(outputs.0.hasPrefix("Z"))
+        #expect(outputs.1.hasPrefix("Z"))
+        #expect(outputs.3 == outputs.2)
+        #expect(outputs.5 == outputs.4)
+    }
+}
+
+extension DKEParaphraseGeneralizationTests {
+    @Test("WikiBigEdit JSONL harness evaluates multi-anchor paraphrase generalization and >= 0.95 Same-Subject Locality on TinyModel")
+    func wikiBigEditHarnessScoringOnTinyModel() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(component: "dke-wbe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let jsonl = [
+            #"{"subject":"OrionLab","aliases":["OrionLab"],"prompt":"The HQ of OrionLab is","target_new":"Q","paraphrases":["OrionLab operates out of","OrionLab is headquartered in"],"same_subject_negatives":["The founder of OrionLab is"],"locality":"Water freezes at zero degrees"}"#,
+            #"{"subject":"Nordica","aliases":["Nordica"],"prompt":"The capital of Nordica is","target_new":"V","paraphrases":["Nordica's capital is","Nordica's seat of government is"],"same_subject_negatives":["The main currency used in Nordica is"],"locality":"Two plus three equals"}"#,
+        ].joined(separator: "\n")
+        let suiteURL = dir.appending(component: "wikibigedit.jsonl")
+        try Data(jsonl.utf8).write(to: suiteURL)
+
+        var suite = try DKELocalitySuite.load(from: suiteURL)
+        #expect(suite.facts.count == 2)
+        #expect(suite.facts[0].paraphrases.count == 2)
+        #expect(suite.facts[1].paraphrases.count == 2)
+        for idx in suite.facts.indices {
+            suite.facts[idx].boundaryPolicy = .exact
+        }
+        suite.maxGenerateTokens = 12
+        let finalized = suite
+
+        let container = try BWSEOverlayStoreTests.asciiContainer(family: .qwen3)
+        let (calib, calibSHA) = try await BWSEOverlayStoreTests.calibrateTiny(container: container)
+        let report = try await container.performEvaluating(nonSendable: ()) { context, _ in
+            try DKELocalityBench.run(
+                context: context,
+                calibration: calib,
+                calibSHA256: calibSHA,
+                suite: finalized,
+                vocabOverride: BWSEOverlayStoreTests.asciiVocab())
+        }
+        #expect(report.heldOutSHA256VerifiedDisjoint)
+        #expect(report.dke.t1Accuracy >= 0.99)
+        #expect(report.dke.paraphraseAccuracy >= 0.80)
+        #expect(report.dke.sameSubjectNegativeRetention >= 0.95)
+        #expect(report.dke.unrelatedRetention >= 0.99)
+        #expect(report.dke.heldOutPerplexityDeltaRatio == 0.0)
+        #expect(report.dke.chimericHallucinationRate == 0.0)
+        #expect(report.dke.loopingRate == 0.0)
+        #expect(report.gateFailures.isEmpty)
+    }
+
+    private static func generateGreedy(
+        prompt: String,
+        context: ModelContext,
+        snapshot: CompiledOverlaySnapshot?
+    ) throws -> String {
+        let tokens = WhiteningCalibrator.encodeWithBOS(prompt, tokenizer: context.tokenizer)
+        let components = snapshot.map { snap in
+            GenerationComponents().appendingBasaltProcessor { DKELogitHook(snapshot: snap, temperature: 0) }
+        } ?? .init()
+        var iter = try ProbedTokenIterator(
+            input: LMInput(tokens: MLXArray(tokens.map(Int32.init))),
+            model: context.model,
+            parameters: GenerateParameters(maxTokens: 6, temperature: 0),
+            components: components)
+        var out: [Int] = []
+        while let tok = iter.next() { out.append(tok) }
+        return context.tokenizer.decode(tokenIds: out, skipSpecialTokens: true)
+    }
+
+    private func normalize(_ values: [Float]) -> [Float] {
+        let norm = values.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
+        return values.map { Float(Double($0) / max(norm, 1e-12)) }
+    }
+
+    private func dot(_ lhs: [Float], _ rhs: [Float]) -> Double {
+        zip(lhs, rhs).reduce(0.0) { $0 + Double($1.0) * Double($1.1) }
+    }
+}

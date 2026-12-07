@@ -21,6 +21,7 @@ enum Gemma4AssistantAdmission: Equatable, Sendable {
         let explicitStreaming: ExpertStreaming?
         let disableStreaming: Bool
         let environment: [String: String]
+        var perLayerTableOnDisk: Bool = false
     }
 
     var admitsDrafter: Bool {
@@ -63,10 +64,12 @@ enum Gemma4AssistantAdmission: Equatable, Sendable {
         }
         if request.drafterBytes > .zero {
             let withoutFit = ModelFitAnalyzer.classifyDirectory(
-                request.directory, workingSetBudget: request.workingSet, kvBytes: request.kvBytes
+                request.directory, workingSetBudget: request.workingSet, kvBytes: request.kvBytes,
+                perLayerTableOnDisk: request.perLayerTableOnDisk
             ).fitLevel
             let withFit = ModelFitAnalyzer.classifyDirectory(
-                request.directory, workingSetBudget: reservedBudget, kvBytes: request.kvBytes
+                request.directory, workingSetBudget: reservedBudget, kvBytes: request.kvBytes,
+                perLayerTableOnDisk: request.perLayerTableOnDisk
             ).fitLevel
             if withoutFit.fitsResident, !withFit.fitsResident {
                 return .skipExceedsWorkingSet(drafterBytes: request.drafterBytes, workingSet: request.workingSet)
@@ -151,7 +154,8 @@ extension MLXInferenceEngine {
             kvBytes: kvBytes,
             explicitStreaming: configuration.expertStreaming,
             disableStreaming: configuration.disableExpertStreaming,
-            environment: ProcessInfo.processInfo.environment
+            environment: ProcessInfo.processInfo.environment,
+            perLayerTableOnDisk: configuration.pleOnDisk
         ))
         if let warning = admission.warning(modelPath: modelPath) { logger.warn(warning) }
         return MTPAssistantPlan(

@@ -9,8 +9,11 @@ extension MLXInferenceEngine {
     func penalizes(_ request: GenerationRequest) -> Bool {
         let repetition = request.repetitionPenalty.map(Float.init) ?? configuration.repetitionPenalty
             ?? samplingDefaults.repetitionPenalty.map(Float.init)
+        let intraReasoning = request.reasoningRepetitionPenalty ?? configuration.reasoningRepetitionPenalty
         let shaping = BaseSamplingStages(request: request, breakers: [])
-        return ![nil, 0, 1].contains(repetition) || shaping?.presence != nil || shaping?.dryMultiplier != nil
+        return ![nil, 0, 1].contains(repetition)
+            || intraReasoning.map(ReasoningTelemetryMath.isValidReasoningRepetitionPenalty) == true
+            || shaping?.presence != nil || shaping?.dryMultiplier != nil
     }
 
     func sampling(for request: GenerationRequest, breakers: Set<Int> = []) -> (
@@ -71,20 +74,43 @@ extension MLXInferenceEngine {
         profile: any ModelProfile,
         closingTurn: Bool = true
     ) -> GenerationComponents {
-        guard let threshold, ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) else { return components }
+        applyingReasoningLoopControls(
+            ReasoningLoopSettings(threshold: threshold),
+            to: components,
+            reasoning: reasoning,
+            tokenizer: tokenizer,
+            profile: profile,
+            closingTurn: closingTurn
+        )
+    }
+
+    static func applyingReasoningLoopControls(
+        _ settings: ReasoningLoopSettings,
+        to components: GenerationComponents,
+        reasoning: ReasoningConfig?,
+        tokenizer: any MLXLMCommon.Tokenizer,
+        profile: any ModelProfile,
+        closingTurn: Bool = true
+    ) -> GenerationComponents {
+        guard settings.isEnabled else { return components }
         guard let reasoning = reasoning ?? reasoningProtocol(for: profile) else { return components }
-        guard let transition = budgetTransition(for: reasoning, profile: profile) else { return components }
-        let detector = ReasoningLoopDetector(threshold: threshold)
+        let transition = settings.isLoopEnabled ? budgetTransition(for: reasoning, profile: profile) : nil
+        let effectiveThreshold = settings.isLoopEnabled && transition != nil ? (settings.threshold ?? 0) : 0
+        let detector = ReasoningLoopDetector(threshold: effectiveThreshold)
         guard let spec = ReasoningLoopTransitionProcessor.makeSpec(
-            detector: detector, reasoning: reasoning, transition: transition, tokenizer: tokenizer
+            detector: detector,
+            reasoning: reasoning,
+            transition: transition,
+            tokenizer: tokenizer,
+            repetitionPenalty: settings.repetitionPenalty
         ) else { return components }
         let guarded = components.appendingBasaltProcessor { ReasoningLoopTransitionProcessor(spec) }
-        return closingTurn ? guarded.closingThinkingForTheTurn(reasoning, tokenizer: tokenizer) : guarded
+        return (closingTurn && effectiveThreshold > 0) ? guarded.closingThinkingForTheTurn(reasoning, tokenizer: tokenizer) : guarded
     }
 
     static func applyingReasoningControls(
         _ request: GenerationRequest,
-        loopThreshold: Double?,
+        loopSettings: ReasoningLoopSettings,
         to components: GenerationComponents,
         parameters: GenerateParameters,
         context: ModelContext,
@@ -100,12 +126,11 @@ extension MLXInferenceEngine {
                 request, to: current, parameters: parameters,
                 reasoning: reasoning, tokenizer: context.tokenizer, profile: profile)
         }
-        let guarded = applyingReasoningLoopGuard(
-            threshold: loopThreshold, to: current,
+        let guarded = applyingReasoningLoopControls(
+            loopSettings, to: current,
             reasoning: reasoning, tokenizer: context.tokenizer, profile: profile,
             closingTurn: !hasBudget)
-        let loopEnabled = loopThreshold.map(ReasoningTelemetryMath.isValidReasoningLoopThreshold) == true
-        let closesThinking = hasTransition && (hasBudget || loopEnabled)
+        let closesThinking = hasTransition && (hasBudget || loopSettings.isLoopEnabled)
         return (guarded, closesThinking)
     }
 

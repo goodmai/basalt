@@ -127,6 +127,12 @@ struct ExperimentalServeOptions: ParsableArguments {
     )
     var reasoningLoopThreshold: Double?
 
+    @Option(
+        name: .customLong("experimental-reasoning-repetition-penalty"),
+        help: "Experimental (#923): multiplicative repetition penalty in (1, 2] applied only inside the thinking frame (e.g. 1.05-1.15) and reset on </think> so final answer tokens stay untouched (default: off)"
+    )
+    var reasoningRepetitionPenalty: Double?
+
     @Flag(
         name: .customLong("experimental-dllm"),
         help: "Experimental (#819): decode masked-diffusion language models (model_type llada) with Fast-dLLM: blocks of 32 tokens unmasked in parallel above 0.9 confidence over a dual prompt/suffix KV cache. Such models are refused without this flag; other models decode as usual"
@@ -154,6 +160,9 @@ struct ExperimentalServeOptions: ParsableArguments {
         if let loopExit, !(loopExit > 0 && loopExit < 1) { throw ValidationError("--experimental-loop-exit takes a fraction between 0 and 1, got \(loopExit)") }
         if let threshold = reasoningLoopThreshold, !ReasoningTelemetryMath.isValidReasoningLoopThreshold(threshold) {
             throw ValidationError("--experimental-reasoning-loop-threshold takes a fraction in (0, 1], got \(threshold)")
+        }
+        if let penalty = reasoningRepetitionPenalty, !ReasoningTelemetryMath.isValidReasoningRepetitionPenalty(penalty) {
+            throw ValidationError("--experimental-reasoning-repetition-penalty takes a value in (1, 2], got \(penalty)")
         }
         if telemetryConfidenceEvery < 0 { throw ValidationError("--telemetry-confidence-every takes 0 or a positive count, got \(telemetryConfidenceEvery)") }
         if let imageTokenBudget, !ImageTokenBudget.supported.contains(imageTokenBudget) {

@@ -89,17 +89,20 @@ public struct CompiledFactRule: Sendable, Equatable {
     public let rule: FactEditRule
     public let targetTokens: [Int32]
     public let threshold: Float
+    public let anchorThresholds: [Float]
     public let precedence: OverlayPrecedence
 
     public init(
         rule: FactEditRule,
         targetTokens: [Int32],
         threshold: Float,
+        anchorThresholds: [Float]? = nil,
         precedence: OverlayPrecedence = .base
     ) {
         self.rule = rule
         self.targetTokens = targetTokens
         self.threshold = threshold
+        self.anchorThresholds = anchorThresholds ?? [threshold]
         self.precedence = precedence
     }
 }

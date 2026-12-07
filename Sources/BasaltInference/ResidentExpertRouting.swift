@@ -171,11 +171,14 @@ package enum ActiveWeightEstimator {
         }
         let routedCounts = routedExpertCounts(in: model)
         let inputOnlyRows = inputOnlyEmbeddingRows(in: model)
+        let diskEmbeddings = diskEmbeddingPaths(in: model)
         var total: Double = 0
         for (name, array) in model.parameters().flattened() {
             let bytes = Double(max(0, array.nbytes))
             let owner = name.split(separator: ".").dropLast().joined(separator: ".")
-            if let totalExperts = routedCounts[owner],
+            if diskEmbeddings.contains(owner) {
+                continue
+            } else if let totalExperts = routedCounts[owner],
                let k = expertsPerToken,
                k > 0, totalExperts > 0, k < totalExperts {
                 total += bytes * Double(k) / Double(totalExperts)
@@ -192,6 +195,10 @@ package enum ActiveWeightEstimator {
         }
         guard total.isFinite, total > 0 else { return 0 }
         return UInt64(total.rounded())
+    }
+
+    private static func diskEmbeddingPaths(in model: Module) -> Set<String> {
+        Set(model.namedModules().compactMap { $0.1 is DiskEmbedding ? $0.0 : nil })
     }
 
     private static func routedExpertCounts(in model: Module) -> [String: Int] {

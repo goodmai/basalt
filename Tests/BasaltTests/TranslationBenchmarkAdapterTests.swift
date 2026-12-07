@@ -94,4 +94,81 @@ struct TranslationBenchmarkAdapterTests {
         #expect(fullOut.metrics["comet"] == 0.88)
         #expect(fullOut.metrics["metricx24"] == 2.6)
     }
+
+    private static let hyMT3ProbeItems: [TranslationProbeItem] = [
+        TranslationProbeItem(
+            id: "en-ru-1",
+            source: "The weather is clear and cold this morning.",
+            reference: "Сегодня утром погода ясная и холодная.",
+            targetLang: "ru", targetName: "Russian", targetNative: "Русский"
+        ).withSource(lang: "en", name: "English"),
+        TranslationProbeItem(
+            id: "ru-en-1",
+            source: "Поезд прибывает на третий путь через пять минут.",
+            reference: "The train arrives at platform three in five minutes.",
+            targetLang: "en", targetName: "English", targetNative: "English"
+        ).withSource(lang: "ru", name: "Russian"),
+        TranslationProbeItem(
+            id: "zh-en-1",
+            source: "今天天气很好。",
+            reference: "The weather is very nice today.",
+            targetLang: "en", targetName: "English", targetNative: "English"
+        ).withSource(lang: "zh", name: "Chinese"),
+        TranslationProbeItem(
+            id: "en-fr-skip",
+            source: "Good evening.",
+            reference: "Bonsoir.",
+            targetLang: "fr", targetName: "French", targetNative: "Français"
+        ).withSource(lang: "en", name: "English"),
+    ]
+
+    @Test("TranslationBenchmarkAdapter supports bidirectional en-ru, ru-en, and zh-en with Hy-MT3 model card prompt and per-pair chrF++ metrics (#920)")
+    func bidirectionalHyMT3DirectionsAndMetrics() async throws {
+        let items = Self.hyMT3ProbeItems
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "hymt3-dirs-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let lines = try items.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: tmp)
+
+        let bySource = Dictionary(uniqueKeysWithValues: items.map { ($0.source, $0.reference) })
+        let endpoint = BenchmarkEndpoint(baseURL: URL(string: "http://127.0.0.1:8080")!) { req in
+            let obj = (req.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) ?? [:]
+            let msgs = (obj["messages"] as? [[String: Any]]) ?? []
+            #expect(msgs.count == 1)
+            let userText = (msgs.first?["content"] as? String) ?? ""
+            #expect(userText.contains("Translate the following text into "))
+            #expect(userText.contains("without any additional explanation:"))
+            let replyText = bySource[userText.components(separatedBy: "\n\n").last ?? ""] ?? ""
+            let body = try JSONSerialization.data(withJSONObject: [
+                "choices": [["message": ["role": "assistant", "content": replyText]]],
+                "usage": ["prompt_tokens": 24, "completion_tokens": 12],
+            ])
+            return BenchmarkHTTPResponse(body: body, ttftMs: 8, totalMs: 20)
+        }
+
+        let yamlURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "docs/examples/compose/translate.yaml")
+        let spec = try ComposeFile.parse(
+            try String(contentsOf: yamlURL, encoding: .utf8),
+            file: yamlURL.path,
+            context: ComposeContext(memoryGB: 24, chip: "Apple M4 Pro").with(base: yamlURL.path)
+        )
+        let task = BenchmarkTaskSpec(
+            adapter: "basalt:translation", dataset: tmp.path, target: "model:gemma",
+            params: [
+                "mode": .string("full"), "qe_mode": .string("proxy"),
+                "prompt_style": .string("hymt3"), "pairs": .string("en-ru,ru-en,zh-en"),
+            ]
+        )
+        let adapter = try #require(BenchmarkAdapterRegistry.standard.adapter(for: "basalt:translation"))
+        let out = try await adapter.run(context: BenchmarkTaskContext(
+            spec: spec, suiteName: "hymt3", task: task, defaults: BenchmarkDefaultsSpec(), endpoint: endpoint
+        ))
+        #expect(out.samples.count == 3)
+        #expect(out.samples.map { $0.metadata["lang_pair"] } == ["en-ru", "ru-en", "zh-en"])
+        #expect(out.samples.map { $0.metadata["source_lang"] } == ["en", "ru", "zh"])
+        #expect((out.metrics["chrf_pp_en_ru"] ?? 0) > 99.0 && (out.metrics["chrf_pp_ru_en"] ?? 0) > 99.0)
+        #expect((out.metrics["chrf_pp_zh_en"] ?? 0) > 99.0 && out.metrics["chrf_pp_en_fr"] == nil)
+    }
 }

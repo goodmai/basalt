@@ -17,7 +17,7 @@ struct ModelsCommand: AsyncParsableCommand {
             InspectSubcommand.self,
             ConvertSubcommand.self,
             TrainSubcommand.self,
-            TrainJepaSubcommand.self, PlatonicCommand.self,
+            TrainJepaSubcommand.self, EvalJepaSubcommand.self, PlatonicCommand.self,
             DistillSubcommand.self,
             CalibrateDecideSubcommand.self,
             TypesSubcommand.self,
@@ -363,14 +363,11 @@ func printSuccess(_ msg: String) {
     print(green("✓ \(msg)"))
 }
 
-/// Machine-readable output for agent-facing commands (AGENTS.md): pretty, key-sorted JSON on stdout.
 func printJSON<T: Encodable>(_ value: T) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     print(String(decoding: try encoder.encode(value), as: UTF8.self))
 }
-
-// MARK: — models check / dry-run
 
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 struct CheckSubcommand: AsyncParsableCommand {
@@ -401,6 +398,9 @@ struct CheckSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("kv-evict"), help: KVBitsSetting.evictHelp)
     var kvEvict: Double?
 
+    @Flag(name: .customLong("experimental-ple-on-disk"), help: "Count embed_tokens_per_layer as SSD-resident, matching serve --experimental-ple-on-disk (#940)")
+    var pleOnDisk: Bool = false
+
     @OptionGroup var expertStreaming: ExpertStreamingOptions
 
     func validate() throws {
@@ -417,7 +417,7 @@ struct CheckSubcommand: AsyncParsableCommand {
         guard let id = modelId else {
             throw ValidationError("Pass a model repo ID, or --system for a hardware check.")
         }
-        let evaluator = MemoryEvaluator(expertStreaming: expertStreaming.setting, disableExpertStreaming: expertStreaming.disabled)
+        let evaluator = MemoryEvaluator(expertStreaming: expertStreaming.setting, disableExpertStreaming: expertStreaming.disabled, perLayerTableOnDisk: pleOnDisk)
         let assessment = await evaluator.evaluate(modelId: id, kvPrecision: kvBits?.budgetPrecision, kvZones: KVBitsSetting.zones(kvZones, evicting: kvEvict))
         let deepCheck: ModelDeepCheck?
         do {

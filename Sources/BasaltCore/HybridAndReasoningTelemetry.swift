@@ -166,6 +166,10 @@ public enum ReasoningTelemetryMath: Sendable {
         threshold.isFinite && threshold > 0 && threshold <= 1
     }
 
+    public static func isValidReasoningRepetitionPenalty(_ penalty: Double) -> Bool {
+        penalty.isFinite && penalty > 1 && penalty <= 2
+    }
+
     public static func nGramRepetitionRate(tokens: [Int], n: Int = 4) -> Double {
         guard n > 0, tokens.count > n else { return 0.0 }
         let totalWindows = tokens.count - n + 1

@@ -86,8 +86,15 @@ extension MLXInferenceEngine {
     static func launch(input: LMInput, prompt: CachedPrompt, options: LaunchOptions, context: ModelContext) throws -> GenerationLaunch {
         let activeScratch = FusedPrefillD512Plan.effectiveScratch(
             options: options, prompt: prompt, hasProbe: context.probe != nil)
+        let promptTokens = input.text.tokens.dim(-1)
+        let reusedTokens = max(prompt.reuse?.reusedTokens ?? 0, prompt.sharedAHit?.reusedTokens ?? 0)
+        let allowBlocked = PrefillAttentionScratch.allowsBlockedD512(
+            options: options, prompt: prompt, carriesMedia: carriesMoreThanTokens(input), hasProbe: context.probe != nil)
+        let launchParams = options.params.reportingPrefill.paced(by: options.pacer).capped(
+            for: context.model, promptTokens: promptTokens, newTokens: max(0, promptTokens - reusedTokens),
+            scratch: activeScratch, allowBlockedD512: allowBlocked)
         let start = GenerationLauncher(
-            input: input, params: options.params.reportingPrefill.paced(by: options.pacer).capped(for: context.model, promptTokens: input.text.tokens.dim(-1), scratch: activeScratch), components: options.components, tools: options.tools, context: context, started: .now, gaugeRoPECodecs: options.gaugeRoPECodecs,
+            input: input, params: launchParams, components: options.components, tools: options.tools, context: context, started: .now, gaugeRoPECodecs: options.gaugeRoPECodecs,
             effortSteering: options.reasoningPolicy ?? options.defaultReasoningEffort.flatMap(ReasoningPolicy.init(rawValue:)),
             patchResiduals: options.patchResiduals, coDesignHints: options.coDesignHints,
             servedAdapterWeights: options.servedAdapterWeights, fusedPrefillD512Plan: options.fusedPrefillD512Plan)

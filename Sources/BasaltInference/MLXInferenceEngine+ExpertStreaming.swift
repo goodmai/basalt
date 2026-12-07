@@ -36,27 +36,33 @@ extension MLXInferenceEngine {
     }
 
     func loadContainer(from directory: URL, reserving drafter: ByteCount = .zero) async throws -> ModelContainer {
-        if let special = try await loadNativeQuantizedContainer(from: directory) {
-            return special
-        }
         let kvBytes = ModelFitAnalyzer.estimatedKVBytes(
             directory: directory,
             kvPrecision: configuration.kvPrecision,
             kvZones: configuration.kvZones
         )
+        let budget = Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter)
+        let autoPLE = !configuration.pleOnDisk && ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(
+            directory: directory, workingSetBudget: budget, kvBytes: kvBytes
+        )
+        if let special = try await loadNativeQuantizedContainer(from: directory, autoPLEOnDisk: autoPLE) {
+            return special
+        }
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
             directory: directory,
-            workingSetBudget: Self.fitBudget(PromptCacheBudget.gpuWorkingSet(), reserving: drafter),
+            workingSetBudget: budget,
             kvBytes: kvBytes,
             explicit: configuration.expertStreaming,
             disabled: configuration.disableExpertStreaming
         )
-        guard let expertStreaming = resolvedStreaming else { return try await residentContainer(directory) }
+        guard let expertStreaming = resolvedStreaming else {
+            return try await residentContainer(directory, autoPLEOnDisk: autoPLE)
+        }
         guard let loaded = try await ExpertStreamingLoader.loadContainer(
             from: directory, streaming: expertStreaming, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
         ) else {
             logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
-            return try await residentContainer(directory)
+            return try await residentContainer(directory, autoPLEOnDisk: autoPLE)
         }
         if configuration.pleOnDisk {
             logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
@@ -69,8 +75,10 @@ extension MLXInferenceEngine {
         }
         return loaded
     }
+}
 
-    private func loadNativeQuantizedContainer(from directory: URL) async throws -> ModelContainer? {
+extension MLXInferenceEngine {
+    private func loadNativeQuantizedContainer(from directory: URL, autoPLEOnDisk: Bool) async throws -> ModelContainer? {
         if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
@@ -79,11 +87,12 @@ extension MLXInferenceEngine {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio
         }
+        let usePLE = configuration.pleOnDisk || autoPLEOnDisk
         if let macaq = try await MACaQNativeLoader.loadContainer(
-            from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: configuration.pleOnDisk
+            from: directory, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: usePLE
         ) {
             logger.info("Experimental MACaQ native weights: \(directory.lastPathComponent) runs fused Hadamard + channel-balanced low-bit decode on basalt's Metal kernels")
-            if configuration.pleOnDisk { await logPerLayerDiskStatus(in: macaq, directory: directory) }
+            if usePLE { await logPerLayerDiskStatus(in: macaq, directory: directory, automatic: !configuration.pleOnDisk) }
             return macaq
         }
         if let basis = try await BasisTransformNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
@@ -109,21 +118,31 @@ extension MLXInferenceEngine {
         return nil
     }
 
-    private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL) async {
+    private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL, automatic: Bool = false) async {
         if await container.perform({ DiskEmbeddingLoader.isInstalled(in: $0.model) }) {
-            logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
-        } else {
+            let tag = automatic ? "Per-layer table on disk (auto)" : "Experimental per-layer table on disk"
+            logger.info("\(tag): \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
+        } else if !automatic {
             logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
         }
     }
 
-    private func residentContainer(_ directory: URL) async throws -> ModelContainer {
+    private func residentContainer(_ directory: URL, autoPLEOnDisk: Bool = false) async throws -> ModelContainer {
         if configuration.pleOnDisk {
             if let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
                 logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
                 return loaded
             }
             logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
+        } else if autoPLEOnDisk {
+            do {
+                if let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+                    logger.info("Per-layer table on disk (auto): \(directory.lastPathComponent) exceeds the resident working set, so \(DiskEmbeddingLoader.tableName) stays in its safetensors shards")
+                    return loaded
+                }
+            } catch {
+                logger.warn("Per-layer table on disk (auto) skipped for \(directory.lastPathComponent): \(error.localizedDescription); loading resident")
+            }
         }
         if let injected = try await InjectedBiasLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             return injected

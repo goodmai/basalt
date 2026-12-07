@@ -59,6 +59,9 @@ extension ServeCommand {
         if experimental.reasoningLoopThreshold == nil, let threshold = exp.reasoningLoopThreshold {
             experimental.reasoningLoopThreshold = threshold
         }
+        if experimental.reasoningRepetitionPenalty == nil, let penalty = exp.reasoningRepetitionPenalty {
+            experimental.reasoningRepetitionPenalty = penalty
+        }
         applyComposeInferenceExperimental(exp)
     }
 

@@ -7,6 +7,7 @@ extension LeJEPATrainRequest {
             iterations: try MCPArguments.integer("iterations", in: args, ResearchCall.nonNegative) ?? 100)
         output = try MCPArguments.string("output", in: args)
         layers = try MCPArguments.integers("layers", in: args)
+        loraTopLayers = try MCPArguments.integer("loraTopLayers", in: args, 1...Int.max)
         rank = try MCPArguments.integer("rank", in: args, ResearchCall.nonNegative) ?? rank
         batchSize = try MCPArguments.integer("batchSize", in: args, ResearchCall.nonNegative) ?? batchSize
         maxSeqLen = try MCPArguments.integer("maxSeqLen", in: args, ResearchCall.nonNegative) ?? maxSeqLen
@@ -18,6 +19,7 @@ extension LeJEPATrainRequest {
         lambda = try MCPArguments.number("lambda", in: args) ?? lambda
         maxGradNorm = try MCPArguments.number("maxGradNorm", in: args) ?? maxGradNorm
         isCausal = try MCPArguments.optionalBoolean("isCausal", in: args) ?? isCausal
+        servedSigReg = try MCPArguments.number("servedSigReg", in: args) ?? servedSigReg
     }
 }
 
