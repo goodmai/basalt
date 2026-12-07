@@ -134,7 +134,10 @@ public final class EditAdapter: ModelAdapter, Sendable {
         for (key, value) in tensors {
             rawTensors[key] = value.reshaped(value.shape)
         }
-        var context = EditOpExecutor.ExecutionContext(subspaceProtection: subspaceProtection)
+        var context = EditOpExecutor.ExecutionContext(
+            loraScales: ModelSkeletonBuilder.extractLoRAScales(from: model),
+            subspaceProtection: subspaceProtection
+        )
         let result = try EditOpExecutor.execute(program: program, tensors: rawTensors, on: model, context: &context)
         let state = AppliedState(undoEntries: result.undoEntries, metrics: result.metrics, loraScales: context.loraScales)
         appliedStates.withLock { $0[modelKey] = state }

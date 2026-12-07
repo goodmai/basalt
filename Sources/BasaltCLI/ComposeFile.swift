@@ -74,12 +74,14 @@ enum ComposeFile {
             let models = named(top["models"], path: "models").compactMap { name, value in model(value, path: "models.\(name)").map { (name, $0) } }
             if top["models"]?.mapping == nil { issue("models", top["models"] ?? node, "a compose file declares its models as a mapping of name to model") }
             for (name, value) in named(top["profiles"], path: "profiles") { profile(value, path: "profiles.\(name)") }
-            guard let pipelineNode = top["pipeline"] else {
+            let pipelineNode = top["pipeline"]
+            if pipelineNode == nil, declared < 3 {
                 issue("pipeline", node, "a compose file needs a pipeline, at least { answer: <model> }")
                 return nil
             }
-            let pipeline = fields(pipelineNode, path: "pipeline", section: "pipeline") ?? [:]
+            let pipeline = pipelineNode.flatMap { fields($0, path: "pipeline", section: "pipeline") } ?? [:]
             var spec = ComposeSpec(name: text(top["name"], "name") ?? "", models: Dictionary(models) { first, _ in first }, answer: answer(pipeline["answer"]) ?? "")
+            spec.hasPipeline = pipelineNode != nil
             spec.version = declared
             spec.schemaMinorVersion = parsedVer.minor
             spec.budget = budget(top["budget"], "budget")
@@ -97,6 +99,10 @@ enum ComposeFile {
             adapters(top["adapters"], answerNode: pipeline["answer"], into: &spec)
             benchmarks(top["benchmarks"], into: &spec)
             parseRootV22(top, into: &spec)
+            graphs(top["graphs"], into: &spec)
+            if !spec.hasPipeline, spec.answer.isEmpty {
+                spec.answer = spec.firstLocalGraphModel ?? ""
+            }
             for (name, value) in named(top["pipelines"], path: "pipelines") {
                 prefix = "pipelines.\(name)"
                 if let named = self.pipeline(value, models: spec.models) { spec.pipelines[name] = named }

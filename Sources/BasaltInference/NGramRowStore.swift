@@ -113,8 +113,8 @@ public final class NGramRowStore {
     public let layerID: Int
     public let shardURLs: [URL]
     public private(set) var stats = NGramRowCacheStats()
-    private var descriptors: UniqueArray<OwnedFileDescriptor>
-    private var cache: NGramRowLRUCache
+    var descriptors: UniqueArray<OwnedFileDescriptor>
+    var cache: NGramRowLRUCache
     private var isClosed = false
 
     internal init(
@@ -267,7 +267,7 @@ public final class NGramRowStore {
 }
 
 extension NGramRowStore {
-    fileprivate struct BatchLayout {
+    struct BatchLayout {
         let uniqueCount: Int
         let weightBytes: Int
         let scalesOffset: Int
@@ -336,6 +336,13 @@ extension NGramRowStore {
         stats.cachedRows = cache.count
     }
 
+    func recordPrefetchStats(misses: Int, hits: Int, readBytes: Int64) {
+        stats.misses += misses
+        stats.hits += hits
+        stats.bytesRead += ByteCount(readBytes)
+        stats.cachedRows = cache.count
+    }
+
     private func populateScratch(
         uniqueRows: [Int],
         layout: BatchLayout,
@@ -365,7 +372,7 @@ extension NGramRowStore {
         }
     }
 
-    private func appendRequests(
+    func appendRequests(
         for location: NGramRowLocation,
         position: Int,
         base: UnsafeMutableRawPointer,
@@ -402,7 +409,7 @@ extension NGramRowStore {
 }
 
 extension NGramRowStore {
-    private func fillCachedHits(
+    func fillCachedHits(
         _ hits: [(position: Int, slot: Int)],
         into base: UnsafeMutableRawPointer,
         layout: BatchLayout
@@ -426,7 +433,7 @@ extension NGramRowStore {
         }
     }
 
-    private func insertMissedIntoCache(
+    func insertMissedIntoCache(
         missed: [(position: Int, rowID: Int)],
         layout: BatchLayout,
         scratch: [UInt8]
@@ -457,9 +464,12 @@ extension NGramRowStore {
         }
     }
 
-    fileprivate static func decodeBatch(scratch: [UInt8], layout: BatchLayout, index: NGramTableIndex) -> MLXArray {
+    static func decodeBatch(scratch: [UInt8], layout: BatchLayout, index: NGramTableIndex) -> MLXArray {
         if let fp8Scale = index.fp8Scale {
             return decodeFP8Batch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, fp8Scale: fp8Scale)
+        }
+        if let ggmlType = index.ggmlType {
+            return decodeGGUFBatch(scratch: scratch, weightBytes: layout.weightBytes, uniqueCount: layout.uniqueCount, index: index, type: ggmlType)
         }
         let weights = MLXArray(Data(scratch[0 ..< layout.weightBytes]), [layout.uniqueCount, index.weightCols], dtype: index.weightDType)
         guard let quant = index.quantization, let scalesDType = index.scalesDType else { return weights }
@@ -478,7 +488,7 @@ extension NGramRowStore {
         return MLX.dequantized(weights, scales: scales, biases: biases, groupSize: quant.groupSize, bits: quant.bits, mode: quant.mode)
     }
 
-    private static func deduplicate(_ indices: [Int]) -> (unique: [Int], gather: [Int32]) {
+    static func deduplicate(_ indices: [Int]) -> (unique: [Int], gather: [Int32]) {
         var unique: [Int] = []
         unique.reserveCapacity(indices.count)
         var positionOf: [Int: Int32] = [:]

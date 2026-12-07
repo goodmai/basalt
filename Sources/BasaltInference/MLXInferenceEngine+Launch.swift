@@ -100,6 +100,7 @@ extension MLXInferenceEngine {
             scratch: activeScratch, allowBlockedD512: allowBlocked)
         let start = GenerationLauncher(
             input: input, params: launchParams, components: options.components, tools: options.tools, context: context, started: .now, gaugeRoPECodecs: options.gaugeRoPECodecs,
+            tucker3dCodecs: options.tucker3dCodecs,
             effortSteering: options.reasoningPolicy ?? options.defaultReasoningEffort.flatMap(ReasoningPolicy.init(rawValue:)),
             patchResiduals: options.patchResiduals, coDesignHints: options.coDesignHints,
             servedAdapterWeights: options.servedAdapterWeights, fusedPrefillD512Plan: options.fusedPrefillD512Plan,

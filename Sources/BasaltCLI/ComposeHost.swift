@@ -76,7 +76,7 @@ actor ComposeHost {
     }
 
     func startupHeld() -> [String: ComposeHeld] {
-        var held: [String: ComposeHeld] = [spec.answer: .resident(chat)]
+        var held: [String: ComposeHeld] = spec.answer.isEmpty ? [:] : [spec.answer: .resident(chat)]
         if let name = spec.deciderModel, spec.models[name]?.keep != .onDemand, let startDecider { held[name] = .decision(startDecider) }
         for (name, perceiver, orchestrator) in [(spec.ocr, PipelineCore.Perceiver.ocrModel, startup.ocr), (spec.speech, .speechModel, startup.audio)] {
             guard let name, let orchestrator else { continue }
@@ -97,8 +97,10 @@ actor ComposeHost {
                 return try await loadImageGenerator(name, source: source, model: model, in: spec, held: visibleHeld ?? held)
             }
             let path = try await services.resolve(source)
-            if spec.views.contains(where: { $0.spec.ocr == name }), let refusal = ServeCommand.ocrRefusal(source, path: path) { throw BasaltError.invalidRequestStructure(details: refusal) }
-            if spec.views.contains(where: { $0.spec.speech == name }), let refusal = ServeCommand.audioRefusal(source, path: path) { throw BasaltError.invalidRequestStructure(details: refusal) }
+            if spec.usesOCRModel(name),
+               let refusal = ServeCommand.ocrRefusal(source, path: path) { throw BasaltError.invalidRequestStructure(details: refusal) }
+            if spec.usesSpeechModel(name),
+               let refusal = ServeCommand.audioRefusal(source, path: path) { throw BasaltError.invalidRequestStructure(details: refusal) }
             let onDemand = model.keep == .onDemand
             await events.emit(onDemand ? "registered" : "loading", model: name, source)
             guard let orchestrator = try await services.load(source, path, name, onDemand) else { throw ExitCode.failure }
@@ -149,7 +151,8 @@ actor ComposeHost {
         var fresh: [String: ComposeHeld] = [:]
         do {
             try await switchChat(diff, next)
-            let baseHeld = held.filter { diff.kept.contains($0.key) }.merging([next.answer: .resident(chat)]) { $1 }
+            var baseHeld = held.filter { diff.kept.contains($0.key) }
+            if !next.answer.isEmpty { baseHeld[next.answer] = .resident(chat) }
             fresh = try await loadNewTargets(diff.added + diff.reloaded, in: next, baseHeld: baseHeld)
             try await ensureSelfDecider(next)
             let nextHeld = baseHeld.merging(fresh) { $1 }

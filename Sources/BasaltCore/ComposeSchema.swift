@@ -23,11 +23,11 @@ public enum ComposeSchema {
         }
     }
 
-    public static let versions = 1 ... 2
+    public static let versions = 1 ... 3
 
     public static let sections: [String: [Field]] = [
         "root": [
-            Field("version", .choice(["1", "2", "2.2"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
+            Field("version", .choice(["1", "2", "2.2", "3"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
             Field("budget", .section("budget")), Field("models", .sections("model")), Field("pipeline", .section("pipeline")),
             Field("pipelines", .sections("pipeline")), Field("experimental", .section("experimental")), Field("mcp", .section("mcp")),
             Field("variables", .variables, since: 2), Field("profiles", .sections("profile"), since: 2),
@@ -38,6 +38,7 @@ public enum ComposeSchema {
             Field("video", .section("video_v22"), since: 2),
             Field("train", .section("train_v22"), since: 2), Field("cluster", .section("cluster_v22"), since: 2), Field("reasoning_monitor", .section("reasoning_monitor"), since: 2),
             Field("containers", .sections("compose_container"), since: 2),
+            Field("graphs", .sections("graph"), since: 3),
         ],
         "experimental": [
             Field("zero_copy_body", .boolean), Field("ple_on_disk", .boolean), Field("smallm_kernel", .boolean), Field("q3_kernel", .boolean), Field("learned_levels_kernel", .boolean), Field("kv_shared_row", .boolean), Field("kv_unrotated_key", .boolean), Field("speech_analyzer", .boolean),
@@ -183,19 +184,68 @@ public enum ComposeSchema {
         ],
         "compose_container": containerFields,
     ]
-
-    public static func keys(_ section: String, version: Int = versions.upperBound) -> Set<String> {
-        Set((sections[section] ?? []).filter { $0.since <= version }.map(\.name))
-    }
-
-    public static func since(_ key: String, in section: String) -> Int {
-        sections[section]?.first { $0.name == key }?.since ?? 1
-    }
-
-    public static var allKeys: Set<String> { Set(sections.values.flatMap { $0.map(\.name) }) }
 }
 
 extension ComposeSchema {
+    private static let graphSections: [String: [Field]] = [
+        "graph": [
+            Field("budget", .section("graph_budget")),
+            Field("steps", .list("graph_step")),
+            Field("output", .string),
+            Field("profiles", .names),
+        ],
+        "graph_budget": [
+            Field("max_model_calls", .integer),
+            Field("max_tokens", .integer),
+            Field("max_seconds", .number),
+            Field("usd_max", .number),
+        ],
+        "graph_retry": [
+            Field("max", .integer),
+        ],
+        "graph_step": [
+            Field("id", .string),
+            Field("type", .choice(GraphStepType.allCases.map(\.rawValue))),
+            Field("needs", .names),
+            Field("when", .section("when")),
+            Field("in", .variables),
+            Field("out", .choice(GraphOutputKind.allCases.map(\.rawValue))),
+            Field("timeout", .duration),
+            Field("retry", .section("graph_retry")),
+            Field("on_error", .string),
+            Field("documents", .names),
+            Field("audio", .names),
+            Field("cascade", .names),
+            Field("escalate_below", .number),
+            Field("abstain_below", .number),
+            Field("min_margin", .number),
+            Field("epistemic", .section("epistemic")),
+            Field("model", .string),
+            Field("adapter", .string),
+            Field("routes", .list("route")),
+            Field("max_tokens", .integer),
+            Field("temperature", .number),
+            Field("tool", .string),
+            Field("store", .choice(GraphMemoryStore.allCases.map(\.rawValue))),
+            Field("operation", .choice(GraphMemoryOperation.allCases.map(\.rawValue))),
+            Field("graph", .string),
+        ],
+    ]
+
+    public static var allSections: [String: [Field]] {
+        sections.merging(graphSections) { _, graph in graph }
+    }
+
+    public static func keys(_ section: String, version: Int = versions.upperBound) -> Set<String> {
+        Set((allSections[section] ?? []).filter { $0.since <= version }.map(\.name))
+    }
+
+    public static func since(_ key: String, in section: String) -> Int {
+        allSections[section]?.first { $0.name == key }?.since ?? 1
+    }
+
+    public static var allKeys: Set<String> { Set(sections.values.flatMap { $0.map(\.name) }) }
+
     static let adapterFields: [Field] = [
         Field("base", .string),
         Field("method", .choice([

@@ -89,6 +89,9 @@ extension WeightConverter {
            let edited = try lora.transformedBias(tensor, base: String(key.dropLast(".bias".count))) {
             return [key: cast(edited)]
         }
+        if !isWeight, let lora, let edited = try lora.transformedTensor(tensor, key: key) {
+            return [key: cast(edited)]
+        }
         let special = specialFormat(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let target = targetQuantization(key, tensor, packed: packed, sourceQuantized: sourceQuantized)
         let extra = isWeight ? lora?.extras[key] : nil

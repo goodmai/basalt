@@ -118,7 +118,7 @@ package final class Qwen4ExpDecoderLayer: Module {
         let attnMix = attnHyperConnection.mix(current)
         let attnOut: MLXArray
         if let linearAttn {
-            attnOut = linearAttn(attnMix.mixed, cache: cache as? MambaCache)
+            attnOut = linearAttn(attnMix.mixed, cache: cache)
         } else if let selfAttn {
             attnOut = selfAttn(attnMix.mixed, cos: cos, sin: sin, cache: cache)
         } else {
@@ -170,6 +170,9 @@ public final class Qwen4ExpTextModel: Module {
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let normalized = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
+        if configuration.hasPLE(at: configuration.pleLayerIdx), configuration.pleLayerIdx < layers.count {
+            layers[configuration.pleLayerIdx].ple?.beginStepPrefetch(tokenIds: normalized)
+        }
         let embeds = embedTokens(normalized)
         let b = embeds.dim(0)
         let s = embeds.dim(1)
@@ -197,7 +200,8 @@ public final class Qwen4ExpTextModel: Module {
 public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public static let modelType = "qwen4_exp"
     public static let latentModelType = "qwen4_exp_latent"
-    public static let supportedModelTypes = [modelType, latentModelType]
+    public static let edgeModelType = "qwen4_edge"
+    public static let supportedModelTypes = [modelType, latentModelType, edgeModelType]
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -232,22 +236,43 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         model.layers[layerIdx].ple?.attachRowStore(store)
     }
 
+    package func prefetchPLE(tokenIds: MLXArray) {
+        let layerIdx = configuration.pleLayerIdx
+        guard layerIdx >= 0, layerIdx < model.layers.count else { return }
+        model.layers[layerIdx].ple?.beginStepPrefetch(tokenIds: tokenIds)
+    }
+
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
     }
 
-    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
-        let hidden = model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe)
+    public func callAsFunction(_ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?) -> LMOutput {
+        let hidden = model(input.tokens, cache: cache, probe: currentBasaltForwardProbe)
+        let logits = projectLogits(hidden)
+        guard state?[mtpEmitFlagKey] ?? false else { return LMOutput(logits: logits) }
+        var outState = state ?? LMOutput.State()
+        outState[mtpLastHiddenStatesKey] = hidden
+        outState[mtpSharedKVStatesKey] = [:]
+        outState[mtpSharedKVOffsetsKey] = [:]
+        outState[mtpSharedKVSourceIndicesKey] = [:]
+        return LMOutput(logits: logits, state: outState)
+    }
+
+    package func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }
         return model.embedTokens.asLinear(hidden)
     }
 
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        projectLogits(model(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe))
+    }
+
     public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
         model.layers.map { layer in
             if layer.isLinear {
-                return MambaCache()
+                return Qwen4GDNCache()
             }
             return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio)
         }

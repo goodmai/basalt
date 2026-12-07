@@ -236,9 +236,9 @@ extension WeightConverter {
         try convertTracked(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized).outputs
     }
 
-    private func convertTracked(
+    private func nonWeightOverride(
         _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: AdapterWeightMerger?, sourceQuantized: Bool
-    ) throws -> (outputs: [String: MLXArray], zeroDequantMerged: Bool) {
+    ) throws -> (outputs: [String: MLXArray], zeroDequantMerged: Bool)? {
         if let overridden = try convertWithLongLoRAExtra(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
             return (overridden, false)
         }
@@ -248,8 +248,17 @@ extension WeightConverter {
         if key.hasSuffix(".bias"), let lora, let edited = try lora.transformedBias(tensor, base: String(key.dropLast(".bias".count))) {
             return ([key: cast(edited)], false)
         }
-        if let ia3Merged = try convertWithIA3(key, tensor, packed: packed, lora: lora?.legacy, sourceQuantized: sourceQuantized) {
-            return ia3Merged
+        if !key.hasSuffix(".weight"), let lora, let edited = try lora.transformedTensor(tensor, key: key) {
+            return ([key: cast(edited)], false)
+        }
+        return try convertWithIA3(key, tensor, packed: packed, lora: lora?.legacy, sourceQuantized: sourceQuantized)
+    }
+
+    private func convertTracked(
+        _ key: String, _ tensor: MLXArray, packed: PackedWeight?, lora: AdapterWeightMerger?, sourceQuantized: Bool
+    ) throws -> (outputs: [String: MLXArray], zeroDequantMerged: Bool) {
+        if let overridden = try nonWeightOverride(key, tensor, packed: packed, lora: lora, sourceQuantized: sourceQuantized) {
+            return overridden
         }
         let isWeight = key.hasSuffix(".weight")
         let base = isWeight ? String(key.dropLast(".weight".count)) : key

@@ -448,21 +448,45 @@ extension MLXInferenceEngine {
     }
 
     static func detach(_ paths: [String], from model: Module) throws(BasaltError) {
-        let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         for path in paths {
-            guard let lora = modules[path] as? LoRALayer else { continue }
+            guard let lora = resolveModule(at: path, in: model) as? LoRALayer else { continue }
             try replace(path, with: lora.reverted(), in: model)
         }
         settle(model)
     }
 
+    static func resolveModule(at path: String, in root: Module) -> Module? {
+        guard !path.isEmpty else { return root }
+        var current: NestedItem<String, Module> = .value(root)
+        for segment in path.split(separator: ".") {
+            let key = String(segment)
+            switch current {
+            case .value(let module):
+                guard let next = module.children()[key] else { return nil }
+                current = next
+            case .dictionary(let dict):
+                guard let next = dict[key] else { return nil }
+                current = next
+            case .array(let items):
+                guard let idx = Int(key), items.indices.contains(idx) else { return nil }
+                current = items[idx]
+            case .none:
+                return nil
+            }
+        }
+        guard case .value(let resolved) = current else { return nil }
+        return resolved
+    }
+
     static func replace(_ path: String, with module: Module, in model: Module) throws(BasaltError) {
         var parts = path.split(separator: ".").map(String.init)
-        guard let key = parts.popLast(), let parent = model.namedModules().first(where: { $0.0 == parts.joined(separator: ".") })?.1 else {
+        guard let key = parts.popLast(),
+              let parent = resolveModule(at: parts.joined(separator: "."), in: model) else {
             throw .invalidRequestStructure(details: "adapter: \(path) has no parent module to hold a replacement")
         }
         do {
             try parent.update(modules: ModuleChildren.unflattened([(key, module)]), verify: .noUnusedKeys)
+            model.invalidateCompiledTraces()
             settle(model)
         } catch {
             throw .inferenceError("adapter: \(path) could not be swapped: \(briefly(error))")

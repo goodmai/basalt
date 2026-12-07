@@ -64,6 +64,7 @@ private struct PNNode {
     var isCycle: Bool = false
     var subtreeHasCycle: Bool = false
     var givesCheck: Bool = false
+    var provenPlies: Int? = nil
 }
 
 public enum ChessMateSearchHarness {
@@ -147,7 +148,7 @@ private struct PNState {
     let mode: ChessSearchHarnessMode
     let maxPlies: Int
     let maxNodes: Int
-    var provenWinHashes: Set<UInt64> = []
+    var provenWinPlies: [UInt64: Int] = [:]
     var disprovenRemainingPlies: [UInt64: Int] = [:]
     var minDepthByHash: [UInt64: Int] = [:]
     var nodesExpanded = 0
@@ -211,6 +212,7 @@ extension PNState {
         if candidates.isEmpty {
             nodes[nodeIndex].proof = isOr ? infValue : 0
             nodes[nodeIndex].disproof = isOr ? 0 : infValue
+            if !isOr { nodes[nodeIndex].provenPlies = 0 }
             return
         }
         if isOr {
@@ -269,14 +271,14 @@ extension PNState {
         let hash = cand.next.zobristHash
         let isCycle = mode == .upgradedZobristPNS && ancestors.contains(hash)
         if isCycle { cyclesDetected += 1 }
-        let isCutoff = mode == .upgradedZobristPNS && (minDepthByHash[hash].map { $0 <= depth } ?? false)
-        let (p, d) = childProofPair(
+        let isTransposition = mode == .upgradedZobristPNS && (minDepthByHash[hash].map { $0 <= depth } ?? false)
+        let (p, d, winPlies) = childProofPair(
             cand: cand, depth: depth, childCost: childCost,
-            isChildOr: isChildOr, isCycle: isCycle, isCutoff: isCutoff)
+            isChildOr: isChildOr, isCycle: isCycle, isTransposition: isTransposition)
         return PNNode(
             position: cand.next, actionFromParent: cand.action, parent: parent, depth: depth,
             cost: childCost, zobristHash: hash, proof: p, disproof: d,
-            isCycle: isCycle, subtreeHasCycle: isCycle || isCutoff, givesCheck: cand.givesCheck)
+            isCycle: isCycle, subtreeHasCycle: isCycle, givesCheck: cand.givesCheck, provenPlies: winPlies)
     }
 
     private func moveStepCost(cand: PNMoveCandidate, isChildOr: Bool) -> Int {
@@ -291,62 +293,81 @@ extension PNState {
         childCost: Int,
         isChildOr: Bool,
         isCycle: Bool,
-        isCutoff: Bool
-    ) -> (UInt32, UInt32) {
+        isTransposition: Bool
+    ) -> (UInt32, UInt32, Int?) {
         let hash = cand.next.zobristHash
-        if isCycle || cand.next.outcome == .draw { return (infValue, 0) }
-        if cand.next.outcome == .sideToMoveLost { return isChildOr ? (infValue, 0) : (0, infValue) }
-        if depth >= maxPlies { return (infValue, 0) }
-        if mode == .upgradedZobristPNS && !isChildOr && provenWinHashes.contains(hash) {
+        if isCycle || cand.next.outcome == .draw { return (infValue, 0, nil) }
+        if cand.next.outcome == .sideToMoveLost { return isChildOr ? (infValue, 0, nil) : (0, infValue, 0) }
+        if depth >= maxPlies { return (infValue, 0, nil) }
+        if mode == .upgradedZobristPNS, let winPlies = provenWinPlies[hash], depth + winPlies <= maxPlies {
             ttHits += 1
-            return (0, infValue)
+            return (0, infValue, winPlies)
         }
         if mode == .upgradedZobristPNS, let disRem = disprovenRemainingPlies[hash], disRem >= (maxPlies - depth) {
             ttHits += 1
-            return (infValue, 0)
+            return (infValue, 0, nil)
         }
-        if isCutoff {
-            ttHits += 1
-            return (infValue, 0)
-        }
-        if mode == .upgradedZobristPNS {
+        if mode == .upgradedZobristPNS && !isTransposition {
             minDepthByHash[hash] = min(minDepthByHash[hash] ?? depth, depth)
+        } else if isTransposition {
+            ttHits += 1
         }
         let legalCount = UInt32(max(1, cand.next.legalMask.count))
-        return isChildOr ? (64 &+ UInt32(childCost), legalCount) : (legalCount &* 64 &+ UInt32(childCost), 1)
+        let ttPenalty: UInt32 = isTransposition ? 2048 : 0
+        return isChildOr
+            ? (64 &+ UInt32(childCost), legalCount &+ ttPenalty, nil)
+            : (legalCount &* 64 &+ UInt32(childCost) &+ ttPenalty, 1, nil)
     }
 }
 
 extension PNState {
+    private func computeNodeAggregate(at index: Int) -> (proof: UInt32, disproof: UInt32, hasCycle: Bool, provenPlies: Int?) {
+        let node = nodes[index]
+        let isOr = node.depth % 2 == 0
+        var newP: UInt32 = isOr ? infValue : 0
+        var newD: UInt32 = isOr ? 0 : infValue
+        var hasCycle = node.isCycle
+        var bestOrPlies: Int?
+        var worstAndPlies: Int? = 0
+        for c in node.children {
+            let child = nodes[c]
+            if child.subtreeHasCycle { hasCycle = true }
+            if isOr {
+                newP = min(newP, child.proof)
+                newD = min(infValue, newD &+ child.disproof)
+                if child.proof == 0, let cp = child.provenPlies {
+                    bestOrPlies = min(bestOrPlies ?? (1 + cp), 1 + cp)
+                }
+            } else {
+                newP = min(infValue, newP &+ child.proof)
+                newD = min(newD, child.disproof)
+                if child.proof == 0, let cp = child.provenPlies {
+                    worstAndPlies = worstAndPlies.map { max($0, 1 + cp) }
+                } else {
+                    worstAndPlies = nil
+                }
+            }
+        }
+        return (newP, newD, hasCycle, isOr ? bestOrPlies : worstAndPlies)
+    }
+
     private mutating func updateAncestors(from startIndex: Int) {
         var cur = startIndex
         while cur >= 0 {
-            let children = nodes[cur].children
-            if !children.isEmpty {
-                let isOr = nodes[cur].depth % 2 == 0
-                var newP: UInt32 = isOr ? infValue : 0
-                var newD: UInt32 = isOr ? 0 : infValue
-                var hasCycle = nodes[cur].isCycle
-                for c in children {
-                    if nodes[c].subtreeHasCycle { hasCycle = true }
-                    if isOr {
-                        newP = min(newP, nodes[c].proof)
-                        newD = min(infValue, newD &+ nodes[c].disproof)
-                    } else {
-                        newP = min(infValue, newP &+ nodes[c].proof)
-                        newD = min(newD, nodes[c].disproof)
-                    }
-                }
-                nodes[cur].proof = newP
-                nodes[cur].disproof = newD
-                nodes[cur].subtreeHasCycle = hasCycle
-                if mode == .upgradedZobristPNS && !hasCycle {
-                    if newP == 0 && !isOr {
-                        provenWinHashes.insert(nodes[cur].zobristHash)
-                    } else if newP >= infValue {
+            if !nodes[cur].children.isEmpty {
+                let agg = computeNodeAggregate(at: cur)
+                nodes[cur].proof = agg.proof
+                nodes[cur].disproof = agg.disproof
+                nodes[cur].subtreeHasCycle = agg.hasCycle
+                nodes[cur].provenPlies = agg.proof == 0 ? agg.provenPlies : nil
+                if mode == .upgradedZobristPNS && !agg.hasCycle {
+                    let h = nodes[cur].zobristHash
+                    if agg.proof == 0, let winPlies = nodes[cur].provenPlies {
+                        provenWinPlies[h] = min(provenWinPlies[h] ?? winPlies, winPlies)
+                    } else if agg.proof >= infValue {
                         let rem = maxPlies - nodes[cur].depth
-                        let prev = disprovenRemainingPlies[nodes[cur].zobristHash] ?? -1
-                        if rem > prev { disprovenRemainingPlies[nodes[cur].zobristHash] = rem }
+                        let prev = disprovenRemainingPlies[h] ?? -1
+                        if rem > prev { disprovenRemainingPlies[h] = rem }
                     }
                 }
             }
@@ -369,6 +390,9 @@ extension PNState {
         guard node.proof == 0 else { return nil }
         if node.position.outcome == .sideToMoveLost && node.depth % 2 == 1 {
             return (0, nil)
+        }
+        if node.children.isEmpty {
+            return node.provenPlies.map { ($0, nil) }
         }
         let isOr = node.depth % 2 == 0
         if isOr {

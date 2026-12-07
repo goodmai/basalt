@@ -287,4 +287,44 @@ extension UniversalSourceReader {
         }
         return weightBiasDict(prefix: prefix, weight: w, bias: nil, dtype: dtype)
     }
+
+    static func decodeGGUFLinear(_ gguf: GGUFLinear, prefix: String, dtype: DType) -> [String: MLXArray] {
+        var w = GGUFKernels.dequantize(gguf.weight, type: gguf.type, columns: gguf.inputs, dtype: .float32)
+        if let block = gguf.hadamardBlock, block > 1 {
+            w = MACaQMath.rotateBlocks(w, blockSize: block)
+        }
+        if let pre = gguf.preScale {
+            w = w * pre.asType(.float32).expandedDimensions(axis: 0)
+        }
+        if let order = gguf.inputOrder {
+            let invOrder = argSort(order, axis: 0)
+            w = w.take(invOrder, axis: -1)
+        }
+        var out: [String: MLXArray] = ["\(prefix)weight": w.asType(dtype)]
+        if let b = gguf.bias { out["\(prefix)bias"] = b.asType(dtype) }
+        eval(Array(out.values))
+        return out
+    }
+
+    static func decodeGSQRCOSwitch(_ gsw: GSQRCOSwitchLinear, prefix: String, dtype: DType) -> [String: MLXArray] {
+        let w = (try? gsw.dequantizedWeights(dtype: dtype))
+            ?? MLXArray.zeros([gsw.spec.numExperts, gsw.spec.outputDims, gsw.spec.inputDims], dtype: dtype)
+        var out: [String: MLXArray] = ["\(prefix)weight": w]
+        if let b = gsw.expertBias { out["\(prefix)bias"] = b.asType(dtype) }
+        eval(Array(out.values))
+        return out
+    }
+
+    static func exportModelOptDense(
+        from source: URL, to output: URL, dtype: DType, onStep: (@Sendable (String) -> Void)?
+    ) async throws -> WeightConverter.Summary {
+        let staging = output.deletingLastPathComponent().appending(component: ".\(output.lastPathComponent)-modelopt-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let importer = try ModelOptImporter(source: source)
+        let imported = try importer.run(output: staging, model: try await ModelOptImporter.skeleton(source: source))
+        onStep?("ModelOpt \(importer.algorithm) import: \(imported.nvfp4) nvfp4, \(imported.fp8) fp8, \(imported.plain) plain tensors, \(imported.stackedExperts) expert groups")
+        let summary = try WeightConverter(precision: .dense(dtype)).run(source: staging, output: output)
+        onStep?("canonical decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+        return summary
+    }
 }

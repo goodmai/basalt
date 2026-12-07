@@ -18,7 +18,7 @@ extension ComposeSpec {
 
     public var issues: [Issue] {
         var issues: [Issue] = []
-        if !ComposeSchema.versions.contains(version) { issues.append(Issue("version", "version 1 or 2 is supported")) }
+        if !ComposeSchema.versions.contains(version) { issues.append(Issue("version", "version 1, 2 or 3 is supported")) }
         if name.trimmingCharacters(in: .whitespaces).isEmpty {
             issues.append(Issue("name", "a compose file needs a name"))
         } else if !Self.isValidSystemName(name) {
@@ -30,10 +30,11 @@ extension ComposeSpec {
                 Issue(issue.path.hasPrefix("pipeline.") ? prefix + issue.path.dropFirst("pipeline".count) : issue.path, issue.message)
             }
         }
-        issues += pipelineIssues + experimentalIssues + imageTokenBudgetIssues + mcpIssues + reasoningMonitorIssues + adapterIssues + benchmarkIssues + v22Issues + models.sorted { $0.key < $1.key }.flatMap { modelIssues($0.key, $0.value) }
+        issues += pipelineIssues + experimentalIssues + imageTokenBudgetIssues + mcpIssues + reasoningMonitorIssues + adapterIssues + benchmarkIssues + v22Issues + ComposeGraphValidator.validate(self) + models.sorted { $0.key < $1.key }.flatMap { modelIssues($0.key, $0.value) }
         issues += ringAttentionIssues
         let v22Used = v22ReferencedModels
-        for (name, _) in models.sorted(by: { $0.key < $1.key }) where !roles.keys.contains(name) && !benchmarkModels.contains(name) && !adapterBaseModels.contains(name) && !v22Used.contains(name) {
+        let graphUsed = graphReferencedModels
+        for (name, _) in models.sorted(by: { $0.key < $1.key }) where !roles.keys.contains(name) && !benchmarkModels.contains(name) && !adapterBaseModels.contains(name) && !v22Used.contains(name) && !graphUsed.contains(name) {
             issues.append(Issue("models.\(name)", "declared but not used by any pipeline's perceive, decide, answer, speak or imagine"))
         }
         return issues.reduce(into: [Issue]()) { unique, issue in if !unique.contains(issue) { unique.append(issue) } }
@@ -150,10 +151,18 @@ extension ComposeSpec {
 }
 
 extension ComposeSpec {
+    func isPerceiverModel(_ name: String) -> Bool {
+        views.contains { $0.spec.ocr == name || $0.spec.speech == name } || graphOCRModels.contains(name) || graphAudioModels.contains(name)
+    }
+
+    func isRoutedAnswerModel(_ name: String) -> Bool {
+        views.contains { $0.spec.answer != name && $0.spec.answerModels.contains(name) } || graphAnswerModels.contains(name)
+    }
+
     func modelIssues(_ name: String, _ model: Model) -> [Issue] {
         let path = "models.\(name)"
-        let perceiver = views.contains { $0.spec.ocr == name || $0.spec.speech == name }
-        let routed = views.contains { $0.spec.answer != name && $0.spec.answerModels.contains(name) }
+        let perceiver = isPerceiverModel(name)
+        let routed = isRoutedAnswerModel(name)
         var issues = keepIssues(path, model, perceiver: perceiver, onDemandAllowed: routed || onDemandRoles.contains(name) || benchmarkModels.contains(name))
         issues += roleIssues(name, model, path: path)
         if model.budget != nil, !model.isCloud { issues.append(Issue("\(path).budget", "applies only to cloud models")) }
@@ -212,7 +221,7 @@ extension ComposeSpec {
     }
 
     var onDemandRoles: Set<String> {
-        deciderModels.union(speakerModels).union(imageGeneratorModels).union(imagineDecoderModels).union(imagineAuxModels).union(v22ReferencedModels)
+        deciderModels.union(speakerModels).union(imageGeneratorModels).union(imagineDecoderModels).union(imagineAuxModels).union(v22ReferencedModels).union(graphAnswerModels)
     }
 
     var speakIssues: [Issue] {

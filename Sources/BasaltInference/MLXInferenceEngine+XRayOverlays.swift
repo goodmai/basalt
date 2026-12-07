@@ -201,10 +201,11 @@ extension MLXInferenceEngine {
         stops: Set<Int>
     ) throws -> [Int] {
         let cache = try model.newCache(parameters: nil)
+        var state: LMOutput.State?
         var input = ids
         var tokens: [Int] = []
         while tokens.count < maxTokens {
-            let next = argMax(forward(model, probe: probe, input, cache: cache)[0, -1], axis: -1).item(Int.self)
+            let next = argMax(forward(model, probe: probe, input, cache: cache, state: &state)[0, -1], axis: -1).item(Int.self)
             tokens.append(next)
             if stops.contains(next) { break }
             input = [next]

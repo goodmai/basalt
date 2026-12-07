@@ -121,12 +121,26 @@ extension ModelSkeletonBuilder {
         return copy
     }
 
+    static func loraScale(of module: LoRALayer) -> Float? {
+        if let edit = module as? EditRankOneLinear {
+            return edit.scale
+        }
+        var mirror: Mirror? = Mirror(reflecting: module)
+        while let current = mirror {
+            for child in current.children where child.label == "scale" {
+                if let scale = child.value as? Float {
+                    return scale
+                }
+            }
+            mirror = current.superclassMirror
+        }
+        return reflectedChild(of: module, matching: Float.self)
+    }
+
     static func extractLoRAScales(from model: Module) -> [String: Float] {
         var scales: [String: Float] = [:]
         for (path, module) in model.namedModules() where module is LoRALayer {
-            if let edit = module as? EditRankOneLinear {
-                scales[path] = edit.scale
-            } else if let scale: Float = reflectedChild(of: module, matching: Float.self) {
+            if let lora = module as? LoRALayer, let scale = loraScale(of: lora) {
                 scales[path] = scale
             }
         }
@@ -185,7 +199,7 @@ extension ModelSkeletonBuilder {
               let base = lora.reverted() as? Linear else { return nil }
         let params = Dictionary(lora.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         guard let loraA = params["lora_a"], let loraB = params["lora_b"] else { return nil }
-        let scale = reflectedChild(of: lora, matching: Float.self) ?? 1.0
+        let scale = loraScale(of: lora) ?? 1.0
         let cloned = withRandomState(MLXRandom.RandomState(seed: 0)) {
             LoRALinear.from(linear: base, rank: loraA.dim(1), scale: scale)
         }

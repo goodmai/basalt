@@ -68,8 +68,25 @@ enum GGUFNativeLoader {
                     hasPreScale: entry.preScale ?? false)))
             case let embedding as Embedding:
                 updates.append((path, GGUFEmbedding(type: type, count: embedding.weight.dim(0), dimensions: embedding.weight.dim(1), dtype: entry.activationType)))
+            case let switchLinear as SwitchLinear:
+                let params = Dictionary(uniqueKeysWithValues: switchLinear.parameters().flattened())
+                guard let w = params["weight"], w.ndim == 3 else {
+                    throw .inferenceError("GGUF native: \(path) SwitchLinear missing 3D weight parameter")
+                }
+                let inputDims = (switchLinear as? QuantizedSwitchLinear).map { w.dim(2) * 32 / $0.bits } ?? w.dim(2)
+                let spec = try GSQRCOSwitchSpec(
+                    numExperts: w.dim(0),
+                    outputDims: w.dim(1),
+                    inputDims: inputDims,
+                    type: type)
+                let biasParam = params["bias"]
+                let biasDType = biasParam?.dtype ?? entry.activationType
+                updates.append((path, try GSQRCOSwitchLinear(
+                    spec: spec,
+                    hasBias: biasParam != nil,
+                    biasDType: biasDType)))
             default:
-                throw .inferenceError("GGUF native: \(path) is not a linear or embedding layer of this model")
+                throw .inferenceError("GGUF native: \(path) is not a linear, switch_linear, or embedding layer of this model")
             }
         }
         FlintModel.applyLeafModuleUpdates(updates, in: model)

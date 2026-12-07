@@ -39,7 +39,7 @@ extension UniversalModelConverter {
         case .denseBF16, .denseFP16, .affine, .mixed, .mxfp4, .nvfp4, .nf4:
             return false
         case .macaqAffine, .macaqLearnedLevels, .macaqVectorCodebook, .macaqMXFP4, .macaqMoEBudget,
-             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .gaugeRoPE:
+             .flatQuant, .lirQuant, .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .gaugeRoPE, .tucker3dGaugeRoPE:
             return true
         }
     }
@@ -153,6 +153,43 @@ extension UniversalModelConverter {
                 return "Source decodes to a \(sized) dense BF16 staging copy before resident quantization (>= 50 GB); prefer direct BF16 streaming re-quantization when a BF16 source is available, or ensure matching temporary disk and Unified Memory headroom"
             }
             return "Source streams through a \(sized) dense BF16 temporary staging copy on disk before streaming RTN quantization (>= 50 GB); ensure matching temporary disk headroom (Unified Memory stays bounded per shard)"
+        }
+    }
+}
+
+extension UniversalModelConverter {
+    package static func encodeTrellisOrGSQTarget(
+        request: ModelConversionRequest,
+        workingSource: URL,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+    ) async throws -> (shards: Int, bytesAfter: Int64) {
+        switch request.target {
+        case .qtip(let bpw):
+            guard let rate = QTIPRate(bpw: bpw) else {
+                throw BasaltError.invalidRequestStructure(details: "convert: invalid QTIP bpw \(bpw)")
+            }
+            let res = try await QTIPNativeLoader.convertDirectory(
+                source: workingSource, output: outputURL, rate: rate, calibrationText: request.calibrationText
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+            return (res.shards, Int64(res.bytesAfter))
+        case .qtipBudget(let bpw):
+            let res = try await GSQRCOConverter.convertQTIPBudgetDirectory(
+                source: workingSource, output: outputURL, targetBPW: bpw, calibrationText: request.calibrationText
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+            return (res.shards, Int64(res.bytesAfter))
+        case .gsqRCO(let bpw):
+            let res = try await GSQRCOConverter.convertDirectory(
+                source: workingSource, output: outputURL, targetBPW: bpw, calibrationText: request.calibrationText
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+            return (res.shards, Int64(res.bytesAfter))
+        case .ggufQ2_0:
+            let res = try await GSQRCOConverter.convertFixedGGUFDirectory(
+                source: workingSource, output: outputURL, type: .q2_0
+            ) { onProgress(.init(phase: "quantizing", completed: 2, total: 4, message: $0)) }
+            return (res.shards, Int64(res.bytesAfter))
+        default:
+            return (1, 0)
         }
     }
 }

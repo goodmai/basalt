@@ -10,6 +10,7 @@ enum FreshCache: Equatable {
     case sageMX(SageMXKVCache.Mode)
     case kvarn(useQJL: Bool)
     case gaugeRoPE(GaugeRoPELayout)
+    case tucker3dGaugeRoPE
     case zoned(KVZones, KVPrecision)
     case evicting(KVZones)
     case kEqVRow(KEqVRowLayout)
@@ -29,6 +30,7 @@ enum FreshCache: Equatable {
         let zoning = options.kvZones.flatMap { zones in options.kvPrecision.map { HeadSplitKVCache.Zoning(zones: zones, precision: $0) } }
         if let headMask = options.kvHeadMask, !kvBitsSet || zoning != nil { return .headSplit(headMask, zoning) }
         if let precision = options.kvPrecision, precision.isKVarN, !kvBitsSet { return .kvarn(useQJL: precision.useQJL) }
+        if !options.tucker3dCodecs.isEmpty, !kvBitsSet || options.kvPrecision?.isGaugeRoPE == true { return .tucker3dGaugeRoPE }
         if options.kvPrecision?.isGaugeRoPE == true, !kvBitsSet, let layout = options.gaugeRoPE { return .gaugeRoPE(layout) }
         if !kvBitsSet, let questTopK = options.questTopK { return .quest(topK: questTopK) }
         if !kvBitsSet,
@@ -121,6 +123,7 @@ struct LaunchOptions {
     var kEqVRow: KEqVRowLayout?
     var gaugeRoPE: GaugeRoPELayout?
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
+    var tucker3dCodecs: [Int: Tucker3DLayerCodec] = [:]
     var prefillScratch: PrefillAttentionScratch?
     var fusedPrefillD512Plan: FusedPrefillD512Plan? = nil
     var diffusion: BlockDiffusionConfig?
@@ -162,6 +165,12 @@ extension GenerateParameters {
             capped.prefill.stepSize = min(prefill.stepSize ?? PrefillParameters.defaultStepSize, cap)
             return capped
         }
+        if prefill.stepSize == nil, ExpertStreamingLoader.isStreamingModel(model) {
+            var capped = self
+            capped.prefill.stepSize = ExpertArenaPlanner.recommendedPromptChunkTokens(
+                mode: .streaming, totalRAM: ExpertArenaHost.current().totalRAMBytes)
+            return capped
+        }
         guard let scratch else { return self }
         var adjusted = self
         adjusted.prefill = scratch.applying(
@@ -195,6 +204,7 @@ struct GenerationLauncher {
     let context: ModelContext
     let started: ContinuousClock.Instant
     var gaugeRoPECodecs: [Int: GaugeRoPECodec] = [:]
+    var tucker3dCodecs: [Int: Tucker3DLayerCodec] = [:]
     var effortSteering: ReasoningPolicy? = nil
     var patchResiduals: [Int: PatchKVLowRankResidual] = [:]
     var coDesignHints: CoDesignModelHints? = nil
@@ -216,6 +226,8 @@ struct GenerationLauncher {
             return try launchFresh(KVarNKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), useQJL: useQJL), parameters: exactParams)
         case .gaugeRoPE(let layout):
             return try launchFresh(GaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), layout: layout, codecs: gaugeRoPECodecs), parameters: exactParams)
+        case .tucker3dGaugeRoPE:
+            return try launchFresh(Tucker3DGaugeRoPEKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), codecs: tucker3dCodecs), parameters: exactParams)
         case .zoned(let zones, let precision):
             return try launchFresh(ZonedKVCache.replacingFullAttention(try model.newCache(parameters: exactParams), zones: zones, precision: precision), parameters: exactParams)
         case .evicting(let zones):

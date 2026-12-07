@@ -119,6 +119,8 @@ public struct ComposeSpec: Sendable, Equatable {
     public var cluster: ComposeClusterSpec?
     public var containers: [String: ComposeContainerSpec] = [:]
     public var semanticCache: SemanticCacheConfig?
+    public var hasPipeline = true
+    public var graphs: [String: ComposeGraphSpec] = [:]
 
     public init(name: String, models: [String: Model], answer: String) {
         (self.name, self.models, self.answer) = (name, models, answer)
@@ -161,7 +163,15 @@ public struct PipelineSpec: Sendable, Equatable {
 extension ComposeSpec {
     public static let defaultPipeline = "default"
 
-    public var pipelineNames: [String] { [Self.defaultPipeline] + pipelines.keys.sorted() }
+    public var pipelineNames: [String] {
+        if hasPipeline {
+            return [Self.defaultPipeline] + Set(pipelines.keys).union(graphs.keys).subtracting([Self.defaultPipeline]).sorted()
+        }
+        if graphs[Self.defaultPipeline] != nil {
+            return [Self.defaultPipeline] + graphs.keys.filter { $0 != Self.defaultPipeline }.sorted()
+        }
+        return graphs.keys.sorted()
+    }
 
     public var defaultSpec: PipelineSpec {
         var spec = PipelineSpec(answer: answer)
@@ -172,6 +182,7 @@ extension ComposeSpec {
     }
 
     public func view(_ name: String) -> ComposeSpec? {
+        guard hasPipeline else { return nil }
         guard name != Self.defaultPipeline else { return self }
         guard let pipeline = pipelines[name] else { return nil }
         var view = self
@@ -181,5 +192,8 @@ extension ComposeSpec {
         return view
     }
 
-    public var views: [(name: String, spec: ComposeSpec)] { pipelineNames.compactMap { name in view(name).map { (name, $0) } } }
+    public var views: [(name: String, spec: ComposeSpec)] {
+        guard hasPipeline else { return [] }
+        return pipelineNames.compactMap { name in view(name).map { (name, $0) } }
+    }
 }

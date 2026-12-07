@@ -86,7 +86,7 @@ public enum EditProgramValidator {
     private static let perLayerModelProjectionSegments: Set<String> = [
         "per_layer_model_projection", "per_layer_projection_norm",
     ]
-    private static let scaleLeafSegments: Set<String> = [
+    fileprivate static let scaleLeafSegments: Set<String> = [
         "scale", "scales", "global_scale", "weight_scale", "layer_scalar", "per_expert_scale",
         "input_scale", "output_scale", "pre_scale", "row_scale",
     ]
@@ -252,7 +252,9 @@ public enum EditProgramValidator {
         }
         return nil
     }
+}
 
+extension EditProgramValidator {
     public static func isScaleTensor(_ path: String) -> Bool {
         guard let leaf = path.split(separator: ".").last?.lowercased() else { return false }
         return scaleLeafSegments.contains(leaf)
@@ -268,6 +270,13 @@ public enum EditProgramValidator {
         guard let shape else { return true }
         guard shape.count == 1, let total = shape.first, total > 1 else { return false }
         return count < total
+    }
+
+    fileprivate static func isAllowedScaleOp(_ op: EditOp, shape: [Int]?) -> Bool {
+        if case .shiftMatched(let pattern, let start, let count, _) = op {
+            return pattern.split(separator: ".").last?.lowercased() == "per_expert_scale" && start >= 0 && count > 0
+        }
+        return isPartialExpertScaleShift(op, shape: shape)
     }
 
     public static func isNormWeight(_ path: String) -> Bool {
@@ -336,7 +345,7 @@ extension EditProgramValidator {
         if let forbidden = forbiddenTargetKind(for: op.targetName, scope: policy.scope) {
             throw .forbiddenTarget(target: op.targetName, kind: forbidden)
         }
-        if isScaleTensor(op.targetName), !isPartialExpertScaleShift(op, shape: policy.tensorShapes?[op.targetName]) {
+        if isScaleTensor(op.targetName), !isAllowedScaleOp(op, shape: policy.tensorShapes?[op.targetName]) {
             throw .wholeTensorRescale(target: op.targetName, reason: "mutating scale parameters rescales the tensor")
         }
         guard let tensorValues = policy.tensorValues else { return }

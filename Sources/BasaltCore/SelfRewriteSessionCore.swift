@@ -171,23 +171,28 @@ public struct EditEditorTurn: Sendable, Codable, Equatable {
     static func normalizeActionPayload(_ data: Data) -> Data {
         guard var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return data }
         if let name = obj["action"] as? String, knownActionKeys.contains(name) {
-            obj["action"] = [name: [String: Any]()]
+            obj["action"] = normalizeShorthandAction([name: [String: Any]()], fallbackRationale: obj["rationale"] as? String)
             return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
         }
-        if let actionDict = obj["action"] as? [String: Any], actionDict.count > 1 {
-            let matched = knownActionKeys.filter { actionDict[$0] != nil }
-            let chosen: String?
-            if matched.count == 1 {
-                chosen = matched[0]
-            } else if matched.count > 1, matched.allSatisfy(readOnlyActionKeys.contains) {
-                chosen = readOnlyActionKeys.first(where: { actionDict[$0] != nil })
-            } else {
-                chosen = nil
+        if let rawDict = obj["action"] as? [String: Any] {
+            let actionDict = normalizeShorthandAction(rawDict, fallbackRationale: obj["rationale"] as? String)
+            if actionDict.count > 1 {
+                let matched = knownActionKeys.filter { actionDict[$0] != nil }
+                let chosen: String?
+                if matched.count == 1 {
+                    chosen = matched[0]
+                } else if matched.count > 1, matched.allSatisfy(readOnlyActionKeys.contains) {
+                    chosen = readOnlyActionKeys.first(where: { actionDict[$0] != nil })
+                } else {
+                    chosen = nil
+                }
+                if let key = chosen, let value = actionDict[key] {
+                    obj["action"] = [key: value]
+                    return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
+                }
             }
-            if let key = chosen, let value = actionDict[key] {
-                obj["action"] = [key: value]
-                return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
-            }
+            obj["action"] = actionDict
+            return (try? JSONSerialization.data(withJSONObject: obj)) ?? data
         }
         return data
     }

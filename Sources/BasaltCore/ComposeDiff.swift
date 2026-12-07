@@ -95,10 +95,11 @@ extension ComposeSpec {
 
     public var deciderModel: String? { decider == "self" ? nil : decider }
 
-    var roleModels: [String] { [answer] }
+    var roleModels: [String] { answer.isEmpty ? [] : [answer] }
 
     public var deciderModels: Set<String> {
         Set(views.flatMap { $0.spec.cascade }.filter { $0 != answer && models[$0]?.isCloud == false })
+            .union(graphDeciderModels)
     }
 }
 

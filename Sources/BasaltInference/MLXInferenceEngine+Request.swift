@@ -312,7 +312,8 @@ extension MLXInferenceEngine {
             warmsWSCTier1OnCommit: wscArchive != nil)
         (options.kvZones, options.kvHeadMask, options.questTopK, options.kvPrecision) = (plan.kvZones, plan.kvHeadMask, plan.questTopK, plan.kvPrecision)
         (options.attentionBackend, options.mobaTopK, options.nsaWindow) = (plan.attentionBackend, plan.mobaTopK, plan.nsaWindow)
-        (options.kEqVRow, options.gaugeRoPE, options.gaugeRoPECodecs) = (plan.kEqVRow, modelFacts.gaugeRoPE, modelFacts.gaugeRoPECodecs)
+        (options.kEqVRow, options.gaugeRoPE, options.gaugeRoPECodecs, options.tucker3dCodecs) = (
+            plan.kEqVRow, modelFacts.gaugeRoPE, modelFacts.gaugeRoPECodecs, modelFacts.tucker3dCodecs)
         (options.mtp, options.mtpBlockSize, options.mtpPrefix) = (plan.drafts, configuration.mtpBlockSize, mtpPrefix)
         (options.pacer, options.prefillScratch, options.fusedPrefillD512Plan) = (
             prefillPacer, modelFacts.prefillScratch, modelFacts.fusedPrefillD512Plan
@@ -384,7 +385,8 @@ extension MLXInferenceEngine {
             kEqVRow: sharedKVRowLayout, ringShards: ringShards, ringDistributed: modelFacts.ringDistributed,
             reasoningEffortSteering: modelFacts.reasoningEffortSteering,
             defaultReasoningEffort: configuration.reasoningEffort,
-            ropeLabel: modelFacts.ropeStatus.ropeLabel)
+            ropeLabel: modelFacts.ropeStatus.ropeLabel,
+            usesTucker3DKV: !modelFacts.tucker3dCodecs.isEmpty)
     }
 
     func checkedSampling(_ request: GenerationRequest) async throws(BasaltError) -> (

@@ -123,13 +123,14 @@ extension ComposeFile {
 }
 
 extension ComposeFile.Walk {
-    mutating func routes(_ node: Node) -> [AnswerRoute] {
+    mutating func routes(_ node: Node, path routesPath: String? = nil) -> [AnswerRoute] {
+        let basePath = routesPath ?? "\(prefix).answer.routes"
         guard let items = node.sequence, !items.isEmpty else {
-            issue("\(prefix).answer.routes", node, "a list of routes, each with when, model and an optional fallback")
+            issue(basePath, node, "a list of routes, each with when, model and an optional fallback")
             return []
         }
         return items.enumerated().compactMap { index, item in
-            let path = "\(prefix).answer.routes[\(index)]"
+            let path = "\(basePath)[\(index)]"
             guard let field = fields(item, path: path, section: "route") else { return nil }
             var route = AnswerRoute(
                 model: text(field["model"], "\(path).model") ?? "",

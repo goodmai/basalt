@@ -412,7 +412,7 @@ public struct WhiteningTransform: Sendable, Equatable {
         let wArray = MLXArray(wWhit, [projectedDim, hiddenDim])
         let centered = hidden.asType(.float32) - muArray
         let projected = matmul(centered, wArray.transposed(1, 0))
-        let norm = MLX.sqrt((projected * projected).sum(axis: -1, keepDims: true) + MLXArray(Float(1e-12)))
+        let norm = MLX.maximum(MLX.sqrt((projected * projected).sum(axis: -1, keepDims: true)), MLXArray(Float(1e-12)))
         return (projected / norm).asType(.float16)
     }
 

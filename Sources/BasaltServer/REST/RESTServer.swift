@@ -3,6 +3,7 @@ import Hummingbird
 import ServiceLifecycle
 import Logging
 import BasaltCore
+import BasaltHarness
 
 package struct RESTServer: Sendable {
 
@@ -25,6 +26,7 @@ package struct RESTServer: Sendable {
     private(set) var hitlClock: @Sendable () -> Double = { Date().timeIntervalSince1970 }
     private(set) var researchTools = false
     private(set) var toolFilter = MCPToolFilter.standard
+    private(set) var graphServices: GraphServices?
     private(set) var onReady: (@Sendable (Int) -> Void)?
 
     let shutdownDeadline: Duration
@@ -211,9 +213,11 @@ package struct RESTServer: Sendable {
         ImagesController(synthesizer: imageSynthesizer, pipelines: registry, storeDirectory: imageStoreDirectory).add(to: oai)
         VideoGenerationController(synthesizer: videoSynthesizer, pipelines: registry, storeDirectory: videoStoreDirectory).add(to: oai)
         oai.post("/ocr", use: OCRController(orchestrator: orchestrator).ocr)
-        let pipelineController = PipelineController(registry: registry, chat: orchestrator)
+        let pipelineController = PipelineController(registry: registry, chat: orchestrator, graphServices: resolvedGraphServices(defaultId: defaultId, registry: registry))
         oai.post("/pipeline", use: pipelineController.pipeline)
         oai.post("/pipelines/{name}", use: pipelineController.pipeline)
+        oai.post("/graph", use: pipelineController.pipeline)
+        oai.post("/graphs/{name}", use: pipelineController.pipeline)
         if let compose { ComposeController(control: compose).add(to: oai) }
         HealthRoutes(orchestrator: orchestrator, compose: compose).add(to: oai)
     }
@@ -300,6 +304,32 @@ extension RESTServer {
         server.researchTools = enabled
         server.toolFilter = filter
         return server
+    }
+
+    package func withGraphServices(_ services: GraphServices) -> RESTServer {
+        var server = self
+        server.graphServices = services
+        return server
+    }
+
+    private func resolvedGraphServices(defaultId: String, registry: PipelineRegistry) -> GraphServices {
+        if let graphServices { return graphServices }
+        let library = HarnessExperienceLibrary(rootDirectory: HarnessExperienceLibrary.defaultRoot)
+        let mcp = MCPServer(orchestrator: orchestrator, modelId: defaultId, library: library)
+            .withDecisions(decisions)
+            .withPipeline(pipeline)
+            .withPipelines(registry)
+            .withResearchTools(researchTools)
+            .withToolFilter(toolFilter)
+            .withHITLApprovals(hitlApprovals)
+        var services = GraphServices(
+            toolExecutor: { name, args throws(BasaltError) in try await mcp.invokeInProcess(name, arguments: args) },
+            semanticCache: SemanticCacheActor(embedder: embeddings),
+            harnessLibrary: library,
+            hitlApprovals: hitlApprovals
+        )
+        services.now = hitlClock
+        return services
     }
 
     static func metricsResponse(_ orchestrator: any ModelOrchestrating) async -> Response {

@@ -60,6 +60,15 @@ package struct GGUFImporter: Sendable {
         guard keys > 0, values > 0, keyDim > 0, valueDim > 0, values % keys == 0 else {
             throw BasaltError.modelConfigurationInvalid(path: path, reason: "linear attention heads must be positive and value heads a multiple of key heads (\(keys) key, \(values) value)")
         }
+        if let modelType, GGUFQwen4ExpLayout.ggufArchitectures.contains(modelType) || modelType == "qwen4_edge" {
+            let interval = (text["full_attention_interval"] as? Int) ?? 4
+            guard interval > 0 else {
+                throw BasaltError.modelConfigurationInvalid(path: path, reason: "full_attention_interval must be positive (\(interval))")
+            }
+            return GGUFQwen4ExpLayout(
+                keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim,
+                fullAttentionInterval: interval, prefix: prefix)
+        }
         if modelType == GGUFQwen3NextLayout.modelType {
             let interval = (text["full_attention_interval"] as? Int) ?? 4
             guard interval > 0 else {
@@ -77,6 +86,12 @@ package struct GGUFImporter: Sendable {
         let groupSize: Int
     }
 
+    private struct ImportedTensorResult {
+        let arrays: [String: MLXArray]
+        let native: (base: String, entry: GGUFNativeLoader.Entry)?
+        let layerQuant: (base: String, quant: LayerQuant)?
+    }
+
     package func run(output: URL, template: URL) throws -> Summary {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         var writer = ShardWriter(directory: output, maxBytes: 4 << 30, metadata: ["format": "mlx"])
@@ -91,42 +106,54 @@ package struct GGUFImporter: Sendable {
                 summary.skipped.append(tensor.name)
                 continue
             }
-            let base = plan.target.hasSuffix(".weight") ? String(plan.target.dropLast(".weight".count)) : plan.target
-            let preTensor = tensor.name.hasSuffix(".weight")
-                ? file.tensor(String(tensor.name.dropLast(".weight".count)) + ".pre_scale")
-                : nil
-            let arrays: [String: MLXArray]
-            if canDirectRepackQ4_0(tensor, plan, preScale: preTensor) {
-                arrays = try repackQ4_0(tensor, plan, base: base)
-                layers[base] = LayerQuant(bits: GGUFQ4Repacker.bits, groupSize: GGUFQ4Repacker.groupSize)
-                summary.bits[GGUFQ4Repacker.bits, default: 0] += 1
-            } else if grid == .native, plan.bits != nil, tensor.dims.count == 2, tensor.type.block.elements > 1 {
-                var built = packed(tensor, plan, base: base)
-                if let preTensor {
-                    built[base + ".pre_scale"] = MLXArray(file.floats(preTensor), [preTensor.count])
-                }
-                arrays = built
-                natives[base] = GGUFNativeLoader.Entry(
-                    type: tensor.type.name,
-                    inputOrder: arrays[base + ".input_order"] == nil ? nil : true,
-                    hadamardBlock: preTensor != nil ? macaqBlock : nil,
-                    preScale: preTensor != nil ? true : nil)
-                summary.types[tensor.type.name, default: 0] += 1
-            } else {
-                let bits = (grid == .native && tensor.dims.count != 3) ? nil : plan.bits.map { max($0, minimumBits) }
-                arrays = convert(tensor, plan, bits: bits, preScale: preTensor, macaqBlock: macaqBlock)
-                if let bits {
-                    layers[base] = LayerQuant(bits: bits, groupSize: groupSize)
-                    summary.bits[bits, default: 0] += 1
-                }
-            }
+            let result = try importTensorArrays(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
+            if let lq = result.layerQuant { layers[lq.base] = lq.quant }
+            if let nat = result.native { natives[nat.base] = nat.entry }
             summary.tensors += 1
-            summary.bytes += arrays.values.reduce(0) { $0 + $1.nbytes }
-            try writer.add(arrays)
+            summary.bytes += result.arrays.values.reduce(0) { $0 + $1.nbytes }
+            try writer.add(result.arrays)
         }
         _ = try writer.finish()
         try writeConfig(template: template, output: output, layers: layers, natives: natives)
         return summary
+    }
+
+    private func importTensorArrays(
+        _ tensor: GGUFTensor, plan: GGUFTensorPlan, macaqBlock: Int?, summary: inout Summary
+    ) throws -> ImportedTensorResult {
+        let base = plan.target.hasSuffix(".weight") ? String(plan.target.dropLast(".weight".count)) : plan.target
+        let preTensor = tensor.name.hasSuffix(".weight")
+            ? file.tensor(String(tensor.name.dropLast(".weight".count)) + ".pre_scale")
+            : nil
+        let canNativePack = tensor.dims.count == 2 || (tensor.dims.count == 3 && IQMetalKernels.supports(tensor.type))
+        if canDirectRepackQ4_0(tensor, plan, preScale: preTensor) {
+            let arrays = try repackQ4_0(tensor, plan, base: base)
+            summary.bits[GGUFQ4Repacker.bits, default: 0] += 1
+            return ImportedTensorResult(
+                arrays: arrays, native: nil,
+                layerQuant: (base, LayerQuant(bits: GGUFQ4Repacker.bits, groupSize: GGUFQ4Repacker.groupSize)))
+        }
+        if grid == .native, plan.bits != nil, canNativePack, tensor.type.block.elements > 1 {
+            var built = packed(tensor, plan, base: base)
+            if let preTensor {
+                built[base + ".pre_scale"] = MLXArray(file.floats(preTensor), [preTensor.count])
+            }
+            let entry = GGUFNativeLoader.Entry(
+                type: tensor.type.name,
+                inputOrder: built[base + ".input_order"] == nil ? nil : true,
+                hadamardBlock: preTensor != nil ? macaqBlock : nil,
+                preScale: preTensor != nil ? true : nil)
+            summary.types[tensor.type.name, default: 0] += 1
+            return ImportedTensorResult(arrays: built, native: (base, entry), layerQuant: nil)
+        }
+        let bits = (grid == .native && tensor.dims.count != 3) ? nil : plan.bits.map { max($0, minimumBits) }
+        let arrays = convert(tensor, plan, bits: bits, preScale: preTensor, macaqBlock: macaqBlock)
+        var layerQuant: (base: String, quant: LayerQuant)?
+        if let bits {
+            layerQuant = (base, LayerQuant(bits: bits, groupSize: groupSize))
+            summary.bits[bits, default: 0] += 1
+        }
+        return ImportedTensorResult(arrays: arrays, native: nil, layerQuant: layerQuant)
     }
 
     static func macaqHadamardBlock(in file: GGUFFile) -> Int? {
@@ -140,8 +167,11 @@ package struct GGUFImporter: Sendable {
     }
 
     func packed(_ tensor: GGUFTensor, _ plan: GGUFTensorPlan, base: String) -> [String: MLXArray] {
+        let shape = tensor.dims.count == 3
+            ? [tensor.dims[2], tensor.dims[1], (tensor.rowLength / tensor.type.block.elements) * tensor.type.block.bytes]
+            : [tensor.count / tensor.rowLength, tensor.byteCount / (tensor.count / tensor.rowLength)]
         let rows = tensor.count / tensor.rowLength
-        var weight = MLXArray([UInt8](file.payload(tensor)), [rows, tensor.byteCount / rows])
+        var weight = MLXArray([UInt8](file.payload(tensor)), shape)
         var arrays: [String: MLXArray] = [:]
         switch plan.transform {
         case .vHeadRows(let from): weight = Self.regroupRows(weight, from: from, order: layout.tiledToGrouped(rows == layout.valueHeads ? 1 : layout.valueHeadDim))
@@ -151,7 +181,9 @@ package struct GGUFImporter: Sendable {
         arrays[plan.target] = weight
         return arrays
     }
+}
 
+extension GGUFImporter {
     func convert(
         _ tensor: GGUFTensor,
         _ plan: GGUFTensorPlan,

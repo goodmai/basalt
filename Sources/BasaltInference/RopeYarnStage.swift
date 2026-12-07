@@ -13,11 +13,7 @@ enum RopeYarnStage {
         let effectiveContext: Int
     }
 
-    static let modelTypes: Set<String> = [
-        "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
-        "qwen3_6", "qwen3.6", "qwen3_6_moe",
-        "qwen3_8", "qwen3.8", "qwen3_8_moe", "qwen3.8_moe",
-    ]
+    static var modelTypes: Set<String> { ModelCapabilities.gaugeRoPEModelTypes }
 
     static func nativeContext(at directory: URL) -> Int? {
         guard let root = loadConfig(at: directory) else { return nil }

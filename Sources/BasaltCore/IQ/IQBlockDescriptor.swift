@@ -1,6 +1,7 @@
 import Foundation
 
 public enum IQQuantFormat: String, Sendable, Equatable, Hashable, CaseIterable {
+    case q2_0
     case q2K
     case q3K
     case q4K
@@ -15,6 +16,7 @@ public enum IQQuantFormat: String, Sendable, Equatable, Hashable, CaseIterable {
 
     public var ggmlType: GGMLType {
         switch self {
+        case .q2_0: .q2_0
         case .q2K: .q2K
         case .q3K: .q3K
         case .q4K: .q4K
@@ -143,6 +145,10 @@ public struct IQBlockDescriptor: Sendable, Equatable, Hashable {
         ggmlType: .q6K, family: .kQuant, hasImportanceMatrixSupport: true,
         lutSizeBytes: 0, distortionFactor: 0.94, supportsFusedKernel: false)
 
+    public static let q2_0 = IQBlockDescriptor(
+        ggmlType: .q2_0, family: .blockQuant, hasImportanceMatrixSupport: false,
+        lutSizeBytes: 0, distortionFactor: 1.06, supportsFusedKernel: true)
+
     public static let q8_0 = IQBlockDescriptor(
         ggmlType: .q8_0, family: .blockQuant, hasImportanceMatrixSupport: false,
         lutSizeBytes: 0, distortionFactor: 0.92, supportsFusedKernel: false)
@@ -152,11 +158,11 @@ public struct IQBlockDescriptor: Sendable, Equatable, Hashable {
     ]
 
     public static let kQuantAnchors: [IQBlockDescriptor] = [
-        .q2K, .q3K, .q4K, .q5K, .q6K, .q8_0,
+        .q2_0, .q2K, .q3K, .q4K, .q5K, .q6K, .q8_0,
     ]
 
     public static let all: [IQBlockDescriptor] = [
-        .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .q2K, .iq3XXS, .iq3S, .q3K, .iq4XS, .iq4NL, .q4K, .q5K, .q6K, .q8_0,
+        .iq1S, .iq1M, .iq2XXS, .iq2XS, .iq2S, .q2_0, .q2K, .iq3XXS, .iq3S, .q3K, .iq4XS, .iq4NL, .q4K, .q5K, .q6K, .q8_0,
     ]
 
     private static let byType: [GGMLType: IQBlockDescriptor] = Dictionary(

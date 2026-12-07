@@ -124,7 +124,7 @@ package enum GSQRCOConverter {
         return out
     }
 
-    private static func linearGeometry(_ mod: Module) -> (out: Int, inp: Int, hasBias: Bool)? {
+    package static func linearGeometry(_ mod: Module) -> (out: Int, inp: Int, hasBias: Bool)? {
         if let ql = mod as? QuantizedLinear, ql.globalScale == nil {
             return (ql.weight.dim(0), ql.weight.dim(1) * 32 / ql.bits, ql.bias != nil)
         }
@@ -277,8 +277,11 @@ extension GSQRCOConverter {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         var entries: [String: GGUFNativeLoader.Entry] = [:]
         for (path, mod) in model.namedModules() {
-            guard let g = mod as? GGUFLinear else { continue }
-            entries[path] = GGUFNativeLoader.Entry(type: g.type.name, inputOrder: g.inputOrder == nil ? nil : true)
+            if let g = mod as? GGUFLinear {
+                entries[path] = GGUFNativeLoader.Entry(type: g.type.name, inputOrder: g.inputOrder == nil ? nil : true)
+            } else if let sw = mod as? GSQRCOSwitchLinear {
+                entries[path] = GGUFNativeLoader.Entry(type: sw.spec.type.name)
+            }
         }
         var writer = ShardWriter(directory: output, maxBytes: maxShardBytes, metadata: ["format": "mlx"])
         var totalBytes = 0

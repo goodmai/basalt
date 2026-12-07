@@ -2,9 +2,17 @@ import Foundation
 
 public struct ExpertStreaming: Sendable, Equatable {
     public var cacheBytes: ByteCount?
+    public var wireArena: Bool
+    public var ngramRowCacheBytes: ByteCount?
 
-    public init(cacheBytes: ByteCount? = nil) {
+    public init(
+        cacheBytes: ByteCount? = nil,
+        wireArena: Bool = true,
+        ngramRowCacheBytes: ByteCount? = nil
+    ) {
         self.cacheBytes = cacheBytes
+        self.wireArena = wireArena
+        self.ngramRowCacheBytes = ngramRowCacheBytes
     }
 
     public static func isDisabledByEnvironment(

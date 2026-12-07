@@ -22,12 +22,8 @@ public enum ModelFamilyAliases {
     public static func registerAll() async {
         let llm = LLMTypeRegistry.shared
         let decoder = JSONDecoder.json5()
-        await llm.registerModelType("qwen3_5_moe_text") {
-            Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: $0))
-        }
-        for type in ["lfm3", "lfm-3"] {
-            await llm.registerModelType(type) { LFM3Model(try decoder.decode(LFM3Configuration.self, from: $0)) }
-        }
+        await registerQwen3Variants(llm: llm, vlm: VLMTypeRegistry.shared, decoder: decoder)
+        await llm.registerModelType("lfm-3") { LFM3Model(try decoder.decode(LFM3Configuration.self, from: $0)) }
         for type in ["lfm3_moe", "lfm-3-moe"] {
             await llm.registerModelType(type) { LFM2MoEModel(try decoder.decode(LFM2MoEConfiguration.self, from: $0)) }
         }
@@ -44,17 +40,24 @@ public enum ModelFamilyAliases {
         for type in ["hunyuan", "hunyuan_mt", "hunyuan-mt"] {
             await llm.registerModelType(type) { HunyuanModel(try decoder.decode(HunyuanConfiguration.self, from: $0)) }
         }
-        let vlm = VLMTypeRegistry.shared
-        for type in ["lfm3_vl", "lfm3-vl"] {
-            await vlm.registerModelType(type) { LFM3VL(try decoder.decode(LFM3VLConfiguration.self, from: $0)) }
-        }
-        for type in ["lfm3_audio", "lfm3-audio"] {
-            await vlm.registerModelType(type) { LFM3Audio(try decoder.decode(LFM3AudioConfiguration.self, from: $0)) }
-        }
-        for type in ["lfm3_omni", "lfm3-omni"] {
-            await vlm.registerModelType(type) { LFM3Omni(try decoder.decode(LFM3OmniConfiguration.self, from: $0)) }
-        }
         await registerFastWeightModels()
+    }
+
+    private static func registerQwen3Variants(
+        llm: ModelTypeRegistry<LanguageModel>, vlm: ModelTypeRegistry<LanguageModel>, decoder: JSONDecoder
+    ) async {
+        for type in ["qwen3_8", "qwen3.8", "qwen3_6", "qwen3.6"] {
+            await llm.registerModelType(type) { MLXLLM.Qwen35Model(try decoder.decode(MLXLLM.Qwen35Configuration.self, from: $0)) }
+            await vlm.registerModelType(type) { MLXVLM.Qwen35(try decoder.decode(MLXVLM.Qwen35Configuration.self, from: $0)) }
+        }
+        for type in ["qwen3_8_moe", "qwen3.8_moe", "qwen3_6_moe"] {
+            await llm.registerModelType(type) { MLXLLM.Qwen35MoEModel(try decoder.decode(MLXLLM.Qwen35Configuration.self, from: $0)) }
+            await vlm.registerModelType(type) { MLXVLM.Qwen35MoE(try decoder.decode(MLXVLM.Qwen35Configuration.self, from: $0)) }
+        }
+        let textTypes = ["qwen3_5_moe_text", "qwen3_6_text", "qwen3.6_text", "qwen3_6_moe_text", "qwen3_8_text", "qwen3.8_text", "qwen3_8_moe_text", "qwen3.8_moe_text"]
+        for type in textTypes {
+            await llm.registerModelType(type) { Qwen35TextModel(try decoder.decode(Qwen35TextConfiguration.self, from: $0)) }
+        }
     }
 
     private static func registerFastWeightModels() async {
@@ -162,10 +165,17 @@ struct ModelCapabilities: Equatable, Sendable {
             reason: "model_type '\(modelType ?? "none")' has no verified quantized KV cache, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
     }
 
-    static let gaugeRoPEModelTypes: Set<String> = [
-        "qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_8", "qwen3.8",
-        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_8_moe", "qwen3.8_moe",
+    static let qwen35DenseModelTypes: [String] = [
+        "qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_6_text", "qwen3.6_text",
+        "qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text",
     ]
+
+    static let qwen35MoEModelTypes: [String] = [
+        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_6_moe_text",
+        "qwen3_8_moe", "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text",
+    ]
+
+    static let gaugeRoPEModelTypes: Set<String> = Set(qwen35DenseModelTypes + qwen35MoEModelTypes)
 
     static func gaugeRoPELayout(
         _ precision: KVPrecision?, config: [String: Any]?, ropeYarn: Double?, path: String
@@ -209,10 +219,11 @@ struct ModelCapabilities: Equatable, Sendable {
         let gdn2 = ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])
         let raon1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .grammarJumpForward])
         let qwen4 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
+        let qwen4Exp = ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])
         let table: [([String], ModelCapabilities)] = [
             (["llama", "qwen3", "qwen3_moe", "mimo", "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2", "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense"], attention),
-            (["qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_8", "qwen3.8", PrismHadamard.modelType], qwen35),
-            (["qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3_8_moe", "qwen3.8_moe"], qwen35),
+            (qwen35DenseModelTypes + [PrismHadamard.modelType], qwen35),
+            (qwen35MoEModelTypes, qwen35),
             ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
             ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
             (["gemma3", "gemma3_text"], gemma3),
@@ -227,7 +238,7 @@ struct ModelCapabilities: Equatable, Sendable {
             ([BailingHybridModel.modelType], bailingHybrid),
             ([Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon1),
             (Qwen4Model.supportedModelTypes, qwen4),
-            (Qwen4ExpModel.supportedModelTypes, qwen4),
+            (Qwen4ExpModel.supportedModelTypes, qwen4Exp),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),

@@ -18,7 +18,7 @@ extension ComposeProfileCatalog {
         make24GBVideoLingBot(),
         make36GBStudioEdit2K(),
         make64GBClusterDiLoCo(),
-    ] + inklingAgents + translateGemmaSpecialists + hyMT3Specialists + drTuluSpecialists + edge0Profiles
+    ] + inklingAgents + translateGemmaSpecialists + hyMT3Specialists + drTuluSpecialists + edge0Profiles + qwen4ExpProfiles
 
     public static var v22YAML: [String: String] {
         Dictionary(uniqueKeysWithValues: v22Specialists.map { ($0.id, $0.yaml) })

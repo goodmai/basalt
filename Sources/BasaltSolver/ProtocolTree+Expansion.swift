@@ -20,7 +20,7 @@ extension ProtocolTree {
             var childState = nodes[parent].state
             guard let res = try? childState.step(action) else { continue }
             envStepCount += 1
-            let h = ProtocolNode<Environment>.hashObservation(childState.observation)
+            let h = childState.stateCycleHash
             let item = (action, childState, res, h)
             let isRepeat = ancestors.contains(h) || (parent == 0 && visitedRootHashes.contains(h))
             if !isRepeat { nonCycle.append(item) } else { fallback.append(item) }

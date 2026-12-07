@@ -177,7 +177,7 @@ extension EditOpExecutor {
             throw WeightCopyError.invalidOperation("'\(tensorName)' must name a .weight tensor of a linear layer")
         }
         let path = String(tensorName.dropLast(".weight".count))
-        guard let module = model.namedModules().first(where: { $0.0 == path })?.1 else {
+        guard let module = MLXInferenceEngine.resolveModule(at: path, in: model) else {
             throw WeightCopyError.invalidOperation("module '\(path)' not found")
         }
         let base: Linear

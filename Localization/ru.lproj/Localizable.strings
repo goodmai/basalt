@@ -257,9 +257,15 @@
 "QTIP Trellis" = "Решётка QTIP";
 "QTIP Mixed Budget" = "Смешанный бюджет QTIP";
 "GSQ-RCO Mixed" = "Смешанный GSQ-RCO";
+"GGUF Q2_0 (64-Block 2-Bit)" = "GGUF Q2_0 (64-блочный 2-бит)";
+"Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels." = "Упаковывает веса Linear и SwitchLinear в 64-элементные блоки GGUF Q2_0 (2.25 bpw) для нативных ядер Metal.";
 "Dense (BF16 / FP16)" = "Плотный (BF16 / FP16)";
 "GaugeRoPE KV Codec (Weights Unchanged)" = "KV-кодек GaugeRoPE (веса без изменений)";
 "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)." = "Копирует веса без изменений и сохраняет откалиброванный KV-кодек для --kv-bits gaugerope (Qwen 3.5, 3.6 и 3.8).";
+"Tucker-3D + GaugeRoPE Surgery" = "Хирургия Tucker-3D + GaugeRoPE";
+"Latent KV Heads" = "Латентные KV-головы";
+"1 (3D-MLA)" = "1 (3D-MLA)";
+"Converts GQA heads via Hessian-weighted Tucker-3D + GaugeRoPE surgery and stores latent KV codecs." = "Преобразует GQA-головы через взвешенный по гессиану Tucker-3D + GaugeRoPE и сохраняет латентные KV-кодеки.";
 "Use OCP MXFP4 Microscaling (E2M1 + E8M0)" = "Микроформат OCP MXFP4 (E2M1 + E8M0)";
 "Bit-width" = "Разрядность";
 "Group Size" = "Размер группы";

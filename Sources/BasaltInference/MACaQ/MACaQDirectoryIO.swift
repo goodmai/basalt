@@ -199,6 +199,7 @@ extension MACaQRefiner {
             BasisTransformNativeLoader.lirQuantConfigKey,
             "qtip_quantization",
             "gguf_quantization",
+            Tucker3DGaugeConfig.configKey,
         ]
         for key in customKeys where json[key] != nil {
             throw BasaltError.invalidRequestStructure(details: "macaq: source checkpoint already uses custom block layout (\(key))")

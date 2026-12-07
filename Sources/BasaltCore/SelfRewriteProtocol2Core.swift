@@ -217,6 +217,11 @@ public struct SelfEditProgressUpdate: Sendable, Codable, Equatable {
     }
 }
 
+public enum SelfRewriteGraderKind: String, Sendable, Codable, Equatable, CaseIterable {
+    case math
+    case translation
+}
+
 public struct SelfEditRunRequest: Sendable {
     public let sessionId: String
     public let split: PairedDatasetSplit
@@ -231,6 +236,12 @@ public struct SelfEditRunRequest: Sendable {
     public var gateRequest: GateRequest? = nil
     public var seeds: [UInt64] = [42]
     public var maxEvalTokens: Int = 512
+    public var maxEditorTokens: Int = 1024
+    public var editorThinking: Bool = false
+    public var startingDiagnosisCount: Int = 0
+    public var grader: SelfRewriteGraderKind = .math
+    public var editorName: String = "local"
+    public var allowCloudEditor: Bool = false
 
     public init(
         sessionId: String,

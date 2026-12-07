@@ -6,6 +6,7 @@ import MLXLMCommon
 package struct AdapterWeightMerger {
     let legacy: LoRAUpdate?
     let basis: BasisMergePayload?
+    let edit: EditAdapterMergePayload?
     let extras: [String: MLXArray]
 
     var scale: Float { legacy?.scale ?? 1.0 }
@@ -19,6 +20,13 @@ package struct AdapterWeightMerger {
         moeFuseMean: Bool = false,
         quantization: BaseConfiguration.PerLayerQuantization? = nil
     ) throws {
+        if EditAdapter.isEditAdapterDirectory(directory) {
+            self.legacy = nil
+            self.basis = nil
+            self.edit = try EditAdapterMergePayload.load(directory: directory, keys: keys)
+            self.extras = [:]
+            return
+        }
         let extrasLoaded: [String: MLXArray]
         do {
             extrasLoaded = try LoRAUpdate.loadLongLoRAExtras(in: directory, modelKeys: keys)
@@ -42,6 +50,7 @@ package struct AdapterWeightMerger {
                 keys: keys,
                 quantization: quantization
             )
+            self.edit = nil
             self.extras = extrasLoaded
             return
         }
@@ -49,6 +58,7 @@ package struct AdapterWeightMerger {
             let loaded = try LoRAUpdate(directory: directory, keys: keys, baseContext: baseContext, moeFuseMean: moeFuseMean)
             self.legacy = loaded
             self.basis = nil
+            self.edit = nil
             self.extras = loaded.extras
         } catch let failure as WeightConverter.Failure {
             throw failure
@@ -60,10 +70,13 @@ package struct AdapterWeightMerger {
     }
 
     func hasWeightTransform(for base: String) -> Bool {
-        legacy?.pairs[base] != nil || legacy?.denseDeltas["\(base).weight"] != nil || legacy?.ia3Vectors[base] != nil || basis?.weightOps[base] != nil
+        legacy?.pairs[base] != nil || legacy?.denseDeltas["\(base).weight"] != nil || legacy?.ia3Vectors[base] != nil || basis?.weightOps[base] != nil || edit?.weightOps[base] != nil
     }
 
     func mergedWeight(_ weight: MLXArray, base: String) throws(WeightConverter.Failure) -> MLXArray {
+        if let ops = edit?.weightOps[base] {
+            return try EditAdapterMergePayload.apply(ops, to: weight, key: "\(base).weight")
+        }
         if let op = basis?.weightOps[base] {
             return try op.apply(to: weight, layer: base)
         }
@@ -92,6 +105,9 @@ package struct AdapterWeightMerger {
     }
 
     func transformedBias(_ existingBias: MLXArray, base: String) throws(WeightConverter.Failure) -> MLXArray? {
+        if let ops = edit?.tensorOps["\(base).bias"] {
+            return try EditAdapterMergePayload.apply(ops, to: existingBias, key: "\(base).bias")
+        }
         if let op = basis?.biasOps[base] {
             return try op.merged(existing: existingBias, fallbackDType: existingBias.dtype, layer: base)
         }
@@ -105,6 +121,11 @@ package struct AdapterWeightMerger {
             return (existingBias.asType(.float32) + delta.asType(.float32)).asType(existingBias.dtype)
         }
         return nil
+    }
+
+    func transformedTensor(_ existing: MLXArray, key: String) throws(WeightConverter.Failure) -> MLXArray? {
+        guard let ops = edit?.tensorOps[key] else { return nil }
+        return try EditAdapterMergePayload.apply(ops, to: existing, key: key)
     }
 
     func injectedBias(for base: String, fallbackDType: DType) throws(WeightConverter.Failure) -> MLXArray? {

@@ -4,57 +4,11 @@ import MLXLLM
 import MLXLMCommon
 import MLXVLM
 import MLXHuggingFace
-import Tokenizers
-import Hub
 import BasaltCore
-
-struct TokenizerBridge: MLXLMCommon.Tokenizer {
-    private let upstream: any Tokenizers.Tokenizer
-    init(_ upstream: any Tokenizers.Tokenizer) { self.upstream = upstream }
-    func encode(text: String, addSpecialTokens: Bool) -> [Int] { upstream.encode(text: text, addSpecialTokens: addSpecialTokens) }
-    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens) }
-    func convertTokenToId(_ token: String) -> Int? { upstream.convertTokenToId(token) }
-    func convertIdToToken(_ id: Int) -> String? { upstream.convertIdToToken(id) }
-    var bosToken: String? { upstream.bosToken }
-    var eosToken: String? { upstream.eosToken }
-    var unknownToken: String? { upstream.unknownToken }
-    func applyChatTemplate(
-        messages: [[String: any Sendable]],
-        tools: [[String: any Sendable]]?,
-        additionalContext: [String: any Sendable]?
-    ) throws -> [Int] {
-        do {
-            return try upstream.applyChatTemplate(
-                messages: messages, tools: tools, additionalContext: additionalContext)
-        } catch Tokenizers.TokenizerError.missingChatTemplate {
-            throw MLXLMCommon.TokenizerError.missingChatTemplate
-        } catch {
-            throw error
-        }
-    }
-}
-
-struct DefaultTokenizerLoader: TokenizerLoader {
-    func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
-        if let rwkv = try RWKVWorldTokenizer.load(from: directory) { return rwkv }
-        let bridged = TokenizerBridge(try await MLXInferenceEngine.upstreamTokenizer(at: directory))
-        return MetaspaceBoundaryTokenizer.wrapping(BOSInsertingTokenizer.wrapping(bridged, directory: directory), directory: directory)
-    }
-}
 
 extension MLXInferenceEngine {
     private static let aliasRegistration = Task {
         let registry = LLMTypeRegistry.shared
-        for type in ["qwen3_8", "qwen3.8", "qwen3_6", "qwen3.6"] {
-            await registry.registerModelType(type) { data in
-                MLXLLM.Qwen35Model(try JSONDecoder.json5().decode(MLXLLM.Qwen35Configuration.self, from: data))
-            }
-        }
-        for type in ["qwen3_8_moe", "qwen3.8_moe", "qwen3_6_moe"] {
-            await registry.registerModelType(type) { data in
-                MLXLLM.Qwen35MoEModel(try JSONDecoder.json5().decode(MLXLLM.Qwen35Configuration.self, from: data))
-            }
-        }
         await ModelFamilyAliases.registerAll()
         for type in Inkling2Model.modelTypes {
             await registry.registerModelType(type) { data in try Inkling2Model(configurationData: data) }
@@ -173,6 +127,11 @@ extension MLXInferenceEngine {
         return (layout, stored ?? [:])
     }
 
+    private static func loadTucker3DCodecs(at directory: URL) throws(BasaltError) -> [Int: Tucker3DLayerCodec] {
+        guard let manifest = try Tucker3DNativeLoader.manifest(in: directory) else { return [:] }
+        return try Tucker3DCodecStore.load(from: directory, manifest: manifest) ?? [:]
+    }
+
     static func imageToken(in config: [String: Any]?) -> Int? {
         (config?["image_token_id"] ?? config?["image_token_index"]) as? Int
     }
@@ -202,6 +161,7 @@ extension MLXInferenceEngine {
             let keepsState = drafts ? await loaded.perform { $0.mtpDrafter is any StatefulMTPDrafterModel } : false
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
             let steering = await Self.reasoningEffortSteering(in: loaded)
+            let tucker3dCodecs = try Self.loadTucker3DCodecs(at: source)
             let facts = ModelFacts(
                 profile: ModelProfileRegistry.profile(forModelAt: modelPath),
                 samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
@@ -212,6 +172,7 @@ extension MLXInferenceEngine {
                 transcribesAudio: transcribes, prefillScratch: prefillScratch(at: directory),
                 fusedPrefillD512Plan: FusedPrefillD512Plan.detect(config: modelConfig, nax: PrefillAttentionScratch.deviceHasNAX),
                 ropeStatus: rope.status, gaugeRoPE: gaugeRoPE.layout, gaugeRoPECodecs: gaugeRoPE.codecs,
+                tucker3dCodecs: tucker3dCodecs,
                 coDesignHints: CoDesignModelHints(configJSON: modelConfig),
                 reasoningEffortSteering: steering)
             guard attach(loaded, facts: facts, epoch: epoch, warming: true) else { return }
@@ -288,62 +249,6 @@ extension MLXInferenceEngine {
             profile: profile, samplingDefaults: samplingDefaults, controlTokens: controlTokens,
             fingerprint: fingerprint, description: modelDescription,
             reasoningEffortSteering: steering), epoch: modelEpoch)
-    }
-}
-
-extension MLXInferenceEngine {
-    package static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
-        let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
-        let fallback: Config? = try await configuration.modelType == WhisperModel.modelType ? whisperTokenizerConfig : nil
-        guard let tokenizerConfig = try await configuration.tokenizerConfig ?? fallback else { throw Tokenizers.TokenizerError.missingConfig }
-        let (config, data) = (compatibleChatTemplate(in: tokenizerConfig), compatibleRegexes(in: try await configuration.tokenizerData))
-        do {
-            return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: config, tokenizerData: data)
-        } catch Tokenizers.TokenizerError.unsupportedTokenizer(let name) {
-            guard let cls = ["BPE": "PreTrainedTokenizer", "Unigram": "T5Tokenizer"][data.model.type.string() ?? ""] else {
-                throw Tokenizers.TokenizerError.unsupportedTokenizer(name)
-            }
-            return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: standardBPEClass(in: config, className: cls), tokenizerData: data)
-        }
-    }
-
-    static func standardBPEClass(in tokenizerConfig: Config, className: String = "PreTrainedTokenizer") -> Config {
-        guard var entries = tokenizerConfig.dictionary() else { return tokenizerConfig }
-        entries["tokenizer_class"] = Config(className)
-        return Config(entries)
-    }
-
-    static func compatibleRegexes(in tokenizerData: Config) -> Config {
-        guard var entries = tokenizerData.dictionary() else { return tokenizerData }
-        for key in ["normalizer", "pre_tokenizer", "post_processor", "decoder"] {
-            if let section = entries[BinaryDistinctString(key)] { entries[BinaryDistinctString(key)] = rewritingRegexes(section) }
-        }
-        return Config(entries)
-    }
-
-    private static func rewritingRegexes(_ config: Config) -> Config {
-        if let entries = config.dictionary() {
-            return Config(entries.reduce(into: [:]) { result, entry in
-                let regex = entry.key.string == "Regex" ? entry.value.string() : nil
-                result[entry.key] = regex.map { Config(TokenizerRegexCompatibility.compatible($0)) } ?? rewritingRegexes(entry.value)
-            })
-        }
-        if let items = config.array() { return Config(items.map(rewritingRegexes)) }
-        return config
-    }
-
-    static let whisperTokenizerConfig: Config = [
-        "tokenizer_class": "WhisperTokenizer", "bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>", "unk_token": "<|endoftext|>",
-    ]
-
-    static func compatibleChatTemplate(in tokenizerConfig: Config) -> Config {
-        guard let template = tokenizerConfig.chatTemplate.string(), var entries = tokenizerConfig.dictionary() else {
-            return tokenizerConfig
-        }
-        let compatible = ChatTemplateCompatibility.compatible(template)
-        guard compatible != template else { return tokenizerConfig }
-        entries["chat_template"] = Config(compatible)
-        return Config(entries)
     }
 }
 

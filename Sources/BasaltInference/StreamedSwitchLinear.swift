@@ -35,6 +35,7 @@ struct ExpertLayout: Sendable {
     var bias: ExpertTensor?
     var globalScales: [Float]?
     var quantization: (groupSize: Int, bits: Int, mode: QuantizationMode)?
+    var ggmlType: GGMLType? = nil
 
     var expertBytes: ByteCount {
         ByteCount([weight, scales, biases, bias].compactMap { $0?.expertBytes }.reduce(0, +))
@@ -43,6 +44,11 @@ struct ExpertLayout: Sendable {
     var totalBytes: ByteCount { expertBytes * Int64(numExperts) }
 
     var dimensions: (input: Int, output: Int) {
+        if let ggmlType {
+            let rowBytes = max(1, weight.shape.last ?? 1)
+            let (be, bb) = ggmlType.block
+            return ((rowBytes / max(1, bb)) * be, weight.shape.first ?? 0)
+        }
         let columns = weight.shape.last ?? 0
         return (quantization.map { columns * 32 / $0.bits } ?? columns, weight.shape.first ?? 0)
     }
@@ -66,7 +72,7 @@ struct ExpertArrays {
 
 struct ModuleSlots: ~Copyable {
     var table: ExpertSlotTable
-    let buffers: UniqueArray<SlotBuffer>
+    var buffers: UniqueArray<SlotBuffer>
     let arrays: ExpertArrays?
     let expertGlobalScales: [Float]?
     var slotGlobalScales: [Float]
@@ -145,53 +151,6 @@ struct ModuleSlots: ~Copyable {
     }
 }
 
-struct LayerRouter {
-    let scores: (MLXArray) -> MLXArray
-
-    static func resolve(
-        parent: String, modules: [String: Module], parameters: [String: MLXArray]
-    ) -> (router: LayerRouter?, normWeight: MLXArray?) {
-        let parts = parent.split(separator: ".")
-        guard parts.count >= 3 else { return (nil, nil) }
-        let moePath = parts.dropLast().joined(separator: ".")
-        let layerPath = parts.dropLast(2).joined(separator: ".")
-        let normNames = ["post_attention_layernorm", "ffn_norm", "pre_feedforward_layernorm_2", "norm"]
-        let normEntry = normNames.lazy.compactMap { name -> (any UnaryLayer, MLXArray?)? in
-            guard let norm = modules["\(layerPath).\(name)"] as? any UnaryLayer else { return nil }
-            return (norm, parameters["\(layerPath).\(name).weight"])
-        }.first
-        if let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).router.gate"]) as? Linear, let (norm, weight) = normEntry {
-            let expertBias = parameters["\(moePath).expert_bias"]
-            return (LayerRouter { hidden in
-                let normed = norm(hidden)
-                let logits: MLXArray = gate is Quantized
-                    ? gate(normed).asType(.float32)
-                    : (expertBias != nil ? normed.asType(.float32).matmul(gate.weight.asType(.float32).T) : gate(normed))
-                guard let expertBias else { return logits }
-                return MLX.sigmoid(logits.asType(.float32)) + expertBias.asType(.float32)
-            }, weight)
-        }
-        if let gateWeight = parameters["\(moePath).gate.weight"], let (norm, weight) = normEntry {
-            let bias = parameters["\(moePath).gate.e_score_correction_bias"]
-            return (LayerRouter { hidden in
-                let normed = norm(hidden)
-                let logits = matmul(normed.asType(gateWeight.dtype), gateWeight.transposed(1, 0))
-                guard let bias else { return logits }
-                return MLX.sigmoid(logits.asType(.float32)) + bias.asType(.float32)
-            }, weight)
-        }
-        if let proj = modules["\(layerPath).router.proj"] as? Linear {
-            let scale = parameters["\(layerPath).router.scale"]
-            return (LayerRouter { hidden in
-                let rootSize = pow(Float(hidden.dim(-1)), -0.5)
-                let normed = scale.map { MLXFast.rmsNorm(hidden, weight: ($0 * rootSize).asType(hidden.dtype), eps: 1e-6) } ?? hidden
-                return proj(normed)
-            }, normEntry?.1)
-        }
-        return (nil, normEntry?.1)
-    }
-}
-
 final class LayerState {
     let group: Int
     let layer: Int
@@ -206,6 +165,7 @@ final class LayerState {
     var prefillCounts: [Int: Int] = [:]
     var singleToken = false
     var inFlight: ExpertReader.InFlight?
+    var packFlight: PackPrefetchFlight?
 
     init(group: Int, parent: String, modules: [Int], layouts: [ExpertLayout]) {
         self.group = group
@@ -241,16 +201,19 @@ final class LayerState {
 
 final class ExpertStore {
     let layouts: [ExpertLayout]
-    private let files: [FileHandle]
+    fileprivate let files: [FileHandle]
     var modules: UniqueArray<ModuleSlots>
     let groups: [LayerState]
     private let groupOfModule: [Int]
-    private var hasPrefill = false
+    fileprivate var hasPrefill = false
     var warmStart = true
     var skipsNextWarmStart = false
     var nextLayerPrefetch = true
     var stats = ExpertCacheStats()
     var placement: ExpertPlacement?
+    var packSource: ContiguousExpertPack?
+    var wiredBytes: ByteCount = .zero
+    var issuedPackRequests = 0
     private(set) var routing = ExpertRouting()
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
@@ -325,7 +288,7 @@ final class ExpertStore {
     func step(module: Int, x: MLXArray, indices: MLXArray) -> [Int] {
         let state = groups[groupOfModule[module]]
         guard module == state.entry else {
-            state.inFlight.take()?.finish()
+            finishInFlight(state)
             return indices.asType(.int32).asArray(Int32.self).map(Int.init)
         }
         let single = x.size == x.dim(-1)
@@ -343,12 +306,20 @@ final class ExpertStore {
         let routed = indices.asType(.int32).asArray(Int32.self).map(Int.init)
         let predicted = pred?.asArray(Int32.self).map(Int.init) ?? []
         if hasPrefill { warmFromPrefill() }
-        state.inFlight.take()?.finish()
+        finishInFlight(state)
         routing.record(module: state.layer, routed)
         observeDecode(group: state.group, routed: routed)
         observePrediction(on: state, actual: routed)
         if !predicted.isEmpty { startPrefetch(group: state.group + 1, predicted: predicted) }
         return routed
+    }
+
+    func finishInFlight(_ state: LayerState) {
+        state.inFlight.take()?.finish()
+        if let flight = state.packFlight {
+            state.packFlight = nil
+            stats.bytesRead += flight.finish(into: &modules, layouts: layouts)
+        }
     }
 
     func isSingleTokenExit(module: Int) -> Bool {
@@ -358,23 +329,28 @@ final class ExpertStore {
 
     func slots(module: Int, _ ids: [Int]) -> [Int]? {
         let state = groups[groupOfModule[module]]
-        state.inFlight.take()?.finish()
+        finishInFlight(state)
         guard let placement = modules[module].table.place(ids) else { return nil }
-        var loadRequests = requests(module: module, placement.loads)
+        var loadsByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = [(module, placement.loads)]
         for sibling in state.modules where sibling != module {
             if let ahead = modules[sibling].table.place(ids, prefetch: true) {
-                loadRequests += requests(module: sibling, ahead.loads)
+                loadsByModule.append((sibling, ahead.loads))
                 stats.evictions += ahead.evictions
             }
         }
-        ExpertReader.read(loadRequests)
+        if !loadDemandFromPack(group: state.group, loadsByModule: loadsByModule) {
+            let loadRequests = loadsByModule.flatMap { requests(module: $0.module, $0.loads) }
+            ExpertReader.read(loadRequests)
+        }
         stats.hits += ids.count - placement.misses
         stats.misses += placement.misses
         stats.evictions += placement.evictions
         stats.prefetchHits += placement.prefetchHits
         return placement.slots
     }
+}
 
+extension ExpertStore {
     func warmFromPrefill() {
         hasPrefill = false
         let skipping = skipsNextWarmStart
@@ -394,12 +370,12 @@ final class ExpertStore {
         ExpertReader.read(loadRequests)
     }
 
-    private func predictionArray(from state: LayerState, x: MLXArray, topK: Int) -> MLXArray? {
+    func predictionArray(from state: LayerState, x: MLXArray, topK: Int) -> MLXArray? {
         guard nextLayerPrefetch, topK > 0, state.group + 1 < groups.count else { return nil }
         let next = groups[state.group + 1]
         guard next.layer == state.layer + 1, let router = next.router, modules[next.entry].table.capacity >= topK * 2 else { return nil }
         var hidden = x.reshaped(1, x.dim(-1))
-        if let weight = state.normWeight {
+        if !router.expectsHyperInput, let weight = state.normWeight {
             hidden = MLX.where(MLX.abs(weight) .> 1e-6, hidden / weight.asType(hidden.dtype), hidden)
         }
         let scores = router.scores(hidden)
@@ -408,34 +384,39 @@ final class ExpertStore {
         return FusedMoERouterKernel.supports(scores, k: count) ? FusedMoERouterKernel.route(scores, k: count).indices : MLX.argSort(-scores, axis: -1)[0..., ..<count].asType(.int32)
     }
 
-    private func observePrediction(on state: LayerState, actual: [Int]) {
+    func observePrediction(on state: LayerState, actual: [Int]) {
         guard !state.lastPredicted.isEmpty else { return }
         if state.gate.scores.isEmpty { state.gate = ExpertPrefetchGate(topK: state.lastPredicted.count) }
         state.gate.observe(predicted: state.lastPredicted, actual: Set(actual))
         state.lastPredicted.removeAll(keepingCapacity: true)
     }
 
-    private func startPrefetch(group: Int, predicted: [Int]) {
+    func startPrefetch(group: Int, predicted: [Int]) {
         let next = groups[group]
-        next.inFlight.take()?.finish()
+        finishInFlight(next)
         if next.gate.scores.isEmpty { next.gate = ExpertPrefetchGate(topK: predicted.count) }
         next.lastPredicted = predicted
         let candidates = next.gate.select(predicted)
         guard !candidates.isEmpty else { return }
-        var loadRequests: [ExpertReader.Request] = []
+        var aheadByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = []
         for member in next.modules {
             guard let ahead = modules[member].table.place(candidates, prefetch: true, speculative: true) else { continue }
-            loadRequests += requests(module: member, ahead.loads)
+            aheadByModule.append((member, ahead.loads))
             stats.prefetched += ahead.loads.count
             stats.evictions += ahead.evictions
         }
+        guard !aheadByModule.allSatisfy(\.loads.isEmpty) else { return }
+        if startPackPrefetch(group: group, experts: candidates, aheadByModule: aheadByModule) {
+            return
+        }
+        let loadRequests = aheadByModule.flatMap { requests(module: $0.module, $0.loads) }
         guard !loadRequests.isEmpty else { return }
         next.inFlight = ExpertReader.InFlight(loadRequests)
     }
 
-    private func drainAllInFlight() {
+    fileprivate func drainAllInFlight() {
         for state in groups {
-            state.inFlight.take()?.finish()
+            finishInFlight(state)
             state.lastPredicted.removeAll(keepingCapacity: true)
         }
     }
@@ -543,7 +524,13 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
     }
 
     private func project(_ x: MLXArray, _ experts: ExpertArrays, _ indices: MLXArray, sorted: Bool) -> MLXArray {
-        let quantization = experts.scales == nil ? nil : store.layouts[module].quantization
+        let layout = store.layouts[module]
+        if let ggmlType = layout.ggmlType {
+            return GSQRCOExpertMetal.gatherMatmul(
+                x, packed: experts.weight, indices: indices, type: ggmlType,
+                inputDims: layout.dimensions.input)
+        }
+        let quantization = experts.scales == nil ? nil : layout.quantization
         var result =
             if let quantization, let scales = experts.scales {
                 MLX.gatherQuantizedMM(

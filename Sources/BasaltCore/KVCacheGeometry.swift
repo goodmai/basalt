@@ -219,9 +219,13 @@ public struct KVCacheGeometry: Sendable, Equatable {
         let windowedLayers = kinds.filter { $0 == .windowed }.count
         let linear = kinds.filter { $0 == .linear }.count
         let global = Self.fullAttentionShape(c, root: root, heads: heads, kvHeads: kvHeads, headDim: headDim)
-
-        elementsPerToken = Double(full * global.heads * (global.keyDim + global.valueDim))
-        keyElementsPerToken = Double(full * global.heads * global.keyDim)
+        if let tucker = Self.tucker3dKVElements(root: root, fallbackLayers: full) {
+            elementsPerToken = Double(tucker.total)
+            keyElementsPerToken = Double(tucker.keys)
+        } else {
+            elementsPerToken = Double(full * global.heads * (global.keyDim + global.valueDim))
+            keyElementsPerToken = Double(full * global.heads * global.keyDim)
+        }
         windowedElementsPerToken = Self.kvBytesPerToken(
             layers: windowedLayers, kvHeads: kvHeads, headDim: headDim, bytesPerElement: 1
         )
@@ -256,6 +260,17 @@ public struct KVCacheGeometry: Sendable, Equatable {
         let dim = c["global_head_dim"] as? Int ?? headDim
         let globalHeads = c["attention_k_eq_v"] as? Bool == true ? c["num_global_key_value_heads"] as? Int : nil
         return (globalHeads ?? kvHeads, dim, dim)
+    }
+
+    static func tucker3dKVElements(root: [String: Any], fallbackLayers: Int) -> (total: Int, keys: Int)? {
+        guard let raw = root[Tucker3DGaugeConfig.configKey],
+              let data = try? JSONSerialization.data(withJSONObject: raw),
+              let manifest = try? JSONDecoder().decode(Tucker3DManifest.self, from: data),
+              !manifest.layers.isEmpty else {
+            return nil
+        }
+        _ = fallbackLayers
+        return Tucker3DKVGeometry.kvElementsPerToken(manifest: manifest)
     }
 
     public static func load(modelDirectory: URL) -> KVCacheGeometry? {

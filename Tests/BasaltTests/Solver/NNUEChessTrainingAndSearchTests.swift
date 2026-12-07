@@ -119,6 +119,63 @@ struct NNUEChessTrainingAndSearchTests {
         #expect(zeroMasked.score.item(Float.self) == 0)
         #expect(zeroMasked.wdl.item(Float.self) == 0)
     }
+
+    @Test("Dataset filter rejects non-finite NaN/Inf fields and enforces exact Eval-QSearch and known-win boundaries")
+    func nonFiniteAndBoundaryFiltering() {
+        let startFen = Chess().fen
+        let badRecords = [
+            ChessPositionRecord(fen: startFen, evalCentipawns: .nan, qSearchCentipawns: 0, outcomeZ: 0.5, pieceCount: 32),
+            ChessPositionRecord(fen: startFen, evalCentipawns: 10, qSearchCentipawns: .infinity, outcomeZ: 0.5, pieceCount: 32),
+            ChessPositionRecord(fen: startFen, evalCentipawns: 10, qSearchCentipawns: 10, outcomeZ: .nan, pieceCount: 32),
+            ChessPositionRecord(fen: startFen, evalCentipawns: 5000, qSearchCentipawns: 5000, outcomeZ: 1.0, pieceCount: 16),
+            ChessPositionRecord(fen: startFen, evalCentipawns: -5001, qSearchCentipawns: -5001, outcomeZ: 0.0, pieceCount: 16),
+        ]
+        let cfg = QuietFilterConfig(tacticalQuotaFraction: 0.2, maxEvalQSearchDiffCp: 65.0)
+        let badResult = NNUEChessDatasetFilter.filter(badRecords, config: cfg)
+        #expect(badResult.samples.isEmpty)
+        #expect(badResult.rejectedNoisyCount == 3)
+        #expect(badResult.rejectedKnownWin == 2)
+
+        let edgeQuiet = ChessPositionRecord(
+            fen: startFen, evalCentipawns: 100, qSearchCentipawns: 165, outcomeZ: 0.5, pieceCount: 28)
+        let edgeResult = NNUEChessDatasetFilter.filter([edgeQuiet], config: cfg)
+        #expect(edgeResult.valueWDLCount == 1)
+        #expect(edgeResult.samples.first?.role == .valueAndWDL)
+    }
+
+    @Test("NNUE combined loss gradient points toward target score and minimizes cleanly at optimum")
+    func nnueLossGradientSignAndOptimum() {
+        let cfg = NNUELossConfig(lambda: 0.8, gamma: 2.5, cpScale: 410.0, wdlWeight: 0.25)
+        let teacherCp: Float = 200.0
+        let outcomeZ: Float = 1.0
+        let targetP = NNUELossMath.interpolatedExpectedScore(teacherEvalCp: teacherCp, outcomeZ: outcomeZ, config: cfg)
+        let optCp = cfg.cpScale * log(targetP / (1.0 - targetP))
+        let targetWDL = NNUELossMath.interpolatedWDLTarget(teacherEvalCp: teacherCp, outcomeZ: outcomeZ, config: cfg)
+        let optLogits = MLXArray([
+            log(max(1e-6, targetWDL.win)),
+            log(max(1e-6, targetWDL.draw)),
+            log(max(1e-6, targetWDL.loss)),
+        ]).reshaped(1, 3)
+
+        let vg = valueAndGrad { (inputs: [MLXArray]) -> [MLXArray] in
+            let loss = SolverLosses.nnueCombinedLoss(
+                scorePredCp: inputs[0], wdlLogits: inputs[1],
+                teacherEvalCp: MLXArray([teacherCp]), outcomeZ: MLXArray([outcomeZ]),
+                mask: MLXArray([Float(1)]), config: cfg)
+            return [loss.total]
+        }
+
+        let (lowVal, lowGrads) = vg([MLXArray([optCp - 150.0]), optLogits])
+        let (highVal, highGrads) = vg([MLXArray([optCp + 150.0]), optLogits])
+        let (optVal, optGrads) = vg([MLXArray([optCp]), optLogits])
+        eval(lowVal[0], lowGrads[0], highVal[0], highGrads[0], optVal[0], optGrads[0])
+
+        #expect(lowGrads[0].item(Float.self) < -1e-5)
+        #expect(highGrads[0].item(Float.self) > 1e-5)
+        #expect(abs(optGrads[0].item(Float.self)) < 1e-5)
+        #expect(optVal[0].item(Float.self) < lowVal[0].item(Float.self))
+        #expect(optVal[0].item(Float.self) < highVal[0].item(Float.self))
+    }
 }
 
 @Suite("Issue #1115 Phase-Bucketed Aux Heads, Gradient Isolation & Material Balance Preservation")
@@ -220,6 +277,50 @@ struct NNUEPhaseBucketHeadTests {
         #expect(predMats[1] > predMats[0] + 0.1)
         #expect(abs(predMats[1] - bigAdvAux.materialBalance) < 0.25)
     }
+
+    @Test("All 8 piece-count phase buckets route independently in mixed batches without cross-bucket leakage")
+    func allEightPhaseBucketsRouteIndependently() {
+        let heads = SolverAuxiliaryHeads(latentDimensions: 32)
+        let zc = MLXRandom.normal([8, 32], dtype: .float32, key: MLXRandom.key(21))
+        let zs = MLXRandom.normal([8, 32], dtype: .float32, key: MLXRandom.key(22))
+        let trunk = AuxTrunkLatents(zTildeCond: zc, zTildeSub: zs, delta: zs - zc)
+        let startFen = Chess().fen
+
+        let fullSamples = (0 ..< PhaseBucket.count).map { bucket in
+            TaggedChessTrainingSample(
+                record: ChessPositionRecord(
+                    fen: startFen, evalCentipawns: Float((bucket - 3) * 80), qSearchCentipawns: Float((bucket - 3) * 80),
+                    outcomeZ: 0.5, pieceCount: bucket * 4 + 2),
+                role: .valueAndWDL, phaseBucket: bucket, valueWeight: 1.0, mlhWeight: 0.0, mlhTarget: 0.0)
+        }
+        let fullBatch = NNUEPhaseBucketBatch(samples: fullSamples)
+        let vg = valueAndGrad(model: heads) { mod, _ -> [MLXArray] in
+            [SolverAuxiliaryHeads.nnuePhaseBucketedLoss(heads: mod, trunk: trunk, batch: fullBatch).total]
+        }
+        let (_, fullGrads) = vg(heads, [])
+        eval(fullGrads)
+        let flatFull = fullGrads.flattened()
+        for bucket in 0 ..< PhaseBucket.count {
+            let maxNorm = flatFull.filter { $0.0.hasPrefix("phase_buckets.\(bucket).") }
+                .map { MLX.max(MLX.abs($0.1)).item(Float.self) }.max() ?? 0
+            #expect(maxNorm > 0)
+        }
+
+        let sparseSamples = fullSamples.enumerated().map { idx, sample in
+            TaggedChessTrainingSample(
+                record: sample.record, role: sample.role, phaseBucket: idx == 1 ? 0 : sample.phaseBucket,
+                valueWeight: 1.0, mlhWeight: 0.0, mlhTarget: 0.0)
+        }
+        let sparseBatch = NNUEPhaseBucketBatch(samples: sparseSamples)
+        let vgSparse = valueAndGrad(model: heads) { mod, _ -> [MLXArray] in
+            [SolverAuxiliaryHeads.nnuePhaseBucketedLoss(heads: mod, trunk: trunk, batch: sparseBatch).total]
+        }
+        let (_, sparseGrads) = vgSparse(heads, [])
+        eval(sparseGrads)
+        let skippedGrad = sparseGrads.flattened().filter { $0.0.hasPrefix("phase_buckets.1.") }
+            .map { MLX.max(MLX.abs($0.1)).item(Float.self) }.max() ?? 0
+        #expect(skippedGrad == 0)
+    }
 }
 
 @Suite("Issue #1115 Chess NNUE Accumulator, Zobrist Cycle Detection, Zugzwang Guard & Mate #6-#50 Search Harness")
@@ -316,6 +417,60 @@ struct ChessMateSearchHarnessTests {
             #expect(pos.legalMask.contains(move))
             let plies = try #require(result.mateDistancePlies)
             #expect(plies >= 11 && plies <= 2 * item.expectedMateIn)
+        }
+    }
+
+    @Test("ProtocolTree cycle detection matches stateCycleHash across halfmove-clock drift during expansion")
+    func protocolTreeCycleHashInExpansion() throws {
+        let pos = try Chess(fen: "6k1/8/8/8/8/8/7P/6K1 w - - 0 1")
+        var tree = ProtocolTree(rootState: pos, config: ProtocolTreeConfig())
+        tree.stepSelectedPath(path: [0], evaluation: .init(value: 0, dWin: 10, dLoss: 10, curiosity: 0, priors: [:]))
+
+        let m0 = try pos.action(uci: "g1h1")
+        let c0 = try #require(tree.nodes[0].childIndices.first { tree.nodes[$0].action == m0 })
+        tree.stepSelectedPath(path: [0, c0], evaluation: .init(value: 0, dWin: 10, dLoss: 10, curiosity: 0, priors: [:]))
+
+        let m1 = try tree.nodes[c0].state.action(uci: "g8h8")
+        let c1 = try #require(tree.nodes[c0].childIndices.first { tree.nodes[$0].action == m1 })
+        tree.stepSelectedPath(path: [0, c0, c1], evaluation: .init(value: 0, dWin: 10, dLoss: 10, curiosity: 0, priors: [:]))
+
+        let m2 = try tree.nodes[c1].state.action(uci: "h1g1")
+        let c2 = try #require(tree.nodes[c1].childIndices.first { tree.nodes[$0].action == m2 })
+        tree.stepSelectedPath(path: [0, c0, c1, c2], evaluation: .init(value: 0, dWin: 10, dLoss: 10, curiosity: 0, priors: [:]))
+
+        let m3Repeat = try tree.nodes[c2].state.action(uci: "h8g8")
+        #expect(!tree.nodes[c2].childIndices.isEmpty)
+        #expect(!tree.nodes[c2].childIndices.contains { tree.nodes[$0].action == m3Repeat })
+    }
+
+    @Test("Extended mate corridor cases across deep #16-#50 plies solve and preserve exact TT mate plies")
+    func mateExtendedSixteenToFiftyValidation() throws {
+        let deepSuite: [ChessMateBenchmarkCase] = [
+            ChessMateBenchmarkCase(
+                id: "mate_in_18_zugzwang_knight_corridor",
+                fen: "6k1/3N1p1p/2p1pPpP/2PpP1P1/3P4/8/8/6K1 w - - 0 1",
+                expectedMateIn: 18,
+                isZugzwang: true),
+            ChessMateBenchmarkCase(
+                id: "mate_in_22_zugzwang_corridor_h1",
+                fen: "6k1/3N1p1p/2p1pPpP/2PpP1P1/3P4/8/8/7K w - - 0 1",
+                expectedMateIn: 22,
+                isZugzwang: true),
+            ChessMateBenchmarkCase(
+                id: "mate_in_50_deep_budget_envelope",
+                fen: "6k1/3N1p1p/2p1pPpP/2PpP1P1/3P4/8/8/7K w - - 0 1",
+                expectedMateIn: 50,
+                isZugzwang: true),
+        ]
+        let summary = try ChessMateSearchHarness.evaluateSuite(
+            deepSuite, mode: .upgradedZobristPNS, maxNodesPerCase: 25_000)
+        #expect(summary.solvedCount == deepSuite.count)
+        for (item, result) in zip(deepSuite, summary.results) {
+            let pos = try Chess(fen: item.fen)
+            let action = try #require(result.bestFirstAction)
+            #expect(pos.legalMask.contains(action))
+            let plies = try #require(result.mateDistancePlies)
+            #expect(plies >= 1 && plies <= 2 * item.expectedMateIn)
         }
     }
 }

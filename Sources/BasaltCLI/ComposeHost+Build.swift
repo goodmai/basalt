@@ -18,6 +18,9 @@ extension ComposeHost {
                 image: imageSynthesizer(for: view, of: spec, held: held)
             )
         }
+        for (name, graphSystem) in try graphSystems(for: spec, held: held, defaultDecisions: defaultDecisions) {
+            systems[name] = graphSystem
+        }
         return systems
     }
 

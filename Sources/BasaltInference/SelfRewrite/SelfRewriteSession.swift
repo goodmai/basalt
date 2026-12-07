@@ -12,7 +12,7 @@ public struct SelfRewriteSessionConfig: Sendable {
     public let outputDirectory: URL?
     public let topology: Gemma4EditTopology?
     public var transcriptURL: URL?
-    public var maxEditorTokens: Int = 512
+    public var maxEditorTokens: Int = 1024
     public var startingDiagnosisCount: Int = 0
     public var artifactDirectory: URL? = nil
     public var editorSampling: EditorSamplingConfig = EditorSamplingConfig()
@@ -38,7 +38,7 @@ public struct SelfRewriteSessionConfig: Sendable {
         self.outputDirectory = outputDirectory
         self.topology = topology
         self.transcriptURL = nil
-        self.maxEditorTokens = 512
+        self.maxEditorTokens = 1024
         self.maxContextTokens = SelfRewritePromptFormatter.defaultLocalMaxContextTokens
     }
 

@@ -129,6 +129,14 @@ extension ConvertModelSheet {
             recipePicker(draft)
         case .mxfp4, .nvfp4:
             recipePicker(draft)
+        case .qtip, .qtipBudget, .gsqRCO, .ggufQ2_0, .dense, .gaugeRoPE, .tucker3dGaugeRoPE:
+            rateBudgetAndKVParameters(draft)
+        }
+    }
+
+    @ViewBuilder
+    private func rateBudgetAndKVParameters(_ draft: ConversionDraft) -> some View {
+        switch draft.family {
         case .qtip:
             Picker("Trellis Rate", selection: binding(draft, \.qtipRate, refreshOutput: true)) {
                 Text("2.0 bpw").tag(2.0)
@@ -148,11 +156,35 @@ extension ConvertModelSheet {
                 Text("FP16").tag(true)
             }
             .pickerStyle(.segmented)
-        case .gaugeRoPE:
-            Text("Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8).")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+        case .ggufQ2_0, .gaugeRoPE:
+            fixedCaptionParameters(draft)
+        case .tucker3dGaugeRoPE:
+            tucker3dGaugeRoPEParameters(draft)
+        default:
+            EmptyView()
         }
+    }
+
+    @ViewBuilder
+    private func tucker3dGaugeRoPEParameters(_ draft: ConversionDraft) -> some View {
+        Picker("Latent KV Heads", selection: binding(draft, \.tuckerLatentHeads, refreshOutput: true)) {
+            Text("1 (3D-MLA)").tag(1)
+            Text("2").tag(2)
+            Text("4").tag(4)
+        }
+        .pickerStyle(.segmented)
+        Text("Converts GQA heads via Hessian-weighted Tucker-3D + GaugeRoPE surgery and stores latent KV codecs.")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+    }
+
+    private func fixedCaptionParameters(_ draft: ConversionDraft) -> some View {
+        let message = draft.family == .ggufQ2_0
+            ? "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels."
+            : "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
+        return Text(message)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
     }
 
     private func groupSizePicker(_ draft: ConversionDraft) -> some View {
@@ -200,7 +232,9 @@ extension ConvertModelSheet {
             .pickerStyle(.segmented)
         }
     }
+}
 
+extension ConvertModelSheet {
     private func recipePicker(_ draft: ConversionDraft) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {

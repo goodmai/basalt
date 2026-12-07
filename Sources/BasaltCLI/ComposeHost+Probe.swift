@@ -5,7 +5,7 @@ import BasaltServer
 
 extension ComposeHost {
     func probe(_ names: [String], in spec: ComposeSpec) async {
-        let answering = Set(spec.views.flatMap { $0.spec.answerModels })
+        let answering = Set(spec.views.flatMap { $0.spec.answerModels }).union(spec.graphAnswerModels)
         for name in names {
             failures[name] = nil
             guard let model = held[name], Self.probes(model, answering: answering.contains(name)) else { continue }

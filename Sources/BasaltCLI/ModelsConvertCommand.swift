@@ -30,8 +30,11 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "New output directory; required unless --register-cache <org/repo> is supplied")
     var out: String = ""
 
-    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, or gaugerope (experimental, #647: weights unchanged plus a calibrated gaugerope.safetensors codec for --kv-bits gaugerope)")
+    @Option(name: .long, help: "Unified any-to-any quantization target (#546, #547, #569, #929): dense:bf16, dense:f16, affine:<b:g>, mixed:<lo:hi:g>, mxfp4, nvfp4, nf4:<g>, macaq:affine:<b:g>, macaq-lv:4:<g>, macaq-vq:<cb>:<g>, macaq:mxfp4, macaq:moe:<bpw>, flatquant:<b:g>, lirquant:<b:g:k>, qtip:<bpw>, qtip-budget:<bpw>, gsq-rco:<bpw>, q2_0, gaugerope, or tucker3d-gaugerope")
     var to: String?
+
+    @OptionGroup
+    var surgeryOptions: SurgeryConvertOptions
 
     @Option(name: .customLong("register-cache"), help: "Register converted model in local Hugging Face cache as <org/repo> (#546)")
     var registerCache: String?
@@ -152,17 +155,21 @@ struct ConvertSubcommand: AsyncParsableCommand {
     @Option(name: .customLong("cluster-peers"), help: "Comma-separated authenticated peer endpoints (host:port) for distributed Hessian and PV-Tuning calibration (#565)")
     var clusterPeers: [String] = []
 
+    @Flag(name: .customLong("expert-pack"), help: "Write a 16 KiB aligned contiguous <model>.experts pack alongside MoE shards for single-AIO expert streaming when free disk >= pack + 10 GB and RAM < 96 GB (#639)")
+    var expertPack = false
+
     func validate() throws {
         try validateDestinationOptions()
         try validateClusterPeers()
         if moeFuseMean && adapter == nil {
             throw ValidationError("--moe-fuse-mean requires --adapter <dir|repo>")
         }
-        if to != nil {
+        if to != nil || surgeryOptions.hasSurgeryFlag {
             try validateUnifiedToOptions()
             return
         }
         let gsqBPW = try gsqRCOBits()
+        try surgeryOptions.validate(toTarget: nil, hasLegacyConflicts: true)
         try qat.validateLegacyAbsent()
         let recipe = try resolvedSINQRecipe()
         let zeroDequantAllowed = gsqBPW == nil
@@ -200,7 +207,7 @@ struct ConvertSubcommand: AsyncParsableCommand {
     }
 
     mutating func run() async throws {
-        if to != nil { return try await runUnifiedConversion() }
+        if to != nil || surgeryOptions.hasSurgeryFlag { return try await runUnifiedConversion() }
         if source.lowercased().hasSuffix(".gguf") { return try importGGUF() }
         if let spec = experimentalMacaq { return try await convertMACaQ(spec: spec) }
         if let target = try basisTransformCLITarget() { return try await convertBasisTransform(target: target) }
@@ -257,7 +264,8 @@ extension ConvertSubcommand {
     private func acceptsCalibrationCorpus(isGSQRCO: Bool) -> Bool {
         [
             usesPVTune, experimentalMacaqRefine, experimentalMacaq != nil,
-            hasBasisTransformFlag, experimentalQtip != nil, experimentalQtipBudget != nil,
+            hasBasisTransformFlag, surgeryOptions.hasSurgeryFlag,
+            experimentalQtip != nil, experimentalQtipBudget != nil,
             isGSQRCO, aSinq, quantRecipe == .asinq, quantRecipe == .moeRW, qatRefine,
         ].contains(true)
     }

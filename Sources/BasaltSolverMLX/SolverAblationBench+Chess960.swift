@@ -190,3 +190,19 @@ extension SolverAblationRunner {
             options: SearchStepOptions(useEncoderInsteadOfPredictor: variant == .noPredictor, moveDeadline: deadline))
     }
 }
+
+extension SolverAblationRunner {
+    public static func evaluateChess960NNUECalibration(
+        actor: SolverLatentActor,
+        auxiliaryHeads: SolverAuxiliaryHeads,
+        samples: [NNUECalibrationSample],
+        quietThresholdCp: Float = 65.0
+    ) async throws -> ChessNNUECalibrationReport {
+        try await evaluateNNUECalibrationSuite(
+            environment: "chess960",
+            actor: actor,
+            auxiliaryHeads: auxiliaryHeads,
+            samples: samples,
+            quietThresholdCp: quietThresholdCp)
+    }
+}

@@ -3,6 +3,103 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+public final class Qwen4GDNCache: KVCache {
+    public static let maximumRewind = 16
+
+    private struct Checkpoint {
+        let slots: [MLXArray?]
+        let offset: Int
+    }
+
+    private var slots: [MLXArray?] = [nil, nil]
+    private var checkpoints: [Checkpoint] = []
+    public var offset: Int = 0
+    public var maxSize: Int? { nil }
+
+    public init() {}
+
+    public var isTrimmable: Bool { false }
+
+    public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
+        (keys, values)
+    }
+
+    public func isTrimmable(after positions: Int) -> Bool {
+        positions >= 0 && positions <= Self.maximumRewind
+    }
+
+    public subscript(_ index: Int) -> MLXArray? {
+        get { slots[index] }
+        set { slots[index] = newValue }
+    }
+
+    public func advance(_ steps: Int) {
+        offset += steps
+    }
+
+    public var hasCheckpoints: Bool { !checkpoints.isEmpty }
+
+    public func resetCheckpoints(savingCurrent: Bool) {
+        checkpoints.removeAll(keepingCapacity: true)
+        if savingCurrent {
+            checkpoints.append(Checkpoint(slots: slots, offset: offset))
+        }
+    }
+
+    public func pushCheckpoint() {
+        checkpoints.append(Checkpoint(slots: slots, offset: offset))
+        let limit = Self.maximumRewind + 1
+        if checkpoints.count > limit {
+            checkpoints.removeFirst(checkpoints.count - limit)
+        }
+    }
+
+    @discardableResult
+    public func trim(_ n: Int) -> Int {
+        guard n > 0, checkpoints.count > n else { return 0 }
+        checkpoints.removeLast(n)
+        guard let restored = checkpoints.last else { return 0 }
+        slots = restored.slots
+        offset = restored.offset
+        return n
+    }
+
+    public func innerState() -> [MLXArray] {
+        slots.compactMap { $0 }
+    }
+
+    public var state: [MLXArray] {
+        get { slots.compactMap { $0 } }
+        set {
+            slots = [nil, nil]
+            for index in 0 ..< min(2, newValue.count) {
+                slots[index] = newValue[index]
+            }
+            checkpoints.removeAll()
+        }
+    }
+
+    public var metaState: [String] {
+        get { [String(offset)] }
+        set {
+            if let first = newValue.first, let parsed = Int(first) {
+                offset = parsed
+            }
+        }
+    }
+
+    public func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        .none
+    }
+
+    public func copy() -> any KVCache {
+        let copied = Qwen4GDNCache()
+        copied.slots = slots
+        copied.offset = offset
+        return copied
+    }
+}
+
 package final class Qwen4GatedDeltaNet: Module {
     let hiddenSize: Int
     let numVHeads: Int
@@ -62,56 +159,82 @@ package final class Qwen4GatedDeltaNet: Module {
 
     package func callAsFunction(
         _ x: MLXArray,
-        cache: MambaCache? = nil,
+        cache: (any KVCache)? = nil,
         mask: MLXArray? = nil,
         useKernel: Bool? = nil
     ) -> MLXArray {
-        let b = x.dim(0)
-        let s = x.dim(1)
-        let dtype = x.dtype
+        let steps = x.dim(1)
+        if let gdnCache = cache as? Qwen4GDNCache,
+           steps > 1,
+           steps <= Qwen4GDNCache.maximumRewind,
+           gdnCache.offset > 0
+        {
+            gdnCache.resetCheckpoints(savingCurrent: true)
+            var pieces: [MLXArray] = []
+            pieces.reserveCapacity(steps)
+            for idx in 0 ..< steps {
+                let slice = x[0..., idx ..< (idx + 1), 0...]
+                pieces.append(forwardStep(slice, cache: cache, mask: nil, useKernel: useKernel))
+                gdnCache.pushCheckpoint()
+            }
+            return concatenated(pieces, axis: 1)
+        }
+        if let gdnCache = cache as? Qwen4GDNCache {
+            if steps == 1 {
+                if !gdnCache.hasCheckpoints {
+                    gdnCache.resetCheckpoints(savingCurrent: true)
+                }
+            } else {
+                gdnCache.resetCheckpoints(savingCurrent: false)
+            }
+        }
+        let out = forwardStep(x, cache: cache, mask: mask, useKernel: useKernel)
+        if let gdnCache = cache as? Qwen4GDNCache, steps == 1 {
+            gdnCache.pushCheckpoint()
+        }
+        return out
+    }
 
+    private func forwardStep(
+        _ x: MLXArray,
+        cache: (any KVCache)?,
+        mask: MLXArray?,
+        useKernel: Bool?
+    ) -> MLXArray {
+        let (b, s, dtype) = (x.dim(0), x.dim(1), x.dtype)
         var qkv = inProjQKV(x)
         let z = inProjZ(x).reshaped(b, s, numVHeads, headVDim)
         let betaIn = inProjB(x)
         let aIn = inProjA(x)
-
-        let effectiveMask = mask ?? cache?.makeMask(N: s)
+        let mambaCache = cache as? MambaCache
+        let gdnCache = cache as? Qwen4GDNCache
+        let effectiveMask = mask ?? mambaCache?.makeMask(N: s)
         if let effectiveMask {
             qkv = MLX.where(effectiveMask[.ellipsis, .newAxis], qkv, 0)
         }
-
-        let (convOut, newConvState) = applyConv(qkv: qkv, convState: cache?[0], batch: b, dtype: dtype)
+        let (convOut, newConvState) = applyConv(qkv: qkv, convState: gdnCache?[0] ?? mambaCache?[0], batch: b, dtype: dtype)
         let parts = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let qRaw = parts[0].reshaped(b, s, numKHeads, headKDim)
         let kRaw = parts[1].reshaped(b, s, numKHeads, headKDim)
         let v = parts[2].reshaped(b, s, numVHeads, headVDim)
-
-        let invScale = pow(Float(headKDim), -0.5)
-        let qNorm = (Self.l2Norm(qRaw) * invScale).asType(dtype)
+        let qNorm = (Self.l2Norm(qRaw) * pow(Float(headKDim), -0.5)).asType(dtype)
         let kNorm = Self.l2Norm(kRaw).asType(dtype)
-
         let (y, newRecState) = gatedDeltaUpdate(
-            q: qNorm,
-            k: kNorm,
-            v: v,
-            a: aIn,
-            b: betaIn,
-            aLog: aLog,
-            dtBias: dtBias,
-            state: cache?[1],
-            mask: effectiveMask,
-            useKernel: useKernel ?? !training
+            q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,
+            aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? mambaCache?[1],
+            mask: effectiveMask, useKernel: useKernel ?? !training
         )
-
-        if let cache {
-            cache[0] = newConvState
-            cache[1] = newRecState
-            cache.offset += s
-            cache.advance(s)
+        if let gdnCache {
+            gdnCache[0] = newConvState
+            gdnCache[1] = newRecState
+            gdnCache.advance(s)
+        } else if let mambaCache {
+            mambaCache[0] = newConvState
+            mambaCache[1] = newRecState
+            mambaCache.offset += s
+            mambaCache.advance(s)
         }
-
-        let normed = norm(y, gate: z).reshaped(b, s, valueDim)
-        return outProj(normed)
+        return outProj(norm(y, gate: z).reshaped(b, s, valueDim))
     }
 
     private func applyConv(

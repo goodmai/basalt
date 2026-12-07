@@ -109,6 +109,8 @@ struct SlotBuffer: ~Copyable {
     let tensor: ExpertTensor
     let slots: Int
     private let pointer: UnsafeMutableRawPointer
+    private let allocationBytes: Int
+    private(set) var wiredBytes: Int = 0
     let array: MLXArray
     let stride: Int
 
@@ -125,11 +127,31 @@ struct SlotBuffer: ~Copyable {
         self.tensor = tensor
         self.slots = slots
         self.pointer = pointer
+        self.allocationBytes = padded
         self.array = array
         stride = tensor.expertBytes
     }
 
     var byteCount: Int { slots * stride }
+
+    @discardableResult
+    mutating func lockMemory(bytes: Int) -> Int {
+        let pageAligned = (min(max(0, bytes), allocationBytes) / Self.page) * Self.page
+        guard pageAligned > 0 else { return 0 }
+        if wiredBytes > 0 {
+            _ = Darwin.munlock(pointer, wiredBytes)
+            wiredBytes = 0
+        }
+        guard Darwin.mlock(pointer, pageAligned) == 0 else { return 0 }
+        wiredBytes = pageAligned
+        return pageAligned
+    }
+
+    deinit {
+        if wiredBytes > 0 {
+            _ = Darwin.munlock(pointer, wiredBytes)
+        }
+    }
 
     static func padded(_ bytes: Int) -> Int { max(1, (bytes + page - 1) / page) * page }
 
