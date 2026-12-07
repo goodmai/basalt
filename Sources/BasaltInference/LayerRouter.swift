@@ -4,10 +4,10 @@ import MLX
 import MLXNN
 
 struct LayerRouter {
-    let scores: (MLXArray) -> MLXArray
+    let scores: (MLXArray) -> MLXArray?
     let expectsHyperInput: Bool
 
-    init(expectsHyperInput: Bool = false, scores: @escaping (MLXArray) -> MLXArray) {
+    init(expectsHyperInput: Bool = false, scores: @escaping (MLXArray) -> MLXArray?) {
         self.expectsHyperInput = expectsHyperInput
         self.scores = scores
     }
@@ -30,6 +30,7 @@ struct LayerRouter {
         if let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).router.gate"]) as? Linear, let (norm, weight) = normEntry {
             let expertBias = parameters["\(moePath).expert_bias"]
             return (LayerRouter { hidden in
+                guard hidden.size == hidden.dim(-1), weight.map({ hidden.dim(-1) == $0.dim(0) }) ?? true else { return nil }
                 let normed = norm(hidden)
                 let logits: MLXArray = gate is Quantized
                     ? gate(normed).asType(.float32)
@@ -41,6 +42,7 @@ struct LayerRouter {
         if let gateWeight = parameters["\(moePath).gate.weight"], let (norm, weight) = normEntry {
             let bias = parameters["\(moePath).gate.e_score_correction_bias"]
             return (LayerRouter { hidden in
+                guard hidden.size == hidden.dim(-1), hidden.dim(-1) == gateWeight.dim(1) else { return nil }
                 let normed = norm(hidden)
                 let logits = matmul(normed.asType(gateWeight.dtype), gateWeight.transposed(1, 0))
                 guard let bias else { return logits }
@@ -50,6 +52,7 @@ struct LayerRouter {
         if let proj = modules["\(layerPath).router.proj"] as? Linear {
             let scale = parameters["\(layerPath).router.scale"]
             return (LayerRouter { hidden in
+                guard hidden.size == hidden.dim(-1), hidden.dim(-1) == proj.shape.1 else { return nil }
                 let rootSize = pow(Float(hidden.dim(-1)), -0.5)
                 let normed = scale.map { MLXFast.rmsNorm(hidden, weight: ($0 * rootSize).asType(hidden.dtype), eps: 1e-6) } ?? hidden
                 return proj(normed)
@@ -69,7 +72,7 @@ struct LayerRouter {
         guard let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).router.gate"]) as? Linear else {
             if let gateWeight = parameters["\(moePath).gate.weight"] {
                 return (LayerRouter(expectsHyperInput: true) { hidden in
-                    let mixed = mixHyperResidual(hidden, hc: hc)
+                    guard let mixed = mixHyperResidual(hidden, hc: hc) else { return nil }
                     return matmul(mixed.asType(gateWeight.dtype), gateWeight.transposed(1, 0))
                 }, nil)
             }
@@ -77,13 +80,14 @@ struct LayerRouter {
             return (nil, nil)
         }
         return (LayerRouter(expectsHyperInput: true) { hidden in
-            let mixed = mixHyperResidual(hidden, hc: hc)
+            guard let mixed = mixHyperResidual(hidden, hc: hc) else { return nil }
             return gate(mixed)
         }, nil)
     }
 
-    private static func mixHyperResidual(_ hidden: MLXArray, hc: Qwen4GatedResidual) -> MLXArray {
+    private static func mixHyperResidual(_ hidden: MLXArray, hc: Qwen4GatedResidual) -> MLXArray? {
         let width = hidden.dim(-1)
+        guard width > 0, hidden.size == width else { return nil }
         let expected = hc.hcCount * hc.hiddenSize
         let hyper3D: MLXArray
         if width == expected {
@@ -91,7 +95,7 @@ struct LayerRouter {
         } else if width == hc.hiddenSize {
             hyper3D = MLX.tiled(hidden.reshaped(1, 1, width), repetitions: [1, 1, hc.hcCount])
         } else {
-            return hidden.reshaped(1, hc.hiddenSize)
+            return nil
         }
         return hc.mix(hyper3D).mixed.reshaped(1, hc.hiddenSize)
     }

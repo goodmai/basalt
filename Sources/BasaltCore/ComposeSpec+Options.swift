@@ -45,7 +45,11 @@ extension ComposeSpec {
     }
 
     public var usesSpeechAnalyzer: Bool {
-        experimental.speechAnalyzer || audio.contains(Self.speechAnalyzer)
+        experimental.speechAnalyzer
+            || audio.contains(Self.speechAnalyzer)
+            || graphs.values.contains { graph in
+                graph.steps.contains { $0.type == .perceive && $0.audio.contains(Self.speechAnalyzer) }
+            }
     }
 
     var experimentalIssues: [Issue] {

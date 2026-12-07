@@ -473,4 +473,54 @@ struct ChessMateSearchHarnessTests {
             #expect(plies >= 1 && plies <= 2 * item.expectedMateIn)
         }
     }
+
+    @Test("PNState rejects partial maxNodes expansion on OR and AND nodes without corrupting proof or disproof")
+    func pnStatePartialMaxNodesExpansionGuard() throws {
+        let matePuzzle = try ChessPuzzle(
+            csvLine: "001Wz,4r1k1/5ppp/r1p5/p1n1RP2/8/2P2N1P/2P3P1/3R2K1 b - - 0 21,e8e5 d1d8 e5e8 d8e8,1118,82,89,86,backRankMate endgame mate mateIn2 short")
+        let mateCase = ChessMateBenchmarkCase(
+            id: "mate_in_2_001Wz",
+            fen: matePuzzle.start.fen,
+            expectedMateIn: 2)
+
+        let fullMate = try ChessMateSearchHarness.solve(
+            caseItem: mateCase, mode: .upgradedZobristPNS, maxNodes: 500)
+        #expect(fullMate.solved)
+        #expect(fullMate.mateDistancePlies == 3)
+        #expect(fullMate.bestFirstAction != nil)
+
+        let orCutoff = try ChessMateSearchHarness.solve(
+            caseItem: mateCase, mode: .upgradedZobristPNS, maxNodes: 2)
+        #expect(!orCutoff.solved)
+        #expect(orCutoff.mateDistancePlies == nil)
+        #expect(orCutoff.bestFirstAction == nil)
+        #expect(orCutoff.nodesExpanded == 0)
+
+        let queenEndgameCase = ChessMateBenchmarkCase(
+            id: "queen_endgame_cutoff",
+            fen: "6k1/5ppp/8/8/8/8/5Q2/6K1 w - - 0 1",
+            expectedMateIn: 2)
+        let queenRootMoves = try Chess(fen: queenEndgameCase.fen).legalMask.count
+        #expect(queenRootMoves > 2)
+        for mode in [ChessSearchHarnessMode.baselineShallowPruned, .upgradedZobristPNS] {
+            let queenAndCutoff = try ChessMateSearchHarness.solve(
+                caseItem: queenEndgameCase, mode: mode, maxNodes: 1 + queenRootMoves + 1)
+            #expect(!queenAndCutoff.solved)
+            #expect(queenAndCutoff.mateDistancePlies == nil)
+            #expect(queenAndCutoff.bestFirstAction == nil)
+            #expect(queenAndCutoff.nodesExpanded == 1)
+        }
+
+        let openingCase = ChessMateBenchmarkCase(
+            id: "opening_and_node_cutoff",
+            fen: Chess().fen,
+            expectedMateIn: 2)
+        let openingRootMoves = Chess().legalMask.count
+        let openingAndCutoff = try ChessMateSearchHarness.solve(
+            caseItem: openingCase, mode: .upgradedZobristPNS, maxNodes: 1 + openingRootMoves + 5)
+        #expect(!openingAndCutoff.solved)
+        #expect(openingAndCutoff.mateDistancePlies == nil)
+        #expect(openingAndCutoff.bestFirstAction == nil)
+        #expect(openingAndCutoff.nodesExpanded == 1)
+    }
 }

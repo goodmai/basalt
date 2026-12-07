@@ -72,17 +72,18 @@ public enum DKEAnchorCompiler {
         minSelfDot: Double = 0.60
     ) -> [Float] {
         let unit = normalize(anchor)
-        let basis = orthonormalHardBasis(for: unit, hardNegatives: hardNegatives)
+        guard let unitDouble = normalizeFiniteDouble(unit) else { return unit }
+        let basis = orthonormalHardBasis(for: unitDouble, hardNegatives: hardNegatives)
         guard !basis.isEmpty else { return unit }
-        var projection = [Double](repeating: 0, count: unit.count)
+        var projection = [Double](repeating: 0, count: unitDouble.count)
         for q in basis {
-            let coeff = dotProduct(unit, q)
+            let coeff = dotDouble(unitDouble, q)
             for idx in projection.indices {
-                projection[idx] += coeff * Double(q[idx])
+                projection[idx] += coeff * q[idx]
             }
         }
         for beta in [1.0, 0.92, 0.85, 0.75, 0.60, 0.45, 0.25] {
-            guard let candidate = subtractProjection(unit: unit, projection: projection, beta: beta) else { continue }
+            guard let candidate = subtractProjection(unit: unitDouble, projection: projection, beta: beta) else { continue }
             if dotProduct(unit, candidate) >= minSelfDot {
                 return candidate
             }
@@ -279,32 +280,38 @@ extension DKEAnchorCompiler {
         return Float(min(combined, upperCap))
     }
 
-    private static func orthonormalHardBasis(for unit: [Float], hardNegatives: [[Float]]) -> [[Float]] {
-        let aligned = hardNegatives.filter { dotProduct($0, unit) > 0.05 }
-        var basis: [[Float]] = []
-        for vec in aligned {
-            var v = vec.map(Double.init)
-            for q in basis {
-                let proj = zip(v, q).reduce(0.0) { $0 + $1.0 * Double($1.1) }
-                for idx in v.indices { v[idx] -= proj * Double(q[idx]) }
+    private static func orthonormalHardBasis(for unit: [Double], hardNegatives: [[Float]]) -> [[Double]] {
+        let aligned = hardNegatives.compactMap { vec -> [Double]? in
+            guard let normalized = normalizeFiniteDouble(vec, expectedCount: unit.count) else { return nil }
+            return dotDouble(normalized, unit) > 0.05 ? normalized : nil
+        }
+        var basis: [[Double]] = []
+        basis.reserveCapacity(aligned.count)
+        for var v in aligned {
+            for _ in 0 ..< 2 {
+                for q in basis {
+                    let proj = dotDouble(v, q)
+                    for idx in v.indices { v[idx] -= proj * q[idx] }
+                }
             }
             let norm = v.reduce(0.0) { $0 + $1 * $1 }.squareRoot()
-            if norm > 1e-4 {
-                basis.append(v.map { Float($0 / norm) })
+            if norm.isFinite, norm > 1e-6 {
+                let inv = 1.0 / norm
+                basis.append(v.map { $0 * inv })
             }
         }
         return basis
     }
 
-    private static func subtractProjection(unit: [Float], projection: [Double], beta: Double) -> [Float]? {
+    private static func subtractProjection(unit: [Double], projection: [Double], beta: Double) -> [Float]? {
         var shifted = [Double](repeating: 0, count: unit.count)
         var normSq = 0.0
         for idx in shifted.indices {
-            let val = Double(unit[idx]) - beta * projection[idx]
+            let val = unit[idx] - beta * projection[idx]
             shifted[idx] = val
             normSq += val * val
         }
-        guard normSq > 1e-12 else { return nil }
+        guard normSq.isFinite, normSq > 1e-12 else { return nil }
         let inv = 1.0 / normSq.squareRoot()
         return shifted.map { Float($0 * inv) }
     }
@@ -331,6 +338,25 @@ extension DKEAnchorCompiler {
         var acc = 0.0
         for idx in 0 ..< min(lhs.count, rhs.count) {
             acc += Double(lhs[idx]) * Double(rhs[idx])
+        }
+        return acc
+    }
+}
+
+extension DKEAnchorCompiler {
+    private static func normalizeFiniteDouble(_ vector: [Float], expectedCount: Int? = nil) -> [Double]? {
+        if let expectedCount, vector.count != expectedCount { return nil }
+        guard !vector.isEmpty, vector.allSatisfy(\.isFinite) else { return nil }
+        let normSq = vector.reduce(0.0) { $0 + Double($1) * Double($1) }
+        guard normSq.isFinite, normSq > 1e-24 else { return nil }
+        let inv = 1.0 / normSq.squareRoot()
+        return vector.map { Double($0) * inv }
+    }
+
+    private static func dotDouble(_ lhs: [Double], _ rhs: [Double]) -> Double {
+        var acc = 0.0
+        for idx in 0 ..< min(lhs.count, rhs.count) {
+            acc += lhs[idx] * rhs[idx]
         }
         return acc
     }

@@ -343,6 +343,9 @@ package enum PVTuner {
     }
 
     package static func requantizeModel(_ model: Module, bits: Int, groupSize: Int, mode: QuantizationMode) throws {
+        if mode == .nvfp4 && (bits != 4 || groupSize != 16) {
+            throw BasaltError.invalidRequestStructure(details: "PVTuner.requantizeModel: nvfp4 requires bits=4 and groupSize=16")
+        }
         let entries = model.namedModules()
         var replaced = 0
         for (path, mod) in entries {
@@ -352,24 +355,13 @@ package enum PVTuner {
                 eval(repacked)
                 try swapModule(path, with: repacked, in: model)
                 replaced += 1
-            } else if let ql = mod as? QuantizedLinear, type(of: ql) == QuantizedLinear.self, ql.globalScale == nil, ql.bits <= 4 {
-                let cols = ql.weight.dim(-1) * 32 / ql.bits
-                guard cols.isMultiple(of: groupSize) else { continue }
-                let dense = dequantized(ql.weight, scales: ql.scales, biases: ql.biases, groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
-                let repacked = QuantizedLinear(weight: dense, bias: ql.bias, groupSize: groupSize, bits: bits, mode: mode)
+            } else if let ql = mod as? QuantizedLinear, type(of: ql) == QuantizedLinear.self,
+                      let repacked = requantizeStandardLinear(ql, bits: bits, groupSize: groupSize, mode: mode) {
                 eval(repacked)
                 try swapModule(path, with: repacked, in: model)
                 replaced += 1
-            } else if let qs = mod as? QuantizedSwitchLinear, qs.bits <= 4 {
-                let p = Dictionary(uniqueKeysWithValues: qs.parameters().flattened())
-                guard let w = p["weight"], let s = p["scales"] else { continue }
-                let cols = w.dim(-1) * 32 / qs.bits
-                guard cols.isMultiple(of: groupSize) else { continue }
-                let dense = UniversalSourceReader.dequantizeSwitchLinear(
-                    qs, weight: w, scales: s, biases: p["biases"],
-                    dtype: s.dtype.isFloatingPoint ? s.dtype : .bfloat16)
-                let sw = SwitchLinear(inputDims: dense.dim(-1), outputDims: dense.dim(-2), numExperts: dense.dim(0), weight: dense, bias: p["bias"])
-                let repacked = QuantizedSwitchLinear(sw, groupSize: groupSize, bits: bits, mode: mode)
+            } else if let qs = mod as? QuantizedSwitchLinear,
+                      let repacked = requantizeSwitchLinear(qs, bits: bits, groupSize: groupSize, mode: mode) {
                 eval(repacked)
                 try swapModule(path, with: repacked, in: model)
                 replaced += 1
@@ -378,5 +370,47 @@ package enum PVTuner {
         }
         MLXInferenceEngine.settle(model)
         Memory.clearCache()
+    }
+
+    private static func requantizeStandardLinear(
+        _ ql: QuantizedLinear, bits: Int, groupSize: Int, mode: QuantizationMode
+    ) -> QuantizedLinear? {
+        guard ql.bits <= 4 else { return nil }
+        if mode != .nvfp4, (ql.globalScale != nil || ql.mode == .nvfp4) { return nil }
+        let cols = ql.weight.dim(-1) * 32 / ql.bits
+        guard cols.isMultiple(of: groupSize) else { return nil }
+        let quant = BaseConfiguration.Quantization(groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
+        let dense = UniversalSourceReader.dequantizeWithGlobalScale(
+            ql.weight, scales: ql.scales, biases: ql.biases, globalScale: ql.globalScale, quantization: quant, dtype: ql.scales.dtype.isFloatingPoint ? ql.scales.dtype : .bfloat16)
+        if mode == .nvfp4 {
+            let (wq, scales, globalScale) = WeightConverter.quantizedNVFP4(dense)
+            return QuantizedLinear(
+                weight: wq, bias: ql.bias, scales: scales, biases: nil,
+                groupSize: 16, bits: 4, mode: .nvfp4, globalScale: globalScale)
+        }
+        return QuantizedLinear(weight: dense, bias: ql.bias, groupSize: groupSize, bits: bits, mode: mode)
+    }
+
+    private static func requantizeSwitchLinear(
+        _ qs: QuantizedSwitchLinear, bits: Int, groupSize: Int, mode: QuantizationMode
+    ) -> QuantizedSwitchLinear? {
+        guard qs.bits <= 4 else { return nil }
+        if mode != .nvfp4, (qs.globalScale != nil || qs.mode == .nvfp4) { return nil }
+        let p = Dictionary(uniqueKeysWithValues: qs.parameters().flattened())
+        guard let w = p["weight"], let s = p["scales"] else { return nil }
+        let cols = w.dim(-1) * 32 / qs.bits
+        guard cols.isMultiple(of: groupSize) else { return nil }
+        let dense = UniversalSourceReader.dequantizeSwitchLinear(
+            qs, weight: w, scales: s, biases: p["biases"],
+            dtype: s.dtype.isFloatingPoint ? s.dtype : .bfloat16)
+        if mode == .nvfp4 {
+            let (wq, scales, globalScale) = WeightConverter.quantizedNVFP4(dense)
+            return QuantizedSwitchLinear(
+                weight: wq, scales: scales, biases: nil, bias: p["bias"],
+                inputDims: dense.dim(-1), outputDims: dense.dim(-2), numExperts: dense.dim(0),
+                groupSize: 16, bits: 4, mode: .nvfp4, globalScale: globalScale)
+        }
+        let sw = SwitchLinear(inputDims: dense.dim(-1), outputDims: dense.dim(-2), numExperts: dense.dim(0), weight: dense, bias: p["bias"])
+        return QuantizedSwitchLinear(sw, groupSize: groupSize, bits: bits, mode: mode)
     }
 }

@@ -112,7 +112,8 @@ package final class Qwen4ExpDecoderLayer: Module {
     ) -> MLXArray {
         var current = hyperStates
         if let ple, let tokenIds {
-            let pleOut = ple(tokenIds, dtype: dtype)
+            let previousTokens = (cache as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
+            let pleOut = ple(tokenIds, previousTokens: previousTokens, dtype: dtype)
             current = current + MLX.tiled(pleOut, repetitions: [1, 1, hcCount])
         }
         let attnMix = attnHyperConnection.mix(current)
@@ -170,8 +171,12 @@ public final class Qwen4ExpTextModel: Module {
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let normalized = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
-        if configuration.hasPLE(at: configuration.pleLayerIdx), configuration.pleLayerIdx < layers.count {
-            layers[configuration.pleLayerIdx].ple?.beginStepPrefetch(tokenIds: normalized)
+        let pleIndex = configuration.pleLayerIdx
+        let hasPLE = configuration.hasPLE(at: pleIndex) && pleIndex < layers.count
+        let pleCache = hasPLE ? (cache.flatMap { pleIndex < $0.count ? $0[pleIndex] : nil } as? any Qwen4PLEHistoryCache) : nil
+        let previousTokens = pleCache?.pleHistory.rows ?? []
+        if hasPLE {
+            layers[pleIndex].ple?.beginStepPrefetch(tokenIds: normalized, previousTokens: previousTokens)
         }
         let embeds = embedTokens(normalized)
         let b = embeds.dim(0)
@@ -192,6 +197,10 @@ public final class Qwen4ExpTextModel: Module {
             if let probe {
                 hyper = probe.residual(layer: index, hyper)
             }
+        }
+        if hasPLE, configuration.pleNGramSize > 1, let pleCache {
+            let limit = configuration.pleNGramSize - 1 + Qwen4GDNCache.maximumRewind
+            pleCache.pleHistory.append(normalized, limit: limit)
         }
         return hyperConnectionMixer.mix(hyper).mixed
     }
@@ -236,10 +245,11 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         model.layers[layerIdx].ple?.attachRowStore(store)
     }
 
-    package func prefetchPLE(tokenIds: MLXArray) {
+    package func prefetchPLE(tokenIds: MLXArray, previousToken: Int32 = 0, cache: [KVCache]? = nil) {
         let layerIdx = configuration.pleLayerIdx
         guard layerIdx >= 0, layerIdx < model.layers.count else { return }
-        model.layers[layerIdx].ple?.beginStepPrefetch(tokenIds: tokenIds)
+        let prev = (cache.flatMap { layerIdx < $0.count ? $0[layerIdx] : nil } as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
+        model.layers[layerIdx].ple?.beginStepPrefetch(tokenIds: tokenIds, previousToken: previousToken, previousTokens: prev)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -307,5 +317,11 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
                 }
             }
         }
+    }
+}
+
+extension Qwen4ExpModel: SpeculativeCacheRewindModel {
+    public var maximumNativeTargetCacheRewind: Int {
+        min(Qwen4GDNCache.maximumRewind, Qwen4QSACache.maximumRewind)
     }
 }

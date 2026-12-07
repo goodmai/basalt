@@ -356,9 +356,16 @@ public struct Edge0PLEGGUFHeader: Sendable, Equatable {
         }
         let embedDim = tensor.dims[0]
         let totalRows = tensor.dims[1]
-        let payloadBytes = Int64(embedDim) * Int64(totalRows)
-        if let fileSize, tensor.byteOffset + payloadBytes > fileSize {
-            throw .sizeMismatch(file: path, expected: tensor.byteOffset + payloadBytes, actual: fileSize)
+        let (payloadBytes, mulOverflow) = Int64(embedDim).multipliedReportingOverflow(by: Int64(totalRows))
+        guard !mulOverflow else {
+            throw .invalidGeometry("\(tensorName) byte count overflows Int64")
+        }
+        let (expectedEnd, addOverflow) = tensor.byteOffset.addingReportingOverflow(payloadBytes)
+        guard !addOverflow else {
+            throw .invalidGeometry("\(tensorName) offset + payload overflows Int64")
+        }
+        if let fileSize, expectedEnd > fileSize {
+            throw .sizeMismatch(file: path, expected: expectedEnd, actual: fileSize)
         }
         let scale: Float = switch info.metadata["strata.ple.scale"] {
         case .float(let v) where v.isFinite && v > 0: Float(v)

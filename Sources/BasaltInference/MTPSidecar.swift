@@ -7,27 +7,50 @@ import MLXNN
 import MLXVLM
 
 struct MTPPrefix: Sendable {
+    private enum CacheKind: Sendable {
+        case simple
+        case qwen4QSA(compressRatio: Int)
+    }
+
     let layers: [[MaterializedArray]]
+    private let kinds: [CacheKind]
     let nextPosition: Int
     let carryHidden: MaterializedArray
 
     init?(_ state: MTPDrafterState) {
-        guard let carryHidden = state.carryHidden, state.cache.allSatisfy({ type(of: $0) == KVCacheSimple.self }) else {
-            return nil
+        guard let carryHidden = state.carryHidden else { return nil }
+        var kinds: [CacheKind] = []
+        kinds.reserveCapacity(state.cache.count)
+        for layer in state.cache {
+            if type(of: layer) == KVCacheSimple.self {
+                kinds.append(.simple)
+            } else if let qsa = layer as? Qwen4QSACache {
+                kinds.append(.qwen4QSA(compressRatio: qsa.compressRatio))
+            } else {
+                return nil
+            }
         }
         let layers = state.cache.map(\.state)
         eval(layers.joined() + [carryHidden])
         self.layers = layers.map { $0.map { $0.materialized() } }
+        self.kinds = kinds
         nextPosition = state.nextPosition
         self.carryHidden = carryHidden.materialized()
     }
 
     var state: MTPDrafterState {
-        MTPDrafterState(cache: layers.map(Self.cache), nextPosition: nextPosition, carryHidden: carryHidden[.ellipsis])
+        MTPDrafterState(
+            cache: zip(kinds, layers).map(Self.cache),
+            nextPosition: nextPosition,
+            carryHidden: carryHidden[.ellipsis]
+        )
     }
 
-    private static func cache(_ state: [MaterializedArray]) -> any KVCache {
-        let cache = KVCacheSimple()
+    private static func cache(_ kind: CacheKind, _ state: [MaterializedArray]) -> any KVCache {
+        var cache: any KVCache = switch kind {
+        case .simple: KVCacheSimple()
+        case .qwen4QSA(let compressRatio): Qwen4QSACache(compressRatio: compressRatio)
+        }
         if !state.isEmpty { cache.state = state.map { $0[.ellipsis] } }
         return cache
     }

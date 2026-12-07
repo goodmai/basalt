@@ -179,7 +179,7 @@ extension ConvertModelSheet {
     }
 
     private func fixedCaptionParameters(_ draft: ConversionDraft) -> some View {
-        let message = draft.family == .ggufQ2_0
+        let message: LocalizedStringKey = draft.family == .ggufQ2_0
             ? "Packs Linear and SwitchLinear weights into 64-element GGUF Q2_0 blocks (2.25 bpw) for native Metal kernels."
             : "Copies the weights unchanged and stores a calibrated KV codec for --kv-bits gaugerope (Qwen 3.5, 3.6 and 3.8)."
         return Text(message)

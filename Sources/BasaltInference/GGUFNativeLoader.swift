@@ -60,6 +60,9 @@ enum GGUFNativeLoader {
             }
             switch modules[path] {
             case let linear as Linear:
+                guard linear.bias == nil else {
+                    throw .inferenceError("GGUF native: \(path) has bias, which GGUFLinear does not support")
+                }
                 let (outputs, inputs) = linear.shape
                 updates.append((path, GGUFLinear(
                     type: type, outputs: outputs, inputs: inputs,

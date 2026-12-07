@@ -164,3 +164,156 @@ struct ComposeV3PlanAndValidationTests {
         try await ComposeCommand.Config.parse(["-f", file.path, "--lift"]).run()
     }
 }
+
+extension ComposeV3PlanAndValidationTests {
+    @Test("Validator rejects graphs.<name> colliding with pipelines.<name>")
+    func graphPipelineNameCollision() {
+        let yaml = """
+            version: 3
+            name: collision
+            models:
+              chat:
+                source: org/chat
+            pipeline:
+              answer: chat
+            pipelines:
+              support:
+                answer: chat
+            graphs:
+              support:
+                steps:
+                  - { id: a, type: model, model: chat }
+                output: a
+            """
+        let msg = Self.refusal(yaml)
+        #expect(msg.contains("already defined by pipelines"))
+    }
+
+    @Test("GraphPlan counts in-flight running model/decide steps against max_model_calls")
+    func inFlightModelCallsRespectBudget() {
+        var s0 = GraphStepSpec(id: "a", type: .model)
+        s0.model = "chat"
+        var s1 = GraphStepSpec(id: "b", type: .decide)
+        s1.cascade = ["chat"]
+        let graph = ComposeGraphSpec(budget: GraphBudgetSpec(maxModelCalls: 1), steps: [s0, s1], output: "b")
+        var state = GraphPlan.State(graph: graph)
+        state = GraphPlan.reduce(state, .start(index: 0, attempt: 1))
+        #expect(state.inFlightModelCalls == 1)
+        state = GraphPlan.reduce(state, .start(index: 1, attempt: 1))
+        #expect(state.cancelledReason == "budget exceeded: max_model_calls")
+        #expect(state.phases[1].receipt?.status == .cancelled)
+    }
+
+    @Test("GraphPlan supports transitive multi-hop fallback chains and shared fallbacks")
+    func transitiveAndSharedFallbacks() {
+        var a = GraphStepSpec(id: "a", type: .model)
+        a.onError = .fallback("b")
+        var b = GraphStepSpec(id: "b", type: .model)
+        b.onError = .fallback("c")
+        let c = GraphStepSpec(id: "c", type: .model)
+        var d = GraphStepSpec(id: "d", type: .model)
+        d.needs = ["a"]
+        let chainGraph = ComposeGraphSpec(steps: [a, b, c, d], output: "d")
+        var chain = GraphPlan.State(graph: chainGraph)
+        chain = GraphPlan.reduce(chain, .start(index: 0, attempt: 1))
+        chain = GraphPlan.reduce(chain, .fail(index: 0, status: .failed, error: "e1", receipt: GraphStepReceipt(id: "a", index: 0, type: .model, status: .failed), retryable: false))
+        #expect(chain.readyStepIndices == [1])
+        chain = GraphPlan.reduce(chain, .start(index: 1, attempt: 1))
+        chain = GraphPlan.reduce(chain, .fail(index: 1, status: .failed, error: "e2", receipt: GraphStepReceipt(id: "b", index: 1, type: .model, status: .failed), retryable: false))
+        #expect(chain.readyStepIndices == [2])
+        chain = GraphPlan.reduce(chain, .start(index: 2, attempt: 1))
+        chain = GraphPlan.reduce(chain, .succeed(index: 2, output: GraphStepOutput(text: "deep-ok"), receipt: GraphStepReceipt(id: "c", index: 2, type: .model, status: .ok)))
+        #expect(chain.fallbackReplacements["a"] == "c")
+        #expect(chain.readyStepIndices == [3])
+        #expect(GraphTemplate.resolveString("{{a}}", input: GraphInput(), outputs: chain.outputs, replacements: chain.fallbackReplacements) == "deep-ok")
+
+        var x = GraphStepSpec(id: "x", type: .model)
+        x.onError = .fallback("fb")
+        var y = GraphStepSpec(id: "y", type: .model)
+        y.onError = .fallback("fb")
+        let fb = GraphStepSpec(id: "fb", type: .model)
+        var join = GraphStepSpec(id: "join", type: .model)
+        join.needs = ["x", "y"]
+        let sharedGraph = ComposeGraphSpec(steps: [x, y, fb, join], output: "join")
+        var shared = GraphPlan.State(graph: sharedGraph)
+        shared = GraphPlan.reduce(shared, .start(index: 0, attempt: 1))
+        shared = GraphPlan.reduce(shared, .start(index: 1, attempt: 1))
+        shared = GraphPlan.reduce(shared, .fail(index: 0, status: .failed, error: "ex", receipt: GraphStepReceipt(id: "x", index: 0, type: .model, status: .failed), retryable: false))
+        shared = GraphPlan.reduce(shared, .start(index: 2, attempt: 1))
+        shared = GraphPlan.reduce(shared, .succeed(index: 2, output: GraphStepOutput(text: "shared-fb"), receipt: GraphStepReceipt(id: "fb", index: 2, type: .model, status: .ok)))
+        shared = GraphPlan.reduce(shared, .fail(index: 1, status: .failed, error: "ey", receipt: GraphStepReceipt(id: "y", index: 1, type: .model, status: .failed), retryable: false))
+        #expect(shared.fallbackReplacements["y"] == "fb")
+        #expect(shared.readyStepIndices == [3])
+        #expect(GraphTemplate.resolveString("{{x}}+{{y}}", input: GraphInput(), outputs: shared.outputs, replacements: shared.fallbackReplacements) == "shared-fb+shared-fb")
+    }
+}
+
+extension ComposeV3PlanAndValidationTests {
+    static let richLiftYAML = """
+        version: 3
+        name: rich-lift
+        models:
+          chat:
+            source: org/chat
+        adapters:
+          tone:
+            base: chat
+            method: lora
+            rank: 8
+            scale: 16
+            corpus:
+              source: "nemotron:math"
+              max_rows: 128
+        graphs:
+          default:
+            steps:
+              - id: mem
+                type: memory
+                store: semantic_cache
+                operation: store
+                when: { modality: text }
+                in: { key: k, value: v }
+                out: text
+                timeout: 15s
+                retry: { max: 2 }
+              - id: route
+                type: decide
+                cascade: [chat]
+                epistemic:
+                  enabled: true
+                  support_threshold: 0.6
+                  refutation_threshold: 0.7
+                  tool_threshold: 0.5
+                  on_no_evidence: abstain
+                  on_conflict: escalate
+                  abstain_message: "Not enough facts."
+                in: { state: $input.text }
+              - id: ans
+                type: model
+                needs: [mem, route]
+                model: chat
+                adapter: tone
+                max_tokens: 256
+                temperature: 0.25
+                in: { prompt: "{{$input.text}}" }
+            output: ans
+        """
+
+    @Test("ComposeGraphLifter emits adapters, abstain_message, when, timeout, retry, operation, max_tokens, and temperature")
+    func lifterPreservesAllFields() throws {
+        let original = try ComposeFile.parse(Self.richLiftYAML, file: "rich.yaml")
+        let liftedYAML = ComposeGraphLifter.liftYAML(original)
+        let reparsed = try ComposeFile.parse(liftedYAML, file: "lifted.yaml")
+        #expect(reparsed.issues.isEmpty)
+        #expect(reparsed.adapters["tone"]?.base == "chat")
+        let graph = try #require(reparsed.graphs["default"])
+        #expect(graph.steps[0].operation == "store")
+        #expect(graph.steps[0].when == AnswerRoute.When(modality: .text))
+        #expect(graph.steps[0].timeoutSeconds == 15)
+        #expect(graph.steps[0].retry?.max == 2)
+        #expect(graph.steps[1].epistemic?.abstainMessage == "Not enough facts.")
+        #expect(graph.steps[2].adapter == "tone")
+        #expect(graph.steps[2].maxTokens == 256)
+        #expect(graph.steps[2].temperature == 0.25)
+    }
+}

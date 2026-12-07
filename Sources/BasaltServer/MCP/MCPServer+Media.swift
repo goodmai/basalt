@@ -50,6 +50,9 @@ extension MCPServer {
             guard let system = await pipelines.system(name) else {
                 throw .invalidParams("no pipeline named \(name)")
             }
+            if let graph = system.graph {
+                return try await runGraphPipeline(graph, data: data)
+            }
             runner = PipelineRunner(chat: orchestrator, decisions: system.decisions, stages: system.stages)
         } else {
             guard name == ComposeSpec.defaultPipeline else {
@@ -63,6 +66,33 @@ extension MCPServer {
                 throw .invalidRequestStructure(details: missing)
             }
             return .json(try await runner.run(request, origin: RequestOrigin(source: "mcp", endpoint: "basalt_pipeline", stream: false), sessionId: nil))
+        } catch {
+            throw MCPFailure(error)
+        }
+    }
+
+    private func runGraphPipeline(_ system: GraphRuntimeSystem, data: Data) async throws(MCPFailure) -> ToolResult {
+        do throws(BasaltError) {
+            let input = try PipelineController.graphInput(
+                from: data,
+                imageDirectories: imageDirectories,
+                defaultQuestions: system.stages.questions
+            )
+            let services = GraphServices(
+                toolExecutor: { toolName, toolArgs throws(BasaltError) in
+                    try await self.invokeInProcess(toolName, arguments: toolArgs)
+                },
+                semanticCache: SemanticCacheActor(),
+                harnessLibrary: library,
+                hitlApprovals: hitlApprovals
+            )
+            let runner = GraphRunner(chat: orchestrator, system: system, services: services)
+            let response = try await runner.run(
+                input,
+                origin: RequestOrigin(source: "mcp", endpoint: "basalt_pipeline", stream: false),
+                sessionId: nil
+            )
+            return .json(response)
         } catch {
             throw MCPFailure(error)
         }

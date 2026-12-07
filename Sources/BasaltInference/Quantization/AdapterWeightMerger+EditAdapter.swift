@@ -137,6 +137,13 @@ struct EditAdapterMergePayload {
         return current
     }
 
+    private struct CollectContext {
+        let adapter: EditAdapter
+        let keys: [String: URL]
+        let tensorShapes: [String: [Int]]
+        var scope: EditTargetScope { adapter.program.targetScope ?? .textBackboneOnly }
+    }
+
     static func load(directory: URL, keys: [String: URL]) throws(WeightConverter.Failure) -> EditAdapterMergePayload {
         let adapter: EditAdapter
         do {
@@ -147,65 +154,166 @@ struct EditAdapterMergePayload {
         guard adapter.program.approval == .approved else {
             throw .refused("edit adapter '\(directory.lastPathComponent)' has approval status '\(adapter.program.approval.rawValue)'; approve explicitly via `basalt selfedit --accept-edit \(directory.path)` before fusing")
         }
+        let tensorShapes = loadTensorShapes(from: keys)
+        let floatValues = adapter.tensors.mapValues { $0.asType(.float32).asArray(Float.self) }
+        try validateProgram(adapter.program, tensorShapes: nil, tensorValues: floatValues, directory: directory)
         var weightOps: [String: [EditMergeOp]] = [:]
         var tensorOps: [String: [EditMergeOp]] = [:]
+        var resolvedOps: [EditOp] = []
+        resolvedOps.reserveCapacity(adapter.program.ops.count)
+        let context = CollectContext(adapter: adapter, keys: keys, tensorShapes: tensorShapes)
         for op in adapter.program.ops {
-            try collectOp(op, adapter: adapter, keys: keys, weightOps: &weightOps, tensorOps: &tensorOps)
+            let resolved = try collectOp(op, context: context, weightOps: &weightOps, tensorOps: &tensorOps)
+            resolvedOps.append(resolved)
         }
+        var resolvedProgram = adapter.program
+        resolvedProgram.ops = resolvedOps
+        try validateProgram(
+            resolvedProgram,
+            tensorShapes: tensorShapes.isEmpty ? nil : tensorShapes,
+            tensorValues: floatValues,
+            directory: directory
+        )
         return EditAdapterMergePayload(weightOps: weightOps, tensorOps: tensorOps)
     }
 
     private static func collectOp(
         _ op: EditOp,
-        adapter: EditAdapter,
-        keys: [String: URL],
+        context: CollectContext,
         weightOps: inout [String: [EditMergeOp]],
         tensorOps: inout [String: [EditMergeOp]]
-    ) throws(WeightConverter.Failure) {
-        let scope = adapter.program.targetScope ?? .textBackboneOnly
+    ) throws(WeightConverter.Failure) -> EditOp {
         switch op {
         case .rank1Damp(let module, let vectorKey, let alpha):
-            let base = try matchedBase(module, keys: keys)
-            let unit = try normalizedUnitVector(key: vectorKey, in: adapter, target: module)
+            let base = try matchedBase(module, keys: context.keys)
+            try ensureAllowedTarget(base, scope: context.scope)
+            let unit = try normalizedUnitVector(key: vectorKey, in: context.adapter, target: module)
             weightOps[base, default: []].append(.rank1Damp(unitU: unit, alpha: alpha))
+            return .rank1Damp(module: base, vectorKey: vectorKey, alpha: alpha)
         case .rank1(let module, let outputKey, let inputKey, let scale):
-            let base = try matchedBase(module, keys: keys)
-            let outArr = try requireTensor(outputKey, in: adapter)
-            let inArr = try requireTensor(inputKey, in: adapter)
+            let base = try matchedBase(module, keys: context.keys)
+            try ensureAllowedTarget(base, scope: context.scope)
+            let outArr = try requireTensor(outputKey, in: context.adapter)
+            let inArr = try requireTensor(inputKey, in: context.adapter)
             weightOps[base, default: []].append(.rank1(output: outArr, input: inArr, scale: scale))
+            return .rank1(module: base, outputKey: outputKey, inputKey: inputKey, scale: scale)
         case .shift(let tensor, let start, let count, let valueKey):
-            let matched = try matchedTensor(tensor, keys: keys)
-            let vals = try requireTensor(valueKey, in: adapter)
+            let matched = try matchedTensor(tensor, keys: context.keys)
+            try ensureAllowedShift(matched: matched, start: start, count: count, valueKey: valueKey, context: context)
+            let vals = try requireTensor(valueKey, in: context.adapter)
             appendShift(matched: matched, start: start, count: count, vals: vals, weightOps: &weightOps, tensorOps: &tensorOps)
+            return .shift(tensor: matched, start: start, count: count, valueKey: valueKey)
         case .shiftMatched(let pattern, let start, let count, let valueKey):
-            let matchedKeys = keys.keys.filter { EditProgramValidator.matchesPattern($0, pattern: pattern) }.sorted()
+            let matchedKeys = context.keys.keys.filter { EditProgramValidator.matchesPattern($0, pattern: pattern) }.sorted()
             guard !matchedKeys.isEmpty else {
                 throw .malformed("edit adapter shift_matched pattern '\(pattern)' matched no tensors in source model")
             }
-            let vals = try requireTensor(valueKey, in: adapter)
+            let vals = try requireTensor(valueKey, in: context.adapter)
             for matched in matchedKeys {
-                if let forbidden = EditProgramValidator.forbiddenTargetKind(for: matched, scope: scope) {
-                    throw .refused("edit adapter shift_matched target '\(matched)' is forbidden (\(forbidden.rawValue))")
-                }
+                try ensureAllowedShift(matched: matched, start: start, count: count, valueKey: valueKey, context: context)
                 appendShift(matched: matched, start: start, count: count, vals: vals, weightOps: &weightOps, tensorOps: &tensorOps)
             }
+            return op
         case .clip(let tensor, let factor):
-            guard tensor.hasSuffix(".weight") else {
-                throw .malformed("edit adapter clip target '\(tensor)' must end with .weight")
-            }
-            let base = try matchedBase(String(tensor.dropLast(".weight".count)), keys: keys)
+            let base = try resolveEditableWeightBase(tensor, context: context)
             weightOps[base, default: []].append(.clip(factor: factor))
+            return .clip(tensor: "\(base).weight", factor: factor)
         case .rows(let tensor, let rowIndices, let valuesKey):
-            guard tensor.hasSuffix(".weight") else {
-                throw .malformed("edit adapter rows target '\(tensor)' must end with .weight")
-            }
-            let base = try matchedBase(String(tensor.dropLast(".weight".count)), keys: keys)
-            let repl = try requireTensor(valuesKey, in: adapter)
+            let base = try resolveEditableWeightBase(tensor, context: context)
+            let repl = try requireTensor(valuesKey, in: context.adapter)
             weightOps[base, default: []].append(.rows(rowIndices: rowIndices, replacement: repl))
+            return .rows(tensor: "\(base).weight", rowIndices: rowIndices, valuesKey: valuesKey)
         }
     }
 
-    private static func appendShift(
+    private static func loadTensorShapes(from keys: [String: URL]) -> [String: [Int]] {
+        var shapes: [String: [Int]] = [:]
+        var visited: Set<URL> = []
+        for rawURL in keys.values {
+            let resolvedURL = rawURL.resolvingSymlinksInPath()
+            guard visited.insert(resolvedURL).inserted else { continue }
+            let size = (try? FileManager.default.attributesOfItem(atPath: resolvedURL.path)[.size] as? Int64) ?? 0
+            if case .success(let hdr) = ModelInspector.readSafetensors(at: resolvedURL, fileSize: size) {
+                for (key, info) in hdr.tensors {
+                    shapes[key] = info.shape
+                }
+            }
+        }
+        return shapes
+    }
+
+    private static func validateProgram(
+        _ program: EditProgram,
+        tensorShapes: [String: [Int]]?,
+        tensorValues: [String: [Float]],
+        directory: URL
+    ) throws(WeightConverter.Failure) {
+        do {
+            try EditProgramValidator.validate(program, tensorShapes: tensorShapes, tensorValues: tensorValues)
+        } catch {
+            switch error {
+            case .forbiddenTarget, .wholeTensorRescale:
+                throw .refused("edit adapter '\(directory.lastPathComponent)' refused: \(error.description)")
+            default:
+                throw .malformed("edit adapter '\(directory.lastPathComponent)' invalid: \(error.description)")
+            }
+        }
+    }
+
+    private static func ensureAllowedTarget(_ target: String, scope: EditTargetScope) throws(WeightConverter.Failure) {
+        if let forbidden = EditProgramValidator.forbiddenTargetKind(for: target, scope: scope) {
+            throw .refused("edit adapter target '\(target)' is forbidden (\(forbidden.rawValue))")
+        }
+        if EditProgramValidator.isScaleTensor(target) {
+            throw .refused("edit adapter target '\(target)' mutates scale parameters")
+        }
+    }
+
+    private static func ensureAllowedShift(
+        matched: String,
+        start: Int,
+        count: Int,
+        valueKey: String,
+        context: CollectContext
+    ) throws(WeightConverter.Failure) {
+        if let forbidden = EditProgramValidator.forbiddenTargetKind(for: matched, scope: context.scope) {
+            throw .refused("edit adapter shift target '\(matched)' is forbidden (\(forbidden.rawValue))")
+        }
+        let shape = context.tensorShapes[matched]
+        let candidate = EditOp.shift(tensor: matched, start: start, count: count, valueKey: valueKey)
+        if EditProgramValidator.isScaleTensor(matched), !EditProgramValidator.isPartialExpertScaleShift(candidate, shape: shape) {
+            throw .refused("edit adapter shift target '\(matched)' mutates scale parameters")
+        }
+        if let shape {
+            let total = shape.reduce(1, *)
+            if start == 0, count == total, (EditProgramValidator.isNormWeight(matched) || (shape.count >= 2 && matched.hasSuffix(".weight"))) {
+                throw .refused("edit adapter shift target '\(matched)' rescales the whole tensor")
+            }
+        }
+    }
+
+    private static func resolveEditableWeightBase(
+        _ tensor: String,
+        context: CollectContext
+    ) throws(WeightConverter.Failure) -> String {
+        guard tensor.hasSuffix(".weight") else {
+            throw .malformed("edit adapter target '\(tensor)' must end with .weight")
+        }
+        let base = try matchedBase(String(tensor.dropLast(".weight".count)), keys: context.keys)
+        let matchedWeight = "\(base).weight"
+        try ensureAllowedTarget(matchedWeight, scope: context.scope)
+        if EditProgramValidator.isNormWeight(matchedWeight) {
+            throw .refused("edit adapter target '\(matchedWeight)' is a norm weight")
+        }
+        if let shape = context.tensorShapes[matchedWeight], shape.count != 2 {
+            throw .malformed("edit adapter target '\(matchedWeight)' requires 2D weight matrix, got \(shape)")
+        }
+        return base
+    }
+}
+
+extension EditAdapterMergePayload {
+    fileprivate static func appendShift(
         matched: String,
         start: Int,
         count: Int,
@@ -222,28 +330,28 @@ struct EditAdapterMergePayload {
         }
     }
 
-    private static func matchedBase(_ module: String, keys: [String: URL]) throws(WeightConverter.Failure) -> String {
+    fileprivate static func matchedBase(_ module: String, keys: [String: URL]) throws(WeightConverter.Failure) -> String {
         guard let base = LoRAUpdate.matchedWeightBase(module, in: keys) else {
             throw .malformed("edit adapter target '\(module)' matches no linear weight in source model")
         }
         return base
     }
 
-    private static func matchedTensor(_ tensor: String, keys: [String: URL]) throws(WeightConverter.Failure) -> String {
+    fileprivate static func matchedTensor(_ tensor: String, keys: [String: URL]) throws(WeightConverter.Failure) -> String {
         guard let matched = LoRAUpdate.matchedKey(tensor, in: keys) else {
             throw .malformed("edit adapter tensor '\(tensor)' matches no tensor in source model")
         }
         return matched
     }
 
-    private static func requireTensor(_ key: String, in adapter: EditAdapter) throws(WeightConverter.Failure) -> MLXArray {
+    fileprivate static func requireTensor(_ key: String, in adapter: EditAdapter) throws(WeightConverter.Failure) -> MLXArray {
         guard let stored = adapter.tensors[key] else {
             throw .malformed("edit adapter missing operand tensor '\(key)'")
         }
         return stored.reshaped(stored.shape)
     }
 
-    private static func normalizedUnitVector(
+    fileprivate static func normalizedUnitVector(
         key: String,
         in adapter: EditAdapter,
         target: String

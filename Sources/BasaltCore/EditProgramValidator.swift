@@ -82,6 +82,7 @@ public enum EditProgramValidator {
     private static let multimodalSegments: Set<String> = [
         "vision_tower", "audio_tower", "vision_embedder", "embed_vision", "embed_audio",
         "multi_modal_projector", "mm_projector",
+        "visual", "vision_model", "vision_adapter", "vision_projection",
     ]
     private static let perLayerModelProjectionSegments: Set<String> = [
         "per_layer_model_projection", "per_layer_projection_norm",
@@ -123,8 +124,12 @@ public enum EditProgramValidator {
             tensorShapes: tensorShapes,
             tensorValues: tensorValues
         )
+        var shiftedRanges: [String: [Range<Int>]] = [:]
         for op in program.ops {
-            try validateOp(op, policy: policy)
+            try validateOp(op, policy: policy, shiftedRanges: &shiftedRanges)
+        }
+        if let tensorShapes {
+            try validateUnionedShiftCoverage(shiftedRanges, tensorShapes: tensorShapes)
         }
     }
 
@@ -263,13 +268,13 @@ extension EditProgramValidator {
     public static func isPartialExpertScaleShift(_ op: EditOp, shape: [Int]?) -> Bool {
         guard case .shift(let tensor, let start, let count, _) = op,
               tensor.split(separator: ".").last?.lowercased() == "per_expert_scale",
-              start >= 0, count > 0
+              start >= 0, count > 0, start <= Int.max - count
         else {
             return false
         }
         guard let shape else { return true }
         guard shape.count == 1, let total = shape.first, total > 1 else { return false }
-        return count < total
+        return start + count <= total && count < total
     }
 
     fileprivate static func isAllowedScaleOp(_ op: EditOp, shape: [Int]?) -> Bool {
@@ -305,7 +310,8 @@ extension EditProgramValidator {
 
     private static func validateOp(
         _ op: EditOp,
-        policy: OpValidationPolicy
+        policy: OpValidationPolicy,
+        shiftedRanges: inout [String: [Range<Int>]]
     ) throws(EditValidationError) {
         try validateTargetAndOperands(op, policy: policy)
         switch op {
@@ -318,13 +324,18 @@ extension EditProgramValidator {
                 throw .nonFiniteValue(target: module, detail: "scale must be finite")
             }
         case .shift(let tensor, let start, let count, _):
-            try validateShift(tensor: tensor, start: start, count: count, shape: policy.tensorShapes?[tensor])
-        case .shiftMatched(let pattern, let start, let count, _):
-            try validateShiftMatched(pattern: pattern, start: start, count: count, policy: policy)
-        case .clip(let tensor, let factor):
-            guard factor.isFinite, factor > 0 else {
-                throw .invalidClipFactor(tensor: tensor, factor: factor)
+            let shape = policy.tensorShapes?[tensor]
+            try validateShift(tensor: tensor, start: start, count: count, shape: shape)
+            if shape != nil {
+                shiftedRanges[tensor, default: []].append(start ..< (start + count))
             }
+        case .shiftMatched(let pattern, let start, let count, _):
+            try validateShiftMatched(
+                pattern: pattern, start: start, count: count,
+                policy: policy, shiftedRanges: &shiftedRanges
+            )
+        case .clip(let tensor, let factor):
+            try validateClip(tensor: tensor, factor: factor, shape: policy.tensorShapes?[tensor])
         case .rows(let tensor, let rowIndices, _):
             try validateRows(tensor: tensor, rowIndices: rowIndices, shape: policy.tensorShapes?[tensor])
         }
@@ -361,7 +372,8 @@ extension EditProgramValidator {
         pattern: String,
         start: Int,
         count: Int,
-        policy: OpValidationPolicy
+        policy: OpValidationPolicy,
+        shiftedRanges: inout [String: [Range<Int>]]
     ) throws(EditValidationError) {
         guard start >= 0, count > 0, start <= Int.max - count else {
             throw .invalidSlice(tensor: pattern, start: start, count: count, limit: nil)
@@ -383,6 +395,7 @@ extension EditProgramValidator {
                 throw .wholeTensorRescale(target: matched, reason: "mutating scale parameters rescales the tensor")
             }
             try validateShift(tensor: matched, start: start, count: count, shape: shapes[matched])
+            shiftedRanges[matched, default: []].append(start ..< (start + count))
         }
     }
 
@@ -404,12 +417,20 @@ extension EditProgramValidator {
             throw .wholeTensorRescale(target: tensor, reason: "shifting an entire norm or weight matrix rescales the layer")
         }
     }
+}
 
-    private static func validateRows(
+extension EditProgramValidator {
+    fileprivate static func validateRows(
         tensor: String,
         rowIndices: [Int],
         shape: [Int]?
     ) throws(EditValidationError) {
+        if isNormWeight(tensor) {
+            throw .wholeTensorRescale(target: tensor, reason: "replacing rows of a norm weight rescales the layer")
+        }
+        guard tensor.hasSuffix(".weight") else {
+            throw .shapeMismatch(target: tensor, expected: "2D .weight tensor", actual: tensor)
+        }
         guard !rowIndices.isEmpty else {
             throw .invalidRowIndices(tensor: tensor, reason: "rowIndices must be non-empty")
         }
@@ -432,5 +453,59 @@ extension EditProgramValidator {
         guard seen.count < totalRows else {
             throw .wholeTensorRescale(target: tensor, reason: "replacing all \(totalRows) rows overwrites the whole tensor")
         }
+    }
+}
+
+extension EditProgramValidator {
+    private static func validateClip(
+        tensor: String,
+        factor: Float,
+        shape: [Int]?
+    ) throws(EditValidationError) {
+        guard factor.isFinite, factor > 0 else {
+            throw .invalidClipFactor(tensor: tensor, factor: factor)
+        }
+        if isNormWeight(tensor) {
+            throw .wholeTensorRescale(target: tensor, reason: "clipping a norm weight rescales the layer")
+        }
+        guard tensor.hasSuffix(".weight") else {
+            throw .shapeMismatch(target: tensor, expected: "2D .weight tensor", actual: tensor)
+        }
+        if let shape, shape.count != 2 {
+            throw .shapeMismatch(target: tensor, expected: "2D weight matrix", actual: "\(shape)")
+        }
+    }
+
+    private static func validateUnionedShiftCoverage(
+        _ shiftedRanges: [String: [Range<Int>]],
+        tensorShapes: [String: [Int]]
+    ) throws(EditValidationError) {
+        for (tensor, ranges) in shiftedRanges.sorted(by: { $0.key < $1.key }) {
+            guard let shape = tensorShapes[tensor] else { continue }
+            let restricted = isScaleTensor(tensor)
+                || isNormWeight(tensor)
+                || (shape.count >= 2 && tensor.hasSuffix(".weight"))
+            guard restricted else { continue }
+            let total = shape.reduce(1, *)
+            guard total > 0 else { continue }
+            if coveredElementCount(ranges) >= total {
+                throw .wholeTensorRescale(target: tensor, reason: "shifted slices cover the entire tensor")
+            }
+        }
+    }
+
+    private static func coveredElementCount(_ ranges: [Range<Int>]) -> Int {
+        let sorted = ranges.filter { !$0.isEmpty }.sorted { $0.lowerBound < $1.lowerBound }
+        guard var current = sorted.first else { return 0 }
+        var total = 0
+        for next in sorted.dropFirst() {
+            if next.lowerBound <= current.upperBound {
+                current = current.lowerBound ..< max(current.upperBound, next.upperBound)
+            } else {
+                total += current.count
+                current = next
+            }
+        }
+        return total + current.count
     }
 }

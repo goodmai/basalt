@@ -387,24 +387,7 @@ extension UniversalModelConverter {
 
 extension UniversalModelConverter {
     fileprivate static func validateSurgeryRequest(_ request: ModelConversionRequest) throws(BasaltError) {
-        if let surgery = request.surgery {
-            guard surgery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Tucker3DGaugeConfig.cliSurgeryName else {
-                throw .invalidRequestStructure(details: "convert: unsupported surgery '\(surgery)'; expected \(Tucker3DGaugeConfig.cliSurgeryName)")
-            }
-            guard case .tucker3dGaugeRoPE = request.target else {
-                throw .invalidRequestStructure(details: "convert: --surgery \(Tucker3DGaugeConfig.cliSurgeryName) requires target \(Tucker3DGaugeConfig.cliSurgeryName)")
-            }
-        }
-        if case .tucker3dGaugeRoPE(let rH, let rr, let rv) = request.target {
-            let cfg = Tucker3DGaugeConfig(
-                latentHeads: request.surgeryLatentHeads ?? rH,
-                ropeRank: request.surgeryRopeRank ?? rr,
-                nopeRank: request.surgeryNopeRank,
-                valueRank: request.surgeryValueRank ?? rv,
-                inputRank: request.surgeryInputRank
-            )
-            try cfg.validate()
-        }
+        try request.validateSurgery()
     }
 
     fileprivate static func validateMACaQParameters(_ request: ModelConversionRequest) throws(BasaltError) {

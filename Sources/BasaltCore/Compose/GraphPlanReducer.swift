@@ -121,6 +121,26 @@ public enum GraphPlan {
             phases.compactMap(\.receipt)
         }
 
+        public var inFlightModelCalls: Int {
+            zip(steps, phases).count { step, phase in
+                if case .running = phase, step.type == .model || step.type == .decide {
+                    return true
+                }
+                return false
+            }
+        }
+
+        public func remainingBudget(maxSecondsRemaining: Double? = nil) -> GraphBudgetSpec? {
+            let calls = budget?.maxModelCalls.map { max(0, $0 - modelCallsUsed - inFlightModelCalls) }
+            let tokens = budget?.maxTokens.map { max(0, $0 - tokensUsed) }
+            let usd = budget?.usdMax.map { max(0.0, $0 - usdSpent) }
+            let seconds = maxSecondsRemaining.map { max(0.0, $0) }
+            if calls == nil && tokens == nil && usd == nil && seconds == nil {
+                return nil
+            }
+            return GraphBudgetSpec(maxModelCalls: calls, maxTokens: tokens, maxSeconds: seconds, usdMax: usd)
+        }
+
         public var readyStepIndices: [Int] {
             guard cancelledReason == nil else { return [] }
             var ready: [Int] = []
@@ -196,7 +216,7 @@ private extension GraphPlan {
         let type = next.steps[index].type
         if (type == .model || type == .decide),
            let maxCalls = next.budget?.maxModelCalls,
-           next.modelCallsUsed >= maxCalls
+           next.modelCallsUsed + next.inFlightModelCalls >= maxCalls
         {
             next.cancelPending(reason: "budget exceeded: max_model_calls")
             return
@@ -282,11 +302,7 @@ private extension GraphPlan.State {
     mutating func recordSuccess(index: Int, output: GraphStepOutput, receipt: GraphStepReceipt) {
         let step = steps[index]
         outputs[step.id] = output
-        if let srcs = activatedFrom[index] {
-            for srcIdx in srcs {
-                fallbackReplacements[steps[srcIdx].id] = step.id
-            }
-        }
+        propagateReplacement(from: index, targetID: step.id)
         recordUsage(receipt)
     }
 
@@ -296,12 +312,41 @@ private extension GraphPlan.State {
     }
 
     mutating func recordFailure(index: Int, step: GraphStepSpec) {
-        if let fb = step.onError.fallbackStep, let fbIdx = indexByID[fb] {
-            activatedFallbacks.insert(fbIdx)
-            activatedFrom[fbIdx, default: []].insert(index)
-        }
+        activateFallback(for: index)
         if let srcs = fallbackSources[index], !srcs.isEmpty {
             failedFallbacks.insert(index)
+        }
+    }
+
+    mutating func activateFallback(for srcIdx: Int) {
+        guard let fb = steps[srcIdx].onError.fallbackStep, let fbIdx = indexByID[fb] else { return }
+        activatedFallbacks.insert(fbIdx)
+        activatedFrom[fbIdx, default: []].insert(srcIdx)
+        if let targetID = resolvedTargetID(for: fbIdx) {
+            fallbackReplacements[steps[srcIdx].id] = targetID
+            propagateReplacement(from: srcIdx, targetID: targetID)
+        }
+    }
+
+    private func resolvedTargetID(for idx: Int) -> String? {
+        if phases[idx].receipt?.status == .ok {
+            return steps[idx].id
+        }
+        return fallbackReplacements[steps[idx].id]
+    }
+
+    mutating func propagateReplacement(from index: Int, targetID: String) {
+        var queue = Array(activatedFrom[index] ?? [])
+        var visited: Set<Int> = [index]
+        var cursor = 0
+        while cursor < queue.count {
+            let srcIdx = queue[cursor]
+            cursor += 1
+            guard visited.insert(srcIdx).inserted else { continue }
+            fallbackReplacements[steps[srcIdx].id] = targetID
+            if let parents = activatedFrom[srcIdx] {
+                queue.append(contentsOf: parents)
+            }
         }
     }
 
@@ -334,7 +379,9 @@ private extension GraphPlan.State {
             phases[idx] = .finished(receipt)
         }
     }
+}
 
+private extension GraphPlan.State {
     mutating func propagate() {
         var changed = true
         while changed {
@@ -360,9 +407,9 @@ private extension GraphPlan.State {
             if let failedDep = failedDependency(for: steps[idx]) {
                 let step = steps[idx]
                 phases[idx] = .finished(GraphStepReceipt(id: step.id, index: idx, type: step.type, status: .skipped, attempt: attempts[idx], error: failedDep))
-                if let fb = step.onError.fallbackStep, let fbIdx = indexByID[fb] {
-                    activatedFallbacks.insert(fbIdx)
-                    activatedFrom[fbIdx, default: []].insert(idx)
+                activateFallback(for: idx)
+                if let srcs = fallbackSources[idx], !srcs.isEmpty {
+                    failedFallbacks.insert(idx)
                 }
                 changed = true
             }
@@ -374,16 +421,30 @@ private extension GraphPlan.State {
         for dep in step.needs {
             guard let depIdx = indexByID[dep], let receipt = phases[depIdx].receipt else { continue }
             if receipt.status == .ok || fallbackReplacements[dep] != nil { continue }
-            if let fb = steps[depIdx].onError.fallbackStep,
-               let fbIdx = indexByID[fb],
-               activatedFallbacks.contains(fbIdx),
-               !failedFallbacks.contains(fbIdx),
-               !phases[fbIdx].isFinished
-            {
-                continue
-            }
+            if hasActiveFallbackChain(for: depIdx) { continue }
             return "dependency '\(dep)' \(receipt.status.rawValue)"
         }
         return nil
+    }
+
+    private func hasActiveFallbackChain(for stepIdx: Int) -> Bool {
+        var current = stepIdx
+        var visited: Set<Int> = [stepIdx]
+        while let fb = steps[current].onError.fallbackStep,
+              let fbIdx = indexByID[fb],
+              visited.insert(fbIdx).inserted,
+              activatedFallbacks.contains(fbIdx)
+        {
+            if let receipt = phases[fbIdx].receipt {
+                if receipt.status == .ok || fallbackReplacements[fb] != nil { return true }
+                current = fbIdx
+                continue
+            }
+            if !failedFallbacks.contains(fbIdx) {
+                return true
+            }
+            current = fbIdx
+        }
+        return false
     }
 }

@@ -155,15 +155,14 @@ extension GraphRunner {
 
     func runSubgraphStep(
         step: GraphStepSpec,
-        outputs: [String: GraphStepOutput],
-        replacements: [String: String],
+        snapshot: StepSnapshot,
         context: RunContext
     ) async throws(BasaltError) -> StepExecutionResult {
         guard let targetName = step.graph, let targetSpec = system.allGraphs[targetName] else {
             throw .invalidRequestStructure(details: "compose graph: unknown target graph '\(step.graph ?? "")'")
         }
         let resolved = step.inputs.mapValues {
-            GraphTemplate.resolve($0, input: context.input, outputs: outputs, replacements: replacements)
+            GraphTemplate.resolve($0, input: context.input, outputs: snapshot.outputs, replacements: snapshot.replacements)
         }
         let childInput = GraphInput(
             attachments: context.input.attachments,
@@ -176,6 +175,7 @@ extension GraphRunner {
         var childSystem = system
         childSystem.name = targetName
         childSystem.spec = targetSpec
+        childSystem.spec.budget = mergedBudget(parent: snapshot.remainingBudget, child: targetSpec.budget)
         let runner = GraphRunner(chat: chat, system: childSystem, services: services)
         let response = try await runner.run(
             childInput,
@@ -201,6 +201,17 @@ extension GraphRunner {
         )
         receipt.nestedSteps = response.steps
         return StepExecutionResult(output: response.output ?? GraphStepOutput(), receipt: receipt)
+    }
+
+    private func mergedBudget(parent: GraphBudgetSpec?, child: GraphBudgetSpec?) -> GraphBudgetSpec? {
+        let calls = [parent?.maxModelCalls, child?.maxModelCalls].compactMap { $0 }.min()
+        let tokens = [parent?.maxTokens, child?.maxTokens].compactMap { $0 }.min()
+        let seconds = [parent?.maxSeconds, child?.maxSeconds].compactMap { $0 }.min()
+        let usd = [parent?.usdMax, child?.usdMax].compactMap { $0 }.min()
+        if calls == nil && tokens == nil && seconds == nil && usd == nil {
+            return nil
+        }
+        return GraphBudgetSpec(maxModelCalls: calls, maxTokens: tokens, maxSeconds: seconds, usdMax: usd)
     }
 
     func projectPipelineResponse(input: GraphInput, state: GraphPlan.State, ms: Int) -> PipelineResponse? {

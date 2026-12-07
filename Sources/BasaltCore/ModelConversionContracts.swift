@@ -339,3 +339,41 @@ extension ModelConversionService {
         try await plan(source: source, target: target, budgetGB: budgetGB, pvTune: pvTune, qatRefine: false, cacheRoot: cacheRoot)
     }
 }
+
+extension ModelConversionRequest {
+    public var hasSurgeryRankParameters: Bool {
+        surgeryLatentHeads != nil
+            || surgeryRopeRank != nil
+            || surgeryValueRank != nil
+            || surgeryNopeRank != nil
+            || surgeryInputRank != nil
+    }
+
+    public func validateSurgery() throws(BasaltError) {
+        if let surgery {
+            guard surgery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Tucker3DGaugeConfig.cliSurgeryName else {
+                throw .invalidRequestStructure(
+                    details: "Unsupported surgery '\(surgery)'. Expected '\(Tucker3DGaugeConfig.cliSurgeryName)'.")
+            }
+            guard case .tucker3dGaugeRoPE = target else {
+                throw .invalidRequestStructure(
+                    details: "Surgery '\(Tucker3DGaugeConfig.cliSurgeryName)' requires target '\(Tucker3DGaugeConfig.cliSurgeryName)'.")
+            }
+        }
+        guard case .tucker3dGaugeRoPE(let rH, let rr, let rv) = target else {
+            if hasSurgeryRankParameters {
+                throw .invalidRequestStructure(
+                    details: "Surgery rank parameters require target '\(Tucker3DGaugeConfig.cliSurgeryName)'.")
+            }
+            return
+        }
+        let cfg = Tucker3DGaugeConfig(
+            latentHeads: surgeryLatentHeads ?? rH,
+            ropeRank: surgeryRopeRank ?? rr,
+            nopeRank: surgeryNopeRank,
+            valueRank: surgeryValueRank ?? rv,
+            inputRank: surgeryInputRank
+        )
+        try cfg.validate()
+    }
+}

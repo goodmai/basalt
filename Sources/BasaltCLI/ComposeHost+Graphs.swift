@@ -59,7 +59,9 @@ extension ComposeHost {
                 deciders[step.id] = engine
             }
         }
-        let speech: (any AudioTranscriber)? = spec.usesSpeechAnalyzer ? (startup.speech ?? SpeechAnalyzerTranscriber()) : nil
+        let usesSpeech = spec.experimental.speechAnalyzer
+            || graph.steps.contains { $0.type == .perceive && $0.audio.contains(ComposeSpec.speechAnalyzer) }
+        let speech: (any AudioTranscriber)? = usesSpeech ? (startup.speech ?? SpeechAnalyzerTranscriber()) : nil
         let stages = PipelineStages(ocr: startup.ocr, audio: startup.audio, speech: speech)
         let shareMedia = Set(spec.models.filter { $0.value.data == ComposeSpec.shareMedia }.keys)
         var system = GraphRuntimeSystem(

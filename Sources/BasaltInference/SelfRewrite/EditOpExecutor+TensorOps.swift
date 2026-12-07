@@ -82,7 +82,10 @@ extension EditOpExecutor {
             guard leafKey == "bias" else {
                 throw WeightCopyError.invalidOperation("shift cannot modify quantized parameter '\(tensorName)'")
             }
-            let packed = MACaQPackedWeights(weight: mac.weight, scales: mac.scales, biases: mac.biases)
+            let packed = MACaQPackedWeights(
+                weight: mac.weight, scales: mac.scales, biases: mac.biases,
+                levels: mac.levels, codebook: mac.codebook
+            )
             return makeMACaQ(from: mac, packed: packed, bias: updated)
         }
         if let nf4 = linear as? NF4Linear {

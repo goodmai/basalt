@@ -130,7 +130,10 @@ package final class Edge0StreamedSwitchMLP: GroupLatentSwitchMLP, UntracedModule
             let mid = MLXNN.silu(gateOut) * upOut
             return GSQRCOExpertMetal.gatherMatmul(mid, packed: packed.down, indices: localIndices, spec: localDown).squeezed(axis: -2)
         } catch {
-            return MLXArray.zeros(indices.shape + [reader.geometry.latentSize], dtype: zIn.dtype)
+            BasaltLogger(module: "Edge0PackReader").error(
+                "Edge0StreamedSwitchMLP layer \(layerIndex) read failed: \(error.localizedDescription)"
+            )
+            preconditionFailure("Edge0StreamedSwitchMLP layer \(layerIndex) read failed: \(error)")
         }
     }
 }
@@ -237,6 +240,9 @@ public struct Edge0PackReader {
             case .none, .subtractOne, .vHeadRows, .vHeadColumns:
                 break
             }
+            if arr.ndim == 1, plan.target.hasSuffix(".mlp.shared_expert_gate.weight") {
+                arr = arr.expandedDimensions(axis: 0)
+            }
             mapped[plan.target] = dtype == .float32 ? arr : arr.asType(dtype)
         }
         return mapped
@@ -288,6 +294,7 @@ public struct Edge0PackReader {
                 ]))
             }
         }
+        model.invalidateCompiledTraces()
     }
 
     private func readFile(_ url: URL) throws(BasaltError) -> Data {

@@ -266,6 +266,11 @@ final class ExpertStore {
         let moduleMap = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         let parameterMap = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         for state in groups {
+            let moePath = state.parent.split(separator: ".").dropLast().joined(separator: ".")
+            if moduleMap[moePath] is GroupLatentMoEMixer {
+                (state.router, state.normWeight) = (nil, nil)
+                continue
+            }
             let resolved = LayerRouter.resolve(parent: state.parent, modules: moduleMap, parameters: parameterMap)
             (state.router, state.normWeight) = (resolved.router, resolved.normWeight)
         }
@@ -291,7 +296,8 @@ final class ExpertStore {
             finishInFlight(state)
             return indices.asType(.int32).asArray(Int32.self).map(Int.init)
         }
-        let single = x.size == x.dim(-1)
+        let tokenCount = indices.size > 0 ? indices.shape.dropLast().reduce(1, *) : 0
+        let single = tokenCount == 1
         state.singleToken = single
         guard single else {
             drainAllInFlight()
@@ -301,7 +307,7 @@ final class ExpertStore {
             hasPrefill = true
             return routed
         }
-        let pred = predictionArray(from: state, x: x, topK: indices.size)
+        let pred = predictionArray(from: state, x: x, topK: indices.dim(-1))
         if let pred { eval(indices, pred) } else { eval(indices) }
         let routed = indices.asType(.int32).asArray(Int32.self).map(Int.init)
         let predicted = pred?.asArray(Int32.self).map(Int.init) ?? []
@@ -374,11 +380,13 @@ extension ExpertStore {
         guard nextLayerPrefetch, topK > 0, state.group + 1 < groups.count else { return nil }
         let next = groups[state.group + 1]
         guard next.layer == state.layer + 1, let router = next.router, modules[next.entry].table.capacity >= topK * 2 else { return nil }
+        guard x.size == x.dim(-1) else { return nil }
         var hidden = x.reshaped(1, x.dim(-1))
         if !router.expectsHyperInput, let weight = state.normWeight {
+            guard hidden.dim(-1) == weight.dim(0) else { return nil }
             hidden = MLX.where(MLX.abs(weight) .> 1e-6, hidden / weight.asType(hidden.dtype), hidden)
         }
-        let scores = router.scores(hidden)
+        guard let scores = router.scores(hidden) else { return nil }
         let count = min(topK, scores.dim(-1))
         guard count > 0 else { return nil }
         return FusedMoERouterKernel.supports(scores, k: count) ? FusedMoERouterKernel.route(scores, k: count).indices : MLX.argSort(-scores, axis: -1)[0..., ..<count].asType(.int32)

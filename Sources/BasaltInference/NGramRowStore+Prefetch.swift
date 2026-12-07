@@ -3,6 +3,11 @@ import Darwin
 import Foundation
 import MLX
 
+final class WeakNGramPrefetch {
+    weak var flight: NGramRowInFlight?
+    init(_ flight: NGramRowInFlight) { self.flight = flight }
+}
+
 package final class NGramRowInFlight {
     struct Plan {
         let requestedIndices: [Int]
@@ -28,7 +33,7 @@ package final class NGramRowInFlight {
     }
 
     deinit {
-        inFlight.take()?.finish()
+        inFlight = nil
         scratch.deallocate()
     }
 }
@@ -62,6 +67,9 @@ extension NGramRowStore {
     }
 
     package func startPrefetch(_ indices: [Int]) throws(BasaltError) -> NGramRowInFlight? {
+        guard !isClosed else {
+            throw .inferenceError("ngram row store: store is closed")
+        }
         guard !indices.isEmpty else { return nil }
         for row in indices {
             guard row >= 0, row < index.totalRows else {
@@ -71,6 +79,10 @@ extension NGramRowStore {
         let (uniqueRows, gatherMap) = Self.deduplicate(indices)
         let layout = try BatchLayout(uniqueCount: uniqueRows.count, index: index)
         let ptr = UnsafeMutableRawPointer.allocate(byteCount: max(1, layout.totalBytes), alignment: 16)
+        var handoff = false
+        defer {
+            if !handoff { ptr.deallocate() }
+        }
         var cachedHits: [(position: Int, slot: Int)] = []
         var missed: [(position: Int, rowID: Int)] = []
         var requests: [ExpertReader.Request] = []
@@ -86,7 +98,8 @@ extension NGramRowStore {
         }
         fillCachedHits(cachedHits, into: ptr, layout: layout)
         let flight = requests.isEmpty ? nil : ExpertReader.InFlight(requests)
-        return NGramRowInFlight(
+        handoff = true
+        let wrapper = NGramRowInFlight(
             plan: .init(
                 requestedIndices: indices,
                 uniqueRows: uniqueRows,
@@ -98,9 +111,15 @@ extension NGramRowStore {
             scratch: ptr,
             inFlight: flight
         )
+        activePrefetches.removeAll { $0.flight == nil }
+        activePrefetches.append(WeakNGramPrefetch(wrapper))
+        return wrapper
     }
 
     package func consumePrefetch(_ flight: NGramRowInFlight) throws(BasaltError) -> MLXArray {
+        guard !isClosed else {
+            throw .inferenceError("ngram row store: store is closed")
+        }
         flight.inFlight.take()?.finish()
         let plan = flight.plan
         let buffer = Array(UnsafeBufferPointer(

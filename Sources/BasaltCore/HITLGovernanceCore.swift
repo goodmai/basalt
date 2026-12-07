@@ -5,6 +5,7 @@ public enum HITLApprovalStatus: String, Sendable, Codable, Equatable {
     case approved
     case rejected
     case timedOut = "timed_out"
+    case cancelled
 }
 
 public struct HITLToolPolicy: Sendable, Codable, Equatable {
@@ -191,6 +192,20 @@ public struct HITLStateStore: Sendable, Equatable {
         }
         return decisions
     }
+
+    public mutating func cancel(
+        id: String,
+        reason: String = "cancelled",
+        now: Double
+    ) -> HITLApprovalDecision? {
+        guard let req = pending.removeValue(forKey: id) else { return nil }
+        auditLog.append(HITLAuditEntry(
+            requestId: id, toolName: req.toolName, status: .cancelled, reviewer: "system", reason: reason, timestamp: now
+        ))
+        return HITLApprovalDecision(
+            requestId: id, approved: false, reviewer: "system", reason: reason, decidedAt: now
+        )
+    }
 }
 
 public actor HITLApprovalActor {
@@ -231,7 +246,7 @@ public actor HITLApprovalActor {
             return decision
         }
         if Task.isCancelled {
-            return cancelledDecision(for: id)
+            return cancel(id: id)
         }
         let deadline = store.pendingRequests().first(where: { $0.id == id })?.expiresAt
         let wallNow = Date().timeIntervalSince1970
@@ -249,32 +264,50 @@ public actor HITLApprovalActor {
                 if let decision = resolved[id] {
                     continuation.resume(returning: decision)
                 } else if Task.isCancelled {
-                    continuation.resume(returning: cancelledDecision(for: id))
+                    continuation.resume(returning: cancel(id: id))
                 } else {
                     waiters[id, default: []].append(continuation)
                 }
             }
         } onCancel: {
-            Task { await self.cancelWaiters(for: id) }
+            Task { _ = await self.cancel(id: id) }
         }
     }
 
-    private func cancelWaiters(for id: String) {
+    @discardableResult
+    public func cancel(
+        id: String,
+        reason: String = "cancelled",
+        now: Double = Date().timeIntervalSince1970
+    ) -> HITLApprovalDecision {
+        if let decision = resolved[id] {
+            resumeWaiters(for: id, with: decision)
+            return decision
+        }
+        if let decision = store.cancel(id: id, reason: reason, now: now) {
+            finish(decision)
+            return decision
+        }
+        let fallback = cancelledDecision(for: id, now: now)
+        resumeWaiters(for: id, with: fallback)
+        return fallback
+    }
+
+    private func resumeWaiters(for id: String, with decision: HITLApprovalDecision) {
         if let continuations = waiters.removeValue(forKey: id) {
-            let decision = resolved[id] ?? cancelledDecision(for: id)
             for continuation in continuations {
                 continuation.resume(returning: decision)
             }
         }
     }
 
-    private func cancelledDecision(for id: String) -> HITLApprovalDecision {
+    private func cancelledDecision(for id: String, now: Double = Date().timeIntervalSince1970) -> HITLApprovalDecision {
         HITLApprovalDecision(
             requestId: id,
             approved: false,
             reviewer: "system",
             reason: "cancelled",
-            decidedAt: Date().timeIntervalSince1970
+            decidedAt: now
         )
     }
 

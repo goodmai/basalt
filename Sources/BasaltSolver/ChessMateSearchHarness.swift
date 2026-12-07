@@ -162,7 +162,9 @@ private struct PNState {
             if nodes[leaf].proof == 0 || nodes[leaf].proof >= infValue || nodes[leaf].expanded {
                 break
             }
-            expand(nodeIndex: leaf)
+            guard expand(nodeIndex: leaf) else {
+                break
+            }
             updateAncestors(from: leaf)
         }
     }
@@ -197,45 +199,71 @@ private struct PNMoveCandidate {
 }
 
 extension PNState {
-    private mutating func expand(nodeIndex: Int) {
-        nodes[nodeIndex].expanded = true
-        nodesExpanded += 1
+    private mutating func expand(nodeIndex: Int) -> Bool {
         let node = nodes[nodeIndex]
         guard node.position.outcome == .ongoing, node.depth < maxPlies else {
-            nodes[nodeIndex].proof = infValue
-            nodes[nodeIndex].disproof = 0
-            return
+            markTerminal(nodeIndex: nodeIndex, proof: infValue, disproof: 0, provenPlies: nil)
+            return true
         }
         let isOr = node.depth % 2 == 0
-        let ancestors = mode == .upgradedZobristPNS ? ancestorHashes(from: nodeIndex) : []
         var candidates = collectCandidates(from: node.position, isOr: isOr, depth: node.depth)
         if candidates.isEmpty {
-            nodes[nodeIndex].proof = isOr ? infValue : 0
-            nodes[nodeIndex].disproof = isOr ? 0 : infValue
-            if !isOr { nodes[nodeIndex].provenPlies = 0 }
-            return
+            markTerminal(
+                nodeIndex: nodeIndex,
+                proof: isOr ? infValue : 0,
+                disproof: isOr ? 0 : infValue,
+                provenPlies: isOr ? nil : 0)
+            return true
         }
+        guard nodes.count + candidates.count <= maxNodes else {
+            return false
+        }
+        if mode == .upgradedZobristPNS && node.position.isZugzwangProne {
+            zugzwangGuards += 1
+        }
+        nodes[nodeIndex].expanded = true
+        nodesExpanded += 1
         if isOr {
-            candidates.sort { lhs, rhs in
-                if lhs.givesCheck != rhs.givesCheck { return lhs.givesCheck && !rhs.givesCheck }
-                if lhs.isTactical != rhs.isTactical { return lhs.isTactical && !rhs.isTactical }
-                if lhs.progressScore != rhs.progressScore { return lhs.progressScore > rhs.progressScore }
-                return lhs.action < rhs.action
-            }
+            sortOrCandidates(&candidates)
         }
+        let ancestors = mode == .upgradedZobristPNS ? ancestorHashes(from: nodeIndex) : []
         var childIndices: [Int] = []
         childIndices.reserveCapacity(candidates.count)
         for cand in candidates {
-            if nodes.count >= maxNodes { break }
             let child = buildChildNode(cand: cand, parent: nodeIndex, parentNode: node, ancestors: ancestors)
             let idx = nodes.count
             nodes.append(child)
             childIndices.append(idx)
         }
         nodes[nodeIndex].children = childIndices
+        return true
     }
 
-    private mutating func collectCandidates(from pos: Chess, isOr: Bool, depth: Int) -> [PNMoveCandidate] {
+    private mutating func markTerminal(
+        nodeIndex: Int,
+        proof: UInt32,
+        disproof: UInt32,
+        provenPlies: Int?
+    ) {
+        nodes[nodeIndex].expanded = true
+        nodesExpanded += 1
+        nodes[nodeIndex].proof = proof
+        nodes[nodeIndex].disproof = disproof
+        if let provenPlies {
+            nodes[nodeIndex].provenPlies = provenPlies
+        }
+    }
+
+    private func sortOrCandidates(_ candidates: inout [PNMoveCandidate]) {
+        candidates.sort { lhs, rhs in
+            if lhs.givesCheck != rhs.givesCheck { return lhs.givesCheck && !rhs.givesCheck }
+            if lhs.isTactical != rhs.isTactical { return lhs.isTactical && !rhs.isTactical }
+            if lhs.progressScore != rhs.progressScore { return lhs.progressScore > rhs.progressScore }
+            return lhs.action < rhs.action
+        }
+    }
+
+    private func collectCandidates(from pos: Chess, isOr: Bool, depth: Int) -> [PNMoveCandidate] {
         var raw: [PNMoveCandidate] = []
         pos.legalMask.forEach { action in
             var next = pos
@@ -249,7 +277,6 @@ extension PNState {
                 action: action, next: next, givesCheck: givesCheck, isTactical: isTactical, progressScore: progress))
         }
         if mode == .upgradedZobristPNS {
-            if pos.isZugzwangProne { zugzwangGuards += 1 }
             return raw
         }
         if isOr && depth >= 2 && raw.count >= 3 {

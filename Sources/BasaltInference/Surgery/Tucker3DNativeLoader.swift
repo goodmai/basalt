@@ -83,6 +83,12 @@ package enum Tucker3DNativeLoader {
         )
         try MACaQNativeLoader.swapChild(path: path, replacement: placeholder, named: named, root: root)
     }
+}
+
+extension Tucker3DNativeLoader {
+    private static let companionSuffixes = [
+        ".p_in", ".scales", ".biases", ".global_scale",
+    ]
 
     package static func exportCanonicalShards(
         from source: URL,
@@ -90,6 +96,12 @@ package enum Tucker3DNativeLoader {
         dtype: DType,
         prepareDenseSidecars: (URL, URL, DType) throws -> Void
     ) throws -> WeightConverter.Summary {
+        let rawCfg = try Data(contentsOf: source.appending(component: "config.json"))
+        let cfgJSON = (try? JSONSerialization.jsonObject(with: rawCfg)) as? [String: Any] ?? [:]
+        let perLayer = (try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawCfg))?.perLayerQuantization
+        let decodeCtx = BasisTransformConverter.UntouchedQuantizedContext(
+            perLayer: perLayer,
+            directGlobalScaled: SourceLayout.directGlobalScaledLayers(in: cfgJSON))
         try prepareDenseSidecars(source, output, dtype)
         let shardNames = UniversalSourceReader.shardNames(in: source)
         var writer = ShardWriter(directory: output, maxBytes: 5 << 30, metadata: ["format": "mlx"])
@@ -99,23 +111,16 @@ package enum Tucker3DNativeLoader {
         for name in shardNames {
             let shard = source.appending(component: name)
             let arrays = try loadArrays(url: shard)
-            for key in arrays.keys.sorted() where !key.hasSuffix(".p_in") {
+            for key in arrays.keys.sorted() where !companionSuffixes.contains(where: { key.hasSuffix($0) }) {
                 guard let tensor = arrays[key] else { continue }
-                if key.hasSuffix(".weight") {
-                    let base = String(key.dropLast(".weight".count))
-                    if let pIn = try companions.tensor(base + ".p_in", in: arrays, shard: shard) {
-                        let dense = matmul(tensor.asType(.float32), pIn.asType(.float32)).asType(dtype)
-                        eval(dense)
-                        summary.tensors += 2
-                        summary.outputTensors += 1
-                        summary.bytesAfter += dense.nbytes
-                        try writer.add([key: dense])
-                        continue
-                    }
-                }
-                let outTensor = tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor
+                let base = key.hasSuffix(".weight") ? String(key.dropLast(".weight".count)) : key
+                let scope = key.hasSuffix(".weight")
+                    ? try companions.scope(companionSuffixes.map { base + $0 }, over: arrays, shard: shard)
+                    : arrays
+                let (outTensor, consumed) = decodeCanonicalEntry(
+                    key: key, tensor: tensor, arrays: scope, dtype: dtype, context: decodeCtx)
                 eval(outTensor)
-                summary.tensors += 1
+                summary.tensors += consumed
                 summary.outputTensors += 1
                 summary.bytesAfter += outTensor.nbytes
                 try writer.add([key: outTensor])
@@ -124,5 +129,27 @@ package enum Tucker3DNativeLoader {
         }
         summary.shards = try writer.finish()
         return summary
+    }
+
+    private static func decodeCanonicalEntry(
+        key: String,
+        tensor: MLXArray,
+        arrays: [String: MLXArray],
+        dtype: DType,
+        context: BasisTransformConverter.UntouchedQuantizedContext
+    ) -> (MLXArray, Int) {
+        guard key.hasSuffix(".weight") else {
+            return (tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor, 1)
+        }
+        let base = String(key.dropLast(".weight".count))
+        if let pIn = arrays["\(base).p_in"] {
+            let dense = matmul(tensor.asType(.float32), pIn.asType(.float32)).asType(dtype)
+            return (dense, 2)
+        }
+        if let scales = arrays["\(base).scales"] {
+            return BasisTransformConverter.decodeUntouchedQuantized(
+                base: base, tensor: tensor, scales: scales, arrays: arrays, dtype: dtype, context: context)
+        }
+        return (tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor, 1)
     }
 }

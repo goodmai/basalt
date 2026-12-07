@@ -187,29 +187,12 @@ extension ModelsConvertController {
     }
 
     private static func validateSurgeryRequest(_ req: ModelConversionRequest) -> String? {
-        if let surgery = req.surgery {
-            guard surgery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == Tucker3DGaugeConfig.cliSurgeryName else {
-                return "Unsupported surgery '\(surgery)'. Expected '\(Tucker3DGaugeConfig.cliSurgeryName)'."
-            }
-            guard case .tucker3dGaugeRoPE = req.target else {
-                return "Surgery '\(Tucker3DGaugeConfig.cliSurgeryName)' requires target '\(Tucker3DGaugeConfig.cliSurgeryName)'."
-            }
+        do {
+            try req.validateSurgery()
+            return nil
+        } catch {
+            return error.localizedDescription
         }
-        if case .tucker3dGaugeRoPE(let rH, let rr, let rv) = req.target {
-            let cfg = Tucker3DGaugeConfig(
-                latentHeads: req.surgeryLatentHeads ?? rH,
-                ropeRank: req.surgeryRopeRank ?? rr,
-                nopeRank: req.surgeryNopeRank,
-                valueRank: req.surgeryValueRank ?? rv,
-                inputRank: req.surgeryInputRank
-            )
-            do {
-                try cfg.validate()
-            } catch {
-                return error.localizedDescription
-            }
-        }
-        return nil
     }
 
     private static func validateQuantAlignedFields(_ req: ModelConversionRequest) -> String? {

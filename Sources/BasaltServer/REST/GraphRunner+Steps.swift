@@ -11,8 +11,7 @@ extension GraphRunner {
         do throws(BasaltError) {
             let result = try await dispatchStep(
                 step: step,
-                outputs: snapshot.outputs,
-                replacements: snapshot.replacements,
+                snapshot: snapshot,
                 context: context
             )
             let ms = PipelineCore.milliseconds(ContinuousClock.now - started)
@@ -29,6 +28,7 @@ extension GraphRunner {
             let cancelled = Task.isCancelled || error.localizedDescription == BasaltError.cancelled.localizedDescription
             let status: GraphStepStatus = cancelled ? .cancelled : .failed
             let retryable = !cancelled && isRetryableError(error, step: step)
+            let modelCalls = (!cancelled && (step.type == .model || step.type == .decide)) ? 1 : 0
             let receipt = GraphStepReceipt(
                 id: step.id,
                 index: snapshot.index,
@@ -36,7 +36,7 @@ extension GraphRunner {
                 status: status,
                 attempt: snapshot.attempt,
                 error: error.localizedDescription
-            ).withMetrics(ms: ms)
+            ).withMetrics(ms: ms, modelCalls: modelCalls)
             return .fail(index: snapshot.index, status: status, error: error.localizedDescription, receipt: receipt, retryable: retryable)
         }
     }
@@ -48,18 +48,17 @@ extension GraphRunner {
 
     private func dispatchStep(
         step: GraphStepSpec,
-        outputs: [String: GraphStepOutput],
-        replacements: [String: String],
+        snapshot: StepSnapshot,
         context: RunContext
     ) async throws(BasaltError) -> StepExecutionResult {
         switch step.type {
         case .perceive: return try await runPerceiveStep(step: step, context: context)
-        case .decide: return try await runDecideStep(step: step, outputs: outputs, replacements: replacements, context: context)
-        case .model: return try await runModelStep(step: step, outputs: outputs, replacements: replacements, context: context)
-        case .tool: return try await runToolStep(step: step, outputs: outputs, replacements: replacements, context: context)
-        case .memory: return try await runMemoryStep(step: step, outputs: outputs, replacements: replacements, context: context)
-        case .approve: return try await runApproveStep(step: step, outputs: outputs, replacements: replacements, context: context)
-        case .graph: return try await runSubgraphStep(step: step, outputs: outputs, replacements: replacements, context: context)
+        case .decide: return try await runDecideStep(step: step, outputs: snapshot.outputs, replacements: snapshot.replacements, context: context)
+        case .model: return try await runModelStep(step: step, outputs: snapshot.outputs, replacements: snapshot.replacements, context: context)
+        case .tool: return try await runToolStep(step: step, outputs: snapshot.outputs, replacements: snapshot.replacements, context: context)
+        case .memory: return try await runMemoryStep(step: step, outputs: snapshot.outputs, replacements: snapshot.replacements, context: context)
+        case .approve: return try await runApproveStep(step: step, outputs: snapshot.outputs, replacements: snapshot.replacements, context: context)
+        case .graph: return try await runSubgraphStep(step: step, snapshot: snapshot, context: context)
         }
     }
 
@@ -116,24 +115,43 @@ extension GraphRunner {
     }
 
     private func perceiveStages(for step: GraphStepSpec) -> PipelineStages {
-        var stages = system.stages
-        if let ocrName = step.documents.first(where: { $0 != ComposeSpec.appleVision }),
-           let target = system.targets[ocrName]
-        {
-            if let local = target as? LocalAnswer {
-                stages = PipelineStages(
-                    ocr: local.orchestrator, audio: stages.audio, speech: stages.speech,
-                    abstainBelow: stages.abstainBelow, minMargin: stages.minMargin, questions: stages.questions
-                )
-            } else if let onDemand = target as? OnDemandAnswer {
-                stages = PipelineStages(
-                    ocr: onDemand.held.model, audio: stages.audio, speech: stages.speech,
-                    abstainBelow: stages.abstainBelow, minMargin: stages.minMargin, questions: stages.questions
-                )
-                stages.onDemand[.ocrModel] = onDemand.held
-            }
-        }
+        let base = system.stages
+        let doc = resolvedPerceiver(names: step.documents, builtin: ComposeSpec.appleVision)
+        let aud = resolvedPerceiver(names: step.audio, builtin: ComposeSpec.speechAnalyzer)
+        let speech = (!step.audio.isEmpty && !step.audio.contains(ComposeSpec.speechAnalyzer)) ? nil : base.speech
+        var stages = PipelineStages(
+            ocr: doc.orchestrator ?? base.ocr,
+            audio: aud.orchestrator ?? base.audio,
+            speech: speech,
+            abstainBelow: base.abstainBelow,
+            minMargin: base.minMargin,
+            questions: base.questions
+        )
+        stages.swap = base.swap
+        stages.onDemand = base.onDemand
+        if let ocrOnDemand = doc.onDemand { stages.onDemand[.ocrModel] = ocrOnDemand }
+        if let audioOnDemand = aud.onDemand { stages.onDemand[.speechModel] = audioOnDemand }
+        stages.answers = base.answers
+        stages.shareMedia = base.shareMedia
+        stages.epistemic = base.epistemic
+        stages.hasTools = base.hasTools
         return stages
+    }
+
+    private func resolvedPerceiver(
+        names: [String],
+        builtin: String
+    ) -> (orchestrator: (any ModelOrchestrating)?, onDemand: OnDemandModel?) {
+        guard let name = names.first(where: { $0 != builtin }),
+              let target = system.targets[name]
+        else { return (nil, nil) }
+        if let local = target as? LocalAnswer {
+            return (local.orchestrator, nil)
+        }
+        if let onDemand = target as? OnDemandAnswer {
+            return (onDemand.held.model, onDemand.held)
+        }
+        return (nil, nil)
     }
 }
 
@@ -173,8 +191,8 @@ extension GraphRunner {
             minMargin: step.minMargin ?? system.stages.minMargin
         )
         let perceived = outputs.values.contains { $0.perceived?.pages != nil || $0.perceived?.transcript != nil }
-        let sharesMedia = step.cascade.contains { system.shareMediaModels.contains($0) }
-        if perceived && sharesMedia && engine.sharesPerceived {
+        let sharesMedia = perceived && step.cascade.contains { system.shareMediaModels.contains($0) } && engine.sharesPerceived
+        if sharesMedia {
             request.media = context.input.attachments.compactMap(\.media)
         }
         request.hasPerceivedContent = perceived ? true : nil
@@ -232,7 +250,9 @@ extension GraphRunner {
         replacements: [String: String],
         input: GraphInput
     ) -> String {
-        if let perceived = latestPerceived(outputs: outputs) {
+        if let perceived = latestPerceived(outputs: outputs),
+           perceived.pages != nil || perceived.transcript != nil
+        {
             return PipelineCore.state(perceived, text: input.text)
         }
         if let raw = step.inputs["state"]?.stringValue {

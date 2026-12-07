@@ -374,3 +374,221 @@ extension ComposeV3GraphRunnerTests {
         #expect(rejected.output?.text == "fallback-ok")
     }
 }
+
+extension ComposeV3GraphRunnerTests {
+    @Test("HITL cancellation on timeout and pre-cancelled task transitions store.pending and appends audit entry")
+    func hitlCancelTransitionsPendingAndAudit() async throws {
+        let actor = HITLApprovalActor(policy: HITLToolPolicy(defaultTimeoutSeconds: 300))
+        _ = try await actor.enqueue(id: "pre", toolName: "status", argumentsSummary: "{}", now: 100)
+        let started = AsyncStream<Void>.makeStream()
+        let preTask = Task {
+            for await _ in started.stream {}
+            return await actor.awaitDecision(id: "pre")
+        }
+        preTask.cancel()
+        started.continuation.finish()
+        let preDecision = await preTask.value
+        #expect(!preDecision.approved && preDecision.reason == "cancelled")
+        #expect(await actor.pendingRequests().isEmpty)
+        #expect(await actor.auditLog().last?.status == .cancelled)
+
+        let (_, chat) = try await PipelineAPITests.chat()
+        var approveStep = GraphStepSpec(id: "gate", type: .approve)
+        approveStep.timeoutSeconds = 0.05
+        let runtime = GraphRuntimeSystem(spec: ComposeGraphSpec(steps: [approveStep], output: "gate"))
+        var services = GraphServices(hitlApprovals: actor)
+        let timedOut = AsyncStream<Void>.makeStream()
+        services.sleep = { _ in
+            while await actor.pendingRequests().isEmpty { await Task.yield() }
+            timedOut.continuation.yield()
+        }
+        let res = try await GraphRunner(chat: chat, system: runtime, services: services).run(
+            GraphInput(text: "x"), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        timedOut.continuation.finish()
+        #expect(res.steps[0].status == .timeout)
+        while !(await actor.pendingRequests().isEmpty) { await Task.yield() }
+        #expect(await actor.auditLog().contains { $0.status == .cancelled })
+    }
+
+    @Test("Failed model steps count toward modelCalls and subgraph inherits remaining parent budget")
+    func failedModelCallsAndSubgraphBudget() async throws {
+        let (_, chat) = try await PipelineAPITests.chat { "ok:\($0.prompt)" }
+        struct FailingTarget: AnswerTarget {
+            let isCloud = true
+            func answer(_ request: GenerationRequest) async throws(BasaltError) -> AnswerReply {
+                throw .rateLimitExceeded(retryAfter: "0")
+            }
+        }
+        var failStep = GraphStepSpec(id: "m", type: .model)
+        (failStep.model, failStep.onError) = ("bad", .fallback("fb"))
+        var fbStep = GraphStepSpec(id: "fb", type: .model)
+        (fbStep.model, fbStep.inputs) = ("chat", ["prompt": .string("fb")])
+        let failRuntime = GraphRuntimeSystem(
+            spec: ComposeGraphSpec(budget: GraphBudgetSpec(maxModelCalls: 1), steps: [failStep, fbStep], output: "m"),
+            targets: ["bad": FailingTarget(), "chat": LocalAnswer(chat)]
+        )
+        let failResp = try await GraphRunner(chat: chat, system: failRuntime).run(
+            GraphInput(text: "go"), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        #expect(failResp.cancelled && failResp.error == "budget exceeded: max_model_calls")
+        #expect(failResp.steps[0].status == .failed && failResp.steps[0].modelCalls == 1)
+        #expect(failResp.steps[1].status == .cancelled)
+
+        var parentFirst = GraphStepSpec(id: "p", type: .model)
+        (parentFirst.model, parentFirst.inputs) = ("chat", ["prompt": .string("1")])
+        var subStep = GraphStepSpec(id: "sub", type: .graph)
+        (subStep.needs, subStep.graph) = (["p"], "child")
+        let parentSpec = ComposeGraphSpec(budget: GraphBudgetSpec(maxModelCalls: 2), steps: [parentFirst, subStep], output: "sub")
+        var childA = GraphStepSpec(id: "c1", type: .model)
+        (childA.model, childA.inputs) = ("chat", ["prompt": .string("a")])
+        var childB = GraphStepSpec(id: "c2", type: .model)
+        (childB.needs, childB.model, childB.inputs) = (["c1"], "chat", ["prompt": .string("b")])
+        let childSpec = ComposeGraphSpec(steps: [childA, childB], output: "c2")
+        let subRuntime = GraphRuntimeSystem(
+            name: "default", spec: parentSpec, allGraphs: ["default": parentSpec, "child": childSpec], targets: ["chat": LocalAnswer(chat)]
+        )
+        let subResp = try await GraphRunner(chat: chat, system: subRuntime).run(
+            GraphInput(text: "go"), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        #expect(subResp.steps[1].status == .failed)
+        #expect(subResp.steps[1].error?.contains("max_model_calls") == true)
+    }
+}
+
+extension ComposeV3GraphRunnerTests {
+    @Test("MCPServer dispatches basalt_pipeline through GraphRunner when system.graph is set")
+    func mcpDispatchesGraphPipeline() async throws {
+        let (_, chat) = try await PipelineAPITests.chat { "mcp:\($0.prompt)" }
+        var step = GraphStepSpec(id: "ans", type: .model)
+        (step.model, step.inputs) = ("chat", ["prompt": .string("{{$input.text}}")])
+        let graph = ComposeGraphSpec(steps: [step], output: "ans")
+        let runtime = GraphRuntimeSystem(name: "default", spec: graph, targets: ["chat": LocalAnswer(chat)])
+        let registry = PipelineRegistry(["default": PipelineSystem(decisions: nil, stages: PipelineStages(), graph: runtime)])
+        let capturer = OutputCapturer()
+        let mcp = MCPServer(orchestrator: chat, modelId: "tiny") { capturer.capture($0) }.withPipelines(registry)
+        let req = #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"basalt_pipeline","arguments":{"text":"hi"}}}"#
+        await mcp.dispatch(req)
+        let line = try #require(capturer.lines.last)
+        let reply = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        let result = try #require(reply["result"] as? [String: Any])
+        let content = try #require((result["content"] as? [[String: Any]])?.first?["text"] as? String)
+        let decoded = try JSONDecoder().decode(GraphRunResponse.self, from: Data(content.utf8))
+        #expect(decoded.graph == "default" && decoded.output?.text == "mcp:hi")
+    }
+
+    @Test("GraphRunner resolves step.audio and respects explicit in.state over empty perceive outputs")
+    func audioPerceiveAndDecideState() async throws {
+        let (_, chat) = try await PipelineAPITests.chat { "ans:\($0.prompt)" }
+        let speechOrch = try await PipelinePerceiveAPITests.speechModel("spoken hi")
+        var perceiveStep = GraphStepSpec(id: "hear", type: .perceive)
+        perceiveStep.audio = ["asr"]
+        var outModel = GraphStepSpec(id: "reply", type: .model)
+        (outModel.needs, outModel.model, outModel.inputs) = (["hear"], "chat", ["prompt": .string("{{hear}}")])
+        let audioRuntime = GraphRuntimeSystem(
+            spec: ComposeGraphSpec(steps: [perceiveStep, outModel], output: "reply"),
+            targets: ["asr": LocalAnswer(speechOrch), "chat": LocalAnswer(chat)]
+        )
+        let clip = try PipelineAttachment(kind: "audio", data: AudioFixture.sine(seconds: 0.1), format: "wav")
+        let audioResp = try await GraphRunner(chat: chat, system: audioRuntime).run(
+            GraphInput(attachments: [clip]), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        #expect(audioResp.output?.text == "ans:[transcript]\nspoken hi")
+
+        let gating = GatingDecisionEngine()
+        var emptyPerceive = GraphStepSpec(id: "read", type: .perceive)
+        emptyPerceive.documents = ["apple-vision"]
+        var decideStep = GraphStepSpec(id: "route", type: .decide)
+        (decideStep.needs, decideStep.cascade, decideStep.inputs) = (["read"], ["chat"], ["state": .string("explicit:{{$input.text}}")])
+        let q = ["color": SystemOneQuestion(type: .choice, instructions: "Color?", criteria: .named(["red": "Red", "blue": "Blue"]))]
+        let emptyRuntime = GraphRuntimeSystem(
+            spec: ComposeGraphSpec(steps: [emptyPerceive, decideStep], output: "route"),
+            deciders: ["route": gating]
+        )
+        let emptyPerceiveResp = try await GraphRunner(chat: chat, system: emptyRuntime).run(
+            GraphInput(text: "override", questions: q), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        #expect(emptyPerceiveResp.steps[1].status == .ok)
+        #expect(gating.calls.requests.withLock { $0.first?.state } == "explicit:override")
+    }
+
+    @Test("GraphRunner checks engine.sharesPerceived and cancels on final step budget.max_seconds")
+    func sharesPerceivedAndFinalDeadline() async throws {
+        let (_, chat) = try await PipelineAPITests.chat()
+        struct NoShareCloudDecider: DecisionEngine {
+            let modelID = "cloud-noshare"
+            let sharesPerceived = false
+            let local = StubDecisionEngine()
+            var onDevice: (any DecisionEngine)? { local }
+            func decide(_ request: SystemOneRequest) async throws(BasaltError) -> SystemOneResponse {
+                throw .invalidRequestStructure(details: "cloud must not receive perceived data")
+            }
+        }
+        let ocrEngine = MockInferenceEngine()
+        await ocrEngine.setResponder { _ in "Page 1 text" }
+        let ocrOrch = try await OCRAPITests.orchestrator("GLM-OCR", modelType: "glm_ocr", engine: ocrEngine)
+        var docPerceive = GraphStepSpec(id: "read", type: .perceive)
+        docPerceive.documents = ["ocr"]
+        var decideStep = GraphStepSpec(id: "route", type: .decide)
+        (decideStep.needs, decideStep.cascade) = (["read"], ["cloud_dec", "chat"])
+        let q = ["color": SystemOneQuestion(type: .choice, instructions: "Color?", criteria: .named(["red": "Red", "blue": "Blue"]))]
+        var docRuntime = GraphRuntimeSystem(
+            spec: ComposeGraphSpec(steps: [docPerceive, decideStep], output: "route"),
+            targets: ["ocr": LocalAnswer(ocrOrch)],
+            deciders: ["route": NoShareCloudDecider()]
+        )
+        docRuntime.shareMediaModels = ["cloud_dec"]
+        let png = try PipelineAttachment(kind: "image", data: OCRFixture.png(width: 4, height: 4), format: "png")
+        let docDecideResp = try await GraphRunner(chat: chat, system: docRuntime).run(
+            GraphInput(attachments: [png], questions: q), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        #expect(docDecideResp.steps[1].model == "org/stub-jev")
+
+        let slowEntered = AsyncStream.makeStream(of: Void.self)
+        var finalStep = GraphStepSpec(id: "only", type: .model)
+        (finalStep.model, finalStep.inputs) = ("slow", ["prompt": .string("hi")])
+        let deadlineRuntime = GraphRuntimeSystem(
+            spec: ComposeGraphSpec(budget: GraphBudgetSpec(maxSeconds: 30), steps: [finalStep], output: "only"),
+            targets: ["slow": SlowCancelTarget(entered: slowEntered.continuation)]
+        )
+        var deadlineServices = GraphServices()
+        deadlineServices.sleep = { _ in for await _ in slowEntered.stream { break } }
+        let deadlineResp = try await GraphRunner(chat: chat, system: deadlineRuntime, services: deadlineServices).run(
+            GraphInput(text: "x"), origin: RequestOrigin(source: "test", endpoint: "/v1/graph", stream: false), sessionId: nil
+        )
+        slowEntered.continuation.finish()
+        #expect(deadlineResp.cancelled && deadlineResp.error == "budget exceeded: max_seconds")
+    }
+
+    @Test("ComposeHost rejects colliding pipeline and graph names at runtime")
+    func composeHostRejectsPipelineGraphCollision() async throws {
+        let (_, chat) = try await PipelineAPITests.chat()
+        var spec = ComposeSpec(name: "collide", models: ["chat": .init(source: .local("org/chat"))], answer: "chat")
+        spec.pipelines["side"] = PipelineSpec(answer: "chat")
+        spec.graphs["side"] = ComposeGraphSpec(steps: [GraphStepSpec(id: "a", type: .model)], output: "a")
+        let services = ComposeServices(
+            resolve: { $0 }, load: { _, _, _, _ in nil }, decider: { _ in StubDecisionEngine() },
+            decisions: { _, _, _, _, _ in nil }, key: { _ in "" }, cloudLimits: { _ in [:] }
+        )
+        let start = ComposeStart(chat: chat, decider: nil, decisions: nil, cloudGate: CloudGate(limits: [:], storage: nil), startup: PipelineStages(), besideDecode: true)
+        let host = ComposeHost(services: services, spec: spec, start: start)
+        do {
+            _ = try await host.systems(for: spec, held: ["chat": .resident(chat)], defaultDecisions: nil)
+            Issue.record("expected collision error")
+        } catch {
+            #expect(error.localizedDescription.contains("collides"))
+        }
+    }
+}
+
+private struct SlowCancelTarget: AnswerTarget {
+    let entered: AsyncStream<Void>.Continuation
+    func answer(_ request: GenerationRequest) async throws(BasaltError) -> AnswerReply {
+        entered.yield()
+        let (stream, cont) = AsyncStream.makeStream(of: Void.self)
+        return await withTaskCancellationHandler {
+            for await _ in stream {}
+            return AnswerReply(text: "late", model: "slow", tokens: 1)
+        } onCancel: { cont.finish() }
+    }
+}

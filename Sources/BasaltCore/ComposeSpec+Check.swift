@@ -55,7 +55,12 @@ extension ComposeSpec {
     }
 
     var roles: [String: Set<String>] {
-        views.map(\.spec.pipelineRoles).reduce(into: [:]) { union, roles in union.merge(roles) { $0.union($1) } }
+        var result = views.map(\.spec.pipelineRoles).reduce(into: [:]) { union, roles in union.merge(roles) { $0.union($1) } }
+        let graphCascade = Set(graphs.values.flatMap { $0.steps.filter { $0.type == .decide }.flatMap(\.cascade) }.filter { models[$0] != nil })
+        for (role, names) in [("answer", graphAnswerModels), ("documents", graphOCRModels), ("audio", graphAudioModels), ("cascade", graphCascade)] {
+            for name in names { result[name, default: []].insert(role) }
+        }
+        return result
     }
 
     var pipelineIssues: [Issue] {
@@ -190,7 +195,7 @@ extension ComposeSpec {
 extension ComposeSpec {
     func roleIssues(_ name: String, _ model: Model, path: String) -> [Issue] {
         var issues: [Issue] = []
-        let answering = views.contains { $0.spec.answer == name }
+        let answering = views.contains { $0.spec.answer == name } || (!hasPipeline && answer == name)
         let routedAnswer = views.contains { $0.spec.answerModels.contains(name) }
         let extraAllowed: Set<String> = answering ? ["cascade", "imagine_aux"] : (routedAnswer ? ["imagine_aux"] : [])
         if deciderModels.contains(name), roles[name] != ["cascade"] {

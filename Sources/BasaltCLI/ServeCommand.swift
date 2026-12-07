@@ -253,19 +253,28 @@ extension ServeCommand {
             }
         }
         .withSelfEditEditorFactory { request, editorSpec in
-            let spec = try SelfEditEditorSpec.parse(editorSpec)
-            guard case .cloudGemini(let modelName) = spec else { return nil }
-            return try SelfEditCommand.buildCloudEditor(
-                options: SelfEditCommand.CloudEditorOptions(
-                    modelName: modelName,
-                    allowCloudEditor: request.allowCloudEditor,
-                    maxCloudUsd: request.budget.maxCloudUSD ?? 2.0,
-                    maxTokens: max(4096, request.maxEditorTokens),
-                    privateStrings: request.split.reservedFenceStrings(),
-                    practiceIds: request.split.practice.map(\.id)
-                )
-            )
+            try Self.makeMCPCloudEditor(request: request, editorSpec: editorSpec)
         }
+    }
+
+    static func makeMCPCloudEditor(
+        request: SelfEditRunRequest,
+        editorSpec: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> (any EditSessionEditor)? {
+        let spec = try SelfEditEditorSpec.parse(editorSpec)
+        guard case .cloudGemini(let modelName) = spec else { return nil }
+        return try SelfEditCommand.buildCloudEditor(
+            options: SelfEditCommand.CloudEditorOptions(
+                modelName: modelName,
+                allowCloudEditor: request.allowCloudEditor,
+                maxCloudUsd: request.budget.maxCloudUSD ?? 2.0,
+                maxTokens: max(128, request.maxEditorTokens),
+                privateStrings: request.split.reservedFenceStrings(),
+                practiceIds: request.split.practice.map(\.id)
+            ),
+            environment: environment
+        )
     }
 
     private func makeOrchestrator(

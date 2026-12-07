@@ -3,7 +3,7 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
-public final class Qwen4QSACache: KVCache {
+public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     public static let maximumRewind = 16
 
     private struct Checkpoint {
@@ -18,11 +18,12 @@ public final class Qwen4QSACache: KVCache {
     public var offset: Int = 0
     public var maxSize: Int? { nil }
     private var kv: KVCacheSimple
-    private(set) var compressedKeys: MLXArray?
-    private(set) var tailKeys: MLXArray?
-    private(set) var tailCos: MLXArray?
-    private(set) var tailSin: MLXArray?
+    fileprivate(set) public var compressedKeys: MLXArray?
+    fileprivate(set) public var tailKeys: MLXArray?
+    fileprivate(set) public var tailCos: MLXArray?
+    fileprivate(set) public var tailSin: MLXArray?
     private var checkpoints: [Checkpoint] = []
+    package var pleHistory = Qwen4PLETokenHistory()
 
     public init(compressRatio: Int = 16) {
         self.compressRatio = max(1, compressRatio)
@@ -95,6 +96,7 @@ public final class Qwen4QSACache: KVCache {
         tailKeys = restored.tailKeys
         tailCos = restored.tailCos
         tailSin = restored.tailSin
+        pleHistory.trim(trimmed)
         return trimmed
     }
 
@@ -110,6 +112,7 @@ public final class Qwen4QSACache: KVCache {
         cloned.tailKeys = tailKeys?[.ellipsis]
         cloned.tailCos = tailCos?[.ellipsis]
         cloned.tailSin = tailSin?[.ellipsis]
+        cloned.pleHistory = pleHistory
         return cloned
     }
 
@@ -143,11 +146,13 @@ public final class Qwen4QSACache: KVCache {
     public var metaState: [String] {
         get {
             ["\(offset)", "\(compressRatio)", compressedKeys != nil ? "1" : "0", tailKeys != nil ? "1" : "0"]
+                + (pleHistory.encodedMeta().map { [$0] } ?? [])
         }
         set {
             if newValue.count >= 2, let ratio = Int(newValue[1]), ratio != compressRatio {
                 assertionFailure("Mismatched Qwen4QSACache compressRatio in metaState")
             }
+            pleHistory.decodeMeta(from: newValue)
         }
     }
 
@@ -170,7 +175,9 @@ public final class Qwen4QSACache: KVCache {
         }
         return appendIndexerChunk(keys: keys, cos: cos, sin: sin, compressBlock: compressBlock)
     }
+}
 
+extension Qwen4QSACache {
     private func appendIndexerChunk(
         keys: MLXArray,
         cos: MLXArray,

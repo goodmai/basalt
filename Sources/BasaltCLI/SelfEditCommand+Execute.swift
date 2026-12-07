@@ -109,7 +109,7 @@ extension SelfEditCommand {
             topology: topology
         )
         .withTranscriptURL(prepared.transcriptURL)
-        .withMaxEditorTokens(maxEditorTokens ?? 1024)
+        .withMaxEditorTokens(maxEditorTokens ?? (prepared.editorSpec == .local ? 1024 : 4096))
         .withStartingDiagnosisCount(startingDiagnosis)
         .withEditorSampling(EditorSamplingConfig(enableThinking: editorThinking))
         .withBaseAdapterURLs(prepared.baseAdapterURLs)

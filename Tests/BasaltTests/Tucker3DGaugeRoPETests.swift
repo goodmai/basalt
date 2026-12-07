@@ -354,3 +354,140 @@ extension Tucker3DGaugeRoPETests {
             parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0)))
     }
 }
+
+extension Tucker3DGaugeRoPETests {
+    @Test("Quantized affine:4:32 -> tucker3d-gaugerope -> dense:bf16 canonical export dequantizes untouched layers and strips companions (#649, #546)")
+    func affineTuckerToDenseCanonicalExport() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "tucker3d-a2t2d-\(UUID().uuidString)")
+        let srcDir = root.appending(component: "src")
+        let affineDir = root.appending(component: "affine")
+        let tuckerDir = root.appending(component: "tucker")
+        let denseDir = root.appending(component: "dense")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try writeTinyDirectory(family: .qwen3Small, to: srcDir)
+        let reqAffine = ModelConversionRequest(
+            source: srcDir.path, outputId: "local/src-a4", target: .affine(bits: 4, groupSize: 32), stream: false)
+        _ = try await UniversalModelConverter.convertToDirectory(request: reqAffine, sourceURL: srcDir, outputURL: affineDir) { _ in }
+        #expect(try UniversalSourceReader.detect(at: affineDir).format == "affine:4:32")
+
+        var reqTucker = ModelConversionRequest(
+            source: affineDir.path, outputId: "local/a4-tucker",
+            target: .tucker3dGaugeRoPE(latentHeads: 1, ropeRank: 8, valueRank: 8), stream: false)
+        reqTucker.surgeryInputRank = 32
+        _ = try await UniversalModelConverter.convertToDirectory(request: reqTucker, sourceURL: affineDir, outputURL: tuckerDir) { _ in }
+        #expect(try UniversalSourceReader.detect(at: tuckerDir).format == "tucker3d-gaugerope:1")
+
+        let reqDense = ModelConversionRequest(source: tuckerDir.path, outputId: "local/a4-tucker-dense", target: .denseBF16, stream: false)
+        _ = try await UniversalModelConverter.convertToDirectory(request: reqDense, sourceURL: tuckerDir, outputURL: denseDir) { _ in }
+        #expect(try UniversalSourceReader.detect(at: denseDir).format == "dense:bf16")
+
+        let shards = UniversalSourceReader.shardNames(in: denseDir)
+        #expect(!shards.isEmpty)
+        for name in shards {
+            let arrays = try loadArrays(url: denseDir.appending(component: name))
+            #expect(!arrays.keys.contains(where: { $0.hasSuffix(".p_in") || $0.hasSuffix(".scales") || $0.hasSuffix(".biases") || $0.hasSuffix(".global_scale") }))
+            #expect(arrays.values.allSatisfy { $0.dtype == .bfloat16 })
+        }
+
+        let engine = MLXInferenceEngine(.conversion)
+        try await engine.load(modelPath: denseDir.path)
+        let container = try #require(await engine.container)
+        let tokens = try await container.perform { ctx in
+            try greedyTokens(model: ctx.model, prompt: [1, 2, 3, 4], maxTokens: 3, caches: try ctx.model.newCache(parameters: nil))
+        }
+        #expect(tokens.count == 3)
+        await engine.unload()
+    }
+
+    @Test("REST and converter reject non-nil Tucker surgery rank fields when target is not tucker3d-gaugerope")
+    func nonTuckerTargetRejectsOrphanSurgeryFields() async throws {
+        let orch = ModelOrchestratorActor(engine: MockInferenceEngine())
+        try await orch.loadModel(path: "mock")
+        let hub = ModelHubOperations(converter: UniversalConverterTests.StubConversionService()) { _, _ in URL(fileURLWithPath: "/tmp") }
+        let server = RESTServer(orchestrator: orch, config: try ServerConfig(modelPath: "mock")).withModelHub(hub)
+        let app = Application(router: server.makeRouter())
+
+        let mutators: [(String, @Sendable (inout ModelConversionRequest) -> Void)] = [
+            ("surgeryLatentHeads", { $0.surgeryLatentHeads = 1 }),
+            ("surgeryRopeRank", { $0.surgeryRopeRank = 8 }),
+            ("surgeryValueRank", { $0.surgeryValueRank = 8 }),
+            ("surgeryNopeRank", { $0.surgeryNopeRank = 4 }),
+            ("surgeryInputRank", { $0.surgeryInputRank = 32 }),
+        ]
+        try await app.test(.router) { client in
+            for (label, mutate) in mutators {
+                var badReq = ModelConversionRequest(
+                    source: "org/model", outputId: "local/bad-\(label)",
+                    target: .affine(bits: 4, groupSize: 64), stream: false)
+                mutate(&badReq)
+                await #expect(throws: BasaltError.self) {
+                    _ = try await UniversalModelConverter.convertToDirectory(
+                        request: badReq,
+                        sourceURL: URL(fileURLWithPath: "/tmp/unused"),
+                        outputURL: URL(fileURLWithPath: "/tmp/unused-out")) { _ in }
+                }
+                let body = try JSONEncoder().encode(badReq)
+                try await client.execute(
+                    uri: "/v1/models/convert", method: .post,
+                    headers: [.contentType: "application/json"], body: ByteBuffer(bytes: body)
+                ) { res in
+                    #expect(res.status == .badRequest, "expected 400 for \(label)")
+                }
+            }
+        }
+    }
+
+    @Test("GenerationPlan disables prompt cache, base cache, MTP drafting, and batching when usesTucker3DKV is enabled")
+    func generationPlanGuardsUsesTucker3DKV() {
+        let request = GenerationRequest(prompt: "p").with { $0.cacheKey = "chat" }
+        var settings = GenerationPlan.Settings()
+        settings.usesTucker3DKV = true
+        let facts = GenerationPlan.Facts(namespace: "chat", promptTokens: 64, hasMTPDrafter: true)
+
+        #expect(GenerationPlan.cacheNamespace(request, settings, cacheEnabled: true, media: .text, sameEpoch: true) == nil)
+        #expect(GenerationPlan.baseCacheNamespace(request, settings, cacheEnabled: true, media: .text, sameEpoch: true) == nil)
+        let plan = GenerationPlan.make(request, settings, facts)
+        #expect(!plan.drafts)
+        #expect(!plan.batchable)
+    }
+
+    @Test("Tucker3DGaugeRoPEKVCache writeRows preserves and casts prior rows when growing across dtype changes")
+    func kvCacheWriteRowsPreservesPriorRowsOnDTypeChangeGrowth() throws {
+        let (qHeads, kvHeads, headDim, rotDims) = (4, 2, 16, 16)
+        let codec = Tucker3DLayerCodec(
+            layerIndex: 0, kvHeads: kvHeads, attentionHeads: qHeads, headDim: headDim, rotaryDims: rotDims, ropeBase: 10_000,
+            keptPairIndices: Array(0 ..< (rotDims / 2)),
+            uHKRe: MLXArray.eye(kvHeads, dtype: .float32).materialized(),
+            uHKIm: MLXArray.zeros([kvHeads, kvHeads], dtype: .float32).materialized(),
+            uKHNope: nil, uKCNope: nil,
+            uHV: MLXArray.eye(kvHeads, dtype: .float32).materialized(),
+            uCV: MLXArray.eye(headDim, dtype: .float32).materialized())
+        let cache = Tucker3DGaugeRoPEKVCache(codec: codec)
+
+        let firstLen = Tucker3DGaugeRoPEKVCache.bufferStep - 6
+        let k1 = MLXRandom.normal([1, kvHeads, firstLen, headDim], dtype: .float32, key: MLXRandom.key(649_901)).asType(.float16)
+        let v1 = MLXRandom.normal([1, kvHeads, firstLen, headDim], dtype: .float32, key: MLXRandom.key(649_902)).asType(.float16)
+        _ = cache.update(keys: k1, values: v1)
+        let expectedFirstK = codec.encodeKeys(GaugeRoPEKVCache.tokenMajor(k1)).asType(.float16).asType(.float32)
+        let expectedFirstV = codec.encodeValues(GaugeRoPEKVCache.tokenMajor(v1)).asType(.float16).asType(.float32)
+
+        let secondLen = 20
+        let k2 = MLXRandom.normal([1, kvHeads, secondLen, headDim], dtype: .float32, key: MLXRandom.key(649_903))
+        let v2 = MLXRandom.normal([1, kvHeads, secondLen, headDim], dtype: .float32, key: MLXRandom.key(649_904))
+        _ = cache.update(keys: k2, values: v2)
+        let expectedSecondK = codec.encodeKeys(GaugeRoPEKVCache.tokenMajor(k2)).asType(.float32)
+        let expectedSecondV = codec.encodeValues(GaugeRoPEKVCache.tokenMajor(v2)).asType(.float32)
+
+        let state = cache.innerState()
+        #expect(state.count == 2)
+        #expect(cache.count == firstLen + secondLen)
+        #expect(state[0].dtype == .float32 && state[1].dtype == .float32)
+        let expectedK = concatenated([expectedFirstK, expectedSecondK], axis: 0)
+        let expectedV = concatenated([expectedFirstV, expectedSecondV], axis: 0)
+        eval(state[0], state[1], expectedK, expectedV)
+        #expect(abs(state[0] - expectedK).max().item(Float.self) < 1e-4)
+        #expect(abs(state[1] - expectedV).max().item(Float.self) < 1e-4)
+    }
+}

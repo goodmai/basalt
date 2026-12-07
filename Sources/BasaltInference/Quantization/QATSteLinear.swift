@@ -9,6 +9,7 @@ package enum QATLayerCodec {
 
     package static func inferGrid(from module: Module, hadamardBlock: Int? = nil) -> QATGridSpec? {
         if let mac = module as? MACaQQuantizedLinear {
+            guard mac.codebook == nil else { return nil }
             if mac.levels != nil {
                 return QATGridSpec(kind: .macaqLearnedLevels, bits: 4, groupSize: mac.groupSize, hadamardBlock: hadamardBlock ?? mac.hadamardBlock)
             }
@@ -120,9 +121,8 @@ package enum QATLayerCodec {
                 weight: lw.codes, scales: lw.scales.asType(scaleDType),
                 biases: lw.biases?.asType(scaleDType), levels: levels)
         } else {
-            let source = qMode == .affine ? rotatedWeight.asType(scaleDType) : rotatedWeight.asType(.bfloat16)
-            let q = MLX.quantized(source, groupSize: grid.groupSize, bits: grid.bits, mode: qMode)
-            packed = MACaQPackedWeights(weight: q.wq, scales: q.scales, biases: q.biases)
+            packed = MACaQPackedWeights.quantized(
+                rotatedWeight, groupSize: grid.groupSize, bits: grid.bits, mode: qMode, scaleDType: scaleDType)
         }
         return MACaQQuantizedLinear(
             packed: packed, bias: bias, preScale: context.preScale,
