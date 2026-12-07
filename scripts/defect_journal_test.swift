@@ -143,6 +143,9 @@ struct BadAdapter {
     func pos(_ positionEmbedding: FakeEmb) -> Any {
         positionEmbedding.weight.dtype
     }
+    func revert(_ model: FakeModel) {
+        model.unfreeze()
+    }
 }
 """.write(to: badAdapter, atomically: true, encoding: .utf8)
 
