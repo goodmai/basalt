@@ -1,4 +1,5 @@
 import Foundation
+import MLXLMCommon
 import BasaltCore
 
 struct SigLIP2TextConfiguration: Decodable, Sendable, Equatable {
@@ -40,7 +41,13 @@ struct SigLIP2TextConfiguration: Decodable, Sendable, Equatable {
         layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-6
         projectionSize = try c.decodeIfPresent(Int.self, forKey: .projectionSize)
         padTokenId = try c.decodeIfPresent(Int.self, forKey: .padTokenId)
-        eosTokenId = try c.decodeIfPresent(Int.self, forKey: .eosTokenId)
+        if try !c.contains(.eosTokenId) || c.decodeNil(forKey: .eosTokenId) {
+            eosTokenId = nil
+        } else if let singleEOS = try? c.decode(Int.self, forKey: .eosTokenId) {
+            eosTokenId = singleEOS
+        } else {
+            eosTokenId = try c.decode([Int].self, forKey: .eosTokenId).first
+        }
     }
 
     var effectiveProjectionSize: Int { projectionSize ?? hiddenSize }
@@ -68,10 +75,64 @@ struct SigLIP2TextConfiguration: Decodable, Sendable, Equatable {
         if let padTokenId, !(0 ..< vocabSize).contains(padTokenId) {
             throw .modelConfigurationInvalid(path: path, reason: "SigLIP text pad_token_id (\(padTokenId)) must be inside 0 ..< \(vocabSize)")
         }
-        if let eosTokenId, !(0 ..< vocabSize).contains(eosTokenId) {
-            throw .modelConfigurationInvalid(path: path, reason: "SigLIP text eos_token_id (\(eosTokenId)) must be inside 0 ..< \(vocabSize)")
-        }
         _ = try VisionActivation.parse(hiddenAct, path: path, field: "text_config.hidden_act")
+    }
+}
+
+struct SigLIPTextRuntimeConfig: Sendable, Equatable {
+    let maxPositionEmbeddings: Int
+    let vocabSize: Int
+    let padTokenId: Int
+    let useAttentionMask: Bool
+
+    static func resolve(
+        textConfig: SigLIP2TextConfiguration,
+        kind: VisionEmbeddingModelKind,
+        tokenizer: (any MLXLMCommon.Tokenizer)?,
+        tokenizerConfigObject: [String: Any]?
+    ) -> SigLIPTextRuntimeConfig {
+        let vocab = textConfig.vocabSize
+        let padName = Self.tokenString(tokenizerConfigObject?["pad_token"])
+        let eosName = Self.tokenString(tokenizerConfigObject?["eos_token"])
+        let candidates: [Int?] = [
+            textConfig.padTokenId,
+            padName.flatMap { Self.exactTokenId($0, tokenizer: tokenizer) },
+            Self.exactTokenId("<pad>", tokenizer: tokenizer),
+            Self.exactTokenId("</s>", tokenizer: tokenizer),
+            kind == .siglip ? min(1, max(0, vocab - 1)) : 0,
+        ]
+        let padId = candidates.compactMap { $0 }.first { (0 ..< vocab).contains($0) } ?? 0
+        let eosId = eosName.flatMap { Self.exactTokenId($0, tokenizer: tokenizer) }
+            ?? textConfig.eosTokenId.flatMap { (0 ..< vocab).contains($0) ? $0 : nil }
+            ?? tokenizer?.eosToken.flatMap { Self.exactTokenId($0, tokenizer: tokenizer) }
+        let inputNames = tokenizerConfigObject?["model_input_names"] as? [String]
+        let requestsMask = inputNames?.contains("attention_mask") ?? false
+        let stickyEOS = eosId != nil && eosId == padId
+        return SigLIPTextRuntimeConfig(
+            maxPositionEmbeddings: textConfig.maxPositionEmbeddings,
+            vocabSize: vocab,
+            padTokenId: padId,
+            useAttentionMask: requestsMask && !stickyEOS)
+    }
+
+    private static func exactTokenId(_ token: String, tokenizer: (any MLXLMCommon.Tokenizer)?) -> Int? {
+        guard let tokenizer, let id = tokenizer.convertTokenToId(token) else { return nil }
+        if let unk = tokenizer.unknownToken, token != unk, tokenizer.convertTokenToId(unk) == id {
+            return nil
+        }
+        return id
+    }
+
+    static func loadTokenizerConfigObject(in directory: URL) -> [String: Any]? {
+        let url = directory.appending(path: "tokenizer_config.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func tokenString(_ raw: Any?) -> String? {
+        if let text = raw as? String { return text }
+        if let dict = raw as? [String: Any] { return dict["content"] as? String }
+        return nil
     }
 }
 
@@ -99,18 +160,19 @@ struct SigLIP2Configuration: Sendable, Equatable {
         } catch {
             throw .modelConfigurationInvalid(path: path, reason: "invalid SigLIP config.json: \(error.localizedDescription)")
         }
-        let vision: SigLIP2VisionConfiguration
+        let rawVision: SigLIP2VisionConfiguration
         if let nested = root.visionConfig {
-            vision = nested
+            rawVision = nested
         } else if !kind.isDualEncoder {
             do {
-                vision = try JSONDecoder.json5().decode(SigLIP2VisionConfiguration.self, from: data)
+                rawVision = try JSONDecoder.json5().decode(SigLIP2VisionConfiguration.self, from: data)
             } catch {
                 throw .modelConfigurationInvalid(path: path, reason: "invalid SigLIP vision config: \(error.localizedDescription)")
             }
         } else {
             throw .modelConfigurationInvalid(path: path, reason: "\(kind.rawValue) config.json requires 'vision_config'")
         }
+        let vision = rawVision.resolvingDefaults(for: kind)
         try vision.validate(path: path)
         if kind.isDualEncoder {
             guard let text = root.textConfig else {

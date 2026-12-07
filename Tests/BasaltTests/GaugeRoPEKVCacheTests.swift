@@ -49,7 +49,10 @@ struct GaugeRoPEKVCacheTests {
         #expect(abs(gauge - stock).max().item(Float.self) < 1e-4)
         let encoded = gaugeCaches.compactMap { $0 as? GaugeRoPEKVCache }
         #expect(!encoded.isEmpty)
-        #expect(encoded.allSatisfy { $0.codec != nil && $0.encodedTokens == Self.tokens.count && $0.offset == Self.tokens.count })
+        #expect(encoded.allSatisfy {
+            $0.codec != nil && $0.encodedTokens == Self.tokens.count && $0.offset == Self.tokens.count
+                && $0.compressedAttentionSteps > 0 && !$0.materializedForCaller
+        })
         #expect(try Self.greedy(model, caches: try Self.caches(model, layout: full)) == Self.greedy(model, caches: try Self.caches(model, layout: nil)))
     }
 
@@ -99,12 +102,16 @@ struct GaugeRoPEKVCacheTests {
         #expect(abs(projector(pre) - projector(post)).max().item(Float.self) < 1e-3)
     }
 
-    @Test("Default code rank fills 0.6x the k8v4 bytes of Qwen3.8 at 2 bytes per code, and the geometry sizes gaugerope at that budget")
+    @Test("Default code rank fills 0.6x the k8v4 bytes of Qwen3.8 with 8-bit carrier + 4-bit joint codes, and the geometry sizes gaugerope at that budget")
     func byteBudget() throws {
         let rank = GaugeRoPECodec.defaultCodeRank(heads: 4, keyDim: 256, valueDim: 256, carrierElements: 2 * 64)
-        #expect(rank == 371)
+        #expect(rank == 1472)
         let k8v4PerLayer = 4 * (256 * KVCacheGeometry.bytesPerElement(kvBits: 8) + 256 * KVCacheGeometry.bytesPerElement(kvBits: 4))
-        #expect(Double(2 * (128 + rank)) <= 0.6 * k8v4PerLayer)
+        let carrierBytes = 128.0 * KVCacheGeometry.bytesPerElement(kvBits: 8, groupSize: 64)
+        let jointBytes = Double(rank) * KVCacheGeometry.bytesPerElement(kvBits: 4, groupSize: 64)
+        let nextJointBytes = Double(rank + 64) * KVCacheGeometry.bytesPerElement(kvBits: 4, groupSize: 64)
+        #expect(carrierBytes + jointBytes <= 0.6 * k8v4PerLayer)
+        #expect(carrierBytes + nextJointBytes > 0.6 * k8v4PerLayer)
         let config: [String: Any] = [
             "num_hidden_layers": 4, "num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 256,
             "full_attention_interval": 4,
@@ -112,6 +119,120 @@ struct GaugeRoPEKVCacheTests {
         let geometry = try #require(KVCacheGeometry(config: config))
         #expect(abs(geometry.bytesPerToken(.gaugeRoPE) - 0.6 * geometry.bytesPerToken(.k8v4)) < 1e-9)
         #expect(geometry.bytesPerToken(.gaugeRoPE) < geometry.bytesPerToken(nil) / 4)
+    }
+}
+
+extension GaugeRoPEKVCacheTests {
+    @Test("Zero-decompression query-side absorbed attention matches decoded SDPA across causal prefill, single-token decode, explicit masks, and 8-bit/4-bit quantized storage")
+    func querySideAbsorbedScoringMatchesDecodedSDPA() throws {
+        let (qHeads, kvHeads, headDim, rotDims, seqLen) = (8, 4, 64, 32, 96)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let keys = (MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6490)) + Float(0.75)).asType(.bfloat16)
+        let values = (MLXRandom.normal([1, kvHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6491)) - Float(0.5)).asType(.bfloat16)
+        let queries = MLXRandom.normal([1, qHeads, seqLen, headDim], dtype: .float32, key: MLXRandom.key(6492)).asType(.bfloat16)
+        let layout = GaugeRoPELayout(rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: seqLen, carrierRank: 2, codeRank: 128)
+        let codec = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keys), values: GaugeRoPEKVCache.tokenMajor(values), layout: layout)
+        #expect(codec.usesQuantizedCarrier && codec.usesQuantizedJoint)
+        let cache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let absorbedPrefill = cache.updateAndAttend(queries: queries, keys: keys, values: values, scale: scale, mask: .causal)
+        #expect(cache.compressedAttentionSteps == 1 && !cache.materializedForCaller)
+        let expectedBytes = Int(codec.bytesPerToken) * seqLen
+        #expect(cache.storedBytes == expectedBytes)
+        let refCache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        let (decodedK, decodedV) = refCache.update(keys: keys, values: values)
+        let stockPrefill = MLXFast.scaledDotProductAttention(
+            queries: queries, keys: decodedK, values: decodedV, scale: scale, mask: .causal)
+        eval(absorbedPrefill, stockPrefill)
+        #expect(abs(absorbedPrefill.asType(.float32) - stockPrefill.asType(.float32)).max().item(Float.self) < 2e-2)
+        let qStep = MLXRandom.normal([1, qHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6493)).asType(.bfloat16)
+        let kStep = (MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6494)) + Float(0.75)).asType(.bfloat16)
+        let vStep = (MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6495)) - Float(0.5)).asType(.bfloat16)
+        let absorbedStep = cache.updateAndAttend(queries: qStep, keys: kStep, values: vStep, scale: scale, mask: .none)
+        let (stepK, stepV) = refCache.update(keys: kStep, values: vStep)
+        let stockStep = MLXFast.scaledDotProductAttention(queries: qStep, keys: stepK, values: stepV, scale: scale, mask: .none)
+        eval(absorbedStep, stockStep)
+        #expect(abs(absorbedStep.asType(.float32) - stockStep.asType(.float32)).max().item(Float.self) < 2e-2)
+        #expect(cache.compressedAttentionSteps == 2 && !cache.materializedForCaller)
+    }
+
+    @Test("Signed DCT-IV mixing is orthonormal across arbitrary ranks and cuts 4-bit group-64 quantization error on decaying PCA spectra")
+    func signedDCT4OrthonormalAndReducesQuantizationError() {
+        for rank in [64, 192] {
+            let q = GaugeRoPECodec.signedDCT4(rank: rank)
+            let gram = matmul(q.T, q)
+            let eye = MLXArray.eye(rank, dtype: .float32)
+            eval(gram)
+            #expect(abs(gram - eye).max().item(Float.self) < 1e-4, "rank=\(rank)")
+        }
+        let rank = 128
+        let spectrum = MLX.exp(MLXArray(0 ..< rank).asType(.float32) * Float(-0.08))
+        let raw = MLXRandom.normal([64, rank], dtype: .float32, key: MLXRandom.key(6496)) * spectrum
+        let qRaw = MLX.quantized(raw, groupSize: 64, bits: 4, mode: .affine)
+        let rawHat = MLX.dequantized(qRaw.wq, scales: qRaw.scales, biases: qRaw.biases, groupSize: 64, bits: 4, mode: .affine)
+        let rot = GaugeRoPECodec.signedDCT4(rank: rank)
+        let mixed = matmul(raw, rot)
+        let qMixed = MLX.quantized(mixed, groupSize: 64, bits: 4, mode: .affine)
+        let mixedHat = matmul(
+            MLX.dequantized(qMixed.wq, scales: qMixed.scales, biases: qMixed.biases, groupSize: 64, bits: 4, mode: .affine), rot.T)
+        let rawErr = MLX.sum(MLX.square(rawHat - raw)).item(Float.self)
+        let mixedErr = MLX.sum(MLX.square(mixedHat - raw)).item(Float.self)
+        #expect(mixedErr < 0.5 * rawErr, "mixedErr=\(mixedErr) rawErr=\(rawErr)")
+    }
+
+    @Test("Query-whitened K/V-balanced calibration beats unwhitened calibration when K and V scales are imbalanced")
+    func queryWhitenedCalibrationImprovesAttentionAccuracy() {
+        let (qHeads, kvHeads, headDim, rotDims, tokens) = (8, 4, 32, 8, 256)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let keysRaw = MLXRandom.normal([1, kvHeads, tokens, headDim], dtype: .float32, key: MLXRandom.key(6497)) * Float(8.0) + Float(4.0)
+        let valuesRaw = MLXRandom.normal([1, kvHeads, tokens, headDim], dtype: .float32, key: MLXRandom.key(6498)) * Float(0.25) - Float(2.0)
+        let queries = MLXRandom.normal([1, qHeads, tokens, headDim], dtype: .float32, key: MLXRandom.key(6499))
+        let layout = GaugeRoPELayout(rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: tokens, carrierRank: 2, codeRank: 96)
+        var acc = GaugeRoPEQueryAccumulator()
+        acc.observe(queries: queries, kvHeads: kvHeads, rotaryDims: rotDims)
+        let unwhitened = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keysRaw), values: GaugeRoPEKVCache.tokenMajor(valuesRaw), layout: layout, queryMetric: nil)
+        let whitened = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(keysRaw), values: GaugeRoPEKVCache.tokenMajor(valuesRaw), layout: layout, queryMetric: acc.finish())
+        let exact = MLXFast.scaledDotProductAttention(queries: queries, keys: keysRaw, values: valuesRaw, scale: scale, mask: .causal)
+        let outUnwhitened = GaugeRoPEKVCache(layout: layout, codec: unwhitened).updateAndAttend(
+            queries: queries, keys: keysRaw, values: valuesRaw, scale: scale, mask: .causal)
+        let outWhitened = GaugeRoPEKVCache(layout: layout, codec: whitened).updateAndAttend(
+            queries: queries, keys: keysRaw, values: valuesRaw, scale: scale, mask: .causal)
+        let errUnwhitened = GaugeRoPEArms.relativeError([outUnwhitened], [exact])
+        let errWhitened = GaugeRoPEArms.relativeError([outWhitened], [exact])
+        #expect(errWhitened < errUnwhitened, "whitened=\(errWhitened) unwhitened=\(errUnwhitened)")
+    }
+
+    @Test("Pre-allocated code buffer grows cleanly past step=256 and copied caches stay isolated on subsequent appends")
+    func bufferGrowthAndCopyIsolation() throws {
+        let (qHeads, kvHeads, headDim, rotDims) = (4, 2, 32, 8)
+        let scale = 1.0 / Float(headDim).squareRoot()
+        let calKeys = MLXRandom.normal([1, kvHeads, 64, headDim], dtype: .float32, key: MLXRandom.key(6500))
+        let calValues = MLXRandom.normal([1, kvHeads, 64, headDim], dtype: .float32, key: MLXRandom.key(6501))
+        let layout = GaugeRoPELayout(rotaryDims: rotDims, ropeBase: 100_000, calibrationTokens: 64, carrierRank: 1, codeRank: 32)
+        let codec = GaugeRoPECodec.calibrate(
+            keys: GaugeRoPEKVCache.tokenMajor(calKeys), values: GaugeRoPEKVCache.tokenMajor(calValues), layout: layout)
+        let cache = GaugeRoPEKVCache(layout: layout, codec: codec)
+        for chunk in 0 ..< 5 {
+            let k = MLXRandom.normal([1, kvHeads, 60, headDim], dtype: .float32, key: MLXRandom.key(UInt64(6510 + chunk)))
+            let v = MLXRandom.normal([1, kvHeads, 60, headDim], dtype: .float32, key: MLXRandom.key(UInt64(6520 + chunk)))
+            let q = MLXRandom.normal([1, qHeads, 60, headDim], dtype: .float32, key: MLXRandom.key(UInt64(6530 + chunk)))
+            _ = cache.updateAndAttend(queries: q, keys: k, values: v, scale: scale, mask: .causal)
+        }
+        #expect(cache.encodedTokens == 300 && cache.offset == 300)
+        let copyA = try #require(cache.copy() as? GaugeRoPEKVCache)
+        let copyB = try #require(cache.copy() as? GaugeRoPEKVCache)
+        let kA = MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6540))
+        let vA = MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6541))
+        let qCheck = MLXRandom.normal([1, qHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6542))
+        let kB = MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6543))
+        let vB = MLXRandom.normal([1, kvHeads, 1, headDim], dtype: .float32, key: MLXRandom.key(6544))
+        _ = cache.updateAndAttend(queries: qCheck, keys: kA, values: vA, scale: scale, mask: .none)
+        let outA = copyA.updateAndAttend(queries: qCheck, keys: kB, values: vB, scale: scale, mask: .none)
+        let outB = copyB.updateAndAttend(queries: qCheck, keys: kB, values: vB, scale: scale, mask: .none)
+        eval(outA, outB)
+        #expect(abs(outA - outB).max().item(Float.self) == 0)
     }
 }
 

@@ -7,11 +7,24 @@ final class PagedKVPool {
     typealias BlockID = KVBlockTable.BlockID
     typealias SequenceID = KVBlockTable.SequenceID
 
+    struct SharedOrigin: Equatable, Hashable {
+        let sourceID: ObjectIdentifier
+        let range: Range<Int>
+    }
+
+    enum ExportedBlock {
+        case shared(origin: SharedOrigin, keys: MLXArray, values: MLXArray, length: Int)
+        case owned(keys: MLXArray, values: MLXArray, length: Int)
+    }
+
+    private final class SegmentToken {}
     private typealias Run = (segment: Int?, block: BlockID, range: Range<Int>)
 
     private(set) var table: KVBlockTable
     private var blocks: [BlockID: [MLXArray]] = [:]
     private var lent: [[MLXArray]] = []
+    private var lentSources: [(id: ObjectIdentifier, arrays: [MLXArray])] = []
+    private var sourceTokens: [SegmentToken] = []
     private var origins: [BlockID: (segment: Int, range: Range<Int>)] = [:]
     private(set) var copiedTokens = 0
 
@@ -79,11 +92,54 @@ final class PagedKVPool {
         return merged
     }
 
-    func borrow(_ segments: [[MLXArray]], into sequence: SequenceID) {
+    func exportBlocks(of sequence: SequenceID) -> [ExportedBlock] {
+        let ids = table.blocks(of: sequence)
+        let tail = table.tailTokens(of: sequence)
+        var exported: [ExportedBlock] = []
+        exported.reserveCapacity(ids.count)
+        for (index, id) in ids.enumerated() {
+            let used = index == ids.count - 1 ? tail : table.blockTokens
+            if let origin = origins[id], origin.segment < lentSources.count {
+                let source = lentSources[origin.segment]
+                if source.arrays.count == 2 {
+                    let range = origin.range.lowerBound ..< (origin.range.lowerBound + used)
+                    exported.append(.shared(
+                        origin: SharedOrigin(sourceID: source.id, range: range),
+                        keys: source.arrays[0],
+                        values: source.arrays[1],
+                        length: used))
+                    continue
+                }
+            }
+            if let pair = blocks[id], pair.count == 2 {
+                exported.append(.owned(keys: pair[0], values: pair[1], length: used))
+            }
+        }
+        return exported
+    }
+
+    func borrow(
+        _ segments: [[MLXArray]],
+        sourceIDs: [ObjectIdentifier]? = nil,
+        backing: [[MLXArray]]? = nil,
+        into sequence: SequenceID
+    ) {
         let lengths = segments.map { $0.first?.dim(2) ?? 0 }
         let total = lengths.reduce(0, +)
         let base = lent.count
         lent += segments
+        for index in segments.indices {
+            let id: ObjectIdentifier
+            if let sourceIDs, index < sourceIDs.count {
+                id = sourceIDs[index]
+            } else {
+                let token = SegmentToken()
+                sourceTokens.append(token)
+                id = ObjectIdentifier(token)
+            }
+            let raw = backing.flatMap { index < $0.count ? $0[index] : nil } ?? segments[index]
+            lentSources.append((id: id, arrays: raw))
+        }
         var position = 0
         while position < total {
             let range = position ..< min(total, position + table.blockTokens)
@@ -203,6 +259,10 @@ final class PagedKVCache: KVCache {
         pool.release(sequence)
     }
 
+    func exportBlocks() -> [PagedKVPool.ExportedBlock] {
+        pool.exportBlocks(of: sequence)
+    }
+
     static func replacingFullAttention(_ caches: [any KVCache], blockTokens: Int = KVBlockTable.defaultBlockTokens) -> [any KVCache] {
         caches.map { type(of: $0) == KVCacheSimple.self ? PagedKVCache(blockTokens: blockTokens) : $0 }
     }
@@ -210,16 +270,26 @@ final class PagedKVCache: KVCache {
     static func borrowing(_ path: [PromptCacheTree.Step], layer: Int, blockTokens: Int) -> PagedKVCache? {
         guard !path.isEmpty, path.allSatisfy({ $0.node.layers.indices.contains(layer) && $0.node.layers[layer].count == 2 }) else { return nil }
         let cache = PagedKVCache(blockTokens: blockTokens)
-        cache.pool.borrow(path.map { step in step.node.layers[layer].map { $0[.ellipsis, ..<step.used, 0...] } }, into: cache.sequence)
+        let segments = path.map { step in step.node.layers[layer].map { $0[.ellipsis, ..<step.used, 0...] } }
+        let sourceIDs = path.map { ObjectIdentifier($0.node) }
+        let backing = path.map { $0.node.layers[layer] }
+        cache.pool.borrow(segments, sourceIDs: sourceIDs, backing: backing, into: cache.sequence)
         return cache
+    }
+
+    static func summarizeUsage(of layers: [any KVCache]) -> PagedKVUsage? {
+        let pools = layers.compactMap { ($0 as? PagedKVCache)?.pool }
+        guard !pools.isEmpty else { return nil }
+        var usage = PagedKVUsage()
+        usage.requests = 1
+        for pool in pools { usage.add(pool.usage) }
+        return usage
     }
 }
 
 extension PromptCacheTree {
     mutating func notePaged(_ layers: [any KVCache]) {
-        let pools = layers.compactMap { ($0 as? PagedKVCache)?.pool }
-        guard !pools.isEmpty else { return }
-        pagedKV.requests += 1
-        for pool in pools { pagedKV.add(pool.usage) }
+        guard let usage = PagedKVCache.summarizeUsage(of: layers) else { return }
+        pagedKV.add(usage)
     }
 }

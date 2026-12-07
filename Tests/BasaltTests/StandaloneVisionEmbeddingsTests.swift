@@ -293,7 +293,7 @@ extension StandaloneVisionEmbeddingsTests {
         let rotatedRawData = try Self.makeAsymmetricImageData(width: 12, height: 8, exifOrientation: 6, topLeftRGB: nil)
         let cfg = VisionPreprocessorConfig(
             mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5], scaleBeforeNormalize: 1.0,
-            targetHeight: 8, targetWidth: 8, patchSize: 4, maxNumPatches: 16, isNaFlex: true, resample: .bilinear)
+            targetHeight: 8, targetWidth: 8, patchSize: 4, maxNumPatches: 6, isNaFlex: true, resample: .bilinear)
         let prepRotated = try VisionImagePreprocessor.preprocess(try ImageInput(data: rotatedRawData, mime: "image/jpeg"), config: cfg)
         let prepUpright = try VisionImagePreprocessor.preprocess(try ImageInput(data: uprightData, mime: "image/png"), config: cfg)
         #expect(prepRotated.gridHeight == 3 && prepRotated.gridWidth == 2)

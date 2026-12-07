@@ -166,6 +166,7 @@ struct PagedKVRealModelTests {
             #expect((solo[index].reusedTokens.min() ?? 0) > 0, "n=\(solo[index].requests): stock-solo did not reuse the warmed prefix")
             #expect((paged[index].reusedTokens.min() ?? 0) > 0, "n=\(paged[index].requests): paged did not reuse the warmed prefix")
             #expect(batched[index].batchedRows == batched[index].requests, "n=\(batched[index].requests): stock-batched did not batch every request")
+            #expect(paged[index].batchedRows == paged[index].requests, "n=\(paged[index].requests): paged did not batch every request")
             #expect(paged[index].pagedRequests == paged[index].requests, "n=\(paged[index].requests): not every request leased its prefix as blocks")
             #expect(paged[index].texts == solo[index].texts, "n=\(paged[index].requests): greedy answers differ between paged KV and the unbatched stock cache")
         }

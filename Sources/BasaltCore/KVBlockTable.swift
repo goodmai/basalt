@@ -96,6 +96,21 @@ public struct KVBlockTable: Sendable, Equatable {
         return block
     }
 
+    public mutating func attachShared(_ block: BlockID, tokens: Int, to sequence: SequenceID) -> Bool {
+        guard var entry = sequences[sequence],
+              tokens >= 1, tokens <= blockTokens,
+              entry.tokens == entry.blocks.count * blockTokens,
+              references.indices.contains(block.rawValue),
+              references[block.rawValue] > 0,
+              !entry.blocks.contains(block)
+        else { return false }
+        references[block.rawValue] += 1
+        entry.blocks.append(block)
+        entry.tokens += tokens
+        sequences[sequence] = entry
+        return true
+    }
+
     public mutating func append(_ count: Int, to sequence: SequenceID) -> Change {
         guard var entry = sequences[sequence], count > 0 else { return Change() }
         var change = Change()

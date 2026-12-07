@@ -7,6 +7,8 @@ struct GaugeRoPECarrier: Sendable {
     let numKVHeads: Int
     let carrierHeads: Int
 
+    var elementsPerToken: Int { carrierHeads * rotaryDims }
+
     static func calibrate(keys: MLXArray, rotaryDims: Int, carrierHeads: Int) -> GaugeRoPECarrier {
         let numHeads = keys.dim(1)
         let pairs = Self.pairs(keys, rotaryDims: rotaryDims)
@@ -34,6 +36,19 @@ struct GaugeRoPECarrier: Sendable {
 
     func decode(_ latent: MLXArray) -> MLXArray {
         Self.unpairs(matmul(Self.pairs(latent, rotaryDims: rotaryDims), basis.transposed(0, 2, 1)), rotaryDims: rotaryDims)
+    }
+
+    func basisForQueryAbsorption(dtype: DType) -> MLXArray {
+        basis.transposed(1, 2, 0).reshaped([numKVHeads, 1, carrierHeads, 1, rotaryDims / 2]).asType(dtype)
+    }
+
+    func absorbQueries(_ queries: MLXArray, basisView: MLXArray? = nil) -> MLXArray {
+        let (qHeads, qLen) = (queries.dim(0), queries.dim(1))
+        let group = qHeads / numKVHeads
+        let qRot = queries[0..., 0..., 0 ..< rotaryDims]
+            .reshaped([numKVHeads, group * qLen, 1, 2, rotaryDims / 2])
+        let weights = basisView ?? basisForQueryAbsorption(dtype: qRot.dtype)
+        return (qRot * weights).reshaped([qHeads * qLen, carrierHeads * rotaryDims])
     }
 }
 

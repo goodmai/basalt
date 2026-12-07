@@ -38,7 +38,12 @@ extension VisionEmbeddingContainer {
             let preprocessor = try VisionPreprocessorConfig.load(directory: resolvedDirectory, defaults: .defaultSigLIP(config))
             let net = SigLIP2Model(vision: config.vision, text: textConfig)
             try await loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
-            return (preprocessor, .siglip2(net, textConfig: textConfig, tokenizer: tokenizer))
+            let textRuntime = SigLIPTextRuntimeConfig.resolve(
+                textConfig: textConfig,
+                kind: kind,
+                tokenizer: tokenizer,
+                tokenizerConfigObject: SigLIPTextRuntimeConfig.loadTokenizerConfigObject(in: resolvedDirectory))
+            return (preprocessor, .siglip2(net, textRuntime: textRuntime, tokenizer: tokenizer))
         case .siglipVision, .siglip2Vision:
             let config = try SigLIP2Configuration.decode(from: configData, path: configPath, kind: kind)
             let preprocessor = try VisionPreprocessorConfig.load(directory: resolvedDirectory, defaults: .defaultSigLIP(config))

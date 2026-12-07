@@ -2,28 +2,100 @@ import Foundation
 import MLX
 import MLXLMCommon
 import MLXNN
+import MLXVLM
 import Testing
 @testable import BasaltCore
 @testable import BasaltInference
 
-@Suite("Clustered output head on a real model with an MTP head: the output projection's share of a draft step and top-1 / top-k recall on real hidden states (#937 kill criterion)", .serialized)
-struct ClusteredOutputHeadRealModelTests {
-    static var modelPath: String? {
-        let env = ProcessInfo.processInfo.environment
-        guard env["BASALT_E2E"] == "1", let path = env["BASALT_E2E_CLUSTERED_HEAD_MODEL_PATH"], !path.isEmpty else { return nil }
-        return path
+private final class HiddenTapEmbedding: Embedding {
+    private let original: Embedding
+    var captured: [MLXArray] = []
+
+    init(wrapping original: Embedding) {
+        self.original = original
+        super.init(weight: original.weight)
+        freeze()
+        train(false)
     }
 
-    static let clusterCounts = [1024, 2048, 4096]
-    static let probeCounts = [8, 16, 32, 64]
+    override func callAsFunction(_ x: MLXArray) -> MLXArray { original(x) }
+
+    override func asLinear(_ x: MLXArray) -> MLXArray {
+        captured.append(x)
+        return original.asLinear(x)
+    }
+}
+
+private final class HiddenTapLinear: Linear {
+    private let original: Linear
+    var captured: [MLXArray] = []
+
+    init(wrapping original: Linear) {
+        self.original = original
+        super.init(weight: original.weight, bias: original.bias)
+        freeze()
+        train(false)
+    }
+
+    override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        captured.append(x)
+        return original(x)
+    }
+}
+
+private struct ClusteredGateRunConfig {
+    let clusters: [Int]
+    let probes: [Int]
+    let reductions: [ClusteredHeadReduction]
+    let decodeTokens: Int
+    let assistantPath: String?
+
+    static func fromEnvironment() -> ClusteredGateRunConfig {
+        let env = ProcessInfo.processInfo.environment
+        let clusters = parseInts(env["BASALT_E2E_CLUSTERED_HEAD_CLUSTERS"]) ?? [1024, 2048, 4096]
+        let probes = parseInts(env["BASALT_E2E_CLUSTERED_HEAD_PROBES"]) ?? [8, 16, 32, 64]
+        let reductions = parseReductions(env["BASALT_E2E_CLUSTERED_HEAD_REDUCTIONS"]) ?? ClusteredHeadReduction.allCases
+        let decodeTokens = env["BASALT_E2E_CLUSTERED_HEAD_DECODE_TOKENS"].flatMap(Int.init).map { max(16, $0) } ?? 128
+        let assistantPath = env["BASALT_E2E_CLUSTERED_HEAD_ASSISTANT_PATH"].flatMap { $0.isEmpty ? nil : $0 }
+        return ClusteredGateRunConfig(
+            clusters: clusters, probes: probes, reductions: reductions,
+            decodeTokens: decodeTokens, assistantPath: assistantPath)
+    }
+
+    private static func parseInts(_ raw: String?) -> [Int]? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let parsed = raw.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }.filter { $0 > 0 }
+        return parsed.isEmpty ? nil : parsed
+    }
+
+    private static func parseReductions(_ raw: String?) -> [ClusteredHeadReduction]? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let parsed = raw.split(separator: ",").compactMap { ClusteredHeadReduction(rawValue: $0.trimmingCharacters(in: .whitespaces)) }
+        return parsed.isEmpty ? nil : parsed
+    }
+}
+
+private struct ClusteredDecodeSummary {
+    let tokens: [Int]
+    let accepted: Int
+    let proposed: Int
+    let seconds: Double
+
+    var acceptanceRate: Double { Double(accepted) / Double(max(1, proposed)) }
+    var tokensPerSecond: Double { Double(tokens.count) / max(seconds, 1e-6) }
+}
+
+private enum ClusteredGateHarness {
     static let topK = 8
     static let rounds = 32
     static let promptTokens = 1024
+    static let projectionShareFloorPercent = 15.0
 
     struct TargetStates {
         let tokens: MLXArray
         let hidden: MLXArray
         let bonus: MLXArray
+        let sharedKV: [String: (MLXArray, MLXArray)]
     }
 
     static func medianMicros(_ body: () -> Void) -> Double {
@@ -37,15 +109,12 @@ struct ClusteredOutputHeadRealModelTests {
         return samples.sorted()[samples.count / 2]
     }
 
-    static func outputHead(_ model: any LanguageModel) -> (project: (MLXArray) -> MLXArray, weight: ClusteredHeadWeight?, typeName: String)? {
-        let modules = (model as Module).namedModules()
-        let headModule = modules.first { $0.0.split(separator: ".").last.map(String.init) == "lm_head" }?.1
-        guard let table = modules.first(where: { $0.0.split(separator: ".").last.map(String.init) == "embed_tokens" })?.1 as? Embedding
-        else { return nil }
-        let head = headModule as? Linear
-        let typeName = headModule.map { String(describing: type(of: $0)) } ?? "tied \(type(of: table))"
-        let weight = headModule == nil || head != nil ? ClusteredHeadWeight(head: head, embedding: table) : nil
-        return ({ hidden in head.map { $0(hidden) } ?? table.asLinear(hidden) }, weight, typeName)
+    static func loadDrafter(directory: URL, target: any LanguageModel, assistantPath: String?) throws -> (any MTPDrafterModel)? {
+        if Gemma4AssistantDrafter.drafts(for: target) {
+            let candidates = Gemma4AssistantDrafter.candidates(named: assistantPath, targetPath: directory.path)
+            return try Gemma4AssistantDrafter.load(from: candidates, strict: assistantPath != nil, target: target)?.drafter
+        }
+        return try MTPSidecar.load(directory: directory, target: target)
     }
 
     static func targetStates(_ model: any LanguageModel, ids: [Int]) throws -> TargetStates {
@@ -55,23 +124,99 @@ struct ClusteredOutputHeadRealModelTests {
         let output = model(LMInput.Text(tokens: tokens), cache: try model.newCache(parameters: nil), state: state)
         let hidden = try #require(output.state?[mtpLastHiddenStatesKey], "the target emits no MTP hidden states")
         let bonus = output.logits[0..., -1, 0...].argMax(axis: -1).asType(.int32)
-        eval(hidden, bonus)
-        return TargetStates(tokens: tokens, hidden: hidden, bonus: bonus)
+        let sharedKV = output.state?[mtpSharedKVStatesKey] ?? [:]
+        var toEval = [hidden, bonus]
+        for pair in sharedKV.values { toEval.append(pair.0); toEval.append(pair.1) }
+        eval(toEval)
+        return TargetStates(tokens: tokens, hidden: hidden, bonus: bonus, sharedKV: sharedKV)
     }
 
-    static func draftStepMicros(_ drafter: any StatefulMTPDrafterModel, model: any LanguageModel, prompt: TargetStates) -> Double {
+    static func draftStepMicros(_ drafter: any MTPDrafterModel, model: any LanguageModel, prompt: TargetStates) -> Double {
         let sampler = ArgMaxSampler()
-        var state = drafter.makeState(parameters: nil)
-        drafter.prepareDrafterState(
-            target: model, input: MTPPrefillInput(promptTokens: prompt.tokens, targetHidden: prompt.hidden, firstBonus: prompt.bonus),
-            state: &state, sampler: sampler)
+        if let stateful = drafter as? any StatefulMTPDrafterModel {
+            var state = stateful.makeState(parameters: nil)
+            stateful.prepareDrafterState(
+                target: model, input: MTPPrefillInput(promptTokens: prompt.tokens, targetHidden: prompt.hidden, firstBonus: prompt.bonus),
+                state: &state, sampler: sampler)
+            let lastHidden = prompt.hidden[0..., (-1)..., 0...]
+            var token = prompt.bonus
+            return medianMicros {
+                let input = MTPDraftInput(lastToken: token.reshaped(-1), lastHidden: lastHidden, sharedKV: [:], queryOffset: state.nextPosition, blockSize: 2)
+                token = stateful.draftBlock(target: model, input: input, state: &state, sampler: sampler)
+                eval(token)
+            }
+        }
         let lastHidden = prompt.hidden[0..., (-1)..., 0...]
         var token = prompt.bonus
         return medianMicros {
-            let input = MTPDraftInput(lastToken: token.reshaped(-1), lastHidden: lastHidden, sharedKV: [:], queryOffset: state.nextPosition, blockSize: 2)
-            token = drafter.draftBlock(target: model, input: input, state: &state, sampler: sampler)
+            let input = MTPDraftInput(
+                lastToken: token.reshaped(-1), lastHidden: lastHidden, sharedKV: prompt.sharedKV,
+                queryOffset: prompt.tokens.dim(-1), blockSize: 2)
+            token = drafter.draftBlock(target: model, input: input, sampler: sampler)
             eval(token)
         }
+    }
+
+    static func captureDrafterHidden(
+        _ drafter: any MTPDrafterModel,
+        resolved: ResolvedOutputHead,
+        model: any LanguageModel,
+        states: [TargetStates]
+    ) -> MLXArray {
+        guard ClusteredOutputHead.unwrappedAssistant(of: drafter) != nil else {
+            let hidden = concatenated(states.map(\.hidden), axis: 1)
+            eval(hidden)
+            return hidden
+        }
+        let sampler = ArgMaxSampler()
+        var rows: [MLXArray] = []
+        switch resolved.slot {
+        case .tiedEmbedding(_, let table):
+            let tap = HiddenTapEmbedding(wrapping: table)
+            resolved.withDraftModule(tap) {
+                for prompt in states {
+                    let input = MTPDraftInput(
+                        lastToken: prompt.bonus.reshaped(-1), lastHidden: prompt.hidden[0..., (-1)..., 0...],
+                        sharedKV: prompt.sharedKV, queryOffset: prompt.tokens.dim(-1), blockSize: 16)
+                    eval(drafter.draftBlock(target: model, input: input, sampler: sampler))
+                }
+            }
+            rows = tap.captured
+        case .linear(_, let linear):
+            let tap = HiddenTapLinear(wrapping: linear)
+            resolved.withDraftModule(tap) {
+                for prompt in states {
+                    let input = MTPDraftInput(
+                        lastToken: prompt.bonus.reshaped(-1), lastHidden: prompt.hidden[0..., (-1)..., 0...],
+                        sharedKV: prompt.sharedKV, queryOffset: prompt.tokens.dim(-1), blockSize: 16)
+                    eval(drafter.draftBlock(target: model, input: input, sampler: sampler))
+                }
+            }
+            rows = tap.captured
+        }
+        let hidden = concatenated(rows, axis: 1)
+        eval(hidden)
+        return hidden
+    }
+
+    static func runSpeculativeDecode(
+        model: any LanguageModel,
+        drafter: any MTPDrafterModel,
+        promptIDs: [Int],
+        decodeTokens: Int
+    ) throws -> ClusteredDecodeSummary {
+        let input = LMInput(tokens: MLXArray(promptIDs.map(Int32.init)))
+        let parameters = GenerateParameters(maxTokens: decodeTokens, temperature: 0)
+        let blockSize = MTPSidecar.defaultBlockSize(for: drafter)
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: input, mainModel: model, drafter: drafter, parameters: parameters, blockSize: blockSize)
+        var tokens: [Int] = []
+        tokens.reserveCapacity(decodeTokens)
+        let start = ContinuousClock.now
+        while let token = iterator.next() { tokens.append(token) }
+        let seconds = (ContinuousClock.now - start) / .seconds(1)
+        return ClusteredDecodeSummary(
+            tokens: tokens, accepted: iterator.acceptedCount, proposed: iterator.proposedCount, seconds: seconds)
     }
 
     static func exactTop(_ project: (MLXArray) -> MLXArray, hidden: MLXArray) -> [[Int32]] {
@@ -95,68 +240,135 @@ struct ClusteredOutputHeadRealModelTests {
         let rows = Double(max(1, exact.count))
         return (Double(first) / rows, Double(all) / Double(max(1, exact.count * topK)), Double(whole) / rows)
     }
+}
 
-    static func sweep(
+@Suite("Clustered output head on a real model with an MTP head: projection share, top-1/top-k recall, and end-to-end speculative acceptance/tok/s (#937 kill criteria)", .serialized)
+struct ClusteredOutputHeadRealModelTests {
+    static var modelPath: String? {
+        let env = ProcessInfo.processInfo.environment
+        guard env["BASALT_E2E"] == "1", let path = env["BASALT_E2E_CLUSTERED_HEAD_MODEL_PATH"], !path.isEmpty else { return nil }
+        return path
+    }
+
+    private struct RecallDataset {
+        let hidden: MLXArray
+        let exact: [[Int32]]
+        let log: ModelRunLog
+    }
+
+    private static func sweep(
         _ weight: ClusteredHeadWeight,
         clusters: Int,
         reduction: ClusteredHeadReduction,
-        hidden: MLXArray,
-        exact: [[Int32]],
-        log: ModelRunLog
-    ) throws {
+        probesList: [Int],
+        dataset: RecallDataset
+    ) throws -> ClusteredOutputHead {
         Memory.clearCache()
         let start = ContinuousClock.now
         var head = try ClusteredOutputHead.build(weight, config: ClusteredHeadConfig(clusters: clusters, reduction: reduction))
         let seconds = (ContinuousClock.now - start) / .seconds(1)
         let sizes = (0 ..< clusters).map { head.layout.offsets[$0 + 1] - head.layout.offsets[$0] }
-        log.record("build", String(
+        dataset.log.record("build", String(
             format: "clusters %d reduction %@ %.1f s | slots %d width %d | largest cluster %d empty %d",
             clusters, reduction.rawValue, seconds, head.slotCount, head.layout.slotWidth, sizes.max() ?? 0, sizes.filter { $0 == 0 }.count))
-        let probe = hidden[0..., (-1)..., 0...]
-        for probes in probeCounts {
+        let probe = dataset.hidden[0..., (-1)..., 0...]
+        for probes in probesList {
             head.probes = probes
-            let micros = medianMicros { eval(head.argMax(probe)) }
-            let (top1, topK, whole) = recall(head, hidden: hidden, exact: exact)
-            log.record("recall", String(
+            let micros = ClusteredGateHarness.medianMicros { eval(head.argMax(probe)) }
+            let (top1, topK, whole) = ClusteredGateHarness.recall(head, hidden: dataset.hidden, exact: dataset.exact)
+            dataset.log.record("recall", String(
                 format: "clusters %d reduction %@ slot budget %d candidates %d whole clusters %.1f | clustered head %.1f us | top-1 %.4f top-%d %.4f over %d rows",
-                clusters, reduction.rawValue, probes, probes * head.layout.slotWidth, whole, micros, top1, Self.topK, topK, exact.count))
+                clusters, reduction.rawValue, probes, probes * head.layout.slotWidth, whole, micros, top1, ClusteredGateHarness.topK, topK, dataset.exact.count))
         }
+        return head
     }
 
-    static func measure(_ context: ModelContext, directory: URL, prompts: [String], log: ModelRunLog) throws {
+    private static func measureEndToEnd(
+        model: any LanguageModel,
+        drafter: any MTPDrafterModel,
+        head: ClusteredOutputHead,
+        promptIDs: [Int],
+        decodeTokens: Int,
+        log: ModelRunLog
+    ) throws {
+        guard let wrapped = ClusteredOutputHead.wrap(drafter: drafter, head: head, target: model) else {
+            log.record("kill-criterion-3", "skip: could not wrap drafter with clustered output head")
+            return
+        }
+        let full = try ClusteredGateHarness.runSpeculativeDecode(
+            model: model, drafter: drafter, promptIDs: promptIDs, decodeTokens: decodeTokens)
+        let clustered = try ClusteredGateHarness.runSpeculativeDecode(
+            model: model, drafter: wrapped, promptIDs: promptIDs, decodeTokens: decodeTokens)
+        let lossless = clustered.tokens == full.tokens
+        let speedup = clustered.tokensPerSecond / max(full.tokensPerSecond, 1e-6)
+        log.record("kill-criterion-3", String(
+            format: "clusters %d probes %d tokens %d | full accept %.3f (%d/%d) %.2f tok/s | clustered accept %.3f (%d/%d) %.2f tok/s | speedup %.3fx | lossless %@",
+            head.layout.clusters, head.probes, full.tokens.count,
+            full.acceptanceRate, full.accepted, full.proposed, full.tokensPerSecond,
+            clustered.acceptanceRate, clustered.accepted, clustered.proposed, clustered.tokensPerSecond,
+            speedup, lossless ? "true" : "false"))
+        #expect(lossless, "clustered draft head must remain 100% lossless after target verification")
+    }
+
+    private static func measure(
+        _ context: ModelContext,
+        directory: URL,
+        prompts: [String],
+        config: ClusteredGateRunConfig,
+        log: ModelRunLog
+    ) throws {
         let model = context.model
-        let found = try #require(outputHead(model), "no lm_head or embed_tokens the clustered head can read")
+        guard let drafter = try ClusteredGateHarness.loadDrafter(directory: directory, target: model, assistantPath: config.assistantPath) else {
+            log.record("skip", "no compatible MTP or Gemma 4 assistant drafter found for \(type(of: model))")
+            return
+        }
+        guard let found = ClusteredOutputHead.draftOutputHead(for: drafter, target: model) else {
+            log.record("skip", "drafter already ships a clustered head or has no readable lm_head / embed_tokens")
+            return
+        }
         guard let weight = found.weight else {
             log.record("skip", "unsupported head type \(found.typeName): its forward is not a plain matmul over its stored rows")
             return
         }
-        let loaded = try MTPSidecar.load(directory: directory, target: model)
-        guard let drafter = loaded as? any StatefulMTPDrafterModel else {
-            let name = loaded.map { String(describing: type(of: $0)) } ?? "none"
-            log.record("skip", "drafter \(name) is not a stateful MTP head; the kill criterion needs one")
-            return
-        }
-        let states = try prompts.map { try targetStates(model, ids: Array(context.tokenizer.encode(text: $0).prefix(promptTokens))) }
-        let hidden = concatenated(states.map(\.hidden), axis: 1)
-        eval(hidden)
-        let projection = medianMicros { eval(found.project(hidden[0..., (-1)..., 0...])) }
-        let draftStep = draftStepMicros(drafter, model: model, prompt: states[0])
+        let encodedPrompts = prompts.map { Array(context.tokenizer.encode(text: $0).prefix(ClusteredGateHarness.promptTokens)) }
+        let states = try encodedPrompts.map { try ClusteredGateHarness.targetStates(model, ids: $0) }
+        let hidden = ClusteredGateHarness.captureDrafterHidden(drafter, resolved: found, model: model, states: states)
+        let projection = ClusteredGateHarness.medianMicros { eval(found.project(hidden[0..., (-1)..., 0...])) }
+        let draftStep = ClusteredGateHarness.draftStepMicros(drafter, model: model, prompt: states[0])
+        let sharePercent = 100 * projection / draftStep
+        let kc1Verdict = sharePercent < ClusteredGateHarness.projectionShareFloorPercent ? "NO-GO" : "GO"
         log.record("share", String(
-            format: "vocabulary %d x %d | output projection %.1f us | MTP draft step at M = 1 %.1f us | projection share %.1f%% (NO-GO below 15%%)",
-            weight.rows, weight.dimensions, projection, draftStep, 100 * projection / draftStep))
-        let exact = exactTop(found.project, hidden: hidden)
-        for clusters in clusterCounts {
-            for reduction in ClusteredHeadReduction.allCases {
-                try sweep(weight, clusters: clusters, reduction: reduction, hidden: hidden, exact: exact, log: log)
+            format: "vocabulary %d x %d | output projection %.1f us | MTP draft step at M = 1 %.1f us | projection share %.1f%% | kc1_verdict %@",
+            weight.rows, weight.dimensions, projection, draftStep, sharePercent, kc1Verdict))
+        let exact = ClusteredGateHarness.exactTop(found.project, hidden: hidden)
+        let dataset = RecallDataset(hidden: hidden, exact: exact, log: log)
+        let defaultClusters = config.clusters.contains(2048) ? 2048 : config.clusters[0]
+        let defaultProbes = config.probes.contains(32) ? 32 : config.probes[0]
+        let defaultReduction = config.reductions.contains(.rawRows) ? .rawRows : config.reductions[0]
+        var e2eHead: ClusteredOutputHead?
+        for clusters in config.clusters {
+            for reduction in config.reductions {
+                var built = try sweep(
+                    weight, clusters: clusters, reduction: reduction, probesList: config.probes, dataset: dataset)
+                if clusters == defaultClusters && reduction == defaultReduction {
+                    built.probes = defaultProbes
+                    e2eHead = built
+                }
             }
+        }
+        if let e2eHead {
+            try measureEndToEnd(
+                model: model, drafter: drafter, head: e2eHead,
+                promptIDs: encodedPrompts[0], decodeTokens: config.decodeTokens, log: log)
         }
         #expect(projection > 0 && draftStep > 0)
     }
 
-    @Test("Output projection against a full MTP draft step at M = 1, then top-1 and top-8 recall of the clustered head over the speculative-lookup prompts for 1024, 2048 and 4096 clusters, 8 to 64 probes and each row reduction",
-          .enabled(if: modelPath != nil, "set BASALT_E2E=1 and BASALT_E2E_CLUSTERED_HEAD_MODEL_PATH=<model directory with an MTP head>"))
+    @Test("Kill criteria 1-3 on real MTP / Gemma 4 assistant models: output projection share (15% GO/NO-GO), top-1/top-8 recall sweep, and full vs clustered end-to-end acceptance and decode tok/s",
+          .enabled(if: modelPath != nil, "set BASALT_E2E=1 and BASALT_E2E_CLUSTERED_HEAD_MODEL_PATH=<model directory with an MTP or Gemma 4 assistant drafter>"))
     func killCriterion() async throws {
         let path = try #require(Self.modelPath)
+        let config = ClusteredGateRunConfig.fromEnvironment()
         let log = try await ModelRunLog("clustered-head", modelPath: path)
         defer { log.releaseGPU() }
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -168,7 +380,7 @@ struct ClusteredOutputHeadRealModelTests {
         let container = try await log.step("load") { try await loadModelContainer(from: directory, using: DefaultTokenizerLoader()) }
         try await log.step("measure") {
             try await container.perform { context in
-                try Self.measure(context, directory: directory, prompts: prompts, log: log)
+                try Self.measure(context, directory: directory, prompts: prompts, config: config, log: log)
             }
         }
         Memory.clearCache()

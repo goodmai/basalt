@@ -216,6 +216,22 @@ struct ImageSynthesizerParityTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         try Data(#"{"hidden_size":48,"num_attention_heads":4,"num_layers":2}"#.utf8)
             .write(to: dir.appending(component: "config.json"))
+        let fiboCfgModel = ImageDiTConfig(
+            modelID: "briaai/FIBO-2.0-Edit-Turbo",
+            hiddenSize: 48,
+            numHeads: 4,
+            numLayers: 2,
+            latentChannels: 16,
+            patchSize: 2
+        )
+        let fiboModule = withRandomState(MLXRandom.RandomState(seed: 19)) {
+            FluxKleinDiTModule(config: fiboCfgModel, usePerceiver: true)
+        }
+        eval(fiboModule)
+        try save(
+            arrays: Dictionary(uniqueKeysWithValues: fiboModule.parameters().flattened()),
+            url: dir.appending(component: "model.safetensors")
+        )
 
         let fibo = try await ImageSynthesizerLoader.load(identifier: "briaai/FIBO-2.0-Edit-Turbo", directory: dir)
         var fiboCfg = ImageGenerationConfig(guidanceScale: 2.0, seed: 99)

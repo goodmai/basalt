@@ -115,6 +115,7 @@ struct PagedKVEngineTests {
         #expect(solo.reused == [expected, expected, expected])
         #expect(paged.reused == [expected, expected, expected])
         #expect(batched.batchedRows == 3)
+        #expect(paged.batchedRows == 3)
         #expect(paged.paged.requests == 3 && paged.paged.sharedBytes > ByteCount.zero)
         #expect(paged.texts == solo.texts)
         #expect(batched.texts == solo.texts)

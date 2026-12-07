@@ -295,20 +295,21 @@ extension MLXInferenceEngine {
     package static func upstreamTokenizer(at directory: URL) async throws -> any Tokenizers.Tokenizer {
         let configuration = LanguageModelConfigurationFromHub(modelFolder: directory)
         let fallback: Config? = try await configuration.modelType == WhisperModel.modelType ? whisperTokenizerConfig : nil
-        guard let tokenizerConfig = try await configuration.tokenizerConfig ?? fallback else {
-            throw Tokenizers.TokenizerError.missingConfig
-        }
+        guard let tokenizerConfig = try await configuration.tokenizerConfig ?? fallback else { throw Tokenizers.TokenizerError.missingConfig }
         let (config, data) = (compatibleChatTemplate(in: tokenizerConfig), compatibleRegexes(in: try await configuration.tokenizerData))
         do {
             return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: config, tokenizerData: data)
-        } catch Tokenizers.TokenizerError.unsupportedTokenizer(_) where data.model.type.string() == "BPE" {
-            return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: standardBPEClass(in: config), tokenizerData: data)
+        } catch Tokenizers.TokenizerError.unsupportedTokenizer(let name) {
+            guard let cls = ["BPE": "PreTrainedTokenizer", "Unigram": "T5Tokenizer"][data.model.type.string() ?? ""] else {
+                throw Tokenizers.TokenizerError.unsupportedTokenizer(name)
+            }
+            return try Tokenizers.PreTrainedTokenizer(tokenizerConfig: standardBPEClass(in: config, className: cls), tokenizerData: data)
         }
     }
 
-    static func standardBPEClass(in tokenizerConfig: Config) -> Config {
+    static func standardBPEClass(in tokenizerConfig: Config, className: String = "PreTrainedTokenizer") -> Config {
         guard var entries = tokenizerConfig.dictionary() else { return tokenizerConfig }
-        entries["tokenizer_class"] = Config("PreTrainedTokenizer")
+        entries["tokenizer_class"] = Config(className)
         return Config(entries)
     }
 

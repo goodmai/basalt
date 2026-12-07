@@ -130,6 +130,8 @@ extension Flux3ComposeTests {
         try Data(#"{"_class_name":"AutoencoderKLFlux2","latent_channels":16,"decoder_block_out_channels":[96,192,384,384]}"#.utf8)
             .write(to: vaeDir.appending(component: "config.json"))
         var cfg = ImageDiTConfig(modelID: "flux3-test", hiddenSize: 64, numHeads: 4, numLayers: 2, latentChannels: 16, patchSize: 2)
+        cfg.numDualLayers = 1
+        cfg.numSingleLayers = 1
         cfg.decoderBaseChannels = 18
         let built = withRandomState(MLXRandom.RandomState(seed: cfg.initSeed)) {
             FluxKleinDiTModule(config: cfg, usePerceiver: false)
@@ -161,6 +163,20 @@ extension Flux3ComposeTests {
             .write(to: painterDir.appending(component: "config.json"))
         try Data(#"{"_class_name":"AutoencoderKLFlux2","latent_channels":16,"decoder_block_out_channels":[96,192,384,384]}"#.utf8)
             .write(to: vaeDir.appending(component: "config.json"))
+        var cfg = ImageDiTConfig(modelID: "flux3-tiny", hiddenSize: 64, numHeads: 4, numLayers: 2, latentChannels: 16, patchSize: 2)
+        cfg.decoderBaseChannels = 18
+        let built = withRandomState(MLXRandom.RandomState(seed: 23)) {
+            FluxKleinDiTModule(config: cfg, usePerceiver: false)
+        }
+        eval(built)
+        try save(
+            arrays: Dictionary(uniqueKeysWithValues: built.parameters().flattened()),
+            url: painterDir.appending(component: "model.safetensors")
+        )
+        try save(
+            arrays: Dictionary(uniqueKeysWithValues: built.vae.parameters().flattened()),
+            url: vaeDir.appending(component: "diffusion_pytorch_model.safetensors")
+        )
         return (painterDir, vaeDir)
     }
 

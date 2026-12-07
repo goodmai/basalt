@@ -4,13 +4,22 @@ import MLXNN
 import BasaltCore
 
 extension FluxKleinSynthesizer {
+    package func debugEncodePrompt(_ prompt: String) throws(BasaltError) -> (clipIDs: [Int32], t5IDs: [Int32], pooled: [Float]) {
+        guard let module else { throw .modelNotLoaded }
+        let clipTok = clipTokenizer.encode(prompt, maxLength: min(77, config.clipText.maxPositionEmbeddings))
+        let t5Tok = t5Tokenizer.encode(prompt, maxLength: config.t5Text.maxSequenceLength)
+        let (_, pooled) = module.textEncoder.encode(clipTokens: clipTok, t5Tokens: t5Tok)
+        let vec = pooled.asType(.float32).reshaped(-1)
+        eval(vec)
+        return (clipTok.ids, t5Tok.ids, vec.asArray(Float.self))
+    }
+
     package func debugVelocityParity(seed: UInt64 = 42) throws(BasaltError) -> (mlxVelocity: [Float], referenceVelocity: [Float]) {
         guard let module else { throw .modelNotLoaded }
         let latent = MLXRandom.normal([1, 8, 8, config.latentChannels], dtype: .float32, key: MLXRandom.key(seed))
-        let pVec = FourierTextEmbedder.embed("FLUX parity verification fixture", dimension: config.textEmbedDim)
-        let (condTokens, condVec) = module.textEncoder.encode(
-            TextConditioningInput(prompt: "FLUX parity verification fixture", sharedVector: pVec)
-        )
+        let clipTok = clipTokenizer.encode("FLUX parity verification fixture", maxLength: min(77, config.clipText.maxPositionEmbeddings))
+        let t5Tok = t5Tokenizer.encode("FLUX parity verification fixture", maxLength: config.t5Text.maxSequenceLength)
+        let (condTokens, condVec) = module.textEncoder.encode(clipTokens: clipTok, t5Tokens: t5Tok)
         let input = FluxForwardInput(
             latent: latent, condTokens: condTokens, condVec: condVec,
             timestep: 0.35, guidance: 3.5, bboxGrid: nil
@@ -50,10 +59,9 @@ extension FluxKleinSynthesizer {
             refTokens: midRef, blocks: module.singleBlocks, headDim: config.headDim
         )
         let latent = MLXRandom.normal([1, 8, 8, config.latentChannels], dtype: .float32, key: MLXRandom.key(seed))
-        let pVec = FourierTextEmbedder.embed(prompt, dimension: config.textEmbedDim)
-        let (condTokens, condVec) = module.textEncoder.encode(
-            TextConditioningInput(prompt: prompt, sharedVector: pVec)
-        )
+        let clipTok = clipTokenizer.encode(prompt, maxLength: min(77, config.clipText.maxPositionEmbeddings))
+        let t5Tok = t5Tokenizer.encode(prompt, maxLength: config.t5Text.maxSequenceLength)
+        let (condTokens, condVec) = module.textEncoder.encode(clipTokens: clipTok, t5Tokens: t5Tok)
         let cachedVel = module.predictVelocity(
             FluxForwardInput(
                 latent: latent, condTokens: condTokens, condVec: condVec,
@@ -114,8 +122,8 @@ private enum FluxExplicitReference {
         let headDim = block.dimensions / block.heads
         let iP = block.imgQKV(mImg).reshaped(1, nImg, 3, block.heads, headDim).transposed(2, 0, 3, 1, 4)
         let tP = block.txtQKV(mTxt).reshaped(1, nTxt, 3, block.heads, headDim).transposed(2, 0, 3, 1, 4)
-        let q = concatenated([tP[0], RoPE2D.apply(iP[0], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
-        let k = concatenated([tP[1], RoPE2D.apply(iP[1], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
+        let q = concatenated([block.txtQNorm(tP[0]), RoPE2D.apply(block.imgQNorm(iP[0]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
+        let k = concatenated([block.txtKNorm(tP[1]), RoPE2D.apply(block.imgKNorm(iP[1]), cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
         let v = concatenated([tP[2], iP[2]], axis: 2)
         let weights = softmax(matmul(q, k.transposed(0, 1, 3, 2)) * block.scale, axis: -1)
         let attn = matmul(weights, v).transposed(0, 2, 1, 3).reshaped(1, nTxt + nImg, block.dimensions)
@@ -142,8 +150,10 @@ private enum FluxExplicitReference {
         let mod = block.norm(unified) * (1.0 + gates.scaleMSA) + gates.shiftMSA
         let headDim = block.dimensions / block.heads
         let p = block.qkv(mod).reshaped(1, nC + nI, 3, block.heads, headDim).transposed(2, 0, 3, 1, 4)
-        let q = concatenated([p[0][0..., 0..., ..<nC, 0...], RoPE2D.apply(p[0][0..., 0..., nC..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
-        let k = concatenated([p[1][0..., 0..., ..<nC, 0...], RoPE2D.apply(p[1][0..., 0..., nC..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
+        let qAll = block.qNorm(p[0])
+        let kAll = block.kNorm(p[1])
+        let q = concatenated([qAll[0..., 0..., ..<nC, 0...], RoPE2D.apply(qAll[0..., 0..., nC..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
+        let k = concatenated([kAll[0..., 0..., ..<nC, 0...], RoPE2D.apply(kAll[0..., 0..., nC..., 0...], cos: stepCtx.ropeCos, sin: stepCtx.ropeSin)], axis: 2)
         let weights = softmax(matmul(q, k.transposed(0, 1, 3, 2)) * block.scale, axis: -1)
         let attn = matmul(weights, p[2]).transposed(0, 2, 1, 3).reshaped(1, nC + nI, block.dimensions)
         let swiglu = MLXNN.silu(block.mlpGate(mod)) * block.mlpUp(mod)

@@ -107,6 +107,8 @@ extension ImageModelDescriptor {
         DetectionRule(allOf: ["klein", "9b", "kv"], anyOf: [], build: flux2Klein9BKV(id:)),
         DetectionRule(allOf: ["klein", "9b"], anyOf: [], build: flux2Klein9BNonCommercial(id:)),
         DetectionRule(allOf: [], anyOf: ["klein", "flux.2", "flux2"], build: flux2Klein4B(id:)),
+        DetectionRule(allOf: ["dev"], anyOf: ["flux-1", "flux.1", "flux1"], build: flux1Dev(id:)),
+        DetectionRule(allOf: [], anyOf: ["flux-1", "flux.1", "flux1", "fluxtransformer2dmodel"], build: flux1Schnell(id:)),
         DetectionRule(allOf: [], anyOf: ["seedvr2", "seed_vr2"], build: seedVR2_3B(id:)),
         DetectionRule(allOf: [], anyOf: ["iris-3b", "iris_3b", "pixel_dit"], build: iris3BTurbo(id:)),
         DetectionRule(allOf: [], anyOf: ["hidream"], build: hiDreamO1(id:)),
@@ -161,6 +163,26 @@ extension ImageModelDescriptor {
 }
 
 extension ImageModelDescriptor {
+    public static func flux1Schnell(id: String = "black-forest-labs/FLUX.1-schnell") -> ImageModelDescriptor {
+        var d = ImageModelDescriptor(
+            id: id, family: .fluxKlein, licenseName: "Apache-2.0",
+            licenseTier: .permissiveCommercial, generatorBillionParams: 12.0, textEncoderFamily: "t5_clip"
+        )
+        d.textEncoderBillionParams = 4.8
+        d.defaultSteps = 4
+        return d
+    }
+
+    public static func flux1Dev(id: String = "black-forest-labs/FLUX.1-dev") -> ImageModelDescriptor {
+        var d = ImageModelDescriptor(
+            id: id, family: .fluxKlein, licenseName: "FLUX Non-Commercial",
+            licenseTier: .nonCommercialResearch, generatorBillionParams: 12.0, textEncoderFamily: "t5_clip"
+        )
+        d.textEncoderBillionParams = 4.8
+        d.defaultSteps = 20
+        return d
+    }
+
     public static func flux2Klein4B(id: String = "black-forest-labs/FLUX.2-klein-4B") -> ImageModelDescriptor {
         var d = ImageModelDescriptor(
             id: id, family: .fluxKlein, licenseName: "Apache-2.0",
