@@ -76,11 +76,13 @@ package struct ModelDeepCheck: Codable, Sendable {
         let indexed = Set(weightMap?.values.map { prefix + $0 } ?? []).sorted()
         if !indexed.isEmpty, indexed.allSatisfy(files.contains) { return indexed }
         let present = files.filter { $0.hasPrefix(prefix) && $0.hasSuffix(".safetensors") && !$0.dropFirst(prefix.count).contains("/") }.sorted()
+        let primary = present.filter { !ModelFitAnalyzer.isSidecarSafetensorsName(String($0.dropFirst(prefix.count))) }
+        let pool = primary.isEmpty ? present : primary
         for name in ["model", "weight"] {
-            let matches = present.filter { $0.dropFirst(prefix.count).hasPrefix(name) }
+            let matches = pool.filter { $0.dropFirst(prefix.count).hasPrefix(name) }
             if !matches.isEmpty { return matches }
         }
-        return present
+        return pool
     }
 
     static func loadProblems(configuration: Data, tensors: [String: ModelInspector.Tensor], metadata: [String: String]) async -> [String] {
@@ -144,7 +146,11 @@ extension ModelDeepCheck {
             let global = globalScale != nil
             if global && mode != .nvfp4 { continue }
             if let switchLayer = module as? SwitchLinear {
-                let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
+                let placeholder: MLXArray? = if global, case .value(let w) = switchLayer.parameters()["weight"] {
+                    MLXArray.ones([w.dim(0)], dtype: .float32)
+                } else {
+                    nil
+                }
                 updates.append((path, QuantizedSwitchLinear(switchLayer, groupSize: groupSize, bits: bits, mode: mode, globalScale: placeholder)))
             } else if let linear = module as? Linear, let actScaleWeight = weights["\(path).act_scales"],
                       mode == .affine, [4, 8].contains(bits), [32, 64, 128].contains(groupSize) {

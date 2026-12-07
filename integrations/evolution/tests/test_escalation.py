@@ -17,8 +17,11 @@ from escalate import (
     CLIDPOTrainer,
     EscalationConfig,
     dedicated_serial_eval_plan,
+    propose_l2_candidate,
+    propose_l3_candidate,
     run_escalation,
     should_escalate,
+    wire_compose_adapter,
 )
 from pairs import (
     HoldoutLeakError,
@@ -165,6 +168,12 @@ class PairsExtractionTests(unittest.TestCase):
 
         with self.assertRaises(HoldoutLeakError):
             extract_pairs(
+                [JournalTurn(f" {holdout_id} ", "c1", "p", "r", 1.0, "ok")],
+                holdout_ids=holdout_ids,
+            )
+
+        with self.assertRaises(HoldoutLeakError):
+            extract_pairs(
                 [JournalTurn("unknown-case", "c1", "p", "r", 1.0, "ok")],
                 train_ids=train_ids,
             )
@@ -290,6 +299,102 @@ class EscalationOrchestrationTests(unittest.TestCase):
                 )
         self.assertEqual(mcp.calls, [])
         self.assertEqual(trainer.calls, [])
+
+    def test_wire_compose_adapter_inserts_inside_existing_adapters_section_and_preserves_nested_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            compose_path = Path(tmp) / "basalt.yaml"
+            compose_path.write_text(
+                "version: 1\n"
+                "name: evolve\n"
+                "models:\n"
+                "  chat:\n"
+                "    source: org/tiny-model\n"
+                "    version: 1\n"
+                "adapters:\n"
+                "  prior:\n"
+                "    base: chat\n"
+                "    method: lora\n"
+                "    rank: 4\n"
+                "    corpus: escalation/old.jsonl\n"
+                "    output: adapters/prior\n"
+                "pipeline:\n"
+                "  answer:\n"
+                "    routes:\n"
+                "      - model: chat\n",
+                encoding="utf-8",
+            )
+            wire_compose_adapter(
+                compose_path,
+                adapter_name="evolve_dpo",
+                base_model_alias="chat",
+                adapter_relpath="adapters/evolve_dpo",
+                pairs_relpath="escalation/pairs.jsonl",
+                rank=8,
+            )
+            wire_compose_adapter(
+                compose_path,
+                adapter_name="evolve_dpo",
+                base_model_alias="chat",
+                adapter_relpath="adapters/evolve_dpo",
+                pairs_relpath="escalation/pairs.jsonl",
+                rank=16,
+            )
+            text = compose_path.read_text(encoding="utf-8")
+            self.assertIn("    version: 1\n", text)
+            self.assertTrue(text.startswith("version: 2\n"))
+            self.assertEqual(text.count("  evolve_dpo:\n"), 1)
+            self.assertIn("    rank: 16\n", text)
+            self.assertLess(text.index("  evolve_dpo:\n"), text.index("pipeline:\n"))
+            self.assertIn("  prior:\n", text)
+
+    def test_l2_and_l3_reject_path_traversal_and_l2_undoes_overlay_when_report_fails(self) -> None:
+        class _DirtyGateMCP(_FakeMCP):
+            def call_tool(self, name: str, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+                if name == "steer_commit":
+                    self.calls.append((name, dict(arguments)))
+                    return {"overlay": {"id": 99}, "report": {"passed": False}}
+                return super().call_tool(name, arguments)
+
+        extracted = extract_pairs(_sample_turns()).pairs
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "candidate"
+            root.mkdir()
+            mcp = _FakeMCP()
+            with self.assertRaises(ValueError):
+                propose_l2_candidate(
+                    root,
+                    extracted,
+                    mcp=mcp,
+                    held_out_prompts=["prompt A"],
+                    protected_prompts=[],
+                    config=EscalationConfig(overlay_filename="../escape.json"),
+                )
+            self.assertEqual(mcp.calls, [])
+
+            trainer = _FakeTrainer()
+            with self.assertRaises(ValueError):
+                propose_l3_candidate(
+                    root,
+                    root / "pairs.jsonl",
+                    model="org/tiny-model",
+                    trainer=trainer,
+                    config=EscalationConfig(adapter_name="../escape"),
+                )
+            self.assertEqual(trainer.calls, [])
+
+            dirty_mcp = _DirtyGateMCP()
+            ok, path, _ = propose_l2_candidate(
+                root,
+                extracted,
+                mcp=dirty_mcp,
+                held_out_prompts=["prompt A"],
+                protected_prompts=[],
+                config=EscalationConfig(),
+            )
+            self.assertFalse(ok)
+            self.assertIsNone(path)
+            self.assertEqual([c[0] for c in dirty_mcp.calls], ["steer_search", "steer_commit", "overlay_undo"])
+            self.assertEqual(dirty_mcp.calls[-1][1], {"id": 99})
 
 
 if __name__ == "__main__":

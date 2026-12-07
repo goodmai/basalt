@@ -541,3 +541,142 @@ extension TTSRealWeightStrictLoadTests {
         return samples
     }
 }
+
+extension TTSRealWeightStrictLoadTests {
+    @Test("TTSStrictWeightLoader.fuseWeightNorm clamps zero norm, stays exact at 1e-6, supports NHWC dim-2, and rejects shape mismatch")
+    func weightNormZeroSmallNHWCAndMismatch() throws {
+        let zeroV = MLXArray.zeros([2, 3, 4], dtype: .float32)
+        let gOne = MLXArray.ones([2, 1, 1], dtype: .float32) * Float(2.0)
+        let fusedZero = try TTSStrictWeightLoader.fuseWeightNorm(g: gOne, v: zeroV, key: "zero", family: "tts", path: "p")
+        eval(fusedZero)
+        let zeroVals = fusedZero.reshaped(-1).asArray(Float.self)
+        #expect(TTSWaveformMetrics.allFinite(zeroVals) && zeroVals.allSatisfy { $0 == 0 })
+
+        let smallV = MLXArray([Float(1e-6), 0, 0, 0, Float(1e-6), 0]).reshaped(2, 1, 3)
+        let fusedSmall = try TTSStrictWeightLoader.fuseWeightNorm(g: gOne, v: smallV, key: "small", family: "tts", path: "p")
+        eval(fusedSmall)
+        let smallVals = fusedSmall.reshaped(-1).asArray(Float.self)
+        #expect(abs(smallVals[0] - 2.0) < 1e-4 && abs(smallVals[4] - 2.0) < 1e-4)
+
+        let vNHWC = MLXArray([Float(3.0), 0, 4.0, 0]).reshaped(2, 1, 2).asType(.bfloat16)
+        let gDim2 = MLXArray([Float(5.0), 5.0]).reshaped(1, 1, 2).asType(.bfloat16)
+        let fusedDim2 = try TTSStrictWeightLoader.fuseWeightNorm(g: gDim2, v: vNHWC, key: "nhwc", family: "tts", path: "p")
+        eval(fusedDim2)
+        let dim2Vals = fusedDim2.asType(.float32).reshaped(-1).asArray(Float.self)
+        #expect(abs(dim2Vals[0] - 3.0) < 1e-2 && abs(dim2Vals[2] - 4.0) < 1e-2)
+
+        let badG = MLXArray.ones([5, 1, 1], dtype: .float32)
+        let err = #expect(throws: BasaltError.self) {
+            _ = try TTSStrictWeightLoader.fuseWeightNorm(g: badG, v: zeroV, key: "bad", family: "tts", path: "p")
+        }
+        StrictTTSFixtureHelper.assertCorruptedError(err, contains: "incompatible weight_norm shapes")
+    }
+
+    @Test("Kokoro strict loader accepts already-NHWC MLX checkpoints, ignores directory named safetensors, and blocks voice path traversal")
+    func kokoroNHWCLoadDirectoryGuardAndVoiceTraversal() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "tts-strict-kokoro-nhwc-\(UUID().uuidString)")
+        let nhwcDir = root.appending(component: "nhwc")
+        let fakeDir = root.appending(component: "fakedir")
+        try FileManager.default.createDirectory(at: nhwcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: fakeDir.appending(component: "kokoro-v1_0.safetensors"),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let src = withRandomState(MLXRandom.RandomState(seed: 401)) {
+            KokoroStyleTTS2Model(vocabSize: 32, hiddenDim: 32, styleDim: 16, maxDur: 8, nFFT: 20, hopLength: 5)
+        }
+        eval(src)
+        let nhwcRaw = Dictionary(uniqueKeysWithValues: src.parameters().flattened())
+        try MLX.save(arrays: nhwcRaw, url: nhwcDir.appending(component: "kokoro-v1_0.safetensors"))
+
+        let dst = KokoroStyleTTS2Model(vocabSize: 32, hiddenDim: 32, styleDim: 16, maxDur: 8, nFFT: 20, hopLength: 5)
+        let report = try KokoroWeightLoader.loadStrict(fromDirectory: nhwcDir, into: dst)
+        #expect(report.modelParameterCount == nhwcRaw.count && report.fusedWeightNormCount == 0)
+
+        #expect(KokoroWeightLoader.findModelSafetensors(in: fakeDir) == nil)
+        let dirErr = #expect(throws: BasaltError.self) {
+            _ = try KokoroWeightLoader.loadStrict(fromDirectory: fakeDir, into: dst)
+        }
+        StrictTTSFixtureHelper.assertCorruptedError(dirErr, contains: "missing safetensors")
+
+        let travErr = #expect(throws: BasaltError.self) {
+            _ = try KokoroWeightLoader.loadVoiceStyle(voice: "../escape", in: nhwcDir)
+        }
+        StrictTTSFixtureHelper.assertCorruptedError(travErr, contains: "invalid voice identifier")
+    }
+
+    @Test("FP32 promotion prevents NaN/Inf in F5 GRN, Kokoro AdaIN, and Vocos iSTFT head under FP16 high-magnitude activations")
+    func fp32PromotionPreventsFP16AudioAndGRNOverflow() throws {
+        let block = withRandomState(MLXRandom.RandomState(seed: 402)) { F5ConvNeXtV2Block(dim: 8, intermediateDim: 16) }
+        try block.update(
+            parameters: ModuleParameters.unflattened([("pwconv1.bias", MLXArray.ones([16], dtype: .float16) * Float16(40.0))]),
+            verify: .noUnusedKeys
+        )
+        block.update(parameters: block.parameters().mapValues { $0.asType(.float16) })
+        eval(block)
+        let ramp = MLXArray((0 ..< (128 * 8)).map { Float($0 % 17 - 8) }).reshaped(1, 128, 8).asType(.float16)
+        let grnOut = block(ramp).asType(.float32)
+        eval(grnOut)
+        #expect(TTSWaveformMetrics.allFinite(grnOut.reshaped(-1).asArray(Float.self)))
+
+        let adain = withRandomState(MLXRandom.RandomState(seed: 403)) { KokoroAdaIN1d(styleDim: 8, channels: 8) }
+        eval(adain)
+        let alt = MLXArray((0 ..< 32).map { $0.isMultiple(of: 2) ? Float(300) : Float(-300) }).reshaped(1, 32, 1)
+        let highAct = broadcast(alt, to: [1, 32, 8]).asType(.float16)
+        let style = MLXArray.ones([1, 8], dtype: .float16)
+        let adainOut = adain(highAct, style: style).asType(.float32)
+        eval(adainOut)
+        let adainVals = adainOut.reshaped(-1).asArray(Float.self)
+        #expect(TTSWaveformMetrics.allFinite(adainVals) && TTSWaveformMetrics.rms(adainVals) > 0.1)
+
+        let head = withRandomState(MLXRandom.RandomState(seed: 404)) { VocosISTFTHead(dim: 8, nFFT: 32, hopLength: 8) }
+        try head.update(
+            parameters: ModuleParameters.unflattened([("out.bias", MLXArray.ones([34], dtype: .float32) * Float(50.0))]),
+            verify: .noUnusedKeys
+        )
+        eval(head)
+        let hugeLogits = (MLXArray.ones([1, 4, 8], dtype: .float32) * Float(80.0)).asType(.float16)
+        let wave = head(hugeLogits).asType(.float32)
+        eval(wave)
+        let waveVals = wave.reshaped(-1).asArray(Float.self)
+        #expect(!waveVals.isEmpty && TTSWaveformMetrics.allFinite(waveVals))
+    }
+
+    @Test("CosyVoice3 causal attention preserves strict multi-head causality, FP16 stability, non-divisible head fallback, and empty sequence safety")
+    func cosyVoice3CausalAttentionAndEmptyEdgeCases() throws {
+        let cfg = CosyVoice3Config.tiny
+        let dit = withRandomState(MLXRandom.RandomState(seed: 405)) { CosyVoice3CausalDiTModule(cfg) }
+        let hift = withRandomState(MLXRandom.RandomState(seed: 406)) { CosyVoice3CausalHiFTModule(cfg) }
+        eval(dit, hift)
+
+        let baseX = withRandomState(MLXRandom.RandomState(seed: 407)) {
+            MLXRandom.normal([2, 5, cfg.ditHiddenSize], dtype: .float32).asType(.float16)
+        }
+        let pertTail = MLXArray.ones([2, 1, cfg.ditHiddenSize], dtype: .float16) * Float16(50.0)
+        let perturbedX = concatenated([baseX[0..., ..<4, 0...], baseX[0..., 4..., 0...] + pertTail], axis: 1)
+
+        let outA = dit.causalAttention(baseX).asType(.float32)
+        let outB = dit.causalAttention(perturbedX).asType(.float32)
+        eval(outA, outB)
+        #expect(outA.shape == [2, 5, cfg.ditHiddenSize])
+        let prefixDiff = abs(outA[0..., ..<4, 0...] - outB[0..., ..<4, 0...]).max().item(Float.self)
+        let tailDiff = abs(outA[0..., 4..., 0...] - outB[0..., 4..., 0...]).max().item(Float.self)
+        #expect(TTSWaveformMetrics.allFinite(outA.reshaped(-1).asArray(Float.self)))
+        #expect(prefixDiff < 1e-5 && tailDiff > 1e-3)
+
+        var oddCfg = cfg
+        oddCfg.ditHeads = 3
+        let oddDiT = withRandomState(MLXRandom.RandomState(seed: 408)) { CosyVoice3CausalDiTModule(oddCfg) }
+        eval(oddDiT)
+        let oddOut = oddDiT.causalAttention(baseX.asType(.float32))
+        eval(oddOut)
+        #expect(oddOut.shape == [2, 5, cfg.ditHiddenSize])
+
+        let emptyMel = dit.solveCausalFlowMel(fsqTokens: [], speakerVec: Array(repeating: 0, count: cfg.speakerDim))
+        let emptyWave = hift.synthesizeHiFT(mel: emptyMel)
+        eval(emptyMel, emptyWave)
+        #expect(emptyMel.shape == [1, 0, cfg.melBins] && emptyWave.shape == [0])
+    }
+}

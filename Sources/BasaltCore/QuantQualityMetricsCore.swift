@@ -22,8 +22,11 @@ public enum QuantQualityMath {
         for (refRaw, candRaw) in zip(referenceLogProbs, candidateLogProbs) {
             let refLP = Double(refRaw)
             let candLP = Double(candRaw)
+            if refLP.isNaN || candLP.isNaN { return .nan }
             let p = exp(refLP)
-            divergence += p * (refLP - candLP)
+            if p > 0.0 {
+                divergence += p * (refLP - candLP)
+            }
             refMass += p
             candMass += exp(candLP)
         }
@@ -32,7 +35,7 @@ public enum QuantQualityMath {
         if refTail > 0.0 {
             divergence += refTail * (log(refTail) - log(candTail))
         }
-        return max(0.0, divergence)
+        return divergence.isNaN ? .nan : max(0.0, divergence)
     }
 
     public static func percentile(_ values: [Double], fraction: Double) -> Double {
@@ -146,7 +149,10 @@ public struct QuantQualityScorer: Sendable {
         sample: QuantQualityReferenceSample,
         observations: [QuantQualityPositionObservation]
     ) throws(BasaltError) {
-        guard observations.count == sample.continuationTokens.count else {
+        guard observations.count == sample.continuationTokens.count,
+              sample.topKTokenIDs.count == observations.count,
+              sample.topKLogProbs.count == observations.count,
+              sample.targetLogProbs.count == observations.count else {
             throw .inferenceError("quality sample '\(sample.id)': observed \(observations.count) positions, expected \(sample.continuationTokens.count)")
         }
         var bucket = categories[sample.category] ?? QuantQualityBucket()
@@ -156,7 +162,9 @@ public struct QuantQualityScorer: Sendable {
             let obs = observations[idx]
             let refTopKLogProbs = sample.topKLogProbs[idx]
             let refTopKIDs = sample.topKTokenIDs[idx]
-            guard obs.candidateLogProbsOnSupport.count == refTopKLogProbs.count else {
+            guard !refTopKLogProbs.isEmpty,
+                  refTopKIDs.count == refTopKLogProbs.count,
+                  obs.candidateLogProbsOnSupport.count == refTopKLogProbs.count else {
                 throw .inferenceError("quality sample '\(sample.id)' position \(idx): support width mismatch")
             }
             let kld = QuantQualityMath.positionKLDivergence(

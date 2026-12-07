@@ -306,8 +306,9 @@ extension DiTBlockQuantizer {
             }
             let src = source.appending(component: name)
             if src.standardizedFileURL == excludedCfg.standardizedFileURL { continue }
-            guard (try? src.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-            try? fm.copyItem(at: src, to: output.appending(component: name))
+            let resolved = src.resolvingSymlinksInPath()
+            guard (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            try? fm.copyItem(at: resolved, to: output.appending(component: name))
         }
     }
 }

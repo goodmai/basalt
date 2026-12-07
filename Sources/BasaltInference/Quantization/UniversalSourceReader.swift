@@ -99,7 +99,8 @@ package enum UniversalSourceReader {
 
     private static func detectMACaQ(_ macaq: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
         guard let modules = macaq["modules"] as? [String: [String: Any]],
-              let first = modules.values.first else { return nil }
+              let firstKey = modules.keys.sorted().first,
+              let first = modules[firstKey] else { return nil }
         if let moeBPW = (macaq["moe_bpw"] as? NSNumber)?.doubleValue, moeBPW > 0 {
             let label = QuantizationTarget.macaqMoEBudget(bpw: moeBPW).specString
             return DetectedSourceCheckpoint(format: label, effectiveBPW: moeBPW, totalBytes: bytes, requiresCanonicalDecode: true)
@@ -113,11 +114,11 @@ package enum UniversalSourceReader {
         let mode = (first["mode"] as? String) ?? "affine"
         let bits = (first["bits"] as? Int) ?? 4
         let group = (first["group_size"] as? Int) ?? 64
-        if let cbSize = first["codebook_size"] as? Int, cbSize > 0 {
+        if let cbSize = modules.values.compactMap({ $0["codebook_size"] as? Int }).filter({ $0 > 0 }).max() {
             let bpw = 4.0 + 16.0 / Double(max(1, group)) + 0.08
             return DetectedSourceCheckpoint(format: "macaq-vq:\(cbSize):\(group)", effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
         }
-        let hasLevels = (first["levels"] as? Bool == true) || (first["per_expert_levels"] as? Bool == true)
+        let hasLevels = modules.values.contains { ($0["levels"] as? Bool == true) || ($0["per_expert_levels"] as? Bool == true) }
         let label = hasLevels ? "macaq-lv:\(bits):\(group)" : (mode == "mxfp4" ? "macaq:mxfp4" : "macaq:affine:\(bits):\(group)")
         let bpw = mode == "mxfp4" ? 4.27 : (Double(bits) + 32.0 / Double(max(1, group)))
         return DetectedSourceCheckpoint(format: label, effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)

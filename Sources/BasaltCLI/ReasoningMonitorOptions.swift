@@ -87,9 +87,27 @@ struct ReasoningMonitorOptions: ParsableArguments {
 
     private static func loadPolicy(from path: String) throws -> ReasoningMonitorPolicy {
         let expanded = (path as NSString).expandingTildeInPath
+        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            let detail = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
+            throw ValidationError("invalid --reasoning-monitor-policy '\(path)': \(detail)")
+        }
+        var statBuf = stat()
+        guard Darwin.fstat(fd, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            throw ValidationError("invalid --reasoning-monitor-policy '\(path)': must be a regular file")
+        }
+        let maxBytes = ServeConfigFile.maxBytes
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: expanded))
+            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            guard data.count <= maxBytes else {
+                throw ValidationError("invalid --reasoning-monitor-policy '\(path)': larger than \(maxBytes >> 10) KB")
+            }
             return try JSONDecoder().decode(ReasoningMonitorPolicy.self, from: data)
+        } catch let validation as ValidationError {
+            throw validation
         } catch {
             throw ValidationError("invalid --reasoning-monitor-policy '\(path)': \(error.localizedDescription)")
         }

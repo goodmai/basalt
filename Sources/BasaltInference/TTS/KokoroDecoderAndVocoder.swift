@@ -67,11 +67,12 @@ final class KokoroSourceModuleHnNSF: Module {
     }
 
     func callAsFunction(_ f0Upsampled: MLXArray) -> MLXArray {
+        let f032 = f0Upsampled.asType(.float32)
         let harmonics = MLXArray((1 ... (harmonicNum + 1)).map(Float.init)).reshaped(1, 1, harmonicNum + 1)
-        let f0Mat = f0Upsampled * harmonics
+        let f0Mat = f032 * harmonics
         let radValues = (f0Mat / Float(sampleRate)) % Float(1.0)
         let phase = radValues.cumsum(axis: 1) * (2.0 * Float.pi)
-        let uv = (f0Upsampled .> Float(voicedThreshold)).asType(.float32)
+        let uv = (f032 .> Float(voicedThreshold)).asType(.float32)
         let sines = sin(phase) * sineAmp * uv
         return tanh(lLinear(sines))
     }
@@ -182,7 +183,7 @@ final class KokoroISTFTGenerator: Module {
             h = (xs ?? h) / Float(numKernels)
         }
         h = leakyRelu(h, negativeSlope: 0.01)
-        let post = convPost(h)[0]
+        let post = convPost(h)[0].asType(.float32)
         let bins = nFFT / 2 + 1
         let spec = exp(clip(post[0..., ..<bins], min: -10.0, max: 10.0))
         let phase = sin(post[0..., bins...])
@@ -295,7 +296,9 @@ package final class KokoroStyleTTS2Model: Module {
         let durHidden = predictor.lstm(d)
         let durLogits = predictor.durationProj(durHidden)
         let durRaw = sigmoid(durLogits).sum(axis: -1) / Float(max(0.25, speed))
-        let durInts = durRaw[0].asArray(Float.self).map { max(1, Int($0.rounded())) }
+        let durInts = durRaw[0].asType(.float32).asArray(Float.self).map { val in
+            val.isFinite ? max(1, Int(min(val, Float(10_000)).rounded())) : 1
+        }
         var gatherIdx: [Int32] = []
         gatherIdx.reserveCapacity(durInts.reduce(0, +))
         for (idx, count) in durInts.enumerated() {

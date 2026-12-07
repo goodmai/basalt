@@ -150,6 +150,23 @@ struct QuantQualitySuiteMathTests {
         let tail = QuantQualityMath.positionKLDivergence(referenceLogProbs: [half, three], candidateLogProbs: [six, three])
         let expectedTail = 0.5 * log(0.5 / 0.6) + 0.2 * log(0.2 / 0.1)
         #expect(abs(tail - expectedTail) < 1e-6)
+
+        let pZero = QuantQualityMath.positionKLDivergence(
+            referenceLogProbs: [half, -Float.infinity, -1000.0],
+            candidateLogProbs: [four, -Float.infinity, -Float.infinity]
+        )
+        let expectedPZero = 0.5 * (Double(half) - Double(four)) + 0.5 * (log(0.5) - log(1.0 - exp(Double(four))))
+        #expect(pZero.isFinite && abs(pZero - expectedPZero) < 1e-6)
+
+        let qZero = QuantQualityMath.positionKLDivergence(referenceLogProbs: [half], candidateLogProbs: [-Float.infinity])
+        #expect(qZero == .infinity)
+        #expect(QuantQualityMath.positionKLDivergence(referenceLogProbs: [0.0], candidateLogProbs: [0.0]) == 0.0)
+        #expect(QuantQualityMath.positionKLDivergence(referenceLogProbs: [half, Float.nan], candidateLogProbs: [half, half]).isNaN)
+        #expect(QuantQualityMath.percentile([], fraction: 0.99) == 0.0)
+        #expect(QuantQualityMath.percentile([0.42], fraction: 0.99) == 0.42)
+
+        let emptySummary = QuantQualityScorer().summary
+        #expect(emptySummary.prompts == 0 && emptySummary.positions == 0 && emptySummary.meanKLD == 0.0 && emptySummary.pplRatio == 1.0)
     }
 
     @Test("Scorer aggregates Double mean/p99 KLD, unsorted top-1 agreement, PPL ratio, and report outputs")
@@ -187,6 +204,17 @@ struct QuantQualitySuiteMathTests {
         let decoded = try JSONSerialization.jsonObject(with: json) as? [String: Any]
         #expect(decoded?["pack"] as? String == "org/pack-4bit")
         #expect(decoded?["kv_scheme"] as? String == "affine")
+
+        var malformed = artifact.samples[0]
+        malformed.topKTokenIDs = [[]]
+        malformed.topKLogProbs = [[]]
+        malformed.continuationTokens = [5]
+        malformed.targetLogProbs = [-1.0]
+        #expect(throws: BasaltError.self) {
+            try scorer.add(sample: malformed, observations: [
+                QuantQualityPositionObservation(candidateLogProbsOnSupport: [], candidateArgmax: 5, candidateTargetLogProb: -1.0)
+            ])
+        }
     }
 }
 
@@ -288,6 +316,32 @@ struct QuantQualitySuiteCodecTests {
         trailing.append(0x00)
         #expect(throws: BasaltError.self) {
             try QuantQualityReferenceCodec.decodeBinary(QuantQualityTestHelpers.resignBinary(trailing))
+        }
+
+        let headerData = try JSONEncoder().encode(artifact.header)
+        var forgedCount = Data(QuantQualityReferenceCodec.binaryMagic)
+        var v1 = UInt16(1).littleEndian
+        var zeroFlags = UInt16(0).littleEndian
+        var hLen = UInt32(headerData.count).littleEndian
+        var hugeSamples = UInt32(100_000).littleEndian
+        withUnsafeBytes(of: &v1) { forgedCount.append(contentsOf: $0) }
+        withUnsafeBytes(of: &zeroFlags) { forgedCount.append(contentsOf: $0) }
+        withUnsafeBytes(of: &hLen) { forgedCount.append(contentsOf: $0) }
+        forgedCount.append(headerData)
+        withUnsafeBytes(of: &hugeSamples) { forgedCount.append(contentsOf: $0) }
+        #expect(throws: BasaltError.self) {
+            try QuantQualityReferenceCodec.decodeBinary(QuantQualityTestHelpers.resignBinary(forgedCount))
+        }
+
+        let dir = try QuantQualityTestHelpers.tempDirectory("jsonl-overflow-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let badJSONL = dir.appending(path: "overflow.jsonl")
+        let rowJSON = """
+        {"id":"p-1","model":"m","revision":"r","tokenizer_sha":"sha","prompt_tokens":[3000000000],"continuation_tokens":[1],"topk_ids":[[1]],"topk_logprobs":[[-0.1]],"token_logprob":[-0.1]}
+        """
+        try Data(rowJSON.utf8).write(to: badJSONL)
+        #expect(throws: BasaltError.self) {
+            _ = try QuantQualityReferenceCodec.load(from: badJSONL)
         }
     }
 }
@@ -424,6 +478,31 @@ struct QuantQualitySuiteEngineTests {
                 config: QuantQualityScoreConfig(packID: "tiny-bad", allowTokenizerMismatch: true)
             )
         }
+
+        let restricted = MLXInferenceEngine(EngineConfiguration())
+        await restricted.record(.loadStarted(path: "tiny-no-kvq"))
+        await restricted.attach(
+            try TinyModel.container(.qwen3Small),
+            facts: ModelFacts(capabilities: .conservative),
+            epoch: await restricted.modelEpoch
+        )
+        let restrictedReport = try await restricted.scoreQualityReference(
+            captured,
+            config: QuantQualityScoreConfig(
+                packID: "tiny-no-kvq",
+                kv: QuantQualityScoreKVOptions(precision: .turbo4, schemeOverride: "turbo4", quantizedKVStart: 0),
+                chunkSize: 4
+            )
+        )
+        #expect(restrictedReport.kvBits == nil && restrictedReport.kvScheme == nil)
+        #expect(restrictedReport.overall.meanKLD < 1e-5)
+
+        await #expect(throws: BasaltError.self) {
+            try await engine.captureQualityReference(
+                promptSet: promptSet,
+                config: QuantQualityCaptureConfig(modelID: "m", revision: "r", tokenizerSHA256: "s", topK: 2048, continuationTokens: 2)
+            )
+        }
     }
 }
 
@@ -479,7 +558,9 @@ struct QuantQualitySuiteCLITests {
         ["reference", "org/m", "--output", "/tmp/a.bqrf", "--limit", "0"],
         ["reference", "org/m", "--output", "/tmp/a.bqrf", "--chunk-size", "0"],
         ["reference", "org/m", "--output", ""],
+        ["reference", "org/m", "--output", "/tmp/a.bqrf", "--prompts", "   "],
         ["score", "org/p", "--reference", ""],
+        ["score", "org/p", "--reference", "/tmp/a.bqrf", "--json", "  "],
         ["score", "org/p", "--reference", "/tmp/a.bqrf", "--limit", "0"],
         ["score", "org/p", "--reference", "/tmp/a.bqrf", "--chunk-size", "0"],
         ["score", "org/p", "--reference", "/tmp/a.bqrf", "--quantized-kv-start", "-1"],

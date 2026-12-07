@@ -8,10 +8,19 @@ extension ConvertSubcommand {
         try validateMACaQKnobs()
         try validateMACaQRefineFlag(isGSQRCO: isGSQRCO)
         guard let spec = experimentalMacaq else { return }
+        let mode: MACaQTargetMode
         do {
-            _ = try MACaQTargetMode.parse(spec)
+            mode = try MACaQTargetMode.parse(spec)
         } catch {
             throw ValidationError(error.localizedDescription)
+        }
+        if usesPVTune {
+            switch mode {
+            case .learnedLevels, .vectorCodebook:
+                throw ValidationError("--pv-tune is not supported for --experimental-macaq \(mode.label)")
+            case .affine, .mxfp4:
+                break
+            }
         }
         let conflict = [
             hasDirectSourceConflict,

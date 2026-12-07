@@ -105,6 +105,7 @@ public actor ExpertProfileKeeper {
     private let snapshot: Snapshot
     private let sleep: @Sendable (Duration) async throws -> Void
     private var timer: Task<Void, Never>?
+    private var drain: Task<Bool, Never>?
     private var finished = false
     public private(set) var saves = 0
     public var hasSaved: Bool { saves > 0 }
@@ -143,14 +144,18 @@ public actor ExpertProfileKeeper {
 
     @discardableResult
     public func finish() async -> Bool {
-        guard !finished else { return saves > 0 }
+        if let drain { return await drain.value }
         finished = true
         let running = timer
         timer = nil
-        return await withTaskCancellationShield {
-            running?.cancel()
-            await running?.value
-            return await save()
+        let task = Task<Bool, Never> {
+            await withTaskCancellationShield {
+                running?.cancel()
+                await running?.value
+                return await self.save()
+            }
         }
+        drain = task
+        return await task.value
     }
 }

@@ -311,6 +311,130 @@ struct SageA15SupportTests {
     }
 }
 
+@Suite("Sage-A1.5 cross-feature #957/#925/#980 audit regressions", .serialized)
+struct SageA15CrossFeatureAuditTests {
+    @Test("Unfused NVFP4 qwen3_5_moe streams with #925 deterministic budget and #957 placement pre-warm/promotion at bitwise parity")
+    func unfusedNVFP4BudgetAndPlacementCrossFeatureParity() async throws {
+        let cfg = try SageFixtureBuilder.qwen35MoeConfigJSON(quantization: ["bits": 4, "group_size": 16, "mode": "nvfp4"])
+        let baseWeights = try SageFixtureBuilder.baseModelWeights(quantization: (16, 4, .nvfp4), nvfp4GlobalScale: true)
+        let unfused = try SageFixtureBuilder.writeShardedCheckpoint(
+            configData: cfg,
+            weights: SageFixtureBuilder.unfuseExperts(baseWeights, prefixMode: "hf"),
+            zeroIndexedShards: true,
+            symlinkSnapshot: true)
+        let profileURL = ExpertPlacementCoreTests.temporaryFile()
+        defer {
+            try? FileManager.default.removeItem(at: unfused.root)
+            try? FileManager.default.removeItem(at: profileURL.deletingLastPathComponent())
+        }
+
+        let summary = try #require(ModelFitAnalyzer.stackedExperts(in: unfused.directory))
+        #expect(summary.expertBytes > .zero && summary.residentWeights > .zero)
+
+        let resident = try #require(
+            try await Qwen35MoEUnfusedLoader.loadContainer(from: unfused.directory, tokenizerLoader: ByteTokenizerLoader()))
+        let expected = try await SageFixtureBuilder.evaluateModel(resident)
+
+        let streamed = try #require(try await ExpertStreamingLoader.loadContainer(
+            from: unfused.directory, streaming: ExpertStreaming(), tokenizerLoader: ByteTokenizerLoader()))
+        let engine = MLXInferenceEngine(EngineConfiguration(expertPlacement: ExpertPlacementSettings(profile: profileURL.path)))
+        await engine.record(.loadStarted(path: unfused.directory.path))
+        await engine.attach(streamed, facts: ModelFacts(), epoch: await engine.modelEpoch)
+        await engine.startExpertPlacement(streamed, directory: unfused.directory, epoch: await engine.modelEpoch)
+
+        let telemetry = try #require(await engine.expertTelemetry)
+        let budget = try #require(telemetry.budget)
+        #expect(budget.cacheBytes.rawValue == telemetry.capacityBytes && budget.cacheBytes > .zero)
+        let actual = try await SageFixtureBuilder.evaluateModel(streamed)
+        #expect(actual.tokens == expected.tokens && actual.logits == expected.logits)
+        await engine.persistExpertProfile()
+        #expect(await engine.expertTelemetry?.placement?.profileSaved == true)
+
+        let halfCache = summary.expertBytes / 2
+        let promoted = try #require(try await ExpertStreamingLoader.loadContainer(
+            from: unfused.directory, streaming: ExpertStreaming(cacheBytes: halfCache), tokenizerLoader: ByteTokenizerLoader()))
+        let key = ExpertProfileKey(modelDirectory: unfused.directory, config: ModelCache.config(at: unfused.directory))
+        guard case .loaded(let savedProfile) = ExpertProfileFile.load(profileURL, key: key) else {
+            Issue.record("expected saved profile from first NVFP4 run")
+            return
+        }
+        let warmed = try await promoted.perform { context -> Int in
+            let store = try #require(ExpertStreamingLoader.store(in: context.model))
+            return store.enablePlacement(decay: 0.97, swapsPerStep: 12, profile: savedProfile)
+        }
+        #expect(warmed > 0)
+        let promotedOut = try await SageFixtureBuilder.evaluateModel(promoted)
+        #expect(promotedOut.tokens == expected.tokens && promotedOut.logits == expected.logits)
+    }
+
+    @Test("Invalid global_scale shapes and expert-0 gaps are rejected across ModelDeepCheck, Qwen35MoEUnfusedLoader, ExpertStreaming, and MTPSidecar")
+    func globalScaleShapeAndExpertZeroGapRejection() async throws {
+        let cfg = try SageFixtureBuilder.qwen35MoeConfigJSON(quantization: ["bits": 4, "group_size": 16, "mode": "nvfp4"])
+        let baseWeights = try SageFixtureBuilder.baseModelWeights(quantization: (16, 4, .nvfp4), nvfp4GlobalScale: true)
+        var unfusedMissing0 = SageFixtureBuilder.unfuseExperts(baseWeights, prefixMode: "hf")
+        let gs0Key = try #require(unfusedMissing0.keys.sorted().first { $0.contains(".experts.0.") && $0.hasSuffix(".global_scale") })
+        unfusedMissing0.removeValue(forKey: gs0Key)
+        let ckptGap0 = try SageFixtureBuilder.writeShardedCheckpoint(configData: cfg, weights: unfusedMissing0, zeroIndexedShards: true)
+        defer { try? FileManager.default.removeItem(at: ckptGap0.root) }
+
+        await #expect(throws: (any Error).self) {
+            _ = try await ExpertStreamingLoader.loadContainer(
+                from: ckptGap0.directory, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 20)), tokenizerLoader: ByteTokenizerLoader())
+        }
+
+        var trailingGap = SageFixtureBuilder.unfuseExperts(baseWeights, prefixMode: "hf")
+        let gs3Key = try #require(trailingGap.keys.sorted().first { $0.contains(".experts.3.") && $0.hasSuffix(".global_scale") })
+        trailingGap.removeValue(forKey: gs3Key)
+        let ckptTrail = try SageFixtureBuilder.writeShardedCheckpoint(configData: cfg, weights: trailingGap, zeroIndexedShards: true)
+        defer { try? FileManager.default.removeItem(at: ckptTrail.root) }
+
+        let trailProblems = await ModelDeepCheck.loadProblems(
+            configuration: cfg, tensors: Dictionary(uniqueKeysWithValues: ckptTrail.directory.safetensorsHeaders()), metadata: [:])
+        #expect(!trailProblems.isEmpty)
+        await #expect(throws: (any Error).self) {
+            _ = try await Qwen35MoEUnfusedLoader.loadContainer(from: ckptTrail.directory, tokenizerLoader: ByteTokenizerLoader())
+        }
+
+        var scalarStacked = baseWeights
+        let stackedGSKey = try #require(scalarStacked.keys.sorted().first { $0.contains(".switch_mlp.") && $0.hasSuffix(".global_scale") })
+        scalarStacked[stackedGSKey] = MLXArray([Float(1.0)], [1])
+        let ckptScalar = try SageFixtureBuilder.writeShardedCheckpoint(configData: cfg, weights: scalarStacked, zeroIndexedShards: false)
+        defer { try? FileManager.default.removeItem(at: ckptScalar.root) }
+
+        await #expect(throws: (any Error).self) {
+            _ = try await ExpertStreamingLoader.loadContainer(
+                from: ckptScalar.directory, streaming: ExpertStreaming(cacheBytes: ByteCount(1 << 20)), tokenizerLoader: ByteTokenizerLoader())
+        }
+    }
+
+    @Test("Shard discovery excludes model-mtp.safetensors sidecars and rejects mixed path-traversal weight_map entries")
+    func shardDiscoverySidecarExclusionAndTraversalSafety() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("sage-shards-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        try Data().write(to: dir.appendingPathComponent("model.safetensors"))
+        try Data().write(to: dir.appendingPathComponent("model-mtp.safetensors"))
+        try Data().write(to: dir.appendingPathComponent("mtp.safetensors"))
+        #expect(ModelFitAnalyzer.safetensorsShards(in: dir).map(\.lastPathComponent) == ["model.safetensors"])
+        #expect(try ExpertStreamingLoader.shardURLs(in: dir).map(\.lastPathComponent) == ["model.safetensors"])
+        let remote = Set(["model.safetensors", "model-mtp.safetensors", "mtp.safetensors"])
+        #expect(ModelDeepCheck.weightFiles(in: remote, prefix: "", weightMap: nil) == ["model.safetensors"])
+
+        let mixedIndex: [String: Any] = ["weight_map": ["a.weight": "model.safetensors", "b.weight": "../escape.safetensors"]]
+        try JSONSerialization.data(withJSONObject: mixedIndex).write(to: dir.appendingPathComponent("model.safetensors.index.json"))
+        #expect(ModelFitAnalyzer.safetensorsShards(in: dir).map(\.lastPathComponent) == ["model.safetensors"])
+        #expect(try ExpertStreamingLoader.shardURLs(in: dir).map(\.lastPathComponent) == ["model.safetensors"])
+
+        #expect(MTPSidecar.normalizedMTPKey("language_model.model.mtp.norm.weight") == "mtp.norm.weight")
+        try fm.createDirectory(at: dir.appendingPathComponent("mtp-dir"), withIntermediateDirectories: true)
+        let dirCfg: [String: Any] = ["mlx_lm_extra_tensors": ["mtp_file": "mtp-dir"]]
+        try JSONSerialization.data(withJSONObject: dirCfg).write(to: dir.appendingPathComponent("config.json"))
+        #expect(MTPSidecar.file(in: dir)?.lastPathComponent == "mtp.safetensors")
+    }
+}
+
 @Suite("Sage-A1.5 model-mtp sidecar and verification template validation (#980)", .serialized)
 struct SageA15MTPAndVerificationTests {
     @Test("MTPSidecar discovers model-mtp.safetensors through HF symlinks, stacks unfused MTP experts, and matches plain greedy decode")
@@ -399,6 +523,24 @@ struct SageA15MTPAndVerificationTests {
             } catch let error as BasaltError {
                 #expect(error.httpStatus == 400)
             }
+        }
+
+        var bothReq = reqTrue
+        bothReq.enableThinking = false
+        let bothCtx = MLXInferenceEngine.buildTemplateContext(request: bothReq, profile: QwenProfile())
+        #expect(bothCtx?["verification"] as? Bool == true && bothCtx?["enable_thinking"] as? Bool == false)
+
+        await engine.attach(container, profile: NemotronProfile(switchesThinkingInConversation: true))
+        var synthReq = GenerationRequest(prompt: "", maxTokens: 4, temperature: 0, messages: [
+            ChatMessageInput(role: .user, text: "No user system message."),
+        ])
+        synthReq.enableThinking = false
+        synthReq.templateVerification = true
+        do {
+            _ = try await engine.renderedSageTokens(for: synthReq, container: container)
+            Issue.record("expected HTTP 400 even when profile.turns synthesizes a system message for enable_thinking=false")
+        } catch let error as BasaltError {
+            #expect(error.httpStatus == 400)
         }
     }
 

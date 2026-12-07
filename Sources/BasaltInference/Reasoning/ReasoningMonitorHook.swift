@@ -65,6 +65,8 @@ public struct ReasoningMonitorHook: Sendable {
             if policy.enabled {
                 let ruleVerdict = tracker.evaluateIfNeeded(prompt: prompt, policy: policy)
                 merged = ReasoningMonitorStreamTracker.escalate(existing: merged, candidate: ruleVerdict)
+            } else {
+                tracker.finishSpan()
             }
         }
         if let evaluator {
@@ -99,11 +101,19 @@ public struct ReasoningMonitorHook: Sendable {
                         asyncEvaluatedText: &asyncEvaluatedText,
                         escalated: &escalated
                     )
+                    if Task.isCancelled { break }
                     if let outgoing {
                         if case .terminated = continuation.yield(outgoing) { break }
                     }
                 }
-                if let finalVerdict = escalated ?? tracker.verdict, let onVerdict {
+                let finalVerdict = await hook.resolveTrailingVerdict(
+                    prompt: prompt,
+                    cancelled: Task.isCancelled,
+                    tracker: &tracker,
+                    asyncEvaluatedText: &asyncEvaluatedText,
+                    escalated: &escalated
+                )
+                if let finalVerdict, let onVerdict {
                     await withTaskCancellationShield {
                         await onVerdict(finalVerdict)
                     }
@@ -112,6 +122,37 @@ public struct ReasoningMonitorHook: Sendable {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+}
+
+extension ReasoningMonitorHook {
+    private func resolveTrailingVerdict(
+        prompt: String,
+        cancelled: Bool,
+        tracker: inout ReasoningMonitorStreamTracker,
+        asyncEvaluatedText: inout String?,
+        escalated: inout ReasoningMonitorVerdict?
+    ) async -> ReasoningMonitorVerdict? {
+        guard !tracker.reasoningText.isEmpty else { return escalated ?? tracker.verdict }
+        if cancelled {
+            if policy.enabled, tracker.hasPendingReasoning {
+                let ruleVerdict = tracker.evaluateIfNeeded(prompt: prompt, policy: policy)
+                escalated = ReasoningMonitorStreamTracker.escalate(existing: escalated, candidate: ruleVerdict)
+            }
+            return escalated ?? tracker.verdict
+        }
+        let needsRule = policy.enabled && tracker.hasPendingReasoning
+        let needsAsync = evaluator != nil && asyncEvaluatedText != tracker.reasoningText
+        if needsRule || needsAsync {
+            return await evaluateActive(
+                reasoning: tracker.reasoningText,
+                prompt: prompt,
+                tracker: &tracker,
+                asyncEvaluatedText: &asyncEvaluatedText,
+                escalated: &escalated
+            )
+        }
+        return escalated ?? tracker.verdict
     }
 
     private func step(
@@ -135,10 +176,8 @@ public struct ReasoningMonitorHook: Sendable {
             )
             return decision.action == .block ? nil : chunk
         case .metadata(let metadata):
-            let finalReasoning = metadata.reasoningText ?? tracker.reasoningText
             let decision = await evaluateFinal(
                 metadata: metadata,
-                finalReasoning: finalReasoning,
                 prompt: prompt,
                 tracker: &tracker,
                 asyncEvaluatedText: &asyncEvaluatedText,
@@ -169,7 +208,6 @@ public struct ReasoningMonitorHook: Sendable {
 
     private func evaluateFinal(
         metadata: GenerationResponse,
-        finalReasoning: String,
         prompt: String,
         tracker: inout ReasoningMonitorStreamTracker,
         asyncEvaluatedText: inout String?,
@@ -181,10 +219,25 @@ public struct ReasoningMonitorHook: Sendable {
                 escalated = ReasoningMonitorStreamTracker.escalate(existing: escalated, candidate: ruleVerdict)
             }
         }
-        if let evaluator, asyncEvaluatedText != finalReasoning {
-            let modelVerdict = await evaluator(finalReasoning, prompt)
-            escalated = ReasoningMonitorStreamTracker.escalate(existing: escalated, candidate: modelVerdict)
-            asyncEvaluatedText = finalReasoning
+        if let evaluator {
+            if !tracker.reasoningText.isEmpty, asyncEvaluatedText != tracker.reasoningText {
+                let trackedVerdict = await evaluator(tracker.reasoningText, prompt)
+                escalated = ReasoningMonitorStreamTracker.escalate(existing: escalated, candidate: trackedVerdict)
+                asyncEvaluatedText = tracker.reasoningText
+            }
+            if let metaReasoning = metadata.reasoningText,
+               !metaReasoning.isEmpty,
+               metaReasoning != tracker.reasoningText,
+               asyncEvaluatedText != metaReasoning {
+                let metaVerdict = await evaluator(metaReasoning, prompt)
+                escalated = ReasoningMonitorStreamTracker.escalate(existing: escalated, candidate: metaVerdict)
+                asyncEvaluatedText = metaReasoning
+            } else if asyncEvaluatedText == nil {
+                let fallback = metadata.reasoningText ?? tracker.reasoningText
+                let modelVerdict = await evaluator(fallback, prompt)
+                escalated = ReasoningMonitorStreamTracker.escalate(existing: escalated, candidate: modelVerdict)
+                asyncEvaluatedText = fallback
+            }
         }
         return escalated ?? ReasoningMonitorVerdict()
     }

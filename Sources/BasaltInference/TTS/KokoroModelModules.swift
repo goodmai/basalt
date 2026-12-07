@@ -78,9 +78,11 @@ final class KokoroLayerNorm1d: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let mean = x.mean(axis: -1, keepDims: true)
-        let variance = x.variance(axis: -1, keepDims: true)
-        return ((x - mean) * rsqrt(variance + eps)) * gamma + beta
+        let x32 = x.asType(.float32)
+        let mean = x32.mean(axis: -1, keepDims: true)
+        let variance = x32.variance(axis: -1, keepDims: true)
+        let normed = (x32 - mean) * rsqrt(variance + eps)
+        return (normed * gamma.asType(.float32) + beta.asType(.float32)).asType(x.dtype)
     }
 }
 
@@ -95,13 +97,14 @@ final class KokoroAdaIN1d: Module {
     }
 
     func callAsFunction(_ x: MLXArray, style: MLXArray) -> MLXArray {
-        let mean = x.mean(axis: 1, keepDims: true)
-        let variance = x.variance(axis: 1, keepDims: true)
-        let normed = (x - mean) * rsqrt(variance + Float(1e-5))
-        let h = fc(style).expandedDimensions(axis: 1)
+        let x32 = x.asType(.float32)
+        let mean = x32.mean(axis: 1, keepDims: true)
+        let variance = x32.variance(axis: 1, keepDims: true)
+        let normed = (x32 - mean) * rsqrt(variance + Float(1e-5))
+        let h = fc(style).asType(.float32).expandedDimensions(axis: 1)
         let gamma = h[0..., 0..., ..<channels]
         let beta = h[0..., 0..., channels...]
-        return (1.0 + gamma) * normed + beta
+        return ((1.0 + gamma) * normed + beta).asType(x.dtype)
     }
 }
 
@@ -116,13 +119,14 @@ final class KokoroAdaLayerNorm: Module {
     }
 
     func callAsFunction(_ x: MLXArray, style: MLXArray) -> MLXArray {
-        let mean = x.mean(axis: -1, keepDims: true)
-        let variance = x.variance(axis: -1, keepDims: true)
-        let normed = (x - mean) * rsqrt(variance + Float(1e-5))
-        let h = fc(style).expandedDimensions(axis: 1)
+        let x32 = x.asType(.float32)
+        let mean = x32.mean(axis: -1, keepDims: true)
+        let variance = x32.variance(axis: -1, keepDims: true)
+        let normed = (x32 - mean) * rsqrt(variance + Float(1e-5))
+        let h = fc(style).asType(.float32).expandedDimensions(axis: 1)
         let gamma = h[0..., 0..., ..<channels]
         let beta = h[0..., 0..., channels...]
-        return (1.0 + gamma) * normed + beta
+        return ((1.0 + gamma) * normed + beta).asType(x.dtype)
     }
 }
 

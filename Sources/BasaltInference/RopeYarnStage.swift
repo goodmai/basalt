@@ -28,8 +28,9 @@ enum RopeYarnStage {
         guard let root = loadConfig(at: directory) else { return .empty }
         let text = textSection(root)
         let maxPos = positiveInt(text["max_position_embeddings"])
-        let modelType = (root["model_type"] as? String) ?? (text["model_type"] as? String)
-        if modelType?.hasPrefix("gemma4") == true {
+        let rootType = (root["model_type"] as? String)?.lowercased()
+        let textType = (text["model_type"] as? String)?.lowercased()
+        if rootType?.hasPrefix("gemma4") == true || textType?.hasPrefix("gemma4") == true {
             return ModelRoPEStatus(factor: nil, nativeContext: maxPos, effectiveContext: maxPos)
         }
         guard let rope = (text["rope_parameters"] as? [String: Any]) ?? (text["rope_scaling"] as? [String: Any]),
@@ -59,10 +60,11 @@ enum RopeYarnStage {
 
     static func refusal(modelType: String?) -> Refusal? {
         guard let modelType else { return Refusal(reason: "config.json names no model_type") }
-        if modelType.hasPrefix("gemma4") {
+        let normalized = modelType.lowercased()
+        if normalized.hasPrefix("gemma4") {
             return Refusal(reason: "Gemma 4 uses proportional RoPE (p-RoPE) on its global layers and takes no RoPE scaling (#729)")
         }
-        return modelTypes.contains(modelType) ? nil : Refusal(reason: "YaRN is wired for Qwen 3.5, 3.6 and 3.8 (qwen3_5) only, not \(modelType)")
+        return modelTypes.contains(normalized) ? nil : Refusal(reason: "YaRN is wired for Qwen 3.5, 3.6 and 3.8 (qwen3_5) only, not \(modelType)")
     }
 
     static func rewritten(_ root: [String: Any], factor: Double) throws(Refusal) -> (config: [String: Any], native: Int, effective: Int) {
@@ -96,10 +98,16 @@ enum RopeYarnStage {
     }
 
     static func stage(directory: URL, modelType: String?, factor: Double, root: URL) throws(Refusal) -> Staged {
-        if let refusal = refusal(modelType: modelType) { throw refusal }
+        if let modelType, let refusal = refusal(modelType: modelType) { throw refusal }
         try validateFactor(factor)
         guard let root0 = loadConfig(at: directory) else {
             throw Refusal(reason: "config.json is unreadable")
+        }
+        let textType = textSection(root0)["model_type"] as? String
+        let effectiveType = modelType ?? (root0["model_type"] as? String) ?? textType
+        if let refusal = refusal(modelType: effectiveType) { throw refusal }
+        if let textType, textType.lowercased().hasPrefix("gemma4"), let refusal = refusal(modelType: textType) {
+            throw refusal
         }
         let (config, native, effective) = try rewritten(root0, factor: factor)
         let staging = stagingDirectory(for: directory, factor: factor, root: root)
@@ -145,17 +153,24 @@ enum RopeYarnStage {
         }
         return false
     }
+}
 
+extension RopeYarnStage {
     static func publish(config: Data, source: URL, at staging: URL) throws {
         let fm = FileManager.default
         let names = try fm.contentsOfDirectory(atPath: source.path).filter { $0 != "config.json" && !$0.hasPrefix(".") }
         if matches(staging, config: config, names: names, source: source) { return }
-        try fm.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let parent = staging.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
         sweepAbandonedTemporaries(beside: staging, olderThan: Date().addingTimeInterval(-3600))
-        let temporary = staging.deletingLastPathComponent().appending(component: "\(staging.lastPathComponent).\(UUID().uuidString)")
-        try fm.createDirectory(at: temporary, withIntermediateDirectories: false)
+        let temporary = parent.appending(component: "\(staging.lastPathComponent).\(UUID().uuidString)")
+        try fm.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: temporary.path)
         defer { try? fm.removeItem(at: temporary) }
-        try config.write(to: temporary.appending(component: "config.json"))
+        let configURL = temporary.appending(component: "config.json")
+        try config.write(to: configURL)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
         for name in names {
             try fm.createSymbolicLink(at: temporary.appending(component: name), withDestinationURL: source.appending(component: name).resolvingSymlinksInPath())
         }

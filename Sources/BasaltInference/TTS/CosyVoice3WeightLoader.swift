@@ -94,7 +94,13 @@ package enum CosyVoice3WeightLoader {
         consumed.insert(gKey)
         consumed.insert(vKey)
         let targetKey = remapKey(prefix + ".weight")
-        let fused = fuseWeightNorm(g: g, v: v)
+        let fused = try TTSStrictWeightLoader.fuseWeightNorm(
+            g: g,
+            v: v,
+            key: prefix,
+            family: "cosyvoice3",
+            path: path
+        )
         try insertMapped(targetKey, tensor: fused, expected: expected, mapped: &mapped, path: path)
     }
 
@@ -119,14 +125,6 @@ package enum CosyVoice3WeightLoader {
             aligned = tensor.asType(.float32)
         }
         mapped[targetKey] = aligned
-    }
-
-    private static func fuseWeightNorm(g: MLXArray, v: MLXArray) -> MLXArray {
-        let g32 = g.asType(.float32)
-        let v32 = v.asType(.float32)
-        let normAxes = Array(1 ..< max(1, v32.ndim))
-        let norm = sqrt(v32.square().sum(axes: normAxes, keepDims: true) + Float(1e-12))
-        return g32 * (v32 / norm)
     }
 
     private static func isTransposedConv(_ key: String) -> Bool {

@@ -9,7 +9,11 @@ extension LearnedLevelsMetal {
         maxSamples: Int = 65_536,
         seed: UInt64 = 0
     ) -> MLXArray {
-        let groups = weight.asType(.float32).reshaped(-1, groupSize)
+        guard groupSize > 0, weight.size > 0, weight.size.isMultiple(of: groupSize) else {
+            return uniformLevels()
+        }
+        let rawGroups = weight.asType(.float32).reshaped(-1, groupSize)
+        let groups = which(isFinite(rawGroups), rawGroups, MLXArray(Float(0)))
         let gMin = groups.min(axis: -1, keepDims: true)
         let gMax = groups.max(axis: -1, keepDims: true)
         let halfSpan = maximum((gMax - gMin) * Float(0.5), MLXArray(Float(1e-6)))
@@ -45,10 +49,11 @@ extension LearnedLevelsMetal {
         initial: LearnedLevelsWeights,
         steps: Int = 2
     ) -> LearnedLevelsWeights {
-        guard steps > 0, weight.ndim == 2, initial.levels.ndim == 1 else { return initial }
+        guard steps > 0, weight.ndim == 2, weight.size > 0, initial.levels.ndim == 1 else { return initial }
         let wF32 = weight.asType(.float32)
         var best = initial
         var bestMSE = reconstructionMSE(best, target: wF32)
+        guard bestMSE.isFinite else { return initial }
         for _ in 0 ..< steps {
             let candidate = pvPolishStep(weight: wF32, current: best)
             let candMSE = reconstructionMSE(candidate, target: wF32)
@@ -92,7 +97,8 @@ extension LearnedLevelsMetal {
         let ok = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
         let finalCodes = ok ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: 4) : q.codes
         let packed = MACaQPackedWeights(weight: finalCodes, scales: q.scales, biases: q.biases, levels: q.levels)
-        return (packed, res)
+        let finalRes = ok ? res : MACaQFlipResult(flips: 0, sweeps: res.sweeps, lossBefore: res.lossBefore, lossAfter: res.lossBefore)
+        return (packed, finalRes)
     }
 }
 
@@ -193,6 +199,7 @@ private extension LearnedLevelsMetal {
         let normalized = (groups - biasF) / safeScale
         let lvTable = levels.asType(.float32).reshaped(1, 1, levelCount)
         let totalGroups = groups.dim(0)
+        guard totalGroups > 0 else { return MLXArray.zeros(groups.shape, dtype: .int32) }
         let chunkGroups = 2048
         var chunks: [MLXArray] = []
         chunks.reserveCapacity((totalGroups + chunkGroups - 1) / chunkGroups)

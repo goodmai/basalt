@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 import uuid
 from typing import Any
@@ -66,8 +67,10 @@ class PairExtractionResult:
 def _nonempty_str(row: Mapping[str, Any], keys: Sequence[str]) -> str | None:
     for key in keys:
         val = row.get(key)
-        if isinstance(val, str) and val.strip():
-            return val
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped:
+                return stripped
     return None
 
 
@@ -167,14 +170,17 @@ def _check_split_isolation(
     holdout_ids: frozenset[str],
     anchor_ids: frozenset[str],
 ) -> None:
+    case_id = turn.case_id.strip()
+    if not case_id:
+        raise HoldoutLeakError("refused empty case_id")
     if turn.split is not None and turn.split.strip().lower() in _PROTECTED_SPLITS:
-        raise HoldoutLeakError(f"refused protected {turn.split!r} split case_id {turn.case_id!r}")
-    if turn.case_id in holdout_ids:
-        raise HoldoutLeakError(f"refused holdout case_id {turn.case_id!r}")
-    if turn.case_id in anchor_ids:
-        raise HoldoutLeakError(f"refused anchor case_id {turn.case_id!r}")
-    if train_ids is not None and turn.case_id not in train_ids:
-        raise HoldoutLeakError(f"case_id {turn.case_id!r} is not in the train split")
+        raise HoldoutLeakError(f"refused protected {turn.split!r} split case_id {case_id!r}")
+    if case_id in holdout_ids:
+        raise HoldoutLeakError(f"refused holdout case_id {case_id!r}")
+    if case_id in anchor_ids:
+        raise HoldoutLeakError(f"refused anchor case_id {case_id!r}")
+    if train_ids is not None and case_id not in train_ids:
+        raise HoldoutLeakError(f"case_id {case_id!r} is not in the train split")
 
 
 def extract_pairs(
@@ -191,9 +197,17 @@ def extract_pairs(
         raise ValueError("min_score_gap must be finite and non-negative")
     if max_pairs_per_case < 1:
         raise ValueError("max_pairs_per_case must be at least 1")
+    norm_train_ids = frozenset(cid.strip() for cid in train_ids) if train_ids is not None else None
+    norm_holdout_ids = frozenset(cid.strip() for cid in holdout_ids)
+    norm_anchor_ids = frozenset(cid.strip() for cid in anchor_ids)
     turn_list = list(turns)
     for turn in turn_list:
-        _check_split_isolation(turn, train_ids=train_ids, holdout_ids=holdout_ids, anchor_ids=anchor_ids)
+        _check_split_isolation(
+            turn,
+            train_ids=norm_train_ids,
+            holdout_ids=norm_holdout_ids,
+            anchor_ids=norm_anchor_ids,
+        )
 
     skipped_target_failed = 0
     skipped_empty_or_invalid = 0
@@ -265,10 +279,13 @@ def extract_pairs(
 
 def write_owner_only_bytes(data: bytes, path: Path) -> str:
     parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(parent, 0o700)
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent_stat = os.stat(parent)
+    if not (parent_stat.st_mode & stat.S_ISVTX):
+        os.chmod(parent, 0o700)
     tmp_path = parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
     try:
         view = memoryview(data)
         written = 0
@@ -281,7 +298,11 @@ def write_owner_only_bytes(data: bytes, path: Path) -> str:
         tmp_path.unlink(missing_ok=True)
         raise
     os.close(fd)
-    os.replace(tmp_path, path)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return sha256(data).hexdigest()
 
 

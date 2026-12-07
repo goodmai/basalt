@@ -127,12 +127,16 @@ struct EvolveEngineHooksTests {
 
         let enabledStream = try await Self.post(
             server, uri: "/v1/chat/completions", body: streamBody,
-            extraHeaders: [HTTPField.Name("x-basalt-receipt")!: "1"]
+            extraHeaders: [HTTPField.Name("X-Basalt-Receipt")!: " 1 "]
         )
         #expect(enabledStream.status == .ok)
         let chunks = try Self.parseSSEChunks(enabledStream.data)
         #expect(chunks.dropLast().allSatisfy { $0.basaltReceipt == nil })
         #expect(chunks.last?.basaltReceipt?.system2Calls == 1)
+        #expect(chunks.last?.basaltReceipt?.stages.first?.model == "tiny-qwen3")
+
+        let writer = SSEFastWriter(id: "chatcmpl-fixed", created: 1_700_000_000, model: "tiny-qwen3")
+        #expect(writer.finish("stop", receipt: nil) == writer.finish("stop"))
     }
 
     @Test("POST /v1/compose/plan enforces admin virtual-key 403, oversized body 413, and zero apply mutations")

@@ -296,27 +296,21 @@ private extension PromptLookupTokenIterator {
     }
 }
 
-private struct RecurrentCheckpoint {
+struct RecurrentCheckpoint {
     let layer: ArraysCache
-    let fullState: [MLXArray]?
-    let slot0: MLXArray?
-    let slot1: MLXArray?
+    let slots: [MLXArray?]
     let offset: Int
 
     init(_ layer: ArraysCache) {
         self.layer = layer
-        self.slot0 = layer[0]
-        self.slot1 = layer[1]
-        self.fullState = (layer[0] != nil && layer[1] != nil) ? layer.state : nil
+        let count = layer.metaState.first.flatMap(Int.init) ?? layer.state.count
+        self.slots = (0 ..< count).map { layer[$0] }
         self.offset = layer.offset
     }
 
     func restore() {
-        if let fullState {
-            layer.state = fullState
-        } else {
-            layer[0] = slot0
-            layer[1] = slot1
+        for (index, value) in slots.enumerated() {
+            layer[index] = value
         }
         layer.offset = offset
     }
@@ -330,7 +324,9 @@ private extension PromptLookupTokenIterator {
         if stagesRounds && round == nil { emitFallbackStep(); return }
         let fed = DecodeHookPipeline.prefetchDraft(&processor, last: history[history.count - 1], draft: draft)
         let savedState = state
-        let recurrentCheckpoints = cache.compactMap { $0 as? ArraysCache }.map(RecurrentCheckpoint.init)
+        let recurrentCheckpoints = storage == nil
+            ? cache.compactMap { $0 as? ArraysCache }.map(RecurrentCheckpoint.init)
+            : []
         let logits = forward(LMInput.Text(tokens: MLXArray(fed.map(Int32.init))), through: round?.caches)
             .logits[0, 0..., 0...]
 

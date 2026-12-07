@@ -63,7 +63,9 @@ extension ExpertPlan {
         experts: Int,
         context: RawContext
     ) throws(BasaltError) -> ExpertTensor? {
-        guard context.rawIndex["\(prefix).experts.0.\(projection).\(suffix)"] != nil else { return nil }
+        guard (0 ..< experts).contains(where: { context.rawIndex["\(prefix).experts.\($0).\(projection).\(suffix)"] != nil }) else {
+            return nil
+        }
         var slices: [ExpertSlice] = []
         slices.reserveCapacity(experts)
         var expectedBytes: Int?
@@ -104,7 +106,9 @@ extension ExpertPlan {
         experts: Int,
         context: RawContext
     ) throws(BasaltError) -> [Float]? {
-        guard context.rawIndex["\(prefix).experts.0.\(projection).global_scale"] != nil else { return nil }
+        guard (0 ..< experts).contains(where: { context.rawIndex["\(prefix).experts.\($0).\(projection).global_scale"] != nil }) else {
+            return nil
+        }
         var tensors: [MLXArray] = []
         tensors.reserveCapacity(experts)
         for idx in 0 ..< experts {
@@ -112,9 +116,11 @@ extension ExpertPlan {
             guard let loc = context.rawIndex[key], let arr = context.rawWeights[key] else {
                 throw .inferenceError("expert streaming: \(key) is missing for \(path)")
             }
+            guard arr.size == 1 else {
+                throw .inferenceError("expert streaming: \(key) has shape \(arr.shape), expected scalar or [1]")
+            }
             dropped[loc.shard, default: []].insert(loc.key)
-            let scalar = arr.ndim == 1 && arr.dim(0) == 1 ? arr.reshaped([]) : arr
-            tensors.append(scalar.asType(.float32))
+            tensors.append(arr.reshaped([]).asType(.float32))
         }
         let stackedScales = MLX.stacked(tensors, axis: 0)
         eval(stackedScales)
@@ -186,31 +192,63 @@ extension SafetensorsShard {
         defer { try? reader.close() }
         var compacted: [String: Any] = [:]
         if let meta = entries["__metadata__"] { compacted["__metadata__"] = meta }
-        var payloads: [Data] = []
-        var cursor = 0
+        var slices: [(offset: UInt64, length: Int64)] = []
+        var cursor: Int64 = 0
         for key in entries.keys.sorted() where key != "__metadata__" {
             guard var entry = entries[key] as? [String: Any],
                   let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
                   offsets[0] >= 0, offsets[0] <= offsets[1] else { continue }
-            let length = offsets[1] - offsets[0]
-            try reader.seek(toOffset: UInt64(8 + headerLength + offsets[0]))
-            let bytes = try reader.read(upToCount: length) ?? Data()
-            guard bytes.count == length else {
-                throw BasaltError.inferenceError("expert streaming: truncated payload while compacting \(url.lastPathComponent)")
+            let length = Int64(offsets[1]) - Int64(offsets[0])
+            let (base, ov1) = Int64(8).addingReportingOverflow(Int64(headerLength))
+            let (start, ov2) = base.addingReportingOverflow(Int64(offsets[0]))
+            let (end, ov3) = start.addingReportingOverflow(length)
+            let (nextCursor, ov4) = cursor.addingReportingOverflow(length)
+            guard !ov1, !ov2, !ov3, !ov4, end <= fileSize else {
+                throw BasaltError.inferenceError("expert streaming: invalid payload offset while compacting \(url.lastPathComponent)")
             }
-            entry["data_offsets"] = [cursor, cursor + length]
+            entry["data_offsets"] = [cursor, nextCursor]
             compacted[key] = entry
-            payloads.append(bytes)
-            cursor += length
+            slices.append((UInt64(start), length))
+            cursor = nextCursor
         }
         let headerData = try JSONSerialization.data(
             withJSONObject: compacted, options: [.sortedKeys, .withoutEscapingSlashes])
+        let writer = try Self.createOwnerOnlyFile(at: target)
+        defer { try? writer.close() }
         var lengthLE = UInt64(headerData.count).littleEndian
-        var fileData = Data(bytes: &lengthLE, count: 8)
-        fileData.append(headerData)
-        for chunk in payloads { fileData.append(chunk) }
-        try fileData.write(to: target)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        try writer.write(contentsOf: Data(bytes: &lengthLE, count: 8))
+        try writer.write(contentsOf: headerData)
+        for slice in slices where slice.length > 0 {
+            try Self.copyChunked(from: reader, offset: slice.offset, length: slice.length, to: writer, shardName: url.lastPathComponent)
+        }
+    }
+
+    static func createOwnerOnlyFile(at target: URL) throws -> FileHandle {
+        let fd = open(target.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if fchmod(fd, 0o600) != 0 {
+            let code = errno
+            close(fd)
+            unlink(target.path)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private static func copyChunked(
+        from reader: FileHandle, offset: UInt64, length: Int64, to writer: FileHandle, shardName: String
+    ) throws {
+        let chunkLimit: Int64 = 4 << 20
+        try reader.seek(toOffset: offset)
+        var remaining = length
+        while remaining > 0 {
+            let want = Int(min(remaining, chunkLimit))
+            guard let chunk = try reader.read(upToCount: want), chunk.count == want else {
+                throw BasaltError.inferenceError("expert streaming: truncated payload while compacting \(shardName)")
+            }
+            try writer.write(contentsOf: chunk)
+            remaining -= Int64(chunk.count)
+        }
     }
 }
 
@@ -224,7 +262,8 @@ extension ExpertStreamingLoader {
         }
         json["weight_map"] = map.filter { !droppedShards.contains($0.value) }
         let encoded = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys, .withoutEscapingSlashes])
-        try encoded.write(to: target)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        let writer = try SafetensorsShard.createOwnerOnlyFile(at: target)
+        defer { try? writer.close() }
+        try writer.write(contentsOf: encoded)
     }
 }

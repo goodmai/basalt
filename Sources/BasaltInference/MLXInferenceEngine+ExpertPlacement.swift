@@ -45,10 +45,11 @@ extension MLXInferenceEngine {
 
     public func persistExpertProfile() async {
         guard let keeper = expertProfiles.keeper else { return }
+        let epoch = modelEpoch
         expertProfiles.keeper = nil
         let saved = await withTaskCancellationShield { await keeper.finish() }
         guard saved else { return }
-        expertProfiles.saved = true
+        if epoch == modelEpoch { expertProfiles.saved = true }
         logger.info("--expert-profile: saved the routing profile to \(keeper.url.path)")
     }
 

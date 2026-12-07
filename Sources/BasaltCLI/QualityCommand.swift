@@ -72,6 +72,9 @@ struct QualityReferenceCommand: AsyncParsableCommand {
         guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ValidationError("--output must not be empty")
         }
+        if let prompts, prompts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ValidationError("--prompts must not be empty")
+        }
         guard (1 ... 256).contains(topK) else {
             throw ValidationError("--top-k must be in 1...256")
         }
@@ -211,6 +214,9 @@ struct QualityScoreCommand: AsyncParsableCommand {
     func validate() throws {
         guard !reference.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ValidationError("--reference must not be empty")
+        }
+        if let json, json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ValidationError("--json must not be empty")
         }
         if let limit, limit < 1 {
             throw ValidationError("--limit must be at least 1")

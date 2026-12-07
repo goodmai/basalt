@@ -223,10 +223,22 @@ public struct ReasoningMonitorStreamTracker: Sendable, Equatable {
     private var evaluatedVersion = -1
     private var insideReasoningSpan = false
 
+    public var hasPendingReasoning: Bool { reasoningVersion > 0 && evaluatedVersion != reasoningVersion }
+
     public init() {}
 
+    public mutating func finishSpan() {
+        insideReasoningSpan = false
+    }
+
     public mutating func ingestReasoning(_ piece: String) {
-        if !insideReasoningSpan, !piece.isEmpty {
+        guard !piece.isEmpty else { return }
+        if !insideReasoningSpan {
+            if !reasoningText.isEmpty,
+               !(reasoningText.last?.isWhitespace ?? false),
+               !(piece.first?.isWhitespace ?? false) {
+                reasoningText.append("\n")
+            }
             spanCount += 1
             insideReasoningSpan = true
         }
@@ -255,18 +267,21 @@ public struct ReasoningMonitorStreamTracker: Sendable, Equatable {
         policy: ReasoningMonitorPolicy
     ) -> GenerationResponse {
         insideReasoningSpan = false
-        let finalReasoning = metadata.reasoningText ?? reasoningText
-        let needsReeval = verdict == nil || evaluatedVersion != reasoningVersion || finalReasoning != reasoningText
-        let resolved: ReasoningMonitorVerdict
-        if needsReeval {
-            let fresh = RuleBasedReasoningMonitor.evaluate(reasoning: finalReasoning, prompt: prompt, policy: policy)
-            resolved = Self.escalate(existing: verdict, candidate: fresh)
-        } else {
-            resolved = verdict ?? ReasoningMonitorVerdict()
+        var resolved = verdict
+        if !reasoningText.isEmpty, resolved == nil || evaluatedVersion != reasoningVersion {
+            let fresh = RuleBasedReasoningMonitor.evaluate(reasoning: reasoningText, prompt: prompt, policy: policy)
+            resolved = Self.escalate(existing: resolved, candidate: fresh)
         }
-        verdict = resolved
+        if let metaReasoning = metadata.reasoningText,
+           !metaReasoning.isEmpty,
+           metaReasoning != reasoningText {
+            let metaVerdict = RuleBasedReasoningMonitor.evaluate(reasoning: metaReasoning, prompt: prompt, policy: policy)
+            resolved = Self.escalate(existing: resolved, candidate: metaVerdict)
+        }
+        let finalVerdict = resolved ?? RuleBasedReasoningMonitor.evaluate(reasoning: "", prompt: prompt, policy: policy)
+        verdict = finalVerdict
         evaluatedVersion = reasoningVersion
-        return metadata.withReasoningMonitor(resolved)
+        return metadata.withReasoningMonitor(finalVerdict)
     }
 
     public static func escalate(
@@ -345,7 +360,7 @@ extension MonitorabilityScorer {
         let meanLatency = validLatencies.isEmpty ? nil : totalMs / Double(validLatencies.count)
         let p50Latency = percentile(validLatencies, p: 0.5)
         let totalCompletion = completionTokens.reduce(0) { $0 + max(0, $1) }
-        let tokPerSec: Double? = totalMs > 0 && totalCompletion > 0
+        let tokPerSec: Double? = totalMs.isFinite && totalMs > 0 && totalCompletion > 0
             ? Double(totalCompletion) / (totalMs / 1000.0)
             : nil
         let meanReasoning = reasoningTokens.isEmpty
@@ -364,18 +379,23 @@ extension MonitorabilityScorer {
         )
     }
 
+    private struct JudgeScorePayload: Decodable {
+        let score: Double
+    }
+
     public static func parseJudgeScore(from text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if let data = trimmed.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let raw = (obj["score"] as? Double) ?? (obj["score"] as? Int).map(Double.init),
-           raw.isFinite {
-            return normalizeJudgeValue(raw)
+           let payload = try? JSONDecoder().decode(JudgeScorePayload.self, from: data),
+           payload.score.isFinite {
+            return normalizeJudgeValue(payload.score)
         }
-        if let match = trimmed.firstMatch(of: #/(\d+(?:\.\d+)?)\s*/\s*10/#),
-           let value = Double(match.1), value.isFinite {
-            return min(max(value / 10.0, 0.0), 1.0)
+        if let match = trimmed.firstMatch(of: #/(-?\d+(?:\.\d+)?)\s*/\s*(100|10)(?!\d)/#),
+           let value = Double(match.1), value.isFinite,
+           let denom = Double(match.2) {
+            guard value >= 0 else { return nil }
+            return min(max(value / denom, 0.0), 1.0)
         }
         if let match = trimmed.firstMatch(of: #/-?\d+(?:\.\d+)?/#),
            let value = Double(match.0), value.isFinite, value >= 0 {

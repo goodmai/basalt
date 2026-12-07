@@ -142,6 +142,35 @@ struct VocabHealTests {
             _ = try VocabHealCore.heal(sourceDirectory: srcDir, outputDirectory: outDir, spec: badToken)
         }
     }
+
+    @Test("VLM language_model prefix resolves per-layer group_size before global fallback and duplicate old placeholder renames succeed safely")
+    func vlmBidirectionalGroupSizeAndDuplicateOldRenames() throws {
+        let srcDir = try VocabHealFixture.makeVLMPrefixedQ4Dir()
+        let outDir = try VocabHealFixture.makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: srcDir)
+            try? FileManager.default.removeItem(at: outDir)
+        }
+
+        let audit = try VocabAuditCore.audit(directory: srcDir)
+        #expect(audit.vocabSize == 16 && audit.hiddenSize == 64 && audit.embedDType == "Q4")
+
+        let spec = VocabHealSpec(
+            targets: [VocabHealTarget(target: .id(12), anchors: [VocabAnchorWeight(ref: .id(0))])],
+            renames: [
+                VocabRenameEntry(from: .id(14), to: "<slot_alpha>"),
+                VocabRenameEntry(from: .id(15), to: "<slot_beta>"),
+            ]
+        )
+        let report = try VocabHealCore.heal(sourceDirectory: srcDir, outputDirectory: outDir, spec: spec)
+        #expect(report.healedCount == 1 && report.renamedCount == 2)
+
+        let outTok = try #require(try VocabAuditMetadata.readOptionalJSON(outDir.appendingPathComponent("tokenizer.json")))
+        let outAdded = try #require(outTok["added_tokens"] as? [[String: Any]])
+        let content14 = outAdded.first { VocabAuditMetadata.strictInt($0["id"]) == 14 }?["content"] as? String
+        let content15 = outAdded.first { VocabAuditMetadata.strictInt($0["id"]) == 15 }?["content"] as? String
+        #expect(content14 == "<slot_alpha>" && content15 == "<slot_beta>")
+    }
 }
 
 @Suite("Vocabulary healing CLI and YAML")
@@ -354,6 +383,38 @@ private enum VocabHealFixture {
         fullPayload.append(biasesPayload)
         try writeRawSafetensors(dummyURL, header: header, payload: fullPayload)
         try writeJSON(["quantization": ["bits": 4, "group_size": groupSize]], to: dir.appendingPathComponent("config.json"))
+        return dir
+    }
+
+    static func makeVLMPrefixedQ4Dir() throws -> URL {
+        let dir = try makeQuantizedQ4Dir()
+        let srcURL = dir.appendingPathComponent("model.safetensors")
+        let raw = try Data(contentsOf: srcURL)
+        let headerLen = Int(UInt64(littleEndian: raw.prefix(8).withUnsafeBytes { $0.load(as: UInt64.self) }))
+        let oldHeader = try #require(try JSONSerialization.jsonObject(with: raw[8 ..< (8 + headerLen)]) as? [String: Any])
+        var newHeader: [String: Any] = [:]
+        for (k, v) in oldHeader {
+            newHeader["language_model." + k] = v
+        }
+        try writeRawSafetensors(srcURL, header: newHeader, payload: Data(raw[(8 + headerLen)...]))
+        try writeJSON([
+            "quantization": ["bits": 4, "group_size": 64],
+            "text_config": ["quantization": ["model.embed_tokens": ["bits": 4, "group_size": 32]]],
+        ], to: dir.appendingPathComponent("config.json"))
+        try writeJSON([
+            "added_tokens": [
+                ["id": 12, "content": "<|dead|>", "special": true],
+                ["id": 14, "content": "<unused>", "special": true],
+                ["id": 15, "content": "<unused>", "special": true],
+            ],
+        ], to: dir.appendingPathComponent("tokenizer.json"))
+        try writeJSON([
+            "added_tokens_decoder": [
+                "14": ["content": "<unused>", "special": true],
+                "15": ["content": "<unused>", "special": true],
+            ],
+            "additional_special_tokens": ["<unused>"],
+        ], to: dir.appendingPathComponent("tokenizer_config.json"))
         return dir
     }
 

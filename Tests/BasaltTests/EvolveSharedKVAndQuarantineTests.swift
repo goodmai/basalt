@@ -171,6 +171,33 @@ struct EvolveSharedKVSelectorEnsembleTests {
         #expect(result.winningCandidateId == "inv_0")
         #expect(!result.selection.judged)
     }
+
+    @Test("ProbeSelectionCore handles NaN or negative tieEpsilon, infinite weights, and unclosed or orphaned Gemma and Qwen thinking tags")
+    func handlesNonFiniteScorerConfigAndThinkingEdgeCases() {
+        var nanEpsilonConfig = ProbeSelectionConfig(rerankWeight: .infinity, scoreWeight: 1.0, rawScoreWeight: .nan)
+        nanEpsilonConfig.tieEpsilon = .nan
+        nanEpsilonConfig.maxNGramLoopRate = .nan
+        let candidates = [
+            ProbeCandidate(candidateId: "unclosed_gemma", deliverable: "<|channel>thought\ntruncated before answer", rerankScore: 0.9, systemOneScore: 0.9),
+            ProbeCandidate(candidateId: "unclosed_qwen", deliverable: "<think>still thinking without close", rerankScore: 0.9, systemOneScore: 0.9),
+            ProbeCandidate(candidateId: "orphan_close", deliverable: "hidden reasoning<channel|>clean final reply", rerankScore: 1e308, systemOneScore: 0.8),
+            ProbeCandidate(candidateId: "pipe_gemma", deliverable: "<|channel|>thought\ndraft\n<channel|>alternate clean reply", rerankScore: 0.5, systemOneScore: 0.6),
+        ]
+        let outcome = ProbeSelectionCore.evaluate(candidates, config: nanEpsilonConfig)
+        #expect(outcome.rejected.map(\.candidateId) == ["unclosed_gemma", "unclosed_qwen"])
+        #expect(outcome.rejected.allSatisfy { $0.reason == .emptyOutput })
+        #expect(outcome.winnerId == "orphan_close")
+        #expect(outcome.ranked.allSatisfy { $0.score.isFinite })
+
+        var negEpsilonConfig = ProbeSelectionConfig(rerankWeight: 0.5, scoreWeight: 0.5)
+        negEpsilonConfig.tieEpsilon = -0.25
+        let negOutcome = ProbeSelectionCore.evaluate(
+            [ProbeCandidate(candidateId: "only", deliverable: "Valid output.", rerankScore: 0.7, systemOneScore: 0.7)],
+            config: negEpsilonConfig
+        )
+        #expect(negOutcome.winnerId == "only")
+        #expect(negOutcome.finalists == ["only"])
+    }
 }
 
 @Suite("Evolve 3/4 lesson quarantine, 0o600 persistence, discard, and symlink safety (#977)")
@@ -236,6 +263,44 @@ struct EvolveSharedKVQuarantineTests {
         await #expect(throws: HarnessLibraryError.self) {
             try await library.query()
         }
+        #expect(throws: HarnessLibraryError.self) {
+            _ = try HarnessExperienceLibrary.readRegularFileNoFollow(at: root.appendingPathComponent("entries.json"))
+        }
+    }
+
+    @Test("Crafted staged.json with dot-dot domain or slug is rejected before mutating files or deleting root")
+    func refusesUnsafeEntryPathSegmentsOnDiscardAndPromote() async throws {
+        let root = HarnessLibraryTests.tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let crafted = """
+        [
+          {
+            "attributions": [],
+            "confidence": "medium",
+            "content": "malicious path",
+            "createdAt": "2026-10-01T00:00:00Z",
+            "cue": "cue",
+            "domain": ".",
+            "slug": "..",
+            "status": "staged",
+            "topic": "Bad Path"
+          }
+        ]
+        """
+        let stagedURL = root.appendingPathComponent("staged.json")
+        try crafted.write(to: stagedURL, atomically: true, encoding: .utf8)
+
+        let library = HarnessExperienceLibrary(rootDirectory: root)
+        await #expect(throws: HarnessLibraryError.self) {
+            try await library.discard(id: "..")
+        }
+        await #expect(throws: HarnessLibraryError.self) {
+            try await library.promote(id: "..")
+        }
+        #expect(FileManager.default.fileExists(atPath: root.path))
+        #expect(FileManager.default.fileExists(atPath: stagedURL.path))
+        #expect(!FileManager.default.fileExists(atPath: library.entriesURL.path))
     }
 
     @Test("CLI parses harness library discard subcommand")
@@ -308,6 +373,37 @@ struct EvolveSharedKVPrefixPinTests {
         #expect(tree.activePrefixPinCount == 0)
         tree.store("ns-d", tokens: Array(300..<312), cache: EvolveTestHelpers.syntheticCache(Array(300..<312)))
         #expect(tree.storedPrefix(of: prefixA, in: "ns-a") < 6)
+        #expect(tree.checkInvariants(leases: 0).isEmpty)
+    }
+
+    @Test("Prefix pin rejects overflowing expiry and re-pinning reclaims freed over-budget branches")
+    func overflowingExpiryAndRepinEviction() {
+        let capacity = ByteCount(14 * EvolveTestHelpers.bytesPerToken)
+        let policy = PrefixPinPolicy(enabled: true, maxPins: 1, maxTTLSeconds: Double.greatestFiniteMagnitude)
+        var tree = PromptCacheTree(byteBudget: capacity, prefixPinPolicy: policy)
+        let prefixA = Array(0..<6)
+        tree.store("ns-a", tokens: prefixA, cache: EvolveTestHelpers.syntheticCache(prefixA))
+        if case .some = tree.pinLongestPrefix(in: "ns-a", ttlSeconds: Double.greatestFiniteMagnitude, now: Double.greatestFiniteMagnitude) {
+            Issue.record("expected nil on overflowing expiry")
+        }
+        #expect(tree.activePrefixPinCount == 0)
+        guard let firstPin = tree.pinLongestPrefix(in: "ns-a", ttlSeconds: 60, now: 10) else {
+            Issue.record("expected firstPin")
+            return
+        }
+        let prefixB = Array(100..<108)
+        tree.store("ns-a", tokens: prefixB, cache: EvolveTestHelpers.syntheticCache(prefixB))
+        tree.rebudget(ByteCount(10 * EvolveTestHelpers.bytesPerToken))
+        guard let secondPin = tree.pinLongestPrefix(in: "ns-a", ttlSeconds: 60, now: 15) else {
+            Issue.record("expected secondPin")
+            return
+        }
+        #expect(tree.activePrefixPinCount == 1)
+        #expect(tree.byteCount <= tree.byteBudget)
+        let releasedFirst = tree.releasePrefixPin(firstPin)
+        let releasedSecond = tree.releasePrefixPin(secondPin)
+        #expect(!releasedFirst)
+        #expect(releasedSecond)
         #expect(tree.checkInvariants(leases: 0).isEmpty)
     }
 
@@ -401,11 +497,15 @@ struct EvolveSharedKVBenchScriptTests {
         #expect(plan.prefixes[1].charCount >= 16384 * 4)
     }
 
-    @Test("probe_prefix_bench.swift rejects invalid flags and non-positive --cache-pin with exit code 2")
+    @Test("probe_prefix_bench.swift rejects invalid flags, malformed lists, and non-positive --cache-pin with exit code 2")
     func rejectsInvalidFlags() throws {
         let badPin = try runScript(["--dry-run", "--cache-pin", "0"])
         #expect(badPin.status == 2)
         let badFlag = try runScript(["--not-a-real-flag", "1"])
         #expect(badFlag.status == 2)
+        let badPrefixList = try runScript(["--dry-run", "--prefix-tokens", "4096,abc"])
+        #expect(badPrefixList.status == 2)
+        let emptyKItem = try runScript(["--dry-run", "--k", "1,,3"])
+        #expect(emptyKItem.status == 2)
     }
 }

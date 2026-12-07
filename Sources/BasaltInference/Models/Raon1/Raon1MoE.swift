@@ -382,6 +382,7 @@ private enum Raon1MoEMetal {
         float my_score[8];
         float my_rank[8];
         uint my_idx[8];
+        bool my_avail[8];
         for (int s = 0; s < 8; ++s) {
           uint e = lane + uint(s) * 32u;
           if (e < uint(E)) {
@@ -390,10 +391,12 @@ private enum Raon1MoEMetal {
             my_score[s] = sc;
             my_rank[s] = sc + bias[e];
             my_idx[s] = e;
+            my_avail[s] = true;
           } else {
             my_score[s] = 0.0f;
             my_rank[s] = -INFINITY;
             my_idx[s] = 0xFFFFFFFFu;
+            my_avail[s] = false;
           }
         }
 
@@ -403,18 +406,31 @@ private enum Raon1MoEMetal {
           float best_val = -INFINITY;
           uint best_i = 0xFFFFFFFFu;
           for (int s = 0; s < 8; ++s) {
-            if (my_rank[s] > best_val) {
-              best_val = my_rank[s];
-              best_i = my_idx[s];
+            if (my_avail[s] && !isnan(my_rank[s])) {
+              if (best_i == 0xFFFFFFFFu || my_rank[s] > best_val) {
+                best_val = my_rank[s];
+                best_i = my_idx[s];
+              }
             }
           }
-          const float g_max = simd_max(best_val);
-          const uint g_idx = simd_min((best_val == g_max) ? best_i : 0xFFFFFFFFu);
+          const bool has_best = (best_i != 0xFFFFFFFFu);
+          const float g_max = simd_max(has_best ? best_val : -INFINITY);
+          uint g_idx = simd_min((has_best && best_val == g_max) ? best_i : 0xFFFFFFFFu);
+          if (g_idx == 0xFFFFFFFFu) {
+            uint fallback_i = 0xFFFFFFFFu;
+            for (int s = 0; s < 8; ++s) {
+              if (my_avail[s]) {
+                fallback_i = my_idx[s];
+                break;
+              }
+            }
+            g_idx = simd_min(fallback_i);
+          }
           float hit_score = 0.0f;
           for (int s = 0; s < 8; ++s) {
-            if (my_idx[s] == g_idx) {
+            if (my_avail[s] && my_idx[s] == g_idx) {
               hit_score = my_score[s];
-              my_rank[s] = -INFINITY;
+              my_avail[s] = false;
             }
           }
           const float g_score = simd_sum(hit_score);

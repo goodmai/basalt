@@ -110,17 +110,6 @@ extension ModelFitAnalyzer {
         stackedExperts(in: directory) != nil
     }
 
-    public static func safetensorsShards(in directory: URL) -> [URL] {
-        let index = directory.appending(component: "model.safetensors.index.json")
-        if let data = try? Data(contentsOf: index),
-           let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String] {
-            let urls = Set(map.values).filter { !$0.isEmpty && !$0.contains("/") && $0 != ".." }.sorted().map { directory.appending(component: $0) }
-            if !urls.isEmpty, urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) { return urls }
-        }
-        let entries = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        return entries.filter { $0.pathExtension == "safetensors" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-    }
-
     public static func stackedExperts(in directory: URL) -> StackedExpertsSummary? {
         guard let config = ModelCache.config(at: directory),
               let modelType = config["model_type"] as? String, !modelType.isEmpty,
@@ -246,6 +235,29 @@ extension ModelFitAnalyzer {
 }
 
 extension ModelFitAnalyzer {
+    public static func safetensorsShards(in directory: URL) -> [URL] {
+        let index = directory.appending(component: "model.safetensors.index.json")
+        if let data = try? Data(contentsOf: index),
+           let map = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["weight_map"] as? [String: String] {
+            let names = Set(map.values).sorted()
+            let urls = names.map { directory.appending(component: $0) }
+            if !names.isEmpty, names.allSatisfy(isSafeShardName), urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) { return urls }
+        }
+        let entries = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "safetensors" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let primary = entries.filter { !isSidecarSafetensorsName($0.lastPathComponent) }
+        return primary.isEmpty ? entries : primary
+    }
+
+    public static func isSafeShardName(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && name != "." && name != ".."
+    }
+
+    public static func isSidecarSafetensorsName(_ name: String) -> Bool {
+        name == "mtp.safetensors" || name == "model-mtp.safetensors"
+            || name == "mtp-4bit.safetensors" || name == "mtp-8bit.safetensors"
+    }
+
     static func isUnfusedExpertKey(_ key: String) -> Bool {
         let parts = key.split(separator: ".", omittingEmptySubsequences: false)
         let count = parts.count

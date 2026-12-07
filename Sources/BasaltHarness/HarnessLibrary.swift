@@ -225,7 +225,10 @@ public struct HarnessExperienceLibrary: Sendable {
         guard descriptor >= 0 else { throw HarnessLibraryError.io("cannot open the library lock: errno \(errno)") }
         defer { Darwin.close(descriptor) }
         _ = Darwin.fchmod(descriptor, 0o600)
-        guard flock(descriptor, LOCK_EX) == 0 else { throw HarnessLibraryError.io("cannot lock the library: errno \(errno)") }
+        while flock(descriptor, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw HarnessLibraryError.io("cannot lock the library: errno \(errno)")
+        }
         defer { flock(descriptor, LOCK_UN) }
         return try body()
     }

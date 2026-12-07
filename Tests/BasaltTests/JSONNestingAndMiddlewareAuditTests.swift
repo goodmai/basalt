@@ -36,11 +36,48 @@ struct JSONNestingAndMiddlewareAuditTests {
                     #expect(res.status == .forbidden, "\(path) returned \(res.status)")
                 }
             }
+            for inspectPath in ["/v1/xray/inspect", "/api/v1/xray/inspect"] {
+                try await client.execute(uri: inspectPath, method: .get, headers: vkHeaders) { res in
+                    #expect(res.status == .forbidden, "\(inspectPath) returned \(res.status)")
+                }
+            }
+            let xrayChatBody = ByteBuffer(string: #"{"messages":[{"role":"user","content":"hi"}],"xray_trace":true}"#)
+            try await client.execute(uri: "/v1/chat/completions", method: .post, headers: vkHeaders, body: xrayChatBody) { res in
+                #expect(res.status == .forbidden)
+            }
             let oversized = ByteBuffer(string: #"{"model":""# + String(repeating: "a", count: ModelsComposeController.bodyLimit + 32) + #""}"#)
             try await client.execute(uri: "/v1/models/compose", method: .post, headers: masterHeaders, body: oversized) { res in
                 #expect(res.status == .contentTooLarge)
                 #expect(res.headers[.contentType]?.contains("application/json") == true)
             }
+            let oversizedContainer = ByteBuffer(string: #"{"ref":""# + String(repeating: "a", count: ContainersController.bodyLimit + 32) + #""}"#)
+            try await client.execute(uri: "/v1/containers/pull", method: .post, headers: masterHeaders, body: oversizedContainer) { res in
+                #expect(res.status == .contentTooLarge)
+                #expect(res.headers[.contentType]?.contains("application/json") == true)
+            }
+        }
+    }
+
+    @Test("Middleware bodyLimit and admin paths stay aligned across video, container, audio, and /api/v1/compose routes")
+    func middlewareBodyLimitAndAdminRouteParity() {
+        typealias Limit = JSONNestingLimitMiddleware<BasicRequestContext>
+        #expect(Limit.bodyLimit(for: "/v1/videos/generations") == VideoGenerationController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/v1/containers/pull") == ContainersController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/v1/containers/push") == ContainersController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/api/v1/containers/pull") == ContainersController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/api/v1/containers/push") == ContainersController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/v1/audio/speech") == AudioSpeechController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/v1/audio/music") == AudioMusicController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/api/v1/compose/plan") == ComposeController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/api/v1/compose/apply") == ComposeController.bodyLimit)
+        #expect(Limit.bodyLimit(for: "/api/v1/compose/diff") == ComposeController.bodyLimit)
+
+        for path in ["/v1/xray/inspect", "/api/v1/xray/inspect", "/v1/compose/plan", "/api/v1/compose/plan", "/api/v1/compose/apply"] {
+            let req = Request(
+                head: .init(method: .post, scheme: nil, authority: nil, path: path, headerFields: [:]),
+                body: .init(buffer: ByteBuffer())
+            )
+            #expect(APIKeyAuthenticator<BasicRequestContext>.isAdminRequest(req), "expected admin check on \(path)")
         }
     }
 

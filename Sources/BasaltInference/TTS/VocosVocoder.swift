@@ -67,9 +67,9 @@ final class VocosISTFTHead: Module {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let projected = out(x)[0]
+        let projected = out(x)[0].asType(.float32)
         let bins = nFFT / 2 + 1
-        let mag = clip(exp(projected[0..., ..<bins]), max: Float(1e2))
+        let mag = clip(exp(clip(projected[0..., ..<bins], max: Float(10.0))), max: Float(1e2))
         let phase = projected[0..., bins...]
         let rawWave = ISTFTNetSynthesizer.mlxInverseSTFT(
             magnitude: mag,

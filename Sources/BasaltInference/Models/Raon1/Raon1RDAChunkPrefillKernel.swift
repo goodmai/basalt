@@ -161,7 +161,8 @@ private enum Raon1RDAChunkMetal {
           float running = 0.0f;
           for (int t = 0; t < chunk_len; ++t) {
             const int64_t g_step = chunk_start + int64_t(t);
-            const float lg = min(log_g[lg_base + g_step * lg_s1 + int64_t(d)], 0.0f);
+            const float raw_lg = log_g[lg_base + g_step * lg_s1 + int64_t(d)];
+            const float lg = isnan(raw_lg) ? raw_lg : metal::clamp(raw_lg, -120.0f, 0.0f);
             running += lg;
             cum_sm[t * Dk + d] = running;
             const float kv = static_cast<float>(k[qk_base + g_step * qk_s1 + int64_t(d)]);

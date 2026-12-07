@@ -108,21 +108,27 @@ extension PromptCacheTree {
 
     mutating func pinLongestPrefix(in namespace: String, ttlSeconds: Double, now: Double) -> PrefixPinToken? {
         _ = expirePrefixPins(now: now)
+        let effectiveMaxTTL = prefixPins.policy.maxTTLSeconds
         guard prefixPins.policy.enabled,
               prefixPins.policy.maxPins > 0,
-              prefixPins.policy.maxTTLSeconds > 0,
+              effectiveMaxTTL.isFinite, effectiveMaxTTL > 0,
               ttlSeconds.isFinite, ttlSeconds > 0,
               now.isFinite,
               let target = longestStoredPrefixNode(in: namespace)
         else { return nil }
-        if let existingIndex = prefixPins.records.firstIndex(where: { $0.namespace == namespace }) {
+        let expiresAt = now + min(ttlSeconds, effectiveMaxTTL)
+        guard expiresAt.isFinite else { return nil }
+        let existingIndex = prefixPins.records.firstIndex(where: { $0.namespace == namespace })
+        let neededSlots = existingIndex == nil ? prefixPins.records.count + 1 : prefixPins.records.count
+        guard neededSlots <= prefixPins.policy.maxPins else { return nil }
+        var replacedOtherNode = false
+        if let existingIndex {
             let previous = prefixPins.records.remove(at: existingIndex)
             previous.node.pins -= 1
+            replacedOtherNode = previous.node !== target.node
         }
-        guard prefixPins.records.count < prefixPins.policy.maxPins else { return nil }
         prefixPins.nextID += 1
         let id = PrefixPinID(prefixPins.nextID)
-        let expiresAt = now + min(ttlSeconds, prefixPins.policy.maxTTLSeconds)
         target.node.pins += 1
         let record = PrefixPinRecord(
             id: id,
@@ -132,6 +138,9 @@ extension PromptCacheTree {
             expiresAtSeconds: expiresAt
         )
         prefixPins.records.append(record)
+        if replacedOtherNode {
+            evict()
+        }
         return PrefixPinToken(id: id, namespace: namespace, pinnedTokens: target.tokens, expiresAtSeconds: expiresAt)
     }
 
@@ -152,7 +161,18 @@ extension PromptCacheTree {
         if prefixPins.policy.enabled && prefixPins.records.count > prefixPins.policy.maxPins {
             problems.append("\(prefixPins.records.count) prefix pins exceed cap \(prefixPins.policy.maxPins)")
         }
+        var seenIDs: Set<PrefixPinID> = []
+        var seenNamespaces: Set<String> = []
         for record in prefixPins.records {
+            if !seenIDs.insert(record.id).inserted {
+                problems.append("duplicate prefix pin id \(record.id.rawValue)")
+            }
+            if !seenNamespaces.insert(record.namespace).inserted {
+                problems.append("duplicate prefix pin for namespace \(record.namespace)")
+            }
+            if !record.expiresAtSeconds.isFinite {
+                problems.append("prefix pin \(record.id.rawValue) has non-finite expiry")
+            }
             if record.node.pins <= 0 {
                 problems.append("prefix pin \(record.id.rawValue) points to unpinned node")
             }

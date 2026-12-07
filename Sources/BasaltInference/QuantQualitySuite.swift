@@ -113,6 +113,7 @@ public enum QuantQualitySuite {
         promptTokens: [Int],
         maxTokens: Int
     ) throws -> [Int] {
+        try Task.checkCancellation()
         let cache = try context.model.newCache(parameters: nil)
         var state: LMOutput.State?
         var logits = MLXInferenceEngine.forward(context, probe: nil, promptTokens, cache: cache, state: &state)
@@ -281,9 +282,7 @@ extension MLXInferenceEngine {
         guard let container else { throw .modelNotLoaded }
         let epoch = modelEpoch
         try promptSet.validate()
-        guard config.topK >= 1, config.continuationTokens >= 1, config.chunkSize >= 1 else {
-            throw .invalidRequestStructure(details: "quality capture requires positive topK, continuationTokens, and chunkSize")
-        }
+        try validateCaptureConfig(config)
         let prompts = config.limit.map { Array(promptSet.prompts.prefix($0)) } ?? promptSet.prompts
         guard !prompts.isEmpty else {
             throw .invalidRequestStructure(details: "quality capture requires at least one prompt")
@@ -296,6 +295,7 @@ extension MLXInferenceEngine {
             let captured = try await runQualityStep(container: container, label: "quality capture '\(prompt.id)'") { context in
                 try QuantQualitySuite.captureTeacherForcedSample(prompt: prompt, context: context, config: config)
             }
+            guard self.container === container, modelEpoch == epoch else { throw .modelNotLoaded }
             effectiveTopK = captured.effectiveTopK
             samples.append(captured.sample)
         }
@@ -336,10 +336,12 @@ extension MLXInferenceEngine {
             let observations = try await runQualityStep(container: container, label: "quality score '\(sample.id)'") { context in
                 try QuantQualitySuite.scoreSample(sample, context: context, parameters: parameters, chunkSize: config.chunkSize)
             }
+            guard self.container === container, modelEpoch == epoch else { throw .modelNotLoaded }
             try scorer.add(sample: sample, observations: observations)
         }
+        let kvActive = parameters.kvBits != nil || parameters.kvScheme != nil
         let kvDesc = QuantQualityKVDescriptor(
-            bits: config.kv.precision?.description ?? configuration.kvPrecision?.description,
+            bits: kvActive ? (config.kv.precision?.description ?? configuration.kvPrecision?.description) : nil,
             scheme: parameters.kvScheme ?? (parameters.kvBits != nil ? "affine" : nil)
         )
         return QuantQualityReport(
@@ -376,7 +378,8 @@ extension MLXInferenceEngine {
         let activePrecision = kv.precision ?? configuration.kvPrecision
         parameters.kvBits = modelFacts.capabilities.kvBits(activePrecision)
         parameters.kvScheme = modelFacts.capabilities.kvScheme(activePrecision)
-        if let scheme = kv.schemeOverride?.lowercased(), !scheme.isEmpty {
+        if modelFacts.capabilities.allows(.kvQuantization),
+           let scheme = kv.schemeOverride?.lowercased(), !scheme.isEmpty {
             if scheme == "affine" {
                 parameters.kvScheme = nil
             } else {
@@ -386,6 +389,15 @@ extension MLXInferenceEngine {
         }
         parameters.quantizedKVStart = kv.quantizedKVStart
         return parameters
+    }
+
+    private func validateCaptureConfig(_ config: QuantQualityCaptureConfig) throws(BasaltError) {
+        guard (1 ... 1024).contains(config.topK), config.continuationTokens >= 1, config.chunkSize >= 1 else {
+            throw .invalidRequestStructure(details: "quality capture requires topK in 1...1024 and positive continuationTokens and chunkSize")
+        }
+        guard !config.modelID.isEmpty, !config.revision.isEmpty, !config.tokenizerSHA256.isEmpty else {
+            throw .invalidRequestStructure(details: "quality capture requires non-empty modelID, revision, and tokenizerSHA256")
+        }
     }
 
     private func verifyQualityTokenizer(

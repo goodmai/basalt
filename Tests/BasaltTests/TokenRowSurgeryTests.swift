@@ -244,6 +244,59 @@ extension TokenRowSurgeryTests {
             )
         }
     }
+
+    @Test("NVFP4 globalScale and bias stay exact across sparse wrap/revert, revert keeps QuantizedEmbedding frozen, and stale attachments fail fast")
+    func nvfp4GlobalScaleQuantizedRevertFreezeAndStaleAttachment() throws {
+        let weight = MLXRandom.normal([64, 64], key: MLXRandom.key(9820)).asType(.bfloat16)
+        let bias = MLXRandom.normal([64], key: MLXRandom.key(9821)).asType(.bfloat16)
+        let globalScale = MLXArray(Float(2.5))
+        let nvLinear = QuantizedLinear(weight: weight, bias: bias, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: globalScale)
+        let nvEmb = QuantizedEmbedding(weight: weight, groupSize: 16, bits: 4, mode: .nvfp4, globalScale: globalScale)
+        let x = MLXRandom.normal([1, 3, 64], key: MLXRandom.key(9822)).asType(.bfloat16)
+        let tokens = MLXArray([Int32(0), 60, 61]).reshaped([1, 3])
+        let stockLinOut = nvLinear(x)
+        let stockEmbOut = nvEmb(tokens)
+        let stockAsLin = nvEmb.asLinear(x)
+        eval(stockLinOut, stockEmbOut, stockAsLin)
+
+        let plan = try SparseTokenRowPlan(vocabSize: 64, hiddenSize: 64, tokenIds: [60, 61])
+        let wrapLin = QuantizedSparseTokenRowLinear(base: nvLinear, plan: plan)
+        let wrapEmb = QuantizedSparseTokenRowEmbedding(base: nvEmb, plan: plan)
+        #expect(wrapLin.mode == .nvfp4 && wrapLin.bias != nil && wrapLin.globalScale != nil)
+        #expect(wrapEmb.mode == .nvfp4 && wrapEmb.globalScale != nil)
+        #expect(SurgeryFixture.maxAbsDiff(stockLinOut, wrapLin(x)) == 0)
+        #expect(SurgeryFixture.maxAbsDiff(stockEmbOut, wrapEmb(tokens)) == 0)
+        #expect(SurgeryFixture.maxAbsDiff(stockAsLin, wrapEmb.asLinear(x)) == 0)
+
+        let deqEmb = TokenRowSurgery.dequantizedRows(of: wrapEmb)
+        let deqLin = TokenRowSurgery.dequantizedRows(of: wrapLin)
+        eval(deqEmb, deqLin)
+        #expect(SurgeryFixture.maxAbsDiff(deqEmb[MLXArray([Int32(0), 60, 61])].asType(stockEmbOut.dtype), stockEmbOut.reshaped([3, 64])) < 1e-2)
+        #expect(SurgeryFixture.maxAbsDiff(deqEmb, deqLin) < 1e-5)
+
+        let qModel = try TinyModel.make(.qwen3)
+        MLXNN.quantize(model: qModel, groupSize: 32, bits: 4, mode: .affine)
+        let staleAttachment = try SparseTokenRowAdapter.attach(to: qModel, tokenIds: [250])
+        _ = SparseTokenRowAdapter.revert(in: qModel)
+        let embedModule = try #require(qModel.namedModules().first { $0.0 == "model.embed_tokens" }?.1)
+        #expect(embedModule.trainableParameters().flattened().isEmpty)
+
+        #expect(throws: BasaltError.self) {
+            _ = try SparseTokenRowTrainer.trainAttachedResident(
+                model: qModel,
+                attachment: staleAttachment,
+                sequences: [[1, 250, 2]],
+                config: SparseTokenRowTrainConfig(iterations: 1)
+            )
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try TokenRowSurgery.initializeFromAnchors(
+                in: qModel,
+                attachment: staleAttachment,
+                specs: [TokenRowAnchorSpec(tokenId: 250, anchors: [TokenRowAnchorWeight(tokenId: 1)])]
+            )
+        }
+    }
 }
 
 private enum SurgeryFixture {

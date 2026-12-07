@@ -81,6 +81,21 @@ struct EvolveEscalationCoreTests {
                 policy: EvolvePairExtractionPolicy(forbiddenCaseIDs: ["secret-holdout-9"])
             )
         }
+        let paddedForbidden = EvolveCampaignTurn(
+            caseID: " secret-holdout-9 ", candidateID: "c1", prompt: "p", response: "r", score: 1.0, outcome: .ok
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try EvolveCampaignPairExtractor.extract(
+                turns: [paddedForbidden],
+                policy: EvolvePairExtractionPolicy(forbiddenCaseIDs: ["secret-holdout-9"])
+            )
+        }
+        let blankCase = EvolveCampaignTurn(
+            caseID: "   ", candidateID: "c1", prompt: "p", response: "r", score: 1.0, outcome: .ok
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try EvolveCampaignPairExtractor.extract(turns: [blankCase])
+        }
         #expect(throws: BasaltError.self) {
             _ = try EvolveCampaignPairExtractor.extract(
                 turns: [forbiddenTurn],
@@ -228,6 +243,43 @@ struct EvolveEscalationEngineTests {
         #expect(await engine1.overlays().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: rejectedURL.path))
         #expect(try await WeightDeltaTests.logits(container1) == pristineLogits)
+    }
+
+    @Test("L2 escalation rolls back live steering overlay under cancellation shield when task is cancelled during verification")
+    func l2SteeringRollbackOnCancellation() async throws {
+        let pairs = try Self.samplePairs()
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "evolve-l2-cancel-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let engine = try await OverlayPortabilityEngineTests.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let pristineLogits = try await WeightDeltaTests.logits(container)
+        var config = EvolveL2PlanConfig(
+            heldOutPrompts: Self.heldOut,
+            scales: [1.0, 2.0, 4.0],
+            maxKL: 100,
+            maxPerplexityRise: 100,
+            maxAntiSteeringRate: 1.0
+        )
+        config.topHeads = 0
+        let cancelledURL = scratch.appending(component: "overlays/cancelled.overlay.json")
+        let cancelledTask = Task {
+            try await engine.escalateL2Steering(
+                pairs: pairs,
+                config: config,
+                exportPath: cancelledURL,
+                holdoutVerifier: {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return true
+                }
+            )
+        }
+        await #expect(throws: BasaltError.self) {
+            _ = try await cancelledTask.value
+        }
+        #expect(await engine.overlays().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: cancelledURL.path))
+        #expect(try await WeightDeltaTests.logits(container) == pristineLogits)
     }
 
     @Test("L3 escalation writes 0o600 pairs.jsonl, trains DPO adapter with provenance, and cleans up rejected adapter on gate failure")

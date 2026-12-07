@@ -5,8 +5,11 @@ from dataclasses import dataclass, field
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 from typing import Any, Protocol
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 if __package__:
     from .pairs import (
@@ -240,6 +243,24 @@ def select_best_trial_scale(
     return best_scale
 
 
+def _safe_child_path(base_dir: Path, name: str, *, label: str) -> Path:
+    if not name or name in (".", "..") or not _SAFE_SEGMENT_RE.match(name):
+        raise ValueError(f"invalid {label}: {name!r}")
+    resolved_base = base_dir.resolve()
+    candidate = (resolved_base / name).resolve()
+    try:
+        candidate.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes {base_dir}: {name!r}") from exc
+    return base_dir / name
+
+
+def _validate_yaml_scalar(value: str, *, label: str) -> str:
+    if not value or any(ch in value for ch in ("\n", "\r", "\0")):
+        raise ValueError(f"invalid {label}: {value!r}")
+    return value
+
+
 def propose_l2_candidate(
     view_root: Path,
     pairs: Sequence[ADPOPair],
@@ -249,6 +270,7 @@ def propose_l2_candidate(
     protected_prompts: Sequence[str],
     config: EscalationConfig,
 ) -> tuple[bool, Path | None, dict[str, Any]]:
+    overlay_path = _safe_child_path(view_root / "overlays", config.overlay_filename, label="overlay_filename")
     chosen_pairs = list(pairs[: config.max_contrast_pairs])
     if len(chosen_pairs) < 2:
         return False, None, {"reason": "need at least 2 pairs for steer_search"}
@@ -290,13 +312,14 @@ def propose_l2_candidate(
     )
     overlay = verdict.get("overlay")
     report = verdict.get("report")
-    passed = isinstance(overlay, Mapping) and (not isinstance(report, Mapping) or report.get("passed") is not False)
+    overlay_id = overlay.get("id") if isinstance(overlay, Mapping) else None
+    passed = overlay_id is not None and (not isinstance(report, Mapping) or report.get("passed") is not False)
     if not passed:
+        if overlay_id is not None:
+            mcp.call_tool("overlay_undo", {"id": overlay_id})
         return False, None, {"reason": "steer_commit failed quality or anti-steering gate", "verdict": dict(verdict)}
-    overlay_id = overlay["id"]
     try:
         manifest = mcp.call_tool("overlay_export", {"id": overlay_id})
-        overlay_path = view_root / "overlays" / config.overlay_filename
         write_owner_only_bytes((json.dumps(dict(manifest), sort_keys=True) + "\n").encode("utf-8"), overlay_path)
     finally:
         mcp.call_tool("overlay_undo", {"id": overlay_id})
@@ -312,31 +335,67 @@ def wire_compose_adapter(
     pairs_relpath: str,
     rank: int,
 ) -> None:
+    if not adapter_name or adapter_name in (".", "..") or not _SAFE_SEGMENT_RE.match(adapter_name):
+        raise ValueError(f"invalid adapter_name: {adapter_name!r}")
+    if not base_model_alias or not _SAFE_SEGMENT_RE.match(base_model_alias):
+        raise ValueError(f"invalid base_model_alias: {base_model_alias!r}")
+    _validate_yaml_scalar(adapter_relpath, label="adapter_relpath")
+    _validate_yaml_scalar(pairs_relpath, label="pairs_relpath")
     existing = compose_path.read_text(encoding="utf-8") if compose_path.is_file() else f"version: 2\nname: evolve\nmodels:\n  {base_model_alias}:\n    source: default\n"
     lines = existing.splitlines()
     upgraded: list[str] = []
     saw_version = False
     for line in lines:
-        if line.strip().startswith("version:"):
+        if not line[:1].isspace() and line.startswith("version:"):
             upgraded.append("version: 2")
             saw_version = True
         else:
             upgraded.append(line)
     if not saw_version:
         upgraded.insert(0, "version: 2")
-    body = "\n".join(upgraded).rstrip("\n")
-    block = (
-        f"  {adapter_name}:\n"
-        f"    base: {base_model_alias}\n"
-        f"    method: lora\n"
-        f"    rank: {rank}\n"
-        f"    corpus: {pairs_relpath}\n"
-        f"    output: {adapter_relpath}\n"
+    block_lines = [
+        f"  {adapter_name}:",
+        f"    base: {base_model_alias}",
+        "    method: lora",
+        f"    rank: {rank}",
+        f"    corpus: {pairs_relpath}",
+        f"    output: {adapter_relpath}",
+    ]
+    adapters_idx = next(
+        (idx for idx, line in enumerate(upgraded) if not line[:1].isspace() and line.strip() == "adapters:"),
+        None,
     )
-    if "\nadapters:\n" in f"\n{body}\n":
-        updated = body + "\n" + block
+    if adapters_idx is None:
+        while upgraded and not upgraded[-1].strip():
+            upgraded.pop()
+        upgraded.append("adapters:")
+        upgraded.extend(block_lines)
     else:
-        updated = body + "\nadapters:\n" + block
+        section_end = len(upgraded)
+        for idx in range(adapters_idx + 1, len(upgraded)):
+            line = upgraded[idx]
+            if line and not line[:1].isspace() and not line.startswith("#"):
+                section_end = idx
+                break
+        section = upgraded[adapters_idx + 1 : section_end]
+        filtered: list[str] = []
+        skip_indent: int | None = None
+        entry_prefix = f"  {adapter_name}:"
+        for line in section:
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip(" "))
+            if skip_indent is not None:
+                if not stripped or indent > skip_indent:
+                    continue
+                skip_indent = None
+            if line.startswith(entry_prefix) and (len(line) == len(entry_prefix) or line[len(entry_prefix) :].strip() == ""):
+                skip_indent = 2
+                continue
+            filtered.append(line)
+        while filtered and not filtered[-1].strip():
+            filtered.pop()
+        upgraded = upgraded[: adapters_idx + 1] + filtered + block_lines + upgraded[section_end:]
+    updated = "\n".join(upgraded).rstrip("\n") + "\n"
     write_owner_only_bytes(updated.encode("utf-8"), compose_path)
 
 
@@ -348,7 +407,9 @@ def propose_l3_candidate(
     trainer: DPOTrainerRunner,
     config: EscalationConfig,
 ) -> tuple[bool, Path | None, dict[str, Any]]:
-    adapter_dir = view_root / "adapters" / config.adapter_name
+    adapter_dir = _safe_child_path(view_root / "adapters", config.adapter_name, label="adapter_name")
+    if not config.base_model_alias or not _SAFE_SEGMENT_RE.match(config.base_model_alias):
+        raise ValueError(f"invalid base_model_alias: {config.base_model_alias!r}")
     result = trainer.train(model=model, pairs_path=pairs_path, output_dir=adapter_dir, config=config)
     if not result.get("ok"):
         return False, None, {"reason": "offline DPO training failed", "trainer": dict(result)}

@@ -129,9 +129,10 @@ final class KokoroMLXModule: Module {
         let styleProsody = styleFull[0..., ..<halfStyle]
         let styleAcoustic = styleFull[0..., halfStyle...]
         let encoded = prosodyBlock(tokenEmbedding(ids), style: styleProsody)
-        let durScores = sigmoid(durationProj(encoded)).reshaped(-1).asArray(Float.self)
+        let durScores = sigmoid(durationProj(encoded)).asType(.float32).reshaped(-1).asArray(Float.self)
         let repeatCounts = durScores.map { score in
-            max(2, Int(((2.5 + Double(score) * 3.5) / max(0.25, speed)).rounded()))
+            let safe = score.isFinite ? score : 0.5
+            return max(2, Int(((2.5 + Double(safe) * 3.5) / max(0.25, speed)).rounded()))
         }
         var gatherIdx: [Int32] = []
         for (idx, count) in repeatCounts.enumerated() {
@@ -413,7 +414,7 @@ extension KokoroMLXSynthesizer {
             hopLength: config.hopLength
         )
         eval(wave)
-        return TTSWaveformMetrics.normalizeSoft(wave.asArray(Float.self))
+        return TTSWaveformMetrics.normalizeSoft(wave.asType(.float32).asArray(Float.self))
     }
 
     static func availableVoices(model: String, directory: URL?) -> [VoiceSpec] {

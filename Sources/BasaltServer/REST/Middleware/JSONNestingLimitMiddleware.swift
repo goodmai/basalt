@@ -46,6 +46,14 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         ["/v1/models/download", "/v1/models/publish"]
     }
 
+    private static var containerTransferPaths: Set<String> {
+        ["/v1/containers/pull", "/v1/containers/push", "/api/v1/containers/pull", "/api/v1/containers/push"]
+    }
+
+    private static var audioSynthesisPaths: Set<String> {
+        ["/v1/audio/speech", "/v1/audio/music"]
+    }
+
     private static var oneMBPaths: Set<String> {
         ["/api/v1/generate", "/api/v1/generate/stream", "/v1/models/load"]
     }
@@ -59,15 +67,18 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static var composeControlPaths: Set<String> {
-        ["/v1/compose/apply", "/v1/compose/diff", "/v1/compose/plan"]
+        ["/v1/compose/apply", "/v1/compose/diff", "/v1/compose/plan", "/api/v1/compose/apply", "/api/v1/compose/diff", "/api/v1/compose/plan"]
     }
 
     static func bodyLimit(for path: String) -> Int {
         let normalized = APIKeyAuthenticator<Context>.normalizedPath(path)
         if normalized.hasPrefix("/v1/images/") { return ImagesController.bodyLimit }
+        if normalized.hasPrefix("/v1/videos/") { return VideoGenerationController.bodyLimit }
         if normalized.hasPrefix("/v1/pipeline") || normalized == "/v1/systemone" { return PipelineController.bodyLimit }
         if mediaBodyPaths.contains(normalized) { return Self.bodyLimit }
         if smallControlPaths.contains(normalized) || normalized.hasPrefix("/v1/mcp/approvals") { return ModelsHubController.bodyLimit }
+        if containerTransferPaths.contains(normalized) { return ContainersController.bodyLimit }
+        if audioSynthesisPaths.contains(normalized) { return AudioSpeechController.bodyLimit }
         if convertPaths.contains(normalized) { return ModelsConvertController.bodyLimit }
         if composeAdapterPaths.contains(normalized) { return ModelsComposeController.bodyLimit }
         if composeControlPaths.contains(normalized) { return ComposeController.bodyLimit }

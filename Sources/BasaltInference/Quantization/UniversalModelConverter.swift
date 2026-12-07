@@ -132,6 +132,7 @@ extension UniversalModelConverter {
         if request.qatRefine && !request.target.supportsQAT {
             throw BasaltError.invalidRequestStructure(details: "convert: --qat-refine is not supported for target '\(request.target.specString)'")
         }
+        try validateMACaQParameters(request)
         let detected = try UniversalSourceReader.detect(at: sourceURL)
         try validateConversionRecipeAndMerge(request: request, detected: detected)
         let validatedPeers = try validateClusterPeers(request.clusterPeers)
@@ -379,6 +380,15 @@ extension UniversalModelConverter {
 }
 
 extension UniversalModelConverter {
+    fileprivate static func validateMACaQParameters(_ request: ModelConversionRequest) throws(BasaltError) {
+        if let block = request.hadamardBlock, ![32, 64].contains(block) {
+            throw .invalidRequestStructure(details: "convert: hadamard_block must be 32 or 64, got \(block)")
+        }
+        if let alpha = request.alpha, !alpha.isFinite || !(Float(0) ... Float(1)).contains(alpha) {
+            throw .invalidRequestStructure(details: "convert: alpha must be finite in [0, 1], got \(alpha)")
+        }
+    }
+
     fileprivate static func validateClusterPeers(_ specs: [String]) throws(BasaltError) -> [ClusterPeerEndpoint] {
         guard !specs.isEmpty else { return [] }
         do {
