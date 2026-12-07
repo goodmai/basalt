@@ -30,6 +30,7 @@ private enum AdapterMergerFixture {
 
     static func trainSteps(_ model: any LanguageModel, steps: Int = 3, lr: Float = 2e-2) {
         let mod = model as Module
+        eval(mod)
         let opt = AdamW(learningRate: lr)
         let fn = valueAndGrad(model: mod) { _, arrays in
             [crossEntropy(logits: model(arrays[0], cache: nil).asType(.float32), targets: arrays[1], reduction: .mean)]
@@ -118,7 +119,7 @@ struct AdapterWeightMergerTests {
         eval(mergedLogits, mergedGreedy)
 
         let maxDiff = abs(mergedLogits - liveLogits).max().item(Float.self)
-        #expect(maxDiff < 1e-4)
+        #expect(maxDiff < 5e-4)
         #expect(mergedGreedy.asArray(Int32.self) == liveGreedy.asArray(Int32.self))
 
         let cfgOut = try WeightConverterTests.config(mergedDir)

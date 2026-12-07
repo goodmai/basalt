@@ -156,6 +156,7 @@ struct SparseAndWaveletAdaptersTests {
 
             let targets = MLXArray([Int32(6), 11, 17, 25, 3], [1, 5])
             let mod = model as Module
+            eval(mod)
             let lr: Float = quantized ? 5e-4 : 2e-2
             let opt = AdamW(learningRate: lr)
             let step = valueAndGrad(model: mod) { _, arrays in
