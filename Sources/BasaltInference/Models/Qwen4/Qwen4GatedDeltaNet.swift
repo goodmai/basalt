@@ -221,8 +221,11 @@ package final class Qwen4GatedDeltaNet: Module {
         let qRaw = parts[0].reshaped(b, s, numKHeads, headKDim)
         let kRaw = parts[1].reshaped(b, s, numKHeads, headKDim)
         let v = parts[2].reshaped(b, s, numVHeads, headVDim)
-        let qNorm = (Self.l2Norm(qRaw) * pow(Float(headKDim), -0.5)).asType(dtype)
-        let kNorm = Self.l2Norm(kRaw).asType(dtype)
+        let qScale = pow(Float(headKDim), -0.5)
+        let qNorm = Qwen4FusedOps.l2NormScaledGPU(qRaw, scale: qScale, outDType: dtype)
+            ?? (Self.l2Norm(qRaw) * qScale).asType(dtype)
+        let kNorm = Qwen4FusedOps.l2NormScaledGPU(kRaw, scale: 1.0, outDType: dtype)
+            ?? Self.l2Norm(kRaw).asType(dtype)
         let (y, newRecState) = gatedDeltaUpdate(
             q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,
             aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? arraysCache?[1],
@@ -251,6 +254,14 @@ package final class Qwen4GatedDeltaNet: Module {
         guard stateLen > 0 else {
             let out = silu(conv1d(qkv))
             return (out, MLXArray.zeros([batch, 0, convDim], dtype: dtype))
+        }
+        if !training, qkv.dim(1) == 1, conv1d.bias == nil, conv1d.groups == convDim,
+           conv1d.padding == 0, conv1d.stride == 1, conv1d.dilation == 1,
+           let step = Qwen4FusedOps.depthwiseConv1dStepGPU(
+               prior: convState, stepInput: qkv, weight: conv1d.weight,
+               kernelSize: convKernelSize, dilation: 1, applySilu: true
+           ) {
+            return (step.out, step.nextState)
         }
         let prior = convState ?? MLXArray.zeros([batch, stateLen, convDim], dtype: dtype)
         let combined = concatenated([prior, qkv], axis: 1)

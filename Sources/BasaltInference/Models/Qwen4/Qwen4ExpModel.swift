@@ -38,17 +38,37 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let routed = LatentMoEReduction.routeSoftmax(logits: gate(x), topK: topK, normTopkProb: normTopkProb)
-        let expertOut = switchMLP(x, routed.indices)
-        let out = (expertOut.asType(.float32) * routed.weights.expandedDimensions(axis: -1))
+        let logits = gate(x)
+        let indices: MLXArray
+        let weights: MLXArray
+        if !training, FusedMoERouterKernel.supports(logits, k: topK) {
+            let routed = FusedMoERouterKernel.route(
+                logits, k: topK, normTopkProb: normTopkProb, softmaxBeforeTopK: true, weightDType: .float32
+            )
+            indices = routed.indices
+            weights = routed.weights
+        } else {
+            let routed = LatentMoEReduction.routeSoftmax(logits: logits, topK: topK, normTopkProb: normTopkProb)
+            indices = routed.indices
+            weights = routed.weights
+        }
+        let expertOut = switchMLP(x, indices)
+        let sharedOut = sharedExpert?(x)
+        let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
+        if !training,
+           let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
+               expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
+           ) {
+            return fused
+        }
+        let out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1))
             .sum(axis: -2)
             .asType(x.dtype)
-        return LatentMoEReduction.addSharedExpert(
-            x,
-            to: out,
-            sharedExpert: sharedExpert,
-            sharedExpertGate: sharedExpertGate
-        )
+        guard let sharedOut else { return out }
+        if let sharedGateLogit {
+            return out + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
+        }
+        return out + sharedOut
     }
 }
 
