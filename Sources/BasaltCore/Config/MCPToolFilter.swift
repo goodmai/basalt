@@ -28,7 +28,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                 [
                     "weights_delta", "adapter_apply", "adapter_compose", "steer_search", "steer_commit",
                     "tensor_pack", "tensor_unpack", "gate_check", "overlays_list", "overlay_undo",
-                    "overlay_export", "overlay_import",
+                    "overlay_export", "overlay_import", "sarm_steer",
                 ]
             case .research:
                 Self.surgery.tools.union([
@@ -36,7 +36,9 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "platonic_view_search", "platonic_reason",
                     "distill", "trace_tokens", "activation_contrast", "phasor_probe",
                     "depth_diagnostics", "outlier_profile", "causal_sweep", "introspect",
-                    "selfedit_start", "selfedit_status",
+                    "selfedit_start", "selfedit_status", "sarm_attribute", "reward_shap",
+                    "explain_interactions", "circuit_infer", "kl_decompose",
+                    "xray_faithfulness", "vlm_attribution",
                 ])
             case .containers:
                 ["containers_list", "containers_inspect", "containers_pull", "containers_push"]

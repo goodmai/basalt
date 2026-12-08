@@ -40,7 +40,7 @@ struct PPORoundStats: Sendable {
 
 struct PPOEnvironment {
     let promptCache: [[Int]]
-    let rewardHead: ScalarProjectionHead
+    let rewardHead: any RewardScoringHead
     let ptxRows: [DistillRow]
     let norm: any UnaryLayer
     let hiddenDim: Int
@@ -125,9 +125,9 @@ extension PPOTrainer {
         config: PPOConfig,
         hiddenDim: Int,
         context: ModelContext
-    ) throws -> (head: ScalarProjectionHead, report: RewardHeadReport?) {
+    ) throws -> (head: any RewardScoringHead, report: RewardHeadReport?) {
         if let path = config.rewardHeadPath {
-            let head = try ScalarProjectionHead.load(from: path, prefix: "reward_head")
+            let head = try RewardHeadLoader.load(from: path, prefix: "reward_head")
             guard head.inputDim == hiddenDim else {
                 throw BasaltError.invalidRequestStructure(
                     details: "ppo: reward head inputDim \(head.inputDim) does not match model hiddenDim \(hiddenDim)"

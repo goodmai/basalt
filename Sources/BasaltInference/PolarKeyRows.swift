@@ -224,7 +224,7 @@ private let polarScoresKernel = MLXFast.metalKernel(
 
 enum PolarGeometry {
     static let halfSplitRoPE: Set<String> = ModelCapabilities.gaugeRoPEModelTypes.union([
-        "qwen3", "qwen3_moe", "qwen3_next", "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge", "lfm2", "lfm2_moe",
+        "qwen3", "qwen3_moe", "qwen3_next", "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge", "qwen4_moe", "qwen4_moe_text", "lfm2", "lfm2_moe",
     ])
 
     static func rotatedDims(config: [String: Any]) -> Int? {

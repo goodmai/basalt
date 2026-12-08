@@ -1,9 +1,93 @@
+import Darwin
 import Foundation
 import MLX
 import MLXNN
 import MLXLMCommon
 import MLXOptimizers
 import BasaltCore
+
+public protocol RewardScoringHead: Module, UnaryLayer {
+    var inputDim: Int { get }
+    func save(to directory: URL, prefix: String) throws
+}
+
+public enum RewardHeadLoader {
+    public static let maxConfigBytes = 256 * 1024
+
+    public static func load(from path: String, prefix: String = "reward_head") throws -> any RewardScoringHead {
+        let expanded = (path as NSString).expandingTildeInPath
+        try verifyNotSymlink(at: expanded, prefix: prefix)
+        let url = URL(fileURLWithPath: expanded)
+        let isFile = url.pathExtension == "safetensors"
+        let dirURL = isFile ? url.deletingLastPathComponent() : url
+        let sarmConfigPath = dirURL.appending(component: "sarm_config.json").path
+        let sarmWeightsPath = dirURL.appending(component: "sarm_head.safetensors").path
+        let hasSARM = pathExistsIncludingSymlinks(sarmConfigPath) || pathExistsIncludingSymlinks(sarmWeightsPath)
+        if (isFile && (url.lastPathComponent == "sarm_head.safetensors" || hasSARM)) || (!isFile && hasSARM) {
+            return try SARMRewardHead.load(from: expanded, prefix: "sarm_head")
+        }
+        return try ScalarProjectionHead.load(from: expanded, prefix: prefix)
+    }
+
+    static func pathExistsIncludingSymlinks(_ path: String) -> Bool {
+        var st = stat()
+        return Darwin.lstat(path, &st) == 0
+    }
+
+    static func verifyNotSymlink(at path: String, prefix: String) throws(BasaltError) {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0 else {
+            throw .invalidRequestStructure(details: "\(prefix): path does not exist: \(path)")
+        }
+        guard (st.st_mode & S_IFMT) != S_IFLNK else {
+            throw .invalidRequestStructure(details: "\(prefix): symbolic links are not permitted at \(path)")
+        }
+    }
+
+    static func verifyRegularFile(at path: String, prefix: String) throws(BasaltError) {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
+            throw .invalidRequestStructure(details: "\(prefix): cannot open file \(path): \(reason)")
+        }
+        defer { _ = Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw .invalidRequestStructure(details: "\(prefix): \(path) must be a regular file")
+        }
+    }
+
+    static func readRegularFile(
+        at path: String,
+        maxBytes: Int = maxConfigBytes,
+        prefix: String
+    ) throws(BasaltError) -> Data {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
+            throw .invalidRequestStructure(details: "\(prefix): cannot open file \(path): \(reason)")
+        }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            throw .invalidRequestStructure(details: "\(prefix): \(path) must be a regular file")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            guard data.count <= maxBytes else {
+                throw BasaltError.invalidRequestStructure(details: "\(prefix): config file \(path) exceeds \(maxBytes) byte limit")
+            }
+            return data
+        } catch let error as BasaltError {
+            throw error
+        } catch {
+            throw .invalidRequestStructure(details: "\(prefix): cannot read file \(path): \(error.localizedDescription)")
+        }
+    }
+}
 
 public struct ScalarProjectionConfig: Codable, Sendable, Equatable {
     public var inputDim: Int
@@ -15,7 +99,7 @@ public struct ScalarProjectionConfig: Codable, Sendable, Equatable {
     }
 }
 
-public final class ScalarProjectionHead: Module, UnaryLayer {
+public final class ScalarProjectionHead: Module, RewardScoringHead {
     @ModuleInfo(key: "fc1") var fc1: Linear?
     @ModuleInfo(key: "proj") var proj: Linear
 
@@ -60,21 +144,25 @@ public final class ScalarProjectionHead: Module, UnaryLayer {
 
     public static func load(from path: String, prefix: String) throws -> ScalarProjectionHead {
         let expanded = (path as NSString).expandingTildeInPath
+        try RewardHeadLoader.verifyNotSymlink(at: expanded, prefix: prefix)
         let url = URL(fileURLWithPath: expanded)
         let isFile = url.pathExtension == "safetensors"
         let weightsURL = isFile ? url : url.appending(component: "\(prefix).safetensors")
         let dirURL = isFile ? url.deletingLastPathComponent() : url
         let configURL = dirURL.appending(component: "\(prefix)_config.json")
+        let configData = try RewardHeadLoader.readRegularFile(at: configURL.path, prefix: prefix)
         let config: ScalarProjectionConfig
         do {
-            config = try JSONDecoder().decode(ScalarProjectionConfig.self, from: Data(contentsOf: configURL))
+            config = try JSONDecoder().decode(ScalarProjectionConfig.self, from: configData)
         } catch {
-            throw BasaltError.invalidRequestStructure(details: "\(prefix): cannot read config at \(configURL.path)")
+            throw BasaltError.invalidRequestStructure(details: "\(prefix): cannot decode config at \(configURL.path)")
         }
+        try RewardHeadLoader.verifyRegularFile(at: weightsURL.path, prefix: prefix)
         let head = ScalarProjectionHead(inputDim: config.inputDim, hiddenDim: config.hiddenDim)
         do {
             let arrays = try MLX.loadArrays(url: weightsURL)
             try head.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
+            head.invalidateCompiledTraces()
             eval(head)
         } catch {
             throw BasaltError.invalidRequestStructure(details: "\(prefix): cannot load weights at \(weightsURL.path): \(error.localizedDescription)")
@@ -152,7 +240,7 @@ enum ForwardHiddenExtractor {
     }
 }
 
-private struct CachedHiddenPair: Sendable {
+struct CachedHiddenPair: Sendable {
     let chosen: [Float]
     let rejected: [Float]
 }
@@ -194,7 +282,7 @@ public enum RewardHeadTrainer {
         return (head, report)
     }
 
-    private static func extractHiddenPairs(
+    static func extractHiddenPairs(
         tokenized: [TokenizedPreferencePair],
         model: any LanguageModel,
         norm: any UnaryLayer

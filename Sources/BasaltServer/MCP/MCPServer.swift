@@ -10,6 +10,7 @@ public final class MCPServer: Service, Sendable {
         var toolFilter: MCPToolFilter = .standard
         var imageDirectories: [URL] = []
         var decisions: (any DecisionEngine)?
+        var embeddings: (any EmbeddingEngine)?
         var pipeline = PipelineStages()
         var pipelines: PipelineRegistry?
         var compose: ComposeControl?
@@ -40,6 +41,7 @@ public final class MCPServer: Service, Sendable {
     var toolFilter: MCPToolFilter { options.toolFilter }
     var imageDirectories: [URL] { options.imageDirectories }
     var decisions: (any DecisionEngine)? { options.decisions }
+    var embeddings: (any EmbeddingEngine)? { options.embeddings }
     var pipeline: PipelineStages { options.pipeline }
     var pipelines: PipelineRegistry? { options.pipelines }
     var compose: ComposeControl? { options.compose }
@@ -175,6 +177,12 @@ public final class MCPServer: Service, Sendable {
     public func withDecisions(_ engine: (any DecisionEngine)?) -> MCPServer {
         var next = options
         next.decisions = GatedDecisionEngine.serving(engine, gate: orchestrator.gate)
+        return MCPServer(self, options: next)
+    }
+
+    public func withEmbeddings(_ engine: (any EmbeddingEngine)?) -> MCPServer {
+        var next = options
+        next.embeddings = engine
         return MCPServer(self, options: next)
     }
 

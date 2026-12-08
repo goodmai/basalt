@@ -210,13 +210,13 @@ package final class Qwen4GatedDeltaNet: Module {
         let z = inProjZ(x).reshaped(b, s, numVHeads, headVDim)
         let betaIn = inProjB(x)
         let aIn = inProjA(x)
-        let mambaCache = cache as? MambaCache
+        let arraysCache = cache as? ArraysCache
         let gdnCache = cache as? Qwen4GDNCache
-        let effectiveMask = mask ?? mambaCache?.makeMask(N: s)
+        let effectiveMask = mask ?? arraysCache?.makeMask(N: s)
         if let effectiveMask {
             qkv = MLX.where(effectiveMask[.ellipsis, .newAxis], qkv, 0)
         }
-        let (convOut, newConvState) = applyConv(qkv: qkv, convState: gdnCache?[0] ?? mambaCache?[0], batch: b, dtype: dtype)
+        let (convOut, newConvState) = applyConv(qkv: qkv, convState: gdnCache?[0] ?? arraysCache?[0], batch: b, dtype: dtype)
         let parts = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let qRaw = parts[0].reshaped(b, s, numKHeads, headKDim)
         let kRaw = parts[1].reshaped(b, s, numKHeads, headKDim)
@@ -225,18 +225,18 @@ package final class Qwen4GatedDeltaNet: Module {
         let kNorm = Self.l2Norm(kRaw).asType(dtype)
         let (y, newRecState) = gatedDeltaUpdate(
             q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,
-            aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? mambaCache?[1],
+            aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? arraysCache?[1],
             mask: effectiveMask, useKernel: useKernel ?? !training
         )
         if let gdnCache {
             gdnCache[0] = newConvState
             gdnCache[1] = newRecState
             gdnCache.advance(s)
-        } else if let mambaCache {
-            mambaCache[0] = newConvState
-            mambaCache[1] = newRecState
-            mambaCache.offset += s
-            mambaCache.advance(s)
+        } else if let arraysCache {
+            arraysCache[0] = newConvState
+            arraysCache[1] = newRecState
+            arraysCache.offset += s
+            arraysCache.advance(s)
         }
         return outProj(norm(y, gate: z).reshaped(b, s, valueDim))
     }

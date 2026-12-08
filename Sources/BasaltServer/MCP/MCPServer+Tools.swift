@@ -324,12 +324,20 @@ extension MCPServer {
         case depthDiagnostics = "depth_diagnostics"
         case outlierProfile = "outlier_profile"
         case causalSweep = "causal_sweep"
+        case rewardSHAP = "reward_shap"
+        case explainInteractions = "explain_interactions"
+        case xrayFaithfulness = "xray_faithfulness"
+        case vlmAttribution = "vlm_attribution"
         case overlayExport = "overlay_export"
         case overlayImport = "overlay_import"
         case adapterCompose = "adapter_compose"
         case rubricValidate = "rubric_validate"
         case rubricScore = "rubric_score"
         case rubricGenerate = "rubric_generate"
+        case sarmAttribute = "sarm_attribute"
+        case sarmSteer = "sarm_steer"
+        case circuitInfer = "circuit_infer"
+        case klDecompose = "kl_decompose"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -337,17 +345,39 @@ extension MCPServer {
     }
 
     func runExtraDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+        if let result = try await runAttributionExtraDiagnostic(tool, args: args) {
+            return result
+        }
+        return try await runControlExtraDiagnostic(tool, args: args)
+    }
+
+    private func runAttributionExtraDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult? {
         switch tool {
-        case .phasorProbe: try await phasorProbe(args)
-        case .depthDiagnostics: try await depthDiagnostics(args)
-        case .outlierProfile: try await outlierProfile(args)
-        case .causalSweep: try await causalSweep(args)
+        case .phasorProbe: return try await phasorProbe(args)
+        case .depthDiagnostics: return try await depthDiagnostics(args)
+        case .outlierProfile: return try await outlierProfile(args)
+        case .causalSweep: return try await causalSweep(args)
+        case .rewardSHAP: return try await rewardSHAP(args)
+        case .explainInteractions: return try await explainInteractions(args)
+        case .xrayFaithfulness: return try await xrayFaithfulness(args)
+        case .vlmAttribution: return try await vlmAttribution(args)
+        default: return nil
+        }
+    }
+
+    private func runControlExtraDiagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+        switch tool {
         case .overlayExport: try await overlayExport(args)
         case .overlayImport: try await overlayImport(args)
         case .adapterCompose: try await adapterCompose(args)
         case .rubricValidate: try rubricValidate(args)
         case .rubricScore: try await rubricScore(args)
         case .rubricGenerate: try rubricGenerate(args)
+        case .sarmAttribute: try await sarmAttribute(args)
+        case .sarmSteer: try await sarmSteer(args)
+        case .circuitInfer: try circuitInfer(args)
+        case .klDecompose: try await klDecompose(args)
+        default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }
     }
 
@@ -389,6 +419,17 @@ extension MCPServer {
         do throws(BasaltError) {
             return .json(try await orchestrator.research { model throws(BasaltError) in
                 try await ResearchCall.lab(model).runCausalSweep(request)
+            })
+        } catch {
+            throw MCPFailure(error)
+        }
+    }
+
+    private func xrayFaithfulness(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+        let request = try FaithfulnessRequest(mcp: args)
+        do throws(BasaltError) {
+            return .json(try await orchestrator.research { model throws(BasaltError) in
+                try await ResearchCall.lab(model).runFaithfulness(request)
             })
         } catch {
             throw MCPFailure(error)

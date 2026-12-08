@@ -238,9 +238,12 @@ extension MCPToolCatalog {
         let research = ResearchTool.allCases.map { MCPToolDescriptor(name: $0.rawValue, description: $0.summary, inputSchema: $0.schema) }
         let candidates = list.tools + [generateVideo] + research + containerDescriptors + [
             introspectDescriptor, phasorProbeDescriptor, depthDiagnosticsTool,
-            outlierProfileDescriptor, causalSweepDescriptor, selfEditStartDescriptor, selfEditStatusDescriptor,
+            outlierProfileDescriptor, causalSweepDescriptor, rewardSHAPDescriptor,
+            explainInteractionsDescriptor, faithfulnessDescriptor, vlmAttributionDescriptor,
+            selfEditStartDescriptor, selfEditStatusDescriptor,
             overlayExportDescriptor, overlayImportDescriptor, adapterComposeDescriptor,
             rubricValidateDescriptor, rubricScoreDescriptor, rubricGenerateDescriptor,
+            sarmAttributeDescriptor, sarmSteerDescriptor, circuitInferDescriptor, klDecomposeDescriptor,
         ]
         return MCPToolsList(tools: candidates.filter { descriptor in
             if MCPToolName(rawValue: descriptor.name) != nil {

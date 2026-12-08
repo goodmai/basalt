@@ -54,7 +54,7 @@ extension PPOTrainer {
 
     private static func scoreAndComputeGAE(
         raw: [RawPPORollout],
-        rewardHead: ScalarProjectionHead,
+        rewardHead: any RewardScoringHead,
         norm: any UnaryLayer,
         config: PPOConfig,
         model: any LanguageModel

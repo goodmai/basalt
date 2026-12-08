@@ -233,6 +233,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
         fixedStateBytes = Int64(linear) * Self.linearStateBytes(c, root: root)
             + Self.shortConvStateBytes(c, visits: kinds.count, kvHeads: kvHeads, headDim: headDim)
             + FastWeightFootprint.configFixedStateBytes(c)
+            + Self.pleFixedStateBytes(c)
         quantizedGroupSize = Self.quantizedGroupSize(keyDim: global.keyDim, valueDim: global.valueDim)
             ?? Self.defaultQuantizedGroupSize
         isFromConfig = true
@@ -426,6 +427,18 @@ extension KVCacheGeometry {
             return Int64(conv + recurrent)
         }
         return raonLinearStateBytes(c, root: root) ?? bailingLinearStateBytes(c)
+    }
+
+    static func pleFixedStateBytes(_ c: [String: Any]) -> Int64 {
+        guard let pleIds = c["ple_layer_ids"] as? [Int], !pleIds.isEmpty,
+              let hidden = c["hidden_size"] as? Int, hidden > 0 else { return 0 }
+        let hcCount = max(1, c["hc_count"] as? Int ?? 4)
+        let convKernel = max(1, c["ple_conv_kernel_size"] as? Int ?? 4)
+        let ngramSize = max(1, (c["ngram_size"] as? Int) ?? (c["ple_ngram_size"] as? Int) ?? 2)
+        let convStateLen = max(0, (convKernel - 1) * ngramSize)
+        let convBytes = Int64(convStateLen) * Int64(hcCount * hidden) * Int64(activationBytes)
+        let contextTokenBytes = Int64(max(0, ngramSize - 1)) * 8
+        return Int64(pleIds.count) * (convBytes + contextTokenBytes)
     }
 
     public static func raonLayerCounts(_ root: [String: Any]) -> (linear: Int, full: Int)? {

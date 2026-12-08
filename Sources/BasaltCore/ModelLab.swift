@@ -18,11 +18,18 @@ public protocol ModelLab: ModelResearch {
     func phasorProbe(_ request: PhasorProbeRequest) async throws(BasaltError) -> PhasorProbeSummary
     func runDepthDiagnostics(_ request: DepthDiagnosticsRequest) async throws(BasaltError) -> DepthDiagnosticsReport
     func runCausalSweep(_ request: CausalSweepRequest) async throws(BasaltError) -> CausalSweepReport
+    func runFaithfulness(_ request: FaithfulnessRequest) async throws(BasaltError) -> FaithfulnessReport
     func runOutlierProfile(_ request: OutlierProfileRequest) async throws(BasaltError) -> OutlierProfileReport
+    func runSARMAttribute(_ request: SARMAttributeRequest) async throws(BasaltError) -> SARMFeatureAttribution
+    func runSARMSteer(_ request: SARMSteerRequest) async throws(BasaltError) -> SARMSteerReport
+    func runRewardSHAP(_ request: RewardSHAPRequest) async throws(BasaltError) -> RewardSHAPReport
+    func explainInteractions(_ request: InteractionExplainRequest) async throws(BasaltError) -> InteractionExplainReport
+    func runVLMAttribution(_ request: CrossModalAttributionRequest) async throws(BasaltError) -> CrossModalAttributionReport
     func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport
     func exportOverlay(_ id: OverlayID) async throws(BasaltError) -> OverlayManifest
     func importOverlay(_ manifest: OverlayManifest, gate: GateRequest?) async throws(BasaltError) -> AdapterVerdict
     func composeAdapters(_ request: AdapterComposeRequest) async throws(BasaltError) -> AdapterComposeResult
+    func distillAdditiveEBM(_ request: AdditiveEBMDistillRequest) async throws(BasaltError) -> AdditiveEBMDistillReport
     func runSelfEdit(
         _ request: SelfEditRunRequest,
         editor: (any EditSessionEditor)?,
@@ -62,8 +69,26 @@ extension ModelLab {
     public func runCausalSweep(_ request: CausalSweepRequest) async throws(BasaltError) -> CausalSweepReport {
         throw Self.unavailable("causal sweep")
     }
+    public func runFaithfulness(_ request: FaithfulnessRequest) async throws(BasaltError) -> FaithfulnessReport {
+        throw Self.unavailable("faithfulness attribution")
+    }
     public func runOutlierProfile(_ request: OutlierProfileRequest) async throws(BasaltError) -> OutlierProfileReport {
         throw Self.unavailable("outlier profile")
+    }
+    public func runSARMAttribute(_ request: SARMAttributeRequest) async throws(BasaltError) -> SARMFeatureAttribution {
+        throw Self.unavailable("SARM attribution")
+    }
+    public func runSARMSteer(_ request: SARMSteerRequest) async throws(BasaltError) -> SARMSteerReport {
+        throw Self.unavailable("SARM steering")
+    }
+    public func runRewardSHAP(_ request: RewardSHAPRequest) async throws(BasaltError) -> RewardSHAPReport {
+        throw Self.unavailable("reward SHAP")
+    }
+    public func explainInteractions(_ request: InteractionExplainRequest) async throws(BasaltError) -> InteractionExplainReport {
+        throw Self.unavailable("interaction explanation")
+    }
+    public func runVLMAttribution(_ request: CrossModalAttributionRequest) async throws(BasaltError) -> CrossModalAttributionReport {
+        throw Self.unavailable("VLM attribution")
     }
     public func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport {
         throw Self.unavailable("corpus training")
@@ -76,6 +101,9 @@ extension ModelLab {
     }
     public func composeAdapters(_ request: AdapterComposeRequest) async throws(BasaltError) -> AdapterComposeResult {
         throw Self.unavailable("adapter composition")
+    }
+    public func distillAdditiveEBM(_ request: AdditiveEBMDistillRequest) async throws(BasaltError) -> AdditiveEBMDistillReport {
+        throw Self.unavailable("additive EBM distillation")
     }
     public func runSelfEdit(
         _ request: SelfEditRunRequest,

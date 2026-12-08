@@ -339,6 +339,7 @@ extension RESTServer {
             .withResearchTools(researchTools)
             .withToolFilter(toolFilter)
             .withHITLApprovals(hitlApprovals)
+            .withEmbeddings(embeddings)
         var services = GraphServices(
             toolExecutor: { name, args throws(BasaltError) in try await mcp.invokeInProcess(name, arguments: args) },
             semanticCache: SemanticCacheActor(embedder: embeddings),
@@ -402,6 +403,9 @@ extension RESTServer {
         "/v1/messages":            { "post": { "summary": "Anthropic-compatible messages API" } },
         "/v1/score":               { "post": { "summary": "Top-k logprobs of supplied completion token ids after chat messages, in one forward pass (teacher for on-policy distill)" } },
         "/v1/xray/tokens":         { "post": { "summary": "Per-token output probabilities, entropy, top-2 margin, hallucination risk, and per-layer head/MoE-expert/logit-lens attribution" } },
+        "/v1/xray/circuit":        { "post": { "summary": "Exact (Causal) Probabilistic Circuit inference: eval, marginal, conditional, MPE, and Pearl do-interventions (admin-only, --research-tools)" } },
+        "/v1/xray/kl-decompose":   { "post": { "summary": "Additive EBM KL-divergence mode decomposition (orders 0..3) and live-model concept co-occurrence distillation (admin-only, --research-tools)" } },
+        "/v1/xray/vlm-attribution": { "post": { "summary": "FIxLIP 2nd-order Banzhaf and ProxySHAP cross-modal attribution on SigLIP-2 and VLMs (requires serve --research-tools)" } },
         "/v1/embeddings":          { "post": { "summary": "OpenAI-compatible embeddings (serve --embedding-model)" } },
         "/v1/health/live":         { "get":  { "summary": "Liveness: 200 while the process serves HTTP" } },
         "/v1/health/ready":        { "get":  { "summary": "Readiness: 200 once the chat model and every resident compose model can serve, 503 with the models still waiting" } },

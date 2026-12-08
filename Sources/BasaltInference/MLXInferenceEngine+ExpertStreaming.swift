@@ -195,9 +195,10 @@ extension MLXInferenceEngine {
         }
         if configuration.pleOnDisk || autoPLEOnDisk {
             let attached = await container.perform { context -> Bool in
-                guard let qwen4Exp = context.model as? Qwen4ExpModel,
-                      let rowStore = try? NGramRowStore(directory: directory) else { return false }
-                qwen4Exp.attachNGramRowStore(rowStore)
+                guard let pleHost = context.model as? any Qwen4PLEHost else { return false }
+                let cfg = NGramRowStoreConfig(layerID: pleHost.pleConfiguration.pleLayerIdx)
+                guard let rowStore = try? NGramRowStore(directory: directory, config: cfg) else { return false }
+                pleHost.attachNGramRowStore(rowStore, layerIdx: nil)
                 return true
             }
             if attached {

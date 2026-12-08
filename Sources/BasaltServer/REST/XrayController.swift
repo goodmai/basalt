@@ -36,16 +36,27 @@ public struct FrontierTelemetryResponse: Sendable, Codable {
 }
 
 struct XrayController: Sendable {
+    static let interactionsBodyLimit = ExplainabilityLimits.interactionsBodyLimit
     let orchestrator: any ModelOrchestrating
     var researchTools: Bool = false
     var toolFilter: MCPToolFilter = .standard
     var readModel: ReadModelSource? = nil
+    var allowedHeadRoots: [URL] = SARMHeadPathPolicy.defaultAllowedRoots()
+    var rewardHeadRoots: [URL]? = nil
+    var embeddings: (any EmbeddingEngine)? = nil
 
     func add(to group: RouterGroup<BasicRequestContext>) {
         group.get("/xray/inspect", use: inspect)
         group.post("/xray/depth", use: depth)
         group.post("/xray/outliers", use: outliers)
         group.post("/xray/causal", use: causal)
+        addSARMRoutes(to: group)
+        group.post("/xray/reward-shap", use: rewardSHAP)
+        group.post("/xray/circuit", use: circuit)
+        group.post("/xray/kl-decompose", use: klDecompose)
+        group.post("/xray/interactions", use: interactions)
+        group.post("/xray/faithfulness", use: faithfulness)
+        group.post("/xray/vlm-attribution", use: vlmAttribution)
         group.get("/telemetry/frontier", use: frontierTelemetry)
     }
 
@@ -98,6 +109,18 @@ struct XrayController: Sendable {
     }
 
     @Sendable
+    func interactions(request: Request, context: BasicRequestContext) async throws -> Response {
+        guard toolFilter.allows("explain_interactions", researchTools: researchTools) else {
+            return Self.researchDisabledResponse(tool: "explain_interactions")
+        }
+        return try await postJSON(request, path: "/v1/xray/interactions", bodyLimit: Self.interactionsBodyLimit) { (dto: InteractionExplainRequest) in
+            try await orchestrator.research { model throws(BasaltError) in
+                try await ResearchCall.lab(model).explainInteractions(dto)
+            }
+        }
+    }
+
+    @Sendable
     func frontierTelemetry(request: Request, context: BasicRequestContext) async throws -> Response {
         let source = readModel ?? ReadModelSource(orchestrator: orchestrator)
         let snapshot = await source.snapshot()
@@ -112,12 +135,13 @@ struct XrayController: Sendable {
         return Self.jsonResponse(try JSONEncoder().encode(payload))
     }
 
-    private func postJSON<Req: Decodable & Sendable, Res: Encodable & Sendable>(
+    func postJSON<Req: Decodable & Sendable, Res: Encodable & Sendable>(
         _ request: Request,
         path: String,
+        bodyLimit: Int = ChatPipeline.textBodyLimit,
         run: (Req) async throws -> Res
     ) async throws -> Response {
-        let buffer = try await request.body.collect(upTo: ChatPipeline.textBodyLimit)
+        let buffer = try await request.body.collect(upTo: bodyLimit)
         let data = Data(buffer.readableBytesView)
         let dto: Req
         do {
@@ -138,7 +162,7 @@ struct XrayController: Sendable {
         }
     }
 
-    private static func researchDisabledResponse(tool: String) -> Response {
+    static func researchDisabledResponse(tool: String) -> Response {
         ProviderErrorResponse.response(
             status: .forbidden,
             message: "\(tool) is disabled; start the server with serve --research-tools (or --mcp-enable \(tool))",
@@ -146,7 +170,7 @@ struct XrayController: Sendable {
         )
     }
 
-    private static func jsonResponse(_ data: Data) -> Response {
+    static func jsonResponse(_ data: Data) -> Response {
         var headers = HTTPFields()
         headers[.contentType] = "application/json; charset=utf-8"
         return Response(status: .ok, headers: headers, body: .init(byteBuffer: ByteBuffer(data: data)))

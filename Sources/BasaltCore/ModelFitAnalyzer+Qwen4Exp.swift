@@ -18,6 +18,7 @@ public struct Qwen4ExpTierRecommendation: Sendable, Equatable, Codable {
 
 extension ModelFitAnalyzer {
     public static let ssdResidentPLEKeyMarker = "ple.ple_embedding.ngram_embedding.shards."
+    public static let ssdResidentPLEBaseMarker = "ple.ple_embedding.ngram_embedding."
     public static let defaultNGramRowCacheBytes = ByteCount(128 * 1_048_576)
     public static let perLayerTableKeyMarker = "embed_tokens_per_layer."
 
@@ -31,7 +32,22 @@ extension ModelFitAnalyzer {
     }
 
     public static func isSSDResidentPLEKey(_ key: String) -> Bool {
-        key.hasPrefix(ssdResidentPLEKeyMarker) || key.contains("." + ssdResidentPLEKeyMarker)
+        let suffix: Substring
+        if key.hasPrefix(ssdResidentPLEBaseMarker) {
+            suffix = key.dropFirst(ssdResidentPLEBaseMarker.count)
+        } else if let range = key.range(of: "." + ssdResidentPLEBaseMarker) {
+            suffix = key[range.upperBound...]
+        } else {
+            return false
+        }
+        if suffix.hasPrefix("shards.") || suffix.hasPrefix("shard_") {
+            return true
+        }
+        if suffix == "weight" || suffix == "scales" || suffix == "biases" {
+            return true
+        }
+        guard let dot = suffix.firstIndex(of: ".") else { return false }
+        return Int(suffix[..<dot]) != nil
     }
 
     public static func isPerLayerTableKey(_ key: String) -> Bool {
@@ -200,7 +216,26 @@ extension ModelFitAnalyzer {
 
 extension MemoryEvaluator {
     public static func qwen4ExpRecommendation(for tier: ComposeMemoryTier) -> Qwen4ExpTierRecommendation {
-        let spec = qwen4ExpTierSpec(for: tier)
+        buildRecommendation(for: tier, spec: qwen4ExpTierSpec(for: tier), ngramResident: false)
+    }
+
+    public static func qwen4ExpRecommendation(for resources: SystemProfiler.SystemResources) -> Qwen4ExpTierRecommendation {
+        qwen4ExpRecommendation(for: ComposeMemoryTier.detect(ramGB: resources.totalRAMGB))
+    }
+
+    public static func qwen4Moe35BRecommendation(for tier: ComposeMemoryTier) -> Qwen4ExpTierRecommendation {
+        buildRecommendation(for: tier, spec: qwen4Moe35BTierSpec(for: tier), ngramResident: tier.nominalGB >= 96)
+    }
+
+    public static func qwen4Moe35BRecommendation(for resources: SystemProfiler.SystemResources) -> Qwen4ExpTierRecommendation {
+        qwen4Moe35BRecommendation(for: ComposeMemoryTier.detect(ramGB: resources.totalRAMGB))
+    }
+
+    private static func buildRecommendation(
+        for tier: ComposeMemoryTier,
+        spec: Qwen4ExpSpec,
+        ngramResident: Bool
+    ) -> Qwen4ExpTierRecommendation {
         let gib = Double(ExpertArenaPlanner.gib)
         let totalBytes = ByteCount(Int64(tier.nominalGB) * ExpertArenaPlanner.gib)
         let workingSetBytes = ByteCount(Int64((tier.workingSetGB * gib).rounded()))
@@ -223,7 +258,7 @@ extension MemoryEvaluator {
             alternativePack: spec.alternative,
             mode: plan.mode,
             mtpEnabled: plan.mode == .resident,
-            ngramResident: false,
+            ngramResident: ngramResident,
             recommendedPromptChunkTokens: plan.recommendedPromptChunkTokens,
             estimatedDenseGB: spec.denseGB,
             estimatedExpertsGB: spec.expertsGB,
@@ -234,10 +269,6 @@ extension MemoryEvaluator {
         )
     }
 
-    public static func qwen4ExpRecommendation(for resources: SystemProfiler.SystemResources) -> Qwen4ExpTierRecommendation {
-        qwen4ExpRecommendation(for: ComposeMemoryTier.detect(ramGB: resources.totalRAMGB))
-    }
-
     private struct Qwen4ExpSpec {
         let primary: String
         let alternative: String
@@ -245,6 +276,23 @@ extension MemoryEvaluator {
         let expertsGB: Double
         let kvGB: Double
         let scratchGB: Double
+    }
+
+    private static func qwen4Moe35BTierSpec(for tier: ComposeMemoryTier) -> Qwen4ExpSpec {
+        switch tier {
+        case .gb16:
+            Qwen4ExpSpec(primary: "mlx-community/Qwen4-35B-A3B-3bit-text", alternative: "mlx-community/Qwen4-35B-A3B-4bit", denseGB: 2.2, expertsGB: 12.2, kvGB: 0.4, scratchGB: 1.2)
+        case .gb24:
+            Qwen4ExpSpec(primary: "mlx-community/Qwen4-35B-A3B-3bit-text", alternative: "mlx-community/Qwen4-35B-A3B-4bit", denseGB: 2.2, expertsGB: 12.2, kvGB: 0.6, scratchGB: 1.4)
+        case .gb36:
+            Qwen4ExpSpec(primary: "mlx-community/Qwen4-35B-A3B-4bit", alternative: "mlx-community/Qwen4-35B-A3B-3bit-text", denseGB: 2.8, expertsGB: 16.5, kvGB: 1.0, scratchGB: 1.6)
+        case .gb48, .gb64:
+            Qwen4ExpSpec(primary: "mlx-community/Qwen4-35B-A3B-4bit", alternative: "mlx-community/Qwen4-35B-A3B-6bit", denseGB: 2.8, expertsGB: 16.5, kvGB: 1.6, scratchGB: 1.8)
+        case .gb96, .gb128:
+            Qwen4ExpSpec(primary: "mlx-community/Qwen4-35B-A3B-4bit", alternative: "Qwen/Qwen4-35B-A3B", denseGB: 3.2, expertsGB: 16.5, kvGB: 2.4, scratchGB: 2.0)
+        case .gb192, .gb256:
+            Qwen4ExpSpec(primary: "Qwen/Qwen4-35B-A3B", alternative: "mlx-community/Qwen4-35B-A3B-8bit", denseGB: 6.4, expertsGB: 64.0, kvGB: 4.0, scratchGB: 3.0)
+        }
     }
 
     private static func qwen4ExpTierSpec(for tier: ComposeMemoryTier) -> Qwen4ExpSpec {

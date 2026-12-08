@@ -17,6 +17,11 @@ struct XrayCommand: AsyncParsableCommand {
             Depth.self,
             Outliers.self,
             Causal.self,
+            RewardSARM.self,
+            RewardSHAP.self,
+            XrayExplainCommand.self,
+            Faithfulness.self,
+            VLMAttr.self,
         ],
         defaultSubcommand: Inspect.self
     )

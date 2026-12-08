@@ -192,7 +192,12 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
 }
 
 extension MLXInferenceEngine {
+    private static let registerQwen4ProcessorResolver: Void = {
+        VLMProcessorLoadingRegistry.shared.register(Qwen4ProcessorLoadingResolver())
+    }()
+
     static func registerQwen4Aliases() async {
+        _ = registerQwen4ProcessorResolver
         for type in Qwen4Model.supportedModelTypes {
             await LLMTypeRegistry.shared.registerModelType(type) { data in
                 try Qwen4Model(configurationData: data)
@@ -203,7 +208,11 @@ extension MLXInferenceEngine {
                 try Qwen4ExpModel(configurationData: data)
             }
             await VLMTypeRegistry.shared.registerModelType(type) { data in
-                try Qwen4ExpModel(configurationData: data)
+                let config = try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data).validated()
+                if type == Qwen4ExpModel.moeModelType, config.base.visionConfig != nil, !config.languageModelOnly {
+                    return Qwen4MoeVLModel(config)
+                }
+                return Qwen4ExpModel(config)
             }
         }
         await VLMTypeRegistry.shared.registerModelType(Qwen4Model.modelType) { data in

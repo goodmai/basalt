@@ -242,13 +242,13 @@ public enum ExpertStreamingLoader {
         )
         let shardURLs = shards.map(\.url)
         try await container.perform {
-            if let qwen4Exp = $0.model as? Qwen4ExpModel, ssdResident > .zero {
+            if let pleHost = $0.model as? any Qwen4PLEHost, ssdResident > .zero {
                 let pleCfg = NGramRowStoreConfig(
                     maxCacheBytes: budget.streaming.ngramRowCacheBytes ?? ModelFitAnalyzer.defaultNGramRowCacheBytes,
-                    layerID: qwen4Exp.configuration.pleLayerIdx
+                    layerID: pleHost.pleConfiguration.pleLayerIdx
                 )
                 let rowStore = try NGramRowStore(shards: shardURLs, config: pleCfg)
-                qwen4Exp.attachNGramRowStore(rowStore)
+                pleHost.attachNGramRowStore(rowStore, layerIdx: nil)
             }
             guard let installed = Self.store(in: $0.model) else { return }
             try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)

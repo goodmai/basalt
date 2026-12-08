@@ -81,6 +81,26 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         ["/v1/graphql", "/api/v1/graphql"]
     }
 
+    private static var rewardSHAPPaths: Set<String> {
+        ["/v1/xray/reward-shap", "/api/v1/xray/reward-shap"]
+    }
+
+    private static var xrayCircuitPaths: Set<String> {
+        ["/v1/xray/circuit", "/v1/xray/kl-decompose", "/api/v1/xray/circuit", "/api/v1/xray/kl-decompose"]
+    }
+
+    private static var xrayInteractionsPaths: Set<String> {
+        ["/v1/xray/interactions", "/api/v1/xray/interactions"]
+    }
+
+    private static var faithfulnessPaths: Set<String> {
+        ["/v1/xray/faithfulness", "/api/v1/xray/faithfulness"]
+    }
+
+    private static var vlmAttributionPaths: Set<String> {
+        ["/v1/xray/vlm-attribution", "/api/v1/xray/vlm-attribution"]
+    }
+
     private static func isRubricPath(_ normalized: String) -> Bool {
         normalized.hasPrefix("/v1/models/rubric") || normalized.hasPrefix("/api/v1/models/rubric")
     }
@@ -104,6 +124,11 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             (composeAdapterPaths, ModelsComposeController.bodyLimit),
             (composeControlPaths, ComposeController.bodyLimit),
             (graphQLPaths, GraphQLController.bodyLimit),
+            (rewardSHAPPaths, XrayController.rewardSHAPBodyLimit),
+            (xrayCircuitPaths, XrayController.circuitBodyLimit),
+            (xrayInteractionsPaths, XrayController.interactionsBodyLimit),
+            (faithfulnessPaths, XrayController.faithfulnessBodyLimit),
+            (vlmAttributionPaths, XrayController.vlmBodyLimit),
             (oneMBPaths, 1024 * 1024),
         ]
     }
