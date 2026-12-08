@@ -102,7 +102,7 @@ struct ComposeSearchController: Sendable {
                 )
             }
             let target = try await resolveTarget(body)
-            let evaluator = makeEvaluator(baseSystem: target.baseSystem, targets: target.targets)
+            let evaluator = makeEvaluator(graphName: target.graphName, baseSystem: target.baseSystem, targets: target.targets)
             let searcher = GraphStructureSearch(evaluator: evaluator, library: services.harnessLibrary)
             let result = try await searcher.search(
                 spec: target.spec,
@@ -164,9 +164,9 @@ private extension ComposeSearchController {
             spec.version = 3
             spec.hasPipeline = false
             spec.graphs[graphName] = graph
-            let issues = ComposeGraphValidator.validate(spec)
-            if let first = issues.first {
-                throw .invalidRequestStructure(details: "\(first.path): \(first.message)")
+            let gate = ComposeGraphMutator.validate(graph, name: graphName, in: spec)
+            if !gate.isValid, let first = gate.reasons.first {
+                throw .invalidRequestStructure(details: first)
             }
             let targets = Dictionary(uniqueKeysWithValues: models.keys.map { ($0, LocalAnswer(orchestrator) as any AnswerTarget) })
             return (spec, graphName, nil, targets)
@@ -191,13 +191,15 @@ private extension ComposeSearchController {
     }
 
     func makeEvaluator(
+        graphName: String,
         baseSystem: GraphRuntimeSystem?,
         targets: [String: any AnswerTarget]
     ) -> GraphEvaluator {
         let chat = orchestrator
         let svc = services
         return GraphEvaluator { graph, spec, input in
-            var runtime = baseSystem ?? GraphRuntimeSystem(name: ComposeSpec.defaultPipeline, spec: graph, targets: targets)
+            var runtime = baseSystem ?? GraphRuntimeSystem(name: graphName, spec: graph, targets: targets)
+            runtime.name = graphName
             runtime.spec = graph
             runtime.allGraphs = spec.graphs
             let runner = GraphRunner(chat: chat, system: runtime, services: svc)

@@ -52,12 +52,15 @@ public final class MoshiModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
 
     public var loraLayers: [Module] { transformer }
 
-    public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
-        (0 ..< configuration.numHiddenLayers).map { _ in KVCacheSimple() }
+    public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        try (0 ..< configuration.numHiddenLayers).map { _ in
+            try makeAttentionKVCache(parameters: parameters)
+        }
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let hidden = forwardTemporal(inputsEmbeds: textEmb(inputs), cache: cache)
+        let maxText = Int32(textEmb.weight.dim(0) - 1)
+        let hidden = forwardTemporal(inputsEmbeds: textEmb(clip(inputs, min: 0, max: maxText)), cache: cache)
         return projectTextLogits(hidden)
     }
 
@@ -82,8 +85,9 @@ public final class MoshiModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
         cache: [KVCache],
         sampling: MoshiStepSampling = .greedy
     ) -> MoshiFrameStepResult {
+        let frameIdx = cache.first?.offset ?? 0
         let maxAudio = Int32(configuration.audioEmbeddingVocabSize - 1)
-        let maxText = Int32(configuration.textVocabSize - 1)
+        let maxText = Int32(textEmb.weight.dim(0) - 1)
         var fused = textEmb(clip(textToken, min: 0, max: maxText))
         let agentCount = min(configuration.numAgentCodebooks, agentAudioCodes.dim(-1))
         for q in 0 ..< agentCount {
@@ -98,8 +102,14 @@ public final class MoshiModel: Module, LLMModel, KVCacheDimensionProvider, LoRAM
         let temporalHidden = forwardTemporal(inputsEmbeds: fused.expandedDimensions(axis: 1), cache: cache)
             .squeezed(axis: 1)
         let textLogits = projectTextLogits(temporalHidden)
-        let nextText = sampling.sample(textLogits, stepOffset: 0)
-        let depth = depformer.generate(temporalHidden: temporalHidden, textToken: nextText, sampling: sampling)
+        let baseOffset = frameIdx * (configuration.numAgentCodebooks + 1)
+        let nextText = sampling.sample(textLogits, stepOffset: baseOffset)
+        let depth = depformer.generate(
+            temporalHidden: temporalHidden,
+            textToken: nextText,
+            sampling: sampling,
+            stepOffsetBase: baseOffset + 1
+        )
         return MoshiFrameStepResult(
             textToken: nextText,
             agentAudioCodes: depth.codes,

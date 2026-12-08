@@ -68,7 +68,7 @@ for stage in stages {
 
 let rulesAll = try runCLI(["rules", "--json"])
 let rulesDecoded = (try? JSONSerialization.jsonObject(with: Data(rulesAll.stdout.utf8)) as? [[String: Any]]) ?? []
-expect(rulesAll.status == 0 && rulesDecoded.count == 13, "rules count == 13", rulesAll.stderr)
+expect(rulesAll.status == 0 && rulesDecoded.count == 15, "rules count == 15", rulesAll.stderr)
 
 let ruleDJ3 = try runCLI(["rules", "--id", "DJ-3", "--json"])
 expect(ruleDJ3.status == 0 && ruleDJ3.stdout.contains("resolvingSymlinksInPath"), "rules filter DJ-3")
@@ -84,6 +84,10 @@ let ruleDJ12 = try runCLI(["rules", "--id", "DJ-12", "--json"])
 expect(ruleDJ12.status == 0 && ruleDJ12.stdout.contains("ObjectIdentifier"), "rules filter DJ-12")
 let ruleDJ13 = try runCLI(["rules", "--id", "DJ-13", "--json"])
 expect(ruleDJ13.status == 0 && ruleDJ13.stdout.contains("invalidateCompiledTraces"), "rules filter DJ-13")
+let ruleDJ14 = try runCLI(["rules", "--id", "DJ-14", "--json"])
+expect(ruleDJ14.status == 0 && ruleDJ14.stdout.contains("allowCodeSandbox"), "rules filter DJ-14")
+let ruleDJ15 = try runCLI(["rules", "--id", "DJ-15", "--json"])
+expect(ruleDJ15.status == 0 && ruleDJ15.stdout.contains("OrderedJSON"), "rules filter DJ-15")
 
 let tempRoot = FileManager.default.temporaryDirectory.appending(path: "defect-journal-test-\(UUID().uuidString)")
 try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -177,6 +181,17 @@ struct BadAdapter {
     func swapWithoutInvalidate(_ owner: FakeModel, _ draft: FakeModel) {
         owner.update(modules: ModuleChildren.unflattened([("lm_head", draft)]))
     }
+    func unscrubbedProcess() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try p.run()
+    }
+    func orderedDupKeys(_ obj: FakeOrderedJSON) -> [String: Int] {
+        Dictionary(uniqueKeysWithValues: obj.members)
+    }
+    func silentEncode(_ value: Int) -> Data {
+        (try? JSONEncoder().encode(value)) ?? Data()
+    }
 }
 """.write(to: badAdapter, atomically: true, encoding: .utf8)
 
@@ -253,6 +268,18 @@ struct CleanAdapter {
     private func replaceLeaf(_ owner: FakeModel, _ draft: FakeModel) {
         owner.update(modules: ModuleChildren.unflattened([("lm_head", draft)]))
     }
+    func scrubbedProcess() throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        p.environment = ["PATH": "/usr/bin:/bin"]
+        try p.run()
+    }
+    func safeOrderedKeys(_ obj: FakeOrderedJSON) -> [String: Int] {
+        Dictionary(obj.members, uniquingKeysWith: { _, latest in latest })
+    }
+    func throwingEncode(_ value: Int) throws -> Data {
+        try JSONEncoder().encode(value)
+    }
 }
 """.write(to: cleanFile, atomically: true, encoding: .utf8)
 
@@ -295,9 +322,12 @@ expect(
         && badScan.stdout.contains("DJ-3") && badScan.stdout.contains("DJ-4") && badScan.stdout.contains("DJ-5")
         && badScan.stdout.contains("DJ-6") && badScan.stdout.contains("DJ-8") && badScan.stdout.contains("DJ-9")
         && badScan.stdout.contains("DJ-11") && badScan.stdout.contains("DJ-12") && badScan.stdout.contains("DJ-13")
+        && badScan.stdout.contains("DJ-14") && badScan.stdout.contains("DJ-15")
         && badScan.stdout.contains("dj11-file-gpu-lock") && badScan.stdout.contains("dj11-exit-in-defer-scope")
-        && badScan.stdout.contains("dj12-mirror-closure-cast") && badScan.stdout.contains("dj13-swap-without-invalidate"),
-    "scan catches DJ-1/2/3/4/5/6/8/9/11/12/13 violations and all 4 new scanners",
+        && badScan.stdout.contains("dj12-mirror-closure-cast") && badScan.stdout.contains("dj13-swap-without-invalidate")
+        && badScan.stdout.contains("dj14-unscrubbed-process-env") && badScan.stdout.contains("dj15-ordered-json-unique-keys")
+        && badScan.stdout.contains("dj15-silent-encode-empty-data"),
+    "scan catches DJ-1..15 violations and all DJ-11..15 scanners",
     badScan.stdout
 )
 

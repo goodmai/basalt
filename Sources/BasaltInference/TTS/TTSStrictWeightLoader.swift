@@ -214,7 +214,12 @@ extension TTSStrictWeightLoader {
                     reason: "\(family): shape mismatch for '\(key)': expected \(target.shape), got \(source.shape)"
                 )
             }
-            updates.append((key, source.asType(.float32)))
+            let preserveDtype = !target.dtype.isFloatingPoint
+                || !source.dtype.isFloatingPoint
+                || key.hasSuffix(".scales")
+                || key.hasSuffix(".biases")
+                || key.hasSuffix(".global_scale")
+            updates.append((key, preserveDtype ? source : source.asType(.float32)))
         }
         do {
             try model.update(parameters: ModuleParameters.unflattened(updates), verify: .all)

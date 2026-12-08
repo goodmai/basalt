@@ -91,6 +91,16 @@ package struct GraphRunner: Sendable {
         budgetKey: String? = nil,
         depth: Int = 1
     ) async throws(BasaltError) -> GraphRunResponse {
+        try await runWithReceipt(input, origin: origin, sessionId: sessionId, budgetKey: budgetKey, depth: depth).response
+    }
+
+    package func runWithReceipt(
+        _ input: GraphInput,
+        origin: RequestOrigin,
+        sessionId: String?,
+        budgetKey: String? = nil,
+        depth: Int = 1
+    ) async throws(BasaltError) -> (response: GraphRunResponse, runReceipt: ComposeRunReceipt) {
         guard depth <= ComposeGraphValidator.maxGraphDepth else {
             throw .invalidRequestStructure(details: "compose graph: maximum graph call depth (\(ComposeGraphValidator.maxGraphDepth)) exceeded")
         }
@@ -117,8 +127,15 @@ package struct GraphRunner: Sendable {
         )
         response.error = state.cancelledReason
         response.pipelineResponse = projectPipelineResponse(input: validInput, state: state, ms: ms)
-        await chat.telemetry.recordGraphRun(response)
-        return response
+        let recorded = await chat.telemetry.recordGraphRunAndReturnReceipt(response) ?? ComposeRunReceipt(
+            id: "run-0",
+            graph: response.graph,
+            startedAt: Date().addingTimeInterval(-Double(max(0, response.ms)) / 1000.0),
+            ms: response.ms,
+            status: response.cancelled ? "cancelled" : (response.steps.contains { $0.status == .failed || $0.status == .timeout } ? "failed" : "ok"),
+            steps: response.steps.sorted { $0.index < $1.index }.map(ComposeRunStepReceipt.init)
+        )
+        return (response, recorded)
     }
 
     private func driveGraph(state initial: GraphPlan.State, context: RunContext) async -> GraphPlan.State {
@@ -291,5 +308,12 @@ private extension GraphRunner {
             let receipt = GraphStepReceipt(id: step.id, index: snapshot.index, type: step.type, status: .cancelled, attempt: snapshot.attempt, error: "cancelled").withMetrics(ms: ms)
             return .fail(index: snapshot.index, status: .cancelled, error: "cancelled", receipt: receipt, retryable: false)
         }
+    }
+}
+
+extension TelemetryTracker {
+    func recordGraphRunAndReturnReceipt(_ response: GraphRunResponse) -> ComposeRunReceipt? {
+        recordGraphRun(response)
+        return coreState.runReceipts.last
     }
 }

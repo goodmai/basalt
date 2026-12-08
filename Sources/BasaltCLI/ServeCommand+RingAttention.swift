@@ -2,8 +2,10 @@ import ArgumentParser
 import BasaltCore
 
 extension ServeCommand {
-    func validateRingAttention() throws {
-        try validateRingHostfile()
+    func validateRingAttention(deferHostfileIfCompose: Bool = false) throws {
+        if !(deferHostfileIfCompose && experimental.ringAttention == nil) {
+            try validateRingHostfile()
+        }
         guard let shards = experimental.ringAttention else { return }
         let range = RingAttentionShards.range
         guard range.contains(shards) else {

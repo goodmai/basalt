@@ -50,48 +50,13 @@ struct PipelineRunner: Sendable {
     func run(
         _ request: PipelineRequest, graph: String = ComposeSpec.defaultPipeline, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
     ) async throws(BasaltError) -> PipelineResponse {
-        guard let swap = stages.swap else {
-            return try await runStages(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
-        }
-        do {
-            return try await swap.serial.boundedExclusively {
-                try await self.runStages(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
-            }
-        } catch {
-            throw error as? BasaltError ?? .cancelled
-        }
+        try await runWithReceipt(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey).response
     }
 
     func runStages(
         _ request: PipelineRequest, graph: String = ComposeSpec.defaultPipeline, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
     ) async throws(BasaltError) -> PipelineResponse {
-        let perceivers = await perceivers()
-        if let missing = PipelineCore.missingStage(request, perceivers: perceivers, hasDecisions: decisions != nil) { throw .invalidRequestStructure(details: missing) }
-        if stages.epistemic?.enabled == true, decisions == nil {
-            throw .invalidRequestStructure(details: "An epistemic gate needs a decision model; start basalt serve with --decision-model <self|repo|dir>.")
-        }
-        let started = ContinuousClock.now
-        let perception = try await perceiveStage(request, perceivers: perceivers)
-        let perceived = perception.perceived
-        let state = PipelineCore.state(perceived, text: request.text)
-        let typed = perceived.pages == nil && perceived.transcript == nil
-        let share = !typed && stages.shareMedia && decisions?.sharesPerceived == true
-        let media = share ? request.attachments.compactMap(\.media) : nil
-        let decideCtx = DecideContext(state: state, media: media, perceived: !typed)
-        let decided = try await decideWithEpistemic(
-            request, context: decideCtx,
-            by: typed || share ? decisions : decisions?.onDevice, origin: origin, sessionId: sessionId)
-        let executed = try await executeRoute(
-            request, state: state, typed: typed, decided: decided, origin: origin,
-            routing: RoutingIdentity(sessionId: sessionId, budgetKey: budgetKey))
-        var receipt = PipelineCore.receipt(
-            perception.receipts + [decided.receipt].compactMap { $0 }, replies: executed.replies, answers: executed.answers, ms: Self.elapsed(since: started))
-        receipt.swapMs = stages.swap == nil && stages.onDemand.isEmpty ? nil : PipelineCore.milliseconds(perception.swap)
-        receipt.epistemic = decided.epistemic
-        if decided.epistemic?.action == .escalate { receipt.escalated = true }
-        await chat.sessionLog?.logPipeline(origin: origin, sessionId: sessionId, receipt: receipt)
-        await chat.telemetry.recordPipeline(receipt, graph: graph, questions: request.questions, answers: executed.answers)
-        return PipelineResponse(perceived: perceived, answers: executed.answers, system2: executed.system2, receipt: receipt)
+        try await runStagesWithReceipt(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey).response
     }
 
     struct Perceived: Sendable {
@@ -234,5 +199,75 @@ struct PipelineRunner: Sendable {
 
     static func elapsed(since start: ContinuousClock.Instant) -> Int {
         PipelineCore.milliseconds(ContinuousClock.now - start)
+    }
+}
+
+extension PipelineRunner {
+    func runWithReceipt(
+        _ request: PipelineRequest, graph: String = ComposeSpec.defaultPipeline, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
+    ) async throws(BasaltError) -> (response: PipelineResponse, runReceipt: ComposeRunReceipt) {
+        guard let swap = stages.swap else {
+            return try await runStagesWithReceipt(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
+        }
+        do {
+            return try await swap.serial.boundedExclusively {
+                try await self.runStagesWithReceipt(request, graph: graph, origin: origin, sessionId: sessionId, budgetKey: budgetKey)
+            }
+        } catch {
+            throw error as? BasaltError ?? .cancelled
+        }
+    }
+
+    func runStagesWithReceipt(
+        _ request: PipelineRequest, graph: String = ComposeSpec.defaultPipeline, origin: RequestOrigin, sessionId: String?, budgetKey: String? = nil
+    ) async throws(BasaltError) -> (response: PipelineResponse, runReceipt: ComposeRunReceipt) {
+        let perceivers = await perceivers()
+        if let missing = PipelineCore.missingStage(request, perceivers: perceivers, hasDecisions: decisions != nil) { throw .invalidRequestStructure(details: missing) }
+        if stages.epistemic?.enabled == true, decisions == nil {
+            throw .invalidRequestStructure(details: "An epistemic gate needs a decision model; start basalt serve with --decision-model <self|repo|dir>.")
+        }
+        let started = ContinuousClock.now
+        let perception = try await perceiveStage(request, perceivers: perceivers)
+        let perceived = perception.perceived
+        let state = PipelineCore.state(perceived, text: request.text)
+        let typed = perceived.pages == nil && perceived.transcript == nil
+        let share = !typed && stages.shareMedia && decisions?.sharesPerceived == true
+        let media = share ? request.attachments.compactMap(\.media) : nil
+        let decideCtx = DecideContext(state: state, media: media, perceived: !typed)
+        let decided = try await decideWithEpistemic(
+            request, context: decideCtx,
+            by: typed || share ? decisions : decisions?.onDevice, origin: origin, sessionId: sessionId)
+        let executed = try await executeRoute(
+            request, state: state, typed: typed, decided: decided, origin: origin,
+            routing: RoutingIdentity(sessionId: sessionId, budgetKey: budgetKey))
+        var receipt = PipelineCore.receipt(
+            perception.receipts + [decided.receipt].compactMap { $0 }, replies: executed.replies, answers: executed.answers, ms: Self.elapsed(since: started))
+        receipt.swapMs = stages.swap == nil && stages.onDemand.isEmpty ? nil : PipelineCore.milliseconds(perception.swap)
+        receipt.epistemic = decided.epistemic
+        if decided.epistemic?.action == .escalate { receipt.escalated = true }
+        await chat.sessionLog?.logPipeline(origin: origin, sessionId: sessionId, receipt: receipt)
+        let recorded = await chat.telemetry.recordPipelineAndReturnReceipt(
+            receipt, graph: graph, questions: request.questions, answers: executed.answers
+        ) ?? ComposeRunReceipt(
+            id: "run-0",
+            graph: graph,
+            startedAt: Date().addingTimeInterval(-Double(max(0, receipt.ms)) / 1000.0),
+            ms: receipt.ms,
+            status: "ok",
+            steps: receipt.stages.map(ComposeRunStepReceipt.init)
+        )
+        return (PipelineResponse(perceived: perceived, answers: executed.answers, system2: executed.system2, receipt: receipt), recorded)
+    }
+}
+
+extension TelemetryTracker {
+    func recordPipelineAndReturnReceipt(
+        _ receipt: PipelineReceipt,
+        graph: String = ComposeSpec.defaultPipeline,
+        questions: [String: SystemOneQuestion] = [:],
+        answers: [String: PipelineAnswer] = [:]
+    ) -> ComposeRunReceipt? {
+        recordPipeline(receipt, graph: graph, questions: questions, answers: answers)
+        return coreState.runReceipts.last
     }
 }

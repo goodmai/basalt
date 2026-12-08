@@ -44,6 +44,7 @@ actor ComposeSlot {
         var control = ComposeControl(status: { await self.status() }, apply: { request throws(BasaltError) in try await self.apply(request) })
         control.preview = { request throws(BasaltError) in try await self.preview(request) }
         control.plan = { request throws(BasaltError) in try await self.plan(request) }
+        control.parseSpec = { request throws(BasaltError) in try ComposeHost.parse(request) }
         control.events = events
         return control
     }

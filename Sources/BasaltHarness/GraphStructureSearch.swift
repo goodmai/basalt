@@ -22,6 +22,7 @@ public actor GraphStructureSearch {
     private let evaluator: GraphEvaluator
     private let library: HarnessExperienceLibrary?
     private let now: @Sendable () -> Double
+    private let logger = BasaltLogger(module: "GraphStructureSearch")
     private var activeRunEpoch: UInt64 = 0
 
     public init(
@@ -66,11 +67,14 @@ public actor GraphStructureSearch {
         guard !evalTasks.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "compose search: at least one evaluation task is required")
         }
+        guard tasks.allSatisfy({ $0.weight.isFinite && $0.weight > 0 }) else {
+            throw BasaltError.invalidRequestStructure(details: "compose search: task weights must be finite and > 0")
+        }
         activeRunEpoch &+= 1
         let epoch = activeRunEpoch
         let startTime = now()
         let effectiveDomain = domain ?? spec.name
-        let avoided = try await loadAvoidedSignatures(domain: effectiveDomain, enabled: avoidFailedVariants)
+        let avoided = await loadAvoidedSignatures(domain: effectiveDomain, enabled: avoidFailedVariants)
         try ensureActive(epoch: epoch)
 
         var state = GraphSearchState(
@@ -112,14 +116,12 @@ private extension GraphStructureSearch {
             if !baseStopped {
                 try await runGenerations(spec: spec, state: &state, rng: &rng, epoch: epoch, startTime: startTime)
             }
-        } catch is CancellationError {
-            if epoch == activeRunEpoch {
-                state.markStopped("cancelled")
-                await persistShielded(state: state, startTime: startTime)
-            }
+            try ensureActive(epoch: epoch)
+        } catch let error where Self.isCancellation(error) {
+            state.markStopped("cancelled")
+            await persistShielded(state: state, startTime: startTime)
             throw CancellationError()
         }
-        try ensureActive(epoch: epoch)
         let run = state.toSearchRun(elapsedSeconds: max(0, now() - startTime), createdAt: ISO8601DateFormatter().string(from: Date()))
         await persistShielded(run: run)
         let emptyScore = GraphSearchScorer.aggregate([])
@@ -224,19 +226,30 @@ private extension GraphStructureSearch {
         startTime: Double
     ) async throws -> EvalOutcome {
         var evals: [GraphTaskEvaluation] = []
-        for task in state.tasks {
-            try ensureActive(epoch: epoch)
-            if let breach = state.budgetBreach(elapsedSeconds: max(0, now() - startTime)) {
-                return .budgetExhausted(breach, evals)
+        do {
+            for task in state.tasks {
+                try ensureActive(epoch: epoch)
+                if let breach = state.budgetBreach(elapsedSeconds: max(0, now() - startTime)) {
+                    return .budgetExhausted(breach, evals)
+                }
+                let input = task.asGraphInput(seed: state.budget.seed)
+                let response = try await evaluator.run(candidate.graph, spec, input)
+                try ensureActive(epoch: epoch)
+                let taskEval = GraphSearchScorer.evaluateTask(task, response: response)
+                state.recordRolloutUsage(tokens: taskEval.tokens, cost: taskEval.cost)
+                evals.append(taskEval)
             }
-            let input = task.asGraphInput(seed: state.budget.seed)
-            let response = try await evaluator.run(candidate.graph, spec, input)
-            try ensureActive(epoch: epoch)
-            let taskEval = GraphSearchScorer.evaluateTask(task, response: response)
-            state.recordRolloutUsage(tokens: taskEval.tokens, cost: taskEval.cost)
-            evals.append(taskEval)
+            return .complete(GraphSearchScorer.aggregate(evals, weights: state.taskWeights))
+        } catch let error where Self.isCancellation(error) {
+            state.recordIncompleteCandidate(candidate, partialEvaluations: evals, reason: "cancelled")
+            throw CancellationError()
         }
-        return .complete(GraphSearchScorer.aggregate(evals, weights: state.taskWeights))
+    }
+
+    static func isCancellation(_ error: any Error) -> Bool {
+        if error is CancellationError || Task.isCancelled { return true }
+        if case BasaltError.inferenceError("Cancelled") = error { return true }
+        return false
     }
 
     func ensureActive(epoch: UInt64) throws {
@@ -245,9 +258,14 @@ private extension GraphStructureSearch {
         }
     }
 
-    func loadAvoidedSignatures(domain: String, enabled: Bool) async throws -> Set<String> {
+    func loadAvoidedSignatures(domain: String, enabled: Bool) async -> Set<String> {
         guard enabled, let library else { return [] }
-        return (try? await library.failedVariantSignatures(domain: domain, kind: .composeGraph)) ?? []
+        do {
+            return try await library.failedVariantSignatures(domain: domain, kind: .composeGraph)
+        } catch {
+            logger.warn("failed to load avoided variant signatures for domain '\(domain)': \(error)")
+            return []
+        }
     }
 
     func persistShielded(state: GraphSearchState, startTime: Double) async {
@@ -257,8 +275,13 @@ private extension GraphStructureSearch {
 
     func persistShielded(run: SearchRun) async {
         guard let library else { return }
+        let log = logger
         await withTaskCancellationShield {
-            _ = try? await library.recordSearchRun(run)
+            do {
+                _ = try await library.recordSearchRun(run)
+            } catch {
+                log.warn("failed to persist search run '\(run.runId)': \(error)")
+            }
         }
     }
 }

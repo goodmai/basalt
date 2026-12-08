@@ -49,12 +49,13 @@ struct ModelsRubricController: Sendable {
         let data = try await collectBody(request)
         let rubric: RubricDefinition
         do {
-            if let envelope = try? JSONDecoder().decode(ValidateEnvelope.self, from: data) {
+            if let root = OrderedJSON.parse(data), root["rubric"] != nil {
+                let envelope = try JSONDecoder().decode(ValidateEnvelope.self, from: data)
                 rubric = envelope.rubric
+                try rubric.validate(prefix: "rubric")
             } else {
                 rubric = try RubricDefinition.decodeAndValidate(from: data, prefix: "rubric")
             }
-            try rubric.validate(prefix: "rubric")
         } catch {
             return badRequest(error.localizedDescription)
         }
@@ -74,6 +75,9 @@ struct ModelsRubricController: Sendable {
         do {
             req = try JSONDecoder().decode(ScoreRequest.self, from: data)
             try req.rubric.validate(prefix: "rubric")
+            if req.rubric.containsCodeCriterion {
+                throw BasaltError.invalidRequestStructure(details: "rubric: code sandbox criteria are disabled on /v1/models/rubric/score")
+            }
             if let fw = req.formatWeight, !fw.isFinite || fw < 0 {
                 throw BasaltError.invalidRequestStructure(details: "rubric: formatWeight must be finite and >= 0")
             }
@@ -84,6 +88,7 @@ struct ModelsRubricController: Sendable {
         let evaluator = RubricEvaluator(
             rubric: req.rubric,
             formatWeight: req.formatWeight ?? 0,
+            allowCodeSandbox: false,
             syncJudge: { _, _, criterion in logitsMap[criterion.id] }
         )
         let task = RLVRTask(prompt: req.prompt, answer: req.answer ?? "", metadata: req.metadata ?? [:])
@@ -139,11 +144,19 @@ struct ModelsRubricController: Sendable {
     private func jsonResponse<T: Encodable>(_ value: T) -> Response {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let encoded = (try? encoder.encode(value)) ?? Data()
-        return Response(
-            status: .ok,
-            headers: [.contentType: "application/json"],
-            body: ResponseBody(byteBuffer: ByteBuffer(bytes: encoded))
-        )
+        do {
+            let encoded = try encoder.encode(value)
+            return Response(
+                status: .ok,
+                headers: [.contentType: "application/json"],
+                body: ResponseBody(byteBuffer: ByteBuffer(bytes: encoded))
+            )
+        } catch {
+            return ProviderErrorResponse.response(
+                status: .internalServerError,
+                message: "Failed to encode rubric JSON response: \(error.localizedDescription)",
+                shape: .openAI
+            )
+        }
     }
 }

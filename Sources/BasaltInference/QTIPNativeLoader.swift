@@ -366,6 +366,7 @@ package enum QTIPNativeLoader {
         }
         try appendAffinePlaceholders(manifest.affineLayers ?? [:], modules: modules, into: &updates)
         model.update(modules: ModuleChildren.unflattened(updates))
+        model.invalidateCompiledTraces()
     }
 }
 

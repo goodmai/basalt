@@ -15,7 +15,10 @@ public struct DuplexFrameInput: Sendable, Codable, Equatable {
         speakerPosteriors: [Float] = []
     ) {
         self.pcmSamples = pcmSamples
-        self.sampleRate = max(8_000, sampleRate)
+        self.sampleRate = min(
+            max(AudioChunk.validSampleRateRange.lowerBound, sampleRate),
+            AudioChunk.validSampleRateRange.upperBound
+        )
         self.vadOverride = vadOverride
         self.eotOverride = eotOverride
         self.speakerPosteriors = speakerPosteriors
@@ -89,26 +92,83 @@ public struct DuplexDelayState: Sendable, Equatable {
     public private(set) var generatedTextTokens: [Int32] = []
     public private(set) var bargeInCount: Int = 0
     public var turnCore: VoiceTurnCore
-    private let delays: [Int]
-    private var delayQueues: [[Int32]]
+    public let audioPaddingId: Int32
+    public let agentDelays: [Int]
+    public let userDelays: [Int]
+    private var agentDelayQueues: [[Int32]]
+    private var userDelayQueues: [[Int32]]
+
+    public var maxAgentDelay: Int { agentDelays.max() ?? 0 }
 
     public init(
         numCodebooks: Int,
+        numUserCodebooks: Int = 0,
         delays: [Int],
         initialTextToken: Int32 = 1,
         initialAudioToken: Int32 = 0,
         turnConfig: VoiceTurnConfig = VoiceTurnConfig()
     ) {
-        let count = max(1, numCodebooks)
+        let resolved = Self.resolveDelays(numAgent: numCodebooks, numUser: numUserCodebooks, delays: delays)
         self.prevTextToken = initialTextToken
-        self.prevAgentCodes = Array(repeating: initialAudioToken, count: count)
+        self.audioPaddingId = initialAudioToken
+        self.prevAgentCodes = Array(repeating: initialAudioToken, count: resolved.agent.count)
         self.turnCore = VoiceTurnCore(config: turnConfig)
-        self.delays = (0 ..< count).map { idx in
-            idx < delays.count ? max(0, delays[idx]) : 0
+        self.agentDelays = resolved.agent
+        self.userDelays = resolved.user
+        let maxDelay = resolved.agent.max() ?? 0
+        self.agentDelayQueues = resolved.agent.map { d in
+            Array(repeating: initialAudioToken, count: max(0, maxDelay - d))
         }
-        self.delayQueues = self.delays.map { d in
+        self.userDelayQueues = resolved.user.map { d in
             Array(repeating: initialAudioToken, count: d)
         }
+    }
+
+    public static func defaultCodebookDelays(count: Int) -> [Int] {
+        (0 ..< max(0, count)).map { $0 == 0 ? 0 : 1 }
+    }
+
+    private static func resolveDelays(numAgent: Int, numUser: Int, delays: [Int]) -> (agent: [Int], user: [Int]) {
+        let agentCount = max(1, numAgent)
+        let userCount = max(0, numUser)
+        let total = agentCount + userCount
+        if delays.count == 1 + total {
+            let agent = delays[1 ..< (1 + agentCount)].map { max(0, $0) }
+            let user = delays[(1 + agentCount) ..< (1 + total)].map { max(0, $0) }
+            return (agent, user)
+        }
+        if userCount > 0, delays.count == total {
+            let agent = delays[0 ..< agentCount].map { max(0, $0) }
+            let user = delays[agentCount ..< total].map { max(0, $0) }
+            return (agent, user)
+        }
+        if delays.isEmpty {
+            return (defaultCodebookDelays(count: agentCount), defaultCodebookDelays(count: userCount))
+        }
+        let agent = (0 ..< agentCount).map { idx in
+            idx < delays.count ? max(0, delays[idx]) : (idx == 0 ? 0 : 1)
+        }
+        return (agent, defaultCodebookDelays(count: userCount))
+    }
+
+    public mutating func delayUserCodes(_ rawUserCodes: [Int32]) -> [Int32] {
+        guard !userDelays.isEmpty else { return rawUserCodes }
+        var delayed: [Int32] = []
+        delayed.reserveCapacity(userDelays.count)
+        for q in 0 ..< userDelays.count {
+            let code = q < rawUserCodes.count ? rawUserCodes[q] : audioPaddingId
+            if userDelays[q] == 0 {
+                delayed.append(code)
+            } else {
+                userDelayQueues[q].append(code)
+                delayed.append(userDelayQueues[q].removeFirst())
+            }
+        }
+        return delayed
+    }
+
+    public func isAudioDecodable(_ alignedAgentCodes: [Int32]) -> Bool {
+        stepIndex > maxAgentDelay && !alignedAgentCodes.contains(audioPaddingId)
     }
 
     public mutating func advance(
@@ -123,15 +183,17 @@ public struct DuplexDelayState: Sendable, Equatable {
         prevTextToken = nextText
         generatedTextTokens.append(nextText)
 
+        let maxDelay = maxAgentDelay
         var delayed: [Int32] = []
-        delayed.reserveCapacity(delays.count)
-        for q in 0 ..< delays.count {
-            let emitted = q < rawAgentCodes.count ? rawAgentCodes[q] : 0
-            if delays[q] == 0 {
+        delayed.reserveCapacity(agentDelays.count)
+        for q in 0 ..< agentDelays.count {
+            let emitted = q < rawAgentCodes.count ? rawAgentCodes[q] : audioPaddingId
+            let bufferLen = max(0, maxDelay - agentDelays[q])
+            if bufferLen == 0 {
                 delayed.append(emitted)
             } else {
-                delayQueues[q].append(emitted)
-                delayed.append(delayQueues[q].removeFirst())
+                agentDelayQueues[q].append(emitted)
+                delayed.append(agentDelayQueues[q].removeFirst())
             }
         }
         prevAgentCodes = rawAgentCodes
@@ -151,10 +213,12 @@ public struct DuplexDelayState: Sendable, Equatable {
     public mutating func reset(initialTextToken: Int32 = 1, initialAudioToken: Int32 = 0) {
         stepIndex = 0
         prevTextToken = initialTextToken
-        prevAgentCodes = Array(repeating: initialAudioToken, count: delays.count)
+        prevAgentCodes = Array(repeating: initialAudioToken, count: agentDelays.count)
         generatedTextTokens.removeAll()
         bargeInCount = 0
-        delayQueues = delays.map { Array(repeating: initialAudioToken, count: $0) }
+        let maxDelay = maxAgentDelay
+        agentDelayQueues = agentDelays.map { Array(repeating: initialAudioToken, count: max(0, maxDelay - $0)) }
+        userDelayQueues = userDelays.map { Array(repeating: initialAudioToken, count: $0) }
         turnCore.resetSession()
     }
 }
@@ -164,11 +228,16 @@ public protocol DuplexSpeechSession: Actor {
     var frameSamples: Int { get async }
     func step(_ input: DuplexFrameInput) async throws(BasaltError) -> DuplexFrameOutput
     func stream(_ input: AsyncThrowingStream<DuplexFrameInput, any Error>) -> AsyncThrowingStream<DuplexFrameOutput, any Error>
-    func reset() async
+    func reset() async throws(BasaltError)
     func close() async
 }
 
 public protocol DuplexSpeechProvider: Sendable {
     var info: DuplexSpeechModelInfo { get async }
     func startSession() async throws(BasaltError) -> any DuplexSpeechSession
+    func unload() async
+}
+
+public extension DuplexSpeechProvider {
+    func unload() async {}
 }

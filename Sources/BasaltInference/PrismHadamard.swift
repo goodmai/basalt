@@ -161,6 +161,7 @@ enum PrismHadamard {
             }
         }
         model.update(modules: ModuleChildren.unflattened(replacements))
+        model.invalidateCompiledTraces()
     }
 
     static func prepareLoaded(_ model: Module) throws {

@@ -406,6 +406,9 @@ extension TrainSubcommand {
         config.maxSharpeningTax = maxSharpeningTax
         config.minEntropy = minEntropy
         config.qat = try? qatOptions.buildConfig()
+        config.rubricPath = preference.dpoRubric
+        config.rubric = preference.dpoRubric.flatMap { try? RubricDefinition.load(from: $0, prefix: "dpo") }
+        config.minRubricMargin = preference.minRubricMargin
         return config
     }
 

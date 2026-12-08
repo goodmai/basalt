@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import BasaltCore
 
@@ -33,7 +34,7 @@ extension HarnessExperienceLibrary {
         for run in runs {
             if let domainSlug, Self.slugify(run.domain) != domainSlug { continue }
             if let kind, run.kind != kind { continue }
-            for entry in run.entries where !entry.admitted && !entry.isWinner {
+            for entry in run.entries where Self.isFailedVariant(entry) {
                 out.append(entry)
                 if out.count >= limit { return out }
             }
@@ -51,6 +52,11 @@ extension HarnessExperienceLibrary {
 }
 
 private extension HarnessExperienceLibrary {
+    static func isFailedVariant(_ entry: SearchLedgerEntry) -> Bool {
+        guard entry.evaluated, !entry.admitted, !entry.isWinner else { return false }
+        return !entry.reasons.contains { $0 == "cancelled" || $0.hasPrefix("budget exceeded:") }
+    }
+
     func loadSearchRuns(quarantineCorrupt: Bool) throws -> [SearchRun] {
         try assertNoSymlinkInsideRoot(searchRunsURL)
         guard let data = try Self.readRegularFileNoFollow(at: searchRunsURL) else { return [] }
@@ -139,7 +145,10 @@ extension HarnessSearch {
             let isWinner = run.candidateId == verdict.winner.candidateId
             let score = Self.scalarScore(for: run)
             let reasons = isWinner ? [] : Self.failureReasons(for: run, baseline: baseline, attributions: byCandidate[run.candidateId] ?? [])
-            let sig = (deltas[run.candidateId] ?? [:]).sorted(by: { $0.key < $1.key }).map { "\($0.key):\($0.value.hashValue)" }.joined(separator: "|")
+            let sig = (deltas[run.candidateId] ?? [:])
+                .sorted(by: { $0.key < $1.key })
+                .map { "\($0.key):\(Self.sha256Hex($0.value))" }
+                .joined(separator: "|")
             var entry = SearchLedgerEntry(
                 candidateId: run.candidateId,
                 mutation: run.candidateId,
@@ -171,6 +180,10 @@ extension HarnessSearch {
             entry.evaluated = false
             return entry
         }
+    }
+
+    private static func sha256Hex(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func scalarScore(for run: HarnessRunView) -> Double {

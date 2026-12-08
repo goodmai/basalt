@@ -161,3 +161,90 @@ struct MimiCodecRealWeightTests {
         #expect(baseStep.inputAudioCodes == loadedStep.inputAudioCodes)
     }
 }
+
+extension MimiCodecRealWeightTests {
+    @Test("MimiCodecConfig.from ignores Moshi and LFM2.5 backbone config fields and reads standalone mimi_config.json")
+    func mimiConfigIgnoresBackboneConfigAndReadsStandalone() throws {
+        let moshiDir = FileManager.default.temporaryDirectory.appending(path: "mimi-moshi-cfg-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: moshiDir) }
+        try FileManager.default.createDirectory(at: moshiDir, withIntermediateDirectories: true)
+        let moshiJSON = """
+        {"model_type":"moshi","n_q":16,"dep_q":8,"hidden_size":4096,"num_hidden_layers":32,"depformer_dim":1024}
+        """
+        try Data(moshiJSON.utf8).write(to: moshiDir.appending(component: "config.json"))
+        let resolved = try MimiCodecConfig.from(directory: moshiDir)
+        #expect(resolved.latentDim == 512)
+        #expect(resolved.architecture.transformerLayers == 8)
+        #expect(resolved.numCodebooks == 8)
+
+        let lfmDir = FileManager.default.temporaryDirectory.appending(path: "mimi-lfm-cfg-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: lfmDir) }
+        try FileManager.default.createDirectory(at: lfmDir, withIntermediateDirectories: true)
+        let lfmJSON = """
+        {"model_type":"lfm2_audio","hidden_size":2048,"num_hidden_layers":24,"num_agent_codebooks":4}
+        """
+        try Data(lfmJSON.utf8).write(to: lfmDir.appending(component: "config.json"))
+        let lfmCodec = try MimiCodecConfig.from(directory: lfmDir)
+        #expect(lfmCodec.latentDim == 512 && lfmCodec.numCodebooks == 4)
+
+        try JSONEncoder().encode(MimiCodecConfig.tinyReal).write(to: moshiDir.appending(component: "mimi_config.json"))
+        let fromStandalone = try MimiCodecConfig.from(directory: moshiDir)
+        #expect(fromStandalone == .tinyReal)
+    }
+
+    @Test("MimiWeightLoader prefers tokenizer safetensors before model.safetensors.index.json and remaps HF keys")
+    func prefersStandaloneTokenizerOverIndexAndRemapsHFKeys() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "mimi-pref-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let reference = MimiStreamingCodec(config: .tinyReal, seed: 711)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(reference.config).write(to: dir.appending(component: "config.json"))
+
+        let indexJSON = #"{"weight_map":{"lm.text_emb.weight":"lm-shard.safetensors"}}"#
+        try Data(indexJSON.utf8).write(to: dir.appending(component: "model.safetensors.index.json"))
+        try MLX.save(arrays: ["lm.text_emb.weight": MLXArray.zeros([4, 4], dtype: .float32)], url: dir.appending(component: "lm-shard.safetensors"))
+
+        var raw: [String: MLXArray] = [:]
+        for (k, v) in reference.parameters().flattened() { raw[k] = v.asType(.float32) }
+        try MLX.save(arrays: raw, url: dir.appending(component: "tokenizer-custom123.safetensors"))
+
+        let loaded = try MimiStreamingCodec(directory: dir)
+        #expect(loaded.loadedTensorCount == raw.count)
+
+        #expect(MimiWeightLoader.remapKey("encoder.layers.0.conv.weight", config: .tinyReal) == "encoder.init_conv.conv.weight")
+        #expect(MimiWeightLoader.remapKey("encoder.layers.1.block.1.conv.weight", config: .tinyReal) == "encoder.stages.0.residuals.0.conv1.conv.weight")
+        #expect(MimiWeightLoader.remapKey("decoder.layers.2.conv.weight", config: .tinyReal) == "decoder.stages.0.upsample.conv.weight")
+        #expect(MimiWeightLoader.remapKey("encoder_transformer.layers.0.mlp.fc1.weight", config: .tinyReal) == "encoder_transformer.layers.0.fc1.weight")
+        #expect(MimiWeightLoader.remapKey("decoder_transformer.layers.0.mlp.fc2.weight", config: .tinyReal) == "decoder_transformer.layers.0.fc2.weight")
+        #expect(MimiWeightLoader.remapKey("encoder_transformer.layers.0.self_attn_layer_scale.scale", config: .tinyReal) == "encoder_transformer.layers.0.self_attn_layer_scale")
+        #expect(MimiWeightLoader.remapKey("decoder_transformer.layers.0.mlp_layer_scale.scale", config: .tinyReal) == "decoder_transformer.layers.0.mlp_layer_scale")
+    }
+
+    @Test("MimiWeightLoader rejects missing cluster_usage and PocketTTSSynthesizer rejects missing token_table.weight")
+    func rejectsMissingClusterUsageAndMissingTokenTable() throws {
+        let ref = MimiStreamingCodec(config: .tinyReal, seed: 515)
+        var brokenMimi: [String: MLXArray] = [:]
+        for (key, value) in ref.parameters().flattened() {
+            if key == "quantizer.semantic.codebooks.0.weight" {
+                brokenMimi["quantizer.rvq_first.vq.layers.0._codebook.embed_sum"] = value.asType(.float32)
+            } else {
+                brokenMimi[key] = value.asType(.float32)
+            }
+        }
+        let targetCodec = MimiStreamingCodec(config: .tinyReal, seed: 516)
+        #expect(throws: BasaltError.self) {
+            _ = try MimiWeightLoader.applyStrictDictionary(brokenMimi, path: "broken-ema", into: targetCodec)
+        }
+
+        let pocketDir = FileManager.default.temporaryDirectory.appending(path: "pocket-no-table-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: pocketDir) }
+        try FileManager.default.createDirectory(at: pocketDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(ref.config).write(to: pocketDir.appending(component: "config.json"))
+        var codecOnly: [String: MLXArray] = [:]
+        for (k, v) in ref.parameters().flattened() { codecOnly["codec." + k] = v.asType(.float32) }
+        try MLX.save(arrays: codecOnly, url: pocketDir.appending(component: "pocket_tts.safetensors"))
+        #expect(throws: BasaltError.self) {
+            _ = try PocketTTSSynthesizer(directory: pocketDir, modelID: "kyutai/pocket-tts")
+        }
+    }
+}

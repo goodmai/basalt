@@ -34,6 +34,12 @@ struct PreferenceTrainingOptions: ParsableArguments {
     @Option(name: .customLong("kto-z0-ema-decay"), help: "Optional EMA decay in (0, 1) for KTO z0 KL baseline (#1135)")
     var ktoZ0EMADecay: Float?
 
+    @Option(name: .customLong("dpo-rubric"), help: "Optional declarative rubric JSON file for preference filtering and margin reporting (#1177)")
+    var dpoRubric: String?
+
+    @Option(name: .customLong("min-rubric-margin"), help: "Minimum rubric score margin >= 0 required to keep preference examples with --dpo-rubric")
+    var minRubricMargin: Float?
+
     var hasCustomSelection: Bool { orpo || simpo || kto || preferenceLoss != nil }
 
     func resolvedAlgorithm() throws -> OfflinePreferenceAlgorithm {
@@ -55,6 +61,7 @@ struct PreferenceTrainingOptions: ParsableArguments {
     func validate(dpoPairs: String?) throws {
         let algorithm = try resolvedAlgorithm()
         try validateSources(dpoPairs: dpoPairs, algorithm: algorithm)
+        try validateRubricOptions(dpoPairs: dpoPairs)
         try validateHyperparameters()
     }
 
@@ -73,6 +80,22 @@ struct PreferenceTrainingOptions: ParsableArguments {
         }
     }
 
+    private func validateRubricOptions(dpoPairs: String?) throws {
+        if minRubricMargin != nil && dpoRubric == nil {
+            throw ValidationError("--min-rubric-margin requires --dpo-rubric")
+        }
+        if let dpoRubric {
+            guard dpoPairs != nil || ktoData != nil else {
+                throw ValidationError("--dpo-rubric requires --dpo-pairs or --kto-data")
+            }
+            do {
+                _ = try RubricDefinition.load(from: dpoRubric, prefix: "dpo")
+            } catch {
+                throw ValidationError(error.localizedDescription)
+            }
+        }
+    }
+
     private func validateHyperparameters() throws {
         guard simpoGamma.isFinite && simpoGamma >= 0 && simpoGamma <= 100 else {
             throw ValidationError("--simpo-gamma must be finite and in [0, 100]")
@@ -83,6 +106,11 @@ struct PreferenceTrainingOptions: ParsableArguments {
         if let ktoZ0EMADecay {
             guard ktoZ0EMADecay.isFinite && ktoZ0EMADecay > 0 && ktoZ0EMADecay < 1 else {
                 throw ValidationError("--kto-z0-ema-decay must be finite and in (0, 1)")
+            }
+        }
+        if let minRubricMargin {
+            guard minRubricMargin.isFinite && minRubricMargin >= 0 && minRubricMargin <= 1000 else {
+                throw ValidationError("--min-rubric-margin must be finite and in [0, 1000]")
             }
         }
     }

@@ -1,6 +1,6 @@
 ---
 name: defect-journal
-description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-13` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
+description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-15` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
 ---
 
 # Defect Journal & Anti-Recurrence Protocol (`jj` + Swift CLI)
@@ -45,7 +45,7 @@ swift scripts/defect_journal.swift checklist --stage post-model
 swift scripts/defect_journal.swift checklist --stage test-methods
 swift scripts/defect_journal.swift checklist --stage all
 
-# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-13`)
+# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-15`)
 swift scripts/defect_journal.swift rules
 swift scripts/defect_journal.swift rules --id DJ-2 --json
 
@@ -72,7 +72,7 @@ swift scripts/defect_journal.swift report --stage audit --rule DJ-1 --format jso
 
 ---
 
-## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-13`) with Swift Examples
+## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-15`) with Swift Examples
 
 *(Remember `CONTRIBUTING.md`: production Swift files and Swift scripts contain zero `//`, `///`, or `/* */` comments.)*
 
@@ -362,6 +362,52 @@ for path in layerPaths {
 }
 ```
 
+### `DJ-14` — Fail-Closed Code Execution, Subprocess Sandbox Isolation & Media Amplification Bounds
+Untrusted code-execution endpoints and tools (`.code`, `rubric_score`, `/v1/models/rubric/score`) MUST default fail-closed (`allowCodeSandbox: Bool = false`) and be HITL-gated, forbid caller metadata overriding pinned container images, reject empty test harnesses, and enforce `--pull=never` plus container hardening (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit`, `--read-only`, `--init`). Production `Foundation.Process()` runners MUST set an explicit scrubbed `process.environment` (never `nil`), cap stdout/stderr buffers, trigger immediate container stop + `-pgid` `SIGTERM`/`SIGKILL` escalation on timeout or cancellation (never waiting inside `defer` after `execute`), and never block Swift concurrency threads in `readDataToEndOfFile()`. Audio/media endpoints MUST validate realistic sample-rate bounds (`8_000...192_000` Hz) and cap projected output samples before allocating buffers; empty allowlists MUST fail closed (never `if !allowed.isEmpty`), and route-limit middleware MUST check exact paths before prefix paths.
+
+**Avoid:**
+```swift
+let process = Process()
+process.executableURL = URL(fileURLWithPath: runtime)
+process.arguments = ["run", "--rm", image]
+try process.run()
+let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+```
+```swift
+if !allowedOrigins.isEmpty, !allowedOrigins.contains(origin) { throw forbidden }
+```
+
+**Do:**
+```swift
+let process = Process()
+process.executableURL = URL(fileURLWithPath: runtime)
+process.arguments = [
+    "run", "--rm", "--pull=never", "--network=none", "--read-only", "--init",
+    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", pinnedImage
+]
+process.environment = ContainerRuntimeCommandBuilder.scrubbedEnvironment()
+```
+```swift
+guard !allowedOrigins.isEmpty, allowedOrigins.contains(origin) else { throw forbidden }
+```
+
+### `DJ-15` — Untrusted JSON/GraphQL Parsing, `OrderedJSON` Duplicates, Schema-to-`Decodable` Drops & Strict Weak Orders
+Never pass arbitrary JSON scalars (`Bool`, `Double`, `NSNull`) to `JSONSerialization.data(withJSONObject:)` (`NSInvalidArgumentException` -> `SIGABRT`); verify `isValidJSONObject` and serialize scalars explicitly. Never construct `Dictionary(uniqueKeysWithValues:)` from `OrderedJSON.object` members or untrusted JSON key lists (`SIGTRAP` on duplicate keys); use `uniquingKeysWith:` and validate counts post-dedup. Bound recursive parsers/validators before parsing (GraphQL lexical nesting scan before `Parser.parse`, `InlineFragment` depth/field counting, `$ref`/combinator visit cap, regex length cap, mutation root-field cap, and never `(try? encoder.encode(...)) ?? Data()` returning empty HTTP 200). Never pair unconstrained JSON Schema `{"type": "object"}` with default `Decodable` on guard clauses (`when`, `routes`), and never pass intransitive `epsilon > 0` comparators to `.sort` (use an exact strict weak order for sorting and a separate monotone check for admission).
+
+**Avoid:**
+```swift
+let dict = Dictionary(uniqueKeysWithValues: object.members)
+let body = (try? encoder.encode(payload)) ?? Data()
+items.sort { $0.score > $1.score + 1e-6 }
+```
+
+**Do:**
+```swift
+let dict = Dictionary(object.members, uniquingKeysWith: { _, latest in latest })
+let body = try encoder.encode(payload)
+items.sort { $0.score > $1.score }
+```
+
 ---
 
 ## 4. Checklists by Stage
@@ -374,6 +420,8 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-4**: Complete `#546` surface list named (`QuantizationTarget`, CLI flags, Compose schema, REST, MCP, BasaltApp + EN/RU L10n, and conflict/refusal rules).
 - [ ] **DJ-3 / #228**: Real acceptance criteria specify `TinyModel.Family` parity gates and objective M4 Pro real-model GO/NO-GO thresholds.
 - [ ] **DJ-7**: Workspace ownership and file boundaries partition cleanly for `jj` parallel execution.
+- [ ] **DJ-14**: Untrusted code-execution, subprocess sandboxing, container hardening (`--pull=never`, `--cap-drop=ALL`, scrubbed `environment`), audio sample-rate/amplification bounds, fail-closed allowlists, and exact-before-prefix route limits are specified up front.
+- [ ] **DJ-15**: Untrusted JSON/GraphQL nesting/visit/field caps, duplicate-key handling (`OrderedJSON`), strict schema-to-`Decodable` guard contracts, and strict weak ordering comparators are specified up front.
 
 ### Stage 2: Code / PR Review (`code-review`)
 - [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, biased `.mxfp4`/`.mxfp8`/`.nvfp4` in `resolveBase`, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding`, converter fast paths require `recipe == .rtn && !qatRefine`, odd-width `uint16` codebook packs preserve dtype, `SwitchLinear` masks `bias` on invalid expert indices, re-freeze `Quantized` + `NF4Linear`/`NF4SwitchLinear` via `reFreezeQuantizedModules` after `model.unfreeze()`, validate `[numExperts]` `global_scale` & `0..<E` presence, handle both PyTorch NCHW and MLX NHWC checkpoints).
@@ -389,6 +437,8 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-11**: Benchmark/gate scripts use the canonical directory GPU lock (`/private/tmp/basalt-gpu.lock` via `mkdir` + `owner` PID file, never `open("w")` + `flock`), isolate child `BASALT_GPU_LOCK` when spawning `swift test`, and never call `exit(...)` inside a scope that registered `defer` cleanup.
 - [ ] **DJ-12**: Zero `Mirror(reflecting:)` closure casts (`.value as? (...) -> ...`), monotonic `UInt64` generation IDs instead of `ObjectIdentifier` content keys on mutable cache nodes, and templated pointer params or guaranteed `>= 8`-element buffers in MLX `metal_kernel` C++ helpers.
 - [ ] **DJ-13**: `LMOutput.state` threaded across prefill/warmup/decode loops (`MLXVLM.Qwen35`), per-layer `[String]` path resolution (no retained `[(_, Module)]` across 26B–35B layer swaps), `root.invalidateCompiledTraces()` after every `update(modules:)` swap, and live module + tensor handle freshness verification before temporary swaps.
+- [ ] **DJ-14**: Code-execution endpoints/tools default fail-closed (`allowCodeSandbox: Bool = false`) + HITL-gated, reject caller image overrides and empty test harnesses, harden containers (`--pull=never`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit`, `--read-only`, `--init`), set scrubbed `process.environment` + bounded pipes + immediate stop/`-pgid` escalation on timeout/cancel (never blocking concurrency threads in `readDataToEndOfFile()`), bound audio sample rates (`8_000...192_000` Hz) & output samples, fail closed on empty allowlists, and check exact route limits before prefix paths.
+- [ ] **DJ-15**: Never pass JSON scalars to `JSONSerialization.data(withJSONObject:)`, never call `Dictionary(uniqueKeysWithValues:)` on `OrderedJSON.object` members or untrusted keys, bound GraphQL/JSON/regex/combinator parsing before execution (including lexical nesting pre-scan, `InlineFragment` depth/field count, mutation root-field cap, and no `(try? encoder.encode(...)) ?? Data()` silent HTTP 200), match JSON Schema guard clauses to `Decodable` fields, and keep `.sort` comparators exact strict weak orders (no `epsilon > 0`).
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
 - [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
@@ -396,10 +446,12 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-3 / Telemetry**: Capture `/api/v1/stats` and `/v1/telemetry/frontier` (`total_non_finite_count == 0`, no recurrent saturation, sane TTFT/tok/s), verify baseline vs method perplexity/metrics run on the identical forward kernel path (no batch-`qmm` vs single-token-`qmv` comparison drift on quantized checkpoints), and confirm new Metal kernels beat unfused wall-time before enabling by default.
 - [ ] **DJ-4**: Verify negative paths (non-admin virtual keys on `/v1/models/compose` & `/v1/xray/tokens`, oversized bodies, disabled experimental flags) return clean HTTP 400/403/413 or CLI exit 64 refusals without traps or weight mutations.
 - [ ] **DJ-9 / DJ-11**: Confirm every benchmark/gate script launching `Basalt serve` redirects stdout/stderr to log files or `/dev/null`, acquires `/private/tmp/basalt-gpu.lock` as a directory (`mkdir` + `owner`), isolates child `BASALT_GPU_LOCK` when spawning `swift test`, and never calls `exit()` inside a `defer` cleanup scope.
+- [ ] **DJ-14 / DJ-15**: Confirm code-sandbox endpoints remain fail-closed (`allowCodeSandbox == false`) by default, audio endpoints reject out-of-range sample rates and amplification bombs, and malformed/deeply-nested GraphQL/JSON payloads return clean 4xx refusals without traps or silent empty 200 responses.
 
 ### Stage 4: Test Methods Audit (`test-methods`)
 - [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.mxfp8`/`.nvfp4`/StaticW4A8 + invalid MoE indices `[-1, E]`, `precision == .source`, quantized `Embedding` + `NF4Linear`/`NF4SwitchLinear` `revert()` freeze state, odd-width `uint16` packing, both PyTorch NCHW and MLX NHWC layouts, extensionless HF symlink blobs, and read-only `0o400` CoW files.
 - [ ] **DJ-5 / DJ-8 / DJ-10 / DJ-12 / DJ-13**: Includes `step == 0` initialization/rebalance tests, `gradAccumSteps > 1` parity, `train(false)` on inference-kernel parity suites, empty `[0, K]` & `NaN` inputs, zero-row gradient `NaN` checks, `0 * -inf` KLD edge cases, FP16 high-norm L2/audio/STFT overflow, `-Float.greatestFiniteMagnitude` Metal additive masks & `-INFINITY` `log_g`, Unicode `İ` & `"The of ..."` slicing (`DJ-8`), fail-closed collapse errors & QAT inference-cache invalidation on weight swaps (`DJ-10`), monotonic `UInt64` cache generation IDs & `< 8`-element `metal_kernel` inputs (`DJ-12`), `LMOutput.state` threading & live module/tensor-handle bypass on module swap and in-place parameter update (`DJ-13`), non-zero `Data` slice `startIndex`, forged `.npy`/`BQRF` headers, and speculative residual collapse + sparse `ArraysCache` / `MambaCache` replay.
 - [ ] **DJ-6**: Zero `Task.sleep` in `Tests/`; uses injected `Clock`, deterministic continuations, count-preserving LRU epoch invalidation tests, ST-0024 `--maximum-repetitions 5..10 --repeat-until fail`, concurrent `finish()` / cancellation rollback tests, and pure-CPU `--sanitize=thread` (never TSan on Metal kernels).
 - [ ] **DJ-4**: Assert actual resolved config/telemetry/artifact values, admin middleware & inline-flag (`xray_trace`) refusals, path-traversal/YAML/holdout isolation refusals, and mutual-exclusion conflict matrices (not just exit `0`).
+- [ ] **DJ-14 / DJ-15**: Test fail-closed code-sandbox defaults, empty-harness & image-override refusals, scrubbed `Process` env + timeout/cancel `-pgid` cleanup, audio sample-rate/amplification caps, empty-allowlist refusals, JSON scalar & duplicate-key (`OrderedJSON`) handling, deeply-nested/fragment/mutation-flood GraphQL refusals, guard-clause `Decodable` round-trips, and strict-weak-order sorting invariants.
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.

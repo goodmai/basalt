@@ -284,7 +284,7 @@ extension QTIPQuantizer {
         var out: [QTIPTargetEntry] = []
         for (path, mod) in root.namedModules() {
             guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx),
-                  !path.contains("router"), !path.hasSuffix("in_proj_b"), !path.hasSuffix("in_proj_a") else { continue }
+                  !MACaQRefiner.isExcludedTargetPath(path) else { continue }
             let dims: (out: Int, inp: Int)?
             if let ql = mod as? QuantizedLinear, ql.globalScale == nil, ql.bits <= config.maxSourceBits {
                 dims = (ql.weight.dim(0), ql.weight.dim(1) * 32 / ql.bits)
@@ -320,9 +320,10 @@ extension QTIPQuantizer {
             return (dense, lir.bias)
         }
         if let ql = module as? QuantizedLinear {
-            let dense = dequantized(
+            let quant = BaseConfiguration.Quantization(groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
+            let dense = UniversalSourceReader.dequantizeWithGlobalScale(
                 ql.weight, scales: ql.scales, biases: ql.biases,
-                groupSize: ql.groupSize, bits: ql.bits, mode: ql.mode)
+                globalScale: ql.globalScale, quantization: quant)
             eval(dense)
             return (dense, ql.bias)
         }

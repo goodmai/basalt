@@ -109,7 +109,7 @@ package enum GSQRCOConverter {
         var out: [SensitivityTarget] = []
         for (path, mod) in root.namedModules() {
             guard PVTuner.textBlockIndex(path) != nil,
-                  !path.contains("router"), !path.hasSuffix("in_proj_b"), !path.hasSuffix("in_proj_a") else { continue }
+                  !MACaQRefiner.isExcludedTargetPath(path) else { continue }
             guard let info = linearGeometry(mod) else { continue }
             if requireNoBias, info.hasBias { continue }
             let align = requireRHTSupport ? 16 : 32
@@ -363,7 +363,7 @@ extension GSQRCOConverter {
         var count = 0
         for (path, mod) in root.namedModules() where PVTuner.textBlockIndex(path) != nil {
             guard mod is Linear || mod is QuantizedLinear else { continue }
-            if path.contains("router") || path.hasSuffix("in_proj_b") || path.hasSuffix("in_proj_a")
+            if MACaQRefiner.isExcludedTargetPath(path)
                 || RCOSensitivityAllocator.LayerRole.infer(from: path) == .router {
                 count += 1
             }

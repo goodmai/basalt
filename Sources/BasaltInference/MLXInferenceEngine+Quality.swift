@@ -137,34 +137,28 @@ extension MLXInferenceEngine {
     public func evaluateRubric(
         _ rubric: RubricDefinition,
         rows: [QualityReferenceRow],
-        maxTokens: Int = 128
+        maxTokens: Int = 128,
+        allowCodeSandbox: Bool = false,
+        sandboxImage: String? = nil
     ) async throws(BasaltError) -> QualityRubricReport {
-        try rubric.validate(prefix: "quality")
+        try Self.validateQualityRubric(rubric, allowCodeSandbox: allowCodeSandbox, sandboxImage: sandboxImage)
         guard let container else { throw .modelNotLoaded }
         guard !rows.isEmpty else {
             return QualityRubricReport(rubricName: rubric.name, prompts: 0, passRate: 0, meanNormalizedScore: 0, meanScalarScore: 0, criteria: [])
         }
+        let effectiveRubric = AutoRubricSynthesizer.applyingSandboxImage(sandboxImage, to: rubric)
         do {
-            if rubric.containsCodeCriterion {
-                let samples = try await container.performEvaluating(nonSendable: ()) { context, _ in
-                    try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
-                }
-                var evals: [RubricEvaluationResult] = []
-                evals.reserveCapacity(samples.count)
-                let evaluator = RubricEvaluator(rubric: rubric)
-                for sample in samples {
-                    evals.append(await evaluator.evaluate(task: RLVRTask(prompt: sample.prompt, answer: ""), response: sample.completion))
-                }
-                return Self.summarizeRubricEvaluations(rubric: rubric, results: evals)
+            if effectiveRubric.containsCodeCriterion {
+                return try await evaluateCodeRubric(effectiveRubric, rows: rows, maxTokens: maxTokens, container: container)
             }
             return try await container.performEvaluating(nonSendable: ()) { context, _ in
                 let samples = try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
-                let judge = rubric.containsJudgeCriterion ? AutoRubricSynthesizer.makeSyncModelJudge(context: context) : nil
-                let evaluator = RubricEvaluator(rubric: rubric)
+                let judge = effectiveRubric.containsJudgeCriterion ? AutoRubricSynthesizer.makeSyncModelJudge(context: context) : nil
+                let evaluator = RubricEvaluator(rubric: effectiveRubric, allowCodeSandbox: false)
                 let evals = samples.map { sample in
                     evaluator.evaluateSync(task: RLVRTask(prompt: sample.prompt, answer: ""), response: sample.completion, judgeOverride: judge)
                 }
-                return Self.summarizeRubricEvaluations(rubric: rubric, results: evals)
+                return Self.summarizeRubricEvaluations(rubric: effectiveRubric, results: evals)
             }
         } catch let error as BasaltError {
             throw error
@@ -175,7 +169,74 @@ extension MLXInferenceEngine {
         }
     }
 
-    private static func generateQualitySamples(
+    private static func validateQualityRubric(
+        _ rubric: RubricDefinition,
+        allowCodeSandbox: Bool,
+        sandboxImage: String?
+    ) throws(BasaltError) {
+        try rubric.validate(prefix: "quality")
+        if let sandboxImage {
+            _ = try CodeSandboxRLVRVerifier.validateImage(sandboxImage)
+        }
+        guard rubric.containsCodeCriterion else { return }
+        guard allowCodeSandbox else {
+            throw .invalidRequestStructure(details: "quality: rubric contains a code criterion; pass --allow-code-sandbox to enable container execution")
+        }
+        for criterion in rubric.criteria {
+            guard case .code(let image, _, _) = criterion.spec else { continue }
+            guard image != nil || sandboxImage != nil else {
+                throw .invalidRequestStructure(details: "quality: code criterion '\(criterion.id)' requires a pinned image or --sandbox-image")
+            }
+        }
+    }
+
+    private func evaluateCodeRubric(
+        _ rubric: RubricDefinition,
+        rows: [QualityReferenceRow],
+        maxTokens: Int,
+        container: ModelContainer
+    ) async throws -> QualityRubricReport {
+        let (samples, judgeMaps) = try await container.performEvaluating(nonSendable: ()) { context, _ in
+            let generated = try Self.generateQualitySamples(rows: rows, context: context, maxTokens: maxTokens)
+            let maps = Self.precomputeQualityJudgeLogits(rubric: rubric, samples: generated, context: context)
+            return (generated, maps)
+        }
+        var evals: [RubricEvaluationResult] = []
+        evals.reserveCapacity(samples.count)
+        for (index, sample) in samples.enumerated() {
+            let logitsMap = index < judgeMaps.count ? judgeMaps[index] : [:]
+            let evaluator = RubricEvaluator(
+                rubric: rubric,
+                allowCodeSandbox: true,
+                syncJudge: { _, _, c in logitsMap[c.id] }
+            )
+            evals.append(await evaluator.evaluate(task: RLVRTask(prompt: sample.prompt, answer: ""), response: sample.completion))
+        }
+        return Self.summarizeRubricEvaluations(rubric: rubric, results: evals)
+    }
+}
+
+private extension MLXInferenceEngine {
+    static func precomputeQualityJudgeLogits(
+        rubric: RubricDefinition,
+        samples: [(prompt: String, completion: String)],
+        context: ModelContext
+    ) -> [[String: RubricJudgeLogits]] {
+        guard rubric.containsJudgeCriterion else { return Array(repeating: [:], count: samples.count) }
+        let judge = AutoRubricSynthesizer.makeSyncModelJudge(context: context)
+        return samples.map { sample in
+            var map: [String: RubricJudgeLogits] = [:]
+            let task = RLVRTask(prompt: sample.prompt, answer: "")
+            for criterion in rubric.criteria where criterion.kind == .llmJudge {
+                if let logits = judge(task, sample.completion, criterion) {
+                    map[criterion.id] = logits
+                }
+            }
+            return map
+        }
+    }
+
+    static func generateQualitySamples(
         rows: [QualityReferenceRow],
         context: ModelContext,
         maxTokens: Int
@@ -191,7 +252,7 @@ extension MLXInferenceEngine {
         }
     }
 
-    private static func summarizeRubricEvaluations(
+    static func summarizeRubricEvaluations(
         rubric: RubricDefinition,
         results: [RubricEvaluationResult]
     ) -> QualityRubricReport {

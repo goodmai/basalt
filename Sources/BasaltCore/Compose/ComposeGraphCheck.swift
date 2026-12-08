@@ -34,7 +34,7 @@ public enum ComposeGraphValidator {
     public static func validateGraph(name: String, graph: ComposeGraphSpec, spec: ComposeSpec) -> [ComposeSpec.Issue] {
         let prefix = "graphs.\(name)"
         var issues: [ComposeSpec.Issue] = []
-        if name != ComposeSpec.defaultPipeline, !name.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" }) {
+        if name.isEmpty || (name != ComposeSpec.defaultPipeline && !name.allSatisfy({ $0.isLowercase || $0.isNumber || $0 == "-" })) {
             issues.append(.init(prefix, "a graph name uses lowercase letters, digits and -"))
         }
         if let budget = graph.budget {
@@ -57,8 +57,11 @@ public enum ComposeGraphValidator {
                 spec: spec
             )
         }
+        let fallbackTargets = Set(graph.steps.compactMap(\.onError.fallbackStep))
         if indexByID[graph.output] == nil {
             issues.append(.init("\(prefix).output", "\(graph.output.isEmpty ? "output" : graph.output) is not a step declared in \(prefix).steps"))
+        } else if fallbackTargets.contains(graph.output) {
+            issues.append(.init("\(prefix).output", "output step '\(graph.output)' is a fallback-only step and cannot be the graph output"))
         }
         return issues
     }
@@ -165,7 +168,13 @@ private extension ComposeGraphValidator {
                 prefix: "\(prefix).on_error"
             )
         }
+        if let when = step.when {
+            issues += validateWhen(when, path: "\(prefix).when")
+        }
         for (key, value) in step.inputs.sorted(by: { $0.key < $1.key }) {
+            if !isValidMappingKey(key) {
+                issues.append(.init("\(prefix).in", "input key '\(key)' must use letters, digits, _, - or ."))
+            }
             issues += validateInputValue(value, path: "\(prefix).in.\(key)", stepIndex: index, indexByID: indexByID, ancestors: ancestorsByIndex[index])
         }
         issues += validateStepType(step, prefix: prefix, spec: spec)
@@ -221,8 +230,10 @@ private extension ComposeGraphValidator {
                 validateInputValue($0.element, path: "\(path)[\($0.offset)]", stepIndex: stepIndex, indexByID: indexByID, ancestors: ancestors)
             }
         case .object(let map):
-            return map.sorted(by: { $0.key < $1.key }).flatMap {
-                validateInputValue($0.value, path: "\(path).\($0.key)", stepIndex: stepIndex, indexByID: indexByID, ancestors: ancestors)
+            return map.sorted(by: { $0.key < $1.key }).flatMap { key, val -> [ComposeSpec.Issue] in
+                var sub = isValidMappingKey(key) ? [] : [ComposeSpec.Issue(path, "object key '\(key)' must use letters, digits, _, - or .")]
+                sub += validateInputValue(val, path: "\(path).\(key)", stepIndex: stepIndex, indexByID: indexByID, ancestors: ancestors)
+                return sub
             }
         case .null, .bool, .int, .double:
             return []
@@ -273,14 +284,41 @@ private extension ComposeGraphValidator {
 
 private extension ComposeGraphValidator {
     static func validateStepType(_ step: GraphStepSpec, prefix: String, spec: ComposeSpec) -> [ComposeSpec.Issue] {
+        var issues = strayTypeFieldIssues(step, prefix: prefix)
         switch step.type {
-        case .perceive: validatePerceiveStep(step, prefix: prefix, spec: spec)
-        case .decide: validateDecideStep(step, prefix: prefix, spec: spec)
-        case .model: validateModelStep(step, prefix: prefix, spec: spec)
-        case .tool: validateToolStep(step, prefix: prefix)
-        case .memory: validateMemoryStep(step, prefix: prefix)
-        case .approve: []
-        case .graph: validateSubgraphStep(step, prefix: prefix, spec: spec)
+        case .perceive: issues += validatePerceiveStep(step, prefix: prefix, spec: spec)
+        case .decide: issues += validateDecideStep(step, prefix: prefix, spec: spec)
+        case .model: issues += validateModelStep(step, prefix: prefix, spec: spec)
+        case .tool: issues += validateToolStep(step, prefix: prefix)
+        case .memory: issues += validateMemoryStep(step, prefix: prefix)
+        case .approve: break
+        case .graph: issues += validateSubgraphStep(step, prefix: prefix, spec: spec)
+        }
+        return issues
+    }
+
+    static func strayTypeFieldIssues(_ step: GraphStepSpec, prefix: String) -> [ComposeSpec.Issue] {
+        let fields: [(String, Bool, GraphStepType)] = [
+            ("documents", !step.documents.isEmpty, .perceive),
+            ("audio", !step.audio.isEmpty, .perceive),
+            ("cascade", !step.cascade.isEmpty, .decide),
+            ("escalate_below", step.escalateBelow != nil, .decide),
+            ("abstain_below", step.abstainBelow != nil, .decide),
+            ("min_margin", step.minMargin != nil, .decide),
+            ("epistemic", step.epistemic != nil, .decide),
+            ("model", step.model != nil, .model),
+            ("adapter", step.adapter != nil, .model),
+            ("routes", !step.routes.isEmpty, .model),
+            ("max_tokens", step.maxTokens != nil, .model),
+            ("temperature", step.temperature != nil, .model),
+            ("tool", step.tool != nil, .tool),
+            ("store", step.store != nil, .memory),
+            ("operation", step.operation != nil, .memory),
+            ("graph", step.graph != nil, .graph),
+        ]
+        return fields.compactMap { name, isSet, owner in
+            guard isSet, step.type != owner else { return nil }
+            return .init("\(prefix).\(name)", "\(name) is only valid on \(owner.rawValue) steps, not \(step.type.rawValue)")
         }
     }
 
@@ -349,23 +387,10 @@ private extension ComposeGraphValidator {
         if let model = step.model, spec.models[model] == nil {
             issues.append(.init("\(prefix).model", "\(model) is not a model declared under models"))
         }
-        if let adapter = step.adapter, spec.adapters[adapter] == nil {
-            issues.append(.init("\(prefix).adapter", "\(adapter) is not an adapter declared under adapters"))
+        if let adapter = step.adapter {
+            issues += validateAdapterBinding(adapter, model: step.model, path: "\(prefix).adapter", spec: spec)
         }
-        if let last = step.routes.last, last.when != AnswerRoute.When() {
-            issues.append(.init("\(prefix).routes", "the last route takes every request left: give it no when"))
-        }
-        for (idx, route) in step.routes.enumerated() {
-            if spec.models[route.model] == nil {
-                issues.append(.init("\(prefix).routes[\(idx)].model", "\(route.model) is not a declared model"))
-            }
-            if let fb = route.fallback, spec.models[fb] == nil {
-                issues.append(.init("\(prefix).routes[\(idx)].fallback", "\(fb) is not a declared model"))
-            }
-            if let ad = route.adapter, spec.adapters[ad] == nil {
-                issues.append(.init("\(prefix).routes[\(idx)].adapter", "\(ad) is not a declared adapter"))
-            }
-        }
+        issues += validateModelRoutes(step.routes, prefix: "\(prefix).routes", spec: spec)
         if let maxTokens = step.maxTokens, maxTokens <= 0 {
             issues.append(.init("\(prefix).max_tokens", "must be positive"))
         }
@@ -373,6 +398,58 @@ private extension ComposeGraphValidator {
             issues.append(.init("\(prefix).temperature", "must be non-negative"))
         }
         return issues
+    }
+
+    static func validateAdapterBinding(_ adapter: String, model: String?, path: String, spec: ComposeSpec) -> [ComposeSpec.Issue] {
+        guard let declared = spec.adapters[adapter] else {
+            return [.init(path, "\(adapter) is not an adapter declared under adapters")]
+        }
+        guard let model else {
+            return [.init(path, "adapter \(adapter) requires model: \(declared.base)")]
+        }
+        if declared.base != model {
+            return [.init(path, "adapter \(adapter) belongs to base \(declared.base), not \(model)")]
+        }
+        return []
+    }
+
+    static func validateModelRoutes(_ routes: [AnswerRoute], prefix: String, spec: ComposeSpec) -> [ComposeSpec.Issue] {
+        var issues: [ComposeSpec.Issue] = []
+        if let last = routes.last, last.when != AnswerRoute.When() {
+            issues.append(.init(prefix, "the last route takes every request left: give it no when"))
+        }
+        for (idx, route) in routes.enumerated() {
+            if spec.models[route.model] == nil {
+                issues.append(.init("\(prefix)[\(idx)].model", "\(route.model) is not a declared model"))
+            }
+            if let fb = route.fallback, spec.models[fb] == nil {
+                issues.append(.init("\(prefix)[\(idx)].fallback", "\(fb) is not a declared model"))
+            }
+            if let ad = route.adapter {
+                issues += validateAdapterBinding(ad, model: route.model, path: "\(prefix)[\(idx)].adapter", spec: spec)
+            }
+            issues += validateWhen(route.when, path: "\(prefix)[\(idx)].when")
+        }
+        return issues
+    }
+
+    static func validateWhen(_ when: AnswerRoute.When, path: String) -> [ComposeSpec.Issue] {
+        var issues: [ComposeSpec.Issue] = []
+        for key in when.decide.keys.sorted() where !isValidMappingKey(key) {
+            issues.append(.init("\(path).decide", "decide key '\(key)' must use letters, digits, _, - or ."))
+        }
+        if let over = when.promptTokensOver, over <= 0 {
+            issues.append(.init("\(path).prompt_tokens.over", "must be positive"))
+        }
+        return issues
+    }
+
+    private static let mappingKeyStart = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+    private static let mappingKeyBody = mappingKeyStart.union(CharacterSet(charactersIn: "-."))
+
+    static func isValidMappingKey(_ key: String) -> Bool {
+        guard !key.isEmpty, key.count <= 128, let first = key.unicodeScalars.first else { return false }
+        return mappingKeyStart.contains(first) && key.unicodeScalars.allSatisfy(mappingKeyBody.contains)
     }
 
     static func validateToolStep(_ step: GraphStepSpec, prefix: String) -> [ComposeSpec.Issue] {

@@ -89,11 +89,9 @@ public struct RubricCalibrationReport: Sendable, Equatable, Codable {
 public enum AutoRubricCore {
     public static func loadFailureTraces(from path: String) throws(BasaltError) -> [RubricFailureTrace] {
         let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-        let text: String
-        do {
-            text = try String(contentsOf: url, encoding: .utf8)
-        } catch {
-            throw .invalidRequestStructure(details: "rubric: cannot read failure traces file \(url.path)")
+        let data = try RubricFileReader.readRegularFile(at: path, prefix: "rubric")
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw .invalidRequestStructure(details: "rubric: failure traces file \(url.lastPathComponent) is not valid UTF-8")
         }
         let decoder = JSONDecoder()
         var traces: [RubricFailureTrace] = []
@@ -156,10 +154,12 @@ public enum AutoRubricCore {
         let initialWeights = rubric.criteria.map(\.weight)
         let before = marginMetrics(deltas: deltas, weights: initialWeights)
         var weights = optimizeProjectedLogistic(deltas: deltas, initialWeights: initialWeights, options: options)
-        if options.normalizeWeights {
+        let currentSum = weights.reduce(0, +)
+        if !currentSum.isFinite || currentSum <= 0 || !Float(currentSum).isFinite {
+            weights = initialWeights
+        } else if options.normalizeWeights {
             let targetSum = initialWeights.reduce(0, +)
-            let currentSum = weights.reduce(0, +)
-            if currentSum > 0, targetSum > 0 {
+            if targetSum > 0, targetSum.isFinite {
                 let scale = targetSum / currentSum
                 weights = weights.map { $0 * scale }
             }
@@ -195,17 +195,56 @@ public enum AutoRubricCore {
         calibration: RubricCalibrationOptions = RubricCalibrationOptions(),
         name: String = "auto-rubric"
     ) throws(BasaltError) -> RubricCalibrationReport {
+        try buildReport(
+            pairs: pairs,
+            failures: failures,
+            existingRubric: existingRubric,
+            settings: ReportSettings(recalibrate: recalibrate, calibration: calibration, name: name),
+            judge: nil
+        )
+    }
+
+    public static func generateReport(
+        pairs: [PreferencePair],
+        failures: [RubricFailureTrace] = [],
+        existingRubric: RubricDefinition? = nil,
+        recalibrate: Bool = false,
+        calibration: RubricCalibrationOptions = RubricCalibrationOptions(),
+        judge: RubricSyncJudge?
+    ) throws(BasaltError) -> RubricCalibrationReport {
+        try buildReport(
+            pairs: pairs,
+            failures: failures,
+            existingRubric: existingRubric,
+            settings: ReportSettings(recalibrate: recalibrate, calibration: calibration, name: existingRubric?.name ?? "auto-rubric"),
+            judge: judge
+        )
+    }
+
+    private struct ReportSettings {
+        let recalibrate: Bool
+        let calibration: RubricCalibrationOptions
+        let name: String
+    }
+
+    private static func buildReport(
+        pairs: [PreferencePair],
+        failures: [RubricFailureTrace],
+        existingRubric: RubricDefinition?,
+        settings: ReportSettings,
+        judge: RubricSyncJudge?
+    ) throws(BasaltError) -> RubricCalibrationReport {
         let base: RubricDefinition
         if let existingRubric {
             try existingRubric.validate(prefix: "rubric")
             base = existingRubric
         } else {
-            base = try synthesize(pairs: pairs, failures: failures, name: name)
+            base = try synthesize(pairs: pairs, failures: failures, name: settings.name)
         }
-        if recalibrate {
-            return try Self.recalibrate(rubric: base, pairs: pairs, options: calibration)
+        if settings.recalibrate {
+            return try Self.recalibrate(rubric: base, pairs: pairs, options: settings.calibration, judge: judge)
         }
-        let stats = scorePairMargins(rubric: base, pairs: pairs)
+        let stats = scorePairMargins(rubric: base, pairs: pairs, judge: judge)
         let weights = Dictionary(uniqueKeysWithValues: base.criteria.map { ($0.id, $0.weight) })
         let snapshot = RubricCalibrationSnapshot(accuracy: stats.accuracy, meanMargin: stats.meanMargin, weights: weights)
         return RubricCalibrationReport(

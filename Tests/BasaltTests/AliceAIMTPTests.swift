@@ -165,3 +165,93 @@ struct AliceAIMTPTests {
         #expect(reused.acceptedDraftTokens == cold.acceptedDraftTokens)
     }
 }
+
+extension AliceAIMTPTests {
+    @Test("Early rewindLastRound trims AliceAI KDA and attention caches cleanly, and 1-token / short prefill checkpoints persist")
+    func earlyFinalizeGenerationAndCheckpointHistory() throws {
+        let (target, drafter) = try Self.makeTinyTargetAndDrafter()
+        #expect((target as any SpeculativeCacheRewindModel).maximumNativeTargetCacheRewind == AliceAIKDACache.maximumRewind)
+
+        let shortCache = try target.newCache(parameters: nil)
+        _ = target(MLXArray(Self.promptTokens)[.newAxis], cache: shortCache)
+        #expect(shortCache.allSatisfy { $0.isTrimmable })
+        #expect(trimPromptCache(shortCache, numTokens: 2) == 2)
+        #expect(shortCache.allSatisfy { $0.offset == Self.promptTokens.count - 2 })
+
+        let stepCache = try target.newCache(parameters: nil)
+        let prefix = Array(Self.promptTokens.prefix(4))
+        _ = target(MLXArray(prefix)[.newAxis], cache: stepCache)
+        for token in Self.promptTokens.dropFirst(4) {
+            _ = target(MLXArray([token])[.newAxis], cache: stepCache)
+        }
+        #expect(trimPromptCache(stepCache, numTokens: 3) == 3)
+        #expect(stepCache.allSatisfy { $0.offset == 5 })
+
+        let expected = try Self.greedyPlain(target, prompt: Self.promptTokens, steps: 10)
+        let specCache = try target.newCache(parameters: nil)
+        let storage = KVCacheStorage(specCache)
+        _ = target(MLXArray(Self.promptTokens)[.newAxis], cache: specCache)
+        storage.commitProcessedTokens(Self.promptTokens.count)
+        let round = try #require(storage.beginRound(maximumPositions: 4))
+        let verifyTokens = Array(expected.prefix(4)).map(Int32.init)
+        _ = target(MLXArray(verifyTokens)[.newAxis], cache: round.caches)
+        _ = storage.commit(round, retaining: 3)
+        #expect(storage.rewindLastRound(2) == 2)
+        #expect(storage.processedTokenCount == Self.promptTokens.count + 1)
+        #expect(specCache.allSatisfy { $0.offset == Self.promptTokens.count + 1 })
+
+        var nextToken = Int32(expected[1])
+        var resumed: [Int] = []
+        for _ in 0 ..< 4 {
+            let logits = target(MLXArray([nextToken])[.newAxis], cache: specCache)
+            let sampled = argMax(logits[0, -1, 0...], axis: -1)
+            eval(sampled)
+            let id = Int(sampled.item(Int32.self))
+            resumed.append(id)
+            nextToken = Int32(id)
+        }
+        #expect(resumed == Array(expected[2 ..< 6]))
+        _ = drafter
+    }
+
+    @Test("PromptCacheDiskStore excludes AliceAIKDACache, Qwen4GDNCache and Qwen4QSACache from disk persistence")
+    func promptCacheDiskStoreExcludesCustomRecurrentCaches() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("alice-disk-skip-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var store = PromptCacheDiskStore(directory: dir, byteQuota: 1 << 24, retentionDays: 7)
+        let customCaches: [PromptCache] = [
+            PromptCache([AliceAIKDACache(), KVCacheSimple()]),
+            PromptCache([Qwen4GDNCache(), KVCacheSimple()]),
+            PromptCache([Qwen4QSACache()]),
+        ]
+        for (idx, cache) in customCaches.enumerated() {
+            let stored = store.store(
+                fingerprint: "fp-\(idx)", model: "test", namespace: "ns", tokens: [1, 2, 3], cache: cache)
+            #expect(stored == nil)
+        }
+        #expect(store.storedFiles().isEmpty)
+    }
+
+    @Test("AliceAIMTPDraftModel.sanitize strips inv_freq, embed/lm_head and unused bias, and canonicalizes global_scale")
+    func mtpSanitizeStripsStrayKeysAndPreservesGlobalScale() throws {
+        var config = try JSONDecoder.json5().decode(AliceAIConfiguration.self, from: Data(TinyModel.Family.aliceAI.config.utf8))
+        config.routerBiasCorrection = false
+        let drafter = AliceAIMTPDraftModel(config)
+        var raw = Dictionary(uniqueKeysWithValues: drafter.parameters().flattened())
+        raw["mtp.layers.0.self_attn.rotary_emb.inv_freq"] = MLXArray.ones([4], dtype: .float32)
+        raw["mtp.embed_tokens.weight"] = MLXArray.zeros([config.vocabSize, config.hiddenSize], dtype: .bfloat16)
+        raw["mtp.lm_head.weight"] = MLXArray.zeros([config.vocabSize, config.hiddenSize], dtype: .bfloat16)
+        raw["mtp.layers.0.mlp.gate.e_score_correction_bias"] = MLXArray.zeros([config.numExperts], dtype: .float32)
+        raw["mtp.layers.0.mlp.switch_mlp.gate_proj.global_scale"] = MLXArray([Float](repeating: 1.5, count: config.numExperts))
+        raw["mtp.layers.0.mlp.switch_mlp.up_proj.global_scale"] = MLXArray([Float](repeating: 2.0, count: config.numExperts))
+        raw["mtp.layers.0.mlp.switch_mlp.down_proj.global_scale"] = MLXArray([Float](repeating: 1.25, count: config.numExperts))
+
+        let sanitized = drafter.sanitize(weights: raw)
+        #expect(sanitized["mtp.layers.0.self_attn.rotary_emb.inv_freq"] == nil)
+        #expect(sanitized["mtp.embed_tokens.weight"] == nil)
+        #expect(sanitized["mtp.lm_head.weight"] == nil)
+        #expect(sanitized["mtp.layers.0.mlp.gate.e_score_correction_bias"] == nil)
+        #expect(sanitized["mtp.layers.0.mlp.experts.gate_up_proj.global_scale"]?.shape == [config.numExperts])
+        #expect(sanitized["mtp.layers.0.mlp.experts.down_proj.global_scale"]?.shape == [config.numExperts])
+    }
+}

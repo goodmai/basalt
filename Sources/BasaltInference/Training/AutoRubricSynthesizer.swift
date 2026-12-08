@@ -15,6 +15,32 @@ public struct RubricPairFilterSummary: Sendable, Equatable {
     }
 }
 
+public struct RubricKTOFilterSummary: Sendable, Equatable {
+    public let kept: [BinaryFeedbackExample]
+    public let filteredCount: Int
+    public let meanSignedScore: Float
+
+    public init(kept: [BinaryFeedbackExample], filteredCount: Int, meanSignedScore: Float) {
+        self.kept = kept
+        self.filteredCount = filteredCount
+        self.meanSignedScore = meanSignedScore
+    }
+}
+
+public struct ResolvedGRPORubrics: Sendable {
+    public let base: RubricDefinition?
+    public let byTaskMetadata: [String: RubricDefinition]
+    public let hasCodeCriterion: Bool
+    public let hasJudgeCriterion: Bool
+
+    public func rubric(for task: RLVRTask) -> RubricDefinition? {
+        if let raw = task.metadata["rubric"], !raw.isEmpty, let perTask = byTaskMetadata[raw] {
+            return perTask
+        }
+        return base
+    }
+}
+
 public enum AutoRubricSynthesizer {
     public typealias ContextJudgeFn = (RLVRTask, String, RubricCriterion) -> RubricJudgeLogits?
 
@@ -57,48 +83,166 @@ public enum AutoRubricSynthesizer {
         return nil
     }
 
+    public static func applyingSandboxImage(_ defaultImage: String?, to rubric: RubricDefinition) -> RubricDefinition {
+        guard let defaultImage, !defaultImage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return rubric
+        }
+        var copy = rubric
+        copy.criteria = rubric.criteria.map { criterion in
+            guard case .code(let image, let timeoutSeconds, let tests) = criterion.spec, image == nil else {
+                return criterion
+            }
+            var updated = criterion
+            updated.spec = .code(image: defaultImage, timeoutSeconds: timeoutSeconds, tests: tests)
+            return updated
+        }
+        return copy
+    }
+
+    public static func resolveGRPORubrics(
+        for config: GRPOConfig,
+        tasks: [RLVRTask]
+    ) throws(BasaltError) -> ResolvedGRPORubrics {
+        let base = try resolveGRPORubric(for: config)
+        var byTaskMetadata: [String: RubricDefinition] = [:]
+        var hasCode = base?.containsCodeCriterion == true
+        var hasJudge = base?.containsJudgeCriterion == true
+        for (index, task) in tasks.enumerated() {
+            let effective: RubricDefinition
+            if let raw = task.metadata["rubric"] {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw .invalidRequestStructure(details: "grpo: task \(index + 1) has empty metadata.rubric")
+                }
+                if let cached = byTaskMetadata[raw] {
+                    effective = cached
+                } else {
+                    let parsed = try RubricDefinition.decodeAndValidate(from: Data(raw.utf8), prefix: "grpo")
+                    byTaskMetadata[raw] = parsed
+                    effective = parsed
+                }
+            } else if let base {
+                effective = base
+            } else {
+                throw .invalidRequestStructure(details: "grpo: task \(index + 1) is missing metadata.rubric and --grpo-rubric was not set")
+            }
+            if effective.containsCodeCriterion { hasCode = true }
+            if effective.containsJudgeCriterion { hasJudge = true }
+        }
+        if hasCode {
+            try validateCodeSandboxRubrics(config: config, tasks: tasks, base: base, byTaskMetadata: byTaskMetadata)
+        }
+        return ResolvedGRPORubrics(base: base, byTaskMetadata: byTaskMetadata, hasCodeCriterion: hasCode, hasJudgeCriterion: hasJudge)
+    }
+
+    private static func validateCodeSandboxRubrics(
+        config: GRPOConfig,
+        tasks: [RLVRTask],
+        base: RubricDefinition?,
+        byTaskMetadata: [String: RubricDefinition]
+    ) throws(BasaltError) {
+        guard config.allowCodeSandbox else {
+            throw .invalidRequestStructure(details: "grpo: rubric contains a code criterion; enable allowCodeSandbox / --allow-code-sandbox")
+        }
+        for (index, task) in tasks.enumerated() {
+            let rubric = task.metadata["rubric"].flatMap { byTaskMetadata[$0] } ?? base
+            guard let rubric else { continue }
+            for criterion in rubric.criteria {
+                guard case .code(let image, _, _) = criterion.spec else { continue }
+                do throws(BasaltError) {
+                    _ = try CodeSandboxRLVRVerifier.resolveImage(task: task, pinnedImage: image ?? config.sandboxImage)
+                } catch {
+                    throw .invalidRequestStructure(details: "grpo: task \(index + 1) criterion '\(criterion.id)': \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+}
+
+extension AutoRubricSynthesizer {
+    static func precomputeJudgeLogits(
+        pairs: [(task: RLVRTask, response: String)],
+        resolved: ResolvedGRPORubrics,
+        context: ModelContext
+    ) -> [[String: RubricJudgeLogits]] {
+        let judge = makeSyncModelJudge(context: context)
+        return pairs.map { pair in
+            guard let rubric = resolved.rubric(for: pair.task), rubric.containsJudgeCriterion else { return [:] }
+            var map: [String: RubricJudgeLogits] = [:]
+            for criterion in rubric.criteria where criterion.kind == .llmJudge {
+                if let logits = judge(pair.task, pair.response, criterion) {
+                    map[criterion.id] = logits
+                }
+            }
+            return map
+        }
+    }
+
     static func makeGRPOSyncScorer(
         config: GRPOConfig,
+        tasks: [RLVRTask] = [],
         context: ModelContext?
     ) throws(BasaltError) -> (RLVRTask, String) -> RLVRScore {
-        let baseRubric = try resolveGRPORubric(for: config)
+        let resolved = try resolveGRPORubrics(for: config, tasks: tasks)
         let judge = context.map(makeSyncModelJudge(context:))
         let formatWeight = config.formatRewardWeight
         return { task, response in
-            let rubric: RubricDefinition?
-            if let raw = task.metadata["rubric"], !raw.isEmpty,
-               let perTask = try? RubricDefinition.decodeAndValidate(from: Data(raw.utf8), prefix: "grpo") {
-                rubric = perTask
-            } else {
-                rubric = baseRubric
-            }
-            guard let rubric else {
+            guard let rubric = resolved.rubric(for: task) else {
                 return RLVRScore(scalar: 0, channels: [], passed: false)
             }
-            return RubricEvaluator(rubric: rubric, formatWeight: formatWeight)
+            return RubricEvaluator(rubric: rubric, formatWeight: formatWeight, allowCodeSandbox: false)
                 .scoreSync(task: task, response: response, judgeOverride: judge)
         }
     }
 
     public static func makeGRPOAsyncScorer(
-        config: GRPOConfig
+        config: GRPOConfig,
+        tasks: [RLVRTask] = []
     ) throws(BasaltError) -> GRPOTrainer.AsyncRLVRScorer {
-        let baseRubric = try resolveGRPORubric(for: config)
+        let resolved = try resolveGRPORubrics(for: config, tasks: tasks)
         let formatWeight = config.formatRewardWeight
+        let allowSandbox = config.allowCodeSandbox
+        let sandboxImage = config.sandboxImage
         return { task, response in
-            let rubric: RubricDefinition?
-            if let raw = task.metadata["rubric"], !raw.isEmpty,
-               let perTask = try? RubricDefinition.decodeAndValidate(from: Data(raw.utf8), prefix: "grpo") {
-                rubric = perTask
-            } else {
-                rubric = baseRubric
-            }
-            guard let rubric else {
+            guard let rawRubric = resolved.rubric(for: task) else {
                 return RLVRScore(scalar: 0, channels: [], passed: false)
             }
-            return await RubricEvaluator(rubric: rubric, formatWeight: formatWeight)
+            let rubric = applyingSandboxImage(sandboxImage, to: rawRubric)
+            return await RubricEvaluator(rubric: rubric, formatWeight: formatWeight, allowCodeSandbox: allowSandbox)
                 .score(task: task, response: response)
         }
+    }
+
+    public static func filterAndScoreKTOExamplesSync(
+        _ examples: [BinaryFeedbackExample],
+        rubric: RubricDefinition,
+        minMargin: Float = 0.0,
+        judge: ContextJudgeFn? = nil
+    ) -> RubricKTOFilterSummary {
+        guard !examples.isEmpty else {
+            return RubricKTOFilterSummary(kept: [], filteredCount: 0, meanSignedScore: 0)
+        }
+        let evaluator = RubricEvaluator(rubric: rubric, allowCodeSandbox: false)
+        var kept: [BinaryFeedbackExample] = []
+        kept.reserveCapacity(examples.count)
+        var signedSum: Float = 0
+        for example in examples {
+            let task = RLVRTask(prompt: example.prompt, answer: "")
+            let evaluation = evaluator.evaluateSync(task: task, response: example.completion, judgeOverride: judge)
+            let signed = Float(example.desirable
+                ? (evaluation.normalizedScore - rubric.passThreshold)
+                : (rubric.passThreshold - evaluation.normalizedScore))
+            if signed.isFinite { signedSum += signed }
+            let agrees = minMargin > 0
+                ? (signed.isFinite && signed >= minMargin)
+                : (example.desirable ? evaluation.rlvrScore.passed : !evaluation.rlvrScore.passed)
+            if agrees { kept.append(example) }
+        }
+        return RubricKTOFilterSummary(
+            kept: kept,
+            filteredCount: examples.count - kept.count,
+            meanSignedScore: signedSum / Float(examples.count)
+        )
     }
 
     public static func filterAndScorePairsSync(

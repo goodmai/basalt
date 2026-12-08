@@ -154,16 +154,24 @@ public struct ComposeSearchRun: Codable, Sendable, Equatable {
     public var id: String
     public var graph: String
     public var status: String
+    public var createdAt: String?
     public var entries: [ComposeLedgerEntry]
 
-    public init(id: String, graph: String, status: String, entries: [ComposeLedgerEntry]) {
-        (self.id, self.graph, self.status, self.entries) = (id, graph, status, entries)
+    public init(
+        id: String,
+        graph: String,
+        status: String,
+        entries: [ComposeLedgerEntry],
+        createdAt: String? = nil
+    ) {
+        (self.id, self.graph, self.status, self.entries, self.createdAt) = (id, graph, status, entries, createdAt)
     }
 
     public init(_ run: SearchRun) {
         self.id = run.runId
         self.graph = run.targetName
         self.status = run.stopReason
+        self.createdAt = run.createdAt
         self.entries = run.entries.map {
             ComposeLedgerEntry(
                 candidateId: $0.candidateId,
@@ -172,6 +180,11 @@ public struct ComposeSearchRun: Codable, Sendable, Equatable {
                 reasons: $0.reasons
             )
         }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, graph, status, entries
+        case createdAt = "created_at"
     }
 }
 

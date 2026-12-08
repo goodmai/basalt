@@ -57,6 +57,10 @@ public struct ContainerLaunchSpec: Sendable, Equatable {
     public var memoryLimitMB: Int
     public var cpuCores: Int
     public var network: ContainerNetworkPolicy
+    public var allowPull: Bool
+    public var hardened: Bool
+    public var pidsLimit: Int
+    public var maxOutputBytes: Int
 
     public init(
         name: String,
@@ -72,6 +76,10 @@ public struct ContainerLaunchSpec: Sendable, Equatable {
         self.memoryLimitMB = max(256, memoryLimitMB)
         self.cpuCores = 2
         self.network = .none
+        self.allowPull = false
+        self.hardened = true
+        self.pidsLimit = 64
+        self.maxOutputBytes = 64 * 1024
     }
 }
 
@@ -123,6 +131,23 @@ public enum ContainerMemoryBudget {
 public enum ContainerRuntimeCommandBuilder {
     public static let remediationMessage =
         "No container runtime found. Install Apple's container CLI (`brew install --cask container`), Docker Desktop, or Podman."
+    public static let trustedSearchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+    public static let defaultScrubbedPATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    private static let allowedEnvironmentKeys = [
+        "HOME", "USER", "TMPDIR", "DOCKER_HOST", "DOCKER_CONFIG", "CONTAINER_HOST", "XDG_RUNTIME_DIR",
+    ]
+
+    public static func scrubbedEnvironment(
+        from base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var clean: [String: String] = ["PATH": defaultScrubbedPATH]
+        for key in allowedEnvironmentKeys {
+            if let value = base[key], !value.isEmpty {
+                clean[key] = value
+            }
+        }
+        return clean
+    }
 
     public static func detectExecutable(
         requested: ContainerRuntimeKind,
@@ -158,6 +183,22 @@ public enum ContainerRuntimeCommandBuilder {
             "--memory", "\(max(256, spec.memoryLimitMB))m",
             "--network", spec.network.rawValue,
         ]
+        if runtime == .docker || runtime == .podman {
+            if !spec.allowPull {
+                args.append("--pull=never")
+            }
+            if spec.hardened {
+                args += [
+                    "--cap-drop=ALL",
+                    "--security-opt=no-new-privileges",
+                    "--pids-limit=\(max(1, spec.pidsLimit))",
+                    "--read-only",
+                    "--init",
+                ]
+            }
+        } else if spec.hardened {
+            args.append("--read-only")
+        }
         for mount in spec.readOnlyMounts {
             args += ["--volume", mount.volumeFlagValue]
         }
@@ -168,9 +209,6 @@ public enum ContainerRuntimeCommandBuilder {
         }
         args.append(spec.image.canonical)
         args.append(contentsOf: spec.command)
-        if runtime == .docker || runtime == .podman {
-            return args
-        }
         return args
     }
 
@@ -193,11 +231,21 @@ public enum ContainerRuntimeCommandBuilder {
     }
 
     public static func defaultExecutableLookup(_ name: String) -> String? {
-        let searchPaths = (ProcessInfo.processInfo.environment["PATH"] ?? "")
-            .split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-        for dir in searchPaths where !dir.isEmpty {
+        lookupExecutable(name, environmentPATH: ProcessInfo.processInfo.environment["PATH"])
+    }
+
+    public static func lookupExecutable(
+        _ name: String,
+        environmentPATH: String?,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        let extraPaths = (environmentPATH ?? "")
+            .split(separator: ":")
+            .map(String.init)
+            .filter { !$0.isEmpty && !trustedSearchPaths.contains($0) }
+        for dir in trustedSearchPaths + extraPaths {
             let full = URL(fileURLWithPath: dir).appendingPathComponent(name).path
-            if FileManager.default.isExecutableFile(atPath: full) {
+            if isExecutable(full) {
                 return full
             }
         }
@@ -213,6 +261,8 @@ public protocol ContainerRuntimeDriving: Sendable {
 }
 
 public actor ContainerRuntimeDriver: ContainerRuntimeDriving {
+    public static let defaultMaxOutputBytes = 64 * 1024
+
     public init() {}
 
     public func probe(requested: ContainerRuntimeKind = .auto) async -> [ContainerRuntimeProbeResult] {
@@ -227,7 +277,7 @@ public actor ContainerRuntimeDriver: ContainerRuntimeDriving {
                 continue
             }
             let healthArgs = ContainerRuntimeCommandBuilder.healthArguments(runtime: kind)
-            let reply = try? await Self.execute(executable: path, arguments: healthArgs, stdinData: nil)
+            let reply = try? await Self.executeProcess(executable: path, arguments: healthArgs)
             let ok = reply?.code == 0
             let version = reply?.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             results.append(ContainerRuntimeProbeResult(
@@ -260,7 +310,12 @@ public actor ContainerRuntimeDriver: ContainerRuntimeDriving {
         }
         let resolved = try await resolveHealthyRuntime(requested: runtime)
         let args = ContainerRuntimeCommandBuilder.loginArguments(runtime: resolved.kind, registry: registry, username: username)
-        let reply = try await Self.execute(executable: resolved.path, arguments: args, stdinData: Data("\(token)\n".utf8))
+        let reply = try await Self.executeProcess(
+            executable: resolved.path,
+            arguments: args,
+            stdinData: Data("\(token)\n".utf8),
+            maxOutputBytes: 16 * 1024
+        )
         guard reply.code == 0 else {
             throw ContainerRuntimeError.launchFailed(runtime: resolved.kind, exitCode: reply.code, stderr: reply.stderr)
         }
@@ -274,72 +329,162 @@ public actor ContainerRuntimeDriver: ContainerRuntimeDriving {
     ) async throws -> ContainerExecutionResult {
         let resolved = try await resolveHealthyRuntime(requested: runtime)
         let args = ContainerRuntimeCommandBuilder.runArguments(runtime: resolved.kind, spec: spec, environment: environment)
-        defer {
-            await withTaskCancellationShield {
-                await self.stop(name: spec.name, runtime: resolved.kind)
+        let stopOnce = Mutex(false)
+        let triggerStop: @Sendable () async -> Void = {
+            let shouldStop = stopOnce.withLock { already -> Bool in
+                if already { return false }
+                already = true
+                return true
             }
+            guard shouldStop else { return }
+            await Self.forceStop(executable: resolved.path, runtime: resolved.kind, name: spec.name)
         }
-        let reply = try await Self.execute(executable: resolved.path, arguments: args, stdinData: nil)
+        defer {
+            await withTaskCancellationShield { await triggerStop() }
+        }
+        let reply = try await Self.executeProcess(
+            executable: resolved.path,
+            arguments: args,
+            stdinData: nil,
+            maxOutputBytes: max(0, spec.maxOutputBytes),
+            onCancel: triggerStop
+        )
         return ContainerExecutionResult(exitCode: reply.code, stdout: reply.stdout, stderr: reply.stderr, runtime: resolved.kind)
     }
 
     public func stop(name: String, runtime: ContainerRuntimeKind = .auto) async {
         guard let found = ContainerRuntimeCommandBuilder.detectExecutable(requested: runtime) else { return }
-        let args = ContainerRuntimeCommandBuilder.stopArguments(runtime: found.kind, name: name)
-        _ = try? await Self.execute(executable: found.path, arguments: args, stdinData: nil)
+        await Self.forceStop(executable: found.path, runtime: found.kind, name: name)
+    }
+}
+
+private final class ContainerProcessStateBox: Sendable {
+    struct Status {
+        var continuation: CheckedContinuation<Int32, Never>?
+        var done = false
+        var cancelled = false
+        var code: Int32 = -1
     }
 
-    private struct ProcessOutput: Sendable {
-        var code: Int32
-        var stdout: String
-        var stderr: String
+    let status = Mutex(Status())
+    let stdout = Mutex(Data())
+    let stderr = Mutex(Data())
+
+    var isDone: Bool { status.withLock(\.done) }
+    var wasCancelled: Bool { status.withLock(\.cancelled) }
+
+    func markCancelled() {
+        status.withLock { $0.cancelled = true }
     }
 
-    private final class StateBox: Sendable {
-        let state = Mutex<(continuation: CheckedContinuation<Int32, Never>?, done: Bool, code: Int32)>((nil, false, -1))
-        let stdout = Mutex(Data())
-        let stderr = Mutex(Data())
+    func finish(code: Int32) {
+        let cont: CheckedContinuation<Int32, Never>? = status.withLock { state in
+            guard !state.done else { return nil }
+            state.done = true
+            state.code = code
+            let pending = state.continuation
+            state.continuation = nil
+            return pending
+        }
+        cont?.resume(returning: code)
     }
 
-    private static func execute(executable: String, arguments: [String], stdinData: Data?) async throws -> ProcessOutput {
+    func appendStdout(_ chunk: Data, limit: Int) {
+        guard limit > 0, !chunk.isEmpty else { return }
+        stdout.withLock { Self.appendCapped(&$0, chunk: chunk, limit: limit) }
+    }
+
+    func appendStderr(_ chunk: Data, limit: Int) {
+        guard limit > 0, !chunk.isEmpty else { return }
+        stderr.withLock { Self.appendCapped(&$0, chunk: chunk, limit: limit) }
+    }
+
+    private static func appendCapped(_ buffer: inout Data, chunk: Data, limit: Int) {
+        let remaining = limit - buffer.count
+        guard remaining > 0 else { return }
+        if chunk.count <= remaining {
+            buffer.append(chunk)
+        } else {
+            buffer.append(chunk.prefix(remaining))
+        }
+    }
+}
+
+extension ContainerRuntimeDriver {
+    package struct ProcessOutput: Sendable, Equatable {
+        package var code: Int32
+        package var stdout: String
+        package var stderr: String
+    }
+
+    private static func forceStop(executable: String, runtime: ContainerRuntimeKind, name: String) async {
+        let args = ContainerRuntimeCommandBuilder.stopArguments(runtime: runtime, name: name)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                _ = try? await Self.executeProcess(executable: executable, arguments: args, maxOutputBytes: 0)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(5))
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    package static func executeProcess(
+        executable: String,
+        arguments: [String],
+        stdinData: Data? = nil,
+        maxOutputBytes: Int = defaultMaxOutputBytes,
+        onCancel: (@Sendable () async -> Void)? = nil
+    ) async throws -> ProcessOutput {
+        let cap = max(0, maxOutputBytes)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        let outPipe = Pipe()
-        let errPipe = Pipe()
+        process.environment = ContainerRuntimeCommandBuilder.scrubbedEnvironment()
+        let outPipe = cap > 0 ? Pipe() : nil
+        let errPipe = cap > 0 ? Pipe() : nil
         let inPipe = stdinData != nil ? Pipe() : nil
-        process.standardOutput = outPipe
-        process.standardError = errPipe
+        process.standardOutput = outPipe ?? FileHandle.nullDevice
+        process.standardError = errPipe ?? FileHandle.nullDevice
         process.standardInput = inPipe ?? FileHandle.nullDevice
-        let box = StateBox()
-        outPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { box.stdout.withLock { $0.append(chunk) } }
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if !chunk.isEmpty { box.stderr.withLock { $0.append(chunk) } }
-        }
-        process.terminationHandler = { finished in
-            let code = finished.terminationStatus
-            let cont: CheckedContinuation<Int32, Never>? = box.state.withLock { state in
-                state.done = true
-                state.code = code
-                let pending = state.continuation
-                state.continuation = nil
-                return pending
-            }
-            cont?.resume(returning: code)
-        }
+        let box = ContainerProcessStateBox()
+        installPipeHandlers(outPipe: outPipe, errPipe: errPipe, box: box, limit: cap)
+        process.terminationHandler = { finished in box.finish(code: finished.terminationStatus) }
         try process.run()
+        try? outPipe?.fileHandleForWriting.close()
+        try? errPipe?.fileHandleForWriting.close()
         if let stdinData, let inPipe {
-            inPipe.fileHandleForWriting.write(stdinData)
+            try? inPipe.fileHandleForWriting.write(contentsOf: stdinData)
             try? inPipe.fileHandleForWriting.close()
         }
         let pid = process.processIdentifier
-        let exitCode = await withTaskCancellationHandler {
+        let ownGroup = pid > 0 && Darwin.setpgid(pid, pid) == 0
+        let exitCode = await waitForExit(pid: pid, ownGroup: ownGroup, box: box, onCancel: onCancel)
+        return collectOutput(exitCode: exitCode, outPipe: outPipe, errPipe: errPipe, box: box, limit: cap)
+    }
+
+    private static func installPipeHandlers(outPipe: Pipe?, errPipe: Pipe?, box: ContainerProcessStateBox, limit: Int) {
+        outPipe?.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { box.appendStdout(chunk, limit: limit) }
+        }
+        errPipe?.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { box.appendStderr(chunk, limit: limit) }
+        }
+    }
+
+    private static func waitForExit(
+        pid: Int32,
+        ownGroup: Bool,
+        box: ContainerProcessStateBox,
+        onCancel: (@Sendable () async -> Void)?
+    ) async -> Int32 {
+        await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let finishedCode: Int32? = box.state.withLock { state in
+                let finishedCode: Int32? = box.status.withLock { state in
                     if state.done { return state.code }
                     state.continuation = continuation
                     return nil
@@ -347,16 +492,77 @@ public actor ContainerRuntimeDriver: ContainerRuntimeDriving {
                 if let finishedCode { continuation.resume(returning: finishedCode) }
             }
         } onCancel: {
-            if pid > 0 { kill(pid, SIGTERM) }
+            box.markCancelled()
+            Self.signalProcess(pid: pid, ownGroup: ownGroup, signal: SIGTERM)
+            if let onCancel {
+                Task { await onCancel() }
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(200))
+                if !box.isDone {
+                    Self.signalProcess(pid: pid, ownGroup: ownGroup, signal: SIGKILL)
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+                box.finish(code: -1)
+            }
         }
-        outPipe.fileHandleForReading.readabilityHandler = nil
-        errPipe.fileHandleForReading.readabilityHandler = nil
-        let remOut = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let remErr = errPipe.fileHandleForReading.readDataToEndOfFile()
-        box.stdout.withLock { $0.append(remOut) }
-        box.stderr.withLock { $0.append(remErr) }
+    }
+}
+
+private extension ContainerRuntimeDriver {
+    static func collectOutput(
+        exitCode: Int32,
+        outPipe: Pipe?,
+        errPipe: Pipe?,
+        box: ContainerProcessStateBox,
+        limit: Int
+    ) -> ProcessOutput {
+        outPipe?.fileHandleForReading.readabilityHandler = nil
+        errPipe?.fileHandleForReading.readabilityHandler = nil
+        if !box.wasCancelled, limit > 0 {
+            if let outHandle = outPipe?.fileHandleForReading {
+                let tail = drainNonBlocking(fileDescriptor: outHandle.fileDescriptor, limit: limit)
+                box.appendStdout(tail, limit: limit)
+            }
+            if let errHandle = errPipe?.fileHandleForReading {
+                let tail = drainNonBlocking(fileDescriptor: errHandle.fileDescriptor, limit: limit)
+                box.appendStderr(tail, limit: limit)
+            }
+        }
+        try? outPipe?.fileHandleForReading.close()
+        try? errPipe?.fileHandleForReading.close()
         let stdoutStr = box.stdout.withLock { String(decoding: $0, as: UTF8.self) }
         let stderrStr = box.stderr.withLock { String(decoding: $0, as: UTF8.self) }
         return ProcessOutput(code: exitCode, stdout: stdoutStr, stderr: stderrStr)
+    }
+
+    static func drainNonBlocking(fileDescriptor fd: Int32, limit: Int) -> Data {
+        guard fd >= 0, limit > 0 else { return Data() }
+        let flags = Darwin.fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        var out = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while out.count < limit {
+            let want = min(buffer.count, limit - out.count)
+            let count = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, want)
+            }
+            if count > 0 {
+                out.append(buffer, count: count)
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    static func signalProcess(pid: Int32, ownGroup: Bool, signal: Int32) {
+        guard pid > 0 else { return }
+        let pgid = Darwin.getpgid(pid)
+        if (ownGroup || pgid == pid), pgid > 0, pgid != Darwin.getpgrp() {
+            _ = Darwin.kill(-pgid, signal)
+        }
+        _ = Darwin.kill(pid, signal)
     }
 }

@@ -63,10 +63,14 @@ public enum ComposeGraphLifter {
         if let budget = spec.budget {
             lines.append("budget: { usd_max: \(formatNumber(budget)) }")
         }
-        lines.append("models:")
-        for name in spec.models.keys.sorted() {
-            if let model = spec.models[name] {
-                lines.append(contentsOf: modelYAML(name: name, model: model))
+        if spec.models.isEmpty {
+            lines.append("models: {}")
+        } else {
+            lines.append("models:")
+            for name in spec.models.keys.sorted() {
+                if let model = spec.models[name] {
+                    lines.append(contentsOf: modelYAML(name: name, model: model))
+                }
             }
         }
         if !spec.adapters.isEmpty {
@@ -90,7 +94,7 @@ public enum ComposeGraphLifter {
 
 extension ComposeGraphLifter {
     static func modelYAML(name: String, model: ComposeSpec.Model) -> [String] {
-        var out = ["  \(name):"]
+        var out = ["  \(yamlKey(name)):"]
         let sourceText: String = switch model.source {
         case .local(let s): s
         case .cloud(let provider, let id): "cloud:\(provider)/\(id)"
@@ -105,7 +109,7 @@ extension ComposeGraphLifter {
     }
 
     static func graphYAML(name: String, graph: ComposeGraphSpec) -> [String] {
-        var out = ["  \(name):"]
+        var out = ["  \(yamlKey(name)):"]
         if let budget = graph.budget {
             var parts: [String] = []
             if let c = budget.maxModelCalls { parts.append("max_model_calls: \(c)") }
@@ -134,7 +138,7 @@ extension ComposeGraphLifter {
         }
         out += stepTypeYAML(step)
         if !step.inputs.isEmpty {
-            let pairs = step.inputs.keys.sorted().map { "\($0): \(graphValueYAML(step.inputs[$0]!))" }
+            let pairs = step.inputs.keys.sorted().map { "\(yamlKey($0)): \(graphValueYAML(step.inputs[$0]!))" }
             out.append("        in: { \(pairs.joined(separator: ", ")) }")
         }
         if let outKind = step.out { out.append("        out: \(outKind.rawValue)") }
@@ -173,7 +177,9 @@ extension ComposeGraphLifter {
         if let graph = step.graph { out.append("        graph: \(graph)") }
         return out
     }
+}
 
+extension ComposeGraphLifter {
     static func epistemicYAML(_ ep: EpistemicGateSpec) -> [String] {
         var out = [
             "        epistemic:",
@@ -210,7 +216,7 @@ extension ComposeGraphLifter {
         var parts: [String] = []
         if let mod = when.modality { parts.append("modality: \(mod.rawValue)") }
         if !when.decide.isEmpty {
-            let pairs = when.decide.keys.sorted().map { "\($0): \(yamlScalar(when.decide[$0]!))" }
+            let pairs = when.decide.keys.sorted().map { "\(yamlKey($0)): \(yamlScalar(when.decide[$0]!))" }
             parts.append("decide: { \(pairs.joined(separator: ", ")) }")
         }
         if let over = when.promptTokensOver { parts.append("prompt_tokens: { over: \(over) }") }
@@ -228,16 +234,44 @@ extension ComposeGraphLifter {
         case .string(let v): yamlScalar(v)
         case .array(let items): "[\(items.map(graphValueYAML).joined(separator: ", "))]"
         case .object(let map):
-            "{ \(map.keys.sorted().map { "\($0): \(graphValueYAML(map[$0]!))" }.joined(separator: ", ")) }"
+            "{ \(map.keys.sorted().map { "\(yamlKey($0)): \(graphValueYAML(map[$0]!))" }.joined(separator: ", ")) }"
         }
     }
 
+    static func yamlKey(_ key: String) -> String {
+        isPlainYAMLKey(key) ? key : yamlScalar(key)
+    }
+
+    private static let plainKeyStart = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+    private static let plainKeyBody = plainKeyStart.union(CharacterSet(charactersIn: "0123456789-."))
+    private static let reservedYAMLKeys: Set<String> = ["true", "false", "null", "yes", "no", "on", "off", "y", "n", "~"]
+
+    private static func isPlainYAMLKey(_ key: String) -> Bool {
+        guard !key.isEmpty, !reservedYAMLKeys.contains(key.lowercased()), let first = key.unicodeScalars.first else {
+            return false
+        }
+        return plainKeyStart.contains(first) && key.unicodeScalars.allSatisfy(plainKeyBody.contains)
+    }
+
     static func yamlScalar(_ text: String) -> String {
-        let escaped = text
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-        return "\"\(escaped)\""
+        var out = "\""
+        out.reserveCapacity(text.count + 2)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x5C: out += "\\\\"
+            case 0x22: out += "\\\""
+            case 0x0A: out += "\\n"
+            case 0x0D: out += "\\r"
+            case 0x09: out += "\\t"
+            case 0x00 ..< 0x20, 0x7F:
+                let hex = String(scalar.value, radix: 16, uppercase: false)
+                out += hex.count == 1 ? "\\x0\(hex)" : "\\x\(hex)"
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        out += "\""
+        return out
     }
 
     static func formatNumber(_ value: Double) -> String {

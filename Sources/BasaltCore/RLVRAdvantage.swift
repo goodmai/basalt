@@ -54,14 +54,32 @@ public enum RLVRAdvantageMath {
               weights.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
             return Array(repeating: Float(0), count: channelMatrix.first?.count ?? 0)
         }
-        var combined = Array(repeating: Float(0), count: groupSize)
+        var combined = Array(repeating: 0.0, count: groupSize)
         for (channelIndex, weight) in weights.enumerated() where weight > 0 {
             let normalized = GRPOAdvantage.normalize(rewards: channelMatrix[channelIndex], eps: eps)
             for rolloutIndex in 0 ..< groupSize {
-                combined[rolloutIndex] += weight * normalized[rolloutIndex]
+                combined[rolloutIndex] += Double(weight) * Double(normalized[rolloutIndex])
             }
         }
-        return GRPOAdvantage.normalize(rewards: combined, eps: eps)
+        return normalizeDouble(combined, eps: eps)
+    }
+
+    private static func normalizeDouble(_ values: [Double], eps: Float) -> [Float] {
+        guard !values.isEmpty, values.allSatisfy(\.isFinite) else {
+            return Array(repeating: Float(0), count: values.count)
+        }
+        let count = Double(values.count)
+        let mean = values.reduce(0.0, +) / count
+        let variance = values.reduce(0.0) { acc, value in
+            let diff = value - mean
+            return acc + diff * diff
+        } / count
+        let std = variance.squareRoot()
+        let floor = Double(max(eps, 1e-12))
+        guard std.isFinite, std >= floor else {
+            return Array(repeating: Float(0), count: values.count)
+        }
+        return values.map { Float(($0 - mean) / std) }
     }
 
     public static func compute(
@@ -81,8 +99,8 @@ public enum RLVRAdvantageMath {
         case .rloo:
             return (rloo(rewards: effectiveRewards, eps: eps), effectiveRewards)
         case .gdpo:
-            let (matrix, weights) = buildGDPOChannels(scores: scores, penalties: penalties, includeLength: overlongCache > 0 && overlongMax > 0)
-            return (gdpo(channelMatrix: matrix, weights: weights, eps: eps), effectiveRewards)
+            let built = resolveGDPOChannels(scores: scores, penalties: penalties, includeLength: overlongCache > 0 && overlongMax > 0)
+            return (gdpo(channelMatrix: built.matrix, weights: built.weights, eps: eps), effectiveRewards)
         }
     }
 
@@ -93,11 +111,11 @@ public enum RLVRAdvantageMath {
         return lengths.map { GRPOAdvantage.overlongPenalty(length: $0, maxLength: maxLength, cacheLength: cacheLength) }
     }
 
-    private static func buildGDPOChannels(
+    package static func resolveGDPOChannels(
         scores: [RLVRScore],
         penalties: [Float],
         includeLength: Bool
-    ) -> (matrix: [[Float]], weights: [Float]) {
+    ) -> (names: [String], matrix: [[Float]], weights: [Float]) {
         var names: [String] = []
         var indexByName: [String: Int] = [:]
         var weights: [Float] = []
@@ -123,11 +141,13 @@ public enum RLVRAdvantageMath {
                 }
             }
         }
-        if includeLength, indexByName["length"] == nil {
+        if includeLength {
+            let lengthName = indexByName["length"] == nil ? "length" : "__dapo_length"
+            names.append(lengthName)
             matrix.append(penalties)
             weights.append(1.0)
         }
-        return (matrix, weights)
+        return (names, matrix, weights)
     }
 }
 

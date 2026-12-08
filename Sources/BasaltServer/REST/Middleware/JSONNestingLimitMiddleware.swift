@@ -86,7 +86,11 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static func isPipelinePath(_ normalized: String) -> Bool {
-        normalized.hasPrefix("/v1/pipeline") || normalized.hasPrefix("/v1/graph") || normalized == "/v1/systemone"
+        normalized == "/v1/pipeline"
+            || normalized.hasPrefix("/v1/pipelines/")
+            || normalized == "/v1/graph"
+            || normalized.hasPrefix("/v1/graphs/")
+            || normalized == "/v1/systemone"
     }
 
     private static var exactBodyLimitGroups: [(Set<String>, Int)] {
@@ -115,8 +119,8 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
 
     static func bodyLimit(for path: String) -> Int {
         let normalized = APIKeyAuthenticator<Context>.normalizedPath(path)
-        if let limit = prefixBodyLimit(for: normalized) { return limit }
         if let match = exactBodyLimitGroups.first(where: { $0.0.contains(normalized) }) { return match.1 }
+        if let limit = prefixBodyLimit(for: normalized) { return limit }
         return 4 * 1024 * 1024
     }
 

@@ -121,8 +121,8 @@ enum GraphQLSchemaDefinition {
       hits: Int!
       misses: Int!
       sharedEntries: Int!
-      sharedBytes: Int!
-      perTenantSavedBytes: Int!
+      sharedBytes: Float!
+      perTenantSavedBytes: Float!
       evictions: Int!
       rejectedMismatches: Int!
     }
@@ -225,9 +225,9 @@ enum GraphQLSchemaDefinition {
     }
 
     type MemoryLimits {
-      cacheLimitBytes: Int
-      promptCacheBudgetBytes: Int!
-      promptCacheBytes: Int!
+      cacheLimitBytes: Float
+      promptCacheBudgetBytes: Float!
+      promptCacheBytes: Float!
       promptCacheEvictions: Int!
     }
 
@@ -266,6 +266,8 @@ enum GraphQLSchemaDefinition {
 
     type Compose {
       name: String!
+      pipelines: [String!]!
+      spentToday: Float!
       models: [ComposeModel!]!
       graphs: [Graph!]!
       runs(graph: String, last: Int = 20): [Run!]!
@@ -275,10 +277,13 @@ enum GraphQLSchemaDefinition {
     type ComposeModel {
       name: String!
       source: String!
+      keep: String!
       state: String!
       lastUsed: String
+      idleUnload: Int
       spentToday: Float
       limit: Float
+      refusal: String
     }
 
     type Graph {
@@ -325,6 +330,7 @@ enum GraphQLSchemaDefinition {
       id: ID!
       graph: String!
       status: String!
+      createdAt: String
       entries: [LedgerEntry!]!
     }
 
@@ -335,7 +341,9 @@ enum GraphQLSchemaDefinition {
       reasons: [String!]!
     }
     """
+}
 
+extension GraphQLSchemaDefinition {
     static func makeSchema() throws -> GraphQLSchema {
         let schema = try buildSchema(source: sdl)
         try attachTelemetryResolvers(on: schema)

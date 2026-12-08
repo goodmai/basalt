@@ -59,11 +59,21 @@ extension ServeCommand {
         }
     }
 
+    func resolveModelPath(for modelId: String, quant: String? = nil) async throws -> String {
+        let path = try await resolvedPath(modelId, quant: quant)
+        if requireVerified { try await refuseUnverified(verificationTarget(path)) }
+        return path
+    }
+
     func loadDuplexSpeechProvider() async throws -> (any DuplexSpeechProvider)? {
         guard let duplexModel else { return nil }
-        let path = try await resolvedPath(duplexModel, quant: nil)
+        let trimmed = duplexModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ValidationError("--duplex-model must be a non-empty repo ID or local path")
+        }
+        let path = try await resolveModelPath(for: trimmed)
         do {
-            let provider = try await MoshiDuplexProvider(directory: URL(fileURLWithPath: path), modelID: duplexModel)
+            let provider = try await MoshiDuplexProvider(directory: URL(fileURLWithPath: path), modelID: trimmed)
             let info = await provider.info
             log("Serving \(info.modelID) (/v1/audio/duplex, \(info.sampleRate) Hz, \(info.frameSamples) samples/frame)")
             return provider
@@ -108,6 +118,8 @@ extension ServeCommand {
         }
         var activeSpeech = try await loadSpeechSynthesizer(gate: boot.orchestrator.gate, memory: memory)
         let activeDuplex = try await loadDuplexSpeechProvider()
+        var duplexTransferred = false
+        defer { if !duplexTransferred { await withTaskCancellationShield { await activeDuplex?.unload() } } }
         var activeImage = try await loadImageSynthesizer(gate: boot.orchestrator.gate)
         let activeVideo = try await loadVideoSynthesizer()
         if let host, let system = await host.registry.system(ComposeSpec.defaultPipeline) {
@@ -119,22 +131,19 @@ extension ServeCommand {
         let record = try spec.flatMap { (!startREST || host == nil) ? nil : try ComposeRecord.write(name: $0.name, port: boot.port, file: pipeline.compose ?? "") }
         defer { record.map(ComposeRecord.remove) }
         try await prepare(boot.orchestrator, virtualKeys: boot.config.virtualKeys, memory: memory)
-
         if startREST { log("REST → http://\(boot.config.host):\(boot.config.restPort)") }
         if startMCP  { log("MCP → JSON-RPC 2.0 on stdin/stdout") }
         let mcpServer = startMCP ? try makeMCPServer(
             orchestrator: boot.orchestrator, resolvedPath: boot.resolvedPath, decisions: decisions, stages: stages,
             pipelines: host?.registry, imageSynthesizer: activeImage).withVideoSynthesizer(activeVideo) : nil
-
-        try await Self.runServers(
-            ServerLaunch(
-                config: boot.config, startREST: startREST, mcpServer: mcpServer, embeddings: embeddings, decisions: decisions,
-                pipeline: stages, pipelines: host?.registry, compose: host.map(\.control),
-                statsInterval: stats ? min(max(1, statsInterval), 86_400) : nil, canaryInterval: canaryMinutes.map { .seconds($0 * 60) },
-                announceReady: network.announceReady, speechSynthesizer: activeSpeech, duplexSpeech: activeDuplex, imageSynthesizer: activeImage,
-                videoSynthesizer: activeVideo, researchTools: researchTools, toolFilter: try mcpOptions.toolFilter()
-            ),
-            orchestrator: boot.orchestrator
+        let launch = ServerLaunch(
+            config: boot.config, startREST: startREST, mcpServer: mcpServer, embeddings: embeddings, decisions: decisions,
+            pipeline: stages, pipelines: host?.registry, compose: host.map(\.control),
+            statsInterval: stats ? min(max(1, statsInterval), 86_400) : nil, canaryInterval: canaryMinutes.map { .seconds($0 * 60) },
+            announceReady: network.announceReady, speechSynthesizer: activeSpeech, duplexSpeech: activeDuplex, imageSynthesizer: activeImage,
+            videoSynthesizer: activeVideo, researchTools: researchTools, toolFilter: try mcpOptions.toolFilter()
         )
+        duplexTransferred = true
+        try await Self.runServers(launch, orchestrator: boot.orchestrator)
     }
 }

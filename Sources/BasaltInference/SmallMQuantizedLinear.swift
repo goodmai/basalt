@@ -273,7 +273,10 @@ final class SmallMQuantizedLinear: QuantizedLinear {
                   SmallMQuantizedMatmul.fits(layer) else { return nil }
             return (path, SmallMQuantizedLinear(replacing: layer))
         }
-        if !updates.isEmpty { model.update(modules: ModuleChildren.unflattened(updates)) }
+        if !updates.isEmpty {
+            model.update(modules: ModuleChildren.unflattened(updates))
+            model.invalidateCompiledTraces()
+        }
         return updates.count + macaqCount
     }
 

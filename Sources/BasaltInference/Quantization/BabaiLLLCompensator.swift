@@ -132,6 +132,7 @@ extension BabaiLLLCompensator {
             reorderChannels: Bool = false,
             ridge: Float = 0.02
         ) {
+            precondition(mode != .nvfp4, "BabaiLLLCompensator does not support .nvfp4")
             self.bits = bits
             self.groupSize = groupSize
             self.mode = mode
@@ -146,6 +147,7 @@ extension BabaiLLLCompensator {
         hessian: MLXArray,
         spec: QuantizeSpec = .init()
     ) -> TurboBoAResult {
+        precondition(spec.mode != .nvfp4, "BabaiLLLCompensator does not support .nvfp4")
         let wfFull = weight.asType(.float32)
         let k = wfFull.dim(1)
         var hf = Float(0.5) * (hessian.asType(.float32) + hessian.asType(.float32).T)
@@ -164,9 +166,7 @@ extension BabaiLLLCompensator {
         let groupsTotal = k / spec.groupSize
         let steps = min(spec.numSteps, groupsTotal)
         let groupsPerStep = max(1, (groupsTotal + steps - 1) / steps)
-        var wqChunks: [MLXArray] = []
-        var sChunks: [MLXArray] = []
-        var bChunks: [MLXArray] = []
+        var (wqChunks, sChunks, bChunks) = ([MLXArray](), [MLXArray](), [MLXArray]())
         let hDiag = diagonal(hPerm)
 
         var startGroup = 0
@@ -217,6 +217,8 @@ extension BabaiLLLCompensator {
             let packed = MACaQMath.packMXFP4(sidx: screened.sidx, e8m0: screened.e8m0)
             return (packed.weight, packed.scales, nil)
         }
-        return MLX.quantized(slice.asType(.float16), groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
+        let packed = MACaQPackedWeights.quantized(
+            slice, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode, scaleDType: .float16)
+        return (packed.weight, packed.scales, packed.biases)
     }
 }

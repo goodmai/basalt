@@ -36,7 +36,7 @@ public enum GraphSearchScorer {
         )
         evaluation.tokens = response.steps.reduce(0) { $0 + $1.tokens }
         evaluation.ms = response.ms
-        evaluation.cost = response.steps.compactMap(\.cost).reduce(0, +)
+        evaluation.cost = response.steps.compactMap(\.cost).reduce(0.0) { $0 + ($1.isFinite ? max(0.0, $1) : 0.0) }
         evaluation.modelCalls = response.steps.reduce(0) { $0 + $1.modelCalls }
         return evaluation
     }
@@ -53,8 +53,10 @@ public enum GraphSearchScorer {
         var reasons: [String] = []
         var seenReasons: Set<String> = []
         for eval in evaluations {
-            let w = max(0.0001, weights[eval.taskId] ?? 1.0)
-            weightedSum += eval.score * w
+            let rawWeight = weights[eval.taskId] ?? 1.0
+            let w = rawWeight.isFinite ? max(0.0001, rawWeight) : 1.0
+            let safeScore = eval.score.isFinite ? eval.score : 0.0
+            weightedSum += safeScore * w
             totalWeight += w
             if eval.succeeded && eval.conforms { passed += 1 }
             for r in eval.failureReasons where seenReasons.insert("\(eval.taskId): \(r)").inserted {
@@ -66,7 +68,7 @@ public enum GraphSearchScorer {
             passRate: Double(passed) / Double(evaluations.count),
             totalTokens: evaluations.reduce(0) { $0 + $1.tokens },
             totalMs: evaluations.reduce(0) { $0 + $1.ms },
-            totalCost: evaluations.reduce(0) { $0 + $1.cost }
+            totalCost: evaluations.reduce(0.0) { $0 + ($1.cost.isFinite ? max(0.0, $1.cost) : 0.0) }
         )
         score.totalModelCalls = evaluations.reduce(0) { $0 + $1.modelCalls }
         score.taskEvaluations = evaluations
@@ -75,17 +77,57 @@ public enum GraphSearchScorer {
     }
 
     public static func isBetter(_ lhs: GraphMultiTaskScore, than rhs: GraphMultiTaskScore, epsilon: Double = 1e-6) -> Bool {
-        if lhs.meanScore > rhs.meanScore + epsilon { return true }
-        if rhs.meanScore > lhs.meanScore + epsilon { return false }
-        if lhs.passRate > rhs.passRate + epsilon { return true }
-        if rhs.passRate > lhs.passRate + epsilon { return false }
-        if abs(lhs.totalCost - rhs.totalCost) > 1e-9 { return lhs.totalCost < rhs.totalCost }
-        if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens < rhs.totalTokens }
-        return lhs.totalMs < rhs.totalMs
+        let eps = epsilon.isFinite ? max(0.0, epsilon) : 0.0
+        if eps > 0 {
+            return beatsThreshold(lhs, over: rhs, epsilon: eps)
+        }
+        return compareExact(lhs, rhs) > 0
+    }
+
+    public static func beatsThreshold(_ lhs: GraphMultiTaskScore, over rhs: GraphMultiTaskScore, epsilon: Double = 1e-6) -> Bool {
+        let eps = epsilon.isFinite ? max(0.0, epsilon) : 0.0
+        if let decided = compareMetric(lhs.meanScore, rhs.meanScore, epsilon: eps) { return decided }
+        if let decided = compareMetric(lhs.passRate, rhs.passRate, epsilon: eps) { return decided }
+        return compareTieBreakers(lhs, rhs)
+    }
+
+    public static func compareExact(_ lhs: GraphMultiTaskScore, _ rhs: GraphMultiTaskScore) -> Int {
+        let meanCmp = compareFinite(lhs.meanScore, rhs.meanScore, higherIsBetter: true)
+        if meanCmp != 0 { return meanCmp }
+        let passCmp = compareFinite(lhs.passRate, rhs.passRate, higherIsBetter: true)
+        if passCmp != 0 { return passCmp }
+        let costCmp = compareFinite(lhs.totalCost, rhs.totalCost, higherIsBetter: false)
+        if costCmp != 0 { return costCmp }
+        if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens < rhs.totalTokens ? 1 : -1 }
+        if lhs.totalMs != rhs.totalMs { return lhs.totalMs < rhs.totalMs ? 1 : -1 }
+        return 0
     }
 }
 
 private extension GraphSearchScorer {
+    static func compareMetric(_ lhs: Double, _ rhs: Double, epsilon: Double) -> Bool? {
+        guard lhs.isFinite else { return false }
+        guard rhs.isFinite else { return true }
+        if lhs > rhs + epsilon { return true }
+        if lhs < rhs { return false }
+        return nil
+    }
+
+    static func compareTieBreakers(_ lhs: GraphMultiTaskScore, _ rhs: GraphMultiTaskScore) -> Bool {
+        guard lhs.totalCost.isFinite else { return false }
+        guard rhs.totalCost.isFinite else { return true }
+        if lhs.totalCost < rhs.totalCost - 1e-9 { return true }
+        if lhs.totalCost > rhs.totalCost { return false }
+        if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens < rhs.totalTokens }
+        return lhs.totalMs < rhs.totalMs
+    }
+
+    static func compareFinite(_ lhs: Double, _ rhs: Double, higherIsBetter: Bool) -> Int {
+        if lhs.isFinite != rhs.isFinite { return lhs.isFinite ? 1 : -1 }
+        if !lhs.isFinite { return 0 }
+        if lhs == rhs { return 0 }
+        return higherIsBetter ? (lhs > rhs ? 1 : -1) : (lhs < rhs ? 1 : -1)
+    }
     struct TaskEvalSignals {
         let cancelled: Bool
         let cancelError: String?

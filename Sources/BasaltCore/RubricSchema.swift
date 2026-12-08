@@ -1,4 +1,40 @@
+import Darwin
 import Foundation
+
+package enum RubricFileReader {
+    static let defaultMaxBytes = 16 * 1024 * 1024
+
+    package static func readRegularFile(
+        at path: String,
+        prefix: String,
+        maxBytes: Int = defaultMaxBytes
+    ) throws(BasaltError) -> Data {
+        let expanded = (path as NSString).expandingTildeInPath
+        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            let code = errno
+            let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
+            throw .invalidRequestStructure(details: "\(prefix): cannot open file \(expanded): \(reason)")
+        }
+        var statBuf = stat()
+        guard Darwin.fstat(fd, &statBuf) == 0, (statBuf.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            throw .invalidRequestStructure(details: "\(prefix): \(expanded) must be a regular file")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+            guard data.count <= maxBytes else {
+                throw BasaltError.invalidRequestStructure(details: "\(prefix): file \(expanded) exceeds \(maxBytes >> 20) MiB limit")
+            }
+            return data
+        } catch let error as BasaltError {
+            throw error
+        } catch {
+            throw .invalidRequestStructure(details: "\(prefix): cannot read file \(expanded): \(error.localizedDescription)")
+        }
+    }
+}
 
 public struct RubricJudgeLogits: Sendable, Equatable, Codable {
     public var yes: Double
@@ -158,6 +194,10 @@ public struct RubricDefinition: Sendable, Equatable, Codable {
         for (index, criterion) in criteria.enumerated() {
             try criterion.validate(index: index, seenIDs: &seen, prefix: prefix)
         }
+        let sum = totalWeight
+        guard sum.isFinite, Float(sum).isFinite, sum > 0 else {
+            throw .invalidRequestStructure(details: "\(prefix): rubric totalWeight must be finite, representable as Float, and > 0")
+        }
     }
 
     public static func decodeAndValidate(from data: Data, prefix: String = "rubric") throws(BasaltError) -> RubricDefinition {
@@ -172,14 +212,7 @@ public struct RubricDefinition: Sendable, Equatable, Codable {
     }
 
     public static func load(from path: String, prefix: String = "rubric") throws(BasaltError) -> RubricDefinition {
-        let expanded = (path as NSString).expandingTildeInPath
-        let url = URL(fileURLWithPath: expanded)
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch {
-            throw .invalidRequestStructure(details: "\(prefix): cannot read rubric file \(url.path)")
-        }
+        let data = try RubricFileReader.readRegularFile(at: path, prefix: prefix)
         return try decodeAndValidate(from: data, prefix: prefix)
     }
 
@@ -207,8 +240,8 @@ extension RubricCriterion {
         guard seenIDs.insert(trimmedID).inserted else {
             throw .invalidRequestStructure(details: "\(prefix): duplicate criterion id '\(trimmedID)'")
         }
-        guard weight.isFinite, weight >= 0 else {
-            throw .invalidRequestStructure(details: "\(prefix): criterion '\(trimmedID)' weight must be finite and >= 0")
+        guard weight.isFinite, weight >= 0, Float(weight).isFinite else {
+            throw .invalidRequestStructure(details: "\(prefix): criterion '\(trimmedID)' weight must be finite, representable as Float, and >= 0")
         }
         try spec.validate(criterionID: trimmedID, prefix: prefix)
     }
@@ -231,6 +264,9 @@ extension RubricCriterionSpec {
         case .regex(let pattern, _, _):
             guard !pattern.isEmpty else {
                 throw .invalidRequestStructure(details: "\(prefix): criterion '\(criterionID)' regex pattern cannot be empty")
+            }
+            guard pattern.count <= RubricEvaluator.maxRegexPatternLength else {
+                throw .invalidRequestStructure(details: "\(prefix): criterion '\(criterionID)' regex pattern exceeds \(RubricEvaluator.maxRegexPatternLength) characters")
             }
             do {
                 _ = try NSRegularExpression(pattern: pattern)
@@ -379,9 +415,25 @@ private enum RawJSONFragment: Decodable {
     }
 
     func asSchemaString() throws -> String {
-        if case .string(let s) = self { return s }
-        let data = try JSONSerialization.data(withJSONObject: foundationObject, options: [.sortedKeys])
-        return String(decoding: data, as: UTF8.self)
+        switch self {
+        case .string(let s):
+            return s
+        case .bool(let b):
+            return b ? "true" : "false"
+        case .null, .number, .array:
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(codingPath: [], debugDescription: "JSON schema must be an object, boolean, or JSON string")
+            )
+        case .object:
+            let object = foundationObject
+            guard JSONSerialization.isValidJSONObject(object) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(codingPath: [], debugDescription: "Invalid JSON schema object")
+                )
+            }
+            let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            return String(decoding: data, as: UTF8.self)
+        }
     }
 }
 
