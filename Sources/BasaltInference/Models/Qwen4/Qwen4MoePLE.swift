@@ -233,15 +233,20 @@ package final class Qwen4MoePLEBlock: Module {
         let key = normKey(keyProj(embeddings)).reshaped(batch, seqLen, hcCount, hiddenSize)
         let value = valueProj(embeddings)
         let query = normQuery(hyperStates).reshaped(batch, seqLen, hcCount, hiddenSize)
-        let invSqrtH = Float(1.0 / Double(hiddenSize).squareRoot())
-        let gate = (key.asType(.float32) * query.asType(.float32)).sum(axis: -1, keepDims: true) * invSqrtH
-        let signedGate = sqrt(maximum(abs(gate), Float(1e-6))) * sign(gate)
-        let gated = (sigmoid(signedGate) * value.asType(.float32).expandedDimensions(axis: -2))
-            .asType(dtype)
-            .reshaped(batch, seqLen, hcCount * hiddenSize)
+        let gated: MLXArray
+        if let fusedGate = Qwen4FusedOps.pleGateGPU(key: key, query: query, value: value, hcCount: hcCount, hiddenSize: hiddenSize) {
+            gated = fusedGate
+        } else {
+            let invSqrtH = Float(1.0 / Double(hiddenSize).squareRoot())
+            let gate = (key.asType(.float32) * query.asType(.float32)).sum(axis: -1, keepDims: true) * invSqrtH
+            let signedGate = sqrt(maximum(abs(gate), Float(1e-6))) * sign(gate)
+            gated = (sigmoid(signedGate) * value.asType(.float32).expandedDimensions(axis: -2))
+                .asType(dtype)
+                .reshaped(batch, seqLen, hcCount * hiddenSize)
+        }
         let convIn = normConv(gated)
         let convOut = applyDilatedShortConv(convIn, cache: cache)
-        return gated + silu(convOut)
+        return Qwen4FusedOps.addSiluGPU(gated, convOut) ?? (gated + silu(convOut))
     }
 
     private func applyDilatedShortConv(_ x: MLXArray, cache: KVCache?) -> MLXArray {
@@ -249,6 +254,16 @@ package final class Qwen4MoePLEBlock: Module {
         let batch = x.dim(0)
         let hcHidden = x.dim(2)
         let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache)
+        if !training, x.dim(1) == 1, conv1d.bias == nil, conv1d.groups == hcHidden,
+           conv1d.padding == 0, conv1d.stride == 1, conv1d.dilation >= 1,
+           (conv1d.weight.dim(1) - 1) * conv1d.dilation == shortConvStateLen,
+           let step = Qwen4FusedOps.depthwiseConv1dStepGPU(
+               prior: engramCache?[2], stepInput: x, weight: conv1d.weight,
+               kernelSize: conv1d.weight.dim(1), dilation: conv1d.dilation, applySilu: false
+           ) {
+            if let engramCache { engramCache[2] = step.nextState }
+            return step.out
+        }
         let prior = engramCache?[2] ?? MLXArray.zeros([batch, shortConvStateLen, hcHidden], dtype: x.dtype)
         let full = concatenated([prior, x], axis: 1)
         if let engramCache {

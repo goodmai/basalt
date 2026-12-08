@@ -15,6 +15,10 @@ package final class Qwen4RMSNorm: Module, UnaryLayer {
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
+        Qwen4FusedOps.rmsNormGPU(x, weight: weight, groupSize: groupSize, eps: eps) ?? referenceForward(x)
+    }
+
+    package func referenceForward(_ x: MLXArray) -> MLXArray {
         var fp = x.asType(.float32)
         if let groupSize {
             let prefix = Array(fp.shape.dropLast())
@@ -44,6 +48,11 @@ package final class Qwen4RMSNormGated: Module {
     }
 
     package func callAsFunction(_ x: MLXArray, gate: MLXArray) -> MLXArray {
+        Qwen4FusedOps.rmsNormGatedGPU(x, gate: gate, weight: weight, eps: eps, useSigmoid: useSigmoid)
+            ?? referenceForward(x, gate: gate)
+    }
+
+    package func referenceForward(_ x: MLXArray, gate: MLXArray) -> MLXArray {
         let fp = x.asType(.float32)
         let inv = rsqrt((fp * fp).mean(axis: -1, keepDims: true) + eps)
         let normed = (fp * inv).asType(x.dtype) * weight
@@ -84,10 +93,15 @@ package final class Qwen4GatedResidual: Module {
         let s = hyperInput.dim(1)
         let normed = hcNorm(hyperInput)
         let scale = 1.0 / Float(hcCount)
-        let down = silu(inputMixWeightDown(normed) * scale)
-        let mixWeights = sigmoid(inputMixWeightUp(down)).reshaped(b, s, hcCount, hiddenSize)
-        let mixed = (mixWeights * normed.reshaped(b, s, hcCount, hiddenSize)).mean(axis: -2)
-        let injection = blockInjectWeight.map { 2.0 * sigmoid($0(normed) * scale) }
+        let downIn = inputMixWeightDown(normed)
+        let down = Qwen4FusedOps.siluScaleGPU(downIn, scale: scale) ?? silu(downIn * scale)
+        let upRaw = inputMixWeightUp(down)
+        let mixed = Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
+            ?? (sigmoid(upRaw).reshaped(b, s, hcCount, hiddenSize) * normed.reshaped(b, s, hcCount, hiddenSize)).mean(axis: -2)
+        let injection = blockInjectWeight.map {
+            let injIn = $0(normed)
+            return Qwen4FusedOps.scaledTwoSigmoidGPU(injIn, scale: scale) ?? (2.0 * sigmoid(injIn * scale))
+        }
         return (mixed, injection)
     }
 
@@ -96,6 +110,11 @@ package final class Qwen4GatedResidual: Module {
         sublayerOutput: MLXArray,
         injectionWeights: MLXArray
     ) -> MLXArray {
+        if let fused = Qwen4FusedOps.hcCombineGPU(
+            hyperInput: hyperInput, sublayerOutput: sublayerOutput, injectionWeights: injectionWeights
+        ) {
+            return fused
+        }
         let b = sublayerOutput.dim(0)
         let s = sublayerOutput.dim(1)
         let n = injectionWeights.dim(2)
