@@ -184,10 +184,69 @@ public final class Qwen4Model: Module, LLMModel, KVCacheDimensionProvider, LoRAM
         }
     }
 
+    public func prepare(
+        _ input: LMInput,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try Self.prepareTextInput(model: self, input: input, cache: cache, state: state, prefill: prefill)
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let mapped = Qwen4Checkpoint.sanitizeText(weights, config: configuration)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
+    }
+}
+
+extension Qwen4Model {
+    package static func prepareTextInput(
+        model: any LanguageModel,
+        input: LMInput,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let stepSize = prefill.resolvedStepSize()
+        let y = input.text
+        let singleRow = y.tokens.ndim <= 1 || (y.tokens.ndim == 2 && y.tokens.dim(0) == 1)
+        let flatTokens = y.tokens.ndim == 2 && singleRow ? y.tokens[0] : y.tokens
+        let flatMask = y.mask.map { $0.ndim >= 2 && singleRow ? $0[0] : $0 }
+        let total = flatTokens.ndim == 0 ? 0 : flatTokens.dim(-1)
+        guard total > stepSize else {
+            return .tokens(LMInput.Text(tokens: flatTokens, mask: flatMask))
+        }
+        var activeState = state
+        let reserved = prefill.chunking == .remainder ? stepSize : 1
+        let activeCache = cache.isEmpty ? nil : cache
+        let processed = try withPreparedCache(cache, lengths: y.sequenceLengths) {
+            try prefill.forEachChunk(total: total, reserving: reserved) { range in
+                let chunk = slicedTextInput(tokens: flatTokens, mask: flatMask, singleRow: singleRow, range: range).batchedForForward
+                activeState = model(chunk, cache: activeCache, state: activeState).state ?? activeState
+                asyncEval(cache)
+            }
+        }
+        if processed > 0 { eval(cache) }
+        return .tokens(slicedTextSuffix(tokens: flatTokens, mask: flatMask, singleRow: singleRow, from: processed))
+    }
+
+    private static func slicedTextInput(
+        tokens: MLXArray, mask: MLXArray?, singleRow: Bool, range: Range<Int>
+    ) -> LMInput.Text {
+        LMInput.Text(
+            tokens: singleRow ? tokens[range] : tokens[0..., range],
+            mask: mask.map { singleRow ? $0[range] : $0[0..., range] }
+        )
+    }
+
+    private static func slicedTextSuffix(
+        tokens: MLXArray, mask: MLXArray?, singleRow: Bool, from offset: Int
+    ) -> LMInput.Text {
+        LMInput.Text(
+            tokens: singleRow ? tokens[offset...] : tokens[0..., offset...],
+            mask: mask.map { singleRow ? $0[offset...] : $0[0..., offset...] }
+        )
     }
 }
 

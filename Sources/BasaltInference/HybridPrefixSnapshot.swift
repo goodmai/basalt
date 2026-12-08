@@ -80,7 +80,7 @@ enum HybridPrefixSnapshot {
             switch prepared {
             case .tokens(let rest):
                 if rest.tokens.size > 0 {
-                    state = model(rest[text: .newAxis], cache: cache.layers, state: state).state ?? state
+                    state = model(rest.batchedForForward, cache: cache.layers, state: state).state ?? state
                 }
             case .logits(let output):
                 state = output.state ?? state

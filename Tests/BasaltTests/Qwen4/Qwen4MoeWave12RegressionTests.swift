@@ -371,4 +371,42 @@ struct Qwen4MoeWave12SpeculativeAndGuardTests {
         multiModel.attachNGramRowStore(nil, layerIdx: nil)
         #expect(!multiModel.hasAttachedNGramRowStore)
     }
+
+    @Test("Qwen4ExpModel and ProbedTokenIterator handle rank-2 VLMProcessor tokens without triple-rank [1,1,N] reshape crash")
+    func qwen4MoeRank2TokensPrefillAndDecodeParity() throws {
+        let cfg = try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: Data(TinyModel.Family.qwen4MoeConfig.utf8)).validated()
+        let model = Qwen4ExpModel(cfg)
+        let promptIds = (0 ..< 38).map { Int32(1 + ($0 % 20)) }
+        let rank1 = MLXArray(promptIds)
+        let rank2 = rank1.expandedDimensions(axis: 0)
+
+        let baselineIter = try ProbedTokenIterator(
+            input: LMInput(tokens: rank1),
+            model: model,
+            parameters: GenerateParameters(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 16))
+        )
+        let rank2ProbedIter = try ProbedTokenIterator(
+            input: LMInput(tokens: rank2),
+            model: model,
+            parameters: GenerateParameters(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 16))
+        )
+        let rank2StockIter = try TokenIterator(
+            input: LMInput(tokens: rank2),
+            model: model,
+            parameters: GenerateParameters(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 16))
+        )
+        let unchunkedProbedIter = try ProbedTokenIterator(
+            input: LMInput(tokens: rank2),
+            model: model,
+            parameters: GenerateParameters(maxTokens: 4, temperature: 0, prefill: .init(stepSize: 512))
+        )
+
+        let expected = Array(baselineIter)
+        #expect(expected.count == 4)
+        #expect(Array(rank2ProbedIter) == expected)
+        #expect(Array(rank2StockIter) == expected)
+        #expect(Array(unchunkedProbedIter) == expected)
+        #expect(LMInput.Text(tokens: rank1).batchedForForward.tokens.shape == [1, 38])
+        #expect(LMInput.Text(tokens: rank2).batchedForForward.tokens.shape == [1, 38])
+    }
 }

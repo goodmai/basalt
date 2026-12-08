@@ -452,6 +452,15 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         model.newLayerCaches()
     }
 
+    public func prepare(
+        _ input: LMInput,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        try Qwen4Model.prepareTextInput(model: self, input: input, cache: cache, state: state, prefill: prefill)
+    }
+
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var mapped = Qwen4Checkpoint.sanitizeText(
             weights,
