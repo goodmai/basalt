@@ -11,7 +11,12 @@ package enum RewardSHAPPathPolicy {
     ) -> [URL] {
         (environment["BASALT_REWARD_HEAD_ROOTS"] ?? "")
             .split(separator: ":")
-            .map { URL(fileURLWithPath: String($0), isDirectory: true) }
+            .compactMap { entry in
+                let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let expanded = (trimmed as NSString).expandingTildeInPath
+                return URL(fileURLWithPath: expanded, isDirectory: true)
+            }
     }
 
     package static func defaultAllowedRoots(
@@ -20,6 +25,13 @@ package enum RewardSHAPPathPolicy {
     ) -> [URL] {
         HarnessLoader.allowedRoots(environment: environment, currentDirectory: currentDirectory)
             + configuredRoots(environment: environment)
+    }
+
+    private static func isContained(_ path: String, in canonicalRoots: [String]) -> Bool {
+        canonicalRoots.contains { rootPath in
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            return path == rootPath || path.hasPrefix(prefix)
+        }
     }
 
     package static func validateHeadPath(
@@ -33,32 +45,36 @@ package enum RewardSHAPPathPolicy {
         guard !expanded.isEmpty, !expanded.contains("\0") else {
             throw .invalidRequestStructure(details: "reward_shap: headPath must be a non-empty valid path")
         }
-        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalRoots = allowedRoots.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+        guard isContained(resolved, in: canonicalRoots) else {
+            throw .invalidRequestStructure(details: "reward_shap: headPath must reside inside an allowed root")
+        }
+        let fd = Darwin.open(standardized, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let code = errno
             let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
-            throw .invalidRequestStructure(details: "reward_shap: cannot open headPath '\(expanded)': \(reason)")
+            throw .invalidRequestStructure(details: "reward_shap: cannot open headPath '\(standardized)': \(reason)")
         }
         var st = stat()
         let statOK = Darwin.fstat(fd, &st) == 0
+        var pathBuf = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
+        let gotPath = Darwin.fcntl(fd, F_GETPATH, &pathBuf) != -1
         _ = Darwin.close(fd)
-        guard statOK else {
-            throw .invalidRequestStructure(details: "reward_shap: cannot stat headPath '\(expanded)'")
+        guard statOK, gotPath else {
+            throw .invalidRequestStructure(details: "reward_shap: cannot stat headPath '\(standardized)'")
         }
         let mode = st.st_mode & S_IFMT
         guard mode == S_IFREG || mode == S_IFDIR else {
             throw .invalidRequestStructure(details: "reward_shap: headPath must be a regular file or directory")
         }
-        let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
-        let insideAllowed = allowedRoots.contains { root in
-            let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
-            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-            return resolved == rootPath || resolved.hasPrefix(prefix)
-        }
-        guard insideAllowed else {
+        let rawOpened = String(decoding: pathBuf.prefix(while: { $0 != 0 }), as: UTF8.self)
+        let openedPath = URL(fileURLWithPath: rawOpened).standardizedFileURL.path
+        guard isContained(openedPath, in: canonicalRoots) else {
             throw .invalidRequestStructure(details: "reward_shap: headPath must reside inside an allowed root")
         }
-        return resolved
+        return openedPath
     }
 }
 

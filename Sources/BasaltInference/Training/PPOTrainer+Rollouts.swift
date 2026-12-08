@@ -32,7 +32,7 @@ extension PPOTrainer {
             genCfg.temperature = config.temperature
             let sample = try GRPOTrainer.sampleOne(promptIds: promptIds, seed: seed, config: genCfg, stops: stops, context: context)
             guard !sample.tokenIds.isEmpty else { continue }
-            let (oldLP, oldV) = policyLogProbsAndValues(
+            let (oldLP, oldV) = try checkedPolicyLogProbsAndValues(
                 model: context.model,
                 valueHead: valueHead,
                 norm: env.norm,
@@ -40,11 +40,16 @@ extension PPOTrainer {
                 responseIds: sample.tokenIds
             )
             eval(oldLP, oldV)
+            let oldLPArray = oldLP.asArray(Float.self)
+            let oldVArray = oldV.asArray(Float.self)
+            guard oldLPArray.allSatisfy(\.isFinite), oldVArray.allSatisfy(\.isFinite) else {
+                throw BasaltError.inferenceError("ppo: rollout log-probs or value estimates became non-finite at round \(round)")
+            }
             raw.append(RawPPORollout(
                 promptIds: promptIds,
                 responseIds: sample.tokenIds,
-                oldLogProbs: oldLP.asArray(Float.self),
-                oldValues: oldV.asArray(Float.self)
+                oldLogProbs: oldLPArray,
+                oldValues: oldVArray
             ))
             Memory.clearCache()
         }
@@ -72,35 +77,45 @@ extension PPOTrainer {
                 let lastHidden = norm(residual[0 ..< 1, (full.count - 1) ..< full.count])[0, 0].asType(.float32)
                 let score = rewardHead(lastHidden)
                 eval(refLP, score)
+                let refLPArray = refLP.asArray(Float.self)
+                let rewardScore = score.item(Float.self)
                 Memory.clearCache()
-                return (refLP.asArray(Float.self), score.item(Float.self))
+                guard refLPArray.allSatisfy(\.isFinite), rewardScore.isFinite else {
+                    throw BasaltError.inferenceError("ppo: reference log-probs or reward score became non-finite")
+                }
+                return (refLPArray, rewardScore)
             }
         }
-        return assembleGAERollouts(raw: raw, refOutputs: refOutputs, config: config)
+        return try assembleGAERollouts(raw: raw, refOutputs: refOutputs, config: config)
     }
+}
 
+extension PPOTrainer {
     private static func assembleGAERollouts(
         raw: [RawPPORollout],
         refOutputs: [(refLogProbs: [Float], reward: Float)],
         config: PPOConfig
-    ) -> [PPORollout] {
+    ) throws -> [PPORollout] {
         var rollouts: [PPORollout] = []
         rollouts.reserveCapacity(raw.count)
         var allAdvantages: [Float] = []
         for (item, refOut) in zip(raw, refOutputs) {
-            let shaped = PPOMath.shapedTokenRewards(
+            let shaped = try PPOMath.validatedShapedTokenRewards(
                 reward: refOut.reward,
                 logPolicies: item.oldLogProbs,
                 logReferences: refOut.refLogProbs,
                 betaKL: config.betaKL
             )
-            let gae = PPOMath.computeGAE(
+            let gae = try PPOMath.validatedComputeGAE(
                 rewards: shaped.rewards,
                 values: item.oldValues,
                 gamma: config.gaeGamma,
                 lambda: config.gaeLambda
             )
             let meanKL = shaped.kls.reduce(Float(0), +) / Float(max(1, shaped.kls.count))
+            guard meanKL.isFinite else {
+                throw BasaltError.inferenceError("ppo: mean KL became non-finite")
+            }
             allAdvantages.append(contentsOf: gae.advantages)
             rollouts.append(PPORollout(
                 promptIds: item.promptIds,
@@ -114,7 +129,7 @@ extension PPOTrainer {
                 kl: meanKL
             ))
         }
-        let whitened = PPOMath.whiten(allAdvantages)
+        let whitened = try PPOMath.validatedWhiten(allAdvantages)
         var offset = 0
         for idx in rollouts.indices {
             let len = rollouts[idx].advantages.count
@@ -124,6 +139,26 @@ extension PPOTrainer {
         return rollouts
     }
 
+    static func checkedPolicyLogProbsAndValues(
+        model: any LanguageModel,
+        valueHead: ScalarProjectionHead,
+        norm: any UnaryLayer,
+        promptIds: [Int],
+        responseIds: [Int]
+    ) throws(BasaltError) -> (logProbs: MLXArray, values: MLXArray) {
+        let (logProbs, values) = computePolicyLogProbsAndOptionalValues(
+            model: model,
+            valueHead: valueHead,
+            norm: norm,
+            promptIds: promptIds,
+            responseIds: responseIds
+        )
+        guard let values else {
+            throw .inferenceError("ppo: architecture reported no residual hidden states for value critic")
+        }
+        return (logProbs, values)
+    }
+
     static func policyLogProbsAndValues(
         model: any LanguageModel,
         valueHead: ScalarProjectionHead,
@@ -131,6 +166,23 @@ extension PPOTrainer {
         promptIds: [Int],
         responseIds: [Int]
     ) -> (logProbs: MLXArray, values: MLXArray) {
+        let (logProbs, values) = computePolicyLogProbsAndOptionalValues(
+            model: model,
+            valueHead: valueHead,
+            norm: norm,
+            promptIds: promptIds,
+            responseIds: responseIds
+        )
+        return (logProbs, values ?? MLXArray.full([responseIds.count], values: MLXArray(Float.nan), dtype: .float32))
+    }
+
+    private static func computePolicyLogProbsAndOptionalValues(
+        model: any LanguageModel,
+        valueHead: ScalarProjectionHead,
+        norm: any UnaryLayer,
+        promptIds: [Int],
+        responseIds: [Int]
+    ) -> (logProbs: MLXArray, values: MLXArray?) {
         let pLen = promptIds.count
         let rLen = responseIds.count
         let full = promptIds + responseIds
@@ -140,7 +192,7 @@ extension PPOTrainer {
         let targets = MLXArray(responseIds.map(Int32.init)).reshaped([rLen, 1])
         let logProbs = takeAlong(responseLogits, targets, axis: -1).reshaped([rLen]) - logSumExp(responseLogits, axis: -1)
         guard let residual = maybeResidual else {
-            return (logProbs, MLXArray.zeros([rLen], dtype: .float32))
+            return (logProbs, nil)
         }
         let hiddenSlice = stopGradient(residual[0..., (pLen - 1) ..< (pLen - 1 + rLen), 0...]).reshaped([rLen, residual.dim(-1)])
         let normed = stopGradient(norm(hiddenSlice))

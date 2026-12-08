@@ -166,6 +166,9 @@ extension FaithfulnessRequest {
     private func validateTokenEndpoints() throws(BasaltError) {
         try Self.validateEndpoint(text: targetToken, id: targetTokenID, label: "target")
         try Self.validateEndpoint(text: foilToken, id: foilTokenID, label: "foil")
+        if let targetToken, let foilToken, targetToken == foilToken {
+            throw .invalidRequestStructure(details: "faithfulness: targetToken and foilToken must differ")
+        }
         if let tid = targetTokenID, let fid = foilTokenID, tid == fid {
             throw .invalidRequestStructure(details: "faithfulness: targetTokenID and foilTokenID must differ")
         }
@@ -199,6 +202,9 @@ extension FaithfulnessRequest {
             throw .invalidRequestStructure(details: "faithfulness: maskText is not valid with method cot_probe")
         }
         let hasContrastTokens = targetToken != nil || targetTokenID != nil || foilToken != nil || foilTokenID != nil
+        if method == .cotProbe, hasContrastTokens || objective != .logprob {
+            throw .invalidRequestStructure(details: "faithfulness: cot_probe does not support contrast tokens or non-logprob objective")
+        }
         if hasContrastTokens, objective != .margin, method != .cell {
             throw .invalidRequestStructure(details: "faithfulness: target/foil tokens require objective=margin or method=cell")
         }

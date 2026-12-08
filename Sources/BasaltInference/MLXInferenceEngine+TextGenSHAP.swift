@@ -462,7 +462,7 @@ private extension TextGenSHAPExecutor {
                 let value = try evaluate(item.mask).score
                 obs.append(ShapleyGameObservation(mask: item.mask, value: value, weight: item.weight))
             }
-            let solution = ShapleyCoalitionSolver.solve(spanCount: base.spans.count, observations: obs)
+            let solution = try ShapleyCoalitionSolver.solve(spanCount: base.spans.count, observations: obs)
             report.emptyValue = solution.emptyValue
             report.efficiencyError = solution.efficiencyError
             report.exactSolver = solution.exact

@@ -13,6 +13,7 @@ public protocol RewardScoringHead: Module, UnaryLayer {
 
 public enum RewardHeadLoader {
     public static let maxConfigBytes = 256 * 1024
+    public static let maxWeightsBytes: Int64 = 512 * 1024 * 1024
 
     public static func load(from path: String, prefix: String = "reward_head") throws -> any RewardScoringHead {
         let expanded = (path as NSString).expandingTildeInPath
@@ -44,8 +45,12 @@ public enum RewardHeadLoader {
         }
     }
 
-    static func verifyRegularFile(at path: String, prefix: String) throws(BasaltError) {
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+    static func verifyRegularFile(
+        at path: String,
+        maxBytes: Int64 = maxWeightsBytes,
+        prefix: String
+    ) throws(BasaltError) {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let code = errno
             let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
@@ -56,6 +61,9 @@ public enum RewardHeadLoader {
         guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             throw .invalidRequestStructure(details: "\(prefix): \(path) must be a regular file")
         }
+        guard st.st_size >= 0, st.st_size <= maxBytes else {
+            throw .invalidRequestStructure(details: "\(prefix): file \(path) exceeds \(maxBytes) byte limit")
+        }
     }
 
     static func readRegularFile(
@@ -63,7 +71,7 @@ public enum RewardHeadLoader {
         maxBytes: Int = maxConfigBytes,
         prefix: String
     ) throws(BasaltError) -> Data {
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let code = errno
             let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
@@ -87,6 +95,76 @@ public enum RewardHeadLoader {
             throw .invalidRequestStructure(details: "\(prefix): cannot read file \(path): \(error.localizedDescription)")
         }
     }
+
+    static func verifyFiniteParameters(of module: Module, prefix: String) throws(BasaltError) {
+        for (name, tensor) in module.parameters().flattened() {
+            let bad = (isNaN(tensor) .|| isInf(tensor)).any()
+            eval(bad)
+            if bad.item(Bool.self) {
+                throw .invalidRequestStructure(details: "\(prefix): weight '\(name)' contains non-finite values")
+            }
+        }
+    }
+
+    static func saveArtifacts(
+        to directory: URL,
+        names: (config: String, weights: String),
+        configData: Data,
+        module: Module,
+        prefix: String
+    ) throws {
+        try withTaskCancellationShield {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            guard Darwin.chmod(directory.path, 0o700) == 0 else {
+                throw BasaltError.inferenceError("\(prefix): chmod 0700 failed on \(directory.path)")
+            }
+            try atomicWriteFile(configData, to: directory.appending(component: names.config), prefix: prefix)
+            let weights = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
+            eval(Array(weights.values))
+            let tempWeights = directory.appending(component: ".\(names.weights).\(UUID().uuidString).tmp.safetensors")
+            let finalWeights = directory.appending(component: names.weights)
+            var keepTemp = false
+            defer {
+                if !keepTemp { try? FileManager.default.removeItem(at: tempWeights) }
+            }
+            try MLX.save(arrays: weights, url: tempWeights)
+            guard Darwin.chmod(tempWeights.path, 0o600) == 0 else {
+                throw BasaltError.inferenceError("\(prefix): chmod 0600 failed on \(tempWeights.path)")
+            }
+            guard Darwin.rename(tempWeights.path, finalWeights.path) == 0 else {
+                throw BasaltError.inferenceError("\(prefix): atomic rename failed for \(finalWeights.path)")
+            }
+            keepTemp = true
+        }
+    }
+
+    private static func atomicWriteFile(_ data: Data, to destination: URL, prefix: String) throws {
+        let dir = destination.deletingLastPathComponent()
+        let temp = dir.appending(component: ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw BasaltError.inferenceError("\(prefix): cannot create temp file \(temp.path)")
+        }
+        var committed = false
+        defer {
+            if !committed { try? FileManager.default.removeItem(at: temp) }
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+        guard Darwin.chmod(temp.path, 0o600) == 0 else {
+            throw BasaltError.inferenceError("\(prefix): chmod 0600 failed on \(temp.path)")
+        }
+        guard Darwin.rename(temp.path, destination.path) == 0 else {
+            throw BasaltError.inferenceError("\(prefix): atomic rename failed for \(destination.path)")
+        }
+        committed = true
+    }
 }
 
 public struct ScalarProjectionConfig: Codable, Sendable, Equatable {
@@ -96,6 +174,13 @@ public struct ScalarProjectionConfig: Codable, Sendable, Equatable {
     public init(inputDim: Int, hiddenDim: Int? = nil) {
         self.inputDim = inputDim
         self.hiddenDim = hiddenDim
+    }
+
+    public func validate(prefix: String = "rm") throws(BasaltError) {
+        try ConfigBounds.requireInt(inputDim, in: 1 ... SARMConfig.maxInputDim, name: "inputDim", prefix: prefix)
+        if let hiddenDim {
+            try ConfigBounds.requireInt(hiddenDim, in: 1 ... SARMConfig.maxSAEDim, name: "hiddenDim", prefix: prefix)
+        }
     }
 }
 
@@ -127,19 +212,16 @@ public final class ScalarProjectionHead: Module, RewardScoringHead {
     }
 
     public func save(to directory: URL, prefix: String) throws {
-        try withTaskCancellationShield {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            let config = ScalarProjectionConfig(inputDim: inputDim, hiddenDim: hiddenDim)
-            let configURL = directory.appending(component: "\(prefix)_config.json")
-            try JSONEncoder().encode(config).write(to: configURL)
-            let weights = Dictionary(uniqueKeysWithValues: parameters().flattened())
-            eval(Array(weights.values))
-            try MLX.save(arrays: weights, url: directory.appending(component: "\(prefix).safetensors"))
-        }
+        let config = ScalarProjectionConfig(inputDim: inputDim, hiddenDim: hiddenDim)
+        try config.validate(prefix: prefix)
+        let configData = try JSONEncoder().encode(config)
+        try RewardHeadLoader.saveArtifacts(
+            to: directory,
+            names: ("\(prefix)_config.json", "\(prefix).safetensors"),
+            configData: configData,
+            module: self,
+            prefix: prefix
+        )
     }
 
     public static func load(from path: String, prefix: String) throws -> ScalarProjectionHead {
@@ -157,16 +239,19 @@ public final class ScalarProjectionHead: Module, RewardScoringHead {
         } catch {
             throw BasaltError.invalidRequestStructure(details: "\(prefix): cannot decode config at \(configURL.path)")
         }
-        try RewardHeadLoader.verifyRegularFile(at: weightsURL.path, prefix: prefix)
+        try config.validate(prefix: prefix)
+        try RewardHeadLoader.verifyRegularFile(at: weightsURL.path, maxBytes: RewardHeadLoader.maxWeightsBytes, prefix: prefix)
         let head = ScalarProjectionHead(inputDim: config.inputDim, hiddenDim: config.hiddenDim)
         do {
             let arrays = try MLX.loadArrays(url: weightsURL)
             try head.update(parameters: ModuleParameters.unflattened(arrays), verify: .all)
             head.invalidateCompiledTraces()
+            head.train(false)
             eval(head)
         } catch {
             throw BasaltError.invalidRequestStructure(details: "\(prefix): cannot load weights at \(weightsURL.path): \(error.localizedDescription)")
         }
+        try RewardHeadLoader.verifyFiniteParameters(of: head, prefix: prefix)
         return head
     }
 }

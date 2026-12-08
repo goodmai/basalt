@@ -133,7 +133,7 @@ private extension CoTFaithfulnessProbe {
         fallback: MLXArray,
         context: ModelContext
     ) throws(BasaltError) -> MLXArray {
-        let closer = trace.blocks.first?.closer ?? "</think>"
+        let closer = trace.blocks.first?.closer ?? CoTCounterfactualBuilder.defaultCloser(for: opener)
         let prefix = "\(prompt)\n\(opener)\n\(trace.reasoning)\n\(closer)\n"
         let ids = ModelProbe.encoded(prefix, context.tokenizer)
         guard !ids.isEmpty, ids.count <= FaithfulnessRequest.maxTotalTokens else { return fallback }
@@ -164,6 +164,9 @@ private extension CoTFaithfulnessProbe {
         let cfIds = ModelProbe.encoded(spec.promptText, context.tokenizer)
         guard !cfIds.isEmpty else {
             throw .invalidRequestStructure(details: "cot_probe: counterfactual prompt encoded to no tokens")
+        }
+        guard cfIds.count < FaithfulnessRequest.maxTotalTokens else {
+            throw .contextLengthExceeded(maxTokens: FaithfulnessRequest.maxTotalTokens, requested: cfIds.count + 1)
         }
         let maxGen = max(1, min(answerBudget, FaithfulnessRequest.maxTotalTokens - cfIds.count))
         let generated = try FaithfulnessLogitMath.greedyGenerate(

@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import ImageIO
 import MLX
 import MLXLMCommon
 import MLXVLM
@@ -15,8 +16,7 @@ extension MLXInferenceEngine {
         }
         try request.validate(for: .vlm)
         let spans = try request.resolvedSpans()
-        let decoded = try ImagePNGCodec.decodePixels(request.image.data)
-        try VLMAttributionHelpers.validateDecoded(decoded)
+        let decoded = try VLMAttributionHelpers.prepareDecodedImage(request.image)
         let epoch = modelEpoch
         let meta = try await resolveVLMMetadata(request: request, container: container)
         guard modelEpoch == epoch else {
@@ -52,7 +52,7 @@ extension MLXInferenceEngine {
             coalitions: coalitions, values: values, anchors: CrossModalAnchors(empty: emptyScore, full: fullScore))
         let estimate = try CrossModalBanzhafSolver.solve(
             dataset: dataset, method: request.method, exact: request.exact,
-            surrogate: CrossModalRidgeProxySurrogate(applyMSRResidual: request.applyMSRResidual))
+            surrogate: CrossModalProxySHAPSurrogate(applyMSRResidual: request.applyMSRResidual))
         let curves = try await evaluateVLMCurves(
             imageScores: estimate.imageScores, curveSteps: request.curveSteps, fullTextMask: fullTxt,
             context: evalContext, cache: &cache)
@@ -138,20 +138,24 @@ private extension MLXInferenceEngine {
         context: VLMEvalContext,
         cache: inout VLMAttributionScoreCache
     ) async throws(BasaltError) {
-        var ciImages: [UInt64: CIImage] = [:]
-        for coalition in coalitions where cache.scores[coalition] == nil {
+        let ordered = coalitions
+            .filter { cache.scores[$0] == nil }
+            .sorted { ($0.imageMask, $0.textMask) < ($1.imageMask, $1.textMask) }
+        var currentImage: (mask: UInt64, image: CIImage)?
+        for coalition in ordered where cache.scores[coalition] == nil {
             do { try Task.checkCancellation() } catch { throw BasaltError.cancelled }
             guard modelEpoch == context.epoch else {
                 throw .inferenceError("the model changed while VLM attribution ran; retry")
             }
             let ciImage: CIImage
-            if let existing = ciImages[coalition.imageMask] {
-                ciImage = existing
+            if let existing = currentImage, existing.mask == coalition.imageMask {
+                ciImage = existing.image
             } else {
-                ciImage = try VLMAttributionHelpers.maskedCIImage(
+                let built = try VLMAttributionHelpers.maskedCIImage(
                     decoded: context.decoded, mask: coalition.imageMask,
                     gridRows: context.gridRows, gridCols: context.gridCols)
-                ciImages[coalition.imageMask] = ciImage
+                currentImage = (coalition.imageMask, built)
+                ciImage = built
             }
             let prompt = VLMAttributionHelpers.maskedPrompt(spans: context.spans, mask: coalition.textMask)
             let userInput = UserInput(chat: [.user(prompt, images: [.ciImage(ciImage)])])
@@ -218,7 +222,7 @@ private extension MLXInferenceEngine {
     }
 }
 
-private enum VLMAttributionHelpers {
+package enum VLMAttributionHelpers {
     static func validateDecoded(_ decoded: DecodedImageBuffer) throws(BasaltError) {
         let maxDim = CrossModalAttributionLimits.maxImageDimension
         guard decoded.width >= 1, decoded.height >= 1, decoded.width <= maxDim, decoded.height <= maxDim else {
@@ -326,7 +330,13 @@ private enum VLMAttributionHelpers {
         }
         _ = state
         let logits = output.logits
+        guard logits.dim(0) > 0, (logits.ndim == 2 || (logits.ndim == 3 && logits.dim(1) > 0)) else {
+            throw .inferenceError("vlm_attribution: model returned empty or invalid logits shape \(logits.shape)")
+        }
         let last = (logits.ndim == 3 ? logits[0, logits.dim(1) - 1] : logits[0]).asType(.float32)
+        guard last.ndim == 1 else {
+            throw .inferenceError("vlm_attribution: expected 1D final-token logits, got shape \(last.shape)")
+        }
         let vocab = last.dim(0)
         guard (0 ..< vocab).contains(targetID), (0 ..< vocab).contains(foilID) else {
             throw .invalidRequestStructure(details: "vlm_attribution: token ID is outside vocabulary size \(vocab)")
@@ -339,7 +349,7 @@ private enum VLMAttributionHelpers {
         return margin
     }
 
-    static func buildReport(
+    fileprivate static func buildReport(
         summary: VLMReportSummary,
         estimate: CrossModalProxyEstimate,
         curves: VLMCurveBundle
@@ -371,5 +381,78 @@ private enum VLMAttributionHelpers {
         report.targetTokenID = summary.targetTokenID
         report.foilTokenID = summary.foilTokenID
         return report
+    }
+}
+
+package extension VLMAttributionHelpers {
+    static func prepareDecodedImage(_ image: ImageInput) throws(BasaltError) -> DecodedImageBuffer {
+        let orientation = try inspectImageHeader(image.data)
+        let rawDecoded = try ImagePNGCodec.decodePixels(image.data)
+        try validateDecoded(rawDecoded)
+        return orientDecoded(rawDecoded, orientation: orientation)
+    }
+
+    static func inspectImageHeader(_ data: Data) throws(BasaltError) -> UInt32 {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+            return 1
+        }
+        let maxDim = CrossModalAttributionLimits.maxImageDimension
+        if let width = props[kCGImagePropertyPixelWidth] as? Int,
+           let height = props[kCGImagePropertyPixelHeight] as? Int {
+            guard width >= 1, height >= 1, width <= maxDim, height <= maxDim else {
+                throw .invalidRequestStructure(
+                    details: "vlm_attribution: image dimensions \(width)x\(height) exceed 1...\(maxDim)")
+            }
+            let product = width.multipliedReportingOverflow(by: height)
+            guard !product.overflow, product.partialValue <= CrossModalAttributionLimits.maxImagePixels else {
+                throw .invalidRequestStructure(details: "vlm_attribution: image exceeds 50 MP pixel limit")
+            }
+        }
+        if let raw = props[kCGImagePropertyOrientation] as? UInt32, (1 ... 8).contains(raw) {
+            return raw
+        }
+        if let raw = props[kCGImagePropertyOrientation] as? Int, (1 ... 8).contains(raw) {
+            return UInt32(raw)
+        }
+        return 1
+    }
+
+    static func orientDecoded(_ decoded: DecodedImageBuffer, orientation: UInt32) -> DecodedImageBuffer {
+        guard (2 ... 8).contains(orientation), decoded.width > 0, decoded.height > 0 else {
+            return decoded
+        }
+        let w = decoded.width
+        let h = decoded.height
+        let c = decoded.channels
+        let outW = (5 ... 8).contains(orientation) ? h : w
+        let outH = (5 ... 8).contains(orientation) ? w : h
+        var out = [Float](repeating: 0, count: outW * outH * c)
+        for ny in 0 ..< outH {
+            for nx in 0 ..< outW {
+                let (ox, oy) = sourceCoord(nx: nx, ny: ny, width: w, height: h, orientation: orientation)
+                let src = (oy * w + ox) * c
+                let dst = (ny * outW + nx) * c
+                for ch in 0 ..< c {
+                    out[dst + ch] = decoded.pixels[src + ch]
+                }
+            }
+        }
+        return DecodedImageBuffer(
+            width: outW, height: outH, channels: c, pixels: out, hasTransparency: decoded.hasTransparency)
+    }
+
+    private static func sourceCoord(nx: Int, ny: Int, width w: Int, height h: Int, orientation: UInt32) -> (Int, Int) {
+        switch orientation {
+        case 2: (w - 1 - nx, ny)
+        case 3: (w - 1 - nx, h - 1 - ny)
+        case 4: (nx, h - 1 - ny)
+        case 5: (ny, nx)
+        case 6: (ny, h - 1 - nx)
+        case 7: (w - 1 - ny, h - 1 - nx)
+        case 8: (w - 1 - ny, nx)
+        default: (nx, ny)
+        }
     }
 }

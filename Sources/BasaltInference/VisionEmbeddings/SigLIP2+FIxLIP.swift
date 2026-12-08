@@ -426,7 +426,7 @@ extension VisionEmbeddingContainer {
             coalitions: coalitions, values: values, anchors: CrossModalAnchors(empty: emptyScore, full: fullScore))
         let estimate = try CrossModalBanzhafSolver.solve(
             dataset: dataset, method: request.method, exact: request.exact,
-            surrogate: CrossModalRidgeProxySurrogate(applyMSRResidual: request.applyMSRResidual))
+            surrogate: CrossModalProxySHAPSurrogate(applyMSRResidual: request.applyMSRResidual))
         let evalContext = SigLIP2CurveEvalContext(scorer: scorer, net: net, cache: patchCache)
         let curves = try await computeCurves(
             imageScores: estimate.imageScores, curveSteps: request.curveSteps, fullTextVector: textVectors[fullTxt] ?? [],

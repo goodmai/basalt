@@ -160,6 +160,9 @@ public struct SARMSteerRequest: Sendable, Equatable, Codable {
         if !clear && overrides.isEmpty {
             throw .invalidRequestStructure(details: "\(prefix): provide at least one feature override or set clear=true")
         }
+        if clear && !overrides.isEmpty {
+            throw .invalidRequestStructure(details: "\(prefix): cannot provide overrides when clear=true")
+        }
         try ConfigBounds.requireInt(topK, in: 1 ... SARMFeatureOverrideParser.maxOverrides, name: "topK", prefix: prefix)
         try ConfigBounds.requireInt(maxSeqLen, in: 16 ... 32_768, name: "maxSeqLen", prefix: prefix)
         _ = try SARMFeatureOverrideParser.validate(overrides, prefix: prefix)

@@ -58,6 +58,8 @@ extension XrayCommand {
 
         mutating func run() async throws {
             let request = try buildRequest()
+            let head = try SARMRewardHead.load(from: request.headPath)
+            _ = try SARMFeatureOverrideParser.validate(request.overrides, saeDim: head.saeDim, prefix: "sarm")
             let output: String = try await XrayCommand.withLoadedEngine(model: model) { engine in
                 let report = try await engine.runSARMAttribute(request)
                 return json ? try XrayFormatter.json(report) : XrayFormatter.formatSARM(report)

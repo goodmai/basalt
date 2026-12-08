@@ -17,11 +17,7 @@ public struct CircuitMPEResult: Sendable, Codable, Equatable {
 }
 
 public enum CircuitInferOperation: String, Sendable, Codable, Equatable, CaseIterable {
-    case eval
-    case marginal
-    case conditional
-    case mpe
-    case intervene
+    case eval, marginal, conditional, mpe, intervene
 }
 
 public struct CircuitInferRequest: Sendable, Codable, Equatable {
@@ -95,8 +91,8 @@ public enum ProbabilisticCircuitEvaluator {
         _ circuit: ValidatedProbabilisticCircuit,
         evidence: [CircuitVariableID: CircuitValue]
     ) throws(BasaltError) -> Double {
-        try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
-        return evaluatePass(circuit, evidence: evidence, interventions: [:], severedNodes: [])[circuit.rootIndex]
+        let canonicalEvidence = try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
+        return evaluatePass(circuit, evidence: canonicalEvidence, interventions: [:], severedNodes: [])[circuit.rootIndex]
     }
 
     public static func logMarginal(
@@ -114,13 +110,13 @@ public enum ProbabilisticCircuitEvaluator {
         query: [CircuitVariableID: CircuitValue],
         evidence: [CircuitVariableID: CircuitValue]
     ) throws(BasaltError) -> Double {
-        try validateAssignmentMap(query, against: circuit.variableDomains, label: "query")
-        try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
-        let logEv = evaluatePass(circuit, evidence: evidence, interventions: [:], severedNodes: [])[circuit.rootIndex]
+        let canonicalQuery = try validateAssignmentMap(query, against: circuit.variableDomains, label: "query")
+        let canonicalEvidence = try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
+        let logEv = evaluatePass(circuit, evidence: canonicalEvidence, interventions: [:], severedNodes: [])[circuit.rootIndex]
         guard logEv.isFinite else {
             throw .invalidRequestStructure(details: "circuit: conditioning evidence has zero probability")
         }
-        guard let joint = mergeConsistent(evidence, query) else { return -.infinity }
+        guard let joint = mergeConsistent(canonicalEvidence, canonicalQuery) else { return -.infinity }
         let logJoint = evaluatePass(circuit, evidence: joint, interventions: [:], severedNodes: [])[circuit.rootIndex]
         return logJoint == -.infinity ? -.infinity : (logJoint - logEv)
     }
@@ -129,7 +125,7 @@ public enum ProbabilisticCircuitEvaluator {
         _ circuit: ValidatedProbabilisticCircuit,
         evidence: [CircuitVariableID: CircuitValue] = [:]
     ) throws(BasaltError) -> CircuitMPEResult {
-        try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
+        let canonicalEvidence = try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
         let count = circuit.nodes.count
         var maxVals = [Double](repeating: -.infinity, count: count)
         var bestChild = [Int](repeating: -1, count: count)
@@ -138,15 +134,15 @@ public enum ProbabilisticCircuitEvaluator {
             let node = circuit.nodes[idx]
             switch node.kind {
             case .categoricalLeaf(let variable, let logProbs):
-                let (val, mode) = mpeCategorical(variable: variable, logProbs: logProbs, evidence: evidence)
+                let (val, mode) = mpeCategorical(variable: variable, logProbs: logProbs, evidence: canonicalEvidence)
                 maxVals[idx] = val
                 leafModes[idx] = mode
             case .gaussianLeaf(let variable, let mean, let variance):
-                let (val, mode) = mpeGaussian(variable: variable, mean: mean, variance: variance, evidence: evidence)
+                let (val, mode) = mpeGaussian(variable: variable, mean: mean, variance: variance, evidence: canonicalEvidence)
                 maxVals[idx] = val
                 leafModes[idx] = mode
             case .geometricLeaf(let variable, let p):
-                let (val, mode) = mpeGeometric(variable: variable, p: p, evidence: evidence)
+                let (val, mode) = mpeGeometric(variable: variable, p: p, evidence: canonicalEvidence)
                 maxVals[idx] = val
                 leafModes[idx] = mode
             case .product(let children):
@@ -161,7 +157,7 @@ public enum ProbabilisticCircuitEvaluator {
                 bestChild[idx] = chosen
             }
         }
-        let assignment = backtrackMPE(circuit: circuit, bestChild: bestChild, leafModes: leafModes, evidence: evidence)
+        let assignment = backtrackMPE(circuit: circuit, bestChild: bestChild, leafModes: leafModes, evidence: canonicalEvidence)
         let logUnnorm = maxVals[circuit.rootIndex]
         let logZ = logPartitionFunction(circuit)
         let logProb = logUnnorm == -.infinity ? -.infinity : (logUnnorm - logZ)
@@ -177,27 +173,34 @@ public enum ProbabilisticCircuitEvaluator {
         guard let causal = circuit.causal else {
             throw .invalidRequestStructure(details: "circuit: interventional queries require a causal overlay")
         }
-        try validateAssignmentMap(query, against: circuit.variableDomains, label: "query")
-        try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
-        try validateAssignmentMap(interventions, against: circuit.variableDomains, label: "interventions")
+        let canonicalQuery = try validateAssignmentMap(query, against: circuit.variableDomains, label: "query")
+        let canonicalEvidence = try validateAssignmentMap(evidence, against: circuit.variableDomains, label: "evidence")
+        let canonicalInterventions = try validateAssignmentMap(interventions, against: circuit.variableDomains, label: "interventions")
         var severed: Set<Int> = []
-        for variable in interventions.keys {
+        for variable in canonicalInterventions.keys {
             if let nodes = causal.mechanismNodeIndices[variable] {
                 severed.formUnion(nodes)
             }
         }
-        guard mergeConsistent(interventions, evidence) != nil else {
+        guard mergeConsistent(canonicalInterventions, canonicalEvidence) != nil else {
             throw .invalidRequestStructure(details: "circuit: evidence conflicts with do-interventions")
         }
-        let logEv = evaluatePass(circuit, evidence: evidence, interventions: interventions, severedNodes: severed)[circuit.rootIndex]
+        let severedWeights = severedEdgeLogWeights(circuit, interventions: canonicalInterventions, severedNodes: severed)
+        let logEv = evaluatePass(
+            circuit, evidence: canonicalEvidence, interventions: canonicalInterventions,
+            severedNodes: severed, severedWeights: severedWeights
+        )[circuit.rootIndex]
         guard logEv.isFinite else {
             throw .invalidRequestStructure(details: "circuit: interventional conditioning evidence has zero probability")
         }
-        guard let jointEvidence = mergeConsistent(evidence, query),
-              mergeConsistent(interventions, jointEvidence) != nil else {
+        guard let jointEvidence = mergeConsistent(canonicalEvidence, canonicalQuery),
+              mergeConsistent(canonicalInterventions, jointEvidence) != nil else {
             return -.infinity
         }
-        let logJoint = evaluatePass(circuit, evidence: jointEvidence, interventions: interventions, severedNodes: severed)[circuit.rootIndex]
+        let logJoint = evaluatePass(
+            circuit, evidence: jointEvidence, interventions: canonicalInterventions,
+            severedNodes: severed, severedWeights: severedWeights
+        )[circuit.rootIndex]
         return logJoint == -.infinity ? -.infinity : (logJoint - logEv)
     }
 
@@ -252,14 +255,26 @@ extension ProbabilisticCircuitEvaluator {
         let b1 = monarch.blockDim1
         let b2 = monarch.blockDim2
         var maxVal = -Double.infinity
-        for v in childLogValues {
+        for i in 0..<(b1 * b2) {
+            let v = childLogValues[i]
             if v.isNaN { return .nan }
+            if monarch.expandedLogWeights[i] == -.infinity { continue }
             if v > maxVal { maxVal = v }
         }
         if maxVal == -.infinity { return -.infinity }
         if maxVal == .infinity { return .infinity }
         var expVals = [Double](repeating: 0.0, count: b1 * b2)
-        for i in 0..<(b1 * b2) { expVals[i] = exp(childLogValues[i] - maxVal) }
+        for i in 0..<(b1 * b2) where monarch.expandedLogWeights[i] != -.infinity {
+            expVals[i] = exp(childLogValues[i] - maxVal)
+        }
+        let total = monarchContract(monarch, expVals: expVals)
+        guard total > 0 else { return -.infinity }
+        return maxVal + log(total) - monarch.logTotalWeight
+    }
+
+    private static func monarchContract(_ monarch: ValidatedMonarchSum, expVals: [Double]) -> Double {
+        let b1 = monarch.blockDim1
+        let b2 = monarch.blockDim2
         var stage1 = [Double](repeating: 0.0, count: b2 * b1)
         for k in 0..<b2 {
             for m in 0..<b1 {
@@ -280,21 +295,23 @@ extension ProbabilisticCircuitEvaluator {
                 total += monarch.outputWeights[m * b2 + r] * y
             }
         }
-        guard total > 0 else { return -.infinity }
-        return maxVal + log(total) - monarch.logTotalWeight
+        return total
     }
 
     package static func validateAssignmentMap(
         _ map: [CircuitVariableID: CircuitValue],
         against domains: [CircuitVariableID: CircuitVariableDomain],
         label: String
-    ) throws(BasaltError) {
+    ) throws(BasaltError) -> [CircuitVariableID: CircuitValue] {
+        var canonical: [CircuitVariableID: CircuitValue] = [:]
+        canonical.reserveCapacity(map.count)
         for (variable, value) in map {
             guard let domain = domains[variable] else {
                 throw .invalidRequestStructure(details: "circuit: \(label) references unknown variable '\(variable)'")
             }
-            try validateValue(value, for: variable, domain: domain, label: label)
+            canonical[variable] = try validateValue(value, for: variable, domain: domain, label: label)
         }
+        return canonical
     }
 
     static func validateValue(
@@ -302,22 +319,25 @@ extension ProbabilisticCircuitEvaluator {
         for variable: CircuitVariableID,
         domain: CircuitVariableDomain,
         label: String
-    ) throws(BasaltError) {
+    ) throws(BasaltError) -> CircuitValue {
         switch (domain, value) {
         case (.categorical(let card), .discrete(let k)):
             guard k >= 0, k < card else {
                 throw .invalidRequestStructure(details: "circuit: \(label)['\(variable)'] = \(k) outside 0..<\(card)")
             }
+            return .discrete(k)
         case (.geometric, .discrete(let k)):
             guard k >= 0 else {
                 throw .invalidRequestStructure(details: "circuit: \(label)['\(variable)'] geometric value must be >= 0")
             }
+            return .discrete(k)
         case (.continuous, .continuous(let x)):
             guard x.isFinite else {
                 throw .invalidRequestStructure(details: "circuit: \(label)['\(variable)'] continuous value must be finite")
             }
-        case (.continuous, .discrete):
-            break
+            return .continuous(x)
+        case (.continuous, .discrete(let k)):
+            return .continuous(Double(k))
         default:
             throw .invalidRequestStructure(details: "circuit: \(label)['\(variable)'] value type mismatch for domain")
         }
@@ -325,7 +345,7 @@ extension ProbabilisticCircuitEvaluator {
 
     package static func gaussianLogDensity(x: Double, mean: Double, variance: Double) -> Double {
         let diff = x - mean
-        return -0.5 * (log(2.0 * Double.pi * variance) + (diff * diff) / variance)
+        return -0.5 * (Foundation.log(2.0 * Double.pi) + Foundation.log(variance) + diff * (diff / variance))
     }
 
     package static func geometricLogProbability(k: Int, p: Double) -> Double {
@@ -343,27 +363,61 @@ extension ProbabilisticCircuitEvaluator {
 }
 
 extension ProbabilisticCircuitEvaluator {
-    private static func evaluatePass(
+    package static func severedEdgeLogWeights(
         _ circuit: ValidatedProbabilisticCircuit,
-        evidence: [CircuitVariableID: CircuitValue],
         interventions: [CircuitVariableID: CircuitValue],
         severedNodes: Set<Int>
-    ) -> [Double] {
+    ) -> [Int: [Double]] {
+        guard !severedNodes.isEmpty else { return [:] }
+        var severedWeights: [Int: [Double]] = [:]
         var values = [Double](repeating: -.infinity, count: circuit.nodes.count)
         for idx in 0..<circuit.nodes.count {
             let node = circuit.nodes[idx]
             let isSevered = severedNodes.contains(idx)
+            if isSevered {
+                switch node.kind {
+                case .sum(let children, let logWeights):
+                    severedWeights[idx] = uniformSeveredWeights(children: children, origLogWeights: logWeights, values: values)
+                case .monarchSum(let monarch):
+                    severedWeights[idx] = uniformSeveredWeights(children: monarch.children, origLogWeights: monarch.expandedLogWeights, values: values)
+                case .categoricalLeaf, .gaussianLeaf, .geometricLeaf, .product:
+                    break
+                }
+            }
+            values[idx] = evaluateNode(node, isSevered: isSevered, severedWeights: severedWeights[idx], values: values, evidence: [:], interventions: interventions)
+        }
+        return severedWeights
+    }
+
+    private static func uniformSeveredWeights(children: [Int], origLogWeights: [Double], values: [Double]) -> [Double] {
+        let surviving = children.indices.filter { origLogWeights[$0] != -.infinity && values[children[$0]] != -.infinity }
+        let uniform = surviving.isEmpty ? -.infinity : -Foundation.log(Double(surviving.count))
+        return children.indices.map { (origLogWeights[$0] != -.infinity && values[children[$0]] != -.infinity) ? uniform : -.infinity }
+    }
+
+    private static func evaluatePass(
+        _ circuit: ValidatedProbabilisticCircuit,
+        evidence: [CircuitVariableID: CircuitValue],
+        interventions: [CircuitVariableID: CircuitValue],
+        severedNodes: Set<Int>,
+        severedWeights: [Int: [Double]] = [:]
+    ) -> [Double] {
+        var values = [Double](repeating: -.infinity, count: circuit.nodes.count)
+        for idx in 0..<circuit.nodes.count {
             values[idx] = evaluateNode(
-                node, isSevered: isSevered, values: values,
-                evidence: evidence, interventions: interventions
+                circuit.nodes[idx], isSevered: severedNodes.contains(idx), severedWeights: severedWeights[idx],
+                values: values, evidence: evidence, interventions: interventions
             )
         }
         return values
     }
+}
 
+extension ProbabilisticCircuitEvaluator {
     private static func evaluateNode(
         _ node: ValidatedCircuitNode,
         isSevered: Bool,
+        severedWeights: [Double]?,
         values: [Double],
         evidence: [CircuitVariableID: CircuitValue],
         interventions: [CircuitVariableID: CircuitValue]
@@ -386,17 +440,20 @@ extension ProbabilisticCircuitEvaluator {
         case .product(let children):
             return sumChildValues(children, from: values)
         case .sum(let children, let logWeights):
-            let terms = children.indices.map { i -> Double in
-                let w = isSevered ? 0.0 : logWeights[i]
-                let v = values[children[i]]
-                return (w == -.infinity || v == -.infinity) ? -.infinity : (w + v)
-            }
-            return AdditiveEnergyKLCore.logSumExp(terms)
+            return evaluateWeightedSum(children: children, logWeights: severedWeights ?? logWeights, values: values)
         case .monarchSum(let monarch):
-            let childVals = monarch.children.map { values[$0] }
-            if isSevered { return AdditiveEnergyKLCore.logSumExp(childVals) }
-            return evaluateMonarchFactored(monarch, childLogValues: childVals)
+            if let severedWeights { return evaluateWeightedSum(children: monarch.children, logWeights: severedWeights, values: values) }
+            return evaluateMonarchFactored(monarch, childLogValues: monarch.children.map { values[$0] })
         }
+    }
+
+    private static func evaluateWeightedSum(children: [Int], logWeights: [Double], values: [Double]) -> Double {
+        let terms = children.indices.map { i -> Double in
+            let w = logWeights[i], v = values[children[i]]
+            if w.isNaN || v.isNaN { return .nan }
+            return (w == -.infinity || v == -.infinity) ? -.infinity : (w + v)
+        }
+        return AdditiveEnergyKLCore.logSumExp(terms)
     }
 
     private static func evaluateLeaf(
@@ -418,20 +475,19 @@ extension ProbabilisticCircuitEvaluator {
         return score(observed)
     }
 
-    private static func sumChildValues(_ children: [Int], from values: [Double]) -> Double {
-        var acc = 0.0
+    package static func sumChildValues(_ children: [Int], from values: [Double]) -> Double {
+        var acc = 0.0, hasNegInf = false
         for child in children {
             let v = values[child]
             if v.isNaN { return .nan }
-            if v == -.infinity { return -.infinity }
-            acc += v
+            if v == -.infinity { hasNegInf = true } else if !hasNegInf { acc += v }
         }
-        return acc
+        return hasNegInf ? -.infinity : acc
     }
 }
 
 extension ProbabilisticCircuitEvaluator {
-    private static func maxWeightedChild(
+    package static func maxWeightedChild(
         children: [Int],
         logWeights: [Double],
         values: [Double]
@@ -441,7 +497,9 @@ extension ProbabilisticCircuitEvaluator {
         for i in children.indices {
             let w = logWeights[i]
             let v = values[children[i]]
+            if w.isNaN || v.isNaN { return (.nan, children[i]) }
             let score = (w == -.infinity || v == -.infinity) ? -.infinity : (w + v)
+            if score.isNaN { return (.nan, children[i]) }
             if score > best {
                 best = score
                 bestIdx = children[i]

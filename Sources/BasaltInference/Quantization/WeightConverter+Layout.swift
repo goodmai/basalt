@@ -38,7 +38,8 @@ struct SourceLayout {
         self.shardOf = shardOf
         let modelType = (config["model_type"] as? String)
             ?? ((config["text_config"] as? [String: Any])?["model_type"] as? String)
-        allowsBareStackedExperts = modelType.map { AliceAIModel.supportedModelTypes.contains($0.lowercased()) } ?? false
+        let bareExpertModelTypes = Set(AliceAIModel.supportedModelTypes + Qwen4ExpModel.supportedModelTypes)
+        allowsBareStackedExperts = modelType.map { bareExpertModelTypes.contains($0.lowercased()) } ?? false
         globalScaledLinears = Self.directGlobalScaledLayers(in: config)
         quantization = (config["quantization"] == nil && config["quantization_config"] == nil)
             ? nil : try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData).perLayerQuantization

@@ -141,7 +141,16 @@ struct XrayController: Sendable {
         bodyLimit: Int = ChatPipeline.textBodyLimit,
         run: (Req) async throws -> Res
     ) async throws -> Response {
-        let buffer = try await request.body.collect(upTo: bodyLimit)
+        let buffer: ByteBuffer
+        do {
+            buffer = try await request.body.collect(upTo: bodyLimit)
+        } catch let error as any HTTPResponseError where error.status == .contentTooLarge {
+            return ProviderErrorResponse.response(
+                status: .contentTooLarge,
+                message: "Request body exceeds \(bodyLimit) byte limit.",
+                path: path
+            )
+        }
         let data = Data(buffer.readableBytesView)
         let dto: Req
         do {

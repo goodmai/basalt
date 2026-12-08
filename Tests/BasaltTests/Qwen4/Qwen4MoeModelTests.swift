@@ -176,11 +176,11 @@ extension Qwen4MoeModelTests {
         try Self.verifySSDParity(bits: nil, groupSize: nil, useHFShardNames: true)
     }
 
-    @Test("EOS-bounded prefill and token-by-token decode through ArraysCache(size: 4) match bit-for-bit within float tolerance")
+    @Test("EOS-bounded prefill and token-by-token decode through Qwen4GDNCache match bit-for-bit within float tolerance")
     func eosBoundaryPrefillVsSteppedCacheParity() throws {
         let model = try #require(try TinyModel.make(.qwen4Moe) as? Qwen4ExpModel)
         let caches = try model.newCache(parameters: nil)
-        #expect(caches[1] is ArraysCache && !(caches[1] is MambaCache))
+        #expect(caches[1] is Qwen4GDNCache)
         #expect(caches[0] is Qwen4GDNCache)
         #expect(caches[3] is Qwen4QSACache)
 
@@ -190,9 +190,9 @@ extension Qwen4MoeModelTests {
         let hyperProbe = withRandomState(MLXRandom.RandomState(seed: 77)) {
             MLXRandom.normal([1, seq.count, model.configuration.base.hcCount * model.configuration.base.hiddenSize], dtype: .float32) * 0.2
         }
-        let plePrefillCache = ArraysCache(size: 4)
+        let plePrefillCache = Qwen4GDNCache()
         let plePrefillOut = ple(hyperProbe, tokenIds: MLXArray(seq).reshaped(1, seq.count), cache: plePrefillCache)
-        let pleStepCache = ArraysCache(size: 4)
+        let pleStepCache = Qwen4GDNCache()
         var pleSteps: [MLXArray] = []
         for (i, token) in seq.enumerated() {
             pleSteps.append(ple(hyperProbe[0..., i ..< (i + 1), 0...], tokenIds: MLXArray([token]).reshaped(1, 1), cache: pleStepCache))
@@ -215,10 +215,10 @@ extension Qwen4MoeModelTests {
         let maxDiff = abs(prefillOut.asType(.float32) - steppedOut.asType(.float32)).max().item(Float.self)
         #expect(maxDiff < 1e-4)
 
-        let pArr = try #require(prefillCache[1] as? ArraysCache)
-        let sArr = try #require(stepCache[1] as? ArraysCache)
-        let pTok = try #require(pArr[3])
-        let sTok = try #require(sArr[3])
+        let pGdn = try #require(prefillCache[1] as? Qwen4GDNCache)
+        let sGdn = try #require(stepCache[1] as? Qwen4GDNCache)
+        let pTok = try #require(pGdn[3])
+        let sTok = try #require(sGdn[3])
         eval(pTok, sTok)
         #expect(pTok.asArray(Int64.self) == sTok.asArray(Int64.self))
     }
@@ -318,7 +318,7 @@ extension Qwen4MoeModelTests {
 }
 
 extension Qwen4MoeModelTests {
-    private static func makeHFRawWeights(
+    static func makeHFRawWeights(
         from canonical: [String: MLXArray],
         config: Qwen4ExpConfiguration
     ) -> [String: MLXArray] {
@@ -366,7 +366,7 @@ extension Qwen4MoeModelTests {
         return out
     }
 
-    private static func makeMLXLMPreFoldedWeights(
+    static func makeMLXLMPreFoldedWeights(
         from canonical: [String: MLXArray],
         config: Qwen4ExpConfiguration
     ) -> [String: MLXArray] {
@@ -473,7 +473,7 @@ extension Qwen4MoeModelTests {
 }
 
 extension Qwen4MoeModelTests {
-    private static let tinyVLMConfigJSON = """
+    static let tinyVLMConfigJSON = """
         {"model_type": "qwen4_moe", "image_token_id": 250, "video_token_id": 251,
          "vision_start_token_id": 252, "vision_end_token_id": 253, "language_model_only": false,
          "text_config": \(TinyModel.Family.qwen4MoeConfig),

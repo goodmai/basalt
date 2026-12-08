@@ -97,9 +97,8 @@ public enum MSRVerifier: Sendable {
     ) throws(BasaltError) -> InteractionExplanation {
         let subsets = try context.frontier.subsets(featureCount: context.featureCount)
         if let gateFailure = regimeGateFailure(
-            featureCount: context.featureCount,
-            order: context.frontier.maxOrder,
-            observationCount: observations.count,
+            context: context,
+            observations: observations,
             frontierSize: subsets.count,
             residualVariance: residualVariance
         ) {
@@ -129,16 +128,24 @@ public enum MSRVerifier: Sendable {
     }
 
     private static func regimeGateFailure(
-        featureCount: Int,
-        order: Int,
-        observationCount: Int,
+        context: MSRContext,
+        observations: [CoalitionObservation],
         frontierSize: Int,
         residualVariance: Double
     ) -> String? {
-        if featureCount > autoMaxFeatures { return "regime_gate_feature_count" }
-        if order > autoMaxOrder { return "regime_gate_order" }
-        if observationCount < 2 * frontierSize { return "regime_gate_sample_ratio" }
+        if context.featureCount > autoMaxFeatures { return "regime_gate_feature_count" }
+        if context.frontier.maxOrder > autoMaxOrder { return "regime_gate_order" }
+        if observations.count < 2 * frontierSize { return "regime_gate_sample_ratio" }
         if !(residualVariance > autoMinResidualVariance) { return "regime_gate_zero_residual" }
+        if case .shapley = context.kernel {
+            let emptyMask = CoalitionMask.empty(featureCount: context.featureCount)
+            let fullMask = CoalitionMask.full(featureCount: context.featureCount)
+            let hasEmpty = observations.contains { $0.mask == emptyMask }
+            let hasFull = observations.contains { $0.mask == fullMask }
+            if !hasEmpty || !hasFull {
+                return "regime_gate_missing_shapley_boundary"
+            }
+        }
         return nil
     }
 }
@@ -185,14 +192,13 @@ extension MSRVerifier {
                 if idx % cvFoldCount == fold { val.append(obs) } else { train.append(obs) }
             }
             guard !val.isEmpty, !train.isEmpty else { continue }
-            let fit = try PolySHAPCore.solve(
+            let fit = try PolySHAPCore.solveWithIntercept(
                 featureCount: context.featureCount, observations: train, config: fitConfig, isExact: false
             )
-            let coeffs = fit.entries.map(\.value)
-            let meanTrain = train.reduce(0.0) { $0 + $1.value } / Double(train.count)
+            let coeffs = fit.explanation.entries.map(\.value)
             for obs in val {
                 let pred = predictResidual(
-                    mask: obs.mask, baseline: fit.baselineValue, meanTrain: meanTrain,
+                    mask: obs.mask, intercept: fit.intercept,
                     subsets: subsets, coefficients: coeffs, kernel: context.kernel
                 )
                 proxySqSum += obs.value * obs.value
@@ -207,17 +213,16 @@ extension MSRVerifier {
 
     private static func predictResidual(
         mask: CoalitionMask,
-        baseline: Double,
-        meanTrain: Double,
+        intercept: Double,
         subsets: [InteractionSubset],
         coefficients: [Double],
         kernel: CoalitionKernel
     ) -> Double {
         switch kernel {
         case .shapley:
-            return PolySHAPCore.predictMonomial(mask: mask, baseline: baseline, subsets: subsets, coefficients: coefficients)
+            return PolySHAPCore.predictMonomial(mask: mask, baseline: intercept, subsets: subsets, coefficients: coefficients)
         case .banzhaf(let p):
-            var total = meanTrain
+            var total = intercept
             for (subset, coeff) in zip(subsets, coefficients) {
                 var prod = 1.0
                 for idx in subset.indices {

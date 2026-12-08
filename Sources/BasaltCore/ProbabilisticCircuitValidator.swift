@@ -14,6 +14,9 @@ public enum CircuitValidator {
         guard let rootIndex = indexByID[spec.root] else {
             throw .invalidRequestStructure(details: "circuit: root node '\(spec.root)' missing from topological order")
         }
+        guard validatedNodes[rootIndex].scope == Set(domains.keys) else {
+            throw .invalidRequestStructure(details: "circuit: root node '\(spec.root)' scope does not cover all declared variables")
+        }
         let validatedCausal = try spec.causal.map { overlay throws(BasaltError) in
             try validateCausalOverlay(overlay, domains: domains, nodes: validatedNodes, indexByID: indexByID)
         }
@@ -302,7 +305,9 @@ extension CircuitValidator {
         indexByID: [CircuitNodeID: Int]
     ) throws(BasaltError) -> ValidatedCausalOverlay {
         let topoVars = try validateCausalDAG(overlay.parents, domains: domains)
-        let mechanisms = try validateCausalMechanisms(overlay.mechanismNodes, domains: domains, nodes: nodes, indexByID: indexByID)
+        let mechanisms = try validateCausalMechanisms(
+            overlay.mechanismNodes, parents: overlay.parents, domains: domains, nodes: nodes, indexByID: indexByID
+        )
         return ValidatedCausalOverlay(parents: overlay.parents, topologicalVariables: topoVars, mechanismNodeIndices: mechanisms)
     }
 
@@ -348,6 +353,7 @@ extension CircuitValidator {
 
     private static func validateCausalMechanisms(
         _ mechanismNodes: [CircuitVariableID: [CircuitNodeID]],
+        parents: [CircuitVariableID: [CircuitVariableID]],
         domains: [CircuitVariableID: CircuitVariableDomain],
         nodes: [ValidatedCircuitNode],
         indexByID: [CircuitNodeID: Int]
@@ -368,6 +374,11 @@ extension CircuitValidator {
                 indices.insert(idx)
             }
             mechanisms[variable] = indices
+        }
+        for (variable, parentList) in parents where !parentList.isEmpty {
+            guard let indices = mechanisms[variable], !indices.isEmpty else {
+                throw .invalidRequestStructure(details: "circuit: causal variable '\(variable)' has parents and requires non-empty mechanismNodes")
+            }
         }
         return mechanisms
     }

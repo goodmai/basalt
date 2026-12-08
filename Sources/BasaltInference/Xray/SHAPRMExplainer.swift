@@ -262,11 +262,18 @@ extension SHAPRMExplainer {
                 norm: norm,
                 rows: Array(coalitionRows[start ..< end])
             )
-            let outputs = try head.scoreBatch(hidden: batchHidden)
+            let outputs = try head.scoreBatch(hidden: batchHidden, topK: request.topK, extractConcepts: false)
             for (offset, output) in outputs.enumerated() {
                 let mask = plan.uniqueCoalitions[start + offset].mask
                 values[mask] = output.score
-                if mask == fullMask { fullConcepts = output.conceptContributions }
+                if mask == fullMask {
+                    if let existing = output.conceptContributions {
+                        fullConcepts = existing
+                    } else if request.source == .sarmHead || injectedHead != nil {
+                        let fullOutput = try head.score(hidden: batchHidden[offset], topK: request.topK)
+                        fullConcepts = fullOutput.conceptContributions
+                    }
+                }
             }
             Memory.clearCache()
         }

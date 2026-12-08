@@ -375,8 +375,10 @@ extension RESTServer {
     </body>
     </html>
     """
+}
 
-    static let openAPISpec = """
+extension RESTServer {
+    static let openAPISpec = #"""
     {
       "openapi": "3.0.0",
       "info": { "title": "Basalt REST API", "version": "1.0.0",
@@ -389,6 +391,7 @@ extension RESTServer {
         "/api/v1/generate/stream": { "post": { "summary": "SSE streaming generation" } },
         "/v1/models":              { "get":  { "summary": "List cached models (OpenAI format)" } },
         "/api/v1/stats":           { "get":  { "summary": "Telemetry of the serving process (same snapshot as serve --stats and MCP status)" } },
+        "/v1/telemetry/frontier":  { "get":  { "summary": "Frontier serving SLO, MoE expert routing, recurrent state health, and reasoning monitor telemetry" } },
         "/v1/models/current":      { "get":  { "summary": "Currently loaded model + status" } },
         "/v1/models/preview":      { "get":  { "summary": "Memory a model would need, without loading it (?model_id=&context=), or the compute plan of a pipeline preset (?pipeline_preset=document-qa|voice-agent|support-triage&pipeline_memory=auto|resident|sequential)" } },
         "/v1/models/load":         { "post": { "summary": "Hot-swap model at runtime" } },
@@ -402,6 +405,15 @@ extension RESTServer {
         "/v1/responses":           { "post": { "summary": "OpenAI Responses API (Codex/Cursor)" } },
         "/v1/messages":            { "post": { "summary": "Anthropic-compatible messages API" } },
         "/v1/score":               { "post": { "summary": "Top-k logprobs of supplied completion token ids after chat messages, in one forward pass (teacher for on-policy distill)" } },
+        "/v1/xray/inspect":        { "get":  { "summary": "Model layer anatomy, tensor shapes, and architectural inspection (admin-only)" } },
+        "/v1/xray/depth":          { "post": { "summary": "Per-layer residual, logit-lens, and entropy depth diagnostics (admin-only, --research-tools)" } },
+        "/v1/xray/outliers":       { "post": { "summary": "Per-layer activation outlier and kurtosis profile (admin-only, --research-tools)" } },
+        "/v1/xray/causal":         { "post": { "summary": "Activation patching causal sweep between clean and corrupted prompts (admin-only, --research-tools)" } },
+        "/v1/xray/reward-sarm":    { "post": { "summary": "SARM sparse reward-model feature attribution (admin-only, --research-tools)" } },
+        "/v1/xray/reward-sarm/steer": { "post": { "summary": "SARM sparse reward-model feature steering intervention (admin-only, --research-tools)" } },
+        "/v1/xray/reward-shap":    { "post": { "summary": "Reward-model Shapley feature attribution across response spans (admin-only, --research-tools)" } },
+        "/v1/xray/interactions":   { "post": { "summary": "PolySHAP / ProxySHAP / OddSHAP higher-order feature interaction explanations (admin-only, --research-tools)" } },
+        "/v1/xray/faithfulness":   { "post": { "summary": "Faithfulness insertion/deletion evaluation for token and feature attributions (admin-only, --research-tools)" } },
         "/v1/xray/tokens":         { "post": { "summary": "Per-token output probabilities, entropy, top-2 margin, hallucination risk, and per-layer head/MoE-expert/logit-lens attribution" } },
         "/v1/xray/circuit":        { "post": { "summary": "Exact (Causal) Probabilistic Circuit inference: eval, marginal, conditional, MPE, and Pearl do-interventions (admin-only, --research-tools)" } },
         "/v1/xray/kl-decompose":   { "post": { "summary": "Additive EBM KL-divergence mode decomposition (orders 0..3) and live-model concept co-occurrence distillation (admin-only, --research-tools)" } },
@@ -433,10 +445,8 @@ extension RESTServer {
         "/v1/graphql/schema":      { "get":  { "summary": "GraphQL SDL schema text (admin-only)" } }
       }
     }
-    """
-}
+    """#
 
-extension RESTServer {
     package func withDuplexSpeech(_ provider: (any DuplexSpeechProvider)?) -> RESTServer {
         var server = self
         server.duplexSpeechProvider = provider

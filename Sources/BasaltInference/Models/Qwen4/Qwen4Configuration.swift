@@ -310,6 +310,12 @@ extension Qwen4Configuration {
         try c.encode(indexerCompressRatio, forKey: .indexerCompressRatio)
         try c.encode(ropeParameters, forKey: .ropeParameters)
         try c.encodeIfPresent(eosTokenId, forKey: .eosTokenId)
+        var outer = encoder.container(keyedBy: OuterKeys.self)
+        try outer.encodeIfPresent(visionConfig, forKey: .visionConfig)
+        try outer.encode(imageTokenId, forKey: .imageTokenId)
+        try outer.encode(videoTokenId, forKey: .videoTokenId)
+        try outer.encode(visionStartTokenId, forKey: .visionStartTokenId)
+        try outer.encode(visionEndTokenId, forKey: .visionEndTokenId)
     }
 }
 

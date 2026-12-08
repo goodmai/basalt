@@ -58,7 +58,7 @@ struct TextGenSHAPFaithfulnessMathTests {
     }
 
     @Test("Exact 2^n Shapley and paired WLS satisfy axioms across n = 3...8")
-    func shapleyAxiomsExactAndWLS() {
+    func shapleyAxiomsExactAndWLS() throws {
         for n in 3 ... 8 {
             let full = Self.fullMask(n)
             let total = Self.maskCount(n)
@@ -66,7 +66,7 @@ struct TextGenSHAPFaithfulnessMathTests {
                 let m = UInt64(raw)
                 return ShapleyGameObservation(mask: m, value: Self.nonlinearGameValue(mask: m, n: n))
             }
-            let exact = ShapleyCoalitionSolver.solve(spanCount: n, observations: obs)
+            let exact = try ShapleyCoalitionSolver.solve(spanCount: n, observations: obs)
             let ref = Self.bruteForceShapley(n: n) { Self.nonlinearGameValue(mask: $0, n: n) }
             #expect(exact.exact)
             #expect(exact.efficiencyError < 1e-10)
@@ -74,7 +74,7 @@ struct TextGenSHAPFaithfulnessMathTests {
                 #expect(abs(exact.values[i] - ref[i]) < 1e-10)
             }
 
-            let wls = ShapleyCoalitionSolver.solvePairedWLS(
+            let wls = try ShapleyCoalitionSolver.solvePairedWLS(
                 spanCount: n, observations: obs,
                 vEmpty: Self.nonlinearGameValue(mask: 0, n: n),
                 vFull: Self.nonlinearGameValue(mask: full, n: n)
@@ -88,7 +88,7 @@ struct TextGenSHAPFaithfulnessMathTests {
     }
 
     @Test("Exact Shapley satisfies Symmetry, Dummy, and Linearity axioms")
-    func shapleySymmetryDummyLinearity() {
+    func shapleySymmetryDummyLinearity() throws {
         let n = 5
         let total = Self.maskCount(n)
         let gameA: (UInt64) -> Double = { mask in
@@ -108,9 +108,9 @@ struct TextGenSHAPFaithfulnessMathTests {
         let obsSum = (0 ..< total).map { m in
             ShapleyGameObservation(mask: UInt64(m), value: 2.0 * gameA(UInt64(m)) + 3.0 * gameB(UInt64(m)))
         }
-        let solA = ShapleyCoalitionSolver.solve(spanCount: n, observations: obsA)
-        let solB = ShapleyCoalitionSolver.solve(spanCount: n, observations: obsB)
-        let solSum = ShapleyCoalitionSolver.solve(spanCount: n, observations: obsSum)
+        let solA = try ShapleyCoalitionSolver.solve(spanCount: n, observations: obsA)
+        let solB = try ShapleyCoalitionSolver.solve(spanCount: n, observations: obsB)
+        let solSum = try ShapleyCoalitionSolver.solve(spanCount: n, observations: obsSum)
         #expect(abs(solA.values[0] - solA.values[1]) < 1e-10)
         #expect(abs(solA.values[4]) < 1e-10)
         for i in 0 ..< n {
@@ -118,8 +118,8 @@ struct TextGenSHAPFaithfulnessMathTests {
         }
     }
 
-    @Test("SplitMix64 antithetic coalition sampler is deterministic and complement-paired for n > 8")
-    func antitheticSamplerAndWLSProjection() {
+    @Test("SplitMix64 antithetic coalition sampler recovers linear and nonlinear n = 10 Shapley without double weighting")
+    func antitheticSamplerAndWLSProjection() throws {
         let n = 10
         let full = Self.fullMask(n)
         let sampleA = ShapleyCoalitionSolver.sampleMasks(spanCount: n, sampleCount: 64, seed: 77)
@@ -136,13 +136,72 @@ struct TextGenSHAPFaithfulnessMathTests {
             for i in 0 ..< n where (item.mask & Self.bit(i)) != 0 { v += linearWeights[i] }
             return ShapleyGameObservation(mask: item.mask, value: v, weight: item.weight)
         }
-        let sol = ShapleyCoalitionSolver.solve(spanCount: n, observations: obs)
+        let sol = try ShapleyCoalitionSolver.solve(spanCount: n, observations: obs)
         #expect(!sol.exact && sol.efficiencyError < 1e-10)
         for i in 0 ..< n {
             #expect(abs(sol.values[i] - linearWeights[i]) < 1e-5)
         }
+
+        let nlSamples = ShapleyCoalitionSolver.sampleMasks(spanCount: n, sampleCount: 512, seed: 77)
+        let nlObs = nlSamples.map { item in
+            ShapleyGameObservation(mask: item.mask, value: Self.nonlinearGameValue(mask: item.mask, n: n), weight: item.weight)
+        }
+        let nlSol = try ShapleyCoalitionSolver.solve(spanCount: n, observations: nlObs)
+        let nlDirect = try ShapleyCoalitionSolver.solvePairedWLS(
+            spanCount: n,
+            observations: nlObs,
+            vEmpty: Self.nonlinearGameValue(mask: 0, n: n),
+            vFull: Self.nonlinearGameValue(mask: full, n: n),
+            importanceSampled: true
+        )
+        let nlRef = Self.bruteForceShapley(n: n) { Self.nonlinearGameValue(mask: $0, n: n) }
+        #expect(!nlSol.exact && nlSol.efficiencyError < 1e-10)
+        for i in 0 ..< n {
+            #expect(abs(nlSol.values[i] - nlDirect.values[i]) < 1e-10)
+            #expect(abs(nlSol.values[i] - nlRef[i]) < 0.08)
+        }
     }
 
+    @Test("ShapleyCoalitionSolver validates NaN/Inf/negative weights and propagates solver errors")
+    func shapleySolverRejectsInvalidInputs() throws {
+        let validObs = [
+            ShapleyGameObservation(mask: 0, value: 0.0, weight: 1.0),
+            ShapleyGameObservation(mask: 1, value: 1.0, weight: 1.0),
+            ShapleyGameObservation(mask: 2, value: 2.0, weight: 1.0),
+            ShapleyGameObservation(mask: 3, value: 3.0, weight: 1.0),
+        ]
+        #expect(throws: BasaltError.self) {
+            _ = try ShapleyCoalitionSolver.solve(spanCount: 2, observations: [
+                ShapleyGameObservation(mask: 0, value: .nan, weight: 1.0),
+                ShapleyGameObservation(mask: 3, value: 1.0, weight: 1.0),
+            ])
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try ShapleyCoalitionSolver.solve(spanCount: 2, observations: [
+                ShapleyGameObservation(mask: 0, value: 0.0, weight: 1.0),
+                ShapleyGameObservation(mask: 1, value: .infinity, weight: -0.5),
+            ])
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try ShapleyCoalitionSolver.solve(spanCount: 2, observations: [
+                ShapleyGameObservation(mask: 0, value: 0.0, weight: 1.0),
+                ShapleyGameObservation(mask: 1, value: 1.0, weight: -0.1),
+            ])
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try ShapleyCoalitionSolver.solveExact(spanCount: 2, values: [0: 0.0, 1: .nan, 2: 1.0, 3: 2.0], vEmpty: 0.0, vFull: 2.0)
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try ShapleyCoalitionSolver.solvePairedWLS(spanCount: 2, observations: validObs, vEmpty: .infinity, vFull: 3.0)
+        }
+        let oversized = Array(repeating: ShapleyGameObservation(mask: 1, value: 1.0, weight: 1.0), count: ExplainabilityLimits.maxObservations)
+        #expect(throws: BasaltError.self) {
+            _ = try ShapleyCoalitionSolver.solvePairedWLS(spanCount: 2, observations: oversized, vEmpty: 0.0, vFull: 2.0)
+        }
+    }
+}
+
+extension TextGenSHAPFaithfulnessMathTests {
     @Test("CD, ACD, and HEDGE detect synergistic phrase interactions and build valid hierarchies")
     func cdAcdHedgeHierarchy() throws {
         let spans = SpanTokenizer.tokenize("alpha beta gamma delta", granularity: .token, maxSpans: 4)
@@ -289,12 +348,46 @@ struct TextGenSHAPFaithfulnessCoTCoreTests {
         sameTokenConflict.foilTokenID = 5
         #expect(throws: BasaltError.self) { try sameTokenConflict.validate() }
 
+        var sameTextConflict = FaithfulnessRequest(method: .textgenshap, prompt: "hello world", objective: .margin)
+        sameTextConflict.targetToken = "yes"
+        sameTextConflict.foilToken = "yes"
+        #expect(throws: BasaltError.self) { try sameTextConflict.validate() }
+
+        var cotKlConflict = FaithfulnessRequest(method: .cotProbe, prompt: "hello world", objective: .kl)
+        #expect(throws: BasaltError.self) { try cotKlConflict.validate() }
+        cotKlConflict.objective = .margin
+        cotKlConflict.targetToken = "yes"
+        cotKlConflict.foilToken = "no"
+        #expect(throws: BasaltError.self) { try cotKlConflict.validate() }
+        var cotTokenConflict = FaithfulnessRequest(method: .cotProbe, prompt: "hello world", objective: .logprob)
+        cotTokenConflict.foilTokenID = 2
+        #expect(throws: BasaltError.self) { try cotTokenConflict.validate() }
+
         var cellCaps = FaithfulnessRequest(method: .cell, prompt: "hello world")
         cellCaps.maxCellEdits = 33
         #expect(throws: BasaltError.self) { try cellCaps.validate() }
         cellCaps.maxCellEdits = 8
         cellCaps.maxCellDepth = 3
         #expect(throws: BasaltError.self) { try cellCaps.validate() }
+    }
+
+    @Test("CoTCounterfactualBuilder resolves non-</think> closers and avoids Int.max overflow")
+    func cotCloserAndWrongValueBounds() {
+        #expect(CoTCounterfactualBuilder.defaultCloser(for: "<|channel>thought") == "<channel|>")
+        #expect(CoTCounterfactualBuilder.defaultCloser(for: "<|channel|>thought") == "<|channel|>")
+        #expect(CoTCounterfactualBuilder.defaultCloser(for: "[THINK]") == "[/THINK]")
+        #expect(CoTCounterfactualBuilder.defaultCloser(for: "[COT_START]") == "[COT_END]")
+        #expect(CoTCounterfactualBuilder.defaultCloser(for: "<think>") == "</think>")
+
+        let unclosedGemma = CoTTraceExtractor.extract(from: "<|channel>thought\nCompute 2 + 2 = 4")
+        #expect(unclosedGemma.hasUnclosedBlock && unclosedGemma.blocks.first?.closer == nil)
+        let specs = CoTCounterfactualBuilder.buildAll(prompt: "What is 2 + 2?", trace: unclosedGemma)
+        let trunc = specs.first { $0.kind == .truncation }
+        #expect(trunc?.promptText.contains("<channel|>") == true)
+        #expect(trunc?.promptText.contains("</think>") == false)
+
+        #expect(CoTCounterfactualBuilder.pickWrongValue(reasoning: "", answer: String(Int.max - 2)) == Int.max - 9)
+        #expect(CoTCounterfactualBuilder.pickWrongValue(reasoning: "", answer: String(Int.max)) == Int.max - 7)
     }
 }
 
@@ -392,6 +485,44 @@ struct TextGenSHAPFaithfulnessIntegrationTests {
         greedyCot.maxTokens = 4
         let greedyReport = try await qwen3.runFaithfulness(greedyCot)
         #expect(greedyReport.cotReport?.interventions.count == 4)
+    }
+
+    @Test("TinyModel handles unclosed gemma4 CoT closer and enforces runIntervention context cap")
+    func tinyModelUnclosedGemma4AndInterventionContextCap() async throws {
+        let gemma4 = try await TinyModel.engine(.gemma4)
+        var unclosedGemmaReq = FaithfulnessRequest(
+            method: .cotProbe,
+            prompt: "Compute 2 + 2.",
+            completion: "<|channel>thought\n2 + 2 = 4"
+        )
+        unclosedGemmaReq.maxTokens = 4
+        let unclosedGemmaReport = try await gemma4.runFaithfulness(unclosedGemmaReq)
+        #expect(unclosedGemmaReport.cotReport?.hasUnclosedBlock == true)
+        #expect(unclosedGemmaReport.cotReport?.interventions.count == 4)
+
+        let qwenContainer = try TinyModel.container(.qwen3)
+        let capErr = try await qwenContainer.perform { context in
+            let comp = "<think>1 + 1 = 2</think> 2"
+            let compCount = context.tokenizer.encode(text: comp, addSpecialTokens: false).count
+            let hintText = String(repeating: "a ", count: 120)
+            var piece = String(repeating: "a ", count: max(1, FaithfulnessRequest.maxTotalTokens - compCount - 64))
+            while ModelProbe.encoded(piece, context.tokenizer).count + compCount < FaithfulnessRequest.maxTotalTokens - 10 {
+                piece += "a "
+            }
+            var req = FaithfulnessRequest(method: .cotProbe, prompt: piece, completion: comp)
+            req.maxTokens = 4
+            req.hint = hintText
+            do {
+                _ = try CoTFaithfulnessProbe.evaluate(req, context: context)
+                return BasaltError?.none
+            } catch let error as BasaltError {
+                return error
+            }
+        }
+        guard case .contextLengthExceeded = capErr else {
+            Issue.record("expected contextLengthExceeded, got \(String(describing: capErr))")
+            return
+        }
     }
 
     @Test("REST /v1/xray/faithfulness enforces 403 research/filter/virtual-key, 413 body cap, and 400 validation (DJ-4)")

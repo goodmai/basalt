@@ -98,6 +98,10 @@ struct SARMValueCoreTests {
         let afterSamples = SARMAttributionMath.deadFeatureMetrics(activationCounts: [0, 3, 0, 5], totalSamples: 10)
         #expect(afterSamples.deadCount == 2 && Swift.abs(afterSamples.deadFraction - 0.5) < 1e-12)
         #expect(SARMAttributionMath.l0Norm([0, 1e-4, -0.5, .nan]) == 2)
+        #expect(throws: BasaltError.self) {
+            try SARMSteerRequest(headPath: "/tmp/h", overrides: [SARMFeatureOverride(index: 0, value: 1.0)], clear: true).validate()
+        }
+        try SARMSteerRequest(headPath: "/tmp/h", clear: true).validate()
     }
 }
 
@@ -204,6 +208,24 @@ struct SARMModuleAndStorageTests {
         let scalar = ScalarProjectionHead(inputDim: 8, hiddenDim: nil)
         try scalar.save(to: scalarDir, prefix: "reward_head")
         #expect(try RewardHeadLoader.load(from: scalarDir.path) is ScalarProjectionHead)
+        var sDirStat = stat()
+        #expect(Darwin.lstat(scalarDir.path, &sDirStat) == 0 && (sDirStat.st_mode & 0o777) == 0o700)
+        var sWtStat = stat()
+        #expect(Darwin.lstat(scalarDir.appending(component: "reward_head.safetensors").path, &sWtStat) == 0 && (sWtStat.st_mode & 0o777) == 0o600)
+
+        #expect(throws: (any Error).self) { _ = try SARMRewardHead.load(from: sarmDir.path, expectedInputDim: 16) }
+        #expect(throws: BasaltError.self) { try RewardHeadLoader.verifyRegularFile(at: wtURL.path, maxBytes: 16, prefix: "sarm") }
+
+        let nanHeadDir = root.appending(component: "nan-sarm")
+        try head.save(to: nanHeadDir, prefix: "sarm_head")
+        try MLX.save(arrays: ["reward_proj.weight": MLXArray(Array(repeating: Float.nan, count: 16)).reshaped([1, 16]), "reward_proj.bias": MLXArray([Float(0)]), "sae.encoder.weight": MLXArray.zeros([16, 8]), "sae.encoder.bias": MLXArray.zeros([16]), "sae.decoder.weight": MLXArray.zeros([8, 16]), "sae.decoder.bias": MLXArray.zeros([8])], url: nanHeadDir.appending(component: "sarm_head.safetensors"))
+        #expect(throws: (any Error).self) { _ = try SARMRewardHead.load(from: nanHeadDir.path) }
+
+        let badScalarDir = root.appending(component: "bad-scalar")
+        try FileManager.default.createDirectory(at: badScalarDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(ScalarProjectionConfig(inputDim: 8, hiddenDim: SARMConfig.maxSAEDim + 1)).write(to: badScalarDir.appending(component: "reward_head_config.json"))
+        try MLX.save(arrays: [:], url: badScalarDir.appending(component: "reward_head.safetensors"))
+        #expect(throws: (any Error).self) { _ = try ScalarProjectionHead.load(from: badScalarDir.path, prefix: "reward_head") }
 
         try verifySymlinkAndCapRejections(root: root, validConfig: cfgURL, validWeights: wtURL)
     }
@@ -343,6 +365,54 @@ struct SARMTrainingAndPPOTests {
         let attr = try await engine.runSARMAttribute(SARMAttributeRequest(prompt: "Count up.", headPath: sarmDir.path, topK: 8, maxSeqLen: 64))
         #expect(attr.conservationError < 1e-5 && attr.reward.isFinite)
     }
+
+    @Test("Per-head steering isolates canonical dir/safetensors paths and concurrent steers, and PPO/PPOMath fail closed")
+    func perHeadSteeringAndPPOFailClosed() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "sarm-w12-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let engine = try await TinyModel.engine(.qwen3)
+        let container = try #require(await engine.container)
+        let hiddenDim = try await container.perform { try ForwardHiddenExtractor.validateSupport(model: $0.model, prefix: "test").hiddenDim }
+        let headA = scratch.appending(component: "headA")
+        let headB = scratch.appending(component: "headB")
+        let modelA = withRandomState(MLXRandom.RandomState(seed: 3)) { SARMRewardHead(config: SARMConfig(inputDim: hiddenDim, saeDim: 8, sparsityMode: .topK(2))) }
+        let modelB = withRandomState(MLXRandom.RandomState(seed: 7)) { SARMRewardHead(config: SARMConfig(inputDim: hiddenDim, saeDim: 8, sparsityMode: .topK(2))) }
+        try modelA.save(to: headA, prefix: "sarm_head")
+        try modelB.save(to: headB, prefix: "sarm_head")
+
+        let fileA = headA.appending(component: "sarm_head.safetensors").path
+        let fileB = headB.appending(component: "sarm_head.safetensors").path
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { _ = try await engine.runSARMSteer(SARMSteerRequest(headPath: headA.path, overrides: [SARMFeatureOverride(index: 0, value: 1.5)], prompt: "hi")) }
+            group.addTask { _ = try await engine.runSARMSteer(SARMSteerRequest(headPath: fileB, overrides: [SARMFeatureOverride(index: 1, value: -1.5)], prompt: "hi")) }
+            try await group.waitForAll()
+        }
+        let steeredA = try await engine.runSARMSteer(SARMSteerRequest(headPath: fileA, overrides: [SARMFeatureOverride(index: 0, value: 2.0)], prompt: "hi"))
+        #expect(steeredA.before != nil && steeredA.activeOverrideCount == 1)
+        _ = try await engine.runSARMSteer(SARMSteerRequest(headPath: fileA, clear: true))
+        let checkB = try await engine.runSARMSteer(SARMSteerRequest(headPath: headB.path, overrides: [SARMFeatureOverride(index: 1, value: -1.5)], prompt: "hi"))
+        #expect(Swift.abs((checkB.before?.reward ?? 0) - (checkB.after?.reward ?? 1)) < 1e-5)
+
+        #expect(throws: BasaltError.self) { _ = try PPOMath.validatedSchulmanKL(logPolicy: .nan, logReference: 0) }
+        #expect(throws: BasaltError.self) { _ = try PPOMath.validatedWhiten([1.0, .infinity]) }
+        #expect(throws: BasaltError.self) { _ = try PPOMath.validatedComputeGAE(rewards: [1.0, .nan], values: [0.0, 0.0], gamma: 1.0, lambda: 0.95) }
+
+        let retnetEngine = try await TinyModel.engine(.retnet)
+        let retnetContainer = try #require(await retnetEngine.container)
+        let (threw, allFinite) = await retnetContainer.perform { ctx -> (Bool, Bool) in
+            let vh = ScalarProjectionHead(inputDim: 8, hiddenDim: nil)
+            var didThrow = false
+            do {
+                _ = try PPOTrainer.checkedPolicyLogProbsAndValues(model: ctx.model, valueHead: vh, norm: RMSNorm(dimensions: 8), promptIds: [1, 2], responseIds: [3])
+            } catch {
+                didThrow = true
+            }
+            let (_, nanVals) = PPOTrainer.policyLogProbsAndValues(model: ctx.model, valueHead: vh, norm: RMSNorm(dimensions: 8), promptIds: [1, 2], responseIds: [3])
+            eval(nanVals)
+            return (didThrow, nanVals.asArray(Float.self).allSatisfy(\.isFinite))
+        }
+        #expect(threw && !allFinite)
+    }
 }
 
 @Suite("SARM CLI, REST, MCP, admin-only auth, containment, and HITL governance (#1178)", .serialized)
@@ -369,10 +439,24 @@ struct SARMSurfaceAndSecurityTests {
             ["org/model", "--sarm-pairs", "p.jsonl", "--sarm-sae-dim", "16", "--sarm-topk", "32"],
             ["org/model", "--sarm-pairs", "p.jsonl", "--sarm-sparsity-mode", "bogus"],
             ["org/model", "--sarm-pairs", "p.jsonl", "--sarm-stage", "bogus"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--lora-alpha", "32"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--rslora"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--qalora-group-size", "32"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--oft-block-size", "8"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--phm-dim", "4"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--assume-residual-base"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--spectral-export", "residual-base"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--optimizer", "muon"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--lora-plus-ratio", "2"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--layers", "0,1"],
+            ["org/model", "--sarm-pairs", "p.jsonl", "--iterations", "0"],
         ]
         for args in badTrains {
             #expect(throws: (any Error).self, "\(args)") { _ = try TrainSubcommand.parse(args) }
         }
+        let ppoCmd = try TrainSubcommand.parse(["org/model", "--ppo", "--ppo-reward-pairs", "p.jsonl", "--layers", "1,3"])
+        #expect(ppoCmd.buildPPOConfig(method: nil, effectiveLR: 5e-5).layers == [1, 3])
+        #expect(throws: BasaltError.self) { _ = try SARMHeadPathPolicy.validateHeadPath("bad\0path", allowedRoots: [URL(fileURLWithPath: "/tmp")]) }
 
         let xray = try #require(try XrayCommand.parseAsRoot([
             "reward-sarm", "org/model", "--head", "/tmp/head", "--prompt", "hello", "--override", "0=1.5,2=0.0", "--top-k", "4", "--json",

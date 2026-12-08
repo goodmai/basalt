@@ -51,6 +51,19 @@ enum CircuitCLIHelper {
             throw .invalidRequestStructure(details: "\(label): invalid assignment map JSON: \(error.localizedDescription)")
         }
     }
+
+    static func encodeJSON<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
+        return try encoder.encode(value)
+    }
+
+    static func printJSON<T: Encodable>(_ value: T) throws {
+        print(String(decoding: try encodeJSON(value), as: UTF8.self))
+    }
 }
 
 struct CircuitEvalSubcommand: AsyncParsableCommand {
@@ -89,7 +102,7 @@ struct CircuitEvalSubcommand: AsyncParsableCommand {
         if mlx {
             let batch = try ProbabilisticCircuitEngine.evaluateBatch(validated, evidenceBatch: [ev])
             if json {
-                try printJSON(batch)
+                try CircuitCLIHelper.printJSON(batch)
                 return
             }
             print("circuit eval (mlx): logZ=\(batch.logPartitionFunction) logP=\(batch.logMarginals[0])")
@@ -106,7 +119,7 @@ struct CircuitEvalSubcommand: AsyncParsableCommand {
             response.edgeCount = validated.edgeCount
             response.maxDepth = validated.maxDepth
             if json {
-                try printJSON(response)
+                try CircuitCLIHelper.printJSON(response)
                 return
             }
             print("circuit mpe: logP=\(result.logProbability) assignment=\(result.assignment)")
@@ -121,7 +134,7 @@ struct CircuitEvalSubcommand: AsyncParsableCommand {
         response.edgeCount = validated.edgeCount
         response.maxDepth = validated.maxDepth
         if json {
-            try printJSON(response)
+            try CircuitCLIHelper.printJSON(response)
             return
         }
         print("circuit eval: logZ=\(logZ) logP=\(logProb) prob=\(response.probability)")
@@ -166,7 +179,7 @@ struct CircuitMarginalSubcommand: AsyncParsableCommand {
         response.edgeCount = validated.edgeCount
         response.maxDepth = validated.maxDepth
         if json {
-            try printJSON(response)
+            try CircuitCLIHelper.printJSON(response)
             return
         }
         print("circuit \(op.rawValue): logP=\(logProb) prob=\(response.probability)")
@@ -217,7 +230,7 @@ struct CircuitInterveneSubcommand: AsyncParsableCommand {
         response.edgeCount = validated.edgeCount
         response.maxDepth = validated.maxDepth
         if json {
-            try printJSON(response)
+            try CircuitCLIHelper.printJSON(response)
             return
         }
         print("circuit intervene: logP=\(logProb) prob=\(response.probability)")
@@ -259,7 +272,7 @@ struct CircuitKLDecompSubcommand: AsyncParsableCommand {
         if let maxOrder { request.maxOrder = maxOrder }
         let report = try AdditiveEnergyKLCore.decompose(request)
         if json {
-            try printJSON(report)
+            try CircuitCLIHelper.printJSON(report)
             return
         }
         print("kl-decomp: vars=\(report.variableIDs.count) states=\(report.stateCount) totalKL=\(report.totalKLFromUniform) residualKL=\(report.residualKL) telescopingResidual=\(report.telescopingResidual)")

@@ -136,7 +136,7 @@ public struct CrossModalRidgeProxySurrogate: CrossModalProxySurrogate {
                 for j in 0 ..< matrix[i].count { matrix[i][j] += correction.crossModalMatrix[i][j] }
             }
         }
-        guard imageScores.allSatisfy(\.isFinite), textScores.allSatisfy(\.isFinite),
+        guard r2.isFinite, imageScores.allSatisfy(\.isFinite), textScores.allSatisfy(\.isFinite),
               matrix.allSatisfy({ $0.allSatisfy(\.isFinite) }) else {
             throw .nonFiniteLogits
         }
@@ -237,7 +237,7 @@ public struct CrossModalRidgeProxySurrogate: CrossModalProxySurrogate {
         }
     }
 
-    private static func computeR2(values: [Double], residuals: [Double]) -> Double {
+    fileprivate static func computeR2(values: [Double], residuals: [Double]) -> Double {
         let mean = values.reduce(0.0, +) / Double(values.count)
         let ssTot = values.reduce(0.0) { acc, v in let d = v - mean; return acc + d * d }
         let ssRes = residuals.reduce(0.0) { acc, r in acc + r * r }
@@ -283,37 +283,48 @@ public struct CrossModalRidgeProxySurrogate: CrossModalProxySurrogate {
 public struct CrossModalProxySHAPSurrogate: CrossModalProxySurrogate {
     public let treeCount: Int
     public let maxDepth: Int
-    public let msrPolicy: MSRPolicy
+    public let applyMSRResidual: Bool
+    public var msrPolicy: MSRPolicy { applyMSRResidual ? .auto : .disabled }
 
-    public init(treeCount: Int = 32, maxDepth: Int = 6, msrPolicy: MSRPolicy = .auto) {
+    public init(treeCount: Int = 48, maxDepth: Int = 6, applyMSRResidual: Bool = true) {
         self.treeCount = treeCount
         self.maxDepth = maxDepth
-        self.msrPolicy = msrPolicy
+        self.applyMSRResidual = applyMSRResidual
     }
 
     public func estimate(from dataset: CrossModalCoalitionDataset) throws(BasaltError) -> CrossModalProxyEstimate {
         try dataset.validateFinite()
-        let nImg = dataset.imagePlayerCount
-        let nTxt = dataset.textPlayerCount
-        let total = dataset.totalPlayers
-        let frontier = InteractionFrontier.bipartite(
-            left: Array(0 ..< nImg),
-            right: Array(nImg ..< total),
-            includeMainEffects: true
-        )
+        let (nImg, nTxt, total) = (dataset.imagePlayerCount, dataset.textPlayerCount, dataset.totalPlayers)
+        let frontier = InteractionFrontier.bipartite(left: Array(0 ..< nImg), right: Array(nImg ..< total), includeMainEffects: true)
         let config = ProxySHAPConfig(
-            frontier: frontier,
-            kernel: .banzhaf(p: dataset.maskProb),
-            index: .banzhaf,
+            frontier: frontier, kernel: .banzhaf(p: dataset.maskProb), index: .banzhaf,
             budget: max(ExplainabilityLimits.minBudget, dataset.coalitions.count)
         ).withTreeOptions(treeCount: treeCount, maxDepth: maxDepth, msrPolicy: msrPolicy)
+        try config.validate(featureCount: total)
         let observations = zip(dataset.coalitions, dataset.values).map { coalition, value in
             var mask = CoalitionMask(featureCount: total)
             for i in 0 ..< nImg where coalition.containsImage(i) { mask.insert(i) }
             for j in 0 ..< nTxt where coalition.containsText(j) { mask.insert(nImg + j) }
             return CoalitionObservation(mask: mask, value: value, weight: 1.0)
         }
-        let explanation = try ProxySHAPCore.solve(featureCount: total, observations: observations, config: config)
+        let ensemble = try CARTProxyTrainer.train(featureCount: total, observations: observations, config: config)
+        let residuals = zip(observations, dataset.values).map { $1 - ensemble.predict($0.mask) }
+        let r2 = CrossModalRidgeProxySurrogate.computeR2(values: dataset.values, residuals: residuals)
+        var proxyExplanation = try InterventionalTreeExtractor.extract(
+            ensemble: ensemble, frontier: config.frontier, index: config.index, kernel: config.kernel)
+        proxyExplanation.evaluationsUsed = observations.count
+        proxyExplanation.isExact = false
+        let msrContext = MSRContext(
+            featureCount: total, frontier: config.frontier, index: config.index, kernel: config.kernel, policy: config.msrPolicy)
+        let explanation = try MSRVerifier.evaluateAndRefine(
+            proxy: ensemble, proxyExplanation: proxyExplanation, observations: observations, context: msrContext)
+        return try Self.assembleEstimate(
+            explanation: explanation, nImg: nImg, nTxt: nTxt, r2: r2)
+    }
+
+    private static func assembleEstimate(
+        explanation: InteractionExplanation, nImg: Int, nTxt: Int, r2: Double
+    ) throws(BasaltError) -> CrossModalProxyEstimate {
         var imageScores = Array(repeating: 0.0, count: nImg)
         var textScores = Array(repeating: 0.0, count: nTxt)
         var matrix = [[Double]](repeating: [Double](repeating: 0.0, count: nTxt), count: nImg)
@@ -322,18 +333,15 @@ public struct CrossModalProxySHAPSurrogate: CrossModalProxySurrogate {
                 let idx = entry.subset.indices[0]
                 if idx < nImg { imageScores[idx] = entry.value } else { textScores[idx - nImg] = entry.value }
             } else if entry.subset.order == 2 {
-                let a = entry.subset.indices[0]
-                let b = entry.subset.indices[1]
+                let (a, b) = (entry.subset.indices[0], entry.subset.indices[1])
                 if a < nImg, b >= nImg { matrix[a][b - nImg] = entry.value }
             }
         }
+        guard r2.isFinite, imageScores.allSatisfy(\.isFinite), textScores.allSatisfy(\.isFinite),
+              matrix.allSatisfy({ $0.allSatisfy(\.isFinite) }) else { throw .nonFiniteLogits }
         return CrossModalProxyEstimate(
-            imageScores: imageScores,
-            textScores: textScores,
-            crossModalMatrix: matrix,
-            surrogateR2: nil,
-            msrResidualApplied: explanation.msrReport?.applied ?? false
-        )
+            imageScores: imageScores, textScores: textScores, crossModalMatrix: matrix,
+            surrogateR2: r2, msrResidualApplied: explanation.msrReport?.applied ?? false)
     }
 }
 
@@ -350,7 +358,7 @@ public enum CrossModalBanzhafSolver {
         case .fixlip:
             return try solveMSR(dataset: dataset)
         case .proxyshap:
-            let model = surrogate ?? CrossModalRidgeProxySurrogate()
+            let model = surrogate ?? CrossModalProxySHAPSurrogate()
             return try model.estimate(from: dataset)
         }
     }
@@ -371,7 +379,7 @@ public enum CrossModalBanzhafSolver {
         let q = 1.0 - p
         let pPow = (0 ... d).map { pow(p, Double($0)) }
         let qPow = (0 ... d).map { pow(q, Double($0)) }
-        let v = dataset.values
+        let v = try exactLookupTable(dataset: dataset, total: total)
         var phi = [Double](repeating: 0, count: d)
         for i in 0 ..< d {
             let bit = 1 << i
@@ -398,12 +406,32 @@ public enum CrossModalBanzhafSolver {
             }
         }
         return CrossModalProxyEstimate(
-            imageScores: Array(phi[0 ..< nImg]),
-            textScores: Array(phi[nImg ..< d]),
-            crossModalMatrix: matrix,
-            surrogateR2: nil,
-            msrResidualApplied: false
-        )
+            imageScores: Array(phi[0 ..< nImg]), textScores: Array(phi[nImg ..< d]),
+            crossModalMatrix: matrix, surrogateR2: nil, msrResidualApplied: false)
+    }
+
+    private static func exactLookupTable(dataset: CrossModalCoalitionDataset, total: Int) throws(BasaltError) -> [Double] {
+        let nImg = dataset.imagePlayerCount
+        let validImgMask = CrossModalCoalitionSampler.fullMask(count: nImg)
+        let validTxtMask = CrossModalCoalitionSampler.fullMask(count: dataset.textPlayerCount)
+        var table = [Double?](repeating: nil, count: total)
+        for (coalition, value) in zip(dataset.coalitions, dataset.values) {
+            guard (coalition.imageMask & ~validImgMask) == 0,
+                  (coalition.textMask & ~validTxtMask) == 0 else {
+                throw .invalidRequestStructure(details: "vlm_attribution: exact solver coalition bitmask out of range")
+            }
+            let idx = Int(coalition.imageMask | (coalition.textMask << nImg))
+            guard table[idx] == nil else {
+                throw .invalidRequestStructure(details: "vlm_attribution: exact solver received duplicate coalition mask \(idx)")
+            }
+            table[idx] = value
+        }
+        return try table.map { entry throws(BasaltError) in
+            guard let entry else {
+                throw .invalidRequestStructure(details: "vlm_attribution: exact solver is missing coalition entry")
+            }
+            return entry
+        }
     }
 
     public static func solveMSR(dataset: CrossModalCoalitionDataset) throws(BasaltError) -> CrossModalProxyEstimate {
@@ -423,12 +451,8 @@ public enum CrossModalBanzhafSolver {
             }
         }
         return CrossModalProxyEstimate(
-            imageScores: imageScores,
-            textScores: textScores,
-            crossModalMatrix: matrix,
-            surrogateR2: nil,
-            msrResidualApplied: false
-        )
+            imageScores: imageScores, textScores: textScores,
+            crossModalMatrix: matrix, surrogateR2: nil, msrResidualApplied: false)
     }
 
     private static func msrFirstOrder(

@@ -96,28 +96,42 @@ public enum PolySHAPCore: Sendable {
         config: PolySHAPConfig,
         isExact: Bool = false
     ) throws(BasaltError) -> InteractionExplanation {
+        try solveWithIntercept(
+            featureCount: featureCount, observations: observations, config: config, isExact: isExact
+        ).explanation
+    }
+
+    static func solveWithIntercept(
+        featureCount: Int,
+        observations: [CoalitionObservation],
+        config: PolySHAPConfig,
+        isExact: Bool = false
+    ) throws(BasaltError) -> (intercept: Double, explanation: InteractionExplanation) {
         try config.validate(featureCount: featureCount)
         try validateObservations(observations, featureCount: featureCount)
         let subsets = try config.frontier.subsets(featureCount: featureCount)
         let boundary = try extractBoundary(from: observations, featureCount: featureCount, kernel: config.kernel)
         switch config.kernel {
         case .banzhaf(let p):
-            return try solveBanzhaf(
+            return try solveBanzhafWithIntercept(
                 featureCount: featureCount, observations: observations, subsets: subsets,
                 boundary: boundary, p: p, isExact: isExact
             )
         case .shapley:
             let fullExact = isExact || isCompletePowerSet(observations, featureCount: featureCount)
+            let explanation: InteractionExplanation
             if fullExact, config.index == .sii || config.index == .kSII {
-                return try solveExactSIIOrKSII(
+                explanation = try solveExactSIIOrKSII(
                     featureCount: featureCount, observations: observations, subsets: subsets,
                     boundary: boundary, config: config
                 )
+            } else {
+                explanation = try solveShapleyWLS(
+                    featureCount: featureCount, observations: observations, subsets: subsets,
+                    boundary: boundary, config: config, isExact: fullExact
+                )
             }
-            return try solveShapleyWLS(
-                featureCount: featureCount, observations: observations, subsets: subsets,
-                boundary: boundary, config: config, isExact: fullExact
-            )
+            return (intercept: boundary.empty, explanation: explanation)
         }
     }
 
@@ -201,12 +215,12 @@ public enum PolySHAPCore: Sendable {
 }
 
 extension PolySHAPCore {
-    private struct BoundaryValues {
+    struct BoundaryValues {
         let empty: Double
         let full: Double
     }
 
-    private static func validateObservations(
+    static func validateObservations(
         _ observations: [CoalitionObservation],
         featureCount: Int
     ) throws(BasaltError) {
@@ -251,14 +265,14 @@ extension PolySHAPCore {
         return seen.count == expected
     }
 
-    private static func solveBanzhaf(
+    static func solveBanzhafWithIntercept(
         featureCount: Int,
         observations: [CoalitionObservation],
         subsets: [InteractionSubset],
         boundary: BoundaryValues,
         p: Double,
         isExact: Bool
-    ) throws(BasaltError) -> InteractionExplanation {
+    ) throws(BasaltError) -> (intercept: Double, explanation: InteractionExplanation) {
         let colCount = subsets.count + 1
         var design: [[Double]] = []
         var targets: [Double] = []
@@ -284,7 +298,7 @@ extension PolySHAPCore {
         let entries = subsets.enumerated().map { idx, subset in
             InteractionEntry(subset: subset, value: solution.coefficients[idx + 1])
         }
-        return InteractionExplanation(
+        let explanation = InteractionExplanation(
             featureCount: featureCount,
             baselineValue: boundary.empty,
             grandCoalitionValue: boundary.full,
@@ -298,6 +312,7 @@ extension PolySHAPCore {
             conditionNumberEstimate: solution.conditionNumberEstimate,
             ridgeApplied: solution.ridgeApplied
         )
+        return (intercept: solution.coefficients[0], explanation: explanation)
     }
 }
 

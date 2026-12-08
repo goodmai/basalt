@@ -277,4 +277,102 @@ public enum PPOMath {
         }
         return 0.5 * sum / Float(count)
     }
+
+    public static func validatedSchulmanKL(logPolicy: Float, logReference: Float) throws(BasaltError) -> Float {
+        guard logPolicy.isFinite, logReference.isFinite else {
+            throw .inferenceError("ppo: non-finite log probability in KL calculation")
+        }
+        let diff = Double(logReference) - Double(logPolicy)
+        let clamped = min(20.0, max(-20.0, diff))
+        if abs(clamped) < 1e-5 {
+            return Float(max(0.0, 0.5 * clamped * clamped + (clamped * clamped * clamped) / 6.0))
+        }
+        return Float(max(0.0, Foundation.exp(clamped) - clamped - 1.0))
+    }
+
+    public static func validatedShapedTokenRewards(
+        reward: Float,
+        logPolicies: [Float],
+        logReferences: [Float],
+        betaKL: Float
+    ) throws(BasaltError) -> (rewards: [Float], kls: [Float]) {
+        guard reward.isFinite, betaKL.isFinite else {
+            throw .inferenceError("ppo: non-finite reward or betaKL in reward shaping")
+        }
+        guard logPolicies.count == logReferences.count else {
+            throw .inferenceError("ppo: policy and reference log-prob sequence lengths differ")
+        }
+        let count = logPolicies.count
+        guard count > 0 else { return ([], []) }
+        var rewards: [Float] = []
+        var kls: [Float] = []
+        rewards.reserveCapacity(count)
+        kls.reserveCapacity(count)
+        for index in 0 ..< count {
+            let kl = try validatedSchulmanKL(logPolicy: logPolicies[index], logReference: logReferences[index])
+            let terminal = index == count - 1 ? reward : 0
+            let shaped = -betaKL * kl + terminal
+            guard shaped.isFinite else {
+                throw .inferenceError("ppo: shaped token reward became non-finite")
+            }
+            rewards.append(shaped)
+            kls.append(kl)
+        }
+        return (rewards, kls)
+    }
+
+    public static func validatedComputeGAE(
+        rewards: [Float],
+        values: [Float],
+        gamma: Float,
+        lambda: Float
+    ) throws(BasaltError) -> (advantages: [Float], returns: [Float]) {
+        guard gamma.isFinite, lambda.isFinite else {
+            throw .inferenceError("ppo: non-finite discount parameters in GAE")
+        }
+        guard rewards.count == values.count else {
+            throw .inferenceError("ppo: reward and value sequence lengths differ in GAE")
+        }
+        guard rewards.allSatisfy(\.isFinite), values.allSatisfy(\.isFinite) else {
+            throw .inferenceError("ppo: non-finite reward or value estimate in GAE")
+        }
+        let count = rewards.count
+        guard count > 0 else { return ([], []) }
+        var advantages = Array(repeating: Float(0), count: count)
+        var returns = Array(repeating: Float(0), count: count)
+        var gae: Float = 0
+        for index in stride(from: count - 1, through: 0, by: -1) {
+            let nextValue = index + 1 < count ? values[index + 1] : 0
+            let delta = rewards[index] + gamma * nextValue - values[index]
+            gae = delta + gamma * lambda * gae
+            let ret = gae + values[index]
+            guard gae.isFinite, ret.isFinite else {
+                throw .inferenceError("ppo: GAE advantage or return overflowed to non-finite")
+            }
+            advantages[index] = gae
+            returns[index] = ret
+        }
+        return (advantages, returns)
+    }
+
+    public static func validatedWhiten(_ values: [Float], eps: Float = 1e-6) throws(BasaltError) -> [Float] {
+        guard values.allSatisfy(\.isFinite) else {
+            throw .inferenceError("ppo: non-finite advantage in whitening")
+        }
+        guard !values.isEmpty else { return [] }
+        guard values.count >= 2 else {
+            return Array(repeating: Float(0), count: values.count)
+        }
+        let count = Double(values.count)
+        let mean = values.reduce(0.0) { $0 + Double($1) } / count
+        let variance = values.reduce(0.0) { acc, value in
+            let diff = Double(value) - mean
+            return acc + diff * diff
+        } / count
+        guard mean.isFinite, variance.isFinite, variance >= 0 else {
+            throw .inferenceError("ppo: advantage whitening variance became non-finite")
+        }
+        let denom = variance.squareRoot() + Double(max(eps, 1e-12))
+        return values.map { Float((Double($0) - mean) / denom) }
+    }
 }

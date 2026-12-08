@@ -182,6 +182,7 @@ public enum ExpertStreamingLoader {
         kvBytes: ByteCount? = nil,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
+        await MLXInferenceEngine.registerAliases()
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         let resolvedKV = kvBytes ?? ModelFitAnalyzer.estimatedKVBytes(directory: directory)
@@ -227,37 +228,63 @@ public enum ExpertStreamingLoader {
         let store = try ExpertStore(files: shards.map(\.url), layouts: plan.layouts, capacity: .zero)
         _ = store.attachExpertPack(in: directory)
         try install(store, in: model)
-        let view = try residentView(of: directory, shards: shards, plan: plan)
+        let pleSetup = (model is any Qwen4PLEHost && ssdResident > .zero)
+            ? try NGramRowStore.prepareDiskPLE(
+                for: model,
+                shards: shards,
+                maxCacheBytes: budget.streaming.ngramRowCacheBytes ?? ModelFitAnalyzer.defaultNGramRowCacheBytes,
+                bypassOSPageCache: true
+            )
+            : nil
+        let view = try residentView(
+            of: directory,
+            shards: shards,
+            plan: plan,
+            extraPlaceholders: pleSetup?.placeholders ?? [:]
+        )
         defer { try? FileManager.default.removeItem(at: view) }
         let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
-        let container = try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
+        let container: ModelContainer
+        do {
+            container = try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
+        } catch {
+            pleSetup?.closeAll()
+            throw error
+        }
         Memory.clearCache()
-        let postHost = ExpertArenaHost.current()
-        let activeDelta = Int64(Memory.activeMemory) - baselineActive
-        let finalBudget = reconcilePostLoadBudget(
+        try await configurePostLoad(
+            container: container,
             inputs: capacityInputs,
             streaming: budget.streaming,
-            postLoadHost: postHost,
-            activeDeltaBytes: activeDelta
+            baselineActive: baselineActive
         )
-        let shardURLs = shards.map(\.url)
-        try await container.perform {
-            if let pleHost = $0.model as? any Qwen4PLEHost, ssdResident > .zero {
-                let pleCfg = NGramRowStoreConfig(
-                    maxCacheBytes: budget.streaming.ngramRowCacheBytes ?? ModelFitAnalyzer.defaultNGramRowCacheBytes,
-                    layerID: pleHost.pleConfiguration.pleLayerIdx
-                )
-                let rowStore = try NGramRowStore(shards: shardURLs, config: pleCfg)
-                pleHost.attachNGramRowStore(rowStore, layerIdx: nil)
-            }
-            guard let installed = Self.store(in: $0.model) else { return }
-            try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
-            installed.applyWiredArenaIfEligible(host: postHost, wireArena: budget.streaming.wireArena)
-            installed.attachRouters(in: $0.model)
-        }
         return container
     }
 
+    private static func configurePostLoad(
+        container: ModelContainer,
+        inputs: CapacityInputs,
+        streaming: ExpertStreaming,
+        baselineActive: Int64
+    ) async throws {
+        let postHost = ExpertArenaHost.current()
+        let activeDelta = Int64(Memory.activeMemory) - baselineActive
+        let finalBudget = reconcilePostLoadBudget(
+            inputs: inputs,
+            streaming: streaming,
+            postLoadHost: postHost,
+            activeDeltaBytes: activeDelta
+        )
+        try await container.perform {
+            guard let installed = Self.store(in: $0.model) else { return }
+            try installed.configureSlots(capacity: finalBudget.cacheBytes, budget: finalBudget)
+            installed.applyWiredArenaIfEligible(host: postHost, wireArena: streaming.wireArena)
+            installed.attachRouters(in: $0.model)
+        }
+    }
+}
+
+extension ExpertStreamingLoader {
     static func isStreamingModel(_ model: Module) -> Bool {
         store(in: model) != nil || model.namedModules().contains { $0.1 is Edge0StreamedSwitchMLP }
     }
@@ -293,11 +320,17 @@ public enum ExpertStreamingLoader {
         model.invalidateCompiledTraces()
     }
 
-    static func residentView(of directory: URL, shards: [SafetensorsShard], plan: ExpertPlan, in scratch: URL? = nil) throws -> URL {
+    static func residentView(
+        of directory: URL,
+        shards: [SafetensorsShard],
+        plan: ExpertPlan,
+        in scratch: URL? = nil,
+        extraPlaceholders: [String: MLXArray] = [:]
+    ) throws -> URL {
         let files = FileManager.default
         let view = try scratch ?? files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: directory, create: true)
         do {
-            try fill(view, from: directory, shards: shards, plan: plan)
+            try fill(view, from: directory, shards: shards, plan: plan, extraPlaceholders: extraPlaceholders)
         } catch {
             try? files.removeItem(at: view)
             throw error
@@ -305,7 +338,13 @@ public enum ExpertStreamingLoader {
         return view
     }
 
-    static func fill(_ view: URL, from directory: URL, shards: [SafetensorsShard], plan: ExpertPlan) throws {
+    static func fill(
+        _ view: URL,
+        from directory: URL,
+        shards: [SafetensorsShard],
+        plan: ExpertPlan,
+        extraPlaceholders: [String: MLXArray] = [:]
+    ) throws {
         let files = FileManager.default
         let rewritten = Dictionary(uniqueKeysWithValues: shards.enumerated().map { ($1.url.lastPathComponent, $0) })
         var droppedShards: Set<String> = []
@@ -316,11 +355,21 @@ public enum ExpertStreamingLoader {
                 dropping: plan.dropped[index] ?? [])
             if !retained { droppedShards.insert(shard.url.lastPathComponent) }
         }
+        if !extraPlaceholders.isEmpty {
+            eval(Array(extraPlaceholders.values))
+            try MLX.save(arrays: extraPlaceholders, url: view.appending(component: NGramRowStore.plePlaceholderFilename))
+        }
         for item in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             let name = item.lastPathComponent
             let target = view.appending(component: name)
-            if name == "model.safetensors.index.json", !droppedShards.isEmpty {
-                try writeFilteredIndex(from: item, to: target, droppedShards: droppedShards)
+            if name == "model.safetensors.index.json", (!droppedShards.isEmpty || !extraPlaceholders.isEmpty) {
+                if extraPlaceholders.isEmpty {
+                    try writeFilteredIndex(from: item, to: target, droppedShards: droppedShards)
+                } else {
+                    try writeFilteredIndexWithPlaceholders(
+                        from: item, to: target, droppedShards: droppedShards, extraKeys: Array(extraPlaceholders.keys)
+                    )
+                }
                 continue
             }
             guard let index = rewritten[name] else {
@@ -335,6 +384,29 @@ public enum ExpertStreamingLoader {
                 renamed: plan.renamedPlaceholders[index] ?? [:],
                 dropping: plan.dropped[index] ?? [])
         }
+    }
+
+    private static func writeFilteredIndexWithPlaceholders(
+        from source: URL,
+        to target: URL,
+        droppedShards: Set<String>,
+        extraKeys: [String]
+    ) throws {
+        guard let data = try? Data(contentsOf: source),
+              var json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let map = json["weight_map"] as? [String: String] else {
+            try FileManager.default.createSymbolicLink(at: target, withDestinationURL: source)
+            return
+        }
+        var filtered = map.filter { !droppedShards.contains($0.value) }
+        for key in extraKeys {
+            filtered[key] = NGramRowStore.plePlaceholderFilename
+        }
+        json["weight_map"] = filtered
+        let encoded = try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys, .withoutEscapingSlashes])
+        let writer = try SafetensorsShard.createOwnerOnlyFile(at: target)
+        defer { try? writer.close() }
+        try writer.write(contentsOf: encoded)
     }
 }
 

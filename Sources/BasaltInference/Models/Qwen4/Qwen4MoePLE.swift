@@ -9,6 +9,13 @@ package protocol Qwen4PLEHost: AnyObject {
     func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int?)
 }
 
+protocol Qwen4SlotCache: AnyObject {
+    subscript(index: Int) -> MLXArray? { get set }
+}
+
+extension ArraysCache: Qwen4SlotCache {}
+extension Qwen4GDNCache: Qwen4SlotCache {}
+
 package final class Qwen4MoePLEEmbedding: Module {
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
 
@@ -53,8 +60,18 @@ package final class Qwen4MoePLEEmbedding: Module {
         super.init()
     }
 
+    package var hasAttachedRowStore: Bool { rowStore != nil }
+
     package func attachRowStore(_ store: NGramRowStore?) {
         self.rowStore = store
+    }
+
+    package func shrinkToPlaceholder(dtype: DType) {
+        let stub = MLXArray.zeros([1], dtype: dtype)
+        for emb in ngramEmbedding {
+            emb.update(parameters: ModuleParameters.unflattened([("weight", stub)]))
+            emb.freeze()
+        }
     }
 
     package func localHeadIndices(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
@@ -93,6 +110,9 @@ package final class Qwen4MoePLEEmbedding: Module {
                 let gathered = try rowStore.lookup(globalRows)
                 return gathered.reshaped(localRows.dim(0), localRows.dim(1), pleEmbedDim)
             } catch {
+                if ngramEmbedding.first?.weight.ndim != 2 {
+                    preconditionFailure("Qwen4MoePLEEmbedding: SSD rowStore lookup failed with placeholder table: \(error)")
+                }
                 BasaltLogger(module: "Qwen4MoePLE").warn("Falling back to resident table after rowStore error: \(error)")
             }
         }
@@ -146,9 +166,9 @@ package final class Qwen4MoePLEEmbedding: Module {
         return shifted
     }
 
-    fileprivate static func engramArraysCache(_ cache: KVCache?) -> ArraysCache? {
-        guard let arraysCache = cache as? ArraysCache, !(cache is MambaCache) else { return nil }
-        return arraysCache
+    fileprivate static func engramArraysCache(_ cache: KVCache?) -> (any Qwen4SlotCache)? {
+        guard !(cache is MambaCache) else { return nil }
+        return cache as? any Qwen4SlotCache
     }
 }
 
@@ -192,6 +212,8 @@ package final class Qwen4MoePLEBlock: Module {
         super.init()
     }
 
+    package var hasAttachedRowStore: Bool { pleEmbedding.hasAttachedRowStore }
+
     package func attachRowStore(_ store: NGramRowStore?) {
         pleEmbedding.attachRowStore(store)
     }
@@ -233,5 +255,144 @@ package final class Qwen4MoePLEBlock: Module {
             engramCache[2] = contiguous(full[0..., (full.dim(1) - shortConvStateLen)..., 0...])
         }
         return conv1d(full)
+    }
+}
+
+extension NGramRowStore {
+    static let plePlaceholderFilename = "model-ple-placeholders.safetensors"
+
+    struct DiskPLESetup {
+        let stores: [NGramRowStore]
+        let placeholders: [String: MLXArray]
+        func closeAll() { for store in stores { store.close() } }
+    }
+
+    static func loadDiskPLEContainer(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws -> ModelContainer? {
+        await MLXInferenceEngine.registerAliases()
+        let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
+        let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
+        var failure: (any Error)?
+        for family in ExpertStreamingLoader.families where await family.types.contains(base.modelType) {
+            do {
+                let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
+                guard let prepared = try prepareDiskPLEView(for: model, in: directory) else { return nil }
+                defer { try? FileManager.default.removeItem(at: prepared.view) }
+                do {
+                    try InjectedBiasLoader.installIfPresent(in: directory, model: model)
+                    let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
+                    return try await family.factory(registry).loadContainer(from: prepared.view, using: tokenizerLoader)
+                } catch {
+                    prepared.setup.closeAll()
+                    throw error
+                }
+            } catch {
+                failure = error
+            }
+        }
+        if let failure { throw failure }
+        return nil
+    }
+
+    static func prepareDiskPLEView(
+        for model: any LanguageModel,
+        in directory: URL,
+        maxCacheBytes: ByteCount = ModelFitAnalyzer.defaultNGramRowCacheBytes,
+        bypassOSPageCache: Bool = true
+    ) throws -> (view: URL, setup: DiskPLESetup)? {
+        guard model is any Qwen4PLEHost else { return nil }
+        let urls = try ExpertStreamingLoader.shardURLs(in: directory)
+        let shards = try urls.map { try SafetensorsShard(url: $0) }
+        let dropped = droppedResidentKeys(in: shards)
+        guard !dropped.isEmpty,
+              let setup = try prepareDiskPLE(
+                  for: model, shards: shards, maxCacheBytes: maxCacheBytes, bypassOSPageCache: bypassOSPageCache
+              ) else { return nil }
+        do {
+            let plan = ExpertPlan(placeholders: [:], dropped: dropped)
+            let view = try ExpertStreamingLoader.residentView(
+                of: directory, shards: shards, plan: plan, extraPlaceholders: setup.placeholders
+            )
+            return (view, setup)
+        } catch {
+            setup.closeAll()
+            throw error
+        }
+    }
+
+    static func prepareDiskPLE(
+        for model: any LanguageModel,
+        shards: [SafetensorsShard],
+        maxCacheBytes: ByteCount = ModelFitAnalyzer.defaultNGramRowCacheBytes,
+        bypassOSPageCache: Bool = true
+    ) throws -> DiskPLESetup? {
+        guard let pleHost = model as? any Qwen4PLEHost, !droppedResidentKeys(in: shards).isEmpty else { return nil }
+        let config = pleHost.pleConfiguration
+        let layerIndices: [Int] = switch config.pleMode {
+        case .engramMultiHead: config.engramPLELayerIndices
+        case .legacySharded: [config.pleLayerIdx]
+        case .none: []
+        }
+        guard !layerIndices.isEmpty else { return nil }
+        let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        let shardURLs = shards.map(\.url)
+        var stores: [NGramRowStore] = []
+        var placeholders: [String: MLXArray] = [:]
+        do {
+            for layerIdx in layerIndices {
+                let prefix = findPLEPrefix(in: shards, layerIdx: layerIdx)
+                if prefix == nil && layerIndices.count > 1 {
+                    throw BasaltError.inferenceError("ngram row store: missing shards for PLE layer \(layerIdx)")
+                }
+                let store = try NGramRowStore(
+                    shards: shardURLs,
+                    config: NGramRowStoreConfig(
+                        tablePrefix: prefix, maxCacheBytes: maxCacheBytes,
+                        layerID: layerIdx, bypassOSPageCache: bypassOSPageCache
+                    )
+                )
+                stores.append(store)
+                pleHost.attachNGramRowStore(store, layerIdx: layerIdx)
+                collectPLEPlaceholders(layerIdx: layerIdx, dtype: store.index.outputDType, named: named, into: &placeholders)
+            }
+        } catch {
+            for store in stores { store.close() }
+            throw error
+        }
+        return DiskPLESetup(stores: stores, placeholders: placeholders)
+    }
+
+    private static func collectPLEPlaceholders(
+        layerIdx: Int, dtype: DType, named: [String: Module], into placeholders: inout [String: MLXArray]
+    ) {
+        let stub = MLXArray.zeros([1], dtype: dtype)
+        for path in ["model.layers.\(layerIdx).ple", "model.language_model.layers.\(layerIdx).ple"] {
+            if let engram = named[path] as? Qwen4MoePLEBlock {
+                engram.pleEmbedding.shrinkToPlaceholder(dtype: dtype)
+                for h in 0 ..< engram.pleEmbedding.ngramEmbedding.count {
+                    placeholders["\(path).ple_embedding.ngram_embedding.\(h).weight"] = stub
+                }
+            } else if let legacy = named[path] as? Qwen4ExpPLEBlock {
+                for (s, emb) in legacy.pleEmbedding.ngramEmbedding.shards.enumerated() {
+                    emb.update(parameters: ModuleParameters.unflattened([("weight", stub)]))
+                    emb.freeze()
+                    placeholders["\(path).ple_embedding.ngram_embedding.shards.\(s).weight"] = stub
+                }
+            }
+        }
+    }
+
+    private static func findPLEPrefix(in shards: [SafetensorsShard], layerIdx: Int) -> String? {
+        let needle = "layers.\(layerIdx).ple.ple_embedding.ngram_embedding."
+        for shard in shards {
+            for key in shard.entries.keys.sorted() where key.hasSuffix(".weight") && ModelFitAnalyzer.isSSDResidentPLEKey(key) {
+                let matchRange: Range<String.Index>? = key.range(of: "." + needle)
+                    ?? (key.hasPrefix(needle) ? key.startIndex ..< key.index(key.startIndex, offsetBy: needle.count) : nil)
+                if let range = matchRange {
+                    let base = String(key[..<range.upperBound].dropLast())
+                    return key.contains(".ngram_embedding.shards.") ? base + ".shards" : base
+                }
+            }
+        }
+        return nil
     }
 }

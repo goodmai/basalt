@@ -192,4 +192,40 @@ struct ExplainInteractionsIntegrationTests {
         #expect(lines[1].contains("\"result\"") && lines[1].contains("faith_shap") && !lines[1].contains("\"error\""))
         #expect(lines[2].contains("\"error\""))
     }
+
+    @Test("InteractionExplainRequest rejects empty/duplicate tokens and cross-objective conflicts before weight load")
+    func requestRejectsInvalidTokensAndObjectiveConflicts() throws {
+        let mutators: [@Sendable (inout InteractionExplainRequest) -> Void] = [
+            { $0.targetToken = "" },
+            { $0.objective = .logitDiff; $0.targetToken = "yes"; $0.foilToken = "" },
+            { $0.objective = .logitDiff; $0.targetToken = "yes"; $0.foilToken = "yes" },
+            { $0.objective = .targetLogProb; $0.targetToken = "yes"; $0.foilToken = "no" },
+            { $0.objective = .targetLogProb; $0.foilTokenID = 2 },
+            { $0.objective = .targetLogProb; $0.completion = "gamma" },
+            { $0.objective = .logitDiff; $0.targetToken = "yes"; $0.foilToken = "no"; $0.completion = "gamma" },
+            { $0.completion = "gamma"; $0.foilToken = "no" },
+            { $0.completion = "gamma"; $0.foilTokenID = 2 },
+            { $0.objective = .sequenceLogProb; $0.completion = "gamma"; $0.targetToken = "yes" },
+        ]
+        for mutate in mutators {
+            var req = InteractionExplainRequest(prompt: "alpha beta")
+            mutate(&req)
+            #expect(throws: BasaltError.self) { try req.validate() }
+        }
+        let cliCmd = try #require(
+            try XrayCommand.parseAsRoot([
+                "explain", "nonexistent/model", "--prompt", "alpha beta", "--completion", "gamma", "--foil", "no",
+            ]) as? XrayExplainCommand
+        )
+        #expect(throws: (any Error).self) { _ = try cliCmd.buildRequest() }
+
+        var validLogitDiff = InteractionExplainRequest(prompt: "alpha beta")
+        validLogitDiff.targetToken = "yes"
+        validLogitDiff.foilToken = "no"
+        try validLogitDiff.validate()
+
+        var validSeq = InteractionExplainRequest(prompt: "alpha beta")
+        validSeq.completion = "gamma"
+        try validSeq.validate()
+    }
 }

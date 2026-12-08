@@ -135,7 +135,11 @@ struct ModelCapabilities: Equatable, Sendable {
     }
 
     func resolving(for model: any LanguageModel) -> ModelCapabilities {
-        resolving(supportsBatchedDecode: BatchedTokenIterator.supportsBatchedDecode(model))
+        var resolved = resolving(supportsBatchedDecode: BatchedTokenIterator.supportsBatchedDecode(model))
+        if model is Qwen4MoeVLModel {
+            resolved = ModelCapabilities(verified: resolved.verified.subtracting([.mtp]))
+        }
+        return resolved
     }
 
     func resolving(supportsBatchedDecode: Bool) -> ModelCapabilities {

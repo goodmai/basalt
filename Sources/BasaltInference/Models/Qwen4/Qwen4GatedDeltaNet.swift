@@ -11,7 +11,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
         let offset: Int
     }
 
-    private var slots: [MLXArray?] = [nil, nil]
+    private var slots: [MLXArray?] = [nil, nil, nil, nil]
     private var checkpoints: [Checkpoint] = []
     package var pleHistory = Qwen4PLETokenHistory()
     public var offset: Int = 0
@@ -73,8 +73,8 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     public var state: [MLXArray] {
         get { slots.compactMap { $0 } }
         set {
-            slots = [nil, nil]
-            for index in 0 ..< min(2, newValue.count) {
+            slots = [nil, nil, nil, nil]
+            for index in 0 ..< min(4, newValue.count) {
                 slots[index] = newValue[index]
             }
             checkpoints.removeAll()
@@ -97,7 +97,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
 
     public func copy() -> any KVCache {
         let copied = Qwen4GDNCache()
-        copied.slots = slots
+        copied.slots = slots.map { $0?[.ellipsis] }
         copied.offset = offset
         copied.pleHistory = pleHistory
         return copied
@@ -199,7 +199,7 @@ package final class Qwen4GatedDeltaNet: Module {
         return out
     }
 
-    private func forwardStep(
+    package func forwardStep(
         _ x: MLXArray,
         cache: (any KVCache)?,
         mask: MLXArray?,

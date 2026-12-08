@@ -475,14 +475,16 @@ extension DialogueSegmenter {
         var pPieces: [DialoguePiece] = []
         var rPieces: [DialoguePiece] = []
         var segments: [DialogueSegment] = []
+        var enteredResponse = false
         for (idx, span) in spans.enumerated() {
-            if let range = prompt.range(of: span, range: pCur ..< prompt.endIndex) {
+            if !enteredResponse, let range = prompt.range(of: span, range: pCur ..< prompt.endIndex) {
                 if pCur < range.lowerBound { pPieces.append(DialoguePiece(section: .prompt, text: String(prompt[pCur ..< range.lowerBound]), segmentIndex: nil)) }
                 let text = String(prompt[range])
                 pPieces.append(DialoguePiece(section: .prompt, text: text, segmentIndex: idx))
                 segments.append(DialogueSegment(section: .prompt, label: "span#\(idx)", role: "user", text: text))
                 pCur = range.upperBound
             } else if let range = response.range(of: span, range: rCur ..< response.endIndex) {
+                enteredResponse = true
                 if rCur < range.lowerBound { rPieces.append(DialoguePiece(section: .response, text: String(response[rCur ..< range.lowerBound]), segmentIndex: nil)) }
                 let text = String(response[range])
                 rPieces.append(DialoguePiece(section: .response, text: text, segmentIndex: idx))

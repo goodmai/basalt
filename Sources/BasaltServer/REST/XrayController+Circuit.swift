@@ -19,7 +19,7 @@ extension XrayController {
         }
         do {
             let result = try ProbabilisticCircuitEvaluator.decodeAndExecute(from: data)
-            return Self.jsonResponse(try JSONEncoder().encode(result))
+            return Self.jsonResponse(try Self.encodeCircuitJSON(result))
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/xray/circuit")
         }
@@ -38,17 +38,17 @@ extension XrayController {
         }
         do {
             try ProbabilisticCircuitSpec.rejectDuplicateJSONKeys(in: data, prefix: "kl_decompose")
-            if let root = OrderedJSON.parse(data), root["prompts"] != nil {
+            if let root = OrderedJSON.parse(data), case .array? = root["prompts"] {
                 let dto = try decodeJSON(AdditiveEBMDistillRequest.self, from: data, path: "/v1/xray/kl-decompose")
                 try dto.validate()
                 let report = try await orchestrator.research { model throws(BasaltError) in
                     try await ResearchCall.lab(model).distillAdditiveEBM(dto)
                 }
-                return Self.jsonResponse(try JSONEncoder().encode(report))
+                return Self.jsonResponse(try Self.encodeCircuitJSON(report))
             }
             let dto = try decodeJSON(AdditiveKLDecompositionRequest.self, from: data, path: "/v1/xray/kl-decompose")
             let report = try AdditiveEnergyKLCore.decompose(dto)
-            return Self.jsonResponse(try JSONEncoder().encode(report))
+            return Self.jsonResponse(try Self.encodeCircuitJSON(report))
         } catch {
             return ProviderErrorResponse.response(for: error, path: "/v1/xray/kl-decompose")
         }
@@ -65,5 +65,14 @@ extension XrayController {
         } catch {
             throw .invalidRequestStructure(details: "Invalid \(path) body: \(error.localizedDescription)")
         }
+    }
+
+    private static func encodeCircuitJSON<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
+        return try encoder.encode(value)
     }
 }

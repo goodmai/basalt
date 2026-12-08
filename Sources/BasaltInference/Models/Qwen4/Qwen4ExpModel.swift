@@ -118,14 +118,20 @@ package final class Qwen4ExpDecoderLayer: Module {
         dtype: DType,
         cache: KVCache?
     ) -> MLXArray {
-        var current = hyperStates
-        if let engramPLE = ple as? Qwen4MoePLEBlock, let tokenIds {
-            current = current + engramPLE(current, tokenIds: tokenIds, cache: cache)
-        } else if let legacyPLE = ple as? Qwen4ExpPLEBlock, let tokenIds {
-            let previousTokens = (cache as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
-            let pleOut = legacyPLE(tokenIds, previousTokens: previousTokens, dtype: dtype)
-            current = current + MLX.tiled(pleOut, repetitions: [1, 1, hcCount])
+        if let engramPLE = ple as? Qwen4MoePLEBlock,
+           let tokenIds,
+           let gdnCache = cache as? Qwen4GDNCache,
+           let linearAttn,
+           hyperStates.dim(1) > 1,
+           hyperStates.dim(1) <= Qwen4GDNCache.maximumRewind,
+           gdnCache.offset > 0
+        {
+            return forwardMultiStepEngram(
+                hyperStates, engramPLE: engramPLE, tokenIds: tokenIds,
+                linearAttn: linearAttn, gdnCache: gdnCache
+            )
         }
+        let current = applyPLE(hyperStates, tokenIds: tokenIds, dtype: dtype, cache: cache)
         let attnMix = attnHyperConnection.mix(current)
         let attnOut: MLXArray
         if let linearAttn {
@@ -140,6 +146,23 @@ package final class Qwen4ExpDecoderLayer: Module {
             sublayerOutput: attnOut,
             injectionWeights: attnMix.injectionWeights!
         )
+        return applyMLP(afterAttn)
+    }
+
+    private func applyPLE(_ hyperStates: MLXArray, tokenIds: MLXArray?, dtype: DType, cache: KVCache?) -> MLXArray {
+        if let engramPLE = ple as? Qwen4MoePLEBlock, let tokenIds {
+            prepareSingleOrPrefillCheckpoint(steps: hyperStates.dim(1), cache: cache)
+            return hyperStates + engramPLE(hyperStates, tokenIds: tokenIds, cache: cache)
+        }
+        if let legacyPLE = ple as? Qwen4ExpPLEBlock, let tokenIds {
+            let previousTokens = (cache as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
+            let pleOut = legacyPLE(tokenIds, previousTokens: previousTokens, dtype: dtype)
+            return hyperStates + MLX.tiled(pleOut, repetitions: [1, 1, hcCount])
+        }
+        return hyperStates
+    }
+
+    private func applyMLP(_ afterAttn: MLXArray) -> MLXArray {
         let mlpMix = mlpHyperConnection.mix(afterAttn)
         let mlpOut = (mlp as? UnaryLayer)?(mlpMix.mixed) ?? mlpMix.mixed
         return Qwen4GatedResidual.combine(
@@ -147,6 +170,47 @@ package final class Qwen4ExpDecoderLayer: Module {
             sublayerOutput: mlpOut,
             injectionWeights: mlpMix.injectionWeights!
         )
+    }
+
+    private func prepareSingleOrPrefillCheckpoint(steps: Int, cache: KVCache?) {
+        guard let gdnCache = cache as? Qwen4GDNCache else { return }
+        if steps == 1 {
+            if !gdnCache.hasCheckpoints {
+                gdnCache.resetCheckpoints(savingCurrent: true)
+            }
+        } else {
+            gdnCache.resetCheckpoints(savingCurrent: false)
+        }
+    }
+
+    private func forwardMultiStepEngram(
+        _ hyperStates: MLXArray,
+        engramPLE: Qwen4MoePLEBlock,
+        tokenIds: MLXArray,
+        linearAttn: Qwen4GatedDeltaNet,
+        gdnCache: Qwen4GDNCache
+    ) -> MLXArray {
+        let steps = hyperStates.dim(1)
+        gdnCache.resetCheckpoints(savingCurrent: true)
+        var afterAttnPieces: [MLXArray] = []
+        afterAttnPieces.reserveCapacity(steps)
+        for idx in 0 ..< steps {
+            let hSlice = hyperStates[0..., idx ..< (idx + 1), 0...]
+            let tSlice = tokenIds[0..., idx ..< (idx + 1)]
+            let hWithPLE = hSlice + engramPLE(hSlice, tokenIds: tSlice, cache: gdnCache)
+            let attnMix = attnHyperConnection.mix(hWithPLE)
+            let attnOut = linearAttn.forwardStep(attnMix.mixed, cache: gdnCache, mask: nil, useKernel: nil)
+            afterAttnPieces.append(
+                Qwen4GatedResidual.combine(
+                    hyperInput: hWithPLE,
+                    sublayerOutput: attnOut,
+                    injectionWeights: attnMix.injectionWeights!
+                )
+            )
+            gdnCache.pushCheckpoint()
+        }
+        let afterAttn = concatenated(afterAttnPieces, axis: 1)
+        return applyMLP(afterAttn)
     }
 }
 
@@ -159,6 +223,9 @@ public final class Qwen4ExpTextModel: Module {
     let rotaryEmb: Qwen4RotaryEmbedding
     let hcCount: Int
     private let firstIndexedIndex: Int?
+    private var attachedRowStoreLayers: Set<Int> = []
+
+    package var hasAttachedNGramRowStore: Bool { !attachedRowStoreLayers.isEmpty }
 
     public init(_ config: Qwen4ExpConfiguration) {
         self.configuration = config
@@ -254,19 +321,48 @@ public final class Qwen4ExpTextModel: Module {
     }
 
     package func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int? = nil) {
-        let targetIdx = layerIdx ?? configuration.pleLayerIdx
+        if let layerIdx {
+            attachRowStore(store, atLayerIdx: layerIdx)
+            return
+        }
+        if configuration.pleMode == .engramMultiHead {
+            let indices = configuration.engramPLELayerIndices
+            if store == nil {
+                for idx in indices { attachRowStore(nil, atLayerIdx: idx) }
+                return
+            }
+            precondition(
+                indices.count <= 1,
+                "Qwen4ExpTextModel.attachNGramRowStore requires an explicit layerIdx when pleLayerIds has \(indices.count) layers"
+            )
+            if let idx = indices.first {
+                attachRowStore(store, atLayerIdx: idx)
+            }
+            return
+        }
+        attachRowStore(store, atLayerIdx: configuration.pleLayerIdx)
+    }
+
+    private func attachRowStore(_ store: NGramRowStore?, atLayerIdx targetIdx: Int) {
         guard targetIdx >= 0, targetIdx < layers.count else { return }
         if let engram = layers[targetIdx].ple as? Qwen4MoePLEBlock {
             engram.attachRowStore(store)
         } else if let legacy = layers[targetIdx].ple as? Qwen4ExpPLEBlock {
             legacy.attachRowStore(store)
+        } else {
+            return
+        }
+        if store != nil {
+            attachedRowStoreLayers.insert(targetIdx)
+        } else {
+            attachedRowStoreLayers.remove(targetIdx)
         }
     }
 
     package func newLayerCaches() -> [any KVCache] {
         layers.map { layer in
             if layer.isLinear {
-                return layer.hasEngramPLE ? ArraysCache(size: 4) : Qwen4GDNCache()
+                return Qwen4GDNCache()
             }
             return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio)
         }
@@ -371,5 +467,17 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
 extension Qwen4ExpModel: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int {
         min(Qwen4GDNCache.maximumRewind, Qwen4QSACache.maximumRewind)
+    }
+}
+
+extension Qwen4PLEHost {
+    var hasAttachedNGramRowStore: Bool {
+        if let textHost = self as? Qwen4ExpModel {
+            return textHost.model.hasAttachedNGramRowStore
+        }
+        if let vlHost = self as? Qwen4MoeVLModel {
+            return vlHost.model.languageModel.hasAttachedNGramRowStore
+        }
+        return false
     }
 }

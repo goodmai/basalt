@@ -54,7 +54,7 @@ public actor MLXInferenceEngine: InferenceEngine {
     var expertProfiles: (keeper: ExpertProfileKeeper?, saved: Bool) = (nil, false)
     var wscRuntime: (config: WSCFusionConfig?, archive: (any WSCArchiveLookup)?) = (nil, nil)
     var wscReasoningSpec: WSCReasoningSpec?
-    var sarmSteerOverrides: (epoch: ModelEpoch, headPath: String, overrides: [Int: Float])?
+    var sarmSteerOverrides: (epoch: ModelEpoch, generation: UInt64, byHead: [String: [Int: Float]]) = (ModelEpoch(0), 0, [:])
 
     public init(
         _ configuration: EngineConfiguration = .standard,
@@ -184,7 +184,7 @@ extension MLXInferenceEngine {
         batchDecoder = nil
         grammarVocabulary = nil
         wscReasoningSpec = nil
-        sarmSteerOverrides = nil
+        sarmSteerOverrides = (epoch: epoch, generation: sarmSteerOverrides.generation &+ 1, byHead: [:])
         sequenceBreakers = nil
         grammarPool = GrammarPool()
         let (workingSet, activeMemory) = currentWorkingSetAndActive()
@@ -237,7 +237,7 @@ extension MLXInferenceEngine {
         state = .reduce(state, .unloaded)
         batchDecoder = nil
         wscReasoningSpec = nil
-        sarmSteerOverrides = nil
+        sarmSteerOverrides = (epoch: ModelEpoch(0), generation: sarmSteerOverrides.generation &+ 1, byHead: [:])
         recurrentBaselineNorms.removeAll()
         loadedWeightBytes = (0, 0)
         dropPromptCaches()
