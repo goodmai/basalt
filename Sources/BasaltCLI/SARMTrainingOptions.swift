@@ -111,6 +111,13 @@ extension TrainSubcommand {
         }
         try validateSARMModeConflicts()
         try validateSARMAdapterConflicts()
+        do {
+            _ = try buildSARMConfig()
+        } catch let error as ValidationError {
+            throw error
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
     }
 
     private func validateSARMModeConflicts() throws {
@@ -140,15 +147,27 @@ extension TrainSubcommand {
     private func validateSARMAdapterConflicts() throws {
         let adapterFlags = [
             adapter.adapterMethod != nil,
+            adapter.hasImpliedLoRA,
+            adapter.hasImpliedQALoRA,
+            adapter.hasImpliedOFT,
+            adapter.hasImpliedPHM,
             adaLoRATargetRank != nil,
             adaLoRAOptions.hasScheduleOverrides,
             moeOptions.hasImpliedMoE,
             basisOptions.hasImpliedBasisFlags,
             classicOptions.hasImpliedClassicOptions,
             spectral.hasCustomInitOrVeRA,
+            spectral.assumeResidualBase,
+            spectral.spectralExport != .compensated,
         ]
         if adapterFlags.contains(true) {
-            throw ValidationError("--sarm-pairs trains a standalone SARM reward head and cannot be combined with adapter, AdaLoRA, MoE, basis, classic PEFT, or VeRA/init flags")
+            throw ValidationError("--sarm-pairs trains a standalone SARM reward head and cannot be combined with adapter, AdaLoRA, MoE, basis, classic PEFT, spectral, or VeRA/init flags")
+        }
+        if optimizerOptions.optimizer != .adamw || optimizerOptions.loraPlusRatio != nil {
+            throw ValidationError("--sarm-pairs uses AdamW internally and cannot be combined with --optimizer or --lora-plus-ratio")
+        }
+        if layers != nil {
+            throw ValidationError("--sarm-pairs trains on the final residual stream and cannot be combined with --layers")
         }
     }
 
@@ -166,6 +185,7 @@ extension TrainSubcommand {
 
     func runSARM(modelPath: String) async throws {
         let config = try buildSARMConfig()
+        _ = try PreferencePairsLoader.load(from: config.pairsPath)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config] in
             var engineCfg = EngineConfiguration.standard
             engineCfg.promptCacheBytes = 0

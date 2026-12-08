@@ -68,7 +68,7 @@ for stage in stages {
 
 let rulesAll = try runCLI(["rules", "--json"])
 let rulesDecoded = (try? JSONSerialization.jsonObject(with: Data(rulesAll.stdout.utf8)) as? [[String: Any]]) ?? []
-expect(rulesAll.status == 0 && rulesDecoded.count == 15, "rules count == 15", rulesAll.stderr)
+expect(rulesAll.status == 0 && rulesDecoded.count == 16, "rules count == 16", rulesAll.stderr)
 
 let ruleDJ3 = try runCLI(["rules", "--id", "DJ-3", "--json"])
 expect(ruleDJ3.status == 0 && ruleDJ3.stdout.contains("resolvingSymlinksInPath"), "rules filter DJ-3")
@@ -88,6 +88,8 @@ let ruleDJ14 = try runCLI(["rules", "--id", "DJ-14", "--json"])
 expect(ruleDJ14.status == 0 && ruleDJ14.stdout.contains("allowCodeSandbox"), "rules filter DJ-14")
 let ruleDJ15 = try runCLI(["rules", "--id", "DJ-15", "--json"])
 expect(ruleDJ15.status == 0 && ruleDJ15.stdout.contains("OrderedJSON"), "rules filter DJ-15")
+let ruleDJ16 = try runCLI(["rules", "--id", "DJ-16", "--json"])
+expect(ruleDJ16.status == 0 && ruleDJ16.stdout.contains("O_NONBLOCK"), "rules filter DJ-16")
 
 let tempRoot = FileManager.default.temporaryDirectory.appending(path: "defect-journal-test-\(UUID().uuidString)")
 try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
@@ -192,6 +194,9 @@ struct BadAdapter {
     func silentEncode(_ value: Int) -> Data {
         (try? JSONEncoder().encode(value)) ?? Data()
     }
+    func blockingOpen(_ p: String) -> Int32 {
+        Darwin.open(p, O_RDONLY | O_NOFOLLOW)
+    }
 }
 """.write(to: badAdapter, atomically: true, encoding: .utf8)
 
@@ -280,6 +285,9 @@ struct CleanAdapter {
     func throwingEncode(_ value: Int) throws -> Data {
         try JSONEncoder().encode(value)
     }
+    func safeOpen(_ p: String) -> Int32 {
+        Darwin.open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    }
 }
 """.write(to: cleanFile, atomically: true, encoding: .utf8)
 
@@ -322,12 +330,12 @@ expect(
         && badScan.stdout.contains("DJ-3") && badScan.stdout.contains("DJ-4") && badScan.stdout.contains("DJ-5")
         && badScan.stdout.contains("DJ-6") && badScan.stdout.contains("DJ-8") && badScan.stdout.contains("DJ-9")
         && badScan.stdout.contains("DJ-11") && badScan.stdout.contains("DJ-12") && badScan.stdout.contains("DJ-13")
-        && badScan.stdout.contains("DJ-14") && badScan.stdout.contains("DJ-15")
+        && badScan.stdout.contains("DJ-14") && badScan.stdout.contains("DJ-15") && badScan.stdout.contains("DJ-16")
         && badScan.stdout.contains("dj11-file-gpu-lock") && badScan.stdout.contains("dj11-exit-in-defer-scope")
         && badScan.stdout.contains("dj12-mirror-closure-cast") && badScan.stdout.contains("dj13-swap-without-invalidate")
         && badScan.stdout.contains("dj14-unscrubbed-process-env") && badScan.stdout.contains("dj15-ordered-json-unique-keys")
-        && badScan.stdout.contains("dj15-silent-encode-empty-data"),
-    "scan catches DJ-1..15 violations and all DJ-11..15 scanners",
+        && badScan.stdout.contains("dj15-silent-encode-empty-data") && badScan.stdout.contains("dj16-open-without-nonblock"),
+    "scan catches DJ-1..16 violations and all DJ-11..16 scanners",
     badScan.stdout
 )
 

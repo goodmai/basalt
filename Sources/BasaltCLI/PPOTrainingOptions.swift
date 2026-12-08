@@ -137,6 +137,7 @@ extension TrainSubcommand {
         config.optimizer = optimizer
         config.optimizerOptions = optimizerOptions.buildOptions(weightDecay: config.weightDecay)
         config.rank = rank
+        config.layers = try? XrayFormatter.parseLayers(layers)
         config.method = method
         config.output = output
         config.applyOverlay = checkGate

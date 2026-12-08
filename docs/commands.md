@@ -70,7 +70,7 @@ The flags worth knowing on `serve`:
 | `--pin-model` | serve every request with the loaded chat model whatever its `"model"` field names: no request loads or switches a model, not even while the startup load runs or after a failed reload (default off: side requests such as titles never switch, other requests may load a cached model only when none is loaded); switch with `POST /v1/models/load` or the MCP tool |
 | `--dry-run` | memory feasibility check, then exit without loading |
 | `--config basalt.yaml` | serve options from a YAML file: keys under `defaults.{model,serve,mcp}` become the matching flags, flags on the command line win, unknown keys are reported with line and column (#344) |
-| `--mcp-enable <tool\|group>`, `--mcp-disable <tool\|group>` | with `--mcp`, selectively turn individual MCP tools or groups (`serving`, `gemma`, `media`, `harness`, `xray`, `surgery`, `research`, `all`) on or off without exposing the whole `--research-tools` surface; `--mcp-disable` always wins over `--mcp-enable` and `--research-tools`, and unknown names fail fast at startup. Also `defaults.mcp.enable` / `defaults.mcp.disable` in `basalt.yaml` (#484) |
+| `--mcp-enable <tool\|group>`, `--mcp-disable <tool\|group>` | with `--mcp`, selectively turn individual MCP tools or groups (`serving`, `gemma`, `media`, `harness`, `xray` (`glassbox` diagnostics & attribution), `surgery`, `research`, `all`) on or off without exposing the whole `--research-tools` surface; `--mcp-disable` always wins over `--mcp-enable` and `--research-tools`, and unknown names fail fast at startup. Also `defaults.mcp.enable` / `defaults.mcp.disable` in `basalt.yaml` (#484) |
 | `--adapter name=dir` | load an mlx-lm LoRA adapter on the resident base model (repeatable); a request picks one with `X-Basalt-Adapter: name`. Same-adapter requests run together, a switch waits for running generations, each adapter has its own prompt-cache namespace; an adapter whose tensors fit no layer of the base is refused at startup (#179) |
 | `--dke-calib path.dke-calib` | load a DKE whitening calibration file used to verify and serve named `--dke-overlay` binaries (#1033) |
 | `--dke-overlay name=path.bwse` | register a named CoW `.bwse` binary overlay on the resident model (repeatable); select per-request stacks with `X-Basalt-DKE-Overlay: base,tenant_a` (returns HTTP 400 on unknown names or raw file paths) (#1033) |
@@ -147,3 +147,14 @@ Privacy: all clients share one prefix tree, and `cached_tokens` reveals how many
 - **PPL ratio** is exp(mean(ln p_ref(token) − ln p_pack(token))) over the continuation tokens, the pack's perplexity divided by the reference's; 1 means no loss.
 
 Categories come from a row's `category`, or else from its id up to the last `-` (`code-03` → `code`). A pack whose tokenizer file has another sha256 than the reference's is scored only if the reference's prompt tokens round-trip through its tokenizer, and a reference using a token id outside the pack's vocabulary is refused.
+
+## Model X-Ray / Glass-Box (`basalt xray`)
+
+Glass-box interpretability, circuit inference, and additive attribution subcommands (see [research tools](research-tools.md)):
+
+- `basalt xray explain` — higher-order & proxy interaction attribution (`PolySHAP`, `OddSHAP`, `ProxySHAP` + MSR verification).
+- `basalt xray reward-shap` — dialogue and text reward attribution (`SHAP-RM`).
+- `basalt xray reward-sarm` — Sparse Autoencoder Reward Model (`SARM`) attribution and `--override` counterfactual steering.
+- `basalt xray faithfulness` — token/span generation attribution (`TextGenSHAP`, `CD`/`ACD`/`HEDGE`, `CELL`) and chain-of-thought faithfulness probing.
+- `basalt xray vlm-attr` — cross-modal 2nd-order Banzhaf / ProxySHAP attribution (`FIxLIP`).
+- `basalt models circuit {eval|marginal|intervene|kl-decomp}` — Additive EBM KL mode decomposition and (Causal) Probabilistic Circuit inference.

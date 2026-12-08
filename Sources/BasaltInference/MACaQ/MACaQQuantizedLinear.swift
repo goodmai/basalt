@@ -415,18 +415,32 @@ package enum MACaQNativeLoader {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
                 try InjectedBiasLoader.installIfPresent(in: directory, model: model)
-                let view = try pleOnDisk ? base.flatMap { try DiskEmbeddingLoader.prepare(for: model, in: directory, base: $0) } : nil
+                var diskPLESetup: NGramRowStore.DiskPLESetup?
+                let view: URL?
+                if pleOnDisk {
+                    if let gemmaView = try base.flatMap({ try DiskEmbeddingLoader.prepare(for: model, in: directory, base: $0) }) {
+                        view = gemmaView
+                    } else if let qwenPLE = try NGramRowStore.prepareDiskPLEView(for: model, in: directory) {
+                        view = qwenPLE.view
+                        diskPLESetup = qwenPLE.setup
+                    } else {
+                        view = nil
+                    }
+                } else {
+                    view = nil
+                }
                 defer { if let view { try? FileManager.default.removeItem(at: view) } }
-                try install(manifest.modules, in: model)
-                if let perLayer {
-                    try installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
+                do {
+                    try install(manifest.modules, in: model)
+                    if let perLayer {
+                        try installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
+                    }
+                    let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
+                    return try await family.factory(registry).loadContainer(from: view ?? directory, using: tokenizerLoader)
+                } catch {
+                    diskPLESetup?.closeAll()
+                    throw error
                 }
-                let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                let container = try await family.factory(registry).loadContainer(from: view ?? directory, using: tokenizerLoader)
-                if pleOnDisk, view == nil {
-                    await attachQwen4PLERowStoreIfPresent(in: container, directory: directory)
-                }
-                return container
             } catch {
                 failure = error
             }
@@ -457,16 +471,6 @@ extension MACaQNativeLoader {
                 throw .modelConfigurationInvalid(
                     path: path,
                     reason: "invalid MACaQ vector codebook spec (codebook_size=\(cbSize), bits=\(spec.bits), mode=\(spec.mode))")
-            }
-        }
-    }
-
-    private static func attachQwen4PLERowStoreIfPresent(in container: ModelContainer, directory: URL) async {
-        await container.perform { context in
-            guard let pleHost = context.model as? any Qwen4PLEHost else { return }
-            let cfg = NGramRowStoreConfig(layerID: pleHost.pleConfiguration.pleLayerIdx)
-            if let rowStore = try? NGramRowStore(directory: directory, config: cfg) {
-                pleHost.attachNGramRowStore(rowStore, layerIdx: nil)
             }
         }
     }
@@ -531,6 +535,7 @@ extension MACaQNativeLoader {
     ) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) && !(leaf is DiskEmbedding) {
+            if let emb = leaf as? Embedding, emb.weight.ndim < 2 { continue }
             guard let quantizable = leaf as? Quantizable else { continue }
             let candidates = candidatePaths(path)
             guard candidates.contains(where: { scaleKeys.contains("\($0).scales") }),

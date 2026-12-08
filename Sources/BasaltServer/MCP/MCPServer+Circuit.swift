@@ -38,11 +38,13 @@ extension MCPServer {
                 throw .invalidParams("circuit_infer: invalid arguments: \(error.localizedDescription)")
             }
         }
+        let result: CircuitInferResponse
         do throws(BasaltError) {
-            return .json(try ProbabilisticCircuitEvaluator.execute(request))
+            result = try ProbabilisticCircuitEvaluator.execute(request)
         } catch {
             throw MCPFailure(error)
         }
+        return try encodeCircuitResult(result)
     }
 
     func klDecompose(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
@@ -51,28 +53,32 @@ extension MCPServer {
         }
         if let rawJSON = try MCPArguments.string("requestJSON", in: args) {
             let data = Data(rawJSON.utf8)
+            let report: AdditiveKLDecompositionReport
             do throws(BasaltError) {
-                return .json(try AdditiveEnergyKLCore.decodeAndDecompose(from: data))
+                report = try AdditiveEnergyKLCore.decodeAndDecompose(from: data)
             } catch {
                 throw MCPFailure(error)
             }
+            return try encodeCircuitResult(report)
         }
         let data = try serializeObjectArg(args, label: "kl_decompose")
-        if args["prompts"] != nil {
+        if let p = args["prompts"], !(p is NSNull) {
             let request: AdditiveEBMDistillRequest
             do {
                 request = try JSONDecoder().decode(AdditiveEBMDistillRequest.self, from: data)
             } catch {
                 throw .invalidParams("kl_decompose: invalid distillation request: \(error.localizedDescription)")
             }
+            let report: AdditiveEBMDistillReport
             do throws(BasaltError) {
                 try request.validate()
-                return .json(try await orchestrator.research { model throws(BasaltError) in
+                report = try await orchestrator.research { model throws(BasaltError) in
                     try await ResearchCall.lab(model).distillAdditiveEBM(request)
-                })
+                }
             } catch {
                 throw MCPFailure(error)
             }
+            return try encodeCircuitResult(report)
         }
         let request: AdditiveKLDecompositionRequest
         do {
@@ -80,10 +86,26 @@ extension MCPServer {
         } catch {
             throw .invalidParams("kl_decompose: invalid request: \(error.localizedDescription)")
         }
+        let report: AdditiveKLDecompositionReport
         do throws(BasaltError) {
-            return .json(try AdditiveEnergyKLCore.decompose(request))
+            report = try AdditiveEnergyKLCore.decompose(request)
         } catch {
             throw MCPFailure(error)
+        }
+        return try encodeCircuitResult(report)
+    }
+
+    private func encodeCircuitResult<T: Encodable>(_ value: T) throws(MCPFailure) -> ToolResult {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan"
+        )
+        do {
+            let encoded = try encoder.encode(value)
+            return .text(String(decoding: encoded, as: UTF8.self))
+        } catch {
+            throw .internalError("circuit: failed to encode result: \(error.localizedDescription)")
         }
     }
 

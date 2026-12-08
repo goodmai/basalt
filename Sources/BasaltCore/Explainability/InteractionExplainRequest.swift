@@ -242,34 +242,53 @@ extension InteractionExplainRequest {
         }
     }
 
+    private func validateTokenSpec(text: String?, id: Int?, label: String) throws(BasaltError) {
+        if text != nil, id != nil {
+            throw .invalidRequestStructure(details: "specify either \(label)Token or \(label)TokenID, not both")
+        }
+        if let text, text.isEmpty {
+            throw .invalidRequestStructure(details: "\(label)Token must be non-empty")
+        }
+        if let id, id < 0 {
+            throw .invalidRequestStructure(details: "\(label)TokenID must be non-negative")
+        }
+    }
+
     private func validateObjectiveAndTargets() throws(BasaltError) {
-        if targetToken != nil, targetTokenID != nil {
-            throw .invalidRequestStructure(details: "specify either targetToken or targetTokenID, not both")
-        }
-        if foilToken != nil, foilTokenID != nil {
-            throw .invalidRequestStructure(details: "specify either foilToken or foilTokenID, not both")
-        }
-        if let targetTokenID, targetTokenID < 0 {
-            throw .invalidRequestStructure(details: "targetTokenID must be non-negative")
-        }
-        if let foilTokenID, foilTokenID < 0 {
-            throw .invalidRequestStructure(details: "foilTokenID must be non-negative")
+        try validateTokenSpec(text: targetToken, id: targetTokenID, label: "target")
+        try validateTokenSpec(text: foilToken, id: foilTokenID, label: "foil")
+        if let targetToken, let foilToken, targetToken == foilToken {
+            throw .invalidRequestStructure(details: "targetToken and foilToken must be distinct")
         }
         if let targetTokenID, let foilTokenID, targetTokenID == foilTokenID {
             throw .invalidRequestStructure(details: "targetTokenID and foilTokenID must be distinct")
         }
         guard game == nil else { return }
+        try validateResolvedObjective()
+    }
+
+    private func validateResolvedObjective() throws(BasaltError) {
+        let hasTarget = targetToken != nil || targetTokenID != nil
+        let hasFoil = foilToken != nil || foilTokenID != nil
         switch resolvedObjective() {
         case .logitDiff:
-            guard targetToken != nil || targetTokenID != nil, foilToken != nil || foilTokenID != nil else {
+            guard hasTarget, hasFoil else {
                 throw .invalidRequestStructure(details: "logit_diff objective requires both target and foil token/ID")
+            }
+            guard completion == nil else {
+                throw .invalidRequestStructure(details: "logit_diff objective cannot be combined with completion")
             }
         case .sequenceLogProb:
             guard let completion, !completion.isEmpty else {
                 throw .invalidRequestStructure(details: "sequence_logprob objective requires non-empty completion")
             }
+            guard !hasTarget, !hasFoil else {
+                throw .invalidRequestStructure(details: "sequence_logprob objective cannot be combined with target or foil tokens")
+            }
         case .targetLogProb:
-            break
+            guard !hasFoil, completion == nil else {
+                throw .invalidRequestStructure(details: "target_logprob objective cannot be combined with foil token or completion")
+            }
         }
     }
 }

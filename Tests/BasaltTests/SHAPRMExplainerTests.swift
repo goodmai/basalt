@@ -228,3 +228,75 @@ struct SHAPRMExplainerTests {
         }
     }
 }
+
+extension SHAPRMExplainerTests {
+    @Test("RewardSHAPHeadLoader validates ScalarProjectionConfig.hiddenDim and SARMConfig bounds before allocation")
+    func headConfigBoundsCheckedBeforeAllocation() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "shap-rm-bounds-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+
+        for (name, hiddenDim) in [("zero", 0), ("negative", -8), ("oversized", SARMConfig.maxSAEDim + 1)] {
+            let dir = scratch.appending(component: "scalar-\(name)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let configData = try JSONEncoder().encode(ScalarProjectionConfig(inputDim: 64, hiddenDim: hiddenDim))
+            try configData.write(to: dir.appending(component: "reward_head_config.json"))
+            try Data([0]).write(to: dir.appending(component: "reward_head.safetensors"))
+            #expect(throws: BasaltError.self) {
+                _ = try RewardSHAPHeadLoader.loadScalarProjectionHead(from: dir.path, expectedHiddenDim: 64)
+            }
+        }
+
+        let sarmOversizedDir = scratch.appending(component: "sarm-oversized")
+        try FileManager.default.createDirectory(at: sarmOversizedDir, withIntermediateDirectories: true)
+        let sarmBadData = try JSONEncoder().encode(SARMConfig(inputDim: 64, saeDim: SARMConfig.maxSAEDim + 1, sparsityMode: .topK(8)))
+        try sarmBadData.write(to: sarmOversizedDir.appending(component: "sarm_config.json"))
+        try Data([0]).write(to: sarmOversizedDir.appending(component: "sarm_head.safetensors"))
+        #expect(throws: BasaltError.self) {
+            _ = try SARMHeadLoaderSeam.load(from: sarmOversizedDir.path, expectedHiddenDim: 64)
+        }
+    }
+
+    @Test("SARMRewardHead preserves topK > 16 concepts and matches batched coalition scores with per-row attribution")
+    func sarmTopKAbove16AndBatchedScores() async throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "shap-rm-topk24-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let sarmDir = scratch.appending(component: "sarm-top32")
+        let sarmHead = withRandomState(MLXRandom.RandomState(seed: 1180)) {
+            SARMRewardHead(config: SARMConfig(inputDim: 64, saeDim: 128, sparsityMode: .topK(32)))
+        }
+        try sarmHead.save(to: sarmDir, prefix: "sarm_head")
+
+        let probeBatch = withRandomState(MLXRandom.RandomState(seed: 1181)) {
+            MLXRandom.normal([3, 64]).asType(.float32)
+        }
+        let batchOutputs = try sarmHead.scoreBatch(hidden: probeBatch, topK: 24, extractConcepts: false)
+        #expect(batchOutputs.count == 3)
+        #expect(batchOutputs.allSatisfy { $0.conceptContributions == nil })
+        for idx in 0 ..< 3 {
+            let single = try sarmHead.score(hidden: probeBatch[idx], topK: 24)
+            #expect(abs(batchOutputs[idx].score - single.score) < 1e-5)
+            #expect((single.conceptContributions?.count ?? 0) == 24)
+        }
+
+        let container = try TinyModel.container(.qwen3)
+        var request = RewardSHAPRequest(
+            prompt: "User: Explain gravity.",
+            response: "It curves spacetime. Planets orbit stars.",
+            source: .sarmHead,
+            headPath: sarmDir.path,
+            granularity: .sentence,
+            estimator: .pairedKernel
+        )
+        request.samples = 8
+        request.batchSize = 4
+        request.topK = 24
+        let finalRequest = request
+        let report = try await container.perform { context in
+            try SHAPRMExplainer.run(finalRequest, context: context)
+        }
+        let concepts = try #require(report.topConcepts)
+        #expect(concepts.count == 24)
+        #expect(report.efficiencyError < 1e-5)
+    }
+}

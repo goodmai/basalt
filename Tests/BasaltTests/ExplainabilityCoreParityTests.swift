@@ -474,3 +474,88 @@ struct ExplainabilityCoreParityExtendedTests {
         }
     }
 }
+
+extension ExplainabilityCoreParityExtendedTests {
+    @Test("Banzhaf WLS intercept improves 5-fold MSR CV under asymmetric p != 0.5")
+    func banzhafWLSInterceptInMSRAndSolve() throws {
+        let game = ClosureGame(featureCount: 5) { m in
+            let x0 = m.contains(0) ? 1.0 : 0.0
+            let x1 = m.contains(1) ? 1.0 : 0.0
+            let x2 = m.contains(2) ? 1.0 : 0.0
+            return 12.0 + 100.0 * x0 - 20.0 * x1 * x2
+        }
+        let p = 0.15
+        let plan = try CoalitionSampler.sample(featureCount: 5, budget: 32, kernel: .banzhaf(p: p), paired: true, seed: 3)
+        let obs = try zip(plan.coalitions, plan.weights).map { mask, w in
+            CoalitionObservation(mask: mask, value: try game.evaluate(mask), weight: w)
+        }
+        let cfg = PolySHAPConfig(frontier: .full(order: 2), kernel: .banzhaf(p: p), index: .banzhaf, budget: 32)
+        let fit = try PolySHAPCore.solveWithIntercept(featureCount: 5, observations: obs, config: cfg, isExact: plan.isExact)
+        let expectedIntercept = 12.0 + 100.0 * p - 20.0 * p * p
+        #expect(abs(fit.intercept - expectedIntercept) < 1e-9)
+
+        let zeroProxy = ProxyTreeEnsemble(featureCount: 5, baseValue: 0.0, trees: [])
+        let proxyExp = try InterventionalTreeExtractor.extract(
+            ensemble: zeroProxy, frontier: .full(order: 2), index: .banzhaf, kernel: .banzhaf(p: p)
+        )
+        let ctx = MSRContext(featureCount: 5, frontier: .full(order: 2), index: .banzhaf, kernel: .banzhaf(p: p), policy: .auto)
+        let refined = try MSRVerifier.evaluateAndRefine(proxy: zeroProxy, proxyExplanation: proxyExp, observations: obs, context: ctx)
+        let report = try #require(refined.msrReport)
+        #expect(report.applied && report.reason == "cv_improved")
+        #expect((report.combinedCVMSE ?? 1.0) < 1e-12)
+        #expect(abs(refined.value(for: InteractionSubset([0])) - 100.0) < 1e-9)
+        #expect(abs(refined.value(for: InteractionSubset([1, 2])) - (-20.0)) < 1e-9)
+    }
+
+    @Test("CARTProxyTrainer validates observations, scales split gain for 1e-7 games, and MSR skips missing Shapley boundaries")
+    func proxyTrainerValidationSmallGainAndShapleyBoundaryGate() throws {
+        let cfg = ProxySHAPConfig(frontier: .full(order: 1), kernel: .shapley, index: .shapley, budget: 8)
+        let badFeatureObs = [CoalitionObservation(mask: .empty(featureCount: 3), value: 1.0, weight: 1.0)]
+        #expect(throws: BasaltError.self) {
+            _ = try CARTProxyTrainer.train(featureCount: 2, observations: badFeatureObs, config: cfg)
+        }
+        for badWeight in [Double.nan, Double.infinity, -0.25] {
+            let obs = [CoalitionObservation(mask: .empty(featureCount: 2), value: 1.0, weight: badWeight)]
+            #expect(throws: BasaltError.self) {
+                _ = try CARTProxyTrainer.train(featureCount: 2, observations: obs, config: cfg)
+            }
+        }
+        let oversized = Array(
+            repeating: CoalitionObservation(mask: .empty(featureCount: 2), value: 1.0, weight: 1.0),
+            count: ExplainabilityLimits.maxObservations + 1
+        )
+        #expect(throws: BasaltError.self) {
+            _ = try CARTProxyTrainer.train(featureCount: 2, observations: oversized, config: cfg)
+        }
+
+        let tinyGame = ClosureGame(featureCount: 3) { m in
+            (m.contains(0) ? 1.0e-7 : 0.0) + (m.contains(1) ? -2.0e-7 : 0.0) + (m.contains(2) ? 0.5e-7 : 0.0)
+        }
+        let tinyPlan = try CoalitionSampler.sample(featureCount: 3, budget: 8, kernel: .shapley, paired: true, seed: 1)
+        let tinyObs = try zip(tinyPlan.coalitions, tinyPlan.weights).map { mask, w in
+            CoalitionObservation(mask: mask, value: try tinyGame.evaluate(mask), weight: w)
+        }
+        let tinyCfg = ProxySHAPConfig(frontier: .full(order: 1), kernel: .shapley, index: .shapley, budget: 8)
+            .withTreeOptions(treeCount: 32, maxDepth: 4, learningRate: 0.3)
+        let ensemble = try CARTProxyTrainer.train(featureCount: 3, observations: tinyObs, config: tinyCfg)
+        #expect(ensemble.trees.contains { $0.nodes.count > 1 })
+        for obs in tinyObs {
+            #expect(abs(ensemble.predict(obs.mask) - obs.value) < 1e-8)
+        }
+
+        let noBoundaryObs = (1 ..< 7).map { bits in
+            let mask = CoalitionMask.fromBitmask(UInt64(bits), featureCount: 3)
+            return CoalitionObservation(mask: mask, value: Double(bits), weight: 1.0)
+        }
+        let zeroProxy = ProxyTreeEnsemble(featureCount: 3, baseValue: 0.0, trees: [])
+        let proxyExp = try InterventionalTreeExtractor.extract(
+            ensemble: zeroProxy, frontier: .full(order: 1), index: .shapley
+        )
+        let autoCtx = MSRContext(featureCount: 3, frontier: .full(order: 1), index: .shapley, kernel: .shapley, policy: .auto)
+        let gated = try MSRVerifier.evaluateAndRefine(
+            proxy: zeroProxy, proxyExplanation: proxyExp, observations: noBoundaryObs, context: autoCtx
+        )
+        #expect(gated.msrReport?.applied == false)
+        #expect(gated.msrReport?.reason == "regime_gate_missing_shapley_boundary")
+    }
+}

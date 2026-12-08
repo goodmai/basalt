@@ -99,6 +99,16 @@ extension XrayCommand {
             return request
         }
 
+        func validate() throws {
+            do {
+                _ = try buildRequest()
+            } catch let error as ValidationError {
+                throw error
+            } catch {
+                throw ValidationError(error.localizedDescription)
+            }
+        }
+
         mutating func run() async throws {
             let request = try buildRequest()
             let output: String = try await XrayCommand.withLoadedEngine(model: model) { engine in

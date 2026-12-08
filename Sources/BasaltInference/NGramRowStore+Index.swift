@@ -302,7 +302,7 @@ extension NGramRowStore {
         let keyPrefix = prefix + "."
         var tensorFile: [String: Int] = [:]
         for (fileIndex, shard) in shards.enumerated() {
-            for key in shard.entries.keys where key.hasPrefix(keyPrefix) || key == "\(prefix).weight" || key == "\(prefix).scales" || key == "\(prefix).biases" {
+            for key in shard.entries.keys where key.hasPrefix(keyPrefix) || key == "\(prefix).weight" || key == "\(prefix).scales" || key == "\(prefix).biases" || key == "\(prefix).global_scale" {
                 guard tensorFile[key] == nil else {
                     throw .inferenceError("ngram row store: duplicate tensor key '\(key)'")
                 }
@@ -342,6 +342,9 @@ extension NGramRowStore {
         logicalShard: Int,
         baseKey: String
     ) throws(BasaltError) -> RawShardRecord {
+        if tensorFile["\(baseKey).global_scale"] != nil {
+            throw .inferenceError("ngram row store: nvfp4 global_scale on '\(baseKey)' is not supported for SSD-resident PLE tables")
+        }
         let weightKey = "\(baseKey).weight"
         let weightFile = tensorFile[weightKey]!
         let weight = try parseTensor2D(shard: shards[weightFile], key: weightKey)
@@ -415,10 +418,16 @@ extension NGramRowStore {
         guard first.weightDType == .uint32 else {
             throw .inferenceError("ngram row store: quantized table weight dtype must be U32")
         }
-        let quant = override
-            ?? inferQuantizationFromConfig(shards: shards, prefix: prefix, first: first)
-            ?? inferQuantizationFromGeometry(first: first)
-            ?? .affine4g32
+        let quant: NGramQuantization
+        if let override {
+            quant = override
+        } else if let fromConfig = try inferQuantizationFromConfig(shards: shards, prefix: prefix, first: first) {
+            quant = fromConfig
+        } else if let fromGeometry = try inferQuantizationFromGeometry(first: first) {
+            quant = fromGeometry
+        } else {
+            quant = .affine4g32
+        }
         return try validateQuantization(quant, first: first)
     }
 
@@ -426,6 +435,9 @@ extension NGramRowStore {
         _ quant: NGramQuantization,
         first: RawShardRecord
     ) throws(BasaltError) -> (NGramQuantization, Int) {
+        guard quant.mode != .nvfp4 else {
+            throw .inferenceError("ngram row store: nvfp4 quantization is not supported for SSD-resident PLE tables")
+        }
         guard quant.groupSize > 0, quant.bits > 0, quant.bits <= 8 else {
             throw .inferenceError("ngram row store: invalid quantization bits=\(quant.bits) groupSize=\(quant.groupSize)")
         }
@@ -441,36 +453,66 @@ extension NGramRowStore {
         shards: [SafetensorsShard],
         prefix: String,
         first: RawShardRecord
-    ) -> NGramQuantization? {
+    ) throws(BasaltError) -> NGramQuantization? {
         guard let dir = shards.first?.url.deletingLastPathComponent(),
               let data = try? Data(contentsOf: dir.appending(component: "config.json")),
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) else {
             return nil
         }
-        let entry = (quant["\(prefix).0"] as? [String: Any])
-            ?? (quant["\(prefix).shards.0"] as? [String: Any])
-            ?? (quant[prefix] as? [String: Any])
-            ?? quant
+        let entry = candidateQuantizationKeys(for: prefix)
+            .lazy.compactMap { quant[$0] as? [String: Any] }
+            .first ?? quant
         guard let bits = entry["bits"] as? Int ?? quant["bits"] as? Int,
               let groupSize = entry["group_size"] as? Int ?? quant["group_size"] as? Int else {
             return nil
         }
         let rawMode = (entry["mode"] as? String ?? quant["mode"] as? String ?? "affine").lowercased()
-        let mode: QuantizationMode = switch rawMode {
-        case "mxfp4": .mxfp4
-        case "mxfp8": .mxfp8
-        default: .affine
+        let mode: QuantizationMode
+        switch rawMode {
+        case "affine": mode = .affine
+        case "mxfp4": mode = .mxfp4
+        case "mxfp8": mode = .mxfp8
+        case "nvfp4":
+            throw .inferenceError("ngram row store: nvfp4 quantization is not supported for SSD-resident PLE tables")
+        default:
+            throw .inferenceError("ngram row store: unsupported quantization mode '\(rawMode)' for SSD-resident PLE tables")
         }
         let candidate = NGramQuantization(groupSize: groupSize, bits: bits, mode: mode)
         return (try? validateQuantization(candidate, first: first))?.0
     }
 
-    private static func inferQuantizationFromGeometry(first: RawShardRecord) -> NGramQuantization? {
+    private static func candidateQuantizationKeys(for prefix: String) -> [String] {
+        var bare = prefix
+        for stripped in ["model.language_model.", "language_model.model.", "language_model.", "model."] {
+            if bare.hasPrefix(stripped) {
+                bare = String(bare.dropFirst(stripped.count))
+                break
+            }
+        }
+        var bases = [prefix, bare, "model.\(bare)", "model.language_model.\(bare)", "language_model.\(bare)"]
+        if prefix.hasSuffix(".shards") {
+            let trimmed = String(prefix.dropLast(".shards".count))
+            bases.append(trimmed)
+        }
+        var keys: [String] = []
+        for base in bases {
+            keys.append("\(base).0")
+            keys.append("\(base).shards.0")
+            keys.append("\(base).shard_0")
+            keys.append(base)
+        }
+        return keys
+    }
+
+    private static func inferQuantizationFromGeometry(first: RawShardRecord) throws(BasaltError) -> NGramQuantization? {
         let totalBits = first.weightCols * 32
         guard first.groupCount > 0, totalBits % first.groupCount == 0 else { return nil }
         let product = totalBits / first.groupCount
         if first.biasesDType == nil && first.scalesDType == .uint8 {
+            if product == 64 {
+                throw .inferenceError("ngram row store: nvfp4 quantization is not supported for SSD-resident PLE tables")
+            }
             if product == 128 { return NGramQuantization(groupSize: 32, bits: 4, mode: .mxfp4) }
             if product == 256 { return NGramQuantization(groupSize: 32, bits: 8, mode: .mxfp8) }
         }

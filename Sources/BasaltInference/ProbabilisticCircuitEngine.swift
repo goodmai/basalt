@@ -24,25 +24,33 @@ public enum ProbabilisticCircuitEngine {
             throw .invalidRequestStructure(details: "circuit: evidenceBatch must not be empty")
         }
         var severed: Set<Int> = []
+        var canonicalInterventions: [CircuitVariableID: CircuitValue] = [:]
         if !interventions.isEmpty {
             guard let causal = circuit.causal else {
                 throw .invalidRequestStructure(details: "circuit: interventions require a causal overlay")
             }
-            try ProbabilisticCircuitEvaluator.validateAssignmentMap(interventions, against: circuit.variableDomains, label: "interventions")
-            for variable in interventions.keys {
+            canonicalInterventions = try ProbabilisticCircuitEvaluator.validateAssignmentMap(
+                interventions, against: circuit.variableDomains, label: "interventions"
+            )
+            for variable in canonicalInterventions.keys {
                 if let indices = causal.mechanismNodeIndices[variable] {
                     severed.formUnion(indices)
                 }
             }
         }
-        for row in evidenceBatch {
+        let canonicalBatch = try evidenceBatch.map { row throws(BasaltError) -> [CircuitVariableID: CircuitValue] in
             try ProbabilisticCircuitEvaluator.validateAssignmentMap(row, against: circuit.variableDomains, label: "evidence")
         }
+        let severedWeights = ProbabilisticCircuitEvaluator.severedEdgeLogWeights(
+            circuit, interventions: canonicalInterventions, severedNodes: severed
+        )
         let batchRoot = buildBatchGraph(
-            circuit, evidenceBatch: evidenceBatch, interventions: interventions, severed: severed
+            circuit, evidenceBatch: canonicalBatch, interventions: canonicalInterventions,
+            severed: severed, severedWeights: severedWeights
         )
         let logZRoot = buildBatchGraph(
-            circuit, evidenceBatch: [[:]], interventions: interventions, severed: severed
+            circuit, evidenceBatch: [[:]], interventions: canonicalInterventions,
+            severed: severed, severedWeights: severedWeights
         )
         eval(batchRoot, logZRoot)
         let logZ = logZRoot.asArray(Float.self)[0]
@@ -55,16 +63,16 @@ public enum ProbabilisticCircuitEngine {
         _ circuit: ValidatedProbabilisticCircuit,
         evidenceBatch: [[CircuitVariableID: CircuitValue]],
         interventions: [CircuitVariableID: CircuitValue],
-        severed: Set<Int>
+        severed: Set<Int>,
+        severedWeights: [Int: [Double]]
     ) -> MLXArray {
-        let batchSize = evidenceBatch.count
         var nodeArrays: [MLXArray] = []
         nodeArrays.reserveCapacity(circuit.nodes.count)
         for idx in 0..<circuit.nodes.count {
             let node = circuit.nodes[idx]
             let isSevered = severed.contains(idx)
             let arr = evaluateNodeMLX(
-                node, isSevered: isSevered, batchSize: batchSize,
+                node, isSevered: isSevered, severedWeights: severedWeights[idx],
                 nodeArrays: nodeArrays, evidenceBatch: evidenceBatch, interventions: interventions
             )
             nodeArrays.append(arr)
@@ -75,7 +83,7 @@ public enum ProbabilisticCircuitEngine {
     private static func evaluateNodeMLX(
         _ node: ValidatedCircuitNode,
         isSevered: Bool,
-        batchSize: Int,
+        severedWeights: [Double]?,
         nodeArrays: [MLXArray],
         evidenceBatch: [[CircuitVariableID: CircuitValue]],
         interventions: [CircuitVariableID: CircuitValue]
@@ -105,14 +113,21 @@ public enum ProbabilisticCircuitEngine {
             return acc
         case .sum(let children, let logWeights):
             let stacked = MLX.stacked(children.map { nodeArrays[$0] }, axis: 1)
-            if isSevered { return safeLogSumExp(stacked) }
-            let w = MLXArray(logWeights.map(Float.init), [1, children.count])
-            return safeLogSumExp(stacked + w)
+            return weightedSumMLX(stacked: stacked, logWeights: severedWeights ?? logWeights)
         case .monarchSum(let monarch):
             let stacked = MLX.stacked(monarch.children.map { nodeArrays[$0] }, axis: 1)
-            if isSevered { return safeLogSumExp(stacked) }
-            return evaluateMonarchMLX(monarch, childMat: stacked, batchSize: batchSize)
+            if let severedWeights {
+                return weightedSumMLX(stacked: stacked, logWeights: severedWeights)
+            }
+            return evaluateMonarchMLX(monarch, childMat: stacked, batchSize: evidenceBatch.count)
         }
+    }
+
+    private static func weightedSumMLX(stacked: MLXArray, logWeights: [Double]) -> MLXArray {
+        let negInf = MLXArray(-Float.infinity)
+        let w = MLXArray(logWeights.map(Float.init), [1, logWeights.count])
+        let masked = MLX.where((w .== negInf) .&& .!MLX.isNaN(stacked), negInf, stacked + w)
+        return safeLogSumExp(masked)
     }
 
     private static func leafArray(
@@ -140,7 +155,7 @@ public enum ProbabilisticCircuitEngine {
         return MLXArray(vals, [evidenceBatch.count])
     }
 
-    private static func safeLogSumExp(_ matrix: MLXArray) -> MLXArray {
+    package static func safeLogSumExp(_ matrix: MLXArray) -> MLXArray {
         let negInf = MLXArray(-Float.infinity)
         let zero = MLXArray(Float(0.0))
         let tiny = MLXArray(Float.leastNormalMagnitude)
@@ -148,10 +163,11 @@ public enum ProbabilisticCircuitEngine {
         let finiteMax = MLX.where(rowMax .== negInf, zero, rowMax)
         let expSum = MLX.sum(MLX.exp(matrix - finiteMax), axis: -1)
         let computed = finiteMax.squeezed(axis: -1) + MLX.log(MLX.maximum(expSum, tiny))
-        return MLX.where(expSum .> zero, computed, negInf)
+        let base = MLX.where(expSum .> zero, computed, negInf)
+        return MLX.where(MLX.isNaN(expSum), expSum, base)
     }
 
-    private static func evaluateMonarchMLX(
+    package static func evaluateMonarchMLX(
         _ monarch: ValidatedMonarchSum,
         childMat: MLXArray,
         batchSize: Int
@@ -161,9 +177,11 @@ public enum ProbabilisticCircuitEngine {
         let negInf = MLXArray(-Float.infinity)
         let zero = MLXArray(Float(0.0))
         let tiny = MLXArray(Float.leastNormalMagnitude)
-        let rowMax = MLX.max(childMat, axis: -1, keepDims: true)
+        let activeMask = MLXArray(monarch.expandedLogWeights.map { $0 != -.infinity }, [1, b1 * b2])
+        let maskedChildMat = MLX.where(activeMask, childMat, negInf)
+        let rowMax = MLX.max(maskedChildMat, axis: -1, keepDims: true)
         let finiteMax = MLX.where(rowMax .== negInf, zero, rowMax)
-        let expVals = MLX.exp(childMat - finiteMax).reshaped([batchSize, b2, b1, 1])
+        let expVals = MLX.where(activeMask, MLX.exp(maskedChildMat - finiteMax), zero).reshaped([batchSize, b2, b1, 1])
         let right = MLXArray(monarch.rightBlocks.map(Float.init), [1, b2, b1, b1])
         let stage1 = MLX.matmul(right, expVals).squeezed(axis: -1).transposed(0, 2, 1)
         let left = MLXArray(monarch.leftBlocks.map(Float.init), [1, b1, b2, b2])
@@ -171,6 +189,8 @@ public enum ProbabilisticCircuitEngine {
         let alpha = MLXArray(monarch.outputWeights.map(Float.init), [1, b1, b2])
         let sumVal = MLX.sum(stage2 * alpha, axes: [1, 2])
         let computed = finiteMax.squeezed(axis: -1) + MLX.log(MLX.maximum(sumVal, tiny)) - MLXArray(Float(monarch.logTotalWeight))
-        return MLX.where(sumVal .> zero, computed, negInf)
+        let base = MLX.where(sumVal .> zero, computed, negInf)
+        let withSumNaN = MLX.where(MLX.isNaN(sumVal), sumVal, base)
+        return MLX.where(MLX.any(MLX.isNaN(childMat), axis: -1), MLXArray(Float.nan), withSumNaN)
     }
 }

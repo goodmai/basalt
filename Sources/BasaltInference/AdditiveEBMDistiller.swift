@@ -47,7 +47,7 @@ extension MLXInferenceEngine {
         let report = try await Self.labRun(container, "additive EBM distillation") { context in
             try AdditiveEBMDistiller.distill(request, context: context)
         }
-        guard modelEpoch == epoch else {
+        guard self.container === container, modelEpoch == epoch else {
             throw .inferenceError("the model changed while additive EBM distillation ran; retry")
         }
         return report
@@ -102,6 +102,7 @@ public enum AdditiveEBMDistiller {
         var perPromptProbs: [[Double]] = []
         perPromptProbs.reserveCapacity(tokenBatches.count)
         for tokens in tokenBatches {
+            try checkCancellation()
             let logits = try forwardLastLogits(model: model, tokens: tokens)
             let probs = try conceptProbabilities(from: logits, concepts: concepts, temperature: options.temperature)
             perPromptProbs.append(probs)
@@ -141,6 +142,7 @@ extension AdditiveEBMDistiller {
         var offset = 0
         var lastLogits: MLXArray?
         while offset < tokens.count {
+            try checkCancellation()
             let end = min(offset + chunkSize, tokens.count)
             let chunk = Array(tokens[offset..<end])
             let logits = MLXInferenceEngine.forward(model, probe: nil, chunk, cache: cache, state: &state)
@@ -228,7 +230,7 @@ extension AdditiveEBMDistiller {
         return joint.map { ($0 + smoothing) / denom }
     }
 
-    private static func resolveProbe(
+    package static func resolveProbe(
         _ probe: AdditiveConceptProbe,
         tokenizer: any MLXLMCommon.Tokenizer
     ) throws(BasaltError) -> ResolvedConceptProbe {
@@ -256,10 +258,19 @@ extension AdditiveEBMDistiller {
             }
         }
         let unique = Array(Set(resolved)).sorted()
-        if required && unique.isEmpty {
+        let supplied = !(ids ?? []).isEmpty || !(tokens ?? []).isEmpty
+        if (required || supplied) && unique.isEmpty {
             throw .invalidRequestStructure(details: "kl_decompose: '\(label)' resolved to zero tokens")
         }
         return unique
+    }
+
+    private static func checkCancellation() throws(BasaltError) {
+        do {
+            try Task.checkCancellation()
+        } catch {
+            throw .inferenceError("additive EBM distillation was cancelled; the model is unchanged")
+        }
     }
 
     private static func sigmoid(_ x: Double) -> Double {

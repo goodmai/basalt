@@ -23,6 +23,7 @@ public enum AdditiveEnergyKLCore {
     public static func klDivergence(logP: Span<Double>, logQ: Span<Double>) -> Double {
         guard logP.count == logQ.count else { return .nan }
         var acc = 0.0
+        var hasInfinity = false
         for i in logP.indices {
             let lp = logP[i]
             let lq = logQ[i]
@@ -31,11 +32,14 @@ public enum AdditiveEnergyKLCore {
             if lp == .infinity { return .nan }
             let p = exp(lp)
             if p == 0.0 { continue }
-            if lq == -.infinity { return .infinity }
+            if lq == -.infinity {
+                hasInfinity = true
+                continue
+            }
             if lq == .infinity { return .nan }
-            acc += p * (lp - lq)
+            if !hasInfinity { acc += p * (lp - lq) }
         }
-        return acc
+        return hasInfinity ? .infinity : acc
     }
 
     public static func klDivergence(logP: [Double], logQ: [Double]) -> Double {
@@ -127,6 +131,12 @@ extension AdditiveEnergyKLCore {
             let uniform = [Double](repeating: -log(Double(stateCount)), count: stateCount)
             return IPFProjectionResult(logQ: uniform, iterationsUsed: 0, maxMarginalError: 0, converged: true)
         }
+        guard options.maxIterations >= 1 else {
+            let uniform = [Double](repeating: -log(Double(stateCount)), count: stateCount)
+            let partitions = scopes.map { buildPartition(logP: logP, cardinalities: cardinalities, scope: $0) }
+            let err = computeMaxMarginalError(logQ: uniform, partitions: partitions)
+            return IPFProjectionResult(logQ: uniform, iterationsUsed: 0, maxMarginalError: err, converged: err <= options.tolerance)
+        }
         if scopes.contains(where: { $0.count == cardinalities.count }) {
             return IPFProjectionResult(logQ: logP, iterationsUsed: 1, maxMarginalError: 0, converged: true)
         }
@@ -145,7 +155,8 @@ extension AdditiveEnergyKLCore {
         candidateOrder: Int,
         options: AdditiveIPFOptions = AdditiveIPFOptions()
     ) -> [AdditiveKLModeCandidate] {
-        guard candidateOrder >= 1, candidateOrder <= cardinalities.count,
+        guard options.maxIterations >= 1,
+              candidateOrder >= 1, candidateOrder <= cardinalities.count,
               baseOrder >= 0, baseOrder < candidateOrder else { return [] }
         let baseScopes = baseOrder == 0 ? [] : subsets(of: cardinalities.count, size: baseOrder)
         let baseFit = projectMProjection(logP: logP, cardinalities: cardinalities, scopes: baseScopes, options: options)
@@ -275,6 +286,10 @@ extension AdditiveEnergyKLCore {
         options: AdditiveIPFOptions
     ) -> IPFProjectionResult {
         var logQ = [Double](repeating: -log(Double(stateCount)), count: stateCount)
+        guard options.maxIterations >= 1 else {
+            let err = computeMaxMarginalError(logQ: logQ, partitions: partitions)
+            return IPFProjectionResult(logQ: logQ, iterationsUsed: 0, maxMarginalError: err, converged: err <= options.tolerance)
+        }
         var lastError = Double.infinity
         var used = 0
         for iter in 1...options.maxIterations {

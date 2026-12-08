@@ -72,37 +72,22 @@ public final class SARMRewardHead: Module, RewardScoringHead {
     }
 
     public func save(to directory: URL, prefix: String = "sarm_head") throws {
-        try withTaskCancellationShield {
-            try config.validate(prefix: "sarm")
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            _ = Darwin.chmod(directory.path, 0o700)
-            let (configName, weightsName) = Self.artifactNames(prefix: prefix)
-            let configData = try JSONEncoder().encode(config)
-            try Self.atomicWriteFile(configData, to: directory.appending(component: configName))
-            let weights = Dictionary(uniqueKeysWithValues: parameters().flattened())
-            eval(Array(weights.values))
-            let tempWeights = directory.appending(component: ".\(weightsName).\(UUID().uuidString).tmp.safetensors")
-            let finalWeights = directory.appending(component: weightsName)
-            var keepTemp = false
-            defer {
-                if !keepTemp { try? FileManager.default.removeItem(at: tempWeights) }
-            }
-            try MLX.save(arrays: weights, url: tempWeights)
-            guard Darwin.chmod(tempWeights.path, 0o600) == 0 else {
-                throw BasaltError.inferenceError("sarm: chmod 0600 failed on \(tempWeights.path)")
-            }
-            guard Darwin.rename(tempWeights.path, finalWeights.path) == 0 else {
-                throw BasaltError.inferenceError("sarm: atomic rename failed for \(finalWeights.path)")
-            }
-            keepTemp = true
-        }
+        try config.validate(prefix: "sarm")
+        let configData = try JSONEncoder().encode(config)
+        try RewardHeadLoader.saveArtifacts(
+            to: directory,
+            names: Self.artifactNames(prefix: prefix),
+            configData: configData,
+            module: self,
+            prefix: "sarm"
+        )
     }
 
-    public static func load(from path: String, prefix: String = "sarm_head") throws -> SARMRewardHead {
+    public static func load(
+        from path: String,
+        prefix: String = "sarm_head",
+        expectedInputDim: Int? = nil
+    ) throws -> SARMRewardHead {
         let expanded = (path as NSString).expandingTildeInPath
         try RewardHeadLoader.verifyNotSymlink(at: expanded, prefix: "sarm")
         let url = URL(fileURLWithPath: expanded)
@@ -119,7 +104,12 @@ public final class SARMRewardHead: Module, RewardScoringHead {
             throw BasaltError.invalidRequestStructure(details: "sarm: cannot decode config at \(configURL.path)")
         }
         try config.validate(prefix: "sarm")
-        try RewardHeadLoader.verifyRegularFile(at: weightsURL.path, prefix: "sarm")
+        if let expectedInputDim, config.inputDim != expectedInputDim {
+            throw BasaltError.invalidRequestStructure(
+                details: "sarm: head inputDim \(config.inputDim) does not match model hiddenDim \(expectedInputDim)"
+            )
+        }
+        try RewardHeadLoader.verifyRegularFile(at: weightsURL.path, maxBytes: RewardHeadLoader.maxWeightsBytes, prefix: "sarm")
         let head = SARMRewardHead(config: config)
         do {
             let arrays = try MLX.loadArrays(url: weightsURL)
@@ -132,6 +122,7 @@ public final class SARMRewardHead: Module, RewardScoringHead {
                 details: "sarm: cannot load weights at \(weightsURL.path): \(error.localizedDescription)"
             )
         }
+        try RewardHeadLoader.verifyFiniteParameters(of: head, prefix: "sarm")
         return head
     }
 
@@ -155,26 +146,5 @@ public final class SARMRewardHead: Module, RewardScoringHead {
             return ("sarm_config.json", "sarm_head.safetensors")
         }
         return ("\(prefix)_config.json", "\(prefix).safetensors")
-    }
-
-    private static func atomicWriteFile(_ data: Data, to destination: URL) throws {
-        let dir = destination.deletingLastPathComponent()
-        let temp = dir.appending(component: ".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
-        let fd = Darwin.open(temp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw BasaltError.inferenceError("sarm: cannot create temp file \(temp.path)")
-        }
-        var committed = false
-        defer {
-            if !committed { try? FileManager.default.removeItem(at: temp) }
-        }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        try handle.write(contentsOf: data)
-        try handle.synchronize()
-        try handle.close()
-        guard Darwin.rename(temp.path, destination.path) == 0 else {
-            throw BasaltError.inferenceError("sarm: atomic rename failed for \(destination.path)")
-        }
-        committed = true
     }
 }

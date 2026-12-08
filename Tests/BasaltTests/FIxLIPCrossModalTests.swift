@@ -1,20 +1,23 @@
 import ArgumentParser
+import CoreGraphics
 import Foundation
 import Hummingbird
 import HummingbirdTesting
 import HTTPTypes
+import ImageIO
 import MLX
 import MLXEmbedders
 import MLXLMCommon
 import MLXNN
 import NIOCore
 import Testing
+import UniformTypeIdentifiers
 @testable import BasaltCLI
 @testable import BasaltCore
 @testable import BasaltInference
 @testable import BasaltServer
 
-private struct CubicCrossModalGame {
+struct CubicCrossModalGame {
     let nImg = 3
     let nTxt = 2
     let constant = 0.25
@@ -136,16 +139,19 @@ struct FIxLIPCrossModalCoreTests {
             dataset: dataset, method: .proxyshap, exact: false, surrogate: StubProxySurrogate(tagValue: 1.25))
         #expect(custom.imageScores == [1.25, 1.25, 1.25])
         #expect(custom.textScores == [-1.25, -1.25])
-        let treeProxy = try CrossModalBanzhafSolver.solve(
-            dataset: dataset, method: .proxyshap, exact: false, surrogate: CrossModalProxySHAPSurrogate())
+        let ridgeProxy = try CrossModalBanzhafSolver.solve(
+            dataset: dataset, method: .proxyshap, exact: false, surrogate: CrossModalRidgeProxySurrogate())
         for i in 0 ..< game.nImg {
-            #expect(abs(treeProxy.imageScores[i] - expectedFirst.image[i]) < 0.25)
+            #expect(abs(ridgeProxy.imageScores[i] - expectedFirst.image[i]) < 0.12)
         }
         for i in 0 ..< game.nImg {
             for j in 0 ..< game.nTxt {
-                #expect(abs(treeProxy.crossModalMatrix[i][j] - expectedMatrix[i][j]) < 0.40)
+                #expect(abs(ridgeProxy.crossModalMatrix[i][j] - expectedMatrix[i][j]) < 0.25)
             }
         }
+        #expect((ridgeProxy.surrogateR2 ?? 0) > 0.90)
+        let treeNoMSR = try CrossModalProxySHAPSurrogate(applyMSRResidual: false).estimate(from: dataset)
+        #expect(!treeNoMSR.msrResidualApplied && (treeNoMSR.surrogateR2 ?? 0) > 0.90)
     }
 
     @Test("Deletion and insertion curves are monotone on positive additive games with insertion AUC > deletion AUC")
@@ -178,6 +184,18 @@ struct FIxLIPCrossModalCoreTests {
         #expect(throws: BasaltError.self) { _ = try CrossModalBanzhafSolver.solveExact(dataset: nanDataset) }
         #expect(throws: BasaltError.self) { _ = try CrossModalBanzhafSolver.solveMSR(dataset: nanDataset) }
         #expect(throws: BasaltError.self) { _ = try CrossModalRidgeProxySurrogate().estimate(from: nanDataset) }
+        #expect(throws: BasaltError.self) { _ = try CrossModalProxySHAPSurrogate().estimate(from: nanDataset) }
+        let overflowDataset = CrossModalCoalitionDataset(
+            imagePlayerCount: 1, textPlayerCount: 1, maskProb: 0.5,
+            coalitions: coalitions,
+            values: [1e160, -1e160, 1e160, -1e160],
+            anchors: CrossModalAnchors(empty: 0.0, full: 0.0))
+        let overflowErr = #expect(throws: BasaltError.self) {
+            _ = try CrossModalProxySHAPSurrogate(applyMSRResidual: false).estimate(from: overflowDataset)
+        }
+        if case .nonFiniteLogits = overflowErr {} else {
+            Issue.record("expected nonFiniteLogits, got \(String(describing: overflowErr))")
+        }
         let infAnchor = CrossModalCoalitionDataset(
             imagePlayerCount: 1, textPlayerCount: 1, maskProb: 0.5,
             coalitions: coalitions, values: [0.0, 1.0, 1.0, 2.0], anchors: CrossModalAnchors(empty: 0.0, full: Double.infinity))

@@ -60,11 +60,22 @@ extension MCPToolCatalog {
                     "description": "Optional exact target probability table over all states in row-major order",
                     "items": ["type": "number"],
                 ],
+                "targetLogProbabilities": [
+                    "type": "array",
+                    "description": "Optional exact target log-probability table over all states in row-major order",
+                    "items": ["type": "number"],
+                ],
                 "maxOrder": [
                     "type": "integer",
                     "minimum": 1,
                     "maximum": AdditiveKLLimits.maxKLOrder,
                     "description": "Maximum interaction order to project (1..3, default 3)",
+                ],
+                "topCandidateCount": [
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": AdditiveKLLimits.maxCandidateModes,
+                    "description": "Maximum next-mode interaction candidates to return (1..256, default 16)",
                 ],
                 "ipfIterations": [
                     "type": "integer",

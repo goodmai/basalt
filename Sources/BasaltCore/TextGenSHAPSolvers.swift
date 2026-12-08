@@ -58,7 +58,8 @@ public enum ShapleyCoalitionSolver: Sendable {
         return order.map { ($0, counts[$0] ?? 1.0) }
     }
 
-    public static func solve(spanCount: Int, observations: [ShapleyGameObservation]) -> TextGenShapleySolution {
+    public static func solve(spanCount: Int, observations: [ShapleyGameObservation]) throws(BasaltError) -> TextGenShapleySolution {
+        try validateObservations(observations)
         guard spanCount > 0 else { return TextGenShapleySolution(values: [], emptyValue: 0, fullValue: 0, exact: true) }
         let fullMask: UInt64 = spanCount >= 64 ? UInt64.max : (UInt64(1) << UInt64(spanCount)) - 1
         var byMask: [UInt64: Double] = [:]
@@ -66,9 +67,15 @@ public enum ShapleyCoalitionSolver: Sendable {
         let vEmpty = byMask[0] ?? 0.0
         let vFull = byMask[fullMask] ?? vEmpty
         if spanCount <= exactThreshold, byMask.count == (1 << spanCount) {
-            return solveExact(spanCount: spanCount, values: byMask, vEmpty: vEmpty, vFull: vFull)
+            return try solveExact(spanCount: spanCount, values: byMask, vEmpty: vEmpty, vFull: vFull)
         }
-        return solvePairedWLS(spanCount: spanCount, observations: observations, vEmpty: vEmpty, vFull: vFull)
+        return try solvePairedWLS(
+            spanCount: spanCount,
+            observations: observations,
+            vEmpty: vEmpty,
+            vFull: vFull,
+            importanceSampled: spanCount > exactThreshold
+        )
     }
 
     public static func solveExact(
@@ -76,7 +83,13 @@ public enum ShapleyCoalitionSolver: Sendable {
         values: [UInt64: Double],
         vEmpty: Double,
         vFull: Double
-    ) -> TextGenShapleySolution {
+    ) throws(BasaltError) -> TextGenShapleySolution {
+        guard vEmpty.isFinite, vFull.isFinite, values.values.allSatisfy(\.isFinite) else {
+            throw .invalidRequestStructure(details: "shapley: values must be finite")
+        }
+        guard spanCount > 0 else {
+            return TextGenShapleySolution(values: [], emptyValue: vEmpty, fullValue: vFull, exact: true)
+        }
         let fact = factorials(upTo: spanCount)
         let nFact = fact[spanCount]
         var phi = Array(repeating: 0.0, count: spanCount)
@@ -93,6 +106,9 @@ public enum ShapleyCoalitionSolver: Sendable {
             }
             phi[i] = sum
         }
+        guard phi.allSatisfy(\.isFinite) else {
+            throw .inferenceError("shapley: non-finite exact solution")
+        }
         return TextGenShapleySolution(values: phi, emptyValue: vEmpty, fullValue: vFull, exact: true)
     }
 
@@ -100,8 +116,13 @@ public enum ShapleyCoalitionSolver: Sendable {
         spanCount: Int,
         observations: [ShapleyGameObservation],
         vEmpty: Double,
-        vFull: Double
-    ) -> TextGenShapleySolution {
+        vFull: Double,
+        importanceSampled: Bool = false
+    ) throws(BasaltError) -> TextGenShapleySolution {
+        guard vEmpty.isFinite, vFull.isFinite else {
+            throw .invalidRequestStructure(details: "shapley: boundary values must be finite")
+        }
+        try validateObservations(observations)
         guard spanCount > 1 else {
             return TextGenShapleySolution(
                 values: spanCount == 1 ? [vFull - vEmpty] : [],
@@ -119,31 +140,42 @@ public enum ShapleyCoalitionSolver: Sendable {
         for obs in observations where obs.mask != 0 && obs.mask != fullMask {
             let k = obs.mask.nonzeroBitCount
             guard k > 0, k < spanCount else { continue }
-            let weight = LogCombinatorics.shapleyKernelWeight(featureCount: spanCount, size: k) * max(obs.weight, 1e-12)
+            let weight = importanceSampled
+                ? obs.weight
+                : LogCombinatorics.shapleyKernelWeight(featureCount: spanCount, size: k) * obs.weight
+            guard weight > 0.0 else { continue }
             polyObs.append(CoalitionObservation(
                 mask: .fromBitmask(obs.mask, featureCount: spanCount),
                 value: obs.value,
                 weight: weight
             ))
         }
-        if let explanation = try? PolySHAPCore.solve(
+        let explanation = try PolySHAPCore.solve(
             featureCount: spanCount,
             observations: polyObs,
             config: PolySHAPConfig(frontier: .full(order: 1), kernel: .shapley, index: .shapley),
             isExact: false
-        ) {
-            var phi = Array(repeating: 0.0, count: spanCount)
-            for entry in explanation.entries where entry.subset.indices.count == 1 {
-                phi[entry.subset.indices[0]] = entry.value
-            }
-            return TextGenShapleySolution(values: phi, emptyValue: vEmpty, fullValue: vFull, exact: false)
+        )
+        var phi = Array(repeating: 0.0, count: spanCount)
+        for entry in explanation.entries where entry.subset.indices.count == 1 {
+            phi[entry.subset.indices[0]] = entry.value
         }
-        let uniform = Array(repeating: (vFull - vEmpty) / Double(spanCount), count: spanCount)
-        return TextGenShapleySolution(values: uniform, emptyValue: vEmpty, fullValue: vFull, exact: false)
+        guard phi.allSatisfy(\.isFinite) else {
+            throw .inferenceError("shapley: non-finite WLS solution")
+        }
+        return TextGenShapleySolution(values: phi, emptyValue: vEmpty, fullValue: vFull, exact: false)
     }
 }
 
 private extension ShapleyCoalitionSolver {
+    static func validateObservations(_ observations: [ShapleyGameObservation]) throws(BasaltError) {
+        for obs in observations {
+            guard obs.value.isFinite, obs.weight.isFinite, obs.weight >= 0.0 else {
+                throw .invalidRequestStructure(details: "shapley: observation contains non-finite value or invalid weight")
+            }
+        }
+    }
+
     static func factorials(upTo n: Int) -> [Double] {
         var f = Array(repeating: 1.0, count: n + 1)
         if n >= 1 { for i in 1 ... n { f[i] = f[i - 1] * Double(i) } }

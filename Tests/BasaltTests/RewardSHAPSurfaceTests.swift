@@ -1,4 +1,5 @@
 import ArgumentParser
+import Darwin
 import Foundation
 import Hummingbird
 import HummingbirdTesting
@@ -34,25 +35,20 @@ struct RewardSHAPSurfaceTests {
         #expect(request.source == .implicitDPO && request.granularity == .span && request.estimator == .faithSHAP)
         #expect(request.baseline == .mask && request.samples == 12 && request.spans == ["First", "Second"] && parsed.json)
 
-        let conflictHeadOnDPO = try #require(try XrayCommand.parseAsRoot([
-            "reward-shap", "m", "--prompt", "p", "--response", "r", "--source", "implicit_dpo", "--head-path", "/tmp/h",
-        ]) as? XrayCommand.RewardSHAP)
-        #expect(throws: ValidationError.self) { _ = try conflictHeadOnDPO.buildRequest() }
-
-        let missingHeadOnRM = try #require(try XrayCommand.parseAsRoot([
-            "reward-shap", "m", "--prompt", "p", "--response", "r", "--source", "reward_head",
-        ]) as? XrayCommand.RewardSHAP)
-        #expect(throws: ValidationError.self) { _ = try missingHeadOnRM.buildRequest() }
-
-        let conflictSpanOnSentence = try #require(try XrayCommand.parseAsRoot([
-            "reward-shap", "m", "--prompt", "p", "--response", "r", "--granularity", "sentence", "--span", "r",
-        ]) as? XrayCommand.RewardSHAP)
-        #expect(throws: ValidationError.self) { _ = try conflictSpanOnSentence.buildRequest() }
-
-        let oddSamplesPaired = try #require(try XrayCommand.parseAsRoot([
-            "reward-shap", "m", "--prompt", "p", "--response", "r", "--estimator", "paired_kernel", "--samples", "9",
-        ]) as? XrayCommand.RewardSHAP)
-        #expect(throws: ValidationError.self) { _ = try oddSamplesPaired.buildRequest() }
+        for invalidArgs in [
+            ["reward-shap", "m", "--prompt", "p", "--response", "r", "--source", "implicit_dpo", "--head-path", "/tmp/h"],
+            ["reward-shap", "m", "--prompt", "p", "--response", "r", "--source", "reward_head"],
+            ["reward-shap", "m", "--prompt", "p", "--response", "r", "--granularity", "sentence", "--span", "r"],
+            ["reward-shap", "m", "--prompt", "p", "--response", "r", "--estimator", "paired_kernel", "--samples", "9"],
+            ["reward-shap", "m", "--prompt", "p", "--response", "r", "--top-k", "200"],
+        ] {
+            do {
+                _ = try XrayCommand.parseAsRoot(invalidArgs)
+                Issue.record("Expected validation error for \(invalidArgs)")
+            } catch {
+                #expect(XrayCommand.exitCode(for: error) == .validationFailure)
+            }
+        }
 
         let sol = ShapleySolution(
             estimator: .faithSHAP, baselineValue: 0.1, fullValue: 1.3, mainEffects: [0.5, 0.4],
@@ -174,5 +170,83 @@ struct RewardSHAPSurfaceTests {
         #expect(openOut.lines.count == 2)
         #expect(openOut.lines[0].contains("\"result\"") && openOut.lines[0].contains("efficiencyError"))
         #expect(openOut.lines[1].contains("\"error\""))
+    }
+}
+
+extension RewardSHAPSurfaceTests {
+    @Test("RewardSHAPPathPolicy checks containment before open, expands configuredRoots, and avoids FIFO hang with O_NONBLOCK")
+    func containmentBeforeOpenConfiguredRootsAndFIFO() throws {
+        let roots = RewardSHAPPathPolicy.configuredRoots(
+            environment: ["BASALT_REWARD_HEAD_ROOTS": " ~/heads :  : /tmp/other-heads "]
+        )
+        #expect(roots.count == 2)
+        #expect(roots[0].path == ("~/heads" as NSString).expandingTildeInPath)
+        #expect(roots[1].path == "/tmp/other-heads")
+
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "shap-rm-containment-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let allowed = scratch.appending(component: "allowed")
+        let outside = scratch.appending(component: "outside")
+        try FileManager.default.createDirectory(at: allowed, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        let outsideFIFO = outside.appending(component: "pipe")
+        let insideFIFO = allowed.appending(component: "pipe")
+        #expect(Darwin.mkfifo(outsideFIFO.path, 0o600) == 0)
+        #expect(Darwin.mkfifo(insideFIFO.path, 0o600) == 0)
+
+        let outsideMissing = outside.appending(component: "does-not-exist")
+        var fifoMessage = ""
+        var missingMessage = ""
+        do {
+            _ = try RewardSHAPPathPolicy.validateHeadPath(outsideFIFO.path, allowedRoots: [allowed])
+            Issue.record("Expected containment failure for outside FIFO")
+        } catch {
+            fifoMessage = error.localizedDescription
+        }
+        do {
+            _ = try RewardSHAPPathPolicy.validateHeadPath(outsideMissing.path, allowedRoots: [allowed])
+            Issue.record("Expected containment failure for outside missing path")
+        } catch {
+            missingMessage = error.localizedDescription
+        }
+        #expect(fifoMessage == missingMessage)
+        #expect(fifoMessage.contains("must reside inside an allowed root"))
+
+        #expect(throws: BasaltError.self) {
+            _ = try RewardSHAPPathPolicy.validateHeadPath(insideFIFO.path, allowedRoots: [allowed])
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try RewardSHAPHeadLoader.loadScalarProjectionHead(from: insideFIFO.path, expectedHiddenDim: 64)
+        }
+    }
+
+    @Test("DialogueSegmenter rejects custom spans that jump backward from response into prompt")
+    func outOfOrderCustomSpanRejection() throws {
+        let ordered = try DialogueSegmenter.segmentWithContext(
+            prompt: "Alpha Beta",
+            response: "Gamma Delta",
+            granularity: .span,
+            customSpans: ["Beta", "Gamma"]
+        )
+        #expect(ordered.segments.count == 2)
+        #expect(ordered.segments[0].section == .prompt && ordered.segments[1].section == .response)
+
+        #expect(throws: BasaltError.self) {
+            _ = try DialogueSegmenter.segmentWithContext(
+                prompt: "Alpha Beta",
+                response: "Gamma Delta",
+                granularity: .span,
+                customSpans: ["Gamma", "Beta"]
+            )
+        }
+        #expect(throws: BasaltError.self) {
+            _ = try DialogueSegmenter.segmentWithContext(
+                prompt: "Alpha Beta",
+                response: "Gamma Delta",
+                granularity: .span,
+                customSpans: ["Delta", "Gamma"]
+            )
+        }
     }
 }

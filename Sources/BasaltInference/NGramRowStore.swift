@@ -27,15 +27,19 @@ public struct NGramQuantization: Sendable, Equatable, Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         groupSize = try container.decode(Int.self, forKey: .groupSize)
         bits = try container.decode(Int.self, forKey: .bits)
-        let rawMode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "affine"
-        mode = rawMode == "mxfp4" ? .mxfp4 : .affine
+        let rawMode = (try container.decodeIfPresent(String.self, forKey: .mode) ?? "affine").lowercased()
+        guard let parsed = QuantizationMode(rawValue: rawMode) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .mode, in: container, debugDescription: "unsupported NGramQuantization mode '\(rawMode)'")
+        }
+        mode = parsed
     }
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(groupSize, forKey: .groupSize)
         try container.encode(bits, forKey: .bits)
-        try container.encode(mode == .mxfp4 ? "mxfp4" : "affine", forKey: .mode)
+        try container.encode(mode.rawValue, forKey: .mode)
     }
 }
 
@@ -85,13 +89,16 @@ struct OwnedFileDescriptor: ~Copyable {
 
     init(opening url: URL, noCache: Bool = true) throws(BasaltError) {
         let resolved = url.resolvingSymlinksInPath().path
-        let fd = Darwin.open(resolved, O_RDONLY)
+        let fd = Darwin.open(resolved, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             throw .inferenceError("ngram row store: cannot open \(url.lastPathComponent): \(String(cString: strerror(errno)))")
         }
-        if noCache {
-            _ = Darwin.fcntl(fd, F_NOCACHE, 1)
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            throw .inferenceError("ngram row store: \(url.lastPathComponent) is not a regular file")
         }
+        if noCache { _ = Darwin.fcntl(fd, F_NOCACHE, 1) }
         rawDescriptor = fd
     }
 
@@ -153,9 +160,7 @@ public final class NGramRowStore {
     }
 
     public func lookup(_ indices: [Int]) throws(BasaltError) -> MLXArray {
-        guard !isClosed else {
-            throw .inferenceError("ngram row store: store is closed")
-        }
+        guard !isClosed else { throw .inferenceError("ngram row store: store is closed") }
         guard !indices.isEmpty else {
             return MLXArray.zeros([0, index.embedDim], dtype: index.outputDType)
         }
@@ -167,9 +172,7 @@ public final class NGramRowStore {
     }
 
     public func lookup(_ indices: MLXArray) throws(BasaltError) -> MLXArray {
-        guard !isClosed else {
-            throw .inferenceError("ngram row store: store is closed")
-        }
+        guard !isClosed else { throw .inferenceError("ngram row store: store is closed") }
         guard !indices.dtype.isFloatingPoint, indices.dtype != .bool, indices.dtype != .complex64 else {
             throw .inferenceError("ngram row store: indices must have integer dtype, got \(indices.dtype)")
         }
@@ -193,9 +196,7 @@ public final class NGramRowStore {
     }
 
     public func prefetch(_ indices: [Int]) throws(BasaltError) {
-        guard !isClosed else {
-            throw .inferenceError("ngram row store: store is closed")
-        }
+        guard !isClosed else { throw .inferenceError("ngram row store: store is closed") }
         try validateIndices(indices)
         guard !indices.isEmpty, cache.capacity > 0 else { return }
         let (uniqueRows, _) = Self.deduplicate(indices)
@@ -255,9 +256,7 @@ public final class NGramRowStore {
         let header = try shard.header(placeholders: [:], dropping: dropped)
         let files = FileManager.default
         do {
-            if files.fileExists(atPath: destinationURL.path) {
-                try files.removeItem(at: destinationURL)
-            }
+            if files.fileExists(atPath: destinationURL.path) { try files.removeItem(at: destinationURL) }
             try files.copyItem(at: sourceURL.resolvingSymlinksInPath(), to: destinationURL)
             try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destinationURL.path)
             let handle = try FileHandle(forWritingTo: destinationURL)
@@ -516,9 +515,7 @@ extension NGramRowStore {
 
 extension NGramRowStore {
     public func rawRowBytes(at row: Int) throws(BasaltError) -> [UInt8] {
-        guard !isClosed else {
-            throw .inferenceError("ngram row store: store is closed")
-        }
+        guard !isClosed else { throw .inferenceError("ngram row store: store is closed") }
         let location = try index.locate(row: row)
         if let slot = cache.touch(row) {
             var cached = [UInt8](repeating: 0, count: index.rowTotalBytes)

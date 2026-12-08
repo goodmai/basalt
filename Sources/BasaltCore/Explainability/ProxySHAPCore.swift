@@ -186,14 +186,9 @@ public enum CARTProxyTrainer: Sendable {
         config: ProxySHAPConfig
     ) throws(BasaltError) -> ProxyTreeEnsemble {
         try config.validate(featureCount: featureCount)
-        guard !observations.isEmpty else {
-            throw .invalidRequestStructure(details: "CARTProxyTrainer requires at least one observation")
-        }
+        try PolySHAPCore.validateObservations(observations, featureCount: featureCount)
         let masks = observations.map(\.mask)
         let values = observations.map(\.value)
-        guard values.allSatisfy(\.isFinite) else {
-            throw .invalidRequestStructure(details: "CARTProxyTrainer received non-finite observation values")
-        }
         let rawWeights = observations.map { $0.weight > 0.0 ? $0.weight : 1.0 }
         let totalW = rawWeights.reduce(0.0, +)
         let baseValue = zip(values, rawWeights).reduce(0.0) { $0 + $1.0 * $1.1 } / max(totalW, 1e-12)
@@ -289,9 +284,14 @@ public enum CARTProxyTrainer: Sendable {
         totalR: Double,
         context: TrainingContext
     ) -> Int? {
+        var weightedSumSq = 0.0
+        for i in indices {
+            let r = residuals[i]
+            weightedSumSq += context.weights[i] * r * r
+        }
         let parentScore = (totalR * totalR) / max(totalW, 1e-18)
         var bestFeature: Int?
-        var bestGain = 1e-12
+        var bestGain = max(1e-24, 1e-12 * weightedSumSq)
         for feature in 0 ..< context.featureCount {
             var w1 = 0.0
             var r1 = 0.0

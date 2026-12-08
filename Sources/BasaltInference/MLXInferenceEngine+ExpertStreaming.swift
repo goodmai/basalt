@@ -65,7 +65,12 @@ extension MLXInferenceEngine {
             return try await residentContainer(directory, autoPLEOnDisk: autoPLE)
         }
         if configuration.pleOnDisk {
-            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
+            let streamsPLE = await loaded.perform { ($0.model as? any Qwen4PLEHost)?.hasAttachedNGramRowStore == true }
+            if streamsPLE {
+                logger.info("Per-layer n-gram row store: \(directory.lastPathComponent) streams PLE rows via NGramRowStore")
+            } else {
+                logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) streams its routed experts, and an expert-streaming load keeps any per-layer token table resident")
+            }
         }
         if let details = await loaded.perform({ context -> (ByteCount, String?)? in
             ExpertStreamingLoader.store(in: context.model).map { ($0.capacity, $0.budgetPlan?.summary) }
@@ -153,11 +158,16 @@ extension MLXInferenceEngine {
     }
 
     private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL, automatic: Bool = false) async {
-        if await container.perform({ DiskEmbeddingLoader.isInstalled(in: $0.model) }) {
+        let table = await container.perform { context -> String? in
+            if DiskEmbeddingLoader.isInstalled(in: context.model) { return DiskEmbeddingLoader.tableName }
+            if (context.model as? any Qwen4PLEHost)?.hasAttachedNGramRowStore == true { return "ngram_embedding" }
+            return nil
+        }
+        if let table {
             let tag = automatic ? "Per-layer table on disk (auto)" : "Experimental per-layer table on disk"
-            logger.info("\(tag): \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
+            logger.info("\(tag): \(directory.lastPathComponent) keeps \(table) in its safetensors shards and reads only each forward's token rows")
         } else if !automatic {
-            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
+            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName) or ngram_embedding); it loads as usual")
         }
     }
 
@@ -175,39 +185,32 @@ extension MLXInferenceEngine {
                 logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps \(DiskEmbeddingLoader.tableName) in its safetensors shards and reads only each forward's token rows")
                 return loaded
             }
+            if let loaded = try await NGramRowStore.loadDiskPLEContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+                logger.info("Experimental per-layer table on disk: \(directory.lastPathComponent) keeps ngram_embedding in its safetensors shards and streams PLE rows via NGramRowStore")
+                return loaded
+            }
+            logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName) or ngram_embedding); it loads as usual")
         } else if autoPLEOnDisk {
             do {
                 if let loaded = try await DiskEmbeddingLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
                     logger.info("Per-layer table on disk (auto): \(directory.lastPathComponent) exceeds the resident working set, so \(DiskEmbeddingLoader.tableName) stays in its safetensors shards")
                     return loaded
                 }
+                if let loaded = try await NGramRowStore.loadDiskPLEContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
+                    logger.info("Per-layer table on disk (auto): \(directory.lastPathComponent) exceeds the resident working set, so ngram_embedding streams from its safetensors shards")
+                    return loaded
+                }
             } catch {
                 logger.warn("Per-layer table on disk (auto) skipped for \(directory.lastPathComponent): \(error.localizedDescription); loading resident")
             }
         }
-        let container: ModelContainer
         if let injected = try await InjectedBiasLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            container = injected
+            return injected
         } else if let unfused = try await Qwen35MoEUnfusedLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            container = unfused
+            return unfused
         } else {
-            container = try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
+            return try await loadModelContainer(from: directory, using: DefaultTokenizerLoader())
         }
-        if configuration.pleOnDisk || autoPLEOnDisk {
-            let attached = await container.perform { context -> Bool in
-                guard let pleHost = context.model as? any Qwen4PLEHost else { return false }
-                let cfg = NGramRowStoreConfig(layerID: pleHost.pleConfiguration.pleLayerIdx)
-                guard let rowStore = try? NGramRowStore(directory: directory, config: cfg) else { return false }
-                pleHost.attachNGramRowStore(rowStore, layerIdx: nil)
-                return true
-            }
-            if attached {
-                logger.info("Per-layer n-gram row store: \(directory.lastPathComponent) streams PLE rows via NGramRowStore")
-            } else if configuration.pleOnDisk {
-                logger.warn("--experimental-ple-on-disk: \(directory.lastPathComponent) has no per-layer token table (\(DiskEmbeddingLoader.tableName)); it loads as usual")
-            }
-        }
-        return container
     }
 
     static func expertReserve(_ container: ModelContainer) async -> ByteCount {

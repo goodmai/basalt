@@ -22,23 +22,16 @@ enum Qwen4Checkpoint {
     ]
 
     static func isPreFoldedMLXLMCheckpoint(_ weights: [String: MLXArray], config: Qwen4Configuration) -> Bool {
-        let hasLanguageModelPrefix = weights.keys.contains {
-            $0.hasPrefix("model.language_model.") || $0.hasPrefix("language_model.")
-        }
-        guard !hasLanguageModelPrefix else { return false }
-        let fusedRows = config.hcLowrank + config.hcCount
-        if weights.contains(where: { key, value in
-            key.hasSuffix(".input_mix_weight_down.weight") && value.ndim >= 1 && value.dim(0) == fusedRows
-        }) {
-            return true
-        }
         let hasSeparateBlockInject = weights.keys.contains { $0.contains(".block_inject_weight.") }
-        guard !hasSeparateBlockInject else { return false }
         let hasShards = weights.keys.contains {
             $0.contains(".ngram_embedding.shard_") || $0.contains(".ngram_embedding.shards.")
         }
-        guard !hasShards else { return false }
-        return weights.keys.contains(where: isPerHeadNGramKey)
+        guard !hasSeparateBlockInject, !hasShards else { return false }
+        let fusedRows = config.hcLowrank + config.hcCount
+        let hasFusedInputMix = weights.contains { key, value in
+            key.hasSuffix(".input_mix_weight_down.weight") && value.ndim >= 1 && value.dim(0) == fusedRows
+        }
+        return hasFusedInputMix || weights.keys.contains(where: isPerHeadNGramKey)
     }
 
     private static func isPerHeadNGramKey(_ key: String) -> Bool {
@@ -336,7 +329,7 @@ extension Qwen4Checkpoint {
             let offsets = Qwen4PLEHashCore.headOffsets(headVocabSizes: sizes)
             let requiredRows = sizes.reduce(0, +)
             let baseKey = "\(textPrefix).layers.\(layerIdx).ple.ple_embedding.ngram_embedding"
-            for suffix in ["weight", "scales", "biases"] {
+            for suffix in ["weight", "scales", "biases", "global_scale"] {
                 sliceEngramSuffix(
                     &out,
                     baseKey: baseKey,
@@ -349,6 +342,28 @@ extension Qwen4Checkpoint {
         }
     }
 
+    private static func takeCombinedEngramSuffix(
+        _ out: inout [String: MLXArray],
+        baseKey: String,
+        suffix: String
+    ) -> MLXArray? {
+        let shardPrefixes = ["\(baseKey).shard_", "\(baseKey).shards."]
+        let shardSuffix = ".\(suffix)"
+        let matched = out.keys.compactMap { key -> (Int, String)? in
+            guard key.hasSuffix(shardSuffix),
+                  let prefix = shardPrefixes.first(where: { key.hasPrefix($0) }) else { return nil }
+            let mid = key.dropFirst(prefix.count).dropLast(shardSuffix.count)
+            guard let idx = Int(mid) else { return nil }
+            return (idx, key)
+        }.sorted { $0.0 < $1.0 }
+        if !matched.isEmpty {
+            let parts = matched.compactMap { out.removeValue(forKey: $0.1) }
+            if parts.count == 1 { return parts[0] }
+            return parts.allSatisfy { $0.ndim >= 1 } ? concatenated(parts, axis: 0) : parts.first
+        }
+        return out.removeValue(forKey: "\(baseKey).\(suffix)")
+    }
+
     private static func sliceEngramSuffix(
         _ out: inout [String: MLXArray],
         baseKey: String,
@@ -357,26 +372,14 @@ extension Qwen4Checkpoint {
         offsets: [Int],
         requiredRows: Int
     ) {
-        let shardPrefix = "\(baseKey).shard_"
-        let shardSuffix = ".\(suffix)"
-        let matched = out.keys.compactMap { key -> (Int, String)? in
-            guard key.hasPrefix(shardPrefix), key.hasSuffix(shardSuffix) else { return nil }
-            let mid = key.dropFirst(shardPrefix.count).dropLast(shardSuffix.count)
-            guard let idx = Int(mid) else { return nil }
-            return (idx, key)
-        }.sorted { $0.0 < $1.0 }
-
-        let combined: MLXArray?
-        if !matched.isEmpty {
-            let parts = matched.compactMap { out.removeValue(forKey: $0.1) }
-            combined = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
-        } else if let monolithic = out.removeValue(forKey: "\(baseKey).\(suffix)") {
-            combined = monolithic
-        } else {
-            combined = nil
+        guard let full = takeCombinedEngramSuffix(&out, baseKey: baseKey, suffix: suffix) else { return }
+        if suffix == "global_scale", full.ndim == 0 || (full.ndim == 1 && full.dim(0) == 1) {
+            for headIdx in sizes.indices {
+                out["\(baseKey).\(headIdx).\(suffix)"] = full
+            }
+            return
         }
-
-        guard let full = combined, full.ndim >= 1, full.dim(0) >= requiredRows else { return }
+        guard full.ndim >= 1, full.dim(0) >= requiredRows else { return }
         for headIdx in sizes.indices {
             let start = offsets[headIdx]
             let end = start + sizes[headIdx]

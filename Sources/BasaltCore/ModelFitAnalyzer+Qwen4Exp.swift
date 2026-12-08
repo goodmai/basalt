@@ -43,7 +43,7 @@ extension ModelFitAnalyzer {
         if suffix.hasPrefix("shards.") || suffix.hasPrefix("shard_") {
             return true
         }
-        if suffix == "weight" || suffix == "scales" || suffix == "biases" {
+        if suffix == "weight" || suffix == "scales" || suffix == "biases" || suffix == "global_scale" {
             return true
         }
         guard let dot = suffix.firstIndex(of: ".") else { return false }
@@ -159,20 +159,56 @@ extension ModelFitAnalyzer {
         workingSetBudget: ByteCount,
         kvBytes: ByteCount = .zero
     ) -> Bool {
-        guard workingSetBudget > .zero,
-              perLayerTableBytes(in: directory) > .zero,
-              stackedExperts(in: directory) == nil,
-              supportsDiskPerLayerTable(in: directory) else {
+        guard workingSetBudget > .zero else { return false }
+        let perLayerBytes = perLayerTableBytes(in: directory)
+        if perLayerBytes > .zero {
+            guard stackedExperts(in: directory) == nil,
+                  supportsDiskPerLayerTable(in: directory) else {
+                return false
+            }
+            let resident = classifyDirectory(
+                directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, perLayerTableOnDisk: false
+            ).fitLevel
+            guard !resident.fitsResident else { return false }
+            let onDisk = classifyDirectory(
+                directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, perLayerTableOnDisk: true
+            ).fitLevel
+            return onDisk.fitsResident
+        }
+        guard ssdResidentBytes(in: directory) > .zero,
+              supportsDiskNGramTable(in: directory) else {
             return false
         }
-        let resident = classifyDirectory(
+        let rawWeights = resolvedDirectoryShardBytes(in: directory)
+        let residentFit = MemoryEvaluator.fitLevel(required: rawWeights + kvBytes, budget: workingSetBudget)
+        let residentCtxOK = residentContext(directory, weights: rawWeights, budget: workingSetBudget) >= residentContextFloor
+        guard !residentFit.fitsResident || !residentCtxOK else { return false }
+        let onDisk = classifyDirectory(
             directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, perLayerTableOnDisk: false
         ).fitLevel
-        guard !resident.fitsResident else { return false }
-        let onDisk = classifyDirectory(
-            directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes, perLayerTableOnDisk: true
-        ).fitLevel
         return onDisk.fitsResident
+    }
+
+    private static func resolvedDirectoryShardBytes(in directory: URL) -> ByteCount {
+        let total = safetensorsShards(in: directory).reduce(Int64(0)) { sum, url in
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
+            return sum + size
+        }
+        return ByteCount(total)
+    }
+
+    private static func supportsDiskNGramTable(in directory: URL) -> Bool {
+        guard let config = ModelCache.config(at: directory) else { return true }
+        guard !Self.unsupportedDiskPLEKeys.contains(where: { config[$0] != nil }) else { return false }
+        if let quant = (config["quantization"] as? [String: Any]) ?? (config["quantization_config"] as? [String: Any]) {
+            if let method = quant["quant_method"] as? String, method != "mlx" {
+                return false
+            }
+            if (quant["mode"] as? String)?.lowercased() == "nvfp4" {
+                return false
+            }
+        }
+        return true
     }
 
     private static let unsupportedDiskPLEKeys = [

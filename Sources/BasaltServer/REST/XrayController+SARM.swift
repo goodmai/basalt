@@ -24,14 +24,26 @@ package enum SARMHeadPathPolicy {
         allowedRoots: [URL]
     ) throws(BasaltError) -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
             throw .invalidRequestStructure(details: "sarm: headPath cannot be empty")
         }
         guard !allowedRoots.isEmpty else {
             throw .invalidRequestStructure(details: "sarm: allowedHeadRoots is empty (fail-closed)")
         }
         let expanded = (trimmed as NSString).expandingTildeInPath
-        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard !expanded.isEmpty, !expanded.contains("\0") else {
+            throw .invalidRequestStructure(details: "sarm: headPath cannot be empty")
+        }
+        let resolvedPath = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
+        let insideAllowed = allowedRoots.contains { root in
+            let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            return resolvedPath == rootPath || resolvedPath.hasPrefix(prefix)
+        }
+        guard insideAllowed else {
+            throw .invalidRequestStructure(details: "sarm: headPath must reside inside an allowed head root")
+        }
+        let fd = Darwin.open(expanded, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd < 0 {
             let code = errno
             let reason = code == ELOOP ? "symbolic links are not permitted" : String(cString: strerror(code))
@@ -46,15 +58,6 @@ package enum SARMHeadPathPolicy {
         let mode = st.st_mode & S_IFMT
         guard mode == S_IFDIR || mode == S_IFREG else {
             throw .invalidRequestStructure(details: "sarm: headPath must be a regular file or directory")
-        }
-        let resolvedPath = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
-        let insideAllowed = allowedRoots.contains { root in
-            let rootPath = root.resolvingSymlinksInPath().standardizedFileURL.path
-            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-            return resolvedPath == rootPath || resolvedPath.hasPrefix(prefix)
-        }
-        guard insideAllowed else {
-            throw .invalidRequestStructure(details: "sarm: headPath must reside inside an allowed head root")
         }
         return resolvedPath
     }

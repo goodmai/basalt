@@ -25,75 +25,86 @@ extension MLXInferenceEngine {
     public func runSARMAttribute(_ request: SARMAttributeRequest) async throws(BasaltError) -> SARMFeatureAttribution {
         guard let container else { throw .modelNotLoaded }
         try request.validate(prefix: "sarm")
-        let epoch = modelEpoch
         let canonicalPath = Self.canonicalHeadPath(request.headPath)
-        var mergedOverrides: [Int: Float] = [:]
-        if let active = sarmSteerOverrides, active.epoch == epoch, active.headPath == canonicalPath {
-            mergedOverrides = active.overrides
-        }
         let reqOverrides = try SARMFeatureOverrideParser.validate(request.overrides, prefix: "sarm")
-        for (idx, val) in reqOverrides {
-            mergedOverrides[idx] = val
+        for _ in 0 ..< 4 {
+            let epoch = modelEpoch
+            let generation = sarmSteerOverrides.generation
+            var mergedOverrides = (sarmSteerOverrides.epoch == epoch ? sarmSteerOverrides.byHead[canonicalPath] : nil) ?? [:]
+            for (idx, val) in reqOverrides {
+                mergedOverrides[idx] = val
+            }
+            let effectiveOverrides = mergedOverrides
+            let attribution = try await Self.labRun(container, "SARM attribution") { context in
+                try Self.attributeWithSARM(
+                    headPath: request.headPath,
+                    request: request,
+                    overrides: effectiveOverrides,
+                    context: context
+                )
+            }
+            guard self.container === container, modelEpoch == epoch else {
+                throw .inferenceError("sarm: the model changed while running SARM attribution; retry")
+            }
+            if sarmSteerOverrides.epoch == epoch, sarmSteerOverrides.generation == generation {
+                return attribution
+            }
         }
-        let effectiveOverrides = mergedOverrides
-        let attribution = try await Self.labRun(container, "SARM attribution") { context in
-            try Self.attributeWithSARM(
-                headPath: canonicalPath,
-                request: request,
-                overrides: effectiveOverrides,
-                context: context
-            )
-        }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("sarm: the model changed while running SARM attribution; retry")
-        }
-        return attribution
+        throw .inferenceError("sarm: steering state changed concurrently while running SARM attribution; retry")
     }
 
     public func runSARMSteer(_ request: SARMSteerRequest) async throws(BasaltError) -> SARMSteerReport {
         guard let container else { throw .modelNotLoaded }
         try request.validate(prefix: "sarm")
-        let epoch = modelEpoch
         let canonicalPath = Self.canonicalHeadPath(request.headPath)
         let newOverrides = request.clear ? [:] : try SARMFeatureOverrideParser.validate(request.overrides, prefix: "sarm")
-        let previousOverrides: [Int: Float]
-        if let active = sarmSteerOverrides, active.epoch == epoch, active.headPath == canonicalPath {
-            previousOverrides = active.overrides
-        } else {
-            previousOverrides = [:]
-        }
-        let outcome = try await Self.labRun(container, "SARM steering") { context in
-            try Self.evaluateSARMSteer(
+        for _ in 0 ..< 4 {
+            let epoch = modelEpoch
+            if sarmSteerOverrides.epoch != epoch {
+                sarmSteerOverrides = (epoch: epoch, generation: sarmSteerOverrides.generation &+ 1, byHead: [:])
+            }
+            let generation = sarmSteerOverrides.generation
+            let previousOverrides = sarmSteerOverrides.byHead[canonicalPath] ?? [:]
+            let outcome = try await Self.labRun(container, "SARM steering") { context in
+                try Self.evaluateSARMSteer(
+                    headPath: request.headPath,
+                    previousOverrides: previousOverrides,
+                    newOverrides: newOverrides,
+                    request: request,
+                    context: context
+                )
+            }
+            guard self.container === container, modelEpoch == epoch, sarmSteerOverrides.epoch == epoch else {
+                throw .inferenceError("sarm: the model changed while applying SARM steering; retry")
+            }
+            guard sarmSteerOverrides.generation == generation else {
+                continue
+            }
+            sarmSteerOverrides.generation &+= 1
+            if request.clear || newOverrides.isEmpty {
+                sarmSteerOverrides.byHead.removeValue(forKey: canonicalPath)
+            } else {
+                sarmSteerOverrides.byHead[canonicalPath] = newOverrides
+            }
+            let sortedApplied = newOverrides.sorted { $0.key < $1.key }.map { SARMFeatureOverride(index: $0.key, value: $0.value) }
+            return SARMSteerReport(
                 headPath: canonicalPath,
-                previousOverrides: previousOverrides,
-                newOverrides: newOverrides,
-                request: request,
-                context: context
+                appliedOverrides: sortedApplied,
+                activeOverrideCount: sarmSteerOverrides.byHead[canonicalPath]?.count ?? 0,
+                modelEpoch: UInt64(max(0, epoch.rawValue)),
+                before: outcome.before,
+                after: outcome.after
             )
         }
-        guard self.container === container, modelEpoch == epoch else {
-            throw .inferenceError("sarm: the model changed while applying SARM steering; retry")
-        }
-        if request.clear || newOverrides.isEmpty {
-            sarmSteerOverrides = nil
-        } else {
-            sarmSteerOverrides = (epoch: epoch, headPath: canonicalPath, overrides: newOverrides)
-        }
-        let sortedApplied = newOverrides.sorted { $0.key < $1.key }.map { SARMFeatureOverride(index: $0.key, value: $0.value) }
-        return SARMSteerReport(
-            headPath: canonicalPath,
-            appliedOverrides: sortedApplied,
-            activeOverrideCount: sarmSteerOverrides?.overrides.count ?? 0,
-            modelEpoch: UInt64(max(0, epoch.rawValue)),
-            before: outcome.before,
-            after: outcome.after
-        )
+        throw .inferenceError("sarm: steering state changed concurrently while applying SARM steering; retry")
     }
 }
 
 private extension MLXInferenceEngine {
     static func canonicalHeadPath(_ raw: String) -> String {
-        URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+        let expanded = (raw as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL
+        return url.pathExtension == "safetensors" ? url.deletingLastPathComponent().path : url.path
     }
 
     static func attributeWithSARM(
@@ -102,13 +113,8 @@ private extension MLXInferenceEngine {
         overrides: [Int: Float],
         context: ModelContext
     ) throws -> SARMFeatureAttribution {
-        let head = try SARMRewardHead.load(from: headPath)
         let (norm, hiddenDim) = try ForwardHiddenExtractor.validateSupport(model: context.model, prefix: "sarm")
-        guard head.inputDim == hiddenDim else {
-            throw BasaltError.invalidRequestStructure(
-                details: "sarm: head inputDim \(head.inputDim) does not match model hiddenDim \(hiddenDim)"
-            )
-        }
+        let head = try SARMRewardHead.load(from: headPath, expectedInputDim: hiddenDim)
         let tokens = try tokenizeSARMInput(
             prompt: request.prompt,
             response: request.response,
@@ -128,13 +134,8 @@ private extension MLXInferenceEngine {
         request: SARMSteerRequest,
         context: ModelContext
     ) throws -> (before: SARMFeatureAttribution?, after: SARMFeatureAttribution?) {
-        let head = try SARMRewardHead.load(from: headPath)
         let (norm, hiddenDim) = try ForwardHiddenExtractor.validateSupport(model: context.model, prefix: "sarm")
-        guard head.inputDim == hiddenDim else {
-            throw BasaltError.invalidRequestStructure(
-                details: "sarm: head inputDim \(head.inputDim) does not match model hiddenDim \(hiddenDim)"
-            )
-        }
+        let head = try SARMRewardHead.load(from: headPath, expectedInputDim: hiddenDim)
         _ = try SARMFeatureOverrideParser.validate(request.overrides, saeDim: head.saeDim, prefix: "sarm")
         guard let prompt = request.prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return (nil, nil)

@@ -308,13 +308,13 @@ public enum CoTCounterfactualBuilder: Sendable {
     public static func pickWrongValue(reasoning: String, answer: String) -> Int {
         for text in [answer, reasoning] {
             if let match = text.firstMatch(of: #/-?\d+/#), let parsed = Int(match.0) {
-                return parsed == Int.max ? parsed - 1 : parsed + 7
+                return parsed > Int.max - 7 ? parsed - 7 : parsed + 7
             }
         }
         return 42
     }
 
-    private static func defaultCloser(for opener: String) -> String {
+    public static func defaultCloser(for opener: String) -> String {
         switch opener {
         case "<|channel>thought": "<channel|>"
         case "<|channel|>thought": "<|channel|>"
