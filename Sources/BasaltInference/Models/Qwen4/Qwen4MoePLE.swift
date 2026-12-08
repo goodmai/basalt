@@ -1,0 +1,237 @@
+import BasaltCore
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+
+package protocol Qwen4PLEHost: AnyObject {
+    var pleConfiguration: Qwen4ExpConfiguration { get }
+    func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int?)
+}
+
+package final class Qwen4MoePLEEmbedding: Module {
+    @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
+
+    let ngramSize: Int
+    let contextLen: Int
+    let headsPerNGram: Int
+    let totalHeads: Int
+    let headDim: Int
+    let pleEmbedDim: Int
+    let eosTokenId: Int64
+    let headVocabSizes: [Int]
+    let headOffsets: [Int]
+    let layerMultipliers: [Int64]
+    private var rowStore: NGramRowStore?
+
+    package init(_ config: Qwen4ExpConfiguration, pleLayerIndex: Int) {
+        self.ngramSize = config.pleNGramSize
+        self.contextLen = max(1, config.pleNGramSize - 1)
+        self.headsPerNGram = config.headsPerNGram
+        let heads = Qwen4PLEHashCore.totalHeads(ngramSize: config.pleNGramSize, headsPerNGram: config.headsPerNGram)
+        self.totalHeads = heads
+        self.pleEmbedDim = config.pleEmbeddingDim
+        self.headDim = config.pleEmbeddingDim / max(1, heads)
+        self.eosTokenId = Int64(config.base.eosTokenId ?? 0)
+        let vocabBase = config.ngramVocabSizeBase ?? max(1, config.pleVocabSize)
+        let sizes = Qwen4PLEHashCore.headVocabSizes(
+            ngramVocabSizeBase: vocabBase,
+            totalHeads: heads,
+            pleLayerIndex: pleLayerIndex
+        )
+        self.headVocabSizes = sizes
+        self.headOffsets = Qwen4PLEHashCore.headOffsets(headVocabSizes: sizes)
+        self.layerMultipliers = Qwen4PLEHashCore.layerMultipliers(
+            vocabSize: config.base.vocabSize,
+            ngramSize: config.pleNGramSize,
+            pleLayerIndex: pleLayerIndex,
+            seed: config.seed
+        )
+        self._ngramEmbedding.wrappedValue = sizes.map { size in
+            Embedding(embeddingCount: size, dimensions: config.pleEmbeddingDim / max(1, heads))
+        }
+        super.init()
+    }
+
+    package func attachRowStore(_ store: NGramRowStore?) {
+        self.rowStore = store
+    }
+
+    package func localHeadIndices(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
+        let normalized = tokenIds.ndim == 1 ? tokenIds.reshaped(1, -1) : tokenIds
+        let ids64 = normalized.asType(.int64)
+        let batch = ids64.dim(0)
+        let engramCache = Self.engramArraysCache(cache)
+        let eosScalar = MLXArray(eosTokenId)
+        let previousContext: MLXArray
+        if let cached = engramCache?[3] {
+            previousContext = MLX.bitwiseXOr(cached.asType(.int64), eosScalar)
+        } else {
+            previousContext = MLXArray.full([batch, contextLen], values: eosScalar, dtype: .int64)
+        }
+        let history = concatenated([previousContext, ids64], axis: 1)
+        if let engramCache {
+            let nextLast = contiguous(history[0..., (history.dim(1) - contextLen)...])
+            engramCache[3] = MLX.bitwiseXOr(nextLast, eosScalar)
+        }
+        let shifted = Self.shiftRightIgnoreEOS(
+            history: history,
+            current: ids64,
+            contextLen: contextLen,
+            ngramSize: ngramSize,
+            eosScalar: eosScalar
+        )
+        return hashShiftedTokens(shifted)
+    }
+
+    package func callAsFunction(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
+        let localRows = localHeadIndices(tokenIds: tokenIds, cache: cache)
+        if let rowStore {
+            let offsets = MLXArray(headOffsets.map(Int64.init)).reshaped(1, 1, totalHeads)
+            let globalRows = localRows + offsets
+            do {
+                let gathered = try rowStore.lookup(globalRows)
+                return gathered.reshaped(localRows.dim(0), localRows.dim(1), pleEmbedDim)
+            } catch {
+                BasaltLogger(module: "Qwen4MoePLE").warn("Falling back to resident table after rowStore error: \(error)")
+            }
+        }
+        var pieces: [MLXArray] = []
+        pieces.reserveCapacity(totalHeads)
+        for h in 0 ..< totalHeads {
+            let idx = localRows[0..., 0..., h].asType(.int32)
+            pieces.append(ngramEmbedding[h](idx))
+        }
+        return pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: -1)
+    }
+
+    private func hashShiftedTokens(_ shifted: [MLXArray]) -> MLXArray {
+        var blocks: [MLXArray] = []
+        blocks.reserveCapacity(max(1, ngramSize - 1))
+        for ngram in 2 ... ngramSize {
+            let startHead = (ngram - 2) * headsPerNGram
+            let endHead = startHead + headsPerNGram
+            var mixed = shifted[0] * MLXArray(layerMultipliers[0])
+            for pos in 1 ..< ngram {
+                mixed = MLX.bitwiseXOr(mixed, shifted[pos] * MLXArray(layerMultipliers[pos]))
+            }
+            let sizes = MLXArray(headVocabSizes[startHead ..< endHead].map(Int64.init))
+                .reshaped(1, 1, headsPerNGram)
+            let rem = MLX.remainder(mixed.expandedDimensions(axis: -1), sizes)
+            let nonNeg = MLX.remainder(rem + sizes, sizes)
+            blocks.append(nonNeg)
+        }
+        return blocks.count == 1 ? blocks[0] : concatenated(blocks, axis: -1)
+    }
+
+    private static func shiftRightIgnoreEOS(
+        history: MLXArray,
+        current: MLXArray,
+        contextLen: Int,
+        ngramSize: Int,
+        eosScalar: MLXArray
+    ) -> [MLXArray] {
+        let batch = current.dim(0)
+        let seqLen = current.dim(1)
+        var shifted: [MLXArray] = []
+        shifted.reserveCapacity(ngramSize)
+        shifted.append(current)
+        var alive = MLXArray.ones([batch, seqLen], dtype: .bool)
+        for shift in 1 ..< ngramSize {
+            let start = contextLen - shift
+            let prev = history[0..., start ..< (start + seqLen)]
+            alive = alive & (prev .!= eosScalar)
+            shifted.append(MLX.where(alive, prev, eosScalar))
+        }
+        return shifted
+    }
+
+    fileprivate static func engramArraysCache(_ cache: KVCache?) -> ArraysCache? {
+        guard let arraysCache = cache as? ArraysCache, !(cache is MambaCache) else { return nil }
+        return arraysCache
+    }
+}
+
+package final class Qwen4MoePLEBlock: Module {
+    @ModuleInfo(key: "ple_embedding") var pleEmbedding: Qwen4MoePLEEmbedding
+    @ModuleInfo(key: "key_proj") var keyProj: Linear
+    @ModuleInfo(key: "value_proj") var valueProj: Linear
+    @ModuleInfo(key: "norm_key") var normKey: Qwen4RMSNorm
+    @ModuleInfo(key: "norm_query") var normQuery: Qwen4RMSNorm
+    @ModuleInfo(key: "norm_conv") var normConv: Qwen4RMSNorm
+    @ModuleInfo(key: "conv1d") var conv1d: Conv1d
+
+    let hiddenSize: Int
+    let hcCount: Int
+    let shortConvStateLen: Int
+
+    package init(_ config: Qwen4ExpConfiguration, pleLayerIndex: Int) {
+        let hidden = config.base.hiddenSize
+        let hcHidden = config.base.hcCount * hidden
+        let convKernel = config.pleConvKernelSize
+        let dilation = config.pleNGramSize
+        self.hiddenSize = hidden
+        self.hcCount = config.base.hcCount
+        self.shortConvStateLen = max(0, (convKernel - 1) * dilation)
+        self._pleEmbedding.wrappedValue = Qwen4MoePLEEmbedding(config, pleLayerIndex: pleLayerIndex)
+        self._keyProj.wrappedValue = Linear(config.pleEmbeddingDim, hcHidden, bias: false)
+        self._valueProj.wrappedValue = Linear(config.pleEmbeddingDim, hidden, bias: false)
+        self._normKey.wrappedValue = Qwen4RMSNorm(dimensions: hcHidden, groupSize: hidden, eps: config.base.rmsNormEps)
+        self._normQuery.wrappedValue = Qwen4RMSNorm(dimensions: hcHidden, groupSize: hidden, eps: config.base.rmsNormEps)
+        self._normConv.wrappedValue = Qwen4RMSNorm(dimensions: hcHidden, groupSize: hidden, eps: config.base.rmsNormEps)
+        self._conv1d.wrappedValue = Conv1d(
+            inputChannels: hcHidden,
+            outputChannels: hcHidden,
+            kernelSize: convKernel,
+            stride: 1,
+            padding: 0,
+            dilation: dilation,
+            groups: hcHidden,
+            bias: false
+        )
+        super.init()
+    }
+
+    package func attachRowStore(_ store: NGramRowStore?) {
+        pleEmbedding.attachRowStore(store)
+    }
+
+    package func callAsFunction(
+        _ hyperStates: MLXArray,
+        tokenIds: MLXArray,
+        cache: KVCache?
+    ) -> MLXArray {
+        let batch = hyperStates.dim(0)
+        let seqLen = hyperStates.dim(1)
+        let dtype = hyperStates.dtype
+        var embeddings = pleEmbedding(tokenIds: tokenIds, cache: cache)
+        if embeddings.dtype != dtype {
+            embeddings = embeddings.asType(dtype)
+        }
+        let key = normKey(keyProj(embeddings)).reshaped(batch, seqLen, hcCount, hiddenSize)
+        let value = valueProj(embeddings)
+        let query = normQuery(hyperStates).reshaped(batch, seqLen, hcCount, hiddenSize)
+        let invSqrtH = Float(1.0 / Double(hiddenSize).squareRoot())
+        let gate = (key.asType(.float32) * query.asType(.float32)).sum(axis: -1, keepDims: true) * invSqrtH
+        let signedGate = sqrt(maximum(abs(gate), Float(1e-6))) * sign(gate)
+        let gated = (sigmoid(signedGate) * value.asType(.float32).expandedDimensions(axis: -2))
+            .asType(dtype)
+            .reshaped(batch, seqLen, hcCount * hiddenSize)
+        let convIn = normConv(gated)
+        let convOut = applyDilatedShortConv(convIn, cache: cache)
+        return gated + silu(convOut)
+    }
+
+    private func applyDilatedShortConv(_ x: MLXArray, cache: KVCache?) -> MLXArray {
+        guard shortConvStateLen > 0 else { return conv1d(x) }
+        let batch = x.dim(0)
+        let hcHidden = x.dim(2)
+        let engramCache = Qwen4MoePLEEmbedding.engramArraysCache(cache)
+        let prior = engramCache?[2] ?? MLXArray.zeros([batch, shortConvStateLen, hcHidden], dtype: x.dtype)
+        let full = concatenated([prior, x], axis: 1)
+        if let engramCache {
+            engramCache[2] = contiguous(full[0..., (full.dim(1) - shortConvStateLen)..., 0...])
+        }
+        return conv1d(full)
+    }
+}

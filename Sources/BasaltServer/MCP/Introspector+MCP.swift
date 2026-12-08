@@ -37,39 +37,63 @@ extension Introspector {
         if filter.allows("causal_sweep", researchTools: researchTools) {
             extra.append(MCPToolCatalog.causalSweepToolDefinition)
         }
+        if filter.allows("reward_shap", researchTools: researchTools) {
+            extra.append(MCPToolCatalog.rewardSHAPToolDefinition)
+        }
+        if filter.allows("explain_interactions", researchTools: researchTools) {
+            extra.append(MCPToolCatalog.explainInteractionsToolDefinition)
+        }
+        if filter.allows(MCPToolCatalog.faithfulnessToolName, researchTools: researchTools) {
+            extra.append(MCPToolCatalog.faithfulnessToolDefinition)
+        }
         return extra
+    }
+
+    private static func decodeExtraArgs<T>(
+        _ call: ToolCallOutput,
+        build: ([String: Any]?) throws -> T
+    ) throws(BasaltError) -> T {
+        do {
+            return try build(MCPArguments.arguments(call.arguments.isEmpty ? nil : call.arguments))
+        } catch let error as MCPFailure {
+            throw .invalidRequestStructure(details: error.message)
+        } catch let error as BasaltError {
+            throw error
+        } catch {
+            throw .invalidRequestStructure(details: error.localizedDescription)
+        }
     }
 
     private static func runExtraXRay(_ call: ToolCallOutput, on model: any ModelResearch) async throws(BasaltError) -> String? {
         switch call.name {
         case "depth_diagnostics":
-            let request: DepthDiagnosticsRequest
-            do throws(MCPFailure) {
-                let args = try MCPArguments.arguments(call.arguments.isEmpty ? nil : call.arguments)
-                request = try MCPToolCatalog.parseDepthDiagnosticsRequest(args)
-            } catch {
-                throw .invalidRequestStructure(details: error.message)
-            }
+            let request = try decodeExtraArgs(call) { try MCPToolCatalog.parseDepthDiagnosticsRequest($0) }
             return ToolResult.json(try await ResearchCall.lab(model).runDepthDiagnostics(request)).text
         case MCPToolCatalog.outlierProfileToolName:
-            let request: OutlierProfileRequest
-            do throws(MCPFailure) {
-                request = try OutlierProfileRequest(mcp: MCPArguments.arguments(call.arguments.isEmpty ? nil : call.arguments))
-            } catch {
-                throw .invalidRequestStructure(details: error.message)
-            }
+            let request = try decodeExtraArgs(call) { try OutlierProfileRequest(mcp: $0) }
             return ToolResult.json(try await ResearchCall.lab(model).runOutlierProfile(request)).text
         case "causal_sweep":
-            let request: CausalSweepRequest
-            do throws(MCPFailure) {
-                request = try CausalSweepRequest(mcp: MCPArguments.arguments(call.arguments.isEmpty ? nil : call.arguments))
-            } catch {
-                throw .invalidRequestStructure(details: error.message)
-            }
+            let request = try decodeExtraArgs(call) { try CausalSweepRequest(mcp: $0) }
             return ToolResult.json(try await ResearchCall.lab(model).runCausalSweep(request)).text
+        case "reward_shap":
+            return try await runRewardSHAPExtra(call, on: model)
+        case "explain_interactions":
+            let request = try decodeExtraArgs(call) { try InteractionExplainRequest(mcp: $0) }
+            return ToolResult.json(try await ResearchCall.lab(model).explainInteractions(request)).text
+        case MCPToolCatalog.faithfulnessToolName:
+            let request = try decodeExtraArgs(call) { try FaithfulnessRequest(mcp: $0) }
+            return ToolResult.json(try await ResearchCall.lab(model).runFaithfulness(request)).text
         default:
             return nil
         }
+    }
+
+    private static func runRewardSHAPExtra(_ call: ToolCallOutput, on model: any ModelResearch) async throws(BasaltError) -> String {
+        var request = try decodeExtraArgs(call) { try RewardSHAPRequest(mcp: $0) }
+        if let headPath = request.headPath {
+            request.headPath = try RewardSHAPPathPolicy.validateHeadPath(headPath, allowedRoots: RewardSHAPPathPolicy.defaultAllowedRoots())
+        }
+        return ToolResult.json(try await ResearchCall.lab(model).runRewardSHAP(request)).text
     }
 }
 

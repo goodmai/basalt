@@ -222,7 +222,7 @@ extension NGramRowStore {
         }
         let sorted = rawRecords.sorted { $0.logicalShard < $1.logicalShard }
         let first = sorted[0]
-        let (quant, embedDim) = try resolveQuantization(first: first, override: config.quantization)
+        let (quant, embedDim) = try resolveQuantization(first: first, override: config.quantization, shards: shards, prefix: prefix)
         var spans: [NGramShardSpan] = []
         spans.reserveCapacity(sorted.count)
         var runningRows = 0
@@ -280,15 +280,19 @@ extension NGramRowStore {
         if let explicit, !explicit.isEmpty {
             return explicit.hasSuffix(".") ? String(explicit.dropLast()) : explicit
         }
-        let marker = ModelFitAnalyzer.ssdResidentPLEKeyMarker
+        let legacyMarker = ModelFitAnalyzer.ssdResidentPLEKeyMarker
+        let baseMarker = ModelFitAnalyzer.ssdResidentPLEBaseMarker
         for shard in shards {
             for key in shard.entries.keys.sorted() where key.hasSuffix(".weight") && ModelFitAnalyzer.isSSDResidentPLEKey(key) {
-                if let range = key.range(of: marker) {
+                if let range = key.range(of: legacyMarker) {
+                    return String(key[..<range.upperBound].dropLast())
+                }
+                if let range = key.range(of: baseMarker) {
                     return String(key[..<range.upperBound].dropLast())
                 }
             }
         }
-        throw .inferenceError("ngram row store: no '\(marker)*' weight tensors found in shards")
+        throw .inferenceError("ngram row store: no '\(baseMarker)*' weight tensors found in shards")
     }
 
     private static func collectShardRecords(
@@ -298,7 +302,7 @@ extension NGramRowStore {
         let keyPrefix = prefix + "."
         var tensorFile: [String: Int] = [:]
         for (fileIndex, shard) in shards.enumerated() {
-            for key in shard.entries.keys where key.hasPrefix(keyPrefix) {
+            for key in shard.entries.keys where key.hasPrefix(keyPrefix) || key == "\(prefix).weight" || key == "\(prefix).scales" || key == "\(prefix).biases" {
                 guard tensorFile[key] == nil else {
                     throw .inferenceError("ngram row store: duplicate tensor key '\(key)'")
                 }
@@ -308,12 +312,26 @@ extension NGramRowStore {
         var records: [RawShardRecord] = []
         for key in tensorFile.keys.sorted() where key.hasSuffix(".weight") {
             let baseKey = String(key.dropLast(".weight".count))
-            guard let logicalShard = baseKey == prefix ? 0 : Int(baseKey.dropFirst(keyPrefix.count)), logicalShard >= 0 else { continue }
+            guard let logicalShard = parseLogicalShardIndex(baseKey: baseKey, prefix: prefix, keyPrefix: keyPrefix),
+                  logicalShard >= 0 else { continue }
             records.append(try parseShardRecord(
                 shards: shards, tensorFile: tensorFile, logicalShard: logicalShard, baseKey: baseKey
             ))
         }
         return records
+    }
+
+    private static func parseLogicalShardIndex(baseKey: String, prefix: String, keyPrefix: String) -> Int? {
+        if baseKey == prefix { return 0 }
+        guard baseKey.hasPrefix(keyPrefix) else { return nil }
+        let tail = baseKey.dropFirst(keyPrefix.count)
+        if tail.hasPrefix("shard_") {
+            return Int(tail.dropFirst("shard_".count))
+        }
+        if tail.hasPrefix("shards.") {
+            return Int(tail.dropFirst("shards.".count))
+        }
+        return Int(tail)
     }
 }
 
@@ -372,16 +390,21 @@ extension NGramRowStore {
     private static func parseDType(_ name: String) -> DType? {
         switch name {
         case "U32": .uint32
+        case "U8": .uint8
         case "BF16": .bfloat16
         case "F16": .float16
         case "F32": .float32
         default: nil
         }
     }
+}
 
+extension NGramRowStore {
     private static func resolveQuantization(
         first: RawShardRecord,
-        override: NGramQuantization?
+        override: NGramQuantization?,
+        shards: [SafetensorsShard],
+        prefix: String
     ) throws(BasaltError) -> (NGramQuantization?, Int) {
         guard first.scalesDType != nil else {
             guard first.weightDType == .bfloat16 || first.weightDType == .float16 || first.weightDType == .float32 else {
@@ -392,7 +415,17 @@ extension NGramRowStore {
         guard first.weightDType == .uint32 else {
             throw .inferenceError("ngram row store: quantized table weight dtype must be U32")
         }
-        let quant = override ?? .affine4g32
+        let quant = override
+            ?? inferQuantizationFromConfig(shards: shards, prefix: prefix, first: first)
+            ?? inferQuantizationFromGeometry(first: first)
+            ?? .affine4g32
+        return try validateQuantization(quant, first: first)
+    }
+
+    private static func validateQuantization(
+        _ quant: NGramQuantization,
+        first: RawShardRecord
+    ) throws(BasaltError) -> (NGramQuantization, Int) {
         guard quant.groupSize > 0, quant.bits > 0, quant.bits <= 8 else {
             throw .inferenceError("ngram row store: invalid quantization bits=\(quant.bits) groupSize=\(quant.groupSize)")
         }
@@ -402,5 +435,56 @@ extension NGramRowStore {
             throw .inferenceError("ngram row store: packed cols \(first.weightCols) disagree with quantization \(quant.bits)-bit g\(quant.groupSize)")
         }
         return (quant, embedDim)
+    }
+
+    private static func inferQuantizationFromConfig(
+        shards: [SafetensorsShard],
+        prefix: String,
+        first: RawShardRecord
+    ) -> NGramQuantization? {
+        guard let dir = shards.first?.url.deletingLastPathComponent(),
+              let data = try? Data(contentsOf: dir.appending(component: "config.json")),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) else {
+            return nil
+        }
+        let entry = (quant["\(prefix).0"] as? [String: Any])
+            ?? (quant["\(prefix).shards.0"] as? [String: Any])
+            ?? (quant[prefix] as? [String: Any])
+            ?? quant
+        guard let bits = entry["bits"] as? Int ?? quant["bits"] as? Int,
+              let groupSize = entry["group_size"] as? Int ?? quant["group_size"] as? Int else {
+            return nil
+        }
+        let rawMode = (entry["mode"] as? String ?? quant["mode"] as? String ?? "affine").lowercased()
+        let mode: QuantizationMode = switch rawMode {
+        case "mxfp4": .mxfp4
+        case "mxfp8": .mxfp8
+        default: .affine
+        }
+        let candidate = NGramQuantization(groupSize: groupSize, bits: bits, mode: mode)
+        return (try? validateQuantization(candidate, first: first))?.0
+    }
+
+    private static func inferQuantizationFromGeometry(first: RawShardRecord) -> NGramQuantization? {
+        let totalBits = first.weightCols * 32
+        guard first.groupCount > 0, totalBits % first.groupCount == 0 else { return nil }
+        let product = totalBits / first.groupCount
+        if first.biasesDType == nil && first.scalesDType == .uint8 {
+            if product == 128 { return NGramQuantization(groupSize: 32, bits: 4, mode: .mxfp4) }
+            if product == 256 { return NGramQuantization(groupSize: 32, bits: 8, mode: .mxfp8) }
+        }
+        let candidates: [(product: Int, groupSize: Int, bits: Int)] = [
+            (192, 64, 3), (256, 64, 4), (128, 32, 4),
+            (512, 64, 8), (384, 64, 6), (320, 64, 5),
+            (96, 32, 3), (64, 32, 2), (256, 32, 8),
+            (192, 32, 6), (160, 32, 5), (128, 64, 2),
+            (1024, 128, 8), (768, 128, 6), (640, 128, 5),
+            (512, 128, 4), (384, 128, 3), (256, 128, 2),
+        ]
+        if let match = candidates.first(where: { $0.product == product }) {
+            return NGramQuantization(groupSize: match.groupSize, bits: match.bits, mode: .affine)
+        }
+        return nil
     }
 }

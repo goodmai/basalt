@@ -296,11 +296,19 @@ package enum MACaQRefiner {
     }
 
     private static let excludedLeafNames: Set<Substring> = [
-        "b_proj", "rda_w_proj", "attn_res_proj", "mlp_res_proj", "res_proj", "shared_expert_gate",
+        "b_proj", "rda_w_proj", "attn_res_proj", "mlp_res_proj", "res_proj",
+        "shared_expert_gate", "block_inject_weight",
     ]
 
     static func isExcludedTargetPath(_ path: String) -> Bool {
         if MoERWPipeline.isRouterPath(path) || path.hasSuffix("in_proj_b") || path.hasSuffix("in_proj_a") {
+            return true
+        }
+        if path.contains(".ple_embedding.ngram_embedding")
+            || path.hasPrefix("visual.")
+            || path.contains(".visual.")
+            || path.hasPrefix("vision_tower.")
+            || path.contains(".vision_tower.") {
             return true
         }
         guard let leaf = path.split(separator: ".").last else { return false }

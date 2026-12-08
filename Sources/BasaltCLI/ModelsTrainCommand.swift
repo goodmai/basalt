@@ -108,6 +108,8 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var ppoOptions: PPOTrainingOptions
 
+    @OptionGroup var sarmOptions: SARMTrainingOptions
+
     var grpo: Bool { grpoOptions.grpo }
     var dapo: Bool { grpoOptions.dapo }
     var grpoGroupSize: Int { grpoOptions.grpoGroupSize }
@@ -154,6 +156,7 @@ struct TrainSubcommand: AsyncParsableCommand {
             adaLoRATargetRank: adaLoRATargetRank
         )
         try validateModes()
+        try validateSARMOptions()
         try validatePostTrainingOptions()
         try validateAdaLoRAOptions()
         try grpoOptions.validate()
@@ -215,6 +218,7 @@ struct TrainSubcommand: AsyncParsableCommand {
             try await runDistributedTraining(modelPath: modelPath)
             return
         }
+        if sarmOptions.isEnabled { try await runSARM(modelPath: modelPath); return }
         if fullRankOptions.fullRank {
             try FullRankTrainer.validateModelDirectoryBeforeLoad(atPath: modelPath, prefix: "train")
         }
@@ -249,8 +253,8 @@ extension TrainSubcommand {
         let hasPreference = preferencePath != nil
         let useGRPO = grpoOptions.isEnabled
         let usePPO = ppoOptions.isEnabled
-        if !distributedOptions.isEnabled && dataset == nil && !hasPreference && !useGRPO && !usePPO {
-            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, --dapo, or --ppo")
+        if !distributedOptions.isEnabled && !sarmOptions.isEnabled && dataset == nil && !hasPreference && !useGRPO && !usePPO {
+            throw ValidationError("Provide at least one training mode: --dataset, --dpo-pairs, --kto-data, --grpo, --dapo, --ppo, or --sarm-pairs")
         }
         if useGRPO && (dataset != nil || hasPreference || usePPO) {
             throw ValidationError("--grpo/--dapo cannot be combined with --dataset, --dpo-pairs, --kto-data, or --ppo")

@@ -339,7 +339,7 @@ package final class Qwen4QSAIndexer: Module {
 
         let linds = MLXArray(Int32(pastOffset) ..< Int32(pastOffset + s)).reshaped(1, s, 1)
         let queryCounts = linds + 1
-        let completeGroups = queryCounts / Int32(compressRatio)
+        let completeGroups = MLX.floorDivide(queryCounts, Int32(compressRatio))
         let groupIds = MLXArray(Int32(0) ..< Int32(gTotal)).reshaped(1, 1, gTotal)
         let validGroups = broadcast(groupIds .< completeGroups, to: [b, s, gTotal])
         let maskedScores = MLX.where(validGroups, scores, MLXArray(-Float.infinity))

@@ -55,13 +55,14 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 package final class Qwen4ExpDecoderLayer: Module {
     let isLinear: Bool
     let hcCount: Int
+    let hasEngramPLE: Bool
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen4GatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4Attention?
     @ModuleInfo(key: "mlp") var mlp: Module
     @ModuleInfo(key: "attn_hyper_connection") var attnHyperConnection: Qwen4GatedResidual
     @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4GatedResidual
-    @ModuleInfo(key: "ple") var ple: Qwen4ExpPLEBlock?
+    @ModuleInfo(key: "ple") var ple: Module?
 
     package init(_ config: Qwen4ExpConfiguration, layerIdx: Int) {
         self.isLinear = config.base.isLinearLayer(layerIdx)
@@ -71,35 +72,42 @@ package final class Qwen4ExpDecoderLayer: Module {
         } else {
             self._selfAttn.wrappedValue = Qwen4Attention(config.base)
         }
-        if config.isMoELayer(layerIdx) {
-            if let latentSize = config.latentSize {
-                self._mlp.wrappedValue = GroupLatentMoEMixer(
-                    config: GroupLatentMoEConfig(
-                        dimensions: .init(
-                            hiddenSize: config.base.hiddenSize,
-                            latentSize: latentSize,
-                            moeIntermediateSize: config.moeIntermediateSize,
-                            sharedExpertIntermediateSize: config.sharedExpertIntermediateSize
-                        ),
-                        routing: .init(
-                            numExperts: config.numExperts,
-                            numGroups: config.latentGroups,
-                            topK: config.numExpertsPerToken,
-                            normTopkProb: config.normTopkProb
-                        )
-                    ),
-                    expertLabels: config.expertLabels
-                )
-            } else {
-                self._mlp.wrappedValue = Qwen4ExpSparseMoeBlock(config)
-            }
-        } else {
-            self._mlp.wrappedValue = Qwen4MLP(config.base)
-        }
+        self._mlp.wrappedValue = Self.makeMLP(config, layerIdx: layerIdx)
         self._attnHyperConnection.wrappedValue = Qwen4GatedResidual(config.base)
         self._mlpHyperConnection.wrappedValue = Qwen4GatedResidual(config.base)
-        self._ple.wrappedValue = config.hasPLE(at: layerIdx) ? Qwen4ExpPLEBlock(config) : nil
+        if let pleOrderIdx = config.engramPLEOrderIndex(for: layerIdx) {
+            self._ple.wrappedValue = Qwen4MoePLEBlock(config, pleLayerIndex: pleOrderIdx)
+            self.hasEngramPLE = true
+        } else if config.hasPLE(at: layerIdx) {
+            self._ple.wrappedValue = Qwen4ExpPLEBlock(config)
+            self.hasEngramPLE = false
+        } else {
+            self._ple.wrappedValue = nil
+            self.hasEngramPLE = false
+        }
         super.init()
+    }
+
+    private static func makeMLP(_ config: Qwen4ExpConfiguration, layerIdx: Int) -> Module {
+        guard config.isMoELayer(layerIdx) else { return Qwen4MLP(config.base) }
+        guard let latentSize = config.latentSize else { return Qwen4ExpSparseMoeBlock(config) }
+        return GroupLatentMoEMixer(
+            config: GroupLatentMoEConfig(
+                dimensions: .init(
+                    hiddenSize: config.base.hiddenSize,
+                    latentSize: latentSize,
+                    moeIntermediateSize: config.moeIntermediateSize,
+                    sharedExpertIntermediateSize: config.sharedExpertIntermediateSize
+                ),
+                routing: .init(
+                    numExperts: config.numExperts,
+                    numGroups: config.latentGroups,
+                    topK: config.numExpertsPerToken,
+                    normTopkProb: config.normTopkProb
+                )
+            ),
+            expertLabels: config.expertLabels
+        )
     }
 
     package func callAsFunction(
@@ -111,9 +119,11 @@ package final class Qwen4ExpDecoderLayer: Module {
         cache: KVCache?
     ) -> MLXArray {
         var current = hyperStates
-        if let ple, let tokenIds {
+        if let engramPLE = ple as? Qwen4MoePLEBlock, let tokenIds {
+            current = current + engramPLE(current, tokenIds: tokenIds, cache: cache)
+        } else if let legacyPLE = ple as? Qwen4ExpPLEBlock, let tokenIds {
             let previousTokens = (cache as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
-            let pleOut = ple(tokenIds, previousTokens: previousTokens, dtype: dtype)
+            let pleOut = legacyPLE(tokenIds, previousTokens: previousTokens, dtype: dtype)
             current = current + MLX.tiled(pleOut, repetitions: [1, 1, hcCount])
         }
         let attnMix = attnHyperConnection.mix(current)
@@ -171,20 +181,46 @@ public final class Qwen4ExpTextModel: Module {
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let normalized = inputs.ndim == 1 ? inputs.reshaped(1, -1) : inputs
-        let pleIndex = configuration.pleLayerIdx
-        let hasPLE = configuration.hasPLE(at: pleIndex) && pleIndex < layers.count
-        let pleCache = hasPLE ? (cache.flatMap { pleIndex < $0.count ? $0[pleIndex] : nil } as? any Qwen4PLEHistoryCache) : nil
-        let previousTokens = pleCache?.pleHistory.rows ?? []
-        if hasPLE {
-            layers[pleIndex].ple?.beginStepPrefetch(tokenIds: normalized, previousTokens: previousTokens)
-        }
-        let embeds = embedTokens(normalized)
+        return forward(
+            embeds: embedTokens(normalized),
+            pleInputIds: normalized,
+            positionIds: nil,
+            cache: cache,
+            probe: probe
+        )
+    }
+
+    public func callAsFunction(
+        inputsEmbeds: MLXArray,
+        pleInputIds: MLXArray?,
+        positionIds: MLXArray? = nil,
+        cache: [KVCache]? = nil,
+        probe: (any ForwardProbe)? = nil
+    ) -> MLXArray {
+        let normalizedIds = pleInputIds.map { $0.ndim == 1 ? $0.reshaped(1, -1) : $0 }
+        return forward(
+            embeds: inputsEmbeds,
+            pleInputIds: normalizedIds,
+            positionIds: positionIds,
+            cache: cache,
+            probe: probe
+        )
+    }
+
+    private func forward(
+        embeds: MLXArray,
+        pleInputIds: MLXArray?,
+        positionIds: MLXArray?,
+        cache: [KVCache]?,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
+        let legacyPLECache = prepareLegacyPLE(tokenIds: pleInputIds, cache: cache)
         let b = embeds.dim(0)
         let s = embeds.dim(1)
         let pastOffset = firstIndexedIndex.flatMap { idx in
             cache.flatMap { idx < $0.count ? $0[idx].offset : nil }
         } ?? 0
-        let pos = broadcast(
+        let pos = positionIds ?? broadcast(
             MLXArray(Int32(pastOffset) ..< Int32(pastOffset + s)).reshaped(1, s),
             to: [b, s]
         )
@@ -193,24 +229,57 @@ public final class Qwen4ExpTextModel: Module {
         var hyper = MLX.tiled(embeds, repetitions: [1, 1, hcCount])
         for (index, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
-            hyper = layer(hyper, cos: cos, sin: sin, tokenIds: normalized, dtype: embeds.dtype, cache: layerCache)
+            hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, dtype: embeds.dtype, cache: layerCache)
             if let probe {
                 hyper = probe.residual(layer: index, hyper)
             }
         }
-        if hasPLE, configuration.pleNGramSize > 1, let pleCache {
+        if let legacyPLECache, let pleInputIds, configuration.pleNGramSize > 1 {
             let limit = configuration.pleNGramSize - 1 + Qwen4GDNCache.maximumRewind
-            pleCache.pleHistory.append(normalized, limit: limit)
+            legacyPLECache.pleHistory.append(pleInputIds, limit: limit)
         }
         return hyperConnectionMixer.mix(hyper).mixed
     }
+
+    private func prepareLegacyPLE(tokenIds: MLXArray?, cache: [KVCache]?) -> (any Qwen4PLEHistoryCache)? {
+        guard configuration.pleMode == .legacySharded, let tokenIds else { return nil }
+        let pleIndex = configuration.pleLayerIdx
+        guard pleIndex >= 0, pleIndex < layers.count, let legacyPLE = layers[pleIndex].ple as? Qwen4ExpPLEBlock else {
+            return nil
+        }
+        let pleCache = cache.flatMap { pleIndex < $0.count ? $0[pleIndex] : nil } as? any Qwen4PLEHistoryCache
+        let previousTokens = pleCache?.pleHistory.rows ?? []
+        legacyPLE.beginStepPrefetch(tokenIds: tokenIds, previousTokens: previousTokens)
+        return pleCache
+    }
+
+    package func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int? = nil) {
+        let targetIdx = layerIdx ?? configuration.pleLayerIdx
+        guard targetIdx >= 0, targetIdx < layers.count else { return }
+        if let engram = layers[targetIdx].ple as? Qwen4MoePLEBlock {
+            engram.attachRowStore(store)
+        } else if let legacy = layers[targetIdx].ple as? Qwen4ExpPLEBlock {
+            legacy.attachRowStore(store)
+        }
+    }
+
+    package func newLayerCaches() -> [any KVCache] {
+        layers.map { layer in
+            if layer.isLinear {
+                return layer.hasEngramPLE ? ArraysCache(size: 4) : Qwen4GDNCache()
+            }
+            return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio)
+        }
+    }
 }
 
-public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
+public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel, Qwen4PLEHost {
     public static let modelType = "qwen4_exp"
     public static let latentModelType = "qwen4_exp_latent"
     public static let edgeModelType = "qwen4_edge"
-    public static let supportedModelTypes = [modelType, latentModelType, edgeModelType]
+    public static let moeModelType = "qwen4_moe"
+    public static let moeTextModelType = "qwen4_moe_text"
+    public static let supportedModelTypes = [modelType, latentModelType, edgeModelType, moeModelType, moeTextModelType]
 
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -238,18 +307,22 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     }
 
     public var loraLayers: [Module] { model.layers }
+    package var pleConfiguration: Qwen4ExpConfiguration { configuration }
 
     package func attachNGramRowStore(_ store: NGramRowStore?) {
-        let layerIdx = configuration.pleLayerIdx
-        guard layerIdx >= 0, layerIdx < model.layers.count else { return }
-        model.layers[layerIdx].ple?.attachRowStore(store)
+        model.attachNGramRowStore(store, layerIdx: nil)
+    }
+
+    package func attachNGramRowStore(_ store: NGramRowStore?, layerIdx: Int?) {
+        model.attachNGramRowStore(store, layerIdx: layerIdx)
     }
 
     package func prefetchPLE(tokenIds: MLXArray, previousToken: Int32 = 0, cache: [KVCache]? = nil) {
         let layerIdx = configuration.pleLayerIdx
-        guard layerIdx >= 0, layerIdx < model.layers.count else { return }
+        guard layerIdx >= 0, layerIdx < model.layers.count,
+              let legacy = model.layers[layerIdx].ple as? Qwen4ExpPLEBlock else { return }
         let prev = (cache.flatMap { layerIdx < $0.count ? $0[layerIdx] : nil } as? any Qwen4PLEHistoryCache)?.pleHistory.rows ?? []
-        model.layers[layerIdx].ple?.beginStepPrefetch(tokenIds: tokenIds, previousToken: previousToken, previousTokens: prev)
+        legacy.beginStepPrefetch(tokenIds: tokenIds, previousToken: previousToken, previousTokens: prev)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
@@ -280,43 +353,18 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
     }
 
     public func newCache(parameters _: GenerateParameters?) throws -> [any KVCache] {
-        model.layers.map { layer in
-            if layer.isLinear {
-                return Qwen4GDNCache()
-            }
-            return Qwen4QSACache(compressRatio: configuration.base.indexerCompressRatio)
-        }
+        model.newLayerCaches()
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var mapped = Qwen4Checkpoint.sanitizeText(weights, config: configuration.base)
-        stackUnmergedExpertsIfPresent(&mapped)
+        var mapped = Qwen4Checkpoint.sanitizeText(
+            weights,
+            config: configuration.base,
+            pleConvKernelSize: configuration.pleConvKernelSize
+        )
+        Qwen4Checkpoint.sanitizeMoEAndPLE(&mapped, config: configuration, textPrefix: "model")
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
-    }
-
-    private func stackUnmergedExpertsIfPresent(_ out: inout [String: MLXArray]) {
-        let count = configuration.numExperts
-        guard count > 0 else { return }
-        for layerIdx in 0 ..< configuration.base.numHiddenLayers where configuration.isMoELayer(layerIdx) {
-            let prefix = "model.layers.\(layerIdx)"
-            for proj in ["gate_proj", "up_proj", "down_proj"] {
-                for suffix in ["weight", "scales", "biases"] {
-                    guard out["\(prefix).mlp.experts.0.\(proj).\(suffix)"] != nil else { continue }
-                    var slices: [MLXArray] = []
-                    slices.reserveCapacity(count)
-                    for expertIdx in 0 ..< count {
-                        guard let tensor = out.removeValue(forKey: "\(prefix).mlp.experts.\(expertIdx).\(proj).\(suffix)") else {
-                            break
-                        }
-                        slices.append(tensor)
-                    }
-                    if slices.count == count {
-                        out["\(prefix).mlp.switch_mlp.\(proj).\(suffix)"] = MLX.stacked(slices)
-                    }
-                }
-            }
-        }
     }
 }
 

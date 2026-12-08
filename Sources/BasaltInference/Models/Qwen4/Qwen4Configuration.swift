@@ -80,7 +80,11 @@ public struct Qwen4VisionConfiguration: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let rawType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "qwen4_vision"
-        self.modelType = rawType == "qwen4" ? "qwen4_vision" : rawType
+        self.modelType = switch rawType {
+        case "qwen4": "qwen4_vision"
+        case "qwen4_moe": "qwen4_moe_vision"
+        default: rawType
+        }
         let depthVal = try c.decodeIfPresent(Int.self, forKey: .depth)
         let layersVal = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers)
         self.depth = depthVal ?? layersVal ?? 27
@@ -160,6 +164,7 @@ public struct Qwen4Configuration: Codable, Sendable, Equatable {
     public var videoTokenId: Int
     public var visionStartTokenId: Int
     public var visionEndTokenId: Int
+    public var eosTokenId: Int?
 
     enum OuterKeys: String, CodingKey {
         case modelType = "model_type"
@@ -170,6 +175,7 @@ public struct Qwen4Configuration: Codable, Sendable, Equatable {
         case videoTokenId = "video_token_id"
         case visionStartTokenId = "vision_start_token_id"
         case visionEndTokenId = "vision_end_token_id"
+        case eosTokenId = "eos_token_id"
     }
 
     enum TextKeys: String, CodingKey {
@@ -187,6 +193,7 @@ public struct Qwen4Configuration: Codable, Sendable, Equatable {
         case indexerHeadDim = "indexer_head_dim", indexerBudget = "indexer_budget"
         case indexerCompressRatio = "indexer_compress_ratio", ropeParameters = "rope_parameters"
         case ropeScaling = "rope_scaling", ropeTheta = "rope_theta", partialRotaryFactor = "partial_rotary_factor"
+        case eosTokenId = "eos_token_id"
     }
 
     public init(from decoder: Decoder) throws {
@@ -203,6 +210,9 @@ public struct Qwen4Configuration: Codable, Sendable, Equatable {
         self.videoTokenId = try outer.decodeIfPresent(Int.self, forKey: .videoTokenId) ?? 248057
         self.visionStartTokenId = try outer.decodeIfPresent(Int.self, forKey: .visionStartTokenId) ?? 248053
         self.visionEndTokenId = try outer.decodeIfPresent(Int.self, forKey: .visionEndTokenId) ?? 248054
+        let innerEOS = try Self.decodeIntOrFirst(text, key: .eosTokenId)
+        let outerEOS = try Self.decodeIntOrFirst(outer, key: .eosTokenId)
+        self.eosTokenId = innerEOS ?? outerEOS
         let innerTie = try text.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings)
         let outerTie = try outer.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings)
         self.tieWordEmbeddings = innerTie ?? outerTie ?? false
@@ -241,6 +251,11 @@ public struct Qwen4Configuration: Codable, Sendable, Equatable {
 }
 
 extension Qwen4Configuration {
+    private static func decodeIntOrFirst<K: CodingKey>(_ c: KeyedDecodingContainer<K>, key: K) throws -> Int? {
+        if let single = try? c.decodeIfPresent(Int.self, forKey: key) { return single }
+        return try c.decodeIfPresent([Int].self, forKey: key)?.first
+    }
+
     private static func decodeRoPE(from text: KeyedDecodingContainer<TextKeys>) throws -> Qwen4RopeParameters {
         let ropeMain = try text.decodeIfPresent(Qwen4RopeParameters.self, forKey: .ropeParameters)
         let ropeAlt = try text.decodeIfPresent(Qwen4RopeParameters.self, forKey: .ropeScaling)
@@ -294,6 +309,7 @@ extension Qwen4Configuration {
         try c.encode(indexerBudget, forKey: .indexerBudget)
         try c.encode(indexerCompressRatio, forKey: .indexerCompressRatio)
         try c.encode(ropeParameters, forKey: .ropeParameters)
+        try c.encodeIfPresent(eosTokenId, forKey: .eosTokenId)
     }
 }
 

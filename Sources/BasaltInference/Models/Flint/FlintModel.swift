@@ -309,26 +309,6 @@ extension FlintModel {
         }
     }
 
-    package static func applyLeafModuleUpdates(_ updates: [(String, Module)], in root: Module) {
-        guard !updates.isEmpty else { return }
-        let named = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
-        var nested: [(String, Module)] = []
-        for (path, replacement) in updates {
-            let cut = path.lastIndex(of: ".")
-            let parentPath = cut.map { String(path[..<$0]) } ?? ""
-            let leafKey = cut.map { String(path[path.index(after: $0)...]) } ?? path
-            if Int(leafKey) == nil, let parent = parentPath.isEmpty ? root : named[parentPath] {
-                parent.update(modules: ModuleChildren.unflattened([(leafKey, replacement)]))
-            } else {
-                nested.append((path, replacement))
-            }
-        }
-        if !nested.isEmpty {
-            root.update(modules: ModuleChildren.unflattened(nested))
-        }
-        root.invalidateCompiledTraces()
-    }
-
     static func quantizeModulesMatchingPackedWeights(in root: Module, weights: [String: MLXArray]) {
         var updates: [(String, Module)] = []
         for (path, module) in root.leafModules().flattened() {
@@ -383,5 +363,118 @@ extension FlintModel {
             )
         }
         return quantizeSingle(layer: module, groupSize: spec.groupSize, bits: spec.bits, mode: spec.mode)
+    }
+}
+
+extension FlintModel {
+    package static func applyLeafModuleUpdates(_ updates: [(String, Module)], in root: Module) {
+        try? applyLeafModuleUpdatesImpl(updates, in: root, verify: .none)
+    }
+
+    package static func applyLeafModuleUpdatesChecked(
+        _ updates: [(String, Module)],
+        in root: Module
+    ) throws(BasaltError) {
+        try applyLeafModuleUpdatesImpl(updates, in: root, verify: .noUnusedKeys)
+    }
+
+    private struct ArrayGroupKey: Hashable {
+        let ownerPath: String
+        let arrayKey: String
+    }
+
+    private static func applyLeafModuleUpdatesImpl(
+        _ updates: [(String, Module)],
+        in root: Module,
+        verify: Module.VerifyUpdate
+    ) throws(BasaltError) {
+        guard !updates.isEmpty else { return }
+        let named = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
+        var arrayGroups: [ArrayGroupKey: [(Int, Module)]] = [:]
+        var arrayGroupOrder: [ArrayGroupKey] = []
+        var nested: [(String, Module)] = []
+
+        for (path, replacement) in updates {
+            let (parentPath, leafKey) = splitLastComponent(path)
+            if let index = Int(leafKey) {
+                let (ownerPath, arrayKey) = splitLastComponent(parentPath)
+                let key = ArrayGroupKey(ownerPath: ownerPath, arrayKey: arrayKey)
+                if arrayGroups[key] == nil { arrayGroupOrder.append(key) }
+                arrayGroups[key, default: []].append((index, replacement))
+            } else if let parent = parentPath.isEmpty ? root : named[parentPath] {
+                try performModuleUpdate(parent, children: ModuleChildren.unflattened([(leafKey, replacement)]), path: path, verify: verify)
+            } else if verify == .none {
+                nested.append((path, replacement))
+            } else {
+                throw .inferenceError("missing parent module '\(parentPath)' for \(path)")
+            }
+        }
+
+        for key in arrayGroupOrder {
+            guard let group = arrayGroups[key] else { continue }
+            try applyArrayGroup(key, replacements: group, named: named, root: root, verify: verify, fallback: &nested)
+        }
+        if !nested.isEmpty {
+            try performModuleUpdate(root, children: ModuleChildren.unflattened(nested), path: nested[0].0, verify: verify)
+        }
+        root.invalidateCompiledTraces()
+    }
+
+    private static func applyArrayGroup(
+        _ key: ArrayGroupKey,
+        replacements: [(Int, Module)],
+        named: [String: Module],
+        root: Module,
+        verify: Module.VerifyUpdate,
+        fallback: inout [(String, Module)]
+    ) throws(BasaltError) {
+        let owner = key.ownerPath.isEmpty ? root : named[key.ownerPath]
+        if let owner, case .array(let items) = owner.children()[key.arrayKey] {
+            var merged: [Module] = []
+            merged.reserveCapacity(items.count)
+            var valid = true
+            for item in items {
+                if case .value(let existing) = item {
+                    merged.append(existing)
+                } else {
+                    valid = false
+                    break
+                }
+            }
+            if valid, replacements.allSatisfy({ $0.0 >= 0 && $0.0 < merged.count }) {
+                for (idx, mod) in replacements {
+                    merged[idx] = mod
+                }
+                let children = ModuleChildren(values: [key.arrayKey: .array(merged.map { .value($0) })])
+                let fullPath = key.ownerPath.isEmpty ? key.arrayKey : "\(key.ownerPath).\(key.arrayKey)"
+                try performModuleUpdate(owner, children: children, path: fullPath, verify: verify)
+                return
+            }
+        }
+        if verify != .none, owner == nil {
+            throw .inferenceError("missing parent module '\(key.ownerPath)' for \(key.arrayKey)")
+        }
+        let prefix = key.ownerPath.isEmpty ? key.arrayKey : "\(key.ownerPath).\(key.arrayKey)"
+        for (idx, mod) in replacements {
+            fallback.append(("\(prefix).\(idx)", mod))
+        }
+    }
+
+    private static func splitLastComponent(_ path: String) -> (parent: String, leaf: String) {
+        guard let cut = path.lastIndex(of: ".") else { return ("", path) }
+        return (String(path[..<cut]), String(path[path.index(after: cut)...]))
+    }
+
+    private static func performModuleUpdate(
+        _ target: Module,
+        children: ModuleChildren,
+        path: String,
+        verify: Module.VerifyUpdate
+    ) throws(BasaltError) {
+        do {
+            try target.update(modules: children, verify: verify)
+        } catch {
+            throw .inferenceError("failed swapping \(path): \(error.localizedDescription)")
+        }
     }
 }

@@ -422,7 +422,11 @@ package enum MACaQNativeLoader {
                     try installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
                 }
                 let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                return try await family.factory(registry).loadContainer(from: view ?? directory, using: tokenizerLoader)
+                let container = try await family.factory(registry).loadContainer(from: view ?? directory, using: tokenizerLoader)
+                if pleOnDisk, view == nil {
+                    await attachQwen4PLERowStoreIfPresent(in: container, directory: directory)
+                }
+                return container
             } catch {
                 failure = error
             }
@@ -457,20 +461,41 @@ extension MACaQNativeLoader {
         }
     }
 
-    private static func resolvePath(_ path: String, in named: [String: Module]) -> (String, Module)? {
-        if let mod = named[path] { return (path, mod) }
+    private static func attachQwen4PLERowStoreIfPresent(in container: ModelContainer, directory: URL) async {
+        await container.perform { context in
+            guard let pleHost = context.model as? any Qwen4PLEHost else { return }
+            let cfg = NGramRowStoreConfig(layerID: pleHost.pleConfiguration.pleLayerIdx)
+            if let rowStore = try? NGramRowStore(directory: directory, config: cfg) {
+                pleHost.attachNGramRowStore(rowStore, layerIdx: nil)
+            }
+        }
+    }
+
+    private static func candidatePaths(_ path: String) -> [String] {
+        var out = [path]
+        if path.hasPrefix("model.language_model.") {
+            out.append("model." + path.dropFirst("model.language_model.".count))
+        } else if path.hasPrefix("model.") {
+            out.append("model.language_model." + path.dropFirst("model.".count))
+        }
         if path.hasPrefix("language_model.") {
-            let stripped = String(path.dropFirst("language_model.".count))
-            if let mod = named[stripped] { return (stripped, mod) }
+            out.append(String(path.dropFirst("language_model.".count)))
         } else {
-            let prefixed = "language_model.\(path)"
-            if let mod = named[prefixed] { return (prefixed, mod) }
+            out.append("language_model.\(path)")
+        }
+        return out
+    }
+
+    private static func resolvePath(_ path: String, in named: [String: Module]) -> (String, Module)? {
+        for candidate in candidatePaths(path) {
+            if let mod = named[candidate] { return (candidate, mod) }
         }
         return nil
     }
 
     package static func install(_ modules: [String: MACaQLayerSpec], in model: Module) throws(BasaltError) {
         let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        var updates: [(String, Module)] = []
         for (path, spec) in modules.sorted(by: { $0.key < $1.key }) {
             try validateSpec(spec, path: path)
             guard let (resolvedPath, target) = resolvePath(path, in: named) else {
@@ -494,9 +519,9 @@ extension MACaQNativeLoader {
             default:
                 throw .modelConfigurationInvalid(path: resolvedPath, reason: "not a replaceable Linear or SwitchLinear")
             }
-            try swapChild(path: resolvedPath, replacement: replacement, named: named, root: model)
+            updates.append((resolvedPath, replacement))
         }
-        model.invalidateCompiledTraces()
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
     }
 
     static func installUntouchedQuantized(
@@ -504,45 +529,25 @@ extension MACaQNativeLoader {
         scaleKeys: Set<String>,
         in model: Module
     ) throws(BasaltError) {
-        let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+        var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) && !(leaf is DiskEmbedding) {
             guard let quantizable = leaf as? Quantizable else { continue }
-            let stripped = path.hasPrefix("language_model.")
-                ? String(path.dropFirst("language_model.".count)) : path
-            let prefixed = "language_model.\(path)"
-            guard scaleKeys.contains("\(path).scales")
-                    || scaleKeys.contains("\(stripped).scales")
-                    || scaleKeys.contains("\(prefixed).scales"),
-                  let q = perLayer.quantization(layer: path)
-                    ?? perLayer.quantization(layer: stripped)
-                    ?? perLayer.quantization(layer: prefixed)
+            let candidates = candidatePaths(path)
+            guard candidates.contains(where: { scaleKeys.contains("\($0).scales") }),
+                  let q = candidates.lazy.compactMap({ perLayer.quantization(layer: $0) }).first
             else { continue }
-            let replacement = quantizable.toQuantized(groupSize: q.groupSize, bits: q.bits, mode: q.mode)
-            try swapChild(path: path, replacement: replacement, named: named, root: model)
+            updates.append((path, quantizable.toQuantized(groupSize: q.groupSize, bits: q.bits, mode: q.mode)))
         }
-        model.invalidateCompiledTraces()
+        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
     }
 
     static func swapChild(
         path: String,
         replacement: Module,
-        named: [String: Module],
+        named _: [String: Module],
         root: Module
     ) throws(BasaltError) {
-        var parts = path.split(separator: ".").map(String.init)
-        guard let leafKey = parts.popLast() else {
-            throw .inferenceError("MACaQ native: empty module path")
-        }
-        let parentPath = parts.joined(separator: ".")
-        let parent = parentPath.isEmpty ? root : named[parentPath]
-        guard let parent else {
-            throw .inferenceError("MACaQ native: missing parent module '\(parentPath)' for \(path)")
-        }
-        do {
-            try parent.update(modules: ModuleChildren.unflattened([(leafKey, replacement)]), verify: .noUnusedKeys)
-        } catch {
-            throw .inferenceError("MACaQ native: failed swapping \(path): \(error.localizedDescription)")
-        }
+        try FlintModel.applyLeafModuleUpdatesChecked([(path, replacement)], in: root)
     }
 
     static func safetensorsScaleKeys(in directory: URL) -> Set<String> {
