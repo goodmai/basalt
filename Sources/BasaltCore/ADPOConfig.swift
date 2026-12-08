@@ -35,6 +35,7 @@ public struct ADPOConfig: Sendable, Codable, Equatable {
     public var diversitySamples: Int = 4
     public var useGroundTruthChosen: Bool = true
     public var pairs: [ADPOPair] = []
+    public var chunked: ChunkedTrainingOptions = .disabled
 
     public init(
         objective: PreferenceObjective = .adpo,
@@ -72,6 +73,7 @@ public struct ADPOConfig: Sendable, Codable, Equatable {
                 throw refused("emaDecay must lie in (0, 1)")
             }
         }
+        try chunked.validate(prefix: prefix)
         guard maxSharpeningTax.isFinite, maxSharpeningTax > 0, maxSharpeningTax <= 1 else {
             throw refused("maxSharpeningTax must lie in (0, 1]")
         }
@@ -185,10 +187,32 @@ extension ADPOConfig {
         case "ema", "ema_decay", "emaDecay":
             let lower = value.lowercased()
             emaDecay = (lower == "none" || lower == "null" || lower == "off") ? nil : try Self.parseFloat(value, name: key)
+        default:
+            if !(try applyExtendedYAMLField(key: key, value: value)) {
+                throw .invalidRequestStructure(details: "train: unknown YAML key '\(key)'")
+            }
+        }
+    }
+
+    private mutating func applyExtendedYAMLField(key: String, value: String) throws(BasaltError) -> Bool {
+        switch key {
         case "swap_ema", "swapEMAOnFinish":
             swapEMAOnFinish = try Self.parseBool(value, name: key)
+            return true
+        case "chunked_ce", "chunkedCrossEntropy":
+            chunked.chunkedCrossEntropy = try Self.parseBool(value, name: key)
+            return true
+        case "pack_varlen", "packVarlen":
+            chunked.packVarlen = try Self.parseBool(value, name: key)
+            return true
+        case "ce_chunk_size", "chunkSize":
+            chunked.chunkSize = try Self.parseInt(value, name: key)
+            return true
+        case "z_loss_weight", "zLossWeight":
+            chunked.zLossWeight = try Self.parseFloat(value, name: key)
+            return true
         default:
-            throw .invalidRequestStructure(details: "train: unknown YAML key '\(key)'")
+            return false
         }
     }
 

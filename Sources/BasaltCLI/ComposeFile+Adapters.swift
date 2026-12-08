@@ -184,7 +184,7 @@ extension ComposeFile.Walk {
         )
     }
 
-    private mutating func integerList(_ node: Node, path: String) -> [Int]? {
+    mutating func integerList(_ node: Node, path: String) -> [Int]? {
         guard let seq = node.sequence else {
             issue(path, node, "must be a list of non-negative layer indices")
             return nil

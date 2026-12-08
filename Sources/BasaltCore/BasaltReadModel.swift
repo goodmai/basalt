@@ -196,15 +196,17 @@ public struct ComposeReadModel: Codable, Sendable, Equatable {
     public var graphs: [ComposeGraphSummary]
     public var runs: [ComposeRunReceipt]
     public var searches: [ComposeSearchRun]
+    public var pilotWave: PilotWaveSummary?
 
     public init(
         status: ComposeStatus,
         graphs: [ComposeGraphSummary] = [],
         runs: [ComposeRunReceipt] = [],
-        searches: [ComposeSearchRun] = []
+        searches: [ComposeSearchRun] = [],
+        pilotWave: PilotWaveSummary? = nil
     ) {
         (self.name, self.pipelines, self.models, self.spentToday) = (status.name, status.pipelines, status.models, status.spentToday)
-        (self.graphs, self.runs, self.searches) = (graphs, runs, searches)
+        (self.graphs, self.runs, self.searches, self.pilotWave) = (graphs, runs, searches, pilotWave)
     }
 
     public var status: ComposeStatus {
@@ -214,6 +216,7 @@ public struct ComposeReadModel: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case name, pipelines, models, graphs, runs, searches
         case spentToday = "spent_today"
+        case pilotWave = "pilot_wave"
     }
 }
 

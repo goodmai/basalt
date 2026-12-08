@@ -22,8 +22,11 @@ public protocol ModelLab: ModelResearch {
     func runOutlierProfile(_ request: OutlierProfileRequest) async throws(BasaltError) -> OutlierProfileReport
     func runSARMAttribute(_ request: SARMAttributeRequest) async throws(BasaltError) -> SARMFeatureAttribution
     func runSARMSteer(_ request: SARMSteerRequest) async throws(BasaltError) -> SARMSteerReport
+    func runConceptControl(_ request: ConceptControlRequest) async throws(BasaltError) -> ConceptControlReport
     func runRewardSHAP(_ request: RewardSHAPRequest) async throws(BasaltError) -> RewardSHAPReport
     func explainInteractions(_ request: InteractionExplainRequest) async throws(BasaltError) -> InteractionExplainReport
+    func runDataValuation(_ request: DataValuationRequest) async throws(BasaltError) -> DataValuationReport
+    func verifyCheckpoint(_ request: VerifyCheckpointRequest) async throws(BasaltError) -> VerifyCheckpointReport
     func runVLMAttribution(_ request: CrossModalAttributionRequest) async throws(BasaltError) -> CrossModalAttributionReport
     func trainCorpus(_ request: CorpusTrainRequest, lease: StepLease?) async throws(BasaltError) -> CorpusTrainReport
     func exportOverlay(_ id: OverlayID) async throws(BasaltError) -> OverlayManifest
@@ -81,11 +84,20 @@ extension ModelLab {
     public func runSARMSteer(_ request: SARMSteerRequest) async throws(BasaltError) -> SARMSteerReport {
         throw Self.unavailable("SARM steering")
     }
+    public func runConceptControl(_ request: ConceptControlRequest) async throws(BasaltError) -> ConceptControlReport {
+        throw Self.unavailable("concept control")
+    }
     public func runRewardSHAP(_ request: RewardSHAPRequest) async throws(BasaltError) -> RewardSHAPReport {
         throw Self.unavailable("reward SHAP")
     }
     public func explainInteractions(_ request: InteractionExplainRequest) async throws(BasaltError) -> InteractionExplainReport {
         throw Self.unavailable("interaction explanation")
+    }
+    public func runDataValuation(_ request: DataValuationRequest) async throws(BasaltError) -> DataValuationReport {
+        throw Self.unavailable("data valuation")
+    }
+    public func verifyCheckpoint(_ request: VerifyCheckpointRequest) async throws(BasaltError) -> VerifyCheckpointReport {
+        throw Self.unavailable("checkpoint verification")
     }
     public func runVLMAttribution(_ request: CrossModalAttributionRequest) async throws(BasaltError) -> CrossModalAttributionReport {
         throw Self.unavailable("VLM attribution")

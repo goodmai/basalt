@@ -121,6 +121,9 @@ public struct ComposeSpec: Sendable, Equatable {
     public var semanticCache: SemanticCacheConfig?
     public var hasPipeline = true
     public var graphs: [String: ComposeGraphSpec] = [:]
+    public var vault: ResearchVaultComposeSpec?
+    public var attestation: RunAttestationComposeSpec?
+    public var pilotWave: PilotWaveSpec?
 
     public init(name: String, models: [String: Model], answer: String) {
         (self.name, self.models, self.answer) = (name, models, answer)

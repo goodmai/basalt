@@ -47,6 +47,7 @@ enum GraphQLSchemaDefinition {
       reasoning: Reasoning
       memory: MemoryTelemetry
       health: Health
+      umaOracle: UMAOracle
       windows(seconds: [Int!]): [Window!]!
     }
 
@@ -272,6 +273,19 @@ enum GraphQLSchemaDefinition {
       graphs: [Graph!]!
       runs(graph: String, last: Int = 20): [Run!]!
       searches(last: Int = 5): [SearchRun!]!
+      pilotWave: PilotWaveSummary
+    }
+    type PilotWaveSummary {
+      enabled: Boolean!
+      baseWidth: Int!
+      width: Int!
+      widthMultiplier: Float!
+      totalSteps: Int!
+      trunkCount: Int!
+      branchCount: Int!
+      lawaWindowSize: Int!
+      currentStep: Int!
+      activePhase: String!
     }
 
     type ComposeModel {
@@ -340,6 +354,7 @@ enum GraphQLSchemaDefinition {
       admitted: Boolean!
       reasons: [String!]!
     }
+    \(umaOracleSDL)
     """
 }
 

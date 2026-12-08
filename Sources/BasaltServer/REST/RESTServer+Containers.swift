@@ -22,6 +22,11 @@ extension RESTServer {
             allowedHeadRoots: SARMHeadPathPolicy.defaultAllowedRoots(),
             embeddings: embeddings
         ).add(to: v1)
+        TrainingValuationController(
+            orchestrator: orchestrator,
+            researchTools: researchTools,
+            toolFilter: toolFilter
+        ).add(to: v1)
     }
 
     func addModelSubcontrollers(to oai: RouterGroup<BasicRequestContext>, readModel: ReadModelSource? = nil) {
@@ -38,6 +43,11 @@ extension RESTServer {
             readModel: readModel,
             allowedHeadRoots: SARMHeadPathPolicy.defaultAllowedRoots(),
             embeddings: embeddings
+        ).add(to: oai)
+        TrainingValuationController(
+            orchestrator: orchestrator,
+            researchTools: researchTools,
+            toolFilter: toolFilter
         ).add(to: oai)
     }
 }

@@ -51,6 +51,8 @@ struct XrayController: Sendable {
         group.post("/xray/outliers", use: outliers)
         group.post("/xray/causal", use: causal)
         addSARMRoutes(to: group)
+        addConceptCtrlRoutes(to: group)
+        addVerifyRoutes(to: group)
         group.post("/xray/reward-shap", use: rewardSHAP)
         group.post("/xray/circuit", use: circuit)
         group.post("/xray/kl-decompose", use: klDecompose)

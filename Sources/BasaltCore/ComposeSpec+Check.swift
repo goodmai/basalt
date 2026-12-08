@@ -32,9 +32,12 @@ extension ComposeSpec {
         }
         issues += pipelineIssues + experimentalIssues + imageTokenBudgetIssues + mcpIssues + reasoningMonitorIssues + adapterIssues + benchmarkIssues + v22Issues + ComposeGraphValidator.validate(self) + models.sorted { $0.key < $1.key }.flatMap { modelIssues($0.key, $0.value) }
         issues += ringAttentionIssues
+        issues += researchVaultIssues(vault: vault, attestation: attestation)
+        issues += pilotWaveIssues
         let v22Used = v22ReferencedModels
         let graphUsed = graphReferencedModels
-        for (name, _) in models.sorted(by: { $0.key < $1.key }) where !roles.keys.contains(name) && !benchmarkModels.contains(name) && !adapterBaseModels.contains(name) && !v22Used.contains(name) && !graphUsed.contains(name) {
+        let pwUsed: Set<String> = pilotWave.map { $0.baseModel.isEmpty ? [] : [$0.baseModel] } ?? []
+        for (name, _) in models.sorted(by: { $0.key < $1.key }) where !roles.keys.contains(name) && !benchmarkModels.contains(name) && !adapterBaseModels.contains(name) && !v22Used.contains(name) && !graphUsed.contains(name) && !pwUsed.contains(name) {
             issues.append(Issue("models.\(name)", "declared but not used by any pipeline's perceive, decide, answer, speak or imagine"))
         }
         return issues.reduce(into: [Issue]()) { unique, issue in if !unique.contains(issue) { unique.append(issue) } }
@@ -269,5 +272,22 @@ extension ComposeSpec {
     static func isEnvName(_ name: String) -> Bool {
         guard let first = name.unicodeScalars.first, first == "_" || ("A" ... "Z").contains(first) else { return false }
         return name.unicodeScalars.allSatisfy { $0 == "_" || ("A" ... "Z").contains($0) || ("0" ... "9").contains($0) }
+    }
+
+    var pilotWaveIssues: [Issue] {
+        guard let pw = pilotWave, pw.enabled else { return [] }
+        var issues: [Issue] = []
+        do { try pw.validate() } catch { issues.append(Issue("pilot_wave", error.errorDescription ?? "\(error)")) }
+        let candidate = pw.baseModel.isEmpty ? answer : pw.baseModel
+        if candidate.isEmpty {
+            issues.append(Issue("pilot_wave.base", "pilot_wave: no base model specified and pipeline.answer is empty"))
+        } else if let model = models[candidate] {
+            if model.isCloud {
+                issues.append(Issue("pilot_wave.base", "pilot_wave: base model '\(candidate)' must be local, not cloud"))
+            }
+        } else {
+            issues.append(Issue("pilot_wave.base", "pilot_wave: base model '\(candidate)' is not declared under models"))
+        }
+        return issues
     }
 }

@@ -21,7 +21,9 @@ extension DistributedAdapterOrchestrator {
         var evicted: [String] = []
         var telemetryMap: [String: PeerStepTelemetry] = [:]
         var lossHistory: [Float] = []
+        var umaOracle = UMAOracleTrainingHook.forParameterShapes(state.shapes, pilotSteps: 3)
         for step in 0 ..< max(1, spec.epochs) {
+            let oracleStart = umaOracle.beginStep()
             let wireParams = DistributedWireCodec.serializeMap(currentWeights, shapes: state.shapes)
             let responses = try await executeWithFailover(evictedPeers: &evicted, telemetry: telemetryMap) { peers in
                 DistributedWireCodec.buildZeRO2Requests(step: step, peers: peers, wireParams: wireParams, batchLookup: shardBatches)
@@ -34,17 +36,15 @@ extension DistributedAdapterOrchestrator {
                 }
             }
             let parsed = try DistributedWireCodec.collectZeRO2Responses(responses, telemetryMap: &telemetryMap)
+            try recordZeRO2OracleStep(
+                umaOracle: &umaOracle, startedAt: oracleStart, step: step, responses: responses, telemetryMap: telemetryMap)
             lossHistory.append(parsed.meanLoss)
             let gathered = await zero2.stepHeterogeneousBatch(rankGradients: parsed.rankGradients)
             currentWeights = gathered.weights
             if let ema = gathered.emaWeights { latestEMA = ema }
         }
         let outDir = try DistributedAdapterExport.persistStandard(
-            weights: latestEMA ?? currentWeights,
-            initial: state.params,
-            shapes: state.shapes,
-            spec: spec
-        )
+            weights: latestEMA ?? currentWeights, initial: state.params, shapes: state.shapes, spec: spec)
         let activeIds = await currentActivePeerIds()
         return DistributedTrainReport(
             mode: .zero2,
@@ -58,6 +58,28 @@ extension DistributedAdapterOrchestrator {
             outputDirectory: outDir?.path,
             clientCheckpointDirectories: [:]
         )
+    }
+
+    private func recordZeRO2OracleStep(
+        umaOracle: inout UMAOracleTrainingHook,
+        startedAt: Double,
+        step: Int,
+        responses: [String: ClusterWorkResponse],
+        telemetryMap: [String: PeerStepTelemetry]
+    ) throws(ClusterError) {
+        let peerLatenciesMs = responses.keys.compactMap { telemetryMap[$0]?.stepLatencyMs }
+        let roundTokens = responses.keys.reduce(0) { acc, peerId in
+            acc + shardBatches(for: peerId).reduce(0) { $0 + $1.count }
+        }
+        let alert = umaOracle.finishZeRO2Step(
+            startedAt: startedAt,
+            peerLatenciesMs: peerLatenciesMs,
+            worldSize: responses.count,
+            tokens: roundTokens
+        )
+        if alert?.remediation == .abortUnfairTiming {
+            throw .invalidTopology("zero-swap watchdog aborted unfair timing at step \(step): \(alert?.reason ?? "unfair_timing")")
+        }
     }
 
     func runDiLoCoLoop() async throws(ClusterError) -> DistributedTrainReport {

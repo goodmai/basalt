@@ -55,6 +55,7 @@ public struct DistillRequest: Sendable, Codable, Equatable {
     public var spectralOptions: SpectralInitOptions?
     public var stabilityTelemetryEvery: Int?
     public var ulmfit: ULMFiTConfig?
+    public var chunked: ChunkedTrainingOptions = .disabled
 
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
     public var effectiveOptimizerOptions: TrainingOptimizerOptions {

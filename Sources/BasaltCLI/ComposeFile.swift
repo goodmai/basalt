@@ -31,7 +31,7 @@ enum ComposeFile {
         let root = try compose(resolved.text, file: file)
         var walk = Walk(declared: resolved.declared, active: resolved.active)
         walk.issues = resolved.issues
-        let spec = root.flatMap { walk.root($0) }.map { relative($0, base: context.base) }
+        let spec = root.flatMap { walk.root($0) }.map { relativeResearchVault(relative($0, base: context.base), base: context.base) }
         if let spec, walk.issues.isEmpty {
             walk.issues += spec.issues.map { ServeConfigError.Issue(path: $0.path, line: walk.line($0.path), message: $0.message) }
         }
@@ -99,7 +99,9 @@ enum ComposeFile {
             adapters(top["adapters"], answerNode: pipeline["answer"], into: &spec)
             benchmarks(top["benchmarks"], into: &spec)
             parseRootV22(top, into: &spec)
+            researchVault(top, into: &spec)
             graphs(top["graphs"], into: &spec)
+            pilotWave(top["pilot_wave"], into: &spec.pilotWave)
             if !spec.hasPipeline, spec.answer.isEmpty {
                 spec.answer = spec.firstLocalGraphModel ?? ""
             }

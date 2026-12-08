@@ -58,6 +58,7 @@ enum GraphQLReadModelProjection {
         if let reasoning = t.reasoning { out["reasoning"] = projectReasoning(reasoning) }
         if let memory = t.memory { out["memory"] = projectMemory(memory) }
         if let health = t.health { out["health"] = projectHealth(health) }
+        if let umaOracle = t.umaOracle { out["umaOracle"] = projectUMAOracle(umaOracle) }
         return out
     }
 
@@ -72,7 +73,7 @@ enum GraphQLReadModelProjection {
     }
 
     static func projectCompose(_ c: ComposeReadModel) -> [String: any Sendable] {
-        [
+        var out: [String: any Sendable] = [
             "name": c.name,
             "pipelines": c.pipelines as [any Sendable],
             "spentToday": finite(c.spentToday),
@@ -81,6 +82,16 @@ enum GraphQLReadModelProjection {
             "runs": c.runs.map(projectRun) as [any Sendable],
             "searches": c.searches.map(projectSearch) as [any Sendable],
         ]
+        if let pw = c.pilotWave {
+            out["pilotWave"] = [
+                "enabled": pw.enabled, "baseWidth": pw.baseWidth, "width": pw.width,
+                "widthMultiplier": finite(pw.widthMultiplier), "totalSteps": pw.totalSteps,
+                "trunkCount": pw.trunkCount, "branchCount": pw.branchCount,
+                "lawaWindowSize": pw.lawaWindowSize, "currentStep": pw.currentStep,
+                "activePhase": pw.activePhase,
+            ] as [String: any Sendable]
+        }
+        return out
     }
 
     static func projectComposeModel(_ m: ComposeModelStatus) -> [String: any Sendable] {

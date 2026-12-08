@@ -38,14 +38,14 @@ extension FullRankTrainer {
                 keepCheckpointOnExit = false
                 throw BasaltError.inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
             }
+            progress = next
+            try stepHook?(progress.step)
             if next.checkpointDue(every: session.request.checkpointEvery, of: session.request.iterations) {
                 session.ulmfit?.restorePEFTUnfrozen(model: context.model, peftKeys: session.allCandidateKeys)
                 try saveCheckpoint(
                     stepProgress: next, model: context.model, optimizer: session.optimizer, to: session.directory
                 )
             }
-            progress = next
-            try stepHook?(progress.step)
         }
         return (monitor.isEnabled ? stability.finalize() : nil, qkClipCurve.isEmpty ? nil : qkClipCurve)
     }
@@ -59,10 +59,10 @@ extension FullRankTrainer {
     ) throws -> DistillStepOutput {
         let accumSteps = max(1, session.request.gradAccumSteps)
         if accumSteps == 1 {
-            return try MLXInferenceEngine.distillStepMonitored(
-                rows, index: step, batchSize: session.request.batchSize,
-                optimizer: session.optimizer, model: model, monitor: monitor
-            )
+            return try MLXInferenceEngine.distillStepTracked(
+                rows, batch: DistillBatchSlice(index: step, size: session.request.batchSize, chunked: session.request.chunked),
+                adaLoRA: AdaLoRAStepContext(), optimizer: session.optimizer, model: model, monitor: monitor
+            ).0
         }
         return try executeAccumulatedStep(
             rows: rows, step: step, accumSteps: accumSteps, session: session, model: model, monitor: monitor
@@ -134,7 +134,8 @@ private extension FullRankTrainer {
         let sample = monitor.shouldSample(step: step)
         let before = sample ? TrainingStabilityMonitor.snapshotWeights(model.trainableParameters()) : [:]
         let module: Module = model
-        let stepFn = makeAccumStepFn(model: model, sample: sample)
+        let chunkedPlan = try ChunkedVarlenTrainingSupport.preparePlan(for: model, options: session.request.chunked, prefix: "train")
+        let stepFn = makeAccumStepFn(model: model, sample: sample, plan: chunkedPlan)
         var accum: [String: MLXArray] = [:]
         var totalLoss: Float = 0
         var observation: TrainingStabilityMonitor.LogitObservation?
@@ -146,7 +147,9 @@ private extension FullRankTrainer {
                 let batch = (0 ..< microSize).map { rows[((step * accumSteps + micro) * microSize + $0) % rows.count] }
                 let (inputs, targets, mask) = MLXInferenceEngine.distillBatch(batch)
                 if usesQKClip { clipInputs.append(MicroClipInput(inputs: inputs, validLengths: batch.map { max(0, $0.tokens.count - 1) })) }
-                let (values, grads) = stepFn(module, [inputs, targets, mask])
+                let (values, grads) = try microValuesAndGrads(
+                    model: model, batch: batch, tensors: [inputs, targets, mask], plan: chunkedPlan, stepFn: stepFn
+                )
                 eval(values)
                 let stepLoss = (values.count > 1 && values[0].item(Float.self).isFinite) ? values[1].item(Float.self) : values[0].item(Float.self)
                 totalLoss += stepLoss
@@ -168,11 +171,40 @@ private extension FullRankTrainer {
         return DistillStepOutput(loss: totalLoss / Float(accumSteps), telemetry: telemetry, qkClip: qkClip, adaLoRASensitivities: [:])
     }
 
+    private static func microValuesAndGrads(
+        model: any LanguageModel,
+        batch: [DistillRow],
+        tensors: [MLXArray],
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan?,
+        stepFn: (Module, [MLXArray]) -> ([MLXArray], NestedDictionary<String, MLXArray>)
+    ) throws -> ([MLXArray], NestedDictionary<String, MLXArray>) {
+        guard let plan, plan.options.packVarlen else {
+            return stepFn(model as Module, tensors)
+        }
+        let packed = try ChunkedVarlenTrainingSupport.packDistillRows(batch, isTraining: true)
+        let packedStepFn = valueAndGrad(model: model as Module) { _, _ in
+            let (taskLoss, moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                ChunkedVarlenTrainingSupport.prevalidatedPackedLoss(model: model, plan: plan, packed: packed, isTraining: true)
+            }
+            return [taskLoss + moeAux, stopGradient(taskLoss)]
+        }
+        return packedStepFn(model as Module, [])
+    }
+
     static func makeAccumStepFn(
         model: any LanguageModel,
-        sample: Bool
+        sample: Bool,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
     ) -> (Module, [MLXArray]) -> ([MLXArray], NestedDictionary<String, MLXArray>) {
         valueAndGrad(model: model as Module) { _, arrays in
+            if let plan {
+                let (taskLoss, moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
+                    ChunkedVarlenTrainingSupport.prevalidatedTokenLoss(
+                        model: model, plan: plan, inputs: arrays[0], targets: arrays[1], mask: arrays[2], isTraining: true
+                    )
+                }
+                return [taskLoss + moeAux, stopGradient(taskLoss)]
+            }
             let ((logits, taskLoss), moeAux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
                 let logits = model(arrays[0], cache: nil).asType(.float32)
                 let taskLoss = (crossEntropy(logits: logits, targets: arrays[1], reduction: .none) * arrays[2]).sum() / maximum(arrays[2].sum(), 1)

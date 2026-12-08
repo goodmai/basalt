@@ -26,6 +26,7 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "basalt_mutate",
         "rubric_score",
         "sarm_steer",
+        "concept_control",
     ]
 
     public var mutatingTools: Set<String>

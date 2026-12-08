@@ -101,6 +101,14 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
         ["/v1/xray/vlm-attribution", "/api/v1/xray/vlm-attribution"]
     }
 
+    private static var verifyPaths: Set<String> {
+        ["/v1/verify", "/api/v1/verify"]
+    }
+
+    private static var dataValuationPaths: Set<String> {
+        ["/v1/training/data-valuation", "/api/v1/training/data-valuation"]
+    }
+
     private static func isRubricPath(_ normalized: String) -> Bool {
         normalized.hasPrefix("/v1/models/rubric") || normalized.hasPrefix("/api/v1/models/rubric")
     }
@@ -129,6 +137,8 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             (xrayInteractionsPaths, XrayController.interactionsBodyLimit),
             (faithfulnessPaths, XrayController.faithfulnessBodyLimit),
             (vlmAttributionPaths, XrayController.vlmBodyLimit),
+            (verifyPaths, XrayController.verifyBodyLimit),
+            (dataValuationPaths, TrainingValuationController.bodyLimit),
             (oneMBPaths, 1024 * 1024),
         ]
     }

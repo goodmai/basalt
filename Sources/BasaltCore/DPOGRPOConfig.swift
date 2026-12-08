@@ -139,6 +139,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
     public var rubricPath: String? = nil
     public var rubric: RubricDefinition? = nil
     public var minRubricMargin: Float? = nil
+    public var chunked: ChunkedTrainingOptions = .disabled
 
     public var effectiveReferenceFree: Bool { referenceFree || algorithm.isReferenceFree }
     public var effectiveMethod: AdapterMethod { method ?? .lora(rank: rank) }
@@ -153,6 +154,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         var guardConfig = ADPOConfig(objective: .dpo, segments: 1, beta: beta, emaDecay: nil)
         guardConfig.maxSharpeningTax = maxSharpeningTax
         guardConfig.minEntropy = minEntropy
+        guardConfig.chunked = chunked
         return guardConfig
     }
 
@@ -251,6 +253,7 @@ public struct OfflineDPOConfig: Sendable, Equatable, Codable {
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
         try qat?.validate(prefix: prefix)
+        try chunked.validate(prefix: prefix)
         if let rubricPath, rubricPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw .invalidRequestStructure(details: "\(prefix): rubricPath cannot be empty")
         }
@@ -337,6 +340,7 @@ public struct GRPOConfig: Sendable, Equatable {
     public var applyOverlay: Bool = false
     public var stabilityTelemetryEvery: Int?
     public var qat: QATTrainConfig? = nil
+    public var chunked: ChunkedTrainingOptions = .disabled
 
     public var effectiveClipEpsilonHigh: Float {
         clipEpsilonHigh ?? (lossType == .dapo ? max(clipEpsilon, 0.28) : clipEpsilon)
@@ -409,6 +413,7 @@ public struct GRPOConfig: Sendable, Equatable {
         try effectiveMethod.validate(prefix: prefix)
         try effectiveOptimizerOptions.validateAdapterCompatible(prefix: prefix)
         try qat?.validate(prefix: prefix)
+        try chunked.validate(prefix: prefix)
         try validateRubricOptions(prefix: prefix)
     }
 

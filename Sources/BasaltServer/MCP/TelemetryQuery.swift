@@ -4,7 +4,7 @@ import BasaltCore
 struct TelemetryQuery: Encodable {
     static let sections = [
         "windows", "decisions", "experts", "confidence", "cache",
-        "calibration", "health", "memory", "slo", "reasoning", "state_health",
+        "calibration", "health", "memory", "slo", "reasoning", "state_health", "uma_oracle",
     ]
 
     struct Totals: Encodable {
@@ -31,10 +31,12 @@ struct TelemetryQuery: Encodable {
     let slo: ServingSLOSnapshot?
     let reasoning: ReasoningTelemetrySnapshot?
     let stateHealth: RecurrentStateHealthSnapshot?
+    let umaOracle: UMAOracleReport?
 
     enum CodingKeys: String, CodingKey {
         case totals, windows, decisions, experts, confidence, cache, calibration, health, memory, slo, reasoning
         case stateHealth = "state_health"
+        case umaOracle = "uma_oracle"
     }
 
     init(_ snapshot: ServerTelemetrySnapshot, sections: Set<String>) {
@@ -50,6 +52,7 @@ struct TelemetryQuery: Encodable {
         slo = sections.contains("slo") ? snapshot.servingSLO : nil
         reasoning = sections.contains("reasoning") ? snapshot.reasoning : nil
         stateHealth = sections.contains("state_health") ? snapshot.stateHealth : nil
+        umaOracle = sections.contains("uma_oracle") ? snapshot.umaOracle : nil
     }
 
     static func validated(_ requested: [String]) -> Set<String>? {

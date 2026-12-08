@@ -24,6 +24,7 @@ struct DPOEvalRunInput {
     let directory: URL
     let family: String?
     let rubricSummary: RubricPairFilterSummary?
+    var chunkedPlan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
 }
 
 struct DPOReportContext: Sendable {
@@ -132,8 +133,9 @@ public enum OfflineDPOTrainer {
                 _ = PHMAdapterApplicator.revert(in: context.model)
             }
         }
+        let chunkedPlan = try ChunkedVarlenTrainingSupport.preparePlan(for: context.model, options: config.chunked, prefix: prefix)
         let (configuration, cached) = try attachAndCacheReference(
-            tokenized: tokenized, config: config, model: context.model, baseContext: baseContext
+            tokenized: tokenized, config: config, model: context.model, baseContext: baseContext, plan: chunkedPlan
         )
         if let qat = config.qat {
             _ = try QATAdapterApplicator.apply(
@@ -141,14 +143,7 @@ public enum OfflineDPOTrainer {
         }
         if usesQKClip { qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: prefix) }
         return try runEvaluatedDPO(
-            DPOEvalRunInput(
-                tokenized: tokenized,
-                cached: cached,
-                configuration: configuration,
-                directory: directory,
-                family: family,
-                rubricSummary: rubricSummary
-            ),
+            DPOEvalRunInput(tokenized: tokenized, cached: cached, configuration: configuration, directory: directory, family: family, rubricSummary: rubricSummary, chunkedPlan: chunkedPlan),
             config: config,
             model: context
         )
@@ -160,33 +155,23 @@ public enum OfflineDPOTrainer {
         model context: ModelContext
     ) throws -> OfflineDPOReport {
         let evalSubset = Array(input.tokenized.prefix(min(4, input.tokenized.count)))
-        let (entropyBefore, before) = QATAdapterApplicator.withCachedInference(in: context.model) {
-            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: input.cached, config: config))
+        let (entropyBefore, before) = try QATAdapterApplicator.withCachedInference(in: context.model) {
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), try evaluate(model: context.model, cached: input.cached, config: config, plan: input.chunkedPlan))
         }
         let (losses, stabilitySummary) = try optimizeLoop(
             items: input.cached,
             evalContext: EntropyGuardContext(subset: evalSubset, entropyBefore: entropyBefore),
             config: config,
             model: context.model
-        ) { batch in batchObjective(model: context.model, batch: batch, config: config) }
-        let (entropyAfter, after) = QATAdapterApplicator.withCachedInference(in: context.model) {
-            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), evaluate(model: context.model, cached: input.cached, config: config))
+        ) { batch in batchObjective(model: context.model, batch: batch, config: config, plan: input.chunkedPlan) }
+        let (entropyAfter, after) = try QATAdapterApplicator.withCachedInference(in: context.model) {
+            (ADPOTrainer.policyEntropy(model: context.model, pairs: evalSubset), try evaluate(model: context.model, cached: input.cached, config: config, plan: input.chunkedPlan))
         }
         let gatePassed: Bool? = try config.gate.map { g in
             try QATAdapterApplicator.withCachedInference(in: context.model) { try MLXInferenceEngine.gate(g, context: context, live: [:], family: input.family).passed }
         }
         try MLXInferenceEngine.saveConfiguredAdapter(input.configuration, model: context.model, to: input.directory)
-        return buildDPOReport(DPOReportContext(
-            directory: input.directory,
-            losses: losses,
-            before: before,
-            after: after,
-            entropyBefore: entropyBefore,
-            entropyAfter: entropyAfter,
-            gatePassed: gatePassed,
-            stabilitySummary: stabilitySummary,
-            rubricSummary: input.rubricSummary
-        ))
+        return buildDPOReport(DPOReportContext(directory: input.directory, losses: losses, before: before, after: after, entropyBefore: entropyBefore, entropyAfter: entropyAfter, gatePassed: gatePassed, stabilitySummary: stabilitySummary, rubricSummary: input.rubricSummary))
     }
 
     private static func buildDPOReport(_ ctx: DPOReportContext) -> OfflineDPOReport {
@@ -266,7 +251,8 @@ extension OfflineDPOTrainer {
         tokenized: [TokenizedPreferencePair],
         config: OfflineDPOConfig,
         model: any LanguageModel,
-        baseContext: PEFTBaseContext = PEFTBaseContext()
+        baseContext: PEFTBaseContext = PEFTBaseContext(),
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
     ) throws -> (ConfiguredAdapter, [CachedDPOPair]) {
         let skipRef = config.effectiveReferenceFree
         if let initPath = config.initialAdapterPath {
@@ -282,10 +268,10 @@ extension OfflineDPOTrainer {
                 recomputeSpectralResidual: baseContext.recomputeSpectralResidual || resolved.recomputeSpectralResidual
             )
             let configuration = try attachInitialAdapter(at: initURL, to: model, baseContext: effectiveBase)
-            let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model)
+            let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model, plan: plan)
             return (configuration, cached)
         }
-        let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model)
+        let cached = try cacheReference(tokenized, referenceFree: skipRef, model: model, plan: plan)
         let method = MLXInferenceEngine.configuredMethod(explicit: config.method, fallbackRank: config.rank)
         let keys = QKClipController.targetKeysIfNeeded(for: model, usesQKClip: config.effectiveOptimizerOptions.kind == .muonclip)
         let configuration = try withRandomState(MLXRandom.RandomState(seed: config.seed)) {
@@ -353,17 +339,23 @@ extension OfflineDPOTrainer {
     static func cacheReference(
         _ pairs: [TokenizedPreferencePair],
         referenceFree: Bool,
-        model: any LanguageModel
+        model: any LanguageModel,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
     ) throws -> [CachedDPOPair] {
         if referenceFree {
             return pairs.map { CachedDPOPair(pair: $0, refChosenLogp: 0, refRejectedLogp: 0) }
         }
+        let pairLogProbs = try ChunkedVarlenTrainingSupport.pairLogProbs(
+            model: model,
+            pairs: pairs.map { .init(promptIds: $0.promptIds, chosenIds: $0.chosenIds, rejectedIds: $0.rejectedIds) },
+            plan: plan,
+            isTraining: false
+        )
         var cached: [CachedDPOPair] = []
         cached.reserveCapacity(pairs.count)
-        for pair in pairs {
+        for (pair, lp) in zip(pairs, pairLogProbs) {
             try Task.checkCancellation()
-            let cw = ADPOTrainer.tokenLogProbs(model: model, promptIds: pair.promptIds, responseIds: pair.chosenIds).sum()
-            let cl = ADPOTrainer.tokenLogProbs(model: model, promptIds: pair.promptIds, responseIds: pair.rejectedIds).sum()
+            let (cw, cl) = (lp.chosen.sum(), lp.rejected.sum())
             eval(cw, cl)
             cached.append(CachedDPOPair(pair: pair, refChosenLogp: cw.item(Float.self), refRejectedLogp: cl.item(Float.self)))
         }
@@ -375,15 +367,18 @@ extension OfflineDPOTrainer {
     static func evaluate(
         model: any LanguageModel,
         cached: [CachedDPOPair],
-        config: OfflineDPOConfig
-    ) -> DPOEvalMetrics {
+        config: OfflineDPOConfig,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
+    ) throws -> DPOEvalMetrics {
         guard !cached.isEmpty else { return DPOEvalMetrics(meanMargin: 0, accuracy: 0, klDivergence: 0) }
-        var marginSum: Float = 0
-        var correct = 0
-        var klSum: Float = 0
-        for item in cached {
-            let cw = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.chosenIds).sum()
-            let cl = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.rejectedIds).sum()
+        let pairLogProbs = try ChunkedVarlenTrainingSupport.pairLogProbs(
+            model: model,
+            pairs: cached.map { .init(promptIds: $0.pair.promptIds, chosenIds: $0.pair.chosenIds, rejectedIds: $0.pair.rejectedIds) },
+            plan: plan, isTraining: false, chunkSize: max(1, config.batchSize)
+        )
+        var (marginSum, correct, klSum): (Float, Int, Float) = (0, 0, 0)
+        for (item, lp) in zip(cached, pairLogProbs) {
+            let (cw, cl) = (lp.chosen.sum(), lp.rejected.sum())
             eval(cw, cl)
             let metrics = evaluatePair(item, piW: cw.item(Float.self), piL: cl.item(Float.self), config: config)
             marginSum += metrics.margin
@@ -430,14 +425,19 @@ extension OfflineDPOTrainer {
     static func batchObjective(
         model: any LanguageModel,
         batch: [CachedDPOPair],
-        config: OfflineDPOConfig
+        config: OfflineDPOConfig,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
     ) -> [MLXArray] {
+        guard !batch.isEmpty else { return [MLXArray(Float(0))] }
+        guard let pairLogProbs = try? ChunkedVarlenTrainingSupport.pairLogProbs(
+            model: model,
+            pairs: batch.map { .init(promptIds: $0.pair.promptIds, chosenIds: $0.pair.chosenIds, rejectedIds: $0.pair.rejectedIds) },
+            plan: plan, isTraining: true, chunkSize: batch.count
+        ) else { return [MLXArray(Float.nan)] }
         var pairLosses: [MLXArray] = []
         pairLosses.reserveCapacity(batch.count)
-        for item in batch {
-            let cw = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.chosenIds)
-            let cl = ADPOTrainer.tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.rejectedIds)
-            let (loss, _) = pairLossForAlgorithm(chosenLogProbs: cw, rejectedLogProbs: cl, item: item, config: config)
+        for (item, lp) in zip(batch, pairLogProbs) {
+            let (loss, _) = pairLossForAlgorithm(chosenLogProbs: lp.chosen, rejectedLogProbs: lp.rejected, item: item, config: config)
             pairLosses.append(loss)
         }
         let baseLoss = stacked(pairLosses).mean()

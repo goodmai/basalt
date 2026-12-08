@@ -42,7 +42,12 @@ extension ComposeCommand {
             }
             let (verdict, unknown) = spec.plan(sizes, budgetBytes: budgetBytes, power: PowerSource.current())
             for line in ComposeCommand.lines(spec, verdict: verdict, unknown: unknown) { print(line) }
-            if verdict.refusal != nil || !unknown.isEmpty { throw ExitCode.failure }
+            var pwPlan: PilotWavePlanReport? = nil
+            if let pw = spec.pilotWave, pw.enabled {
+                pwPlan = try PilotWaveComposePlanner.plan(pw, compose: spec, sizes: sizes, budgetBytes: budgetBytes)
+            }
+            for line in pwPlan?.lines ?? [] { print(line) }
+            if verdict.refusal != nil || !unknown.isEmpty || pwPlan?.fits == false { throw ExitCode.failure }
         }
     }
 
