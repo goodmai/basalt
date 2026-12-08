@@ -37,7 +37,9 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "distill", "trace_tokens", "activation_contrast", "phasor_probe",
                     "depth_diagnostics", "outlier_profile", "causal_sweep", "introspect",
                     "selfedit_start", "selfedit_status", "sarm_attribute", "reward_shap",
-                    "explain_interactions", "circuit_infer", "kl_decompose",
+                    "explain_interactions", "explain_indices_1196", "explain_metagame", "explain_fanova",
+                    "explain_verify", "explain_causal_shap", "compose_explain_graph", "vision_concepts", "explain_survival",
+                    "circuit_infer", "kl_decompose",
                     "xray_faithfulness", "vlm_attribution",
                     "verify_checkpoint", "decontaminate_corpus", "research_vault_eval", "data_valuation",
                 ])

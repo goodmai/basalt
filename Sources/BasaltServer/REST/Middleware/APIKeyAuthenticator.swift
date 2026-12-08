@@ -40,11 +40,17 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/xray/reward-sarm", "/v1/xray/reward-sarm/steer", "/v1/xray/concept-controller", "/v1/xray/reward-shap",
             "/v1/xray/circuit", "/v1/xray/kl-decompose", "/v1/xray/interactions",
             "/v1/xray/faithfulness", "/v1/xray/vlm-attribution",
+            "/v1/xray/indices-1196", "/v1/xray/amortized", "/v1/xray/fanova", "/v1/xray/vision-concepts",
+            "/v1/explain/verify", "/v1/explain/causal-shap", "/v1/explain/vision-concepts", "/v1/explain/survival",
+            "/v1/compose/explain-graph",
             "/v1/verify", "/v1/training/data-valuation",
             "/api/v1/xray/inspect", "/api/v1/xray/depth", "/api/v1/xray/outliers", "/api/v1/xray/causal", "/api/v1/xray/tokens",
             "/api/v1/xray/reward-sarm", "/api/v1/xray/reward-sarm/steer", "/api/v1/xray/concept-controller", "/api/v1/xray/reward-shap",
             "/api/v1/xray/circuit", "/api/v1/xray/kl-decompose", "/api/v1/xray/interactions",
             "/api/v1/xray/faithfulness", "/api/v1/xray/vlm-attribution",
+            "/api/v1/xray/indices-1196", "/api/v1/xray/amortized", "/api/v1/xray/fanova", "/api/v1/xray/vision-concepts",
+            "/api/v1/explain/verify", "/api/v1/explain/causal-shap", "/api/v1/explain/vision-concepts", "/api/v1/explain/survival",
+            "/api/v1/compose/explain-graph",
             "/api/v1/verify", "/api/v1/training/data-valuation",
         ]
     }
