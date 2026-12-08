@@ -490,7 +490,7 @@ struct BatchedTokenIterator: SelfSerializingTokenIterator {
         switch prepared {
         case .tokens(let rest):
             return DecodeHookPipeline.forwardWithProbe(
-                model: model, tokens: rest[text: .newAxis].tokens, cache: layers, state: &state, probe: probe)
+                model: model, tokens: rest.batchedForForward.tokens, cache: layers, state: &state, probe: probe)
         case .logits(let output):
             state = output.state
             return output.logits

@@ -103,7 +103,7 @@ final class ZonedKVCache: KVCacheAttentionProtocol {
         guard !zoned.isEmpty, !model.usesLatentMLACache else { return false }
         let prompt = MLXArray((0...(zones.windowTokens + 1)).map { Int32(1 + $0 % 64) })
         if case .tokens(let rest) = try model.prepare(LMInput(tokens: prompt), cache: caches, state: nil, prefill: prefill) {
-            _ = model(rest[text: .newAxis], cache: caches, state: nil)
+            _ = model(rest.batchedForForward, cache: caches, state: nil)
         }
         return zoned.allSatisfy { !$0.evictionRefused }
     }

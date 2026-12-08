@@ -167,28 +167,39 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
 
     private mutating func forward(_ input: LMInput.Text) -> MLXArray {
         let activeCache = cache.isEmpty ? nil : cache
+        let batched = input.batchedForForward
         if let classicPEFT, classicPEFT.requiresCoDesignForward {
-            return classicPEFT.forward(tokens: input[text: .newAxis].tokens, cache: activeCache)
+            return classicPEFT.forward(tokens: batched.tokens, cache: activeCache)
         }
         if let patchGraph, !patchResiduals.isEmpty {
-            let chunk = input[text: .newAxis].tokens
-            return patchGraph.forward(tokens: chunk, cache: activeCache, patchResiduals: patchResiduals)
+            return patchGraph.forward(tokens: batched.tokens, cache: activeCache, patchResiduals: patchResiduals)
         }
         if let probe = activeProbe {
             if state == nil, let probable = model as? any BasaltProbableModel {
                 return withBasaltForwardProbe(probe) {
-                    probable.forwardWithProbe(input[text: .newAxis].tokens, cache: activeCache, probe: probe)
+                    probable.forwardWithProbe(batched.tokens, cache: activeCache, probe: probe)
                 }
             }
             return withBasaltForwardProbe(probe) {
-                let result = model(input[text: .newAxis], cache: activeCache, state: state)
+                let result = model(batched, cache: activeCache, state: state)
                 state = result.state
                 return result.logits
             }
         }
-        let result = model(input[text: .newAxis], cache: activeCache, state: state)
+        let result = model(batched, cache: activeCache, state: state)
         state = result.state
         return result.logits
+    }
+}
+
+package extension LMInput.Text {
+    var batchedForForward: LMInput.Text {
+        switch tokens.ndim {
+        case 0: LMInput.Text(tokens: tokens.reshaped(1, 1), mask: mask)
+        case 1: self[text: .newAxis]
+        case 2: self
+        default: LMInput.Text(tokens: tokens.reshaped(tokens.dim(0), -1), mask: mask)
+        }
     }
 }
 

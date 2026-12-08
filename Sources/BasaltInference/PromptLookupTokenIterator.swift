@@ -188,7 +188,7 @@ private extension PromptLookupTokenIterator {
         let probe = activeDecodeProbe
         let output = withPreparedCache(layers, lengths: input.sequenceLengths) {
             withBasaltForwardProbe(probe) {
-                model(input[text: .newAxis], cache: layers, state: state)
+                model(input.batchedForForward, cache: layers, state: state)
             }
         }
         state = output.state
