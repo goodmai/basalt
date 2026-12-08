@@ -90,7 +90,21 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
     }
 
     private static var xrayInteractionsPaths: Set<String> {
-        ["/v1/xray/interactions", "/api/v1/xray/interactions"]
+        [
+            "/v1/xray/interactions", "/api/v1/xray/interactions",
+            "/v1/xray/indices-1196", "/api/v1/xray/indices-1196",
+            "/v1/xray/amortized", "/api/v1/xray/amortized",
+        ]
+    }
+
+    private static var xrayWave14Paths: [(Set<String>, Int)] {
+        [
+            (["/v1/xray/fanova", "/api/v1/xray/fanova"], XrayController.fanovaBodyLimit),
+            (["/v1/explain/verify", "/api/v1/explain/verify", "/v1/explain/causal-shap", "/api/v1/explain/causal-shap"], XrayController.explain1199BodyLimit),
+            (["/v1/compose/explain-graph", "/api/v1/compose/explain-graph"], XrayController.graphExplain1200BodyLimit),
+            (["/v1/xray/vision-concepts", "/api/v1/xray/vision-concepts", "/v1/explain/vision-concepts", "/api/v1/explain/vision-concepts"], XrayController.vlmBodyLimit),
+            (["/v1/explain/survival", "/api/v1/explain/survival"], XrayController.survivalBodyLimit1202),
+        ]
     }
 
     private static var faithfulnessPaths: Set<String> {
@@ -140,7 +154,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             (verifyPaths, XrayController.verifyBodyLimit),
             (dataValuationPaths, TrainingValuationController.bodyLimit),
             (oneMBPaths, 1024 * 1024),
-        ]
+        ] + xrayWave14Paths
     }
 
     private static func prefixBodyLimit(for normalized: String) -> Int? {

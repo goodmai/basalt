@@ -236,10 +236,13 @@ extension MCPToolCatalog {
         includeVideoTools: Bool = false
     ) -> MCPToolsList {
         let research = ResearchTool.allCases.map { MCPToolDescriptor(name: $0.rawValue, description: $0.summary, inputSchema: $0.schema) }
-        let candidates = list.tools + [generateVideo] + research + containerDescriptors + [
+        let candidates = list.tools + [generateVideo] + research + containerDescriptors + MCPTool1196.descriptors + [
             introspectDescriptor, phasorProbeDescriptor, depthDiagnosticsTool,
             outlierProfileDescriptor, causalSweepDescriptor, rewardSHAPDescriptor,
-            explainInteractionsDescriptor, faithfulnessDescriptor, vlmAttributionDescriptor,
+            explainInteractionsDescriptor, explainMetagameDescriptor, fanovaDescriptor,
+            explainVerifyDescriptor, explainCausalSHAPDescriptor, graphExplain1200Descriptor,
+            visionConceptsDescriptor, explainSurvivalDescriptor,
+            faithfulnessDescriptor, vlmAttributionDescriptor,
             selfEditStartDescriptor, selfEditStatusDescriptor,
             overlayExportDescriptor, overlayImportDescriptor, adapterComposeDescriptor,
             rubricValidateDescriptor, rubricScoreDescriptor, rubricGenerateDescriptor,

@@ -23,6 +23,13 @@ struct XrayCommand: AsyncParsableCommand {
             XrayExplainCommand.self,
             Faithfulness.self,
             VLMAttr.self,
+            XrayScreeningCommand1196.self,
+            XrayAmortizedCommand1197.self,
+            XrayFANOVACommand.self,
+            XrayCausalCommand1199.self,
+            XrayGraphCommand1200.self,
+            VisionConcepts.self,
+            XraySurvivalCommand1202.self,
         ],
         defaultSubcommand: Inspect.self
     )
