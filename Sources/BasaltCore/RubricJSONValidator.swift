@@ -1,6 +1,13 @@
 import Foundation
 
 enum RubricJSONSchemaValidator {
+    static let maxVisits = 4096
+
+    fileprivate struct ValidationBudget {
+        var visits = 0
+        var activeRefs: [(pointer: String, value: OrderedJSON)] = []
+    }
+
     static func matches(candidateJSON: String, schemaJSON: String) -> Bool {
         let candidateSpan = candidateJSON.utf8Span
         let schemaSpan = schemaJSON.utf8Span
@@ -8,27 +15,30 @@ enum RubricJSONSchemaValidator {
               let rootSchema = OrderedJSON.parse(schemaSpan.span) else {
             return false
         }
-        return validate(instance, against: rootSchema, rootSchema: rootSchema, depth: 0)
+        var budget = ValidationBudget()
+        return validate(instance, against: rootSchema, rootSchema: rootSchema, depth: 0, budget: &budget)
     }
 
-    static func validate(
+    private static func validate(
         _ value: OrderedJSON,
         against schema: OrderedJSON,
         rootSchema: OrderedJSON,
-        depth: Int
+        depth: Int,
+        budget: inout ValidationBudget
     ) -> Bool {
-        guard depth <= 64 else { return false }
+        budget.visits += 1
+        guard budget.visits <= maxVisits, depth <= 64 else { return false }
         if case .scalar(let s) = schema { return s == "true" }
         guard case .object = schema else { return false }
-        guard checkRef(value, schema: schema, root: rootSchema, depth: depth),
-              checkCombinators(value, schema: schema, root: rootSchema, depth: depth),
+        guard checkRef(value, schema: schema, root: rootSchema, depth: depth, budget: &budget),
+              checkCombinators(value, schema: schema, root: rootSchema, depth: depth, budget: &budget),
               checkLiterals(value, schema: schema),
               checkType(value, schema: schema) else {
             return false
         }
         return switch value {
-        case .object(let members): validateObject(members, schema: schema, root: rootSchema, depth: depth)
-        case .array(let items): validateArray(items, schema: schema, root: rootSchema, depth: depth)
+        case .object(let members): validateObject(members, schema: schema, root: rootSchema, depth: depth, budget: &budget)
+        case .array(let items): validateArray(items, schema: schema, root: rootSchema, depth: depth, budget: &budget)
         case .scalar(let raw): validateScalar(raw, schema: schema)
         }
     }
@@ -37,35 +47,18 @@ enum RubricJSONSchemaValidator {
         _ value: OrderedJSON,
         schema: OrderedJSON,
         root: OrderedJSON,
-        depth: Int
+        depth: Int,
+        budget: inout ValidationBudget
     ) -> Bool {
         guard case .scalar(let rawRef)? = schema["$ref"] else { return true }
         let pointer = OrderedJSON.Reader.decoded(rawRef)
+        guard !budget.activeRefs.contains(where: { $0.pointer == pointer && $0.value == value }) else {
+            return false
+        }
         guard let target = resolvePointer(pointer, in: root) else { return false }
-        return validate(value, against: target, rootSchema: root, depth: depth + 1)
-    }
-
-    private static func checkCombinators(
-        _ value: OrderedJSON,
-        schema: OrderedJSON,
-        root: OrderedJSON,
-        depth: Int
-    ) -> Bool {
-        if case .array(let list)? = schema["allOf"] {
-            guard list.allSatisfy({ validate(value, against: $0, rootSchema: root, depth: depth + 1) }) else {
-                return false
-            }
-        }
-        if case .array(let list)? = schema["anyOf"] {
-            guard list.contains(where: { validate(value, against: $0, rootSchema: root, depth: depth + 1) }) else {
-                return false
-            }
-        }
-        if case .array(let list)? = schema["oneOf"] {
-            let matches = list.filter { validate(value, against: $0, rootSchema: root, depth: depth + 1) }.count
-            guard matches == 1 else { return false }
-        }
-        return true
+        budget.activeRefs.append((pointer: pointer, value: value))
+        defer { budget.activeRefs.removeLast() }
+        return validate(value, against: target, rootSchema: root, depth: depth + 1, budget: &budget)
     }
 
     private static func checkLiterals(_ value: OrderedJSON, schema: OrderedJSON) -> Bool {
@@ -93,13 +86,14 @@ enum RubricJSONSchemaValidator {
         _ members: [OrderedJSON.Member],
         schema: OrderedJSON,
         root: OrderedJSON,
-        depth: Int
+        depth: Int,
+        budget: inout ValidationBudget
     ) -> Bool {
-        if let minP = numberValue(schema["minProperties"]), Double(members.count) < minP { return false }
-        if let maxP = numberValue(schema["maxProperties"]), Double(members.count) > maxP { return false }
         let byKey = Dictionary(members.map { ($0.key, $0.value) }, uniquingKeysWith: { _, latest in latest })
+        if let minP = numberValue(schema["minProperties"]), Double(byKey.count) < minP { return false }
+        if let maxP = numberValue(schema["maxProperties"]), Double(byKey.count) > maxP { return false }
         guard checkRequiredKeys(in: byKey, schema: schema) else { return false }
-        return checkProperties(in: byKey, schema: schema, root: root, depth: depth)
+        return checkProperties(in: byKey, schema: schema, root: root, depth: depth, budget: &budget)
     }
 
     private static func checkRequiredKeys(in byKey: [String: OrderedJSON], schema: OrderedJSON) -> Bool {
@@ -114,38 +108,114 @@ enum RubricJSONSchemaValidator {
         in byKey: [String: OrderedJSON],
         schema: OrderedJSON,
         root: OrderedJSON,
-        depth: Int
+        depth: Int,
+        budget: inout ValidationBudget
     ) -> Bool {
         let propMap: [String: OrderedJSON] = if case .object(let props)? = schema["properties"] {
-            Dictionary(uniqueKeysWithValues: props.map { ($0.key, $0.value) })
+            Dictionary(props.map { ($0.key, $0.value) }, uniquingKeysWith: { _, latest in latest })
         } else {
             [:]
         }
         for (key, propSchema) in propMap {
-            if let propValue = byKey[key], !validate(propValue, against: propSchema, rootSchema: root, depth: depth + 1) {
+            if let propValue = byKey[key], !validate(propValue, against: propSchema, rootSchema: root, depth: depth + 1, budget: &budget) {
                 return false
             }
         }
         guard let additional = schema["additionalProperties"] else { return true }
-        return byKey.allSatisfy { key, propValue in
-            propMap[key] != nil || validate(propValue, against: additional, rootSchema: root, depth: depth + 1)
+        for (key, propValue) in byKey where propMap[key] == nil {
+            if !validate(propValue, against: additional, rootSchema: root, depth: depth + 1, budget: &budget) {
+                return false
+            }
         }
+        return true
     }
 
     private static func validateArray(
         _ items: [OrderedJSON],
         schema: OrderedJSON,
         root: OrderedJSON,
-        depth: Int
+        depth: Int,
+        budget: inout ValidationBudget
     ) -> Bool {
         if let minItems = numberValue(schema["minItems"]), Double(items.count) < minItems { return false }
         if let maxItems = numberValue(schema["maxItems"]), Double(items.count) > maxItems { return false }
         if let itemSchema = schema["items"] {
-            for item in items where !validate(item, against: itemSchema, rootSchema: root, depth: depth + 1) {
+            for item in items where !validate(item, against: itemSchema, rootSchema: root, depth: depth + 1, budget: &budget) {
                 return false
             }
         }
         return true
+    }
+}
+
+private extension RubricJSONSchemaValidator {
+    static func checkCombinators(
+        _ value: OrderedJSON,
+        schema: OrderedJSON,
+        root: OrderedJSON,
+        depth: Int,
+        budget: inout ValidationBudget
+    ) -> Bool {
+        if case .array(let list)? = schema["allOf"],
+           !checkAllOf(value, list: list, root: root, depth: depth, budget: &budget) {
+            return false
+        }
+        if case .array(let list)? = schema["anyOf"],
+           !checkAnyOf(value, list: list, root: root, depth: depth, budget: &budget) {
+            return false
+        }
+        if case .array(let list)? = schema["oneOf"],
+           !checkOneOf(value, list: list, root: root, depth: depth, budget: &budget) {
+            return false
+        }
+        return true
+    }
+
+    static func checkAllOf(
+        _ value: OrderedJSON,
+        list: [OrderedJSON],
+        root: OrderedJSON,
+        depth: Int,
+        budget: inout ValidationBudget
+    ) -> Bool {
+        for item in list where !validate(value, against: item, rootSchema: root, depth: depth + 1, budget: &budget) {
+            return false
+        }
+        return true
+    }
+
+    static func checkAnyOf(
+        _ value: OrderedJSON,
+        list: [OrderedJSON],
+        root: OrderedJSON,
+        depth: Int,
+        budget: inout ValidationBudget
+    ) -> Bool {
+        for item in list {
+            if validate(value, against: item, rootSchema: root, depth: depth + 1, budget: &budget) {
+                return true
+            }
+            if budget.visits > maxVisits { return false }
+        }
+        return false
+    }
+
+    static func checkOneOf(
+        _ value: OrderedJSON,
+        list: [OrderedJSON],
+        root: OrderedJSON,
+        depth: Int,
+        budget: inout ValidationBudget
+    ) -> Bool {
+        var matches = 0
+        for item in list {
+            if validate(value, against: item, rootSchema: root, depth: depth + 1, budget: &budget) {
+                matches += 1
+                if matches > 1 { return false }
+            }
+            if budget.visits > maxVisits { return false }
+        }
+        return matches == 1
     }
 }
 
@@ -157,9 +227,7 @@ private extension RubricJSONSchemaValidator {
             if let maxLen = numberValue(schema["maxLength"]), Double(text.count) > maxLen { return false }
             if case .scalar(let patternQuoted)? = schema["pattern"] {
                 let pattern = OrderedJSON.Reader.decoded(patternQuoted)
-                guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
-                let range = NSRange(text.startIndex ..< text.endIndex, in: text)
-                if regex.firstMatch(in: text, range: range) == nil { return false }
+                if !RubricEvaluator.matchesRegex(text, pattern: pattern, caseSensitive: true) { return false }
             }
             return true
         }
@@ -209,9 +277,8 @@ private extension RubricJSONSchemaValidator {
         case (.array(let a), .array(let b)):
             return a.count == b.count && zip(a, b).allSatisfy(equalJSON)
         case (.object(let a), .object(let b)):
-            guard a.count == b.count else { return false }
-            let mapA = Dictionary(uniqueKeysWithValues: a.map { ($0.key, $0.value) })
-            let mapB = Dictionary(uniqueKeysWithValues: b.map { ($0.key, $0.value) })
+            let mapA = Dictionary(a.map { ($0.key, $0.value) }, uniquingKeysWith: { _, latest in latest })
+            let mapB = Dictionary(b.map { ($0.key, $0.value) }, uniquingKeysWith: { _, latest in latest })
             return mapA.count == mapB.count && mapA.allSatisfy { k, v in mapB[k].map { equalJSON(v, $0) } ?? false }
         default:
             return false

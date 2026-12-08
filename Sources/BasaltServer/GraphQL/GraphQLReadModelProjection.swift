@@ -2,17 +2,13 @@ import Foundation
 import BasaltCore
 
 enum GraphQLReadModelProjection {
-    private static func makeEncoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return encoder
+    static func finite(_ value: Double) -> Double {
+        value.isFinite ? value : 0
     }
 
-    private static func makeDecoder() -> JSONDecoder {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return decoder
+    static func finiteOptional(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return value
     }
 
     private static func isoString(_ date: Date) -> String {
@@ -20,20 +16,13 @@ enum GraphQLReadModelProjection {
         return formatter.string(from: date)
     }
 
-    static func project(_ model: BasaltReadModel) throws(BasaltError) -> [String: any Sendable] {
-        let roundTripped: BasaltReadModel
-        do {
-            let data = try makeEncoder().encode(model)
-            roundTripped = try makeDecoder().decode(BasaltReadModel.self, from: data)
-        } catch {
-            throw .invalidRequestStructure(details: "Failed to serialize read model: \(error.localizedDescription)")
-        }
+    static func project(_ model: BasaltReadModel) -> [String: any Sendable] {
         var root: [String: any Sendable] = [
-            "schemaVersion": roundTripped.schemaVersion,
-            "telemetry": projectTelemetry(roundTripped.telemetry),
-            "model": projectModelFacts(roundTripped.model),
+            "schemaVersion": model.schemaVersion,
+            "telemetry": projectTelemetry(model.telemetry),
+            "model": projectModelFacts(model.model),
         ]
-        if let compose = roundTripped.compose {
+        if let compose = model.compose {
             root["compose"] = projectCompose(compose)
         }
         return root
@@ -57,8 +46,8 @@ enum GraphQLReadModelProjection {
                 "tokens": t.totalTokensGenerated,
                 "activeRequests": t.activeRequests,
                 "gpuActiveBytes": Double(t.gpuActiveBytes),
-                "tokensPerSecond": t.tokensPerSecond,
-                "ttftSeconds": t.timeToFirstToken,
+                "tokensPerSecond": finite(t.tokensPerSecond),
+                "ttftSeconds": finite(t.timeToFirstToken),
             ] as [String: any Sendable],
             "windows": (t.windows ?? []).map(projectWindow) as [any Sendable],
         ]
@@ -74,17 +63,19 @@ enum GraphQLReadModelProjection {
 
     static func projectWindow(_ w: TelemetryWindow) -> [String: any Sendable] {
         var out: [String: any Sendable] = ["seconds": w.seconds, "requests": w.requests]
-        if let v = w.ttftP50 { out["ttftP50"] = v }
-        if let v = w.ttftP95 { out["ttftP95"] = v }
-        if let v = w.tokensPerSecondP50 { out["tpsP50"] = v }
-        if let v = w.tokensPerSecondP95 { out["tpsP95"] = v }
-        if let v = w.promptCacheHitRatio { out["cacheHitRatio"] = v }
+        if let v = finiteOptional(w.ttftP50) { out["ttftP50"] = v }
+        if let v = finiteOptional(w.ttftP95) { out["ttftP95"] = v }
+        if let v = finiteOptional(w.tokensPerSecondP50) { out["tpsP50"] = v }
+        if let v = finiteOptional(w.tokensPerSecondP95) { out["tpsP95"] = v }
+        if let v = finiteOptional(w.promptCacheHitRatio) { out["cacheHitRatio"] = v }
         return out
     }
 
     static func projectCompose(_ c: ComposeReadModel) -> [String: any Sendable] {
         [
             "name": c.name,
+            "pipelines": c.pipelines as [any Sendable],
+            "spentToday": finite(c.spentToday),
             "models": c.models.map(projectComposeModel) as [any Sendable],
             "graphs": c.graphs.map(projectGraph) as [any Sendable],
             "runs": c.runs.map(projectRun) as [any Sendable],
@@ -96,11 +87,14 @@ enum GraphQLReadModelProjection {
         var out: [String: any Sendable] = [
             "name": m.name,
             "source": m.source,
+            "keep": m.keep,
             "state": m.state.rawValue,
         ]
         if let lastUsed = m.lastUsed { out["lastUsed"] = isoString(lastUsed) }
-        if let spent = m.spentToday { out["spentToday"] = spent }
-        if let limit = m.limit { out["limit"] = limit }
+        if let idleUnload = m.idleUnload { out["idleUnload"] = idleUnload }
+        if let spent = finiteOptional(m.spentToday) { out["spentToday"] = spent }
+        if let limit = finiteOptional(m.limit) { out["limit"] = limit }
+        if let refusal = m.refusal { out["refusal"] = refusal }
         return out
     }
 
@@ -134,7 +128,7 @@ enum GraphQLReadModelProjection {
                     "attempt": step.attempt,
                 ]
                 if let model = step.model { item["model"] = model }
-                if let cost = step.cost { item["cost"] = cost }
+                if let cost = finiteOptional(step.cost) { item["cost"] = cost }
                 if let error = step.error { item["error"] = error }
                 return item
             } as [any Sendable],
@@ -142,7 +136,7 @@ enum GraphQLReadModelProjection {
     }
 
     static func projectSearch(_ s: ComposeSearchRun) -> [String: any Sendable] {
-        [
+        var out: [String: any Sendable] = [
             "id": s.id,
             "graph": s.graph,
             "status": s.status,
@@ -152,10 +146,12 @@ enum GraphQLReadModelProjection {
                     "admitted": entry.admitted,
                     "reasons": entry.reasons as [any Sendable],
                 ]
-                if let score = entry.score { item["score"] = score }
+                if let score = finiteOptional(entry.score) { item["score"] = score }
                 return item
             } as [any Sendable],
         ]
+        if let createdAt = s.createdAt { out["createdAt"] = createdAt }
+        return out
     }
 
     static func projectDiff(_ diff: ComposeDiff) -> [String: any Sendable] {

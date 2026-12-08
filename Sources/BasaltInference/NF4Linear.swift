@@ -195,6 +195,7 @@ package enum NF4NativeLoader {
         }
         if !updates.isEmpty {
             model.update(modules: ModuleChildren.unflattened(updates))
+            model.invalidateCompiledTraces()
         }
     }
 }
@@ -240,6 +241,7 @@ extension NF4NativeLoader {
         }
         if !updates.isEmpty {
             model.update(modules: ModuleChildren.unflattened(updates))
+            model.invalidateCompiledTraces()
         }
     }
 

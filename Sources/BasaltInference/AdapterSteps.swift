@@ -38,6 +38,7 @@ struct AdapterSteps: Sendable {
     let adapterInit: AdapterInitMethod
     let spectralOptions: SpectralInitOptions
     let sourceModelDirectory: URL?
+    let qat: QATTrainConfig?
 
     func enter() async throws(BasaltError) -> Int? {
         let ticket = try await lease?.enter()
@@ -134,6 +135,13 @@ struct AdapterSteps: Sendable {
             qkRestore?.restore()
             _ = PHMAdapterApplicator.revert(in: context.model)
         }
+        if let qat {
+            _ = try QATAdapterApplicator.apply(
+                to: context.model,
+                config: qat,
+                adapterScale: QATAdapterApplicator.scale(for: configuration)
+            )
+        }
         if state.optimizer.usesQKClip {
             qkRestore = try QKClipController.prepareTrainableTargets(in: context.model, prefix: what)
         }
@@ -215,6 +223,26 @@ struct AdapterSteps: Sendable {
 }
 
 extension AdapterSteps {
+    func withQAT(_ qat: QATTrainConfig?) -> AdapterSteps {
+        AdapterSteps(
+            engine: engine,
+            container: container,
+            epoch: epoch,
+            fingerprint: fingerprint,
+            layers: layers,
+            rank: rank,
+            method: method,
+            lease: lease,
+            what: what,
+            initialAdapter: initialAdapter,
+            baseContext: baseContext,
+            adapterInit: adapterInit,
+            spectralOptions: spectralOptions,
+            sourceModelDirectory: sourceModelDirectory,
+            qat: qat
+        )
+    }
+
     func prepareSpectralInit(
         _ state: inout AdapterState,
         context: ModelContext,
@@ -328,7 +356,8 @@ extension MLXInferenceEngine {
             baseContext: initial.baseContext,
             adapterInit: spectral.initMethod,
             spectralOptions: spectral.options,
-            sourceModelDirectory: resolvedSourceDirectory()
+            sourceModelDirectory: resolvedSourceDirectory(),
+            qat: nil
         )
     }
 

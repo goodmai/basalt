@@ -119,6 +119,7 @@ package enum ResidentExpertRoutingTap {
         guard !updates.isEmpty else { return }
         do {
             try model.update(modules: ModuleChildren.unflattened(updates), verify: .noUnusedKeys)
+            model.invalidateCompiledTraces()
         } catch {
             BasaltLogger(module: "ExpertRouting").warn("ResidentExpertRoutingTap install failed: \(error.localizedDescription)")
         }

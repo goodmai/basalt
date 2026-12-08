@@ -24,6 +24,7 @@ public struct HITLToolPolicy: Sendable, Codable, Equatable {
         "containers_pull",
         "containers_push",
         "basalt_mutate",
+        "rubric_score",
     ]
 
     public var mutatingTools: Set<String>
@@ -242,23 +243,32 @@ public actor HITLApprovalActor {
         return try store.submit(id: id, toolName: toolName, argumentsSummary: argumentsSummary, now: now)
     }
 
+    private static let wallClockThreshold: Double = 1_000_000_000
+
     public func awaitDecision(id: String) async -> HITLApprovalDecision {
+        let wallNow = Date().timeIntervalSince1970
+        let hasSyntheticPending = store.pendingRequests().contains { $0.createdAt < Self.wallClockThreshold }
+        if !hasSyntheticPending {
+            _ = expire(now: wallNow)
+        }
         if let decision = resolved[id] {
             return decision
         }
         if Task.isCancelled {
             return cancel(id: id)
         }
-        let deadline = store.pendingRequests().first(where: { $0.id == id })?.expiresAt
-        let wallNow = Date().timeIntervalSince1970
-        let timerTask: Task<Void, Never>? = deadline.flatMap { expiresAt in
-            guard expiresAt > wallNow else { return nil }
-            return Task { [weak self] in
-                let remaining = max(0, expiresAt - Date().timeIntervalSince1970)
-                try? await Task.sleep(for: .seconds(remaining))
-                _ = await self?.expire(now: max(expiresAt, Date().timeIntervalSince1970))
-            }
+        guard let deadline = store.pendingRequests().first(where: { $0.id == id })?.expiresAt else {
+            return missingDecision(for: id, now: wallNow)
         }
+        if !hasSyntheticPending, deadline <= wallNow {
+            _ = expire(now: max(deadline, wallNow))
+            return resolved[id] ?? missingDecision(for: id, now: wallNow)
+        }
+        let timerTask: Task<Void, Never>? = deadline > wallNow ? Task { [weak self] in
+            let remaining = max(0, deadline - Date().timeIntervalSince1970)
+            try? await Task.sleep(for: .seconds(remaining))
+            _ = await self?.expire(now: max(deadline, Date().timeIntervalSince1970))
+        } : nil
         defer { timerTask?.cancel() }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -308,6 +318,16 @@ public actor HITLApprovalActor {
             approved: false,
             reviewer: "system",
             reason: "cancelled",
+            decidedAt: now
+        )
+    }
+
+    private func missingDecision(for id: String, now: Double = Date().timeIntervalSince1970) -> HITLApprovalDecision {
+        HITLApprovalDecision(
+            requestId: id,
+            approved: false,
+            reviewer: "system",
+            reason: "not_found",
             decidedAt: now
         )
     }

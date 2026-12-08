@@ -226,4 +226,62 @@ extension RingAttentionWiringTests {
         try Data("{}".utf8).write(to: overlay)
         #expect(Self.refusal(base + ["--overlay", overlay.path])?.contains("--overlay") == true)
     }
+
+    @Test("Hostfile defers shard validation until prepareCompose merges compose ring_attention and rejects mismatches afterwards")
+    func hostfileValidatedAfterPrepareCompose() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "ring-compose-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let hostfile = scratch.appending(component: "hosts.json")
+        try Data(#"[["127.0.0.1:29500"], ["127.0.0.1:29501"]]"#.utf8).write(to: hostfile)
+
+        let goodCompose = scratch.appending(component: "good.yaml")
+        try (ComposeExperimentalParsingTests.base + "\nexperimental:\n  ring_attention: 2\n")
+            .write(to: goodCompose, atomically: true, encoding: .utf8)
+        var good = try ServeCommand.parse(["--compose", goodCompose.path, Self.hostfileFlag, hostfile.path])
+        #expect(good.experimental.ringAttention == nil)
+        _ = try good.prepareCompose()
+        try good.validateRingAttention()
+        #expect(good.experimental.ringAttention == 2)
+
+        let missingRing = scratch.appending(component: "missing.yaml")
+        try ComposeExperimentalParsingTests.base.write(to: missingRing, atomically: true, encoding: .utf8)
+        var missing = try ServeCommand.parse(["--compose", missingRing.path, Self.hostfileFlag, hostfile.path])
+        #expect(throws: ValidationError.self) {
+            _ = try missing.prepareCompose()
+        }
+
+        let wrongCount = scratch.appending(component: "wrong.yaml")
+        try (ComposeExperimentalParsingTests.base + "\nexperimental:\n  ring_attention: 3\n")
+            .write(to: wrongCount, atomically: true, encoding: .utf8)
+        var wrong = try ServeCommand.parse(["--compose", wrongCount.path, Self.hostfileFlag, hostfile.path])
+        #expect(throws: ValidationError.self) {
+            _ = try wrong.prepareCompose()
+        }
+    }
+
+    @Test("RingWorkerCommand.validate rejects missing, blank, or mutually exclusive --model and --model-path")
+    func ringWorkerModelValidation() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "ring-worker-val-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let hostfile = scratch.appending(component: "hosts.json")
+        try Data(#"[["127.0.0.1:29500"], ["127.0.0.1:29501"]]"#.utf8).write(to: hostfile)
+        let common = [Self.flag, "2", Self.hostfileFlag, hostfile.path, "--rank", "1"]
+
+        #expect(throws: (any Error).self) {
+            _ = try RingWorkerCommand.parse(common)
+        }
+        #expect(throws: (any Error).self) {
+            _ = try RingWorkerCommand.parse(["--model", "   "] + common)
+        }
+        #expect(throws: (any Error).self) {
+            _ = try RingWorkerCommand.parse(["--model-path", ""] + common)
+        }
+        #expect(throws: (any Error).self) {
+            _ = try RingWorkerCommand.parse(["--model", "org/m", "--model-path", scratch.path] + common)
+        }
+        let valid = try RingWorkerCommand.parse(["--model", scratch.path] + common)
+        #expect(valid.model == scratch.path && valid.modelPath == nil)
+    }
 }

@@ -134,11 +134,10 @@ package final class AliceAILinearAttention: Module {
         useKernel: Bool? = nil
     ) -> MLXArray {
         let steps = x.dim(1)
-        if let kdaCache = cache as? AliceAIKDACache,
-           steps > 1,
-           steps <= AliceAIKDACache.maximumRewind,
-           kdaCache.offset > 0
-        {
+        guard let kdaCache = cache as? AliceAIKDACache else {
+            return forwardChunk(x, cache: cache, probe: probe, useKernel: useKernel)
+        }
+        if steps > 1, steps <= AliceAIKDACache.maximumRewind {
             kdaCache.resetCheckpoints(savingCurrent: true)
             var pieces: [MLXArray] = []
             pieces.reserveCapacity(steps)
@@ -149,12 +148,18 @@ package final class AliceAILinearAttention: Module {
             }
             return concatenated(pieces, axis: 1)
         }
-        if let kdaCache = cache as? AliceAIKDACache {
-            kdaCache.resetCheckpoints(savingCurrent: steps == 1)
-        }
-        let out = forwardChunk(x, cache: cache, probe: probe, useKernel: useKernel)
-        if let kdaCache = cache as? AliceAIKDACache, steps == 1 {
+        if steps == 1 {
+            if !kdaCache.hasCheckpoints {
+                kdaCache.resetCheckpoints(savingCurrent: true)
+            }
+            let out = forwardChunk(x, cache: cache, probe: probe, useKernel: useKernel)
             kdaCache.pushCheckpoint()
+            return out
+        }
+        kdaCache.resetCheckpoints(savingCurrent: false)
+        let out = forwardChunk(x, cache: cache, probe: probe, useKernel: useKernel)
+        if steps > 0 {
+            kdaCache.resetCheckpoints(savingCurrent: true)
         }
         return out
     }

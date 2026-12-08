@@ -20,7 +20,9 @@ public final class AliceAIKDACache: KVCache {
 
     public init() {}
 
-    public var isTrimmable: Bool { false }
+    public var isTrimmable: Bool { checkpoints.count > 1 }
+
+    public var hasCheckpoints: Bool { !checkpoints.isEmpty }
 
     public func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
         (keys, values)
@@ -269,7 +271,19 @@ public final class AliceAIMTPDraftModel: Module, StatefulMTPDrafterModel {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        var out = weights.filter { $0.key.hasPrefix("mtp.") }
+        var out = weights.filter { key, _ in
+            guard key.hasPrefix("mtp.") else { return false }
+            if key.contains("rotary_emb.inv_freq")
+                || key.hasPrefix("mtp.embed_tokens.")
+                || key.hasPrefix("mtp.lm_head.")
+            {
+                return false
+            }
+            if !configuration.routerBiasCorrection && key.hasSuffix(".mlp.gate.e_score_correction_bias") {
+                return false
+            }
+            return true
+        }
         AliceAICheckpoint.canonicalizeBareExperts(&out)
         for layerIdx in 0 ..< mtp.layers.count {
             AliceAICheckpoint.canonicalizeExpertLayout(

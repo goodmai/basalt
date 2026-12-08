@@ -6,20 +6,20 @@ extension GraphQLReadModelProjection {
         [
             "sampleCount": s.sampleCount,
             "itlSampleCount": s.itlSampleCount,
-            "ttftP50Seconds": s.ttftP50Seconds,
-            "ttftP95Seconds": s.ttftP95Seconds,
-            "ttftP99Seconds": s.ttftP99Seconds,
-            "itlP50Seconds": s.itlP50Seconds,
-            "itlP95Seconds": s.itlP95Seconds,
-            "itlP99Seconds": s.itlP99Seconds,
-            "tpotMeanSeconds": s.tpotMeanSeconds,
-            "prefillTokensPerSecond": s.prefillTokensPerSecond,
-            "decodeTokensPerSecond": s.decodeTokensPerSecond,
-            "queueWaitP50Seconds": s.queueWaitP50Seconds,
-            "queueWaitP95Seconds": s.queueWaitP95Seconds,
-            "achievedMemoryBandwidthGBps": s.achievedMemoryBandwidthGBps,
-            "peakMemoryBandwidthGBps": s.peakMemoryBandwidthGBps,
-            "memoryBandwidthUtilization": s.memoryBandwidthUtilization,
+            "ttftP50Seconds": finite(s.ttftP50Seconds),
+            "ttftP95Seconds": finite(s.ttftP95Seconds),
+            "ttftP99Seconds": finite(s.ttftP99Seconds),
+            "itlP50Seconds": finite(s.itlP50Seconds),
+            "itlP95Seconds": finite(s.itlP95Seconds),
+            "itlP99Seconds": finite(s.itlP99Seconds),
+            "tpotMeanSeconds": finite(s.tpotMeanSeconds),
+            "prefillTokensPerSecond": finite(s.prefillTokensPerSecond),
+            "decodeTokensPerSecond": finite(s.decodeTokensPerSecond),
+            "queueWaitP50Seconds": finite(s.queueWaitP50Seconds),
+            "queueWaitP95Seconds": finite(s.queueWaitP95Seconds),
+            "achievedMemoryBandwidthGBps": finite(s.achievedMemoryBandwidthGBps),
+            "peakMemoryBandwidthGBps": finite(s.peakMemoryBandwidthGBps),
+            "memoryBandwidthUtilization": finite(s.memoryBandwidthUtilization),
             "bandwidthAbovePeakRequests": s.bandwidthAbovePeakRequests,
             "regime": s.regime.rawValue,
         ]
@@ -34,7 +34,7 @@ extension GraphQLReadModelProjection {
             "cachedTokens": c.cachedTokens,
             "cachedBytes": Double(c.cachedBytes),
         ]
-        if let hitRatio = c.hitRatio { out["hitRatio"] = hitRatio }
+        if let hitRatio = finiteOptional(c.hitRatio) { out["hitRatio"] = hitRatio }
         if let mismatches = c.retokenizedPrefixMismatches { out["retokenizedPrefixMismatches"] = mismatches }
         if let tiered = c.tiered { out["tiered"] = projectTieredKV(tiered) }
         if let shared = c.sharedALoRA { out["sharedALoRA"] = projectSharedALoRA(shared) }
@@ -53,7 +53,7 @@ extension GraphQLReadModelProjection {
             "l1Bytes": Double(t.l1Bytes),
             "l2Bytes": Double(t.l2Bytes),
             "zeroCopyPromotions": t.zeroCopyPromotions,
-            "hitRate": t.hitRate,
+            "hitRate": finite(t.hitRate),
         ]
     }
 
@@ -62,8 +62,8 @@ extension GraphQLReadModelProjection {
             "hits": s.hits,
             "misses": s.misses,
             "sharedEntries": s.sharedEntries,
-            "sharedBytes": s.sharedBytes,
-            "perTenantSavedBytes": s.perTenantSavedBytes,
+            "sharedBytes": Double(s.sharedBytes),
+            "perTenantSavedBytes": Double(s.perTenantSavedBytes),
             "evictions": s.evictions,
             "rejectedMismatches": s.rejectedMismatches,
         ]
@@ -79,8 +79,8 @@ extension GraphQLReadModelProjection {
                 "prefetched": e.cache.prefetched,
                 "prefetchHits": e.cache.prefetchHits,
                 "bytesRead": Double(e.cache.bytesRead.rawValue),
-                "hitRate": e.cache.hitRate,
-                "prefetchHitRate": e.cache.prefetchHitRate,
+                "hitRate": finite(e.cache.hitRate),
+                "prefetchHitRate": finite(e.cache.prefetchHitRate),
             ] as [String: any Sendable],
             "capacityBytes": Double(e.capacityBytes),
             "layers": e.layers.map(projectExpertLayer) as [any Sendable],
@@ -89,8 +89,8 @@ extension GraphQLReadModelProjection {
             out["placement"] = [
                 "steps": p.steps,
                 "swaps": p.swaps,
-                "swapsPerStep": p.swapsPerStep,
-                "hitRate": p.hitRate,
+                "swapsPerStep": finite(p.swapsPerStep),
+                "hitRate": finite(p.hitRate),
                 "profileLoaded": p.profileLoaded,
                 "profileWarmed": p.profileWarmed,
                 "profileSaved": p.profileSaved,
@@ -105,19 +105,19 @@ extension GraphQLReadModelProjection {
             "routed": layer.routed,
             "distinct": layer.distinct,
             "top": layer.top.map { ["expert": $0.expert, "count": $0.count] as [String: any Sendable] } as [any Sendable],
-            "topShare": layer.topShare,
+            "topShare": finite(layer.topShare),
         ]
         if let lb = layer.loadBalance {
             out["loadBalance"] = [
                 "expertCount": lb.expertCount,
                 "totalDispatches": lb.totalDispatches,
-                "routerEntropy": lb.routerEntropy,
-                "normalizedRouterEntropy": lb.normalizedRouterEntropy,
-                "cvSquared": lb.cvSquared,
-                "gini": lb.gini,
-                "maxToMeanRatio": lb.maxToMeanRatio,
+                "routerEntropy": finite(lb.routerEntropy),
+                "normalizedRouterEntropy": finite(lb.normalizedRouterEntropy),
+                "cvSquared": finite(lb.cvSquared),
+                "gini": finite(lb.gini),
+                "maxToMeanRatio": finite(lb.maxToMeanRatio),
                 "deadExpertCount": lb.deadExpertCount,
-                "deadExpertFraction": lb.deadExpertFraction,
+                "deadExpertFraction": finite(lb.deadExpertFraction),
                 "collapseAlert": lb.collapseAlert,
             ] as [String: any Sendable]
         }
@@ -130,13 +130,13 @@ extension GraphQLReadModelProjection {
         var out: [String: any Sendable] = [
             "layerCount": s.layerCount,
             "recurrentLayerCount": s.recurrentLayerCount,
-            "maxFrobeniusNorm": s.maxFrobeniusNorm,
-            "maxAbsEntry": s.maxAbsEntry,
+            "maxFrobeniusNorm": finite(s.maxFrobeniusNorm),
+            "maxAbsEntry": finite(s.maxAbsEntry),
             "totalNonFiniteCount": s.totalNonFiniteCount,
             "saturatedLayerCount": s.saturatedLayerCount,
             "layers": s.layers.map(projectLayerStateHealth) as [any Sendable],
         ]
-        if let mean = s.meanBetaGuardRate { out["meanBetaGuardRate"] = mean }
+        if let mean = finiteOptional(s.meanBetaGuardRate) { out["meanBetaGuardRate"] = mean }
         return out
     }
 
@@ -145,26 +145,26 @@ extension GraphQLReadModelProjection {
             "layerIndex": l.layerIndex,
             "cacheKind": l.cacheKind,
             "stateTensorCount": l.stateTensorCount,
-            "frobeniusNorm": l.frobeniusNorm,
-            "maxAbsEntry": l.maxAbsEntry,
+            "frobeniusNorm": finite(l.frobeniusNorm),
+            "maxAbsEntry": finite(l.maxAbsEntry),
             "nonFiniteCount": l.nonFiniteCount,
             "saturated": l.saturated,
         ]
-        if let growth = l.relativeGrowthVsBaseline { out["relativeGrowthVsBaseline"] = growth }
-        if let rate = l.betaGuardTriggerRate { out["betaGuardTriggerRate"] = rate }
+        if let growth = finiteOptional(l.relativeGrowthVsBaseline) { out["relativeGrowthVsBaseline"] = growth }
+        if let rate = finiteOptional(l.betaGuardTriggerRate) { out["betaGuardTriggerRate"] = rate }
         return out
     }
 
     static func projectReasoning(_ r: ReasoningTelemetrySnapshot) -> [String: any Sendable] {
         var out: [String: any Sendable] = [
             "sampleCount": r.sampleCount,
-            "meanNGramLoopRate": r.meanNGramLoopRate,
-            "budgetTruncationRate": r.budgetTruncationRate,
+            "meanNGramLoopRate": finite(r.meanNGramLoopRate),
+            "budgetTruncationRate": finite(r.budgetTruncationRate),
             "totalThinkingTokens": r.totalThinkingTokens,
             "totalAnswerTokens": r.totalAnswerTokens,
         ]
-        if let ratio = r.thinkingToAnswerRatio { out["thinkingToAnswerRatio"] = ratio }
-        if let drop = r.meanPostThinkEntropyDrop { out["meanPostThinkEntropyDrop"] = drop }
+        if let ratio = finiteOptional(r.thinkingToAnswerRatio) { out["thinkingToAnswerRatio"] = ratio }
+        if let drop = finiteOptional(r.meanPostThinkEntropyDrop) { out["meanPostThinkEntropyDrop"] = drop }
         return out
     }
 
@@ -177,11 +177,11 @@ extension GraphQLReadModelProjection {
         ]
         if let limits = m.limits {
             var limitsMap: [String: any Sendable] = [
-                "promptCacheBudgetBytes": limits.promptCacheBudgetBytes,
-                "promptCacheBytes": limits.promptCacheBytes,
+                "promptCacheBudgetBytes": Double(limits.promptCacheBudgetBytes),
+                "promptCacheBytes": Double(limits.promptCacheBytes),
                 "promptCacheEvictions": limits.promptCacheEvictions,
             ]
-            if let cacheLimit = limits.cacheLimitBytes { limitsMap["cacheLimitBytes"] = cacheLimit }
+            if let cacheLimit = limits.cacheLimitBytes { limitsMap["cacheLimitBytes"] = Double(cacheLimit) }
             out["limits"] = limitsMap
         }
         return out

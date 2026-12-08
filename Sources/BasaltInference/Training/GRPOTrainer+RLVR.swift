@@ -145,7 +145,7 @@ extension GRPOTrainer {
         let score: SyncScorer = if let scorer {
             scorer
         } else if config.verifier == .rubric {
-            try AutoRubricSynthesizer.makeGRPOSyncScorer(config: config, context: context)
+            try AutoRubricSynthesizer.makeGRPOSyncScorer(config: config, tasks: tasks, context: context)
         } else {
             defaultRLVRScorer(for: config)
         }

@@ -20,7 +20,7 @@ extension GraphSearchState {
     public mutating func recordRolloutUsage(tokens: Int, cost: Double) {
         rolloutsUsed += 1
         tokensUsed += max(0, tokens)
-        costUsed += max(0.0, cost)
+        costUsed += cost.isFinite ? max(0.0, cost) : 0.0
     }
 
     public mutating func markStopped(_ reason: String) {
@@ -98,10 +98,10 @@ extension GraphSearchState {
             return
         }
         let incumbent = bestScore ?? baselineScore
-        let beatsBest = incumbent.map { GraphSearchScorer.isBetter(score, than: $0, epsilon: budget.scoreGainEpsilon) } ?? true
-        let beatsBaseline = baselineScore.map { GraphSearchScorer.isBetter(score, than: $0, epsilon: budget.scoreGainEpsilon) } ?? true
+        let beatsBest = incumbent.map { GraphSearchScorer.beatsThreshold(score, over: $0, epsilon: budget.scoreGainEpsilon) } ?? true
+        let beatsBaseline = baselineScore.map { GraphSearchScorer.beatsThreshold(score, over: $0, epsilon: budget.scoreGainEpsilon) } ?? true
         let beatsTail = frontier.count < budget.populationSize || frontier.last.map {
-            GraphSearchScorer.isBetter(score, than: $0.score, epsilon: budget.scoreGainEpsilon)
+            GraphSearchScorer.beatsThreshold(score, over: $0.score, epsilon: budget.scoreGainEpsilon)
         } ?? true
         let admitted = beatsBest || (beatsBaseline && beatsTail)
         if admitted {
@@ -156,7 +156,10 @@ extension GraphSearchState {
 private extension GraphSearchState {
     mutating func admitIntoFrontier(candidate: GraphSearchCandidate, score: GraphMultiTaskScore, beatsBest: Bool) {
         frontier.append(GraphFrontierItem(candidate: candidate, score: score))
-        frontier.sort { GraphSearchScorer.isBetter($0.score, than: $1.score, epsilon: budget.scoreGainEpsilon) }
+        frontier.sort { lhs, rhs in
+            let cmp = GraphSearchScorer.compareExact(lhs.score, rhs.score)
+            return cmp != 0 ? cmp > 0 : lhs.candidate.id < rhs.candidate.id
+        }
         if frontier.count > budget.populationSize {
             frontier = Array(frontier.prefix(budget.populationSize))
         }

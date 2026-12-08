@@ -398,3 +398,165 @@ struct GraphQLLimitsAndGovernanceTests {
         #expect(apply["added"] as? [String] == ["haiku"])
     }
 }
+
+@Suite("Wave 11 Domain 3 GraphQL, ReadModel, Middleware, and HITL regressions", .timeLimit(.minutes(2)))
+struct Wave11Domain3RegressionTests {
+    @Test("InlineFragment nesting DoS, aliased mutations, variable budgets, defaultValue, and unparseable last fail with 400")
+    func limitsDoSAndVariableGuards() async throws {
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        let executor = GraphQLExecutor(readModel: ReadModelSource(orchestrator: orchestrator), orchestrator: orchestrator)
+
+        let deepInline = String(repeating: "... { ", count: 14) + "schemaVersion" + String(repeating: " }", count: 14)
+        let deepInlineOutcome = await executor.execute(query: "{ \(deepInline) }", allowMutations: false)
+        #expect(deepInlineOutcome.statusCode == 400)
+
+        let extremeInline = String(repeating: "... { ", count: 200) + "schemaVersion" + String(repeating: " }", count: 200)
+        let extremeOutcome = await executor.execute(query: "{ \(extremeInline) }", allowMutations: false)
+        #expect(extremeOutcome.statusCode == 400)
+
+        let aliasedMut = #"mutation { a: composeApply(yaml: "v: 1") { added } b: composeApply(yaml: "v: 2") { added } }"#
+        let aliasedOutcome = await executor.execute(query: aliasedMut, allowMutations: true)
+        #expect(aliasedOutcome.statusCode == 400)
+
+        let fragMut = #"mutation { ... { a: composeApply(yaml: "v: 1") { added } b: composeApply(yaml: "v: 2") { added } } }"#
+        #expect((await executor.execute(query: fragMut, allowMutations: true)).statusCode == 400)
+
+        let defaultLast = await executor.execute(query: "query($n: Int = 99) { compose { runs(last: $n) { id } } }", allowMutations: false)
+        #expect(defaultLast.statusCode == 400)
+
+        let hugeLast = await executor.execute(query: "{ compose { runs(last: 999999999999999999999999999) { id } } }", allowMutations: false)
+        #expect(hugeLast.statusCode == 400)
+
+        let bigVars: [String: Any] = ["blob": String(repeating: "x", count: GraphQLQueryLimits.maxBodyBytes + 128)]
+        let bigVarsOutcome = await executor.execute(query: "{ schemaVersion }", variables: bigVars, allowMutations: false)
+        #expect(bigVarsOutcome.statusCode == 400)
+
+        let bigNumOutcome = await executor.execute(
+            query: "query($n: Int) { compose { runs(last: $n) { id } } }",
+            variables: ["n": NSNumber(value: 9223372036854775808.0)],
+            allowMutations: false
+        )
+        #expect(bigNumOutcome.statusCode == 400 && !bigNumOutcome.errorMessages.isEmpty)
+    }
+
+    @Test("JSONNestingLimitMiddleware enforces 16 KiB on /v1/graphql without colliding with /v1/graph")
+    func middlewareGraphQLLimitPrecedence() {
+        typealias MW = JSONNestingLimitMiddleware<BasicRequestContext>
+        #expect(MW.bodyLimit(for: "/v1/graphql") == GraphQLController.bodyLimit)
+        #expect(MW.bodyLimit(for: "/api/v1/graphql") == GraphQLController.bodyLimit)
+        #expect(MW.bodyLimit(for: "/v1/graph") == PipelineController.bodyLimit)
+        #expect(MW.bodyLimit(for: "/v1/graphs/default") == PipelineController.bodyLimit)
+        #expect(MW.bodyLimit(for: "/v1/pipeline") == PipelineController.bodyLimit)
+    }
+
+    @Test("GraphQL projects >=2 GiB byte fields as Float, exposes full Compose/ComposeModel fields, and sanitizes non-finite floats")
+    func largeByteFieldsComposeFieldsAndNonFiniteSanitization() async throws {
+        let eightGiB = 8 * 1024 * 1024 * 1024
+        var snap = ServerTelemetrySnapshot()
+        snap.tokensPerSecond = .nan
+        snap.timeToFirstToken = .infinity
+        let memState = MemoryState(sample: MemorySample(pressure: .normal, availableBytes: Int64(eightGiB)), directive: .relaxed)
+        snap.memory = MemoryTelemetry(
+            state: memState,
+            limits: MemoryLimits(cacheLimitBytes: eightGiB, promptCacheBudgetBytes: eightGiB, promptCacheBytes: eightGiB / 2, promptCacheEvictions: 2),
+            refusedAdmissions: 0
+        )
+        var cache = CacheTelemetry(hits: 1, misses: 0, evictions: 0, cachedEntries: 1, cachedTokens: 10, cachedBytes: Int64(eightGiB))
+        var shared = SharedALoRACacheMetrics()
+        shared.sharedBytes = eightGiB
+        shared.perTenantSavedBytes = eightGiB * 2
+        cache.sharedALoRA = shared
+        snap.cache = cache
+        var modelStatus = ComposeModelStatus(name: "chat", source: "org/chat", keep: "on-demand", state: .idleUnloaded)
+        modelStatus.idleUnload = 300
+        modelStatus.refusal = "none"
+        let compose = ComposeReadModel(
+            status: ComposeStatus(name: "desk", pipelines: ["default", "alt"], models: [modelStatus], spentToday: 1.5)
+        )
+        let model = BasaltReadModel(telemetry: snap, model: ModelFacts(id: "m", loaded: true), compose: compose)
+        let query = """
+        {
+          telemetry {
+            totals { tokensPerSecond ttftSeconds }
+            memory { limits { cacheLimitBytes promptCacheBudgetBytes promptCacheBytes } }
+            cache { sharedALoRA { sharedBytes perTenantSavedBytes } }
+          }
+          compose {
+            pipelines
+            spentToday
+            models { keep idleUnload refusal }
+          }
+        }
+        """
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        let executor = GraphQLExecutor(readModel: ReadModelSource(orchestrator: orchestrator), orchestrator: orchestrator)
+        let out = await executor.execute(query: query, model: model)
+        #expect(out.statusCode == 200 && out.errorMessages.isEmpty)
+        let parsed = try #require(try JSONSerialization.jsonObject(with: out.bodyData) as? [String: Any])
+        let data = try #require(parsed["data"] as? [String: Any])
+        let tel = try #require(data["telemetry"] as? [String: Any])
+        let limits = try #require((tel["memory"] as? [String: Any])?["limits"] as? [String: Any])
+        #expect((limits["cacheLimitBytes"] as? Double) == Double(eightGiB))
+        let alora = try #require((tel["cache"] as? [String: Any])?["sharedALoRA"] as? [String: Any])
+        #expect((alora["perTenantSavedBytes"] as? Double) == Double(eightGiB * 2))
+        let comp = try #require(data["compose"] as? [String: Any])
+        #expect(comp["pipelines"] as? [String] == ["default", "alt"])
+        #expect((comp["spentToday"] as? Double) == 1.5)
+        let firstModel = try #require((comp["models"] as? [[String: Any]])?.first)
+        #expect(firstModel["keep"] as? String == "on-demand" && firstModel["idleUnload"] as? Int == 300 && firstModel["refusal"] as? String == "none")
+    }
+
+    @Test("mergeSearchRuns sorts chronologically, deduplicates live when persisted is empty, and filters harness runs lazily")
+    func mergeSearchRunsAndLazyLoading() async throws {
+        let dupLive = [
+            ComposeSearchRun(id: "r2", graph: "g", status: "ok", entries: [], createdAt: "2026-12-07T02:00:00Z"),
+            ComposeSearchRun(id: "r1", graph: "g", status: "ok", entries: [], createdAt: "2026-12-07T01:00:00Z"),
+            ComposeSearchRun(id: "r2", graph: "g", status: "ok", entries: [], createdAt: "2026-12-07T02:00:00Z"),
+        ]
+        #expect(ReadModelSource.mergeSearchRuns(persisted: [], live: dupLive).map(\.id) == ["r1", "r2"])
+
+        let persisted = [
+            ComposeSearchRun(id: "p-old", graph: "g", status: "ok", entries: [], createdAt: "2026-12-07T00:00:00Z"),
+            ComposeSearchRun(id: "p-new", graph: "g", status: "ok", entries: [], createdAt: "2026-12-07T03:00:00Z"),
+        ]
+        #expect(ReadModelSource.mergeSearchRuns(persisted: persisted, live: dupLive).map(\.id) == ["p-old", "r1", "r2", "p-new"])
+
+        let root = HarnessLibraryTests.tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = HarnessExperienceLibrary(rootDirectory: root)
+        try await library.recordSearchRun(SearchRun(runId: "h-1", kind: .harness, domain: "d", targetName: "t", createdAt: "2026-12-07T01:00:00Z", winningCandidateId: "c"))
+        try await library.recordSearchRun(SearchRun(runId: "cg-1", kind: .composeGraph, domain: "d", targetName: "t", createdAt: "2026-12-07T02:00:00Z", winningCandidateId: "c"))
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        let source = ReadModelSource(orchestrator: orchestrator, harnessLibrary: library)
+        #expect((await source.snapshot().compose?.searches ?? []).isEmpty)
+        #expect((await source.snapshot(includePersistedSearches: true).compose?.searches.map(\.id)) == ["cg-1"])
+    }
+
+    @Test("HITLApprovalActor.awaitDecision fails closed on missing/expired IDs and policy includes rubric_score")
+    func hitlFailClosedAndRubricScorePolicy() async throws {
+        #expect(HITLToolPolicy.defaultMutatingTools.contains("rubric_score"))
+        let actor = HITLApprovalActor(policy: HITLToolPolicy(defaultTimeoutSeconds: 1))
+        let missing = await actor.awaitDecision(id: "never-existed")
+        #expect(!missing.approved && missing.reason == "not_found")
+
+        let past = Date().timeIntervalSince1970 - 60
+        _ = try await actor.enqueue(id: "already-expired", toolName: "rubric_score", argumentsSummary: "{}", now: past)
+        let expired = await actor.awaitDecision(id: "already-expired")
+        #expect(!expired.approved && expired.reason == "approval_timeout")
+    }
+
+    @Test("MCP basalt_mutate shares live GraphServices toolExecutor when running a graph")
+    func mcpMutateUsesLiveGraphServices() async throws {
+        let orchestrator = ModelOrchestratorActor(engine: MockInferenceEngine())
+        var step = GraphStepSpec(id: "ping", type: .tool)
+        step.tool = "status"
+        let runtime = GraphRuntimeSystem(name: "tool-graph", spec: ComposeGraphSpec(steps: [step], output: "ping"))
+        let registry = PipelineRegistry(["tool-graph": PipelineSystem(decisions: nil, stages: PipelineStages(), graph: runtime)])
+        let lines = MCPLines()
+        let mcp = MCPServer(orchestrator: orchestrator, modelId: "mock", writer: { lines.append($0) }).withPipelines(registry)
+        await mcp.dispatch(toolCall(1, "basalt_mutate", ["query": #"mutation { runPipeline(graph: "tool-graph", text: "hi") { id graph status steps { step status } } }"#]))
+        let result = try lines.toolText(0)
+        let run = try #require((result["data"] as? [String: Any])?["runPipeline"] as? [String: Any])
+        #expect(run["graph"] as? String == "tool-graph" && run["status"] as? String == "ok")
+    }
+}

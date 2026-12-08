@@ -18,6 +18,7 @@ public final class MCPServer: Service, Sendable {
         var videoSynthesizer: (any VideoSynthesizer)?
         var videoStoreDirectory: URL?
         var hitlApprovals: HITLApprovalActor?
+        var semanticCache = SemanticCacheActor()
         var selfEditSessions = SelfEditSessionStore()
         var selfEditDirectory: URL = SelfEditSessionRecord.defaultDirectory()
         var containerOps = ContainerOperations.live()
@@ -199,6 +200,18 @@ public final class MCPServer: Service, Sendable {
 }
 
 extension MCPServer {
+    var graphServices: GraphServices {
+        GraphServices(
+            toolExecutor: { [weak self] toolName, toolArgs throws(BasaltError) in
+                guard let self else { throw .cancelled }
+                return try await self.invokeInProcess(toolName, arguments: toolArgs)
+            },
+            semanticCache: options.semanticCache,
+            harnessLibrary: library,
+            hitlApprovals: hitlApprovals
+        )
+    }
+
     static func lineStream(from handle: FileHandle) -> AsyncStream<String> {
         AsyncStream { continuation in
             let reader = Task {

@@ -239,7 +239,7 @@ extension AliceAIModelTests {
         await MLXInferenceEngine.registerAliases()
         for type in AliceAIModel.supportedModelTypes {
             #expect(await LLMTypeRegistry.shared.contains(type))
-            #expect(await VLMTypeRegistry.shared.contains(type))
+            #expect(!(await VLMTypeRegistry.shared.contains(type)))
             let caps = try #require(ModelCapabilities.of(modelType: type))
             #expect(caps.allows(.promptCacheReuse) && caps.allows(.grammarJumpForward))
             #expect(!caps.allows(.kvQuantization) && !caps.allows(.speculativeLookup) && !caps.allows(.batchedDecode))

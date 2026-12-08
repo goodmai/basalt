@@ -68,7 +68,8 @@ public enum ComposeGraphMutator {
         var candidateSpec = spec
         candidateSpec.version = max(3, spec.version)
         candidateSpec.graphs[name] = graph
-        let issues = ComposeGraphValidator.validate(candidateSpec)
+        let issues = ComposeGraphValidator.validateGraph(name: name, graph: graph, spec: candidateSpec)
+            + ComposeGraphValidator.validateGraphCalls(candidateSpec.graphs)
         if issues.isEmpty {
             return GraphValidationGateResult(isValid: true, reasons: [])
         }

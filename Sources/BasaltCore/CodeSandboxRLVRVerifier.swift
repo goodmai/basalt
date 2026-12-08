@@ -5,17 +5,20 @@ public struct CodeSandboxRLVRVerifier: RLVRVerifier {
     public let defaultImage: String?
     public let defaultTimeoutSeconds: Int
     public let formatWeight: Float
+    public let allowPull: Bool
 
     public init(
         driver: any ContainerRuntimeDriving = ContainerRuntimeDriver(),
         defaultImage: String? = nil,
         defaultTimeoutSeconds: Int = 10,
-        formatWeight: Float = 0.0
+        formatWeight: Float = 0.0,
+        allowPull: Bool = false
     ) {
         self.driver = driver
         self.defaultImage = defaultImage
         self.defaultTimeoutSeconds = max(1, min(defaultTimeoutSeconds, 120))
         self.formatWeight = max(0, formatWeight)
+        self.allowPull = allowPull
     }
 
     public static func validateImage(_ rawImage: String) throws(BasaltError) -> ContainerImageRef {
@@ -37,19 +40,42 @@ public struct CodeSandboxRLVRVerifier: RLVRVerifier {
         return ref
     }
 
+    public static func resolveImage(task: RLVRTask, pinnedImage: String?) throws(BasaltError) -> ContainerImageRef {
+        let trimmedPinned = pinnedImage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedMeta = task.metadata["image"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedPinned.isEmpty {
+            let pinnedRef = try validateImage(trimmedPinned)
+            if !trimmedMeta.isEmpty {
+                let metaRef = try validateImage(trimmedMeta)
+                guard metaRef.canonical == pinnedRef.canonical else {
+                    throw .invalidRequestStructure(
+                        details: "grpo: task metadata.image '\(trimmedMeta)' cannot override pinned image '\(trimmedPinned)'"
+                    )
+                }
+            }
+            return pinnedRef
+        }
+        guard !trimmedMeta.isEmpty else {
+            throw .invalidRequestStructure(details: "grpo: missing pinned sandbox image in criterion/defaultImage and task metadata.image")
+        }
+        return try validateImage(trimmedMeta)
+    }
+
     public static func validateTasks(_ tasks: [RLVRTask], defaultImage: String?) throws(BasaltError) {
         for (index, task) in tasks.enumerated() {
-            let raw = task.metadata["image"] ?? defaultImage ?? ""
-            guard !raw.isEmpty else {
-                throw .invalidRequestStructure(details: "grpo: task \(index + 1) is missing metadata.image and --grpo-sandbox-image was not set")
+            do throws(BasaltError) {
+                _ = try resolveImage(task: task, pinnedImage: defaultImage)
+            } catch {
+                throw .invalidRequestStructure(details: "grpo: task \(index + 1): \(error.localizedDescription)")
             }
-            _ = try validateImage(raw)
         }
     }
 
     public func score(task: RLVRTask, response: String) async -> RLVRScore {
-        let rawImage = task.metadata["image"] ?? defaultImage ?? ""
-        guard let imageRef = try? Self.validateImage(rawImage) else {
+        guard !task.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return RLVRScore(scalar: 0, channels: [RLVRRewardChannel(name: "tests_passed", value: 0, weight: 1.0)], passed: false)
+        }
+        guard let imageRef = try? Self.resolveImage(task: task, pinnedImage: defaultImage) else {
             return RLVRScore(scalar: 0, channels: [RLVRRewardChannel(name: "tests_passed", value: 0, weight: 1.0)], passed: false)
         }
         let timeoutSeconds = max(1, min(task.metadata["timeout_s"].flatMap(Int.init) ?? defaultTimeoutSeconds, 120))
@@ -73,16 +99,19 @@ public struct CodeSandboxRLVRVerifier: RLVRVerifier {
         } catch {
             return false
         }
-        let spec = ContainerLaunchSpec(
+        var sandboxSpec = ContainerLaunchSpec(
             name: "basalt-rlvr-\(UUID().uuidString.prefix(8))",
             image: image,
             command: ["python3", "-B", "/workspace/task/test_harness.py"],
             readOnlyMounts: [ContainerMount(hostPath: workspace.path, containerPath: "/workspace/task", readOnly: true)],
             memoryLimitMB: 512
         )
-        var sandboxSpec = spec
         sandboxSpec.network = .none
         sandboxSpec.cpuCores = 1
+        sandboxSpec.allowPull = allowPull
+        sandboxSpec.hardened = true
+        sandboxSpec.pidsLimit = 64
+        sandboxSpec.maxOutputBytes = 0
         return await executeWithTimeout(spec: sandboxSpec, timeoutSeconds: timeoutSeconds)
     }
 
@@ -100,6 +129,9 @@ public struct CodeSandboxRLVRVerifier: RLVRVerifier {
                 }
                 group.addTask {
                     try await Task.sleep(for: .seconds(timeoutSeconds))
+                    await withTaskCancellationShield {
+                        await driver.stop(name: spec.name, runtime: .auto)
+                    }
                     return false
                 }
                 let first = try await group.next() ?? false
@@ -107,6 +139,9 @@ public struct CodeSandboxRLVRVerifier: RLVRVerifier {
                 return first
             }
         } catch {
+            await withTaskCancellationShield {
+                await driver.stop(name: spec.name, runtime: .auto)
+            }
             return false
         }
     }

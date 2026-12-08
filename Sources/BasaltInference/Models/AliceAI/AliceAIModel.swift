@@ -4,7 +4,6 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXNN
-import MLXVLM
 
 package struct AliceAIBlockState {
     package let embeddings: MLXArray
@@ -230,8 +229,14 @@ public final class AliceAIModel: Module, LLMModel, KVCacheDimensionProvider, LoR
     }
 }
 
+extension AliceAIModel: SpeculativeCacheRewindModel {
+    public var maximumNativeTargetCacheRewind: Int {
+        AliceAIKDACache.maximumRewind
+    }
+}
+
 enum AliceAICheckpoint {
-    private static let quantParts = ["weight", "scales", "biases", "bias"]
+    private static let quantParts = ["weight", "scales", "biases", "bias", "global_scale"]
 
     static func sanitize(_ weights: [String: MLXArray], config: AliceAIConfiguration) -> [String: MLXArray] {
         var out = weights.filter { key, _ in !shouldDrop(key, config: config) }
@@ -334,7 +339,9 @@ enum AliceAICheckpoint {
         let upKey = "\(sourcePrefix).up_proj.\(part)"
         guard out[gateKey] != nil, out[upKey] != nil else { return }
         if let gate = out.removeValue(forKey: gateKey), let up = out.removeValue(forKey: upKey) {
-            out["\(targetPrefix).gate_up_proj.\(part)"] = concatenated([gate, up], axis: 1)
+            out["\(targetPrefix).gate_up_proj.\(part)"] = part == "global_scale" && gate.ndim < 2
+                ? maximum(gate, up)
+                : concatenated([gate, up], axis: 1)
         }
     }
 
@@ -347,7 +354,10 @@ enum AliceAICheckpoint {
         guard count > 0, out["\(prefix).0.down_proj.\(part)"] != nil else { return }
         let keys = (0 ..< count).map { "\(prefix).\($0).down_proj.\(part)" }
         guard keys.allSatisfy({ out[$0] != nil }) else { return }
-        let slices = keys.compactMap { out.removeValue(forKey: $0) }
+        let raw = keys.compactMap { out.removeValue(forKey: $0) }
+        let slices = part == "global_scale"
+            ? raw.map { $0.size == 1 && $0.ndim > 0 ? $0.reshaped([]) : $0 }
+            : raw
         out["\(prefix).down_proj.\(part)"] = MLX.stacked(slices)
     }
 
@@ -361,9 +371,15 @@ enum AliceAICheckpoint {
         let gateKeys = (0 ..< count).map { "\(prefix).\($0).gate_proj.\(part)" }
         let upKeys = (0 ..< count).map { "\(prefix).\($0).up_proj.\(part)" }
         guard gateKeys.allSatisfy({ out[$0] != nil }), upKeys.allSatisfy({ out[$0] != nil }) else { return }
-        let gates = MLX.stacked(gateKeys.compactMap { out.removeValue(forKey: $0) })
-        let ups = MLX.stacked(upKeys.compactMap { out.removeValue(forKey: $0) })
-        out["\(prefix).gate_up_proj.\(part)"] = concatenated([gates, ups], axis: 1)
+        let rawGates = gateKeys.compactMap { out.removeValue(forKey: $0) }
+        let rawUps = upKeys.compactMap { out.removeValue(forKey: $0) }
+        if part == "global_scale" {
+            let gates = MLX.stacked(rawGates.map { $0.size == 1 && $0.ndim > 0 ? $0.reshaped([]) : $0 })
+            let ups = MLX.stacked(rawUps.map { $0.size == 1 && $0.ndim > 0 ? $0.reshaped([]) : $0 })
+            out["\(prefix).gate_up_proj.\(part)"] = maximum(gates, ups)
+            return
+        }
+        out["\(prefix).gate_up_proj.\(part)"] = concatenated([MLX.stacked(rawGates), MLX.stacked(rawUps)], axis: 1)
     }
 
     private static func canonicalizeShortConvs(_ out: inout [String: MLXArray], kernelSize: Int) {
@@ -392,9 +408,6 @@ extension MLXInferenceEngine {
     static func registerAliceAIAliases() async {
         for type in AliceAIModel.supportedModelTypes {
             await LLMTypeRegistry.shared.registerModelType(type) { data in
-                try AliceAIModel(configurationData: data)
-            }
-            await VLMTypeRegistry.shared.registerModelType(type) { data in
                 try AliceAIModel(configurationData: data)
             }
         }

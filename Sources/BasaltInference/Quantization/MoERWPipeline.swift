@@ -12,6 +12,7 @@ enum MoERWPipeline {
         var numExperts: Int
         var inFeatures: Int
         var expertScale: MLXArray? = nil
+        var usesSigmoid: Bool = false
     }
 
     struct CaptureBundle {
@@ -68,7 +69,7 @@ enum MoERWPipeline {
         var switchBoxes: [String: MoERWSwitchReservoir] = [:]
         var swapped: [(String, Module)] = []
         defer {
-            for (path, orig) in swapped { try? PVTuner.swapModule(path, with: orig, in: root) }
+            for (path, orig) in swapped.reversed() { try? PVTuner.swapModule(path, with: orig, in: root) }
         }
         let activeBlocks = Set(targets.switches.compactMap { PVTuner.textBlockIndex($0.path) })
         for bIdx in activeBlocks.sorted() {
@@ -77,25 +78,27 @@ enum MoERWPipeline {
                 gateBoxes[bIdx] = MoERouterGateBox(numExperts: experts, inFeatures: 1)
                 continue
             }
-            let wrapTap = canWrapGateTap(site.module)
-            let gBox = MoERouterGateBox(numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale, usesProbeLogits: !wrapTap)
+            let gBox = MoERouterGateBox(
+                numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale,
+                usesProbeLogits: !canWrapGateTap(site.module), usesSigmoid: site.usesSigmoid)
             gateBoxes[bIdx] = gBox
-            if wrapTap {
-                try PVTuner.swapModule(site.path, with: MoERouterGateTap(wrapping: site.module, box: gBox), in: root)
-                swapped.append((site.path, site.module))
-            }
+            try installGateTap(site: site, root: root, gateBox: gBox, swapped: &swapped)
         }
+        let liveModules = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
         var tappedGroups: Set<String> = []
         for item in targets.linears where tappedGroups.insert(item.groupKey).inserted {
             let box = MACaQHessianBox(inFeatures: item.inFeatures)
             linearBoxes[item.groupKey] = box
-            try PVTuner.swapModule(item.path, with: MACaQLinearTap(wrapping: item.module, box: box), in: root)
-            swapped.append((item.path, item.module))
+            let current = liveModules[item.path] ?? item.module
+            try PVTuner.swapModule(item.path, with: MACaQLinearTap(wrapping: current, box: box), in: root)
+            swapped.append((item.path, current))
         }
         for item in targets.switches {
             let gBox = PVTuner.textBlockIndex(item.path).flatMap { gateBoxes[$0] }
+            let isDown = item.path.hasSuffix(".down_proj") || item.path.hasSuffix(".fc2")
             let res = MoERWSwitchReservoir(
-                inFeatures: item.inFeatures, numExperts: item.numExperts, maxRows: maxSwitchRows, gateBox: gBox)
+                inFeatures: item.inFeatures, numExperts: item.numExperts,
+                maxRows: maxSwitchRows, gateBox: gBox, isDownProj: isDown)
             switchBoxes[item.path] = res
             try PVTuner.swapModule(item.path, with: MoERWSwitchTap(wrapping: item.module, reservoir: res), in: root)
             swapped.append((item.path, item.module))
@@ -127,23 +130,23 @@ extension MoERWPipeline {
         var actBoxes: [String: ActivationMeanSquareBox] = [:]
         var swapped: [(String, Module)] = []
         defer {
-            for (path, orig) in swapped { try? PVTuner.swapModule(path, with: orig, in: root) }
+            for (path, orig) in swapped.reversed() { try? PVTuner.swapModule(path, with: orig, in: root) }
         }
         for (bIdx, site) in routers.sorted(by: { $0.key < $1.key }) {
-            let wrapTap = canWrapGateTap(site.module)
-            let gBox = MoERouterGateBox(numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale, usesProbeLogits: !wrapTap)
+            let gBox = MoERouterGateBox(
+                numExperts: site.numExperts, inFeatures: site.inFeatures, expertScale: site.expertScale,
+                usesProbeLogits: !canWrapGateTap(site.module), usesSigmoid: site.usesSigmoid)
             gateBoxes[bIdx] = gBox
-            if wrapTap {
-                try PVTuner.swapModule(site.path, with: MoERouterGateTap(wrapping: site.module, box: gBox), in: root)
-                swapped.append((site.path, site.module))
-            }
+            try installGateTap(site: site, root: root, gateBox: gBox, swapped: &swapped)
         }
+        let liveModules = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
         var tappedKeys: Set<String> = []
         for entry in candidates.linears where tappedKeys.insert(entry.groupKey).inserted {
             let box = ActivationMeanSquareBox()
             actBoxes[entry.groupKey] = box
-            try PVTuner.swapModule(entry.path, with: SensitivityTraceTap(wrapping: entry.module, box: box), in: root)
-            swapped.append((entry.path, entry.module))
+            let current = liveModules[entry.path] ?? entry.module
+            try PVTuner.swapModule(entry.path, with: SensitivityTraceTap(wrapping: current, box: box), in: root)
+            swapped.append((entry.path, current))
         }
         let probe = MoERWRouterProbe(boxes: gateBoxes)
         for tokens in batches.prefix(4) where !tokens.isEmpty {
@@ -194,7 +197,7 @@ extension MoERWPipeline {
         var dominantExpert = 0
         if let zList = gateBoxes[block]?.pooledLogits, !zList.isEmpty {
             let zAll = concatenated(zList, axis: 0)
-            let probs = softmax(zAll, axis: -1, precise: true)
+            let probs = routerScores(zAll, usesSigmoid: routers[block]?.usesSigmoid == true)
             let meanProbs = mean(probs, axis: 0)
             let sqProbs = mean(probs * probs, axis: 0)
             let wPerExp = mean(denseAll * denseAll, axes: [1, 2])
@@ -229,8 +232,12 @@ extension MoERWPipeline {
               !nextBox.pooledInputs.isEmpty, !nextBox.pooledLogits.isEmpty,
               weight2D.dim(0) == nextSite.inFeatures, weight2D.dim(1).isMultiple(of: 32)
         else { return 0.0 }
-        let nextX = concatenated(nextBox.pooledInputs, axis: 0)
-        let teacherZ = concatenated(nextBox.pooledLogits, axis: 0)
+        let nextXAll = concatenated(nextBox.pooledInputs, axis: 0)
+        let teacherZAll = concatenated(nextBox.pooledLogits, axis: 0)
+        let alignedRows = min(nextXAll.dim(0), teacherZAll.dim(0))
+        guard alignedRows > 0 else { return 0.0 }
+        let nextX = nextXAll[0 ..< alignedRows]
+        let teacherZ = teacherZAll[0 ..< alignedRows]
         let (wq, sc, bi) = MLX.quantized(weight2D.asType(.bfloat16), groupSize: 32, bits: 2, mode: .affine)
         let deq = MLX.dequantized(wq, scales: sc, biases: bi, groupSize: 32, bits: 2, mode: .affine, dtype: .float32)
         let dw = deq - weight2D
@@ -244,15 +251,6 @@ extension MoERWPipeline {
         var studentZ = matmul(perturbed, rW.asType(.float32).T)
         if let rB { studentZ = studentZ + rB.asType(.float32) }
         return MoERouterWeightedHessian.cascadeRouterKL(teacherLogits: teacherZ, studentLogits: studentZ)
-    }
-
-    static func extractSwitchDense(_ module: Module) -> MLXArray {
-        let p = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
-        guard let rawW = p["weight"] else { return MLXArray.zeros([1, 1, 32], dtype: .float32) }
-        if let qsw = module as? QuantizedSwitchLinear, let s = p["scales"] {
-            return UniversalSourceReader.dequantizeSwitchLinear(qsw, weight: rawW, scales: s, biases: p["biases"], dtype: .float32)
-        }
-        return rawW.asType(.float32)
     }
 }
 
@@ -411,29 +409,23 @@ extension MoERWPipeline {
         let denseAll = extractSwitchDense(item.module)
         let saveDType: DType = .bfloat16
         let blk = item.inFeatures.isMultiple(of: config.hadamardBlock) ? config.hadamardBlock : 32
-        var frames: [(weight: MLXArray, hessian: MLXArray)] = []
-        var preList: [MLXArray] = []
+        if case .vectorCodebook(let cbSize, let groupSize) = mode {
+            let vqSpec = SwitchVQSpec(
+                denseAll: denseAll, reservoir: reservoir, routerW: routerW,
+                cbSize: cbSize, groupSize: groupSize, blk: blk, bias: p["bias"])
+            return buildVectorCodebookSwitch(item: item, spec: vqSpec, estimator: estimator, config: config)
+        }
+        var (preList, wList, sList, bList, lList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
+        var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
         for e in 0 ..< item.numExperts {
             let hExp = reservoir.expertHessian(expert: e, estimator: estimator, routerWeight: routerW)?.hessian
                 ?? eye(item.inFeatures, dtype: .float32)
             let wExp = denseAll[e]
-            let pre = MACaQMath.balancePreScale(
-                weight: wExp, meanSquareActivation: diagonal(hExp), alpha: config.alpha
-            ).asType(saveDType)
-            eval(pre)
-            preList.append(pre)
-            frames.append(MACaQMath.transformFrame(
-                weight: wExp, hessian: hExp, preScale: pre, blockSize: blk, ridge: config.ridge))
-        }
-        if case .vectorCodebook(let cbSize, let groupSize) = mode {
-            return VectorCodebookMetal.buildSwitchLayer(
-                item: item, frames: frames, preList: preList, bias: p["bias"],
-                vqSpec: (cbSize, groupSize, blk), pvPolishSteps: config.pvPolishSteps)
-        }
-        var (wList, sList, bList, lList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
-        var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
-        for frame in frames {
+            let pre = MACaQMath.balancePreScale(weight: wExp, meanSquareActivation: diagonal(hExp), alpha: config.alpha).asType(saveDType)
+            let frame = MACaQMath.transformFrame(weight: wExp, hessian: hExp, preScale: pre, blockSize: blk, ridge: config.ridge)
             let enc = encodeFrameMatrix(frame: frame, mode: mode, saveDType: saveDType, config: config)
+            eval([pre, enc.packed.weight, enc.packed.scales] + [enc.packed.biases, enc.packed.levels].compactMap { $0 })
+            preList.append(pre)
             wList.append(enc.packed.weight)
             sList.append(enc.packed.scales)
             if let b = enc.packed.biases { bList.append(b) }
@@ -441,6 +433,7 @@ extension MoERWPipeline {
             flipsSum += enc.res.flips
             beforeSum += enc.res.lossBefore
             afterSum += enc.res.lossAfter
+            if (e + 1).isMultiple(of: 16) { Memory.clearCache() }
         }
         var spec = MACaQLayerSpec(bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode, hadamardBlock: blk)
         spec.perExpertPreScale = true
@@ -448,10 +441,8 @@ extension MoERWPipeline {
         spec.hasBias = p["bias"] != nil
         if !lList.isEmpty { spec.perExpertLevels = true }
         let packed = MACaQPackedWeights(
-            weight: stacked(wList, axis: 0),
-            scales: stacked(sList, axis: 0),
-            biases: bList.isEmpty ? nil : stacked(bList, axis: 0),
-            levels: lList.isEmpty ? nil : stacked(lList, axis: 0))
+            weight: stacked(wList, axis: 0), scales: stacked(sList, axis: 0),
+            biases: bList.isEmpty ? nil : stacked(bList, axis: 0), levels: lList.isEmpty ? nil : stacked(lList, axis: 0))
         let layer = MACaQSwitchLinear(
             geometry: .init(experts: item.numExperts, outputs: item.outFeatures, inputs: item.inFeatures),
             packed: packed, bias: p["bias"], preScale: stacked(preList, axis: 0), spec: spec)
@@ -562,11 +553,13 @@ extension MoERWPipeline {
             }
             let packed = MACaQPackedWeights(weight: wAll[e], scales: sAll[e], biases: bAll.map { $0[e] })
             let step = refineSingleExpertSlice(packed: packed, target: targetW[e], hessian: hExp, spec: spec)
+            eval(step.w, step.s)
             wSlices.append(step.w)
             sSlices.append(step.s)
             beforeSum += step.lossBefore
             afterSum += step.lossAfter
             flipsSum += step.flips
+            if (e + 1).isMultiple(of: 16) { Memory.clearCache() }
         }
         var updates: [(String, MLXArray)] = [("\(item.path).weight", stacked(wSlices, axis: 0))]
         if qsw.mode == .mxfp4 { updates.append(("\(item.path).scales", stacked(sSlices, axis: 0))) }

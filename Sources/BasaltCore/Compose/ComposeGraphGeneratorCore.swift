@@ -26,7 +26,6 @@ public struct ComposeGraphCapabilityCatalog: Sendable, Equatable, Codable {
         "harness_validate",
         "harness_library_query",
         "harness_optimize",
-        "introspect",
         "telemetry_query",
     ]
 
@@ -105,13 +104,9 @@ public struct ComposeGraphCapabilityCatalog: Sendable, Equatable, Codable {
         spec.graphs[graphName] = graph
         if baseSpec == nil {
             let referenced = spec.graphReferencedModels
-            if !referenced.isEmpty {
-                spec.models = spec.models.filter { referenced.contains($0.key) }
-            }
+            spec.models = spec.models.filter { referenced.contains($0.key) }
         }
-        if spec.answer.isEmpty {
-            spec.answer = spec.firstLocalGraphModel ?? ""
-        }
+        spec.answer = spec.firstLocalGraphModel ?? ""
         return spec
     }
 
@@ -131,9 +126,9 @@ public enum ComposeGraphGeneratorCore {
     public struct Request: Sendable, Codable, Equatable {
         public var prompt: String
         public var graphName: String
-        public var maxAttempts: Int
-        public var maxTokens: Int
-        public var temperature: Double
+        public private(set) var maxAttempts: Int
+        public private(set) var maxTokens: Int
+        public private(set) var temperature: Double
         public var seed: UInt64?
 
         public init(
@@ -148,7 +143,7 @@ public enum ComposeGraphGeneratorCore {
             self.graphName = graphName
             self.maxAttempts = min(max(maxAttempts, 1), 6)
             self.maxTokens = max(maxTokens, 64)
-            self.temperature = max(temperature, 0.0)
+            self.temperature = temperature.isNaN ? temperature : max(temperature, 0.0)
             self.seed = seed
         }
     }
@@ -197,37 +192,24 @@ public enum ComposeGraphGeneratorCore {
         baseSpec: ComposeSpec? = nil,
         runGeneration: @Sendable (GenerationRequest) async throws(BasaltError) -> GenerationResponse
     ) async throws(BasaltError) -> Outcome {
-        let trimmed = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw .invalidRequestStructure(details: "compose generate requires a non-empty prompt")
-        }
-        let schema = ComposeGraphSchemaBuilder.jsonSchema(for: catalog)
-        do {
-            _ = try JSONSchemaGate.prepare(schema, strict: true)
-        } catch {
-            throw .invalidRequestStructure(details: "compose generate schema invalid: \(error.message)")
-        }
+        let (trimmed, attemptsLimit, tokenLimit) = try validatedBounds(for: request, baseSpec: baseSpec)
+        let schema = try preparedSchema(for: catalog)
         let systemPrompt = buildSystemPrompt(catalog: catalog, graphName: request.graphName)
         var previousOutput: String?
         var lastIssues: [ComposeSpec.Issue] = []
         var diagnostics: [String] = []
-        for _ in 1 ... request.maxAttempts {
+        for _ in 1 ... attemptsLimit {
             if Task.isCancelled { throw .cancelled }
             let userPrompt = buildUserPrompt(task: trimmed, graphName: request.graphName, previousOutput: previousOutput, issues: lastIssues)
-            var genRequest = GenerationRequest(
-                prompt: userPrompt,
-                maxTokens: request.maxTokens,
-                temperature: request.temperature,
-                messages: [
-                    ChatMessageInput(role: .system, text: systemPrompt),
-                    ChatMessageInput(role: .user, text: userPrompt),
-                ]
+            let genRequest = makeGenerationRequest(
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                maxTokens: tokenLimit,
+                request: request,
+                schema: schema
             )
-            genRequest.enableThinking = false
-            genRequest.isServiceRequest = true
-            genRequest.seed = request.seed
-            genRequest.responseFormat = .jsonSchema(schema, strict: true)
             let response = try await runGeneration(genRequest)
+            if Task.isCancelled { throw .cancelled }
             switch parseAndValidate(jsonText: response.generatedText, graphName: request.graphName, catalog: catalog, baseSpec: baseSpec) {
             case .success(let valid):
                 return Outcome(
@@ -245,7 +227,7 @@ public enum ComposeGraphGeneratorCore {
             }
         }
         throw .invalidRequestStructure(
-            details: "compose generate failed validation after \(request.maxAttempts) attempt(s): \(diagnostics.last ?? "invalid graph")"
+            details: "compose generate failed validation after \(attemptsLimit) attempt(s): \(diagnostics.last ?? "invalid graph")"
         )
     }
 }
@@ -328,55 +310,101 @@ extension ComposeGraphGeneratorCore {
             return .failure(ValidationFailure(issues: [.init("json", "failed to decode graph JSON: \(error.localizedDescription)")]))
         }
         let spec = catalog.validationSpec(graphName: graphName, graph: graph, baseSpec: baseSpec)
-        let issues = collectIssues(graphName: graphName, graph: graph, spec: spec, catalog: catalog, baseSpec: baseSpec)
+        let emittedSpec = prunedForYAML(spec)
+        let issues = collectIssues(graphName: graphName, graph: graph, spec: emittedSpec, catalog: catalog)
         guard issues.isEmpty else {
             return .failure(ValidationFailure(issues: issues))
         }
-        let emittedSpec = prunedForYAML(spec)
         return .success((graph, emittedSpec, ComposeGraphLifter.liftYAML(emittedSpec)))
     }
+}
 
-    private static func prunedForYAML(_ spec: ComposeSpec) -> ComposeSpec {
+private extension ComposeGraphGeneratorCore {
+    static func validatedBounds(
+        for request: Request,
+        baseSpec: ComposeSpec?
+    ) throws(BasaltError) -> (prompt: String, attempts: Int, maxTokens: Int) {
+        let trimmed = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw .invalidRequestStructure(details: "compose generate requires a non-empty prompt")
+        }
+        guard baseSpec != nil || request.graphName == ComposeSpec.defaultPipeline else {
+            throw .invalidRequestStructure(details: "compose generate requires graph_name '\(ComposeSpec.defaultPipeline)' when no base compose spec is provided")
+        }
+        guard request.temperature.isFinite, request.temperature >= 0 else {
+            throw .invalidRequestStructure(details: "compose generate requires a finite non-negative temperature")
+        }
+        return (trimmed, min(max(request.maxAttempts, 1), 6), max(request.maxTokens, 64))
+    }
+
+    static func preparedSchema(for catalog: ComposeGraphCapabilityCatalog) throws(BasaltError) -> String {
+        let schema = ComposeGraphSchemaBuilder.jsonSchema(for: catalog)
+        do {
+            _ = try JSONSchemaGate.prepare(schema, strict: true)
+        } catch {
+            throw .invalidRequestStructure(details: "compose generate schema invalid: \(error.message)")
+        }
+        return schema
+    }
+
+    static func makeGenerationRequest(
+        systemPrompt: String,
+        userPrompt: String,
+        maxTokens: Int,
+        request: Request,
+        schema: String
+    ) -> GenerationRequest {
+        var genRequest = GenerationRequest(
+            prompt: userPrompt,
+            maxTokens: maxTokens,
+            temperature: request.temperature,
+            messages: [
+                ChatMessageInput(role: .system, text: systemPrompt),
+                ChatMessageInput(role: .user, text: userPrompt),
+            ]
+        )
+        genRequest.enableThinking = false
+        genRequest.isServiceRequest = true
+        genRequest.seed = request.seed
+        genRequest.responseFormat = .jsonSchema(schema, strict: true)
+        return genRequest
+    }
+
+    static func prunedForYAML(_ spec: ComposeSpec) -> ComposeSpec {
         var copy = spec
         let used = copy.graphReferencedModels
             .union(copy.benchmarkModels)
             .union(copy.adapterBaseModels)
             .union(copy.v22ReferencedModels)
-        if !used.isEmpty {
-            copy.models = copy.models.filter { used.contains($0.key) }
-        }
+        copy.models = copy.models.filter { used.contains($0.key) }
+        copy.answer = copy.firstLocalGraphModel ?? ""
         return copy
     }
 
-    private static func collectIssues(
+    static func collectIssues(
         graphName: String,
         graph: ComposeGraphSpec,
         spec: ComposeSpec,
-        catalog: ComposeGraphCapabilityCatalog,
-        baseSpec: ComposeSpec?
+        catalog: ComposeGraphCapabilityCatalog
     ) -> [ComposeSpec.Issue] {
         var issues = ComposeGraphValidator.validateGraph(name: graphName, graph: graph, spec: spec)
         issues += ComposeGraphValidator.validateGraphCalls(spec.graphs)
         if graph.steps.count > maxStepsPerGraph {
             issues.append(.init("graphs.\(graphName).steps", "step count \(graph.steps.count) exceeds limit \(maxStepsPerGraph)"))
         }
-        if !catalog.tools.isEmpty {
-            let allowedTools = Set(catalog.tools)
-            for (index, step) in graph.steps.enumerated() where step.type == .tool {
-                if let tool = step.tool, !tool.isEmpty, !allowedTools.contains(tool) {
-                    issues.append(.init("graphs.\(graphName).steps[\(index)].tool", "tool '\(tool)' is not an available in-process MCP tool"))
-                }
+        let allowedTools = Set(catalog.tools)
+        for (index, step) in graph.steps.enumerated() where step.type == .tool {
+            if let tool = step.tool, !tool.isEmpty, !allowedTools.contains(tool) {
+                issues.append(.init("graphs.\(graphName).steps[\(index)].tool", "tool '\(tool)' is not an available in-process MCP tool"))
             }
         }
-        if baseSpec == nil && graphName == ComposeSpec.defaultPipeline {
-            issues += ComposeGraphValidator.validate(spec)
-        }
+        issues += spec.issues
         return issues.reduce(into: [ComposeSpec.Issue]()) { unique, issue in
             if !unique.contains(issue) { unique.append(issue) }
         }
     }
 
-    private static func stripMarkdownFence(_ text: String) -> String {
+    static func stripMarkdownFence(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("```") else { return trimmed }
         let lines = trimmed.split(separator: "\n", omittingEmptySubsequences: false)

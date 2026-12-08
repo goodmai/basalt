@@ -175,11 +175,13 @@ extension MACaQRefiner {
                 weight: targetW[e], hessian: rawH, preScale: nil, blockSize: nil, ridge: config.ridge)
             let packed = MACaQPackedWeights(weight: wAll[e], scales: sAll[e], biases: bAll.map { $0[e] })
             let step = refineSingleSwitchExpert(packed: packed, frame: frame, spec: spec, config: config)
+            eval(step.weight, step.scales)
             lossBeforeSum += step.res.lossBefore
             lossAfterSum += step.accepted ? step.res.lossAfter : step.res.lossBefore
             if step.accepted { flipsSum += step.res.flips }
             wSlices.append(step.weight)
             sSlices.append(step.scales)
+            if (e + 1).isMultiple(of: 16) { Memory.clearCache() }
         }
         let newW = stacked(wSlices, axis: 0)
         var updates: [(String, MLXArray)] = [("\(item.path).weight", newW)]
@@ -395,48 +397,83 @@ private enum MACaQSwitchBuilder {
             denseAll = rawW
         }
         let saveDType: DType = denseAll.dtype == .float16 ? .float16 : .bfloat16
-        let (frames, preList) = buildExpertFrames(
-            item: item, denseAll: denseAll, reservoir: reservoir, routerW: routerW, saveDType: saveDType, config: config)
         let bias = p["bias"]
         if case .vectorCodebook(let cbSize, let groupSize) = mode {
+            let (frames, preList) = buildExpertFrames(
+                item: item, denseAll: denseAll, reservoir: reservoir, routerW: routerW, saveDType: saveDType, config: config)
             return VectorCodebookMetal.buildSwitchLayer(
                 item: item, frames: frames, preList: preList, bias: bias,
                 vqSpec: (cbSize, groupSize, config.hadamardBlock), pvPolishSteps: config.pvPolishSteps)
         }
-        var (wList, sList, bList, lvList) = ([MLXArray](), [MLXArray](), [MLXArray](), [MLXArray]())
-        var (flipsSum, beforeSum, afterSum) = (0, Float(0), Float(0))
-        for frame in frames {
-            let enc = quantizeExpertMatrix(
-                frame: frame, mode: mode, saveDType: saveDType,
-                maxIters: config.maxFlipIterations, pvPolishSteps: config.pvPolishSteps)
-            wList.append(enc.w)
-            sList.append(enc.s)
-            if let b = enc.b { bList.append(b) }
-            if let lv = enc.lv { lvList.append(lv) }
-            flipsSum += enc.res.flips
-            beforeSum += enc.res.lossBefore
-            afterSum += enc.res.lossAfter
-        }
+        let encoded = quantizeExpertsSequentially(
+            item: item, denseAll: denseAll, reservoir: reservoir, routerW: routerW,
+            mode: mode, config: config)
         var spec = MACaQLayerSpec(
             bits: mode.bits, groupSize: mode.groupSize, mode: mode.quantizationMode,
             hadamardBlock: config.hadamardBlock)
         spec.perExpertPreScale = true
-        spec.scaleDType = sList.first.map { "\($0.dtype)" }
+        spec.scaleDType = encoded.sList.first.map { "\($0.dtype)" }
         spec.hasBias = bias != nil
-        if !lvList.isEmpty { spec.perExpertLevels = true }
+        if !encoded.lvList.isEmpty { spec.perExpertLevels = true }
         let packed = MACaQPackedWeights(
-            weight: stacked(wList, axis: 0),
-            scales: stacked(sList, axis: 0),
-            biases: bList.isEmpty ? nil : stacked(bList, axis: 0),
-            levels: lvList.isEmpty ? nil : stacked(lvList, axis: 0))
+            weight: stacked(encoded.wList, axis: 0),
+            scales: stacked(encoded.sList, axis: 0),
+            biases: encoded.bList.isEmpty ? nil : stacked(encoded.bList, axis: 0),
+            levels: encoded.lvList.isEmpty ? nil : stacked(encoded.lvList, axis: 0))
         let layer = MACaQSwitchLinear(
             geometry: MACaQSwitchGeometry(experts: item.numExperts, outputs: item.outFeatures, inputs: item.inFeatures),
             packed: packed,
             bias: bias,
-            preScale: stacked(preList, axis: 0),
+            preScale: stacked(encoded.preList, axis: 0),
             spec: spec)
         eval(layer)
-        return (layer, spec, flipsSum, beforeSum > 0 ? (afterSum / beforeSum) : 1.0)
+        return (layer, spec, encoded.flips, encoded.before > 0 ? (encoded.after / encoded.before) : 1.0)
+    }
+
+    private struct SwitchEncodeResult {
+        var preList: [MLXArray] = []
+        var wList: [MLXArray] = []
+        var sList: [MLXArray] = []
+        var bList: [MLXArray] = []
+        var lvList: [MLXArray] = []
+        var flips = 0
+        var before: Float = 0
+        var after: Float = 0
+    }
+
+    private static func quantizeExpertsSequentially(
+        item: MACaQRefiner.SwitchEntry,
+        denseAll: MLXArray,
+        reservoir: MACaQSwitchReservoir,
+        routerW: MLXArray?,
+        mode: MACaQTargetMode,
+        config: MACaQConfig
+    ) -> SwitchEncodeResult {
+        let saveDType: DType = denseAll.dtype == .float16 ? .float16 : .bfloat16
+        var out = SwitchEncodeResult()
+        for e in 0 ..< item.numExperts {
+            let hExp = reservoir.expertHessian(expert: e, minTokens: config.minExpertTokens, routerWeight: routerW)
+                ?? eye(item.inFeatures, dtype: .float32)
+            let wExp = denseAll[e]
+            let pre = MACaQMath.balancePreScale(
+                weight: wExp, meanSquareActivation: diagonal(hExp), alpha: config.alpha).asType(saveDType)
+            let frame = MACaQMath.transformFrame(
+                weight: wExp, hessian: hExp, preScale: pre, blockSize: config.hadamardBlock, ridge: config.ridge)
+            let enc = quantizeExpertMatrix(
+                frame: frame, mode: mode, saveDType: saveDType,
+                maxIters: config.maxFlipIterations, pvPolishSteps: config.pvPolishSteps)
+            eval([pre, enc.w, enc.s] + [enc.b, enc.lv].compactMap { $0 })
+            out.preList.append(pre)
+            out.wList.append(enc.w)
+            out.sList.append(enc.s)
+            if let b = enc.b { out.bList.append(b) }
+            if let lv = enc.lv { out.lvList.append(lv) }
+            out.flips += enc.res.flips
+            out.before += enc.res.lossBefore
+            out.after += enc.res.lossAfter
+            if (e + 1).isMultiple(of: 16) { Memory.clearCache() }
+        }
+        return out
     }
 
     private static func buildExpertFrames(

@@ -43,12 +43,14 @@ struct MoERWRouterDiscoveryTests {
         #expect(checked >= 2)
     }
 
-    @Test("Sigmoid routers (#757): with no Linear router to tap, moe-rw takes each routed token's gate from the model's routerTopK, so Nemotron-H's group top-k with scale and Inkling 2's normalised route_scale reach the expert Hessian",
+    @Test("Sigmoid routers (#757): with no Linear router to tap, moe-rw discovers the non-Linear sigmoid router and takes each routed token's gate from the model's routerTopK, so Nemotron-H's group top-k with scale and Inkling 2's normalised route_scale reach the expert Hessian",
           arguments: [(TinyModel.Family.sigmoidMoe, 1), (.inkling2Loop, 0)])
     func sigmoidRouterGatesComeFromTheModel(family: TinyModel.Family, block: Int) throws {
         let model = try TinyModel.make(family)
         let root = model as Module
-        #expect(MoERWPipeline.discoverRouters(in: root)[block] == nil)
+        let site = try #require(MoERWPipeline.discoverRouters(in: root)[block])
+        #expect(!MoERWPipeline.canWrapGateTap(site.module))
+        #expect(site.usesSigmoid)
         let switches = MoERWPipeline.collectCandidateTargets(root, blocks: [block]).switches
         let input = try #require(switches.first { !$0.path.hasSuffix("down_proj") && !$0.path.hasSuffix("fc2") })
         let tokens = (0 ..< 48).map { Int32(($0 * 37 + 11) % 200) }
@@ -61,7 +63,7 @@ struct MoERWRouterDiscoveryTests {
 
         let bundle = try MoERWPipeline.captureMoEGroup(
             model: model, root: root, targets: .init(linears: [], switches: [input]),
-            routers: [:], batches: [tokens], maxSwitchRows: 4096)
+            routers: [block: site], batches: [tokens], maxSwitchRows: 4096)
         let reservoir = try #require(bundle.switches[input.path])
         #expect(reservoir.unweightedCalls == 0)
         for expert in 0 ..< input.numExperts {

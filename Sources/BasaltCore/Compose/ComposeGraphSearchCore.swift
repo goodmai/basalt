@@ -71,7 +71,11 @@ extension GraphSearchTask: Codable {
             ?? c.decodeIfPresent([String].self, forKey: .required_json_keys)
             ?? []
         expected = try c.decodeIfPresent(String.self, forKey: .expected)
-        weight = try c.decodeIfPresent(Double.self, forKey: .weight) ?? 1.0
+        let decodedWeight = try c.decodeIfPresent(Double.self, forKey: .weight) ?? 1.0
+        guard decodedWeight.isFinite && decodedWeight > 0 else {
+            throw DecodingError.dataCorruptedError(forKey: .weight, in: c, debugDescription: "task weight must be finite and > 0")
+        }
+        weight = decodedWeight
         split = try c.decodeIfPresent(GraphSearchTaskSplit.self, forKey: .split) ?? .train
         synthetic = try c.decodeIfPresent(Bool.self, forKey: .synthetic) ?? false
     }
@@ -361,5 +365,14 @@ public struct GraphSearchState: Sendable, Equatable {
         self.tasks = tasks
         self.taskWeights = Dictionary(tasks.map { ($0.id, $0.weight) }) { first, _ in first }
         self.seenSignatures = [ComposeGraphMutator.signature(of: initialGraph)]
+    }
+}
+
+extension ComposeSpec {
+    public var searchRetainedModels: Set<String> {
+        graphReferencedModels
+            .union(benchmarkModels)
+            .union(adapterBaseModels)
+            .union(v22ReferencedModels)
     }
 }

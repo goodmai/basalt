@@ -6,7 +6,7 @@ public struct MoshiDepformerConfiguration: Sendable, Codable, Equatable {
     public let numHiddenLayers: Int
     public let numAttentionHeads: Int
     public let numKeyValueHeads: Int
-    public let headDim: Int
+    public var headDim: Int
     public let intermediateSize: Int
     public let weightsPerStep: Bool
 
@@ -25,6 +25,24 @@ public struct MoshiDepformerConfiguration: Sendable, Codable, Equatable {
         self.headDim = hiddenSize / max(1, numAttentionHeads)
         self.intermediateSize = intermediateSize
         self.weightsPerStep = weightsPerStep
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let dim = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 1_024
+        let layers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 6
+        let heads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 16
+        let kvHeads = try c.decodeIfPresent(Int.self, forKey: .numKeyValueHeads) ?? heads
+        let explicitHeadDim = try c.decodeIfPresent(Int.self, forKey: .headDim)
+        let ff = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 2_816
+        let perStep = try c.decodeIfPresent(Bool.self, forKey: .weightsPerStep) ?? true
+        self.hiddenSize = dim
+        self.numHiddenLayers = layers
+        self.numAttentionHeads = heads
+        self.numKeyValueHeads = kvHeads
+        self.headDim = explicitHeadDim ?? (dim / max(1, heads))
+        self.intermediateSize = ff
+        self.weightsPerStep = perStep
     }
 
     enum CodingKeys: String, CodingKey {
@@ -152,9 +170,10 @@ public struct MoshiConfiguration: Decodable, Sendable, Equatable {
         let layers = try c.decodeIfPresent(Int.self, forKey: .depformerLayers) ?? 6
         let heads = try c.decodeIfPresent(Int.self, forKey: .depformerHeads) ?? 16
         let kvHeads = try c.decodeIfPresent(Int.self, forKey: .depformerKVHeads) ?? heads
+        let explicitHeadDim = try c.decodeIfPresent(Int.self, forKey: .depformerHeadDim)
         let ff = try c.decodeIfPresent(Int.self, forKey: .depformerFeedforward) ?? 2_816
         let perStep = try c.decodeIfPresent(Bool.self, forKey: .depformerWeightsPerStep) ?? true
-        return MoshiDepformerConfiguration(
+        var dep = MoshiDepformerConfiguration(
             hiddenSize: dim,
             numHiddenLayers: layers,
             numAttentionHeads: heads,
@@ -162,6 +181,10 @@ public struct MoshiConfiguration: Decodable, Sendable, Equatable {
             intermediateSize: ff,
             weightsPerStep: perStep
         )
+        if let explicitHeadDim {
+            dep.headDim = explicitHeadDim
+        }
+        return dep
     }
 
     private static func defaultDelays(count: Int) -> [Int] {

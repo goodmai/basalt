@@ -95,7 +95,10 @@ private struct MoshiReference {
                 let mn = try rmsNorm(h, p + "post_attention_layernorm.weight")
                 h = h + (try linear(silu(try linear(mn, p + "mlp.gate_proj")) * (try linear(mn, p + "mlp.up_proj")), p + "mlp.down_proj"))
             }
-            let logits = try linear(try rmsNorm(h, "depformer.out_norm.weight").squeezed(axis: 1), "depformer.linears.\(s)")
+            let normed = weights["depformer.out_norm.weight"] != nil
+                ? try rmsNorm(h, "depformer.out_norm.weight")
+                : h
+            let logits = try linear(normed.squeezed(axis: 1), "depformer.linears.\(s)")
             let code = argMax(logits, axis: -1).asType(.int32).item(Int32.self)
             codes.append(code)
             stepLogits.append(logits)
@@ -358,5 +361,244 @@ struct MoshiDuplexAndParityTests {
         #expect(committed.turnDecision == .commitTurn(speakerId: 0))
         #expect(committed.pcmSamples.count == 240)
         await pipeline.close()
+    }
+}
+
+private enum MoshiKyutaiFixtureBuilder {
+    static func buildRealKyutaiWeights(
+        from model: MoshiModel,
+        extraTextRow: Bool,
+        includeDepOutNorm: Bool,
+        lmPrefix: String = ""
+    ) throws -> [String: MLXArray] {
+        var raw: [String: MLXArray] = [
+            "mimi.encoder.init_conv.conv.weight": MLXArray.zeros([1], dtype: .float32),
+            lmPrefix + "out_norm.alpha": model.outNorm.weight.reshaped(1, 1, -1),
+        ]
+        if let textLinear = model.textLinear {
+            raw[lmPrefix + "text_linear.weight"] = textLinear.weight
+        }
+        let textW = model.textEmb.weight
+        raw[lmPrefix + "text_emb.weight"] = extraTextRow
+            ? concatenated([textW, MLXArray.zeros([1, textW.dim(1)], dtype: textW.dtype)], axis: 0)
+            : textW
+        let depTextW = model.depformer.depformerTextEmb.weight
+        raw[lmPrefix + "depformer_text_emb.weight"] = extraTextRow
+            ? concatenated([depTextW, MLXArray.zeros([1, depTextW.dim(1)], dtype: depTextW.dtype)], axis: 0)
+            : depTextW
+        if includeDepOutNorm {
+            raw[lmPrefix + "depformer.out_norm.alpha"] = MLXArray.ones([1, 1, model.configuration.depformer.hiddenSize], dtype: .float32)
+        }
+        for (i, emb) in model.audioEmbs.enumerated() { raw[lmPrefix + "emb.\(i).weight"] = emb.weight }
+        for (i, lin) in model.depformer.depformerIn.enumerated() { raw[lmPrefix + "depformer_in.\(i).weight"] = lin.weight }
+        for (i, emb) in model.depformer.depformerEmb.enumerated() { raw[lmPrefix + "depformer_emb.\(i).weight"] = emb.weight }
+        for (i, lin) in model.depformer.linears.enumerated() { raw[lmPrefix + "linears.\(i).weight"] = lin.weight }
+        appendLayerWeights(from: model, lmPrefix: lmPrefix, into: &raw)
+        return raw
+    }
+
+    private static func appendLayerWeights(from model: MoshiModel, lmPrefix: String, into raw: inout [String: MLXArray]) {
+        for (i, layer) in model.transformer.enumerated() {
+            let p = lmPrefix + "transformer.layers.\(i)."
+            raw[p + "norm1.alpha"] = layer.inputLayernorm.weight.reshaped(1, 1, -1)
+            raw[p + "norm2.alpha"] = layer.postAttentionLayernorm.weight.reshaped(1, 1, -1)
+            raw[p + "self_attn.in_proj_weight"] = concatenated([layer.selfAttn.qProj.weight, layer.selfAttn.kProj.weight, layer.selfAttn.vProj.weight], axis: 0)
+            raw[p + "self_attn.out_proj.weight"] = layer.selfAttn.oProj.weight
+            raw[p + "gating.linear_in.weight"] = concatenated([layer.mlp.gateProj.weight, layer.mlp.upProj.weight], axis: 0)
+            raw[p + "gating.linear_out.weight"] = layer.mlp.downProj.weight
+        }
+        for (l, dLayer) in model.depformer.layers.enumerated() {
+            let p = lmPrefix + "depformer.layers.\(l)."
+            raw[p + "norm1.alpha"] = dLayer.steps[0].inputLayernorm.weight.reshaped(1, 1, -1)
+            raw[p + "norm2.alpha"] = dLayer.steps[0].postAttentionLayernorm.weight.reshaped(1, 1, -1)
+            let inProjs = dLayer.steps.map { concatenated([$0.selfAttn.qProj.weight, $0.selfAttn.kProj.weight, $0.selfAttn.vProj.weight], axis: 0) }
+            let outProjs = dLayer.steps.map { $0.selfAttn.oProj.weight }
+            raw[p + "self_attn.in_proj_weight"] = concatenated(inProjs, axis: 0)
+            raw[p + "self_attn.out_proj.weight"] = concatenated(outProjs, axis: 0)
+            for (s, step) in dLayer.steps.enumerated() {
+                raw[p + "gating.\(s).linear_in.weight"] = concatenated([step.mlp.gateProj.weight, step.mlp.upProj.weight], axis: 0)
+                raw[p + "gating.\(s).linear_out.weight"] = step.mlp.downProj.weight
+            }
+        }
+    }
+
+    static func packQuantizedKyutaiWeights(from quantized: MoshiModel) -> [String: MLXArray] {
+        let flat = Dictionary(uniqueKeysWithValues: quantized.parameters().flattened())
+        var raw: [String: MLXArray] = ["out_norm.alpha": flat["out_norm.weight"]!.reshaped(1, 1, -1)]
+        for (k, v) in flat {
+            if k.hasPrefix("text_emb.") || k.hasPrefix("emb.") || k.hasPrefix("text_linear.") {
+                raw[k] = v
+            } else if k.hasPrefix("depformer.depformer_in.") || k.hasPrefix("depformer.depformer_emb.")
+                || k.hasPrefix("depformer.depformer_text_emb.") || k.hasPrefix("depformer.linears.") {
+                raw[String(k.dropFirst("depformer.".count))] = v
+            }
+        }
+        packQuantizedTemporal(flat, layers: quantized.transformer.count, into: &raw)
+        packQuantizedDepformer(flat, model: quantized, into: &raw)
+        return raw
+    }
+
+    private static func packQuantizedTemporal(_ flat: [String: MLXArray], layers: Int, into raw: inout [String: MLXArray]) {
+        for l in 0 ..< layers {
+            let src = "transformer.\(l).", dst = "transformer.layers.\(l)."
+            raw[dst + "norm1.alpha"] = flat[src + "input_layernorm.weight"]!.reshaped(1, 1, -1)
+            raw[dst + "norm2.alpha"] = flat[src + "post_attention_layernorm.weight"]!.reshaped(1, 1, -1)
+            for part in ["weight", "scales", "biases"] {
+                raw[dst + "self_attn.in_proj.\(part)"] = concatenated([
+                    flat[src + "self_attn.q_proj.\(part)"]!,
+                    flat[src + "self_attn.k_proj.\(part)"]!,
+                    flat[src + "self_attn.v_proj.\(part)"]!,
+                ], axis: 0)
+                raw[dst + "self_attn.out_proj.\(part)"] = flat[src + "self_attn.o_proj.\(part)"]!
+                raw[dst + "gating.linear_in.\(part)"] = concatenated([
+                    flat[src + "mlp.gate_proj.\(part)"]!,
+                    flat[src + "mlp.up_proj.\(part)"]!,
+                ], axis: 0)
+                raw[dst + "gating.linear_out.\(part)"] = flat[src + "mlp.down_proj.\(part)"]!
+            }
+        }
+    }
+
+    private static func packQuantizedDepformer(_ flat: [String: MLXArray], model: MoshiModel, into raw: inout [String: MLXArray]) {
+        let depQ = model.configuration.numAgentCodebooks
+        for l in 0 ..< model.depformer.layers.count {
+            let srcBase = "depformer.layers.\(l).", dst = "depformer.layers.\(l)."
+            raw[dst + "norm1.alpha"] = flat[srcBase + "steps.0.input_layernorm.weight"]!.reshaped(1, 1, -1)
+            raw[dst + "norm2.alpha"] = flat[srcBase + "steps.0.post_attention_layernorm.weight"]!.reshaped(1, 1, -1)
+            for part in ["weight", "scales", "biases"] {
+                let inSlices = (0 ..< depQ).map { s in
+                    let sp = srcBase + "steps.\(s).self_attn."
+                    return concatenated([flat[sp + "q_proj.\(part)"]!, flat[sp + "k_proj.\(part)"]!, flat[sp + "v_proj.\(part)"]!], axis: 0)
+                }
+                let outSlices = (0 ..< depQ).map { flat[srcBase + "steps.\($0).self_attn.o_proj.\(part)"]! }
+                raw[dst + "self_attn.in_proj.\(part)"] = concatenated(inSlices, axis: 0)
+                raw[dst + "self_attn.out_proj.\(part)"] = concatenated(outSlices, axis: 0)
+                for s in 0 ..< depQ {
+                    let mp = srcBase + "steps.\(s).mlp."
+                    raw[dst + "gating.\(s).linear_in.\(part)"] = concatenated([flat[mp + "gate_proj.\(part)"]!, flat[mp + "up_proj.\(part)"]!], axis: 0)
+                    raw[dst + "gating.\(s).linear_out.\(part)"] = flat[mp + "down_proj.\(part)"]!
+                }
+            }
+        }
+    }
+}
+
+extension MoshiDuplexAndParityTests {
+    @Test("Real Kyutai Moshi checkpoint sanitizes 3D alpha norms, broadcasts depformer norms, supports +1 text row and optional depformer out_norm")
+    func realKyutaiCheckpointPassesStrictVerifyAll() throws {
+        let source = try #require(try TinyModel.make(.moshi) as? MoshiModel)
+        let target = MoshiModel(source.configuration)
+        let kyutai = try MoshiKyutaiFixtureBuilder.buildRealKyutaiWeights(from: source, extraTextRow: true, includeDepOutNorm: false)
+        let sanitized = target.sanitize(weights: kyutai)
+
+        #expect(target.depformer.outNorm == nil)
+        #expect(target.textEmb.weight.dim(0) == source.configuration.textVocabSize + 1)
+        #expect(target.depformer.depformerTextEmb.weight.dim(0) == source.configuration.textVocabSize + 1)
+        #expect(sanitized["depformer.layers.0.steps.7.input_layernorm.weight"]?.shape == [source.configuration.depformer.hiddenSize])
+        try target.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+
+        let cache = try target.newCache(parameters: nil)
+        let extraToken = Int32(source.configuration.textVocabSize)
+        let step = target.stepFrame(
+            textToken: MLXArray([extraToken]),
+            agentAudioCodes: MLXArray.zeros([1, 8], dtype: .int32),
+            userAudioCodes: MLXArray.zeros([1, 8], dtype: .int32),
+            cache: cache
+        )
+        eval(step.textToken, step.agentAudioCodes)
+        #expect(step.agentAudioCodes.shape == [1, 8])
+
+        let withOutNormTarget = MoshiModel(source.configuration)
+        let withOutNormRaw = try MoshiKyutaiFixtureBuilder.buildRealKyutaiWeights(from: source, extraTextRow: false, includeDepOutNorm: true)
+        let withOutNormSanitized = withOutNormTarget.sanitize(weights: withOutNormRaw)
+        #expect(withOutNormTarget.depformer.outNorm != nil)
+        try withOutNormTarget.update(parameters: ModuleParameters.unflattened(withOutNormSanitized), verify: .all)
+
+        let tiedJSON = TinyModel.Family.moshiConfig.replacingOccurrences(of: "\"tie_word_embeddings\": false", with: "\"tie_word_embeddings\": true")
+        let tiedModel = try MoshiModel(configurationData: Data(tiedJSON.utf8))
+        var tiedRaw = try MoshiKyutaiFixtureBuilder.buildRealKyutaiWeights(from: source, extraTextRow: false, includeDepOutNorm: false, lmPrefix: "lm.")
+        tiedRaw["lm.text_linear.scales"] = MLXArray.ones([source.configuration.textVocabSize, 2], dtype: .float32)
+        let tiedSanitized = tiedModel.sanitize(weights: tiedRaw)
+        #expect(!tiedSanitized.keys.contains { $0.hasPrefix("text_linear.") })
+        try tiedModel.update(parameters: ModuleParameters.unflattened(tiedSanitized), verify: .all)
+    }
+
+    @Test("Quantized Moshi loading preserves uint32 packed weights and updates array-indexed quantized modules")
+    func quantizedMoshiStrictLoadPreservesDtypesAndArrayModules() throws {
+        let source = try #require(try TinyModel.make(.moshi) as? MoshiModel)
+        MLXNN.quantize(model: source, groupSize: 32, bits: 4)
+        eval(source)
+
+        let packed = MoshiKyutaiFixtureBuilder.packQuantizedKyutaiWeights(from: source)
+        let target = MoshiModel(source.configuration)
+        let sanitized = target.sanitize(weights: packed)
+        #expect(target.textEmb is QuantizedEmbedding)
+        #expect(target.audioEmbs.allSatisfy { $0 is QuantizedEmbedding })
+        #expect(target.depformer.depformerIn.allSatisfy { $0 is QuantizedLinear })
+        #expect(target.depformer.depformerEmb.allSatisfy { $0 is QuantizedEmbedding })
+        #expect(target.depformer.linears.allSatisfy { $0 is QuantizedLinear })
+
+        let expected = Dictionary(uniqueKeysWithValues: target.parameters().flattened())
+        try TTSStrictWeightLoader.applyStrictUpdates(
+            expected: expected,
+            mapped: sanitized,
+            into: target,
+            family: "moshi",
+            path: "quantized-test"
+        )
+        #expect(target.textEmb.weight.dtype == .uint32)
+        #expect(target.audioEmbs[0].weight.dtype == .uint32)
+        #expect(target.depformer.linears[0].weight.dtype == .uint32)
+
+        let cache = try target.newCache(parameters: nil)
+        let step = target.stepFrame(
+            textToken: MLXArray([Int32(1)]),
+            agentAudioCodes: MLXArray.zeros([1, 8], dtype: .int32),
+            userAudioCodes: MLXArray.zeros([1, 8], dtype: .int32),
+            cache: cache
+        )
+        eval(step.textToken, step.agentAudioCodes)
+        #expect(step.agentAudioCodes.shape == [1, 8])
+    }
+
+    @Test("MoshiModel.newCache honors kvBits and maxKVSize, sampling seed advances per frame, and depformerHeadDim decodes")
+    func moshiCacheParametersSamplingProgressionAndDepformerHeadDim() throws {
+        let model = try #require(try TinyModel.make(.moshi) as? MoshiModel)
+        let rotatingCache = try model.newCache(parameters: GenerateParameters(maxKVSize: 32))
+        #expect(rotatingCache.count == model.configuration.numHiddenLayers)
+        #expect(rotatingCache.allSatisfy { ($0 as? RotatingKVCache)?.maxSize == 32 })
+        #expect(throws: (any Error).self) {
+            _ = try model.newCache(parameters: GenerateParameters(maxKVSize: 0))
+        }
+
+        let qConfigJSON = TinyModel.Family.moshiConfig
+            .replacingOccurrences(of: "\"num_attention_heads\": 4", with: "\"num_attention_heads\": 2")
+            .replacingOccurrences(of: "\"head_dim\": 16", with: "\"head_dim\": 32")
+        let qModel = try MoshiModel(configurationData: Data(qConfigJSON.utf8))
+        let qParams = GenerateParameters(kvBits: 4, kvGroupSize: 32, quantizedKVStart: 0)
+        var quantCache = try qModel.newCache(parameters: qParams)
+        let prompt = MLXArray([Int32(1), 5, 11, 17]).reshaped(1, 4)
+        _ = qModel(prompt, cache: quantCache)
+        maybeQuantizeKVCache(cache: &quantCache, kvBits: 4, kvGroupSize: 32, quantizedKVStart: 0)
+        #expect(quantCache.allSatisfy { $0 is QuantizedKVCacheProtocol })
+        let qNext = qModel(MLXArray([Int32(9)]).reshaped(1, 1), cache: quantCache)
+        eval(qNext)
+        #expect(!any(isNaN(qNext)).item(Bool.self))
+
+        let sampling = MoshiStepSampling(temperature: 1.0, topK: 0, seed: 42)
+        let flatLogits = MLXArray.zeros([1, 256], dtype: .float32)
+        let draws = (0 ..< 6).map { sampling.sample(flatLogits, stepOffset: $0 * 9).item(Int32.self) }
+        #expect(Set(draws).count > 1)
+
+        let flatJSON = """
+        {"model_type":"moshi","vocab_size":256,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,
+         "depformer_dim":32,"depformer_num_layers":2,"depformer_num_heads":4,"depformer_head_dim":16}
+        """
+        let flatCfg = try JSONDecoder.json5().decode(MoshiConfiguration.self, from: Data(flatJSON.utf8)).validated()
+        #expect(flatCfg.depformer.headDim == 16)
+
+        let partialNested = #"{"depformer_dim":64,"depformer_head_dim":16}"#
+        let nestedDep = try JSONDecoder.json5().decode(MoshiDepformerConfiguration.self, from: Data(partialNested.utf8))
+        #expect(nestedDep.hiddenSize == 64 && nestedDep.headDim == 16 && nestedDep.numHiddenLayers == 6 && nestedDep.weightsPerStep)
     }
 }

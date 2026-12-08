@@ -352,6 +352,7 @@ extension WeightConverter {
         let bareExpert = allowBareExperts && isBareStackedExpert(path)
         guard path.last == "weight" || bareExpert else { return false }
         let parents = bareExpert ? path[...] : path.dropLast()
+        if MACaQRefiner.isExcludedTargetPath(parents.joined(separator: ".")) { return false }
         return !parents.contains { part in
             part == "gate" || part == "per_layer_inputs"
                 || ["embed", "norm", "router", "vision", "visual", "audio"].contains { part.contains($0) }

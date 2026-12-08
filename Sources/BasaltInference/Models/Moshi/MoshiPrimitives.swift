@@ -26,7 +26,7 @@ public struct MoshiStepSampling: Sendable, Equatable {
             let cutoff = sorted[0..., (logits.dim(-1) - topK) ..< (logits.dim(-1) - topK + 1)]
             scaled = which(scaled .>= cutoff, scaled, MLXArray(-Float.infinity))
         }
-        return withRandomState(MLXRandom.RandomState(seed: seed &+ UInt64(stepOffset))) {
+        return withRandomState(MLXRandom.RandomState(seed: seed &+ UInt64(max(0, stepOffset)))) {
             MLXRandom.categorical(scaled, axis: -1).asType(.int32)
         }
     }
@@ -199,7 +199,7 @@ final class MoshiDepthTransformer: Module {
     @ModuleInfo(key: "depformer_text_emb") var depformerTextEmb: Embedding
     @ModuleInfo(key: "depformer_emb") var depformerEmb: [Embedding]
     @ModuleInfo(key: "layers") var layers: [MoshiDepthLayer]
-    @ModuleInfo(key: "out_norm") var outNorm: RMSNorm
+    @ModuleInfo(key: "out_norm") var outNorm: RMSNorm?
     @ModuleInfo(key: "linears") var linears: [Linear]
 
     init(_ config: MoshiConfiguration) {
@@ -219,7 +219,7 @@ final class MoshiDepthTransformer: Module {
         self._layers.wrappedValue = (0 ..< dep.numHiddenLayers).map { _ in
             MoshiDepthLayer(dep, numSteps: q, eps: config.rmsNormEps)
         }
-        self._outNorm.wrappedValue = RMSNorm(dimensions: dep.hiddenSize, eps: config.rmsNormEps)
+        self._outNorm.wrappedValue = nil
         self._linears.wrappedValue = (0 ..< q).map { _ in
             Linear(dep.hiddenSize, config.audioVocabSize, bias: false)
         }
@@ -229,24 +229,29 @@ final class MoshiDepthTransformer: Module {
     func generate(
         temporalHidden: MLXArray,
         textToken: MLXArray,
-        sampling: MoshiStepSampling
+        sampling: MoshiStepSampling,
+        stepOffsetBase: Int = 1
     ) -> (codes: MLXArray, logits: MLXArray) {
         let cache = layers.map { _ in KVCacheSimple() }
         var generatedCodes: [MLXArray] = []
         var stepLogits: [MLXArray] = []
         generatedCodes.reserveCapacity(numCodebooks)
         stepLogits.reserveCapacity(numCodebooks)
+        let maxText = Int32(depformerTextEmb.weight.dim(0) - 1)
 
         for s in 0 ..< numCodebooks {
-            let tokenEmbed = s == 0
-                ? depformerTextEmb(textToken)
-                : depformerEmb[s - 1](generatedCodes[s - 1])
+            let tokenEmbed: MLXArray = if s == 0 {
+                depformerTextEmb(clip(textToken, min: 0, max: maxText))
+            } else {
+                depformerEmb[s - 1](clip(generatedCodes[s - 1], min: 0, max: Int32(depformerEmb[s - 1].weight.dim(0) - 1)))
+            }
             var h = (depformerIn[s](temporalHidden) + tokenEmbed).expandedDimensions(axis: 1)
             for (layerIdx, layer) in layers.enumerated() {
                 h = layer(h, stepIndex: s, cache: cache[layerIdx])
             }
-            let logits = linears[s](outNorm(h).squeezed(axis: 1))
-            let code = sampling.sample(logits, stepOffset: s)
+            let normed = outNorm.map { $0(h) } ?? h
+            let logits = linears[s](normed.squeezed(axis: 1))
+            let code = sampling.sample(logits, stepOffset: stepOffsetBase + s)
             generatedCodes.append(code)
             stepLogits.append(logits)
         }

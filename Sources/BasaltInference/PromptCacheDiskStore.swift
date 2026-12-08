@@ -266,11 +266,23 @@ extension PromptCacheDiskStore {
 }
 
 extension PromptCacheDiskStore {
+    private static func isUnpersistableLayer(_ layer: KVCache) -> Bool {
+        layer is KEqVRowKVCache
+            || layer is QuantizedKEqVRowKVCache
+            || layer is Inkling2WindowKVCache
+            || layer is RWKV7LayerCache
+            || layer is XLSTMLayerCache
+            || layer is FastWeightLayerCache
+            || layer is AliceAIKDACache
+            || layer is Qwen4GDNCache
+            || layer is Qwen4QSACache
+    }
+
     @discardableResult
     mutating func store(
         fingerprint: String, model: String, namespace: String, tokens: [Int], cache: PromptCache, keeping kept: Set<String> = []
     ) -> String? {
-        guard !cache.layers.contains(where: { $0 is KEqVRowKVCache || $0 is QuantizedKEqVRowKVCache || $0 is Inkling2WindowKVCache || $0 is RWKV7LayerCache || $0 is XLSTMLayerCache || $0 is FastWeightLayerCache }) else { return nil }
+        guard !cache.layers.contains(where: Self.isUnpersistableLayer) else { return nil }
         let name = Self.fileName(fingerprint: fingerprint, namespace: namespace, tokens: tokens)
         let final = url(name)
         if FileManager.default.fileExists(atPath: final.path) {

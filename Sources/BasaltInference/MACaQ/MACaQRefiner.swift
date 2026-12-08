@@ -295,22 +295,16 @@ package enum MACaQRefiner {
         var inFeatures: Int
     }
 
+    private static let excludedLeafNames: Set<Substring> = [
+        "b_proj", "rda_w_proj", "attn_res_proj", "mlp_res_proj", "res_proj", "shared_expert_gate",
+    ]
+
     static func isExcludedTargetPath(_ path: String) -> Bool {
-        MoERWPipeline.isRouterPath(path)
-            || path.hasSuffix("in_proj_b")
-            || path.hasSuffix("in_proj_a")
-            || path.hasSuffix(".b_proj")
-            || path == "b_proj"
-            || path.hasSuffix(".rda_w_proj")
-            || path == "rda_w_proj"
-            || path.hasSuffix(".attn_res_proj")
-            || path == "attn_res_proj"
-            || path.hasSuffix(".mlp_res_proj")
-            || path == "mlp_res_proj"
-            || path.hasSuffix(".res_proj")
-            || path == "res_proj"
-            || path.hasSuffix(".shared_expert_gate")
-            || path == "shared_expert_gate"
+        if MoERWPipeline.isRouterPath(path) || path.hasSuffix("in_proj_b") || path.hasSuffix("in_proj_a") {
+            return true
+        }
+        guard let leaf = path.split(separator: ".").last else { return false }
+        return excludedLeafNames.contains(leaf)
     }
 
     static func groupedBlocks(in root: Module, stepSize: Int, maxHessianBytes: Int = 3_600_000_000) -> [[Int]] {

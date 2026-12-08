@@ -22,11 +22,7 @@ struct LayerRouter {
         if let hc = modules["\(layerPath).mlp_hyper_connection"] as? Qwen4GatedResidual {
             return resolveHyperConnectionRouter(moePath: moePath, layerPath: layerPath, hc: hc, modules: modules, parameters: parameters)
         }
-        let normNames = ["post_attention_layernorm", "ffn_norm", "pre_feedforward_layernorm_2", "norm"]
-        let normEntry = normNames.lazy.compactMap { name -> (any UnaryLayer, MLXArray?)? in
-            guard let norm = modules["\(layerPath).\(name)"] as? any UnaryLayer else { return nil }
-            return (norm, parameters["\(layerPath).\(name).weight"])
-        }.first
+        let normEntry = resolveNormEntry(layerPath: layerPath, modules: modules, parameters: parameters)
         if let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).router.gate"]) as? Linear, let (norm, weight) = normEntry {
             let expertBias = parameters["\(moePath).expert_bias"]
             return (LayerRouter { hidden in
@@ -59,6 +55,24 @@ struct LayerRouter {
             }, normEntry?.1)
         }
         return (nil, normEntry?.1)
+    }
+
+    private static func resolveNormEntry(
+        layerPath: String,
+        modules: [String: Module],
+        parameters: [String: MLXArray]
+    ) -> (any UnaryLayer, MLXArray?)? {
+        let normNames = ["post_attention_layernorm", "ffn_norm", "pre_feedforward_layernorm_2", "norm"]
+        return normNames.lazy.compactMap { name -> (any UnaryLayer, MLXArray?)? in
+            guard let norm = modules["\(layerPath).\(name)"] as? any UnaryLayer else { return nil }
+            let rawWeight = parameters["\(layerPath).\(name).weight"]
+            if norm is AliceAIZeroCenteredRMSNorm, let rawWeight {
+                let effective = MLXArray(Float(1), dtype: .float32) + rawWeight.asType(.float32)
+                eval(effective)
+                return (norm, effective)
+            }
+            return (norm, rawWeight)
+        }.first
     }
 
     private static func resolveHyperConnectionRouter(

@@ -62,8 +62,14 @@ extension ComposeCommand {
             guard temperature.isFinite && temperature >= 0 else {
                 throw ValidationError("--temperature must be a non-negative finite number")
             }
-            if let endpoint, URL(string: endpoint) == nil {
-                throw ValidationError("invalid --endpoint URL: \(endpoint)")
+            if let endpoint {
+                guard let url = URL(string: endpoint),
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
+                      let host = url.host, !host.isEmpty
+                else {
+                    throw ValidationError("invalid --endpoint URL: \(endpoint) (must use http or https with a host)")
+                }
             }
             for assignment in assignments where !assignment.contains("=") {
                 throw ValidationError("--set takes name=value, not \(assignment)")
@@ -87,7 +93,7 @@ extension ComposeCommand {
             let catalog = ComposeGraphCapabilityCatalog.from(
                 spec: baseSpec,
                 defaultModelId: model ?? "chat",
-                tools: MCPToolCatalog.toolNames()
+                tools: localTools(for: baseSpec)
             )
             let request = ComposeGraphGeneratorCore.Request(
                 prompt: prompt,
@@ -100,7 +106,7 @@ extension ComposeCommand {
                 return try await generator.generate(request, catalog: catalog, baseSpec: baseSpec).yaml
             }
             if let endpointURL = resolveEndpointURL(baseSpec: baseSpec) {
-                return try await callRemote(endpointURL, rawYAML: loaded?.yaml)
+                return try await callRemote(endpointURL, rawYAML: loaded?.yaml, context: loaded?.context)
             }
             let resolvedPath = try resolveModelPath(try resolveLocalModelSource(baseSpec: baseSpec))
             let engine = MLXInferenceEngine()
@@ -118,33 +124,60 @@ extension ComposeCommand {
     }
 }
 
-private extension ComposeCommand.Generate {
-    func loadBase() throws -> (spec: ComposeSpec, yaml: String)? {
+extension ComposeCommand.Generate {
+    func loadBase() throws -> (spec: ComposeSpec, yaml: String, context: ComposeContext)? {
         guard let file else { return nil }
         let context = ComposeContext.machine.overriding(assignments: assignments, profiles: profiles)
         do {
             let source = try ComposeFile.read(file)
             let resolvedContext = source.isFile ? context.with(base: file) : context
             let spec = try ComposeFile.parse(source.text, file: source.file, context: resolvedContext)
-            return (spec, source.text)
+            return (spec, source.text, resolvedContext)
         } catch {
             ComposeCommand.log("\(red("[error]")) \(error.description)")
             throw ExitCode.failure
         }
     }
 
+    func localTools(for baseSpec: ComposeSpec?) -> [String] {
+        guard let mcp = baseSpec?.mcp else {
+            return MCPToolCatalog.toolNames()
+        }
+        let filter = (try? MCPToolFilter(enable: mcp.enable, disable: mcp.disable)) ?? .standard
+        return MCPToolCatalog.toolNames(researchTools: mcp.researchTools, filter: filter)
+    }
+
     func resolveEndpointURL(baseSpec: ComposeSpec?) -> URL? {
         if let endpoint {
             return URL(string: endpoint)
         }
-        if model == nil,
-           let running = (baseSpec.flatMap { ComposeRecord.running($0.name) }) ?? ComposeRecord.all().first {
-            return URL(string: "http://127.0.0.1:\(running.port)")
+        guard model == nil else { return nil }
+        let running = if let baseSpec {
+            ComposeRecord.running(baseSpec.name)
+        } else {
+            ComposeRecord.all().first
         }
-        return nil
+        return running.flatMap { URL(string: "http://127.0.0.1:\($0.port)") }
     }
 
-    func resolveLocalModelSource(baseSpec: ComposeSpec?) throws -> String {
+    func remoteRequestBody(rawYAML: String?, context: ComposeContext?) -> [String: Any] {
+        var body: [String: Any] = [
+            "prompt": prompt,
+            "graph_name": graphName,
+            "max_attempts": maxAttempts,
+            "max_tokens": maxTokens,
+            "temperature": temperature,
+        ]
+        if let model { body["model"] = model }
+        if let rawYAML { body["yaml"] = rawYAML }
+        if let basePath = context?.base?.path, !basePath.isEmpty { body["base"] = basePath }
+        let variables = context?.variables ?? ComposeContext.machine.overriding(assignments: assignments, profiles: profiles).variables
+        if !variables.isEmpty { body["variables"] = variables }
+        if !profiles.isEmpty { body["profiles"] = profiles }
+        return body
+    }
+
+    private func resolveLocalModelSource(baseSpec: ComposeSpec?) throws -> String {
         if let model, !model.isEmpty { return model }
         if let baseSpec {
             if let graphModel = baseSpec.firstLocalGraphModel, let source = baseSpec.local(graphModel) {
@@ -160,25 +193,16 @@ private extension ComposeCommand.Generate {
         throw ValidationError("specify --model <repo-or-path>, --endpoint <url>, or a --file with a local model")
     }
 
-    func resolveModelPath(_ source: String) throws -> String {
+    private func resolveModelPath(_ source: String) throws -> String {
         let expanded = (source as NSString).expandingTildeInPath
         if FileManager.default.fileExists(atPath: expanded) { return expanded }
         if let cached = ModelCache.resolve(repoId: source)?.path { return cached }
         throw ValidationError("Model '\(source)' is not in the local cache; run `basalt models download \(source)` first")
     }
 
-    func callRemote(_ baseURL: URL, rawYAML: String?) async throws -> String {
+    private func callRemote(_ baseURL: URL, rawYAML: String?, context: ComposeContext?) async throws -> String {
         let url = baseURL.appendingPathComponent("v1/compose/generate")
-        var body: [String: Any] = [
-            "prompt": prompt,
-            "graph_name": graphName,
-            "max_attempts": maxAttempts,
-            "max_tokens": maxTokens,
-            "temperature": temperature,
-        ]
-        if let model { body["model"] = model }
-        if let rawYAML { body["yaml"] = rawYAML }
-        if !profiles.isEmpty { body["profiles"] = profiles }
+        let body = remoteRequestBody(rawYAML: rawYAML, context: context)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 1800

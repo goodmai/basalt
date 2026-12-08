@@ -39,6 +39,7 @@ private struct KTOFinalizeInput {
     let config: OfflineDPOConfig
     let directory: URL
     let family: String?
+    let rubricSummary: RubricKTOFilterSummary?
 }
 
 public enum KTOTrainer {
@@ -109,7 +110,8 @@ public enum KTOTrainer {
         baseContext: PEFTBaseContext = PEFTBaseContext()
     ) throws -> OfflineDPOReport {
         try config.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "kto")
-        let tokenized = try tokenize(examples, maxSeqLen: config.maxSeqLen, context: context)
+        let (effectiveExamples, rubricSummary) = try applyRubricFilter(examples: examples, config: config, context: context)
+        let tokenized = try tokenize(effectiveExamples, maxSeqLen: config.maxSeqLen, context: context)
         guard !tokenized.isEmpty else {
             throw BasaltError.invalidRequestStructure(details: "kto: no valid tokenized examples within maxSeqLen \(config.maxSeqLen)")
         }
@@ -152,7 +154,8 @@ public enum KTOTrainer {
                 configuration: configuration,
                 config: config,
                 directory: directory,
-                family: family
+                family: family,
+                rubricSummary: rubricSummary
             )
         )
     }
@@ -215,11 +218,40 @@ public enum KTOTrainer {
         report.entropyBefore = input.entropyBefore
         report.entropyAfter = entropyAfter
         report.sharpeningTax = ADPOMetrics.sharpeningTax(before: input.entropyBefore, after: entropyAfter)
+        report.rubricFilteredPairs = input.rubricSummary?.filteredCount
+        report.rubricMeanMargin = input.rubricSummary?.meanSignedScore
         return report
     }
 }
 
 extension KTOTrainer {
+    private static func applyRubricFilter(
+        examples: [BinaryFeedbackExample],
+        config: OfflineDPOConfig,
+        context: ModelContext
+    ) throws -> ([BinaryFeedbackExample], RubricKTOFilterSummary?) {
+        let activeRubric: RubricDefinition?
+        if let inline = config.rubric {
+            try inline.validate(prefix: "kto")
+            activeRubric = inline
+        } else if let path = config.rubricPath {
+            activeRubric = try RubricDefinition.load(from: path, prefix: "kto")
+        } else {
+            activeRubric = nil
+        }
+        guard let activeRubric else { return (examples, nil) }
+        let judge = activeRubric.containsJudgeCriterion ? AutoRubricSynthesizer.makeSyncModelJudge(context: context) : nil
+        let summary = AutoRubricSynthesizer.filterAndScoreKTOExamplesSync(
+            examples,
+            rubric: activeRubric,
+            minMargin: config.minRubricMargin ?? 0.0,
+            judge: judge
+        )
+        guard !summary.kept.isEmpty else {
+            throw BasaltError.invalidRequestStructure(details: "kto: rubric filtered out all \(examples.count) examples")
+        }
+        return (summary.kept, summary)
+    }
     static func tokenize(
         _ examples: [BinaryFeedbackExample],
         maxSeqLen: Int,

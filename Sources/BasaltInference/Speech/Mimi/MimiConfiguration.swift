@@ -163,34 +163,82 @@ public struct MimiCodecConfig: Sendable, Codable, Equatable {
 
 extension MimiCodecConfig {
     public static func from(directory: URL) throws(BasaltError) -> MimiCodecConfig {
-        let url = directory.appending(component: "config.json")
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        let configURL = directory.appending(component: "config.json")
+        let standaloneURL = directory.appending(component: "mimi_config.json")
+        guard FileManager.default.fileExists(atPath: configURL.path) else {
+            if FileManager.default.fileExists(atPath: standaloneURL.path) {
+                return try parseStandaloneFile(standaloneURL)
+            }
             return .moshi
         }
+        let (data, root) = try loadJSONObject(at: configURL)
+        if root["architecture"] != nil, let direct = try? JSONDecoder().decode(MimiCodecConfig.self, from: data) {
+            return try direct.validated(path: configURL.path)
+        }
+        if let section = (root["mimi_config"] as? [String: Any])
+            ?? (root["audio_tokenizer_config"] as? [String: Any])
+            ?? (root["codec"] as? [String: Any]) {
+            return try parseSection(section, path: configURL.path)
+        }
+        if isBackboneConfig(root) {
+            if FileManager.default.fileExists(atPath: standaloneURL.path) {
+                return try parseStandaloneFile(standaloneURL)
+            }
+            var cfg = MimiCodecConfig.moshi
+            if let depQ = intVal(root, keys: ["dep_q", "num_agent_codebooks"]), depQ >= 1 {
+                cfg.numCodebooks = depQ
+            }
+            return try cfg.validated(path: configURL.path)
+        }
+        return try parseDictionary(root, path: configURL.path).validated(path: configURL.path)
+    }
+
+    private static func loadJSONObject(at url: URL) throws(BasaltError) -> (Data, [String: Any]) {
         let data: Data
         let rawObj: Any
         do {
             data = try Data(contentsOf: url)
             rawObj = try JSONSerialization.jsonObject(with: data)
         } catch {
-            throw .modelConfigurationInvalid(path: url.path, reason: "mimi: invalid config.json: \(error.localizedDescription)")
+            throw .modelConfigurationInvalid(path: url.path, reason: "mimi: invalid \(url.lastPathComponent): \(error.localizedDescription)")
         }
         guard let root = rawObj as? [String: Any] else {
-            throw .modelConfigurationInvalid(path: url.path, reason: "mimi: config.json must be a JSON object")
+            throw .modelConfigurationInvalid(path: url.path, reason: "mimi: \(url.lastPathComponent) must be a JSON object")
         }
+        return (data, root)
+    }
+
+    private static func parseStandaloneFile(_ url: URL) throws(BasaltError) -> MimiCodecConfig {
+        let (data, root) = try loadJSONObject(at: url)
         if root["architecture"] != nil, let direct = try? JSONDecoder().decode(MimiCodecConfig.self, from: data) {
             return try direct.validated(path: url.path)
         }
-        let section = (root["mimi_config"] as? [String: Any])
-            ?? (root["audio_tokenizer_config"] as? [String: Any])
-            ?? (root["codec"] as? [String: Any])
-            ?? root
-        return try parseDictionary(section, path: url.path).validated(path: url.path)
+        return try parseDictionary(root, path: url.path).validated(path: url.path)
+    }
+
+    private static func parseSection(_ section: [String: Any], path: String) throws(BasaltError) -> MimiCodecConfig {
+        if section["architecture"] != nil,
+           let secData = try? JSONSerialization.data(withJSONObject: section),
+           let direct = try? JSONDecoder().decode(MimiCodecConfig.self, from: secData) {
+            return try direct.validated(path: path)
+        }
+        return try parseDictionary(section, path: path).validated(path: path)
+    }
+
+    private static func isBackboneConfig(_ root: [String: Any]) -> Bool {
+        if root["dep_q"] != nil || root["depformer_dim"] != nil
+            || root["depformer"] != nil || root["num_agent_codebooks"] != nil {
+            return true
+        }
+        let modelType = (root["model_type"] as? String ?? "").lowercased()
+        let moshiTypes = ["moshi", "moshi_7b", "moshiko", "moshika", "personaplex"]
+        return moshiTypes.contains(modelType)
+            || modelType.hasPrefix("moshi")
+            || modelType.hasPrefix("lfm2")
     }
 
     private static func parseDictionary(_ dict: [String: Any], path: String) throws(BasaltError) -> MimiCodecConfig {
-        let modelType = (dict["model_type"] as? String ?? "").lowercased()
-        let base = modelType == "moshi" ? MimiCodecConfig.moshi : MimiCodecConfig.moshi
+        let base = MimiCodecConfig.moshi
         let sampleRate = intVal(dict, keys: ["sampling_rate", "sample_rate"]) ?? base.sampleRate
         let strides = (dict["upsampling_ratios"] as? [Int]) ?? (dict["strides"] as? [Int]) ?? base.strides
         let numCodebooks = intVal(dict, keys: ["num_quantizers", "num_codebooks", "n_q"]) ?? base.numCodebooks

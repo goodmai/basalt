@@ -77,11 +77,7 @@ extension ComposeCommand {
 
         func run() async throws {
             var (spec, _, _, _) = try source.load()
-            if spec.graphs.isEmpty && spec.hasPipeline {
-                spec.graphs = ComposeGraphLifter.lift(spec)
-                spec.version = 3
-                spec.hasPipeline = false
-            }
+            spec = Self.liftLegacySpecIfNeeded(spec)
             guard spec.graphs[graphName] != nil else {
                 throw ValidationError("compose \(spec.name) does not define graph '\(graphName)'")
             }
@@ -90,7 +86,7 @@ extension ComposeCommand {
             let libRoot = libraryPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
                 ?? HarnessExperienceLibrary.defaultRoot
             let library = HarnessExperienceLibrary(rootDirectory: libRoot)
-            let (evaluator, cleanup) = try await buildEvaluator(spec: spec)
+            let (evaluator, cleanup) = try await buildEvaluator(spec: spec, library: library)
             defer { await cleanup() }
             let searcher = GraphStructureSearch(evaluator: evaluator, library: library)
             let result = try await searcher.search(
@@ -102,16 +98,102 @@ extension ComposeCommand {
                 avoidFailedVariants: !noAvoidFailed
             )
             if let outputPath {
-                var outSpec = spec
-                outSpec.graphs[graphName] = result.winningGraph
-                let used = outSpec.graphReferencedModels
-                outSpec.models = outSpec.models.filter { used.contains($0.key) || !outSpec.adapters.isEmpty }
+                let outSpec = Self.prunedOutputSpec(spec, graphName: graphName, winningGraph: result.winningGraph)
                 let yaml = ComposeGraphLifter.liftYAML(outSpec)
                 let outURL = URL(fileURLWithPath: (outputPath as NSString).expandingTildeInPath)
                 try Data(yaml.utf8).write(to: outURL, options: .atomic)
             }
             try render(result)
         }
+    }
+}
+
+extension ComposeCommand.Search {
+    static func liftLegacySpecIfNeeded(_ spec: ComposeSpec) -> ComposeSpec {
+        guard spec.graphs.isEmpty && spec.hasPipeline else { return spec }
+        var lifted = spec
+        lifted.graphs = ComposeGraphLifter.lift(spec)
+        lifted.version = 3
+        lifted.hasPipeline = false
+        lifted.pipelines = [:]
+        return lifted
+    }
+
+    static func prunedOutputSpec(
+        _ spec: ComposeSpec,
+        graphName: String,
+        winningGraph: ComposeGraphSpec
+    ) -> ComposeSpec {
+        var outSpec = spec
+        outSpec.graphs[graphName] = winningGraph
+        let used = outSpec.searchRetainedModels
+        if !used.isEmpty {
+            outSpec.models = outSpec.models.filter { used.contains($0.key) }
+        }
+        return outSpec
+    }
+
+    static func buildRemoteBackend(
+        url: URL,
+        spec: ComposeSpec
+    ) async throws -> (primary: any ModelOrchestrating, targets: [String: any AnswerTarget], cleanup: @Sendable () async -> Void) {
+        let modelNames = spec.models.keys.sorted()
+        let names = modelNames.isEmpty ? ["default"] : modelNames
+        var actors: [ModelOrchestratorActor<RemoteRESTInferenceEngine>] = []
+        var targets: [String: any AnswerTarget] = [:]
+        do {
+            for name in names {
+                let engine = RemoteRESTInferenceEngine(endpoint: url, modelName: name)
+                let actor = ModelOrchestratorActor(engine: engine)
+                try await actor.loadModel(path: name)
+                actors.append(actor)
+                targets[name] = LocalAnswer(actor)
+            }
+        } catch {
+            for actor in actors { await actor.shutdown() }
+            throw error
+        }
+        let primaryName = spec.firstLocalGraphModel ?? names[0]
+        let primaryIndex = names.firstIndex(of: primaryName) ?? 0
+        let allActors = actors
+        return (actors[primaryIndex], targets, {
+            for actor in allActors { await actor.shutdown() }
+        })
+    }
+
+    func buildEvaluator(
+        spec: ComposeSpec,
+        library: HarnessExperienceLibrary
+    ) async throws -> (GraphEvaluator, @Sendable () async -> Void) {
+        let orchestrator: any ModelOrchestrating
+        let targets: [String: any AnswerTarget]
+        let cleanup: @Sendable () async -> Void
+        if let url = resolveEndpointURL(spec: spec) {
+            (orchestrator, targets, cleanup) = try await Self.buildRemoteBackend(url: url, spec: spec)
+        } else {
+            guard let primaryName = spec.firstLocalGraphModel ?? spec.models.keys.sorted().first,
+                  let source = spec.local(primaryName) else {
+                throw ValidationError("compose search needs --endpoint or a cached local model under models:")
+            }
+            let expanded = (source as NSString).expandingTildeInPath
+            let modelPath = FileManager.default.fileExists(atPath: expanded) ? expanded : ModelCache.resolve(repoId: source)?.path
+            guard let modelPath else {
+                throw ValidationError("Model '\(source)' is not in local cache; pass --endpoint or run `basalt compose pull`")
+            }
+            let actor = ModelOrchestratorActor(engine: MLXInferenceEngine())
+            try await actor.loadModel(path: modelPath)
+            orchestrator = actor
+            targets = Dictionary(uniqueKeysWithValues: spec.models.keys.sorted().map { ($0, LocalAnswer(actor) as any AnswerTarget) })
+            cleanup = { await actor.shutdown() }
+        }
+        let targetGraph = graphName
+        let services = GraphServices(semanticCache: SemanticCacheActor(), harnessLibrary: library)
+        let evaluator = GraphEvaluator { graph, candidateSpec, input in
+            let runtime = GraphRuntimeSystem(name: targetGraph, spec: graph, allGraphs: candidateSpec.graphs, targets: targets)
+            let runner = GraphRunner(chat: orchestrator, system: runtime, services: services)
+            return try await runner.run(input, origin: RequestOrigin(source: "compose", endpoint: "search", stream: false), sessionId: nil)
+        }
+        return (evaluator, cleanup)
     }
 }
 
@@ -141,38 +223,6 @@ private extension ComposeCommand.Search {
             return URL(string: "http://127.0.0.1:\(running.port)")
         }
         return nil
-    }
-
-    func buildEvaluator(spec: ComposeSpec) async throws -> (GraphEvaluator, @Sendable () async -> Void) {
-        let orchestrator: any ModelOrchestrating
-        if let url = resolveEndpointURL(spec: spec) {
-            let primaryModel = spec.firstLocalGraphModel ?? spec.models.keys.sorted().first ?? "default"
-            let engine = RemoteRESTInferenceEngine(endpoint: url, modelName: primaryModel)
-            let actor = ModelOrchestratorActor(engine: engine)
-            try await actor.loadModel(path: primaryModel)
-            orchestrator = actor
-        } else {
-            guard let primaryName = spec.firstLocalGraphModel ?? spec.models.keys.sorted().first,
-                  let source = spec.local(primaryName) else {
-                throw ValidationError("compose search needs --endpoint or a cached local model under models:")
-            }
-            let expanded = (source as NSString).expandingTildeInPath
-            let modelPath = FileManager.default.fileExists(atPath: expanded) ? expanded : ModelCache.resolve(repoId: source)?.path
-            guard let modelPath else {
-                throw ValidationError("Model '\(source)' is not in local cache; pass --endpoint or run `basalt compose pull`")
-            }
-            let actor = ModelOrchestratorActor(engine: MLXInferenceEngine())
-            try await actor.loadModel(path: modelPath)
-            orchestrator = actor
-        }
-        let targets = Dictionary(uniqueKeysWithValues: spec.models.keys.sorted().map { ($0, LocalAnswer(orchestrator) as any AnswerTarget) })
-        let targetGraph = graphName
-        let evaluator = GraphEvaluator { graph, candidateSpec, input in
-            let runtime = GraphRuntimeSystem(name: targetGraph, spec: graph, allGraphs: candidateSpec.graphs, targets: targets)
-            let runner = GraphRunner(chat: orchestrator, system: runtime)
-            return try await runner.run(input, origin: RequestOrigin(source: "compose", endpoint: "search", stream: false), sessionId: nil)
-        }
-        return (evaluator, { await orchestrator.shutdown() })
     }
 
     func render(_ result: GraphStructureSearchResult) throws {

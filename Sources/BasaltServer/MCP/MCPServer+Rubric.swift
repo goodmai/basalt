@@ -77,6 +77,9 @@ extension MCPServer {
 
     func rubricScore(_ args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
         let rubric = try decodeRubricArg(args, allowTopLevelStringKey: nil)
+        if rubric.containsCodeCriterion {
+            throw .invalidParams("rubric: code sandbox criteria are disabled on MCP rubric_score")
+        }
         guard let prompt = try MCPArguments.string("prompt", in: args),
               let response = try MCPArguments.string("response", in: args) else {
             throw .invalidParams("Missing required arguments: prompt and response")
@@ -91,6 +94,7 @@ extension MCPServer {
         let evaluator = RubricEvaluator(
             rubric: rubric,
             formatWeight: formatWeight,
+            allowCodeSandbox: false,
             syncJudge: { _, _, criterion in judgeLogits[criterion.id] }
         )
         let task = RLVRTask(prompt: prompt, answer: answer, metadata: metadata)

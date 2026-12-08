@@ -42,6 +42,12 @@ struct QualitySubcommand: AsyncParsableCommand {
     @Option(name: .long, help: "Optional declarative rubric JSON file for offline compliance reporting alongside KL/PPL (#1177)")
     var rubric: String?
 
+    @Flag(name: .customLong("allow-code-sandbox"), help: "Allow executing pinned container sandboxes for .code rubric criteria")
+    var allowCodeSandbox = false
+
+    @Option(name: .customLong("sandbox-image"), help: "Default pinned @sha256: container image for .code rubric criteria")
+    var sandboxImage: String?
+
     static func precision(_ setting: KVBitsSetting) -> KVPrecision? {
         setting.fixedPrecision.flatMap { $0.isUniformAffine || $0.turbo ? $0 : nil }
     }
@@ -58,11 +64,32 @@ struct QualitySubcommand: AsyncParsableCommand {
                 throw ValidationError(error.localizedDescription)
             }
         }
-        if let rubric {
+        try validateRubricFlags()
+    }
+
+    private func validateRubricFlags() throws {
+        if let sandboxImage {
             do {
-                _ = try RubricDefinition.load(from: rubric, prefix: "quality")
+                _ = try CodeSandboxRLVRVerifier.validateImage(sandboxImage)
             } catch {
                 throw ValidationError(error.localizedDescription)
+            }
+        }
+        guard let rubric else { return }
+        let def: RubricDefinition
+        do {
+            def = try RubricDefinition.load(from: rubric, prefix: "quality")
+        } catch {
+            throw ValidationError(error.localizedDescription)
+        }
+        guard def.containsCodeCriterion else { return }
+        guard allowCodeSandbox else {
+            throw ValidationError("--rubric contains a code criterion; pass --allow-code-sandbox to enable container execution")
+        }
+        for criterion in def.criteria {
+            guard case .code(let image, _, _) = criterion.spec else { continue }
+            guard image != nil || sandboxImage != nil else {
+                throw ValidationError("--rubric code criterion '\(criterion.id)' requires a pinned image or --sandbox-image")
             }
         }
     }
@@ -103,7 +130,12 @@ struct QualitySubcommand: AsyncParsableCommand {
             pack: model, reference: rows[0], meta: meta, kvBits: precision?.description, tokenizerCheck: check, scorer: scorer)
         if let rubric {
             let rubricDef = try RubricDefinition.load(from: rubric, prefix: "quality")
-            report.rubricCompliance = try await engine.evaluateRubric(rubricDef, rows: rows)
+            report.rubricCompliance = try await engine.evaluateRubric(
+                rubricDef,
+                rows: rows,
+                allowCodeSandbox: allowCodeSandbox,
+                sandboxImage: sandboxImage
+            )
         }
         report.seconds = Date().timeIntervalSince(started)
         print(report.table)

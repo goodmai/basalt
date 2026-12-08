@@ -390,6 +390,14 @@ extension KVCacheGeometry {
         if let pattern = c["sliding_window_pattern"] as? Int, pattern > 0, c["sliding_window"] is Int {
             return (0..<layers).map { ($0 + 1) % pattern == 0 ? .full : .windowed }
         }
+        return defaultLayerKinds(c, root: root, layers: layers)
+    }
+
+    private static func defaultLayerKinds(_ c: [String: Any], root: [String: Any]?, layers: Int) -> [LayerKind] {
+        let modelType = (c["model_type"] as? String ?? root?["model_type"] as? String ?? "").lowercased()
+        if modelType == "alice_ai" || modelType == "alice-ai" {
+            return (0..<layers).map { ($0 + 1).isMultiple(of: 4) ? .full : .linear }
+        }
         return Array(repeating: .full, count: layers)
     }
 

@@ -6,7 +6,7 @@ extension ComposeGraphMutator {
         spec: ComposeSpec,
         rng: inout SplitMix64
     ) -> GraphMutationProposal? {
-        let modelNames = spec.models.keys.sorted()
+        let modelNames = answerModelNames(in: spec)
         guard modelNames.count >= 2 else { return nil }
         let modelIndices = graph.steps.indices.filter { graph.steps[$0].type == .model && graph.steps[$0].model != nil }
         guard !modelIndices.isEmpty else { return nil }
@@ -30,7 +30,10 @@ extension ComposeGraphMutator {
         spec: ComposeSpec,
         rng: inout SplitMix64
     ) -> GraphMutationProposal? {
-        let targetIndices = graph.steps.indices.filter { graph.steps[$0].type == .model }
+        let fallbacks = Set(graph.steps.compactMap(\.onError.fallbackStep))
+        let targetIndices = graph.steps.indices.filter {
+            graph.steps[$0].type == .model && !fallbacks.contains(graph.steps[$0].id)
+        }
         guard !targetIndices.isEmpty else { return nil }
         let targetIdx = targetIndices[Int(rng.next() % UInt64(targetIndices.count))]
         let target = graph.steps[targetIdx]
@@ -42,16 +45,17 @@ extension ComposeGraphMutator {
             newStep = GraphStepSpec(id: uniqueStepID(base: "cache", existing: existingIDs), type: .memory)
             newStep.store = GraphMemoryStore.semanticCache.rawValue
             newStep.operation = GraphMemoryOperation.lookup.rawValue
-            newStep.inputs = ["query": .string("$input.text")]
+            newStep.inputs = ["query": .string("{{$input.text}}")]
             newStep.out = .text
         } else {
-            let modelNames = spec.models.keys.sorted()
-            guard let model = target.model ?? modelNames.first else { return nil }
+            let modelNames = answerModelNames(in: spec)
+            let currentModel = target.model.flatMap { modelNames.contains($0) ? $0 : nil }
+            guard let model = currentModel ?? modelNames.first else { return nil }
             let altModel = modelNames.first { $0 != model } ?? model
             newStep = GraphStepSpec(id: uniqueStepID(base: "draft", existing: existingIDs), type: .model)
             newStep.model = altModel
             newStep.needs = target.needs
-            newStep.inputs = target.inputs.isEmpty ? ["prompt": .string("$input.text")] : target.inputs
+            newStep.inputs = target.inputs.isEmpty ? ["prompt": .string("{{$input.text}}")] : target.inputs
             newStep.out = .text
             newStep.maxTokens = target.maxTokens ?? 256
             newStep.temperature = 0.0
@@ -71,7 +75,9 @@ extension ComposeGraphMutator {
             signature: signature(of: next)
         )
     }
+}
 
+extension ComposeGraphMutator {
     static func mutateRemoveStep(
         _ graph: ComposeGraphSpec,
         rng: inout SplitMix64
@@ -80,25 +86,17 @@ extension ComposeGraphMutator {
         let fallbacks = Set(graph.steps.compactMap(\.onError.fallbackStep))
         let removable = graph.steps.indices.filter { idx in
             let step = graph.steps[idx]
-            return step.id != graph.output && !fallbacks.contains(step.id)
+            return step.id != graph.output && !fallbacks.contains(step.id) && step.onError.fallbackStep == nil
         }
         guard !removable.isEmpty else { return nil }
         let removeIdx = removable[Int(rng.next() % UInt64(removable.count))]
         let removed = graph.steps[removeIdx]
         var next = graph
         next.steps.remove(at: removeIdx)
-        for idx in next.steps.indices where next.steps[idx].needs.contains(removed.id) {
-            var updatedNeeds: [String] = []
-            for dep in next.steps[idx].needs {
-                if dep == removed.id {
-                    for inherited in removed.needs where !updatedNeeds.contains(inherited) {
-                        updatedNeeds.append(inherited)
-                    }
-                } else if !updatedNeeds.contains(dep) {
-                    updatedNeeds.append(dep)
-                }
+        for idx in removeIdx ..< next.steps.count {
+            if next.steps[idx].needs.contains(removed.id) {
+                next.steps[idx].needs = splicedNeeds(next.steps[idx].needs, removing: removed.id, inheriting: removed.needs)
             }
-            next.steps[idx].needs = updatedNeeds
             next.steps[idx].inputs = strippedTemplate(stepID: removed.id, in: next.steps[idx].inputs)
         }
         return GraphMutationProposal(
@@ -137,6 +135,7 @@ extension ComposeGraphMutator {
         if let alt = terminalModels.last {
             var next = graph
             next.output = alt.id
+            next.steps = pruneUnreachable(steps: next.steps, output: alt.id)
             return GraphMutationProposal(
                 graph: next,
                 operatorKind: .rewireStep,
@@ -182,13 +181,15 @@ extension ComposeGraphMutator {
         let idx = (nonOutput.isEmpty ? candidates : nonOutput)[Int(rng.next() % UInt64((nonOutput.isEmpty ? candidates : nonOutput).count))]
         let step = graph.steps[idx]
         let existingIDs = Set(graph.steps.map(\.id))
-        let modelNames = spec.models.keys.sorted()
-        let fallbackModel = modelNames.first { $0 != step.model } ?? step.model ?? modelNames.first
-        guard let fallbackModel else { return nil }
+        let modelNames = answerModelNames(in: spec)
+        let currentModel = step.model.flatMap { modelNames.contains($0) ? $0 : nil }
+        guard let fallbackModel = modelNames.first(where: { $0 != currentModel }) ?? currentModel ?? modelNames.first else {
+            return nil
+        }
         var fbStep = GraphStepSpec(id: uniqueStepID(base: "\(step.id)_fb", existing: existingIDs), type: .model)
         fbStep.model = fallbackModel
         fbStep.needs = step.needs
-        fbStep.inputs = step.inputs.isEmpty ? ["prompt": .string("$input.text")] : step.inputs
+        fbStep.inputs = step.inputs.isEmpty ? ["prompt": .string("{{$input.text}}")] : step.inputs
         fbStep.out = step.out ?? .text
         fbStep.maxTokens = step.maxTokens
         fbStep.temperature = step.temperature
@@ -290,6 +291,57 @@ extension ComposeGraphMutator {
 }
 
 private extension ComposeGraphMutator {
+    static func answerModelNames(in spec: ComposeSpec) -> [String] {
+        var excluded = spec.graphOCRModels
+            .union(spec.graphAudioModels)
+            .union(spec.deciderModels)
+            .union(spec.speakerModels)
+            .union(spec.imageGeneratorModels)
+            .union(spec.imagineDecoderModels)
+        if let speak = spec.speak { excluded.formUnion(speak.chain) }
+        if let imagine = spec.imagine {
+            excluded.formUnion(imagine.chain)
+            if let decoder = imagine.decoderVia { excluded.insert(decoder) }
+        }
+        return spec.models.keys.sorted().filter { name in
+            guard !excluded.contains(name) else { return false }
+            if case .cloud(let provider, _) = spec.models[name]?.source, provider == "gemini" {
+                return false
+            }
+            return true
+        }
+    }
+
+    static func splicedNeeds(_ needs: [String], removing removedID: String, inheriting inherited: [String]) -> [String] {
+        var updated: [String] = []
+        for dep in needs {
+            if dep == removedID {
+                for parent in inherited where !updated.contains(parent) {
+                    updated.append(parent)
+                }
+            } else if !updated.contains(dep) {
+                updated.append(dep)
+            }
+        }
+        return updated
+    }
+
+    static func pruneUnreachable(steps: [GraphStepSpec], output: String) -> [GraphStepSpec] {
+        let byID = Dictionary(steps.map { ($0.id, $0) }) { first, _ in first }
+        var reachable: Set<String> = [output]
+        var queue = [output]
+        while let id = queue.popLast() {
+            guard let step = byID[id] else { continue }
+            for dep in step.needs where reachable.insert(dep).inserted {
+                queue.append(dep)
+            }
+            if let fb = step.onError.fallbackStep, reachable.insert(fb).inserted {
+                queue.append(fb)
+            }
+        }
+        return steps.filter { reachable.contains($0.id) }
+    }
+
     static func uniqueStepID(base: String, existing: Set<String>) -> String {
         var candidate = base
         var n = 1
@@ -300,10 +352,17 @@ private extension ComposeGraphMutator {
         return candidate
     }
 
+    static func bracedInputTemplate(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("$input.") ? "{{\(trimmed)}}" : text
+    }
+
     static func prependedTemplate(stepID: String, in inputs: [String: GraphValue]) -> [String: GraphValue] {
         var updated = inputs
         if let existing = updated["prompt"]?.stringValue, !existing.isEmpty {
-            updated["prompt"] = .string("{{\(stepID)}}\n\(existing)")
+            updated["prompt"] = .string("{{\(stepID)}}\n\(bracedInputTemplate(existing))")
+        } else if updated["prompt"] == nil, let existing = updated["text"]?.stringValue, !existing.isEmpty {
+            updated["text"] = .string("{{\(stepID)}}\n\(bracedInputTemplate(existing))")
         } else {
             updated["prompt"] = .string("{{\(stepID)}}\n{{$input.text}}")
         }
@@ -326,7 +385,7 @@ private extension ComposeGraphMutator {
                 let base = expr.split(separator: ".", maxSplits: 1).first.map(String.init) ?? ""
                 return base == stepID ? "" : String(match.0)
             }.trimmingCharacters(in: .whitespacesAndNewlines)
-            return .string(cleaned.isEmpty ? "$input.text" : cleaned)
+            return .string(cleaned.isEmpty ? "{{$input.text}}" : cleaned)
         case .array(let items):
             return .array(items.map { stripValue($0, stepID: stepID) })
         case .object(let map):

@@ -13,7 +13,7 @@ struct FeatureMatrixTests {
         func applies(to family: TinyModel.Family) -> Bool {
             switch self {
             case .lookup: ![.qwen35Moe, .qwen3Next, .lfm2Moe, .sigmoidMoe, .bailingHybrid, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent].contains(family)
-            case .mtp: [.qwen35, .prism, .gemma4Unified].contains(family)
+            case .mtp: [.qwen35, .prism, .gemma4Unified, .aliceAI].contains(family)
             case .cacheBlend: [.qwen3, .qwen3HeadDim32].contains(family)
             case .kvZones: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense, .gemma4KEqV, .gemma4KEqV512].contains(family)
             case .headSplit, .headSplitZoned: [.qwen3HeadDim32, .qwen3Next, .hunyuanV1Dense].contains(family)
@@ -40,6 +40,13 @@ struct FeatureMatrixTests {
             switch self {
             case .mtp where family == .gemma4Unified:
                 await engine.useMTPDrafter(in: container) { _ in try? Gemma4AssistantMTPTests.drafter() }
+            case .mtp where family == .aliceAI:
+                await engine.useMTPDrafter(in: container) { ctx in
+                    guard let alice = ctx.model as? AliceAIModel else { return nil }
+                    return withRandomState(MLXRandom.RandomState(seed: 9824)) {
+                        GreedyDraftingMTPDrafter(AliceAIMTPDraftModel(alice.configuration))
+                    }
+                }
             case .mtp where applies(to: family):
                 await engine.useMTPDrafter(in: container) { _ in try? GreedyDraftingMTPDrafter(MTPPromptCacheTests.head()) }
             case .kvZones: await engine.probeKVZones()
@@ -121,7 +128,7 @@ struct FeatureMatrixTests {
     }
 
     @Test("Four concurrent requests decoded in one batch each get their solo greedy text, sliding-window families included (#319, #255)",
-          .timeLimit(.minutes(1)), arguments: families.filter { ![.inkling2Loop, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent].contains($0) })
+          .timeLimit(.minutes(1)), arguments: families.filter { ![.inkling2Loop, .rwkv7, .retnet, .xlstm, .mamba3Siso, .mamba3Mimo, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .moshi].contains($0) })
     func batchedDecodeMatchesSolo(family: TinyModel.Family) async throws {
         let expected = try await BatchedRoutingTests.solo(4, family: family)
         let engine = await BatchFixture.engine(try TinyModel.make(family), id: "tiny-\(family)", batchSlots: 4)

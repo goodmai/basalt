@@ -3,6 +3,24 @@ import GraphQL
 import BasaltCore
 
 extension GraphQLExecutor {
+    package func execute(query: String, model: BasaltReadModel) async -> GraphQLOutcome {
+        do {
+            let schema = try GraphQLSchemaDefinition.makeSchema()
+            let document = try parse(source: Source(body: query, name: "GraphQL request"))
+            let root = GraphQLReadModelProjection.project(model)
+            let result = try await GraphQL.execute(
+                schema: schema,
+                documentAST: document,
+                rootValue: root,
+                context: makeRuntimeContext()
+            )
+            let normalizedErrors = result.errors.map { withCode($0, defaultCode: "invalidRequestStructure") }
+            return outcome(statusCode: 200, data: result.data, errors: normalizedErrors)
+        } catch {
+            return errorOutcome(statusCode: 400, message: error.localizedDescription, code: "invalidRequestStructure")
+        }
+    }
+
     func makeRuntimeContext() -> GraphQLRuntimeContext {
         let composeControl = compose
         let registry = pipelines
@@ -44,23 +62,13 @@ extension GraphQLExecutor {
         }
         let parsed = try PipelineRequest(attachments: [], text: text, questions: system.stages.questions, task: task, pages: nil)
         let runner = PipelineRunner(chat: orchestrator, decisions: system.decisions, stages: system.stages)
-        let response = try await runner.run(
+        let (_, runReceipt) = try await runner.runWithReceipt(
             parsed,
             graph: graphName,
             origin: RequestOrigin(source: "graphql", endpoint: "/v1/graphql", stream: false),
             sessionId: nil
         )
-        if let recorded = await orchestrator.telemetry.coreState.runReceipts.last {
-            return recorded
-        }
-        return ComposeRunReceipt(
-            id: "run-0",
-            graph: graphName,
-            startedAt: Date(),
-            ms: response.receipt.ms,
-            status: "ok",
-            steps: response.receipt.stages.map(ComposeRunStepReceipt.init)
-        )
+        return runReceipt
     }
 
     private static func runGraphMutation(
@@ -73,22 +81,12 @@ extension GraphQLExecutor {
     ) async throws(BasaltError) -> ComposeRunReceipt {
         let input = try GraphInput(text: text, questions: stages.questions, task: task).validated()
         let runner = GraphRunner(chat: orchestrator, system: graphSystem, services: services)
-        let response = try await runner.run(
+        let (_, runReceipt) = try await runner.runWithReceipt(
             input,
             origin: RequestOrigin(source: "graphql", endpoint: "/v1/graphql", stream: false),
             sessionId: nil
         )
-        if let recorded = await orchestrator.telemetry.coreState.runReceipts.last {
-            return recorded
-        }
-        return ComposeRunReceipt(
-            id: "run-0",
-            graph: response.graph,
-            startedAt: Date(),
-            ms: response.ms,
-            status: response.cancelled ? "cancelled" : "ok",
-            steps: response.steps.sorted { $0.index < $1.index }.map(ComposeRunStepReceipt.init)
-        )
+        return runReceipt
     }
 }
 
@@ -100,6 +98,7 @@ extension GraphQLExecutor {
         }
         let opName = json["operationName"] as? String
         let rawVars = json["variables"] as? [String: Any] ?? [:]
+        try GraphQLQueryLimits.validateRawRequest(query: query, operationName: opName, variables: rawVars)
         return GraphQLRequest(query: query, operationName: opName, variables: Self.convertVariables(rawVars))
     }
 
@@ -117,10 +116,11 @@ extension GraphQLExecutor {
         case let b as Bool: return .bool(b)
         case let num as NSNumber:
             if CFBooleanGetTypeID() == CFGetTypeID(num) { return .bool(num.boolValue) }
-            if floor(num.doubleValue) == num.doubleValue && abs(num.doubleValue) <= Double(Int.max) {
+            let doubleVal = num.doubleValue
+            if doubleVal.isFinite, floor(doubleVal) == doubleVal, abs(doubleVal) < 9223372036854775808.0 {
                 return .int(num.intValue)
             }
-            return .double(num.doubleValue)
+            return .double(doubleVal.isFinite ? doubleVal : 0)
         case let s as String: return .string(s)
         case let arr as [Any]: return .array(arr.map(convertToMap))
         case let dict as [String: Any]:
@@ -161,7 +161,7 @@ extension GraphQLExecutor {
             switch n.storageType {
             case .bool: return n.boolValue
             case .int: return n.intValue
-            case .double, .unknown: return n.doubleValue
+            case .double, .unknown: return n.doubleValue.isFinite ? n.doubleValue : 0
             }
         case .string(let s): return s
         case .array(let items): return items.map(mapToJSONObject)

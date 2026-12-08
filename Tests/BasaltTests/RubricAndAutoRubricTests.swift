@@ -62,7 +62,7 @@ struct RubricSchemaAndEvaluatorTests {
 
         let captured = Mutex<[ContainerLaunchSpec]>([])
         let driver = StubRubricSandboxDriver(exitCode: 0) { spec in captured.withLock { $0.append(spec) } }
-        let evaluator = RubricEvaluator(rubric: rubric, codeDriver: driver)
+        let evaluator = RubricEvaluator(rubric: rubric, codeDriver: driver, allowCodeSandbox: true)
 
         let goodJSON = "<answer>{\"answer\": 42.02, \"unit\": \"kg\"}</answer>"
         let jsonTask = RLVRTask(prompt: "Return weight", answer: "42")
@@ -479,5 +479,306 @@ private final class RubricMCPCapturer: Sendable {
 
     func capture(_ line: String) {
         lock.withLock { $0.append(line) }
+    }
+}
+
+private final class BlockingSandboxDriver: ContainerRuntimeDriving {
+    private let stoppedLock = Mutex<[String]>([])
+    private let state = Mutex<(cont: CheckedContinuation<Void, Never>?, done: Bool)>((nil, false))
+
+    var stoppedNames: [String] { stoppedLock.withLock { $0 } }
+
+    func probe(requested: ContainerRuntimeKind) async -> [ContainerRuntimeProbeResult] { [] }
+    func login(registry: String, username: String, token: String, runtime: ContainerRuntimeKind) async throws -> ContainerRuntimeKind { .docker }
+
+    func run(spec: ContainerLaunchSpec, environment: [String: String], runtime: ContainerRuntimeKind) async throws -> ContainerExecutionResult {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let alreadyDone = state.withLock { s -> Bool in
+                    if s.done { return true }
+                    s.cont = cont
+                    return false
+                }
+                if alreadyDone { cont.resume() }
+            }
+        } onCancel: {
+            self.releaseWaiter()
+        }
+        return ContainerExecutionResult(exitCode: 137, stdout: "", stderr: "", runtime: .docker)
+    }
+
+    func stop(name: String, runtime: ContainerRuntimeKind) async {
+        stoppedLock.withLock { $0.append(name) }
+        releaseWaiter()
+    }
+
+    private func releaseWaiter() {
+        state.withLock { s -> CheckedContinuation<Void, Never>? in
+            s.done = true
+            let pending = s.cont
+            s.cont = nil
+            return pending
+        }?.resume()
+    }
+}
+
+@Suite("Wave 11 Domain 7 Security P0/P1 Regressions (SFA-W11-7)")
+struct RubricSecurityRegressionTests {
+    @Test("P0-1: Code sandbox is fail-closed by default across evaluator, REST, MCP, and CLI; empty tests and image overrides fail")
+    func codeSandboxFailClosedAndOverrides() async throws {
+        let shaA = String(repeating: "a", count: 64)
+        let shaB = String(repeating: "b", count: 64)
+        let imgA = "python:3.12-slim@sha256:\(shaA)"
+        let imgB = "python:3.12-slim@sha256:\(shaB)"
+        let invocations = Mutex<Int>(0)
+        let driver = StubRubricSandboxDriver(exitCode: 0) { _ in invocations.withLock { $0 += 1 } }
+        let rubric = RubricDefinition(criteria: [
+            RubricCriterion(id: "c", weight: 1.0, spec: .code(image: imgA, timeoutSeconds: 5, tests: "assert True")),
+        ])
+        let denied = await RubricEvaluator(rubric: rubric, codeDriver: driver).evaluate(task: RLVRTask(prompt: "p", answer: "assert True"), response: "x = 1")
+        #expect(!denied.rlvrScore.passed && denied.criteria[0].score == 0.0 && invocations.withLock { $0 } == 0)
+
+        let emptyRubric = RubricDefinition(criteria: [
+            RubricCriterion(id: "c", weight: 1.0, spec: .code(image: imgA, timeoutSeconds: 5, tests: "   ")),
+        ])
+        let emptyRes = await RubricEvaluator(rubric: emptyRubric, codeDriver: driver, allowCodeSandbox: true)
+            .evaluate(task: RLVRTask(prompt: "p", answer: " \n "), response: "x = 1")
+        #expect(!emptyRes.rlvrScore.passed && emptyRes.criteria[0].score == 0.0 && invocations.withLock { $0 } == 0)
+
+        let directEmpty = await CodeSandboxRLVRVerifier(driver: driver, defaultImage: imgA).score(task: RLVRTask(prompt: "p", answer: ""), response: "x = 1")
+        #expect(!directEmpty.passed && directEmpty.scalar == 0.0 && invocations.withLock { $0 } == 0)
+
+        let overrideTask = RLVRTask(prompt: "p", answer: "assert True", metadata: ["image": imgB])
+        let overrideRes = await RubricEvaluator(rubric: rubric, codeDriver: driver, allowCodeSandbox: true).evaluate(task: overrideTask, response: "x = 1")
+        #expect(!overrideRes.rlvrScore.passed && overrideRes.criteria[0].score == 0.0 && invocations.withLock { $0 } == 0)
+        #expect(throws: BasaltError.self) { try CodeSandboxRLVRVerifier.validateTasks([overrideTask], defaultImage: imgA) }
+
+        let okRes = await RubricEvaluator(rubric: rubric, codeDriver: driver, allowCodeSandbox: true)
+            .evaluate(task: RLVRTask(prompt: "p", answer: "assert True"), response: "x = 1")
+        #expect(okRes.rlvrScore.passed && invocations.withLock { $0 } == 1)
+    }
+
+    @Test("P0-1: REST /v1/models/rubric/score and MCP rubric_score refuse .code criteria; CLI quality & grpo require opt-in")
+    func serverAndCLICodeSandboxGating() async throws {
+        let sha = String(repeating: "e", count: 64)
+        let img = "python:3.12-slim@sha256:\(sha)"
+        let codeRubricJSON = #"{"name":"code-r","criteria":[{"id":"c","weight":1.0,"kind":"code","image":"\#(img)","tests":"assert True"}]}"#
+        let engine = try await TinyModel.engine(.qwen3)
+        let orchestrator = ModelOrchestratorActor(engine: engine)
+        let cfg = try ServerConfig(modelPath: "tiny-qwen3", apiKey: "admin-key")
+        let app = Application(router: RESTServer(orchestrator: orchestrator, config: cfg).makeRouter())
+        try await app.test(.router) { client in
+            let headers: HTTPFields = [.contentType: "application/json", .authorization: "Bearer admin-key"]
+            let body = #"{"rubric":\#(codeRubricJSON),"prompt":"p","response":"x=1"}"#
+            try await client.execute(uri: "/v1/models/rubric/score", method: .post, headers: headers, body: ByteBuffer(string: body)) {
+                #expect($0.status == .badRequest)
+            }
+            let badEnv = #"{"rubric":{"criteria":[{"id":"s","weight":1.0,"kind":"json_schema","schema":null}]}}"#
+            try await client.execute(uri: "/v1/models/rubric/validate", method: .post, headers: headers, body: ByteBuffer(string: badEnv)) {
+                #expect($0.status == .badRequest)
+                #expect(!String(buffer: $0.body).contains("keyNotFound"))
+            }
+        }
+        let capturer = RubricMCPCapturer()
+        let mcp = MCPServer(orchestrator: orchestrator) { capturer.capture($0) }
+        await mcp.dispatch(#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rubric_score","arguments":{"rubric":\#(codeRubricJSON),"prompt":"p","response":"x=1"}}}"#)
+        #expect(capturer.lines.first?.contains("\"error\"") == true)
+
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "rubric-gate-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let rPath = scratch.appending(component: "code-rubric.json").path
+        try Data(codeRubricJSON.utf8).write(to: URL(fileURLWithPath: rPath))
+        #expect(throws: (any Error).self) { _ = try QualitySubcommand.parse(["m", "--reference", "r.jsonl", "--rubric", rPath]) }
+        let okQuality = try QualitySubcommand.parse(["m", "--reference", "r.jsonl", "--rubric", rPath, "--allow-code-sandbox", "--sandbox-image", img])
+        #expect(okQuality.allowCodeSandbox && okQuality.sandboxImage == img)
+        #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["m", "--grpo", "--grpo-verifier", "rubric", "--grpo-rubric", rPath]) }
+        let okTrain = try TrainSubcommand.parse(["m", "--grpo", "--grpo-verifier", "rubric", "--grpo-rubric", rPath, "--allow-code-sandbox"])
+        #expect(okTrain.buildGRPOConfig(method: nil, effectiveLR: 1e-4).allowCodeSandbox)
+    }
+
+    @Test("P0-2 & P1-5: Hardened container flags, scrubbed env, trusted PATH lookup, bounded pipes, grandchild non-hang, and timeout kill")
+    func containerHardeningTimeoutAndPipeSafety() async throws {
+        let sha = String(repeating: "f", count: 64)
+        let ref = try ContainerImageRef.parse("docker.io/library/python@sha256:\(sha)")
+        let spec = ContainerLaunchSpec(name: "sb", image: ref, command: ["python3"])
+        let dockerArgs = ContainerRuntimeCommandBuilder.runArguments(runtime: .docker, spec: spec)
+        for flag in ["--pull=never", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--read-only", "--init"] {
+            #expect(dockerArgs.contains(flag))
+        }
+        let scrubbed = ContainerRuntimeCommandBuilder.scrubbedEnvironment(from: [
+            "HOME": "/Users/test", "HF_TOKEN": "hf_secret", "BASALT_API_KEY": "sk_secret", "PATH": "/tmp/evil:/usr/bin",
+        ])
+        #expect(scrubbed["HF_TOKEN"] == nil && scrubbed["BASALT_API_KEY"] == nil && scrubbed["HOME"] == "/Users/test")
+        #expect(scrubbed["PATH"] == ContainerRuntimeCommandBuilder.defaultScrubbedPATH)
+        let found = ContainerRuntimeCommandBuilder.lookupExecutable("docker", environmentPATH: "/tmp/evil") {
+            $0 == "/tmp/evil/docker" || $0 == "/usr/local/bin/docker"
+        }
+        #expect(found == "/usr/local/bin/docker")
+
+        let envOut = try await ContainerRuntimeDriver.executeProcess(executable: "/usr/bin/env", arguments: [])
+        #expect(envOut.code == 0 && !envOut.stdout.contains("HF_TOKEN=") && !envOut.stdout.contains("BASALT_API_KEY="))
+        let cappedOut = try await ContainerRuntimeDriver.executeProcess(
+            executable: "/bin/sh", arguments: ["-c", "yes | head -c 200000"], maxOutputBytes: 1024
+        )
+        #expect(cappedOut.stdout.utf8.count <= 1024)
+        let grandchildOut = try await ContainerRuntimeDriver.executeProcess(
+            executable: "/bin/sh", arguments: ["-c", "(sleep 5 &); echo ok"], maxOutputBytes: 1024
+        )
+        #expect(grandchildOut.code == 0)
+
+        let readyPath = FileManager.default.temporaryDirectory.appending(path: "basalt-cancel-\(UUID().uuidString).ready").path
+        defer { try? FileManager.default.removeItem(atPath: readyPath) }
+        let cancelHit = Mutex(false)
+        let start = ContinuousClock.now
+        let task = Task {
+            try await ContainerRuntimeDriver.executeProcess(
+                executable: "/bin/sh",
+                arguments: ["-c", "trap '' TERM; printf ok > \"$1\"; sleep 30", "_", readyPath],
+                maxOutputBytes: 0,
+                onCancel: { cancelHit.withLock { $0 = true } }
+            )
+        }
+        while !FileManager.default.fileExists(atPath: readyPath), ContinuousClock.now - start < .seconds(5) {
+            await Task.yield()
+        }
+        task.cancel()
+        _ = try? await task.value
+        #expect(ContinuousClock.now - start < .seconds(5))
+        #expect(cancelHit.withLock { $0 })
+
+        let blockingDriver = BlockingSandboxDriver()
+        let verifier = CodeSandboxRLVRVerifier(driver: blockingDriver, defaultImage: "python:3.12@sha256:\(sha)", defaultTimeoutSeconds: 1)
+        let timedOut = await verifier.score(task: RLVRTask(prompt: "p", answer: "assert True"), response: "x = 1")
+        #expect(!timedOut.passed && !blockingDriver.stoppedNames.isEmpty)
+    }
+
+    @Test("P0-3, P0-4, P1-6 & P2-11: Boolean/invalid schema fragments, duplicate JSON keys, $ref budget/cycles, and regex guards")
+    func jsonSchemaCrashAndDoSRegressions() throws {
+        let boolTrue = try RubricDefinition.decodeAndValidate(
+            from: Data(#"{"name":"b","criteria":[{"id":"s","weight":1,"kind":"json_schema","schema":true}]}"#.utf8)
+        )
+        #expect(RubricEvaluator(rubric: boolTrue).evaluateSync(task: RLVRTask(prompt: "p", answer: ""), response: #"{"x":1}"#).rlvrScore.passed)
+        for badSchema in ["false", "null", "123", "[1,2]"] {
+            let payload = Data(#"{"name":"b","criteria":[{"id":"s","weight":1,"kind":"json_schema","schema":\#(badSchema)}]}"#.utf8)
+            #expect(throws: BasaltError.self) { _ = try RubricDefinition.decodeAndValidate(from: payload) }
+        }
+
+        let dupPropsSchema = #"{"type":"object","properties":{"a":{"type":"number"},"a":{"type":"integer"}},"const":{"a":2,"a":2},"minProperties":1,"maxProperties":1}"#
+        #expect(RubricJSONSchemaValidator.matches(candidateJSON: #"{"a":1,"a":2}"#, schemaJSON: dupPropsSchema))
+        let minTwoSchema = #"{"type":"object","minProperties":2}"#
+        #expect(!RubricJSONSchemaValidator.matches(candidateJSON: #"{"a":1,"a":2}"#, schemaJSON: minTwoSchema))
+
+        let cycleSchema = ##"{"$defs":{"a":{"$ref":"#/$defs/a"}},"$ref":"#/$defs/a"}"##
+        #expect(!RubricJSONSchemaValidator.matches(candidateJSON: "{}", schemaJSON: cycleSchema))
+
+        var defs: [String] = [#""d0":{"type":"object"}"#]
+        for i in 1 ... 16 {
+            defs.append(##""d\##(i)":{"allOf":[{"$ref":"#/$defs/d\##(i - 1)"},{"$ref":"#/$defs/d\##(i - 1)"}]}"##)
+        }
+        let diamondSchema = ##"{"$defs":{\##(defs.joined(separator: ","))},"$ref":"#/$defs/d16"}"##
+        #expect(!RubricJSONSchemaValidator.matches(candidateJSON: "{}", schemaJSON: diamondSchema))
+
+        let longPattern = String(repeating: "a", count: 513)
+        let badRegexRubric = RubricDefinition(criteria: [RubricCriterion(id: "r", weight: 1, spec: .regex(pattern: longPattern))])
+        #expect(throws: BasaltError.self) { try badRegexRubric.validate() }
+        #expect(!RubricEvaluator.matchesRegex("a", pattern: longPattern, caseSensitive: true))
+        #expect(!RubricEvaluator.matchesRegex(String(repeating: "a", count: 65_000), pattern: "a", caseSensitive: true))
+    }
+}
+
+@Suite("Wave 11 Domain 7 RLVR, Numerics, KTO & File Safety Regressions (SFA-W11-7)")
+struct RubricRLVRAndNumericsRegressionTests {
+    @Test("P1-8 & P2-9: Weight overflow, totalWeight > 0, GDPO Double accumulation & __dapo_length collision, recalibrate non-collapse & judge")
+    func numericsGDPOCollisionAndRecalibrate() throws {
+        let zeroRubric = RubricDefinition(criteria: [RubricCriterion(id: "z", weight: 0.0, spec: .forbids(terms: ["x"]))])
+        #expect(throws: BasaltError.self) { try zeroRubric.validate() }
+        let hugeWeightRubric = RubricDefinition(criteria: [RubricCriterion(id: "h", weight: 1e40, spec: .forbids(terms: ["x"]))])
+        #expect(throws: BasaltError.self) { try hugeWeightRubric.validate() }
+        let overflowSumRubric = RubricDefinition(criteria: [
+            RubricCriterion(id: "a", weight: 2e38, spec: .forbids(terms: ["x"])),
+            RubricCriterion(id: "b", weight: 2e38, spec: .forbids(terms: ["y"])),
+        ])
+        #expect(throws: BasaltError.self) { try overflowSumRubric.validate() }
+
+        let largeGDPO = RLVRAdvantageMath.gdpo(
+            channelMatrix: [[1, 0, 1, 0], [0, 1, 1, 0]],
+            weights: [Float(2e38), Float(2e38)]
+        )
+        #expect(largeGDPO.allSatisfy(\.isFinite) && largeGDPO[2] > largeGDPO[3])
+
+        let scores = [
+            RLVRScore(scalar: 1, channels: [RLVRRewardChannel(name: "length", value: 1, weight: 1)]),
+            RLVRScore(scalar: 1, channels: [RLVRRewardChannel(name: "length", value: 1, weight: 1)]),
+        ]
+        let channels = RLVRAdvantageMath.resolveGDPOChannels(scores: scores, penalties: [0, -1], includeLength: true)
+        #expect(channels.names == ["length", "__dapo_length"] && channels.matrix.count == 2)
+
+        let judgeRubric = RubricDefinition(criteria: [RubricCriterion(id: "j", weight: 1.0, spec: .llmJudge(question: "good?"))])
+        let invertedPairs = [PreferencePair(prompt: "p", chosen: "bad", rejected: "good")]
+        let noCollapse = try AutoRubricCore.recalibrate(
+            rubric: judgeRubric,
+            pairs: invertedPairs,
+            options: RubricCalibrationOptions(regularization: 10.0, steps: 50),
+            judge: { _, resp, _ in resp == "good" ? RubricJudgeLogits(yes: 5, no: 0) : RubricJudgeLogits(yes: 0, no: 5) }
+        )
+        #expect(noCollapse.rubric.totalWeight > 0)
+        let judgeReport = try AutoRubricCore.generateReport(
+            pairs: [PreferencePair(prompt: "p", chosen: "good", rejected: "bad")],
+            existingRubric: judgeRubric,
+            recalibrate: false,
+            judge: { _, resp, _ in resp == "good" ? RubricJudgeLogits(yes: 4, no: 0) : RubricJudgeLogits(yes: 0, no: 4) }
+        )
+        #expect(judgeReport.accuracyAfter == 1.0 && judgeReport.meanMarginAfter > 0)
+    }
+
+    @Test("P1-7, P2-10 & P2-11: Per-task rubric fail-fast, CLI --dpo-rubric/--min-rubric-margin, KTO filtering, and O_NOFOLLOW file safety")
+    func perTaskRubricKTOFilterAndFileSafety() throws {
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "rubric-p2-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+
+        var badCfg = GRPOConfig()
+        badCfg.verifier = .rubric
+        let badTasks = [RLVRTask(prompt: "p", answer: "a", metadata: ["rubric": "{invalid json"])]
+        #expect(throws: BasaltError.self) { _ = try AutoRubricSynthesizer.resolveGRPORubrics(for: badCfg, tasks: badTasks) }
+
+        let sha = String(repeating: "d", count: 64)
+        let codeMeta = #"{"name":"t","criteria":[{"id":"c","weight":1,"kind":"code","image":"python:3.12@sha256:\#(sha)","tests":"assert True"}]}"#
+        let codeTasks = [RLVRTask(prompt: "p", answer: "assert True", metadata: ["rubric": codeMeta])]
+        #expect(throws: BasaltError.self) { _ = try AutoRubricSynthesizer.resolveGRPORubrics(for: badCfg, tasks: codeTasks) }
+        badCfg.allowCodeSandbox = true
+        let resolved = try AutoRubricSynthesizer.resolveGRPORubrics(for: badCfg, tasks: codeTasks)
+        #expect(resolved.hasCodeCriterion)
+
+        let rubric = RubricDefinition(criteria: [RubricCriterion(id: "ok", weight: 1.0, spec: .containsAll(terms: ["valid"]))])
+        let rubricPath = scratch.appending(component: "dpo-rubric.json").path
+        try rubric.save(to: rubricPath)
+        let dpoCmd = try TrainSubcommand.parse([
+            "org/model", "--dpo-pairs", "pairs.jsonl", "--dpo-rubric", rubricPath, "--min-rubric-margin", "0.25",
+        ])
+        let dpoCfg = dpoCmd.buildDPOConfig(pairsPath: "pairs.jsonl", method: nil, effectiveLR: 1e-4, outputPath: nil, initialAdapterPath: nil)
+        #expect(dpoCfg.rubricPath == rubricPath && dpoCfg.minRubricMargin == 0.25 && dpoCfg.rubric != nil)
+        #expect(throws: (any Error).self) { _ = try TrainSubcommand.parse(["org/model", "--dpo-pairs", "pairs.jsonl", "--min-rubric-margin", "0.5"]) }
+
+        let ktoExamples = [
+            BinaryFeedbackExample(prompt: "p1", completion: "valid answer", desirable: true),
+            BinaryFeedbackExample(prompt: "p2", completion: "wrong answer", desirable: true),
+            BinaryFeedbackExample(prompt: "p3", completion: "wrong answer", desirable: false),
+            BinaryFeedbackExample(prompt: "p4", completion: "valid answer", desirable: false),
+        ]
+        let ktoSummary = AutoRubricSynthesizer.filterAndScoreKTOExamplesSync(ktoExamples, rubric: rubric, minMargin: 0.0)
+        #expect(ktoSummary.kept.count == 2 && ktoSummary.filteredCount == 2)
+
+        let linkPath = scratch.appending(component: "rubric-link.json").path
+        try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: rubricPath)
+        #expect(throws: BasaltError.self) { _ = try RubricDefinition.load(from: linkPath) }
+        #expect(throws: BasaltError.self) { _ = try RubricDefinition.load(from: scratch.path) }
+        let tracePath = scratch.appending(component: "traces.jsonl").path
+        try Data(#"{"prompt":"p","response":"r"}"#.utf8).write(to: URL(fileURLWithPath: tracePath))
+        let traceLink = scratch.appending(component: "traces-link.jsonl").path
+        try FileManager.default.createSymbolicLink(atPath: traceLink, withDestinationPath: tracePath)
+        #expect(throws: BasaltError.self) { _ = try AutoRubricCore.loadFailureTraces(from: traceLink) }
+        #expect(throws: BasaltError.self) { _ = try AutoRubricCore.loadFailureTraces(from: scratch.path) }
     }
 }

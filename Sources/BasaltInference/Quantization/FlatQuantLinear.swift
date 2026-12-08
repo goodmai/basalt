@@ -1,6 +1,7 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 package enum FlatQuantKernels {
@@ -276,11 +277,12 @@ package enum FlatQuantCalibrator {
         mode: QuantizationMode = .affine,
         clipQuantile: Float? = nil
     ) -> FlatQuantLinear {
+        precondition(mode != .nvfp4, "FlatQuantCalibrator does not support .nvfp4")
         let qType: DType = linear.weight.dtype == .float64 ? .float32 : linear.weight.dtype
         let factors = calibrateFactors(weight: linear.weight, activations: activations, clipQuantile: clipQuantile)
         let wConj = conjugateWeight(linear.weight, factors: factors).asType(qType)
-        let (wq, scales, biases) = MLX.quantized(wConj, groupSize: groupSize, bits: bits, mode: mode)
-        let packed = MACaQPackedWeights(weight: wq, scales: scales, biases: biases)
+        let packed = MACaQPackedWeights.quantized(
+            wConj, groupSize: groupSize, bits: bits, mode: mode, scaleDType: qType)
         let basis = FlatQuantBasis(
             p1: factors.p1.asType(qType),
             p2: factors.p2.asType(qType),
@@ -355,6 +357,7 @@ package final class FlatQuantLinear: QuantizedLinear {
         let (outputs, inputs) = linear.shape
         let groups = inputs / spec.groupSize
         let qMode = spec.quantizationMode
+        precondition(qMode != .nvfp4, "FlatQuantLinear does not support .nvfp4")
         let sType = spec.resolvedScaleDType
         let factorType: DType = sType.isFloatingPoint ? sType : .bfloat16
         let weight = MLXArray.zeros([outputs, (inputs * spec.bits) / 32], dtype: .uint32)
@@ -395,8 +398,11 @@ package final class FlatQuantLinear: QuantizedLinear {
         if weight.ndim == 2, weight.dim(0) == 0 || weight.dim(1) == 0 {
             return MLXArray.zeros([weight.dim(0), (weight.dim(1) * 32) / max(1, bits)], dtype: .float32)
         }
+        let quant = BaseConfiguration.Quantization(groupSize: self.groupSize, bits: self.bits, mode: self.mode)
         let deq: () -> MLXArray = {
-            dequantized(self.weight, scales: self.scales, biases: self.biases, groupSize: self.groupSize, bits: self.bits, mode: self.mode).asType(.float32)
+            UniversalSourceReader.dequantizeWithGlobalScale(
+                self.weight, scales: self.scales, biases: self.biases,
+                globalScale: self.globalScale, quantization: quant, dtype: .float32)
         }
         var wTilde = (Device.defaultDevice() == .gpu && (scales.dtype == .float64 || biases?.dtype == .float64))
             ? Device.withDefaultDevice(.cpu, deq) : deq()
@@ -426,6 +432,7 @@ package final class FlatQuantLinear: QuantizedLinear {
         bits: Int,
         mode: QuantizationMode
     ) {
+        precondition(mode != .nvfp4, "FlatQuantLinear does not support .nvfp4")
         self._p1.wrappedValue = basis.p1
         self._p2.wrappedValue = basis.p2
         self._clipBounds.wrappedValue = basis.clipBounds

@@ -313,6 +313,7 @@ public struct GRPOConfig: Sendable, Equatable {
     public var formatRewardWeight: Float = 0.0
     public var enableThinking: Bool = false
     public var sandboxImage: String?
+    public var allowCodeSandbox: Bool = false
     public var rubricPath: String?
     public var rubric: RubricDefinition?
     public var rounds: Int = 8

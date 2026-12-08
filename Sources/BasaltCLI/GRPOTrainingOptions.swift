@@ -53,6 +53,9 @@ struct GRPOTrainingOptions: ParsableArguments {
     @Option(name: .customLong("grpo-sandbox-image"), help: "Pinned @sha256: container image for --grpo-verifier code")
     var grpoSandboxImage: String?
 
+    @Flag(name: .customLong("allow-code-sandbox"), help: "Allow executing pinned container sandboxes for .code rubric criteria")
+    var allowCodeSandbox = false
+
     @Option(name: .customLong("grpo-rubric"), help: "Declarative rubric JSON file for --grpo-verifier rubric (#1177)")
     var grpoRubric: String?
 
@@ -113,10 +116,14 @@ struct GRPOTrainingOptions: ParsableArguments {
             throw ValidationError("--grpo-verifier code requires --grpo-sandbox-image with an @sha256: digest or --grpo-tasks-file with per-task pinned images")
         }
         if let grpoRubric {
+            let def: RubricDefinition
             do {
-                _ = try RubricDefinition.load(from: grpoRubric, prefix: "grpo")
+                def = try RubricDefinition.load(from: grpoRubric, prefix: "grpo")
             } catch {
                 throw ValidationError(error.localizedDescription)
+            }
+            if def.containsCodeCriterion, !allowCodeSandbox, grpoVerifier != .code {
+                throw ValidationError("--grpo-rubric contains a code criterion; pass --allow-code-sandbox to enable container execution")
             }
         }
         if isEnabled, grpoVerifier == .rubric, grpoRubric == nil, grpoTasksFile == nil {
@@ -127,7 +134,9 @@ struct GRPOTrainingOptions: ParsableArguments {
     private func requireValid(_ condition: Bool, _ message: String) throws {
         guard condition else { throw ValidationError(message) }
     }
+}
 
+extension GRPOTrainingOptions {
     func makeConfig(seed: UInt64, effectiveLR: Float) -> GRPOConfig {
         let resolvedLossType: GRPOLossType = grpoLossType ?? (dapo ? .dapo : .grpo)
         let isDAPO = dapo || resolvedLossType == .dapo
@@ -153,6 +162,7 @@ struct GRPOTrainingOptions: ParsableArguments {
         config.formatRewardWeight = grpoFormatWeight
         config.enableThinking = grpoEnableThinking
         config.sandboxImage = grpoSandboxImage
+        config.allowCodeSandbox = allowCodeSandbox || grpoVerifier == .code
         config.rubricPath = grpoRubric
         config.rubric = grpoRubric.flatMap { try? RubricDefinition.load(from: $0, prefix: "grpo") }
         config.tasks = grpoTasksFile.map { .file($0) } ?? .arithmetic(count: grpoTasks, seed: seed)
@@ -178,20 +188,7 @@ struct GRPOTrainingOptions: ParsableArguments {
             let verifier = CodeSandboxRLVRVerifier(defaultImage: grpoSandboxImage, formatWeight: fmt)
             return (nil, { task, output in await verifier.score(task: task, response: output) })
         case .rubric:
-            let base = try grpoRubric.map { try RubricDefinition.load(from: $0, prefix: "grpo") }
-            var hasCode = base?.containsCodeCriterion == true
-            for task in tasks {
-                if let raw = task.metadata["rubric"], !raw.isEmpty {
-                    let parsed = try RubricDefinition.decodeAndValidate(from: Data(raw.utf8), prefix: "grpo")
-                    if parsed.containsCodeCriterion { hasCode = true }
-                } else if base == nil {
-                    throw BasaltError.invalidRequestStructure(details: "grpo: rubric task is missing --grpo-rubric and metadata.rubric")
-                }
-            }
-            if hasCode {
-                let scorer = try AutoRubricSynthesizer.makeGRPOAsyncScorer(config: makeConfig(seed: 42, effectiveLR: 1e-4))
-                return (nil, scorer)
-            }
+            _ = try AutoRubricSynthesizer.resolveGRPORubrics(for: makeConfig(seed: 42, effectiveLR: 1e-4), tasks: tasks)
             return (nil, nil)
         }
     }

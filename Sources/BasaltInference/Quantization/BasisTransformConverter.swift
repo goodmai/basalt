@@ -131,18 +131,19 @@ extension BasisTransformConverter {
                 let acts = boxes[item.groupKey].flatMap { $0.samples.isEmpty ? nil : concatenated($0.samples, axis: 0) }
                 let factors = FlatQuantCalibrator.calibrateFactors(weight: dense, activations: acts, alpha: alpha)
                 let wConj = FlatQuantCalibrator.conjugateWeight(dense, factors: factors).asType(saveType)
-                let (wq, scales, biases) = MLX.quantized(wConj, groupSize: groupSize, bits: bits, mode: .affine)
+                let packed = MACaQPackedWeights.quantized(
+                    wConj, groupSize: groupSize, bits: bits, mode: .affine, scaleDType: saveType)
                 let basis = FlatQuantBasis(
                     p1: factors.p1.asType(saveType), p2: factors.p2.asType(saveType), clipBounds: factors.clipBounds)
                 let layer = FlatQuantLinear(
-                    packed: MACaQPackedWeights(weight: wq, scales: scales, biases: biases),
+                    packed: packed,
                     bias: bias, basis: basis, groupSize: groupSize, bits: bits, mode: .affine)
                 eval(layer)
                 try PVTuner.swapModule(item.path, with: layer, in: root)
                 var spec = FlatQuantLayerSpec(
                     bits: bits, groupSize: groupSize, mode: .affine,
                     d1: factors.p1.dim(0), d2: factors.p2.dim(0), hasClipBounds: factors.clipBounds != nil)
-                spec.scaleDType = "\(scales.dtype)"
+                spec.scaleDType = "\(packed.scales.dtype)"
                 spec.hasBias = bias != nil
                 manifest[item.path] = spec
             }
@@ -351,7 +352,9 @@ extension BasisTransformConverter {
         }
         return (tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor, 1)
     }
+}
 
+extension BasisTransformConverter {
     static func decodeUntouchedQuantized(
         base: String,
         tensor: MLXArray,
@@ -363,17 +366,59 @@ extension BasisTransformConverter {
         let alt = base.hasPrefix("language_model.") ? String(base.dropFirst("language_model.".count)) : "language_model.\(base)"
         let biases = arrays["\(base).biases"]
         let globalScale = arrays["\(base).global_scale"]
-        let q = context.perLayer?.quantization(layer: base) ?? context.perLayer?.quantization(layer: alt)
-        let bits = q?.bits ?? ((tensor.dim(-1) * 32) / max(1, scales.dim(-1) * 64))
-        let group = q?.groupSize ?? 64
-        let mode = q?.mode ?? (scales.dtype == .uint8 && biases == nil ? .mxfp4 : .affine)
-        let quant = BaseConfiguration.Quantization(groupSize: group, bits: bits, mode: mode)
+        let count = 2 + (biases != nil ? 1 : 0) + (globalScale != nil ? 1 : 0)
+        if biases == nil, globalScale == nil, scales.dtype.isFloatingPoint {
+            let groupSize = max(1, (tensor.dim(-1) * 8) / max(1, scales.dim(-1)))
+            return (NF4Metal.dequantized(tensor, scales: scales, groupSize: groupSize).asType(dtype), count)
+        }
+        let configured = context.perLayer?.quantization(layer: base) ?? context.perLayer?.quantization(layer: alt)
         let isDirect = context.directGlobalScaled.contains(base) || context.directGlobalScaled.contains(alt)
+        let quant = inferUntouchedQuantization(
+            packed: tensor, scales: scales, biases: biases,
+            globalScale: globalScale, configured: configured, isDirectGlobalScale: isDirect)
         let deq = isDirect
             ? UniversalSourceReader.dequantizeDirectGlobalScale(
                 tensor, scales: scales, biases: biases, globalScale: globalScale, quantization: quant, dtype: dtype)
             : UniversalSourceReader.dequantizeWithGlobalScale(
                 tensor, scales: scales, biases: biases, globalScale: globalScale, quantization: quant, dtype: dtype)
-        return (deq, 2 + (biases != nil ? 1 : 0) + (globalScale != nil ? 1 : 0))
+        return (deq, count)
+    }
+
+    static func inferUntouchedQuantization(
+        packed: MLXArray,
+        scales: MLXArray,
+        biases: MLXArray?,
+        globalScale: MLXArray?,
+        configured: BaseConfiguration.Quantization?,
+        isDirectGlobalScale: Bool
+    ) -> BaseConfiguration.Quantization {
+        let groups = max(1, scales.dim(-1))
+        let bitsPerGroup = (packed.dim(-1) * 32) / groups
+        if let configured,
+           configured.groupSize * configured.bits == bitsPerGroup,
+           (biases != nil) == (configured.mode == .affine),
+           globalScale == nil || configured.mode == .nvfp4 || isDirectGlobalScale
+        {
+            return configured
+        }
+        if biases == nil {
+            if globalScale != nil || isDirectGlobalScale || bitsPerGroup == 64 {
+                return BaseConfiguration.Quantization(groupSize: 16, bits: 4, mode: .nvfp4)
+            }
+            if bitsPerGroup == 256 {
+                return BaseConfiguration.Quantization(groupSize: 32, bits: 8, mode: .mxfp8)
+            }
+            return BaseConfiguration.Quantization(groupSize: 32, bits: 4, mode: .mxfp4)
+        }
+        let candidates = (configured.map { [$0.groupSize] } ?? []) + [64, 32, 128]
+        for group in candidates where group > 0 && bitsPerGroup.isMultiple(of: group) {
+            let bits = bitsPerGroup / group
+            if [2, 3, 4, 5, 6, 8].contains(bits) {
+                return BaseConfiguration.Quantization(groupSize: group, bits: bits, mode: .affine)
+            }
+        }
+        let fallbackGroup = configured?.groupSize ?? 64
+        let fallbackBits = max(2, min(8, bitsPerGroup / max(1, fallbackGroup)))
+        return BaseConfiguration.Quantization(groupSize: fallbackGroup, bits: fallbackBits, mode: .affine)
     }
 }

@@ -36,26 +36,45 @@ enum ServeConfigFile {
     }
 
     static let maxBytes = 256 << 10
+    static let noDefaultConfigFlag = "--no-default-config"
 
     static func expand(_ arguments: [String]) throws(ServeConfigError) -> [String] {
-        guard arguments.first == "serve", let found = configArgument(in: arguments) else { return arguments }
+        guard arguments.first == "serve" else { return arguments }
+        let configs = allConfigArguments(in: arguments)
+        if configs.count > 1 {
+            throw .invalid(
+                file: configs[1].path,
+                issues: [.init(path: "--config", line: nil, column: nil, message: "duplicate --config option; specify at most one config file")]
+            )
+        }
+        guard let found = configs.first, isYAML(found.path) else { return arguments }
         var cli = arguments
         cli.removeSubrange(found.range)
         cli.removeFirst()
-        return ["serve"] + (try tokens(file: found.path, cli: cli)) + cli
+        return ["serve", noDefaultConfigFlag] + (try tokens(file: found.path, cli: cli)) + cli
     }
 
     static func configArgument(in arguments: [String]) -> (range: Range<Int>, path: String)? {
-        for index in arguments.indices {
+        allConfigArguments(in: arguments).first { isYAML($0.path) }
+    }
+
+    static func allConfigArguments(in arguments: [String]) -> [(range: Range<Int>, path: String)] {
+        var found: [(range: Range<Int>, path: String)] = []
+        var index = arguments.startIndex
+        while index < arguments.endIndex {
             let argument = arguments[index]
-            if argument == "--config", index + 1 < arguments.endIndex, isYAML(arguments[index + 1]) {
-                return (index ..< index + 2, arguments[index + 1])
+            if argument == "--" { break }
+            if argument == "--config", index + 1 < arguments.endIndex {
+                found.append((index ..< index + 2, arguments[index + 1]))
+                index += 2
+                continue
             }
-            if argument.hasPrefix("--config="), isYAML(String(argument.dropFirst(9))) {
-                return (index ..< index + 1, String(argument.dropFirst(9)))
+            if argument.hasPrefix("--config=") {
+                found.append((index ..< index + 1, String(argument.dropFirst(9))))
             }
+            index += 1
         }
-        return nil
+        return found
     }
 
     static func isYAML(_ path: String) -> Bool {
@@ -98,6 +117,7 @@ enum ServeConfigFile {
         let cli: [String]
         var tokens: [String] = []
         var issues: [ServeConfigError.Issue] = []
+        private var seenFlags: [String: (path: String, token: String)] = [:]
 
         mutating func root(_ node: Node) {
             guard let mapping = node.mapping else { return issue("", node, "the file must be a mapping of version and defaults") }
@@ -131,13 +151,13 @@ enum ServeConfigFile {
             switch kind {
             case .int(let flag):
                 guard let value = node.int else { return mismatch(path, node, "an integer") }
-                tokens.append("\(flag)=\(value)")
+                record(flag: flag, token: "\(flag)=\(value)", path: path, node: node)
             case .number(let flag):
                 guard let value = node.int.map(Double.init) ?? node.float, value.isFinite else { return mismatch(path, node, "a finite number") }
-                tokens.append("\(flag)=\(value)")
+                record(flag: flag, token: "\(flag)=\(value)", path: path, node: node)
             case .text(let flag):
                 guard let value = node.scalar?.string else { return mismatch(path, node, "a string") }
-                tokens.append("\(flag)=\(Self.expanded(value))")
+                record(flag: flag, token: "\(flag)=\(Self.expanded(value))", path: path, node: node)
             case .list(let flag):
                 let items = node.sequence?.compactMap { $0.scalar?.string }
                 guard let items, items.count == node.sequence?.count else { return mismatch(path, node, "a list of strings") }
@@ -147,6 +167,17 @@ enum ServeConfigFile {
                 let givenOnCLI = [on, off].compactMap { $0 }.contains { flag in cli.contains(flag) }
                 if !givenOnCLI, let token = value ? on : off { tokens.append(token) }
             }
+        }
+
+        private mutating func record(flag: String, token: String, path: String, node: Node) {
+            if let existing = seenFlags[flag] {
+                if existing.token != token {
+                    issue(Self.display(path), node, "conflicts with \(Self.display(existing.path)) (both set \(flag) to different values)")
+                }
+                return
+            }
+            seenFlags[flag] = (path, token)
+            tokens.append(token)
         }
 
         mutating func mismatch(_ path: String, _ node: Node, _ expected: String) {
@@ -182,6 +213,7 @@ extension ServeConfigFile {
         "serve.max_queue": .int("--max-queue"),
         "serve.max_tokens": .int("--max-tokens"),
         "serve.log_level": .text("--log-level"),
+        "serve.duplex_model": .text("--duplex-model"),
         "serve.experimental_samplers": .flag(on: "--experimental-samplers", off: nil),
         "serve.experimental_zero_copy_body": .flag(on: "--experimental-zero-copy-body", off: nil),
         "serve.experimental_smallm_kernel": .flag(on: "--experimental-smallm-kernel", off: nil),

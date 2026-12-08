@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public typealias RubricSyncJudge = @Sendable (RLVRTask, String, RubricCriterion) -> RubricJudgeLogits?
 public typealias RubricAsyncJudge = @Sendable (RLVRTask, String, RubricCriterion) async -> RubricJudgeLogits?
@@ -42,9 +43,13 @@ public struct RubricEvaluationResult: Sendable, Equatable, Codable {
 }
 
 public struct RubricEvaluator: RLVRVerifier, Sendable {
+    public static let maxRegexPatternLength = 512
+    public static let maxRegexInputLength = 64_000
+
     public let rubric: RubricDefinition
     public let formatWeight: Float
     public let codeDriver: any ContainerRuntimeDriving
+    public let allowCodeSandbox: Bool
     public let syncJudge: RubricSyncJudge?
     public let asyncJudge: RubricAsyncJudge?
 
@@ -52,12 +57,14 @@ public struct RubricEvaluator: RLVRVerifier, Sendable {
         rubric: RubricDefinition,
         formatWeight: Float = 0.0,
         codeDriver: any ContainerRuntimeDriving = ContainerRuntimeDriver(),
+        allowCodeSandbox: Bool = false,
         syncJudge: RubricSyncJudge? = nil,
         asyncJudge: RubricAsyncJudge? = nil
     ) {
         self.rubric = rubric
         self.formatWeight = max(0, formatWeight)
         self.codeDriver = codeDriver
+        self.allowCodeSandbox = allowCodeSandbox
         self.syncJudge = syncJudge
         self.asyncJudge = asyncJudge
     }
@@ -128,7 +135,8 @@ public struct RubricEvaluator: RLVRVerifier, Sendable {
         channels.reserveCapacity(results.count + 1)
         for item in results {
             totalWeighted += item.weightedScore
-            channels.append(RLVRRewardChannel(name: item.id, value: Float(item.score), weight: Float(item.weight)))
+            let floatWeight = Float(item.weight)
+            channels.append(RLVRRewardChannel(name: item.id, value: Float(item.score), weight: floatWeight.isFinite ? floatWeight : 0))
         }
         let fmtBonus: Float = if formatWeight > 0, !results.contains(where: { $0.id == "format" }) {
             FormatTagVerifier.appendFormatChannel(to: &channels, response: response, weight: formatWeight)
@@ -136,9 +144,10 @@ public struct RubricEvaluator: RLVRVerifier, Sendable {
             0
         }
         let totalWeight = rubric.totalWeight
-        let normalized = totalWeight > 0 ? min(1.0, max(0.0, totalWeighted / totalWeight)) : 0.0
-        let passed = totalWeight > 0 && normalized >= rubric.passThreshold
-        let rlvr = RLVRScore(scalar: Float(totalWeighted) + fmtBonus, channels: channels, passed: passed)
+        let normalized = totalWeight > 0 && totalWeight.isFinite ? min(1.0, max(0.0, totalWeighted / totalWeight)) : 0.0
+        let passed = totalWeight > 0 && totalWeight.isFinite && normalized >= rubric.passThreshold
+        let rawScalar = Float(totalWeighted) + fmtBonus
+        let rlvr = RLVRScore(scalar: rawScalar.isFinite ? rawScalar : 0, channels: channels, passed: passed)
         return RubricEvaluationResult(rlvrScore: rlvr, normalizedScore: normalized, criteria: results)
     }
 }
@@ -151,8 +160,20 @@ extension RubricEvaluator {
     ) async -> RubricCriterionResult {
         switch criterion.spec {
         case .code(let image, let timeoutSeconds, let tests):
+            guard allowCodeSandbox else {
+                return buildResult(criterion, score: 0.0, detail: "code sandbox execution denied (allowCodeSandbox is false)")
+            }
+            let effectiveTests = (tests?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? (tests ?? "") : task.answer
+            guard !effectiveTests.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return buildResult(criterion, score: 0.0, detail: "code sandbox failed: test harness is empty")
+            }
+            do throws(BasaltError) {
+                _ = try CodeSandboxRLVRVerifier.resolveImage(task: task, pinnedImage: image)
+            } catch {
+                return buildResult(criterion, score: 0.0, detail: "code sandbox failed: \(error.localizedDescription)")
+            }
             let verifier = CodeSandboxRLVRVerifier(driver: codeDriver, defaultImage: image, defaultTimeoutSeconds: timeoutSeconds)
-            let taskForCode = tests.map { RLVRTask(prompt: task.prompt, answer: $0, metadata: task.metadata) } ?? task
+            let taskForCode = RLVRTask(prompt: task.prompt, answer: effectiveTests, metadata: task.metadata)
             let codeScore = await verifier.score(task: taskForCode, response: response)
             let score = codeScore.passed ? 1.0 : 0.0
             return buildResult(criterion, score: score, detail: codeScore.passed ? "sandbox passed" : "sandbox failed")
@@ -252,12 +273,39 @@ extension RubricEvaluator {
     }
 }
 
+private struct RubricRegexCacheKey: Hashable, Sendable {
+    let pattern: String
+    let caseSensitive: Bool
+}
+
+private let rubricRegexCache = Mutex<[RubricRegexCacheKey: NSRegularExpression]>([:])
+
 extension RubricEvaluator {
     static func matchesRegex(_ text: String, pattern: String, caseSensitive: Bool) -> Bool {
-        let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return false }
+        guard pattern.count <= maxRegexPatternLength, text.count <= maxRegexInputLength else {
+            return false
+        }
+        guard let regex = compiledRegex(pattern: pattern, caseSensitive: caseSensitive) else {
+            return false
+        }
         let range = NSRange(text.startIndex ..< text.endIndex, in: text)
         return regex.firstMatch(in: text, range: range) != nil
+    }
+
+    private static func compiledRegex(pattern: String, caseSensitive: Bool) -> NSRegularExpression? {
+        let key = RubricRegexCacheKey(pattern: pattern, caseSensitive: caseSensitive)
+        if let cached = rubricRegexCache.withLock({ $0[key] }) {
+            return cached
+        }
+        let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+        guard let compiled = try? NSRegularExpression(pattern: pattern, options: options) else {
+            return nil
+        }
+        rubricRegexCache.withLock { cache in
+            if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = compiled
+        }
+        return compiled
     }
 
     static func extractJSONCandidate(from response: String, extractAnswer: Bool) -> String {

@@ -44,6 +44,9 @@ extension ServeCommand {
         if model != nil, target != nil {
             throw ValidationError("Pass either --model or a positional model/container argument, not both")
         }
+        if let duplexModel, duplexModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ValidationError("--duplex-model must be a non-empty repo ID or local path")
+        }
         try sessionLog.validateRetention()
         if network.announceReady, mcp { throw ValidationError("--announce-ready writes to stdout, which --mcp uses for JSON-RPC; use one or the other") }
         let adapterSpecs = try Self.adapterSources(adapters)
@@ -69,7 +72,7 @@ extension ServeCommand {
         try kvCache.validateCombination()
         try validateKVSharedRow()
         try validatePagedKV()
-        try validateRingAttention()
+        try validateRingAttention(deferHostfileIfCompose: pipeline.compose != nil)
         try validateMTPCombination()
         try promptCacheDisk.validate(sessionLog: sessionLog.mode)
         guard promptCacheDisk.megabytes == 0 || promptCache.promptCacheMB != 0 else {
@@ -129,11 +132,14 @@ extension ServeCommand {
     @Sendable static func announce(port: Int) {
         FileHandle.standardOutput.write(Data((RESTServer.readyLine(port: port) + "\n").utf8))
     }
+}
 
+extension ServeCommand {
     static func runServers(_ launch: ServerLaunch, orchestrator: any ModelOrchestrating) async throws {
         await orchestrator.telemetry.installDefaultSinkIfEmpty(SwiftMetricsSink())
         defer {
             await withTaskCancellationShield {
+                await launch.duplexSpeech?.unload()
                 await orchestrator.shutdown(deadline: launch.shutdownDeadline)
             }
         }

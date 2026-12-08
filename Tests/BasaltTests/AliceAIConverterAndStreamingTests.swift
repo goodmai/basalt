@@ -111,3 +111,99 @@ struct AliceAIConverterAndStreamingTests {
             .write(to: dir.appendingPathComponent("tokenizer.json"))
     }
 }
+
+extension AliceAIConverterAndStreamingTests {
+    @Test("StreamedSwitchLinear short-circuits zero tokens cleanly and detects GroupLatent gate_proj entry")
+    func streamedSwitchLinearZeroTokensAndGroupLatentEntry() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("stream-zero-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let weightURL = dir.appendingPathComponent("weights.bin")
+        let expertBytes = 4 * 8 * MemoryLayout<Float>.size
+        try Data(repeating: 0, count: 4 * expertBytes).write(to: weightURL)
+        let makeLayout: (String) -> ExpertLayout = { path in
+            ExpertLayout(
+                path: path, numExperts: 4,
+                weight: ExpertTensor(file: 0, offset: 0, expertBytes: expertBytes, shape: [4, 8], dtype: .float32))
+        }
+        let layouts = [
+            makeLayout("model.layers.0.mlp.switch_mlp.up_proj"),
+            makeLayout("model.layers.0.mlp.switch_mlp.gate_proj"),
+            makeLayout("model.layers.0.mlp.switch_mlp.down_proj"),
+        ]
+        let store = try ExpertStore(files: [weightURL], layouts: layouts, capacity: ByteCount(1 << 20))
+        let streamed = StreamedSwitchLinear(store: store, module: 0)
+        let emptyX = MLXArray.zeros([1, 0, 1, 1, 8], dtype: .float32)
+        let emptyIdx = MLXArray([Int32](), [1, 0, 2])
+        let emptyOut = streamed(emptyX, emptyIdx, sortedIndices: false)
+        #expect(emptyOut.shape == [1, 0, 2, 1, 4])
+        #expect(emptyOut.dtype == .float32)
+        #expect(store.stats.hits == 0 && store.stats.misses == 0 && store.stats.bytesRead == .zero)
+
+        let glConfig = GroupLatentMoEConfig(
+            dimensions: .init(hiddenSize: 16, latentSize: 8, moeIntermediateSize: 4),
+            routing: .init(numExperts: 4, numGroups: 2, topK: 2))
+        let mixer = GroupLatentMoEMixer(config: glConfig)
+        let standaloneLayouts = [
+            makeLayout("switch_mlp.up_proj"),
+            makeLayout("switch_mlp.gate_proj"),
+            makeLayout("switch_mlp.down_proj"),
+        ]
+        let standaloneStore = try ExpertStore(files: [weightURL], layouts: standaloneLayouts, capacity: ByteCount(1 << 20))
+        standaloneStore.attachRouters(in: mixer)
+        #expect(standaloneStore.groups.count == 1)
+        #expect(standaloneStore.layouts[standaloneStore.groups[0].entry].path == "switch_mlp.gate_proj")
+
+        let qwen4Latent = try TinyModel.make(.qwen4ExpLatent) as Module
+        store.attachRouters(in: qwen4Latent)
+        #expect(store.groups.count == 1)
+        #expect(store.layouts[store.groups[0].entry].path.hasSuffix(".gate_proj"))
+    }
+
+    @Test("KVCacheGeometry 3:1 fallback, WeightConverter exclusions, LayerRouter zero-centered norm and BasisTransform inference")
+    func kvGeometryExclusionsZeroCenteredNormAndUntouchedInference() throws {
+        let raw = try #require(
+            try JSONSerialization.jsonObject(with: Data(AliceAIModelTests.foundation80BConfigJSON.utf8)) as? [String: Any])
+        #expect(raw["layer_types"] == nil)
+        let geom = try #require(KVCacheGeometry(config: raw))
+        #expect(geom.elementsPerToken == 12_288 && geom.fixedStateBytes == 78_151_680)
+
+        var aliasRaw = raw
+        aliasRaw["model_type"] = "alice-ai"
+        let aliasGeom = try #require(KVCacheGeometry(config: aliasRaw))
+        #expect(aliasGeom == geom)
+
+        for excluded in [
+            "model.layers.0.linear_attn.b_proj.weight",
+            "model.layers.1.attn_res_proj.weight",
+            "model.layers.0.mlp_res_proj.weight",
+            "model.attnres_final.res_proj.weight",
+            "model.layers.0.mlp.shared_expert_gate.weight",
+        ] {
+            #expect(!WeightConverter.isLinearPath(excluded), "\(excluded) must be excluded")
+        }
+
+        let alice = try #require(try TinyModel.make(.aliceAI) as? AliceAIModel)
+        let moduleMap = Dictionary(alice.namedModules(), uniquingKeysWith: { first, _ in first })
+        let paramMap = Dictionary(alice.parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        let resolved = LayerRouter.resolve(parent: "model.layers.0.mlp.experts", modules: moduleMap, parameters: paramMap)
+        let normW = try #require(resolved.normWeight)
+        let rawNormW = try #require(paramMap["model.layers.0.post_attention_layernorm.weight"])
+        let diff = abs(normW.asType(.float32) - (MLXArray(Float(1), dtype: .float32) + rawNormW.asType(.float32))).max()
+        eval(diff)
+        #expect(diff.item(Float.self) < 1e-5)
+
+        let nvPacked = MLXArray.zeros([32, 8], dtype: .uint32)
+        let nvScales = MLXArray.zeros([32, 4], dtype: .uint8)
+        let nvGS = MLXArray(Float(1.0))
+        let nvSpec = BasisTransformConverter.inferUntouchedQuantization(
+            packed: nvPacked, scales: nvScales, biases: nil, globalScale: nvGS, configured: nil, isDirectGlobalScale: false)
+        #expect(nvSpec.mode == .nvfp4 && nvSpec.groupSize == 16 && nvSpec.bits == 4)
+
+        let mx8Packed = MLXArray.zeros([32, 16], dtype: .uint32)
+        let mx8Scales = MLXArray.zeros([32, 2], dtype: .uint8)
+        let mx8Spec = BasisTransformConverter.inferUntouchedQuantization(
+            packed: mx8Packed, scales: mx8Scales, biases: nil, globalScale: nil, configured: nil, isDirectGlobalScale: false)
+        #expect(mx8Spec.mode == .mxfp8 && mx8Spec.groupSize == 32 && mx8Spec.bits == 8)
+    }
+}

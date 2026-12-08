@@ -312,13 +312,19 @@ extension FlintModel {
     package static func applyLeafModuleUpdates(_ updates: [(String, Module)], in root: Module) {
         guard !updates.isEmpty else { return }
         let named = Dictionary(root.namedModules(), uniquingKeysWith: { first, _ in first })
+        var nested: [(String, Module)] = []
         for (path, replacement) in updates {
-            var parts = path.split(separator: ".").map(String.init)
-            guard let leafKey = parts.popLast() else { continue }
-            let parentPath = parts.joined(separator: ".")
-            let parent = parentPath.isEmpty ? root : named[parentPath]
-            guard let parent else { continue }
-            parent.update(modules: ModuleChildren.unflattened([(leafKey, replacement)]))
+            let cut = path.lastIndex(of: ".")
+            let parentPath = cut.map { String(path[..<$0]) } ?? ""
+            let leafKey = cut.map { String(path[path.index(after: $0)...]) } ?? path
+            if Int(leafKey) == nil, let parent = parentPath.isEmpty ? root : named[parentPath] {
+                parent.update(modules: ModuleChildren.unflattened([(leafKey, replacement)]))
+            } else {
+                nested.append((path, replacement))
+            }
+        }
+        if !nested.isEmpty {
+            root.update(modules: ModuleChildren.unflattened(nested))
         }
         root.invalidateCompiledTraces()
     }

@@ -286,18 +286,22 @@ public actor PocketTTSSynthesizer: SpeechSynthesizer {
                 codecTensors[key] = value
             }
         }
-        if let tableWeight {
-            guard tableWeight.shape == tokenTable.weight.shape else {
-                throw .weightsCorrupted(
-                    path: sourcePath,
-                    reason: "pocket_tts: token_table.weight shape mismatch: expected \(tokenTable.weight.shape), got \(tableWeight.shape)"
-                )
-            }
-            do {
-                try tokenTable.update(parameters: ModuleParameters.unflattened([("weight", tableWeight.asType(.float32))]), verify: .all)
-            } catch {
-                throw .weightsCorrupted(path: sourcePath, reason: "pocket_tts: token_table update failed: \(error.localizedDescription)")
-            }
+        guard let tableWeight else {
+            throw .weightsCorrupted(
+                path: sourcePath,
+                reason: "pocket_tts: missing required tensor 'token_table.weight'"
+            )
+        }
+        guard tableWeight.shape == tokenTable.weight.shape else {
+            throw .weightsCorrupted(
+                path: sourcePath,
+                reason: "pocket_tts: token_table.weight shape mismatch: expected \(tokenTable.weight.shape), got \(tableWeight.shape)"
+            )
+        }
+        do {
+            try tokenTable.update(parameters: ModuleParameters.unflattened([("weight", tableWeight.asType(.float32))]), verify: .all)
+        } catch {
+            throw .weightsCorrupted(path: sourcePath, reason: "pocket_tts: token_table update failed: \(error.localizedDescription)")
         }
         _ = try MimiWeightLoader.applyStrictDictionary(codecTensors, path: sourcePath, into: codec)
     }

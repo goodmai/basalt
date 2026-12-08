@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Hummingbird
 import HummingbirdTesting
@@ -538,5 +539,409 @@ extension ComposeV3SearchAndExperienceTests {
         let quarantined = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("search-runs.jsonl.corrupt-") }
         #expect(quarantined.count == 1)
         #expect(try await library.recentSearchRuns(limit: 5).count == 1)
+    }
+}
+
+extension ComposeV3SearchAndExperienceTests {
+    @Test("Scorer total order, non-regressing beatsThreshold, and non-finite weight/cost/score sanitization")
+    func scorerTransitivityAndNonFiniteSanitization() async throws {
+        let a = GraphMultiTaskScore(meanScore: 0.800, passRate: 1.0, totalTokens: 10, totalMs: 5, totalCost: 0.01)
+        let b = GraphMultiTaskScore(meanScore: 0.805, passRate: 1.0, totalTokens: 10, totalMs: 5, totalCost: 0.05)
+        let c = GraphMultiTaskScore(meanScore: 0.815, passRate: 1.0, totalTokens: 10, totalMs: 5, totalCost: 0.09)
+        #expect(!GraphSearchScorer.beatsThreshold(a, over: b, epsilon: 0.01))
+        #expect(!GraphSearchScorer.beatsThreshold(b, over: a, epsilon: 0.01))
+        #expect(GraphSearchScorer.beatsThreshold(c, over: a, epsilon: 0.01))
+        #expect(GraphSearchScorer.isBetter(c, than: b, epsilon: 0))
+        #expect(GraphSearchScorer.isBetter(b, than: a, epsilon: 0))
+        #expect(GraphSearchScorer.isBetter(c, than: a, epsilon: 0))
+
+        let nanScore = GraphMultiTaskScore(meanScore: .nan, passRate: 1.0, totalTokens: 1, totalMs: 1, totalCost: 0)
+        let zeroScore = GraphMultiTaskScore(meanScore: 0.0, passRate: 0.0, totalTokens: 100, totalMs: 100, totalCost: 1.0)
+        #expect(!GraphSearchScorer.isBetter(nanScore, than: zeroScore, epsilon: 0))
+        #expect(GraphSearchScorer.isBetter(zeroScore, than: nanScore, epsilon: 0))
+        #expect(!GraphSearchScorer.beatsThreshold(nanScore, over: zeroScore, epsilon: 1e-6))
+        #expect(GraphSearchScorer.beatsThreshold(zeroScore, over: nanScore, epsilon: 1e-6))
+
+        let spec = Self.multiModelSpec()
+        let baseGraph = spec.graphs["default"]!
+        var budget = GraphSearchBudget(maxRollouts: 10, maxGenerations: 2)
+        budget.scoreGainEpsilon = 0.05
+        var state = GraphSearchState(
+            runId: "r-eps",
+            domain: spec.name,
+            graphName: "default",
+            baseSpec: spec,
+            budget: budget,
+            tasks: [GraphSearchTask(id: "t1", text: "q")]
+        )
+        let baseCand = GraphSearchCandidate(id: "baseline", parentId: nil, generation: 0, mutation: "baseline", signature: "s0", graph: baseGraph)
+        let regressed = GraphSearchCandidate(id: "cand_1", parentId: "baseline", generation: 1, mutation: "m1", signature: "s1", graph: baseGraph)
+        state.recordEvaluation(baseCand, score: GraphMultiTaskScore(meanScore: 0.85, passRate: 1.0, totalTokens: 20, totalMs: 10, totalCost: 0.05))
+        state.recordEvaluation(regressed, score: GraphMultiTaskScore(meanScore: 0.82, passRate: 1.0, totalTokens: 5, totalMs: 1, totalCost: 0.01))
+        #expect(state.bestCandidateId == "baseline")
+        #expect(state.bestScore?.meanScore == 0.85)
+        state.recordRolloutUsage(tokens: -5, cost: .nan)
+        state.recordRolloutUsage(tokens: 3, cost: .infinity)
+        #expect(state.costUsed == 0.0 && state.tokensUsed == 3)
+
+        var badEval = GraphTaskEvaluation(taskId: "t1", score: 0.8, succeeded: true, conforms: true)
+        badEval.cost = .nan
+        let agg = GraphSearchScorer.aggregate([badEval], weights: ["t1": .nan])
+        #expect(agg.meanScore.isFinite && abs(agg.meanScore - 0.8) < 1e-9)
+        #expect(agg.totalCost == 0.0)
+
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(GraphSearchTask.self, from: Data(#"{"id":"t","weight":0}"#.utf8))
+        }
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(GraphSearchTask.self, from: Data(#"{"id":"t","weight":-2}"#.utf8))
+        }
+        var nanTask = GraphSearchTask(id: "t1", text: "q")
+        nanTask.weight = .nan
+        let noopEval = GraphEvaluator { _, _, _ in GraphRunResponse(graph: "default", outputStep: "answer", output: nil, steps: [], ms: 0) }
+        await #expect(throws: BasaltError.self) {
+            _ = try await GraphStructureSearch(evaluator: noopEval).search(spec: spec, tasks: [nanTask])
+        }
+    }
+
+    @Test("Cancellation via BasaltError.cancelled and concurrent second search both persist partial ledgers")
+    func cancellationBasaltErrorAndConcurrentPersistence() async throws {
+        let root = HarnessLibraryTests.tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = HarnessExperienceLibrary(rootDirectory: root)
+        let spec = Self.multiModelSpec()
+        let tasks = [
+            GraphSearchTask(id: "t1", text: "a", requiredTerms: ["ok"]),
+            GraphSearchTask(id: "t2", text: "b", requiredTerms: ["ok"]),
+        ]
+        let calls = Mutex(0)
+        let cancelEval = GraphEvaluator { graph, _, _ in
+            let n = calls.withLock { $0 += 1; return $0 }
+            if n == 2 { throw BasaltError.cancelled }
+            return GraphRunResponse(
+                graph: "default",
+                outputStep: graph.output,
+                output: GraphStepOutput(text: "ok"),
+                steps: [GraphStepReceipt(id: graph.output, index: 0, type: .model, status: .ok).withMetrics(tokens: 5, modelCalls: 1)],
+                ms: 1
+            )
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await GraphStructureSearch(evaluator: cancelEval, library: library).search(
+                spec: spec, tasks: tasks, budget: GraphSearchBudget(maxRollouts: 6, maxGenerations: 1)
+            )
+        }
+        let persistedAfterCancel = try await library.recentSearchRuns(limit: 5)
+        #expect(persistedAfterCancel.count == 1)
+        #expect(persistedAfterCancel[0].stopReason == "cancelled")
+        #expect(persistedAfterCancel[0].entries.first?.taskScores["t1"] != nil)
+
+        let (enteredStream, enteredCont) = AsyncStream.makeStream(of: Void.self)
+        let (releaseStream, releaseCont) = AsyncStream.makeStream(of: Void.self)
+        let concurrentCalls = Mutex(0)
+        let sharedEval = GraphEvaluator { graph, _, _ in
+            let n = concurrentCalls.withLock { $0 += 1; return $0 }
+            if n == 2 {
+                enteredCont.yield()
+                for await _ in releaseStream {}
+            }
+            return GraphRunResponse(
+                graph: "default",
+                outputStep: graph.output,
+                output: GraphStepOutput(text: "ok"),
+                steps: [GraphStepReceipt(id: graph.output, index: 0, type: .model, status: .ok).withMetrics(tokens: 4, modelCalls: 1)],
+                ms: 1
+            )
+        }
+        let searcher = GraphStructureSearch(evaluator: sharedEval, library: library)
+        let run1 = Task {
+            try await searcher.search(spec: spec, tasks: tasks, budget: GraphSearchBudget(maxRollouts: 4, maxGenerations: 1))
+        }
+        for await _ in enteredStream { break }
+        let run2Result = try await searcher.search(
+            spec: spec,
+            tasks: [GraphSearchTask(id: "t1", text: "a", requiredTerms: ["ok"])],
+            budget: GraphSearchBudget(maxRollouts: 1, maxGenerations: 1)
+        )
+        releaseCont.finish()
+        await #expect(throws: CancellationError.self) {
+            _ = try await run1.value
+        }
+        #expect(run2Result.run.rolloutsUsed == 1)
+        let allRuns = try await library.recentSearchRuns(limit: 10)
+        #expect(allRuns.count == 3)
+        #expect(allRuns.filter { $0.stopReason == "cancelled" }.count == 2)
+    }
+}
+
+extension ComposeV3SearchAndExperienceTests {
+    @Test("Non-default graph validation, REST target graphName, and legacy pipeline lift clear pipelines")
+    func nonDefaultGraphAndLegacyLift() async throws {
+        var step = GraphStepSpec(id: "answer", type: .model)
+        step.model = "chat"
+        step.inputs = ["prompt": .string("{{$input.text}}")]
+        step.out = .text
+        var spec = ComposeSpec(
+            name: "research-desk",
+            models: ["chat": ComposeSpec.Model(source: .local("org/chat"))],
+            answer: "chat"
+        )
+        spec.version = 3
+        spec.hasPipeline = false
+        let researchGraph = ComposeGraphSpec(steps: [step], output: "answer")
+        spec.graphs["research"] = researchGraph
+        #expect(ComposeGraphMutator.validate(researchGraph, name: "research", in: spec).isValid)
+
+        var legacy = ComposeSpec(name: "legacy", models: ["chat": ComposeSpec.Model(source: .local("org/chat"))], answer: "chat")
+        legacy.version = 2
+        legacy.hasPipeline = true
+        legacy.pipelines["alt"] = ComposeSpec.Pipeline(answer: "chat")
+        let lifted = ComposeCommand.Search.liftLegacySpecIfNeeded(legacy)
+        #expect(lifted.pipelines.isEmpty && !lifted.hasPipeline && lifted.graphs["default"] != nil)
+        #expect(ComposeGraphValidator.validate(lifted).isEmpty)
+
+        let root = HarnessLibraryTests.tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = HarnessExperienceLibrary(rootDirectory: root)
+        let (_, chat) = try await PipelineAPITests.chat { _ in "VERIFIED research" }
+        let server = RESTServer(orchestrator: chat, config: try ServerConfig(modelPath: "mock"))
+            .withGraphServices(GraphServices(harnessLibrary: library))
+        let body: [String: Any] = [
+            "graph": "research",
+            "domain": "research-desk",
+            "models": ["chat": "org/chat"],
+            "steps": [["id": "answer", "type": "model", "model": "chat", "in": ["prompt": "{{$input.text}}"], "out": "text"]],
+            "output": "answer",
+            "tasks": [["id": "t1", "text": "q", "required_terms": ["VERIFIED"]]],
+            "budget": ["max_rollouts": 2, "max_generations": 1, "candidates_per_generation": 1],
+        ]
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        try await Application(router: server.makeRouter()).test(.router) { client in
+            let res = try await client.execute(
+                uri: "/v1/compose/search", method: .post, headers: [.contentType: "application/json"], body: ByteBuffer(bytes: payload)
+            ) { response -> ComposeSearchResponse in
+                #expect(response.status == .ok)
+                return try JSONDecoder().decode(ComposeSearchResponse.self, from: Data(buffer: response.body))
+            }
+            #expect(res.run.targetName == "research" && res.winningScore == 1.0)
+        }
+    }
+}
+
+extension ComposeV3SearchAndExperienceTests {
+    @Test("Remove and rewire operators preserve fallbacks, strip transitive templates, and prune unreachable steps")
+    func operatorFallbackRemovalAndRewirePruning() {
+        var stepA = GraphStepSpec(id: "a", type: .model)
+        stepA.model = "weak"
+        stepA.onError = .fallback("a_fb")
+        stepA.inputs = ["text": .string("$input.text")]
+        stepA.out = .text
+        var stepAFb = GraphStepSpec(id: "a_fb", type: .model)
+        stepAFb.model = "strong"
+        stepAFb.inputs = ["prompt": .string("{{$input.text}}")]
+        stepAFb.out = .text
+        var stepB = GraphStepSpec(id: "b", type: .model)
+        stepB.model = "weak"
+        stepB.needs = ["a"]
+        stepB.inputs = ["prompt": .string("{{a}}")]
+        stepB.out = .text
+        let chainSpec = Self.multiModelSpec()
+        var rng = SplitMix64(seed: 1)
+        #expect(ComposeGraphMutator.apply(.removeStep, to: ComposeGraphSpec(steps: [stepA, stepAFb, stepB], output: "b"), spec: chainSpec, rng: &rng) == nil)
+
+        var s1 = GraphStepSpec(id: "s1", type: .model)
+        s1.model = "weak"
+        s1.inputs = ["prompt": .string("{{$input.text}}")]
+        var s2 = GraphStepSpec(id: "s2", type: .model)
+        s2.model = "weak"
+        s2.needs = ["s1"]
+        s2.inputs = ["prompt": .string("{{s1}}")]
+        var s3 = GraphStepSpec(id: "s3", type: .model)
+        s3.model = "weak"
+        s3.needs = ["s2"]
+        s3.inputs = ["prompt": .string("Both {{s1}} and {{s2}}")]
+        var removedS1 = false
+        for seed in UInt64(1) ... 20 {
+            var r = SplitMix64(seed: seed)
+            if let prop = ComposeGraphMutator.apply(.removeStep, to: ComposeGraphSpec(steps: [s1, s2, s3], output: "s3"), spec: chainSpec, rng: &r),
+               prop.description == "remove_step(s1)" {
+                removedS1 = true
+                #expect(ComposeGraphMutator.validate(prop.graph, name: "default", in: chainSpec).isValid)
+                let finalPrompt = prop.graph.steps.last?.inputs["prompt"]?.stringValue ?? ""
+                #expect(!finalPrompt.contains("{{s1}}"))
+                #expect(prop.graph.steps.first?.inputs["prompt"]?.stringValue == "{{$input.text}}")
+                break
+            }
+        }
+        #expect(removedS1)
+
+        var rOut = stepB
+        rOut.onError = .fallback("b_fb")
+        var bFb = stepAFb
+        bFb.id = "b_fb"
+        bFb.needs = ["a"]
+        var rewireRng = SplitMix64(seed: 3)
+        let rewired = ComposeGraphMutator.apply(.rewireStep, to: ComposeGraphSpec(steps: [stepA, stepAFb, rOut, bFb], output: "b"), spec: chainSpec, rng: &rewireRng)
+        #expect(rewired?.graph.output == "a" && rewired?.graph.steps.map(\.id) == ["a", "a_fb"])
+        #expect(rewired.map { ComposeGraphMutator.validate($0.graph, name: "default", in: chainSpec).isValid } == true)
+    }
+
+    @Test("Insert/fallback/swap operators brace bare input templates, exclude fallback targets, and filter non-answer model roles")
+    func operatorTemplateBracingAndModelRoleFiltering() {
+        let chainSpec = Self.multiModelSpec()
+        var textStep = GraphStepSpec(id: "ans", type: .model)
+        textStep.model = "weak"
+        textStep.onError = .fallback("a_fb")
+        textStep.inputs = ["text": .string("$input.text")]
+        var stepAFb = GraphStepSpec(id: "a_fb", type: .model)
+        stepAFb.model = "strong"
+        stepAFb.inputs = ["prompt": .string("{{$input.text}}")]
+        var insRng = SplitMix64(seed: 5)
+        let inserted = ComposeGraphMutator.apply(.insertStep, to: ComposeGraphSpec(steps: [textStep, stepAFb], output: "ans"), spec: chainSpec, rng: &insRng)
+        #expect(inserted?.description.contains("before ans") == true)
+        let updatedAns = inserted?.graph.steps.first { $0.id == "ans" }
+        #expect(updatedAns?.inputs["prompt"] == nil && updatedAns?.inputs["text"]?.stringValue?.contains("{{$input.text}}") == true)
+
+        var roleSpec = Self.multiModelSpec()
+        for (name, repo) in [
+            ("ocr_m", "org/ocr"), ("audio_m", "org/asr"), ("decider_m", "org/decider"),
+            ("tts_m", "org/tts"), ("img_m", "org/flux"), ("img_dec_m", "org/img-dec"),
+        ] {
+            roleSpec.models[name] = ComposeSpec.Model(source: .local(repo))
+        }
+        roleSpec.models["gemini_m"] = ComposeSpec.Model(source: .cloud(provider: "gemini", model: "gemini-2.5-flash"))
+        roleSpec.speak = ComposeSpec.Speak(chain: ["tts_m"])
+        var imagine = ComposeSpec.Imagine(chain: ["img_m"])
+        imagine.decoderVia = "img_dec_m"
+        roleSpec.imagine = imagine
+        var perc = GraphStepSpec(id: "p", type: .perceive)
+        (perc.documents, perc.audio) = (["ocr_m"], ["audio_m"])
+        var dec = GraphStepSpec(id: "d", type: .decide)
+        dec.cascade = ["decider_m"]
+        var ans = GraphStepSpec(id: "ans", type: .model)
+        (ans.model, ans.inputs) = ("weak", ["prompt": .string("{{$input.text}}")])
+        let roleGraph = ComposeGraphSpec(steps: [perc, dec, ans], output: "ans")
+        roleSpec.graphs["default"] = roleGraph
+        let disallowed: Set<String> = ["ocr_m", "audio_m", "decider_m", "tts_m", "img_m", "img_dec_m", "gemini_m"]
+        for seed in UInt64(1) ... 15 {
+            var r = SplitMix64(seed: seed)
+            for op in [GraphMutationOperator.swapModel, .insertStep, .addFallback] {
+                if let prop = ComposeGraphMutator.apply(op, to: roleGraph, spec: roleSpec, rng: &r) {
+                    for s in prop.graph.steps where s.type == .model {
+                        #expect(!disallowed.contains(s.model ?? ""), "disallowed model \(s.model ?? "") picked by \(op.rawValue)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension ComposeV3SearchAndExperienceTests {
+    @Test("CLI output pruning retains benchmark/adapter/v22 models and remote endpoint routes per model with GraphServices")
+    func cliPruningRemoteRoutingAndServices() async throws {
+        var spec = Self.multiModelSpec()
+        spec.models["bench_m"] = ComposeSpec.Model(source: .local("org/bench"))
+        spec.models["adapter_base"] = ComposeSpec.Model(source: .local("org/base"))
+        spec.models["music_m"] = ComposeSpec.Model(source: .local("org/music"))
+        spec.models["unused_m"] = ComposeSpec.Model(source: .local("org/unused"))
+        spec.adapters["lora1"] = ComposeAdapterSpec(base: "adapter_base", corpus: CorpusSourceSpec(source: "local/data"))
+        spec.music = MusicComposeSpec(model: "music_m")
+        spec.benchmarks = ComposeBenchmarksSpec(suites: [
+            "s1": BenchmarkSuiteSpec(tasks: [BenchmarkTaskSpec(adapter: "mmlu", target: "model:bench_m")])
+        ])
+        var winStep = GraphStepSpec(id: "answer", type: .model)
+        winStep.model = "strong"
+        winStep.inputs = ["prompt": .string("{{$input.text}}")]
+        let pruned = ComposeCommand.Search.prunedOutputSpec(spec, graphName: "default", winningGraph: ComposeGraphSpec(steps: [winStep], output: "answer"))
+        #expect(pruned.models["strong"] != nil)
+        #expect(pruned.models["bench_m"] != nil)
+        #expect(pruned.models["adapter_base"] != nil)
+        #expect(pruned.models["music_m"] != nil)
+        #expect(pruned.models["unused_m"] == nil)
+
+        let seenModels = Mutex<[String]>([])
+        let router = Router()
+        router.get("/v1/health/ready") { _, _ in Response(status: .ok) }
+        router.post("/v1/chat/completions") { request, _ in
+            let body = try await request.body.collect(upTo: 64 << 10)
+            let obj = (try? JSONSerialization.jsonObject(with: Data(buffer: body)) as? [String: Any]) ?? [:]
+            let model = (obj["model"] as? String) ?? ""
+            seenModels.withLock { $0.append(model) }
+            let reply = #"{"choices":[{"message":{"content":"from=\#(model)"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":2}}"#
+            return Response(status: .ok, headers: [.contentType: "application/json"], body: .init(byteBuffer: ByteBuffer(string: reply)))
+        }
+        try await Application(router: router, server: BasaltHTTPServer.http1()).test(.live) { client in
+            let port = try #require(client.port)
+            let root = HarnessLibraryTests.tempRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let library = HarnessExperienceLibrary(rootDirectory: root)
+            let cmd = try ComposeCommand.Search.parse(["search-desk", "--task", "hi", "--endpoint", "http://localhost:\(port)"])
+            var twoStepSpec = ComposeSpec(
+                name: "remote-test",
+                models: [
+                    "weak": ComposeSpec.Model(source: .local("org/weak")),
+                    "strong": ComposeSpec.Model(source: .local("org/strong")),
+                ],
+                answer: "weak"
+            )
+            twoStepSpec.version = 3
+            twoStepSpec.hasPipeline = false
+            var cache = GraphStepSpec(id: "cache", type: .memory)
+            cache.store = GraphMemoryStore.semanticCache.rawValue
+            cache.operation = GraphMemoryOperation.lookup.rawValue
+            cache.inputs = ["query": .string("{{$input.text}}")]
+            var first = GraphStepSpec(id: "first", type: .model)
+            first.model = "weak"
+            first.needs = ["cache"]
+            first.inputs = ["prompt": .string("{{$input.text}}")]
+            var second = GraphStepSpec(id: "second", type: .model)
+            second.model = "strong"
+            second.needs = ["first"]
+            second.inputs = ["prompt": .string("{{first}}")]
+            let graph = ComposeGraphSpec(steps: [cache, first, second], output: "second")
+            twoStepSpec.graphs["default"] = graph
+            let (evaluator, cleanup) = try await cmd.buildEvaluator(spec: twoStepSpec, library: library)
+            defer { await cleanup() }
+            let response = try await evaluator.run(graph, twoStepSpec, GraphInput(text: "hello"))
+            #expect(response.steps.first { $0.id == "cache" }?.status == .ok)
+            #expect(response.output?.stringValue == "from=strong")
+            #expect(seenModels.withLock { $0 } == ["weak", "strong"])
+        }
+    }
+
+    @Test("failedVariants excludes static rejections and budget/cancel stops, and harness signatures use deterministic SHA-256")
+    func failedVariantsFilterAndDeterministicSignature() async throws {
+        let root = HarnessLibraryTests.tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = HarnessExperienceLibrary(rootDirectory: root)
+        var evaluatedFail = SearchLedgerEntry(candidateId: "c_fail", mutation: "m", score: 0.2, admitted: false, reasons: ["t1: mismatch"])
+        evaluatedFail.signature = "sig_fail"
+        evaluatedFail.evaluated = true
+        var staticRej = SearchLedgerEntry(candidateId: "c_rej", mutation: "m", score: 0.0, admitted: false, reasons: ["invalid graph"])
+        staticRej.signature = "sig_rej"
+        staticRej.evaluated = false
+        var budgetStop = SearchLedgerEntry(candidateId: "c_bud", mutation: "m", score: 0.5, admitted: false, reasons: ["budget exceeded: max_rollouts"])
+        budgetStop.signature = "sig_bud"
+        budgetStop.evaluated = true
+        var cancelStop = SearchLedgerEntry(candidateId: "c_can", mutation: "m", score: 0.5, admitted: false, reasons: ["cancelled"])
+        cancelStop.signature = "sig_can"
+        cancelStop.evaluated = true
+        var run = SearchRun(runId: "r-filter", kind: .composeGraph, domain: "dom", targetName: "default", createdAt: "2026-12-07T00:00:00Z", winningCandidateId: "baseline")
+        run.entries = [evaluatedFail, staticRej, budgetStop, cancelStop]
+        try await library.recordSearchRun(run)
+
+        let failed = try await library.failedVariants(domain: "dom", kind: .composeGraph)
+        #expect(failed.map(\.candidateId) == ["c_fail"])
+        let sigs = try await library.failedVariantSignatures(domain: "dom", kind: .composeGraph)
+        #expect(sigs == ["sig_fail"])
+
+        var script = HarnessScript()
+        script.domain = #"{"files": {"CLAUDE.md": "deterministic content"}, "rationale": "r"}"#
+        let (optimizer, _) = try await HarnessOptimizerTests.optimizer(script, library: library)
+        _ = try await optimizer.optimize(task: HarnessOptimizerTests.task, base: HarnessOptimizerTests.base, k: 1)
+        let runs = try await library.recentSearchRuns(limit: 5)
+        let harnessRun = try #require(runs.first { $0.kind == .harness })
+        let expectedHash = SHA256.hash(data: Data("deterministic content".utf8)).map { String(format: "%02x", $0) }.joined()
+        #expect(harnessRun.entries.contains { $0.signature == "CLAUDE.md:\(expectedHash)" })
     }
 }

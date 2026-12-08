@@ -51,7 +51,13 @@ struct ServeNetworkOptions: ParsableArguments {
     )
     var configFile: String?
 
-    var configPath: String? { configFile ?? ServeCommand.defaultConfigFileIfPresent() }
+    @Flag(name: .customLong("no-default-config"), help: ArgumentHelp(visibility: .hidden))
+    var noDefaultConfig = false
+
+    var configPath: String? {
+        if let configFile { return configFile }
+        return noDefaultConfig ? nil : ServeCommand.defaultConfigFileIfPresent()
+    }
 
     func validateRates() throws {
         if let port { _ = try NetworkSettings.validPort(port, key: "--port") }

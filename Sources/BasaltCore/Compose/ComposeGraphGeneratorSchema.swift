@@ -13,6 +13,7 @@ public enum ComposeGraphSchemaBuilder {
                 ("steps", orderedObject([
                     ("type", jsonLiteral("array")),
                     ("minItems", "1"),
+                    ("maxItems", "\(ComposeGraphGeneratorCore.maxStepsPerGraph)"),
                     ("items", stepSchema(for: catalog)),
                 ])),
                 ("output", orderedObject([
@@ -37,11 +38,11 @@ public enum ComposeGraphSchemaBuilder {
     }
 
     private static func stepSchema(for catalog: ComposeGraphCapabilityCatalog) -> String {
-        let properties = orderedObject([
+        var pairs: [(String, String)] = [
             ("id", jsonLiteral(["type": "string", "minLength": 1])),
             ("type", jsonLiteral(["type": "string", "enum": GraphStepType.allCases.map(\.rawValue)])),
             ("needs", jsonLiteral(["type": "array", "items": ["type": "string"]])),
-            ("when", jsonLiteral(["type": "object"])),
+            ("when", whenSchema()),
             ("documents", jsonLiteral(["type": "array", "items": stringOrEnum(catalog.documentPerceivers)])),
             ("audio", jsonLiteral(["type": "array", "items": stringOrEnum(catalog.audioPerceivers)])),
             ("cascade", jsonLiteral(["type": "array", "items": stringOrEnum(catalog.modelNames)])),
@@ -51,8 +52,15 @@ public enum ComposeGraphSchemaBuilder {
             ("epistemic", epistemicSchema()),
             ("model", jsonLiteral(stringOrEnum(catalog.modelNames))),
             ("adapter", jsonLiteral(stringOrEnum(catalog.adapters))),
-            ("routes", jsonLiteral(["type": "array", "items": ["type": "object"]])),
-            ("tool", jsonLiteral(stringOrEnum(catalog.tools))),
+            ("routes", orderedObject([
+                ("type", jsonLiteral("array")),
+                ("items", routeSchema(for: catalog)),
+            ])),
+        ]
+        if !catalog.tools.isEmpty {
+            pairs.append(("tool", jsonLiteral(stringOrEnum(catalog.tools))))
+        }
+        pairs += [
             ("store", jsonLiteral(stringOrEnum(catalog.memoryStores))),
             ("operation", jsonLiteral(stringOrEnum(catalog.memoryOperations))),
             ("graph", jsonLiteral(stringOrEnum(catalog.subgraphs))),
@@ -70,12 +78,50 @@ public enum ComposeGraphSchemaBuilder {
                 ])),
             ])),
             ("on_error", jsonLiteral(["type": "string"])),
-        ])
+        ]
         return orderedObject([
             ("type", jsonLiteral("object")),
             ("additionalProperties", "false"),
             ("required", jsonLiteral(["id", "type"])),
-            ("properties", properties),
+            ("properties", orderedObject(pairs)),
+        ])
+    }
+
+    private static func whenSchema() -> String {
+        orderedObject([
+            ("type", jsonLiteral("object")),
+            ("additionalProperties", "false"),
+            ("properties", orderedObject([
+                ("modality", jsonLiteral(["type": "string", "enum": AnswerRoute.Modality.allCases.map(\.rawValue)])),
+                ("decide", orderedObject([
+                    ("type", jsonLiteral("object")),
+                    ("additionalProperties", jsonLiteral(["type": "string"])),
+                ])),
+                ("prompt_tokens", orderedObject([
+                    ("type", jsonLiteral("object")),
+                    ("additionalProperties", "false"),
+                    ("required", jsonLiteral(["over"])),
+                    ("properties", orderedObject([
+                        ("over", jsonLiteral(["type": "integer", "minimum": 1])),
+                    ])),
+                ])),
+                ("escalated", jsonLiteral(["type": "boolean"])),
+                ("cost_left", jsonLiteral(["type": "boolean"])),
+            ])),
+        ])
+    }
+
+    private static func routeSchema(for catalog: ComposeGraphCapabilityCatalog) -> String {
+        orderedObject([
+            ("type", jsonLiteral("object")),
+            ("additionalProperties", "false"),
+            ("required", jsonLiteral(["model"])),
+            ("properties", orderedObject([
+                ("when", whenSchema()),
+                ("model", jsonLiteral(stringOrEnum(catalog.modelNames))),
+                ("adapter", jsonLiteral(stringOrEnum(catalog.adapters))),
+                ("fallback", jsonLiteral(stringOrEnum(catalog.modelNames))),
+            ])),
         ])
     }
 

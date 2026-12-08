@@ -48,19 +48,33 @@ struct RingWorkerCommand: AsyncParsableCommand {
     }
 
     func resolveModelPath() throws -> String {
-        if let modelPath, !modelPath.isEmpty {
-            return (modelPath as NSString).expandingTildeInPath
+        if let modelPath {
+            let trimmed = modelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return (trimmed as NSString).expandingTildeInPath
+            }
         }
-        guard let model, !model.isEmpty else {
+        guard let model else {
             throw ValidationError("ring-worker requires --model or --model-path")
         }
-        let expanded = (model as NSString).expandingTildeInPath
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ValidationError("ring-worker requires --model or --model-path")
+        }
+        let expanded = (trimmed as NSString).expandingTildeInPath
         if FileManager.default.fileExists(atPath: expanded) { return expanded }
-        if let cached = ModelCache.resolve(repoId: model)?.path { return cached }
-        throw ValidationError("model '\(model)' not found locally; pass a local directory or download it first")
+        if let cached = ModelCache.resolve(repoId: trimmed)?.path { return cached }
+        throw ValidationError("model '\(trimmed)' not found locally; pass a local directory or download it first")
     }
 
     func validate() throws {
+        if model != nil, modelPath != nil {
+            throw ValidationError("ring-worker accepts either --model or --model-path, not both")
+        }
+        let chosen = (modelPath ?? model)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !chosen.isEmpty else {
+            throw ValidationError("ring-worker requires a non-empty --model or --model-path")
+        }
         guard shards >= 2, RingAttentionShards.range.contains(shards) else {
             throw ValidationError("--experimental-ring-attention must be in 2...\(RingAttentionShards.range.upperBound) for ring-worker, got \(shards)")
         }

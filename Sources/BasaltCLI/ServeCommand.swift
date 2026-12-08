@@ -188,6 +188,7 @@ struct ServeCommand: AsyncParsableCommand {
 
     mutating func run() async throws {
         let spec = try prepareCompose()
+        try validateRingAttention()
         if wiredLimit { MLXInferenceEngine.renewsResidency() }
         experimental.applyKernelEnvironment()
         await applyPipelinePreset()

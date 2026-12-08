@@ -1,6 +1,7 @@
 import BasaltCore
 import Foundation
 import MLX
+import MLXLMCommon
 import MLXNN
 
 package struct LIRGivensSchedule: Sendable, Equatable {
@@ -348,6 +349,7 @@ package enum LIRQuantCalibrator {
         activations: MLXArray? = nil,
         options: QuantizeOptions = .init()
     ) -> LIRQuantLinear {
+        precondition(options.mode != .nvfp4, "LIRQuantCalibrator does not support .nvfp4")
         let qType: DType = linear.weight.dtype == .float64 ? .float32 : linear.weight.dtype
         let wf = linear.weight.asType(.float32, stream: linear.weight.dtype == .float64 ? .cpu : .default)
         let k = wf.dim(1)
@@ -384,9 +386,8 @@ package enum LIRQuantCalibrator {
             diagScale: (Float(1.0) / diagScale).asType(.float32),
             numLayers: schedule.numLayers, pairsPerLayer: schedule.pairsPerLayer)
         let wConj = LIRQuantKernels.transform(wf, basis: invBasis).asType(qType)
-        let (wq, scales, biases) = MLX.quantized(
-            wConj, groupSize: options.groupSize, bits: options.bits, mode: options.mode)
-        let packed = MACaQPackedWeights(weight: wq, scales: scales, biases: biases)
+        let packed = MACaQPackedWeights.quantized(
+            wConj, groupSize: options.groupSize, bits: options.bits, mode: options.mode, scaleDType: qType)
         let basis = LIRBasisParameters(
             perm: permArr, givensPairs: pairsTensor, givensAngles: anglesTensor,
             diagScale: diagScale.asType(qType),
@@ -457,6 +458,7 @@ package final class LIRQuantLinear: QuantizedLinear {
         let (outputs, inputs) = linear.shape
         let groups = inputs / spec.groupSize
         let qMode = spec.quantizationMode
+        precondition(qMode != .nvfp4, "LIRQuantLinear does not support .nvfp4")
         let sType = spec.resolvedScaleDType
         let factorType: DType = sType.isFloatingPoint ? sType : .bfloat16
         let weight = MLXArray.zeros([outputs, (inputs * spec.bits) / 32], dtype: .uint32)
@@ -492,8 +494,11 @@ package final class LIRQuantLinear: QuantizedLinear {
         if weight.ndim == 2, weight.dim(0) == 0 || weight.dim(1) == 0 {
             return MLXArray.zeros([weight.dim(0), (weight.dim(1) * 32) / max(1, bits)], dtype: .float32)
         }
+        let quant = BaseConfiguration.Quantization(groupSize: self.groupSize, bits: self.bits, mode: self.mode)
         let deq: () -> MLXArray = {
-            dequantized(self.weight, scales: self.scales, biases: self.biases, groupSize: self.groupSize, bits: self.bits, mode: self.mode).asType(.float32)
+            UniversalSourceReader.dequantizeWithGlobalScale(
+                self.weight, scales: self.scales, biases: self.biases,
+                globalScale: self.globalScale, quantization: quant, dtype: .float32)
         }
         return (Device.defaultDevice() == .gpu && (scales.dtype == .float64 || biases?.dtype == .float64))
             ? Device.withDefaultDevice(.cpu, deq) : deq()
@@ -555,6 +560,7 @@ package final class LIRQuantLinear: QuantizedLinear {
         bits: Int,
         mode: QuantizationMode
     ) {
+        precondition(mode != .nvfp4, "LIRQuantLinear does not support .nvfp4")
         self.numLayers = basis.numLayers
         self.pairsPerLayer = basis.pairsPerLayer
         self._perm.wrappedValue = basis.perm

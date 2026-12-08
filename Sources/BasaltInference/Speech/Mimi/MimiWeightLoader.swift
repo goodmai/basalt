@@ -11,7 +11,7 @@ package enum MimiWeightLoader {
         package let emaCodebookCount: Int
     }
 
-    private struct MappingContext {
+    fileprivate struct MappingContext {
         let raw: [String: MLXArray]
         let expected: [String: MLXArray]
         let config: MimiCodecConfig
@@ -22,9 +22,12 @@ package enum MimiWeightLoader {
         fromDirectory directory: URL,
         into codec: MimiStreamingCodec
     ) throws(BasaltError) -> StrictLoadReport {
+        if let preferred = resolvePreferredSingleFile(in: directory) {
+            return try loadStrict(from: preferred, into: codec)
+        }
         let (raw, sourcePath) = try TTSStrictWeightLoader.loadDirectoryTensors(
             in: directory,
-            preferredSingleFiles: ["mimi.safetensors", "tokenizer-e351c8d8-checkpoint125.safetensors", "model.safetensors"],
+            preferredSingleFiles: ["model.safetensors"],
             allowMultiFileFallback: true,
             family: "mimi"
         )
@@ -120,8 +123,28 @@ package enum MimiWeightLoader {
     private static func isIgnoredMetadata(_ key: String) -> Bool {
         key.hasSuffix(".initialized") || key.hasSuffix(".codebook.initialized") || key == "initted" || key == "step"
     }
+}
 
-    private static func consumeWeightNorm(
+private extension MimiWeightLoader {
+    static func resolvePreferredSingleFile(in directory: URL) -> URL? {
+        for name in ["mimi.safetensors", "tokenizer-e351c8d8-checkpoint125.safetensors"] {
+            let candidate = directory.appending(component: name)
+            if TTSStrictWeightLoader.isRegularFile(candidate) {
+                return candidate
+            }
+        }
+        let entries = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return entries
+            .filter {
+                $0.lastPathComponent.hasPrefix("tokenizer-")
+                    && $0.pathExtension.lowercased() == "safetensors"
+                    && TTSStrictWeightLoader.isRegularFile($0)
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .first
+    }
+
+    static func consumeWeightNorm(
         gKey: String,
         context: MappingContext,
         consumed: inout Set<String>,
@@ -141,7 +164,7 @@ package enum MimiWeightLoader {
         try insertAligned(targetKey, tensor: fused, context: context, mapped: &mapped)
     }
 
-    private static func consumeEMACodebook(
+    static func consumeEMACodebook(
         sumKey: String,
         context: MappingContext,
         consumed: inout Set<String>,
@@ -150,20 +173,18 @@ package enum MimiWeightLoader {
         let prefix = String(sumKey.dropLast(".embed_sum".count))
         let usageKey = prefix + ".cluster_usage"
         guard let sum = context.raw[sumKey] else { return }
-        consumed.insert(sumKey)
-        let weight: MLXArray
-        if let usage = context.raw[usageKey] {
-            consumed.insert(usageKey)
-            let denom = maximum(usage.asType(.float32).expandedDimensions(axis: -1), MLXArray(Float(1e-5)))
-            weight = sum.asType(.float32) / denom
-        } else {
-            weight = sum.asType(.float32)
+        guard let usage = context.raw[usageKey] else {
+            throw .weightsCorrupted(path: context.path, reason: "mimi: missing cluster_usage for '\(sumKey)'")
         }
+        consumed.insert(sumKey)
+        consumed.insert(usageKey)
+        let denom = maximum(usage.asType(.float32).expandedDimensions(axis: -1), MLXArray(Float(1e-5)))
+        let weight = sum.asType(.float32) / denom
         let targetKey = remapKey(prefix + ".weight", config: context.config)
         try insertAligned(targetKey, tensor: weight, context: context, mapped: &mapped)
     }
 
-    private static func consumeStandardTensor(
+    static func consumeStandardTensor(
         key: String,
         tensor: MLXArray,
         context: MappingContext,
@@ -185,7 +206,7 @@ package enum MimiWeightLoader {
         try insertAligned(mappedKey, tensor: tensor, context: context, mapped: &mapped)
     }
 
-    private static func insertAligned(
+    static func insertAligned(
         _ targetKey: String,
         tensor: MLXArray,
         context: MappingContext,
@@ -200,9 +221,7 @@ package enum MimiWeightLoader {
         let aligned = alignTensor(tensor, to: expected.shape, key: targetKey)
         mapped[targetKey] = aligned
     }
-}
 
-private extension MimiWeightLoader {
     static func alignTensor(_ tensor: MLXArray, to targetShape: [Int], key: String) -> MLXArray {
         let out = tensor.asType(.float32)
         if out.shape == targetShape { return out }
@@ -230,9 +249,13 @@ extension MimiWeightLoader {
     static func remapKey(_ raw: String, config: MimiCodecConfig) -> String {
         var key = raw.hasPrefix("mimi.") ? String(raw.dropFirst("mimi.".count)) : raw
         if key.hasPrefix("encoder.model.") {
-            key = remapSeanNetEncoder(key, config: config)
+            key = remapSeanNetEncoder(key, prefix: "encoder.model.", config: config)
+        } else if key.hasPrefix("encoder.layers.") {
+            key = remapSeanNetEncoder(key, prefix: "encoder.layers.", config: config)
         } else if key.hasPrefix("decoder.model.") {
-            key = remapSeanNetDecoder(key, config: config)
+            key = remapSeanNetDecoder(key, prefix: "decoder.model.", config: config)
+        } else if key.hasPrefix("decoder.layers.") {
+            key = remapSeanNetDecoder(key, prefix: "decoder.layers.", config: config)
         }
         if key.hasPrefix("encoder_transformer.transformer.") {
             key = "encoder_transformer." + key.dropFirst("encoder_transformer.transformer.".count)
@@ -249,8 +272,8 @@ extension MimiWeightLoader {
         return key
     }
 
-    private static func remapSeanNetEncoder(_ key: String, config: MimiCodecConfig) -> String {
-        let rest = String(key.dropFirst("encoder.model.".count))
+    private static func remapSeanNetEncoder(_ key: String, prefix: String, config: MimiCodecConfig) -> String {
+        let rest = String(key.dropFirst(prefix.count))
         guard let dot = rest.firstIndex(of: "."), let idx = Int(rest[..<dot]) else { return key }
         let tail = String(rest[rest.index(after: dot)...])
         if idx == 0 { return "encoder.init_conv." + normalizeConvTail(tail) }
@@ -267,8 +290,8 @@ extension MimiWeightLoader {
         return "encoder.stages.\(stage).downsample." + normalizeConvTail(tail)
     }
 
-    private static func remapSeanNetDecoder(_ key: String, config: MimiCodecConfig) -> String {
-        let rest = String(key.dropFirst("decoder.model.".count))
+    private static func remapSeanNetDecoder(_ key: String, prefix: String, config: MimiCodecConfig) -> String {
+        let rest = String(key.dropFirst(prefix.count))
         guard let dot = rest.firstIndex(of: "."), let idx = Int(rest[..<dot]) else { return key }
         let tail = String(rest[rest.index(after: dot)...])
         if idx == 0 { return "decoder.init_conv." + normalizeConvTail(tail) }
@@ -304,6 +327,10 @@ extension MimiWeightLoader {
             .replacingOccurrences(of: ".norm2.", with: ".post_attention_layernorm.")
             .replacingOccurrences(of: ".layer_scale_1.scale", with: ".self_attn_layer_scale")
             .replacingOccurrences(of: ".layer_scale_2.scale", with: ".mlp_layer_scale")
+            .replacingOccurrences(of: ".self_attn_layer_scale.scale", with: ".self_attn_layer_scale")
+            .replacingOccurrences(of: ".mlp_layer_scale.scale", with: ".mlp_layer_scale")
+            .replacingOccurrences(of: ".mlp.fc1.", with: ".fc1.")
+            .replacingOccurrences(of: ".mlp.fc2.", with: ".fc2.")
             .replacingOccurrences(of: ".linear1.", with: ".fc1.")
             .replacingOccurrences(of: ".linear2.", with: ".fc2.")
     }

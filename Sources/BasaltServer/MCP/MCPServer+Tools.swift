@@ -194,10 +194,8 @@ extension MCPServer {
         let variables = (rawVars as? [String: Any]) ?? [:]
         let operationName = try MCPArguments.string("operationName", in: args)
         let executor = GraphQLExecutor(
-            readModel: readModelSource,
-            orchestrator: orchestrator,
-            pipelines: pipelines,
-            compose: compose
+            readModel: readModelSource, orchestrator: orchestrator,
+            pipelines: pipelines, compose: compose, graphServices: graphServices
         )
         let outcome = await executor.execute(
             query: query,

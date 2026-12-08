@@ -187,6 +187,9 @@ public struct SpeechRequest: Sendable, Codable, Equatable {
 }
 
 public struct AudioChunk: Sendable, Codable, Equatable {
+    public static let validSampleRateRange = 8_000 ... 192_000
+    public static let maxResampledSamples = 192_000 * 120
+
     public var samples: [Float]
     public var sampleRate: Int
     public var isFinal: Bool
@@ -195,21 +198,40 @@ public struct AudioChunk: Sendable, Codable, Equatable {
         (self.samples, self.sampleRate, self.isFinal) = (samples, sampleRate, isFinal)
     }
 
+    public static func projectedSampleCount(inputSamples: Int, sourceRate: Int, targetRate: Int) -> Int? {
+        guard inputSamples >= 0, validSampleRateRange.contains(sourceRate), validSampleRateRange.contains(targetRate) else {
+            return nil
+        }
+        guard inputSamples > 0 else { return 0 }
+        if sourceRate == targetRate { return inputSamples }
+        let projected = Double(inputSamples) * Double(targetRate) / Double(sourceRate)
+        guard projected.isFinite, projected >= 0, projected <= Double(Int.max / 2) else { return nil }
+        return max(1, Int(projected.rounded()))
+    }
+
     public func resampled(to targetRate: Int) -> AudioChunk {
-        guard !samples.isEmpty, sampleRate > 0, targetRate > 0, sampleRate != targetRate else {
-            return AudioChunk(samples: samples, sampleRate: targetRate > 0 ? targetRate : sampleRate, isFinal: isFinal)
+        let clean = samples.map { $0.isFinite ? $0 : 0 }
+        guard !clean.isEmpty,
+              Self.validSampleRateRange.contains(sampleRate),
+              Self.validSampleRateRange.contains(targetRate),
+              sampleRate != targetRate else {
+            let rate = Self.validSampleRateRange.contains(targetRate) ? targetRate : sampleRate
+            return AudioChunk(samples: clean, sampleRate: rate, isFinal: isFinal)
         }
-        let outCount = max(1, Int((Double(samples.count) * Double(targetRate) / Double(sampleRate)).rounded()))
-        if samples.count == 1 {
-            return AudioChunk(samples: Array(repeating: samples[0], count: outCount), sampleRate: targetRate, isFinal: isFinal)
+        guard let outCount = Self.projectedSampleCount(inputSamples: clean.count, sourceRate: sampleRate, targetRate: targetRate),
+              outCount <= Self.maxResampledSamples else {
+            return AudioChunk(samples: Array(clean.prefix(Self.maxResampledSamples)), sampleRate: sampleRate, isFinal: isFinal)
         }
-        let ratio = Double(samples.count - 1) / Double(max(1, outCount - 1))
+        if clean.count == 1 {
+            return AudioChunk(samples: Array(repeating: clean[0], count: outCount), sampleRate: targetRate, isFinal: isFinal)
+        }
+        let ratio = Double(clean.count - 1) / Double(max(1, outCount - 1))
         let out = (0 ..< outCount).map { idx in
             let pos = Double(idx) * ratio
-            let lo = min(samples.count - 1, Int(pos))
-            let hi = min(samples.count - 1, lo + 1)
+            let lo = min(clean.count - 1, Int(pos))
+            let hi = min(clean.count - 1, lo + 1)
             let frac = Float(pos - Double(lo))
-            return samples[lo] * (1 - frac) + samples[hi] * frac
+            return clean[lo] * (1 - frac) + clean[hi] * frac
         }
         return AudioChunk(samples: out, sampleRate: targetRate, isFinal: isFinal)
     }
@@ -262,9 +284,26 @@ public enum WAVEncoder {
         }
     }
 
+    public static let maxEncodedSampleCount = Int((UInt32.max - 36) / 2)
+
+    public static func encodeChecked(
+        samples: [Float],
+        sampleRate: Int = SpeechRequest.defaultSampleRate
+    ) throws(BasaltError) -> Data {
+        guard AudioChunk.validSampleRateRange.contains(sampleRate) else {
+            throw .invalidRequestStructure(details: "WAV sample rate must be in 8000...192000 Hz, got \(sampleRate)")
+        }
+        guard samples.count <= maxEncodedSampleCount else {
+            throw .invalidRequestStructure(details: "WAV payload exceeds 32-bit RIFF size limit")
+        }
+        return encode(samples: samples, sampleRate: sampleRate)
+    }
+
     public static func encode(samples: [Float], sampleRate: Int = SpeechRequest.defaultSampleRate) -> Data {
-        let rate = UInt32(max(1, sampleRate))
-        let payload = AudioChunk(samples: samples, sampleRate: Int(rate)).encodePCM16LE()
+        let clampedRate = min(max(1, sampleRate), Int(UInt32.max / 2))
+        let rate = UInt32(clampedRate)
+        let bounded = samples.count > maxEncodedSampleCount ? Array(samples.prefix(maxEncodedSampleCount)) : samples
+        let payload = AudioChunk(samples: bounded, sampleRate: clampedRate).encodePCM16LE()
         let dataBytes = UInt32(payload.count)
         var header: [UInt8] = []
         header.reserveCapacity(44)

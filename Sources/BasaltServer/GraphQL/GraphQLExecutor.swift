@@ -59,18 +59,25 @@ package struct GraphQLExecutor: Sendable {
         operationName: String? = nil,
         allowMutations: Bool
     ) async -> GraphQLOutcome {
+        do throws(BasaltError) {
+            try GraphQLQueryLimits.validateRawRequest(query: query, operationName: operationName, variables: variables)
+        } catch {
+            return errorOutcome(statusCode: 400, message: error.localizedDescription, code: error.graphQLCode)
+        }
         let mapVariables = Self.convertVariables(variables)
         let request = GraphQLRequest(query: query, operationName: operationName, variables: mapVariables)
         return await execute(request: request, allowMutations: allowMutations)
     }
 
     package func execute(request: GraphQLRequest, allowMutations: Bool) async -> GraphQLOutcome {
-        guard request.query.utf8.count <= GraphQLQueryLimits.maxBodyBytes else {
-            return errorOutcome(
-                statusCode: 400,
-                message: "GraphQL query exceeds \(GraphQLQueryLimits.maxBodyBytes) byte limit",
-                code: BasaltError.invalidRequestStructure(details: "").graphQLCode
+        do throws(BasaltError) {
+            try GraphQLQueryLimits.validateMapRequest(
+                query: request.query,
+                operationName: request.operationName,
+                variables: request.variables
             )
+        } catch {
+            return errorOutcome(statusCode: 400, message: error.localizedDescription, code: error.graphQLCode)
         }
         let schema: GraphQLSchema
         do {
@@ -82,28 +89,27 @@ package struct GraphQLExecutor: Sendable {
                 code: BasaltError.inferenceError("").graphQLCode
             )
         }
-        if let rejection = preValidate(schema: schema, request: request, allowMutations: allowMutations) {
-            return rejection
-        }
-        return await executeValidated(schema: schema, request: request)
+        return await executeWithTimeout(schema: schema, request: request, allowMutations: allowMutations)
     }
 
-    private func preValidate(schema: GraphQLSchema, request: GraphQLRequest, allowMutations: Bool) -> GraphQLOutcome? {
+    private enum ValidationResult {
+        case valid(Document)
+        case rejected(GraphQLOutcome)
+    }
+
+    private func preValidate(schema: GraphQLSchema, request: GraphQLRequest, allowMutations: Bool) -> ValidationResult {
+        do throws(BasaltError) {
+            try GraphQLQueryLimits.validateLexicalNesting(request.query)
+        } catch {
+            return .rejected(errorOutcome(statusCode: 400, message: error.localizedDescription, code: error.graphQLCode))
+        }
         let document: Document
         do {
             document = try parse(source: Source(body: request.query, name: "GraphQL request"))
         } catch let error as GraphQLError {
-            return outcome(statusCode: 400, data: nil, errors: [withCode(error, defaultCode: "invalidRequestStructure")])
+            return .rejected(outcome(statusCode: 400, data: nil, errors: [withCode(error, defaultCode: "invalidRequestStructure")]))
         } catch {
-            return errorOutcome(statusCode: 400, message: error.localizedDescription, code: "invalidRequestStructure")
-        }
-        let validationErrors = validate(schema: schema, ast: document)
-        if !validationErrors.isEmpty {
-            return outcome(
-                statusCode: 400,
-                data: nil,
-                errors: validationErrors.map { withCode($0, defaultCode: "invalidRequestStructure") }
-            )
+            return .rejected(errorOutcome(statusCode: 400, message: error.localizedDescription, code: "invalidRequestStructure"))
         }
         do throws(BasaltError) {
             try GraphQLQueryLimits.validate(
@@ -113,31 +119,53 @@ package struct GraphQLExecutor: Sendable {
                 allowMutations: allowMutations
             )
         } catch {
-            return errorOutcome(statusCode: 400, message: error.localizedDescription, code: error.graphQLCode)
+            return .rejected(errorOutcome(statusCode: 400, message: error.localizedDescription, code: error.graphQLCode))
         }
-        return nil
+        let validationErrors = validate(schema: schema, ast: document)
+        if !validationErrors.isEmpty {
+            return .rejected(outcome(
+                statusCode: 400,
+                data: nil,
+                errors: validationErrors.map { withCode($0, defaultCode: "invalidRequestStructure") }
+            ))
+        }
+        return .valid(document)
     }
 
-    private func executeValidated(schema: GraphQLSchema, request: GraphQLRequest) async -> GraphQLOutcome {
+    private func executeWithTimeout(
+        schema: GraphQLSchema,
+        request: GraphQLRequest,
+        allowMutations: Bool
+    ) async -> GraphQLOutcome {
         let runtime = makeRuntimeContext()
         let timeoutDuration = timeout
         let source = readModel
         do {
-            let result = try await withThrowingTaskGroup(of: GraphQLResult.self) { group in
+            return try await withThrowingTaskGroup(of: GraphQLOutcome.self) { group in
                 group.addTask {
                     try Task.checkCancellation()
-                    let model = await source.snapshot()
+                    let document: Document
+                    switch preValidate(schema: schema, request: request, allowMutations: allowMutations) {
+                    case .rejected(let rejection):
+                        return rejection
+                    case .valid(let parsed):
+                        document = parsed
+                    }
                     try Task.checkCancellation()
-                    let root = try GraphQLReadModelProjection.project(model)
-                    let doc = try parse(source: Source(body: request.query, name: "GraphQL request"))
-                    return try await GraphQL.execute(
+                    let needsSearches = GraphQLQueryLimits.requestsComposeSearches(in: document, operationName: request.operationName)
+                    let model = await source.snapshot(includePersistedSearches: needsSearches)
+                    try Task.checkCancellation()
+                    let root = GraphQLReadModelProjection.project(model)
+                    let result = try await GraphQL.execute(
                         schema: schema,
-                        documentAST: doc,
+                        documentAST: document,
                         rootValue: root,
                         context: runtime,
                         variableValues: request.variables,
                         operationName: request.operationName
                     )
+                    let normalizedErrors = result.errors.map { withCode($0, defaultCode: "invalidRequestStructure") }
+                    return outcome(statusCode: 200, data: result.data, errors: normalizedErrors)
                 }
                 group.addTask {
                     try await Task.sleep(for: timeoutDuration)
@@ -149,8 +177,6 @@ package struct GraphQLExecutor: Sendable {
                 group.cancelAll()
                 return first
             }
-            let normalizedErrors = result.errors.map { withCode($0, defaultCode: "invalidRequestStructure") }
-            return outcome(statusCode: 200, data: result.data, errors: normalizedErrors)
         } catch let error as BasaltError {
             return errorOutcome(statusCode: 200, message: error.localizedDescription, code: error.graphQLCode)
         } catch {

@@ -156,7 +156,7 @@ final class LayerState {
     let layer: Int
     let parent: String
     let modules: [Int]
-    let entry: Int
+    var entry: Int
     let exit: Int
     var router: LayerRouter?
     var normWeight: MLXArray?
@@ -267,7 +267,15 @@ final class ExpertStore {
         let parameterMap = Dictionary(model.parameters().flattened(), uniquingKeysWith: { first, _ in first })
         for state in groups {
             let moePath = state.parent.split(separator: ".").dropLast().joined(separator: ".")
-            if moduleMap[moePath] is GroupLatentMoEMixer {
+            if moduleMap[moePath] is GroupLatentMoEMixer
+                || moduleMap[state.parent] is GroupLatentExpertMixer
+                || moduleMap[state.parent] is GroupLatentSwitchMLP
+            {
+                if let gateEntry = state.modules.first(where: {
+                    layouts[$0].path == "gate_proj" || layouts[$0].path.hasSuffix(".gate_proj")
+                }) {
+                    state.entry = gateEntry
+                }
                 (state.router, state.normWeight) = (nil, nil)
                 continue
             }
@@ -508,6 +516,11 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
 
     override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
         let layout = store.layouts[module]
+        if indices.size == 0 {
+            return MLXArray.zeros(
+                Self.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output),
+                dtype: x.dtype)
+        }
         let routed = store.step(module: module, x: x, indices: indices, sortedIndices: sortedIndices)
         let ids = Array(Set(routed)).sorted()
         let sorted = Self.residentKernel(sorted: sortedIndices, assignments: indices.size, experts: layout.numExperts, quantized: layout.quantization != nil)
@@ -530,6 +543,21 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
 
     static func residentKernel(sorted: Bool, assignments: Int, experts: Int, quantized: Bool) -> Bool {
         quantized ? sorted && assignments / max(1, experts) >= 4 : sorted
+    }
+
+    private static func emptyOutputShape(x: MLXArray, indices: MLXArray, outputDims: Int) -> [Int] {
+        let xBatch = x.ndim >= 2 ? Array(x.shape.dropLast(2)) : []
+        let idxBatch = indices.shape
+        let rank = max(xBatch.count, idxBatch.count)
+        var batch: [Int] = []
+        batch.reserveCapacity(rank)
+        for i in 0 ..< rank {
+            let a = i < rank - xBatch.count ? 1 : xBatch[i - (rank - xBatch.count)]
+            let b = i < rank - idxBatch.count ? 1 : idxBatch[i - (rank - idxBatch.count)]
+            batch.append(a == 1 ? b : a)
+        }
+        let rows = x.ndim >= 2 ? x.dim(-2) : 1
+        return batch + [rows, outputDims]
     }
 
     private func project(_ x: MLXArray, _ experts: ExpertArrays, _ indices: MLXArray, sorted: Bool) -> MLXArray {
