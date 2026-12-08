@@ -137,6 +137,7 @@ extension MLXInferenceEngine {
         try request.effectiveMethod.validate(prefix: "train")
         try request.effectiveOptimizerOptions.validateAdapterCompatible(prefix: "train")
         try request.qat?.validate(prefix: "train")
+        try request.chunked.validate(prefix: "train")
     }
 
     private static func validateCorpusTrainingBounds(_ request: CorpusTrainRequest) throws(BasaltError) {
@@ -280,15 +281,10 @@ extension CorpusAdapterRunner {
         let trainRows = loopContext.trainRows
         let request = loopContext.request
         let monitor = loopContext.monitor
+        var umaOracle = try await steps.read { UMAOracleTrainingHook.forModel($0.model, pilotSteps: 3) }
         while progress.step < request.iterations {
-            let input = StepInput(
-                stepIndex: progress.step,
-                rows: trainRows,
-                qadExamples: loopContext.qadExamples,
-                request: request,
-                monitor: monitor,
-                ulmfitController: loopContext.ulmfitController
-            )
+            let oracleStart = umaOracle.beginStep()
+            let input = StepInput(stepIndex: progress.step, rows: trainRows, qadExamples: loopContext.qadExamples, request: request, monitor: monitor, ulmfitController: loopContext.ulmfitController)
             let (next, stepTelemetry, qkClip) = try await steps.section(&state) { [progress, input] context, state in
                 let stepOut = try runStep(&state, context: context, steps: steps, input: input)
                 try AdaLoRAMath.advanceScheduleWithScoresIfNeeded(&state, completedStep: progress.step + 1, scores: stepOut.adaLoRASensitivities)
@@ -297,6 +293,9 @@ extension CorpusAdapterRunner {
             if let stepTelemetry { stability.record(stepTelemetry) }
             if let qkClip { qkClipCurve.append(QKClipStepRecord(step: progress.step, maxLogit: qkClip.maxObservedLogit, clippedLayers: qkClip.clippedLayers, clippedHeads: qkClip.clippedHeads)) }
             try await steps.confirm()
+            if let alert = umaOracle.finishCorpusStep(startedAt: oracleStart, rows: trainRows, stepIndex: progress.step, batchSize: request.batchSize), alert.remediation == .abortUnfairTiming {
+                AdapterCheckpoint.discard(in: loopContext.directory); throw .inferenceError("train: zero-swap watchdog aborted unfair timing at step \(progress.step)")
+            }
             guard next.losses.last?.isFinite != false else {
                 AdapterCheckpoint.discard(in: loopContext.directory)
                 throw .inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
@@ -330,31 +329,22 @@ extension CorpusAdapterRunner {
         }
         let adaCfg = state.adaLoRA?.config
         let trackerSnap = state.adaLoRAStats
-        if let qat = input.request.qat {
-            return try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
+        let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
+            if let qat = input.request.qat {
                 _ = try QATAdapterApplicator.apply(
                     to: context.model, config: qat, adapterScale: QATAdapterApplicator.scale(for: cfg))
-                return try withULMFiT(input, model: context.model, optimizer: optimizer) {
-                    if qat.qadEnabled, let qadExamples = input.qadExamples, !qadExamples.isEmpty {
-                        let loss = try QATAdapterApplicator.qadDistillStep(
-                            qadExamples, index: input.stepIndex, optimizer: optimizer, model: context.model, qat: qat)
-                        return DistillStepOutput(loss: loss, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:])
-                    }
-                    return try MLXInferenceEngine.distillStepMonitored(
-                        input.rows, index: input.stepIndex, batchSize: input.request.batchSize,
-                        optimizer: optimizer, model: context.model, monitor: input.monitor)
-                }
             }
-        }
-        let (stepOut, nextTracker) = try steps.withAdapter(&state, context: context) { context, optimizer, cfg in
-            try withULMFiT(input, model: context.model, optimizer: optimizer) {
-                try runConfiguredStep(
-                    input: input,
-                    cfg: cfg,
-                    adaCfg: adaCfg,
-                    trackerSnap: trackerSnap,
-                    optimizer: optimizer,
-                    context: context
+            return try withULMFiT(input, model: context.model, optimizer: optimizer) {
+                if let qat = input.request.qat, qat.qadEnabled, let qadExamples = input.qadExamples, !qadExamples.isEmpty {
+                    if input.request.chunked.chunkedCrossEntropy || input.request.chunked.packVarlen {
+                        throw BasaltError.invalidRequestStructure(details: "train: chunked/varlen options cannot be combined with QAD distillation")
+                    }
+                    let loss = try QATAdapterApplicator.qadDistillStep(
+                        qadExamples, index: input.stepIndex, optimizer: optimizer, model: context.model, qat: qat)
+                    return (DistillStepOutput(loss: loss, telemetry: nil, qkClip: nil, adaLoRASensitivities: [:]), trackerSnap)
+                }
+                return try runConfiguredStep(
+                    input: input, cfg: cfg, adaCfg: adaCfg, trackerSnap: trackerSnap, optimizer: optimizer, context: context
                 )
             }
         }
@@ -387,7 +377,7 @@ extension CorpusAdapterRunner {
         _ = cfg
         return try MLXInferenceEngine.distillStepTracked(
             input.rows,
-            batch: DistillBatchSlice(index: input.stepIndex, size: input.request.batchSize),
+            batch: DistillBatchSlice(index: input.stepIndex, size: input.request.batchSize, chunked: input.request.chunked),
             adaLoRA: AdaLoRAStepContext(config: adaCfg, tracker: trackerSnap),
             optimizer: optimizer,
             model: context.model,

@@ -10,6 +10,29 @@ struct BenchCommand: AsyncParsableCommand {
         subcommands: [List.self, Compare.self, Submit.self, Monitorability.self]
     )
 
+    @Flag(name: .customLong("uma-oracle"), help: "Run active UMA hardware oracle & zero-swap probe")
+    var umaOracle = false
+
+    @Flag(name: .customLong("json"), help: "Emit UMA oracle report as JSON")
+    var json = false
+
+    @Option(name: .customLong("model-bytes"), help: "Model weight bytes moved per forward pass")
+    var modelBytes: UInt64 = 4_000_000_000
+
+    @Option(name: .customLong("tokens"), help: "Tokens processed during the oracle probe")
+    var tokens: Int = 128
+
+    @Option(name: .customLong("duration-seconds"), help: "Probe duration in seconds")
+    var durationSeconds: Double = 1.0
+
+    func run() async throws {
+        if umaOracle {
+            try await Self.runUMAOracle(json: json, modelBytes: modelBytes, tokens: tokens, durationSeconds: durationSeconds)
+            return
+        }
+        throw CleanExit.helpRequest(self)
+    }
+
     struct List: AsyncParsableCommand {
         static let configuration = CommandConfiguration(
             commandName: "list",

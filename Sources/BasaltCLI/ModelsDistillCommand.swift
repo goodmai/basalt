@@ -81,6 +81,9 @@ struct DistillSubcommand: AsyncParsableCommand {
 
     @OptionGroup
     var classicOptions: ClassicPEFTTrainingOptions
+
+    @OptionGroup
+    var chunkedOptions: ChunkedTrainingCLIOptions
     @Option(name: .long, help: "Adapter directory, new unless --resume (default ~/.basalt/adapters/<model fingerprint>/<timestamp>); with --resume, the directory of the interrupted run")
     var output: String?
 
@@ -95,6 +98,7 @@ struct DistillSubcommand: AsyncParsableCommand {
 
     func validate() throws {
         try optimizerOptions.validate()
+        try chunkedOptions.validate()
         try adapter.validate()
         try basisOptions.validate(adapterMethod: adapter.adapterMethod)
         try classicOptions.validate(adapterMethod: adapter.adapterMethod)
@@ -152,6 +156,7 @@ struct DistillSubcommand: AsyncParsableCommand {
         request.optimizer = optimizer
         request.optimizerOptions = try optimizerOptions.resolve()
         (request.onPolicy, request.checkpointEvery, request.resume) = (onPolicy, checkpointEvery, resume)
+        request.chunked = chunkedOptions.rawOptions
         let engine = MLXInferenceEngine()
         let orchestrator = ModelOrchestratorActor(engine: engine)
         defer { await orchestrator.shutdown() }

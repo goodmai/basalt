@@ -136,9 +136,12 @@ public enum FullRankTrainer {
         defer { cleanupModel(context.model, session: session, keepCheckpoint: keepCheckpointOnExit) }
         var progress = try initializeOrResume(context: context, rows: rows, identity: &identity, session: session)
         let resumedAt = input.request.resume ? progress.step : nil
+        let oracleHook = UMAOracleTrainingHook.wrapFullRankStepHook(
+            model: context.model, rows: rows.train, batchSize: input.request.batchSize, inner: input.stepHook
+        )
         let loop = try runLoop(
             context: context, rows: rows.train, session: session,
-            progress: &progress, keepCheckpointOnExit: &keepCheckpointOnExit, stepHook: input.stepHook
+            progress: &progress, keepCheckpointOnExit: &keepCheckpointOnExit, stepHook: oracleHook
         )
         session.ulmfit?.restorePEFTUnfrozen(model: context.model, peftKeys: session.allCandidateKeys)
         let nllAfter = MLXInferenceEngine.nll(rows.heldOut, context.model)

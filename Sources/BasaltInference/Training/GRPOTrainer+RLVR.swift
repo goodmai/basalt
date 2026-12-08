@@ -318,14 +318,14 @@ extension GRPOTrainer {
         let rollouts = zip(batch.samples, batch.computed.effectiveRewards).map { sample, reward in
             GRPORollout(responseIds: sample.tokenIds, text: sample.text, reward: reward)
         }
+        let chunkedPlan = try ChunkedVarlenTrainingSupport.preparePlan(for: context.model, options: config.chunked, prefix: "grpo")
         let group = QATAdapterApplicator.withCachedInference(in: context.model) {
-            prepareGroup(
+            prepareGroupPlanned(
                 promptIds: batch.promptIds,
                 rollouts: rollouts,
                 advantages: batch.computed.advantages,
                 model: context.model,
-                computeRef: config.betaKL > 0,
-                reference: reference
+                options: GroupPrepOptions(computeRef: config.betaKL > 0, reference: reference, chunkedPlan: chunkedPlan)
             )
         }
         guard !group.rollouts.isEmpty else { return nil }

@@ -195,6 +195,7 @@ public struct TelemetryCore: Sendable, Equatable {
     public private(set) var stateHealth: RecurrentStateHealthSnapshot?
     public private(set) var reasoning = ThinkingTelemetryReducer()
     public private(set) var reasoningMonitor = ReasoningMonitorTelemetry()
+    public private(set) var umaOracle = UMAOracleReducer()
     public private(set) var runReceipts: [ComposeRunReceipt] = []
     public private(set) var searchRuns: [ComposeSearchRun] = []
     private var nextRunSequence: UInt64 = 0
@@ -335,6 +336,12 @@ public struct TelemetryCore: Sendable, Equatable {
         snapshot.stateHealth = stateHealth
         snapshot.reasoning = reasoning.isEmpty ? nil : reasoning.snapshot()
         snapshot.reasoningMonitor = reasoningMonitor.isEmpty ? nil : reasoningMonitor
+        if !umaOracle.isEmpty {
+            snapshot.umaOracle = umaOracle.report(
+                chipModel: hardware?.chipModel ?? snapshot.chipModel,
+                gpuCores: hardware?.gpuCores,
+                neuralAccelerators: hardware?.neuralAccelerators)
+        }
         return snapshot
     }
 }
@@ -346,6 +353,10 @@ extension TelemetryCore {
 
     public mutating func recordReasoning(_ turn: ReasoningTurnRecord) {
         reasoning.record(turn)
+    }
+
+    public mutating func recordUMAOracle(_ sample: UMAOracleSample) {
+        _ = umaOracle.record(sample)
     }
 
     public mutating func recordPipelineRun(

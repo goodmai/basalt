@@ -37,13 +37,15 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/compose", "/v1/compose/plan", "/api/v1/compose", "/api/v1/compose/plan", "/v1/mcp/approvals",
             "/v1/graphql", "/v1/graphql/schema", "/api/v1/graphql", "/api/v1/graphql/schema",
             "/v1/xray/inspect", "/v1/xray/depth", "/v1/xray/outliers", "/v1/xray/causal", "/v1/xray/tokens",
-            "/v1/xray/reward-sarm", "/v1/xray/reward-sarm/steer", "/v1/xray/reward-shap",
+            "/v1/xray/reward-sarm", "/v1/xray/reward-sarm/steer", "/v1/xray/concept-controller", "/v1/xray/reward-shap",
             "/v1/xray/circuit", "/v1/xray/kl-decompose", "/v1/xray/interactions",
             "/v1/xray/faithfulness", "/v1/xray/vlm-attribution",
+            "/v1/verify", "/v1/training/data-valuation",
             "/api/v1/xray/inspect", "/api/v1/xray/depth", "/api/v1/xray/outliers", "/api/v1/xray/causal", "/api/v1/xray/tokens",
-            "/api/v1/xray/reward-sarm", "/api/v1/xray/reward-sarm/steer", "/api/v1/xray/reward-shap",
+            "/api/v1/xray/reward-sarm", "/api/v1/xray/reward-sarm/steer", "/api/v1/xray/concept-controller", "/api/v1/xray/reward-shap",
             "/api/v1/xray/circuit", "/api/v1/xray/kl-decompose", "/api/v1/xray/interactions",
             "/api/v1/xray/faithfulness", "/api/v1/xray/vlm-attribution",
+            "/api/v1/verify", "/api/v1/training/data-valuation",
         ]
     }
 

@@ -39,6 +39,7 @@ public struct ServerTelemetrySnapshot: Codable, Sendable, Equatable {
     public var stateHealth: RecurrentStateHealthSnapshot?
     public var reasoning: ReasoningTelemetrySnapshot?
     public var reasoningMonitor: ReasoningMonitorTelemetry?
+    public var umaOracle: UMAOracleReport?
 
     public init() {}
 
@@ -180,6 +181,10 @@ public actor TelemetryTracker {
 
     public func recordReasoning(_ turn: ReasoningTurnRecord) {
         core.recordReasoning(turn)
+    }
+
+    public func recordUMAOracle(_ sample: UMAOracleSample) {
+        core.recordUMAOracle(sample)
     }
 
     public func recordStage(_ span: ComposeStageSpan) {

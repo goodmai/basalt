@@ -336,8 +336,13 @@ extension MCPServer {
         case rubricGenerate = "rubric_generate"
         case sarmAttribute = "sarm_attribute"
         case sarmSteer = "sarm_steer"
+        case conceptControl = "concept_control"
         case circuitInfer = "circuit_infer"
         case klDecompose = "kl_decompose"
+        case verifyCheckpoint = "verify_checkpoint"
+        case decontaminateCorpus = "decontaminate_corpus"
+        case researchVaultEval = "research_vault_eval"
+        case dataValuation = "data_valuation"
     }
 
     static func extraDiagnosticTool(_ name: String) -> ExtraDiagnosticTool? {
@@ -377,6 +382,19 @@ extension MCPServer {
         case .sarmSteer: try await sarmSteer(args)
         case .circuitInfer: try circuitInfer(args)
         case .klDecompose: try await klDecompose(args)
+        case .verifyCheckpoint: try await verifyCheckpoint(args)
+        case .conceptControl, .decontaminateCorpus, .researchVaultEval, .dataValuation:
+            try await runWave13Diagnostic(tool, args: args)
+        default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
+        }
+    }
+
+    private func runWave13Diagnostic(_ tool: ExtraDiagnosticTool, args: [String: Any]?) async throws(MCPFailure) -> ToolResult {
+        switch tool {
+        case .conceptControl: try await conceptControl(args)
+        case .decontaminateCorpus: try await decontaminateCorpus(args)
+        case .researchVaultEval: try await researchVaultEval(args)
+        case .dataValuation: try await dataValuation(args)
         default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }
     }

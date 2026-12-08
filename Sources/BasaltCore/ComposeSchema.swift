@@ -25,7 +25,11 @@ public enum ComposeSchema {
 
     public static let versions = 1 ... 3
 
-    public static let sections: [String: [Field]] = [
+    public static var sections: [String: [Field]] {
+        baseSections.merging(pilotWaveSections) { _, b in b }
+    }
+
+    private static let baseSections: [String: [Field]] = [
         "root": [
             Field("version", .choice(["1", "2", "2.2", "3"])), Field("name", .string), Field("memory", .choice(PipelineMemory.allCases.map(\.rawValue))),
             Field("budget", .section("budget")), Field("models", .sections("model")), Field("pipeline", .section("pipeline")),
@@ -39,6 +43,9 @@ public enum ComposeSchema {
             Field("train", .section("train_v22"), since: 2), Field("cluster", .section("cluster_v22"), since: 2), Field("reasoning_monitor", .section("reasoning_monitor"), since: 2),
             Field("containers", .sections("compose_container"), since: 2),
             Field("graphs", .sections("graph"), since: 3),
+            Field("vault", .section("vault"), since: 2),
+            Field("attestation", .section("attestation"), since: 2),
+            Field("pilot_wave", .section("pilot_wave"), since: 3),
         ],
         "experimental": [
             Field("zero_copy_body", .boolean), Field("ple_on_disk", .boolean), Field("smallm_kernel", .boolean), Field("q3_kernel", .boolean), Field("learned_levels_kernel", .boolean), Field("kv_shared_row", .boolean), Field("kv_unrotated_key", .boolean), Field("speech_analyzer", .boolean),
@@ -183,6 +190,43 @@ public enum ComposeSchema {
             Field("compression", .choice(ComposeClusterSpec.validCompressions.sorted())),
         ],
         "compose_container": containerFields,
+        "vault": vaultFields,
+        "attestation": attestationFields,
+    ]
+}
+
+extension ComposeSchema {
+    private static let pilotWaveSections: [String: [Field]] = [
+        "pilot_wave": [
+            Field("enabled", .boolean, since: 3), Field("base", .string, since: 3),
+            Field("mup", .section("pilot_wave_mup"), since: 3), Field("wsd", .section("pilot_wave_wsd"), since: 3),
+            Field("lawa", .section("pilot_wave_lawa"), since: 3), Field("trunk_dir", .string, since: 3),
+            Field("seed", .integer, since: 3), Field("max_seq_len", .integer, since: 3),
+            Field("batch_size", .integer, since: 3),
+        ],
+        "pilot_wave_mup": [
+            Field("enabled", .boolean, since: 3), Field("base_width", .integer, since: 3),
+            Field("width", .integer, since: 3), Field("base_learning_rate", .number, since: 3),
+            Field("weight_decay", .number, since: 3), Field("muon_momentum", .number, since: 3),
+            Field("ns_steps", .integer, since: 3), Field("scale_logits_by_width", .boolean, since: 3),
+        ],
+        "pilot_wave_wsd": [
+            Field("warmup_steps", .integer, since: 3), Field("stable_steps", .integer, since: 3),
+            Field("decay_steps", .integer, since: 3), Field("decay_kind", .choice(WSDScheduleConfig.DecayKind.allCases.map(\.rawValue)), since: 3),
+            Field("min_lr_ratio", .number, since: 3), Field("trunk_checkpoint_steps", .integers, since: 3),
+            Field("trunk_every", .integer, since: 3), Field("branches", .list("pilot_wave_branch"), since: 3),
+        ],
+        "pilot_wave_branch": [
+            Field("name", .string, since: 3), Field("from_step", .integer, since: 3),
+            Field("decay_steps", .integer, since: 3), Field("decay_kind", .choice(WSDScheduleConfig.DecayKind.allCases.map(\.rawValue)), since: 3),
+            Field("min_lr_ratio", .number, since: 3), Field("seed", .integer, since: 3),
+            Field("data_tag", .string, since: 3),
+        ],
+        "pilot_wave_lawa": [
+            Field("enabled", .boolean, since: 3), Field("window_size", .integer, since: 3),
+            Field("sample_interval", .integer, since: 3), Field("start_step", .integer, since: 3),
+            Field("precision", .choice(LAWAConfig.Precision.allCases.map(\.rawValue)), since: 3),
+        ],
     ]
 }
 

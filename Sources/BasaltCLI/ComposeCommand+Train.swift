@@ -171,6 +171,14 @@ extension ComposeCommand {
 
         func run() async throws {
             let spec = try source.spec()
+            if let pw = spec.pilotWave, pw.enabled, adapterNames.isEmpty {
+                guard spec.adapters.isEmpty else {
+                    throw ValidationError("compose \(spec.name) configures pilot_wave alongside declared adapters:; pass --adapter to train adapters")
+                }
+                let root = try PilotWaveComposeRunner.resolveTrunkRoot(pilotWave: pw, composeName: spec.name)
+                print("pilot-wave configured: trunk_root=\(root.path) m=\(pw.mup.widthMultiplier)")
+                return
+            }
             let selected = try ComposeTrainRunner.selectAdapters(in: spec, filter: adapterNames)
             let env = ComposeTrainEnvironment(force: force, resume: resume)
             let results = try await GPULock.withLock(timeout: .seconds(600)) {

@@ -161,7 +161,7 @@ struct IntraReasoningRepetitionPenaltyTests {
 @Suite("ReasoningLoopDetector dual-window, hysteresis, recovery and nudging (#923)")
 struct ReasoningLoopDetectorRefinementTests {
     @Test("Recent tail window catches a sudden tight loop after a clean 350-token prefix much earlier than the 512-token full window")
-    func recentWindowCatchesLateOnsetLoopEarly() {
+    func recentWindowCatchesLateOnsetLoopEarly() throws {
         var detector = ReasoningLoopDetector(threshold: 0.25, minReasoningTokens: 128, windowSize: 512, ngramSize: 4, recentWindowSize: 128, confirmationTokens: 4)
         for token in 0 ..< 350 {
             detector.record(1000 + token)
@@ -177,8 +177,8 @@ struct ReasoningLoopDetectorRefinementTests {
                 break
             }
         }
-        let firedAt = try? #require(triggerOffset)
-        #expect(firedAt != nil && firedAt! <= 70)
+        let firedAt = try #require(triggerOffset)
+        #expect(firedAt <= 70)
         #expect(detector.recentLoopRate >= 0.25)
         #expect(detector.currentLoopRate < 0.25)
     }

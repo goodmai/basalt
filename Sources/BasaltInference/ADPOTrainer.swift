@@ -403,19 +403,21 @@ extension ADPOTrainer {
     static func prepare(
         _ pairs: [TokenizedPreferencePair],
         in model: any LanguageModel,
-        config: ADPOConfig
-    ) -> [PreparedPreferencePair] {
+        config: ADPOConfig,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
+    ) throws -> [PreparedPreferencePair] {
         let requested = config.objective == .dpo ? 1 : config.segments
-        return withReferencePolicy(in: model) {
-            pairs.map { pair in
-                let cw = tokenLogProbs(model: model, promptIds: pair.promptIds, responseIds: pair.chosenIds)
-                let cl = tokenLogProbs(model: model, promptIds: pair.promptIds, responseIds: pair.rejectedIds)
-                eval(cw, cl)
-                let ref = ADPOReferenceLogProbs(chosen: cw.asArray(Float.self), rejected: cl.asArray(Float.self))
+        return try withReferencePolicy(in: model) {
+            let logProbs = try ChunkedVarlenTrainingSupport.pairLogProbs(
+                model: model,
+                pairs: pairs.map { .init(promptIds: $0.promptIds, chosenIds: $0.chosenIds, rejectedIds: $0.rejectedIds) },
+                plan: plan, isTraining: false
+            )
+            return zip(pairs, logProbs).map { pair, lp in
+                eval(lp.chosen, lp.rejected)
+                let ref = ADPOReferenceLogProbs(chosen: lp.chosen.asArray(Float.self), rejected: lp.rejected.asArray(Float.self))
                 let (cwRanges, clRanges) = ADPOSegments.aligned(
-                    chosenLength: pair.chosenIds.count,
-                    rejectedLength: pair.rejectedIds.count,
-                    segments: requested
+                    chosenLength: pair.chosenIds.count, rejectedLength: pair.rejectedIds.count, segments: requested
                 )
                 let (cwSum, _) = ADPOSegments.indicatorMatrices(ranges: cwRanges, length: pair.chosenIds.count)
                 let (clSum, clMean) = ADPOSegments.indicatorMatrices(ranges: clRanges, length: pair.rejectedIds.count)
@@ -428,20 +430,21 @@ extension ADPOTrainer {
     static func meanPreparedMargin(
         model: any LanguageModel,
         prepared: [PreparedPreferencePair],
-        config: ADPOConfig
-    ) -> Float {
+        config: ADPOConfig,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
+    ) throws -> Float {
         guard !prepared.isEmpty else { return 0 }
+        let logProbs = try ChunkedVarlenTrainingSupport.pairLogProbs(
+            model: model,
+            pairs: prepared.map { .init(promptIds: $0.pair.promptIds, chosenIds: $0.pair.chosenIds, rejectedIds: $0.pair.rejectedIds) },
+            plan: plan, isTraining: false
+        )
         var sum: Float = 0
-        for item in prepared {
-            let cw = tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.chosenIds)
-            let cl = tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.rejectedIds)
+        for (item, lp) in zip(prepared, logProbs) {
             let (_, margin) = segmentLossWithMasks(
-                chosenLogProbs: cw,
-                rejectedLogProbs: cl,
-                refChosenLogProbs: MLXArray(item.ref.chosen),
-                refRejectedLogProbs: MLXArray(item.ref.rejected),
-                masks: item.masks,
-                config: config
+                chosenLogProbs: lp.chosen, rejectedLogProbs: lp.rejected,
+                refChosenLogProbs: MLXArray(item.ref.chosen), refRejectedLogProbs: MLXArray(item.ref.rejected),
+                masks: item.masks, config: config
             )
             eval(margin)
             sum += margin.item(Float.self)
@@ -458,68 +461,56 @@ extension ADPOTrainer {
         options: ADPOOptimizeOptions,
         stops: Set<Int> = []
     ) throws -> ADPOTrainOutcome {
-        let prepared = prepare(pairs, in: model, config: config)
+        let chunkedPlan = try ChunkedVarlenTrainingSupport.preparePlan(for: model, options: config.chunked, prefix: config.objective.rawValue)
+        let prepared = try prepare(pairs, in: model, config: config, plan: chunkedPlan)
         let evalSubset = Array(pairs.prefix(min(2, pairs.count)))
         let entropyBefore = policyEntropy(model: model, pairs: evalSubset)
-        let marginBefore = meanPreparedMargin(model: model, prepared: prepared, config: config)
+        let marginBefore = try meanPreparedMargin(model: model, prepared: prepared, config: config, plan: chunkedPlan)
         let effectiveEMA = options.emaDecay ?? config.emaDecay
         var resolvedOptions = options
         resolvedOptions.emaDecay = effectiveEMA
         resolvedOptions.optimizerOptions = options.effectiveOptimizerOptions
-        let loop = try runSteps(
-            model: model,
-            prepared: prepared,
-            evalSubset: evalSubset,
-            entropyBefore: entropyBefore,
-            config: config,
-            options: resolvedOptions
-        )
+        let loop = try runSteps(model: model, prepared: prepared, evalSubset: evalSubset, entropyBefore: entropyBefore, config: config, options: resolvedOptions)
         var emaApplied = false
         if let ema = loop.ema, config.swapEMAOnFinish, ema.updates > 0 {
             ema.apply(to: model)
             emaApplied = true
         }
-        let marginAfter = meanPreparedMargin(model: model, prepared: prepared, config: config)
+        let marginAfter = try meanPreparedMargin(model: model, prepared: prepared, config: config, plan: chunkedPlan)
         let entropyAfter = policyEntropy(model: model, pairs: evalSubset)
         let tax = ADPOMetrics.sharpeningTax(before: entropyBefore, after: entropyAfter)
-        let diversity = try measurePassAtKDiversity(
-            model: model,
-            prompts: evalSubset.map(\.promptIds),
-            samples: config.diversitySamples,
-            stops: stops
-        )
+        let diversity = try measurePassAtKDiversity(model: model, prompts: evalSubset.map(\.promptIds), samples: config.diversitySamples, stops: stops)
         return ADPOTrainOutcome(
-            losses: loop.losses,
-            margins: loop.margins,
-            marginBefore: marginBefore,
-            marginAfter: marginAfter,
-            entropyBefore: entropyBefore,
-            entropyAfter: entropyAfter,
-            sharpeningTax: tax,
-            passAtKDiversity: diversity,
-            sharpeningGuardTriggered: loop.guardTriggered,
-            earlyStoppedStep: loop.earlyStep,
-            emaApplied: emaApplied,
-            emaUpdates: loop.ema?.updates ?? 0,
-            stabilitySummary: loop.stabilitySummary
+            losses: loop.losses, margins: loop.margins, marginBefore: marginBefore, marginAfter: marginAfter,
+            entropyBefore: entropyBefore, entropyAfter: entropyAfter, sharpeningTax: tax, passAtKDiversity: diversity,
+            sharpeningGuardTriggered: loop.guardTriggered, earlyStoppedStep: loop.earlyStep, emaApplied: emaApplied,
+            emaUpdates: loop.ema?.updates ?? 0, stabilitySummary: loop.stabilitySummary
         )
     }
 
     private static func batchObjective(
         model: any LanguageModel,
         batch: [PreparedPreferencePair],
-        config: ADPOConfig
+        config: ADPOConfig,
+        plan: ChunkedVarlenTrainingSupport.ValidatedChunkedPlan? = nil
     ) -> [MLXArray] {
+        guard !batch.isEmpty else { return [MLXArray(Float(0)), MLXArray(Float(0))] }
+        guard let logProbs = try? ChunkedVarlenTrainingSupport.pairLogProbs(
+            model: model,
+            pairs: batch.map { .init(promptIds: $0.pair.promptIds, chosenIds: $0.pair.chosenIds, rejectedIds: $0.pair.rejectedIds) },
+            plan: plan, isTraining: true, chunkSize: batch.count
+        ) else {
+            let nan = MLXArray(Float.nan)
+            return [nan, nan]
+        }
         var pairLosses: [MLXArray] = []
         var pairMargins: [MLXArray] = []
         pairLosses.reserveCapacity(batch.count)
         pairMargins.reserveCapacity(batch.count)
-        for item in batch {
-            let cw = tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.chosenIds)
-            let cl = tokenLogProbs(model: model, promptIds: item.pair.promptIds, responseIds: item.pair.rejectedIds)
+        for (item, lp) in zip(batch, logProbs) {
             let (loss, margin) = segmentLossWithMasks(
-                chosenLogProbs: cw,
-                rejectedLogProbs: cl,
+                chosenLogProbs: lp.chosen,
+                rejectedLogProbs: lp.rejected,
                 refChosenLogProbs: MLXArray(item.ref.chosen),
                 refRejectedLogProbs: MLXArray(item.ref.rejected),
                 masks: item.masks,
@@ -541,6 +532,7 @@ extension ADPOTrainer {
     ) throws -> (losses: [Float], margins: [Float], ema: EMAWeightShadow?, guardTriggered: Bool, earlyStep: Int?, stabilitySummary: TrainingStabilitySummary?) {
         let optimizer = TrainingOptimizerFactory.make(options: options.effectiveOptimizerOptions, learningRate: options.learningRate)
         if optimizer.usesQKClip { try QKClipController.validateTrainableSupport(for: model, prefix: "train") }
+        let chunkedPlan = try ChunkedVarlenTrainingSupport.preparePlan(for: model, options: config.chunked, prefix: config.objective.rawValue)
         var ema = options.emaDecay.map { EMAWeightShadow(decay: $0, model: model) }
         let wasTraining = model.training
         model.train(true)
@@ -548,7 +540,7 @@ extension ADPOTrainer {
         eval(model as Module)
         let stepFn = valueAndGrad(model: model as Module) { _, batch in
             let (outputs, aux) = MoELoRAMath.withLoadBalanceCapture(in: model) {
-                batchObjective(model: model, batch: batch, config: config)
+                batchObjective(model: model, batch: batch, config: config, plan: chunkedPlan)
             }
             guard !outputs.isEmpty else { return outputs }
             var adjusted = outputs

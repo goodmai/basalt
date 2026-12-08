@@ -115,7 +115,7 @@ struct GroupLatentRegressionTests {
     @Test("factorizeModel releases replaced SwitchGLU via ARC and GroupLatentSwitchGLU does not conform to UntracedModule")
     func factorizeModelReleasesSwitchGLUAndAllowsTrace() throws {
         let holder = RegressionSwitchGLUHolder(inputDims: 32, hiddenDims: 16, numExperts: 4)
-        weak var weakOldGLU: SwitchGLU? = holder.switchGLU
+        weak let weakOldGLU: SwitchGLU? = holder.switchGLU
         let report = try GroupLatentFactorizer.factorizeModel(
             holder, config: GroupLatentConfig(groups: 2, latentRatio: 1.0, grouping: .contiguous, seed: 64420))
         #expect(report.count == 1)

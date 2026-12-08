@@ -137,11 +137,14 @@ struct TrainSubcommand: AsyncParsableCommand {
     @OptionGroup
     var distributedOptions: DistributedTrainingOptions
 
-    @OptionGroup
-    var classicOptions: ClassicPEFTTrainingOptions
+    @OptionGroup var classicOptions: ClassicPEFTTrainingOptions
+    @OptionGroup var dataValuationOptions: DataValuationOptions
+    @OptionGroup var chunkedOptions: ChunkedTrainingCLIOptions
     func validate() throws {
         try optimizerOptions.validate()
         try adapter.validate()
+        try validateDataValuation()
+        try chunkedOptions.validate()
         try basisOptions.validate(adapterMethod: adapter.adapterMethod)
         try classicOptions.validate(adapterMethod: adapter.adapterMethod)
         try longLoRA.validate()
@@ -208,7 +211,7 @@ struct TrainSubcommand: AsyncParsableCommand {
         )
     }
 
-    private var preferencePath: String? { dpoPairs ?? preference.ktoData }
+    var preferencePath: String? { dpoPairs ?? preference.ktoData }
 
     mutating func run() async throws {
         guard let modelPath = FileManager.default.fileExists(atPath: model) ? model : ModelCache.resolve(repoId: model)?.path else {
@@ -369,6 +372,7 @@ extension TrainSubcommand {
         request.fullRank = fullRankOptions.fullRank
         request.gradAccumSteps = fullRankOptions.gradAccumSteps
         request.ulmfit = try? classicOptions.buildULMFiTConfig()
+        request.chunked = chunkedOptions.rawOptions
         return request
     }
 
@@ -413,6 +417,7 @@ extension TrainSubcommand {
         config.rubricPath = preference.dpoRubric
         config.rubric = preference.dpoRubric.flatMap { try? RubricDefinition.load(from: $0, prefix: "dpo") }
         config.minRubricMargin = preference.minRubricMargin
+        config.chunked = chunkedOptions.rawOptions
         return config
     }
 
@@ -429,6 +434,7 @@ extension TrainSubcommand {
         config.qat = try? qatOptions.buildConfig()
         config.initialAdapterPath = spectral.initialAdapter
         config.assumeResidualBase = spectral.assumeResidualBase ? true : nil
+        config.chunked = chunkedOptions.rawOptions
         return config
     }
 }
@@ -465,8 +471,10 @@ extension TrainSubcommand {
     }
 
     private func runCorpusSFT(modelPath: String, dataset: String, method: AdapterMethod?) async throws {
+        let (effectiveDataset, tempValURL) = try await prepareDatasetWithValuation(modelPath: modelPath, sourcePath: dataset)
+        defer { if let tempValURL { try? FileManager.default.removeItem(at: tempValURL) } }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
-        let request = buildCorpusRequest(dataset: dataset, method: method, effectiveLR: effectiveLR, outputPath: output, applyOverlay: checkGate)
+        let request = buildCorpusRequest(dataset: effectiveDataset, method: method, effectiveLR: effectiveLR, outputPath: output, applyOverlay: checkGate)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, request] in
             let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
@@ -478,14 +486,10 @@ extension TrainSubcommand {
     }
 
     private func runOfflineDPO(modelPath: String, pairsPath: String, method: AdapterMethod?) async throws {
+        let (effectivePairs, tempValURL) = try await prepareDatasetWithValuation(modelPath: modelPath, sourcePath: pairsPath)
+        defer { if let tempValURL { try? FileManager.default.removeItem(at: tempValURL) } }
         let effectiveLR = try QuantizedLRPolicy.effectiveLearningRate(baseLR: learningRate, weightBits: quantizedBaseBits)
-        let config = buildDPOConfig(
-            pairsPath: pairsPath,
-            method: method,
-            effectiveLR: effectiveLR,
-            outputPath: output,
-            initialAdapterPath: spectral.initialAdapter
-        )
+        let config = buildDPOConfig(pairsPath: effectivePairs, method: method, effectiveLR: effectiveLR, outputPath: output, initialAdapterPath: spectral.initialAdapter)
         let report = try await GPULock.withLock(timeout: .seconds(300)) { [modelPath, config] in
             let engine = Self.makeTrainingEngine()
             let orchestrator = ModelOrchestratorActor(engine: engine)
