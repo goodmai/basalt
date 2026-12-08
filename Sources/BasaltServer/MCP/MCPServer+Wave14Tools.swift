@@ -11,6 +11,7 @@ extension MCPServer {
         case .composeExplainGraph: try composeExplainGraph1200(args)
         case .visionConcepts: try await visionConcepts(args)
         case .explainSurvival: try await explainSurvival(args)
+        case .additiveModel: try additiveModel1203(args)
         default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }
     }

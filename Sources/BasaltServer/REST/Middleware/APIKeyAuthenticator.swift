@@ -44,6 +44,7 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/explain/verify", "/v1/explain/causal-shap", "/v1/explain/vision-concepts", "/v1/explain/survival",
             "/v1/compose/explain-graph",
             "/v1/verify", "/v1/training/data-valuation",
+            "/v1/additive/fit", "/v1/additive/predict", "/v1/additive/inspect",
             "/api/v1/xray/inspect", "/api/v1/xray/depth", "/api/v1/xray/outliers", "/api/v1/xray/causal", "/api/v1/xray/tokens",
             "/api/v1/xray/reward-sarm", "/api/v1/xray/reward-sarm/steer", "/api/v1/xray/concept-controller", "/api/v1/xray/reward-shap",
             "/api/v1/xray/circuit", "/api/v1/xray/kl-decompose", "/api/v1/xray/interactions",
@@ -52,6 +53,7 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/api/v1/explain/verify", "/api/v1/explain/causal-shap", "/api/v1/explain/vision-concepts", "/api/v1/explain/survival",
             "/api/v1/compose/explain-graph",
             "/api/v1/verify", "/api/v1/training/data-valuation",
+            "/api/v1/additive/fit", "/api/v1/additive/predict", "/api/v1/additive/inspect",
         ]
     }
 
@@ -61,6 +63,7 @@ public struct APIKeyAuthenticator<Context: RequestContext>: RouterMiddleware {
             "/v1/models/rubric", "/api/v1/models/rubric",
             "/v1/compose/", "/api/v1/compose/", "/v1/mcp/approvals/",
             "/v1/xray/", "/api/v1/xray/",
+            "/v1/additive/", "/api/v1/additive/",
         ]
     }
 

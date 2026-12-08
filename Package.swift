@@ -60,6 +60,23 @@ let package = Package(
             swiftSettings: swiftSettings
         ),
         .target(
+            name: "BasaltAdditive",
+            dependencies: ["BasaltCore"],
+            path: "Sources/BasaltAdditive",
+            swiftSettings: swiftSettings
+        ),
+        .target(
+            name: "BasaltAdditiveMLX",
+            dependencies: [
+                "BasaltCore", "BasaltAdditive",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
+                .product(name: "MLXOptimizers", package: "mlx-swift"),
+            ],
+            path: "Sources/BasaltAdditiveMLX",
+            swiftSettings: swiftSettings
+        ),
+        .target(
             name: "BasaltDKECore",
             dependencies: ["BasaltCore"],
             path: "Sources/BasaltDKECore",
@@ -143,7 +160,7 @@ let package = Package(
         .target(
             name: "BasaltServer",
             dependencies: [
-                "BasaltCore", "BasaltHarness",
+                "BasaltCore", "BasaltAdditive", "BasaltHarness",
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
                 .product(name: "Hummingbird",   package: "hummingbird"),
                 .product(name: "HTTPTypes",     package: "swift-http-types"),
@@ -202,7 +219,7 @@ let package = Package(
         .target(
             name: "BasaltCLI",
             dependencies: [
-                "BasaltCore", "BasaltDKECore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltSolverMLX",
+                "BasaltCore", "BasaltAdditive", "BasaltAdditiveMLX", "BasaltDKECore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltSolverMLX",
                 .product(name: "ArgumentParser", package: "swift-argument-parser"),
                 .product(name: "Yams", package: "Yams"),
             ],
@@ -222,7 +239,7 @@ let package = Package(
             name: "BasaltTests",
             dependencies: [
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
-                "BasaltCore", "BasaltDKECore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltArena", "BasaltSolverMLX",
+                "BasaltCore", "BasaltAdditive", "BasaltAdditiveMLX", "BasaltDKECore", "BasaltWSC", "BasaltInference", "BasaltCloud", "BasaltServer", "BasaltUI", "BasaltCLI", "BasaltApp", "BasaltAppCore", "BasaltFoundationModels", "BasaltHarness", "BasaltBench", "BasaltSpeech", "BasaltEnvs", "BasaltSolver", "BasaltArena", "BasaltSolverMLX",
                 .product(name: "HummingbirdTesting", package: "hummingbird"),
                 .product(name: "CoreMetrics", package: "swift-metrics"),
                 .product(name: "MetricsTestKit", package: "swift-metrics"),
@@ -233,6 +250,27 @@ let package = Package(
             ],
             path: "Tests/BasaltTests",
             exclude: ["Fixtures/ReferenceLogits", "Fixtures/golden", "Fixtures/VisualGoldens", "Fixtures/Inkling2"],
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "BasaltAdditiveTests",
+            dependencies: [
+                "BasaltAdditive", "BasaltCore", "BasaltCLI", "BasaltServer",
+                .product(name: "ArgumentParser", package: "swift-argument-parser"),
+                .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "HummingbirdTesting", package: "hummingbird"),
+                .product(name: "HTTPTypes", package: "swift-http-types"),
+            ],
+            path: "Tests/BasaltAdditiveTests",
+            swiftSettings: swiftSettings
+        ),
+        .testTarget(
+            name: "BasaltAdditiveMLXTests",
+            dependencies: [
+                "BasaltAdditiveMLX", "BasaltCore",
+                .product(name: "MLX", package: "mlx-swift"),
+            ],
+            path: "Tests/BasaltAdditiveMLXTests",
             swiftSettings: swiftSettings
         ),
         .executableTarget(

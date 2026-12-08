@@ -235,6 +235,34 @@ extension ModelFitAnalyzer {
 }
 
 extension ModelFitAnalyzer {
+    public static func photonKVFootprint(
+        directory: URL,
+        contextLength: Int = residentContextFloor
+    ) -> PHOTONKVFootprintEstimate? {
+        let configURL = directory.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let config = try? JSONDecoder().decode(PHOTONConfiguration.self, from: data).validated() else {
+            return nil
+        }
+        return PHOTONChunkScheduleCore.kvFootprint(config, tokens: TokenCount(max(0, contextLength)))
+    }
+
+    public static func estimatedPHOTONKVBytes(
+        directory: URL,
+        contextLength: Int = residentContextFloor,
+        mode: PHOTONDecodingMode? = nil
+    ) -> ByteCount? {
+        let configURL = directory.appendingPathComponent("config.json")
+        guard let data = try? Data(contentsOf: configURL),
+              let config = try? JSONDecoder().decode(PHOTONConfiguration.self, from: data).validated() else {
+            return nil
+        }
+        let estimate = PHOTONChunkScheduleCore.kvFootprint(config, tokens: TokenCount(max(0, contextLength)))
+        return ByteCount(estimate.activeBytes(for: mode ?? config.decodingMode))
+    }
+}
+
+extension ModelFitAnalyzer {
     public static func safetensorsShards(in directory: URL) -> [URL] {
         let index = directory.appending(component: "model.safetensors.index.json")
         if let data = try? Data(contentsOf: index),

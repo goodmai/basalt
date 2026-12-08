@@ -4,7 +4,7 @@
 
 > Apple Silicon 上で、オープンウェイト LLM、ニューラル TTS、ASR、OCR、ビジョンモデル（および画像/動画/TTS のスキャフォールド）を推論サービング、学習、量子化、構成、解析できます。単一の Swift 6.4 バイナリが **OpenAI API、Anthropic API、MCP** に対応し、その上にネイティブの macOS 27 Liquid Glass アプリを備えています。実行時に Python は不要。明示的に指定しない限りクラウド通信も一切行いません。
 
-[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · **日本語** · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
+[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · **日本語** · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [العربية](README.ar.md) · [Kiswahili](README.sw.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
 
 > **Not affiliated with [jesdga95/basalt](https://github.com/jesdga95/basalt).** This project — goodmai/basalt, Swift and MLX for Apple Silicon, in development since April 2026 — is unrelated to the C++/CUDA inference engine for NVIDIA GPUs that took the same name in October 2026. We will move to a new name in a later release.
 
@@ -41,7 +41,7 @@
 <p align="center"><img src="images/models-hive.svg" alt="basalt で動作するオープンモデル: Qwen, Gemma, Ornith, gpt-oss, DeepSeek, Llama" width="240"></p>
 <p align="center"><sub>Apple Silicon 上でオープンウェイトモデルを実行します。ここでロジット検証済みのモデル: Gemma 4、Qwen3.8、LFM2.5（下の表）。<a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> で実測・パッケージ済みのモデル: Ornith、Bonsai、Qwen3.6-35B-A3B、DeepSeek-OCR-2、OpenJev、Laya（<a href="docs/i18n/ja/models.md#verified-models">モデル一覧表</a>を参照）。gpt-oss と Llama は MLX 互換です。各ロゴはそれぞれの所有者の商標であり、互換性を示す目的でのみ掲載しています。Anthropic のモデルはクローズドウェイトのため一覧には含まれていませんが、Claude Code がローカルモデルと通信できるよう Anthropic <i>API</i> に対応しています。</sub></p>
 
-**1 つのリポジトリに 5 つの機能を集約:** 既存ツールがそのまま接続できるローカル推論サーバー、LoRA 蒸留および量子化後チューニング、マルチモデル構成のための docker-compose 相当のオーケストレーション、モデル内部を可視化するライブ X-ray 顕微鏡、そしてワンキー操作で呼び出せるネイティブ Mac アプリを提供します。
+**1 つのリポジトリに 5 つの機能を集約:** 既存ツールがそのまま接続できるローカル推論サーバー、LoRA 蒸留および量子化後チューニング、マルチモデル構成のための docker-compose 相当のオーケストレーション、モデル内部を可視化するライブ Model X-Ray (Glass-Box) 顕微鏡、そしてワンキー操作で呼び出せるネイティブ Mac アプリを提供します。
 
 **推論パスの変更ごとに参照ロジットと照合:** [`GoldenLogitsTests`](Tests/BasaltTests/GoldenLogitsTests.swift) は記録済みプロンプトを再生し、greedy トークンまたはロジットが 1 つでもずれるとテストが失敗します。dense および MoE 向けの qwen3、qwen3_5、gemma4、lfm2、nemotron_h 各ファミリーの参照ロジットは [`Fixtures/ReferenceLogits`](Tests/BasaltTests/Fixtures/ReferenceLogits) に格納されています。
 
@@ -103,6 +103,8 @@
 - **Self-Rewriting v3、BasaltWSC Mode A/B、BasaltDKE、Platonic Reasoning。** `basalt selfedit` が `gemma-4-12B` と `Qwen3.8-27B` でパーサエラー 0 で完了（[#1070](https://github.com/goodmai/basalt/issues/1070)）；Tier-1 `.bwst` 投機デコードと Mode B アダプタ（[#1036](https://github.com/goodmai/basalt/issues/1036)–[#1038](https://github.com/goodmai/basalt/issues/1038)）；`basalt dke` の対称 PPL 差 `0.0000`（[#1033](https://github.com/goodmai/basalt/issues/1033)）；Ridge-Procrustes クロスモーダル橋（`basalt platonic`、[#1101](https://github.com/goodmai/basalt/issues/1101)）。
 - **未学習トークン修復、CoT モニタリング、Evolve 1–4。** `audit-vocab`/`heal-vocab`（[#981](https://github.com/goodmai/basalt/issues/981)）、`basalt bench monitorability`（[#928](https://github.com/goodmai/basalt/issues/928)）、`integrations/evolution/`、レシート、`/v1/compose/plan`、Shared-KV ベンチ、L2/L3 エスカレーション（[#975](https://github.com/goodmai/basalt/issues/975)–[#979](https://github.com/goodmai/basalt/issues/979)）。
 - **モノグラフ 2 全学習ウェーブと自己監査ラウンド 1–3 + Gate C。** STE QAT/QAD/QARL、LoftQ/QA-LoRA/QPiSSA/IR-QLoRA、GaLore/Q-GaLore、ZeRO-2/DiLoCo/GEPA、RLVR (RLOO/GDPO)、PPO-ptx、Edge0-120B/145B、`cr.hf.co` OCI コンテナ、120 件以上の監査修正（[#1155](https://github.com/goodmai/basalt/pull/1155)–[#1167](https://github.com/goodmai/basalt/pull/1167)）。
+- **Qwen4-35B-A3B MACaQ & 融合カーネル。** `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX`（`qwen4_moe`、24 GB Mac 上で `16.15 GB` 使用）が融合 Qwen4 Metal プリミティブ・スパース MoE ルータ・`NR=4` `MACaQFusedMatmul`（[#1232](https://github.com/goodmai/basalt/pull/1232)）により **`34.27` tok/s** デコード（prefill `128.95` tok/s、TTFT `0.359 s`、非有限状態 `0`、[#1205](https://github.com/goodmai/basalt/issues/1205)）を達成。
+- **モノグラフ 3（`#1175`）Wave 11–14 + BSL-101（`#1217`）& Wave 15 ロードマップ。** 付録 C の **21 / 28** 手法が `basalt xray`（`glassbox`）、`basalt models circuit`、`basalt models train --data-valuation`、`basalt verify`（`FP64 BPB_canon`）、MCP、REST（`/v1/xray/*`、`/v1/explain/*`）で稼働中：`Auto-Rubric`、`SARM`、`SHAP-RM`、`Poly/Odd/ProxySHAP`、EBM KL & Causal PC、`TextGenSHAP`/CoT 忠実性、`FIxLIP`、`CB-AE` コンセプト制御、`Data Shapley`、`TensorTopologyScanner`、`screen`、`amortized`、`fanova`、`causal-explain`、`explain-graph`、`vision-concepts`、`survival`；Wave 15 の表形式 GAM（`#1203`/`#1204`）で **28 / 28** に到達。
 ---
 
 ## 推論: 40B MoE を 67 tok/s、27B を 7.4 GB、37.7 GB MoE をスワップ 0 で — 使い慣れた API の裏側で高速動作
@@ -139,7 +141,7 @@
 
 ## Research: 実行中のモデルを解剖する
 
-- **Model X-ray、トークン単位寄与度 & Belnap 認識論的ゲーティング。** `model_describe`（`MACaQ` / `FlatQuant` / `LIRQuant` モジュールマニフェストを報告、[#630](https://github.com/goodmai/basalt/pull/630)）、`model_tensors`、`model_tensor`、`kv_inspect`、`trace_run`、`trace_tokens`（Gemma BOS 自動処理付き、[#630](https://github.com/goodmai/basalt/pull/630)）、`/v1/xray/tokens` のトークン単位対数確率およびハルシネーションリスク（[#613](https://github.com/goodmai/basalt/pull/613)）、`Score d'influence` ヘッド寄与度（[#622](https://github.com/goodmai/basalt/pull/622)）、Marchenko–Pastur スペクトル、4 値 Belnap `SIXTEEN_3` 証拠状態（[#500](https://github.com/goodmai/basalt/pull/500)）、複素 MVN フェーザプローブ（[#509](https://github.com/goodmai/basalt/pull/509)）、Fisher–Rao ドリフト（[#503](https://github.com/goodmai/basalt/pull/503)）、`/api/v1/metrics` の OpenMetrics（[#458](https://github.com/goodmai/basalt/pull/458)）を提供します。
+- **Model X-Ray (Glass-Box)、トークン単位寄与度 & Belnap 認識論的ゲーティング。** `model_describe`（`MACaQ` / `FlatQuant` / `LIRQuant` モジュールマニフェストを報告、[#630](https://github.com/goodmai/basalt/pull/630)）、`model_tensors`、`model_tensor`、`kv_inspect`、`trace_run`、`trace_tokens`（Gemma BOS 自動処理付き、[#630](https://github.com/goodmai/basalt/pull/630)）、`/v1/xray/tokens` のトークン単位対数確率およびハルシネーションリスク（[#613](https://github.com/goodmai/basalt/pull/613)）、モノグラフ 3 の `xray`（`glassbox`）説明可能性（Wave 11–14 で **21 / 28** 稼働：`SARM`、`SHAP-RM`、`Poly/Odd/ProxySHAP`、EBM KL & Causal PC、`TextGenSHAP`/CoT 忠実性、`FIxLIP`、`CB-AE`、`screen`、`amortized`、`fanova`、`causal-explain`、`explain-graph`、`vision-concepts`、`survival`、`TensorTopologyScanner`；Wave 15 `#1203`/`#1204` で **28 / 28**、[#1175](https://github.com/goodmai/basalt/issues/1175)）、`Score d'influence` ヘッド寄与度（[#622](https://github.com/goodmai/basalt/pull/622)）、Marchenko–Pastur スペクトル、4 値 Belnap `SIXTEEN_3` 証拠状態（[#500](https://github.com/goodmai/basalt/pull/500)）、複素 MVN フェーザプローブ（[#509](https://github.com/goodmai/basalt/pull/509)）、Fisher–Rao ドリフト（[#503](https://github.com/goodmai/basalt/pull/503)）、`/api/v1/metrics` の OpenMetrics（[#458](https://github.com/goodmai/basalt/pull/458)）を提供します。
 - **可逆サージェリー & 機構的回路解析。** `serve --research-tools` により、`intervene`（条件付きアブレーション、GQA グループパッチング、認知ヌルスペース & アンチステアリングガードを含む、[#600](https://github.com/goodmai/basalt/pull/600)）、`MAO-SNMF` 特徴分解、`weights_delta`、ライブ `tensor_pack`/`tensor_unpack`、`activation_contrast`、`steer_search`/`steer_commit`、`experiment_compare`、`introspect` が利用可能です。すべての実験は TTL とジャーナルを持つ取り消し可能なオーバーレイとして適用され、ディスク上の重みは一切変更されません。
 - **モデルが書いたコードを実際に実行するベンチマーク。** 地球から月へのミッションを最終段とする 5 段のラダーは、未知の入力に対してモデル自身のコードを実際に実行して採点します。ARC-AGI は公式の pass@2 ルールで評価します。
 
@@ -223,7 +225,7 @@ Swift 製 MLX ネイティブツールを増やしたい方は **Star** を押�
 | クラウド判断: Gemini Decision 1、マルチモーダルメディア、キャリブレーション教師 | [docs/i18n/ja/cloud-decisions.md](docs/i18n/ja/cloud-decisions.md) |
 | `basalt compose` リファレンスと実測値 | [docs/i18n/ja/compose.md](docs/i18n/ja/compose.md) |
 | Basalt for Mac と `basalt://` ディープリンク | [docs/i18n/ja/mac-app.md](docs/i18n/ja/mac-app.md) |
-| Model X-ray、テレメトリ、実験、自己学習、蒸留 | [docs/i18n/ja/research-tools.md](docs/i18n/ja/research-tools.md) |
+| Model X-Ray (Glass-Box)、テレメトリ、実験、自己学習、蒸留 | [docs/i18n/ja/research-tools.md](docs/i18n/ja/research-tools.md) |
 | 数学的・科学的研究基盤（85 本以上の論文と謝辞） | [docs/i18n/ja/research-foundations.md](docs/i18n/ja/research-foundations.md) |
 | プロジェクト構成、アーキテクチャ解説、スクリプト、依存関係 | [docs/i18n/ja/architecture.md](docs/i18n/ja/architecture.md) |
 | アーキテクチャパターンとモジュール（ロシア語） | [docs/ARCHITECTURE_PATTERNS_AND_MODULES.md](docs/ARCHITECTURE_PATTERNS_AND_MODULES.md) |

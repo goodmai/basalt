@@ -6,7 +6,8 @@ struct CLIOptions {
     var root: URL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     var endpoint: String = "http://127.0.0.1:8080/v1"
     var model: String = "default"
-    var locales: [String] = ["ru", "zh", "es", "fr", "ja", "de", "ko", "id"]
+    static let defaultLocales: [String] = ["ru", "zh", "es", "fr", "ja", "de", "ko", "id", "ar", "sw"]
+    var locales: [String] = CLIOptions.defaultLocales
     var checkOnly: Bool = false
     var dryRun: Bool = false
     var syncManifest: Bool = false
@@ -36,6 +37,8 @@ let localeMeta: [String: (native: String, english: String)] = [
     "de": ("Deutsch", "German"),
     "ko": ("한국어", "Korean"),
     "id": ("Bahasa Indonesia", "Indonesian"),
+    "ar": ("العربية", "Arabic"),
+    "sw": ("Kiswahili", "Swahili"),
 ]
 
 let canonicalSources: [String] = [
@@ -77,7 +80,10 @@ func applyValueOption(_ flag: String, value: String, to opts: inout CLIOptions) 
     case "--xray-max-tokens":
         if let parsed = Int(value) { opts.xrayMaxTokens = max(1, min(256, parsed)) }
     case "--locales":
-        opts.locales = value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        opts.locales = value
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     default: break
     }
 }
@@ -399,8 +405,22 @@ func translateItem(_ item: StaleItem, opts: CLIOptions, manifest: inout Manifest
     try saveManifest(manifest, to: manifestURL)
 }
 
+func validateLocales(_ locales: [String]) throws {
+    let invalid = locales.filter { localeMeta[$0] == nil }
+    guard !locales.isEmpty, invalid.isEmpty else {
+        let supported = localeMeta.keys.sorted().joined(separator: ", ")
+        let bad = invalid.isEmpty ? "<empty>" : invalid.joined(separator: ", ")
+        throw NSError(
+            domain: "TranslateDocs",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "Invalid locale(s): \(bad). Supported locales: \(supported)"]
+        )
+    }
+}
+
 func run() async throws {
     let opts = parseArgs(CommandLine.arguments)
+    try validateLocales(opts.locales)
     let manifestURL = opts.root.appending(path: "docs/i18n/.manifest.json")
     var manifest = loadManifest(at: manifestURL)
     if opts.syncManifest {
@@ -421,4 +441,9 @@ func run() async throws {
     }
 }
 
-try await run()
+do {
+    try await run()
+} catch {
+    writeStderr("\(error.localizedDescription)\n")
+    exit(1)
+}

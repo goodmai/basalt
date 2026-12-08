@@ -22,6 +22,10 @@ extension RESTServer {
             allowedHeadRoots: SARMHeadPathPolicy.defaultAllowedRoots(),
             embeddings: embeddings
         ).add(to: v1)
+        AdditiveController1203(
+            researchTools: researchTools,
+            toolFilter: toolFilter
+        ).add(to: v1)
         TrainingValuationController(
             orchestrator: orchestrator,
             researchTools: researchTools,
@@ -43,6 +47,10 @@ extension RESTServer {
             readModel: readModel,
             allowedHeadRoots: SARMHeadPathPolicy.defaultAllowedRoots(),
             embeddings: embeddings
+        ).add(to: oai)
+        AdditiveController1203(
+            researchTools: researchTools,
+            toolFilter: toolFilter
         ).add(to: oai)
         TrainingValuationController(
             orchestrator: orchestrator,

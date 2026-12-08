@@ -53,6 +53,12 @@ The Russian text is the original. The other five official UN languages are trans
 
 Tracked in problem-book issue [#1175](https://github.com/goodmai/basalt/issues/1175).
 
+**Monograph 3 implementation status (`#1175`, Waves 11–15):**
+- **21 / 28 live on `main` (Waves 11–14):** `Auto-Rubric` (`#1177`), `SARM` (`#1178`), `SHAP-RM` (`#1179`), `PolySHAP`/`OddSHAP`/`ProxySHAP` (`#1180`), Additive EBM KL & Causal PC (`#1181`), `TextGenSHAP`/CoT faithfulness (`#1192`), `FIxLIP` (`#1193`), Global importance & Data Shapley/Beta/Banzhaf (`#1194`), `CB-LLM`/`CB-AE`/`ConceptController` (`#1195`), interaction screening & `shapiq` indices (`#1196`), amortized/TN-SHAP & `Metagame` (`#1197`), generalized fANOVA & Rashomon sets (`#1198`), formal `CSR`/`MSR`/`do-Shapley` (`#1199`), `GNAN`/`GraphSHAP-IQ` (`#1200`), vision concepts `CBM`/`SOP` (`#1201`), and `OrdShap`/`SurvFD`/`SurvSHAP-IQ` (`#1202`).
+- **28 / 28 with Wave 15 (`#1203`, `#1204`):** landing the remaining 7 tabular GAM rows (Section 2 of Appendix C: `mgcv`/`COSSO`/`SpAM`, `EBM`/`GA2M`, `NAM`/`NODE-GA2M`/`NBM`/`HONAM`, `Additive GP`/`LA-NAM`, `ORSF`/`ANOVA-TPNN`, `GAMformer`, and `CALM`) completes full **28 / 28** Monograph 3 parity; static Appendix C tables inside `additive.*.md` sync with `#1175` once `#1203`/`#1204` merge.
+
+**Language parity roadmap (`#1215`):** All three monographs currently ship in the **6 official UN languages** (`ru`, `en`, `fr`, `es`, `zh`, `ar`). Planned monograph parity expands UN-6 with **`ja` (日本語), `id` (Bahasa Indonesia), and `sw` (Kiswahili)** to align with the repository README and `scripts/translate_docs.swift` locale roster.
+
 **What basalt supports.** Appendix C (`Приложение В` / `Приложение C`) of each monograph maps its mechanisms to `basalt`: supported, partial, not yet, or out of scope, with the file, flag, or issue for each. Problem-book checklists live in [#816](https://github.com/goodmai/basalt/issues/816) (Monograph 1), [#1075](https://github.com/goodmai/basalt/issues/1075) (Monograph 2), and [#1175](https://github.com/goodmai/basalt/issues/1175) (Monograph 3).
 
 **License.** Text: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Code listings in Appendix B: MIT, like the rest of the repository.
