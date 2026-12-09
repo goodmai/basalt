@@ -243,6 +243,9 @@
 "Convert & PV-Tune Model" = "Convert & PV-Tune Model";
 "Target Quantization" = "Target Quantization";
 "Format Family" = "Format Family";
+"Container Format" = "Container Format";
+"Safetensors" = "Safetensors";
+"BSLT (.bslt)" = "BSLT (.bslt)";
 "MACaQ (Hadamard + Flip)" = "MACaQ (Hadamard + Flip)";
 "MACaQ Learned Levels (16-LUT)" = "MACaQ Learned Levels (16-LUT)";
 "MACaQ Vector Codebook (4D VQ)" = "MACaQ Vector Codebook (4D VQ)";

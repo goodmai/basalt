@@ -157,31 +157,63 @@ extension UniversalModelConverter {
         }
 
         do {
-            let isRTN = (resolvedRequest.recipe ?? QuantizationRecipe.rtn.rawValue).lowercased() == QuantizationRecipe.rtn.rawValue
-            if detected.format.hasPrefix("modelopt:"), resolvedRequest.target == .nvfp4, isRTN, !resolvedRequest.pvTune, !resolvedRequest.macaqRefine, !resolvedRequest.qatRefine, resolvedRequest.adapter == nil {
-                return try await importModelOpt(request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress)
+            let effectiveOut: URL
+            var bsltStage: URL?
+            if resolvedRequest.containerFormat == .bslt {
+                let stage = FileManager.default.temporaryDirectory.appending(path: "basalt-bslt-stage-\(UUID().uuidString)")
+                bsltStage = stage
+                effectiveOut = stage
+            } else {
+                effectiveOut = outputURL
             }
-            if resolvedRequest.target == .gaugeRoPE {
-                return try await exportGaugeRoPE(
-                    request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress)
+            defer {
+                if let bsltStage { try? FileManager.default.removeItem(at: bsltStage) }
             }
-            if resolvedRequest.target.isDense {
-                return try await exportDenseTarget(
-                    request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress)
+            let innerResult = try await executeConversion(
+                request: resolvedRequest, detected: detected,
+                paths: ConversionPaths(source: sourceURL, output: effectiveOut, teacher: teacherURL),
+                stagingURL: &stagingURL, onProgress: onProgress)
+            if resolvedRequest.containerFormat == .bslt {
+                return try packageDirectoryAsBSLT(
+                    from: effectiveOut, sourceURL: sourceURL, to: outputURL,
+                    request: resolvedRequest, innerResult: innerResult, onProgress: onProgress)
             }
-            if let direct = try tryDirectGGUFQ4Repack(
-                request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL, onProgress: onProgress) {
-                return direct
-            }
-            return try await runQuantizedPipeline(
-                request: resolvedRequest, detected: detected, sourceURL: sourceURL, outputURL: outputURL,
-                teacherURL: teacherURL, stagingURL: &stagingURL, onProgress: onProgress)
+            return innerResult
         } catch {
             if !existedBefore, outputURL != sourceURL {
                 try? FileManager.default.removeItem(at: outputURL)
             }
             throw error
         }
+    }
+
+    private struct ConversionPaths {
+        let source, output, teacher: URL
+    }
+
+    private static func executeConversion(
+        request: ModelConversionRequest,
+        detected: DetectedSourceCheckpoint,
+        paths: ConversionPaths,
+        stagingURL: inout URL?,
+        onProgress: @escaping @Sendable (ModelConversionProgress) -> Void
+    ) async throws -> ModelConversionResult {
+        let isRTN = (request.recipe ?? QuantizationRecipe.rtn.rawValue).lowercased() == QuantizationRecipe.rtn.rawValue
+        if detected.format.hasPrefix("modelopt:"), request.target == .nvfp4, isRTN, !request.pvTune, !request.macaqRefine, !request.qatRefine, request.adapter == nil {
+            return try await importModelOpt(request: request, detected: detected, sourceURL: paths.source, outputURL: paths.output, onProgress: onProgress)
+        }
+        if request.target == .gaugeRoPE {
+            return try await exportGaugeRoPE(request: request, detected: detected, sourceURL: paths.source, outputURL: paths.output, onProgress: onProgress)
+        }
+        if request.target.isDense {
+            return try await exportDenseTarget(request: request, detected: detected, sourceURL: paths.source, outputURL: paths.output, onProgress: onProgress)
+        }
+        if let direct = try tryDirectGGUFQ4Repack(request: request, detected: detected, sourceURL: paths.source, outputURL: paths.output, onProgress: onProgress) {
+            return direct
+        }
+        return try await runQuantizedPipeline(
+            request: request, detected: detected, sourceURL: paths.source, outputURL: paths.output,
+            teacherURL: paths.teacher, stagingURL: &stagingURL, onProgress: onProgress)
     }
 
     private static func exportDenseTarget(

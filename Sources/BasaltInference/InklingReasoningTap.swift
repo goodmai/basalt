@@ -60,7 +60,16 @@ struct InklingReasoningStateMachine: ReasoningTokenParser {
             detokenizer.append(token: token)
             guard let text = detokenizer.next(), !text.isEmpty else { return .none }
             return .reasoningChunk(text)
-        case .betweenFrames, .nonReasoning:
+        case .betweenFrames:
+            if token == controls.thinking {
+                detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
+                phase = .reasoning
+            } else if controls.contentKinds.contains(token) {
+                phase = .nonReasoning
+                return .enteredNonReasoning
+            }
+            return .none
+        case .nonReasoning:
             return .none
         }
     }

@@ -8,9 +8,9 @@ private let compiledMask = compile { (bias: MLXArray, distance: MLXArray, limits
     let (length, keys) = (distance.dim(0), distance.dim(1))
     let visible = (distance .>= 0) .&& (distance .< limits[0])
     let index = broadcast(clip(distance, min: 0, max: extent - 1), to: [batch, heads, length, keys])
-    let gathered = takeAlong(bias.transposed(0, 2, 1, 3), index, axis: -1).asType(.float32)
-    let positional = MLX.where(distance .< Int32(extent), gathered, MLXArray(Float(0)))
-    return MLX.where(visible, positional, MLXArray(-Float.infinity))
+    let gathered = takeAlong(bias.transposed(0, 2, 1, 3), index, axis: -1)
+    let positional = MLX.where(distance .< Int32(extent), gathered, MLXArray(Float(0)).asType(bias.dtype))
+    return MLX.where(visible, positional, MLXArray(-Float.infinity).asType(bias.dtype))
 }
 
 final class Inkling2RelativeLogits: Module {
@@ -123,7 +123,7 @@ final class Inkling2Attention: Module {
         let (prepared, keyWindow, valueWindow) = prepare(inputs, keyState: conv[0], valueState: conv[1], positions: Self.positions(start, length))
         (conv[0], conv[1]) = (keyWindow, valueWindow)
         let (allKeys, allValues, keyStart) = Self.store(prepared.keys, prepared.values, in: cache, start: start)
-        return finish(prepared, keys: allKeys, values: allValues, distance: Self.distance(query: start, length: length, key: keyStart, count: allKeys.dim(2)))
+        return finish(prepared, keys: allKeys, values: allValues, positions: Inkling2Positions(query: start, key: keyStart))
     }
 
     static func positions(_ start: Int, _ length: Int) -> MLXArray {
@@ -167,16 +167,16 @@ final class Inkling2Attention: Module {
         return (prepared, keyWindow, valueWindow)
     }
 
-    func finish(_ prepared: Inkling2Prepared, keys: MLXArray, values: MLXArray, distance: MLXArray) -> MLXArray {
+    func finish(_ prepared: Inkling2Prepared, keys: MLXArray, values: MLXArray, positions: Inkling2Positions) -> MLXArray {
         let (batch, length) = (prepared.queries.dim(0), prepared.queries.dim(2))
-        let mask = compiledMask(prepared.bias, distance, MLXArray([window > 0 ? Int32(window) : Int32.max])).asType(prepared.queries.dtype)
+        let mask = additiveMask(bias: prepared.bias, length: length, keysCount: keys.dim(2), positions: positions).asType(prepared.queries.dtype)
         let out = sdpa(prepared.queries, keys, values, mask: mask, sinks: prepared.sinks)
         let gated = out.reshaped(batch, length, -1).asType(.float32) * sigmoid(prepared.gate.asType(.float32))
         return oProj(gated.asType(prepared.gate.dtype))
     }
 
     func sdpa(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, mask: MLXArray, sinks: MLXArray) -> MLXArray {
-        if q.dim(2) == 1, q.dim(0) == 1 {
+        if q.dim(2) == 1, q.dim(0) == 1, k.dim(2) > 0 {
             return MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: mask, sinks: sinks[0, 0].asType(q.dtype)).transposed(0, 2, 1, 3)
         }
         let zero = MLXArray.zeros([k.dim(0), kvHeads, 1, headDim], dtype: k.dtype)
@@ -191,16 +191,31 @@ final class Inkling2Attention: Module {
         return sdpa(q, k, v, mask: mask, sinks: sinks)
     }
 
+    func decodeMask(bias: MLXArray, keysCount: Int) -> MLXArray {
+        let (batch, heads, extent) = (bias.dim(0), bias.dim(2), bias.dim(-1))
+        let span = min(keysCount, extent)
+        let recent = bias[0..., 0..., 0..., ..<span][0..., 0..., 0..., .stride(by: -1)].transposed(0, 2, 1, 3)
+        guard keysCount > extent else { return recent }
+        return concatenated([MLXArray.zeros([batch, heads, 1, keysCount - extent], dtype: bias.dtype), recent], axis: -1)
+    }
+
     func additiveMask(bias: MLXArray, length: Int, keysCount: Int, positions: Inkling2Positions) -> MLXArray {
-        let queryPositions = MLXArray(Int32(positions.query) ..< Int32(positions.query + length))
-        let keyPositions = MLXArray(Int32(positions.key) ..< Int32(positions.key + keysCount))
-        let distance = queryPositions.expandedDimensions(axis: 1) - keyPositions.expandedDimensions(axis: 0)
+        if keysCount == 0 {
+            return MLXArray.zeros([bias.dim(0), bias.dim(2), length, 0], dtype: bias.dtype)
+        }
+        if length == 1, keysCount > 0, positions.query == positions.key + keysCount - 1, window <= 0 || keysCount <= window {
+            return decodeMask(bias: bias, keysCount: keysCount)
+        }
+        let distance = Self.distance(query: positions.query, length: length, key: positions.key, count: keysCount)
         return compiledMask(bias, distance, MLXArray([window > 0 ? Int32(window) : Int32.max]))
     }
 
     func attendReference(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, bias: MLXArray, sinks: MLXArray, positions: Inkling2Positions) -> MLXArray {
         let (batch, length, keysCount) = (q.dim(0), q.dim(2), k.dim(2))
-        let mask = additiveMask(bias: bias, length: length, keysCount: keysCount, positions: positions).reshaped(batch, kvHeads, -1, length, keysCount)
+        if keysCount == 0 {
+            return MLXArray.zeros([batch, length, heads, headDim], dtype: v.dtype)
+        }
+        let mask = additiveMask(bias: bias, length: length, keysCount: keysCount, positions: positions).asType(.float32).reshaped(batch, kvHeads, -1, length, keysCount)
         let grouped = q.asType(.float32).reshaped(batch, kvHeads, -1, length, headDim)
         let scores = matmul(grouped, k.asType(.float32).expandedDimensions(axis: 2).swappedAxes(-1, -2)) * scale + mask
         let sinkLogits = sinks.asType(.float32).transposed(0, 2, 1).reshaped(batch, kvHeads, -1, length, 1)

@@ -88,14 +88,20 @@ struct ModelsConvertController: Sendable {
         let budgetGB = request.uri.queryParameters.get("budget_gb").flatMap { Double($0) }
         let pvTune = request.uri.queryParameters.get("pv_tune").map { $0 == "true" || $0 == "1" } ?? false
         let qatRefine = request.uri.queryParameters.get("qat_refine").map { $0 == "true" || $0 == "1" } ?? false
+        let containerFormat: ModelContainerFormat
+        switch Self.parseContainerFormat(request.uri.queryParameters.get("container_format").map { String($0) }) {
+        case .success(let parsed): containerFormat = parsed
+        case .failure(let err): return err.response
+        }
         guard let sourceId = ModelsController.restModel(from: String(rawSource)).repoId else {
             return ProviderErrorResponse.response(
                 status: .badRequest, message: ModelsController.repoIdRequired, shape: .openAI)
         }
         do {
-            let plan = try await converter.plan(
+            var plan = try await converter.plan(
                 source: sourceId, target: target, budgetGB: budgetGB, pvTune: pvTune,
                 qatRefine: qatRefine, cacheRoot: operations.cacheRoot)
+            plan.containerFormat = containerFormat
             let data = try JSONEncoder().encode(plan)
             return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
         } catch let err as BasaltError {
@@ -134,6 +140,17 @@ struct ModelsConvertController: Sendable {
             return await runJSON(normalized, jobId: jobId, converter: converter)
         }
         return runStream(normalized, jobId: jobId, converter: converter)
+    }
+
+    private static func parseContainerFormat(_ raw: String?) -> Result<ModelContainerFormat, RejectionError> {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .success(.safetensors)
+        }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let parsed = ModelContainerFormat(rawValue: cleaned) else {
+            return .failure(RejectionError(response: badRequest("Unsupported container_format '\(raw)'. Expected safetensors or bslt.")))
+        }
+        return .success(parsed)
     }
 
     private struct RejectionError: Error {

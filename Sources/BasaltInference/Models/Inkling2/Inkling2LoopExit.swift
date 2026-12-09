@@ -15,13 +15,17 @@ enum Inkling2LoopExit {
 
     static func fillSkippedPasses(_ cache: [KVCache], loop: Inkling2Configuration.Loop, lastPass: Int) {
         let core = loop.coreEnd - loop.coreStart
+        guard cache.count >= 2 * (loop.coreStart + loop.numPasses * core) else { return }
         var written: [MLXArray] = []
         for skipped in (lastPass + 1) ..< loop.numPasses {
             for layer in 0 ..< core {
                 let source = loop.coreStart + lastPass * core + layer
                 let target = loop.coreStart + skipped * core + layer
                 written += LoopExit.copyLastPosition(from: cache[2 * source], to: cache[2 * target])
-                if let from = cache[2 * source + 1] as? ConvolutionStatesCache, let to = cache[2 * target + 1] as? ConvolutionStatesCache {
+                written += cache[2 * target].innerState()
+                if let from = cache[2 * source + 1] as? ConvolutionStatesCache,
+                   let to = cache[2 * target + 1] as? ConvolutionStatesCache,
+                   !from.state.isEmpty && (to.state.isEmpty || from.state.count == to.state.count) {
                     to.commit(states: from.state, windows: nil, count: 1)
                     written += to.state
                 }

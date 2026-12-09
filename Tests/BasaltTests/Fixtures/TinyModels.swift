@@ -8,7 +8,7 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon
 
         var decodesTokenByToken: Bool { self != .llada && self != .flung }
 
@@ -28,7 +28,7 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -75,7 +75,7 @@ enum TinyModel {
             switch self {
             case .qwen3Small, .gemma3: 4
             case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon: 1
-            case .gigachatAudio: 1
+            case .gigachatAudio, .gigachat4: 1
             }
         }
 
@@ -219,7 +219,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .graniteDocling, .deepseekVLV2, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon:
+            case .graniteDocling, .deepseekVLV2, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4:
                 extendedConfig
             case .gigachatAudio: Self.deepseekV3.config
             }
@@ -430,7 +430,7 @@ extension TinyModel.Family {
         .rwkv7: 825, .retnet: 816, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
         .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982, .raon1Nano: 1055, .raon1Mini: 1056, .qwen4: 1084, .qwen4Exp: 639, .qwen4ExpLatent: 643, .qwen4Moe: 1205,
-        .gigachatAudio: 897, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191,
+        .gigachatAudio: 897, .gigachat4: 894, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191,
     ]
 }
 
@@ -441,6 +441,12 @@ extension TinyModel.Family {
         .aliceAI: { try AliceAIModel(configurationData: $0) }, .retnet: { try RetNetModel(configurationData: $0) }, .raon1Nano: { try Raon1NanoModel(configurationData: $0) },
         .raon1Mini: { try Raon1MiniModel(configurationData: $0) }, .moshi: { try MoshiModel(configurationData: $0) },
         .flung: { try FLUNGModel(configurationData: $0) }, .minicpm5Moe: { try MiniCPM5MoEModel(configurationData: $0) }, .photon: { try PHOTONModel(configurationData: $0) },
+        .gigachat4: { try GigaChat4Model(configurationData: $0) },
+    ]
+
+    private static let extraRecurrentConfigs: [Self: String] = [
+        .photon: Self.photonConfig,
+        .gigachat4: GigaChat4Model.tinyFixtureConfig,
     ]
 
     func recurrentModel(_ config: Data) throws -> (any LanguageModel)? {
@@ -459,7 +465,8 @@ extension TinyModel.Family {
     }
 
     var recurrentConfig: String {
-        switch self {
+        if let cfg = Self.extraRecurrentConfigs[self] { return cfg }
+        return switch self {
         case .mamba3Siso: """
             {"model_type": "mamba3", "vocab_size": 256, "hidden_size": 64, "num_hidden_layers": 3,
              "expand": 2, "d_state": 16, "head_dim": 16, "n_groups": 2, "mimo_rank": 1,
@@ -554,7 +561,6 @@ extension TinyModel.Family {
             """
         case .qwen4Moe: Self.qwen4MoeConfig
         case .minicpm5Moe: Self.minicpm5MoeConfig
-        case .photon: Self.photonConfig
         default:
             preconditionFailure("Unexpected TinyModel.Family in recurrentConfig: \(self)")
         }
@@ -642,6 +648,7 @@ extension TinyModel {
         .qwen4Moe: ([".A_log", ".dt_bias", ".conv1d.weight", ".gate.weight", ".shared_expert_gate.weight"], 0.25),
         .minicpm5Moe: ([".gate.weight", ".gate.e_score_correction_bias"], 0.25),
         .deepseekVLV2: ([".mlp.gate.weight", ".mlp.gate.e_score_correction_bias", "view_separator"], 0.25),
+        .gigachat4: ([".mlp.gate.weight", ".mlp.gate.e_score_correction_bias", ".conv1d.weight", ".A_log", ".dt_bias"], 0.25),
     ]
 
     static func seedSpecialParameters(_ model: any LanguageModel, family: Family) {

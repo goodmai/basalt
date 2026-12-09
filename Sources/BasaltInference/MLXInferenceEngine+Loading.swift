@@ -85,6 +85,7 @@ extension MLXInferenceEngine {
         await registerPHOTONAliases()
         await GraniteDoclingModel.registerAliases()
         await DeepseekVLV2Model.registerAliases()
+        await GigaChat4Model.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {
@@ -501,8 +502,39 @@ extension MLXInferenceEngine {
             throw .modelNotFound(identifier: modelPath)
         }
         let modelType = ModelCache.config(at: directory)?["model_type"] as? String
+        try verifyStartupLockfileIfPresent(at: directory)
         try refuseUnloadable(directory, modelType: modelType, modelPath: modelPath)
         return (directory, modelType, try gaugeRoPEPlan(directory, modelPath: modelPath))
+    }
+
+    private func verifyStartupLockfileIfPresent(at directory: URL) throws(BasaltError) {
+        let candidate = directory.appending(component: BasaltLockfile.defaultFileName)
+        var st = stat()
+        guard Darwin.lstat(candidate.path, &st) == 0 || errno != ENOENT else { return }
+        let activeKernels = LockfileVerifier.activeKernels(from: configuration)
+        let kvTier = LockfileVerifier.tieredKVTier(from: configuration)
+        let perLayerBits: [String: Double]
+        let manifestSHA: String
+        do {
+            perLayerBits = try LockfileVerifier.inferPerLayerMinBitwidth(in: directory)
+            manifestSHA = try LockfileVerifier.computeManifestSHA256(
+                directory: directory,
+                modelID: LockfileVerifier.inferModelID(directory: directory),
+                requiredKernels: activeKernels,
+                perLayerMinBitwidth: perLayerBits,
+                maxTieredKVTier: kvTier
+            )
+        } catch {
+            throw error.asBasaltError
+        }
+        let observed = ObservedStartupPlan(
+            manifestSHA256: manifestSHA,
+            availableUMABytes: SystemProfiler.availableSystemMemory(),
+            activeKernels: activeKernels,
+            perLayerBitwidth: perLayerBits,
+            tieredKVTier: kvTier
+        )
+        _ = try LockfileVerifier.resolveLockfileHook(modelDirectory: directory, lockfilePath: nil, observed: observed)
     }
 
     private static func reasoningEffortSteering(in container: ModelContainer) async -> Raon1SteeringConfiguration? {

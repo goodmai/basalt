@@ -1,5 +1,17 @@
 import Foundation
 
+public enum ModelContainerFormat: String, Sendable, CaseIterable, Codable, Equatable {
+    case safetensors
+    case bslt
+
+    public var displayTitle: String {
+        switch self {
+        case .safetensors: "Safetensors"
+        case .bslt: "BSLT (.bslt)"
+        }
+    }
+}
+
 public enum PVTunePreset: String, Sendable, CaseIterable, Codable {
     case fast
     case balanced

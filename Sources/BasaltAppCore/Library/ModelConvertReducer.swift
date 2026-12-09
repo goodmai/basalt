@@ -74,6 +74,7 @@ public struct ConversionDraft: Sendable, Equatable {
     public var qatLoss: QADLossKind = .forwardKL
     public var qatActMode: QATActivationMode = .w4a16
     public var runPostQuantAudit: Bool = false
+    public var containerFormat: ModelContainerFormat = .safetensors
     public var outputId: String
     public var plan: ModelConversionPlan?
 
@@ -178,7 +179,8 @@ public struct ConversionDraft: Sendable, Equatable {
             .replacingOccurrences(of: "-8bit", with: "")
             .replacingOccurrences(of: "-bf16", with: "")
         let suffix = (pvTune && resolvedTarget.supportsPVTune) ? "-PV" : ""
-        outputId = "local/\(stripped)-\(resolvedTarget.suggestedTag)\(suffix)"
+        let containerSuffix = containerFormat == .bslt ? "-bslt" : ""
+        outputId = "local/\(stripped)-\(resolvedTarget.suggestedTag)\(suffix)\(containerSuffix)"
     }
 
     public func toRequest() -> ModelConversionRequest {
@@ -201,6 +203,7 @@ public struct ConversionDraft: Sendable, Equatable {
         applyAdapterAndQuantAlignedFields(to: &req, effectiveRecipe: effectiveRecipe)
         applyQATFields(to: &req, target: target)
         req.auditSuitePath = runPostQuantAudit ? "default" : nil
+        req.containerFormat = containerFormat
         return req
     }
 

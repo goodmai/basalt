@@ -27,6 +27,9 @@ extension ConvertSubcommand {
     }
 
     func validateDestinationOptions() throws {
+        if container != .safetensors, to == nil, !surgeryOptions.hasSurgeryFlag {
+            throw ValidationError("--container \(container.rawValue) requires --to or --surgery")
+        }
         let outEmpty = out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if outEmpty, registerCache == nil {
             throw ValidationError("specify --out <directory> or --register-cache <org/repo>")
@@ -138,6 +141,7 @@ extension ConvertSubcommand {
         req.assumeResidualBase = quantAligned.assumeResidualBase
         surgeryOptions.apply(to: &req)
         req.expertPack = expertPack
+        req.containerFormat = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix(".bslt") ? .bslt : container
         return req
     }
 

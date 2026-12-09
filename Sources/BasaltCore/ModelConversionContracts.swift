@@ -33,6 +33,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
     public var surgeryNopeRank: Int? = nil
     public var surgeryInputRank: Int? = nil
     public var expertPack: Bool = false
+    public var containerFormat: ModelContainerFormat = .safetensors
     public var stream: Bool = true
 
     public var unwiredOptions: [String] {
@@ -85,6 +86,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         case surgeryNopeRank = "surgery_nope_rank"
         case surgeryInputRank = "surgery_input_rank"
         case expertPack = "expert_pack"
+        case containerFormat = "container_format"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -121,6 +123,7 @@ public struct ModelConversionRequest: Sendable, Equatable, Codable {
         surgeryNopeRank = try c.decodeIfPresent(Int.self, forKey: .surgeryNopeRank)
         surgeryInputRank = try c.decodeIfPresent(Int.self, forKey: .surgeryInputRank)
         expertPack = try c.decodeIfPresent(Bool.self, forKey: .expertPack) ?? false
+        containerFormat = try c.decodeIfPresent(ModelContainerFormat.self, forKey: .containerFormat) ?? .safetensors
         stream = try c.decodeIfPresent(Bool.self, forKey: .stream) ?? true
     }
 }
@@ -162,6 +165,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
     public var outputFitsInference: Bool
     public var supportsPVTune: Bool
     public var supportsQAT: Bool = false
+    public var containerFormat: ModelContainerFormat = .safetensors
     public var supportedTargets: [String]
     public var warnings: [String]
 
@@ -200,6 +204,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
         case outputFitsInference = "output_fits_inference"
         case supportsPVTune = "supports_pv_tune"
         case supportsQAT = "supports_qat"
+        case containerFormat = "container_format"
         case supportedTargets = "supported_targets"
         case warnings
     }
@@ -217,6 +222,7 @@ public struct ModelConversionPlan: Sendable, Equatable, Codable {
         outputFitsInference = try c.decode(Bool.self, forKey: .outputFitsInference)
         supportsPVTune = try c.decode(Bool.self, forKey: .supportsPVTune)
         supportsQAT = try c.decodeIfPresent(Bool.self, forKey: .supportsQAT) ?? ((try? QuantizationTarget.parse(target).supportsQAT) ?? false)
+        containerFormat = try c.decodeIfPresent(ModelContainerFormat.self, forKey: .containerFormat) ?? .safetensors
         supportedTargets = try c.decodeIfPresent([String].self, forKey: .supportedTargets) ?? QuantizationTarget.standardCatalogSpecs
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
     }

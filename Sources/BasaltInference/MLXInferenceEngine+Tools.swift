@@ -102,8 +102,11 @@ extension MLXInferenceEngine {
     }
 
     static func toolCall(_ call: ToolCallOutput) -> ToolCall {
-        let arguments = (try? JSONDecoder().decode([String: JSONValue].self, from: Data(call.arguments.utf8)))
-            ?? ["input": .string(call.arguments)]
+        let trimmed = call.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+        let arguments: [String: JSONValue] = trimmed.isEmpty
+            ? [:]
+            : ((try? JSONDecoder().decode([String: JSONValue].self, from: Data(trimmed.utf8)))
+                ?? ["input": .string(call.arguments)])
         return ToolCall(function: .init(name: call.name, arguments: withoutNullMembers(arguments)), id: call.id.isEmpty ? nil : call.id)
     }
 
