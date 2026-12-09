@@ -4,7 +4,7 @@
 
 > Apple Silicon에서 오픈 웨이트 LLM, 뉴럴 TTS, ASR, OCR 및 비전 모델(및 이미지/비디오/TTS 스캐폴드)을 서빙, 학습, 양자화, 구성(compose)하고 내부까지 분석하세요. 단일 Swift 6.4 바이너리가 **OpenAI API, Anthropic API, MCP**를 모두 지원하며, 그 위에 네이티브 macOS 27 Liquid Glass 앱이 올라갑니다. 런타임 Python 불필요. 요청하지 않는 한 클라우드 통신 없음.
 
-[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · **한국어** · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
+[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · **한국어** · [Bahasa Indonesia](README.id.md) · [العربية](README.ar.md) · [Kiswahili](README.sw.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
 
 > **Not affiliated with [jesdga95/basalt](https://github.com/jesdga95/basalt).** This project — goodmai/basalt, Swift and MLX for Apple Silicon, in development since April 2026 — is unrelated to the C++/CUDA inference engine for NVIDIA GPUs that took the same name in October 2026. We will move to a new name in a later release.
 
@@ -41,7 +41,7 @@
 <p align="center"><img src="images/models-hive.svg" alt="Open models basalt runs: Qwen, Gemma, Ornith, gpt-oss, DeepSeek, Llama" width="240"></p>
 <p align="center"><sub>Apple Silicon에서 오픈 웨이트 모델을 실행합니다. 여기서 로짓 검증 완료: Gemma 4, Qwen3.8, LFM2.5(아래 표 참조); <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a>에서 측정 및 패키징: Ornith, Bonsai, Qwen3.6-35B-A3B, DeepSeek-OCR-2, OpenJev, Laya(<a href="docs/i18n/ko/models.md#verified-models">모델 표</a> 참조); gpt-oss 및 Llama는 MLX 호환. 로고는 각 소유자의 상표이며 호환성 표시 목적으로만 사용됩니다. Anthropic 모델은 클로즈드 웨이트이므로 포함되지 않으며, Claude Code가 로컬 모델과 통신할 수 있도록 Anthropic <i>API</i>를 지원합니다.</sub></p>
 
-**하나의 저장소에 담긴 다섯 가지 도구:** 기존 도구들이 바로 연결되는 로컬 추론 서버, LoRA 증류 및 양자화 후 튜닝, 멀티 모델 시스템을 위한 docker-compose, 모델 내부를 실시간으로 들여다보는 X-ray 현미경, 그리고 단축키 한 번으로 이 모든 것을 여는 네이티브 Mac 앱.
+**하나의 저장소에 담긴 다섯 가지 도구:** 기존 도구들이 바로 연결되는 로컬 추론 서버, LoRA 증류 및 양자화 후 튜닝, 멀티 모델 시스템을 위한 docker-compose, 모델 내부를 실시간으로 들여다보는 Model X-Ray (Glass-Box) 현미경, 그리고 단축키 한 번으로 이 모든 것을 여는 네이티브 Mac 앱.
 
 **추론 경로의 모든 변경마다 참조 로짓과 대조 검증:** [`GoldenLogitsTests`](Tests/BasaltTests/GoldenLogitsTests.swift)가 기록된 프롬프트를 재생하며 greedy 토큰이나 로짓이 달라지면 실패합니다. qwen3, qwen3_5, gemma4, lfm2, nemotron_h(dense 및 MoE) 패밀리별 참조 로짓은 [`Fixtures/ReferenceLogits`](Tests/BasaltTests/Fixtures/ReferenceLogits)에 있습니다.
 
@@ -103,6 +103,8 @@
 - **Self-Rewriting v3, BasaltWSC Mode A/B, BasaltDKE 및 Platonic Reasoning.** `gemma-4-12B` 및 `Qwen3.8-27B`에서 파서 오류 0으로 `basalt selfedit` 통과([#1070](https://github.com/goodmai/basalt/issues/1070)); Tier-1 `.bwst` 투기적 디코딩 및 Mode B 어댑터([#1036](https://github.com/goodmai/basalt/issues/1036)–[#1038](https://github.com/goodmai/basalt/issues/1038)); `basalt dke` 대칭 PPL 편차 `0.0000`([#1033](https://github.com/goodmai/basalt/issues/1033)); Ridge-Procrustes 브리지(`basalt platonic`, [#1101](https://github.com/goodmai/basalt/issues/1101)).
 - **미학습 토큰 복구, CoT 모니터링 및 Evolve 1–4.** `audit-vocab`/`heal-vocab`([#981](https://github.com/goodmai/basalt/issues/981)), `basalt bench monitorability`([#928](https://github.com/goodmai/basalt/issues/928)), `integrations/evolution/`, 영수증, `/v1/compose/plan`, Shared-KV 벤치마크, L2/L3 에스컬레이션([#975](https://github.com/goodmai/basalt/issues/975)–[#979](https://github.com/goodmai/basalt/issues/979)).
 - **모노그래프 2 전체 학습 웨이브 및 자가 감사 1–3라운드 + Gate C.** STE QAT/QAD/QARL, LoftQ/QA-LoRA/QPiSSA/IR-QLoRA, GaLore/Q-GaLore, ZeRO-2/DiLoCo/GEPA, RLVR(RLOO/GDPO), PPO-ptx, Edge0-120B/145B, `cr.hf.co` OCI 컨테이너 및 120+ 감사 수정([#1155](https://github.com/goodmai/basalt/pull/1155)–[#1167](https://github.com/goodmai/basalt/pull/1167)).
+- **Qwen4-35B-A3B MACaQ 및 융합 커널.** `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX`(`qwen4_moe`, 24 GB Mac에서 `16.15 GB` 활성)가 융합 Qwen4 Metal 프리미티브, 희소 MoE 라우터, `NR=4` `MACaQFusedMatmul`([#1232](https://github.com/goodmai/basalt/pull/1232))을 통해 **`34.27` tok/s** 디코딩(`128.95` tok/s 프리필, TTFT `0.359 s`, 비유한 상태 `0`, [#1205](https://github.com/goodmai/basalt/issues/1205))을 달성했습니다.
+- **모노그래프 3(`#1175`) 웨이브 11–14 + BSL-101(`#1217`) 및 웨이브 15 로드맵.** 부록 C의 **21 / 28** 기법이 `basalt xray`(`glassbox`), `basalt models circuit`, `basalt models train --data-valuation`, `basalt verify`(`FP64 BPB_canon`), MCP, REST(`/v1/xray/*`, `/v1/explain/*`)에 적용되었습니다: `Auto-Rubric`, `SARM`, `SHAP-RM`, `Poly/Odd/ProxySHAP`, EBM KL & Causal PC, `TextGenSHAP`/CoT 충실도, `FIxLIP`, `CB-AE` 개념 제어, `Data Shapley`, `TensorTopologyScanner`, `screen`, `amortized`, `fanova`, `causal-explain`, `explain-graph`, `vision-concepts`, `survival`; 웨이브 15 표형 GAM(`#1203`/`#1204`) 완료 시 **28 / 28**을 달성합니다.
 ---
 
 ## 추론: 40B MoE 67 tok/s, 27B를 7.4 GB에, 37.7 GB MoE를 스왑 없이 — 익숙한 API 그대로
@@ -139,7 +141,7 @@
 
 ## 연구 도구: 실행 중인 모델을 열어 내부까지 분석
 
-- **Model X-ray, 토큰별 기여도 및 Belnap 인식론적 게이팅.** `model_describe` ([#630](https://github.com/goodmai/basalt/pull/630)), `model_tensors`, `model_tensor`, `kv_inspect`, `trace_run`, `trace_tokens`, `/v1/xray/tokens` 토큰별 logprobs 및 환각 위험 ([#613](https://github.com/goodmai/basalt/pull/613)), `Score d'influence` 헤드 기여도 ([#622](https://github.com/goodmai/basalt/pull/622)), Marchenko–Pastur 스펙트럼, 4치 Belnap `SIXTEEN_3` 증거 상태 ([#500](https://github.com/goodmai/basalt/pull/500)), 복소 MVN 페이저 프로브 ([#509](https://github.com/goodmai/basalt/pull/509)), Fisher–Rao 드리프트 ([#503](https://github.com/goodmai/basalt/pull/503)), `/api/v1/metrics` OpenMetrics ([#458](https://github.com/goodmai/basalt/pull/458)).
+- **Model X-Ray (Glass-Box), 토큰별 기여도 및 Belnap 인식론적 게이팅.** `model_describe` ([#630](https://github.com/goodmai/basalt/pull/630)), `model_tensors`, `model_tensor`, `kv_inspect`, `trace_run`, `trace_tokens`, `/v1/xray/tokens` 토큰별 logprobs 및 환각 위험 ([#613](https://github.com/goodmai/basalt/pull/613)), 모노그래프 3 `xray`(`glassbox`) 설명 가능성(웨이브 11–14 기준 **21 / 28**: `SARM`, `SHAP-RM`, `Poly/Odd/ProxySHAP`, EBM KL & Causal PC, `TextGenSHAP`/CoT 충실도, `FIxLIP`, `CB-AE`, `screen`, `amortized`, `fanova`, `causal-explain`, `explain-graph`, `vision-concepts`, `survival`, `TensorTopologyScanner`; 웨이브 15 `#1203`/`#1204`로 **28 / 28**, [#1175](https://github.com/goodmai/basalt/issues/1175)), `Score d'influence` 헤드 기여도 ([#622](https://github.com/goodmai/basalt/pull/622)), Marchenko–Pastur 스펙트럼, 4치 Belnap `SIXTEEN_3` 증거 상태 ([#500](https://github.com/goodmai/basalt/pull/500)), 복소 MVN 페이저 프로브 ([#509](https://github.com/goodmai/basalt/pull/509)), Fisher–Rao 드리프트 ([#503](https://github.com/goodmai/basalt/pull/503)), `/api/v1/metrics` OpenMetrics ([#458](https://github.com/goodmai/basalt/pull/458)).
 - **가역적 모델 수술 및 메커니즘 회로 분석.** `serve --research-tools`로 `intervene` ([#600](https://github.com/goodmai/basalt/pull/600)), `MAO-SNMF`, `weights_delta`, 라이브 `tensor_pack`/`tensor_unpack`, `activation_contrast`, `steer_search`/`steer_commit`, `experiment_compare`, `introspect`를 실행합니다. 모든 실험은 TTL과 저널이 있는 되돌리기 가능한 오버레이이며 디스크의 가중치는 절대 수정되지 않습니다.
 - **모델이 작성한 코드를 직접 실행하는 벤치마크.** 지구-달 임무까지 이어지는 5단계 Ladder가 보이지 않는 입력으로 모델 코드를 실행하며, ARC-AGI는 공식 pass@2 규칙으로 평가합니다.
 
@@ -222,7 +224,7 @@ Swift 기반 MLX 네이티브 도구를 응원하신다면 **Star**를 눌러주
 | 클라우드 의사결정: Gemini Decision 1, 멀티모달 미디어, 보정 교사 | [docs/i18n/ko/cloud-decisions.md](docs/i18n/ko/cloud-decisions.md) |
 | `basalt compose` 레퍼런스 및 측정 | [docs/i18n/ko/compose.md](docs/i18n/ko/compose.md) |
 | Basalt for Mac 및 `basalt://` 딥링크 | [docs/i18n/ko/mac-app.md](docs/i18n/ko/mac-app.md) |
-| Model X-ray, 텔레메트리, 실험, 자가 학습, 증류 | [docs/i18n/ko/research-tools.md](docs/i18n/ko/research-tools.md) |
+| Model X-Ray (Glass-Box), 텔레메트리, 실험, 자가 학습, 증류 | [docs/i18n/ko/research-tools.md](docs/i18n/ko/research-tools.md) |
 | 수학적·과학적 연구 기반 (논문 85편+ 및 감사의 글) | [docs/i18n/ko/research-foundations.md](docs/i18n/ko/research-foundations.md) |
 | 프로젝트 구조, 아키텍처 노트, 스크립트, 의존성 | [docs/i18n/ko/architecture.md](docs/i18n/ko/architecture.md) |
 | 아키텍처 패턴 및 모듈 (러시아어) | [docs/ARCHITECTURE_PATTERNS_AND_MODULES.md](docs/ARCHITECTURE_PATTERNS_AND_MODULES.md) |

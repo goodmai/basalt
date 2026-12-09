@@ -2,7 +2,7 @@
 
 > Languages: **English** · [Русский](i18n/ru/research-tools.md) · [中文](i18n/zh/research-tools.md) · [Español](i18n/es/research-tools.md) · [Français](i18n/fr/research-tools.md) · [日本語](i18n/ja/research-tools.md) · [Deutsch](i18n/de/research-tools.md) · [한국어](i18n/ko/research-tools.md) · [Bahasa Indonesia](i18n/id/research-tools.md)
 
-Basalt's MCP server and `basalt xray` CLI expose glass-box (`xray` / `glassbox`) interpretability tools that show what the loaded model is doing and run small, reversible experiments on it. The read-only X-Ray (Glass-Box) tools are always listed. The experiment tools are listed and accepted only when the server starts with `basalt serve --mcp --research-tools`.
+Basalt's MCP server and `basalt xray` (`glassbox`) CLI expose Model X-Ray (Glass-Box) interpretability tools that show what the loaded model is doing and run small, reversible experiments on it. The read-only X-Ray (Glass-Box) tools are always listed. The experiment tools are listed and accepted only when the server starts with `basalt serve --mcp --research-tools`.
 
 Every call runs through the generation gate at background priority, so user requests go first. Responses are bounded: statistics and small slices, never a whole tensor or a full attention matrix.
 
@@ -98,7 +98,7 @@ The pack is an overlay like a weight delta: the model is marked modified, prompt
 4. `overlay_undo` `{"id": 7}`, then step 1 again gives step 1's answer bit for bit.
 ## Introspection (`introspect`, #332 mode 1)
 
-With `--research-tools`, `introspect` lets the served model study itself. Given a goal, the server runs the model through the normal generation path with the X-ray tools offered as tool definitions, executes each call it makes through the same gated research path as the MCP tools, feeds the result back and asks again.
+With `--research-tools`, `introspect` lets the served model study itself. Given a goal, the server runs the model through the normal generation path with the X-Ray (Glass-Box) tools offered as tool definitions, executes each call it makes through the same gated research path as the MCP tools, feeds the result back and asks again.
 
 | Argument | Meaning |
 |---|---|
@@ -171,8 +171,9 @@ Not wired yet: the System One readout as a trigger or labeller, sampled (non-gre
 
 ## Recent additions (`v0.12`)
 
-- **Automatic BOS handling in raw X-Ray traces (`#630`):** `trace_run`, `trace_tokens`, `experiment_compare`, `contrast`, `activation_contrast`, `steer_search` and `TokenAttribution` share `ModelProbe.encoded(_:_:)` so tokenizers whose `encode(addSpecialTokens: true)` omits `bosToken` (such as Gemma 4) still receive `<bos>` at position 0, preserving BOS attention-sink layers (`L43–L56`) without double-BOS.
+- **Automatic BOS handling in raw X-Ray (Glass-Box) traces (`#630`):** `trace_run`, `trace_tokens`, `experiment_compare`, `contrast`, `activation_contrast`, `steer_search` and `TokenAttribution` share `ModelProbe.encoded(_:_:)` so tokenizers whose `encode(addSpecialTokens: true)` omits `bosToken` (such as Gemma 4) still receive `<bos>` at position 0, preserving BOS attention-sink layers (`L43–L56`) without double-BOS.
 - **Per-token logprobs, attribution & hallucination risk (`#613`, `#614`):** `POST /v1/xray/tokens` and generation routes expose per-token logprobs, top-k entropy, layer/head/MoE attribution and hallucination risk signals.
+- **Monograph 3 Glass-Box / `xray` (`glassbox`) Suite (`#1175`–`#1202`):** 21/28 Appendix C mechanisms across `basalt xray` (`explain`, `reward-shap`, `reward-sarm`, `faithfulness`, `vlm-attr`, `concept-ctrl`, `screen`, `amortized`, `fanova`, `causal-explain`, `explain-graph`, `vision-concepts`, `survival`), `basalt models circuit`, MCP group `xray` (`glassbox`), and `POST /v1/xray/*` / `/v1/explain/*` (see [commands](commands.md#model-x-ray--glass-box-basalt-xray) and [REST API](rest-api.md#multimodal-converter-x-ray-glass-box--governance-endpoints-v012)).
 - **Mechanistic surgery & influence attribution (`#600`, `#622`):** GQA KV-group patching, cognitive nullspace projection, anti-steering guard, `MAO-SNMF` feature decomposition, `Score d'influence` head attribution (`HeadInfluenceCore`) and temperature-scaled routing (`CalibratedRouterGate`).
 - **HITL governance (`#626`):** `HITLGovernanceCore` / `HITLApprovalActor` gate high-impact MCP actions via `/v1/mcp/approvals`, paired with the LAAS-CNRS `SymbolicKnowledgeGraph`.
 

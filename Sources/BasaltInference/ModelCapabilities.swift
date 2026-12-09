@@ -270,6 +270,9 @@ struct ModelCapabilities: Equatable, Sendable {
             ([PaddleOCRVL.modelType], ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))),
             ([DeepSeekOCR.modelType, DeepSeekOCR2.modelType], ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))),
             (MoshiModel.supportedModelTypes, attention),
+            (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
+            (FLUNGModel.supportedModelTypes, ModelCapabilities(verified: [])),
+            (PHOTONModel.supportedModelTypes, ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])),
         ]
         return Dictionary(uniqueKeysWithValues: table.flatMap { types, capabilities in types.map { ($0, capabilities) } })
     }()

@@ -2,7 +2,7 @@
 
 > Languages: **English** · [Русский](i18n/ru/commands.md) · [中文](i18n/zh/commands.md) · [Español](i18n/es/commands.md) · [Français](i18n/fr/commands.md) · [日本語](i18n/ja/commands.md) · [Deutsch](i18n/de/commands.md) · [한국어](i18n/ko/commands.md) · [Bahasa Indonesia](i18n/id/commands.md)
 
-`basalt` with no subcommand starts `chat`.
+`basalt` with no subcommand starts `chat`. Model X-Ray (Glass-Box) inspection and Monograph 3 attribution live under `basalt xray` (`glassbox`).
 
 | Command | What it does |
 |---|---|
@@ -34,6 +34,7 @@
 | `basalt dke bench --model <id> --calib FILE` | evaluate DKE T1, paraphrases, Same-Subject Hard-Negative Locality, SHA-256-disjoint held-out PPL, fluency, and comparisons vs `ConditionalEdit` / `ModelSurgery` (`--suite`, `--strict-gate`, `--json`) |
 | `basalt review --diff FILE\|- --model <id>` | review a diff on the local model; `--gitlab` / `--gitea URL --repo R --number N` fetch a merge request instead, `--post` posts the review back (`GITLAB_TOKEN` / `GITEA_TOKEN`) (#35) |
 | `basalt compose` | serve, plan, diff, pull or stop a multi-model YAML system (`models`, `pipeline`, `pipelines`, `experimental`, `mcp`, `variables`, `profiles`); hot-reloads models, pipelines, budgets and live `experimental` settings (`speech_analyzer`, `image_fallback`, `telemetry_confidence_every`, `adaptive_thinking_budget`) via `/v1/compose/apply` (#412, #423, #485) |
+| `basalt xray` (`glassbox`) | Model X-Ray (Glass-Box) anatomy, depth/outlier/causal sweeps, and Monograph 3 attribution (`inspect`, `depth`, `outliers`, `causal`, `explain`, `screen`, `amortized`, `fanova`, `causal-explain`, `explain-graph`, `vision-concepts`, `survival`, `concept-ctrl`, `reward-shap`, `reward-sarm`, `faithfulness`, `vlm-attr`) |
 | `basalt cloud configure` | OpenRouter fallback for what does not fit locally |
 | `basalt cloud cost` | spend so far on the cloud fallback |
 
@@ -150,11 +151,14 @@ Categories come from a row's `category`, or else from its id up to the last `-` 
 
 ## Model X-Ray / Glass-Box (`basalt xray`)
 
-Glass-box interpretability, circuit inference, and additive attribution subcommands (see [research tools](research-tools.md)):
+Model X-Ray (Glass-Box) interpretability, circuit inference, and additive attribution subcommands (`xray` / `glassbox`, see [research tools](research-tools.md)):
 
+- `basalt xray inspect|depth|outliers|causal` — checkpoint anatomy, depth diagnostics, outlier/sink profiling, and DLA causal sweeps.
 - `basalt xray explain` — higher-order & proxy interaction attribution (`PolySHAP`, `OddSHAP`, `ProxySHAP` + MSR verification).
 - `basalt xray reward-shap` — dialogue and text reward attribution (`SHAP-RM`).
 - `basalt xray reward-sarm` — Sparse Autoencoder Reward Model (`SARM`) attribution and `--override` counterfactual steering.
 - `basalt xray faithfulness` — token/span generation attribution (`TextGenSHAP`, `CD`/`ACD`/`HEDGE`, `CELL`) and chain-of-thought faithfulness probing.
 - `basalt xray vlm-attr` — cross-modal 2nd-order Banzhaf / ProxySHAP attribution (`FIxLIP`).
+- `basalt xray concept-ctrl` — `CB-AE` / `CB-LLM` concept bottleneck steering and logit-impact attribution (`#1195`).
+- `basalt xray screen|amortized|fanova|causal-explain|explain-graph|vision-concepts|survival` — Wave 14 interaction screening & `shapiq` indices (`#1196`), `Fast/Insta/TN-SHAP` & `Metagame` (`#1197`), generalized `fANOVA`/`DIP`/`PatternGAM`/Rashomon (`#1198`), formal `CSR`/`MSR`/`do-Shapley` (`#1199`), `GNAN`/`GraphSHAP-IQ` (`#1200`), `CBM`/`ProtoPNet`/`SOP` (`#1201`), and `OrdShap`/`SurvFD`/`SurvSHAP-IQ` (`#1202`).
 - `basalt models circuit {eval|marginal|intervene|kl-decomp}` — Additive EBM KL mode decomposition and (Causal) Probabilistic Circuit inference.

@@ -4,7 +4,7 @@
 
 > 在 Apple Silicon 上部署服务、训练、量化、编排并剖析开源 LLM、神经 TTS、ASR、OCR 与视觉模型（以及图像/视频/TTS 脚手架）。单个 Swift 6.4 二进制文件即可原生支持 **OpenAI API、Anthropic API 与 MCP**，上层配有原生 macOS 27 Liquid Glass 应用。运行时无需 Python，除非你主动请求，否则绝不访问云端。
 
-[English](README.md) · [Русский](README.ru.md) · **中文** · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
+[English](README.md) · [Русский](README.ru.md) · **中文** · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · [العربية](README.ar.md) · [Kiswahili](README.sw.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
 
 > **Not affiliated with [jesdga95/basalt](https://github.com/jesdga95/basalt).** This project — goodmai/basalt, Swift and MLX for Apple Silicon, in development since April 2026 — is unrelated to the C++/CUDA inference engine for NVIDIA GPUs that took the same name in October 2026. We will move to a new name in a later release.
 
@@ -41,7 +41,7 @@
 <p align="center"><img src="images/models-hive.svg" alt="Open models basalt runs: Qwen, Gemma, Ornith, gpt-oss, DeepSeek, Llama" width="240"></p>
 <p align="center"><sub>在 Apple Silicon 上运行开源权重模型。此处已通过 logit 验证的有：Gemma 4、Qwen3.8 与 LFM2.5（见下表）；已在 <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a> 完成实测并打包的有：Ornith、Bonsai、Qwen3.6-35B-A3B、DeepSeek-OCR-2、OpenJev 与 Laya（见<a href="docs/i18n/zh/models.md#verified-models">模型列表</a>）；gpt-oss 与 Llama 兼容 MLX。各徽标均为其各自所有者的商标，仅用于说明兼容性。Anthropic 模型为闭源权重，因此不在上述模型簇中；但支持 Anthropic <i>API</i>，以便让 Claude Code 直接对接本地模型。</sub></p>
 
-**一个仓库集齐五大能力：** 兼容你现有工具的本地推理服务器、LoRA 蒸馏与量化后微调、面向多模型系统的 docker-compose 编排、实时洞察模型内部运行状态的 X 光显微镜，以及一键即达的原生 Mac 应用。
+**一个仓库集齐五大能力：** 兼容你现有工具的本地推理服务器、LoRA 蒸馏与量化后微调、面向多模型系统的 docker-compose 编排、实时洞察模型内部运行状态的 Model X-Ray (Glass-Box) 显微镜，以及一键即达的原生 Mac 应用。
 
 **每次修改推理路径都会对照参考 logits 进行校验：** [`GoldenLogitsTests`](Tests/BasaltTests/GoldenLogitsTests.swift) 会重放已录制的提示词，一旦贪心采样 token 或 logit 发生偏移即判定失败。覆盖 `qwen3`、`qwen3_5`、`gemma4`、`lfm2` 与 `nemotron_h`（含稠密模型与 MoE）的分家族参考 logits 均存放在 [`Fixtures/ReferenceLogits`](Tests/BasaltTests/Fixtures/ReferenceLogits)。
 
@@ -103,6 +103,8 @@
 - **Self-Rewriting v3、BasaltWSC Mode A/B、BasaltDKE 与 Platonic Reasoning。** `basalt selfedit` 在 `gemma-4-12B` 与 `Qwen3.8-27B` 上 0 解析错误通过（[#1070](https://github.com/goodmai/basalt/issues/1070)）；Tier-1 `.bwst` 无损投机解码与 Mode B 残差适配器（[#1036](https://github.com/goodmai/basalt/issues/1036)–[#1038](https://github.com/goodmai/basalt/issues/1038)）；`basalt dke` 对称 PPL 漂移 `0.0000`（[#1033](https://github.com/goodmai/basalt/issues/1033)）；Ridge-Procrustes 跨模态桥接（`basalt platonic`，[#1101](https://github.com/goodmai/basalt/issues/1101)）。
 - **未训练词元修复、CoT 可监控性与 Evolve 1–4。** 零加载 `audit-vocab`/`heal-vocab`（[#981](https://github.com/goodmai/basalt/issues/981)）、`basalt bench monitorability` 与 `--reasoning-monitor`（[#928](https://github.com/goodmai/basalt/issues/928)），以及 `integrations/evolution/`、回执、`/v1/compose/plan`、Shared-KV 基准与 L2/L3 升级（[#975](https://github.com/goodmai/basalt/issues/975)–[#979](https://github.com/goodmai/basalt/issues/979)）。
 - **专著 2 全套训练波次与 3 轮自审计 + Gate C 加固。** STE QAT/QAD/QARL、LoftQ/QA-LoRA/QPiSSA/IR-QLoRA、GaLore/Q-GaLore、ZeRO-2/DiLoCo/GEPA、RLVR (RLOO/GDPO)、PPO-ptx、Edge0-120B/145B、`cr.hf.co` OCI 容器及 120+ 审计与真机修复（[#1155](https://github.com/goodmai/basalt/pull/1155)–[#1167](https://github.com/goodmai/basalt/pull/1167)）。
+- **Qwen4-35B-A3B MACaQ 与融合 Metal 内核。** `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX`（`qwen4_moe`，在 24 GB Mac 上占用 `16.15 GB`）解码速度达 **`34.27` tok/s**（prefill `128.95` tok/s，TTFT `0.359 s`，`0` 个非有限状态，[#1205](https://github.com/goodmai/basalt/issues/1205)），结合融合 Qwen4 Metal 原语、稀疏 MoE 路由与 `NR=4` `MACaQFusedMatmul`（[#1232](https://github.com/goodmai/basalt/pull/1232)）。
+- **专著 3（`#1175`）第 11–14 波次 + BSL-101（`#1217`）与第 15 波次路线图。** 附录 C 中 **21 / 28** 项方法已上线 `basalt xray`（`glassbox`）、`basalt models circuit`、`basalt models train --data-valuation`、`basalt verify`（`FP64 BPB_canon`）、MCP 与 REST（`/v1/xray/*`、`/v1/explain/*`）：涵盖 `Auto-Rubric`、`SARM`、`SHAP-RM`、`Poly/Odd/ProxySHAP`、EBM KL 与因果 PC、`TextGenSHAP`/CoT 忠实度、`FIxLIP`、`CB-AE` 概念控制、`Data Shapley`、`TensorTopologyScanner`、`screen`、`amortized`、`fanova`、`causal-explain`、`explain-graph`、`vision-concepts` 与 `survival`；第 15 波次表格 GAM（`#1203`/`#1204`）完成后将达到 **28 / 28**。
 ---
 
 ## 推理引擎：40B MoE 达 67 tok/s、27B 仅占 7.4 GB、37.7 GB MoE 零 swap 运行——无缝接入你熟悉的 API
@@ -139,7 +141,7 @@
 
 ## 研究工具：在模型运行时透视其内部
 
-- **模型 X 光、逐 token 归因与 Belnap 认知门控。** 提供 `model_describe`（支持报告 `MACaQ` / `FlatQuant` / `LIRQuant` 模块清单，[#630](https://github.com/goodmai/basalt/pull/630)）、`model_tensors`、`model_tensor`、`kv_inspect`、`trace_run`、`trace_tokens`（自动处理 Gemma BOS，[#630](https://github.com/goodmai/basalt/pull/630)）、`/v1/xray/tokens` 逐 token 对数概率与幻觉风险评估（[#613](https://github.com/goodmai/basalt/pull/613)）、`Score d'influence` 注意力头归因（[#622](https://github.com/goodmai/basalt/pull/622)）、Marchenko–Pastur 谱分析、四值 Belnap `SIXTEEN_3` 证据状态（[#500](https://github.com/goodmai/basalt/pull/500)）、复数 MVN 相量探针（[#509](https://github.com/goodmai/basalt/pull/509)）、Fisher–Rao 漂移监测（[#503](https://github.com/goodmai/basalt/pull/503)），以及位于 `/api/v1/metrics` 的 OpenMetrics 指标（[#458](https://github.com/goodmai/basalt/pull/458)）。
+- **Model X-Ray (Glass-Box)、逐 token 归因与 Belnap 认知门控。** 提供 `model_describe`（支持报告 `MACaQ` / `FlatQuant` / `LIRQuant` 模块清单，[#630](https://github.com/goodmai/basalt/pull/630)）、`model_tensors`、`model_tensor`、`kv_inspect`、`trace_run`、`trace_tokens`（自动处理 Gemma BOS，[#630](https://github.com/goodmai/basalt/pull/630)）、`/v1/xray/tokens` 逐 token 对数概率与幻觉风险评估（[#613](https://github.com/goodmai/basalt/pull/613)）、专著 3 `xray`（`glassbox`）白盒可解释性（第 11–14 波次已上线 **21 / 28**：`SARM`、`SHAP-RM`、`Poly/Odd/ProxySHAP`、EBM KL 与因果 PC、`TextGenSHAP`/CoT 忠实度、`FIxLIP`、`CB-AE` 概念控制、`screen`、`amortized`、`fanova`、`causal-explain`、`explain-graph`、`vision-concepts`、`survival` 及 `TensorTopologyScanner`；第 15 波次 `#1203`/`#1204` 落地后达 **28 / 28**，[#1175](https://github.com/goodmai/basalt/issues/1175)）、`Score d'influence` 注意力头归因（[#622](https://github.com/goodmai/basalt/pull/622)）、Marchenko–Pastur 谱分析、四值 Belnap `SIXTEEN_3` 证据状态（[#500](https://github.com/goodmai/basalt/pull/500)）、复数 MVN 相量探针（[#509](https://github.com/goodmai/basalt/pull/509)）、Fisher–Rao 漂移监测（[#503](https://github.com/goodmai/basalt/pull/503)），以及位于 `/api/v1/metrics` 的 OpenMetrics 指标（[#458](https://github.com/goodmai/basalt/pull/458)）。
 - **可逆手术与机制电路分析。** 启用 `serve --research-tools` 后可使用：`intervene`（含条件消融、GQA 分组修补、认知零空间与反引导保护，[#600](https://github.com/goodmai/basalt/pull/600)）、`MAO-SNMF` 特征分解、`weights_delta`、实时 `tensor_pack`/`tensor_unpack`、`activation_contrast`、`steer_search`/`steer_commit`、`experiment_compare` 以及 `introspect`。每次实验都作为带 TTL 与操作日志的可撤销覆盖层存在，磁盘上的原始权重绝不会被修改。
 - **真正运行模型所写代码的基准测试。** 五级阶梯挑战最终直通地月转移任务，将模型自己编写的代码直接放到未见输入上执行验证；ARC-AGI 则严格按照官方 pass@2 规则运行。
 
@@ -223,7 +225,7 @@ open .build/Basalt.app
 | 云端决策：Gemini Decision 1、多模态媒体、校准教师模型 | [docs/i18n/zh/cloud-decisions.md](docs/i18n/zh/cloud-decisions.md) |
 | `basalt compose` 参考手册与实测数据 | [docs/i18n/zh/compose.md](docs/i18n/zh/compose.md) |
 | Basalt for Mac 与 `basalt://` 深度链接 | [docs/i18n/zh/mac-app.md](docs/i18n/zh/mac-app.md) |
-| 模型 X 光、遥测、实验系统、自训练、蒸馏 | [docs/i18n/zh/research-tools.md](docs/i18n/zh/research-tools.md) |
+| Model X-Ray (Glass-Box) 模型 X 光、遥测、实验系统、自训练、蒸馏 | [docs/i18n/zh/research-tools.md](docs/i18n/zh/research-tools.md) |
 | 数学与科学研究基础（85+ 篇论文与致谢） | [docs/i18n/zh/research-foundations.md](docs/i18n/zh/research-foundations.md) |
 | 项目结构、架构说明、脚本与依赖项 | [docs/i18n/zh/architecture.md](docs/i18n/zh/architecture.md) |
 | 架构模式与模块说明（俄文） | [docs/ARCHITECTURE_PATTERNS_AND_MODULES.md](docs/ARCHITECTURE_PATTERNS_AND_MODULES.md) |

@@ -2,7 +2,7 @@
 
 > Languages: **English** · [Русский](i18n/ru/rest-api.md) · [中文](i18n/zh/rest-api.md) · [Español](i18n/es/rest-api.md) · [Français](i18n/fr/rest-api.md) · [日本語](i18n/ja/rest-api.md) · [Deutsch](i18n/de/rest-api.md) · [한국어](i18n/ko/rest-api.md) · [Bahasa Indonesia](i18n/id/rest-api.md)
 
-Base URL: `http://127.0.0.1:8080` — **no authentication required**.
+Base URL: `http://127.0.0.1:8080` — **no authentication required**. Includes OpenAI-compatible, Anthropic-compatible, Universal Converter, Model X-Ray (Glass-Box) (`xray` / `glassbox` at `/v1/xray/*` and `/v1/explain/*`), and HITL endpoints.
 
 ## Security
 
@@ -157,7 +157,7 @@ Telemetry holds counts, timings and histograms only: no prompt or answer text (#
 - **Audio & Music (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/music/generations`)** — `ZONOS3-Mini`, `Kokoro-82M`, `LFM2.5-Audio` Mimi/SNAC duplex codecs, `SmartTurn`/`Sortformer`, `MossFormer2`, `Soprano-80M`, `Qwen3ForcedAligner`, `ACE-Step 1.5` (`#604`, `#605`).
 - **Images (`/v1/images/generations`, `/v1/images/edits`)** — `FLUX.3`, `Z-Image-Turbo`, `Iris-3B`, `SANA-1.5`, `SeedVR2` upscaling, RGBA support (`#542`, `#605`).
 - **Universal Converter (`/v1/models/convert`, `/v1/models/convert/jobs/{id}`)** — Async any-to-any quantization (`MACaQ`, `FlatQuant`, `LIRQuant`, `SINQ`, `QTIP`, `E8P`, `PV-Tuning`, `QAT STE` + `QuantizationAuditCore`, `#546`, `#623`).
-- **X-Ray / Glass-Box Attribution & Diagnostics (`POST /v1/xray/*`)** — Per-token logprobs & hallucination risk (`/v1/xray/tokens`, `#613`), Monograph 3 glass-box attribution (`interactions`, `reward-shap`, `reward-sarm`, `reward-sarm/steer`, `faithfulness`, `vlm-attribution`, `circuit`, `kl-decompose`, `#1175`), and `--research-tools` sweeps (`depth`, `outliers`, `causal`).
+- **Model X-Ray (Glass-Box) Attribution & Diagnostics (`POST /v1/xray/*`, `/v1/explain/*`)** — Per-token logprobs & hallucination risk (`/v1/xray/tokens`, `#613`), Monograph 3 `xray` (`glassbox`) attribution (`interactions`, `reward-shap`, `reward-sarm`, `reward-sarm/steer`, `faithfulness`, `vlm-attribution`, `circuit`, `kl-decompose`, `concept-controller`, `indices-1196`, `amortized`, `fanova`, `vision-concepts`, `/v1/explain/{verify,causal-shap,vision-concepts,survival}`, `/v1/compose/explain-graph`, `#1175`–`#1202`), and `--research-tools` sweeps (`depth`, `outliers`, `causal`).
 - **HITL Governance (`/v1/mcp/approvals`)** — Human-in-the-loop approval queue for high-impact MCP tool calls, paired with `HITLGovernanceCore` and `SymbolicKnowledgeGraph` (`#626`).
 
 ## Swagger UI

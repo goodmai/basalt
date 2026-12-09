@@ -206,7 +206,7 @@ public struct KVCacheGeometry: Sendable, Equatable {
     public init?(config root: [String: Any]) {
         let c = root["text_config"] as? [String: Any] ?? root
         if let xlstm = Self.xlstmGeometry(c) { self = xlstm; return }
-        if let recurrent = Self.recurrentModelGeometry(c) { self = recurrent; return }
+        if let recurrent = Self.recurrentModelGeometry(c) ?? Self.photonGeometry(c) { self = recurrent; return }
         guard let layers = c["num_hidden_layers"] as? Int, (1 ... Self.maxDimension).contains(layers),
               let heads = Self.attentionHeads(c), (1 ... Self.maxDimension).contains(heads) else { return nil }
         let kvHeads = c["num_key_value_heads"] as? Int ?? heads

@@ -80,6 +80,15 @@ extension MLXInferenceEngine {
         await registerRaonAliases()
         await registerQwen4Aliases()
         await registerMoshiAliases()
+        await registerMiniCPM5Aliases()
+        await registerFLUNGAliases()
+        await registerPHOTONAliases()
+    }
+
+    private static func registerPHOTONAliases() async {
+        for modelType in PHOTONModel.supportedModelTypes {
+            await LLMTypeRegistry.shared.registerModelType(modelType) { try PHOTONModel(configurationData: $0) }
+        }
     }
 
     private static func registerRaonAliases() async {
