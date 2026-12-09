@@ -24,7 +24,7 @@ extension PromptCache {
         isHybrid && layers.allSatisfy { $0.isSnapshotOnly ? $0.offset == count : $0.offset >= count }
     }
 
-    func snapshot(at count: Int, state: LMOutput.State?) -> PromptCache {
+    func snapshot(at count: Int, state: LMOutput.State?, alreadyEvaluated: Bool = false) -> PromptCache {
         let kept = PromptCache(layers.map { layer in
             guard layer.isSnapshotOnly else { return layer }
             let copy = layer.copy()
@@ -34,7 +34,9 @@ extension PromptCache {
             return copy
         })
         kept.state = state
-        eval(kept.layers.filter { $0.isSnapshotOnly }.flatMap { $0.innerState() })
+        if !alreadyEvaluated {
+            eval(kept.layers.filter { $0.isSnapshotOnly }.flatMap { $0.innerState() })
+        }
         return kept
     }
 }
@@ -86,7 +88,7 @@ enum HybridPrefixSnapshot {
                 state = output.state ?? state
             }
             eval(cache.layers.flatMap { $0.innerState() })
-            return cache.snapshot(at: range.upperBound, state: state)
+            return cache.snapshot(at: range.upperBound, state: state, alreadyEvaluated: true)
         }
         var start = reused
         var anchors: [PromptCache] = []
@@ -97,6 +99,9 @@ enum HybridPrefixSnapshot {
         return (anchors, try advance(start ..< boundary), boundary, state)
     }
 
+    static let minForkTokens = 32
+    static let minHeavySnapshotTokens = 128
+    static let heavyModelWeightThreshold = ByteCount(1 << 30)
     static let minAnchorSpacing = 512
 
     static func anchorPrefixes(_ turns: [ChatMessageInput]) -> [[ChatMessageInput]] {

@@ -8,16 +8,60 @@ struct ExpertStepMemo {
     let ids: [Int]
 }
 
+struct SlotSortPlan {
+    let mappedSlots: [UInt32]
+    let hasOrigExperts: Bool
+    let order: MLXArray
+    let inv: MLXArray
+    let sortedSlots: MLXArray
+    let sortedOrig: MLXArray?
+}
+
 struct StreamedForwardInput {
     let module: Int
     let x: MLXArray
     let indices: MLXArray
     let sortedIndices: Bool
     let quantized: Bool
+    let needsOriginalExpertIndices: Bool
+
+    init(
+        module: Int,
+        x: MLXArray,
+        indices: MLXArray,
+        sortedIndices: Bool,
+        quantized: Bool,
+        needsOriginalExpertIndices: Bool = false
+    ) {
+        self.module = module
+        self.x = x
+        self.indices = indices
+        self.sortedIndices = sortedIndices
+        self.quantized = quantized
+        self.needsOriginalExpertIndices = needsOriginalExpertIndices
+    }
+}
+
+struct StreamedProjectCall {
+    let x: MLXArray
+    let experts: ExpertArrays
+    let slotIndices: MLXArray
+    let expertIndices: MLXArray?
+    let sorted: Bool
 }
 
 private struct ExpertProjector {
-    let run: (MLXArray, ExpertArrays, MLXArray, Bool) -> MLXArray
+    let run: (StreamedProjectCall) -> MLXArray
+}
+
+private struct SlotSortCall {
+    let x: MLXArray
+    let indicesShape: [Int]
+    let arrays: ExpertArrays
+    let mappedSlots: [UInt32]
+    let origExperts: [UInt32]?
+    let sorted: Bool
+    let projector: ExpertProjector
 }
 
 private struct OverflowBatch {
@@ -36,6 +80,7 @@ private struct OverflowDispatchSpec {
 private struct OverflowPartition {
     let cachedPos: [Int]
     let cachedSlots: [UInt32]
+    let cachedExperts: [UInt32]
     let missingPos: [Int]
     let missingExperts: [Int]
     let missingIdSet: Set<Int>
@@ -69,7 +114,7 @@ extension ExpertStore {
 
     func forwardStreamed(
         _ input: StreamedForwardInput,
-        project: @escaping (MLXArray, ExpertArrays, MLXArray, Bool) -> MLXArray
+        project: @escaping (StreamedProjectCall) -> MLXArray
     ) -> MLXArray {
         let projector = ExpertProjector(run: project)
         let layout = layouts[input.module]
@@ -85,23 +130,48 @@ extension ExpertStore {
             experts: layout.numExperts,
             quantized: input.quantized
         )
+        let state = groups[groupIndex(module: input.module)]
+        defer { if input.module == state.exit { state.cachedSort = nil } }
         let output: MLXArray
         if let slots = slots(module: input.module, ids), let arrays = slotArrays(module: input.module) {
             let mapped = mapRouted(module: input.module, routed, ids: ids, slots: slots)
-            output = dispatchWithOptionalSlotSort(
+            let origExperts = input.needsOriginalExpertIndices ? routed.map(UInt32.init) : nil
+            output = dispatchWithOptionalSlotSort(SlotSortCall(
                 x: input.x,
                 indicesShape: input.indices.shape,
                 arrays: arrays,
                 mappedSlots: mapped,
+                origExperts: origExperts,
                 sorted: sorted,
                 projector: projector
-            )
+            ), state: state)
         } else {
             let batch = OverflowBatch(input: input, routed: routed, ids: ids)
             output = forwardOverflow(batch: batch, projector: projector)
         }
-        if isSingleTokenExit(module: input.module) { asyncEval(output) }
+        if state.inFlight != nil || input.module == state.exit { asyncEval(output) }
         return output
+    }
+
+    func loadSlotDemand(
+        state: LayerState,
+        module: Int,
+        entryLoads: [ExpertSlotTable.Load],
+        siblingLoads: [(module: Int, loads: [ExpertSlotTable.Load])]
+    ) {
+        let allLoads = [(module: module, loads: entryLoads)] + siblingLoads
+        guard !allLoads.allSatisfy(\.loads.isEmpty) else { return }
+        if loadDemandFromPack(group: state.group, loadsByModule: allLoads) { return }
+        let overlapSiblings = module == state.entry && !state.singleToken && !siblingLoads.isEmpty
+        if !overlapSiblings {
+            let loadRequests = allLoads.flatMap { requests(module: $0.module, $0.loads) }
+            ExpertReader.read(loadRequests)
+            return
+        }
+        let entryRequests = entryLoads.isEmpty ? [] : requests(module: module, entryLoads)
+        if !entryRequests.isEmpty { ExpertReader.read(entryRequests) }
+        let siblingRequests = siblingLoads.flatMap { requests(module: $0.module, $0.loads) }
+        if !siblingRequests.isEmpty { state.inFlight = ExpertReader.InFlight(siblingRequests) }
     }
 }
 
@@ -131,14 +201,16 @@ private extension ExpertStore {
             experts: layouts[input.module].numExperts,
             quantized: input.quantized
         )
-        return dispatchWithOptionalSlotSort(
+        let origExperts = input.needsOriginalExpertIndices ? batch.routed.map(UInt32.init) : nil
+        return dispatchWithOptionalSlotSort(SlotSortCall(
             x: input.x,
             indicesShape: input.indices.shape,
             arrays: readArrays,
             mappedSlots: mapped,
+            origExperts: origExperts,
             sorted: sorted,
             projector: projector
-        )
+        ))
     }
 
     func runSplitOverflow(
@@ -154,77 +226,118 @@ private extension ExpertStore {
             experts: layouts[module].numExperts,
             quantized: spec.input.quantized
         )
-        let outCached = dispatchWithOptionalSlotSort(
+        let outCached = dispatchWithOptionalSlotSort(SlotSortCall(
             x: spec.input.x[cachedArrayIdx],
             indicesShape: [split.cachedPos.count],
             arrays: spec.arrays,
             mappedSlots: split.cachedSlots,
+            origExperts: spec.input.needsOriginalExpertIndices ? split.cachedExperts : nil,
             sorted: useSorted && split.cachedPos.count / max(1, modules[module].table.capacity) >= 2,
             projector: projector
-        )
+        ))
+        asyncEval(outCached)
         let missingIds = split.missingIdSet.sorted()
         var rankOf: [Int: UInt32] = Dictionary(minimumCapacity: missingIds.count)
         for (rank, id) in missingIds.enumerated() { rankOf[id] = UInt32(rank) }
         let missingMapped = split.missingExperts.map { rankOf[$0]! }
         let missingArrayIdx = MLXArray(split.missingPos.map(Int32.init))
         let missingArrays = read(module: module, missingIds)
-        let outMissing = dispatchWithOptionalSlotSort(
+        let outMissing = dispatchWithOptionalSlotSort(SlotSortCall(
             x: spec.input.x[missingArrayIdx],
             indicesShape: [split.missingPos.count],
             arrays: missingArrays,
             mappedSlots: missingMapped,
+            origExperts: spec.input.needsOriginalExpertIndices ? split.missingExperts.map(UInt32.init) : nil,
             sorted: useSorted && split.missingPos.count / max(1, missingIds.count) >= 2,
             projector: projector
-        )
+        ))
         var combInv = [Int32](repeating: 0, count: spec.routed.count)
         let cachedCount = split.cachedPos.count
         for (idx, pos) in split.cachedPos.enumerated() { combInv[pos] = Int32(idx) }
         for (idx, pos) in split.missingPos.enumerated() { combInv[pos] = Int32(cachedCount + idx) }
         return concatenated([outCached, outMissing], axis: 0)[MLXArray(combInv)]
     }
+}
 
-    func dispatchWithOptionalSlotSort(
-        x: MLXArray,
-        indicesShape: [Int],
-        arrays: ExpertArrays,
-        mappedSlots: [UInt32],
-        sorted: Bool,
-        projector: ExpertProjector
-    ) -> MLXArray {
-        if !sorted || zip(mappedSlots, mappedSlots.dropFirst()).allSatisfy(<=) {
-            return projector.run(x, arrays, MLXArray(mappedSlots, indicesShape), sorted)
+private extension ExpertStore {
+    func dispatchWithOptionalSlotSort(_ call: SlotSortCall, state: LayerState? = nil) -> MLXArray {
+        let slots = call.mappedSlots
+        let orig = call.origExperts
+        if !call.sorted || zip(slots, slots.dropFirst()).allSatisfy(<=) {
+            return call.projector.run(StreamedProjectCall(
+                x: call.x,
+                experts: call.arrays,
+                slotIndices: MLXArray(slots, call.indicesShape),
+                expertIndices: orig.map { MLXArray($0, call.indicesShape) },
+                sorted: call.sorted
+            ))
         }
-        guard x.ndim == 3, indicesShape.count == 1, x.dim(0) == mappedSlots.count else {
-            return projector.run(x, arrays, MLXArray(mappedSlots, indicesShape), false)
+        guard call.x.ndim == 3, call.indicesShape.count == 1, call.x.dim(0) == slots.count else {
+            return call.projector.run(StreamedProjectCall(
+                x: call.x,
+                experts: call.arrays,
+                slotIndices: MLXArray(slots, call.indicesShape),
+                expertIndices: orig.map { MLXArray($0, call.indicesShape) },
+                sorted: false
+            ))
         }
-        let count = mappedSlots.count
+        let plan = resolveSlotSortPlan(slots: slots, orig: orig, state: state)
+        let outSorted = call.projector.run(StreamedProjectCall(
+            x: call.x[plan.order],
+            experts: call.arrays,
+            slotIndices: plan.sortedSlots,
+            expertIndices: plan.sortedOrig,
+            sorted: true
+        ))
+        return outSorted[plan.inv]
+    }
+
+    private func resolveSlotSortPlan(slots: [UInt32], orig: [UInt32]?, state: LayerState?) -> SlotSortPlan {
+        let hasOrig = orig != nil
+        if let cached = state?.cachedSort, cached.hasOrigExperts == hasOrig, cached.mappedSlots == slots {
+            return cached
+        }
+        let count = slots.count
         var order = Array(0 ..< count)
-        order.sort { mappedSlots[$0] < mappedSlots[$1] }
+        order.sort { slots[$0] < slots[$1] }
         var inv = [Int32](repeating: 0, count: count)
-        var sortedSlots = [UInt32]()
+        var sortedSlots: [UInt32] = []
         sortedSlots.reserveCapacity(count)
+        var sortedOrig: [UInt32]? = hasOrig ? [] : nil
+        sortedOrig?.reserveCapacity(count)
         for (idx, pos) in order.enumerated() {
             inv[pos] = Int32(idx)
-            sortedSlots.append(mappedSlots[pos])
+            sortedSlots.append(slots[pos])
+            if let orig { sortedOrig?.append(orig[pos]) }
         }
-        let xSorted = x[MLXArray(order.map(Int32.init))]
-        let outSorted = projector.run(xSorted, arrays, MLXArray(sortedSlots, [count]), true)
-        return outSorted[MLXArray(inv)]
+        let plan = SlotSortPlan(
+            mappedSlots: slots,
+            hasOrigExperts: hasOrig,
+            order: MLXArray(order.map(Int32.init)),
+            inv: MLXArray(inv),
+            sortedSlots: MLXArray(sortedSlots, [count]),
+            sortedOrig: sortedOrig.map { MLXArray($0, [count]) }
+        )
+        state?.cachedSort = plan
+        return plan
     }
 
     func partitionOverflow(module: Int, routed: [Int]) -> OverflowPartition {
         var cachedPos: [Int] = []
         var cachedSlots: [UInt32] = []
+        var cachedExperts: [UInt32] = []
         var cachedIds: Set<Int> = []
         var missingPos: [Int] = []
         var missingExperts: [Int] = []
         var missingIds: Set<Int> = []
         cachedPos.reserveCapacity(routed.count)
         cachedSlots.reserveCapacity(routed.count)
+        cachedExperts.reserveCapacity(routed.count)
         for (pos, expert) in routed.enumerated() {
             if let slot = modules[module].table.slot(of: expert) {
                 cachedPos.append(pos)
                 cachedSlots.append(UInt32(slot))
+                cachedExperts.append(UInt32(expert))
                 cachedIds.insert(expert)
             } else {
                 missingPos.append(pos)
@@ -238,6 +351,7 @@ private extension ExpertStore {
         return OverflowPartition(
             cachedPos: cachedPos,
             cachedSlots: cachedSlots,
+            cachedExperts: cachedExperts,
             missingPos: missingPos,
             missingExperts: missingExperts,
             missingIdSet: missingIds

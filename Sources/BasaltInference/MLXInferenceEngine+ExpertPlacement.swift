@@ -4,14 +4,19 @@ import BasaltCore
 
 extension MLXInferenceEngine {
     func startExpertPlacement(_ container: ModelContainer, directory: URL, epoch: ModelEpoch) async {
-        guard let settings = configuration.expertPlacement else { return }
+        guard let settings = configuration.expertPlacement else {
+            await prewarmSequentialSlots(container, epoch: epoch)
+            return
+        }
         let key = ExpertProfileKey(modelDirectory: directory, config: ModelCache.config(at: directory))
         let url = settings.profileURL(modelDirectory: directory, key: key)
         let profile = loadExpertProfile(url, key: key)
         let started = ContinuousClock.now
         let warmed = await container.performEvaluating(nonSendable: ()) { context, _ in
-            ExpertStreamingLoader.store(in: context.model)?.enablePlacement(
+            guard let store = ExpertStreamingLoader.store(in: context.model) else { return Int?.none }
+            let fromProfile = store.enablePlacement(
                 decay: settings.decay, swapsPerStep: settings.swapsPerStep, profile: profile)
+            return fromProfile > 0 ? fromProfile : store.prewarmSequential()
         }
         guard epoch == modelEpoch else { return }
         guard let warmed else {
@@ -22,6 +27,10 @@ extension MLXInferenceEngine {
             logger.info(String(
                 format: "--expert-profile: pre-warmed %d expert slots in hot order from %@ in %.2f s",
                 warmed, url.path, (ContinuousClock.now - started).inSeconds))
+        } else if warmed > 0 {
+            logger.info(String(
+                format: "Expert streaming: pre-warmed %d expert slots sequentially in %.2f s",
+                warmed, (ContinuousClock.now - started).inSeconds))
         }
         if let previous = expertProfiles.keeper {
             expertProfiles.keeper = nil
@@ -64,5 +73,16 @@ extension MLXInferenceEngine {
         case .loaded(let profile):
             return profile
         }
+    }
+
+    private func prewarmSequentialSlots(_ container: ModelContainer, epoch: ModelEpoch) async {
+        let started = ContinuousClock.now
+        let warmed = await container.performEvaluating(nonSendable: ()) { context, _ in
+            ExpertStreamingLoader.store(in: context.model)?.prewarmSequential() ?? 0
+        }
+        guard epoch == modelEpoch, warmed > 0 else { return }
+        logger.info(String(
+            format: "Expert streaming: pre-warmed %d expert slots sequentially in %.2f s",
+            warmed, (ContinuousClock.now - started).inSeconds))
     }
 }

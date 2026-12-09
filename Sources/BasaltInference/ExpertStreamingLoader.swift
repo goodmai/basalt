@@ -317,8 +317,11 @@ extension ExpertStreamingLoader {
             guard let key = parts.popLast(), let parent = modules[parts.joined(separator: ".")] else {
                 throw BasaltError.inferenceError("expert streaming: \(layout.path) has no parent module")
             }
+            if let shared = macaqShared[layout.path] {
+                store.macaqShared[index] = shared
+            }
             let replacement: SwitchLinear = layout.macaq != nil
-                ? MACaQStreamedSwitchLinear(store: store, module: index, shared: macaqShared[layout.path])
+                ? MACaQStreamedSwitchLinear(store: store, module: index)
                 : StreamedSwitchLinear(store: store, module: index)
             try parent.update(modules: ModuleChildren.unflattened([(key, replacement)]), verify: .noUnusedKeys)
         }

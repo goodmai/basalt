@@ -34,20 +34,18 @@ private struct StreamQuantConfig {
 final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
     let store: ExpertStore
     let module: Int
-    let sharedPreScale: MLXArray?
-    let sharedLevels: MLXArray?
-    let sharedCodebook: MLXArray?
     var activationDType: DType?
     var useQ3Kernel = false
     var useLearnedLevelsKernel = true
     var useVectorCodebookKernel = true
 
-    init(store: ExpertStore, module: Int, shared: MACaQSharedArrays? = nil) {
+    var sharedPreScale: MLXArray? { store.macaqShared[module]?.preScale }
+    var sharedLevels: MLXArray? { store.macaqShared[module]?.levels }
+    var sharedCodebook: MLXArray? { store.macaqShared[module]?.codebook }
+
+    init(store: ExpertStore, module: Int) {
         self.store = store
         self.module = module
-        self.sharedPreScale = shared?.preScale
-        self.sharedLevels = shared?.levels
-        self.sharedCodebook = shared?.codebook
         let layout = store.layouts[module]
         let dimensions = layout.dimensions
         super.init(
@@ -64,41 +62,40 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
                 StreamedSwitchLinear.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output),
                 dtype: x.dtype)
         }
+        let needsOrig = sharedPreScale?.ndim == 2 && layout.macaq?.preScale == nil
         let input = StreamedForwardInput(
             module: module,
             x: x,
             indices: indices,
             sortedIndices: sortedIndices,
-            quantized: true
+            quantized: true,
+            needsOriginalExpertIndices: needsOrig
         )
-        return store.forwardStreamed(input) { batchX, experts, batchIdx, isSorted in
-            self.project(batchX, experts, batchIdx, macaq: macaq, sorted: isSorted)
+        return store.forwardStreamed(input) { call in
+            self.project(call, macaq: macaq)
         }
     }
 
-    private func project(
-        _ x: MLXArray,
-        _ experts: ExpertArrays,
-        _ indices: MLXArray,
-        macaq: MACaQExpertLayout,
-        sorted: Bool
-    ) -> MLXArray {
+    private func project(_ call: StreamedProjectCall, macaq: MACaQExpertLayout) -> MLXArray {
         let layout = store.layouts[module]
-        guard let quant = layout.quantization, let scales = experts.scales else {
+        guard let quant = layout.quantization, let scales = call.experts.scales else {
             return MLXArray.zeros(
-                StreamedSwitchLinear.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output),
-                dtype: x.dtype)
+                StreamedSwitchLinear.emptyOutputShape(x: call.x, indices: call.slotIndices, outputDims: layout.dimensions.output),
+                dtype: call.x.dtype)
         }
-        let input = x.dtype == .float32 ? activationDType.map { x.asType($0) } ?? x : x
-        let preScale = experts.preScale ?? sharedPreScale ?? MLXArray.ones([layout.dimensions.input], dtype: input.dtype)
+        let input = call.x.dtype == .float32 ? activationDType.map { call.x.asType($0) } ?? call.x : call.x
+        let preScale = call.experts.preScale ?? sharedPreScale ?? MLXArray.ones([layout.dimensions.input], dtype: input.dtype)
+        let usesResidentPerExpertPre = call.experts.preScale == nil && preScale.ndim == 2
+        let hadamardIndices = (usesResidentPerExpertPre ? call.expertIndices : nil) ?? call.slotIndices
+        let hadamardExperts = usesResidentPerExpertPre ? layout.numExperts : call.experts.weight.dim(0)
         let rotated = MACaQFusedKernels.switchBlockHadamard(
-            input, indices: indices, preScale: preScale, blockSize: macaq.hadamardBlock, numExperts: experts.weight.dim(0))
-        let config = StreamQuantConfig(groupSize: quant.groupSize, bits: quant.bits, mode: quant.mode, sorted: sorted)
-        var result = dispatchMatmul(rotated, indices: indices, experts: experts, scales: scales, config: config)
-        if let bias = experts.bias {
-            result = result + MLX.expandedDimensions(bias[indices], axis: -2)
+            input, indices: hadamardIndices, preScale: preScale, blockSize: macaq.hadamardBlock, numExperts: hadamardExperts)
+        let config = StreamQuantConfig(groupSize: quant.groupSize, bits: quant.bits, mode: quant.mode, sorted: call.sorted)
+        var result = dispatchMatmul(rotated, indices: call.slotIndices, experts: call.experts, scales: scales, config: config)
+        if let bias = call.experts.bias {
+            result = result + MLX.expandedDimensions(bias[call.slotIndices], axis: -2)
         }
-        return result.dtype == x.dtype ? result : result.asType(x.dtype)
+        return result.dtype == call.x.dtype ? result : result.asType(call.x.dtype)
     }
 
     private func dispatchMatmul(
@@ -157,6 +154,8 @@ extension ExpertPlan {
         }
     }
 
+    private static let maxResidentPreScaleBytes = 8_192
+
     private mutating func resolveMACaQTensor(
         path: String,
         suffix: String,
@@ -176,8 +175,13 @@ extension ExpertPlan {
             else {
                 throw .inferenceError("expert streaming: \(source.key) does not hold \(array.nbytes) bytes for \(experts) experts")
             }
+            let perExpertBytes = array.nbytes / experts
+            if suffix == "pre_scale", perExpertBytes <= Self.maxResidentPreScaleBytes {
+                eval(array)
+                return (nil, array)
+            }
             let tensor = ExpertTensor(
-                file: source.shard, offset: span.offset, expertBytes: array.nbytes / experts,
+                file: source.shard, offset: span.offset, expertBytes: perExpertBytes,
                 shape: Array(array.shape.dropFirst()), dtype: array.dtype)
             return (tensor, nil)
         }

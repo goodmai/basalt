@@ -173,6 +173,7 @@ final class LayerState {
     var inFlight: ExpertReader.InFlight?
     var packFlight: PackPrefetchFlight?
     var cachedStep: ExpertStepMemo?
+    var cachedSort: SlotSortPlan?
 
     init(group: Int, parent: String, modules: [Int], layouts: [ExpertLayout]) {
         self.group = group
@@ -221,6 +222,7 @@ final class ExpertStore {
     var packSource: ContiguousExpertPack?
     var wiredBytes: ByteCount = .zero
     var issuedPackRequests = 0
+    var macaqShared: [Int: MACaQSharedArrays] = [:]
     private(set) var routing = ExpertRouting()
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
@@ -354,19 +356,21 @@ final class ExpertStore {
         let state = groups[groupOfModule[module]]
         finishInFlight(state)
         guard let placement = modules[module].table.place(ids) else { return nil }
-        var loadsByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = [(module, placement.loads)]
+        var siblingLoads: [(module: Int, loads: [ExpertSlotTable.Load])] = []
         if module == state.entry || !placement.loads.isEmpty {
             for sibling in state.modules where sibling != module {
                 if let ahead = modules[sibling].table.place(ids, prefetch: true) {
-                    loadsByModule.append((sibling, ahead.loads))
+                    siblingLoads.append((sibling, ahead.loads))
                     stats.evictions += ahead.evictions
                 }
             }
         }
-        if !loadsByModule.allSatisfy(\.loads.isEmpty), !loadDemandFromPack(group: state.group, loadsByModule: loadsByModule) {
-            let loadRequests = loadsByModule.flatMap { requests(module: $0.module, $0.loads) }
-            ExpertReader.read(loadRequests)
-        }
+        loadSlotDemand(
+            state: state,
+            module: module,
+            entryLoads: placement.loads,
+            siblingLoads: siblingLoads
+        )
         stats.hits += ids.count - placement.misses
         stats.misses += placement.misses
         stats.evictions += placement.evictions
@@ -539,8 +543,8 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
             sortedIndices: sortedIndices,
             quantized: layout.quantization != nil
         )
-        return store.forwardStreamed(input) { batchX, experts, batchIdx, isSorted in
-            self.project(batchX, experts, batchIdx, sorted: isSorted)
+        return store.forwardStreamed(input) { call in
+            self.project(call.x, call.experts, call.slotIndices, sorted: call.sorted)
         }
     }
 

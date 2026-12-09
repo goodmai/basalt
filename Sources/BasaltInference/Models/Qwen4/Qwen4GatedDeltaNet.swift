@@ -14,6 +14,7 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     private var slots: [MLXArray?] = [nil, nil, nil, nil]
     private var checkpoints: [Checkpoint] = []
     package var pleHistory = Qwen4PLETokenHistory()
+    package var suppressMultiStepCheckpoints = false
     public var offset: Int = 0
     public var maxSize: Int? { nil }
 
@@ -169,6 +170,7 @@ package final class Qwen4GatedDeltaNet: Module {
     ) -> MLXArray {
         let steps = x.dim(1)
         if let gdnCache = cache as? Qwen4GDNCache,
+           !gdnCache.suppressMultiStepCheckpoints,
            steps > 1,
            steps <= Qwen4GDNCache.maximumRewind,
            gdnCache.offset > 0
