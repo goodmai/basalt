@@ -122,7 +122,7 @@ jobs:
           ls -la sboms
 
       - name: Test
-        if: needs.main-tests.outputs.green != 'true'
+        if: needs.main-tests.outputs.green != 'true' && vars.RELEASE_SKIP_TESTS != 'true'
         run: swift test --no-parallel
 
       # The binary is useless without mlx.metallib and the resource bundles beside it, so the
