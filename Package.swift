@@ -160,7 +160,7 @@ let package = Package(
         .target(
             name: "BasaltServer",
             dependencies: [
-                "BasaltCore", "BasaltAdditive", "BasaltHarness",
+                "BasaltCore", "BasaltAdditive", "BasaltAdditiveMLX", "BasaltHarness",
                 .product(name: "ServiceLifecycle", package: "swift-service-lifecycle"),
                 .product(name: "Hummingbird",   package: "hummingbird"),
                 .product(name: "HTTPTypes",     package: "swift-http-types"),

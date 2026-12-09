@@ -81,10 +81,64 @@ enum ExpertReader {
         return max(0, aio_return(block))
     }
 
+    static let coalesceMaxSpanBytes = 4_194_304
+
     static func read(_ requests: Span<Request>) {
-        for start in stride(from: 0, to: requests.count, by: window) {
-            InFlight(requests.extracting(start ..< min(start + window, requests.count))).finish()
+        guard !requests.isEmpty else { return }
+        if requests.count == 1 {
+            let single = requests[0]
+            guard single.count > 0 else { return }
+            let buffer = UnsafeMutableRawBufferPointer(start: single.destination, count: single.count)
+            let read = ExpertReader.pread(single.descriptor, into: buffer, at: single.offset)
+            precondition(read == single.count, "expert streaming: read \(read) of \(single.count) bytes at \(single.offset)")
+            return
         }
+        let coalesced = coalesceContiguous(requests)
+        guard !coalesced.isEmpty else { return }
+        if coalesced.count == 1 {
+            let single = coalesced[0]
+            let buffer = UnsafeMutableRawBufferPointer(start: single.destination, count: single.count)
+            let read = ExpertReader.pread(single.descriptor, into: buffer, at: single.offset)
+            precondition(read == single.count, "expert streaming: read \(read) of \(single.count) bytes at \(single.offset)")
+            return
+        }
+        let span = coalesced.span
+        for start in stride(from: 0, to: coalesced.count, by: window) {
+            InFlight(span.extracting(start ..< min(start + window, coalesced.count))).finish()
+        }
+    }
+
+    private static func coalesceContiguous(_ requests: Span<Request>) -> [Request] {
+        var sorted: [Request] = []
+        sorted.reserveCapacity(requests.count)
+        for index in 0 ..< requests.count where requests[index].count > 0 {
+            sorted.append(requests[index])
+        }
+        guard !sorted.isEmpty else { return [] }
+        sorted.sort { ($0.descriptor, $0.offset) < ($1.descriptor, $1.offset) }
+        var coalesced: [Request] = []
+        coalesced.reserveCapacity(sorted.count)
+        var current = sorted[0]
+        for next in sorted.dropFirst() {
+            let expectedOffset = current.offset + Int64(current.count)
+            let expectedDest = current.destination + current.count
+            if next.descriptor == current.descriptor,
+               next.offset == expectedOffset,
+               next.destination == expectedDest,
+               current.count + next.count <= coalesceMaxSpanBytes {
+                current = Request(
+                    descriptor: current.descriptor,
+                    offset: current.offset,
+                    destination: current.destination,
+                    count: current.count + next.count
+                )
+            } else {
+                coalesced.append(current)
+                current = next
+            }
+        }
+        coalesced.append(current)
+        return coalesced
     }
 
     static func read(_ requests: [Request]) {

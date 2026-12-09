@@ -64,25 +64,16 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
                 StreamedSwitchLinear.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output),
                 dtype: x.dtype)
         }
-        let routed = store.step(module: module, x: x, indices: indices, sortedIndices: sortedIndices)
-        let ids = Array(Set(routed)).sorted()
-        let sorted = StreamedSwitchLinear.residentKernel(
-            sorted: sortedIndices, assignments: indices.size, experts: layout.numExperts, quantized: true)
-        let output: MLXArray
-        if let slots = store.slots(module: module, ids), let arrays = store.slotArrays(module: module) {
-            if sorted, !zip(slots, slots.dropFirst()).allSatisfy(<) {
-                let mapped = store.mapRouted(module: module, routed, ids: ids, slots: nil)
-                output = project(x, arrays.taking(slots), MLXArray(mapped, indices.shape), macaq: macaq, sorted: true)
-            } else {
-                let mapped = store.mapRouted(module: module, routed, ids: ids, slots: slots)
-                output = project(x, arrays, MLXArray(mapped, indices.shape), macaq: macaq, sorted: sorted)
-            }
-        } else {
-            let mapped = store.mapRouted(module: module, routed, ids: ids, slots: nil)
-            output = project(x, store.read(module: module, ids), MLXArray(mapped, indices.shape), macaq: macaq, sorted: sorted)
+        let input = StreamedForwardInput(
+            module: module,
+            x: x,
+            indices: indices,
+            sortedIndices: sortedIndices,
+            quantized: true
+        )
+        return store.forwardStreamed(input) { batchX, experts, batchIdx, isSorted in
+            self.project(batchX, experts, batchIdx, macaq: macaq, sorted: isSorted)
         }
-        if store.isSingleTokenExit(module: module) { asyncEval(output) }
-        return output
     }
 
     private func project(

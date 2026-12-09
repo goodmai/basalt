@@ -172,6 +172,7 @@ final class LayerState {
     var singleToken = false
     var inFlight: ExpertReader.InFlight?
     var packFlight: PackPrefetchFlight?
+    var cachedStep: ExpertStepMemo?
 
     init(group: Int, parent: String, modules: [Int], layouts: [ExpertLayout]) {
         self.group = group
@@ -290,6 +291,8 @@ final class ExpertStore {
         }
     }
 
+    func groupIndex(module: Int) -> Int { groupOfModule[module] }
+
     func resetStats() {
         drainAllInFlight()
         stats = ExpertCacheStats()
@@ -305,11 +308,10 @@ final class ExpertStore {
     }
 
     func step(module: Int, x: MLXArray, indices: MLXArray, sortedIndices: Bool = false) -> [Int] {
-        let state = groups[groupOfModule[module]]
-        guard module == state.entry else {
-            finishInFlight(state)
-            return indices.asType(.int32).asArray(Int32.self).map(Int.init)
-        }
+        stepRouted(module: module, x: x, indices: indices, sortedIndices: sortedIndices).routed
+    }
+
+    func computeEntryStep(state: LayerState, x: MLXArray, indices: MLXArray, sortedIndices: Bool) -> [Int] {
         let single = !sortedIndices && indices.size > 0 && (
             indices.ndim > 1 ? indices.shape.dropLast().reduce(1, *) == 1 : x.size == x.dim(-1)
         )
@@ -353,13 +355,15 @@ final class ExpertStore {
         finishInFlight(state)
         guard let placement = modules[module].table.place(ids) else { return nil }
         var loadsByModule: [(module: Int, loads: [ExpertSlotTable.Load])] = [(module, placement.loads)]
-        for sibling in state.modules where sibling != module {
-            if let ahead = modules[sibling].table.place(ids, prefetch: true) {
-                loadsByModule.append((sibling, ahead.loads))
-                stats.evictions += ahead.evictions
+        if module == state.entry || !placement.loads.isEmpty {
+            for sibling in state.modules where sibling != module {
+                if let ahead = modules[sibling].table.place(ids, prefetch: true) {
+                    loadsByModule.append((sibling, ahead.loads))
+                    stats.evictions += ahead.evictions
+                }
             }
         }
-        if !loadDemandFromPack(group: state.group, loadsByModule: loadsByModule) {
+        if !loadsByModule.allSatisfy(\.loads.isEmpty), !loadDemandFromPack(group: state.group, loadsByModule: loadsByModule) {
             let loadRequests = loadsByModule.flatMap { requests(module: $0.module, $0.loads) }
             ExpertReader.read(loadRequests)
         }
@@ -437,9 +441,10 @@ extension ExpertStore {
         next.inFlight = ExpertReader.InFlight(loadRequests)
     }
 
-    fileprivate func drainAllInFlight() {
+    func drainAllInFlight() {
         for state in groups {
             finishInFlight(state)
+            state.cachedStep = nil
             state.lastPredicted.removeAll(keepingCapacity: true)
         }
     }
@@ -527,24 +532,16 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
                 Self.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output),
                 dtype: x.dtype)
         }
-        let routed = store.step(module: module, x: x, indices: indices, sortedIndices: sortedIndices)
-        let ids = Array(Set(routed)).sorted()
-        let sorted = Self.residentKernel(sorted: sortedIndices, assignments: indices.size, experts: layout.numExperts, quantized: layout.quantization != nil)
-        let output: MLXArray
-        if let slots = store.slots(module: module, ids), let arrays = store.slotArrays(module: module) {
-            if sorted, !zip(slots, slots.dropFirst()).allSatisfy(<) {
-                let mapped = store.mapRouted(module: module, routed, ids: ids, slots: nil)
-                output = project(x, arrays.taking(slots), MLXArray(mapped, indices.shape), sorted: true)
-            } else {
-                let mapped = store.mapRouted(module: module, routed, ids: ids, slots: slots)
-                output = project(x, arrays, MLXArray(mapped, indices.shape), sorted: sorted)
-            }
-        } else {
-            let mapped = store.mapRouted(module: module, routed, ids: ids, slots: nil)
-            output = project(x, store.read(module: module, ids), MLXArray(mapped, indices.shape), sorted: sorted)
+        let input = StreamedForwardInput(
+            module: module,
+            x: x,
+            indices: indices,
+            sortedIndices: sortedIndices,
+            quantized: layout.quantization != nil
+        )
+        return store.forwardStreamed(input) { batchX, experts, batchIdx, isSorted in
+            self.project(batchX, experts, batchIdx, sorted: isSorted)
         }
-        if store.isSingleTokenExit(module: module) { asyncEval(output) }
-        return output
     }
 
     static func residentKernel(sorted: Bool, assignments: Int, experts: Int, quantized: Bool) -> Bool {

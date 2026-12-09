@@ -14,6 +14,7 @@ public struct AdditiveCommand1203: AsyncParsableCommand {
             Fit.self,
             Predict.self,
             Inspect.self,
+            Neural.self,
         ],
         defaultSubcommand: Fit.self
     )

@@ -239,4 +239,32 @@ extension ExpertSlotTable {
         (expertIn[slot], slotOf[expert], lastUse[slot], lastDemandStep[slot]) = (expert, slot, clock, demandSteps)
         return Load(expert: expert, slot: slot)
     }
+
+    public mutating func fillEmpty(_ ranked: [Int]) -> [Load] {
+        var emptySlots: [Int] = []
+        emptySlots.reserveCapacity(max(0, capacity - slotOf.count))
+        for slot in 0 ..< capacity where expertIn[slot] == nil {
+            emptySlots.append(slot)
+        }
+        guard !emptySlots.isEmpty else { return [] }
+        let epoch = currentEpoch
+        var loads: [Load] = []
+        loads.reserveCapacity(min(emptySlots.count, ranked.count))
+        var nextEmpty = 0
+        for expert in ranked where slotOf[expert] == nil {
+            guard nextEmpty < emptySlots.count else { break }
+            let slot = emptySlots[nextEmpty]
+            nextEmpty += 1
+            clock += 1
+            expertIn[slot] = expert
+            slotOf[expert] = slot
+            lastUse[slot] = clock
+            lastDemandStep[slot] = demandSteps
+            if frequencies[expert] == nil {
+                frequencies[expert] = FrequencyEntry(score: 1.0, epoch: epoch)
+            }
+            loads.append(Load(expert: expert, slot: slot))
+        }
+        return loads
+    }
 }

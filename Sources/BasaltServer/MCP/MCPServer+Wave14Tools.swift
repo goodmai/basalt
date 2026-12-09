@@ -12,6 +12,7 @@ extension MCPServer {
         case .visionConcepts: try await visionConcepts(args)
         case .explainSurvival: try await explainSurvival(args)
         case .additiveModel: try additiveModel1203(args)
+        case .additiveNeural: try additiveNeural1204(args)
         default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }
     }
