@@ -7,7 +7,7 @@ import MLXVLM
 public enum ModelFamilyAliases {
     public static let llmModelTypes: [String] = [
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
-        "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "hy_v3",
+        "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "deepseek_v4", "deepseek_v41", "hy_v3",
         "gigachat4", "gigachat-4", "gigachat_4",
         "mimo", "mimo_v2_flash", "mimo-v2-flash",
         "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2",
@@ -17,7 +17,7 @@ public enum ModelFamilyAliases {
     ]
 
     public static let vlmModelTypes: [String] = [
-        "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni",
+        "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "gigachat3_5_omni", "gigachat3_5",
         "granite_docling", "granite-docling", "granite_docling_v2",
         "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg",
     ]
@@ -177,7 +177,7 @@ struct ModelCapabilities: Equatable, Sendable {
                 path: path,
                 reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
         }
-        if let modelType, ([BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType] + GigaChat4Model.supportedModelTypes).contains(modelType.lowercased()) {
+        if let modelType, ([BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType] + GigaChat4Model.supportedModelTypes + ["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"]).contains(modelType.lowercased()) {
             throw .modelConfigurationInvalid(
                 path: path,
                 reason: "model_type '\(modelType.lowercased())' stores an absorbed MLA latent KV cache (kv_lora_rank + qk_rope_head_dim), so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
@@ -283,6 +283,8 @@ struct ModelCapabilities: Equatable, Sendable {
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (GigaChat4Model.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
+            (["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"], mamba3),
+            (["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"], ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (Qwen4Model.supportedModelTypes, mamba3),
             (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),

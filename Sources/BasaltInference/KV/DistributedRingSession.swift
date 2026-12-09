@@ -26,6 +26,7 @@ final class DistributedRingSession {
     private static let connectedInProcess = Mutex<Bool>(false)
 
     let group: MLXDistributed.Group
+    let backend: RingTransportBackend.Resolved
     let rank: Int
     let worldSize: Int
     let fingerprint: RingModelFingerprint
@@ -42,69 +43,39 @@ final class DistributedRingSession {
         rank: Int,
         expectedShards: Int,
         fingerprint: RingModelFingerprint = .zero,
+        backend: RingTransportBackend = .auto,
         connectAttempts: Int = 1
     ) throws(BasaltError) {
         _ = Darwin.signal(SIGPIPE, SIG_IGN)
-        let parsed: RingHostfile
-        do {
-            parsed = try RingHostfile.load(path: hostfile)
-        } catch {
-            throw .invalidRequestStructure(details: error.localizedDescription)
-        }
-        guard parsed.worldSize == expectedShards else {
-            throw .invalidRequestStructure(
-                details: "ring hostfile \(hostfile) defines \(parsed.worldSize) ranks, but --experimental-ring-attention asked for \(expectedShards)"
-            )
-        }
-        guard (0 ..< expectedShards).contains(rank) else {
-            throw .invalidRequestStructure(details: "ring rank \(rank) is out of range 0..<\(expectedShards)")
-        }
-        let firstConnection = Self.connectedInProcess.withLock { connected -> Bool in
-            guard !connected else { return false }
-            connected = true
-            return true
-        }
-        guard firstConnection else {
-            throw .inferenceHardwareFailure(
-                reason: "Ring Attention cannot reconnect or reload models in the same process because MLX caches its ring socket group; restart all ranks to change the model"
-            )
-        }
+        let parsed = try Self.validatedHostfile(hostfile, rank: rank, expectedShards: expectedShards)
+        let initialBackend = try Self.resolveInitialBackend(backend)
+        try Self.claimInProcessSlot()
         let expanded = (hostfile as NSString).expandingTildeInPath
-        setenv("MLX_HOSTFILE", expanded, 1)
-        setenv("MLX_RANK", String(rank), 1)
-        let group = try Self.connectGroup(attempts: max(1, connectAttempts), hostfile: expanded, rank: rank)
-        let (actualRank, actualSize): (Int, Int)
-        do {
-            actualRank = try group.rank
-            actualSize = try group.size
-        } catch {
-            throw .inferenceHardwareFailure(reason: "Ring Attention could not query group metadata: \(error.localizedDescription)")
-        }
+        Self.configureEnvironment(
+            hostfile: expanded,
+            rank: rank,
+            coordinator: parsed.ranks.first?.first,
+            allowsJaccl: initialBackend == .jaccl
+        )
+        let connection = try Self.connectBackend(
+            requested: backend,
+            initial: initialBackend,
+            attempts: max(1, connectAttempts),
+            hostfile: expanded,
+            rank: rank
+        )
+        let (actualRank, actualSize) = try Self.queryGroupMetadata(connection.group)
         guard actualRank == rank, actualSize == expectedShards else {
             throw .inferenceHardwareFailure(
                 reason: "Ring Attention initialized rank \(actualRank)/\(actualSize), expected \(rank)/\(expectedShards)"
             )
         }
-        self.group = group
+        self.group = connection.group
+        self.backend = connection.resolved
         self.rank = actualRank
         self.worldSize = actualSize
         self.fingerprint = fingerprint
         try verifyHandshake()
-    }
-
-    private static func connectGroup(attempts: Int, hostfile: String, rank: Int) throws(BasaltError) -> MLXDistributed.Group {
-        var lastError: String = "unknown error"
-        for attempt in 1 ... attempts {
-            if attempt > 1 { try? MLXDistributed.clearBackends() }
-            do {
-                return try MLXDistributed.initialize(backend: .ring, strict: true)
-            } catch {
-                lastError = error.localizedDescription
-            }
-        }
-        throw .inferenceHardwareFailure(
-            reason: "Ring Attention rank \(rank) failed to connect using hostfile \(hostfile): \(lastError)"
-        )
     }
 
     private func verifyHandshake() throws(BasaltError) {
@@ -145,6 +116,136 @@ final class DistributedRingSession {
 
     func markStepCompleted(_ step: Int32) {
         lastCompletedStep = step
+    }
+}
+
+extension DistributedRingSession {
+    static func hasIBVDevicesEnv(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        ["MLX_IBV_DEVICES", "JACCL_IBV_DEVICES"].contains { key in
+            guard let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                return false
+            }
+            return !raw.isEmpty
+        }
+    }
+
+    static func resolveInitialBackend(
+        _ requested: RingTransportBackend,
+        jacclAvailable: Bool = MLXDistributed.isAvailable(.jaccl),
+        ibvConfigured: Bool = hasIBVDevicesEnv()
+    ) throws(BasaltError) -> RingTransportBackend.Resolved {
+        try requested.resolve(jacclAvailable: jacclAvailable, ibvDevicesConfigured: ibvConfigured)
+    }
+
+    private static func validatedHostfile(
+        _ hostfile: String,
+        rank: Int,
+        expectedShards: Int
+    ) throws(BasaltError) -> RingHostfile {
+        let parsed: RingHostfile
+        do {
+            parsed = try RingHostfilePlan.loadHostfile(path: hostfile)
+        } catch {
+            throw .invalidRequestStructure(details: error.localizedDescription)
+        }
+        guard parsed.worldSize == expectedShards else {
+            throw .invalidRequestStructure(
+                details: "ring hostfile \(hostfile) defines \(parsed.worldSize) ranks, but --experimental-ring-attention asked for \(expectedShards)"
+            )
+        }
+        guard (0 ..< expectedShards).contains(rank) else {
+            throw .invalidRequestStructure(details: "ring rank \(rank) is out of range 0..<\(expectedShards)")
+        }
+        return parsed
+    }
+
+    private static func claimInProcessSlot() throws(BasaltError) {
+        let firstConnection = connectedInProcess.withLock { connected -> Bool in
+            guard !connected else { return false }
+            connected = true
+            return true
+        }
+        guard firstConnection else {
+            throw .inferenceHardwareFailure(
+                reason: "Ring Attention cannot reconnect or reload models in the same process because MLX caches its distributed group; restart all ranks to change the model"
+            )
+        }
+    }
+
+    private static func configureEnvironment(
+        hostfile: String,
+        rank: Int,
+        coordinator: String?,
+        allowsJaccl: Bool
+    ) {
+        setenv("MLX_HOSTFILE", hostfile, 1)
+        setenv("MLX_RANK", String(rank), 1)
+        if ProcessInfo.processInfo.environment["JACCL_RANK"] != nil {
+            setenv("JACCL_RANK", String(rank), 1)
+        }
+        if allowsJaccl,
+           let trimmed = coordinator?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            setenv("MLX_JACCL_COORDINATOR", trimmed, 0)
+        }
+    }
+
+    private static func connectBackend(
+        requested: RingTransportBackend,
+        initial: RingTransportBackend.Resolved,
+        attempts: Int,
+        hostfile: String,
+        rank: Int
+    ) throws(BasaltError) -> (resolved: RingTransportBackend.Resolved, group: MLXDistributed.Group) {
+        if initial == .ring {
+            return (.ring, try connectGroup(backend: .ring, attempts: attempts, hostfile: hostfile, rank: rank))
+        }
+        if requested == .jaccl {
+            return (.jaccl, try connectGroup(backend: .jaccl, attempts: attempts, hostfile: hostfile, rank: rank))
+        }
+        do {
+            return (.jaccl, try connectGroup(backend: .jaccl, attempts: 1, hostfile: hostfile, rank: rank))
+        } catch {
+            BasaltLogger(module: "DistributedRingSession").warn(
+                "Ring Attention auto backend could not initialize jaccl (\(error.localizedDescription)); falling back to MLX ring"
+            )
+            try? MLXDistributed.clearBackends()
+            return (.ring, try connectGroup(backend: .ring, attempts: attempts, hostfile: hostfile, rank: rank))
+        }
+    }
+
+    private static func connectGroup(
+        backend: RingTransportBackend.Resolved,
+        attempts: Int,
+        hostfile: String,
+        rank: Int
+    ) throws(BasaltError) -> MLXDistributed.Group {
+        let mlxBackend: MLXDistributed.Backend = switch backend {
+        case .ring: .ring
+        case .jaccl: .jaccl
+        }
+        var lastError = "unknown error"
+        for attempt in 1 ... attempts {
+            if attempt > 1 { try? MLXDistributed.clearBackends() }
+            do {
+                return try MLXDistributed.initialize(backend: mlxBackend, strict: true)
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        throw .inferenceHardwareFailure(
+            reason: "Ring Attention rank \(rank) failed to connect using backend '\(backend.rawValue)' and hostfile \(hostfile): \(lastError)"
+        )
+    }
+
+    private static func queryGroupMetadata(_ group: MLXDistributed.Group) throws(BasaltError) -> (Int, Int) {
+        do {
+            return (try group.rank, try group.size)
+        } catch {
+            throw .inferenceHardwareFailure(reason: "Ring Attention could not query group metadata: \(error.localizedDescription)")
+        }
     }
 }
 

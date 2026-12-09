@@ -5,6 +5,7 @@ extension ServeCommand {
     func validateRingAttention(deferHostfileIfCompose: Bool = false) throws {
         if !(deferHostfileIfCompose && experimental.ringAttention == nil) {
             try validateRingHostfile()
+            try validateRingBackend()
         }
         guard let shards = experimental.ringAttention else { return }
         let range = RingAttentionShards.range
@@ -33,12 +34,19 @@ extension ServeCommand {
         try validateRingHostfileIncompatibilities()
         let parsed: RingHostfile
         do {
-            parsed = try RingHostfile.load(path: hostfile)
+            parsed = try RingHostfilePlan.loadHostfile(path: hostfile)
         } catch {
             throw ValidationError(error.localizedDescription)
         }
         guard parsed.worldSize == shards else {
             throw ValidationError("--experimental-ring-hostfile \(hostfile) defines \(parsed.worldSize) ranks, but --experimental-ring-attention asked for \(shards)")
+        }
+    }
+
+    private func validateRingBackend() throws {
+        guard experimental.ringBackend != nil else { return }
+        guard experimental.ringAttention != nil else {
+            throw ValidationError("--experimental-ring-backend requires --experimental-ring-attention")
         }
     }
 

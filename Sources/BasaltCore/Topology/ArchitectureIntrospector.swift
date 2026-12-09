@@ -92,7 +92,8 @@ public struct ArchitectureIntrospector: Sendable {
             let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
             return cleaned.isEmpty ? nil : cleaned
         }
-        return assembleSpec(topology: topology, config: resolvedConfig, registryOverride: trimmedOverride)
+        let base = assembleSpec(topology: topology, config: resolvedConfig, registryOverride: trimmedOverride)
+        return refineWave19Spec(base, topology: topology, config: resolvedConfig)
     }
 
     public func validateFailClosed(

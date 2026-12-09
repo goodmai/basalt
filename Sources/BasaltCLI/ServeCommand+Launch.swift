@@ -126,7 +126,11 @@ extension ServeCommand {
         configuration.reasoningLoopThreshold = experimental.reasoningLoopThreshold
         configuration.reasoningRepetitionPenalty = experimental.reasoningRepetitionPenalty
         configuration.experimentalWSCAdapter = experimental.wscAdapter
-        return MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
+        let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store(), telemetry: telemetry)
+        if let ringBackend = experimental.ringBackend {
+            engine.configureRingBackend(ringBackend)
+        }
+        return engine
     }
 
     @Sendable static func announce(port: Int) {

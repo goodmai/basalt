@@ -401,3 +401,25 @@ extension Cube5x5Tables {
         return list.sorted { $0.count < $1.count }
     }
 }
+
+extension Cube5x5Tables {
+    static func apply5(_ state: [UInt8], move: Int) -> [UInt8] {
+        var buf = [UInt8](repeating: 0, count: 150)
+        let base = move * 150
+        for i in 0 ..< 150 { buf[i] = state[Int(CubeGeometry.moves5x5[base + i])] }
+        return buf
+    }
+
+    static func apply5(_ state: [UInt8], perm: [UInt8]) -> [UInt8] {
+        var buf = [UInt8](repeating: 0, count: 150)
+        for i in 0 ..< 150 { buf[i] = state[Int(perm[i])] }
+        return buf
+    }
+
+    static func countSolvedDirect(_ state: [UInt8], perm: [UInt8], face: Int, table: [[Int]]) -> Int {
+        let target = UInt8(face)
+        var count = 0
+        for idx in table[face] where state[Int(perm[idx])] == target { count += 1 }
+        return count
+    }
+}

@@ -2,6 +2,14 @@ import Foundation
 import BasaltCore
 import MLX
 import MLXLMCommon
+import Synchronization
+
+private struct RingBackendRegistryEntry: Sendable {
+    weak var engine: MLXInferenceEngine?
+    let backend: RingTransportBackend
+}
+
+private let ringBackendRegistry = Mutex<[ObjectIdentifier: RingBackendRegistryEntry]>([:])
 
 extension MLXInferenceEngine {
     var ringShards: Int? { modelFacts.ringApplies ? configuration.ringShards : nil }
@@ -46,14 +54,30 @@ extension MLXInferenceEngine {
             )
         }
         let expanded = (hostfile as NSString).expandingTildeInPath
-        let parsed = try RingHostfile.load(path: expanded)
+        let parsed = try RingHostfilePlan.loadHostfile(path: expanded)
+        let selectedBackend = ringBackend
+        _ = try DistributedRingSession.resolveInitialBackend(selectedBackend)
         let fingerprint = try RingModelFingerprint.compute(directory: directory)
-        logger.info("Ring Attention (experimental, #1000 P2): waiting for \(shards - 1) worker rank(s) on \(parsed.ranks[0].joined(separator: ", ")) via \(expanded) (fingerprint \(fingerprint.hexString))")
+        logger.info("Ring Attention (experimental, #1000 P3): waiting for \(shards - 1) worker rank(s) on \(parsed.ranks[0].joined(separator: ", ")) via \(expanded) (backend \(selectedBackend.rawValue), fingerprint \(fingerprint.hexString))")
         let failure = RingFailureAlarm()
+        let connectedBackend = Mutex<RingTransportBackend.Resolved?>(nil)
         await loaded.update { context in
             do {
-                context.ringSession = try DistributedRingSession(
-                    hostfile: expanded, rank: 0, expectedShards: shards, fingerprint: fingerprint)
+                let session = try DistributedRingSession(
+                    hostfile: expanded,
+                    rank: 0,
+                    expectedShards: shards,
+                    fingerprint: fingerprint,
+                    backend: selectedBackend
+                )
+                context.ringSession = session
+                connectedBackend.withLock { $0 = session.backend }
+            } catch let basaltError as BasaltError {
+                if case .inferenceHardwareFailure(let reason) = basaltError {
+                    failure.trip(reason)
+                } else {
+                    failure.trip(basaltError.localizedDescription)
+                }
             } catch {
                 failure.trip(error.localizedDescription)
             }
@@ -61,8 +85,9 @@ extension MLXInferenceEngine {
         if let reason = failure.reason {
             throw BasaltError.inferenceHardwareFailure(reason: reason)
         }
+        let resolvedLabel = connectedBackend.withLock { $0?.rawValue } ?? selectedBackend.rawValue
         record(.learned(epoch) { $0.ringDistributed = true })
-        logger.info("Ring Attention (experimental, #1000 P2): connected rank 0/\(shards) via \(expanded); each rank holds 1/\(shards) of every full-attention KV cache and merges partials over MLX ring allGather")
+        logger.info("Ring Attention (experimental, #1000 P3): connected rank 0/\(shards) via \(expanded) using \(resolvedLabel); each rank holds 1/\(shards) of every full-attention KV cache and merges partials over MLX \(resolvedLabel) allGather")
     }
 
     func generationFailureError() async -> BasaltError {
@@ -102,5 +127,23 @@ extension MLXInferenceEngine {
             MACaQSwitchLinear.runInScaleDType($0.model)
         }
         return loaded
+    }
+}
+
+extension MLXInferenceEngine {
+    public nonisolated func configureRingBackend(_ backend: RingTransportBackend) {
+        let key = ObjectIdentifier(self)
+        ringBackendRegistry.withLock { table in
+            table = table.filter { $0.value.engine != nil }
+            table[key] = RingBackendRegistryEntry(engine: self, backend: backend)
+        }
+    }
+
+    public nonisolated var ringBackend: RingTransportBackend {
+        let key = ObjectIdentifier(self)
+        return ringBackendRegistry.withLock { table in
+            guard let entry = table[key], entry.engine === self else { return .auto }
+            return entry.backend
+        }
     }
 }

@@ -4,7 +4,74 @@ import MLX
 import MLXLMCommon
 
 public enum RingWorkerRunner {
+    public struct Config: Sendable {
+        public let modelPath: String
+        public let shards: Int
+        public let hostfile: String
+        public let rank: Int
+        public let backend: RingTransportBackend
+        public let connectAttempts: Int
+
+        public init(
+            modelPath: String,
+            shards: Int,
+            hostfile: String,
+            rank: Int,
+            backend: RingTransportBackend = .auto,
+            connectAttempts: Int = 12
+        ) {
+            self.modelPath = modelPath
+            self.shards = shards
+            self.hostfile = hostfile
+            self.rank = rank
+            self.backend = backend
+            self.connectAttempts = connectAttempts
+        }
+    }
+
     public static let readyPrefix = "RING_WORKER_READY"
+
+    public static func run(
+        _ config: Config,
+        onReady: (@Sendable (String) -> Void)? = nil
+    ) async throws {
+        let expandedHostfile = (config.hostfile as NSString).expandingTildeInPath
+        let parsed = try RingHostfilePlan.loadHostfile(path: expandedHostfile)
+        guard parsed.worldSize == config.shards else {
+            throw BasaltError.invalidRequestStructure(
+                details: "ring hostfile \(config.hostfile) defines \(parsed.worldSize) ranks, but --experimental-ring-attention asked for \(config.shards)"
+            )
+        }
+        guard config.rank > 0, config.rank < config.shards else {
+            throw BasaltError.invalidRequestStructure(
+                details: "ring-worker rank must be in 1..<\(config.shards), got \(config.rank)"
+            )
+        }
+        _ = try DistributedRingSession.resolveInitialBackend(config.backend)
+        let fingerprint = try RingModelFingerprint.compute(directory: URL(fileURLWithPath: config.modelPath))
+        let container = try await MLXInferenceEngine.loadWorkerContainer(modelPath: config.modelPath)
+        let supports = try await container.perform { try ShardedKVCache.modelAttendsThroughShards($0.model) }
+        guard supports else {
+            throw BasaltError.invalidRequestStructure(
+                details: "--experimental-ring-attention does not apply to \(config.modelPath): KV-shared, latent-cache, or non-sharded attention layers"
+            )
+        }
+        let readyLine = "\(readyPrefix) rank=\(config.rank) world=\(config.shards)"
+        onReady?(readyLine)
+        try await container.performEvaluating(nonSendable: ()) { context, _ in
+            let session = try DistributedRingSession(
+                hostfile: expandedHostfile,
+                rank: config.rank,
+                expectedShards: config.shards,
+                fingerprint: fingerprint,
+                backend: config.backend,
+                connectAttempts: config.connectAttempts)
+            BasaltLogger(module: "RingAttention").info(
+                "rank \(session.rank)/\(session.worldSize) connected via \(session.backend.rawValue)"
+            )
+            try driveLoop(model: context.model, session: session)
+        }
+    }
 
     public static func run(
         modelPath: String,
@@ -14,37 +81,15 @@ public enum RingWorkerRunner {
         connectAttempts: Int = 12,
         onReady: (@Sendable (String) -> Void)? = nil
     ) async throws {
-        let expandedHostfile = (hostfile as NSString).expandingTildeInPath
-        let parsed = try RingHostfile.load(path: expandedHostfile)
-        guard parsed.worldSize == shards else {
-            throw BasaltError.invalidRequestStructure(
-                details: "ring hostfile \(hostfile) defines \(parsed.worldSize) ranks, but --experimental-ring-attention asked for \(shards)"
-            )
-        }
-        guard rank > 0, rank < shards else {
-            throw BasaltError.invalidRequestStructure(
-                details: "ring-worker rank must be in 1..<\(shards), got \(rank)"
-            )
-        }
-        let fingerprint = try RingModelFingerprint.compute(directory: URL(fileURLWithPath: modelPath))
-        let container = try await MLXInferenceEngine.loadWorkerContainer(modelPath: modelPath)
-        let supports = try await container.perform { try ShardedKVCache.modelAttendsThroughShards($0.model) }
-        guard supports else {
-            throw BasaltError.invalidRequestStructure(
-                details: "--experimental-ring-attention does not apply to \(modelPath): KV-shared, latent-cache, or non-sharded attention layers"
-            )
-        }
-        let readyLine = "\(readyPrefix) rank=\(rank) world=\(shards)"
-        onReady?(readyLine)
-        try await container.performEvaluating(nonSendable: ()) { context, _ in
-            let session = try DistributedRingSession(
-                hostfile: expandedHostfile,
-                rank: rank,
-                expectedShards: shards,
-                fingerprint: fingerprint,
-                connectAttempts: connectAttempts)
-            try driveLoop(model: context.model, session: session)
-        }
+        let config = Config(
+            modelPath: modelPath,
+            shards: shards,
+            hostfile: hostfile,
+            rank: rank,
+            backend: .auto,
+            connectAttempts: connectAttempts
+        )
+        try await run(config, onReady: onReady)
     }
 
     private static func makeCaches(model: any LanguageModel, session: DistributedRingSession) throws -> [any KVCache] {

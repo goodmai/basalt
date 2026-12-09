@@ -12,40 +12,18 @@ private struct Cube5x5Reducer {
         setups2 = s2
     }
 
-    func reduceAndSolve(_ cube: RubikCube5x5) throws(CubeSearchError) -> [Int] {
-        let start = (0 ..< 150).map { cube.stickers[$0] }
-        var centerCandidates: [(orderIdx: Int, cSeq: [Int], st: [UInt8])] = []
-        for orderIdx in Cube5x5Tables.orders.indices {
-            var st = start
-            if let cSeq = try? solveCenters(&st, orderIdx: orderIdx) {
-                centerCandidates.append((orderIdx, cSeq, st))
-            }
-        }
-        centerCandidates.sort { $0.cSeq.count < $1.cSeq.count }
-        var best: [Int]?
-        for entry in centerCandidates.prefix(3) {
-            let (eSeq, solvedSt) = bestSolveEdges(entry.st)
-            guard pairedWings(solvedSt) == 24 else { continue }
-            let lifted = tables.map3to5.map { solvedSt[$0] }
-            guard let cube3 = try? RubikCube(stickers: lifted),
-                  let res3 = try? cube3.solveTwoPhase(targetLength: 19) else { continue }
-            let kSeq = res3.moves.map { ($0 / 3) * 6 + ($0 % 3) }
-            let cand = CubeMoveNormalizer.normalizeOBTM(entry.cSeq + eSeq + kSeq)
-            if best == nil || cand.count < (best?.count ?? Int.max) { best = cand }
-            if cand.count <= 140 { return cand }
-        }
-        if let best { return best }
-        throw .unsolvableState
+    func reduceAndSolve(_ cube: RubikCube5x5, maxTotalLength: Int = 140) throws(CubeSearchError) -> [Int] {
+        try reduceWithLimit(cube, maxTotalLength: maxTotalLength)
     }
 
-    private func solveCenters(_ st: inout [UInt8], orderIdx: Int) throws(CubeSearchError) -> [Int] {
+    private func solveCenters(_ st: inout [UInt8], orderIdx: Int, fast: Bool = false) throws(CubeSearchError) -> [Int] {
         var path: [Int] = []
         for (stageIdx, stage) in Cube5x5Tables.orders[orderIdx].enumerated() {
             let face = stage.face
             if stageIdx == 0 {
-                path += beamStageZero(&st, face: face)
+                path += beamStageZero(&st, face: face, maxBeam: fast ? 24 : 80)
             } else if stageIdx <= 2 {
-                path += beamShortStage(&st, face: face, macros: tables.shortCenterMacros[orderIdx][stageIdx])
+                path += beamShortStage(&st, face: face, macros: tables.shortCenterMacros[orderIdx][stageIdx], maxBeam: fast ? 8 : 24)
             }
             for _ in 0 ..< 16 where Cube5x5Tables.countSolved(st, face: face, table: tables.cIndices) < 8 {
                 let step = bestGainStep(
@@ -92,20 +70,20 @@ private struct Cube5x5Reducer {
         return solved * 96 + ready
     }
 
-    private func beamStageZero(_ st: inout [UInt8], face: Int) -> [Int] {
+    private func beamStageZero(_ st: inout [UInt8], face: Int, maxBeam: Int = 80) -> [Int] {
         let startCount = Cube5x5Tables.countSolved(st, face: face, table: tables.cIndices)
         if startCount == 8 { return [] }
         var beam: [(state: [UInt8], seq: [Int], solved: Int, score: Int)] = [
             (st, [], startCount, stageZeroHeuristic(st, face: face))
         ]
         var best = beam[0]
-        for _ in 0 ..< 14 {
+        for _ in 0 ..< (maxBeam <= 24 ? 8 : 14) {
             var next: [(state: [UInt8], seq: [Int], solved: Int, score: Int)] = []
             for node in beam {
                 let last = node.seq.last
                 for m in 0 ..< 36 {
                     if let l = last, !RubikCube5x5.isCanonical(m, after: l) { continue }
-                    let ns = Cube5x5Tables.apply5(node.state, seq: [m])
+                    let ns = Cube5x5Tables.apply5(node.state, move: m)
                     let slv = Cube5x5Tables.countSolved(ns, face: face, table: tables.cIndices)
                     let nextSeq = node.seq + [m]
                     let cand = (ns, nextSeq, slv, stageZeroHeuristic(ns, face: face))
@@ -119,7 +97,7 @@ private struct Cube5x5Reducer {
             beam = []
             for item in next where seen.insert(item.state).inserted {
                 beam.append(item)
-                if beam.count >= 80 { break }
+                if beam.count >= maxBeam { break }
             }
             if beam.isEmpty { break }
         }
@@ -134,13 +112,13 @@ private struct Cube5x5Reducer {
         let len: Int
     }
 
-    private func beamShortStage(_ st: inout [UInt8], face: Int, macros: [Macro5x5]) -> [Int] {
+    private func beamShortStage(_ st: inout [UInt8], face: Int, macros: [Macro5x5], maxBeam: Int = 24) -> [Int] {
         let startScore = Cube5x5Tables.countSolved(st, face: face, table: tables.cIndices)
         if startScore == 8 { return [] }
         var beam = [ShortStageNode(state: st, seq: [], score: startScore, len: 0)]
         var best = beam[0]
         var seen: Set<[UInt8]> = [st]
-        for _ in 0 ..< 8 {
+        for _ in 0 ..< (maxBeam <= 8 ? 4 : 8) {
             var next: [ShortStageNode] = []
             for node in beam {
                 if let solved = expandShortStage(node: node, face: face, macros: macros, seen: &seen, next: &next) {
@@ -150,7 +128,7 @@ private struct Cube5x5Reducer {
             }
             if next.isEmpty { break }
             next.sort { ($0.score != $1.score) ? ($0.score > $1.score) : ($0.len < $1.len) }
-            beam = Array(next.prefix(24))
+            beam = Array(next.prefix(maxBeam))
             for cand in next where cand.score > best.score || (cand.score == best.score && cand.len < best.len) {
                 best = cand
             }
@@ -167,12 +145,13 @@ private struct Cube5x5Reducer {
         next: inout [ShortStageNode]
     ) -> ShortStageNode? {
         for pre in setups1 {
-            let sp = pre.isEmpty ? node.state : Cube5x5Tables.apply5(node.state, seq: pre)
+            let sp = pre.isEmpty ? node.state : Cube5x5Tables.apply5(node.state, move: pre[0])
             for mac in macros where mac.seq.count <= 5 {
                 if mac.seq.count == 1 && !pre.isEmpty && (mac.seq[0] % 6) < 3 { continue }
-                let ns = Cube5x5Tables.apply5(sp, seq: mac.seq)
-                let sc = Cube5x5Tables.countSolved(ns, face: face, table: tables.cIndices)
-                if sc < node.score || !seen.insert(ns).inserted { continue }
+                let sc = Cube5x5Tables.countSolvedDirect(sp, perm: mac.perm, face: face, table: tables.cIndices)
+                if sc < node.score { continue }
+                let ns = Cube5x5Tables.apply5(sp, perm: mac.perm)
+                if !seen.insert(ns).inserted { continue }
                 let cand = ShortStageNode(state: ns, seq: node.seq + pre + mac.seq, score: sc, len: node.seq.count + pre.count + mac.seq.count)
                 if sc == 8 { return cand }
                 next.append(cand)
@@ -223,13 +202,14 @@ extension Cube5x5Reducer {
 }
 
 extension Cube5x5Reducer {
-    private func bestSolveEdges(_ startSt: [UInt8]) -> ([Int], [UInt8]) {
+    private func bestSolveEdges(_ startSt: [UInt8], fast: Bool = false) -> ([Int], [UInt8]) {
         var bestSeq: [Int]?
         var bestSt = startSt
         for ax in 0 ..< 3 {
             var st = startSt
-            let seq = solveEdges(&st, axis: ax)
+            let seq = solveEdges(&st, axis: ax, fast: fast)
             guard pairedWings(st) == 24 else { continue }
+            if fast { return (seq, st) }
             if bestSeq == nil || seq.count < (bestSeq?.count ?? Int.max) {
                 bestSeq = seq
                 bestSt = st
@@ -238,8 +218,8 @@ extension Cube5x5Reducer {
         return (bestSeq ?? [], bestSt)
     }
 
-    private func solveEdges(_ st: inout [UInt8], axis ax: Int) -> [Int] {
-        var path = runFreeslice(&st, axis: ax)
+    private func solveEdges(_ st: inout [UInt8], axis ax: Int, fast: Bool = false) -> [Int] {
+        var path = runFreeslice(&st, axis: ax, fast: fast)
         for _ in 0 ..< 48 where pairedWings(st) < 24 {
             let cur = pairedWings(st)
             let unp = unpairedEdgeIndices(st)
@@ -286,21 +266,21 @@ extension Cube5x5Reducer {
         let score: Int
     }
 
-    private func runFreeslice(_ st: inout [UInt8], axis ax: Int) -> [Int] {
+    private func runFreeslice(_ st: inout [UInt8], axis ax: Int, fast: Bool = false) -> [Int] {
         let startPW = pairedWings(st)
         var beam = [FreesliceNode(
             state: st, seq: [], offA: 0, offB: 0, pw: startPW,
             score: freesliceScore(st, axis: ax, len: 0, offA: 0, offB: 0))]
         var best = beam[0]
         var seen: Set<[UInt8]> = [st]
-        for _ in 0 ..< 26 {
+        for _ in 0 ..< (fast ? 20 : 26) {
             var next: [FreesliceNode] = []
             for node in beam where node.pw < 22 {
                 expandFreeslice(node: node, axis: ax, seen: &seen, next: &next)
             }
             if next.isEmpty { break }
             next.sort { $0.score > $1.score }
-            beam = Array(next.prefix(10))
+            beam = Array(next.prefix(fast ? 4 : 10))
             for cand in next where isBetterFreeslice(cand, than: best) { best = cand }
             if best.pw >= 22 { break }
         }
@@ -327,19 +307,21 @@ extension Cube5x5Reducer {
         next: inout [FreesliceNode]
     ) {
         for (faceSlot, w, du) in tables.axisWides[ax] {
-            let ns = Cube5x5Tables.apply5(node.state, seq: [w])
+            let pw = pairedWingsAfterMove(node.state, move: w)
+            if pw < node.pw { continue }
+            let ns = Cube5x5Tables.apply5(node.state, move: w)
+            if !seen.insert(ns).inserted { continue }
             let nA = faceSlot == 0 ? (node.offA + du) % 4 : node.offA
             let nB = faceSlot == 1 ? (node.offB + du) % 4 : node.offB
-            let pw = pairedWings(ns)
-            if pw < node.pw || !seen.insert(ns).inserted { continue }
             let nseq = node.seq + [w]
             let sc = freesliceScore(ns, axis: ax, len: nseq.count, offA: nA, offB: nB)
             next.append(FreesliceNode(state: ns, seq: nseq, offA: nA, offB: nB, pw: pw, score: sc))
         }
         for ins in tables.axisInserts[ax] {
-            let ns = Cube5x5Tables.apply5(node.state, seq: ins.seq)
-            let pw = pairedWings(ns)
-            if pw < node.pw || !seen.insert(ns).inserted { continue }
+            let pw = pairedWingsDirect(node.state, perm: ins.perm)
+            if pw < node.pw { continue }
+            let ns = Cube5x5Tables.apply5(node.state, perm: ins.perm)
+            if !seen.insert(ns).inserted { continue }
             let nseq = node.seq + ins.seq
             let sc = freesliceScore(ns, axis: ax, len: nseq.count, offA: node.offA, offB: node.offB)
             next.append(FreesliceNode(state: ns, seq: nseq, offA: node.offA, offB: node.offB, pw: pw, score: sc))
@@ -350,7 +332,7 @@ extension Cube5x5Reducer {
         let pw = pairedWings(st)
         var bestNext = pw
         for (_, w, _) in tables.axisWides[ax] {
-            let nw = pairedWings(Cube5x5Tables.apply5(st, seq: [w]))
+            let nw = pairedWingsAfterMove(st, move: w)
             if nw > bestNext { bestNext = nw }
         }
         var saved = 0
@@ -441,6 +423,18 @@ extension Cube5x5Reducer {
         return count
     }
 
+    private func pairedWingsAfterMove(_ st: [UInt8], move: Int) -> Int {
+        let base = move * 150
+        var count = 0
+        for e in tables.edges {
+            let m0 = st[Int(CubeGeometry.moves5x5[base + e.mid.0])]
+            let m1 = st[Int(CubeGeometry.moves5x5[base + e.mid.1])]
+            if st[Int(CubeGeometry.moves5x5[base + e.wn.0])] == m0 && st[Int(CubeGeometry.moves5x5[base + e.wn.1])] == m1 { count += 1 }
+            if st[Int(CubeGeometry.moves5x5[base + e.wp.0])] == m0 && st[Int(CubeGeometry.moves5x5[base + e.wp.1])] == m1 { count += 1 }
+        }
+        return count
+    }
+
     private func unpairedEdgeIndices(_ st: [UInt8]) -> [Int] {
         var out: [Int] = []
         for (i, e) in tables.edges.enumerated() {
@@ -452,6 +446,77 @@ extension Cube5x5Reducer {
     }
 }
 
+extension Cube5x5Reducer {
+    private func reduceWithLimit(_ cube: RubikCube5x5, maxTotalLength: Int) throws(CubeSearchError) -> [Int] {
+        if maxTotalLength >= 200 {
+            return try reduceAndSolveFast(cube, maxTotalLength: maxTotalLength)
+        }
+        return try reduceStandard(cube, maxTotalLength: 140, targetLength: 19, maxNodes: 2_000_000)
+    }
+
+    private func reduceStandard(
+        _ cube: RubikCube5x5,
+        maxTotalLength: Int,
+        targetLength: Int,
+        maxNodes: Int
+    ) throws(CubeSearchError) -> [Int] {
+        let start = (0 ..< 150).map { cube.stickers[$0] }
+        var centerCandidates: [(orderIdx: Int, cSeq: [Int], st: [UInt8])] = []
+        for orderIdx in Cube5x5Tables.orders.indices {
+            var st = start
+            if let cSeq = try? solveCenters(&st, orderIdx: orderIdx) {
+                centerCandidates.append((orderIdx, cSeq, st))
+            }
+        }
+        centerCandidates.sort { $0.cSeq.count < $1.cSeq.count }
+        var best: [Int]?
+        for entry in centerCandidates.prefix(3) {
+            let (eSeq, solvedSt) = bestSolveEdges(entry.st)
+            guard let cand = finishWith3x3(
+                cSeq: entry.cSeq, eSeq: eSeq, solvedSt: solvedSt,
+                targetLength: targetLength, maxNodes: maxNodes
+            ) else { continue }
+            if best == nil || cand.count < (best?.count ?? Int.max) { best = cand }
+            if cand.count <= maxTotalLength { return cand }
+        }
+        if let best { return best }
+        throw .unsolvableState
+    }
+
+    private func reduceAndSolveFast(_ cube: RubikCube5x5, maxTotalLength: Int) throws(CubeSearchError) -> [Int] {
+        let start = (0 ..< 150).map { cube.stickers[$0] }
+        var best: [Int]?
+        for orderIdx in Cube5x5Tables.orders.indices {
+            var st = start
+            guard let cSeq = try? solveCenters(&st, orderIdx: orderIdx, fast: true) else { continue }
+            let (eSeq, solvedSt) = bestSolveEdges(st, fast: true)
+            guard let cand = finishWith3x3(
+                cSeq: cSeq, eSeq: eSeq, solvedSt: solvedSt,
+                targetLength: 22, maxNodes: 200_000
+            ) else { continue }
+            if best == nil || cand.count < (best?.count ?? Int.max) { best = cand }
+            if cand.count <= maxTotalLength { return cand }
+        }
+        if let best { return best }
+        return try reduceStandard(cube, maxTotalLength: maxTotalLength, targetLength: 22, maxNodes: 200_000)
+    }
+
+    private func finishWith3x3(
+        cSeq: [Int],
+        eSeq: [Int],
+        solvedSt: [UInt8],
+        targetLength: Int,
+        maxNodes: Int
+    ) -> [Int]? {
+        guard pairedWings(solvedSt) == 24 else { return nil }
+        let lifted = tables.map3to5.map { solvedSt[$0] }
+        guard let cube3 = try? RubikCube(stickers: lifted),
+              let res3 = try? cube3.solveTwoPhase(targetLength: targetLength, maxNodes: maxNodes) else { return nil }
+        let kSeq = res3.moves.map { ($0 / 3) * 6 + ($0 % 3) }
+        return CubeMoveNormalizer.normalizeOBTM(cSeq + eSeq + kSeq)
+    }
+}
+
 extension RubikCube5x5 {
     public func solveReduction(maxTotalLength: Int = 140) throws(CubeSearchError) -> CubeSolveResult {
         let clock = ContinuousClock()
@@ -459,9 +524,8 @@ extension RubikCube5x5 {
         if isSolved {
             return CubeSolveResult(moves: [], isExactOptimal: true, lowerBound: 0, nodesExpanded: 1, elapsedSeconds: 0)
         }
-        _ = maxTotalLength
         let reducer = Cube5x5Reducer()
-        let moves = try reducer.reduceAndSolve(self)
+        let moves = try reducer.reduceAndSolve(self, maxTotalLength: maxTotalLength)
         var cursor = self
         for m in moves { cursor.apply(m) }
         guard cursor.isSolved else {

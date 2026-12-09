@@ -543,13 +543,15 @@ public struct ArchitectureInspectionOutcome: Sendable, Equatable, Codable, Hasha
     public let diagnostic: ArchitectureDiagnostic?
     public let registryOverride: String?
     public let resolvedExecutionPath: ArchitectureResolutionMode
+    public let wave19Hints: Wave19ArchitectureHints?
 
     public init(
         confidence: Double, unmappedTensors: [String] = [], diagnostic: ArchitectureDiagnostic? = nil,
-        registryOverride: String? = nil, resolvedExecutionPath: ArchitectureResolutionMode
+        registryOverride: String? = nil, resolvedExecutionPath: ArchitectureResolutionMode,
+        wave19Hints: Wave19ArchitectureHints? = nil
     ) {
         (self.confidence, self.unmappedTensors, self.diagnostic) = (confidence, unmappedTensors, diagnostic)
-        (self.registryOverride, self.resolvedExecutionPath) = (registryOverride, resolvedExecutionPath)
+        (self.registryOverride, self.resolvedExecutionPath, self.wave19Hints) = (registryOverride, resolvedExecutionPath, wave19Hints)
     }
 }
 
@@ -580,6 +582,7 @@ public struct InferredModelSpec: Sendable, Equatable, Codable, Hashable {
     public var diagnostic: ArchitectureDiagnostic? { outcome.diagnostic }
     public var registryOverride: String? { outcome.registryOverride }
     public var resolvedExecutionPath: ArchitectureResolutionMode { outcome.resolvedExecutionPath }
+    public var wave19Hints: Wave19ArchitectureHints? { outcome.wave19Hints }
     public var isComplete: Bool { outcome.unmappedTensors.isEmpty && outcome.confidence == 1.0 }
     public var requiresExoticIR: Bool { outcome.resolvedExecutionPath == .exoticIRFallbackRequired }
 

@@ -1,3 +1,8 @@
+struct Macro4x4: Sendable {
+    let seq: [Int]
+    let perm: [UInt8]
+}
+
 struct Cube4x4Tables: Sendable {
     static let shared = Cube4x4Tables.build()
 
@@ -7,8 +12,8 @@ struct Cube4x4Tables: Sendable {
     let orientations24: [[UInt8]]
     let outerMoves: [Int]
     let wideMoves: [Int]
-    let centerMacrosByFace: [[[[Int]]]]
-    let edgeMacros: [[Int]]
+    let centerMacrosByFace: [[[Macro4x4]]]
+    let edgeMacros: [Macro4x4]
     let yWides: [(move: Int, delta: Int)]
     let yInserts: [[Int]]
     let edgePermOuter: [Int: [Int]]
@@ -26,11 +31,11 @@ struct Cube4x4Tables: Sendable {
 
     static func apply4(_ state: [UInt8], seq: [Int]) -> [UInt8] {
         var cur = state
+        var buf = state
         for move in seq {
             let base = move * 96
-            var next = cur
-            for i in 0 ..< 96 { next[i] = cur[Int(CubeGeometry.moves4x4[base + i])] }
-            cur = next
+            for i in 0 ..< 96 { buf[i] = cur[Int(CubeGeometry.moves4x4[base + i])] }
+            swap(&cur, &buf)
         }
         return cur
     }
@@ -143,7 +148,7 @@ extension Cube4x4Tables {
         target: Int,
         outer: [Int],
         wide: [Int]
-    ) -> [[Int]] {
+    ) -> [Macro4x4] {
         let solved = (0 ..< 96).map { UInt8($0 / 16) }
         let allC = cIdx.flatMap { $0 }
         var seen: [[UInt8]: [Int]] = [:]
@@ -174,13 +179,13 @@ extension Cube4x4Tables {
                 }
             }
         }
-        return Array(seen.values)
+        return seen.values.map { Self.makeMacro($0) }
     }
 
-    private static func buildEdgeMacros(cIdx: [[Int]]) -> [[Int]] {
+    private static func buildEdgeMacros(cIdx: [[Int]]) -> [Macro4x4] {
         let solved = (0 ..< 96).map { UInt8($0 / 16) }
         var seen: Set<[UInt8]> = []
-        var out: [[Int]] = []
+        var out: [Macro4x4] = []
         let flip = CubeGeometry.obtmSequence("R U R' F R' F' R")
         for ax in 0 ..< 3 {
             let wides = (0 ..< 3).map { ax * 12 + 3 + $0 }
@@ -202,7 +207,7 @@ extension Cube4x4Tables {
                     let seq = [w] + q + [wi]
                     let res = apply4(solved, seq: seq)
                     if (0 ..< 6).allSatisfy({ centerCount(res, face: $0, color: UInt8($0), table: cIdx) == 4 }) {
-                        if seen.insert(res).inserted { out.append(seq) }
+                        if seen.insert(res).inserted { out.append(Self.makeMacro(seq)) }
                     }
                 }
             }
@@ -262,6 +267,26 @@ extension Cube4x4Tables {
     }
 }
 
+extension Cube4x4Tables {
+    static let identity4: [UInt8] = (0 ..< 96).map(UInt8.init)
+
+    static func makeMacro(_ seq: [Int]) -> Macro4x4 {
+        Macro4x4(seq: seq, perm: apply4(identity4, seq: seq))
+    }
+
+    static func centerCountDirect(
+        _ state: [UInt8],
+        perm: [UInt8],
+        face: Int,
+        color: UInt8,
+        table: [[Int]]
+    ) -> Int {
+        var count = 0
+        for idx in table[face] where state[Int(perm[idx])] == color { count += 1 }
+        return count
+    }
+}
+
 private struct Cube4x4Reducer {
     let tables = Cube4x4Tables.shared
     let setups1: [[Int]]
@@ -284,7 +309,7 @@ private struct Cube4x4Reducer {
         var best: [Int]?
         for ori in rankedOris.prefix(6) {
             for orderIdx in Cube4x4Tables.orders.indices {
-                guard let candidate = try? runCandidate(startStickers, ori: ori, orderIdx: orderIdx) else { continue }
+                guard let candidate = try? runCandidate(startStickers, ori: ori, orderIdx: orderIdx, maxTotalLength: maxTotalLength) else { continue }
                 if best == nil || candidate.count < (best?.count ?? Int.max) {
                     best = candidate
                 }
@@ -295,7 +320,7 @@ private struct Cube4x4Reducer {
         throw .unsolvableState
     }
 
-    private func runCandidate(_ start: [UInt8], ori: [UInt8], orderIdx: Int) throws -> [Int] {
+    private func runCandidate(_ start: [UInt8], ori: [UInt8], orderIdx: Int, maxTotalLength: Int) throws -> [Int] {
         var st = start
         var path: [Int] = []
         let cSeq = try solveCenters(&st, ori: ori, orderIdx: orderIdx)
@@ -305,14 +330,15 @@ private struct Cube4x4Reducer {
         var invOri = [UInt8](repeating: 0, count: 6)
         for f in 0 ..< 6 { invOri[Int(ori[f])] = UInt8(f) }
         var lifted = lift3x3(st, invOri: invOri)
-        guard var cubie = Cube3x3Cubie.extract(from: lifted) else { throw CubeSearchError.unsolvableState }
-        let eoSum = (0 ..< 12).reduce(0) { $0 + Int(cubie.eo[$1]) }
-        if eoSum % 2 != 0 {
+        let firstCubie = Cube3x3Cubie.extract(from: lifted)
+        let needsOLL = firstCubie.map { c in (0 ..< 12).reduce(0) { $0 + Int(c.eo[$1]) } % 2 != 0 } ?? true
+        if needsOLL {
             st = Cube4x4Tables.apply4(st, seq: tables.ollMacro)
             path += tables.ollMacro
             lifted = lift3x3(st, invOri: invOri)
-            guard let updated = Cube3x3Cubie.extract(from: lifted) else { throw CubeSearchError.unsolvableState }
-            cubie = updated
+        }
+        guard let cubie = (needsOLL ? Cube3x3Cubie.extract(from: lifted) : firstCubie) else {
+            throw CubeSearchError.unsolvableState
         }
         if !cubie.hasValidParity {
             st = Cube4x4Tables.apply4(st, seq: tables.pllMacro)
@@ -320,7 +346,7 @@ private struct Cube4x4Reducer {
             lifted = lift3x3(st, invOri: invOri)
         }
         let cube3 = try RubikCube(stickers: lifted)
-        let res3 = try cube3.solveTwoPhase(targetLength: 21)
+        let res3 = try cube3.solveTwoPhase(targetLength: maxTotalLength >= 200 ? 22 : 21, maxNodes: maxTotalLength >= 200 ? 200_000 : 2_000_000)
         path += res3.moves.map { ($0 / 3) * 6 + ($0 % 3) }
         return CubeMoveNormalizer.normalizeOBTM(path)
     }
@@ -345,18 +371,17 @@ private struct Cube4x4Reducer {
         return path
     }
 
-    private func bestCenterStep(_ st: [UInt8], face: Int, col: UInt8, cur: Int, macros: [[Int]]) -> [Int]? {
+    private func bestCenterStep(_ st: [UInt8], face: Int, col: UInt8, cur: Int, macros: [Macro4x4]) -> [Int]? {
         for setups in [setups1, setups2] {
             var best: [Int]?
             var bestScore = -1.0
             for pre in setups {
                 let sp = pre.isEmpty ? st : Cube4x4Tables.apply4(st, seq: pre)
                 for mac in macros {
-                    if mac.count == 1 && !pre.isEmpty { continue }
-                    let sm = Cube4x4Tables.apply4(sp, seq: mac)
-                    let gain = Cube4x4Tables.centerCount(sm, face: face, color: col, table: tables.centerIndices) - cur
+                    if mac.seq.count == 1 && !pre.isEmpty { continue }
+                    let gain = Cube4x4Tables.centerCountDirect(sp, perm: mac.perm, face: face, color: col, table: tables.centerIndices) - cur
                     if gain > 0 {
-                        let cand = pre + mac
+                        let cand = pre + mac.seq
                         let score = Double(gain) / Double(cand.count)
                         if score > bestScore { bestScore = score; best = cand }
                     }
@@ -379,19 +404,25 @@ private struct Cube4x4Reducer {
 extension Cube4x4Reducer {
     private func solveEdges(_ st: inout [UInt8]) -> [Int] {
         var path = runFreeslice(&st)
-        while pairedEdges(st) < 12 {
+        for _ in 0 ..< 32 where pairedEdges(st) < 12 {
             let cur = pairedEdges(st)
             if cur == 10 {
                 let hit = finishLastTwoEdges(st)
-                st = Cube4x4Tables.apply4(st, seq: hit)
-                path += hit
-                continue
+                let nxt = Cube4x4Tables.apply4(st, seq: hit)
+                if pairedEdges(nxt) > cur {
+                    st = nxt
+                    path += hit
+                    continue
+                }
             }
             if cur == 11 {
                 let hit = finishSingleFlippedEdge(st)
-                st = Cube4x4Tables.apply4(st, seq: hit)
-                path += hit
-                continue
+                let nxt = Cube4x4Tables.apply4(st, seq: hit)
+                if pairedEdges(nxt) > cur {
+                    st = nxt
+                    path += hit
+                    continue
+                }
             }
             guard let step = bestEdgeStep(st, cur: cur) else { break }
             st = Cube4x4Tables.apply4(st, seq: step)
@@ -459,10 +490,9 @@ extension Cube4x4Reducer {
             for pre in setups {
                 let sp = pre.isEmpty ? st : Cube4x4Tables.apply4(st, seq: pre)
                 for mac in tables.edgeMacros {
-                    let sm = Cube4x4Tables.apply4(sp, seq: mac)
-                    let gain = pairedEdges(sm) - cur
+                    let gain = pairedEdgesDirect(sp, perm: mac.perm) - cur
                     if gain > 0 {
-                        let cand = pre + mac
+                        let cand = pre + mac.seq
                         let sc = Double(gain) / Double(cand.count)
                         if sc > bestScore { bestScore = sc; best = cand }
                     }
@@ -511,6 +541,16 @@ extension Cube4x4Reducer {
     private func pairedEdges(_ st: [UInt8]) -> Int {
         var count = 0
         for (a, b) in tables.edges where st[a.0] == st[b.0] && st[a.1] == st[b.1] { count += 1 }
+        return count
+    }
+
+    private func pairedEdgesDirect(_ st: [UInt8], perm: [UInt8]) -> Int {
+        var count = 0
+        for (a, b) in tables.edges
+            where st[Int(perm[a.0])] == st[Int(perm[b.0])] && st[Int(perm[a.1])] == st[Int(perm[b.1])]
+        {
+            count += 1
+        }
         return count
     }
 

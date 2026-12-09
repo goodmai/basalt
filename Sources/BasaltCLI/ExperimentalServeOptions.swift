@@ -5,6 +5,7 @@ import Foundation
 import BasaltSpeech
 
 extension MACaQActivationMode: ExpressibleByArgument {}
+extension RingTransportBackend: ExpressibleByArgument {}
 
 struct ExperimentalServeOptions: ParsableArguments {
     @Flag(
@@ -66,6 +67,12 @@ struct ExperimentalServeOptions: ParsableArguments {
         help: "Ring Attention phase 2 (#1000): path to an MLX ring JSON hostfile ([[host:port], ...]) with one entry per shard; rank 0 serves requests and coordinates workers started with basalt ring-worker. Requires --experimental-ring-attention >= 2 and --max-concurrent 1"
     )
     var ringHostfile: String?
+
+    @Option(
+        name: .customLong("experimental-ring-backend"),
+        help: "Ring Attention phase 3 (#1000): distributed backend for hostfile runs: auto (prefer jaccl Thunderbolt RDMA when available and MLX_IBV_DEVICES is configured, otherwise ring), ring, or jaccl (fail closed when unavailable)"
+    )
+    var ringBackend: RingTransportBackend?
 
     @Flag(
         name: .customLong("experimental-paged-kv"),
