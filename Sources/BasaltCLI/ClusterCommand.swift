@@ -3,36 +3,13 @@ import BasaltCore
 import Darwin
 import Foundation
 
-public struct ClusterNodeConfig: Sendable, Equatable, Codable {
-    public var peerId: String
-    public var bindHost: String
-    public var port: Int
-    public var secret: String
-    public var identity: ClusterFrameAuth.NodeIdentity
-    public var peers: [ClusterPeerEndpoint]
-
-    public init(
-        peerId: String,
-        bindHost: String,
-        port: Int,
-        secret: String,
-        identity: ClusterFrameAuth.NodeIdentity,
-        peers: [ClusterPeerEndpoint] = []
-    ) {
-        self.peerId = peerId
-        self.bindHost = bindHost
-        self.port = port
-        self.secret = secret
-        self.identity = identity
-        self.peers = peers
-    }
-}
+public typealias ClusterNodeConfig = BasaltCore.ClusterNodeConfig
 
 public struct ClusterCommand: AsyncParsableCommand {
     public static let configuration = CommandConfiguration(
         commandName: "cluster",
         abstract: "Manage authenticated multi-Mac cluster pairing, topology planning, worker server and status (#565, #1138)",
-        subcommands: [Pair.self, Plan.self, Worker.self, Status.self]
+        subcommands: [Pair.self, Plan.self, RingPlan.self, Worker.self, Status.self]
     )
 
     public init() {}

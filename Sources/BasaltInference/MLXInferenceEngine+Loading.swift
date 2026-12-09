@@ -83,9 +83,15 @@ extension MLXInferenceEngine {
         await registerMiniCPM5Aliases()
         await registerFLUNGAliases()
         await registerPHOTONAliases()
+        await registerRecentModelAliases()
+    }
+
+    private static func registerRecentModelAliases() async {
         await GraniteDoclingModel.registerAliases()
         await DeepseekVLV2Model.registerAliases()
         await GigaChat4Model.registerAliases()
+        await GigaChat35OmniModel.registerAliases()
+        await DeepseekV4Model.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {

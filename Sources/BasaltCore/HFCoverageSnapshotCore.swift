@@ -405,7 +405,7 @@ public enum HFReadinessClassifier {
         "qwen3_6_moe_text", "qwen3.6_moe_text", "qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text", "qwen3_8_moe",
         "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text", "qwen4", "qwen4_text", "qwen4_moe",
         "qwen4_moe_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge", "deepseek", "deepseek_v2", "deepseek-v2",
-        "deepseek_v3", "deepseek-v3", "gigachat4", "gigachat-4", "gigachat_4", "glm4", "glm4_moe", "glm4_moe_lite", "glm_ocr", "lfm2", "lfm2_moe", "lfm2_vl",
+        "deepseek_v3", "deepseek-v3", "deepseek_v4", "deepseek_v41", "gigachat4", "gigachat-4", "gigachat_4", "gigachat3_5_omni", "gigachat3_5", "glm4", "glm4_moe", "glm4_moe_lite", "glm_ocr", "lfm2", "lfm2_moe", "lfm2_vl",
         "lfm2-vl", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio",
         "lfm3_omni", "lfm3-omni", "mimo", "mimo_v2_flash", "mimo-v2-flash", "minimax", "minimax_m1", "minimax-m1",
         "minimax_m2", "minimax-m2", "falcon_h1", "falcon-h1", "bitnet", "bitnet_b1_58", "bitnet-b1.58", "smollm3",

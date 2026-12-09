@@ -68,6 +68,9 @@ extension ProtocolTree {
     public func bestRootAction(temperature: Float = 0, using rng: inout some RandomNumberGenerator) -> Int? {
         let children = nodes[0].childIndices
         guard !children.isEmpty else { return nil }
+        if temperature <= 1e-6, let solved = children.first(where: { nodes[$0].state.outcome == .solved }) {
+            return nodes[solved].action
+        }
         if allRootChildrenDead {
             return children.max { nodes[$0].qEdge < nodes[$1].qEdge }.map { nodes[$0].action }
         }

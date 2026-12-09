@@ -26,6 +26,9 @@ struct RingWorkerCommand: AsyncParsableCommand {
     @Option(name: .customLong("experimental-ring-hostfile"), help: "Path to MLX ring JSON hostfile (falls back to MLX_HOSTFILE)")
     var hostfile: String?
 
+    @Option(name: .customLong("experimental-ring-backend"), help: "Distributed backend for Ring Attention (#1000 P3): auto | ring | jaccl (default: auto)")
+    var backend: RingTransportBackend = .auto
+
     @Option(name: .customLong("rank"), help: "Worker rank in 1..<shards (falls back to MLX_RANK)")
     var rank: Int?
 
@@ -83,7 +86,7 @@ struct RingWorkerCommand: AsyncParsableCommand {
             throw ValidationError("ring-worker rank must be in 1..<\(shards), got \(resolvedRank)")
         }
         let resolvedHostfile = try resolveHostfile()
-        let parsed = try RingHostfile.load(path: resolvedHostfile)
+        let parsed = try RingHostfilePlan.loadHostfile(path: resolvedHostfile)
         guard parsed.worldSize == shards else {
             throw ValidationError("hostfile \(resolvedHostfile) defines \(parsed.worldSize) ranks, expected \(shards)")
         }
@@ -96,13 +99,15 @@ struct RingWorkerCommand: AsyncParsableCommand {
         let resolvedHostfile = try resolveHostfile()
         let resolvedRank = try resolveRank()
         let resolvedModel = try resolveModelPath()
-        try await RingWorkerRunner.run(
+        let config = RingWorkerRunner.Config(
             modelPath: resolvedModel,
             shards: shards,
             hostfile: resolvedHostfile,
             rank: resolvedRank,
+            backend: backend,
             connectAttempts: connectAttempts
-        ) { readyLine in
+        )
+        try await RingWorkerRunner.run(config) { readyLine in
             FileHandle.standardOutput.write(Data((readyLine + "\n").utf8))
         }
     }
