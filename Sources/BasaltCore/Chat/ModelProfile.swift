@@ -324,6 +324,12 @@ public enum ModelProfileRegistry {
         "dr-tulu": DRTuluProfile(),
         "dr_tulu2": DRTuluProfile(),
         "dr-tulu2": DRTuluProfile(),
+        "lumine2": LumineProfile(variant: .lumine2),
+        "lumine_2": LumineProfile(variant: .lumine2),
+        "lumine2_en": LumineProfile(variant: .lumine2EN),
+        "cellgemma": CellGemmaProfile(),
+        "cellgemma_e4b": CellGemmaProfile(),
+        "cellgemma-e4b": CellGemmaProfile(),
     ]
 
     private static let prefixProfiles: [(String, any ModelProfile)] = [
@@ -359,6 +365,7 @@ public enum ModelProfileRegistry {
 
     private static func qwenProfile(_ modelType: String, chatTemplate: String?) -> any ModelProfile {
         if isDRTuluTemplate(chatTemplate) { return DRTuluProfile() }
+        if LumineProfile.matches(modelType: modelType, pathOrRepoID: nil, chatTemplate: chatTemplate) { return LumineProfile() }
         guard modelType == "qwen3_next", chatTemplate?.contains("<think>") != true else { return QwenProfile() }
         return QwenInstructProfile()
     }
@@ -376,6 +383,12 @@ public enum ModelProfileRegistry {
         let lowerPath = path.lowercased()
         if lowerPath.contains("dr-tulu") || lowerPath.contains("dr_tulu") {
             return DRTuluProfile()
+        }
+        if LumineProfile.matches(modelType: modelType, pathOrRepoID: path) {
+            return LumineProfile(variant: LumineVariant(identifier: path) ?? .lumine2)
+        }
+        if CellGemmaProfile.matches(modelIdOrPath: path) {
+            return CellGemmaProfile()
         }
         return profile(forModelType: modelType, chatTemplate: chatTemplate(at: directory))
     }

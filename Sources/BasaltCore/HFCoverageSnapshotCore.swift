@@ -102,6 +102,7 @@ extension HFSupportedModalities {
         "gemma4_unified": .imageTextToText, "paligemma": .imageTextToText, "idefics3": .imageTextToText,
         "smolvlm": .imageTextToText, "fastvlm": .imageTextToText, "llava_qwen2": .imageTextToText,
         "pixtral": .imageTextToText, "mistral3": .imageTextToText,
+        "granite_docling": .imageTextToText, "granite-docling": .imageTextToText, "granite_docling_v2": .imageTextToText, "deepseek_vl_v2": .imageTextToText, "deepseek-vl-v2": .imageTextToText, "unlimited_svg": .imageTextToText, "unlimited-svg": .imageTextToText,
     ]
 
     public static func inferFromModelType(_ modelType: String) -> HFSupportedModalities? {
@@ -411,16 +412,18 @@ public enum HFReadinessClassifier {
         "ernie4_5", "baichuan_m1", "exaone4", "gpt_oss", "olmoe", "olmo2", "olmo3", "bailing_moe", "bailing_hybrid",
         "nemotron_h", "nemotron_lightning", "nemotron-lightning", "jamba", "mamba2", "mamba3", "mamba_3", "mamba-3",
         "gdn2", "gated_deltanet_2", "gated-deltanet-2", "rwkv7", "xlstm", "retnet", "flint", "ouro", "huginn_raven",
-        "iquestpltcoder", "inkling2", "inkling2_loop", "ricursive", "ripple", "muse_glimmer", "muse_glimmer_text",
+        "iquestpltcoder", "inkling2", "inkling2_loop", "ricursive", "rcr", "ripple", "muse_glimmer", "muse_glimmer_text",
         "muse-glimmer", "raon1_nano", "raon1_mini", "alice_ai", "alice-ai", "moshi", "moshi_7b", "moshiko", "moshika",
         "personaplex", "paddleocr_vl", "deepseekocr", "deepseekocr_2", "prism_hadamard_qwen35", "granite",
-        "granitemoehybrid", "helium", "internlm2", "cohere", "starcoder2", "minicpm", "nanbeige", "openelm", "acereason",
-        "apertus", "afmoe", "nanochat", "lille-130m", "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense", "hy_v3",
-        "paligemma", "idefics3", "smolvlm", "fastvlm", "llava_qwen2", "pixtral", "ttt", "titans", "titans_mac",
-        "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc", "bert", "roberta",
-        "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip", "siglip2_vision_model",
-        "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "kokoro_82m", "zonos3_mini",
-        "f5_tts", "cosyvoice3",
+        "granitemoehybrid", "helium", "internlm2", "cohere", "starcoder2", "minicpm", "minicpm5_moe", "minicpm5-moe",
+        "minicpm5", "flung", "flung_8b", "flung-8b", "photon", "granite_docling", "granite-docling",
+        "granite_docling_v2", "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg", "nanbeige",
+        "openelm", "acereason", "apertus", "afmoe", "nanochat", "lille-130m", "hunyuan", "hunyuan_mt", "hunyuan-mt",
+        "hunyuan_v1_dense", "hy_v3", "paligemma", "idefics3", "smolvlm", "fastvlm", "llava_qwen2", "pixtral", "ttt",
+        "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
+        "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
+        "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "kokoro_82m",
+        "zonos3_mini", "f5_tts", "cosyvoice3",
     ]
 
     public static let experimentalFlagByModelType: [String: String] = [
@@ -579,10 +582,7 @@ public struct Top20CoverageAudit: Sendable, Codable, Equatable {
         )
     }
 
-    public static func remediateSupportedNoGos(
-        _ entries: [HFRepoSnapshotEntry],
-        loadableModelTypes: Set<String> = []
-    ) -> [HFRepoSnapshotEntry] {
+    public static func remediateSupportedNoGos(_ entries: [HFRepoSnapshotEntry], loadableModelTypes: Set<String> = []) -> [HFRepoSnapshotEntry] {
         entries.map { $0.withReadiness(HFReadinessClassifier.classify(entry: $0, loadableModelTypes: loadableModelTypes)) }
     }
 

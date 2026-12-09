@@ -177,10 +177,12 @@ struct OCRRecipeTests {
         #expect(paddle.finished(" x^2 ", blockType: "equation") == "x^2")
     }
 
-    @Test("glm_ocr and qwen2_vl stay unverified families; paddleocr_vl verifies lookup, batched decode, prompt-cache reuse and grammar jump-forward on text turns; no MTP, CacheBlend, quantized KV, KV zones, head split or Quest")
+    @Test("glm_ocr, qwen2_vl, and qwen3_vl verify attention features without MTP or batchedDecode; paddleocr_vl and deepseekocr exclude MTP, CacheBlend, quantized KV, KV zones, head split and Quest")
     func capabilities() {
-        #expect(ModelCapabilities.of(modelType: "glm_ocr") == nil)
-        #expect(ModelCapabilities.of(modelType: "qwen2_vl") == nil)
+        let vlmNoBatch = Set(ModelCapabilities.Feature.allCases).subtracting([.mtp, .batchedDecode])
+        #expect(ModelCapabilities.of(modelType: "glm_ocr")?.verified == vlmNoBatch)
+        #expect(ModelCapabilities.of(modelType: "qwen2_vl")?.verified == vlmNoBatch)
+        #expect(ModelCapabilities.of(modelType: "qwen3_vl")?.verified == vlmNoBatch)
         #expect(ModelCapabilities.of(modelType: "paddleocr_vl")?.verified == Set(ModelCapabilities.Feature.allCases).subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))
         #expect(ModelCapabilities.of(modelType: "deepseekocr")?.verified == Set(ModelCapabilities.Feature.allCases).subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))
     }

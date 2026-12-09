@@ -194,9 +194,10 @@ struct GenerationPlanTests {
 
     @Test("An unknown model_type gets the conservative plan and one warning naming it and every feature that stays off")
     func unknownFamily() {
-        #expect(ModelCapabilities.of(modelType: "deepseek_v2") == nil)
+        #expect(ModelCapabilities.of(modelType: "unknown_unverified_family") == nil)
         #expect(ModelCapabilities.of(modelType: nil) == nil)
         #expect(ModelCapabilities.of(modelType: "Qwen3_5") != nil)
+        #expect(ModelCapabilities.of(modelType: "deepseek_v2") != nil)
         let everything = GenerationPlan.Settings(
             kvZones: .standard, attendsThroughZones: true, prefillsInChunks: true, kvHeadMask: KVHeadMask(retrieval: [[0, 1]]),
             questTopK: 16, speculativeLookup: true, capabilities: .conservative)
@@ -207,8 +208,8 @@ struct GenerationPlanTests {
         let facts = GenerationPlan.Facts(
             namespace: namespace, promptTokens: 100, hasMTPDrafter: true, blendAvailable: true, modelIsHybrid: false, modelHasRecurrentState: true)
         #expect(GenerationPlan.make(request, everything, facts) == GenerationPlan())
-        let warning = ModelCapabilities.unverifiedWarning(modelType: "deepseek_v2")
-        #expect(warning.contains("deepseek_v2"))
+        let warning = ModelCapabilities.unverifiedWarning(modelType: "unknown_unverified_family")
+        #expect(warning.contains("unknown_unverified_family"))
         #expect(ModelCapabilities.Feature.allCases.allSatisfy { warning.contains($0.rawValue) })
     }
 }
@@ -233,10 +234,15 @@ extension GenerationPlanTests {
                 var expected = GenerationPlan.make(request, today, facts)
                 if !capabilities.allows(.batchedDecode) { expected.batchable = false }
                 #expect(GenerationPlan.make(row.request, verified, facts) == expected, "\(modelType)")
+                let expectedPlain = capabilities.allows(.grammarJumpForward)
+                    && GenerationPlan.plainPrompt(row.request, today, carriesMoreThanTokens: facts.carriesMoreThanTokens)
                 #expect(GenerationPlan.plainPrompt(row.request, verified, carriesMoreThanTokens: facts.carriesMoreThanTokens)
-                    == GenerationPlan.plainPrompt(row.request, today, carriesMoreThanTokens: facts.carriesMoreThanTokens), "\(modelType)")
+                    == expectedPlain, "\(modelType)")
+                let expectedNS = capabilities.allows(.promptCacheReuse)
+                    ? GenerationPlan.cacheNamespace(row.request, today, cacheEnabled: true, media: .text, sameEpoch: true)
+                    : nil
                 #expect(GenerationPlan.cacheNamespace(row.request, verified, cacheEnabled: true, media: .text, sameEpoch: true)
-                    == GenerationPlan.cacheNamespace(row.request, today, cacheEnabled: true, media: .text, sameEpoch: true), "\(modelType)")
+                    == expectedNS, "\(modelType)")
             }
         }
     }

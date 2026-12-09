@@ -83,6 +83,8 @@ extension MLXInferenceEngine {
         await registerMiniCPM5Aliases()
         await registerFLUNGAliases()
         await registerPHOTONAliases()
+        await GraniteDoclingModel.registerAliases()
+        await DeepseekVLV2Model.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {

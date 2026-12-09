@@ -308,7 +308,11 @@ package enum MACaQRefiner {
             || path.hasPrefix("visual.")
             || path.contains(".visual.")
             || path.hasPrefix("vision_tower.")
-            || path.contains(".vision_tower.") {
+            || path.contains(".vision_tower.")
+            || path.hasPrefix("audio_tower.")
+            || path.contains(".audio_tower.")
+            || path.hasPrefix("embed_vision.")
+            || path.hasPrefix("embed_audio.") {
             return true
         }
         guard let leaf = path.split(separator: ".").last else { return false }
