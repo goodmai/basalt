@@ -170,30 +170,13 @@ struct ModelCapabilities: Equatable, Sendable {
         throw .modelConfigurationInvalid(path: path, reason: "this Whisper checkpoint ships no tokenizer.json; download the model again with basalt models download, which fetches it from \(source), or copy it into the folder")
     }
 
-    static func refuseUnverifiedKVBits(_ precision: KVPrecision?, modelType: String?, path: String) throws(BasaltError) {
-        guard precision != nil, of(modelType: modelType)?.allows(.kvQuantization) != true else { return }
-        if let modelType, ["deepseek_v3", "deepseek-v3"].contains(modelType.lowercased()) {
-            throw .modelConfigurationInvalid(
-                path: path,
-                reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
-        }
-        if let modelType, ([BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType] + GigaChat4Model.supportedModelTypes + ["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"]).contains(modelType.lowercased()) {
-            throw .modelConfigurationInvalid(
-                path: path,
-                reason: "model_type '\(modelType.lowercased())' stores an absorbed MLA latent KV cache (kv_lora_rank + qk_rope_head_dim), so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
-        }
-        throw .modelConfigurationInvalid(
-            path: path,
-            reason: "model_type '\(modelType ?? "none")' has no verified quantized KV cache, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
-    }
-
     static let qwen35DenseModelTypes: [String] = [
         "qwen3_5", "qwen3_5_text", "qwen3_6", "qwen3.6", "qwen3_6_text", "qwen3.6_text",
         "qwen3_8", "qwen3.8", "qwen3_8_text", "qwen3.8_text",
     ]
 
     static let qwen35MoEModelTypes: [String] = [
-        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3.6_moe", "qwen3_6_moe_text",
+        "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_6_moe", "qwen3.6_moe", "qwen3_6_moe_text", "qwen3.6_moe_text",
         "qwen3_8_moe", "qwen3.8_moe", "qwen3_8_moe_text", "qwen3.8_moe_text",
     ]
 
@@ -302,6 +285,30 @@ struct ModelCapabilities: Equatable, Sendable {
             (FLUNGModel.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType], ModelCapabilities(verified: [])),
             (PHOTONModel.supportedModelTypes, mamba3),
         ]
+    }
+}
+
+extension ModelCapabilities {
+    static func refuseUnverifiedKVBits(_ precision: KVPrecision?, modelType: String?, path: String) throws(BasaltError) {
+        guard precision != nil, of(modelType: modelType)?.allows(.kvQuantization) != true else { return }
+        if let modelType, ["deepseek_v3", "deepseek-v3"].contains(modelType.lowercased()) {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
+        }
+        if let modelType, ["deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1"].contains(modelType.lowercased()) {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "model_type '\(modelType.lowercased())' stores an absorbed MQA-512 / DSA latent KV cache (kv_lora_rank + qk_rope_head_dim), so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
+        }
+        if let modelType, ([BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType] + GigaChat4Model.supportedModelTypes + ["gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni"]).contains(modelType.lowercased()) {
+            throw .modelConfigurationInvalid(
+                path: path,
+                reason: "model_type '\(modelType.lowercased())' stores an absorbed MLA latent KV cache (kv_lora_rank + qk_rope_head_dim), so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
+        }
+        throw .modelConfigurationInvalid(
+            path: path,
+            reason: "model_type '\(modelType ?? "none")' has no verified quantized KV cache, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
     }
 }
 

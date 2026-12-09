@@ -1,3 +1,4 @@
+@testable import BasaltCLI
 @testable import BasaltCore
 @testable import BasaltInference
 import Darwin
@@ -127,9 +128,10 @@ struct Qwen4MoeWave12LoaderAndConverterTests {
         try Qwen4MoeWave12Fixtures.writeMACaQQwen4MoeFixture(from: resident, to: root)
         let macaqTotal = try #require(FileManager.default.attributesOfItem(atPath: root.appending(component: "model.safetensors").path)[.size] as? Int64)
         let macaqPLE = ModelFitAnalyzer.ssdResidentBytes(in: root).rawValue
+        let kvFloor = ModelFitAnalyzer.estimatedKVBytes(directory: root).rawValue
         #expect(macaqPLE > 0 && macaqPLE < macaqTotal)
-        #expect(ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: root, workingSetBudget: ByteCount(macaqTotal - macaqPLE / 2)))
-        #expect(!ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: root, workingSetBudget: ByteCount(macaqTotal * 3)))
+        #expect(ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: root, workingSetBudget: ByteCount(macaqTotal + 2 * kvFloor - macaqPLE / 2)))
+        #expect(!ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(directory: root, workingSetBudget: ByteCount(macaqTotal * 3 + 2 * kvFloor)))
 
         let macaqResident = try #require(await MACaQNativeLoader.loadContainer(
             from: root, tokenizerLoader: DefaultTokenizerLoader(), pleOnDisk: false))
@@ -370,6 +372,34 @@ struct Qwen4MoeWave12SpeculativeAndGuardTests {
         #expect(multiModel.hasAttachedNGramRowStore)
         multiModel.attachNGramRowStore(nil, layerIdx: nil)
         #expect(!multiModel.hasAttachedNGramRowStore)
+    }
+
+    @Test("ServeCommand.chatResidentBytes subtracts on-disk PLE shards from resident plan without --expert-streaming")
+    func serveCommandChatResidentBytesSubtractsDiskPLE() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "qwen4moe-serve-plan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let resident = try #require(try TinyModel.make(.qwen4Moe) as? Qwen4ExpModel)
+        try Qwen4MoeWave12Fixtures.writeMACaQQwen4MoeFixture(from: resident, to: root)
+        let weights = ByteCount(ServeCommand.weightBytes(root.path))
+        let pleBytes = ModelFitAnalyzer.ssdResidentBytes(in: root, perLayerTableOnDisk: true)
+        let kvFloor = ModelFitAnalyzer.estimatedKVBytes(directory: root).rawValue
+        #expect(pleBytes > .zero && pleBytes < weights)
+
+        let pleOnlyBudget = ByteCount(weights.rawValue + 2 * kvFloor - pleBytes.rawValue / 2)
+        let host = ExpertArenaHost(totalRAMBytes: pleOnlyBudget, availableMemoryBytes: pleOnlyBudget, metalWorkingSetBytes: pleOnlyBudget)
+        let autoCmd = try ServeCommand.parse(["--model-path", root.path])
+        let autoPlanned = autoCmd.chatResidentBytes(chatDirectory: root, weights: weights, budget: pleOnlyBudget.rawValue, kvBytes: .zero, host: host)
+        #expect(autoPlanned == weights - pleBytes && autoPlanned < pleOnlyBudget)
+
+        let tightBudget = weights - pleBytes / 2
+        let explicitCmd = try ServeCommand.parse(["--model-path", root.path, "--experimental-ple-on-disk", "--no-expert-streaming"])
+        let explicitPlanned = explicitCmd.chatResidentBytes(chatDirectory: root, weights: weights, budget: tightBudget.rawValue, kvBytes: .zero, host: host)
+        #expect(explicitPlanned == weights - pleBytes && explicitPlanned < tightBudget)
+
+        let relaxed = autoCmd.chatResidentBytes(chatDirectory: root, weights: weights, budget: weights.rawValue * 4 + 2 * kvFloor, kvBytes: .zero, host: host)
+        #expect(relaxed == weights)
     }
 
     @Test("Qwen4ExpModel and ProbedTokenIterator handle rank-2 VLMProcessor tokens without triple-rank [1,1,N] reshape crash")
