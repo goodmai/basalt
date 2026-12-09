@@ -88,6 +88,11 @@ public struct ConvertModelSheet: View {
                 .fixedSize()
             }
             targetParameters(draft)
+            Picker("Container Format", selection: binding(draft, \.containerFormat, refreshOutput: true)) {
+                Text("Safetensors").tag(ModelContainerFormat.safetensors)
+                Text("BSLT (.bslt)").tag(ModelContainerFormat.bslt)
+            }
+            .pickerStyle(.segmented)
         }
         .padding(12)
         .adaptiveGlass(.chromeRegular, in: .rect(cornerRadius: 12))

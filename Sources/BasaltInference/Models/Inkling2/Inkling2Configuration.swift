@@ -6,10 +6,27 @@ struct Inkling2Configuration: Decodable, Sendable, Equatable {
         var coreEnd: Int
         var numPasses: Int
         var gateRank: Int
-        var isVarloop = false
+        var isVarloop: Bool
 
         enum CodingKeys: String, CodingKey {
             case coreStart = "core_start", coreEnd = "core_end", numPasses = "num_passes", gateRank = "gate_rank", isVarloop = "is_varloop"
+        }
+
+        init(coreStart: Int, coreEnd: Int, numPasses: Int, gateRank: Int, isVarloop: Bool = false) {
+            self.coreStart = coreStart
+            self.coreEnd = coreEnd
+            self.numPasses = numPasses
+            self.gateRank = gateRank
+            self.isVarloop = isVarloop
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            coreStart = try c.decode(Int.self, forKey: .coreStart)
+            coreEnd = try c.decode(Int.self, forKey: .coreEnd)
+            numPasses = try c.decode(Int.self, forKey: .numPasses)
+            gateRank = try c.decode(Int.self, forKey: .gateRank)
+            isVarloop = try c.decodeIfPresent(Bool.self, forKey: .isVarloop) ?? false
         }
     }
 

@@ -20,11 +20,16 @@ public enum ToolCallRepairer: Sendable {
     ) -> ToolCallOutput? {
         guard !truncated else { return nil }
         var payload = rawText
-        for tag in ["</tool_call>", "<end_function_call>", "<|call|>", "[TOOL_CALLS]", "<|function_call|>", "<|message_sep|>"] {
+        for tag in [
+            "</tool_call>", "<end_function_call>", "<|call|>", "[TOOL_CALLS]",
+            "<|function_call|>", "<|message_sep|>", "<|end_message|>", "<|content_model_end_sampling|>",
+        ] {
             payload = payload.replacingOccurrences(of: tag, with: "")
         }
-        // Mistral: `name[ARGS]{…}` — the arguments object follows the marker.
         if let args = payload.range(of: "[ARGS]") { payload = String(payload[args.upperBound...]) }
+        if let marker = payload.range(of: "<|content_invoke_tool_json|>") ?? payload.range(of: "<|content_invoke_tool_text|>") {
+            payload = String(payload[marker.upperBound...])
+        }
 
         let name: String
         let arguments: [String: Any]
@@ -34,9 +39,8 @@ public enum ToolCallRepairer: Sendable {
         } else if let parserName,
                   let repaired = repairJSON(payload),
                   let object = try? JSONSerialization.jsonObject(with: Data(repaired.utf8)) as? [String: Any] {
-            // The parser knew the name; the payload is the bare arguments object.
             name = parserName
-            arguments = object
+            arguments = (object["name"] as? String == parserName && object.count == 1) ? [:] : object
         } else {
             return nil
         }
@@ -102,16 +106,15 @@ public enum ToolCallRepairer: Sendable {
             return nil
         }
 
-        // Schema A: standard tool_call object `{"name": "...", "arguments": {...}}`
         if let name = json["name"] as? String {
-            if let args = json["arguments"] as? [String: Any] {
+            let rawArgs = json["arguments"] ?? json["args"] ?? json["parameters"]
+            if let args = rawArgs as? [String: Any] {
                 return (name, args)
-            } else if let argsStr = json["arguments"] as? String {
-                if let repairedArgs = repairJSON(argsStr),
-                   let argsData = repairedArgs.data(using: .utf8),
-                   let dict = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any] {
-                    return (name, dict)
-                }
+            } else if let argsStr = rawArgs as? String,
+                      let repairedArgs = repairJSON(argsStr),
+                      let argsData = repairedArgs.data(using: .utf8),
+                      let dict = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any] {
+                return (name, dict)
             }
         }
 

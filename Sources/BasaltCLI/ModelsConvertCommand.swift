@@ -4,6 +4,7 @@ import BasaltInference
 import Foundation
 
 extension WeightConverter.Format: ExpressibleByArgument {}
+extension ModelContainerFormat: ExpressibleByArgument {}
 extension GGUFImporter.Grid: ExpressibleByArgument {}
 extension SINQRecipe: ExpressibleByArgument {}
 extension PVTunePreset: ExpressibleByArgument {}
@@ -73,6 +74,9 @@ struct ConvertSubcommand: AsyncParsableCommand {
 
     @Option(name: .long, help: "mlx (default) or hf: dense tensors, no .scales/.biases, config.json without quantization")
     var format: WeightConverter.Format = .mlx
+
+    @Option(name: .long, help: "Unified --to container format (#1225): safetensors (default) or bslt")
+    var container: ModelContainerFormat = .safetensors
 
     @Option(name: .long, help: "With a .gguf source: the MLX checkpoint (directory or cached repo) of the same model, for config.json and the tokenizer")
     var template: String?

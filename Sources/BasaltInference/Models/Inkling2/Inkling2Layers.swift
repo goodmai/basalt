@@ -121,7 +121,7 @@ final class Inkling2MessageGate: Module {
             return states * rsqrt((states * states).mean(axis: -1, keepDims: true) + 1e-6)
         }
         let downDType = (downProj as? QuantizedLinear)?.scales.dtype ?? downProj.weight.dtype
-        let targetDType = downDType.isFloatingPoint ? downDType : .float32
+        let targetDType = downDType.isFloatingPoint ? downDType : (hidden.dtype.isFloatingPoint ? hidden.dtype : .float32)
         let joined = concatenated([unit(hidden), unit(message)], axis: -1).asType(targetDType)
         let reduced = downProj(joined)
         let forget = forgetProj(reduced).asType(.float32)

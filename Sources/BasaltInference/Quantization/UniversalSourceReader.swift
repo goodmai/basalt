@@ -28,11 +28,17 @@ package enum UniversalSourceReader {
         QuantAlignedInitManifest.configKey,
     ]
 
-    package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
-        let fm = FileManager.default
+    private static func detectContainerFileIfPresent(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint? {
         if directory.pathExtension.lowercased() == "gguf" {
-            let size = (try? fm.attributesOfItem(atPath: directory.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
+            let size = (try? FileManager.default.attributesOfItem(atPath: directory.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             return DetectedSourceCheckpoint(format: "gguf", effectiveBPW: 4.5, totalBytes: size, requiresCanonicalDecode: true)
+        }
+        return try detectBSLTIfPresent(at: directory)
+    }
+
+    package static func detect(at directory: URL) throws(BasaltError) -> DetectedSourceCheckpoint {
+        if let container = try detectContainerFileIfPresent(at: directory) {
+            return container
         }
         let rootCfg = directory.appending(component: "config.json")
         let transCfg = directory.appending(path: "transformer/config.json")
@@ -79,7 +85,7 @@ package enum UniversalSourceReader {
         return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
     }
 
-    private static func detectDenseDType(_ json: [String: Any]) -> String {
+    static func detectDenseDType(_ json: [String: Any]) -> String {
         let textCfg = json["text_config"] as? [String: Any]
         let rawDType = (json["torch_dtype"] as? String)
             ?? (json["dtype"] as? String)
@@ -90,7 +96,7 @@ package enum UniversalSourceReader {
         return isF16 ? "dense:f16" : "dense:bf16"
     }
 
-    private static func detectBasisManifest(_ json: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
+    static func detectBasisManifest(_ json: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
         if let fq = json["flatquant_quantization"] as? [String: Any] {
             let first = (fq["modules"] as? [String: [String: Any]])?.values.first
             let bits = (fq["bits"] as? Int) ?? (first?["bits"] as? Int) ?? 4
@@ -109,7 +115,7 @@ package enum UniversalSourceReader {
         return nil
     }
 
-    private static func detectMACaQ(_ macaq: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
+    static func detectMACaQ(_ macaq: [String: Any], bytes: Int64) -> DetectedSourceCheckpoint? {
         guard let modules = macaq["modules"] as? [String: [String: Any]],
               let firstKey = modules.keys.sorted().first,
               let first = modules[firstKey] else { return nil }
@@ -136,7 +142,7 @@ package enum UniversalSourceReader {
         return DetectedSourceCheckpoint(format: label, effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
     }
 
-    private static func detectStandardQuant(
+    static func detectStandardQuant(
         _ quant: [String: Any],
         json: [String: Any],
         at directory: URL,
@@ -182,10 +188,14 @@ package enum UniversalSourceReader {
 
     static func directoryWeightBytes(_ directory: URL) -> Int64 {
         let fm = FileManager.default
+        if directory.pathExtension.lowercased() == "bslt" {
+            let path = directory.resolvingSymlinksInPath().path
+            return (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+        }
         var total: Int64 = 0
         for sub in [directory, directory.appending(component: "transformer")] {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
-            for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") {
+            for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
                 let path = sub.appending(component: name).resolvingSymlinksInPath().path
                 total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
             }
@@ -206,6 +216,9 @@ extension UniversalSourceReader {
             throw BasaltError.invalidRequestStructure(
                 details: "Direct GGUF conversion requires config.json and tokenizer sidecars; import first with `basalt models convert <model.gguf> --template <hf-repo-or-dir> --out <dir>`."
             )
+        }
+        if detected.format.hasPrefix("bslt:") {
+            return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep)
         }
         if detected.format.hasPrefix("modelopt:") {
             return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)
@@ -365,7 +378,7 @@ extension UniversalSourceReader {
         }
     }
 
-    fileprivate static func copyNonWeightSidecars(from source: URL, to output: URL) throws {
+    static func copyNonWeightSidecars(from source: URL, to output: URL) throws {
         let fm = FileManager.default
         for name in try fm.contentsOfDirectory(atPath: source.path) where !name.hasPrefix(".") {
             let lower = name.lowercased()
@@ -374,7 +387,8 @@ extension UniversalSourceReader {
                   lower != Tucker3DGaugeConfig.codecFileName,
                   !lower.hasSuffix(".safetensors"),
                   !lower.hasSuffix(".safetensors.index.json"),
-                  !lower.hasSuffix(".gguf") else { continue }
+                  !lower.hasSuffix(".gguf"),
+                  !lower.hasSuffix(".bslt") else { continue }
             let file = source.appending(component: name).resolvingSymlinksInPath()
             guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
             try fm.copyItem(at: file, to: output.appending(component: name))

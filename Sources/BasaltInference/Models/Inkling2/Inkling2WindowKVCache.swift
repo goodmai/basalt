@@ -23,9 +23,13 @@ final class Inkling2WindowKVCache: KVCache {
     var state: [MLXArray] {
         get { [keys, values].compactMap { $0 } }
         set {
-            guard newValue.count == 2 else { (keys, values) = (nil, nil); return }
+            guard newValue.count == 2 else {
+                (keys, values, firstPosition, lastKeyStart) = (nil, nil, 0, 0)
+                return
+            }
             (keys, values) = (newValue[0], newValue[1])
-            firstPosition = offset - newValue[0].dim(2)
+            firstPosition = max(0, offset - newValue[0].dim(2))
+            lastKeyStart = firstPosition
         }
     }
 
@@ -33,7 +37,7 @@ final class Inkling2WindowKVCache: KVCache {
         get { [String(offset), String(firstPosition)] }
         set {
             guard newValue.count == 2, let stored = Int(newValue[0]), let first = Int(newValue[1]) else { return }
-            (offset, firstPosition) = (stored, first)
+            (offset, firstPosition, lastKeyStart) = (stored, first, first)
         }
     }
 
@@ -66,11 +70,12 @@ final class Inkling2WindowKVCache: KVCache {
 
     func trim(_ n: Int) -> Int {
         guard n > 0, let keys, let values else { return 0 }
-        let removable = min(n, keys.dim(2))
+        let removable = firstPosition == 0 ? min(n, keys.dim(2)) : min(n, max(0, keys.dim(2) - (window - 1)))
         let remaining = keys.dim(2) - removable
         if remaining == 0 {
             self.keys = nil
             self.values = nil
+            lastKeyStart = firstPosition
         } else {
             self.keys = keys[0..., 0..., ..<remaining, 0...]
             self.values = values[0..., 0..., ..<remaining, 0...]
@@ -85,7 +90,7 @@ final class Inkling2WindowKVCache: KVCache {
 
     func copy() -> any KVCache {
         let copied = Inkling2WindowKVCache(window: window)
-        (copied.keys, copied.values, copied.offset, copied.firstPosition) = (keys, values, offset, firstPosition)
+        (copied.keys, copied.values, copied.offset, copied.firstPosition, copied.lastKeyStart) = (keys, values, offset, firstPosition, lastKeyStart)
         return copied
     }
 }

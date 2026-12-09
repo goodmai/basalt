@@ -8,6 +8,7 @@ public enum ModelFamilyAliases {
     public static let llmModelTypes: [String] = [
         "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe",
         "deepseek", "deepseek_v2", "deepseek-v2", "deepseek_v3", "deepseek-v3", "hy_v3",
+        "gigachat4", "gigachat-4", "gigachat_4",
         "mimo", "mimo_v2_flash", "mimo-v2-flash",
         "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2",
         "bitnet", "bitnet_b1_58", "bitnet-b1.58",
@@ -176,7 +177,7 @@ struct ModelCapabilities: Equatable, Sendable {
                 path: path,
                 reason: "model_type '\(modelType)' caches the MLA latent (kv_lora_rank + qk_rope_head_dim per token, #924), and a quantized cache would mix it with per-head keys mid-sequence, so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
         }
-        if let modelType, [BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType].contains(modelType.lowercased()) {
+        if let modelType, ([BailingHybridModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType] + GigaChat4Model.supportedModelTypes).contains(modelType.lowercased()) {
             throw .modelConfigurationInvalid(
                 path: path,
                 reason: "model_type '\(modelType.lowercased())' stores an absorbed MLA latent KV cache (kv_lora_rank + qk_rope_head_dim), so --kv-bits cannot apply; serve it without --kv-bits or with --kv-bits auto")
@@ -281,6 +282,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (HyperConnectionModel.modelTypes, hyperConnection),
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
+            (GigaChat4Model.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (Qwen4Model.supportedModelTypes, mamba3),
             (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),

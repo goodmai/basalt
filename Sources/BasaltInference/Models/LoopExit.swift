@@ -30,7 +30,7 @@ extension HuginnTransformer: LoopExitCounting {}
 extension LoopExit {
     static func counter(of model: any LanguageModel) -> (any LoopExitCounting)? {
         if let ouro = model as? OuroModel { return ouro.model }
-        if let inkling = model as? Inkling2Model { return inkling.model.languageModel }
+        if let inkling = model as? Inkling2Model { return inkling.config.loop != nil ? inkling.model.languageModel : nil }
         if let huginn = model as? HuginnModel { return huginn.transformer }
         return nil
     }

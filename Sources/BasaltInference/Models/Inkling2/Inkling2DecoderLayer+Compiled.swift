@@ -20,7 +20,8 @@ enum Inkling2Fingerprint {
     static func linear(_ module: Linear?, into print: inout [ObjectIdentifier]) -> Bool {
         guard let module else { return true }
         guard linears.contains(ObjectIdentifier(type(of: module))) else { return false }
-        print += [ObjectIdentifier(module), ObjectIdentifier(module.weight)]
+        print.append(ObjectIdentifier(module))
+        print += module.parameters().flattened().map { ObjectIdentifier($0.1) }
         return true
     }
 
@@ -66,7 +67,7 @@ extension Inkling2DecoderLayer {
         let pre = preStep(hasMessages)(preArgs)
         let (keys, values, keyStart) = Inkling2Attention.store(pre[1], pre[2], in: cache, start: start)
         let prepared = Inkling2Prepared(queries: pre[0], keys: keys, values: values, bias: pre[3], sinks: pre[4], gate: pre[5])
-        let attended = attention.finish(prepared, keys: keys, values: values, distance: Inkling2Attention.distance(query: start, length: length, key: keyStart, count: keys.dim(2)))
+        let attended = attention.finish(prepared, keys: keys, values: values, positions: Inkling2Positions(query: start, key: keyStart))
         var postArgs = [attended, hidden, pre[8]]
         postArgs += (index > 0 ? [blocks!] : []) + (messages.map { [$0] } ?? [])
         postArgs += [states[2] ?? zeros(hidden.dim(-1)), states[3] ?? zeros(hidden.dim(-1))]

@@ -243,6 +243,9 @@
 "Convert & PV-Tune Model" = "Конвертация и PV-тюнинг модели";
 "Target Quantization" = "Целевой формат квантизации";
 "Format Family" = "Семейство формата";
+"Container Format" = "Формат контейнера";
+"Safetensors" = "Safetensors";
+"BSLT (.bslt)" = "BSLT (.bslt)";
 "MACaQ (Hadamard + Flip)" = "MACaQ (Адамар + Flip)";
 "MACaQ Learned Levels (16-LUT)" = "MACaQ выученные уровни (16-LUT)";
 "MACaQ Vector Codebook (4D VQ)" = "MACaQ векторный кодовый словарь (4D VQ)";

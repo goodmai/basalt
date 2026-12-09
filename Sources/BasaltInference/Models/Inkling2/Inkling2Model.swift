@@ -84,7 +84,8 @@ final class Inkling2TextModel: Module {
     }
 
     private func loopExitCaches(_ tokens: MLXArray, cache: [KVCache]?, plain: Bool) -> [KVCache]? {
-        guard loopExitThreshold != nil, plain, tokens.dim(-1) == 1, let cache, Inkling2LoopExit.copyable(cache) else { return nil }
+        guard config.loop != nil, loopExitThreshold != nil, plain, tokens.dim(-1) == 1,
+              let cache, cache.count == 2 * config.visitOrder.count, Inkling2LoopExit.copyable(cache) else { return nil }
         return cache
     }
 }

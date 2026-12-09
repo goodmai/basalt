@@ -7,9 +7,11 @@ enum Inkling2Checkpoint {
     static let messageGates = ["q", "k", "v", "mlp"]
 
     static func sanitized(_ weights: [String: MLXArray], config: Inkling2Configuration) -> [String: MLXArray] {
-        let dropped = weights.filter { key, _ in !(key.hasPrefix("vision_tower.") || key.hasPrefix("model.vision_tower.") || key.hasPrefix("mtp.")) }
-        guard dropped.keys.contains(where: { $0.hasPrefix("model.layers.") }) else { return dropped }
-        return fromOQ(dropped, config: config)
+        var dropped = weights.filter { key, _ in !(key.hasPrefix("vision_tower.") || key.hasPrefix("model.vision_tower.") || key.hasPrefix("mtp.")) }
+        dequantizeHFMXFP8(in: &dropped)
+        var mapped = dropped.keys.contains(where: { $0.hasPrefix("model.layers.") }) ? fromOQ(dropped, config: config) : dropped
+        normalizeExperts(in: &mapped, expertCount: config.experts)
+        return mapped
     }
 
     static func fromOQ(_ weights: [String: MLXArray], config: Inkling2Configuration) -> [String: MLXArray] {
@@ -74,6 +76,11 @@ enum Inkling2Checkpoint {
     }
 
     static func rows(_ value: MLXArray, _ part: String, _ pieces: [(String, Int)], prefix: String, into out: inout [String: MLXArray]) {
+        if part == "global_scale", value.ndim == 0 || value.size == 1 {
+            let scalar = value.reshaped([])
+            for (name, _) in pieces { out[prefix + name + "." + part] = scalar }
+            return
+        }
         var start = 0
         for (name, count) in pieces {
             out[prefix + name + "." + part] = value[start ..< (start + count)]
@@ -93,6 +100,57 @@ enum Inkling2Checkpoint {
         for (slot, gate) in messageGates.enumerated() {
             out[prefix + gate + "_message_gate.message_gate_proj.weight"] = value[slot][0..., ..<dims].transposed()
             out[prefix + gate + "_message_gate.forget_gate_proj.weight"] = value[slot][0..., dims...].transposed()
+        }
+    }
+
+    static func dequantizeHFMXFP8(in out: inout [String: MLXArray]) {
+        let dtype = preferredFloatDType(in: out)
+        for key in Array(out.keys) where key.hasSuffix(".weight_scale_inv") {
+            guard let scaleInv = out.removeValue(forKey: key) else { continue }
+            let weightKey = String(key.dropLast(".weight_scale_inv".count)) + ".weight"
+            if let weight = out[weightKey],
+               let decoded = try? UniversalSourceReader.dequantizeHFMXFP8(weight, scaleInv: scaleInv, dtype: dtype) {
+                out[weightKey] = decoded
+            }
+        }
+    }
+
+    private static func preferredFloatDType(in weights: [String: MLXArray]) -> DType {
+        for key in ["model.embed.weight", text + "embed_tokens.weight"] {
+            if let embed = weights[key], embed.dtype.isFloatingPoint { return embed.dtype }
+        }
+        return weights.values.first(where: { $0.dtype.isFloatingPoint })?.dtype ?? .bfloat16
+    }
+
+    static func normalizeExperts(in out: inout [String: MLXArray], expertCount: Int) {
+        stackUnstackedExperts(in: &out, expertCount: expertCount)
+        for key in Array(out.keys) where key.hasSuffix(".global_scale") {
+            if let value = out[key], value.ndim == 2, value.dim(1) == 1 {
+                out[key] = value.squeezed(axis: 1)
+            }
+        }
+    }
+
+    private static func stackUnstackedExperts(in out: inout [String: MLXArray], expertCount: Int) {
+        guard expertCount > 0 else { return }
+        var groups: Set<String> = []
+        for key in out.keys {
+            if let match = key.firstMatch(of: /^(.+\.mlp\.experts)\.\d+\.(w13|w2|gate_up_proj|down_proj)\./) {
+                groups.insert("\(match.1)|\(match.2)")
+            }
+        }
+        for group in groups {
+            let split = group.split(separator: "|", maxSplits: 1).map(String.init)
+            guard split.count == 2 else { continue }
+            let (base, proj) = (split[0], split[1])
+            let targetProj = proj == "w13" ? "gate_up_proj" : (proj == "w2" ? "down_proj" : proj)
+            for part in quantParts {
+                let keys = (0 ..< expertCount).map { "\(base).\($0).\(proj).\(part)" }
+                guard keys.allSatisfy({ out[$0] != nil }) else { continue }
+                let raw = keys.compactMap { out.removeValue(forKey: $0) }
+                let slices = part == "global_scale" ? raw.map { $0.ndim == 1 && $0.dim(0) == 1 ? $0.squeezed(axis: 0) : $0 } : raw
+                out["\(base).\(targetProj).\(part)"] = stacked(slices)
+            }
         }
     }
 }
