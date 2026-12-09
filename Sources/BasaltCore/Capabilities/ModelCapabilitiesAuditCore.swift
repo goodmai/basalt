@@ -53,6 +53,9 @@ public enum ModelCapabilitiesAuditCore {
         "lact", "lact_swiglu", "mamba2", "mamba3", "mamba_3", "mamba-3",
         "qwen3_next", "gdn2", "gated_deltanet_2", "gated-deltanet-2",
         "inkling2_loop", "inkling2", "iquestpltcoder",
+        "gigachat4", "gigachat-4", "gigachat_4",
+        "gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni",
+        "deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1",
     ]
 
     public static let vlmNoBatchModelTypes: Set<String> = [

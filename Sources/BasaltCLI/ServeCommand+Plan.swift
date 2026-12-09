@@ -71,20 +71,13 @@ extension ServeCommand {
             kvPrecision: kvCache.bits?.budgetPrecision,
             kvZones: kvCache.zones
         )
-        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
-            directory: chatDirectory, workingSetBudget: ByteCount(budget), kvBytes: kvBytes,
-            explicit: expertStreaming.setting, disabled: expertStreaming.disabled)
-        let resident: ByteCount = if let resolvedStreaming {
-            if let stacked = ModelFitAnalyzer.stackedExperts(in: chatDirectory),
-               let footprint = ExpertStreamingFootprint(
-                   residentWeights: stacked.residentWeights, expertBytes: stacked.expertBytes, kv: kvBytes, host: host, streaming: resolvedStreaming) {
-                footprint.residentWeights + footprint.expertCache
-            } else {
-                resolvedStreaming.residentBytes(weights: weights, modelId: targetModel)
-            }
-        } else {
-            weights
-        }
+        let resident = chatResidentBytes(
+            chatDirectory: chatDirectory,
+            weights: weights,
+            budget: budget,
+            kvBytes: kvBytes,
+            host: host
+        )
         let chat = Workload(name: model ?? chatPath.split(separator: "/").last.map(String.init) ?? chatPath, role: "chat", unit: .gpu, kind: .decode, residentBytes: resident.rawValue)
         let perceive = [(pipeline.ocrModel, paths.ocr), (pipeline.audioModel, paths.audio)].compactMap { model, path in
             path.map { Self.perceiveWorkload(model ?? $0, path: $0) }
@@ -98,5 +91,46 @@ extension ServeCommand {
             throw ExitCode.failure
         }
         return verdict
+    }
+
+    func chatResidentBytes(
+        chatDirectory: URL,
+        weights: ByteCount,
+        budget: Int64,
+        kvBytes: ByteCount,
+        host: ExpertArenaHost
+    ) -> ByteCount {
+        let budgetBytes = ByteCount(max(0, budget))
+        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
+            directory: chatDirectory,
+            workingSetBudget: budgetBytes,
+            kvBytes: kvBytes,
+            explicit: expertStreaming.setting,
+            disabled: expertStreaming.disabled
+        )
+        if let resolvedStreaming {
+            if let stacked = ModelFitAnalyzer.stackedExperts(in: chatDirectory),
+               let footprint = ExpertStreamingFootprint(
+                   residentWeights: stacked.residentWeights,
+                   expertBytes: stacked.expertBytes,
+                   kv: kvBytes,
+                   host: host,
+                   streaming: resolvedStreaming
+               ) {
+                return footprint.residentWeights + footprint.expertCache
+            }
+            return resolvedStreaming.residentBytes(weights: weights, modelId: targetModel)
+        }
+        let useDiskPLE = experimental.pleOnDisk
+            || ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(
+                directory: chatDirectory,
+                workingSetBudget: budgetBytes,
+                kvBytes: kvBytes
+            )
+        if useDiskPLE {
+            let ssdExcluded = ModelFitAnalyzer.ssdResidentBytes(in: chatDirectory, perLayerTableOnDisk: true)
+            return ByteCount(max(0, weights.rawValue - ssdExcluded.rawValue))
+        }
+        return weights
     }
 }
