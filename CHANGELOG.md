@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.17.0 — 2026-12-09
+
+Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
+
+### Adaptive Runtime, `.bslt` RFC-001 & Day-0 Infrastructure (`BSL-101..402`)
+- **Topology Scanner, Introspector & Dynamic Graph Compiler (`BSL-101..103`, #1217, #1218, #1233–#1235).** Zero-copy `mmap` safetensors `TensorTopologyScanner`, deterministic `ArchitectureIntrospector` (demoting static classes to overrides), and lazy-weight `DynamicGraphAssembler` with uniform `HiddenStateTap` / `DraftHeadBinding`.
+- **UMA Memory Governor, Outlier Quant Policy & Adaptive KV (`BSL-201..203`, #1214, #1235, #1239).** Actor-isolated `MemoryGovernor` enforcing macOS `0.85` / iOS `0.75` UMA ceilings (`UMACapacityPlanner`), deterministic `QuantizationPolicyEngine` + `QuantizationParetoCore` + Zero-Swap Watchdog, and thermal/memory-pressure `AdaptiveKVScheduler` across TieredKV L0/L1/L2.
+- **Enterprise Determinism, `.bslt` RFC-001 & Day-0 CI (`BSL-301..402`, #1222–#1228, #1239, #1240).** `basalt explain` (`ExecutionPlanManifest`), `basalt lock` + startup `LockfileVerifier`, frozen 16 KiB-aligned `.bslt` [RFC-001](docs/rfc/RFC-001.md) container with Swift & Python parsers, `basalt-export` + `DeclarativeIRInterpreter`, and `basalt conformance run`.
+
+### Qwen4 MACaQ Streaming Boost & Expanded Model Coverage (219 `model_type`s)
+- **Qwen4-35B-A3B MACaQ & `--expert-streaming` (`#1205`, `#1231`, `#1232`, `#1242`, `#1244`, `#1245`).** Fused Qwen4 Metal primitives, sparse MoE router, and `NR=4` `MACaQFusedMatmul` run `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX` resident at `16.1 GB` (`34.27–37.72 tok/s` decode, `128.95 tok/s` prefill) and under `--expert-streaming` at `13.2 GB` with disk-backed `NGramRowStore` PLE (`26.35–26.56 tok/s` decode). Zero-copy coalesced parallel `InFlight` reads, layer-local `(routed, ids)` memoization, zero-weight-copy activation sorting, and split-overflow prefill dispatch lift streaming `T1_cold_80` TTFT `1.984 → 1.798 s` (`25.75 → 28.46 tok/s`), `T2_warm_80` prefill `41.90 → 45.04 tok/s`, and `T3_warm_530` (707 tokens) wall `3.467 → 2.879 s` (`169.01 → 202.23 tok/s`) while cutting SSD traffic `-47.3%` (`3.087 → 1.626 GB`).
+- **New Architectures & Multimodal Coverage (`#642`, `#650`, `#670`, `#824`, `#894`, `#895`, `#896`, `#920`, `#974`, `#1234`–`#1241`, `#1244`).** Added/synced `GigaChat4`, `GigaChat3.5-Omni`, `DeepSeek-V4/V4.1`, `DeepSeek-V1` (`GigaChat-20B-A3B` verified on 24 GB), `Ling-3.0-tiny`, `Inkling 2` P1–P3, `Granite Docling V2`, `DeepSeek-VL2`, `Unlimited-SVG`, `Lumine 2`, `MedGemma 2`, `CellGemma`, `MiniCPM5`, `FLUNG`, `PHOTON`, `Hy-MT3` (`chrF++` + 8-bit 30B fit), and `Qwen3-Coder-Next` 512-router + GGUF, syncing `HFReadinessClassifier.knownGoTypes` to **219** `model_type`s.
+- **Gemma 4 D=512 Prefill (`#768`, `#1240`).** Verified blocked unfused `#997` (`38.377 s` / `20.601 tok/s`) vs opt-in `BASALT_EXPERIMENTAL_FUSED_PREFILL_D512=1` (`48.453 s` / `19.895 tok/s`) at 8K on M4 Pro 24 GB; unfused remains default.
+
+### Monograph 3 (`28/28`), `Model X-Ray (Glass-Box)`, Solver & Hygiene
+- **Monograph 3 Complete Coverage (`28/28`, `#1175`–`#1204`, `#1213`, `#1230`, `#1233`, `#1234`, `#1243`, `#1245`).** Published *Interpretability via feature interactions and additive models (2006–2027)* across 6 UN languages + 9-lang monograph CLI/HF tooling (`#1215`) and wired all 28/28 mechanisms end-to-end across CLI, REST, and MCP (`BasaltAdditive` + deterministic `BasaltAdditiveMLX` `basalt additive neural` / `/v1/additive/neural` / `additive_neural`, plus `xray` glass-box XAI, `SARM`, `SHAP-RM`, `Auto-Rubric`, `Poly/Odd/ProxySHAP`, `TN-SHAP`, `Metagame`, `Amari-ANOVA`, `do-Shapley`, and `SurvSHAP-IQ`).
+- **Compose v3, TS Solver v3, NNUE & Ring Attention P3 (`#898`, `#1000`, `#1064`–`#1067`, `#1115`, `#1182`, `#1206`, `#1241`).** GraphQL ReadModel + Compose v3 Generator/Search, Moshi/Mimi duplex scaffold, TS Solver v3 384/512-dim + Rubik 2x2–5x5 + transposition PUCT, NNUE FullThreats + SCReLU, Ring Attention P3 JACCL cluster, and self-fix audit rules `DJ-14..DJ-16` (`#1207`, `#1216`).
+
 ## 0.16.0 — 2026-12-07
 
 Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
