@@ -522,7 +522,7 @@ struct VideoFrameSamplerAndAliasesTests {
         #expect(ModelCapabilities.of(modelType: "falcon_h1")?.allows(.batchedDecode) == false)
         #expect(ModelCapabilities.of(modelType: "deepseek_v3")?.allows(.promptCacheReuse) == true)
         #expect(ModelCapabilities.of(modelType: "deepseek-v3")?.allows(.kvQuantization) == false)
-        #expect(ModelCapabilities.of(modelType: "deepseek_v2") == nil)
-        #expect(ModelCapabilities.of(modelType: "bitnet") == nil)
+        #expect(ModelCapabilities.of(modelType: "deepseek_v2")?.allows(.kvQuantization) == true)
+        #expect(ModelCapabilities.of(modelType: "bitnet")?.allows(.kvQuantization) == false)
     }
 }

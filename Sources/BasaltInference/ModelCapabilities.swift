@@ -17,6 +17,8 @@ public enum ModelFamilyAliases {
 
     public static let vlmModelTypes: [String] = [
         "lfm2_vl", "lfm2-vl", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni",
+        "granite_docling", "granite-docling", "granite_docling_v2",
+        "deepseek_vl_v2", "deepseek-vl-v2", "unlimited_svg", "unlimited-svg",
     ]
 
     public static func registerAll() async {
@@ -220,62 +222,83 @@ struct ModelCapabilities: Equatable, Sendable {
         "unverified model family '\(modelType ?? "no model_type")': features \(Feature.allCases.map(\.rawValue).joined(separator: ", ")) stay off"
     }
 
-    static let families: [String: ModelCapabilities] = {
+    static let families: [String: ModelCapabilities] = Dictionary(
+        uniqueKeysWithValues: (coreCapabilityRows() + specializedCapabilityRows()).flatMap { types, cap in
+            types.map { ($0, cap) }
+        }
+    )
+
+    private static func coreCapabilityRows() -> [([String], ModelCapabilities)] {
         let all = Set(Feature.allCases)
         let attention = ModelCapabilities(verified: all.subtracting([.mtp]))
+        let vlmNoBatch = ModelCapabilities(verified: all.subtracting([.mtp, .batchedDecode]))
         let qwen35 = ModelCapabilities(verified: all.subtracting([.cacheBlend]))
         let recurrent = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))
         let nemotron = ModelCapabilities(verified: all.subtracting([.cacheBlend]))
         let gemma3 = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .batchedDecode]))
         let gemma4 = ModelCapabilities(verified: all.subtracting([.mtp]))
         let gemma4Drafting = ModelCapabilities(verified: all)
+        let standardAttention: [String] = [
+            "llama", "qwen2", "qwen3", "qwen3_moe", "mistral", "mixtral", "phi", "phi3", "phimoe", "gemma",
+            "glm4", "glm4_moe", "deepseek_v2", "deepseek-v2", "granite", "helium", "internlm2", "cohere",
+            "starcoder2", "minicpm", "nanbeige", "openelm", "acereason", "smollm3", "ernie4_5", "olmoe",
+            "olmo2", "bailing_moe", "nanochat", "lille-130m", "mimo", "minimax", "minimax_m1", "minimax-m1",
+            "minimax_m2", "minimax-m2", "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense",
+            "paligemma", "idefics3", "smolvlm", "fastvlm", "llava_qwen2", "pixtral",
+        ]
+        let recurrentTypes: [String] = [
+            NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm2_vl", "lfm2-vl", "lfm3", "lfm-3",
+            "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni",
+            "mimo_v2_flash", "mimo-v2-flash", "mistral3", "afmoe", "exaone4", "olmo3", "granitemoehybrid",
+            "jamba", RicursiveModel.modelType, RicursiveModel.aliasModelType, "rcr",
+            MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer",
+        ]
+        return [
+            (standardAttention + GraniteDoclingModel.supportedModelTypes + DeepseekVLV2Model.supportedModelTypes, attention),
+            (["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_vl_moe", "glm_ocr"], vlmNoBatch),
+            (qwen35DenseModelTypes + [PrismHadamard.modelType, "lumine2", "lumine_2", "lumine2_en"] + qwen35MoEModelTypes, qwen35),
+            ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
+            (recurrentTypes, recurrent),
+            (["gemma3", "gemma3_text"], gemma3),
+            (["gemma4_text", "gemma4_unified_text", "cellgemma", "cellgemma_e4b"], gemma4),
+            (["gemma4", "gemma4_unified", "gemma4_moe"], gemma4Drafting),
+        ]
+    }
+
+    private static func specializedCapabilityRows() -> [([String], ModelCapabilities)] {
+        let all = Set(Feature.allCases)
+        let attention = ModelCapabilities(verified: all.subtracting([.mtp]))
         let flint = ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .kvQuantization, .grammarJumpForward])
         let falconH1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .kvQuantization, .grammarJumpForward])
-        let bailingHybrid = ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])
         let rwkv7 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
         let hyperConnection = ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .kvQuantization, .quest, .grammarJumpForward])
         let mamba3 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
-        let gdn2 = ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])
         let raon1 = ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .grammarJumpForward])
-        let qwen4 = ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])
-        let qwen4Exp = ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])
-        let table: [([String], ModelCapabilities)] = [
-            (["llama", "qwen3", "qwen3_moe", "mimo", "minimax", "minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2", "hunyuan", "hunyuan_mt", "hunyuan-mt", "hunyuan_v1_dense"], attention),
-            (qwen35DenseModelTypes + [PrismHadamard.modelType], qwen35),
-            (qwen35MoEModelTypes, qwen35),
-            ([NemotronLightningModel.modelType, NemotronLightningModel.aliasModelType, "nemotron-lightning"], nemotron),
-            ([NemotronTranscribeModel.modelType, "lfm2", "lfm2_moe", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio", "lfm3_omni", "lfm3-omni", "mimo_v2_flash", "mimo-v2-flash", RicursiveModel.modelType, RicursiveModel.aliasModelType, MuseGlimmerTextModel.multimodalModelType, MuseGlimmerTextModel.modelType, "muse-glimmer"], recurrent),
-            (["gemma3", "gemma3_text"], gemma3),
-            (["gemma4_text", "gemma4_unified_text"], gemma4),
-            (["gemma4", "gemma4_unified"], gemma4Drafting),
-            ([FlintModel.modelType], flint),
-            ([OuroModel.modelType], flint),
-            ([HuginnModel.modelType], flint),
-            ([PLTModel.modelType], ModelCapabilities(verified: [.speculativeLookup, .promptCacheReuse, .grammarJumpForward])),
+        let attentionNoKV = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))
+        return [
+            ([FlintModel.modelType, OuroModel.modelType, HuginnModel.modelType, "gpt_oss"], flint),
+            (["gemma3n", PLTModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon1),
             (HyperConnectionModel.modelTypes, hyperConnection),
             (["falcon_h1", "falcon-h1"], falconH1),
-            ([BailingHybridModel.modelType], bailingHybrid),
-            ([Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon1),
-            (Qwen4Model.supportedModelTypes, qwen4),
-            (Qwen4ExpModel.supportedModelTypes, qwen4Exp),
+            ([BailingHybridModel.modelType], ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
+            (Qwen4Model.supportedModelTypes, mamba3),
+            (Qwen4ExpModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (AliceAIModel.supportedModelTypes, ModelCapabilities(verified: [.mtp, .promptCacheReuse, .grammarJumpForward])),
             (["deepseek_v3", "deepseek-v3"], ModelCapabilities(verified: [.speculativeLookup, .batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             (["hy_v3", "deepseek"], attention),
             ([RWKV7Model.modelType, XLSTMModel.modelType, RetNetModel.modelType], rwkv7),
-            (Mamba3Model.supportedModelTypes, mamba3),
-            (GatedDeltaNet2Model.supportedModelTypes, gdn2),
-            (["qwen3_next"], mamba3),
+            (Mamba3Model.supportedModelTypes + ["mamba2", "qwen3_next"], mamba3),
+            (GatedDeltaNet2Model.supportedModelTypes, ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
             ([TTTModel.modelType] + TitansModel.modelTypes + LaCTModel.modelTypes, rwkv7),
             (Inkling2Model.modelTypes, ModelCapabilities(verified: [.speculativeLookup, .mtp, .promptCacheReuse, .grammarJumpForward])),
-            ([PaddleOCRVL.modelType], ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))),
-            ([DeepSeekOCR.modelType, DeepSeekOCR2.modelType], ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))),
+            ([PaddleOCRVL.modelType, DeepSeekOCR.modelType, DeepSeekOCR2.modelType, "gemma2", "apertus", "bitnet", "bitnet_b1_58", "bitnet-b1.58", "glm4_moe_lite"], attentionNoKV),
+            (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),
             (MoshiModel.supportedModelTypes, attention),
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
-            (FLUNGModel.supportedModelTypes, ModelCapabilities(verified: [])),
-            (PHOTONModel.supportedModelTypes, ModelCapabilities(verified: [.promptCacheReuse, .grammarJumpForward])),
+            (FLUNGModel.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType], ModelCapabilities(verified: [])),
+            (PHOTONModel.supportedModelTypes, mamba3),
         ]
-        return Dictionary(uniqueKeysWithValues: table.flatMap { types, capabilities in types.map { ($0, capabilities) } })
-    }()
+    }
 }
 
 package struct Qwen3VariantProcessorLoadingResolver: VLMProcessorLoadingResolver {

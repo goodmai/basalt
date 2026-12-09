@@ -30,6 +30,14 @@ package enum HFError: Error, LocalizedError {
         case .apiError(let code):
             return "HuggingFace API error: HTTP \(code)"
         case .unauthorized(let repoId, let statusCode):
+            if repoId.lowercased().contains("medgemma"),
+               let diagnostic = HAIDEFGatedAccessDiagnostic.build(
+                   repoId: repoId,
+                   statusCode: statusCode,
+                   hasToken: statusCode == 403
+               ) {
+                return diagnostic.formattedMessage
+            }
             if statusCode == 403 {
                 return "Access denied (HTTP 403) for \(repoId): repository is private or gated. Accept its license on Hugging Face and authenticate with --token, HF_TOKEN, or `hf auth login`."
             }

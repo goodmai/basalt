@@ -6,6 +6,7 @@ public struct OCRRecipe: Sendable, Equatable {
         case minerU = "MinerU2.5"
         case paddleOCR = "PaddleOCR-VL"
         case deepSeekOCR = "DeepSeek-OCR"
+        case graniteDocling = "Granite-Docling"
     }
 
     public enum Step: Sendable, Equatable {
@@ -33,6 +34,7 @@ public struct OCRRecipe: Sendable, Equatable {
         case "glm_ocr": OCRRecipe(family: .glmOCR)
         case "paddleocr_vl": OCRRecipe(family: .paddleOCR)
         case "deepseekocr", "deepseekocr_2": OCRRecipe(family: .deepSeekOCR)
+        case "granite_docling", "granite-docling", "granite_docling_v2": OCRRecipe(family: .graniteDocling)
         case "qwen2_vl" where hints.contains(where: { $0.lowercased().contains("mineru") }): OCRRecipe(family: .minerU)
         default: nil
         }
@@ -44,6 +46,7 @@ public struct OCRRecipe: Sendable, Equatable {
         case .minerU: Self.minerUStep(task)
         case .paddleOCR: Self.paddleStep(task)
         case .deepSeekOCR: try Self.deepSeekStep(task)
+        case .graniteDocling: Self.graniteDoclingStep(task)
         }
     }
 
@@ -82,6 +85,16 @@ public struct OCRRecipe: Sendable, Equatable {
         }
     }
 
+    static func graniteDoclingStep(_ task: OCRTask) -> Step {
+        switch task {
+        case .document: .recognize(prompt: "Convert this page to doclang.", blockType: "text")
+        case .text: .recognize(prompt: "Convert this text to doclang.", blockType: "text")
+        case .table: .recognize(prompt: "Convert this table to OTSL.", blockType: "table")
+        case .formula: .recognize(prompt: "Convert this formula to LaTeX.", blockType: "equation")
+        case .chart: .recognize(prompt: "Convert this chart to doclang.", blockType: "chart")
+        }
+    }
+
     static func minerUStep(_ task: OCRTask) -> Step {
         switch task {
         case .document: .layout(prompt: MinerULayout.layoutPrompt, side: MinerULayout.layoutSide)
@@ -102,7 +115,7 @@ public struct OCRRecipe: Sendable, Equatable {
         case (.glmOCR, _): request.repetitionPenalty = 1.1
         case (.minerU, .recognition): request.presencePenalty = 1
         case (.deepSeekOCR, _): request.ocrMode = OCRMode(resolution: resolution ?? .gundam, grounding: grounded)
-        case (.minerU, .layout), (.paddleOCR, _): break
+        case (.minerU, .layout), (.paddleOCR, _), (.graniteDocling, _): break
         }
         return request.withOrigin(Self.origin)
     }
@@ -110,8 +123,10 @@ public struct OCRRecipe: Sendable, Equatable {
     public func finished(_ output: String, blockType: String) -> String {
         let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
         switch (family, blockType) {
-        case (.minerU, "table"), (.paddleOCR, "table"): return OTSLTable.html(text)
+        case (.minerU, "table"), (.paddleOCR, "table"), (.graniteDocling, "table"): return OTSLTable.html(text)
         case (.minerU, "equation"): return MinerULayout.bracketed(text)
+        case (.graniteDocling, "equation"): return GraniteDocLang.cleanLaTeX(text)
+        case (.graniteDocling, _): return GraniteDocLang.extractMarkdown(text, sortByReadingOrder: true)
         default: return text
         }
     }

@@ -43,7 +43,7 @@ struct KVBitsRefusalTests {
         }
         for modelType in Self.trappingTypes {
             #expect(throws: Never.self) { try ModelCapabilities.refuseUnverifiedKVBits(nil, modelType: modelType, path: "") }
-            #expect(ModelCapabilities.of(modelType: modelType) == nil)
+            #expect(ModelCapabilities.of(modelType: modelType)?.allows(.kvQuantization) == false)
         }
     }
 
