@@ -98,6 +98,7 @@ package enum ResidentExpertRoutingTap {
         for (path, module) in model.namedModules() {
             guard let sw = module as? SwitchLinear,
                   !(sw is StreamedSwitchLinear),
+                  !(sw is MACaQStreamedSwitchLinear),
                   !(sw is ResidentExpertTapMarker),
                   isExactTappable(sw),
                   let experts = expertCount(of: sw) else {

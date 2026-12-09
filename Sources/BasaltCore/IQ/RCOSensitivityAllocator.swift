@@ -24,6 +24,7 @@ public struct RCOSensitivityAllocator: Sendable {
             "lm_head": .lmHead,
             "gate": .router,
             "moe_gate": .router,
+            "shared_expert_gate": .router,
             "v_proj": .attentionValue,
         ]
 

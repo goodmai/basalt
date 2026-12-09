@@ -86,7 +86,7 @@ package struct GGUFImporter: Sendable {
         let groupSize: Int
     }
 
-    private struct ImportedTensorResult {
+    struct ImportedTensorResult {
         let arrays: [String: MLXArray]
         let native: (base: String, entry: GGUFNativeLoader.Entry)?
         let layerQuant: (base: String, quant: LayerQuant)?
@@ -102,11 +102,15 @@ package struct GGUFImporter: Sendable {
                file.tensor(String(tensor.name.dropLast(".pre_scale".count)) + ".weight") != nil {
                 continue
             }
+            if isConsumedQwen3NextCompanion(tensor.name) {
+                continue
+            }
             guard let plan = layout.plan(tensor) else {
                 summary.skipped.append(tensor.name)
                 continue
             }
-            let result = try importTensorArrays(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
+            let result = try importQwen3NextSplit(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
+                ?? importTensorArrays(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
             if let lq = result.layerQuant { layers[lq.base] = lq.quant }
             if let nat = result.native { natives[nat.base] = nat.entry }
             summary.tensors += 1
@@ -138,15 +142,11 @@ package struct GGUFImporter: Sendable {
             if let preTensor {
                 built[base + ".pre_scale"] = MLXArray(file.floats(preTensor), [preTensor.count])
             }
-            let entry = GGUFNativeLoader.Entry(
-                type: tensor.type.name,
-                inputOrder: built[base + ".input_order"] == nil ? nil : true,
-                hadamardBlock: preTensor != nil ? macaqBlock : nil,
-                preScale: preTensor != nil ? true : nil)
+            let entry = makeNativePackEntry(tensor: tensor, built: built, base: base, hasPreScale: preTensor != nil, macaqBlock: macaqBlock)
             summary.types[tensor.type.name, default: 0] += 1
             return ImportedTensorResult(arrays: built, native: (base, entry), layerQuant: nil)
         }
-        let bits = (grid == .native && tensor.dims.count != 3) ? nil : plan.bits.map { max($0, minimumBits) }
+        let bits = resolvedQuantBits(for: tensor, plan: plan)
         let arrays = convert(tensor, plan, bits: bits, preScale: preTensor, macaqBlock: macaqBlock)
         var layerQuant: (base: String, quant: LayerQuant)?
         if let bits {
@@ -245,6 +245,23 @@ extension GGUFImporter {
         var inverse = [Int](repeating: 0, count: order.count)
         for (index, value) in order.enumerated() { inverse[value] = index }
         return inverse
+    }
+
+    private func resolvedQuantBits(for tensor: GGUFTensor, plan: GGUFTensorPlan) -> Int? {
+        if grid == .native && (tensor.dims.count != 3 || tensor.type.block.elements == 1) {
+            return nil
+        }
+        return plan.bits.map { max($0, minimumBits) }
+    }
+
+    private func makeNativePackEntry(
+        tensor: GGUFTensor, built: [String: MLXArray], base: String, hasPreScale: Bool, macaqBlock: Int?
+    ) -> GGUFNativeLoader.Entry {
+        GGUFNativeLoader.Entry(
+            type: tensor.type.name,
+            inputOrder: built[base + ".input_order"] == nil ? nil : true,
+            hadamardBlock: hasPreScale ? macaqBlock : nil,
+            preScale: hasPreScale ? true : nil)
     }
 }
 

@@ -6,7 +6,8 @@ public enum ImageSynthesizerLoader {
         identifier: String,
         directory: URL,
         sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil,
-        externalDecoderDirectory: URL? = nil
+        externalDecoderDirectory: URL? = nil,
+        requireStrictTokenizers: Bool = false
     ) async throws -> any ImageSynthesizer {
         try Task.checkCancellation()
         let (descriptor, _) = try ImageRunnerCore.parseDirectoryConfig(
@@ -20,14 +21,16 @@ public enum ImageSynthesizerLoader {
                 directory: directory,
                 identifier: identifier,
                 sharedTextEmbedder: sharedTextEmbedder,
-                externalDecoderDirectory: externalDecoderDirectory
+                externalDecoderDirectory: externalDecoderDirectory,
+                requireStrictTokenizers: requireStrictTokenizers
             )
         case .s3DiT, .step1XReasonEdit:
             return try S3DiTSynthesizer(
                 directory: directory,
                 identifier: identifier,
                 sharedTextEmbedder: sharedTextEmbedder,
-                externalDecoderDirectory: externalDecoderDirectory
+                externalDecoderDirectory: externalDecoderDirectory,
+                requireStrictTokenizers: requireStrictTokenizers
             )
         case .pixelDiT, .linearSana, .ternaryBitNet, .unifiedMoT, .audioToImage:
             return try PixelDiTSynthesizer(

@@ -354,6 +354,10 @@ extension LearnedLevelsMetal {
             } else if let layer = module as? MACaQSwitchLinear, layer.levels != nil {
                 layer.useLearnedLevelsKernel = enabled
                 count += 1
+            } else if let layer = module as? MACaQStreamedSwitchLinear,
+                      layer.sharedLevels != nil || layer.store.layouts[layer.module].macaq?.levels != nil {
+                layer.useLearnedLevelsKernel = enabled
+                count += 1
             }
         }
         return (count, downgraded)

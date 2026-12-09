@@ -144,6 +144,7 @@ public actor S3DiTSynthesizer: ImageStepRunner {
     public nonisolated let descriptor: ImageModelDescriptor
     nonisolated let config: ImageDiTConfig
     package nonisolated let strictLoadReport: ImageStrictLoadReport?
+    package nonisolated var hasLoadedTokenizer: Bool { tokenizer.hasLoadedVocabulary }
     private let tokenizer: DiffusionPromptTokenizer
     private let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
     private var module: S3DiTModule?
@@ -176,7 +177,8 @@ public actor S3DiTSynthesizer: ImageStepRunner {
         directory: URL,
         identifier: String,
         sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil,
-        externalDecoderDirectory: URL? = nil
+        externalDecoderDirectory: URL? = nil,
+        requireStrictTokenizers: Bool = false
     ) throws(BasaltError) {
         let (resolvedDesc, resolvedCfg) = try ImageRunnerCore.parseDirectoryConfig(
             directory: directory,
@@ -187,11 +189,19 @@ public actor S3DiTSynthesizer: ImageStepRunner {
         self.descriptor = resolvedDesc
         self.config = resolvedCfg
         self.sharedTextEmbedder = sharedTextEmbedder
-        self.tokenizer = DiffusionPromptTokenizer.load(
-            in: directory,
-            subdirectories: ["tokenizer", "text_encoder"],
-            fallbackVocabSize: resolvedCfg.qwen3Text.vocabSize
-        )
+        if requireStrictTokenizers {
+            self.tokenizer = try DiffusionPromptTokenizer.loadStrict(
+                in: directory,
+                subdirectories: ["tokenizer", "text_encoder"],
+                fallbackVocabSize: resolvedCfg.qwen3Text.vocabSize
+            )
+        } else {
+            self.tokenizer = DiffusionPromptTokenizer.load(
+                in: directory,
+                subdirectories: ["tokenizer", "text_encoder"],
+                fallbackVocabSize: resolvedCfg.qwen3Text.vocabSize
+            )
+        }
         let useReason = resolvedDesc.family == .step1XReasonEdit
         let built = S3DiTModule(
             config: resolvedCfg,

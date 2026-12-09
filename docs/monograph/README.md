@@ -2,62 +2,61 @@
 
 This directory contains chronological technical monographs accompanying `basalt`, pairing historical taxonomy and mathematical foundations with a live implementation matrix (`Appendix C` / `Приложение В`) mapped to `Sources/` and GitHub problem-book tracking issues.
 
+## Complete 9-language monograph matrix (`en, ru, zh, es, fr, ar, ja, id, sw`)
+
+All three monographs target full 9-language parity across the 6 UN languages (`ru`, `en`, `zh`, `es`, `fr`, `ar` — checked in) plus `ja`, `id`, and `sw` (synced via `swift scripts/translate_docs.swift --monographs --locales ja,id,sw` and published to Hugging Face and `basalt-site` via `python3 scripts/publish_monographs_hf.py`). Where translations differ, the Russian text (`*.ru.md`) is authoritative. Formulas are images in [images/](images/), shared across all languages.
+
+| Code | Language | Monograph 1 (`evo`) | Monograph 2 (`finetune`) | Monograph 3 (`additive`) | Status |
+|---|---|---|---|---|---|
+| `ru` | Русский (original) | [evo.ru.md](evo.ru.md) | [finetune.ru.md](finetune.ru.md) | [additive.ru.md](additive.ru.md) | Authoritative source |
+| `en` | English | [evo.en.md](evo.en.md) | [finetune.en.md](finetune.en.md) | [additive.en.md](additive.en.md) | Checked in |
+| `zh` | 中文 | [evo.zh.md](evo.zh.md) | [finetune.zh.md](finetune.zh.md) | [additive.zh.md](additive.zh.md) | Checked in |
+| `es` | Español | [evo.es.md](evo.es.md) | [finetune.es.md](finetune.es.md) | [additive.es.md](additive.es.md) | Checked in |
+| `fr` | Français | [evo.fr.md](evo.fr.md) | [finetune.fr.md](finetune.fr.md) | [additive.fr.md](additive.fr.md) | Checked in |
+| `ar` | العربية | [evo.ar.md](evo.ar.md) | [finetune.ar.md](finetune.ar.md) | [additive.ar.md](additive.ar.md) | Checked in |
+| `ja` | 日本語 | `evo.ja.md` | `finetune.ja.md` | `additive.ja.md` | `--monographs` sync target |
+| `id` | Bahasa Indonesia | `evo.id.md` | `finetune.id.md` | `additive.id.md` | `--monographs` sync target |
+| `sw` | Kiswahili | `evo.sw.md` | `finetune.sw.md` | `additive.sw.md` | `--monographs` sync target |
+
 ## 1. Evolution of neural network architectures, mathematical mechanisms and training algorithms (1958–2027)
 
-One chapter per year from the Mark I perceptron (1958) to the sparse hybrid, full-duplex speech and recurrent-depth diffusion models of 2026–2027, with a glossary of tensor notation, summary tables of architectures and benchmarks (Appendix A), twelve reference PyTorch listings (Appendix B), a table of what basalt already runs (Appendix C, tracked in issue [#816](https://github.com/goodmai/basalt/issues/816)) and a bibliography of 445 numbered sources.
+One chapter per year from the Mark I perceptron (1958) to the sparse hybrid, full-duplex speech, adaptive runtime (`BSL-101..402`), and recurrent-depth diffusion models of 2026–2027, with a glossary of tensor notation, summary tables of architectures and benchmarks (Appendix A), twelve reference PyTorch listings (Appendix B), a table of what `basalt` already runs (Appendix C, tracked in issue [#816](https://github.com/goodmai/basalt/issues/816)) and a bibliography of 445 numbered sources.
 
-| Language | File |
-|---|---|
-| Русский (original) | [evo.ru.md](evo.ru.md) |
-| English | [evo.en.md](evo.en.md) |
-| Français | [evo.fr.md](evo.fr.md) |
-| Español | [evo.es.md](evo.es.md) |
-| 中文 | [evo.zh.md](evo.zh.md) |
-| العربية | [evo.ar.md](evo.ar.md) |
-
-The Russian text is the original. The other five official UN languages are translations made with AI assistance; where they differ, the Russian version is authoritative. Formulas are images in [images/](images/), shared by all languages.
-
-Also on the [website](https://bas-alt.vercel.app/monograph/) and on [Hugging Face](https://huggingface.co/datasets/goodmai/neural-network-evolution-1958-2027).
+- **Website (`basalt-site`):** [bas-alt.vercel.app/monograph/](https://bas-alt.vercel.app/monograph/)
+- **Hugging Face Dataset:** [`goodmai/neural-network-evolution-1958-2027`](https://huggingface.co/datasets/goodmai/neural-network-evolution-1958-2027)
 
 ## 2. Chronological evolution of neural network fine-tuning methods (2018–2027)
 
-Taxonomy, mathematical mechanisms, empirical benchmarks (Tables A1–A5), six verified reference Python listings across PyTorch, PEFT, TRL, DSPy, and Apple MLX (Appendix B), a 33-row `basalt` implementation matrix (Appendix C, tracked in problem-book issue [#1075](https://github.com/goodmai/basalt/issues/1075)), and 141 numbered sources covering ULMFiT through LoRA, QLoRA, DoRA, AdaLoRA, PiSSA, GaLore, DPO, GRPO, DAPO, ORPO, SimPO, NVFP4/MXFP4, QAD, WaveFT, PatchKV, and BetterTogether (DSPy + GEPA + RLVR).
+Taxonomy, mathematical mechanisms, empirical benchmarks (Tables A1–A5), six verified reference Python listings across PyTorch, PEFT, TRL, DSPy, and Apple MLX (Appendix B), a `basalt` implementation matrix (Appendix C, tracked in problem-book issue [#1075](https://github.com/goodmai/basalt/issues/1075)), and 141 numbered sources covering ULMFiT through LoRA, QLoRA, DoRA, AdaLoRA, PiSSA, GaLore, DPO, GRPO, DAPO, ORPO, SimPO, NVFP4/MXFP4, QAD, WaveFT, PatchKV, BetterTogether (DSPy + GEPA + RLVR), Apple Silicon Quantization Pareto (`#1214`), and `.bslt` RFC-001 provenance (`#1225`).
 
-| Language | File |
-|---|---|
-| Русский (original) | [finetune.ru.md](finetune.ru.md) |
-| English | [finetune.en.md](finetune.en.md) |
-| Français | [finetune.fr.md](finetune.fr.md) |
-| Español | [finetune.es.md](finetune.es.md) |
-| 中文 | [finetune.zh.md](finetune.zh.md) |
-| العربية | [finetune.ar.md](finetune.ar.md) |
-
-The Russian text is the original. The other five official UN languages are translations made with AI assistance; where they differ, the Russian version is authoritative.
-
-Also on the [website](https://bas-alt.vercel.app/monograph/finetune/) and tracked in problem-book issue [#1075](https://github.com/goodmai/basalt/issues/1075).
+- **Website (`basalt-site`):** [bas-alt.vercel.app/monograph/finetune/](https://bas-alt.vercel.app/monograph/finetune/)
+- **Hugging Face Dataset:** [`goodmai/neural-network-finetuning-2018-2027`](https://huggingface.co/datasets/goodmai/neural-network-finetuning-2018-2027)
 
 ## 3. Interpretability of machine learning via feature interactions and additive models (2006–2027)
 
-Analytical monograph covering post-hoc XAI and glass-box IML from `RuleFit` and SHAP to `Faith-SHAP`, `k-SII`, `PolySHAP`, `OddSHAP`, `ProxySHAP`, `TN-SHAP`, EBM/NAM/`ORSF`/`ANOVA-TPNN`/`GAMformer`/`CALM`, generalized fANOVA (`Amari-ANOVA`, `DIP`), `PatternGAM` and Rashomon sets, computational complexity theorems ($\Sigma_2^P$-hardness), causal `do-Shapley`, domain extensions (`FIxLIP`, `TextGenSHAP`, `OrdShap`, `GraphSHAP-IQ`), and generative/alignment interpretability (`PC`/`CPC`, `CB-LLM`/`CB-AE`, `SARM`, `SHAP-RM`, and `Auto-Rubric` / Rubrics-as-Rewards), with a 28-row `basalt` implementation matrix (Appendix C, tracked in problem-book issue [#1175](https://github.com/goodmai/basalt/issues/1175)) and 74 numbered sources.
+Analytical monograph covering post-hoc XAI and glass-box IML from `RuleFit` and SHAP to `Faith-SHAP`, `k-SII`, `PolySHAP`, `OddSHAP`, `ProxySHAP`, `TN-SHAP`, EBM/NAM/`ORSF`/`ANOVA-TPNN`/`GAMformer`/`CALM`, generalized fANOVA (`Amari-ANOVA`, `DIP`), `PatternGAM` and Rashomon sets, computational complexity theorems ($\Sigma_2^P$-hardness), causal `do-Shapley`, domain extensions (`FIxLIP`, `TextGenSHAP`, `OrdShap`, `GraphSHAP-IQ`), and generative/alignment interpretability (`PC`/`CPC`, `CB-LLM`/`CB-AE`, `SARM`, `SHAP-RM`, and `Auto-Rubric` / Rubrics-as-Rewards), with a `basalt` implementation matrix (Appendix C, tracked in problem-book issue [#1175](https://github.com/goodmai/basalt/issues/1175)) and 74 numbered sources.
 
-| Language | File |
-|---|---|
-| Русский (original) | [additive.ru.md](additive.ru.md) |
-| English | [additive.en.md](additive.en.md) |
-| Français | [additive.fr.md](additive.fr.md) |
-| Español | [additive.es.md](additive.es.md) |
-| 中文 | [additive.zh.md](additive.zh.md) |
-| العربية | [additive.ar.md](additive.ar.md) |
+- **Website (`basalt-site`):** [bas-alt.vercel.app/monograph/additive/](https://bas-alt.vercel.app/monograph/additive/)
+- **Hugging Face Dataset:** [`goodmai/additive-models-feature-interactions-2006-2027`](https://huggingface.co/datasets/goodmai/additive-models-feature-interactions-2006-2027)
 
-The Russian text is the original. The other five official UN languages are translations made with AI assistance; where they differ, the Russian version is authoritative.
+## Terminology Pairing: `Model X-Ray (Glass-Box)` / `xray (glassbox)`
 
-Tracked in problem-book issue [#1175](https://github.com/goodmai/basalt/issues/1175).
+Across `basalt` documentation, CLI (`basalt xray`), MCP (`xray` / `glassbox` tool group), and REST (`/v1/xray/*`, `/v1/explain/*`), **Model X-Ray (Glass-Box)** and **`xray` (`glassbox`)** are paired as unified terminology bridging live mechanistic inspection (activation probes, DLA causal sweeps, Belnap `SIXTEEN_3` gating) and intrinsically interpretable additive / feature-interaction modeling (Monograph 3).
 
-**Monograph 3 implementation status (`#1175`, Waves 11–15):**
-- **21 / 28 live on `main` (Waves 11–14):** `Auto-Rubric` (`#1177`), `SARM` (`#1178`), `SHAP-RM` (`#1179`), `PolySHAP`/`OddSHAP`/`ProxySHAP` (`#1180`), Additive EBM KL & Causal PC (`#1181`), `TextGenSHAP`/CoT faithfulness (`#1192`), `FIxLIP` (`#1193`), Global importance & Data Shapley/Beta/Banzhaf (`#1194`), `CB-LLM`/`CB-AE`/`ConceptController` (`#1195`), interaction screening & `shapiq` indices (`#1196`), amortized/TN-SHAP & `Metagame` (`#1197`), generalized fANOVA & Rashomon sets (`#1198`), formal `CSR`/`MSR`/`do-Shapley` (`#1199`), `GNAN`/`GraphSHAP-IQ` (`#1200`), vision concepts `CBM`/`SOP` (`#1201`), and `OrdShap`/`SurvFD`/`SurvSHAP-IQ` (`#1202`).
-- **28 / 28 with Wave 15 (`#1203`, `#1204`):** landing the remaining 7 tabular GAM rows (Section 2 of Appendix C: `mgcv`/`COSSO`/`SpAM`, `EBM`/`GA2M`, `NAM`/`NODE-GA2M`/`NBM`/`HONAM`, `Additive GP`/`LA-NAM`, `ORSF`/`ANOVA-TPNN`, `GAMformer`, and `CALM`) completes full **28 / 28** Monograph 3 parity; static Appendix C tables inside `additive.*.md` sync with `#1175` once `#1203`/`#1204` merge.
+## Wave 12–17 Appendix C Additions
 
-**Language parity roadmap (`#1215`):** All three monographs currently ship in the **6 official UN languages** (`ru`, `en`, `fr`, `es`, `zh`, `ar`). Planned monograph parity expands UN-6 with **`ja` (日本語), `id` (Bahasa Indonesia), and `sw` (Kiswahili)** to align with the repository README and `scripts/translate_docs.swift` locale roster.
+- **Waves 12–14 (`#1177`–`#1202`, `#1213`, `#1217`, `#1233`):** `Model X-Ray (Glass-Box)` / `xray (glassbox)` suite (`Auto-Rubric`, `SARM`, `SHAP-RM`, `PolySHAP`/`OddSHAP`/`ProxySHAP`, Additive EBM KL & Causal PC, `TextGenSHAP`/CoT faithfulness, `FIxLIP`, `CB-LLM`/`CB-AE` concept control, interaction screening & `shapiq`, `Fast/Insta/TN-SHAP` & `Metagame`, `Amari-ANOVA`/`DIP`/`PatternGAM`/Rashomon, `CSR`/`MSR`/`do-Shapley`, `GNAN`/`GraphSHAP-IQ`, vision `CBM`/`SOP`, `OrdShap`/`SurvFD`/`SurvSHAP-IQ`), `Qwen4-35B-A3B` (`#1205`, `#1232`), and `BSL-101` `TensorTopologyScanner` / `ArchitectureIntrospector` (`BSL-401` exotic IR diagnostic).
+- **Wave 15 (`#1203`, `#1204`, `#1218`, `#1234`):** `BSL-102` runtime planning, `BasaltAdditive` (`basalt additive`, `/v1/additive/*`, MCP) for spline/COSSO/SpAM/HDAM/EBM/GA2M/OAK/GP/SKIM-FA/LSS, plus `BasaltAdditiveMLX` (`NAM`, `GAMI-Net`, `NODE-GA2M`, `NBM`, `HONAM`, `SIAN`, `OptFeature`, `SALSA`, `NIT`, `ORSF`, `ANOVA-TPNN`, `RAM`, `CALM`, `Conditional GAM Trees`, `FlagGAM`, `GAMformer`), reaching **28 / 28** Monograph 3 coverage across core and MLX modules.
+- **Wave 16 (`#1235`):** `BSL-103` (`UMACapacityPlanner`, `MemoryGovernor`), `BSL-201` (`DynamicGraphAssembler`, `LazyWeightStore`), `Granite Docling V2` (`granite_docling_v2`), `DeepSeek-VL2` + `Unlimited-SVG` (`SVGStreamSanityHarness` / `SVGStreamValidator`), `Lumine 2`, `MedGemma 2`, and `CellGemma`.
+- **Wave 17 (`#1239`):** `BSL-202` (`AdaptiveKVScheduler`), `BSL-301`/`BSL-302` (`ExecutionPlanManifest`, `BasaltLockfile`, `basalt explain`, `basalt lock`), `BSL-303` (`.bslt` [RFC-001](../rfc/RFC-001.md) 16 KiB-aligned binary container), `QuantizationParetoCore` & `OutlierCalibrationPass` (`#1214`, `quant_pareto_runner.swift`, Zero-Swap Watchdog), `Qwen4` (`qwen4` / `qwen4_exp` MACaQ/MTP/PLE), `Gemma 4` (`gemma4` QAT/MACaQ/PLE), `Inkling 2` P1–P3 (`#650`), `GigaChat4` (`#894`), and `DeepSeek-V1` (`#896`).
+
+## Translation & Release Tooling (`#1215`)
+
+- **Monograph section-chunked translation & Appendix C sync check:**
+  - `swift scripts/translate_docs.swift --monographs --dry-run` (defaults to `--locales ja,id,sw`)
+  - `swift scripts/translate_docs.swift --check-monographs` (validates Appendix C Wave 12–17 sync and 9-language matrix without an LLM server)
+- **Hugging Face dataset cards & `basalt-site` i18n manifest:**
+  - `python3 scripts/publish_monographs_hf.py --dry-run --out-dir <dir>`
 
 **What basalt supports.** Appendix C (`Приложение В` / `Приложение C`) of each monograph maps its mechanisms to `basalt`: supported, partial, not yet, or out of scope, with the file, flag, or issue for each. Problem-book checklists live in [#816](https://github.com/goodmai/basalt/issues/816) (Monograph 1), [#1075](https://github.com/goodmai/basalt/issues/1075) (Monograph 2), and [#1175](https://github.com/goodmai/basalt/issues/1175) (Monograph 3).
 

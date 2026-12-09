@@ -7,7 +7,11 @@ struct CLIOptions {
     var endpoint: String = "http://127.0.0.1:8080/v1"
     var model: String = "default"
     static let defaultLocales: [String] = ["ru", "zh", "es", "fr", "ja", "de", "ko", "id", "ar", "sw"]
+    static let monographLocales: [String] = ["ja", "id", "sw"]
     var locales: [String] = CLIOptions.defaultLocales
+    var explicitLocales: Bool = false
+    var monographs: Bool = false
+    var checkMonographs: Bool = false
     var checkOnly: Bool = false
     var dryRun: Bool = false
     var syncManifest: Bool = false
@@ -58,8 +62,16 @@ let canonicalSources: [String] = [
     "docs/rest-api.md",
 ]
 
+let canonicalMonographs: [String] = [
+    "docs/monograph/evo.en.md",
+    "docs/monograph/finetune.en.md",
+    "docs/monograph/additive.en.md",
+]
+
 func applyFlag(_ flag: String, to opts: inout CLIOptions) -> Bool {
     switch flag {
+    case "--monographs": opts.monographs = true
+    case "--check-monographs": opts.checkMonographs = true
     case "--check": opts.checkOnly = true
     case "--dry-run": opts.dryRun = true
     case "--sync-manifest": opts.syncManifest = true
@@ -80,6 +92,7 @@ func applyValueOption(_ flag: String, value: String, to opts: inout CLIOptions) 
     case "--xray-max-tokens":
         if let parsed = Int(value) { opts.xrayMaxTokens = max(1, min(256, parsed)) }
     case "--locales":
+        opts.explicitLocales = true
         opts.locales = value
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -106,7 +119,11 @@ func sha256Hex(_ text: String) -> String {
     SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
 }
 
-func targetPath(for source: String, locale: String) -> String {
+func targetPath(for source: String, locale: String, monographs: Bool = false) -> String {
+    if monographs {
+        if source.hasSuffix(".en.md") { return String(source.dropLast(6)) + ".\(locale).md" }
+        return source + ".\(locale).md"
+    }
     if source == "README.md" { return "README.\(locale).md" }
     if source.hasPrefix("docs/") { return "docs/i18n/\(locale)/\(source.dropFirst(5))" }
     return "docs/i18n/\(locale)/\(source)"
@@ -151,54 +168,100 @@ func maskInline(_ text: String) -> (masked: String, tokens: [String: String]) {
     }
     let step1 = sub("`[^`\\n]+`", in: text)
     let step2 = sub("https?://[^\\s)\\]>]+", in: step1)
-    return (step2, tokens)
+    let step3 = sub("images/[A-Za-z0-9_./-]+", in: step2)
+    let step4 = sub("(?<!\\\\)\\$\\$[^$\\n]+?(?<!\\\\)\\$\\$", in: step3)
+    let step5 = sub("(?<!\\\\)\\$(?!\\$)[^$\\n]+?(?<!\\\\)\\$", in: step4)
+    let step6 = sub("Model X-Ray \\(Glass-Box\\)", in: step5)
+    let step7 = sub("xray \\(glassbox\\)", in: step6)
+    return (step7, tokens)
+}
+
+func fenceDelimiter(for line: String) -> String? {
+    let stripped = line.drop(while: { $0 == " " })
+    if stripped.hasPrefix("```") { return "```" }
+    if stripped.hasPrefix("~~~") { return "~~~" }
+    return nil
+}
+
+func isClosingFence(_ line: String, fence: String) -> Bool {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    guard trimmed.hasPrefix(fence), let ch = fence.first else { return false }
+    return trimmed.allSatisfy { $0 == ch }
+}
+
+func isDisplayMathStart(_ trimmed: String) -> Bool {
+    trimmed == "$$" || (trimmed.hasPrefix("$$") && !trimmed.dropFirst(2).contains("$$"))
+}
+
+func flushMarkdownSegment(_ buf: inout [String], isProtected: Bool, into out: inout [(protected: Bool, text: String)]) {
+    guard !buf.isEmpty else { return }
+    out.append((isProtected, buf.joined(separator: "\n")))
+    buf.removeAll(keepingCapacity: true)
 }
 
 func splitMarkdown(_ markdown: String) -> [(protected: Bool, text: String)] {
-    let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-    var out: [(Bool, String)] = []
+    let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map { String($0) }
+    var out: [(protected: Bool, text: String)] = []
     var buf: [String] = []
     var fence: String?
-    func flush(_ isProt: Bool) {
-        guard !buf.isEmpty else { return }
-        out.append((isProt, buf.joined(separator: "\n")))
-        buf.removeAll(keepingCapacity: true)
-    }
+    var inMath = false
     for line in lines {
         if let f = fence {
             buf.append(line)
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix(f) && t.allSatisfy({ $0 == f.first }) {
-                flush(true)
-                fence = nil
-            }
+            if isClosingFence(line, fence: f) { flushMarkdownSegment(&buf, isProtected: true, into: &out); fence = nil }
             continue
         }
-        let stripped = line.drop(while: { $0 == " " })
-        if stripped.hasPrefix("```") {
-            flush(false)
-            fence = "```"
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if inMath {
             buf.append(line)
-        } else if stripped.hasPrefix("~~~") {
-            flush(false)
-            fence = "~~~"
+            if trimmed == "$$" || trimmed.hasSuffix("$$") { flushMarkdownSegment(&buf, isProtected: true, into: &out); inMath = false }
+        } else if let openedFence = fenceDelimiter(for: line) {
+            flushMarkdownSegment(&buf, isProtected: false, into: &out)
+            fence = openedFence
             buf.append(line)
-        } else if line.trimmingCharacters(in: .whitespaces).hasPrefix("[![") && line.contains("img.shields.io") {
-            flush(false)
+        } else if isDisplayMathStart(trimmed) {
+            flushMarkdownSegment(&buf, isProtected: false, into: &out)
+            inMath = true
+            buf.append(line)
+        } else if trimmed.hasPrefix("[![") && line.contains("img.shields.io") {
+            flushMarkdownSegment(&buf, isProtected: false, into: &out)
             out.append((true, line))
         } else {
             buf.append(line)
         }
     }
-    flush(fence != nil)
+    flushMarkdownSegment(&buf, isProtected: fence != nil || inMath, into: &out)
     return out
+}
+
+func chunkMonographSections(_ segments: [(protected: Bool, text: String)], maxChars: Int = 6000) -> [(protected: Bool, text: String)] {
+    var result: [(Bool, String)] = []
+    for seg in segments {
+        if seg.protected || seg.text.count <= maxChars {
+            result.append(seg)
+            continue
+        }
+        var current = ""
+        for line in seg.text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let lineStr = String(line)
+            let isHeading = lineStr.hasPrefix("## ") || lineStr.hasPrefix("### ")
+            if !current.isEmpty && ((isHeading && current.count > 400) || current.count + lineStr.count + 1 > maxChars) {
+                result.append((false, current))
+                current = lineStr
+            } else {
+                current = current.isEmpty ? lineStr : "\(current)\n\(lineStr)"
+            }
+        }
+        if !current.isEmpty { result.append((false, current)) }
+    }
+    return result
 }
 
 func translationSystemPrompt(for locale: String) throws -> String {
     guard let meta = localeMeta[locale] else {
         throw NSError(domain: "TranslateDocs", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid locale \(locale)"])
     }
-    return "You are a technical documentation translator for Basalt (Apple Silicon MLX). Translate English Markdown into natural \(meta.english) (\(meta.native)). Preserve every __BASALT_PH_N__ placeholder, Markdown syntax, product names, CLI flags, and model IDs verbatim. Output only translated Markdown."
+    return "You are a technical documentation translator for Basalt (Apple Silicon MLX). Translate English Markdown into natural \(meta.english) (\(meta.native)). Preserve every __BASALT_PH_N__ placeholder, math equations ($$...$$, $...$), relative image paths (images/...), Model X-Ray (Glass-Box) / xray (glassbox) terminology pairing, Markdown syntax, product names, CLI flags, and model IDs verbatim. Output only translated Markdown."
 }
 
 func normalizedEndpoint(_ endpoint: String) -> String {
@@ -342,15 +405,25 @@ struct StaleItem {
     let digest: String
 }
 
+func activeSources(for opts: CLIOptions) -> [String] {
+    opts.monographs ? canonicalMonographs : canonicalSources
+}
+
+func activeLocales(for opts: CLIOptions) -> [String] {
+    (opts.monographs && !opts.explicitLocales) ? CLIOptions.monographLocales : opts.locales
+}
+
 func syncManifestEntries(opts: CLIOptions, manifest: inout Manifest, manifestURL: URL) throws {
     let fm = FileManager.default
-    for source in canonicalSources {
+    let locales = activeLocales(for: opts)
+    for source in activeSources(for: opts) {
         guard let text = try? String(contentsOf: opts.root.appending(path: source), encoding: .utf8) else { continue }
         let digest = sha256Hex(text)
         var entry = manifest.files[source] ?? ManifestEntry(sourceSHA256: digest, translatedLocales: [:])
         entry.sourceSHA256 = digest
-        for locale in opts.locales {
-            if fm.fileExists(atPath: opts.root.appending(path: targetPath(for: source, locale: locale)).path) {
+        for locale in locales {
+            let dst = targetPath(for: source, locale: locale, monographs: opts.monographs)
+            if fm.fileExists(atPath: opts.root.appending(path: dst).path) {
                 entry.translatedLocales[locale] = digest
             }
         }
@@ -363,11 +436,12 @@ func syncManifestEntries(opts: CLIOptions, manifest: inout Manifest, manifestURL
 func collectStale(opts: CLIOptions, manifest: Manifest) -> [StaleItem] {
     let fm = FileManager.default
     var stale: [StaleItem] = []
-    for source in canonicalSources {
+    let locales = activeLocales(for: opts)
+    for source in activeSources(for: opts) {
         guard let text = try? String(contentsOf: opts.root.appending(path: source), encoding: .utf8) else { continue }
         let digest = sha256Hex(text)
-        for locale in opts.locales where localeMeta[locale] != nil {
-            let dstRel = targetPath(for: source, locale: locale)
+        for locale in locales where localeMeta[locale] != nil {
+            let dstRel = targetPath(for: source, locale: locale, monographs: opts.monographs)
             let dstExists = fm.fileExists(atPath: opts.root.appending(path: dstRel).path)
             if opts.force || !dstExists || manifest.files[source]?.translatedLocales[locale] != digest {
                 stale.append(StaleItem(source: source, locale: locale, target: dstRel, text: text, digest: digest))
@@ -378,7 +452,8 @@ func collectStale(opts: CLIOptions, manifest: Manifest) -> [StaleItem] {
 }
 
 func translateItem(_ item: StaleItem, opts: CLIOptions, manifest: inout Manifest, manifestURL: URL) async throws {
-    let segments = splitMarkdown(item.text)
+    let rawSegments = splitMarkdown(item.text)
+    let segments = opts.monographs ? chunkMonographSections(rawSegments) : rawSegments
     let count = segments.filter { !$0.protected && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
     if opts.dryRun {
         print("PLAN [\(item.locale)] \(item.source) -> \(item.target) (\(count) chunks)")
@@ -405,6 +480,44 @@ func translateItem(_ item: StaleItem, opts: CLIOptions, manifest: inout Manifest
     try saveManifest(manifest, to: manifestURL)
 }
 
+func checkMonographsSync(root: URL) -> [String] {
+    var errors: [String] = []
+    let readmeURL = root.appending(path: "docs/monograph/README.md")
+    if let readme = try? String(contentsOf: readmeURL, encoding: .utf8) {
+        let requiredTokens = [
+            "en", "ru", "zh", "es", "fr", "ar", "ja", "id", "sw",
+            "goodmai/neural-network-evolution-1958-2027",
+            "goodmai/neural-network-finetuning-2018-2027",
+            "goodmai/additive-models-feature-interactions-2006-2027",
+            "Model X-Ray (Glass-Box)", "xray (glassbox)",
+        ]
+        for token in requiredTokens where !readme.contains(token) {
+            errors.append("docs/monograph/README.md missing token: \(token)")
+        }
+    } else {
+        errors.append("Missing docs/monograph/README.md")
+    }
+    let specs: [(file: String, markers: [String])] = [
+        ("docs/monograph/evo.en.md", ["Appendix C", "BSL-101", "RFC-001", "Qwen4", "Gemma 4", "Inkling 2", "GigaChat4", "Granite Docling", "Unlimited-SVG"]),
+        ("docs/monograph/evo.ru.md", ["Приложение В", "BSL-101", "RFC-001", "Qwen4", "Gemma 4", "Inkling 2", "GigaChat4", "Granite Docling", "Unlimited-SVG"]),
+        ("docs/monograph/finetune.en.md", ["Appendix C", "BSL-101", "RFC-001", "Qwen4", "Gemma 4", "Inkling 2", "GigaChat4", "Quantization Pareto"]),
+        ("docs/monograph/finetune.ru.md", ["Приложение C", "BSL-101", "RFC-001", "Qwen4", "Gemma 4", "Inkling 2", "GigaChat4", "Quantization Pareto"]),
+        ("docs/monograph/additive.en.md", ["Appendix C", "BSL-101", "RFC-001", "Qwen4", "Gemma 4", "Inkling 2", "GigaChat4", "BasaltAdditiveMLX", "Quantization Pareto"]),
+        ("docs/monograph/additive.ru.md", ["Приложение C", "BSL-101", "RFC-001", "Qwen4", "Gemma 4", "Inkling 2", "GigaChat4", "BasaltAdditiveMLX", "Quantization Pareto"]),
+    ]
+    for spec in specs {
+        let url = root.appending(path: spec.file)
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            errors.append("Missing \(spec.file)")
+            continue
+        }
+        for marker in spec.markers where !text.contains(marker) {
+            errors.append("\(spec.file) missing Appendix C Wave 12-17 marker: \(marker)")
+        }
+    }
+    return errors
+}
+
 func validateLocales(_ locales: [String]) throws {
     let invalid = locales.filter { localeMeta[$0] == nil }
     guard !locales.isEmpty, invalid.isEmpty else {
@@ -420,8 +533,19 @@ func validateLocales(_ locales: [String]) throws {
 
 func run() async throws {
     let opts = parseArgs(CommandLine.arguments)
-    try validateLocales(opts.locales)
-    let manifestURL = opts.root.appending(path: "docs/i18n/.manifest.json")
+    if opts.checkMonographs {
+        let errors = checkMonographsSync(root: opts.root)
+        if errors.isEmpty {
+            print("Monographs Appendix C & 9-language matrix checks passed.")
+            return
+        }
+        for err in errors { writeStderr("MONOG_ERR: \(err)\n") }
+        exit(1)
+    }
+    let locales = activeLocales(for: opts)
+    try validateLocales(locales)
+    let manifestRel = opts.monographs ? "docs/monograph/.manifest.json" : "docs/i18n/.manifest.json"
+    let manifestURL = opts.root.appending(path: manifestRel)
     var manifest = loadManifest(at: manifestURL)
     if opts.syncManifest {
         try syncManifestEntries(opts: opts, manifest: &manifest, manifestURL: manifestURL)

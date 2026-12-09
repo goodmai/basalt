@@ -4,6 +4,10 @@ import MLXNN
 import BasaltCore
 
 extension FluxKleinSynthesizer {
+    package nonisolated var hasLoadedTokenizers: Bool {
+        clipTokenizer.hasLoadedVocabulary && t5Tokenizer.hasLoadedVocabulary
+    }
+
     package func debugEncodePrompt(_ prompt: String) throws(BasaltError) -> (clipIDs: [Int32], t5IDs: [Int32], pooled: [Float]) {
         guard let module else { throw .modelNotLoaded }
         let clipTok = clipTokenizer.encode(prompt, maxLength: min(77, config.clipText.maxPositionEmbeddings))

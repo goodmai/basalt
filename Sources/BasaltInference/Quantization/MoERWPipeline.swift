@@ -29,12 +29,16 @@ enum MoERWPipeline {
         let config: MACaQConfig
     }
 
+    static func isExcludedTargetPath(_ path: String) -> Bool {
+        MACaQRefiner.isExcludedTargetPath(path)
+    }
+
     static func collectCandidateTargets(
         _ root: Module, blocks: Set<Int>
     ) -> (linears: [MACaQRefiner.LinearEntry], switches: [MACaQRefiner.SwitchEntry]) {
         var (linears, switches) = ([MACaQRefiner.LinearEntry](), [MACaQRefiner.SwitchEntry]())
         for (path, mod) in root.namedModules() {
-            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !MACaQRefiner.isExcludedTargetPath(path) else { continue }
+            guard let bIdx = PVTuner.textBlockIndex(path), blocks.contains(bIdx), !isExcludedTargetPath(path) else { continue }
             if let ql = mod as? QuantizedLinear, !(mod is MACaQQuantizedLinear), ql.globalScale == nil {
                 let (outF, inF) = (ql.weight.dim(0), (ql.weight.dim(1) * 32) / ql.bits)
                 guard inF >= 32, inF.isMultiple(of: 32) else { continue }
@@ -175,7 +179,7 @@ extension MoERWPipeline {
         eval(wEnergy)
         let xEnergy = actBoxes[item.groupKey]?.meanSquare ?? 1.0
         let role = RCOSensitivityAllocator.LayerRole.infer(from: item.path)
-        let minB = (role.requiresSensitiveFloor && targetBPW >= 2.65) ? 3 : 2
+        let minB = role == .moeShared ? 4 : ((role.requiresSensitiveFloor && targetBPW >= 2.65) ? 3 : 2)
         let block = PVTuner.textBlockIndex(item.path) ?? 0
         let cKL = probeCascadeKL(weight2D: wf, block: block, routers: routers, gateBoxes: gateBoxes)
         var sens = DeadZoneBitAllocator.ExpertSensitivity(

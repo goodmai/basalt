@@ -11,7 +11,7 @@ extension ModelOptImporter {
         var summary = Summary()
         var weights = try converted(model: model, summary: &summary)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        try writeConfig(output: output, weights: weights)
+        try writeConfig(output: output, weights: weights, keptDensePaths: Self.keptDensePaths(summary: summary, model: model))
         summary.bytes = try Self.write(&weights, to: output)
         try Self.copySidecars(from: source, to: output)
         return summary
@@ -19,6 +19,7 @@ extension ModelOptImporter {
 
     func converted(model: any LanguageModel, summary: inout Summary) throws -> [String: MLXArray] {
         let arrays = try Self.loadShards(in: source)
+        let denseDType = Self.preferredDenseDType(in: arrays)
         var plain: [String: MLXArray] = [:]
         var experts: ExpertParts = [:]
         for key in arrays.keys.sorted() {
@@ -31,7 +32,7 @@ extension ModelOptImporter {
                 continue
             }
             let stem = String(key.dropLast(".weight".count))
-            let converted = try convert(stem: stem, arrays: arrays, summary: &summary)
+            let converted = try convert(stem: stem, arrays: arrays, denseDType: denseDType, summary: &summary)
             if let expert = Self.expertKey(stem) {
                 let parts = Dictionary(uniqueKeysWithValues: converted.map { (String($0.key.dropFirst(stem.count + 1)), $0.value) })
                 experts["\(expert.prefix).\(expert.projection)", default: [:]][expert.index] = parts
@@ -46,7 +47,7 @@ extension ModelOptImporter {
         return weights
     }
 
-    func convert(stem: String, arrays: [String: MLXArray], summary: inout Summary) throws(Refused) -> [String: MLXArray] {
+    func convert(stem: String, arrays: [String: MLXArray], denseDType: DType = .bfloat16, summary: inout Summary) throws(Refused) -> [String: MLXArray] {
         guard let weight = arrays[stem + ".weight"] else { return [:] }
         let kind = Self.kind(stem: stem, in: arrays)
         if kind != .plain, excluded(stem) {
@@ -57,8 +58,7 @@ extension ModelOptImporter {
         }
         switch kind {
         case .nvfp4:
-            summary.nvfp4 += 1
-            return Self.nvfp4(stem: stem, weight: weight, scale: arrays[stem + ".weight_scale"]!, scale2: arrays[stem + ".weight_scale_2"]!)
+            return try convertNVFP4(stem: stem, arrays: arrays, denseDType: denseDType, summary: &summary)
         case .fp8:
             summary.fp8 += 1
             let (converted, rmse) = Self.fp8(stem: stem, weight: weight, scale: arrays[stem + ".weight_scale"]!)
@@ -125,7 +125,7 @@ extension ModelOptImporter {
         return bytes
     }
 
-    func writeConfig(output: URL, weights: [String: MLXArray]) throws {
+    func writeConfig(output: URL, weights: [String: MLXArray], keptDensePaths: Set<String> = []) throws {
         let data = try Data(contentsOf: source.appending(component: "config.json"))
         guard var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Refused(description: "config.json is not a JSON object")
@@ -137,6 +137,9 @@ extension ModelOptImporter {
             if weights[stem + ".global_scale"] == nil {
                 quantization[stem] = ["group_size": Self.fp8GroupSize, "bits": 8, "mode": "affine"]
             }
+        }
+        for path in keptDensePaths where weights[path + ".weight"] != nil && weights[path + ".scales"] == nil {
+            quantization[path] = false
         }
         config["quantization"] = quantization
         config["basalt_import"] = ["format": "modelopt", "quant_algo": algorithm, "source": source.lastPathComponent]
