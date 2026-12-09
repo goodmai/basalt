@@ -31,6 +31,8 @@ package struct DiffusionPromptTokenizer: Sendable, Equatable {
     package let maxPieceScalars: Int
     package let usesCLIPWordSuffix: Bool
 
+    package var hasLoadedVocabulary: Bool { !pieceToID.isEmpty }
+
     package init(
         vocabSize: Int = 320,
         specials: SpecialTokens = SpecialTokens(),
@@ -225,6 +227,20 @@ extension DiffusionPromptTokenizer {
         }
         guard !vocab.isEmpty else { return nil }
         let configJSON = readJSONObject(at: directory.appending(component: "tokenizer_config.json"))
+        return buildLoadedTokenizer(
+            vocab: vocab,
+            configJSON: configJSON,
+            fallbackVocabSize: fallbackVocabSize,
+            defaults: defaults
+        )
+    }
+
+    private static func buildLoadedTokenizer(
+        vocab: [String: Int32],
+        configJSON: [String: Any]?,
+        fallbackVocabSize: Int,
+        defaults: SpecialTokens
+    ) -> DiffusionPromptTokenizer {
         let maxID = vocab.values.max().map { Int($0) + 1 } ?? fallbackVocabSize
         let resolvedVocabSize = max(fallbackVocabSize, maxID)
         let resolvedBOS: Int32?
@@ -292,6 +308,120 @@ extension DiffusionPromptTokenizer {
               let data = try? Data(contentsOf: resolved),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
+        }
+        return obj
+    }
+}
+
+extension DiffusionPromptTokenizer {
+    package static func loadStrict(
+        in directory: URL,
+        subdirectories: [String],
+        fallbackVocabSize: Int,
+        defaults: SpecialTokens = SpecialTokens(),
+        allowRootFallback: Bool = true
+    ) throws(BasaltError) -> DiffusionPromptTokenizer {
+        let searchDirs = subdirectories.map { directory.appending(path: $0) } + (allowRootFallback ? [directory] : [])
+        for candidateDir in searchDirs {
+            if let loaded = try tryLoadStrictFromSingleDirectory(
+                candidateDir,
+                fallbackVocabSize: fallbackVocabSize,
+                defaults: defaults
+            ) {
+                return loaded
+            }
+        }
+        let scope = subdirectories.isEmpty ? directory.path : subdirectories.joined(separator: ", ")
+        throw .weightsCorrupted(
+            path: directory.path,
+            reason: "missing strict tokenizer vocabulary (tokenizer.json or vocab.json) in [\(scope)]"
+        )
+    }
+
+    package static func loadForFlux(
+        in directory: URL,
+        clipVocabSize: Int,
+        t5VocabSize: Int,
+        strict: Bool
+    ) throws(BasaltError) -> (clip: DiffusionPromptTokenizer, t5: DiffusionPromptTokenizer) {
+        let t5Specials = SpecialTokens(bos: nil, eos: 1, pad: 0)
+        if strict {
+            let clip = try loadStrict(
+                in: directory,
+                subdirectories: ["tokenizer", "text_encoder"],
+                fallbackVocabSize: clipVocabSize
+            )
+            let t5 = try loadStrict(
+                in: directory,
+                subdirectories: ["tokenizer_2", "text_encoder_2"],
+                fallbackVocabSize: t5VocabSize,
+                defaults: t5Specials,
+                allowRootFallback: false
+            )
+            return (clip, t5)
+        }
+        let clip = load(
+            in: directory,
+            subdirectories: ["tokenizer", "text_encoder"],
+            fallbackVocabSize: clipVocabSize
+        )
+        let t5 = load(
+            in: directory,
+            subdirectories: ["tokenizer_2", "text_encoder_2"],
+            fallbackVocabSize: t5VocabSize,
+            defaults: t5Specials
+        )
+        return (clip, t5)
+    }
+
+    private static func tryLoadStrictFromSingleDirectory(
+        _ directory: URL,
+        fallbackVocabSize: Int,
+        defaults: SpecialTokens
+    ) throws(BasaltError) -> DiffusionPromptTokenizer? {
+        let tokJSON = directory.appending(component: "tokenizer.json")
+        let vocabJSON = directory.appending(component: "vocab.json")
+        let hasTok = ImageStrictWeightLoader.isRegularFile(tokJSON)
+        let hasVocab = ImageStrictWeightLoader.isRegularFile(vocabJSON)
+        guard hasTok || hasVocab else { return nil }
+        var vocab: [String: Int32] = [:]
+        if hasTok {
+            let parsed = try readStrictJSONObject(at: tokJSON)
+            extractVocabFromTokenizerJSON(parsed, into: &vocab)
+        } else {
+            let parsed = try readStrictJSONObject(at: vocabJSON)
+            for (piece, rawID) in parsed {
+                if let intID = rawID as? Int, intID >= 0 {
+                    vocab[piece] = Int32(intID)
+                }
+            }
+        }
+        guard !vocab.isEmpty else {
+            let source = hasTok ? tokJSON.path : vocabJSON.path
+            throw .weightsCorrupted(path: source, reason: "tokenizer vocabulary is empty")
+        }
+        let cfgURL = directory.appending(component: "tokenizer_config.json")
+        let configJSON: [String: Any]? = ImageStrictWeightLoader.isRegularFile(cfgURL)
+            ? try readStrictJSONObject(at: cfgURL)
+            : nil
+        return buildLoadedTokenizer(
+            vocab: vocab,
+            configJSON: configJSON,
+            fallbackVocabSize: fallbackVocabSize,
+            defaults: defaults
+        )
+    }
+
+    private static func readStrictJSONObject(at url: URL) throws(BasaltError) -> [String: Any] {
+        let resolved = url.resolvingSymlinksInPath()
+        let data: Data
+        do {
+            data = try Data(contentsOf: resolved)
+        } catch {
+            throw .weightsCorrupted(path: url.path, reason: "failed to read tokenizer file: \(error.localizedDescription)")
+        }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw .weightsCorrupted(path: url.path, reason: "corrupt tokenizer JSON object")
         }
         return obj
     }

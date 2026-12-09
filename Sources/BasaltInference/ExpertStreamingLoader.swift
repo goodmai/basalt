@@ -58,6 +58,7 @@ struct ExpertPlan {
     var placeholders: [Int: [String: Int]] = [:]
     var renamedPlaceholders: [Int: [String: RenamedPlaceholder]] = [:]
     var dropped: [Int: Set<String>] = [:]
+    var macaqShared: [String: MACaQSharedArrays] = [:]
 
     var expertBytes: ByteCount { layouts.reduce(.zero) { $0 + $1.totalBytes } }
 
@@ -81,8 +82,12 @@ struct ExpertPlan {
         let rawContext = RawContext(shards: shards, rawIndex: rawIndex, rawWeights: weights)
         for (path, module) in model.namedModules() where module is SwitchLinear {
             let layerQuant = (module as? QuantizedSwitchLinear).map { ($0.groupSize, $0.bits, $0.mode) }
+                ?? (module as? MACaQSwitchLinear).map { ($0.groupSize, $0.bits, $0.mode) }
                 ?? (sanitized["\(path).scales"] != nil ? quantization?.quantization(layer: path)?.asTuple : nil)
-            let meta = LayerAddMeta(quantization: layerQuant, ggmlType: (module as? GSQRCOSwitchLinear)?.spec.type)
+            let meta = LayerAddMeta(
+                quantization: layerQuant,
+                ggmlType: (module as? GSQRCOSwitchLinear)?.spec.type,
+                macaq: module as? MACaQSwitchLinear)
             try add(path, sanitized: sanitized, sources: sources, context: rawContext, meta: meta)
         }
         for (shardIndex, pleKeys) in NGramRowStore.droppedResidentKeys(in: shards) {
@@ -93,6 +98,7 @@ struct ExpertPlan {
     private struct LayerAddMeta {
         let quantization: LayerQuant?
         let ggmlType: GGMLType?
+        let macaq: MACaQSwitchLinear?
     }
 
     private mutating func add(
@@ -146,6 +152,11 @@ struct ExpertPlan {
                 throw .inferenceError("expert streaming: \(path).global_scale is only supported for nvfp4 mode")
             }
             layout.quantization = config
+        }
+        if let macaq = meta.macaq {
+            try addMACaQExtras(
+                path: path, experts: experts, macaq: macaq, layout: &layout,
+                context: MACaQTensorContext(sanitized: sanitized, sources: sources, shards: shards))
         }
         layouts.append(layout)
     }
@@ -204,30 +215,17 @@ public enum ExpertStreamingLoader {
         _ directory: URL, family: Family, base: BaseConfiguration, configuration: Data, budget: LoadBudget,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
-        let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
-        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
-        if let ggufEntries = GGUFNativeLoader.entries(in: directory) {
-            try GGUFNativeLoader.install(ggufEntries, in: model)
-        }
+        let model = try await prepareModel(directory, family: family, base: base, configuration: configuration)
         let shards = try shardURLs(in: directory).map { try SafetensorsShard(url: $0) }
         let plan = try ExpertPlan(model: model, shards: shards, quantization: base.perLayerQuantization)
         guard !plan.layouts.isEmpty else { return nil }
-        let totalShardBytes = ByteCount(shards.reduce(Int64(0)) { $0 + $1.fileSize })
         let ssdResident = ModelFitAnalyzer.ssdResidentBytes(in: directory)
-        let denseWeights = max(.zero, totalShardBytes - plan.expertBytes - ssdResident)
-        let maxLayerExpertBytes = plan.layouts.map(\.totalBytes).max() ?? .zero
-        let capacityInputs = CapacityInputs(
-            denseWeights: denseWeights,
-            expertBytes: plan.expertBytes,
-            kvBytes: budget.kvBytes,
-            ssdResident: ssdResident,
-            maxLayerExpertBytes: maxLayerExpertBytes
-        )
+        let capacityInputs = makeCapacityInputs(shards: shards, plan: plan, kvBytes: budget.kvBytes, ssdResident: ssdResident)
         Memory.clearCache()
         let baselineActive = Int64(Memory.activeMemory)
         let store = try ExpertStore(files: shards.map(\.url), layouts: plan.layouts, capacity: .zero)
         _ = store.attachExpertPack(in: directory)
-        try install(store, in: model)
+        try install(store, in: model, macaqShared: plan.macaqShared)
         let pleSetup = (model is any Qwen4PLEHost && ssdResident > .zero)
             ? try NGramRowStore.prepareDiskPLE(
                 for: model,
@@ -290,7 +288,9 @@ extension ExpertStreamingLoader {
     }
 
     static func store(in model: Module) -> ExpertStore? {
-        model.namedModules().lazy.compactMap { ($0.1 as? StreamedSwitchLinear)?.store }.first
+        model.namedModules().lazy.compactMap {
+            ($0.1 as? StreamedSwitchLinear)?.store ?? ($0.1 as? MACaQStreamedSwitchLinear)?.store
+        }.first
     }
 
     static func shardURLs(in directory: URL) throws -> [URL] {
@@ -308,14 +308,17 @@ extension ExpertStreamingLoader {
         return primary.isEmpty ? entries : primary
     }
 
-    static func install(_ store: ExpertStore, in model: Module) throws {
+    static func install(_ store: ExpertStore, in model: Module, macaqShared: [String: MACaQSharedArrays] = [:]) throws {
         let modules = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
         for (index, layout) in store.layouts.enumerated() {
             var parts = layout.path.split(separator: ".").map(String.init)
             guard let key = parts.popLast(), let parent = modules[parts.joined(separator: ".")] else {
                 throw BasaltError.inferenceError("expert streaming: \(layout.path) has no parent module")
             }
-            try parent.update(modules: ModuleChildren.unflattened([(key, StreamedSwitchLinear(store: store, module: index))]), verify: .noUnusedKeys)
+            let replacement: SwitchLinear = layout.macaq != nil
+                ? MACaQStreamedSwitchLinear(store: store, module: index, shared: macaqShared[layout.path])
+                : StreamedSwitchLinear(store: store, module: index)
+            try parent.update(modules: ModuleChildren.unflattened([(key, replacement)]), verify: .noUnusedKeys)
         }
         model.invalidateCompiledTraces()
     }
@@ -491,5 +494,44 @@ extension ExpertStreamingLoader {
             maxLayerExpertBytes: inputs.maxLayerExpertBytes
         )
         return resolveBudget(inputs: adjustedInputs, streaming: streaming, host: postLoadHost)
+    }
+
+    private static func prepareModel(
+        _ directory: URL,
+        family: Family,
+        base: BaseConfiguration,
+        configuration: Data
+    ) async throws -> any LanguageModel {
+        let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
+        try InjectedBiasLoader.installIfPresent(in: directory, model: model)
+        if let ggufEntries = GGUFNativeLoader.entries(in: directory) {
+            try GGUFNativeLoader.install(ggufEntries, in: model)
+        }
+        if let macaqManifest = try MACaQNativeLoader.manifest(in: directory) {
+            try MACaQNativeLoader.install(macaqManifest.modules, in: model)
+            if let perLayer = base.perLayerQuantization {
+                try MACaQNativeLoader.installUntouchedQuantized(
+                    perLayer: perLayer, scaleKeys: MACaQNativeLoader.safetensorsScaleKeys(in: directory), in: model)
+            }
+        }
+        return model
+    }
+
+    private static func makeCapacityInputs(
+        shards: [SafetensorsShard],
+        plan: ExpertPlan,
+        kvBytes: ByteCount,
+        ssdResident: ByteCount
+    ) -> CapacityInputs {
+        let totalShardBytes = ByteCount(shards.reduce(Int64(0)) { $0 + $1.fileSize })
+        let denseWeights = max(.zero, totalShardBytes - plan.expertBytes - ssdResident)
+        let maxLayerExpertBytes = plan.layouts.map(\.totalBytes).max() ?? .zero
+        return CapacityInputs(
+            denseWeights: denseWeights,
+            expertBytes: plan.expertBytes,
+            kvBytes: kvBytes,
+            ssdResident: ssdResident,
+            maxLayerExpertBytes: maxLayerExpertBytes
+        )
     }
 }

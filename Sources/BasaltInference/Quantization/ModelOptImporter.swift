@@ -15,6 +15,7 @@ package struct ModelOptImporter: Sendable {
         package var dropped = 0
         package var fp8MaxRelativeRMSE: Float = 0
         package var bytes = 0
+        package var oddGroupReport = OddGroupAuditReport()
     }
 
     package enum Kind: Equatable {
@@ -30,14 +31,15 @@ package struct ModelOptImporter: Sendable {
     package let algorithm: String
     package let groupSize: Int
     package let excludes: [String]
+    package let oddGroupPolicy: NVFP4OddGroupPolicy
 
-    package init(source: URL) throws(Refused) {
+    package init(source: URL, oddGroupPolicy: NVFP4OddGroupPolicy = .keepDense) throws(Refused) {
         let (algorithm, groupSize, excludes) = try Self.readQuantConfig(source)
         guard Self.supported.contains(algorithm) else {
             throw Refused(description: "ModelOpt quant_algo \(algorithm) is not imported; only \(Self.supported.joined(separator: " and ")) are (#677)")
         }
         guard groupSize == 16 else { throw Refused(description: "ModelOpt NVFP4 group_size \(groupSize) is not 16") }
-        (self.source, self.algorithm, self.groupSize, self.excludes) = (source, algorithm, groupSize, excludes)
+        (self.source, self.algorithm, self.groupSize, self.excludes, self.oddGroupPolicy) = (source, algorithm, groupSize, excludes, oddGroupPolicy)
     }
 
     static func readQuantConfig(_ source: URL) throws(Refused) -> (String, Int, [String]) {

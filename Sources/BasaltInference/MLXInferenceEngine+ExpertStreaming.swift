@@ -45,7 +45,9 @@ extension MLXInferenceEngine {
         let autoPLE = !configuration.pleOnDisk && ModelFitAnalyzer.shouldAutoEnablePLEOnDisk(
             directory: directory, workingSetBudget: budget, kvBytes: kvBytes
         )
-        if let special = try await loadNativeQuantizedContainer(from: directory, autoPLEOnDisk: autoPLE) {
+        if let special = try await loadNativeQuantizedContainer(
+            from: directory, autoPLEOnDisk: autoPLE, workingSetBudget: budget, kvBytes: kvBytes
+        ) {
             return special
         }
         let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
@@ -83,7 +85,9 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    private func loadNativeQuantizedContainer(from directory: URL, autoPLEOnDisk: Bool) async throws -> ModelContainer? {
+    private func loadNativeQuantizedContainer(
+        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount
+    ) async throws -> ModelContainer? {
         if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
@@ -92,7 +96,9 @@ extension MLXInferenceEngine {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio
         }
-        if let macaq = try await loadMACaQContainer(from: directory, autoPLEOnDisk: autoPLEOnDisk) {
+        if let macaq = try await loadMACaQContainer(
+            from: directory, autoPLEOnDisk: autoPLEOnDisk, workingSetBudget: workingSetBudget, kvBytes: kvBytes
+        ) {
             return macaq
         }
         if let basis = try await BasisTransformNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
@@ -130,7 +136,37 @@ extension MLXInferenceEngine {
         return nil
     }
 
-    private func loadMACaQContainer(from directory: URL, autoPLEOnDisk: Bool) async throws -> ModelContainer? {
+    private func loadMACaQContainer(
+        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount
+    ) async throws -> ModelContainer? {
+        guard try MACaQNativeLoader.manifest(in: directory) != nil else { return nil }
+        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
+            directory: directory,
+            workingSetBudget: workingSetBudget,
+            kvBytes: kvBytes,
+            explicit: configuration.expertStreaming,
+            disabled: configuration.disableExpertStreaming
+        )
+        if let expertStreaming = resolvedStreaming {
+            if let streamed = try await ExpertStreamingLoader.loadContainer(
+                from: directory, streaming: expertStreaming, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
+            ) {
+                logger.info("Experimental MACaQ native weights: \(directory.lastPathComponent) runs fused Hadamard + channel-balanced low-bit decode on basalt's Metal kernels")
+                if let details = await streamed.perform({ context -> (ByteCount, String?)? in
+                    ExpertStreamingLoader.store(in: context.model).map { ($0.capacity, $0.budgetPlan?.summary) }
+                }) {
+                    let suffix = details.1.map { " (\($0))" } ?? ""
+                    logger.info("Expert streaming: routed experts stay in the safetensors shards and load on demand into \(formatRAMBytes(details.0.rawValue)) of expert slots\(suffix)")
+                }
+                if configuration.pleOnDisk || autoPLEOnDisk {
+                    await logPerLayerDiskStatus(in: streamed, directory: directory, automatic: !configuration.pleOnDisk)
+                }
+                return streamed
+            }
+            if configuration.expertStreaming != nil {
+                logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
+            }
+        }
         let loaded: (container: ModelContainer, usedPLE: Bool)?
         if !configuration.pleOnDisk && autoPLEOnDisk {
             do {
@@ -156,7 +192,9 @@ extension MLXInferenceEngine {
         }
         return loaded.container
     }
+}
 
+extension MLXInferenceEngine {
     private func logPerLayerDiskStatus(in container: ModelContainer, directory: URL, automatic: Bool = false) async {
         let table = await container.perform { context -> String? in
             if DiskEmbeddingLoader.isInstalled(in: context.model) { return DiskEmbeddingLoader.tableName }

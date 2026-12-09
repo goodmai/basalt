@@ -250,7 +250,8 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
         directory: URL,
         identifier: String,
         sharedTextEmbedder: (@Sendable (String) async throws -> [Float])? = nil,
-        externalDecoderDirectory: URL? = nil
+        externalDecoderDirectory: URL? = nil,
+        requireStrictTokenizers: Bool = false
     ) throws(BasaltError) {
         let (resolvedDesc, resolvedCfg) = try ImageRunnerCore.parseDirectoryConfig(
             directory: directory,
@@ -261,17 +262,14 @@ public actor FluxKleinSynthesizer: ImageStepRunner {
         self.descriptor = resolvedDesc
         self.config = resolvedCfg
         self.sharedTextEmbedder = sharedTextEmbedder
-        self.clipTokenizer = DiffusionPromptTokenizer.load(
+        let (clipTok, t5Tok) = try DiffusionPromptTokenizer.loadForFlux(
             in: directory,
-            subdirectories: ["tokenizer", "text_encoder"],
-            fallbackVocabSize: resolvedCfg.clipText.vocabSize
+            clipVocabSize: resolvedCfg.clipText.vocabSize,
+            t5VocabSize: resolvedCfg.t5Text.vocabSize,
+            strict: requireStrictTokenizers
         )
-        self.t5Tokenizer = DiffusionPromptTokenizer.load(
-            in: directory,
-            subdirectories: ["tokenizer_2", "text_encoder_2"],
-            fallbackVocabSize: resolvedCfg.t5Text.vocabSize,
-            defaults: DiffusionPromptTokenizer.SpecialTokens(bos: nil, eos: 1, pad: 0)
-        )
+        self.clipTokenizer = clipTok
+        self.t5Tokenizer = t5Tok
         let usePerceiver = resolvedDesc.family == .fiboPerceiver
         let built = FluxKleinDiTModule(config: resolvedCfg, usePerceiver: usePerceiver)
         let report = try ImageStrictWeightLoader.loadStrict(

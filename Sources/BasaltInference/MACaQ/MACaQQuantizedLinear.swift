@@ -338,8 +338,13 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
     }
 
     package static func runInScaleDType(_ model: Module) {
-        for case let (_, layer as MACaQSwitchLinear) in model.namedModules() where layer.scales.dtype == .bfloat16 {
-            layer.activationDType = .bfloat16
+        for (_, mod) in model.namedModules() {
+            if let layer = mod as? MACaQSwitchLinear, layer.scales.dtype == .bfloat16 {
+                layer.activationDType = .bfloat16
+            } else if let streamed = mod as? MACaQStreamedSwitchLinear,
+                      streamed.store.layouts[streamed.module].macaq?.scalesDTypeIsBFloat16 == true {
+                streamed.activationDType = .bfloat16
+            }
         }
     }
 }

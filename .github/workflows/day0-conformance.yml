@@ -1,0 +1,145 @@
+name: Day-0 Conformance Suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      hf_repo_id:
+        description: 'Hugging Face repo ID or local checkpoint directory'
+        required: true
+        type: string
+        default: 'mlx-community/Qwen3.5-4B-4bit'
+      profile:
+        description: 'Optional YAML runtime plan profile path'
+        required: false
+        type: string
+        default: ''
+      quant_target:
+        description: 'Quantization target for .bslt export (e.g. affine:4:64, dense:bf16, macaq:affine:4:64)'
+        required: false
+        type: string
+        default: 'affine:4:64'
+
+concurrency:
+  group: day0-conformance-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: Day-0 Conformance Gate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 90
+    steps:
+      - name: Claim GPU on agent bus
+        id: claim-gpu
+        env:
+          AGENT_NAME: ci-${{ github.run_id }}
+          BUS_REF: ${{ github.ref_name }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            while true; do
+              set +e
+              "$BUS" gpu claim "CI Day-0 Conformance $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 90 --ref "$BUS_REF"
+              RC=$?
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                break
+              elif [ "$RC" -eq 2 ]; then
+                echo "GPU held by an agent — waiting 15s..."
+                sleep 15
+              else
+                echo "::error::Agent bus gpu claim failed with exit $RC"
+                exit "$RC"
+              fi
+            done
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
+          fetch-depth: 0
+
+      - name: Configure Swift toolchain
+        uses: ./.github/actions/xcode-toolchain
+
+      - name: Metal toolchain
+        run: xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build Basalt CLI
+        run: swift build --product Basalt -Xswiftc -warnings-as-errors
+
+      - name: MLX Metal kernels
+        uses: ./.github/actions/mlx-metallib
+
+      - name: Execute Day-0 Conformance Pipeline
+        env:
+          HF_REPO_ID: ${{ inputs.hf_repo_id }}
+          CONFORMANCE_PROFILE: ${{ inputs.profile }}
+          QUANT_TARGET: ${{ inputs.quant_target }}
+          OUT_DIR: ${{ runner.temp }}/day0-conformance
+        run: |
+          set -euo pipefail
+          LOCK_DIR="/private/tmp/basalt-gpu.lock"
+          release_gpu_lock() {
+            if [ -f "$LOCK_DIR/owner" ] && [ "$(cat "$LOCK_DIR/owner" 2>/dev/null || true)" = "$$" ]; then
+              rm -f "$LOCK_DIR/owner"
+              rmdir "$LOCK_DIR" 2>/dev/null || true
+            fi
+          }
+          trap release_gpu_lock EXIT
+          while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+            OWNER_PID="$(cat "$LOCK_DIR/owner" 2>/dev/null || true)"
+            if [ -n "$OWNER_PID" ] && ! kill -0 "$OWNER_PID" 2>/dev/null; then
+              rm -f "$LOCK_DIR/owner"
+              rmdir "$LOCK_DIR" 2>/dev/null || true
+              continue
+            fi
+            echo "Waiting for $LOCK_DIR (held by PID ${OWNER_PID:-unknown})..."
+            sleep 5
+          done
+          printf '%s\n' "$$" > "$LOCK_DIR/owner"
+
+          mkdir -p "$OUT_DIR"
+          if [ ! -e "$HF_REPO_ID" ]; then
+            swift run --skip-build Basalt models download "$HF_REPO_ID"
+          fi
+
+          PROFILE_ARGS=()
+          if [ -n "$CONFORMANCE_PROFILE" ]; then
+            PROFILE_ARGS=(--profile "$CONFORMANCE_PROFILE")
+          fi
+
+          swift run --skip-build Basalt explain "$HF_REPO_ID" ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} --format json > "$OUT_DIR/execution-plan.json"
+          swift run --skip-build Basalt lock "$HF_REPO_ID" ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} --out "$OUT_DIR/basalt.lock.json"
+          swift run --skip-build Basalt models convert "$HF_REPO_ID" --to "$QUANT_TARGET" --container bslt --out "$OUT_DIR/artifact"
+          swift run --skip-build Basalt conformance run "$OUT_DIR/artifact/model.bslt" --reference "$HF_REPO_ID" --lock "$OUT_DIR/basalt.lock.json" --out-dir "$OUT_DIR" --format both
+
+      - name: Upload Conformance Scorecard
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.0
+        with:
+          name: day0-conformance-scorecard-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/day0-conformance/conformance-scorecard.json
+            ${{ runner.temp }}/day0-conformance/conformance-scorecard.md
+            ${{ runner.temp }}/day0-conformance/execution-plan.json
+            ${{ runner.temp }}/day0-conformance/basalt.lock.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Release GPU on agent bus
+        if: always() && steps.claim-gpu.outcome == 'success'
+        env:
+          AGENT_NAME: ci-${{ github.run_id }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            "$BUS" gpu release || true
+          fi

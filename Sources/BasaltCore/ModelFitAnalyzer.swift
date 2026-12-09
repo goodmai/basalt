@@ -114,7 +114,7 @@ extension ModelFitAnalyzer {
         guard let config = ModelCache.config(at: directory),
               let modelType = config["model_type"] as? String, !modelType.isEmpty,
               config["gguf_quantization"] == nil, config["qtip"] == nil,
-              config["macaq_quantization"] == nil, config["flatquant_quantization"] == nil,
+              config["flatquant_quantization"] == nil,
               config["lirquant_quantization"] == nil else {
             return nil
         }
@@ -216,21 +216,12 @@ extension ModelFitAnalyzer {
         key: String, value: Any, headerLength: Int, fileSize: Int64
     ) -> (bytes: Int64, isWeight: Bool)? {
         let payloadLimit = fileSize - 8 - Int64(headerLength)
-        guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
-              let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
-              0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
-            return nil
-        }
-        let spanBytes = offsets[1] - offsets[0]
+        guard let parsed = stackedTensorSpanAndShape(value: value, payloadLimit: payloadLimit) else { return nil }
         if key.hasSuffix(".weight") || isBareStackedExpertKey(key) {
-            guard shape.count == 3, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
-            return (Int64(spanBytes), true)
+            guard parsed.shape.count == 3, parsed.shape[0] > 1, parsed.spanBytes % parsed.shape[0] == 0 else { return nil }
+            return (Int64(parsed.spanBytes), true)
         }
-        if key.hasSuffix(".scales") || key.hasSuffix(".biases") || key.hasSuffix(".bias") || key.hasSuffix(".global_scale") {
-            guard !shape.isEmpty, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
-            return (Int64(spanBytes), false)
-        }
-        return (0, false)
+        return auxiliaryStackedBytes(key: key, shape: parsed.shape, spanBytes: parsed.spanBytes)
     }
 }
 
@@ -259,6 +250,31 @@ extension ModelFitAnalyzer {
         }
         let estimate = PHOTONChunkScheduleCore.kvFootprint(config, tokens: TokenCount(max(0, contextLength)))
         return ByteCount(estimate.activeBytes(for: mode ?? config.decodingMode))
+    }
+
+    private static func stackedTensorSpanAndShape(
+        value: Any, payloadLimit: Int64
+    ) -> (spanBytes: Int, shape: [Int])? {
+        guard let entry = value as? [String: Any], let shape = entry["shape"] as? [Int],
+              let offsets = entry["data_offsets"] as? [Int], offsets.count == 2,
+              0 <= offsets[0], offsets[0] < offsets[1], Int64(offsets[1]) <= payloadLimit else {
+            return nil
+        }
+        return (offsets[1] - offsets[0], shape)
+    }
+
+    private static func auxiliaryStackedBytes(
+        key: String, shape: [Int], spanBytes: Int
+    ) -> (bytes: Int64, isWeight: Bool)? {
+        if [".scales", ".biases", ".bias", ".global_scale"].contains(where: key.hasSuffix) {
+            guard !shape.isEmpty, shape[0] > 1, spanBytes % shape[0] == 0 else { return nil }
+            return (Int64(spanBytes), false)
+        }
+        let expectedRank = key.hasSuffix(".codebook") ? 3 : ([".pre_scale", ".levels"].contains(where: key.hasSuffix) ? 2 : 0)
+        guard expectedRank > 0, shape.count == expectedRank, shape[0] > 1, spanBytes % shape[0] == 0 else {
+            return (0, false)
+        }
+        return (Int64(spanBytes), false)
     }
 }
 

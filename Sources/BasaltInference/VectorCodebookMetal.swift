@@ -374,6 +374,10 @@ extension VectorCodebookMetal {
             } else if let layer = module as? MACaQSwitchLinear, layer.codebook != nil {
                 layer.useVectorCodebookKernel = enabled
                 count += 1
+            } else if let layer = module as? MACaQStreamedSwitchLinear,
+                      layer.sharedCodebook != nil || layer.store.layouts[layer.module].macaq?.codebook != nil {
+                layer.useVectorCodebookKernel = enabled
+                count += 1
             }
         }
         return (count, downgraded)

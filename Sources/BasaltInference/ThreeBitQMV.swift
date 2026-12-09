@@ -231,6 +231,12 @@ enum ThreeBitQMV {
                       fits(bits: layer.bits, mode: layer.mode, groupSize: layer.groupSize, inputs: layer.scales.dim(-1) * layer.groupSize, outputs: layer.scales.ndim >= 2 ? layer.scales.dim(-2) : 0, hasBiases: layer.biases != nil) {
                 layer.useQ3Kernel = enabled
                 count += 1
+            } else if let layer = module as? MACaQStreamedSwitchLinear,
+                      let quant = layer.store.layouts[layer.module].quantization,
+                      let scales = layer.store.layouts[layer.module].scales,
+                      fits(bits: quant.bits, mode: quant.mode, groupSize: quant.groupSize, inputs: layer.store.layouts[layer.module].dimensions.input, outputs: scales.shape.first ?? 0, hasBiases: layer.store.layouts[layer.module].biases != nil) {
+                layer.useQ3Kernel = enabled
+                count += 1
             }
         }
         return count

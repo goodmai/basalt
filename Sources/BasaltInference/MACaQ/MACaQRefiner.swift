@@ -297,25 +297,22 @@ package enum MACaQRefiner {
 
     private static let excludedLeafNames: Set<Substring> = [
         "b_proj", "rda_w_proj", "attn_res_proj", "mlp_res_proj", "res_proj",
-        "shared_expert_gate", "block_inject_weight",
+        "shared_expert_gate", "in_proj_ba", "block_inject_weight",
     ]
 
+    private static let excludedInProjSuffixes = ["in_proj_b", "in_proj_a", "in_proj_ba"]
+    private static let excludedPrefixes = ["visual.", "vision_tower.", "audio_tower.", "embed_vision.", "embed_audio."]
+    private static let excludedContains = [".ple_embedding.ngram_embedding", ".visual.", ".vision_tower.", ".audio_tower."]
+
     static func isExcludedTargetPath(_ path: String) -> Bool {
-        if MoERWPipeline.isRouterPath(path) || path.hasSuffix("in_proj_b") || path.hasSuffix("in_proj_a") {
+        let clean = path.hasSuffix(".weight") ? String(path.dropLast(".weight".count)) : path
+        if MoERWPipeline.isRouterPath(clean) || excludedInProjSuffixes.contains(where: clean.hasSuffix) {
             return true
         }
-        if path.contains(".ple_embedding.ngram_embedding")
-            || path.hasPrefix("visual.")
-            || path.contains(".visual.")
-            || path.hasPrefix("vision_tower.")
-            || path.contains(".vision_tower.")
-            || path.hasPrefix("audio_tower.")
-            || path.contains(".audio_tower.")
-            || path.hasPrefix("embed_vision.")
-            || path.hasPrefix("embed_audio.") {
+        if excludedPrefixes.contains(where: clean.hasPrefix) || excludedContains.contains(where: clean.contains) {
             return true
         }
-        guard let leaf = path.split(separator: ".").last else { return false }
+        guard let leaf = clean.split(separator: ".").last else { return false }
         return excludedLeafNames.contains(leaf)
     }
 

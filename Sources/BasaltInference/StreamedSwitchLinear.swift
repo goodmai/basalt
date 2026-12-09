@@ -36,9 +36,10 @@ struct ExpertLayout: Sendable {
     var globalScales: [Float]?
     var quantization: (groupSize: Int, bits: Int, mode: QuantizationMode)?
     var ggmlType: GGMLType? = nil
+    var macaq: MACaQExpertLayout? = nil
 
     var expertBytes: ByteCount {
-        ByteCount([weight, scales, biases, bias].compactMap { $0?.expertBytes }.reduce(0, +))
+        ByteCount(slotTensors.compactMap { $0?.expertBytes }.reduce(0, +))
     }
 
     var totalBytes: ByteCount { expertBytes * Int64(numExperts) }
@@ -60,13 +61,16 @@ struct ExpertArrays {
     let biases: MLXArray?
     let bias: MLXArray?
     let globalScale: MLXArray?
+    var preScale: MLXArray? = nil
+    var levels: MLXArray? = nil
+    var codebook: MLXArray? = nil
 
     func taking(_ slots: [Int]) -> ExpertArrays {
-        let pick = MLXArray(slots.map(Int32.init))
+        let p = MLXArray(slots.map(Int32.init))
         return ExpertArrays(
-            weight: weight.take(pick, axis: 0), scales: scales?.take(pick, axis: 0),
-            biases: biases?.take(pick, axis: 0), bias: bias?.take(pick, axis: 0),
-            globalScale: globalScale?.take(pick, axis: 0))
+            weight: weight.take(p, axis: 0), scales: scales?.take(p, axis: 0), biases: biases?.take(p, axis: 0),
+            bias: bias?.take(p, axis: 0), globalScale: globalScale?.take(p, axis: 0),
+            preScale: preScale?.take(p, axis: 0), levels: levels?.take(p, axis: 0), codebook: codebook?.take(p, axis: 0))
     }
 }
 
@@ -86,7 +90,7 @@ struct ModuleSlots: ~Copyable {
         _positions = initialPositions
         expertGlobalScales = layout.globalScales
         slotGlobalScales = layout.globalScales != nil && slots > 0 ? [Float](repeating: 1, count: slots) : []
-        let tensors = [layout.weight, layout.scales, layout.biases, layout.bias]
+        let tensors = layout.slotTensors
         var buffers = UniqueArray<SlotBuffer>()
         buffers.reserveCapacity(tensors.count)
         var made: [MLXArray?] = []
@@ -100,7 +104,9 @@ struct ModuleSlots: ~Copyable {
             buffers.append(buffer)
         }
         self.buffers = buffers
-        arrays = made[0].map { ExpertArrays(weight: $0, scales: made[1], biases: made[2], bias: made[3], globalScale: nil) }
+        arrays = made[0].map {
+            ExpertArrays(weight: $0, scales: made[1], biases: made[2], bias: made[3], globalScale: nil, preScale: made[4], levels: made[5], codebook: made[6])
+        }
     }
 
     var positions: UniqueArray<Int> {
@@ -295,7 +301,7 @@ final class ExpertStore {
         guard !scales.isEmpty else { return base }
         return ExpertArrays(
             weight: base.weight, scales: base.scales, biases: base.biases, bias: base.bias,
-            globalScale: MLXArray(scales, [scales.count]).asType(.float32))
+            globalScale: MLXArray(scales, [scales.count]).asType(.float32), preScale: base.preScale, levels: base.levels, codebook: base.codebook)
     }
 
     func step(module: Int, x: MLXArray, indices: MLXArray, sortedIndices: Bool = false) -> [Int] {
@@ -454,7 +460,7 @@ extension ExpertStore {
         stats.misses += ids.count
         stats.evictions += ids.count
         let layout = layouts[module]
-        let tensors = [layout.weight, layout.scales, layout.biases, layout.bias]
+        let tensors = layout.slotTensors
         let pointers = tensors.map { tensor in
             tensor.map { UnsafeMutableRawPointer.allocate(byteCount: SlotBuffer.padded(ids.count * $0.expertBytes), alignment: SlotBuffer.page) }
         }
@@ -475,7 +481,7 @@ extension ExpertStore {
             return flat[0 ..< ids.count * tensor.expertBytes].view(dtype: tensor.dtype).reshaped([ids.count] + tensor.shape)
         }
         let gs = layout.globalScales.map { table in MLXArray(ids.map { table[$0] }, [ids.count]).asType(.float32) }
-        return ExpertArrays(weight: parts[0]!, scales: parts[1], biases: parts[2], bias: parts[3], globalScale: gs)
+        return ExpertArrays(weight: parts[0]!, scales: parts[1], biases: parts[2], bias: parts[3], globalScale: gs, preScale: parts[4], levels: parts[5], codebook: parts[6])
     }
 
     func readBias(module: Int) -> MLXArray? {
@@ -545,7 +551,7 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
         quantized ? sorted && assignments / max(1, experts) >= 4 : sorted
     }
 
-    private static func emptyOutputShape(x: MLXArray, indices: MLXArray, outputDims: Int) -> [Int] {
+    static func emptyOutputShape(x: MLXArray, indices: MLXArray, outputDims: Int) -> [Int] {
         let xBatch = x.ndim >= 2 ? Array(x.shape.dropLast(2)) : []
         let idxBatch = indices.shape
         let rank = max(xBatch.count, idxBatch.count)

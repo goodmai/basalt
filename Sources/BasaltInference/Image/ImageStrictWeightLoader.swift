@@ -9,6 +9,10 @@ package struct ImageStrictLoadReport: Sendable, Equatable {
     package let loadedParameterCount: Int
     package let transposedConv2dCount: Int
     package let componentPaths: [String]
+
+    package var zeroRandomParameters: Bool {
+        modelParameterCount > 0 && loadedParameterCount == modelParameterCount
+    }
 }
 
 package enum ImageStrictWeightLoader {
@@ -386,6 +390,9 @@ extension ImageStrictWeightLoader {
         family: String,
         path: String
     ) throws(BasaltError) {
+        guard !expected.isEmpty else {
+            throw .weightsCorrupted(path: path, reason: "\(family): model has zero parameters")
+        }
         let expectedKeys = Set(expected.keys)
         let mappedKeys = Set(mapped.keys)
         let missing = expectedKeys.subtracting(mappedKeys)
