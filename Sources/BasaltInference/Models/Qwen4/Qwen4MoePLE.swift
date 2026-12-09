@@ -68,10 +68,12 @@ package final class Qwen4MoePLEEmbedding: Module {
 
     package func shrinkToPlaceholder(dtype: DType) {
         let stub = MLXArray.zeros([1], dtype: dtype)
-        for emb in ngramEmbedding {
-            emb.update(parameters: ModuleParameters.unflattened([("weight", stub)]))
-            emb.freeze()
+        let replacements: [Embedding] = ngramEmbedding.map { _ in
+            let plain = Embedding(weight: stub)
+            plain.freeze()
+            return plain
         }
+        update(modules: ModuleChildren(values: ["ngram_embedding": .array(replacements.map { .value($0) })]))
     }
 
     package func localHeadIndices(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {

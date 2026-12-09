@@ -26,6 +26,10 @@ extension RESTServer {
             researchTools: researchTools,
             toolFilter: toolFilter
         ).add(to: v1)
+        AdditiveNeuralController1204(
+            researchTools: researchTools,
+            toolFilter: toolFilter
+        ).add(to: v1)
         TrainingValuationController(
             orchestrator: orchestrator,
             researchTools: researchTools,
@@ -49,6 +53,10 @@ extension RESTServer {
             embeddings: embeddings
         ).add(to: oai)
         AdditiveController1203(
+            researchTools: researchTools,
+            toolFilter: toolFilter
+        ).add(to: oai)
+        AdditiveNeuralController1204(
             researchTools: researchTools,
             toolFilter: toolFilter
         ).add(to: oai)

@@ -536,11 +536,13 @@ extension MACaQNativeLoader {
     static func installUntouchedQuantized(
         perLayer: BaseConfiguration.PerLayerQuantization,
         scaleKeys: Set<String>,
+        skipSSDResidentPLE: Bool = false,
         in model: Module
     ) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) && !(leaf is DiskEmbedding) {
             if let emb = leaf as? Embedding, emb.weight.ndim < 2 { continue }
+            if skipSSDResidentPLE, ModelFitAnalyzer.isSSDResidentPLEKey("\(path).weight") { continue }
             guard let quantizable = leaf as? Quantizable else { continue }
             let candidates = candidatePaths(path)
             guard candidates.contains(where: { scaleKeys.contains("\($0).scales") }),

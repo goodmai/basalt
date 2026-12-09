@@ -39,7 +39,7 @@ public struct MCPToolFilter: Sendable, Equatable {
                     "selfedit_start", "selfedit_status", "sarm_attribute", "reward_shap",
                     "explain_interactions", "explain_indices_1196", "explain_metagame", "explain_fanova",
                     "explain_verify", "explain_causal_shap", "compose_explain_graph", "vision_concepts", "explain_survival",
-                    "additive_model",
+                    "additive_model", "additive_neural",
                     "circuit_infer", "kl_decompose",
                     "xray_faithfulness", "vlm_attribution",
                     "verify_checkpoint", "decontaminate_corpus", "research_vault_eval", "data_valuation",

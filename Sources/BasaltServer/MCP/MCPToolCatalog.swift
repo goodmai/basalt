@@ -241,7 +241,7 @@ extension MCPToolCatalog {
             outlierProfileDescriptor, causalSweepDescriptor, rewardSHAPDescriptor,
             explainInteractionsDescriptor, explainMetagameDescriptor, fanovaDescriptor,
             explainVerifyDescriptor, explainCausalSHAPDescriptor, graphExplain1200Descriptor,
-            visionConceptsDescriptor, explainSurvivalDescriptor, additiveDescriptor,
+            visionConceptsDescriptor, explainSurvivalDescriptor, additiveDescriptor, additiveNeuralDescriptor,
             faithfulnessDescriptor, vlmAttributionDescriptor,
             selfEditStartDescriptor, selfEditStatusDescriptor,
             overlayExportDescriptor, overlayImportDescriptor, adapterComposeDescriptor,

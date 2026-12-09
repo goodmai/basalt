@@ -93,9 +93,7 @@ public final class GSLAMINModule: Module {
         if pairs.isEmpty { return MLXArray.zeros([n, 0], dtype: .float32) }
         let basis = splineBasis(x, knots: knots)
         let proj = MLX.sum(MLX.expandedDimensions(basis, axis: -1) * uProj, axis: 2)
-        let leftIdx = MLXArray(pairs.map { Int32($0.0) })
-        let rightIdx = MLXArray(pairs.map { Int32($0.1) })
-        let prod = proj.take(leftIdx, axis: 1) * proj.take(rightIdx, axis: 1)
+        let prod = MLX.stacked(pairs.map { i, j in proj[0..., i, 0...] * proj[0..., j, 0...] }, axis: 1)
         return MLX.sum(prod * pairGates, axis: -1)
     }
 
@@ -386,11 +384,15 @@ extension HigherOrderGAMRunner {
         let kKnots = Swift.max(3, Swift.min(cfg.binCount, 12))
         let knots = buildKnots(ctx, knotCount: kKnots)
         let pairs = AdditiveMLXCoreHelper.candidatePairs(featureCount: ctx.d, limit: cfg.maxInteractions)
+        var gCfg = cfg
+        gCfg.learningRate = Swift.min(cfg.learningRate, 0.03)
         let model = withRandomState(MLXRandom.RandomState(seed: cfg.seed)) {
-            GSLAMINModule(featureCount: ctx.d, knotCount: kKnots, pairs: pairs)
+            let m = GSLAMINModule(featureCount: ctx.d, knotCount: kKnots, pairs: pairs)
+            eval(m)
+            return m
         }
         let pen = Float(cfg.sparsityPenalty)
-        let losses = try AdditiveMLXCoreHelper.trainLoop(model, arrays: [ctx.xStdArray, ctx.yCentered, knots], config: cfg) { mod, arrs in
+        let losses = try AdditiveMLXCoreHelper.trainLoop(model, arrays: [ctx.xStdArray, ctx.yCentered, knots], config: gCfg) { mod, arrs in
             let pred = mod(arrs[0], knots: arrs[2])
             let groupMain = MLX.sum(MLX.sqrt(MLX.sum(MLX.square(mod.wMain), axis: -1) + Float(1e-8)))
             let groupPair = MLX.sum(MLX.sqrt(MLX.sum(MLX.square(mod.pairGates), axis: -1) + Float(1e-8)))

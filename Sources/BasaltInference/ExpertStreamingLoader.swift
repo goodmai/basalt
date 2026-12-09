@@ -63,6 +63,7 @@ struct ExpertPlan {
     var expertBytes: ByteCount { layouts.reduce(.zero) { $0 + $1.totalBytes } }
 
     init(model: any LanguageModel, shards: [SafetensorsShard], quantization: BaseConfiguration.PerLayerQuantization?) throws(BasaltError) {
+        let pleDropped = NGramRowStore.droppedResidentKeys(in: shards)
         var sources: [ObjectIdentifier: (shard: Int, key: String)] = [:]
         var rawIndex: [String: (shard: Int, key: String)] = [:]
         var weights: [String: MLXArray] = [:]
@@ -71,11 +72,12 @@ struct ExpertPlan {
             guard let loaded = try? loadArraysAndMetadata(url: shard.url) else {
                 throw .inferenceError("expert streaming: \(shard.url.lastPathComponent) did not open as safetensors")
             }
-            for (key, array) in loaded.0 {
+            let skipKeys = pleDropped[index] ?? []
+            for (key, array) in loaded.0 where !skipKeys.contains(key) {
                 sources[ObjectIdentifier(array)] = (index, key)
                 rawIndex[key] = (index, key)
+                weights[key] = array
             }
-            weights.merge(loaded.0) { _, new in new }
             if metadata.isEmpty { metadata = loaded.1 }
         }
         let sanitized = Qwen35MoEUnfusedLoader.sanitizeForModel(model, weights: weights, metadata: metadata)
@@ -90,7 +92,7 @@ struct ExpertPlan {
                 macaq: module as? MACaQSwitchLinear)
             try add(path, sanitized: sanitized, sources: sources, context: rawContext, meta: meta)
         }
-        for (shardIndex, pleKeys) in NGramRowStore.droppedResidentKeys(in: shards) {
+        for (shardIndex, pleKeys) in pleDropped {
             dropped[shardIndex, default: []].formUnion(pleKeys)
         }
     }
@@ -510,8 +512,13 @@ extension ExpertStreamingLoader {
         if let macaqManifest = try MACaQNativeLoader.manifest(in: directory) {
             try MACaQNativeLoader.install(macaqManifest.modules, in: model)
             if let perLayer = base.perLayerQuantization {
+                let skipPLE = (model is any Qwen4PLEHost) && ModelFitAnalyzer.ssdResidentBytes(in: directory) > .zero
                 try MACaQNativeLoader.installUntouchedQuantized(
-                    perLayer: perLayer, scaleKeys: MACaQNativeLoader.safetensorsScaleKeys(in: directory), in: model)
+                    perLayer: perLayer,
+                    scaleKeys: MACaQNativeLoader.safetensorsScaleKeys(in: directory),
+                    skipSSDResidentPLE: skipPLE,
+                    in: model
+                )
             }
         }
         return model

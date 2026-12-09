@@ -335,6 +335,7 @@ extension MCPServer {
         case visionConcepts = "vision_concepts"
         case explainSurvival = "explain_survival"
         case additiveModel = "additive_model"
+        case additiveNeural = "additive_neural"
         case xrayFaithfulness = "xray_faithfulness"
         case vlmAttribution = "vlm_attribution"
         case overlayExport = "overlay_export"
@@ -394,7 +395,7 @@ extension MCPServer {
         case .verifyCheckpoint: try await verifyCheckpoint(args)
         case .conceptControl, .decontaminateCorpus, .researchVaultEval, .dataValuation:
             try await runWave13Diagnostic(tool, args: args)
-        case .explainIndices1196, .explainMetagame, .explainFANOVA, .explainVerify, .explainCausalSHAP, .composeExplainGraph, .visionConcepts, .explainSurvival, .additiveModel:
+        case .explainIndices1196, .explainMetagame, .explainFANOVA, .explainVerify, .explainCausalSHAP, .composeExplainGraph, .visionConcepts, .explainSurvival, .additiveModel, .additiveNeural:
             try await runWave14Diagnostic(tool, args: args)
         default: throw .methodNotFound("Unknown tool: \(tool.rawValue)")
         }

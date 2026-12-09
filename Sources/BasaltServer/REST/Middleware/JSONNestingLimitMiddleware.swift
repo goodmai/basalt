@@ -105,6 +105,7 @@ public struct JSONNestingLimitMiddleware<Context: RequestContext>: RouterMiddlew
             (["/v1/xray/vision-concepts", "/api/v1/xray/vision-concepts", "/v1/explain/vision-concepts", "/api/v1/explain/vision-concepts"], XrayController.vlmBodyLimit),
             (["/v1/explain/survival", "/api/v1/explain/survival"], XrayController.survivalBodyLimit1202),
             (["/v1/additive/fit", "/api/v1/additive/fit", "/v1/additive/predict", "/api/v1/additive/predict", "/v1/additive/inspect", "/api/v1/additive/inspect"], AdditiveController1203.bodyLimit),
+            (["/v1/additive/neural", "/api/v1/additive/neural"], AdditiveNeuralController1204.bodyLimit),
         ]
     }
 
