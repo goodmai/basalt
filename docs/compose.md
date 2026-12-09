@@ -572,3 +572,19 @@ graphs:
 - **Step fields:** `id`, `type` (`perceive`, `decide`, `model`, `tool`, `memory`, `approve`, `graph`), `needs` (earlier step IDs only), `when`, `in` (`$input.*` and `{{step}}` templates), `out` (`text`, `json`, `decision`, `approval`), `timeout`, `retry` (`max`), and `on_error` (`fail`, `skip`, or a later fallback step ID).
 - **Per-type options:** `perceive` (`documents`, `audio`); `decide` (`cascade`, `escalate_below`, `abstain_below`, `min_margin`, `epistemic`); `model` (`model`, `adapter`, `routes`, `max_tokens`, `temperature`); `tool` (in-process MCP tool `tool`); `memory` (`store`: `semantic_cache` or `harness_library`, `operation`: `lookup` or `store`); `graph` (another graph in the same file, depth `<= 4`).
 - **Lift v2 pipelines:** `basalt compose config --lift -f <file>` prints a `version: 1` or `version: 2` pipeline as the equivalent `version: 3` graph YAML.
+
+### Split-Plane Research Vault & Run Attestation (`version: 2`)
+
+Top-level `vault:` and `attestation:` isolate held-out splits from agent workspaces and verify contamination bounds at load time:
+
+- **`vault`:** `root`, `workspace_root`, `max_val_queries`, `train_split`, `val_split`, `test_split`, `max_contamination_pct`.
+- **`attestation`:** `enabled`, `manifest_path`, `require_clean_contamination`, `verify_on_load`.
+
+### Pilot-Wave Training Schedule (`version: 3`)
+
+Top-level `pilot_wave:` configures $\mu\text{P}$ scaling, warmup-stable-decay trunk branching, and rolling weight averaging:
+
+- **`pilot_wave`:** `enabled`, `base`, `trunk_dir`, `seed`, `max_seq_len`, `batch_size`, plus nested `mup`, `wsd`, and `lawa`.
+- **`mup`:** `enabled`, `base_width`, `width`, `base_learning_rate`, `weight_decay`, `muon_momentum`, `ns_steps`, `scale_logits_by_width`.
+- **`wsd`:** `warmup_steps`, `stable_steps`, `decay_steps`, `decay_kind` (`cosine`, `linear`, `1-sqrt`), `min_lr_ratio`, `trunk_checkpoint_steps`, `trunk_every`, and `branches` entries (`name`, `from_step`, `decay_steps`, `decay_kind`, `min_lr_ratio`, `seed`, `data_tag`).
+- **`lawa`:** `enabled`, `window_size`, `sample_interval`, `start_step`, `precision` (`float32`, `float64`).
