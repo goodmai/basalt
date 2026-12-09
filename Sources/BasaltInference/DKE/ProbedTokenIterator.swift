@@ -120,12 +120,14 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
             return
         }
         var prepareState = state
-        let prepared = try withBasaltForwardProbe(activeProbe) {
-            if let scratch {
-                return try scratch.prepare(
-                    model: model, input: input, cache: cache, state: &prepareState, prefill: prefill)
+        let prepared = try Qwen4Model.withPrefillGDNMode(cache) {
+            try withBasaltForwardProbe(activeProbe) {
+                if let scratch {
+                    return try scratch.prepare(
+                        model: model, input: input, cache: cache, state: &prepareState, prefill: prefill)
+                }
+                return try model.prepare(input, cache: cache, state: prepareState, prefill: prefill)
             }
-            return try model.prepare(input, cache: cache, state: prepareState, prefill: prefill)
         }
         state = prepareState
         switch prepared {
@@ -136,7 +138,7 @@ package struct ProbedTokenIterator: TokenIteratorProtocol {
                 remaining <= received,
                 "LanguageModel.prepare returned more tokens than it received")
             y = tokens
-            let token = step(previous: y)
+            let token = Qwen4Model.withPrefillGDNMode(cache) { step(previous: y) }
             y = .init(tokens: token)
             asyncEval(y.tokens)
             let total = input.text.tokens.size

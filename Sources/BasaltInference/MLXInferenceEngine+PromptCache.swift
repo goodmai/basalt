@@ -60,6 +60,10 @@ extension MLXInferenceEngine {
         _ makeInput: @Sendable (String) -> UserInput
     ) async -> Int {
         guard await cacheIsHybrid(container, epoch: epoch) else { return count - 1 }
+        if count < HybridPrefixSnapshot.minHeavySnapshotTokens,
+           loadedWeightBytes.active >= UInt64(HybridPrefixSnapshot.heavyModelWeightThreshold.rawValue) {
+            return count
+        }
         let suffixKey = template.map { "\($0)|\(policy)" }
         if let suffixKey, let suffix = templateSuffixes[suffixKey] {
             return count - suffix

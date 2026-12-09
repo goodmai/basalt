@@ -11,33 +11,77 @@ enum ExpertReader {
     }
 
     static let batch = 16
-    static let window = 128
+    static let window = 64
 
     struct InFlight: ~Copyable {
+        private var batches: [ExpertReader.SpanBatch]
         private var blocks: UnsafeMutableBufferPointer<aiocb>?
+        private var submitted: [Bool]
 
         init(_ requests: Span<Request>) {
-            guard !requests.isEmpty else { return }
-            let buffer = UnsafeMutableBufferPointer<aiocb>.allocate(capacity: requests.count)
-            for index in 0 ..< requests.count {
-                let request = requests[index]
+            var planned = ExpertReader.buildSpanBatches(requests)
+            if planned.count > ExpertReader.window {
+                let split = planned.count - ExpertReader.window
+                for start in stride(from: 0, to: split, by: ExpertReader.window) {
+                    let end = min(split, start + ExpertReader.window)
+                    var head = Self.takeSlice(&planned, range: start ..< end)
+                    InFlight(ownedBatches: &head).finish()
+                }
+                var tail = Self.takeSlice(&planned, range: split ..< planned.count)
+                self.init(ownedBatches: &tail)
+                return
+            }
+            self.init(ownedBatches: &planned)
+        }
+
+        init(_ requests: [Request]) {
+            self.init(requests.span)
+        }
+
+        init(ownedBatches: inout [ExpertReader.SpanBatch]) {
+            let owned = ownedBatches
+            for index in ownedBatches.indices { ownedBatches[index].bounce = nil }
+            guard !owned.isEmpty else {
+                batches = []
+                blocks = nil
+                submitted = []
+                return
+            }
+            let buffer = UnsafeMutableBufferPointer<aiocb>.allocate(capacity: owned.count)
+            for index in 0 ..< owned.count {
+                let request = owned[index].request
                 var block = aiocb()
                 (block.aio_fildes, block.aio_offset, block.aio_buf) = (request.descriptor, off_t(request.offset), request.destination)
                 (block.aio_nbytes, block.aio_lio_opcode) = (request.count, LIO_READ)
                 buffer.initializeElement(at: index, to: block)
             }
-            for start in stride(from: 0, to: requests.count, by: batch) {
-                let count = min(batch, requests.count - start)
+            var accepted = [Bool](repeating: false, count: owned.count)
+            for start in stride(from: 0, to: owned.count, by: batch) {
+                let count = min(batch, owned.count - start)
                 var list: [16 of UnsafeMutablePointer<aiocb>?] = .init(repeating: nil)
                 for offset in 0 ..< count { list[offset] = buffer.baseAddress! + start + offset }
                 var span = list.mutableSpan
-                _ = span.withUnsafeMutableBufferPointer { lio_listio(LIO_NOWAIT, $0.baseAddress, Int32(count), nil) }
+                let rc = span.withUnsafeMutableBufferPointer { lio_listio(LIO_NOWAIT, $0.baseAddress, Int32(count), nil) }
+                if rc == 0 {
+                    for offset in 0 ..< count { accepted[start + offset] = true }
+                } else {
+                    for offset in 0 ..< count {
+                        let ptr = buffer.baseAddress! + start + offset
+                        if aio_error(ptr) != -1 || aio_read(ptr) == 0 {
+                            accepted[start + offset] = true
+                        }
+                    }
+                }
             }
+            batches = owned
             blocks = buffer
+            submitted = accepted
         }
 
-        init(_ requests: [Request]) {
-            self.init(requests.span)
+        private static func takeSlice(_ planned: inout [ExpertReader.SpanBatch], range: Range<Int>) -> [ExpertReader.SpanBatch] {
+            let slice = Array(planned[range])
+            for index in range { planned[index].bounce = nil }
+            return slice
         }
 
         mutating func drain() {
@@ -46,14 +90,27 @@ enum ExpertReader {
             defer {
                 buffer.deinitialize()
                 buffer.deallocate()
+                for index in batches.indices { batches[index].releaseBounceOnly() }
             }
-            for index in 0 ..< buffer.count {
+            for index in 0 ..< buffer.count where !submitted[index] {
                 let block = buffer[index]
-                let count = ExpertReader.wait(buffer.baseAddress! + index)
+                guard let destination = block.aio_buf else { continue }
+                let full = UnsafeMutableRawBufferPointer(start: destination, count: block.aio_nbytes)
+                let read = ExpertReader.pread(block.aio_fildes, into: full, at: Int64(block.aio_offset))
+                precondition(read == block.aio_nbytes, "expert streaming: read \(read) of \(block.aio_nbytes) bytes at \(block.aio_offset): \(String(cString: strerror(errno)))")
+            }
+            ExpertReader.waitAll(buffer, submitted: submitted)
+            for index in 0 ..< buffer.count where submitted[index] {
+                let block = buffer[index]
+                let ptr = buffer.baseAddress! + index
+                let count = ExpertReader.collectReturn(ptr)
                 guard count < block.aio_nbytes, let destination = block.aio_buf else { continue }
                 let rest = UnsafeMutableRawBufferPointer(start: destination + count, count: block.aio_nbytes - count)
                 let read = ExpertReader.pread(block.aio_fildes, into: rest, at: Int64(block.aio_offset) + Int64(count))
                 precondition(read == rest.count, "expert streaming: read \(count + read) of \(block.aio_nbytes) bytes at \(block.aio_offset): \(String(cString: strerror(errno)))")
+            }
+            for index in batches.indices {
+                batches[index].scatterAndRelease()
             }
         }
 
@@ -62,14 +119,68 @@ enum ExpertReader {
         }
 
         deinit {
-            guard let buffer = blocks else { return }
-            for index in 0 ..< buffer.count { _ = ExpertReader.wait(buffer.baseAddress! + index) }
-            buffer.deinitialize()
-            buffer.deallocate()
+            if let buffer = blocks {
+                for index in 0 ..< buffer.count where submitted[index] {
+                    ExpertReader.cancelAndWait(buffer.baseAddress! + index)
+                }
+                buffer.deinitialize()
+                buffer.deallocate()
+            }
+            for index in batches.indices {
+                batches[index].deallocateBounce()
+            }
+        }
+    }
+}
+
+extension ExpertReader {
+    static func waitAll(_ buffer: UnsafeMutableBufferPointer<aiocb>, submitted: [Bool]) {
+        var pending: [UnsafePointer<aiocb>?] = []
+        var pendingIndices: [Int] = []
+        pending.reserveCapacity(buffer.count)
+        pendingIndices.reserveCapacity(buffer.count)
+        var previousPending = Int.max
+        var stalledTicks = 0
+        while true {
+            pending.removeAll(keepingCapacity: true)
+            pendingIndices.removeAll(keepingCapacity: true)
+            for index in 0 ..< buffer.count where submitted[index] {
+                let ptr = buffer.baseAddress! + index
+                if aio_error(ptr) == EINPROGRESS {
+                    pending.append(UnsafePointer(ptr))
+                    pendingIndices.append(index)
+                }
+            }
+            if pending.isEmpty { break }
+            if pending.count < previousPending {
+                previousPending = pending.count
+                stalledTicks = 0
+            } else {
+                stalledTicks += 1
+            }
+            if stalledTicks >= 2 {
+                for index in pendingIndices {
+                    let ptr = buffer.baseAddress! + index
+                    _ = aio_cancel(ptr.pointee.aio_fildes, ptr)
+                }
+                stalledTicks = 0
+                continue
+            }
+            pending.withUnsafeBufferPointer { ptrs in
+                var recheck = timespec(tv_sec: 0, tv_nsec: 5_000_000)
+                _ = aio_suspend(ptrs.baseAddress, Int32(ptrs.count), &recheck)
+            }
         }
     }
 
-    static func wait(_ block: UnsafeMutablePointer<aiocb>) -> Int {
+    static func collectReturn(_ block: UnsafeMutablePointer<aiocb>) -> Int {
+        let err = aio_error(block)
+        if err == -1 { return 0 }
+        let ret = aio_return(block)
+        return err == 0 ? max(0, ret) : 0
+    }
+
+    static func cancelAndWait(_ block: UnsafeMutablePointer<aiocb>) {
         if aio_error(block) == EINPROGRESS, aio_cancel(block.pointee.aio_fildes, block) == AIO_NOTCANCELED {
             while aio_error(block) == EINPROGRESS {
                 var pending: [1 of UnsafePointer<aiocb>?] = [UnsafePointer(block)]
@@ -78,7 +189,7 @@ enum ExpertReader {
                 _ = span.withUnsafeMutableBufferPointer { aio_suspend($0.baseAddress, 1, &recheck) }
             }
         }
-        return max(0, aio_return(block))
+        _ = collectReturn(block)
     }
 
     static let coalesceMaxSpanBytes = 4_194_304
@@ -93,52 +204,21 @@ enum ExpertReader {
             precondition(read == single.count, "expert streaming: read \(read) of \(single.count) bytes at \(single.offset)")
             return
         }
-        let coalesced = coalesceContiguous(requests)
-        guard !coalesced.isEmpty else { return }
-        if coalesced.count == 1 {
-            let single = coalesced[0]
+        var batches = buildSpanBatches(requests)
+        guard !batches.isEmpty else { return }
+        if batches.count == 1 && batches[0].targets.count == 1 {
+            let single = batches[0].request
             let buffer = UnsafeMutableRawBufferPointer(start: single.destination, count: single.count)
             let read = ExpertReader.pread(single.descriptor, into: buffer, at: single.offset)
             precondition(read == single.count, "expert streaming: read \(read) of \(single.count) bytes at \(single.offset)")
             return
         }
-        let span = coalesced.span
-        for start in stride(from: 0, to: coalesced.count, by: window) {
-            InFlight(span.extracting(start ..< min(start + window, coalesced.count))).finish()
+        for start in stride(from: 0, to: batches.count, by: window) {
+            let end = min(start + window, batches.count)
+            var slice = Array(batches[start ..< end])
+            for idx in start ..< end { batches[idx].bounce = nil }
+            InFlight(ownedBatches: &slice).finish()
         }
-    }
-
-    private static func coalesceContiguous(_ requests: Span<Request>) -> [Request] {
-        var sorted: [Request] = []
-        sorted.reserveCapacity(requests.count)
-        for index in 0 ..< requests.count where requests[index].count > 0 {
-            sorted.append(requests[index])
-        }
-        guard !sorted.isEmpty else { return [] }
-        sorted.sort { ($0.descriptor, $0.offset) < ($1.descriptor, $1.offset) }
-        var coalesced: [Request] = []
-        coalesced.reserveCapacity(sorted.count)
-        var current = sorted[0]
-        for next in sorted.dropFirst() {
-            let expectedOffset = current.offset + Int64(current.count)
-            let expectedDest = current.destination + current.count
-            if next.descriptor == current.descriptor,
-               next.offset == expectedOffset,
-               next.destination == expectedDest,
-               current.count + next.count <= coalesceMaxSpanBytes {
-                current = Request(
-                    descriptor: current.descriptor,
-                    offset: current.offset,
-                    destination: current.destination,
-                    count: current.count + next.count
-                )
-            } else {
-                coalesced.append(current)
-                current = next
-            }
-        }
-        coalesced.append(current)
-        return coalesced
     }
 
     static func read(_ requests: [Request]) {

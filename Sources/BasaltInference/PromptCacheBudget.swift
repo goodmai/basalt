@@ -40,6 +40,23 @@ enum PromptCacheBudget {
         guard constrained, promptCacheBudget > 0 else { return nil }
         return min(promptCacheBudget, max(singleSnapshotBytes, promptCacheBudget / 2))
     }
+
+    static let prefillCacheLimitFloor = 512 << 20
+    static let prefillCacheFloorMinHeadroom = ByteCount(1 << 30)
+
+    static func withPrefillCacheFloor<T>(_ body: () throws -> T) rethrows -> T {
+        let previous = Memory.cacheLimit
+        let headroom = max(0, gpuWorkingSet() - ByteCount(Memory.activeMemory))
+        let raised = previous > 0 && previous < prefillCacheLimitFloor && headroom >= prefillCacheFloorMinHeadroom
+        if raised { Memory.cacheLimit = prefillCacheLimitFloor }
+        defer {
+            if raised {
+                Memory.cacheLimit = previous
+                if Memory.cacheMemory > previous { Memory.clearCache() }
+            }
+        }
+        return try body()
+    }
 }
 
 struct HeadroomPolicy: Sendable, Equatable {

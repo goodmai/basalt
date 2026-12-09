@@ -51,6 +51,27 @@ extension ExpertStore {
         return warmed
     }
 
+    func prewarmSequential() -> Int {
+        var loadRequests: [ExpertReader.Request] = []
+        var warmed = 0
+        for state in groups {
+            let cap = modules[state.entry].table.capacity
+            let numExperts = layouts[state.entry].numExperts
+            guard cap > 0, numExperts > 0, modules[state.entry].table.residents.isEmpty else { continue }
+            let ranked = Array(0 ..< min(cap, numExperts))
+            for member in state.modules {
+                let loads = modules[member].table.fillEmpty(ranked)
+                guard !loads.isEmpty else { continue }
+                loadRequests += requests(module: member, loads)
+                warmed += loads.count
+            }
+        }
+        guard !loadRequests.isEmpty else { return 0 }
+        ExpertReader.read(loadRequests)
+        resetStats()
+        return warmed
+    }
+
     private func promoteBetweenSteps(pinned: Set<Int>) {
         placement?.counts.advance()
         self.placement?.stats.steps += 1

@@ -116,10 +116,12 @@ extension MLXInferenceEngine {
                 keepsCache: options.keepsCache)
         }
         if let shards = options.ringShards, !carriesMoreThanTokens(input) { return try start.sharded(prompt, shards: shards, keepsCache: options.keepsCache) }
-        guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
-        var cachedPrompt = prompt
-        cachedPrompt.prefillScratch = blockedD512Scratch
-        return try start.cached(cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
+        return try PromptCacheBudget.withPrefillCacheFloor {
+            guard options.keepsCache else { return try start.fresh(FreshCache.plan(options: options), batch: options.batch, lookup: options.lookup) }
+            var cachedPrompt = prompt
+            cachedPrompt.prefillScratch = blockedD512Scratch
+            return try start.cached(cachedPrompt, batch: options.batch, lookup: options.lookup, options: options, rows: options.kEqVRow)
+        }
     }
 
     static func carriesMoreThanTokens(_ input: LMInput) -> Bool {

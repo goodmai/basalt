@@ -182,7 +182,12 @@ extension MLXInferenceEngine {
             baseNamespace: baseNamespace, plan: plan, tokens: tokens, mediaEnd: mediaEnd, exactLease: &lease)
         let storedPrefix = resolveMTPPrefix(namespace: namespace, plan: plan, tokens: tokens, leasedCount: effectiveLeased, exactLease: &lease)
         let activeReused = sharedHit?.reusedTokens ?? lease?.reusedTokens ?? 0
-        let fork = (mediaEnd > 0 || sharedHit != nil) ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
+        let rawFork = (mediaEnd > 0 || sharedHit != nil) ? nil : namespace.map { promptCaches.storedPrefix(of: tokens, in: $0) }
+        let fork: Int? = if let rawFork, modelIsHybrid == true {
+            (rawFork - activeReused >= HybridPrefixSnapshot.minForkTokens) ? rawFork : nil
+        } else {
+            rawFork
+        }
         if Self.clearsBeforePrefill(newTokens: tokens.count - activeReused) { clearForLongPrefill(tokens.count) }
         try faults.check(.anchorOffsets)
         let reuse: (cache: PromptCache, reusedTokens: Int)? = switch lease {
@@ -258,6 +263,10 @@ extension MLXInferenceEngine {
     }
 
     func clearForLongPrefill(_ promptTokens: Int) {
+        let sampled = currentWorkingSetAndActive()
+        let relaxedHeadroom = appliedMemoryDirective < .tight
+            && (sampled.workingSet.rawValue - sampled.activeMemory.rawValue) >= Int64(2 << 30)
+        if promptTokens > 0, relaxedHeadroom { return }
         let dropped = promptCaches.makeRoom(promptCaches.byteBudget)
         Memory.clearCache()
         logger.info("Long prefill of \(promptTokens) tokens: dropped \(dropped.rawValue >> 20) MB of unpinned prompt cache and the MLX buffer cache for prefill scratch (#741)")

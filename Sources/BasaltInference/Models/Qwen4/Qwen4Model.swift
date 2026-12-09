@@ -231,7 +231,21 @@ extension Qwen4Model {
         return .tokens(slicedTextSuffix(tokens: flatTokens, mask: flatMask, singleRow: singleRow, from: processed))
     }
 
-    private static func slicedTextInput(
+    package static func withPrefillGDNMode<T>(_ cache: [any KVCache], _ body: () throws -> T) rethrows -> T {
+        var saved: [(Qwen4GDNCache, Bool)] = []
+        for layer in cache {
+            if let gdn = layer as? Qwen4GDNCache {
+                saved.append((gdn, gdn.suppressMultiStepCheckpoints))
+                gdn.suppressMultiStepCheckpoints = true
+            }
+        }
+        defer {
+            for (gdn, prev) in saved { gdn.suppressMultiStepCheckpoints = prev }
+        }
+        return try body()
+    }
+
+    package static func slicedTextInput(
         tokens: MLXArray, mask: MLXArray?, singleRow: Bool, range: Range<Int>
     ) -> LMInput.Text {
         LMInput.Text(
@@ -240,7 +254,7 @@ extension Qwen4Model {
         )
     }
 
-    private static func slicedTextSuffix(
+    package static func slicedTextSuffix(
         tokens: MLXArray, mask: MLXArray?, singleRow: Bool, from offset: Int
     ) -> LMInput.Text {
         LMInput.Text(

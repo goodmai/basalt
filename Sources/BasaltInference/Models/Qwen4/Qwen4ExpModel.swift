@@ -141,6 +141,7 @@ package final class Qwen4ExpDecoderLayer: Module {
         if let engramPLE = ple as? Qwen4MoePLEBlock,
            let tokenIds,
            let gdnCache = cache as? Qwen4GDNCache,
+           !gdnCache.suppressMultiStepCheckpoints,
            let linearAttn,
            hyperStates.dim(1) > 1,
            hyperStates.dim(1) <= Qwen4GDNCache.maximumRewind,
@@ -478,7 +479,52 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
         state: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        try Qwen4Model.prepareTextInput(model: self, input: input, cache: cache, state: state, prefill: prefill)
+        if state?[mtpEmitFlagKey] == true {
+            return try Qwen4Model.prepareTextInput(model: self, input: input, cache: cache, state: state, prefill: prefill)
+        }
+        return try Qwen4Model.withPrefillGDNMode(cache) {
+            try runPrefillPrepare(input: input, cache: cache, state: state, prefill: prefill)
+        }
+    }
+
+    private func runPrefillPrepare(
+        input: LMInput,
+        cache: [any KVCache],
+        state: LMOutput.State?,
+        prefill: PrefillParameters
+    ) throws -> PrepareResult {
+        let stepSize = prefill.resolvedStepSize()
+        let y = input.text
+        let singleRow = y.tokens.ndim <= 1 || (y.tokens.ndim == 2 && y.tokens.dim(0) == 1)
+        let flatTokens = y.tokens.ndim == 2 && singleRow ? y.tokens[0] : y.tokens
+        let flatMask = y.mask.map { $0.ndim >= 2 && singleRow ? $0[0] : $0 }
+        let total = flatTokens.ndim == 0 ? 0 : flatTokens.dim(-1)
+        let activeCache = cache.isEmpty ? nil : cache
+        var processed = 0
+        if total > stepSize {
+            let reserved = prefill.chunking == .remainder ? stepSize : 1
+            processed = try withPreparedCache(cache, lengths: y.sequenceLengths) {
+                try prefill.forEachChunk(total: total, reserving: reserved) { range in
+                    let chunk = Qwen4Model.slicedTextInput(tokens: flatTokens, mask: flatMask, singleRow: singleRow, range: range).batchedForForward
+                    _ = model(chunk.tokens, cache: activeCache, probe: currentBasaltForwardProbe)
+                    asyncEval(cache)
+                }
+            }
+            if processed > 0 { eval(cache) }
+        }
+        let tail = processed > 0
+            ? Qwen4Model.slicedTextSuffix(tokens: flatTokens, mask: flatMask, singleRow: singleRow, from: processed)
+            : LMInput.Text(tokens: flatTokens, mask: flatMask)
+        let tailLength = tail.tokens.ndim > 0 ? tail.tokens.dim(-1) : 0
+        guard prefill.lastRowLogitsOnly, tailLength > 1 else {
+            return .tokens(tail)
+        }
+        let logits = withPreparedCache(cache, lengths: tail.sequenceLengths) {
+            let hidden = model(tail.batchedForForward.tokens, cache: activeCache, probe: currentBasaltForwardProbe)
+            return projectLogits(hidden[.ellipsis, (-1)..., 0...])
+        }
+        prefill.progress?(total, total)
+        return .logits(LMOutput(logits: logits, state: state))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
