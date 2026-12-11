@@ -59,29 +59,32 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
         state _: LMOutput.State?,
         prefill: PrefillParameters
     ) throws -> PrepareResult {
-        let tokens = input.text.tokens.ndim == 1 ? input.text.tokens.expandedDimensions(axis: 0) : input.text.tokens
-        let embeds = try mergedEmbeddings(inputIds: tokens, pixelValues: input.image?.pixels, frames: input.image?.frames ?? [])
-        let totalPositions = embeds.dim(1)
-        let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = model.languageModel(
-                inputsEmbeds: embeds[0..., range, 0...],
-                pleInputIds: tokens[0..., range],
-                cache: cache,
-                probe: currentBasaltForwardProbe
-            )
-            asyncEval(cache)
-        }
-        if processed > 0 { eval(cache) }
-        let logits = projectLogits(
-            model.languageModel(
+        try Qwen4Model.withPrefillGDNMode(cache) {
+            let tokens = input.text.tokens.ndim == 1 ? input.text.tokens.expandedDimensions(axis: 0) : input.text.tokens
+            let embeds = try mergedEmbeddings(inputIds: tokens, pixelValues: input.image?.pixels, frames: input.image?.frames ?? [])
+            let totalPositions = embeds.dim(1)
+            let processed = try prefill.forEachChunk(total: totalPositions) { range in
+                _ = model.languageModel(
+                    inputsEmbeds: embeds[0..., range, 0...],
+                    pleInputIds: tokens[0..., range],
+                    cache: cache,
+                    probe: currentBasaltForwardProbe
+                )
+                asyncEval(cache)
+            }
+            if processed > 0 { eval(cache) }
+            let hidden = model.languageModel(
                 inputsEmbeds: embeds[0..., processed..., 0...],
                 pleInputIds: tokens[0..., processed...],
                 cache: cache,
                 probe: currentBasaltForwardProbe
             )
-        )
-        prefill.progress?(totalPositions, totalPositions)
-        return .logits(LMOutput(logits: logits))
+            let logits = projectLogits(
+                prefill.lastRowLogitsOnly && hidden.dim(1) > 1 ? hidden[.ellipsis, (-1)..., 0...] : hidden
+            )
+            prefill.progress?(totalPositions, totalPositions)
+            return .logits(LMOutput(logits: logits))
+        }
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {

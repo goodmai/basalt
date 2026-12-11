@@ -7,6 +7,7 @@ import MLXNN
 import MLXVLM
 
 package final class Qwen4DecoderLayer: Module {
+    let layerIdx: Int
     let isLinear: Bool
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen4GatedDeltaNet?
@@ -16,6 +17,7 @@ package final class Qwen4DecoderLayer: Module {
     @ModuleInfo(key: "mlp_hyper_connection") var mlpHyperConnection: Qwen4GatedResidual
 
     package init(_ config: Qwen4Configuration, layerIdx: Int) {
+        self.layerIdx = layerIdx
         self.isLinear = config.isLinearLayer(layerIdx)
         if isLinear {
             self._linearAttn.wrappedValue = Qwen4GatedDeltaNet(config)
@@ -33,14 +35,15 @@ package final class Qwen4DecoderLayer: Module {
         cos: MLXArray,
         sin: MLXArray,
         cache: KVCache?,
-        useKernel: Bool? = nil
+        useKernel: Bool? = nil,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let attnMix = attnHyperConnection.mix(hyperStates)
         let attnOut: MLXArray
         if let linearAttn {
-            attnOut = linearAttn(attnMix.mixed, cache: cache, useKernel: useKernel)
+            attnOut = linearAttn(attnMix.mixed, cache: cache, useKernel: useKernel, layerIdx: layerIdx, probe: probe)
         } else if let selfAttn {
-            attnOut = selfAttn(attnMix.mixed, cos: cos, sin: sin, cache: cache)
+            attnOut = selfAttn(attnMix.mixed, cos: cos, sin: sin, cache: cache, layerIdx: layerIdx, probe: probe)
         } else {
             preconditionFailure("Qwen4DecoderLayer missing attention module")
         }
@@ -115,7 +118,7 @@ public final class Qwen4TextModel: Module {
         var hyper = MLX.tiled(embeds, repetitions: [1, 1, hcCount])
         for (index, layer) in layers.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
-            hyper = layer(hyper, cos: cos, sin: sin, cache: layerCache, useKernel: useKernel)
+            hyper = layer(hyper, cos: cos, sin: sin, cache: layerCache, useKernel: useKernel, probe: probe)
             if let probe {
                 hyper = probe.residual(layer: index, hyper)
             }

@@ -40,7 +40,7 @@ extension MLXInferenceEngine {
         let recorder = TraceRecorder(request, position: position, tokens: ids.count)
         let input = LMInput.Text(tokens: MLXArray(ids.map(Int32.init)).reshaped(1, -1))
         let cache = try context.model.newCache(parameters: nil)
-        let logits = withForwardProbe(recorder) { context.model(input, cache: cache, state: nil).logits }
+        let logits = withBasaltForwardProbe(recorder) { context.model(input, cache: cache, state: nil).logits }
         var report = try recorder.report(logits: logits, readout: readout(of: context.model), ids: ids, tokenizer: context.tokenizer)
         report.loopPasses = try LoopExit.passesPerToken(ids, model: context.model)
         return report
@@ -53,10 +53,18 @@ extension MLXInferenceEngine {
             modules.first { $0.name == name && $0.module is Embedding }
         }).first, let table = embedding.module as? Embedding else { return nil }
         let parent = embedding.path.split(separator: ".").dropLast().map { $0 + "." }.joined()
+        let head = modules.first { $0.name == "lm_head" }?.module as? Linear
+        if let mixer = modules.first(where: { $0.path == parent + "hyper_connection_mixer" })?.module as? Qwen4GatedResidual {
+            return { hidden in
+                let reshaped = hidden.ndim == 2 ? hidden.expandedDimensions(axis: 0) : hidden
+                let mixed = mixer.mix(reshaped).mixed
+                let flat = hidden.ndim == 2 ? mixed.squeezed(axis: 0) : mixed
+                return head.map { $0(flat) } ?? table.asLinear(flat)
+            }
+        }
         guard let norm = ["norm", "norm_f", "embedding_norm"].lazy.compactMap({ name in
             modules.first { $0.path == parent + name }?.module as? any UnaryLayer
         }).first else { return nil }
-        let head = modules.first { $0.name == "lm_head" }?.module as? Linear
         return { hidden in
             let normed = norm(hidden)
             return head.map { $0(normed) } ?? table.asLinear(normed)

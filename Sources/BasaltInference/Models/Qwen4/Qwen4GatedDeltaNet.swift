@@ -166,7 +166,9 @@ package final class Qwen4GatedDeltaNet: Module {
         _ x: MLXArray,
         cache: (any KVCache)? = nil,
         mask: MLXArray? = nil,
-        useKernel: Bool? = nil
+        useKernel: Bool? = nil,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let steps = x.dim(1)
         if let gdnCache = cache as? Qwen4GDNCache,
@@ -194,7 +196,7 @@ package final class Qwen4GatedDeltaNet: Module {
                 gdnCache.resetCheckpoints(savingCurrent: false)
             }
         }
-        let out = forwardStep(x, cache: cache, mask: mask, useKernel: useKernel)
+        let out = forwardStep(x, cache: cache, mask: mask, useKernel: useKernel, layerIdx: layerIdx, probe: probe)
         if let gdnCache = cache as? Qwen4GDNCache, steps == 1 {
             gdnCache.pushCheckpoint()
         }
@@ -205,7 +207,9 @@ package final class Qwen4GatedDeltaNet: Module {
         _ x: MLXArray,
         cache: (any KVCache)?,
         mask: MLXArray?,
-        useKernel: Bool?
+        useKernel: Bool?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (b, s, dtype) = (x.dim(0), x.dim(1), x.dtype)
         var qkv = inProjQKV(x)
@@ -243,7 +247,12 @@ package final class Qwen4GatedDeltaNet: Module {
             arraysCache.offset += s
             arraysCache.advance(s)
         }
-        return outProj(norm(y, gate: z).reshaped(b, s, valueDim))
+        var gated = norm(y, gate: z)
+        if let probe {
+            let perHead = Qwen4ForwardProbe.applyHeadMask(gated.transposed(0, 2, 1, 3), layerIdx: layerIdx, probe: probe)
+            gated = perHead.transposed(0, 2, 1, 3)
+        }
+        return outProj(gated.reshaped(b, s, valueDim))
     }
 
     private func applyConv(

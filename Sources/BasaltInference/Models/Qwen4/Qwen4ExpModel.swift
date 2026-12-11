@@ -38,20 +38,21 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let logits = gate(x)
-        let indices: MLXArray
-        let weights: MLXArray
-        if !training, FusedMoERouterKernel.supports(logits, k: topK) {
-            let routed = FusedMoERouterKernel.route(
-                logits, k: topK, normTopkProb: normTopkProb, softmaxBeforeTopK: true, weightDType: .float32
-            )
-            indices = routed.indices
-            weights = routed.weights
+        forward(x, layerIdx: 0, probe: nil)
+    }
+
+    package func forward(_ x: MLXArray, layerIdx: Int, probe: (any ForwardProbe)?) -> MLXArray {
+        let rawLogits = gate(x)
+        let (logits, masked) = probe.map { Qwen4ForwardProbe.maskRouterLogits(rawLogits, layerIdx: layerIdx, probe: $0) } ?? (rawLogits, false)
+        let (indices, weights): (MLXArray, MLXArray)
+        if !training, !masked, FusedMoERouterKernel.supports(logits, k: topK) {
+            let r = FusedMoERouterKernel.route(logits, k: topK, normTopkProb: normTopkProb, softmaxBeforeTopK: true, weightDType: .float32)
+            (indices, weights) = (r.indices, r.weights)
         } else {
-            let routed = LatentMoEReduction.routeSoftmax(logits: logits, topK: topK, normTopkProb: normTopkProb)
-            indices = routed.indices
-            weights = routed.weights
+            let r = LatentMoEReduction.routeSoftmax(logits: logits, topK: topK, normTopkProb: normTopkProb)
+            (indices, weights) = (r.indices, r.weights)
         }
+        probe?.routerTopK(layer: layerIdx, indices: indices, gates: weights)
         let expertOut = switchMLP(x, indices)
         let sharedOut = sharedExpert?(x)
         let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
@@ -61,9 +62,7 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
            ) {
             return fused
         }
-        let out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1))
-            .sum(axis: -2)
-            .asType(x.dtype)
+        let out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
         guard let sharedOut else { return out }
         if let sharedGateLogit {
             return out + sigmoid(sharedGateLogit.asType(.float32)).asType(sharedOut.dtype) * sharedOut
@@ -73,6 +72,7 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
 }
 
 package final class Qwen4ExpDecoderLayer: Module {
+    let layerIdx: Int
     let isLinear: Bool
     let hcCount: Int
     let hasEngramPLE: Bool
@@ -85,6 +85,7 @@ package final class Qwen4ExpDecoderLayer: Module {
     @ModuleInfo(key: "ple") var ple: Module?
 
     package init(_ config: Qwen4ExpConfiguration, layerIdx: Int) {
+        self.layerIdx = layerIdx
         self.isLinear = config.base.isLinearLayer(layerIdx)
         self.hcCount = config.base.hcCount
         if isLinear {
@@ -135,8 +136,8 @@ package final class Qwen4ExpDecoderLayer: Module {
         cos: MLXArray,
         sin: MLXArray,
         tokenIds: MLXArray?,
-        dtype: DType,
-        cache: KVCache?
+        cache: KVCache?,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         if let engramPLE = ple as? Qwen4MoePLEBlock,
            let tokenIds,
@@ -149,16 +150,16 @@ package final class Qwen4ExpDecoderLayer: Module {
         {
             return forwardMultiStepEngram(
                 hyperStates, engramPLE: engramPLE, tokenIds: tokenIds,
-                linearAttn: linearAttn, gdnCache: gdnCache
+                linearAttn: linearAttn, gdnCache: gdnCache, probe: probe
             )
         }
-        let current = applyPLE(hyperStates, tokenIds: tokenIds, dtype: dtype, cache: cache)
+        let current = applyPLE(hyperStates, tokenIds: tokenIds, dtype: hyperStates.dtype, cache: cache)
         let attnMix = attnHyperConnection.mix(current)
         let attnOut: MLXArray
         if let linearAttn {
-            attnOut = linearAttn(attnMix.mixed, cache: cache)
+            attnOut = linearAttn(attnMix.mixed, cache: cache, layerIdx: layerIdx, probe: probe)
         } else if let selfAttn {
-            attnOut = selfAttn(attnMix.mixed, cos: cos, sin: sin, cache: cache)
+            attnOut = selfAttn(attnMix.mixed, cos: cos, sin: sin, cache: cache, layerIdx: layerIdx, probe: probe)
         } else {
             preconditionFailure("Qwen4ExpDecoderLayer missing attention module")
         }
@@ -167,7 +168,7 @@ package final class Qwen4ExpDecoderLayer: Module {
             sublayerOutput: attnOut,
             injectionWeights: attnMix.injectionWeights!
         )
-        return applyMLP(afterAttn)
+        return applyMLP(afterAttn, probe: probe)
     }
 
     private func applyPLE(_ hyperStates: MLXArray, tokenIds: MLXArray?, dtype: DType, cache: KVCache?) -> MLXArray {
@@ -183,9 +184,9 @@ package final class Qwen4ExpDecoderLayer: Module {
         return hyperStates
     }
 
-    private func applyMLP(_ afterAttn: MLXArray) -> MLXArray {
+    private func applyMLP(_ afterAttn: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
         let mlpMix = mlpHyperConnection.mix(afterAttn)
-        let mlpOut = (mlp as? UnaryLayer)?(mlpMix.mixed) ?? mlpMix.mixed
+        let mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
         return Qwen4GatedResidual.combine(
             hyperInput: afterAttn,
             sublayerOutput: mlpOut,
@@ -209,7 +210,8 @@ package final class Qwen4ExpDecoderLayer: Module {
         engramPLE: Qwen4MoePLEBlock,
         tokenIds: MLXArray,
         linearAttn: Qwen4GatedDeltaNet,
-        gdnCache: Qwen4GDNCache
+        gdnCache: Qwen4GDNCache,
+        probe: (any ForwardProbe)?
     ) -> MLXArray {
         let steps = hyperStates.dim(1)
         gdnCache.resetCheckpoints(savingCurrent: true)
@@ -231,7 +233,7 @@ package final class Qwen4ExpDecoderLayer: Module {
             gdnCache.pushCheckpoint()
         }
         let afterAttn = concatenated(afterAttnPieces, axis: 1)
-        return applyMLP(afterAttn)
+        return applyMLP(afterAttn, probe: probe)
     }
 }
 
@@ -333,7 +335,7 @@ public final class Qwen4ExpTextModel: Module {
         } else {
             for (index, layer) in layers.enumerated() {
                 let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
-                hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, dtype: embeds.dtype, cache: layerCache)
+                hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, cache: layerCache, probe: probe)
                 if let probe {
                     hyper = probe.residual(layer: index, hyper)
                 }

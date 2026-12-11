@@ -296,7 +296,14 @@ public final class GroupLatentMoEMixer: Module, UnaryLayer {
     }
 
     public func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let routed = route(x)
+        forward(x, layerIdx: 0, probe: nil)
+    }
+
+    package func forward(_ x: MLXArray, layerIdx: Int, probe: (any ForwardProbe)?) -> MLXArray {
+        let rawLogits = gate(x)
+        let logits = probe.map { Qwen4ForwardProbe.maskRouterLogits(rawLogits, layerIdx: layerIdx, probe: $0).logits } ?? rawLogits
+        let routed = LatentMoEReduction.routeSoftmax(logits: logits, topK: topK, normTopkProb: normTopkProb)
+        probe?.routerTopK(layer: layerIdx, indices: routed.indices, gates: routed.weights)
         let out = forwardRouted(x, indices: routed.indices, weights: routed.weights)
         return LatentMoEReduction.addSharedExpert(
             x,

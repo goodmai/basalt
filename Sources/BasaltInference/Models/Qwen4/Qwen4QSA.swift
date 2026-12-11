@@ -106,7 +106,10 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
 
     public func copy() -> any KVCache {
         let cloned = Qwen4QSACache(compressRatio: compressRatio)
-        cloned.kv = (kv.copy() as? KVCacheSimple) ?? KVCacheSimple()
+        let kvState = kv.state
+        if !kvState.isEmpty {
+            cloned.kv.state = kvState.map { contiguous($0) }
+        }
         cloned.offset = kv.offset
         cloned.compressedKeys = compressedKeys?[.ellipsis]
         cloned.tailKeys = tailKeys?[.ellipsis]
@@ -404,7 +407,9 @@ package final class Qwen4Attention: Module {
         _ hiddenStates: MLXArray,
         cos: MLXArray,
         sin: MLXArray,
-        cache: KVCache?
+        cache: KVCache?,
+        layerIdx: Int = 0,
+        probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let b = hiddenStates.dim(0)
         let s = hiddenStates.dim(1)
@@ -434,13 +439,27 @@ package final class Qwen4Attention: Module {
             cache: cache as? Qwen4QSACache
         )
 
-        let attended = MLXFast.scaledDotProductAttention(
-            queries: qRot,
-            keys: keys,
-            values: values,
-            scale: scale,
-            mask: qsaMask
-        )
+        var attended: MLXArray
+        if let probe, probe.wantsAttention(layer: layerIdx) {
+            attended = Qwen4ForwardProbe.explicitAttention(
+                Qwen4ForwardProbe.AttentionInputs(
+                    queries: qRot, keys: keys, values: values, scale: scale, mask: qsaMask
+                ),
+                layerIdx: layerIdx,
+                probe: probe
+            )
+        } else {
+            attended = MLXFast.scaledDotProductAttention(
+                queries: qRot,
+                keys: keys,
+                values: values,
+                scale: scale,
+                mask: qsaMask
+            )
+        }
+        if let probe {
+            attended = Qwen4ForwardProbe.applyHeadMask(attended, layerIdx: layerIdx, probe: probe)
+        }
         let out = attended.transposed(0, 2, 1, 3).reshaped(b, s, numHeads * headDim)
         return oProj(out * sigmoid(gate))
     }
