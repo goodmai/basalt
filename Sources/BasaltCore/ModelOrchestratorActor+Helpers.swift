@@ -25,17 +25,7 @@ enum OrchestratorPolicy {
     }
 
     static func resolvedDirectorySize(at url: URL) -> Int64 {
-        guard let e = FileManager.default.enumerator(at: url,
-                        includingPropertiesForKeys: [.fileSizeKey],
-                        options: []) else { return 0 }
-        var total: Int64 = 0
-        for case let f as URL in e {
-            let target = f.resolvingSymlinksInPath()
-            if let s = try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize {
-                total += Int64(s)
-            }
-        }
-        return total
+        ModelCache.directorySize(at: url)
     }
 }
 
