@@ -80,4 +80,7 @@ enum ArchKeyCatalog {
         "subframe_embeddings", "mel_projection", "encoder_projection", "pointwise_conv", "classifier",
         "enc_proj", "pw", "sub", "net", "layers", "blocks", "word_timestamp_head", "fb", "window",
     ]
+    static let weightSpaceTopLeaves: Set<String> = [
+        "input_layer", "output_layer", "position_embedding", "final_adaln", "sampler", "signal_modules", "conditioning_dropout",
+    ]
 }

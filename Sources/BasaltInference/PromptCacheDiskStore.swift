@@ -276,6 +276,9 @@ extension PromptCacheDiskStore {
             || layer is AliceAIKDACache
             || layer is Qwen4GDNCache
             || layer is Qwen4QSACache
+            || layer is MirageKVCache
+            || layer is MirageEngramCache
+            || layer is PHOTONLevelCache
     }
 
     @discardableResult

@@ -137,3 +137,5 @@ posts/
 # Local audit/fix defect journal (never committed or pushed)
 .basalt/defect-journal/
 .basalt/defect-journal.jsonl
+.basalt/lichess-games.jsonl
+.basalt/lichess-*

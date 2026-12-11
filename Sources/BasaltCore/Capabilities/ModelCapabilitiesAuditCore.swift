@@ -55,7 +55,7 @@ public enum ModelCapabilitiesAuditCore {
         "inkling2_loop", "inkling2", "iquestpltcoder",
         "gigachat4", "gigachat-4", "gigachat_4",
         "gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni",
-        "deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1",
+        "deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1", "mirage", "theta",
     ]
 
     public static let vlmNoBatchModelTypes: Set<String> = [

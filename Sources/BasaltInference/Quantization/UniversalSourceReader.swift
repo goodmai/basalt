@@ -66,6 +66,14 @@ package enum UniversalSourceReader {
             let bpw = (qtip["bpw"] as? NSNumber)?.doubleValue ?? 2.5
             return DetectedSourceCheckpoint(format: String(format: "qtip:%.2f", bpw), effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: true)
         }
+        return detectRemainingCheckpointFormats(json, at: directory, bytes: bytes)
+    }
+
+    private static func detectRemainingCheckpointFormats(
+        _ json: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint {
         if let gguf = json["gguf_quantization"] as? [String: [String: Any]] {
             let types = Set(gguf.values.compactMap { $0["type"] as? String })
             if types == ["q2_0"] {
@@ -82,15 +90,20 @@ package enum UniversalSourceReader {
         if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
             return detectStandardQuant(quant, json: json, at: directory, bytes: bytes)
         }
+        if let theta = detectThetaCheckpoint(json, at: directory, bytes: bytes) {
+            return theta
+        }
         return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
     }
 
     static func detectDenseDType(_ json: [String: Any]) -> String {
         let textCfg = json["text_config"] as? [String: Any]
+        let archCfg = json["architecture"] as? [String: Any]
         let rawDType = (json["torch_dtype"] as? String)
             ?? (json["dtype"] as? String)
             ?? (textCfg?["torch_dtype"] as? String)
             ?? (textCfg?["dtype"] as? String)
+            ?? (archCfg?["dtype"] as? String)
         let dtype = (rawDType ?? "bfloat16").lowercased()
         let isF16 = dtype == "f16" || dtype == "fp16" || (dtype.contains("float16") && !dtype.contains("bfloat"))
         return isF16 ? "dense:f16" : "dense:bf16"
@@ -187,6 +200,13 @@ package enum UniversalSourceReader {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
             for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
                 let path = sub.appending(component: name).resolvingSymlinksInPath().path
+                total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+            }
+        }
+        if total == 0, let names = try? fm.contentsOfDirectory(atPath: directory.appending(component: "model").path) {
+            let modelDir = directory.appending(component: "model")
+            for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
+                let path = modelDir.appending(component: name).resolvingSymlinksInPath().path
                 total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
             }
         }

@@ -102,7 +102,7 @@ extension HFSupportedModalities {
         "gemma4_unified": .imageTextToText, "paligemma": .imageTextToText, "idefics3": .imageTextToText,
         "smolvlm": .imageTextToText, "fastvlm": .imageTextToText, "llava_qwen2": .imageTextToText,
         "pixtral": .imageTextToText, "mistral3": .imageTextToText,
-        "granite_docling": .imageTextToText, "granite-docling": .imageTextToText, "granite_docling_v2": .imageTextToText, "deepseek_vl_v2": .imageTextToText, "deepseek-vl-v2": .imageTextToText, "unlimited_svg": .imageTextToText, "unlimited-svg": .imageTextToText,
+        "granite_docling": .imageTextToText, "granite-docling": .imageTextToText, "granite_docling_v2": .imageTextToText, "deepseek_vl_v2": .imageTextToText, "deepseek-vl-v2": .imageTextToText, "unlimited_svg": .imageTextToText, "unlimited-svg": .imageTextToText, "mirage": .imageTextToText,
     ]
 
     public static func inferFromModelType(_ modelType: String) -> HFSupportedModalities? {
@@ -424,7 +424,7 @@ public enum HFReadinessClassifier {
         "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
         "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
-        "zonos3_mini", "f5_tts", "cosyvoice3",
+        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta",
     ]
 
     public static let experimentalFlagByModelType: [String: String] = [

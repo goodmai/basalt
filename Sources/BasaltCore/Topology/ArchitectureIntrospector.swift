@@ -268,7 +268,7 @@ extension ArchitectureIntrospector {
     ]
     static let ignoredBufferTokens: Set<String> = [
         "inv_freq", "cos_cached", "sin_cached", "causal_mask", "attention_mask",
-        "running_mean", "running_var", "num_batches_tracked", "freqs_cis", "position_ids", "alignment_heads",
+        "running_mean", "running_var", "num_batches_tracked", "freqs_cis", "position_ids", "alignment_heads", "div_term",
     ]
     static let ignoredBufferSuffixes: [String] = [
         ".rotary_emb.freqs", ".rope.freqs", ".layer_multipliers",
@@ -345,6 +345,7 @@ extension ArchitectureIntrospector {
         else if Self.duplexRootTokens.contains(first) { buckets.duplexSpeechTensors.append(entry) }
         else if isAudioTensor(parts: parts, first: first, hasAudioEncoder: flags.hasAudioEncoder) { buckets.audioTensors.append(entry) }
         else if Self.videoDiTRootTokens.contains(first) || (first == "in_proj" && flags.hasVideoRoots) { buckets.videoDiTTopTensors.append(entry) }
+        else if first == "autoencoder", classifyAutoencoderTensor(tensor, base: base, into: &buckets) { return }
         else if let layer = extractLayerIndexAndSubpath(base: stripped.base, leaf: stripped.leaf, descriptor: tensor) {
             buckets.layerEntries[layer.index, default: []].append(layer.entry)
         } else if Self.topLevelTokens.contains(first) { buckets.topLevelEntries.append(entry) }
@@ -449,6 +450,7 @@ extension ArchitectureIntrospector {
             else if normKeys.contains(first) { hasNorm = true; if entry.leafName == "bias" { hasBiasNorm = true } }
             else if pleKeys.contains(first) { hasPLE = true }
             else if hcKeys.contains(first) { hasHC = true }
+            else if first == "autoencoder", isRecognizedAutoencoderTopLevel(entry.basePath) { continue }
             else if !auxTop.contains(first) { unmapped.append(entry.descriptor.name) }
         }
         let normKind: NormKind? = hasNorm ? (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: config) ? .zeroCenteredRMSNorm : .rmsNorm)) : nil

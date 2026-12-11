@@ -81,16 +81,18 @@ extension TensorTopologyScanner {
     private func scanWithOverrides(directory: URL, overrides: [String: TopologyConfigValue]) throws(BasaltError) -> CheckpointTopology {
         let dirURL = try TopologyFileGuard.validateDirectory(directory)
         let config = try loadConfig(in: dirURL, overrides: overrides)
-        let discovery = try discoverShards(in: dirURL)
+        let candidateDir = ArchitectureIntrospector.resolveThetaShardDirectory(dirURL: dirURL, config: config)
+        let shardDir = try TopologyFileGuard.validateDirectory(candidateDir)
+        let discovery = try discoverShards(in: shardDir)
         var allDescriptors: [TensorDescriptor] = []
         var mergedMetadata: [String: String] = [:]
         var seenTensorShard: [String: String] = [:]
         var totalBytes: Int64 = 0
 
         for shardName in discovery.shardNames {
-            try TopologyFileGuard.validateSafeChildName(shardName, directoryPath: dirURL.path)
-            let shardURL = dirURL.appending(component: shardName)
-            guard let opened = try TopologyFileGuard.openRegularFileNoFollow(at: shardURL, under: dirURL, allowMissing: false) else {
+            try TopologyFileGuard.validateSafeChildName(shardName, directoryPath: shardDir.path)
+            let shardURL = shardDir.appending(component: shardName)
+            guard let opened = try TopologyFileGuard.openRegularFileNoFollow(at: shardURL, under: shardDir, allowMissing: false) else {
                 throw .weightsCorrupted(path: shardURL.path, reason: "referenced safetensors shard is missing")
             }
             defer { _ = Darwin.close(opened.fd) }
