@@ -240,3 +240,51 @@ When fine-tuning or distilling models on Google Colab (e.g. `TranslateGemma-4`) 
    - Run `PeftModel.from_pretrained(...).merge_and_unload()` in `bfloat16` on CPU, save 4 GB safetensors shards, and upload straight from Colab to Hugging Face Hub over datacenter bandwidth (no 24+ GB transfer to the Mac).
 3. **Append official benchmarks in a follow-up commit:** run `WMT24++` / `FLORES+` (`sacrebleu` `chrF++` + `Unbabel/wmt22-comet-da` / `MetricX-24`) when a GPU slot is available and push the `.jsonl` predictions + updated `model-index` YAML to the already-live HF repo.
 4. **Convert to MLX on Mac from Hugging Face:** pull only when building the compact Apple Silicon MLX quant (`basalt models convert <org>/<model> --to macaq:affine:4:64 --output ...`), keeping local disk usage to ~7 GB instead of 24+ GB.
+
+## Community verification for > 81B models
+
+The maintainer test bench is a 24 GB Apple Silicon Mac (`≤ 81B` quantized / streamed fits locally). Models exceeding **81B total parameters** (e.g., `Amazon-FMR/Ergo` 1.1T, `DeepSeek-V4`, `GigaChat3.5-Omni` 432B, `Edge0` 120B/145B) ship with unit and tiny-fixture parity (`TinyModel`, `ArchitectureIntrospector`, `ModelCapabilities`) and depend on **community real-weight runs** on 64–512 GB Apple Silicon systems (or large-NVMe `--expert-streaming` setups).
+
+Open a [Community Model Verification issue](.github/ISSUE_TEMPLATE/community-model-verification.yml) or paste the completed template below into the model's tracking issue:
+
+````markdown
+### Real-Weight Verification Checklist (`> 81B` / Community Run)
+
+- **Tracking Issue / PR:** `#<issue_number>`
+- **Model & Quant:** `<org/repo>` (`bf16 | mxfp4 | macaq-3bit | ...`, revision `<sha_or_main>`)
+- **Hardware & OS:** `<Mac Studio M3 Ultra / M4 Max>`, `<RAM> GB UMA`, `macOS <version>`, NVMe free `<GB>`
+- **Basalt Build:** `v0.17.0+` / commit `<git_sha>` (`basalt --version`)
+- **Launch Command:**
+  ```bash
+  basalt serve --model <org/repo> [--expert-streaming --expert-cache-gb <GB>]
+  ```
+
+#### Pass / Fail Gates
+- [ ] Zero stub/fallback mode (real safetensors/GGUF/bslt weights materialized)
+- [ ] `basalt explain <model>` UMA projection verified (`total <= 0.85 * working_set`)
+- [ ] Zero OOM / jetsam / Metal command-buffer errors (`swap = 0 MB` for resident, or bounded swap for streaming)
+- [ ] Zero `NaN` / `Inf` (`nonfinite_markers = 0`)
+- [ ] Output is coherent across multi-turn prompts and tool/reasoning formatting
+- [ ] Second turn / prefix-cache reuse verified (TTFT drops without corrupted tokens)
+
+#### Measured Metrics
+
+| Metric | Value | Notes / Context Length |
+|---|---|---|
+| Prefill speed (`64 / 512 / 4K / 32K` tok/s) | | |
+| Decode speed (`tok/s`) | | |
+| TTFT / ITL (`ms`) | | |
+| Resident / Active / Peak UMA (`GB`) | | `MTLDevice.currentAllocatedSize` / `basalt` telemetry |
+| Swap delta (`MB`) | | |
+| `--expert-streaming` Arena / SSD Read (`GB`) / Cache Hit (`%`) | | `N/A` if resident |
+| `ModelProbe` PPL / Entropy / Ladder / Passkey | | attach summary if run |
+
+<details>
+<summary>Startup plan & raw telemetry log (`basalt explain` + `basalt serve` tail)</summary>
+
+```text
+<paste startup plan, hardware probe, and request telemetry lines>
+```
+
+</details>
+````

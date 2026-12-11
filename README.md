@@ -203,6 +203,8 @@ open .build/Basalt.app
 
 Local 4B–12B models are not a drop-in replacement for a frontier model — they are for private, offline, zero-cost agentic work and for hybrid local/cloud systems. `basalt fit` tells you what your machine can actually run. The model table lists what *broke* too.
 
+**Community verification (`> 81B` models):** The maintainer's test machine is currently a 24 GB Apple Silicon Mac, so architectures exceeding **81B total parameters** (such as `Amazon-FMR/Ergo` 1.1T, `DeepSeek-V4`, `GigaChat3.5-Omni` 432B, and `Edge0` 120B/145B) are verified in-repo via unit/tiny-fixture parity (`TinyModel`, `ArchitectureIntrospector`, `ModelCapabilities`) and require **community real-weight runs** on 64–512 GB Macs (or large-NVMe `--expert-streaming` rigs). If you have the hardware, run the model and attach your metrics using the [Community Verification Form](.github/ISSUE_TEMPLATE/community-model-verification.yml) or the checklist in [CONTRIBUTING.md](CONTRIBUTING.md#community-verification-for--81b-models).
+
 **Star it** if you want more MLX-native tooling in Swift, and open an issue with your Mac and your tok/s — [PRs adding a row to the benchmark table](docs/benchmarks.md#benchmarks) are welcome.
 
 ---
