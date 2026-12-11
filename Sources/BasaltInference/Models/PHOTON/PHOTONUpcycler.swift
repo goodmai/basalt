@@ -434,25 +434,25 @@ extension PHOTONUpcycler {
     ) throws(BasaltError) -> Int {
         let config = model.configuration
         let modelParams = Dictionary(model.parameters().flattened(), uniquingKeysWith: { _, latest in latest })
+        let orderedStacks = (0 ..< config.levels).map { ($0, "encoder") }
+            + (0 ..< config.levels).reversed().map { ($0, "decoder") }
         var blockIndex = 0
-        for levelIdx in 0 ..< config.levels {
-            for stackName in ["encoder", "decoder"] {
-                let stackPrefix = "levels.\(levelIdx).\(stackName)"
-                for layerIdx in 0 ..< config.numLayers {
-                    let srcLayerIdx = blockIndex % sourceLayers
-                    try copyBlockWeights(
-                        srcPrefix: "model.layers.\(srcLayerIdx)",
-                        dstPrefix: "\(stackPrefix).layers.\(layerIdx)",
-                        source: source,
-                        targetParams: modelParams,
-                        patch: &patch
-                    )
-                    blockIndex += 1
-                }
-                if let normWeight = source["model.norm.weight"],
-                   modelParams["\(stackPrefix).norm.weight"]?.shape == normWeight.shape {
-                    patch.updates.append(("\(stackPrefix).norm.weight", normWeight))
-                }
+        for (levelIdx, stackName) in orderedStacks {
+            let stackPrefix = "levels.\(levelIdx).\(stackName)"
+            for layerIdx in 0 ..< config.numLayers {
+                let srcLayerIdx = blockIndex % sourceLayers
+                try copyBlockWeights(
+                    srcPrefix: "model.layers.\(srcLayerIdx)",
+                    dstPrefix: "\(stackPrefix).layers.\(layerIdx)",
+                    source: source,
+                    targetParams: modelParams,
+                    patch: &patch
+                )
+                blockIndex += 1
+            }
+            if let normWeight = source["model.norm.weight"],
+               modelParams["\(stackPrefix).norm.weight"]?.shape == normWeight.shape {
+                patch.updates.append(("\(stackPrefix).norm.weight", normWeight))
             }
         }
         return blockIndex
@@ -501,28 +501,58 @@ extension PHOTONUpcycler {
         var count = 0
         for levelIdx in 0 ..< config.levels {
             let prefix = "levels.\(levelIdx)"
-            let startKey = "\(prefix).start_latent"
-            if let startShape = params[startKey]?.shape {
-                updates.append((startKey, MLXArray.zeros(startShape, dtype: .float32)))
-                count += 1
-            }
-            let chunkFactor = config.chunkFactors[levelIdx]
-            let inDim = levelIdx == 0 ? config.resolvedEncoderEmbedDim : config.hiddenDim
-            if let projShape = params["\(prefix).chunker.proj.weight"]?.shape,
-               inDim == config.hiddenDim, projShape == [config.hiddenDim, chunkFactor * config.hiddenDim] {
-                let eye = MLXArray.eye(config.hiddenDim, dtype: .float32) / Float(chunkFactor)
-                let tiled = MLX.tiled(eye, repetitions: [1, chunkFactor])
-                updates.append(("\(prefix).chunker.proj.weight", tiled))
-                count += 1
-            }
-            let condLen = config.conditioningLengths[levelIdx]
-            if let convShape = params["\(prefix).converter.conv.weight"]?.shape,
-               convShape == [condLen * config.hiddenDim, 1, config.hiddenDim] {
-                let eye = MLXArray.eye(config.hiddenDim, dtype: .float32) / Float(condLen)
-                let tiled = MLX.tiled(eye, repetitions: [condLen, 1]).reshaped(convShape)
-                updates.append(("\(prefix).converter.conv.weight", tiled))
-                count += 1
-            }
+            count += initializeLevelBridge(
+                prefix: prefix,
+                levelIdx: levelIdx,
+                config: config,
+                params: params,
+                updates: &updates
+            )
+        }
+        return count
+    }
+
+    private static func initializeLevelBridge(
+        prefix: String,
+        levelIdx: Int,
+        config: PHOTONConfiguration,
+        params: [String: MLXArray],
+        updates: inout [(String, MLXArray)]
+    ) -> Int {
+        var count = 0
+        let startKey = "\(prefix).start_latent"
+        if let startShape = params[startKey]?.shape {
+            updates.append((startKey, MLXRandom.normal(startShape, dtype: .float32) * 0.02))
+            count += 1
+        }
+        let chunkFactor = config.chunkFactors[levelIdx]
+        let inDim = levelIdx == 0 ? config.resolvedEncoderEmbedDim : config.hiddenDim
+        if let projShape = params["\(prefix).chunker.proj.weight"]?.shape,
+           inDim == config.hiddenDim, projShape == [config.hiddenDim, chunkFactor * config.hiddenDim] {
+            let eye = MLXArray.eye(config.hiddenDim, dtype: .float32) / Float(chunkFactor)
+            updates.append(("\(prefix).chunker.proj.weight", MLX.tiled(eye, repetitions: [1, chunkFactor])))
+            count += 1
+        }
+        if let biasShape = params["\(prefix).chunker.proj.bias"]?.shape {
+            updates.append(("\(prefix).chunker.proj.bias", MLXArray.zeros(biasShape, dtype: .float32)))
+            count += 1
+        }
+        let condLen = config.conditioningLengths[levelIdx]
+        let convEye = MLXArray.eye(config.hiddenDim, dtype: .float32) / Float(condLen)
+        if let convShape = params["\(prefix).converter.conv.weight"]?.shape,
+           convShape == [condLen * config.hiddenDim, 1, config.hiddenDim] {
+            let tiled = MLX.tiled(convEye, repetitions: [condLen, 1]).reshaped(convShape)
+            updates.append(("\(prefix).converter.conv.weight", tiled))
+            count += 1
+        }
+        if let convBiasShape = params["\(prefix).converter.conv.bias"]?.shape {
+            updates.append(("\(prefix).converter.conv.bias", MLXArray.zeros(convBiasShape, dtype: .float32)))
+            count += 1
+        }
+        if let linShape = params["\(prefix).converter.proj.weight"]?.shape,
+           linShape == [condLen * config.hiddenDim, config.hiddenDim] {
+            updates.append(("\(prefix).converter.proj.weight", MLX.tiled(convEye, repetitions: [condLen, 1])))
+            count += 1
         }
         return count
     }

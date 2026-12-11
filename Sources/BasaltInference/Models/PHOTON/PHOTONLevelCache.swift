@@ -10,6 +10,8 @@ public final class PHOTONLevelCache: KVCache {
     public private(set) var encoderReleased = false
     public var offset = 0
     private var slots: [MLXArray?]
+    private var pendingSlotIndices: [Int]?
+    private var compactSlotsCount: Int?
 
     private enum ExtraSlot {
         static let encoderChunkBuffer = 0
@@ -48,20 +50,35 @@ public final class PHOTONLevelCache: KVCache {
         get { innerState() }
         set {
             slots = Array(repeating: nil, count: slots.count)
-            for idx in 0 ..< min(slots.count, newValue.count) {
-                slots[idx] = newValue[idx]
+            if let indices = pendingSlotIndices, indices.count == newValue.count {
+                assignSlots(values: newValue, indices: indices)
+                pendingSlotIndices = nil
+                compactSlotsCount = nil
+            } else {
+                for idx in 0 ..< min(slots.count, newValue.count) {
+                    slots[idx] = newValue[idx]
+                }
+                compactSlotsCount = newValue.count
             }
         }
     }
 
     public var metaState: [String] {
-        get { [String(offset), encoderReleased ? "1" : "0"] }
+        get {
+            let indices = slots.enumerated()
+                .compactMap { $0.element == nil ? nil : String($0.offset) }
+                .joined(separator: ",")
+            return [String(offset), encoderReleased ? "1" : "0", indices]
+        }
         set {
             if let first = newValue.first, let stored = Int(first) {
                 offset = max(0, stored)
             }
             if newValue.count > 1 {
                 encoderReleased = newValue[1] == "1"
+            }
+            if newValue.count > 2 {
+                restoreSlotIndices(newValue[2].split(separator: ",").compactMap { Int($0) })
             }
         }
     }
@@ -199,6 +216,24 @@ extension PHOTONLevelCache {
         let value = self[slot]
         self[slot] = nil
         return value
+    }
+
+    private func assignSlots(values: [MLXArray], indices: [Int]) {
+        for (slotIdx, array) in zip(indices, values) where slotIdx >= 0 && slotIdx < slots.count {
+            slots[slotIdx] = array
+        }
+    }
+
+    private func restoreSlotIndices(_ indices: [Int]) {
+        if let compactCount = compactSlotsCount, indices.count == compactCount {
+            let packed = (0 ..< compactCount).compactMap { slots[$0] }
+            slots = Array(repeating: nil, count: slots.count)
+            assignSlots(values: packed, indices: indices)
+            compactSlotsCount = nil
+            pendingSlotIndices = nil
+        } else {
+            pendingSlotIndices = indices
+        }
     }
 
     private func sumSlotBytes(_ range: Range<Int>) -> Int64 {
