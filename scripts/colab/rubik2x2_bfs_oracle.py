@@ -398,10 +398,11 @@ def phi_g_inverse(g: int) -> int:
     return geom["rot_inv_g"][g % NUM_CUBE_ROTATIONS]
 
 
-def _value_from_depth(d_star: int) -> float:
+def _value_from_depth(d_star: int, value_denom: float = 11.0) -> float:
     if d_star <= 0:
         return 1.0
-    return float(max(-1.0, min(1.0, 1.0 - 2.0 * float(d_star) / 11.0)))
+    denom = max(1.0, float(value_denom))
+    return float(max(-1.0, min(1.0, 1.0 - 2.0 * float(d_star) / denom)))
 
 
 def _canonical_optimal_path(coord: int, dist_table: np.ndarray) -> tuple[int, list[int], list[int]]:
@@ -583,6 +584,7 @@ def query_canonical_coord_with_rotation(
     dist_table: np.ndarray,
     eps: float = 0.0,
     include_other_corners: bool = False,
+    value_denom: float = 11.0,
 ) -> dict[str, Any]:
     d_star, canon_opt, canon_path = _canonical_optimal_path(coord, dist_table)
     base_stickers = coord_to_stickers(coord)
@@ -605,7 +607,7 @@ def query_canonical_coord_with_rotation(
         "d_star": d_star,
         "optimal_actions": optimal_actions,
         "action_probs": _build_action_probs(optimal_actions, eps=eps),
-        "value_target": _value_from_depth(d_star),
+        "value_target": _value_from_depth(d_star, value_denom=value_denom),
         "path": path,
     }
 
@@ -621,6 +623,7 @@ def sample_2x2_stratified_coords(
     rng: np.random.Generator | random.Random,
     cache_dir: str | Path | None = None,
     hard_fraction: float = 0.60,
+    frontier_focus: bool = False,
 ) -> list[tuple[int, int]]:
     cdir = Path(cache_dir) if cache_dir is not None else Path(os.environ.get("TS_CACHE_DIR", "/tmp/ts17_cube_cache"))
     cache_path = (cdir / "rubik2x2_bfs_dist.npy").resolve()
@@ -628,11 +631,19 @@ def sample_2x2_stratified_coords(
     buckets = _depth_index_buckets(str(cache_path))
 
     is_np = isinstance(rng, np.random.Generator)
+    hard_depths = (7, 8, 9, 10, 11)
+    hard_probs = (0.24, 0.28, 0.22, 0.16, 0.10)
     out: list[tuple[int, int]] = []
     for _ in range(count):
         r = float(rng.random())
         if r < hard_fraction:
-            d = int(rng.integers(7, 12)) if is_np else rng.randint(7, 11)
+            if frontier_focus:
+                if is_np:
+                    d = int(rng.choice(hard_depths, p=hard_probs))
+                else:
+                    d = rng.choices(hard_depths, weights=hard_probs, k=1)[0]
+            else:
+                d = int(rng.integers(7, 12)) if is_np else rng.randint(7, 11)
         else:
             d = int(rng.integers(1, 7)) if is_np else rng.randint(1, 6)
         pool = buckets[d]
