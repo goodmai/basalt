@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from dataclasses import asdict, dataclass
@@ -708,6 +709,56 @@ class VerifierModule(nn.Module):
         return val, d_win, d_loss
 
 
+def compute_chess_piece_count_and_bucket(
+    obs_tokens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    is_chess = obs_tokens[:, 0] == 114
+    board_toks = obs_tokens[:, 2:66]
+    piece_count = ((board_toks >= 76) & (board_toks <= 87)).sum(dim=-1).long()
+    piece_count = torch.where(is_chess, piece_count, torch.zeros_like(piece_count))
+    raw_bucket = torch.clamp((piece_count - 1) // 4, min=0, max=7)
+    phase_bucket = torch.where(is_chess & (piece_count > 0), raw_bucket, torch.zeros_like(raw_bucket))
+    return piece_count, phase_bucket, is_chess
+
+
+class PieceCountPhaseValueHead(nn.Module):
+    NUM_BUCKETS = 8
+
+    def __init__(self, in_dimensions: int, hidden_dimensions: int | None = None) -> None:
+        super().__init__()
+        hidden = hidden_dimensions if hidden_dimensions is not None else max(64, in_dimensions)
+        self.fc1 = nn.Linear(in_dimensions, hidden)
+        self.bucket_heads = nn.Linear(hidden, self.NUM_BUCKETS * 4)
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        phase_bucket: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h = F.silu(self.fc1(features.float()))
+        all_out = self.bucket_heads(h).reshape(-1, self.NUM_BUCKETS, 4)
+        idx = torch.clamp(phase_bucket.long(), min=0, max=self.NUM_BUCKETS - 1).view(-1, 1, 1).expand(-1, 1, 4)
+        picked = torch.gather(all_out, dim=1, index=idx).squeeze(1)
+        return picked[:, 0], picked[:, 1:4]
+
+
+def nnue_interpolated_target_and_loss(
+    pred_win_prob: torch.Tensor,
+    cp_eval: torch.Tensor,
+    wdl_z: torch.Tensor,
+    lam: float = 0.80,
+    cp_scale: float = 410.0,
+    gamma: float = 2.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    p_cp = torch.sigmoid(torch.clamp(cp_eval.float() / max(1.0, float(cp_scale)), min=-12.0, max=12.0))
+    z = torch.clamp(wdl_z.float(), min=0.0, max=1.0)
+    target_p = torch.clamp(float(lam) * p_cp + (1.0 - float(lam)) * z, min=1e-4, max=1.0 - 1e-4)
+    pred_p = torch.clamp(pred_win_prob.float(), min=1e-5, max=1.0 - 1e-5)
+    power_loss = torch.pow(torch.abs(pred_p - target_p) + 1e-6, float(gamma))
+    bce_loss = -(target_p * torch.log(pred_p) + (1.0 - target_p) * torch.log(1.0 - pred_p))
+    return target_p, power_loss, bce_loss
+
+
 class CognitiveRouter(nn.Module):
     MAX_LOAD_BIAS = 0.25
     FAMILY_FLOOR = 0.05
@@ -1063,6 +1114,43 @@ def load_checkpoint(
     return model, bank_s, bank_o, depth_reg, cfg_data
 
 
+def save_aux_heads(output_dir: str | Path, aux_heads: dict[str, nn.Module]) -> Path:
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+    for prefix, mod in aux_heads.items():
+        if mod is None:
+            continue
+        for name, param in mod.named_parameters():
+            tensors[f"{prefix}.{name}"] = param.detach().cpu().float().contiguous()
+    path = out / "aux_heads.safetensors"
+    save_safetensors(tensors, str(path))
+    return path
+
+
+def load_aux_heads(
+    checkpoint_dir: str | Path,
+    aux_heads: dict[str, nn.Module],
+    device: torch.device | str = "cpu",
+) -> bool:
+    path = Path(checkpoint_dir) / "aux_heads.safetensors"
+    if not path.exists():
+        return False
+    tensors = load_safetensors(str(path))
+    for prefix, mod in aux_heads.items():
+        if mod is None:
+            continue
+        p_prefix = f"{prefix}."
+        sub = {
+            k[len(p_prefix) :]: v.to(device=device, dtype=torch.float32)
+            for k, v in tensors.items()
+            if k.startswith(p_prefix)
+        }
+        if sub:
+            mod.load_state_dict(sub, strict=False)
+    return True
+
+
 @torch.no_grad()
 def export_parity_fixture(
     output_path: str | Path,
@@ -1082,31 +1170,55 @@ def export_parity_fixture(
     mot = motivation.to(device=device, dtype=torch.float32)
     lmask = legal_mask.to(device=device, dtype=torch.bool)
 
-    z_cond = model.phase1.ema_cond_encoder(obs.long())
-    h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal.long())
-    z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
-    z_sub_init = model.project_goal_to_condition_space(z0_goal)
-    sub_active = bool((mot[:, 2] > 0.5).any().item())
-    out = model.forward_step(
-        z_cond=z_cond,
-        z_sub=z_sub_init,
-        z0_goal=z0_goal,
-        motivation=mot,
-        bank_s=bank_s,
-        bank_o=bank_o,
-        subgoal_active=sub_active,
+    prev_precision = (
+        torch.get_float32_matmul_precision()
+        if hasattr(torch, "get_float32_matmul_precision")
+        else None
     )
-    raw_logits = model.phase1.action_classifier(out["operator_vector"]).float()
-    masked_logits, probs = model.decode_policy(out["operator_vector"], lmask)
+    prev_cuda_tf32 = bool(getattr(getattr(torch.backends, "cuda", None), "matmul", None) and getattr(torch.backends.cuda.matmul, "allow_tf32", False))
+    prev_cudnn_tf32 = bool(getattr(getattr(torch.backends, "cudnn", None), "allow_tf32", False))
+    autocast_ctx = torch.amp.autocast("cuda", enabled=False) if device.type == "cuda" else contextlib.nullcontext()
+    try:
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("highest")
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = False
+        if hasattr(torch.backends, "cudnn") and hasattr(torch.backends.cudnn, "allow_tf32"):
+            torch.backends.cudnn.allow_tf32 = False
 
-    d_eff = out["d_win"]
-    norm_dist = torch.clamp(d_eff / max(1.0, depth_regulator.d_cap), min=0.0, max=1.0)
-    norm_ent = out["router"]["entropy"] / max(1e-6, math.log(max(2, model.router.expert_count)))
-    depth_feats = torch.stack([norm_dist, 1.0 - mot[:, 0], mot[:, 1], norm_ent], dim=-1)
-    depth_psi = depth_regulator.psi(depth_feats)
-    depth_log_probs = depth_regulator.log_probabilities(
-        depth_feats, torch.ones(obs.shape[0], 6, dtype=torch.bool, device=device)
-    )
+        with torch.no_grad(), autocast_ctx:
+            z_cond = model.phase1.ema_cond_encoder(obs.long())
+            h_goal = model.phase1.goal_encoder.encode_goal_tokens(goal.long())
+            z0_goal = rms_norm0(torch.mean(h_goal, dim=1))
+            z_sub_init = model.project_goal_to_condition_space(z0_goal)
+            sub_active = bool((mot[:, 2] > 0.5).any().item())
+            out = model.forward_step(
+                z_cond=z_cond,
+                z_sub=z_sub_init,
+                z0_goal=z0_goal,
+                motivation=mot,
+                bank_s=bank_s,
+                bank_o=bank_o,
+                subgoal_active=sub_active,
+            )
+            raw_logits = model.phase1.action_classifier(out["operator_vector"]).float()
+            masked_logits, probs = model.decode_policy(out["operator_vector"], lmask)
+
+            d_eff = out["d_win"]
+            norm_dist = torch.clamp(d_eff / max(1.0, depth_regulator.d_cap), min=0.0, max=1.0)
+            norm_ent = out["router"]["entropy"] / max(1e-6, math.log(max(2, model.router.expert_count)))
+            depth_feats = torch.stack([norm_dist, 1.0 - mot[:, 0], mot[:, 1], norm_ent], dim=-1)
+            depth_psi = depth_regulator.psi(depth_feats)
+            depth_log_probs = depth_regulator.log_probabilities(
+                depth_feats, torch.ones(obs.shape[0], 6, dtype=torch.bool, device=device)
+            )
+    finally:
+        if prev_precision is not None and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision(prev_precision)
+        if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+            torch.backends.cuda.matmul.allow_tf32 = prev_cuda_tf32
+        if hasattr(torch.backends, "cudnn") and hasattr(torch.backends.cudnn, "allow_tf32"):
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
 
     fixture = {
         "obs_tokens": obs.cpu().to(torch.int32).contiguous(),
@@ -1132,6 +1244,7 @@ def export_parity_fixture(
         "expected_depth_psi": depth_psi.cpu().to(torch.float32).contiguous(),
         "expected_depth_log_probs": depth_log_probs.cpu().to(torch.float32).contiguous(),
     }
+    fixture = {k: v.detach().clone() for k, v in fixture.items()}
     out_p = Path(output_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     save_safetensors(fixture, str(out_p))
