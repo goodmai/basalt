@@ -237,8 +237,8 @@ extension DiTBlockQuantizer {
     ) -> (weight: MLXArray, scales: MLXArray, biases: MLXArray?, preScale: MLXArray) {
         let wf = weight.asType(.float32)
         let colEnergy = mean(wf * wf, axis: 0) + Float(1e-6)
-        let preScale = MACaQMath.balancePreScale(weight: wf, meanSquareActivation: colEnergy, alpha: alpha)
-        let scaled = wf / preScale.expandedDimensions(axis: 0)
+        let preBF16 = MACaQMath.balancePreScale(weight: wf, meanSquareActivation: colEnergy, alpha: alpha).asType(.bfloat16)
+        let scaled = wf / preBF16.asType(.float32).expandedDimensions(axis: 0)
         let rotated = MACaQMath.rotateBlocks(scaled, blockSize: block)
         let diagH = mean(rotated * rotated, axis: 0) + Float(1e-4)
         let isoH = diag(diagH)
@@ -253,7 +253,6 @@ extension DiTBlockQuantizer {
             )
             _ = MACaQMath.flipRefine(state: &state, targetWeight: rotated, hessian: isoH, maxIterations: 2)
             let packed = MACaQMath.packMXFP4(sidx: state.codes, e8m0: screened.e8m0)
-            let preBF16 = preScale.asType(.bfloat16)
             eval(packed.weight, packed.scales, preBF16)
             return (packed.weight, packed.scales, nil, preBF16)
         }
@@ -262,7 +261,6 @@ extension DiTBlockQuantizer {
         var (grid, _) = MACaQMath.makeGridState(packedWeight: qW, scales: qS, biases: qB, spec: spec)
         let flipRes = MACaQMath.flipRefine(state: &grid, targetWeight: rotated, hessian: isoH, maxIterations: 2)
         let finalW = flipRes.flips > 0 ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: bits) : qW
-        let preBF16 = preScale.asType(.bfloat16)
         eval(finalW, qS, preBF16)
         return (finalW, qS, qB, preBF16)
     }
