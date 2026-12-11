@@ -11,6 +11,7 @@ public struct BasaltCLI: AsyncParsableCommand {
         QUICK START
           basalt onboard                                      🆕 First-time setup wizard
           basalt fit                                          🔍 Hardware analysis & model recommendations
+          basalt list                                         List locally downloaded models
           basalt models list                                  List popular MLX models
           basalt models list --search Qwen3                   List Qwen3 models
           basalt models list --search Qwen2.5-Coder           List Qwen Coder models
@@ -71,6 +72,7 @@ public struct BasaltCLI: AsyncParsableCommand {
             ServeCommand.self,
             ComposeCommand.self,
             ModelsCommand.self,
+            ListCommand.self,
             QualityCommand.self,
             ContainersCommand.self,
             ChatCommand.self,

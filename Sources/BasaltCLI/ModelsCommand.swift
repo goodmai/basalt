@@ -236,8 +236,6 @@ struct InfoSubcommand: AsyncParsableCommand {
     }
 }
 
-// MARK: — models cache
-
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 struct CacheSubcommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -245,47 +243,14 @@ struct CacheSubcommand: AsyncParsableCommand {
         abstract: "List locally downloaded models"
     )
 
+    @Option(name: .shortAndLong, help: "Filter by repo ID substring")
+    var search: String?
+
+    @Flag(name: .long, help: "Output in machine-readable JSON format")
+    var json: Bool = false
+
     mutating func run() async throws {
-        let root = ModelCache.root
-        guard FileManager.default.fileExists(atPath: root.path) else {
-            print("Cache empty — no models downloaded yet.")
-            print(dim("Cache location: \(root.path)"))
-            return
-        }
-
-        let entries = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-        let modelDirs = entries
-            .filter { $0.hasPrefix("models--") }
-            .sorted()
-
-        if modelDirs.isEmpty {
-            print("No models in cache.")
-            return
-        }
-
-        print(bold("\nDownloaded models:\n"))
-        print("  \(padded("REPO ID", 48))  SIZE")
-        print("  " + String(repeating: "─", count: 60))
-
-        for dir in modelDirs {
-            let repoId = dir
-                .replacingOccurrences(of: "models--", with: "")
-                .replacingOccurrences(of: "--", with: "/")
-            let fullPath = root.appendingPathComponent(dir)
-            let size = directorySize(at: fullPath)
-            print("  \(padded(repoId, 48))  \(formatBytes(size))")
-        }
-        print()
-        print(dim("Cache: \(root.path)"))
-    }
-
-    private func directorySize(at url: URL) -> Int64 {
-        guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
-        var total: Int64 = 0
-        for case let fileURL as URL in enumerator {
-            total += (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? 0
-        }
-        return total
+        try ListCommand.runListing(search: search, json: json)
     }
 }
 
