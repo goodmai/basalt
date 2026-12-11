@@ -81,6 +81,63 @@ package enum KandinskyImageSR2Loader {
         )
         return (model, report)
     }
+
+    package static func loadVAEIfPresent(
+        directory: URL,
+        vaeDir: URL,
+        into vae: DiffusionAutoencoderKL
+    ) throws(BasaltError) -> ImageStrictLoadReport? {
+        let rawTensors: [String: MLXArray]
+        let sourcePath: String
+        let requireVAEPrefix: Bool
+        let quantDirs: [URL]
+        if MediaDiTStrictLoader.hasCheckpointFiles(in: vaeDir) {
+            (rawTensors, sourcePath) = try MediaDiTStrictLoader.loadDirectoryTensors(
+                in: vaeDir,
+                tag: "kandinsky_image_sr_2.vae"
+            )
+            requireVAEPrefix = false
+            quantDirs = [vaeDir]
+        } else if MediaDiTStrictLoader.hasCheckpointFiles(in: directory) {
+            let loaded = try MediaDiTStrictLoader.loadDirectoryTensors(
+                in: directory,
+                tag: "kandinsky_image_sr_2.vae"
+            )
+            guard loaded.tensors.keys.contains(where: { $0.hasPrefix("vae.") }) else {
+                return nil
+            }
+            (rawTensors, sourcePath) = loaded
+            requireVAEPrefix = true
+            quantDirs = [directory]
+        } else {
+            return nil
+        }
+        let scaleKeys = Set(rawTensors.keys.filter { $0.hasSuffix(".scales") && (!requireVAEPrefix || $0.hasPrefix("vae.")) })
+        if !scaleKeys.isEmpty {
+            try MediaDiTStrictLoader.installQuantizationIfPresent(in: quantDirs, model: vae, scaleKeys: scaleKeys)
+        }
+        let expected = Dictionary(uniqueKeysWithValues: vae.parameters().flattened())
+        let (mapped, transposedCount) = try KandinskyImageSR2Checkpoint.sanitizeVAE(
+            rawTensors,
+            expected: expected,
+            requireVAEPrefix: requireVAEPrefix,
+            path: sourcePath
+        )
+        try MediaDiTStrictLoader.applyStrictUpdate(
+            expected: expected,
+            sanitized: mapped,
+            into: vae,
+            path: sourcePath,
+            tag: "kandinsky_image_sr_2.vae"
+        )
+        return ImageStrictLoadReport(
+            checkpointKeyCount: rawTensors.count,
+            modelParameterCount: expected.count,
+            loadedParameterCount: mapped.count,
+            transposedConv2dCount: transposedCount,
+            componentPaths: [sourcePath]
+        )
+    }
 }
 
 public actor KandinskyImageSR2Synthesizer: ImageSynthesizer {
@@ -88,6 +145,7 @@ public actor KandinskyImageSR2Synthesizer: ImageSynthesizer {
     public nonisolated let descriptor: ImageModelDescriptor
     public nonisolated let configuration: KandinskyImageSR2Configuration
     package nonisolated let strictLoadReport: ImageStrictLoadReport?
+    package nonisolated let vaeStrictLoadReport: ImageStrictLoadReport?
     private var model: KandinskyImageSR2Model?
     private var vae: DiffusionAutoencoderKL?
 
@@ -110,6 +168,7 @@ public actor KandinskyImageSR2Synthesizer: ImageSynthesizer {
         self.descriptor = descriptor
         self.configuration = configuration
         self.strictLoadReport = nil
+        self.vaeStrictLoadReport = nil
         let built = withRandomState(MLXRandom.RandomState(seed: 12592)) {
             (
                 KandinskyImageSR2Model(configuration),
@@ -127,19 +186,16 @@ public actor KandinskyImageSR2Synthesizer: ImageSynthesizer {
         let vaeDir = directory.appending(component: "vae")
         let vaeCfg = Self.resolveVAEConfig(in: vaeDir, modelConfig: cfg)
         let builtVAE = DiffusionAutoencoderKL(vaeCfg)
-        if !MediaDiTStrictLoader.safetensorsFiles(in: vaeDir).isEmpty {
-            _ = try ImageStrictWeightLoader.loadStrict(
-                directory: directory,
-                into: builtVAE,
-                vaeModule: builtVAE,
-                externalDecoderDirectory: vaeDir,
-                family: "kandinsky_image_sr_2.vae"
-            )
-        }
+        let vaeReport = try KandinskyImageSR2Loader.loadVAEIfPresent(
+            directory: directory,
+            vaeDir: vaeDir,
+            into: builtVAE
+        )
         self.modelIdentifier = identifier
         self.descriptor = .kandinskyImageSR2(id: identifier)
         self.configuration = cfg
         self.strictLoadReport = report
+        self.vaeStrictLoadReport = vaeReport
         self.model = loadedModel
         self.vae = builtVAE
     }
@@ -294,8 +350,8 @@ extension KandinskyImageSR2Synthesizer {
                 layersPerBlock: json["layers_per_block"] as? Int ?? 2,
                 normNumGroups: json["norm_num_groups"] as? Int ?? 32
             )
-            cfg.scalingFactor = modelConfig.vaeScalingFactor
-            cfg.shiftFactor = modelConfig.vaeShiftFactor
+            cfg.scalingFactor = (json["scaling_factor"] as? Double).map(Float.init) ?? modelConfig.vaeScalingFactor
+            cfg.shiftFactor = (json["shift_factor"] as? Double).map(Float.init) ?? modelConfig.vaeShiftFactor
             cfg.doubleZ = json["double_z"] as? Bool ?? true
             cfg.decoderLayersPerBlock = cfg.layersPerBlock + 1
             return cfg
