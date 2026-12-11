@@ -1,8 +1,8 @@
-# Radiographie du modèle (Model X-ray) et outils de recherche (#328)
+# Radiographie du modèle — Model X-Ray (Glass-Box) et outils de recherche (#328)
 
 > Languages: [English](../../research-tools.md) · [Русский](../ru/research-tools.md) · [中文](../zh/research-tools.md) · [Español](../es/research-tools.md) · **Français** · [日本語](../ja/research-tools.md) · [Deutsch](../de/research-tools.md) · [한국어](../ko/research-tools.md) · [Bahasa Indonesia](../id/research-tools.md)
 
-Le serveur MCP de Basalt peut montrer ce que fait le modèle chargé et exécuter de petites expériences réversibles sur celui-ci. Les outils d'inspection en lecture seule sont toujours listés. Les outils d'expérimentation ne sont listés et acceptés que lorsque le serveur démarre avec `basalt serve --mcp --research-tools`.
+Le serveur MCP de Basalt et la CLI `basalt xray` (`glassbox`) exposent les outils d'interprétabilité Model X-Ray (Glass-Box) pour observer ce que fait le modèle chargé et exécuter de petites expériences réversibles sur celui-ci. Les outils d'inspection X-Ray (Glass-Box) en lecture seule sont toujours listés. Les outils d'expérimentation ne sont listés et acceptés que lorsque le serveur démarre avec `basalt serve --mcp --research-tools`.
 
 Chaque appel passe par la porte de génération (generation gate) en priorité d'arrière-plan, afin que les requêtes utilisateur passent en premier. Les réponses sont bornées : des statistiques et de petites tranches (slices), jamais un tenseur entier ni une matrice d'attention complète.
 
@@ -175,5 +175,6 @@ Pas encore câblé : la lecture System One comme déclencheur ou étiqueteur, le
 
 - **Gestion automatique du BOS dans les traces X-Ray brutes (`#630`) :** `trace_run`, `trace_tokens`, `experiment_compare`, `contrast`, `activation_contrast`, `steer_search` et `TokenAttribution` partagent `ModelProbe.encoded(_:_:)` afin que les tokenizers dont `encode(addSpecialTokens: true)` omet `bosToken` (comme Gemma 4) reçoivent tout de même `<bos>` à la position 0, préservant ainsi les couches puits d'attention BOS (`L43–L56`) sans double BOS.
 - **Logprobs par jeton, attribution et risque d'hallucination (`#613`, `#614`) :** `POST /v1/xray/tokens` et les routes de génération exposent les logprobs par jeton, l'entropie top-k, l'attribution par couche/tête/MoE et les signaux de risque d'hallucination.
+- **Suite Model X-Ray (Glass-Box) / `xray` (`glassbox`) de la Monographie 3 (`#1175`–`#1204`) :** 28/28 mécanismes de l'Annexe C via `basalt xray` (`glassbox`), `basalt additive`, les outils MCP (`additive_model`, `additive_neural`, groupe `xray`) et `POST /v1/xray/*` / `/v1/explain/*` / `/v1/additive/*`.
 - **Chirurgie mécaniste et attribution d'influence (`#600`, `#622`) :** patch par groupe KV GQA, projection sur l'espace nul cognitif, garde-fou anti-pilotage, décomposition en caractéristiques `MAO-SNMF`, attribution par tête `Score d'influence` (`HeadInfluenceCore`) et routage calibré en température (`CalibratedRouterGate`).
 - **Gouvernance HITL (`#626`) :** `HITLGovernanceCore` / `HITLApprovalActor` contrôlent les actions MCP à fort impact via `/v1/mcp/approvals`, couplés au `SymbolicKnowledgeGraph` du LAAS-CNRS.

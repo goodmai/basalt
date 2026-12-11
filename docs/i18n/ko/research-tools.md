@@ -1,10 +1,10 @@
-# 연구 도구 및 Model X-ray
+# 연구 도구 및 Model X-Ray (Glass-Box)
 
 > Languages: [English](../../research-tools.md) · [Русский](../ru/research-tools.md) · [中文](../zh/research-tools.md) · [Español](../es/research-tools.md) · [Français](../fr/research-tools.md) · [日本語](../ja/research-tools.md) · [Deutsch](../de/research-tools.md) · **한국어** · [Bahasa Indonesia](../id/research-tools.md)
 
 > 이 문서는 영어 원본([`docs/research-tools.md`](../../research-tools.md))을 기준으로 자동 번역 파이프라인(`swift scripts/translate_docs.swift --locales ko`)으로 동기화됩니다.
 
-Basalt's MCP server can show what the loaded model is doing and run small, reversible experiments on it. The read-only X-ray tools are always listed. The experiment tools are listed and accepted only when the server starts with `basalt serve --mcp --research-tools`.
+Basalt's MCP server and `basalt xray` (`glassbox`) CLI expose Model X-Ray (Glass-Box) interpretability tools that show what the loaded model is doing and run small, reversible experiments on it. The read-only X-Ray (Glass-Box) tools are always listed. The experiment tools are listed and accepted only when the server starts with `basalt serve --mcp --research-tools`.
 
 Every call runs through the generation gate at background priority, so user requests go first. Responses are bounded: statistics and small slices, never a whole tensor or a full attention matrix.
 
@@ -175,5 +175,6 @@ Not wired yet: the System One readout as a trigger or labeller, sampled (non-gre
 
 - **Automatic BOS handling in raw X-Ray traces (`#630`):** `trace_run`, `trace_tokens`, `experiment_compare`, `contrast`, `activation_contrast`, `steer_search` and `TokenAttribution` share `ModelProbe.encoded(_:_:)` so tokenizers whose `encode(addSpecialTokens: true)` omits `bosToken` (such as Gemma 4) still receive `<bos>` at position 0, preserving BOS attention-sink layers (`L43–L56`) without double-BOS.
 - **Per-token logprobs, attribution & hallucination risk (`#613`, `#614`):** `POST /v1/xray/tokens` and generation routes expose per-token logprobs, top-k entropy, layer/head/MoE attribution and hallucination risk signals.
+- **Monograph 3 Model X-Ray (Glass-Box) / `xray` (`glassbox`) Suite (`#1175`–`#1204`):** 28/28 Appendix C mechanisms across `basalt xray` (`glassbox`), `basalt additive`, MCP tools (`additive_model`, `additive_neural`, group `xray`), and `POST /v1/xray/*` / `/v1/explain/*` / `/v1/additive/*`.
 - **Mechanistic surgery & influence attribution (`#600`, `#622`):** GQA KV-group patching, cognitive nullspace projection, anti-steering guard, `MAO-SNMF` feature decomposition, `Score d'influence` head attribution (`HeadInfluenceCore`) and temperature-scaled routing (`CalibratedRouterGate`).
 - **HITL governance (`#626`):** `HITLGovernanceCore` / `HITLApprovalActor` gate high-impact MCP actions via `/v1/mcp/approvals`, paired with the LAAS-CNRS `SymbolicKnowledgeGraph`.

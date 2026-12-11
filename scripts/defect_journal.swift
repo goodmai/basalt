@@ -1,28 +1,14 @@
 #!/usr/bin/env swift
 import Foundation
 
-enum JournalStage: String, CaseIterable, Codable {
-    case specReview = "spec-review", codeReview = "code-review", postModel = "post-model", testMethods = "test-methods", audit = "audit"
-}
-
+enum JournalStage: String, CaseIterable, Codable { case specReview = "spec-review", codeReview = "code-review", postModel = "post-model", testMethods = "test-methods", audit = "audit" }
 enum DefectSeverity: String, CaseIterable, Codable { case p0, p1, p2 }
-
 enum ScanVCS: String, CaseIterable { case auto, jj, git }
-
 struct ProtocolRule: Codable { let id, title, prevention, badPattern, goodPattern: String; let checkStages: [String] }
 struct ChecklistItem: Codable { let id, stage, ruleId, prompt, command: String }
 struct ScanFinding: Codable { let ruleId, file: String; let line: Int; let message, excerpt: String }
-struct JournalEntry: Codable {
-    let timestamp, stage, ruleId, severity, title: String
-    let files: [String]
-    let problem, fix, rootCause, prevention: String
-    let commit, jjChangeId: String?
-}
-struct CLIError: Error, LocalizedError {
-    let message: String; let exitCode: Int32
-    init(_ message: String, exitCode: Int32 = 1) { self.message = message; self.exitCode = exitCode }
-    var errorDescription: String? { message }
-}
+struct JournalEntry: Codable { let timestamp, stage, ruleId, severity, title: String; let files: [String]; let problem, fix, rootCause, prevention: String; let commit, jjChangeId: String? }
+struct CLIError: Error, LocalizedError { let message: String; let exitCode: Int32; init(_ message: String, exitCode: Int32 = 1) { self.message = message; self.exitCode = exitCode }; var errorDescription: String? { message } }
 struct ShellResult { let status: Int32; let stdout, stderr: String }
 
 enum ProcessRunner {
@@ -35,8 +21,7 @@ enum ProcessRunner {
         process.standardOutput = outPipe
         process.standardError = errPipe
         try process.run()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile(), errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         try outPipe.fileHandleForReading.close()
         try errPipe.fileHandleForReading.close()
@@ -61,7 +46,9 @@ enum RulesCatalog {
         ProtocolRule(id: "DJ-13", title: "LMOutput.state Threading, Path-Resolved Layer Swaps & Trace Invalidation + Live Freshness", prevention: "Thread LMOutput.state across prefill/warmup/decode loops (MLXVLM.Qwen35 traps without ropeDeltas); never hold [(_, Module)] references across layer-swap loops on 26B-35B models (resolve by [String] path per layer so ARC frees old weights before Memory.clearCache()); always call root.invalidateCompiledTraces() after update(modules:) swaps and verify live module identity plus tensor handle freshness before temporary swaps.", badPattern: "Ignoring LMOutput.state across decode loops, retaining all [(path, module)] across 35B layer swaps, or calling update(modules:) without invalidateCompiledTraces() and handle checks", goodPattern: "Pass output.state into subsequent model calls, resolve each layer by path before swapping, call root.invalidateCompiledTraces(), and verify live module + weight.ctx.ctx handles before temporary swaps", checkStages: ["code-review", "test-methods"]),
         ProtocolRule(id: "DJ-14", title: "Fail-Closed Code Execution, Subprocess Sandbox Isolation & Media Amplification Bounds", prevention: "Default untrusted code-execution endpoints/tools (.code, rubric_score, /v1/models/rubric/score) fail-closed (allowCodeSandbox = false) + HITL-gated, forbid caller image overrides and empty test harnesses, harden containers (--pull=never, --cap-drop=ALL, --security-opt=no-new-privileges, --pids-limit, --read-only, --init), set scrubbed process.environment + capped pipes + immediate container stop and -pgid SIGTERM/SIGKILL escalation without blocking concurrency threads in readDataToEndOfFile(), bound audio sample rates (8_000...192_000 Hz) and projected output samples, fail closed on empty allowlists, and check exact route limits before prefix paths.", badPattern: "allowCodeSandbox = true by default, Process() without process.environment, readDataToEndOfFile() on concurrency threads, if !allowed.isEmpty allowlist bypass, or unbounded audio sample-rate resampling", goodPattern: "allowCodeSandbox = false + HITL gate, process.environment = scrubbedEnvironment(), bounded readabilityHandler + -pgid kill on cancel, guard !allowed.isEmpty && allowed.contains(x), and 8_000...192_000 Hz + output sample caps", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
         ProtocolRule(id: "DJ-15", title: "Untrusted JSON/GraphQL Parsing, OrderedJSON Duplicates, Schema-to-Decodable Drops & Strict Weak Orders", prevention: "Never pass arbitrary JSON scalars (Bool, Double, NSNull) to JSONSerialization.data(withJSONObject:); exclude NSNull alongside missing keys when parsing optional JSON header objects such as safetensors __metadata__; never construct Dictionary(uniqueKeysWithValues:) from OrderedJSON.object members or untrusted keys (use uniquingKeysWith: and validate post-dedup); bound recursive parsers/validators before parsing (GraphQL lexical nesting pre-scan, InlineFragment depth/field count, $ref/combinator visit cap, regex length cap, mutation root-field cap, and never (try? encoder.encode(...)) ?? Data() returning empty HTTP 200); never pair unconstrained JSON Schema {\"type\":\"object\"} with default Decodable on guard clauses; and keep .sort comparators exact strict weak orders (no epsilon > 0).", badPattern: "Dictionary(uniqueKeysWithValues: obj.members), optional header cast failing on NSNull __metadata__, (try? encoder.encode(v)) ?? Data(), or .sort { $0.score > $1.score + 1e-6 }", goodPattern: "Dictionary(obj.members, uniquingKeysWith: { _, latest in latest }), guard !(rawMeta is NSNull), throwing try encoder.encode(v), explicit scalar JSON serialization, and exact strict weak order comparators", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
-        ProtocolRule(id: "DJ-16", title: "Pre-Open Containment (O_NOFOLLOW | O_NONBLOCK), Pre-Allocation Caps, Throwing Solvers & Non-Conforming Float JSON", prevention: "Enforce allowed-root containment plus O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and fstat S_IFREG before opening external head/artifact paths; verify safetensors/image headers (<= 512 MiB, CGImageSourceCopyPropertiesAtIndex + EXIF orientation) before allocation; never mask WLS/Shapley errors with try? or double IS weights; and set .nonConformingFloatEncodingStrategy = .convertToString on log-prob/circuit JSON encoders.", badPattern: "Darwin.open(path, O_RDONLY | O_NOFOLLOW) without O_NONBLOCK or root containment, (try? solveWLS(...)) ?? zero, or default JSONEncoder on -inf log-probs", goodPattern: "Root containment + Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), header bounds before allocation, throwing solver + .convertToString non-conforming float strategy", checkStages: ["spec-review", "code-review", "post-model", "test-methods"])
+        ProtocolRule(id: "DJ-16", title: "Pre-Open Containment (O_NOFOLLOW | O_NONBLOCK), Pre-Allocation Caps, Throwing Solvers & Non-Conforming Float JSON", prevention: "Enforce allowed-root containment plus O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC and fstat S_IFREG before opening external head/artifact paths; verify safetensors/image headers (<= 512 MiB, CGImageSourceCopyPropertiesAtIndex + EXIF orientation) before allocation; never mask WLS/Shapley errors with try? or double IS weights; and set .nonConformingFloatEncodingStrategy = .convertToString on log-prob/circuit JSON encoders.", badPattern: "Darwin.open(path, O_RDONLY | O_NOFOLLOW) without O_NONBLOCK or root containment, (try? solveWLS(...)) ?? zero, or default JSONEncoder on -inf log-probs", goodPattern: "Root containment + Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), header bounds before allocation, throwing solver + .convertToString non-conforming float strategy", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-17", title: "MLX @ParameterInfo Aliasing, Empty-Tensor ModelProbe Guards, withBasaltForwardProbe & Contained HF Hub Symlinks", prevention: "Never reuse a single MLXArray instance across multiple @ParameterInfo fields (Module.update mutates parameter storage in-place) or store live weights via asType without stopGradient; guard text.count >= 2 and rawLogits.size > 0 before reshape/logSumExp in ModelProbe and register every non-AR-text model in skipsTeacherForcedProbe; bind withBasaltForwardProbe (not withForwardProbe) for Basalt-native X-Ray traces and wire custom hybrid caches into cacheIsHybrid; validate HF Hub snapshots->blobs symlinks stay contained inside allowed roots while preserving logical .pathExtension.", badPattern: "let w = MLXArray.zeros(...); _w1 = ParameterInfo(wrappedValue: w); _w2 = ParameterInfo(wrappedValue: w) or withForwardProbe(...) on Basalt-native models", goodPattern: "Construct distinct MLXArray instances per @ParameterInfo, detach snapshots with stopGradient, bind withBasaltForwardProbe, guard rawLogits.size > 0, and enforce contained snapshots->blobs symlink checks", checkStages: ["spec-review", "code-review", "post-model", "test-methods"]),
+        ProtocolRule(id: "DJ-18", title: "Checkpoint-Wide Conv2d Layout Inference, Metal Fast-Math E8M0 Pre-Scaling & Real-Task Visual/Domain Gate C", prevention: "Never skip 4D Conv2d OIHW->OHWI transposition solely on metadata[format]==mlx; infer NCHW vs OHWI checkpoint-wide against expected MLX parameter shapes and remap/filter component-scoped MACaQ/VAE manifests before loading; pre-scale small normal float32 values (< 1.0f by 16.0f, exp - 4) in Metal E8M0 kernels instead of max_abs / 6.0f or 1.0f / sc reciprocals, use round-half-to-even E2M1 ties, round pre_scale to saveDType before dividing, and untransform 3D MoE MACaQ GGUFs; verify real domain outputs (image/scene-graph/VAE/video/audio/masks/2-turn kv_inspect+trace_run) before closing model support.", badPattern: "Skipping 4D Conv2d transpose on format==mlx, basalt_quant_e2m1(v, 1.0f / sc) under Metal fast-math, or closing model support on HTTP 200 load smoke alone", goodPattern: "Checkpoint-wide NCHW/OHWI inference + component manifest remapping, pre-scaled Metal E8M0 division (v / sc), and real-task visual/domain + Glass-Box Gate C verification", checkStages: ["spec-review", "code-review", "post-model", "test-methods"])
     ]
 
     static func matching(id: String?) throws -> [ProtocolRule] {
@@ -82,6 +69,7 @@ enum ChecklistsCatalog {
         ChecklistItem(id: "SR-6", stage: "spec-review", ruleId: "DJ-14", prompt: "Specify fail-closed code-sandbox defaults, container hardening, scrubbed subprocess env, audio sample-rate/amplification bounds, fail-closed allowlists, and exact-before-prefix route limits.", command: "swift scripts/defect_journal.swift rules --id DJ-14"),
         ChecklistItem(id: "SR-7", stage: "spec-review", ruleId: "DJ-15", prompt: "Specify untrusted JSON/GraphQL nesting/visit/field caps, OrderedJSON duplicate-key handling, strict guard-clause Decodable schemas, and exact strict weak ordering comparators.", command: "swift scripts/defect_journal.swift rules --id DJ-15"),
         ChecklistItem(id: "SR-8", stage: "spec-review", ruleId: "DJ-16", prompt: "Specify allowed-root containment, pre-decode header bounds, throwing solver contracts, and non-conforming -inf/nan JSON encoding.", command: "swift scripts/defect_journal.swift rules --id DJ-16"),
+        ChecklistItem(id: "SR-9", stage: "spec-review", ruleId: "DJ-17", prompt: "Specify non-AR-text skipsTeacherForcedProbe registration, withBasaltForwardProbe + PromptCache hybrid hooks, contained HF snapshots->blobs symlink validation, checkpoint-wide Conv2d layout inference, and real-task domain Gate C criteria (DJ-17/DJ-18).", command: "swift scripts/defect_journal.swift rules --id DJ-17"),
         ChecklistItem(id: "CR-1", stage: "code-review", ruleId: "DJ-1", prompt: "Verify source precision, NVFP4 global_scale [E], biased .mxfp4/.mxfp8/.nvfp4 in resolveBase, odd-width uint16 packs, SwitchLinear OOB bias masking, re-freezing Quantized + NF4Linear/NF4SwitchLinear after unfreeze(), no direct .weight on quantized Embeddings, NCHW/NHWC, and RTN && !qatRefine on fast paths.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "CR-2", stage: "code-review", ruleId: "DJ-2", prompt: "Confirm zero copied mode == .affine branches, symmetric language_model. prefix/group_size handling, verified native config.json keys (qtip_quantization, qat_static_activations, quantization_config), unified encodeWithBOS/fuseWeightNorm, and wired native loaders.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "CR-3", stage: "code-review", ruleId: "DJ-3", prompt: "Verify zero @ParameterInfo .bias = traps, train(false) in kernel tests, FP32/head-aware sliding & remainder scratch bounds on prefill, slot-by-slot ArraysCache rollback, logical pathExtension before resolvingSymlinksInPath(), O_NOFOLLOW+fstat, startIndex-safe Data slicing + ensureRemainingBytes, streaming compaction, sidecar exclusion, and SafeHTTP1Server.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
@@ -98,6 +86,8 @@ enum ChecklistsCatalog {
         ChecklistItem(id: "CR-14", stage: "code-review", ruleId: "DJ-14", prompt: "Verify fail-closed code-sandbox defaults (allowCodeSandbox = false) + HITL gate, no caller image overrides or empty harnesses, container hardening (--pull=never/--cap-drop=ALL/--read-only/--pids-limit/--init), scrubbed process.environment + capped pipes + immediate -pgid kill on cancel, audio sample-rate (8_000...192_000 Hz) & output-sample caps, fail-closed empty allowlists, and exact-before-prefix route limits.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "CR-15", stage: "code-review", ruleId: "DJ-15", prompt: "Verify explicit JSON scalar encoding (no JSONSerialization on scalars), uniquingKeysWith: on OrderedJSON.object members, pre-parse GraphQL lexical nesting/InlineFragment/mutation/$ref/regex caps, no (try? encoder.encode(...)) ?? Data() empty HTTP 200, strict guard-clause Decodable schemas, and exact strict weak order .sort comparators.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "CR-16", stage: "code-review", ruleId: "DJ-16", prompt: "Verify pre-open root containment + O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC + fstat S_IFREG, pre-allocation header bounds (<= 512 MiB, CGImageSourceCopyPropertiesAtIndex + EXIF), throwing solvers without try? or doubled IS weights, and .convertToString on log-prob/circuit JSON.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-17", stage: "code-review", ruleId: "DJ-17", prompt: "Verify distinct MLXArray instances per @ParameterInfo (no shared-instance aliasing), stopGradient snapshots, ModelProbe empty-tensor guards + skipsTeacherForcedProbe, withBasaltForwardProbe + cacheIsHybrid, and contained HF snapshots->blobs symlink checks.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
+        ChecklistItem(id: "CR-18", stage: "code-review", ruleId: "DJ-18", prompt: "Verify checkpoint-wide Conv2d NCHW/OHWI inference (never trusting format==mlx), component-scoped MACaQ/VAE manifest remapping, pre-scaled Metal E8M0 kernels (no max_abs/6.0f underflow or 1.0f/sc reciprocal), exact E2M1 round-half-to-even, 3D MoE MACaQ GGUF untransform, and saveDType pre_scale rounding.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "PM-1", stage: "post-model", ruleId: "DJ-3", prompt: "Run sequential Release checks under GPU lock on >= 2 model families plus Gemma 4 with symlinked HF snapshots.", command: "swift build -c release -Xswiftc -warnings-as-errors"),
         ChecklistItem(id: "PM-2", stage: "post-model", ruleId: "DJ-1", prompt: "Exercise non-default recipes (dora+qad, qarl, biased mxfp4/mxfp8/nvfp4, nf4 revert, scale != 1, sinq) and verify models inspect --json.", command: "swift scripts/defect_journal.swift rules --id DJ-1"),
         ChecklistItem(id: "PM-3", stage: "post-model", ruleId: "DJ-3", prompt: "Capture /api/v1/stats and /v1/telemetry/frontier confirming total_non_finite_count == 0 and no recurrent saturation.", command: "swift scripts/defect_journal.swift checklist --stage post-model"),
@@ -106,13 +96,15 @@ enum ChecklistsCatalog {
         ChecklistItem(id: "PM-6", stage: "post-model", ruleId: "DJ-11", prompt: "Verify benchmark/gate scripts acquire /private/tmp/basalt-gpu.lock via directory mkdir + owner PID file, pass isolated child BASALT_GPU_LOCK to swift test, and never call exit() inside a defer cleanup scope.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "PM-7", stage: "post-model", ruleId: "DJ-14", prompt: "Verify code-sandbox endpoints fail closed by default, audio endpoints reject out-of-range sample rates/amplification bombs, and malformed/deeply-nested GraphQL/JSON returns clean 4xx without traps or silent empty 200 (DJ-14/DJ-15).", command: "swift scripts/defect_journal.swift rules --id DJ-14"),
         ChecklistItem(id: "PM-8", stage: "post-model", ruleId: "DJ-16", prompt: "Verify SSD [1] placeholder PLE and Qwen4GDNCache checkpoints pass Gate C, /v1/xray/* appears in OpenAPI with -inf JSON serialization, and outside-root/oversized heads return 400/413.", command: "swift scripts/defect_journal.swift rules --id DJ-16"),
+        ChecklistItem(id: "PM-9", stage: "post-model", ruleId: "DJ-18", prompt: "Verify real-task visual/domain outputs (image->scene-graph, VAE decode, 3D video frames, audio waveform, SAM3 masks, U-Net layer order) and 2-turn Glass-Box kv_inspect + trace_run on every new model family before release (DJ-17/DJ-18).", command: "swift scripts/defect_journal.swift rules --id DJ-18"),
         ChecklistItem(id: "TM-1", stage: "test-methods", ruleId: "DJ-1", prompt: "Include parameterized matrix cases for scale = 2.5, biased .mxfp4/.mxfp8/.nvfp4, NF4Linear/NF4SwitchLinear revert freeze, precision == .source, and symlinked shards.", command: "swift scripts/defect_journal.swift rules --id DJ-1"),
         ChecklistItem(id: "TM-2", stage: "test-methods", ruleId: "DJ-5", prompt: "Test step == 0 lazy initialization/rebalance, gradAccumSteps > 1, zero-row NaN safety, Unicode I-dot / inverted-range slicing (DJ-8), fail-closed collapse errors (DJ-10), and QAT cache invalidation on weight swaps.", command: "swift scripts/defect_journal.swift rules --id DJ-5"),
         ChecklistItem(id: "TM-3", stage: "test-methods", ruleId: "DJ-6", prompt: "Avoid Task.sleep; use injected Clock, deterministic continuations, count-preserving LRU epoch invalidation tests, --maximum-repetitions, and pure-CPU --sanitize=thread.", command: "swift scripts/defect_journal.swift scan --vcs jj"),
         ChecklistItem(id: "TM-4", stage: "test-methods", ruleId: "DJ-4", prompt: "Assert exact serialized config/artifact/telemetry values plus invalid-flag refusals, and verify changed coverage >= 60%.", command: "swift scripts/check_changed_coverage.swift \"$(swift test --show-codecov-path)\" origin/main"),
         ChecklistItem(id: "TM-5", stage: "test-methods", ruleId: "DJ-12", prompt: "Test monotonic UInt64 cache generation IDs on mutable nodes, < 8-element metal_kernel inputs, LMOutput.state threading on MLXVLM.Qwen35, and live module/tensor-handle bypass on swaps & in-place updates (DJ-13).", command: "swift scripts/defect_journal.swift rules --id DJ-12"),
         ChecklistItem(id: "TM-6", stage: "test-methods", ruleId: "DJ-14", prompt: "Test fail-closed code-sandbox defaults, empty-harness/image-override refusals, scrubbed Process env & timeout/cancel -pgid cleanup, audio sample-rate/amplification bounds, empty-allowlist refusals, OrderedJSON duplicate keys, GraphQL nesting/fragment/mutation refusals, guard-clause Decodable round-trips, and strict-weak-order sorting (DJ-14/DJ-15).", command: "swift scripts/defect_journal.swift rules --id DJ-15"),
-        ChecklistItem(id: "TM-7", stage: "test-methods", ruleId: "DJ-16", prompt: "Test root containment + O_NONBLOCK FIFO/symlink refusal, pre-decode image/EXIF bounds, throwing WLS/Shapley errors, Pearl do() severed branch normalization, -inf JSON encoding, and SSD [1] placeholder + Qwen4GDNCache MTP parity.", command: "swift scripts/defect_journal.swift rules --id DJ-16")
+        ChecklistItem(id: "TM-7", stage: "test-methods", ruleId: "DJ-16", prompt: "Test root containment + O_NONBLOCK FIFO/symlink refusal, pre-decode image/EXIF bounds, throwing WLS/Shapley errors, Pearl do() severed branch normalization, -inf JSON encoding, and SSD [1] placeholder + Qwen4GDNCache MTP parity.", command: "swift scripts/defect_journal.swift rules --id DJ-16"),
+        ChecklistItem(id: "TM-8", stage: "test-methods", ruleId: "DJ-17", prompt: "Test distinct @ParameterInfo mutation isolation, ModelProbe empty-logit guards, withBasaltForwardProbe + 2-turn PromptCache reuse, contained HF snapshots->blobs symlinks, ambiguous [128,3,3,3] Conv2d layout inference, Metal E8M0 1e-37/1e35 scales + 7 E2M1 midpoints, and 3D MoE MACaQ GGUF parity (DJ-17/DJ-18).", command: "swift scripts/defect_journal.swift rules --id DJ-18")
     ]
 
     static func forStage(_ stage: String) throws -> [ChecklistItem] {
@@ -221,7 +213,10 @@ enum JournalScanner {
             (isBareProcessWithoutEnv(ctx), "DJ-14", "[dj14-unscrubbed-process-env] Production Process() in Sources/ must set an explicit scrubbed process.environment (never inherit nil environment)."),
             (isOrderedJSONUniqueKeys(ctx), "DJ-15", "[dj15-ordered-json-unique-keys] Never construct Dictionary(uniqueKeysWithValues:) from OrderedJSON.object members (SIGTRAP on duplicate keys); use uniquingKeysWith:."),
             (isSilentEncodeEmptyData(ctx), "DJ-15", "[dj15-silent-encode-empty-data] Never swallow JSON encoding failures with (try? encoder.encode(...)) ?? Data() (returns silent empty HTTP 200); propagate or return an explicit error."),
-            (isOpenWithoutNonblock(ctx), "DJ-16", "[dj16-open-without-nonblock] Pair O_RDONLY | O_NOFOLLOW Darwin.open calls with O_NONBLOCK | O_CLOEXEC so FIFOs or device nodes cannot block threads.")
+            (isOpenWithoutNonblock(ctx), "DJ-16", "[dj16-open-without-nonblock] Pair O_RDONLY | O_NOFOLLOW Darwin.open calls with O_NONBLOCK | O_CLOEXEC so FIFOs or device nodes cannot block threads."),
+            (isWrongForwardProbe(ctx), "DJ-17", "[dj17-wrong-forward-probe] Bind withBasaltForwardProbe (not withForwardProbe) for Basalt-native X-Ray traces."),
+            (isSharedParameterInfoAlias(ctx), "DJ-17", "[dj17-shared-parameter-alias] Never share one MLXArray variable across multiple @ParameterInfo fields; Module.update mutates parameter storage in-place."),
+            (isMetalE8M0Reciprocal(ctx), "DJ-18", "[dj18-metal-e8m0-reciprocal] Avoid 1.0f / sc reciprocal or unscaled max_abs / 6.0f in Metal E8M0 kernels; pre-scale small normals and divide directly (v / sc).")
         ]
         for (matched, ruleId, message) in checks where matched {
             return ScanFinding(ruleId: ruleId, file: ctx.path, line: ctx.index + 1, message: message, excerpt: ctx.trimmed)
@@ -404,6 +399,24 @@ extension JournalScanner {
               ctx.forwardWindow.contains("O_RDONLY"), !ctx.forwardWindow.contains("O_CREAT") else { return false }
         return !ctx.surroundingWindow.contains("O_NONBLOCK")
     }
+
+    private static let paramWrapRx = try! Regex("ParameterInfo\\(wrappedValue:\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*\\)")
+
+    private static func isWrongForwardProbe(_ ctx: ScanLineContext) -> Bool {
+        let inXRay = ctx.path.contains("XRay") || ctx.path.contains("ForwardProbe") || ctx.path.contains("BadAdapter")
+        return inXRay && ctx.trimmed.contains("withForwardProbe(") && !ctx.trimmed.contains("withBasaltForwardProbe(")
+    }
+
+    private static func isSharedParameterInfoAlias(_ ctx: ScanLineContext) -> Bool {
+        guard let m = ctx.trimmed.firstMatch(of: paramWrapRx), let varName = m.output[1].substring else { return false }
+        let start = max(0, ctx.index - 6)
+        return ctx.lines[start ..< ctx.index].contains { $0.contains("ParameterInfo(wrappedValue: \(varName))") }
+    }
+
+    private static func isMetalE8M0Reciprocal(_ ctx: ScanLineContext) -> Bool {
+        if ctx.trimmed.contains("basalt_quant_e2m1(") && ctx.trimmed.contains("1.0f /") { return true }
+        return ctx.trimmed.contains("max_abs / 6.0f") && !ctx.surroundingWindow.contains("16.0f")
+    }
 }
 
 enum JournalStore {
@@ -456,41 +469,30 @@ enum JournalStore {
         return (sha, jjOut.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static func resolvedPath(_ path: String, in root: String) -> String {
-        path.hasPrefix("/") ? path : URL(fileURLWithPath: root).appendingPathComponent(path).path
-    }
+    static func resolvedPath(_ path: String, in root: String) -> String { path.hasPrefix("/") ? path : URL(fileURLWithPath: root).appendingPathComponent(path).path }
 }
 
 struct ParsedArgs {
-    var options: [String: String] = [:]
-    var flags: Set<String> = []
-    var multi: [String: [String]] = [:]
-
+    var options: [String: String] = [:], flags: Set<String> = [], multi: [String: [String]] = [:]
     func required(_ key: String) throws -> String {
         guard let value = options[key], !value.isEmpty else { throw CLIError("Missing required option --\(key)") }
         return value
     }
-
     static func parse(_ args: [String], multiKeys: Set<String> = ["files"]) throws -> ParsedArgs {
-        var result = ParsedArgs()
-        var index = 0
+        var result = ParsedArgs(), index = 0
         while index < args.count {
             let token = args[index]
             guard token.hasPrefix("--") else { throw CLIError("Unexpected positional argument '\(token)'") }
             let key = String(token.dropFirst(2))
             if ["json", "allow-unignored"].contains(key) { result.flags.insert(key); index += 1; continue }
             if multiKeys.contains(key) && args.count > index + 1 && key == "files" {
-                var values: [String] = []
-                index += 1
+                var values: [String] = []; index += 1
                 while index < args.count && !args[index].hasPrefix("--") { values.append(args[index]); index += 1 }
                 guard !values.isEmpty else { throw CLIError("Missing value for --\(key)") }
-                result.multi[key, default: []].append(contentsOf: values)
-                result.options[key] = values.joined(separator: ",")
-                continue
+                result.multi[key, default: []].append(contentsOf: values); result.options[key] = values.joined(separator: ","); continue
             }
             guard index + 1 < args.count else { throw CLIError("Missing value for --\(key)") }
-            result.options[key] = args[index + 1]
-            index += 2
+            result.options[key] = args[index + 1]; index += 2
         }
         return result
     }
@@ -500,8 +502,7 @@ enum ProtocolCLI {
     static func run(_ argv: [String]) throws -> Int32 {
         let args = Array(argv.dropFirst())
         guard let subcommand = args.first else { printUsage(); return 0 }
-        let rest = Array(args.dropFirst())
-        let root = FileManager.default.currentDirectoryPath
+        let rest = Array(args.dropFirst()), root = FileManager.default.currentDirectoryPath
         switch subcommand {
         case "checklist": return try handleChecklist(rest)
         case "rules": return try handleRules(rest)
@@ -513,64 +514,40 @@ enum ProtocolCLI {
         default: throw CLIError("Unknown subcommand '\(subcommand)'")
         }
     }
-
     private static func handleChecklist(_ args: [String]) throws -> Int32 {
-        let parsed = try ParsedArgs.parse(args, multiKeys: [])
-        let items = try ChecklistsCatalog.forStage(parsed.options["stage"] ?? "all")
-        if parsed.flags.contains("json") { try printJSON(items) } else {
-            for item in items { print("[\(item.stage)] \(item.id) (\(item.ruleId)): \(item.prompt)\n  check: \(item.command)") }
-        }
+        let parsed = try ParsedArgs.parse(args, multiKeys: []), items = try ChecklistsCatalog.forStage(parsed.options["stage"] ?? "all")
+        if parsed.flags.contains("json") { try printJSON(items) } else { for item in items { print("[\(item.stage)] \(item.id) (\(item.ruleId)): \(item.prompt)\n  check: \(item.command)") } }
         return 0
     }
-
     private static func handleRules(_ args: [String]) throws -> Int32 {
-        let parsed = try ParsedArgs.parse(args, multiKeys: [])
-        let rules = try RulesCatalog.matching(id: parsed.options["id"])
-        if parsed.flags.contains("json") { try printJSON(rules) } else {
-            for rule in rules { print("\(rule.id): \(rule.title)\n  prevention: \(rule.prevention)\n  avoid: \(rule.badPattern)\n  do: \(rule.goodPattern)") }
-        }
+        let parsed = try ParsedArgs.parse(args, multiKeys: []), rules = try RulesCatalog.matching(id: parsed.options["id"])
+        if parsed.flags.contains("json") { try printJSON(rules) } else { for rule in rules { print("\(rule.id): \(rule.title)\n  prevention: \(rule.prevention)\n  avoid: \(rule.badPattern)\n  do: \(rule.goodPattern)") } }
         return 0
     }
-
     private static func handleScan(_ args: [String], root: String) throws -> Int32 {
-        let parsed = try ParsedArgs.parse(args)
-        let vcsRaw = parsed.options["vcs"] ?? "auto"
+        let parsed = try ParsedArgs.parse(args), vcsRaw = parsed.options["vcs"] ?? "auto"
         guard let vcs = ScanVCS(rawValue: vcsRaw) else { throw CLIError("Unknown --vcs '\(vcsRaw)'") }
         let findings = try JournalScanner.runScan(vcs: vcs, base: parsed.options["base"], explicitFiles: parsed.multi["files"] ?? [], in: root)
-        if parsed.flags.contains("json") { try printJSON(findings) } else if findings.isEmpty {
-            print("No defect-journal anti-patterns found.")
-        } else {
+        if parsed.flags.contains("json") { try printJSON(findings) } else if findings.isEmpty { print("No defect-journal anti-patterns found.") } else {
             for finding in findings { print("\(finding.ruleId) \(finding.file):\(finding.line) - \(finding.message)\n  \(finding.excerpt)") }
         }
         return findings.isEmpty ? 0 : 1
     }
-
     private static func handleRecord(_ args: [String], root: String) throws -> Int32 {
-        let parsed = try ParsedArgs.parse(args)
-        let stageRaw = try parsed.required("stage")
+        let parsed = try ParsedArgs.parse(args), stageRaw = try parsed.required("stage")
         guard let stage = JournalStage(rawValue: stageRaw) else { throw CLIError("Invalid --stage '\(stageRaw)'") }
-        let ruleId = try parsed.required("rule").uppercased()
-        _ = try RulesCatalog.matching(id: ruleId)
+        let ruleId = try parsed.required("rule").uppercased(); _ = try RulesCatalog.matching(id: ruleId)
         let sevRaw = try parsed.required("severity").lowercased()
         guard let severity = DefectSeverity(rawValue: sevRaw) else { throw CLIError("Invalid --severity '\(sevRaw)'") }
         let vcsInfo = JournalStore.currentCommitAndJJChange(in: root)
         let filesList = (try parsed.required("files")).split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let entry = JournalEntry(
-            timestamp: ISO8601DateFormatter().string(from: Date()),
-            stage: stage.rawValue, ruleId: ruleId, severity: severity.rawValue,
-            title: try parsed.required("title"), files: filesList,
-            problem: try parsed.required("problem"), fix: try parsed.required("fix"),
-            rootCause: try parsed.required("root-cause"), prevention: try parsed.required("prevention"),
-            commit: parsed.options["commit"] ?? vcsInfo.commit, jjChangeId: vcsInfo.jjChange
-        )
+        let entry = JournalEntry(timestamp: ISO8601DateFormatter().string(from: Date()), stage: stage.rawValue, ruleId: ruleId, severity: severity.rawValue, title: try parsed.required("title"), files: filesList, problem: try parsed.required("problem"), fix: try parsed.required("fix"), rootCause: try parsed.required("root-cause"), prevention: try parsed.required("prevention"), commit: parsed.options["commit"] ?? vcsInfo.commit, jjChangeId: vcsInfo.jjChange)
         let fullPath = try JournalStore.appendEntry(entry, to: parsed.options["journal"] ?? JournalStore.defaultRelativePath, allowUnignored: parsed.flags.contains("allow-unignored"), in: root)
         print("Recorded \(ruleId) entry to gitignored journal \(fullPath)")
         return 0
     }
-
     private static func handleReport(_ args: [String], root: String) throws -> Int32 {
-        let parsed = try ParsedArgs.parse(args, multiKeys: [])
-        let entries = try JournalStore.loadEntries(from: parsed.options["journal"] ?? JournalStore.defaultRelativePath, stage: parsed.options["stage"], ruleId: parsed.options["rule"], in: root)
+        let parsed = try ParsedArgs.parse(args, multiKeys: []), entries = try JournalStore.loadEntries(from: parsed.options["journal"] ?? JournalStore.defaultRelativePath, stage: parsed.options["stage"], ruleId: parsed.options["rule"], in: root)
         if (parsed.options["format"] ?? "markdown") == "json" { try printJSON(entries); return 0 }
         print("| # | Stage / Rule | Title & Files | Problem | Fix | Root Cause | Prevention |\n|---|---|---|---|---|---|---|")
         for (idx, e) in entries.enumerated() {
@@ -579,20 +556,15 @@ enum ProtocolCLI {
         }
         return 0
     }
-
     private static func handleVerifyGitignore(_ args: [String], root: String) throws -> Int32 {
-        let parsed = try ParsedArgs.parse(args, multiKeys: [])
-        let journalPath = parsed.options["journal"] ?? JournalStore.defaultRelativePath
+        let parsed = try ParsedArgs.parse(args, multiKeys: []), journalPath = parsed.options["journal"] ?? JournalStore.defaultRelativePath
         print("OK: '\(journalPath)' is gitignored and untracked (\(try JournalStore.verifyGitignore(journalPath: journalPath, in: root))).")
         return 0
     }
-
     private static func printJSON<T: Encodable>(_ value: T) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         print(String(decoding: try encoder.encode(value), as: UTF8.self))
     }
-
     private static func printUsage() { print("Usage: defect_journal.swift <checklist|rules|scan|record|report|verify-gitignore> [options]") }
 }
 

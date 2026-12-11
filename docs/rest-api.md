@@ -151,7 +151,7 @@ scrape_configs:
 
 Telemetry holds counts, timings and histograms only: no prompt or answer text (#450).
 
-## Multimodal, Converter, X-Ray (Glass-Box) & Governance Endpoints (`v0.12+`)
+## Multimodal, Converter, Model X-Ray (Glass-Box) & Governance Endpoints (`v0.12+`)
 
 - **Video Studio (`/v1/videos/generations`, `/v1/videos/{id}`)** — Phased 24 GB UMA generation (`LTX-2.5 AV-DiT`, `Kandinsky 6.0`, `LingBot-Video MoE`, `Wan 2.2`) returning `.mp4` muxed via `AVAssetWriter` (`#608`–`#611`).
 - **Audio & Music (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/music/generations`)** — `ZONOS3-Mini`, `Kokoro-82M`, `LFM2.5-Audio` Mimi/SNAC duplex codecs, `SmartTurn`/`Sortformer`, `MossFormer2`, `Soprano-80M`, `Qwen3ForcedAligner`, `ACE-Step 1.5` (`#604`, `#605`).

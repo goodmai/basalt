@@ -1,6 +1,6 @@
 ---
 name: defect-journal
-description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-16` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
+description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-18` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
 ---
 
 # Defect Journal & Anti-Recurrence Protocol (`jj` + Swift CLI)
@@ -45,7 +45,7 @@ swift scripts/defect_journal.swift checklist --stage post-model
 swift scripts/defect_journal.swift checklist --stage test-methods
 swift scripts/defect_journal.swift checklist --stage all
 
-# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-16`)
+# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-18`)
 swift scripts/defect_journal.swift rules
 swift scripts/defect_journal.swift rules --id DJ-2 --json
 
@@ -72,7 +72,7 @@ swift scripts/defect_journal.swift report --stage audit --rule DJ-1 --format jso
 
 ---
 
-## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-16`) with Swift Examples
+## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-18`) with Swift Examples
 
 *(Remember `CONTRIBUTING.md`: production Swift files and Swift scripts contain zero `//`, `///`, or `/* */` comments.)*
 
@@ -427,6 +427,48 @@ let matrix = try solveWeightedLeastSquares(design, target, weights)
 encoder.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
 ```
 
+### `DJ-17` — MLX `@ParameterInfo` Aliasing, Empty-Tensor `ModelProbe` Guards, `withBasaltForwardProbe` & Contained HF Hub Symlinks
+Never assign a single `MLXArray` instance to multiple `@ParameterInfo` properties (`Module.update(parameters:)` mutates parameter storage in-place, silently corrupting aliased weights as in `MirageHadamardMLP`), and always detach stored weight snapshots with `stopGradient` (`asType(dtype)` returns `self` on matching dtype). In `ModelProbe`, guard `text.count >= 2` and `rawLogits.size > 0` before every `reshaped(1, -1)` / `logSumExp` / entropy call and register every non-AR-text family (DiT, SAM3, Theta, Magenta, SR2) in `skipsTeacherForcedProbe` (`Set<ObjectIdentifier>`). Bind `withBasaltForwardProbe` (not `MLXLMCommon.withForwardProbe`) for Basalt-native `Model X-Ray (Glass-Box)` traces, include custom hybrid caches (`Qwen4GDNCache`) in `cacheIsHybrid`, never skip short-prompt snapshots (`minHeavySnapshotTokens`), and validate Hugging Face Hub `snapshots/<rev>/<file> -> ../../blobs/<hash>` symlinks remain contained within the cache/model root while capturing logical `.pathExtension` before `.resolvingSymlinksInPath()`.
+
+**Avoid:**
+```swift
+let w = MLXArray.zeros([outDim, inDim])
+self._w1 = ParameterInfo(wrappedValue: w)
+self._w2 = ParameterInfo(wrappedValue: w)
+withForwardProbe(probe) { _ = model(tokens, cache: cache) }
+```
+
+**Do:**
+```swift
+self._w1 = ParameterInfo(wrappedValue: MLXArray.zeros([outDim, inDim]))
+self._w2 = ParameterInfo(wrappedValue: MLXArray.zeros([outDim, inDim]))
+guard text.count >= 2, rawLogits.size > 0 else { return .skipped }
+withBasaltForwardProbe(probe) { _ = model(tokens, cache: cache) }
+```
+
+### `DJ-18` — Checkpoint-Wide Conv2d Layout Inference, Metal Fast-Math E8M0 Pre-Scaling & Real-Task Visual/Domain Gate C
+Never skip 4D `Conv2d`/`ConvTransposed2d` OIHW→OHWI transposition solely because `metadata["format"] == "mlx"`: packagers frequently tag quantized linears `"mlx"` while leaving unquantized 4D convolutions in PyTorch OIHW (and ambiguous shapes like `[128, 3, 3, 3]` require checkpoint-wide NCHW vs OHWI inference against expected MLX parameter shapes). Strip component prefixes (`vae.`) and remap/filter MACaQ manifests against replaceable `Linear`/`SwitchLinear` modules in `model.namedModules()` before `MACaQNativeLoader.install`. In Metal fast-math E8M0 scale kernels, pre-scale small normal `float32` values (`max_abs < 1.0f` by `16.0f`, adjusting `biased_exp` by `-4`) and divide directly (`v / sc`, never `1.0f / sc` reciprocal or unscaled `max_abs / 6.0f`), use exact IEEE/OCP round-half-to-even on all 7 E2M1 midpoints, round `pre_scale` to `saveDType` before dividing weights, untransform both 2D dense and 3D MoE MACaQ GGUFs, and route all `activationMode != .fp16` through activation-quantizing fallbacks. Never close model support on HTTP 200 load smoke alone — verify real-task outputs (image→scene-graph/OCR, real VAE decode, 3D video frames, audio waveform, SAM3 masks, U-Net topological layer order + non-zero `start_latent` + sparse cache round-trips, and 2-turn Glass-Box `kv_inspect` + `trace_run`).
+
+**Avoid:**
+```cpp
+float sc = basalt_compute_e8m0(max_abs / 6.0f);
+uint8_t q = basalt_quant_e2m1(v, 1.0f / sc);
+```
+```swift
+if metadata["format"] == "mlx" { return weights }
+```
+
+**Do:**
+```cpp
+float scale_in = max_abs < 1.0f ? (max_abs * 16.0f) : max_abs;
+int exp_adj = max_abs < 1.0f ? -4 : 0;
+uint8_t q = basalt_quant_e2m1(v / sc, 1.0f);
+```
+```swift
+let layout = inferCheckpointConvLayout(weights, expectedShapes: expected)
+let transposed = transposeConv2dIfNeeded(weights, expectedShapes: expected, layout: layout)
+```
+
 ---
 
 ## 4. Checklists by Stage
@@ -442,6 +484,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-14**: Untrusted code-execution, subprocess sandboxing, container hardening (`--pull=never`, `--cap-drop=ALL`, scrubbed `environment`), audio sample-rate/amplification bounds, fail-closed allowlists, and exact-before-prefix route limits are specified up front.
 - [ ] **DJ-15**: Untrusted JSON/GraphQL nesting/visit/field caps, duplicate-key handling (`OrderedJSON`), strict schema-to-`Decodable` guard contracts, and strict weak ordering comparators are specified up front.
 - [ ] **DJ-16**: Allowed-root path containment, pre-decode image/header allocation bounds, throwing numerical solver contracts, and non-conforming `-inf`/`nan` JSON serialization are specified up front.
+- [ ] **DJ-17 / DJ-18**: Non-AR-text `skipsTeacherForcedProbe` registration, `withBasaltForwardProbe` + `PromptCache` hybrid hooks, contained HF `snapshots->blobs` symlink validation, checkpoint-wide Conv2d NCHW/OHWI inference, and real-task visual/domain Gate C acceptance criteria are specified up front.
 
 ### Stage 2: Code / PR Review (`code-review`)
 - [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, biased `.mxfp4`/`.mxfp8`/`.nvfp4` in `resolveBase`, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding`, converter fast paths require `recipe == .rtn && !qatRefine`, odd-width `uint16` codebook packs preserve dtype, `SwitchLinear` masks `bias` on invalid expert indices, re-freeze `Quantized` + `NF4Linear`/`NF4SwitchLinear` via `reFreezeQuantizedModules` after `model.unfreeze()`, validate `[numExperts]` `global_scale` & `0..<E` presence, handle both PyTorch NCHW and MLX NHWC checkpoints).
@@ -460,6 +503,8 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-14**: Code-execution endpoints/tools default fail-closed (`allowCodeSandbox: Bool = false`) + HITL-gated, reject caller image overrides and empty test harnesses, harden containers (`--pull=never`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit`, `--read-only`, `--init`), set scrubbed `process.environment` + bounded pipes + immediate stop/`-pgid` escalation on timeout/cancel (never blocking concurrency threads in `readDataToEndOfFile()`), bound audio sample rates (`8_000...192_000` Hz) & output samples, fail closed on empty allowlists, and check exact route limits before prefix paths.
 - [ ] **DJ-15**: Never pass JSON scalars to `JSONSerialization.data(withJSONObject:)`, never call `Dictionary(uniqueKeysWithValues:)` on `OrderedJSON.object` members or untrusted keys, bound GraphQL/JSON/regex/combinator parsing before execution (including lexical nesting pre-scan, `InlineFragment` depth/field count, mutation root-field cap, and no `(try? encoder.encode(...)) ?? Data()` silent HTTP 200), match JSON Schema guard clauses to `Decodable` fields, and keep `.sort` comparators exact strict weak orders (no `epsilon > 0`).
 - [ ] **DJ-16**: Enforce pre-open root containment + `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat(S_IFREG)` on external artifact/head paths, pre-allocation header bounds on checkpoints (`<= 512 MiB`) and images (`CGImageSourceCopyPropertiesAtIndex` + EXIF orientation before decode), throwing numeric solvers without `try?` silent fallbacks or doubled IS kernel weights, and `.convertToString` non-conforming float encoding on log-prob/circuit JSON endpoints.
+- [ ] **DJ-17**: Distinct `MLXArray` instances per `@ParameterInfo` (zero shared-instance aliasing), `stopGradient` weight snapshots, `ModelProbe` `text.count >= 2` / `rawLogits.size > 0` guards + `skipsTeacherForcedProbe`, `withBasaltForwardProbe` + `cacheIsHybrid` wiring, and contained HF Hub `snapshots->blobs` symlink validation.
+- [ ] **DJ-18**: Checkpoint-wide 4D Conv2d NCHW/OHWI layout inference (never skipping transpose solely on `metadata["format"] == "mlx"`), component-scoped MACaQ/VAE manifest remapping, pre-scaled Metal E8M0 kernels (`max_abs < 1.0f` by `16.0f`, `v / sc` without `1.0f / sc`), exact E2M1 round-half-to-even, 3D MoE MACaQ GGUF untransform, `saveDType` `pre_scale` rounding, and `w4a4`/`w4a8` fallback coverage.
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
 - [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
@@ -469,6 +514,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-9 / DJ-11**: Confirm every benchmark/gate script launching `Basalt serve` redirects stdout/stderr to log files or `/dev/null`, acquires `/private/tmp/basalt-gpu.lock` as a directory (`mkdir` + `owner`), isolates child `BASALT_GPU_LOCK` when spawning `swift test`, and never calls `exit()` inside a `defer` cleanup scope.
 - [ ] **DJ-14 / DJ-15**: Confirm code-sandbox endpoints remain fail-closed (`allowCodeSandbox == false`) by default, audio endpoints reject out-of-range sample rates and amplification bombs, and malformed/deeply-nested GraphQL/JSON payloads return clean 4xx refusals without traps or silent empty 200 responses.
 - [ ] **DJ-16**: Verify SSD-streamed Engram PLE `[1]` placeholder views and `Qwen4GDNCache` checkpoints pass real-model Gate C, `/v1/xray/*` endpoints appear in `/api/v1/openapi.json` and serialize `-inf`/`nan` cleanly, and outside-root/oversized head paths return structured 400/413 errors.
+- [ ] **DJ-17 / DJ-18**: Run real-task visual/domain Gate C (never HTTP 200 smoke alone): image→scene-graph/OCR (`Mirage`/VLMs), real VAE image decode (`Ideogram-4.6`, `Kandinsky-ImageSR-2.0`), 3D VAE video (`LTX-2.5`), audio waveform (`Magenta-RT3`), masks (`SAM3`/`SAM3DBody`), U-Net topological layer order + non-zero `start_latent` (`PHOTON`), and 2-turn `Model X-Ray (Glass-Box)` `kv_inspect` + `trace_run` on every new model family.
 
 ### Stage 4: Test Methods Audit (`test-methods`)
 - [ ] **DJ-1**: Parameterized matrix covers non-unit `scale` (`2.5`), `bias != nil` on `.mxfp4`/`.mxfp8`/`.nvfp4`/StaticW4A8 + invalid MoE indices `[-1, E]`, `precision == .source`, quantized `Embedding` + `NF4Linear`/`NF4SwitchLinear` `revert()` freeze state, odd-width `uint16` packing, both PyTorch NCHW and MLX NHWC layouts, extensionless HF symlink blobs, and read-only `0o400` CoW files.
@@ -477,4 +523,5 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-4**: Assert actual resolved config/telemetry/artifact values, admin middleware & inline-flag (`xray_trace`) refusals, path-traversal/YAML/holdout isolation refusals, and mutual-exclusion conflict matrices (not just exit `0`).
 - [ ] **DJ-14 / DJ-15**: Test fail-closed code-sandbox defaults, empty-harness & image-override refusals, scrubbed `Process` env + timeout/cancel `-pgid` cleanup, audio sample-rate/amplification caps, empty-allowlist refusals, JSON scalar & duplicate-key (`OrderedJSON`) handling, deeply-nested/fragment/mutation-flood GraphQL refusals, guard-clause `Decodable` round-trips, and strict-weak-order sorting invariants.
 - [ ] **DJ-16**: Test symlink/out-of-root/FIFO rejection before open, pre-decode `1x16385` image & EXIF 1..8 orientation bounds, non-finite WLS/Shapley error propagation, Pearl `do()` zero-weight branch normalization, non-conforming `-inf` JSON encoding, and SSD `[1]` placeholder + `Qwen4GDNCache` MTP parity on `TinyModel.make(.qwen4Moe)`.
+- [ ] **DJ-17 / DJ-18**: Test distinct `@ParameterInfo` mutation isolation across `Module.update`, `ModelProbe` empty-logit guards, `withBasaltForwardProbe` + 2-turn `PromptCache` reuse, contained HF `snapshots->blobs` symlink resolution, ambiguous `[128, 3, 3, 3]` Conv2d layout inference under `format == "mlx"`, Metal E8M0 `1e-37`/`1e35` activations + all 7 E2M1 midpoints vs `MLX.quantized`, 3D MoE MACaQ GGUF parity, and sparse `PHOTONLevelCache` `state`/`metaState` round-trips.
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.

@@ -1,8 +1,8 @@
-# 模型 X 光透视与研究工具（#328）
+# Model X-Ray (Glass-Box) — 模型 X 光透视与研究工具（#328）
 
 > Languages: [English](../../research-tools.md) · [Русский](../ru/research-tools.md) · **中文** · [Español](../es/research-tools.md) · [Français](../fr/research-tools.md) · [日本語](../ja/research-tools.md) · [Deutsch](../de/research-tools.md) · [한국어](../ko/research-tools.md) · [Bahasa Indonesia](../id/research-tools.md)
 
-Basalt 的 MCP 服务器能够展示已加载模型的内部运行状态，并在其上执行小型、可逆的实验。只读 X 光透视（X-ray）工具始终在工具列表中公开；实验类工具仅在服务器以 `basalt serve --mcp --research-tools` 启动时才会被列出并接受调用。
+Basalt 的 MCP 服务器与 `basalt xray`（`glassbox`）CLI 提供 Model X-Ray (Glass-Box) 可解释性工具，能够展示已加载模型的内部运行状态，并在其上执行小型、可逆的实验。只读 X-Ray (Glass-Box) 工具始终在工具列表中公开；实验类工具仅在服务器以 `basalt serve --mcp --research-tools` 启动时才会被列出并接受调用。
 
 所有调用均以后台优先级通过生成门控（generation gate）执行，因此用户请求始终优先处理。返回结果受体积限制：仅包含统计信息和小型切片，绝不会返回完整张量或完整注意力矩阵。
 
@@ -175,5 +175,6 @@ Basalt 的 MCP 服务器能够展示已加载模型的内部运行状态，并�
 
 - **原始 X 光追踪中的自动 BOS 处理（`#630`）：**`trace_run`、`trace_tokens`、`experiment_compare`、`contrast`、`activation_contrast`、`steer_search` 与 `TokenAttribution` 共用 `ModelProbe.encoded(_:_:)`，使即便 `encode(addSpecialTokens: true)` 省略 `bosToken` 的分词器（如 Gemma 4）也能在位置 0 收到 `<bos>`，在避免双重 BOS 的同时保留 BOS 注意力汇聚层（attention-sink layers，`L43–L56`）。
 - **逐 token logprobs、归因与幻觉风险（`#613`、`#614`）：**`POST /v1/xray/tokens` 与生成接口暴露逐 token logprobs、top-k 熵、层/注意力头/MoE 归因以及幻觉风险信号。
+- **专著 3 Model X-Ray (Glass-Box) / `xray` (`glassbox`) 套件（`#1175`–`#1204`）：**通过 `basalt xray`（`glassbox`）、`basalt additive`、MCP 工具（`additive_model`、`additive_neural`、`xray` 工具组）与 `POST /v1/xray/*` / `/v1/explain/*` / `/v1/additive/*` 完整覆盖附录 C 全部 28/28 项机制。
 - **机制外科手术与影响力归因（`#600`、`#622`）：**支持 GQA KV 分组修补、认知零空间投影、反引导防护、`MAO-SNMF` 特征分解、`Score d'influence` 注意力头归因（`HeadInfluenceCore`）以及温度缩放路由（`CalibratedRouterGate`）。
 - **人机协同（HITL）治理（`#626`）：**`HITLGovernanceCore` / `HITLApprovalActor` 通过 `/v1/mcp/approvals` 对高影响力的 MCP 操作进行门控审批，并与 LAAS-CNRS `SymbolicKnowledgeGraph` 配合使用。

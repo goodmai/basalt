@@ -4,7 +4,7 @@ This directory contains chronological technical monographs accompanying `basalt`
 
 ## Complete 9-language monograph matrix (`en, ru, zh, es, fr, ar, ja, id, sw`)
 
-All three monographs target full 9-language parity across the 6 UN languages (`ru`, `en`, `zh`, `es`, `fr`, `ar` — checked in) plus `ja`, `id`, and `sw` (synced via `swift scripts/translate_docs.swift --monographs --locales ja,id,sw` and published to Hugging Face and `basalt-site` via `python3 scripts/publish_monographs_hf.py`). Where translations differ, the Russian text (`*.ru.md`) is authoritative. Formulas are images in [images/](images/), shared across all languages.
+All three monographs have full 9-language parity checked in across the 6 UN languages (`ru`, `en`, `zh`, `es`, `fr`, `ar`) plus Japanese (`ja`), Indonesian (`id`), and Swahili (`sw`), published to Hugging Face and `basalt-site` via `python3 scripts/publish_monographs_hf.py`. Where translations differ, the Russian text (`*.ru.md`) is authoritative. Formulas are images in [images/](images/), shared across all languages.
 
 | Code | Language | Monograph 1 (`evo`) | Monograph 2 (`finetune`) | Monograph 3 (`additive`) | Status |
 |---|---|---|---|---|---|
@@ -14,9 +14,9 @@ All three monographs target full 9-language parity across the 6 UN languages (`r
 | `es` | Español | [evo.es.md](evo.es.md) | [finetune.es.md](finetune.es.md) | [additive.es.md](additive.es.md) | Checked in |
 | `fr` | Français | [evo.fr.md](evo.fr.md) | [finetune.fr.md](finetune.fr.md) | [additive.fr.md](additive.fr.md) | Checked in |
 | `ar` | العربية | [evo.ar.md](evo.ar.md) | [finetune.ar.md](finetune.ar.md) | [additive.ar.md](additive.ar.md) | Checked in |
-| `ja` | 日本語 | `evo.ja.md` | `finetune.ja.md` | `additive.ja.md` | `--monographs` sync target |
-| `id` | Bahasa Indonesia | `evo.id.md` | `finetune.id.md` | `additive.id.md` | `--monographs` sync target |
-| `sw` | Kiswahili | `evo.sw.md` | `finetune.sw.md` | `additive.sw.md` | `--monographs` sync target |
+| `ja` | 日本語 | [evo.ja.md](evo.ja.md) | [finetune.ja.md](finetune.ja.md) | [additive.ja.md](additive.ja.md) | Checked in |
+| `id` | Bahasa Indonesia | [evo.id.md](evo.id.md) | [finetune.id.md](finetune.id.md) | [additive.id.md](additive.id.md) | Checked in |
+| `sw` | Kiswahili | [evo.sw.md](evo.sw.md) | [finetune.sw.md](finetune.sw.md) | [additive.sw.md](additive.sw.md) | Checked in |
 
 ## 1. Evolution of neural network architectures, mathematical mechanisms and training algorithms (1958–2027)
 
@@ -43,11 +43,12 @@ Analytical monograph covering post-hoc XAI and glass-box IML from `RuleFit` and 
 
 Across `basalt` documentation, CLI (`basalt xray`), MCP (`xray` / `glassbox` tool group), and REST (`/v1/xray/*`, `/v1/explain/*`), **Model X-Ray (Glass-Box)** and **`xray` (`glassbox`)** are paired as unified terminology bridging live mechanistic inspection (activation probes, DLA causal sweeps, Belnap `SIXTEEN_3` gating) and intrinsically interpretable additive / feature-interaction modeling (Monograph 3).
 
-## Wave 12–21 Appendix C Additions
+## Wave 12–21 & `v0.18.0` Appendix C Additions
 
 - **Waves 12–14 (`#1177`–`#1202`, `#1213`, `#1217`, `#1233`):** `Model X-Ray (Glass-Box)` / `xray (glassbox)` suite (`Auto-Rubric`, `SARM`, `SHAP-RM`, `PolySHAP`/`OddSHAP`/`ProxySHAP`, Additive EBM KL & Causal PC, `TextGenSHAP`/CoT faithfulness, `FIxLIP`, `CB-LLM`/`CB-AE` concept control, interaction screening & `shapiq`, `Fast/Insta/TN-SHAP` & `Metagame`, `Amari-ANOVA`/`DIP`/`PatternGAM`/Rashomon, `CSR`/`MSR`/`do-Shapley`, `GNAN`/`GraphSHAP-IQ`, vision `CBM`/`SOP`, `OrdShap`/`SurvFD`/`SurvSHAP-IQ`), `Qwen4-35B-A3B` (`#1205`, `#1232`), and `BSL-101` `TensorTopologyScanner` / `ArchitectureIntrospector` (`BSL-401` exotic IR diagnostic).
 - **Waves 15 & 21 (`#1203`, `#1204`, `#1218`, `#1234`, `#1243`, `#1245`):** `BSL-102` runtime planning, `BasaltAdditive` (`basalt additive`, `/v1/additive/*`, MCP) for spline/COSSO/SpAM/HDAM/EBM/GA2M/OAK/GP/SKIM-FA/LSS, plus `BasaltAdditiveMLX` (`basalt additive neural`, `POST /v1/additive/neural`, MCP `additive_neural`: `NAM`, `GAMI-Net`, `NODE-GA2M`, `NBM`, `HONAM`, `SIAN`, `OptFeature`, `SALSA`, `NIT`, `ORSF`, `ANOVA-TPNN`, `RAM`, `CALM`, `Conditional GAM Trees`, `FlagGAM`, `GAMformer`), reaching full **28 / 28** Monograph 3 support in [#1175](https://github.com/goodmai/basalt/issues/1175) (alongside **32 / 33** in [#1075](https://github.com/goodmai/basalt/issues/1075) and **83 / 120** in [#816](https://github.com/goodmai/basalt/issues/816)).
 - **Waves 16–20 (`#1235`, `#1239`, `#1240`, `#1241`, `#1244`):** `BSL-103..402` (`UMACapacityPlanner`, `MemoryGovernor`, `DynamicGraphAssembler`, `AdaptiveKVScheduler`, `basalt explain`, `basalt lock`, `.bslt` [RFC-001](../rfc/RFC-001.md), `basalt-export`, `basalt conformance run`), Quantization Pareto & Zero-Swap Watchdog (`#1214`), `Qwen4` (`#1205`, `#1242`, `#1244`), `Gemma 4`, `Inkling 2` P1–P3 (`#650`), `GigaChat4` (`#894`), `DeepSeek-V1` (`#896`), `DeepSeek-V4/V4.1` (`#974`), `GigaChat3.5-Omni` (`#895`), `Granite Docling V2`, `DeepSeek-VL2`, `Unlimited-SVG`, `Lumine 2`, `MedGemma 2`, `CellGemma`, TS Solver v3 (`#1063`–`#1067`), NNUE FullThreats (`#1115`), Ring Attention P3 (`#1000`), and **219** registered `model_type`s (`#670`).
+- **`v0.18.0` real-weight closures (`#1254`, `#1258`, `#1259`, `#1260`, `#1271`–`#1289`):** `Ideogram-4.6-dev` (Qwen3-VL + Flux2 VAE parity), `LTX-2.5` (48L AV-DiT + 3D VAE), `Mirage` (`.cact` tokenizer, vision `level_memory`/letterbox/dense pre-norm, `HadamardMLP`), `Kandinsky-ImageSR-2.0`, `Magenta-RT3`, `SAM3`, `SAM3DBody`, `UniversalBrain`, `Theta-3B`, `Qwen4-35B-A3B` PromptCache + `Model X-Ray (Glass-Box)` `ForwardProbe` (`#1284`, `#1287`), `PHOTON` (Qwen3 QK-Norm upcycling, `L=1` `recGen`, sparse cache round-trip, `#1273`, `#1280`), `MACaQ` fused Metal flip kernel & 3D MoE / W4A4–W4A8 fixes (`#1281`, `#1282`), and **TS Solver v3 95%** (95.00% 7-bucket mastery `ckpt-95`, `#1278`).
 
 ## Translation & Release Tooling (`#1215`)
 

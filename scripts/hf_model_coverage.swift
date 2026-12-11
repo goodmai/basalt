@@ -10,11 +10,18 @@ enum ScriptModality: String, Codable, CaseIterable {
     case automaticSpeechRecognition = "automatic-speech-recognition"
     case textToVideo = "text-to-video"
     case textToImage = "text-to-image"
+    case imageToImage = "image-to-image"
+    case imageSegmentation = "image-segmentation"
+    case textToAudio = "text-to-audio"
 
     static let aliases: [String: ScriptModality] = [
         "sentence-similarity": .featureExtraction, "text-ranking": .featureExtraction,
+        "image-feature-extraction": .featureExtraction,
         "visual-question-answering": .imageTextToText, "image-to-text": .imageTextToText,
-        "any-to-any": .audioTextToText,
+        "document-question-answering": .imageTextToText, "video-text-to-text": .imageTextToText,
+        "any-to-any": .audioTextToText, "image-to-video": .textToVideo,
+        "mask-generation": .imageSegmentation, "object-detection": .imageSegmentation,
+        "audio-to-audio": .textToAudio, "music-generation": .textToAudio,
     ]
 
     static func classify(pipelineTag: String?, tags: [String], modelType: String? = nil) -> ScriptModality? {
@@ -23,19 +30,26 @@ enum ScriptModality: String, Codable, CaseIterable {
         }
         let lowerTags = Set(tags.map { $0.lowercased() })
         if let fromTag = allCases.first(where: { lowerTags.contains($0.rawValue) }) { return fromTag }
-        if lowerTags.contains("sentence-similarity") { return .featureExtraction }
+        if let aliasKey = aliases.keys.first(where: { lowerTags.contains($0) }) { return aliases[aliasKey] }
         guard let lowerType = modelType?.lowercased(), !lowerType.isEmpty else { return nil }
         return modelTypeFallbacks[lowerType]
     }
 
     private static let modelTypeFallbacks: [String: ScriptModality] = [
-        "whisper": .automaticSpeechRecognition, "parakeet_tdt": .automaticSpeechRecognition, "nemotron_transcribe": .automaticSpeechRecognition,
+        "whisper": .automaticSpeechRecognition, "parakeet_tdt": .automaticSpeechRecognition,
+        "nemotron_transcribe": .automaticSpeechRecognition, "cohere_asr_v2": .automaticSpeechRecognition,
         "kokoro_82m": .textToSpeech, "zonos3_mini": .textToSpeech, "f5_tts": .textToSpeech, "cosyvoice3": .textToSpeech,
         "qwen3_tts": .textToSpeech, "chatterbox": .textToSpeech, "pocket_tts": .textToSpeech, "soprano_80m": .textToSpeech,
         "lfm3_audio": .audioTextToText, "lfm3_omni": .audioTextToText, "lfm25_audio": .audioTextToText, "moshi": .audioTextToText,
         "bert": .featureExtraction, "roberta": .featureExtraction, "dinov3_vit": .featureExtraction, "siglip2": .featureExtraction,
+        "universal_brain": .featureExtraction, "universal_brain_base": .featureExtraction,
         "ltx_2_5_av": .textToVideo, "kandinsky_cross_dit": .textToVideo, "moe_video_dit": .textToVideo, "wan_video_dit": .textToVideo,
         "flux_klein": .textToImage, "flux3_klein": .textToImage, "s3_dit": .textToImage, "z_image_turbo": .textToImage,
+        "ideogram_4_6": .textToImage, "ideogram_4_6_dev": .textToImage,
+        "kandinsky_image_sr_2": .imageToImage, "seedvr2": .imageToImage, "seedvr2_upscaler": .imageToImage, "step1x_reason_edit": .imageToImage,
+        "sam3": .imageSegmentation, "sam3_video": .imageSegmentation, "sam-3d-body": .imageSegmentation, "sam3d_body_dinov3": .imageSegmentation,
+        "magenta_realtime_3": .textToAudio, "magenta-realtime-3": .textToAudio, "ace_step": .textToAudio, "ace_step_1_5": .textToAudio,
+        "mirage": .imageTextToText, "theta": .textGeneration, "ergo": .textGeneration, "qwen4": .textGeneration, "qwen4_moe": .textGeneration,
     ]
 }
 
@@ -187,6 +201,20 @@ struct CoverageOptions {
     var limit: Int?
     var pipelines: Set<ScriptModality> = Set(ScriptModality.allCases)
     var emitJSON = false
+    var showHelp = false
+
+    static func defaultSnapshotPath(for author: String) -> String {
+        let slug = author.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" }
+        return ".basalt/hf-coverage-\(String(slug)).json"
+    }
+
+    var effectiveSnapshotPath: String? {
+        snapshotPath ?? (incremental ? Self.defaultSnapshotPath(for: author) : nil)
+    }
+
+    var effectiveSaveSnapshotPath: String? {
+        saveSnapshotPath ?? (incremental ? effectiveSnapshotPath : nil)
+    }
 
     static func parse(_ args: [String]) -> CoverageOptions {
         var opts = CoverageOptions()
@@ -208,6 +236,8 @@ struct CoverageOptions {
         "--incremental": { $0.incremental = true },
         "--offline": { $0.offline = true },
         "--json": { $0.emitJSON = true },
+        "--help": { $0.showHelp = true },
+        "-h": { $0.showHelp = true },
     ]
 
     private static let valueHandlers: [String: (String, inout CoverageOptions) -> Void] = [
@@ -303,11 +333,11 @@ enum ScriptReadinessClassifier {
     static let experimentalFlags: [String: String] = [
         "llada": "--experimental-dllm", "nemotron_labs_diffusion": "--experimental-dllm",
         "video_dit": "--experimental-video-studio", "wan_video_dit": "--experimental-video-studio",
-        "ltx2_video": "--experimental-video-studio", "ltx_2_5_av": "--experimental-video-studio",
+        "ltx2_video": "--experimental-video-studio",
         "kandinsky_cross_dit": "--experimental-video-studio", "moe_video_dit": "--experimental-video-studio",
         "hunyuan_video": "--experimental-video-studio", "cogvideox": "--experimental-video-studio",
         "mochi_video": "--experimental-video-studio", "sana_video": "--experimental-video-studio",
-        "flux_klein": "--experimental-image-dit", "flux3_klein": "--experimental-image-dit",
+        "flux_klein": "--experimental-image-dit",
         "flux3transformer": "--experimental-image-dit", "s3_dit": "--experimental-image-dit",
         "z_image_turbo": "--experimental-image-dit", "pixel_dit": "--experimental-image-dit",
         "linear_sana": "--experimental-image-dit", "fibo_perceiver": "--experimental-image-dit",
@@ -320,8 +350,10 @@ enum ScriptReadinessClassifier {
 
     static let auxiliaryGoTypes: Set<String> = [
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
-        "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe",
-        "kokoro_82m", "zonos3_mini", "f5_tts", "cosyvoice3",
+        "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2",
+        "kokoro_82m", "zonos3_mini", "f5_tts", "cosyvoice3", "ltx_2_5_av", "flux3_klein",
+        "ideogram_4_6", "ideogram_4_6_dev", "kandinsky_image_sr_2", "magenta_realtime_3", "magenta-realtime-3",
+        "sam3", "sam3_video", "sam-3d-body", "sam3d_body_dinov3", "mirage", "universal_brain", "universal_brain_base", "theta",
     ]
 
     static let brokenCheckpoints: [String: String] = [
@@ -368,21 +400,33 @@ enum ScriptReadinessClassifier {
         return classifyModalityFallback(entry)
     }
 
+    private static let fallbackGoKeywords: [ScriptModality: [String]] = [
+        .textToVideo: ["ltx-2.5"],
+        .textToImage: ["ideogram-4.6", "flux.3"],
+        .imageToImage: ["kandinsky-imagesr"],
+        .imageSegmentation: ["sam3", "sam-3d-body"],
+        .textToAudio: ["magenta-realtime"],
+        .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3"],
+    ]
+
+    private static let fallbackExperimentalFlags: [ScriptModality: String] = [
+        .textToVideo: "--experimental-video-studio",
+        .textToImage: "--experimental-image-dit",
+        .imageToImage: "--experimental-image-dit",
+        .textToAudio: "--experimental-music-dit",
+        .textToSpeech: "--experimental-tts-scaffold",
+    ]
+
     private static func classifyModalityFallback(_ entry: ScriptSnapshotEntry) -> ScriptReadiness {
         guard let modality = entry.modality else { return .blocked(reason: "missing model_type and unrecognized pipeline") }
         let lowerID = entry.id.lowercased()
-        switch modality {
-        case .textToVideo: return .experimental(flag: "--experimental-video-studio")
-        case .textToImage: return .experimental(flag: "--experimental-image-dit")
-        case .textToSpeech:
-            let realTTS = ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3"].contains { lowerID.contains($0) }
-            return realTTS ? .go : .experimental(flag: "--experimental-tts-scaffold")
-        case .automaticSpeechRecognition, .featureExtraction: return .go
-        case .audioTextToText:
+        if modality == .automaticSpeechRecognition || modality == .featureExtraction { return .go }
+        if modality == .audioTextToText {
             return lowerID.contains("lfm2.5-audio") ? .experimental(flag: "--experimental-duplex-audio") : .go
-        case .textGeneration, .imageTextToText:
-            return .blocked(reason: "missing model_type for \(modality.rawValue)")
         }
+        if let keywords = fallbackGoKeywords[modality], keywords.contains(where: { lowerID.contains($0) }) { return .go }
+        if let flag = fallbackExperimentalFlags[modality] { return .experimental(flag: flag) }
+        return .blocked(reason: "missing model_type for \(modality.rawValue)")
     }
 }
 
@@ -471,6 +515,7 @@ enum CoverageReportPrinter {
 enum CoverageScript {
     static func run(arguments: [String]) async {
         let options = CoverageOptions.parse(arguments)
+        if options.showHelp { printHelp(); return }
         do {
             let prior = try loadPriorSnapshotIfPresent(options: options)
             let rawFetched: [ScriptSnapshotEntry]
@@ -485,7 +530,7 @@ enum CoverageScript {
             }
             let diff = options.incremental || prior != nil ? ScriptDiff.compute(previous: prior, current: scoped) : nil
             let finalEntries = try resolveEntries(options: options, prior: prior, scoped: scoped, diff: diff)
-            if let savePath = options.saveSnapshotPath {
+            if let savePath = options.effectiveSaveSnapshotPath {
                 let snapshot = ScriptSnapshot(
                     schemaVersion: 1, author: options.author,
                     generatedAt: Date.now.ISO8601Format(), entries: finalEntries
@@ -498,11 +543,15 @@ enum CoverageScript {
         }
     }
 
+    private static func printHelp() {
+        let tags = ScriptModality.allCases.map(\.rawValue).joined(separator: ",")
+        print("Usage: hf_model_coverage.swift [--author <org|all>] [--basalt <path>] [--incremental] [--snapshot <path>] [--save-snapshot <path>] [--offline] [--pipelines <csv>] [--top <N>] [--limit <N>] [--json] [--help]")
+        print("Supported pipelines: \(tags)")
+    }
+
     private static func loadPriorSnapshotIfPresent(options: CoverageOptions) throws -> ScriptSnapshot? {
-        guard let path = options.snapshotPath else {
-            if options.incremental || options.offline {
-                fail("--incremental and --offline require --snapshot <path>")
-            }
+        guard let path = options.effectiveSnapshotPath else {
+            if options.offline { fail("--offline requires --snapshot <path>") }
             return nil
         }
         guard FileManager.default.fileExists(atPath: path) else {
