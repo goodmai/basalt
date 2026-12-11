@@ -118,18 +118,18 @@ extension GGUFImporter {
     ) -> ImportedTensorResult {
         let base = target.hasSuffix(".weight") ? String(target.dropLast(".weight".count)) : target
         let bits = grid == .native ? nil : rawBits.map { max($0, minimumBits) }
-        guard let bits else {
+        guard let bits, let effectiveGroup = resolvedAffineGroupSize(forColumns: weight.dim(-1)) else {
             return ImportedTensorResult(arrays: [target: weight.asType(.bfloat16)], native: nil, layerQuant: nil)
         }
-        let (wq, scales, biases) = quantized(weight.asType(.bfloat16), groupSize: groupSize, bits: bits)
+        let (wq, scales, biases) = quantized(weight.asType(.bfloat16), groupSize: effectiveGroup, bits: bits)
         var arrays = [target: wq, base + ".scales": scales]
         if let biases { arrays[base + ".biases"] = biases }
         summary.bits[bits, default: 0] += 1
         return ImportedTensorResult(
-            arrays: arrays, native: nil, layerQuant: (base, LayerQuant(bits: bits, groupSize: groupSize)))
+            arrays: arrays, native: nil, layerQuant: (base, LayerQuant(bits: bits, groupSize: effectiveGroup)))
     }
 
-    private func denseMatrix(_ tensor: GGUFTensor, macaqBlock: Int?) -> MLXArray {
+    package func denseMatrix(_ tensor: GGUFTensor, macaqBlock: Int?) -> MLXArray {
         let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
         var weight = MLXArray(file.floats(tensor), shape)
         let preTensor = tensor.name.hasSuffix(".weight")

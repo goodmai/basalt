@@ -30,9 +30,20 @@ public enum ServedAdapterSource: Sendable, Equatable {
             "adapters.safetensors",
             "full_rank_deltas.safetensors",
             "edit.json",
-            "edit.safetensors"
+            "edit.safetensors",
+            "ckpt_best.json",
+            "ckpt_best.safetensors",
+            "ckpt_best_alesha_v3.json",
+            "ckpt_best_alesha_v3.safetensors",
+            "loop_adapter_mlx.json",
+            "loop_adapter_mlx.safetensors",
         ]
-        return hasAdapterFiles(names.filter { FileManager.default.fileExists(atPath: directory.appending(component: $0).path) })
+        if hasAdapterFiles(names.filter { FileManager.default.fileExists(atPath: directory.appending(component: $0).path) }) {
+            return true
+        }
+        let nested = directory.appending(path: "mlx/default_t3")
+        return FileManager.default.fileExists(atPath: nested.appending(component: "loop_adapter_mlx.json").path)
+            && FileManager.default.fileExists(atPath: nested.appending(component: "loop_adapter_mlx.safetensors").path)
     }
 
     public static func hasAdapterFiles(_ names: [String]) -> Bool {
@@ -40,7 +51,11 @@ public enum ServedAdapterSource: Sendable, Equatable {
             && (names.contains("adapter_model.safetensors")
                 || names.contains("adapters.safetensors")
                 || names.contains("full_rank_deltas.safetensors"))
-        return hasStandard || (names.contains("edit.json") && names.contains("edit.safetensors"))
+        let hasEdit = names.contains("edit.json") && names.contains("edit.safetensors")
+        let hasLooped = (names.contains("ckpt_best.json") && names.contains("ckpt_best.safetensors"))
+            || (names.contains("ckpt_best_alesha_v3.json") && names.contains("ckpt_best_alesha_v3.safetensors"))
+            || (names.contains("loop_adapter_mlx.json") && names.contains("loop_adapter_mlx.safetensors"))
+        return hasStandard || hasEdit || hasLooped
     }
 
     public static func parseSingle(_ value: String) throws(Invalid) -> ServedAdapterSource {

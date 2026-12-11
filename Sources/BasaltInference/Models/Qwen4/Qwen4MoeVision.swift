@@ -98,6 +98,7 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
             config: configuration.base,
             pleConvKernelSize: configuration.pleConvKernelSize
         )
+        Qwen4Checkpoint.dequantizeBlockFP8(&mapped, configuredBlockSize: configuration.fp8BlockSize)
         Qwen4Checkpoint.sanitizeMoEAndPLE(&mapped, config: configuration, textPrefix: "model.language_model")
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
@@ -124,6 +125,24 @@ public final class Qwen4MoeVLModel: Module, VLMModel, KVCacheDimensionProvider, 
         guard !positions.isEmpty else { return embeds }
         embeds[0..., MLXArray(positions), 0...] = visionOut.expandedDimensions(axis: 0)
         return embeds
+    }
+}
+
+extension Qwen4MoeVLModel: Qwen4LoopedBridgeHost {
+    package var loopBaseConfiguration: Qwen4ExpConfiguration { configuration }
+
+    package func setLoopBridge(_ bridge: Qwen4LoopBridge?) throws(BasaltError) {
+        if let bridge {
+            try bridge.config.validated(
+                numLayers: configuration.base.numHiddenLayers,
+                modelHCCount: configuration.base.hcCount,
+                modelHiddenSize: configuration.base.hiddenSize,
+                pleLayerIndices: configuration.pleMode == .engramMultiHead
+                    ? configuration.engramPLELayerIndices
+                    : (configuration.pleMode == .legacySharded ? [configuration.pleLayerIdx] : [])
+            )
+        }
+        model.languageModel.loopBridge = bridge
     }
 }
 
