@@ -131,18 +131,11 @@ extension GGUFImporter {
 
     package func denseMatrix(_ tensor: GGUFTensor, macaqBlock: Int?) -> MLXArray {
         let shape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
-        var weight = MLXArray(file.floats(tensor), shape)
+        let weight = MLXArray(file.floats(tensor), shape)
         let preTensor = tensor.name.hasSuffix(".weight")
             ? file.tensor(String(tensor.name.dropLast(".weight".count)) + ".pre_scale")
             : nil
-        if let preTensor, tensor.dims.count == 2, preTensor.count == tensor.rowLength {
-            let pArr = MLXArray(file.floats(preTensor), [1, preTensor.count])
-            if let b = macaqBlock, b > 1, tensor.rowLength.isMultiple(of: b) {
-                weight = MACaQMath.rotateBlocks(weight, blockSize: b)
-            }
-            weight = weight * pArr
-        }
-        return weight
+        return untransformMACaQ(weight, tensor: tensor, preScale: preTensor, macaqBlock: macaqBlock)
     }
 
     private static func parseQwen3NextBlock(_ name: String) -> (block: Int, suffix: String)? {

@@ -139,7 +139,8 @@ package struct GGUFImporter: Sendable {
         let preTensor = tensor.name.hasSuffix(".weight")
             ? file.tensor(String(tensor.name.dropLast(".weight".count)) + ".pre_scale")
             : nil
-        let canNativePack = tensor.dims.count == 2 || (tensor.dims.count == 3 && IQMetalKernels.supports(tensor.type))
+        let canNativePack = tensor.dims.count == 2
+            || (tensor.dims.count == 3 && preTensor == nil && IQMetalKernels.supports(tensor.type))
         if canDirectRepackQ4_0(tensor, plan, preScale: preTensor) {
             let arrays = try repackQ4_0(tensor, plan, base: base)
             summary.bits[GGUFQ4Repacker.bits, default: 0] += 1
@@ -206,14 +207,9 @@ extension GGUFImporter {
     ) -> [String: MLXArray] {
         let rows = tensor.count / tensor.rowLength
         let targetShape = tensor.dims.count == 1 ? [tensor.count] : Array(tensor.dims.reversed())
-        var weight = MLXArray(file.floats(tensor), targetShape)
-        if let preScale, tensor.dims.count == 2, preScale.count == tensor.rowLength {
-            let pArr = MLXArray(file.floats(preScale), [1, preScale.count])
-            if let b = macaqBlock, b > 1, tensor.rowLength.isMultiple(of: b) {
-                weight = MACaQMath.rotateBlocks(weight, blockSize: b)
-            }
-            weight = weight * pArr
-        }
+        var weight = untransformMACaQ(
+            MLXArray(file.floats(tensor), targetShape),
+            tensor: tensor, preScale: preScale, macaqBlock: macaqBlock)
         weight = applyTransform(weight, plan: plan, tensor: tensor, rows: rows)
         let targetDense: DType = plan.target.hasSuffix(".softmax_offset")
             || plan.target.hasSuffix(".expert_bias")
@@ -226,6 +222,28 @@ extension GGUFImporter {
         var arrays = [plan.target: wq, base + ".scales": scales]
         if let biases { arrays[base + ".biases"] = biases }
         return arrays
+    }
+
+    func untransformMACaQ(
+        _ weight: MLXArray, tensor: GGUFTensor, preScale: GGUFTensor?, macaqBlock: Int?
+    ) -> MLXArray {
+        guard let preScale else { return weight }
+        let width = tensor.rowLength
+        let pArr: MLXArray
+        if tensor.dims.count == 2, preScale.count == width {
+            pArr = MLXArray(file.floats(preScale), [1, width])
+        } else if tensor.dims.count == 3, preScale.count == tensor.dims[2] * width {
+            pArr = MLXArray(file.floats(preScale), [tensor.dims[2], 1, width])
+        } else if tensor.dims.count == 3, preScale.count == width {
+            pArr = MLXArray(file.floats(preScale), [1, 1, width])
+        } else {
+            return weight
+        }
+        var out = weight
+        if let b = macaqBlock, b > 1, width.isMultiple(of: b) {
+            out = MACaQMath.rotateBlocks(out, blockSize: b)
+        }
+        return out * pArr
     }
 
     func resolvedAffineGroupSize(forColumns columns: Int) -> Int? {

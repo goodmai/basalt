@@ -344,6 +344,28 @@ extension MACaQRefiner {
         return (layer, spec, res)
     }
 
+    package static func encodeMXFP4Frame(
+        frame: (weight: MLXArray, hessian: MLXArray),
+        screenMXFP4: Bool,
+        maxIters: Int
+    ) -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
+        let initQ = screenMXFP4
+            ? MACaQMath.screenMXFP4Exponents(weight: frame.weight, hessianDiag: diagonal(frame.hessian))
+            : MACaQMath.mxfp4RTNSignedIndex(weight: frame.weight, exponentOffset: 0)
+        var grid = MACaQGridState(
+            codes: initQ.sidx, scaleElem: initQ.scaleElem, biasElem: nil,
+            levelTable: MLXArray(MACaQMath.mxfp4SignedLevels), maxLevel: 14)
+        let res = MACaQMath.flipRefine(
+            state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
+        let useRefined = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
+        let finalSidx = useRefined ? grid.codes : initQ.sidx
+        let pk = MACaQMath.packMXFP4(sidx: finalSidx, e8m0: initQ.e8m0)
+        let finalRes = useRefined
+            ? res
+            : MACaQFlipResult(flips: 0, sweeps: res.sweeps, lossBefore: res.lossBefore, lossAfter: res.lossBefore)
+        return (MACaQPackedWeights(weight: pk.weight, scales: pk.scales), finalRes)
+    }
+
     private static func encodeLinearFrame(
         frame: (weight: MLXArray, hessian: MLXArray),
         mode: MACaQTargetMode,
@@ -352,14 +374,8 @@ extension MACaQRefiner {
     ) -> (packed: MACaQPackedWeights, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
-            let scr = MACaQMath.screenMXFP4Exponents(weight: frame.weight, hessianDiag: diagonal(frame.hessian))
-            var grid = MACaQGridState(
-                codes: scr.sidx, scaleElem: scr.scaleElem, biasElem: nil,
-                levelTable: MLXArray(MACaQMath.mxfp4SignedLevels), maxLevel: 14)
-            let res = MACaQMath.flipRefine(
-                state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: config.maxFlipIterations)
-            let pk = MACaQMath.packMXFP4(sidx: grid.codes, e8m0: scr.e8m0)
-            return (MACaQPackedWeights(weight: pk.weight, scales: pk.scales), res)
+            return encodeMXFP4Frame(
+                frame: frame, screenMXFP4: config.screenMXFP4, maxIters: config.maxFlipIterations)
         case .affine(let bits, let groupSize):
             let (wqInit, sInit, bInit) = MLX.quantized(
                 frame.weight.asType(saveDType), groupSize: groupSize, bits: bits, mode: .affine)
@@ -460,8 +476,7 @@ private enum MACaQSwitchBuilder {
             let frame = MACaQMath.transformFrame(
                 weight: wExp, hessian: hExp, preScale: pre, blockSize: config.hadamardBlock, ridge: config.ridge)
             let enc = quantizeExpertMatrix(
-                frame: frame, mode: mode, saveDType: saveDType,
-                maxIters: config.maxFlipIterations, pvPolishSteps: config.pvPolishSteps)
+                frame: frame, mode: mode, saveDType: saveDType, config: config)
             eval([pre, enc.w, enc.s] + [enc.b, enc.lv].compactMap { $0 })
             out.preList.append(pre)
             out.wList.append(enc.w)
@@ -504,33 +519,28 @@ private enum MACaQSwitchBuilder {
         frame: (weight: MLXArray, hessian: MLXArray),
         mode: MACaQTargetMode,
         saveDType: DType,
-        maxIters: Int,
-        pvPolishSteps: Int
+        config: MACaQConfig
     ) -> (w: MLXArray, s: MLXArray, b: MLXArray?, lv: MLXArray?, res: MACaQFlipResult) {
         switch mode {
         case .mxfp4:
-            let scr = MACaQMath.screenMXFP4Exponents(weight: frame.weight, hessianDiag: diagonal(frame.hessian))
-            var grid = MACaQGridState(
-                codes: scr.sidx, scaleElem: scr.scaleElem, biasElem: nil,
-                levelTable: MLXArray(MACaQMath.mxfp4SignedLevels), maxLevel: 14)
-            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
-            let pk = MACaQMath.packMXFP4(sidx: grid.codes, e8m0: scr.e8m0)
-            return (pk.weight, pk.scales, nil, nil, res)
+            let enc = MACaQRefiner.encodeMXFP4Frame(
+                frame: frame, screenMXFP4: config.screenMXFP4, maxIters: config.maxFlipIterations)
+            return (enc.packed.weight, enc.packed.scales, nil, nil, enc.res)
         case .affine(let bits, let groupSize):
             let (wq, sc, bi) = MLX.quantized(frame.weight.asType(saveDType), groupSize: groupSize, bits: bits, mode: .affine)
             let pSpec = PVCodeGrid.Spec(groupSize: groupSize, bits: bits, mode: .affine)
             var grid = MACaQMath.makeGridState(packedWeight: wq, scales: sc, biases: bi, spec: pSpec).state
-            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: maxIters)
+            let res = MACaQMath.flipRefine(state: &grid, targetWeight: frame.weight, hessian: frame.hessian, maxIterations: config.maxFlipIterations)
             let ok = res.lossAfter.isFinite && res.lossAfter <= res.lossBefore * 1.00001 + 1e-10
             let finalW = ok ? PVCodeGrid.packCodes(grid.codes.asType(.uint8), bits: bits) : wq
             return (finalW, sc, bi, nil, res)
         case .learnedLevels(let groupSize):
             let lv = LearnedLevelsMetal.quantizeWithFlipRefine(
-                frame: frame, groupSize: groupSize, maxIters: maxIters, pvPolishSteps: pvPolishSteps)
+                frame: frame, groupSize: groupSize, maxIters: config.maxFlipIterations, pvPolishSteps: config.pvPolishSteps)
             return (lv.packed.weight, lv.packed.scales, lv.packed.biases, lv.packed.levels, lv.res)
         case .vectorCodebook(let codebookSize, let groupSize):
             let vq = VectorCodebookMetal.quantizeWithPVPolish(
-                frame: frame, groupSize: groupSize, codebookSize: codebookSize, pvPolishSteps: pvPolishSteps)
+                frame: frame, groupSize: groupSize, codebookSize: codebookSize, pvPolishSteps: config.pvPolishSteps)
             return (vq.packed.weight, vq.packed.scales, nil, nil, vq.res)
         }
     }
