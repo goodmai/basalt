@@ -6,13 +6,14 @@ extension ArchitectureIntrospector {
     ]
     private static let videoDiTMLPRoots: Set<String> = ["a_mlp", "c_mlp", "ff"]
     private static let videoDiTAdaLNRoots: Set<String> = [
-        "a_adamod", "c_adamod", "scale_shift_table", "audio_scale_shift_table", "adaln_proj",
+        "a_adamod", "c_adamod", "scale_shift_table", "audio_scale_shift_table", "adaln_proj", "adaln_modulation",
     ]
     private static let videoDiTTopRoots: Set<String> = [
-        "patch_embed", "a_embed", "c_embed", "timestep_embed", "final_layer",
+        "patch_embed", "a_embed", "c_embed", "timestep_embed", "final_layer", "t_embedding",
         "adaln_single", "audio_adaln_single", "caption_projection", "audio_caption_projection",
         "patchify_proj", "audio_patchify_proj", "proj_out", "audio_proj_out", "duration_head",
-        "x_embedder", "context_embedder", "time_text_embed", "norm_out",
+        "x_embedder", "context_embedder", "time_text_embed", "norm_out", "input_proj", "ref_latent_proj",
+        "llm_cond_proj", "llm_cond_norm", "embed_image_indicator", "reference_latent_indicator",
     ]
 
     func isRecognizedVideoDiTSubpath(_ sub: String, adaLN: inout Bool) -> Bool {
@@ -48,7 +49,7 @@ extension ArchitectureIntrospector {
     }
 
     func mediaDiTVectorHasTemporal(roots: Set<String>) -> Bool {
-        !roots.isDisjoint(with: ["temporal_mix", "time_proj", "timestep_embed", "adaln_single", "time_text_embed"])
+        !roots.isDisjoint(with: ["temporal_mix", "time_proj", "timestep_embed", "adaln_single", "time_text_embed", "t_embedding"])
     }
 
     func inferVideoDiTVectorDModel(buckets: PartitionedBuckets, quant: QuantizationMetadataHint) -> Int {
@@ -63,7 +64,7 @@ extension ArchitectureIntrospector {
                 }
             }
         }
-        let topProj: Set<String> = ["patch_embed.0", "patchify_proj", "video_in", "x_embedder"]
+        let topProj: Set<String> = ["patch_embed.0", "patchify_proj", "video_in", "x_embedder", "input_proj"]
         for entry in buckets.videoDiTTopTensors where topProj.contains(entry.basePath.lowercased()) {
             if let out = inferLinearShape(entry, quant: quant, byBase: buckets.tensorMapByBase)?.out, out > 0 {
                 return out

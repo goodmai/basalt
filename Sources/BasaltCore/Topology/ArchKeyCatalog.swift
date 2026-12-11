@@ -15,7 +15,7 @@ enum ArchKeyCatalog {
         "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm",
         "pre_feedforward_layernorm_1", "pre_feedforward_layernorm_2", "post_feedforward_layernorm_1", "post_feedforward_layernorm_2",
         "pre_ff_layernorm", "post_ff_layernorm", "post_per_layer_input_norm", "operator_norm", "ffn_norm",
-        "attention_norm", "post_attention_norm", "post_ffn_norm",
+        "attention_norm", "attention_norm1", "attention_norm2", "post_attention_norm", "ffn_norm1", "ffn_norm2", "post_ffn_norm",
         "norm", "norm1", "norm2", "ln_1", "ln_2", "self_norm", "cross_norm", "ada_ln", "layer_scalar",
         "self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm", "norm_out", "scale_shift_table", "audio_scale_shift_table",
         "pre_norm", "post_norm", "pre_ffn_norm", "final_ln", "encoder_ln",

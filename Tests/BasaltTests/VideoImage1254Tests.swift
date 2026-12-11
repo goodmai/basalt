@@ -41,32 +41,33 @@ struct VideoImage1254Tests {
         #expect(runner.discoveredComponentSummary["duration_head"] == ["ltx-2.5-duration-head-bf16.safetensors"])
     }
 
-    @Test("Ideogram-4.6-dev model supports diffusers schema, image-to-image flow, NCHW sanitization, and registry")
+    @Test("Ideogram-4.6-dev model supports real transformer schema, image-to-image flow, checkpoint sanitization, and registry")
     func ideogram46ModelAndImagePipeline() async throws {
-        let diffusersJSON = Data("""
-            {"_class_name":"Ideogram46Transformer2DModel","num_layers":2,"num_attention_heads":4,"attention_head_dim":16,"in_channels":8,"out_channels":8,"patch_size":2,"joint_attention_dim":64,"pooled_projection_dim":64,"vocab_size":256}
+        let realJSON = Data("""
+            {"_class_name":"Ideogram46Transformer2DModel","model_type":"ideogram_4_6","num_layers":2,"num_attention_heads":4,"attention_head_dim":16,"intermediate_size":128,"in_channels":16,"out_channels":16,"ref_in_channels":64,"adaln_dim":32,"llm_features_dim":64,"norm_eps":1e-5,"rope_theta":5000000.0,"mrope_section":[4,2,2],"patch_size":2,"vocab_size":256}
             """.utf8)
         let model = try withRandomState(MLXRandom.RandomState(seed: 12541)) {
-            try Ideogram46Model(configurationData: diffusersJSON)
+            try Ideogram46Model(configurationData: realJSON)
         }
         eval(model)
         #expect(model.configuration.hiddenSize == 64)
+        #expect(model.configuration.inChannels == 16)
+        #expect(model.configuration.refInChannels == 64)
 
-        let latents = MLXRandom.normal([1, 8, 8, 8], dtype: .float32, key: MLXRandom.key(11))
-        let refLatents = MLXRandom.normal([1, 8, 8, 8], dtype: .float32, key: MLXRandom.key(12))
-        let textTokens = MLXRandom.normal([1, 4, 64], dtype: .float32, key: MLXRandom.key(13))
-        let pooled = MLXRandom.normal([1, 64], dtype: .float32, key: MLXRandom.key(14))
-        let t2iVel = model.predictFlowVelocity(latents: latents, textTokens: textTokens, pooledText: pooled, timestep: 0.5)
-        let i2iVel = model.predictFlowVelocity(latents: latents, referenceLatents: refLatents, textTokens: textTokens, pooledText: pooled, timestep: 0.5)
-        let stepped = model.eulerStep(latents: latents, referenceLatents: refLatents, textTokens: textTokens, pooledText: pooled, timestep: 0.5, dt: -0.25)
+        let latents = MLXRandom.normal([1, 4, 4, 4], dtype: .float32, key: MLXRandom.key(11))
+        let refLatents = MLXRandom.normal([1, 4, 4, 4], dtype: .float32, key: MLXRandom.key(12))
+        let textFeatures = MLXRandom.normal([1, 4, 64], dtype: .float32, key: MLXRandom.key(13))
+        let t2iVel = model.predictFlowVelocity(latents: latents, textFeatures: textFeatures, timestep: 0.5)
+        let i2iVel = model.predictFlowVelocity(latents: latents, referenceLatents: refLatents, textFeatures: textFeatures, timestep: 0.5)
+        let stepped = model.eulerStep(latents: latents, referenceLatents: refLatents, textFeatures: textFeatures, timestep: 0.5, dt: -0.25)
         eval(t2iVel, i2iVel, stepped)
-        #expect(t2iVel.shape == [1, 8, 8, 8] && i2iVel.shape == [1, 8, 8, 8] && stepped.shape == [1, 8, 8, 8])
+        #expect(t2iVel.shape == [1, 4, 4, 4] && i2iVel.shape == [1, 4, 4, 4] && stepped.shape == [1, 4, 4, 4])
         let editDelta = abs(t2iVel - i2iVel).max()
         eval(editDelta)
         #expect(editDelta.item(Float.self) > 1e-5)
 
-        let reloaded = try Self.reloadIdeogramViaDiffusersWeights(from: model, configData: diffusersJSON)
-        let reloadedVel = reloaded.predictFlowVelocity(latents: latents, referenceLatents: refLatents, textTokens: textTokens, pooledText: pooled, timestep: 0.5)
+        let reloaded = try Self.reloadIdeogramViaRealWeights(from: model, configData: realJSON)
+        let reloadedVel = reloaded.predictFlowVelocity(latents: latents, referenceLatents: refLatents, textFeatures: textFeatures, timestep: 0.5)
         let velDiff = abs(i2iVel - reloadedVel).max()
         eval(velDiff)
         #expect(velDiff.item(Float.self) < 1e-5)
@@ -84,18 +85,28 @@ struct VideoImage1254Tests {
     func ideogram46StrictImageDirectoryLoad() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: "ideogram46-img-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let (_, expectedCount) = try RealWeightImageFixture.writeZImageFixture(in: root, seed: 12542, multiComponent: true)
+        try FileManager.default.createDirectory(at: root.appending(component: "transformer"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appending(component: "tokenizer"), withIntermediateDirectories: true)
+        let cfgData = Data(Ideogram46Configuration.tinyConfigJSON.utf8)
+        try cfgData.write(to: root.appending(path: "transformer/config.json"))
         try RealWeightImageFixture.writeJSON(
             [
-                "_class_name": "Ideogram46Transformer2DModel",
-                "model_type": "ideogram_4_6",
-                "hidden_size": 48,
-                "num_attention_heads": 4,
-                "num_layers": 2,
-                "latent_channels": 16,
-                "patch_size": 2,
+                "_class_name": "Ideogram46Pipeline",
+                "transformer": ["diffusers", "Ideogram46Transformer2DModel"],
+                "text_encoder": ["transformers", "Qwen3VLModel"],
+                "vae": ["diffusers", "AutoencoderKLFlux2"],
             ],
-            to: root.appending(path: "transformer/config.json")
+            to: root.appending(component: "model_index.json")
+        )
+        let refModel = try withRandomState(MLXRandom.RandomState(seed: 12542)) {
+            try Ideogram46Model(configurationData: cfgData)
+        }
+        eval(refModel)
+        let expectedParams = Dictionary(uniqueKeysWithValues: refModel.parameters().flattened())
+        try MLX.save(arrays: expectedParams, url: root.appending(path: "transformer/0.safetensors"))
+        try RealWeightImageFixture.writeJSON(
+            ["<pad>": 0, "<bos>": 1, "<eos>": 2, "cat": 3, "dog": 4],
+            to: root.appending(path: "tokenizer/vocab.json")
         )
         #expect(DiTBlockQuantizer.isDiTCheckpoint(root))
         let synth = try await ImageSynthesizerLoader.load(
@@ -103,10 +114,10 @@ struct VideoImage1254Tests {
             directory: root,
             requireStrictTokenizers: true
         )
-        let s3 = try #require(synth as? S3DiTSynthesizer)
-        #expect(s3.descriptor.family == .ideogram46)
-        #expect(s3.strictLoadReport?.zeroRandomParameters == true)
-        #expect(s3.strictLoadReport?.loadedParameterCount == expectedCount)
+        let ideo = try #require(synth as? Ideogram46Synthesizer)
+        #expect(ideo.descriptor.family == .ideogram46)
+        #expect(ideo.strictLoadReport?.zeroRandomParameters == true)
+        #expect(ideo.strictLoadReport?.loadedParameterCount == expectedParams.count)
     }
 
     @Test("Vidu-S3 metadata config parses real GensPI/Vidu-S3 schemas and fails closed on execution")
@@ -215,23 +226,14 @@ extension VideoImage1254Tests {
         }
     }
 
-    private static func reloadIdeogramViaDiffusersWeights(from model: Ideogram46Model, configData: Data) throws -> Ideogram46Model {
+    private static func reloadIdeogramViaRealWeights(from model: Ideogram46Model, configData: Data) throws -> Ideogram46Model {
         var weights: [String: MLXArray] = [:]
         for (key, tensor) in model.parameters().flattened() {
-            if key == "patch_in.weight" {
-                weights["transformer.x_embedder.weight"] = tensor.transposed(0, 3, 1, 2)
-            } else if key == "patch_in.bias" {
-                weights["transformer.x_embedder.bias"] = tensor
-            } else if key.hasPrefix("blocks."), key.hasSuffix(".qkv.weight") {
-                let prefix = "transformer.transformer_blocks." + key.dropFirst("blocks.".count).dropLast(".qkv.weight".count)
-                let chunks = split(tensor, parts: 3, axis: 0)
-                weights["\(prefix).attn.to_q.weight"] = chunks[0]
-                weights["\(prefix).attn.to_k.weight"] = chunks[1]
-                weights["\(prefix).attn.to_v.weight"] = chunks[2]
-            } else {
-                weights["transformer." + key] = tensor
-            }
+            weights["transformer." + key] = tensor
         }
+        weights["transformer.rotary_emb.inv_freq"] = MLXArray.zeros([8], dtype: .float32)
+        weights["vae.decoder.conv_in.weight"] = MLXArray.zeros([4, 3, 3, 4], dtype: .float32)
+        weights["text_encoder.layers.0.self_attn.q_proj.weight"] = MLXArray.zeros([8, 8], dtype: .bfloat16)
         let reloaded = try Ideogram46Model(configurationData: configData)
         let sanitized = reloaded.sanitize(weights: weights)
         #expect(sanitized.count == model.parameters().flattened().count)
@@ -258,18 +260,33 @@ extension VideoImage1254Tests {
 
     private static func ideogramTopologyTensors() -> [String: MLXArray] {
         [
-            "transformer.x_embedder.weight": MLXArray.zeros([64, 2, 2, 16], dtype: .bfloat16),
-            "transformer.context_embedder.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
-            "transformer.time_text_embed.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.norm1.weight": MLXArray.zeros([64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.attn1.to_q.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.attn1.to_k.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.attn1.to_v.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.attn1.to_out.0.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.ff.net.0.proj.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
-            "transformer.transformer_blocks.0.ff.net.2.weight": MLXArray.zeros([64, 128], dtype: .bfloat16),
-            "transformer.norm_out.weight": MLXArray.zeros([64], dtype: .bfloat16),
-            "transformer.proj_out.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "embed_image_indicator.weight": MLXArray.zeros([2, 64], dtype: .bfloat16),
+            "reference_latent_indicator.weight": MLXArray.zeros([2, 64], dtype: .bfloat16),
+            "input_proj.weight": MLXArray.zeros([64, 16], dtype: .bfloat16),
+            "input_proj.bias": MLXArray.zeros([64], dtype: .bfloat16),
+            "ref_latent_proj.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "llm_cond_norm.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "llm_cond_proj.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "t_embedding.mlp_in.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "t_embedding.mlp_out.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "adaln_proj.weight": MLXArray.zeros([32, 64], dtype: .bfloat16),
+            "layers.0.adaln_modulation.weight": MLXArray.zeros([256, 32], dtype: .bfloat16),
+            "layers.0.attention_norm1.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "layers.0.attention.norm_q.weight": MLXArray.zeros([16], dtype: .bfloat16),
+            "layers.0.attention.norm_k.weight": MLXArray.zeros([16], dtype: .bfloat16),
+            "layers.0.attention.to_q.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "layers.0.attention.to_k.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "layers.0.attention.to_v.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "layers.0.attention.to_out.0.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "layers.0.attention_norm2.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "layers.0.ffn_norm1.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "layers.0.feed_forward.w1.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
+            "layers.0.feed_forward.w2.weight": MLXArray.zeros([64, 128], dtype: .bfloat16),
+            "layers.0.feed_forward.w3.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
+            "layers.0.ffn_norm2.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "final_layer.adaln_modulation.weight": MLXArray.zeros([64, 32], dtype: .bfloat16),
+            "final_layer.linear.weight": MLXArray.zeros([16, 64], dtype: .bfloat16),
+            "rotary_emb.inv_freq": MLXArray.zeros([8], dtype: .float32),
         ]
     }
 

@@ -107,6 +107,9 @@ extension ImageBenchmarkRunner {
         } else if let flux3 = synthesizer as? Flux3KleinSynthesizer {
             report = flux3.strictLoadReport
             hasTokenizers = flux3.hasLoadedTokenizers
+        } else if let ideogram46 = synthesizer as? Ideogram46Synthesizer {
+            report = ideogram46.strictLoadReport
+            hasTokenizers = ideogram46.hasLoadedTokenizers
         } else {
             report = nil
             hasTokenizers = false
@@ -280,6 +283,8 @@ extension ImageBenchmarkRunner {
             textVec = try await s3.debugEncodePrompt(prompt).pooled
         } else if let flux = synthesizer as? FluxKleinSynthesizer {
             textVec = try await flux.debugEncodePrompt(prompt).pooled
+        } else if let ideogram46 = synthesizer as? Ideogram46Synthesizer {
+            textVec = await ideogram46.debugEncodePrompt(prompt)
         } else {
             throw BasaltError.inferenceError("unsupported synthesizer for text feature extraction")
         }

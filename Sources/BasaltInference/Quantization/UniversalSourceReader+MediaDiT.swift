@@ -42,6 +42,7 @@ extension UniversalSourceReader {
     static func isMediaDiTCheckpointDirectory(_ directory: URL) -> Bool {
         Flux3KleinLoader.isRealFlux3Directory(directory)
             || KandinskyImageSR2Loader.isKandinskySR2Directory(directory)
+            || Ideogram46Loader.isIdeogram46Directory(directory)
     }
 
     static func exportMediaDiTCanonicalDense(
@@ -55,6 +56,10 @@ extension UniversalSourceReader {
         if Flux3KleinLoader.isRealFlux3Directory(source) {
             let cfg = try Flux3KleinConfiguration.load(from: source)
             model = try Flux3KleinLoader.loadTransformer(directory: source, config: cfg).model
+            configURL = resolveMediaDiTConfigURL(in: source)
+        } else if Ideogram46Loader.isIdeogram46Directory(source) {
+            let cfg = try Ideogram46Configuration.load(from: source)
+            model = try Ideogram46Loader.loadTransformer(directory: source, config: cfg).model
             configURL = resolveMediaDiTConfigURL(in: source)
         } else {
             let cfg = try KandinskyImageSR2Configuration.load(from: source)
