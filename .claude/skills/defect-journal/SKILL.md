@@ -166,6 +166,7 @@ Also enforce:
 - `root.train(true)` with `defer { root.train(wasTraining) }` around differentiable `CustomKernel` distill/training steps.
 - Use `BasaltHTTPServer.http1()` (`SafeHTTP1ChildChannel`) instead of raw NIO async writer channels.
 - Forward `InjectedBiasLoader.installIfPresent(in:model:)` across every native loader (`StaticW4A8`, `MACaQ`, `BasisTransform`, `QTIP`, `NF4`, `ExpertStreaming`).
+- Use `FlintModel.applyLeafModuleUpdates` / `quantizeModulesMatchingPackedWeights` instead of partial-layer `MLXNN.quantize(model:filter:)` on heterogeneous dense+MoE models (omitting layer 0 produces non-contiguous dictionary keys in `ModuleChildren.unflattened` and traps `UpdateError.unexpectedStructure(key: "layers")`).
 
 ### `DJ-4` — End-to-End Surface Wiring & Conflict Matrices (`#546`)
 Never hardcode option defaults in one entrypoint (e.g., `.lora(rank: rank, scale: 20.0)` in distributed training or ignoring `--adapter-scale`/`--basis-seed` on VeRA). Every option must wire cleanly through `CLI -> Compose -> REST -> MCP -> Config -> Engine/Trainer` and test explicit mutual-exclusion errors.
@@ -221,7 +222,7 @@ await withTaskCancellationShield {
 ```
 
 ### `DJ-7` — `jj` Audit & Consolidation Discipline
-Keep worker workspaces isolated per domain, run `swift scripts/defect_journal.swift scan --vcs jj`, verify changed-line coverage and pure-CPU TSan (never `--sanitize=thread` on Metal kernels), delete finished `.build/` folders immediately to protect SSD headroom, and exit self-fixing audit loops as soon as a full round reports zero real defects.
+Keep worker workspaces isolated per domain, run `swift scripts/defect_journal.swift scan --vcs jj`, run `swift scripts/check_quality_metrics.swift` with no positional args (passing `origin/main` prints empty `0/0`), check before creating `+Extension.swift` files that the filename does not already exist on `main@origin`, re-run `check_size_limits.swift` after `jj new` wave merges (independent worker diffs within `< 600` LOC / `CCN 15` can cross limits once combined), verify changed-line coverage and pure-CPU TSan (never `--sanitize=thread` on Metal kernels), delete finished `.build/` folders immediately to protect SSD headroom, and exit self-fixing audit loops as soon as a full round reports zero real defects.
 
 ### `DJ-8` — Unicode-Safe String Slicing & Index Ownership
 Never reuse a `String.Index` or `Range<String.Index>` obtained from `.lowercased()` (or any transformed `String`) to subscript the original `String`. Multi-scalar case folding (e.g. Turkish `İ` `U+0130` -> `i\u{0307}`) changes UTF-8 offsets and traps out-of-bounds, and fixed prefix offsets can invert ranges on short inputs (`"The of Mars is"`).
@@ -392,7 +393,7 @@ guard !allowedOrigins.isEmpty, allowedOrigins.contains(origin) else { throw forb
 ```
 
 ### `DJ-15` — Untrusted JSON/GraphQL Parsing, `OrderedJSON` Duplicates, Schema-to-`Decodable` Drops & Strict Weak Orders
-Never pass arbitrary JSON scalars (`Bool`, `Double`, `NSNull`) to `JSONSerialization.data(withJSONObject:)` (`NSInvalidArgumentException` -> `SIGABRT`); verify `isValidJSONObject` and serialize scalars explicitly. Never construct `Dictionary(uniqueKeysWithValues:)` from `OrderedJSON.object` members or untrusted JSON key lists (`SIGTRAP` on duplicate keys); use `uniquingKeysWith:` and validate counts post-dedup. Bound recursive parsers/validators before parsing (GraphQL lexical nesting scan before `Parser.parse`, `InlineFragment` depth/field counting, `$ref`/combinator visit cap, regex length cap, mutation root-field cap, and never `(try? encoder.encode(...)) ?? Data()` returning empty HTTP 200). Never pair unconstrained JSON Schema `{"type": "object"}` with default `Decodable` on guard clauses (`when`, `routes`), and never pass intransitive `epsilon > 0` comparators to `.sort` (use an exact strict weak order for sorting and a separate monotone check for admission).
+Never pass arbitrary JSON scalars (`Bool`, `Double`, `NSNull`) to `JSONSerialization.data(withJSONObject:)` (`NSInvalidArgumentException` -> `SIGABRT`); verify `isValidJSONObject` and serialize scalars explicitly, and exclude `NSNull` (`!(rawMeta is NSNull)`) alongside missing keys when parsing optional JSON header objects such as safetensors `"__metadata__"`. Never construct `Dictionary(uniqueKeysWithValues:)` from `OrderedJSON.object` members or untrusted JSON key lists (`SIGTRAP` on duplicate keys); use `uniquingKeysWith:` and validate counts post-dedup. Bound recursive parsers/validators before parsing (GraphQL lexical nesting scan before `Parser.parse`, `InlineFragment` depth/field counting, `$ref`/combinator visit cap, regex length cap, mutation root-field cap, and never `(try? encoder.encode(...)) ?? Data()` returning empty HTTP 200). Never pair unconstrained JSON Schema `{"type": "object"}` with default `Decodable` on guard clauses (`when`, `routes`), and never pass intransitive `epsilon > 0` comparators to `.sort` (use an exact strict weak order for sorting and a separate monotone check for admission).
 
 **Avoid:**
 ```swift
