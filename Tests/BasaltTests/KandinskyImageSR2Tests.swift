@@ -154,6 +154,107 @@ struct KandinskyImageSR2Tests {
     }
 }
 
+extension KandinskyImageSR2Tests {
+    @Test("Diffusers split transformer and VAE checkpoints load strictly with NCHW Conv2d transposition")
+    func diffusersSplitVAELoadAndUpscale() async throws {
+        let fixture = try KandinskySR2TestFixtures.writeDiffusersWithVAE()
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        let synth = try KandinskyImageSR2Synthesizer(
+            directory: fixture.dir,
+            identifier: "kandinskylab/Kandinsky-ImageSR-2.0"
+        )
+        #expect(synth.strictLoadReport?.zeroRandomParameters == true)
+        let vaeReport = try #require(synth.vaeStrictLoadReport)
+        #expect(vaeReport.zeroRandomParameters == true)
+        #expect(vaeReport.loadedParameterCount == fixture.expectedVAECount)
+        #expect(vaeReport.transposedConv2dCount == fixture.expectedConv4DCount)
+
+        let (pixels, shape) = try await synth.upscalePixels(
+            Array(repeating: Float(0.5), count: 8 * 8 * 3),
+            shape: [8, 8, 3],
+            scaleFactor: 2
+        )
+        #expect(shape == [16, 16, 3])
+        #expect(pixels.count == 16 * 16 * 3)
+        let allFinite = pixels.allSatisfy { $0.isFinite }
+        #expect(allFinite)
+    }
+
+    @Test("Unified checkpoint with transformer and vae-prefixed tensors loads strictly and generates")
+    func unifiedCheckpointVAELoadAndGenerate() async throws {
+        let fixture = try KandinskySR2TestFixtures.writeUnifiedCheckpoint()
+        defer { try? FileManager.default.removeItem(at: fixture.dir) }
+
+        let synth = try KandinskyImageSR2Synthesizer(
+            directory: fixture.dir,
+            identifier: "kandinskylab/Kandinsky-ImageSR-2.0"
+        )
+        #expect(synth.strictLoadReport?.zeroRandomParameters == true)
+        let vaeReport = try #require(synth.vaeStrictLoadReport)
+        #expect(vaeReport.zeroRandomParameters == true)
+        #expect(vaeReport.loadedParameterCount == fixture.expectedVAECount)
+        #expect(vaeReport.transposedConv2dCount == fixture.expectedConv4DCount)
+
+        let probe = try await ImageSynthesizerLoader.probeImageSynthesizer(synth)
+        #expect(!probe.imageData.isEmpty)
+        #expect(probe.dimensions.width > 0 && probe.dimensions.height > 0)
+    }
+
+    @Test("VAE sanitizer handles OHWI unified shards and rejects duplicates, mixed layouts, and extra VAE keys")
+    func vaeSanitizerEdgeCases() throws {
+        let vae = withRandomState(MLXRandom.RandomState(seed: 12593)) {
+            DiffusionAutoencoderKL(KandinskySR2TestFixtures.tinyVAEConfig())
+        }
+        let expected = Dictionary(uniqueKeysWithValues: vae.parameters().flattened())
+        var unifiedOHWI: [String: MLXArray] = [
+            "out_layer.out_layer.weight": MLXArray.zeros([16, 32]),
+            "out_layer.modulation.out_layer.bias": MLXArray.zeros([64]),
+            "time_embed_table": MLXArray.zeros([3, 16]),
+            "vae.step": MLXArray(Int32(0)),
+        ]
+        for (key, value) in expected {
+            unifiedOHWI["vae.\(key)"] = value
+        }
+        let clean = try KandinskyImageSR2Checkpoint.sanitizeVAE(unifiedOHWI, expected: expected)
+        #expect(clean.mapped.count == expected.count)
+        #expect(clean.transposedConv2dCount == 0)
+
+        let emptyPrefixed = try KandinskyImageSR2Checkpoint.sanitizeVAE(
+            ["time_embed_table": MLXArray.zeros([3, 16])],
+            expected: expected,
+            requireVAEPrefix: true
+        )
+        #expect(emptyPrefixed.mapped.isEmpty)
+
+        var duplicateWeights = unifiedOHWI
+        duplicateWeights["vae.decoder.conv_in.weight"] = expected["dec_conv_in.weight"]!
+        #expect(throws: BasaltError.self) {
+            _ = try KandinskyImageSR2Checkpoint.sanitizeVAE(duplicateWeights, expected: expected)
+        }
+
+        var mixedLayout = unifiedOHWI
+        mixedLayout["vae.dec_conv_in.weight"] = expected["dec_conv_in.weight"]!.transposed(0, 3, 1, 2)
+        #expect(throws: BasaltError.self) {
+            _ = try KandinskyImageSR2Checkpoint.sanitizeVAE(mixedLayout, expected: expected)
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appending(component: "kandinsky-sr2-badvae-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var extraVAE = unifiedOHWI
+        extraVAE["vae.unexpected_extra.weight"] = MLXArray.zeros([4])
+        try MLX.save(arrays: extraVAE, url: dir.appending(component: "model.safetensors"))
+        #expect(throws: BasaltError.self) {
+            _ = try KandinskyImageSR2Loader.loadVAEIfPresent(
+                directory: dir,
+                vaeDir: dir.appending(component: "vae"),
+                into: vae
+            )
+        }
+    }
+}
+
 private enum KandinskySR2ReferenceMath {
     private struct BlockContext {
         let timestepIndex: Int
@@ -305,5 +406,102 @@ private enum KandinskySR2TestFixtures {
         let vaeJSON = Data(#"{"in_channels":3,"out_channels":3,"latent_channels":4,"block_out_channels":[16,16,16,16],"layers_per_block":1,"norm_num_groups":4,"double_z":true,"scaling_factor":0.3611,"shift_factor":0.1159}"#.utf8)
         try vaeJSON.write(to: vaeDir.appending(component: "config.json"))
         return root
+    }
+
+    static func tinyVAEConfig() -> DiffusionVAEConfig {
+        var cfg = DiffusionVAEConfig(
+            inChannels: 3,
+            outChannels: 3,
+            latentChannels: 4,
+            blockOutChannels: [16, 16, 16, 16],
+            layersPerBlock: 1,
+            normNumGroups: 4
+        )
+        cfg.doubleZ = true
+        cfg.decoderLayersPerBlock = 2
+        cfg.scalingFactor = 0.3611
+        cfg.shiftFactor = 0.1159
+        return cfg
+    }
+
+    static func writeDiffusersWithVAE() throws -> (dir: URL, expectedVAECount: Int, expectedConv4DCount: Int) {
+        let root = try writeTinyDirectory()
+        let vae = withRandomState(MLXRandom.RandomState(seed: 12593)) { DiffusionAutoencoderKL(tinyVAEConfig()) }
+        let (diffusersTensors, conv4DCount) = exportDiffusersVAETensors(from: vae, prefix: "")
+        try MLX.save(
+            arrays: diffusersTensors,
+            url: root.appending(path: "vae/diffusion_pytorch_model.safetensors")
+        )
+        return (root, diffusersTensors.count, conv4DCount)
+    }
+
+    static func writeUnifiedCheckpoint() throws -> (dir: URL, expectedVAECount: Int, expectedConv4DCount: Int) {
+        let root = FileManager.default.temporaryDirectory.appending(component: "kandinsky-sr2-unified-\(UUID().uuidString)")
+        let vaeDir = root.appending(component: "vae")
+        try FileManager.default.createDirectory(at: vaeDir, withIntermediateDirectories: true)
+        let cfg = tinyConfig(baked: true, visualCond: false)
+        try JSONEncoder().encode(cfg).write(to: root.appending(component: "config.json"))
+        let vaeJSON = Data(#"{"in_channels":3,"out_channels":3,"latent_channels":4,"block_out_channels":[16,16,16,16],"layers_per_block":1,"norm_num_groups":4,"double_z":true,"scaling_factor":0.3611,"shift_factor":0.1159}"#.utf8)
+        try vaeJSON.write(to: vaeDir.appending(component: "config.json"))
+
+        let model = withRandomState(MLXRandom.RandomState(seed: 12592)) { KandinskyImageSR2Model(cfg) }
+        let vae = withRandomState(MLXRandom.RandomState(seed: 12593)) { DiffusionAutoencoderKL(tinyVAEConfig()) }
+        var combined = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+        let (prefixedVAE, conv4DCount) = exportDiffusersVAETensors(from: vae, prefix: "vae.")
+        for (key, value) in prefixedVAE {
+            combined[key] = value
+        }
+        combined["initted"] = MLXArray(Int32(1))
+        combined["vae.step"] = MLXArray(Int32(0))
+        try MLX.save(arrays: combined, url: root.appending(component: "model.safetensors"))
+        return (root, prefixedVAE.count, conv4DCount)
+    }
+
+    private static func exportDiffusersVAETensors(
+        from vae: DiffusionAutoencoderKL,
+        prefix: String
+    ) -> (tensors: [String: MLXArray], conv4DCount: Int) {
+        let params = Dictionary(uniqueKeysWithValues: vae.parameters().flattened())
+        var out: [String: MLXArray] = [:]
+        out.reserveCapacity(params.count)
+        var conv4DCount = 0
+        for (mlxKey, tensor) in params {
+            let diffKey = prefix + toDiffusersVAEKey(mlxKey)
+            if mlxKey.hasSuffix(".weight") && tensor.ndim == 4 {
+                out[diffKey] = tensor.transposed(0, 3, 1, 2).asType(.bfloat16)
+                conv4DCount += 1
+            } else {
+                out[diffKey] = tensor.asType(.bfloat16)
+            }
+        }
+        return (out, conv4DCount)
+    }
+
+    private static func toDiffusersVAEKey(_ mlxKey: String) -> String {
+        let prefixMap: [(String, String)] = [
+            ("enc_conv_in.", "encoder.conv_in."),
+            ("down_blocks.", "encoder.down_blocks."),
+            ("enc_mid_res1.", "encoder.mid_block.resnets.0."),
+            ("enc_mid_res2.", "encoder.mid_block.resnets.1."),
+            ("enc_mid_attn.", "encoder.mid_block.attentions.0."),
+            ("enc_norm_out.", "encoder.conv_norm_out."),
+            ("enc_conv_out.", "encoder.conv_out."),
+            ("dec_conv_in.", "decoder.conv_in."),
+            ("dec_mid_res1.", "decoder.mid_block.resnets.0."),
+            ("dec_mid_res2.", "decoder.mid_block.resnets.1."),
+            ("dec_mid_attn.", "decoder.mid_block.attentions.0."),
+            ("up_blocks.", "decoder.up_blocks."),
+            ("dec_norm_out.", "decoder.conv_norm_out."),
+            ("dec_conv_out.", "decoder.conv_out."),
+        ]
+        var key = mlxKey
+        for (from, to) in prefixMap where key.hasPrefix(from) {
+            key = to + key.dropFirst(from.count)
+            break
+        }
+        key = key.replacingOccurrences(of: ".downsample.", with: ".downsamplers.0.conv.")
+        key = key.replacingOccurrences(of: ".upsample.", with: ".upsamplers.0.conv.")
+        key = key.replacingOccurrences(of: ".to_out.", with: ".to_out.0.")
+        return key
     }
 }

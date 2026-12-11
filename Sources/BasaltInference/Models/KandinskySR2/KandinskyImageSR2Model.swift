@@ -56,6 +56,116 @@ package enum KandinskyImageSR2Checkpoint {
     }
 }
 
+extension KandinskyImageSR2Checkpoint {
+    package static func sanitizeVAE(
+        _ weights: [String: MLXArray],
+        expected: [String: MLXArray],
+        requireVAEPrefix: Bool = false,
+        path: String = "kandinsky_image_sr_2.vae"
+    ) throws(BasaltError) -> (mapped: [String: MLXArray], transposedConv2dCount: Int) {
+        let hasVAEPrefixed = weights.keys.contains { $0.hasPrefix("vae.") }
+        if requireVAEPrefix && !hasVAEPrefixed {
+            return ([:], 0)
+        }
+        let onlyVAEPrefixed = requireVAEPrefix || hasVAEPrefixed
+        let entries = try remapVAEEntries(
+            weights,
+            expected: expected,
+            onlyVAEPrefixed: onlyVAEPrefixed,
+            path: path
+        )
+        let shouldTranspose = try inferVAEConv2dTranspose(entries: entries, expected: expected, path: path)
+        var mapped: [String: MLXArray] = [:]
+        mapped.reserveCapacity(entries.count)
+        var transposedCount = 0
+        for entry in entries {
+            if shouldTranspose,
+               let target = expected[entry.key],
+               isTransposableConv2dWeight(entry.tensor, targetShape: target.shape, key: entry.key) {
+                mapped[entry.key] = entry.tensor.transposed(0, 2, 3, 1)
+                transposedCount += 1
+            } else {
+                mapped[entry.key] = entry.tensor
+            }
+        }
+        return (mapped, transposedCount)
+    }
+
+    private static func remapVAEEntries(
+        _ weights: [String: MLXArray],
+        expected: [String: MLXArray],
+        onlyVAEPrefixed: Bool,
+        path: String
+    ) throws(BasaltError) -> [(key: String, tensor: MLXArray)] {
+        var entries: [(key: String, tensor: MLXArray)] = []
+        entries.reserveCapacity(weights.count)
+        var seen: Set<String> = []
+        for rawKey in weights.keys.sorted() {
+            if onlyVAEPrefixed && !rawKey.hasPrefix("vae.") { continue }
+            if ImageStrictWeightLoader.isIgnoredMetadataKey(rawKey) { continue }
+            let stripped = rawKey.hasPrefix("vae.") ? String(rawKey.dropFirst("vae.".count)) : rawKey
+            if ImageStrictWeightLoader.isIgnoredMetadataKey(stripped) { continue }
+            guard let tensor = weights[rawKey] else { continue }
+            let targetKey = remapVAEKey(stripped, expected: expected)
+            guard seen.insert(targetKey).inserted else {
+                throw .weightsCorrupted(
+                    path: path,
+                    reason: "kandinsky_image_sr_2.vae: duplicate mapped tensor '\(targetKey)'"
+                )
+            }
+            entries.append((targetKey, tensor))
+        }
+        return entries
+    }
+
+    private static func remapVAEKey(_ strippedKey: String, expected: [String: MLXArray]) -> String {
+        if expected[strippedKey] != nil {
+            return strippedKey
+        }
+        let remapped = ImageStrictWeightLoader.remapDiffusersKey("vae." + strippedKey)
+        return remapped.hasPrefix("vae.") ? String(remapped.dropFirst("vae.".count)) : remapped
+    }
+
+    private static func inferVAEConv2dTranspose(
+        entries: [(key: String, tensor: MLXArray)],
+        expected: [String: MLXArray],
+        path: String
+    ) throws(BasaltError) -> Bool {
+        var sawOHWI = false
+        var sawNCHW = false
+        for entry in entries {
+            guard entry.key.hasSuffix(".weight"),
+                  entry.tensor.ndim == 4,
+                  let target = expected[entry.key],
+                  target.ndim == 4 else {
+                continue
+            }
+            let matchesOHWI = entry.tensor.shape == target.shape
+            let matchesNCHW = [entry.tensor.dim(0), entry.tensor.dim(2), entry.tensor.dim(3), entry.tensor.dim(1)] == target.shape
+            if matchesOHWI && !matchesNCHW { sawOHWI = true }
+            if matchesNCHW && !matchesOHWI { sawNCHW = true }
+        }
+        if sawOHWI && sawNCHW {
+            throw .weightsCorrupted(
+                path: path,
+                reason: "kandinsky_image_sr_2.vae: mixed Conv2d layouts (both OHWI and NCHW) in checkpoint"
+            )
+        }
+        return sawNCHW
+    }
+
+    private static func isTransposableConv2dWeight(
+        _ tensor: MLXArray,
+        targetShape: [Int],
+        key: String
+    ) -> Bool {
+        guard key.hasSuffix(".weight"), tensor.ndim == 4, targetShape.count == 4 else {
+            return false
+        }
+        return [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(1)] == targetShape
+    }
+}
+
 package enum KandinskyImageSR2Tiler {
     package static func tilePositions(length: Int, tile: Int, stride: Int) -> [Int] {
         let clampedTile = max(1, tile)
