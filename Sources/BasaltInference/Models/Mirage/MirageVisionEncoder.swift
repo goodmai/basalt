@@ -112,12 +112,22 @@ final class MirageConvStem: Module {
         self._norm4.wrappedValue = MirageZCRMSNorm(dimensions: s[4], eps: eps)
     }
 
-    func callAsFunction(_ image: MLXArray) -> Outputs {
-        let h0 = silu(norm0(w0(image)))
-        let s4 = silu(norm1(pw1(dw1(h0))))
-        let stem2 = silu(norm2(pw2(dw2(s4))))
-        let stem3 = silu(norm3(pw3(dw3(stem2))))
-        let stem4 = silu(norm4(pw4(dw4(stem3))))
+    func callAsFunction(_ image: MLXArray, validSize: (height: Int, width: Int)? = nil, canvas: Int = 512) -> Outputs {
+        let v256 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: image.dim(1) / 2)
+        let v128 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: image.dim(1) / 4)
+        let v64 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: image.dim(1) / 8)
+        let v32 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: image.dim(1) / 16)
+        let v16 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: image.dim(1) / 32)
+        var h0 = silu(norm0(w0(image)))
+        if let v256 { h0 = h0 * v256.asType(h0.dtype) }
+        var s4 = silu(norm1(pw1(dw1(h0))))
+        if let v128 { s4 = s4 * v128.asType(s4.dtype) }
+        var stem2 = silu(norm2(pw2(dw2(s4))))
+        if let v64 { stem2 = stem2 * v64.asType(stem2.dtype) }
+        var stem3 = silu(norm3(pw3(dw3(stem2))))
+        if let v32 { stem3 = stem3 * v32.asType(stem3.dtype) }
+        var stem4 = silu(norm4(pw4(dw4(stem3))))
+        if let v16 { stem4 = stem4 * v16.asType(stem4.dtype) }
         return Outputs(s4: s4, stem2: stem2, stem3: stem3, stem4: stem4)
     }
 }
@@ -162,9 +172,18 @@ final class MirageBodyBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let h = x + mix(mixNorm(x))
+        callAsFunction(x, validMask: nil)
+    }
+
+    func callAsFunction(_ x: MLXArray, validMask: MLXArray?) -> MLXArray {
+        var normedMix = mixNorm(x)
+        if let validMask { normedMix = normedMix * validMask.asType(normedMix.dtype) }
+        var h = x + mix(normedMix)
+        if let validMask { h = h * validMask.asType(h.dtype) }
         let mixed = hconv(hconvNorm(h))
-        return h + grn(mixed)
+        var out = h + grn(mixed)
+        if let validMask { out = out * validMask.asType(out.dtype) }
+        return out
     }
 }
 
@@ -202,14 +221,15 @@ final class MirageEncoderAttention: Module {
         self._outProj.wrappedValue = Linear(heads * vDim, arch.dim, bias: false)
     }
 
-    func callAsFunction(_ x: MLXArray, gridSize: Int) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, gridSize: Int, attentionMask: MLXArray? = nil) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         var q = qNorm(qProj(x).reshaped(b, l, heads, qkDim).transposed(0, 2, 1, 3))
         var k = kNorm(kProj(x).reshaped(b, l, kvHeads, qkDim).transposed(0, 2, 1, 3))
         let v = vProj(x).reshaped(b, l, kvHeads, vDim).transposed(0, 2, 1, 3)
         q = MirageMath.apply2DRoPE(q, gridSize: gridSize, registers: registers, theta: ropeTheta)
         k = MirageMath.apply2DRoPE(k, gridSize: gridSize, registers: registers, theta: ropeTheta)
-        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: .none)
+        let maskMode: MLXFast.ScaledDotProductAttentionMaskMode = attentionMask.map { .array($0) } ?? .none
+        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: maskMode)
         let merged = attended.transposed(0, 2, 1, 3).reshaped(b, l, heads * vDim)
         return outProj(merged * sigmoid(gateProj(x)))
     }
@@ -233,8 +253,8 @@ final class MirageTopBlock: Module {
         super.init()
     }
 
-    func callAsFunction(_ x: MLXArray, gridSize: Int) -> MLXArray {
-        let aOut = postAttnNorm(selfAttn(attnNorm(x), gridSize: gridSize))
+    func callAsFunction(_ x: MLXArray, gridSize: Int, attentionMask: MLXArray? = nil) -> MLXArray {
+        let aOut = postAttnNorm(selfAttn(attnNorm(x), gridSize: gridSize, attentionMask: attentionMask))
         let afterAttn = x + sigmoid(attnGate.asType(x.dtype)) * aOut
         return afterAttn + hconv(hconvNorm(afterAttn))
     }
@@ -244,6 +264,7 @@ final class MirageVisionEncoder: Module {
     struct Outputs {
         let memory: MLXArray
         let stemOutputs: MirageConvStem.Outputs
+        let validMask16: MLXArray?
     }
 
     @ModuleInfo(key: "stem") var stem: MirageConvStem
@@ -255,9 +276,11 @@ final class MirageVisionEncoder: Module {
     @ModuleInfo(key: "enc_norm") var encNorm: MirageZCRMSNorm
 
     let registerCount: Int
+    let canvas: Int
 
     init(_ arch: MirageArchitectureConfig) {
         self.registerCount = arch.registers
+        self.canvas = arch.canvas
         self._stem.wrappedValue = MirageConvStem(arch)
         self._body.wrappedValue = (0 ..< arch.bodyLayers).map { _ in MirageBodyBlock(arch) }
         self._registers.wrappedValue = MLXArray.zeros([arch.registers, arch.dim], dtype: .float32)
@@ -268,24 +291,52 @@ final class MirageVisionEncoder: Module {
         super.init()
     }
 
-    func callAsFunction(_ image: MLXArray) -> Outputs {
-        let stemOut = stem(image)
+    func callAsFunction(_ image: MLXArray, validSize: (height: Int, width: Int)? = nil) -> Outputs {
+        let stemOut = stem(image, validSize: validSize, canvas: canvas)
         var grid = stemOut.stem4
-        for block in body {
-            grid = block(grid)
-        }
         let (b, h, w, c) = (grid.dim(0), grid.dim(1), grid.dim(2), grid.dim(3))
+        let v16 = Self.validMask(validSize: validSize, canvas: canvas, gridSize: h)
+        for block in body {
+            grid = block(grid, validMask: v16)
+        }
         let tokens = grid.reshaped(b, h * w, c)
         let regs = broadcast(registers.asType(tokens.dtype).expandedDimensions(axis: 0), to: [b, registerCount, c])
         var x = concatenated([regs, tokens], axis: 1)
+        let topMask = Self.encoderAttentionMask(validMask16: v16, registers: registerCount)
         var blended = MLXArray.zeros(tokens.shape, dtype: tokens.dtype)
         for (idx, layer) in top.enumerated() {
-            x = layer(x, gridSize: h)
-            let spatial = x[0..., registerCount..., 0...]
-            let gate = sigmoid(levelGates[idx].asType(tokens.dtype)).reshaped(1, 1, c)
-            blended = blended + gate * levelNorm[idx](spatial)
+            let spatialIn = x[0..., registerCount..., 0...]
+            let gate = levelGates[idx].asType(tokens.dtype).reshaped(1, 1, c)
+            blended = blended + gate * levelNorm[idx](spatialIn)
+            x = layer(x, gridSize: h, attentionMask: topMask)
         }
-        let memory = encNorm(x[0..., registerCount..., 0...] + blended)
-        return Outputs(memory: memory, stemOutputs: stemOut)
+        var memory = encNorm(x[0..., registerCount..., 0...]) + blended
+        if let v16 {
+            memory = memory * v16.reshaped(1, h * w, 1).asType(memory.dtype)
+        }
+        return Outputs(memory: memory, stemOutputs: stemOut, validMask16: v16)
+    }
+
+    static func validMask(validSize: (height: Int, width: Int)?, canvas: Int, gridSize: Int) -> MLXArray? {
+        guard let validSize, gridSize > 0, canvas > 0 else { return nil }
+        let rows = max(1, min(gridSize, Int(ceil(Double(validSize.height) * Double(gridSize) / Double(canvas)))))
+        let cols = max(1, min(gridSize, Int(ceil(Double(validSize.width) * Double(gridSize) / Double(canvas)))))
+        if rows >= gridSize && cols >= gridSize { return nil }
+        var values = [Float](repeating: 0, count: gridSize * gridSize)
+        for r in 0 ..< rows {
+            for col in 0 ..< cols {
+                values[r * gridSize + col] = 1
+            }
+        }
+        return MLXArray(values).reshaped(1, gridSize, gridSize, 1)
+    }
+
+    private static func encoderAttentionMask(validMask16: MLXArray?, registers: Int) -> MLXArray? {
+        guard let validMask16 else { return nil }
+        let spatialValid = validMask16.reshaped(1, -1)
+        let combined = registers > 0
+            ? concatenated([MLXArray.ones([1, registers], dtype: .float32), spatialValid], axis: 1)
+            : spatialValid
+        return which(combined .> Float(0), MLXArray(Float(0)), MLXArray(Float(-1e9))).reshaped(1, 1, 1, combined.dim(1))
     }
 }

@@ -116,6 +116,7 @@ final class MirageEngramCache: KVCache {
     var tokenHistory: MLXArray?
     var valueHistory: [MLXArray?]
     var crossMemory: MLXArray?
+    var crossMask: MLXArray?
     private(set) var offset = 0
 
     init(siteCount: Int) {
@@ -132,6 +133,7 @@ final class MirageEngramCache: KVCache {
         if let tokenHistory { out.append(tokenHistory) }
         out.append(contentsOf: valueHistory.compactMap { $0 })
         if let crossMemory { out.append(crossMemory) }
+        if let crossMask { out.append(crossMask) }
         return out
     }
 
@@ -144,6 +146,7 @@ final class MirageEngramCache: KVCache {
                 valueHistory[idx] = newValue[idx + 1]
             }
             crossMemory = newValue.count > siteCount + 1 ? newValue[siteCount + 1] : nil
+            crossMask = newValue.count > siteCount + 2 ? newValue[siteCount + 2] : nil
             offset = tokenHistory?.dim(1) ?? 0
         }
     }
@@ -205,6 +208,7 @@ final class MirageEngramCache: KVCache {
         cloned.tokenHistory = tokenHistory
         cloned.valueHistory = valueHistory
         cloned.crossMemory = crossMemory
+        cloned.crossMask = crossMask
         cloned.offset = offset
         return cloned
     }

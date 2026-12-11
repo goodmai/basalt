@@ -1,4 +1,5 @@
 import BasaltCore
+import CoreImage
 import Foundation
 import MLX
 import MLXLMCommon
@@ -57,12 +58,78 @@ struct MirageByteTokenizer: MLXLMCommon.Tokenizer {
 }
 
 struct MirageInputProcessor: UserInputProcessor {
+    static let imageNetMean: [Float] = [0.485, 0.456, 0.406]
+    static let imageNetStd: [Float] = [0.229, 0.224, 0.225]
+    static let supportedLanguages: [String] = ["en", "de", "fr", "es", "it", "nl", "pl"]
+
     let tokenizer: any MLXLMCommon.Tokenizer
     let canvas: Int
     let bosId: Int
 
     func prepare(input: UserInput) async throws -> LMInput {
         let messages = DefaultMessageGenerator().generate(from: input)
+        let promptText = messages.compactMap { $0["content"] as? String }.joined(separator: "\n")
+        if let firstImage = input.images.first {
+            let processed = MediaProcessing.apply(try firstImage.asCIImage(), processing: input.processing)
+            let (pixels, frame) = try Self.letterboxCanvas(processed, canvas: canvas)
+            let tokenIds = imagePromptTokens(promptText: promptText, messages: messages, input: input)
+            return LMInput(
+                text: .init(tokens: MLXArray(tokenIds.map(Int32.init))),
+                image: .init(pixels: pixels, frames: [frame])
+            )
+        }
+        let tokenIds = try textPromptTokens(messages: messages, input: input)
+        return LMInput(tokens: MLXArray(tokenIds.map(Int32.init)))
+    }
+
+    static func letterboxCanvas(_ image: CIImage, canvas: Int) throws(BasaltError) -> (pixels: MLXArray, frame: THW) {
+        let extent = image.extent.integral
+        let width = max(1.0, Double(extent.width))
+        let height = max(1.0, Double(extent.height))
+        let scale = min(Double(canvas) / width, Double(canvas) / height)
+        let newWidth = max(1, min(canvas, Int((width * scale).rounded())))
+        let newHeight = max(1, min(canvas, Int((height * scale).rounded())))
+        let rgb = try ImageCanvas.rgb(image, width: newWidth, height: newHeight).asType(.float32) / Float(255)
+        let normalized = (rgb - MLXArray(imageNetMean)) / MLXArray(imageNetStd)
+        let padBottom = canvas - newHeight
+        let padRight = canvas - newWidth
+        let filled: MLXArray
+        if padBottom > 0 || padRight > 0 {
+            filled = padded(
+                normalized,
+                widths: [IntOrPair((0, padBottom)), IntOrPair((0, padRight)), IntOrPair(0)]
+            )
+        } else {
+            filled = normalized
+        }
+        return (filled.expandedDimensions(axis: 0), THW(1, newHeight, newWidth))
+    }
+
+    static func languageCode(from prompt: String, additionalContext: [String: any Sendable]?) -> String {
+        if let requested = additionalContext?["language"] as? String {
+            let lowered = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if supportedLanguages.contains(lowered) { return lowered }
+        }
+        for code in supportedLanguages where prompt.contains("<|\(code)|>") {
+            return code
+        }
+        return "en"
+    }
+
+    private func imagePromptTokens(
+        promptText: String,
+        messages: [[String: any Sendable]],
+        input: UserInput
+    ) -> [Int] {
+        let lang = Self.languageCode(from: promptText, additionalContext: input.additionalContext)
+        if let langId = tokenizer.convertTokenToId("<|\(lang)|>") {
+            return [bosId, langId]
+        }
+        let fallback = (try? textPromptTokens(messages: messages, input: input)) ?? [bosId]
+        return fallback.isEmpty ? [bosId] : fallback
+    }
+
+    private func textPromptTokens(messages: [[String: any Sendable]], input: UserInput) throws -> [Int] {
         let tokens: [Int]
         do {
             tokens = try tokenizer.applyChatTemplate(
@@ -71,17 +138,7 @@ struct MirageInputProcessor: UserInputProcessor {
             let prompt = messages.compactMap { $0["content"] as? String }.joined(separator: "\n\n")
             tokens = tokenizer.encode(text: prompt, addSpecialTokens: true)
         }
-        let nonEmpty = tokens.isEmpty ? [bosId] : tokens
-        let tokenArray = MLXArray(nonEmpty.map(Int32.init))
-        guard let firstImage = input.images.first else {
-            return LMInput(tokens: tokenArray)
-        }
-        let processed = MediaProcessing.apply(try firstImage.asCIImage(), processing: input.processing)
-        let rgb = try ImageCanvas.rgb(processed, width: canvas, height: canvas).asType(.float32) / 255.0
-        return LMInput(
-            text: .init(tokens: tokenArray),
-            image: .init(pixels: rgb.expandedDimensions(axis: 0))
-        )
+        return tokens.isEmpty ? [bosId] : tokens
     }
 }
 
@@ -146,12 +203,27 @@ package enum MirageLoader {
         if FileManager.default.fileExists(atPath: tokenizerURL.path) {
             return try await DefaultTokenizerLoader().load(from: directory)
         }
+        if let cactURL = cactFile(in: directory) {
+            return try MirageCactTokenizer.loadFromCact(at: cactURL, vocabSize: vocabSize)
+        }
         return MirageByteTokenizer(
             vocabSize: vocabSize,
             bosId: config.architecture.bos,
             eosId: config.architecture.eos,
             padId: config.architecture.pad
         )
+    }
+
+    static func cactFile(in directory: URL) -> URL? {
+        let preferred = directory.appending(component: "mirage.cact")
+        if FileManager.default.fileExists(atPath: preferred.path) {
+            return preferred
+        }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        guard let first = names.filter({ $0.hasSuffix(".cact") && !$0.hasPrefix(".") }).sorted().first else {
+            return nil
+        }
+        return directory.appending(component: first)
     }
 
     private static func installQuantizationIfPresent(

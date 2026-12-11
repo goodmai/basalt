@@ -76,7 +76,13 @@ public final class MirageModel: Module, VLMModel, KVCacheDimensionProvider, LoRA
     package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
         let ids = inputs.ndim == 1 ? inputs[.newAxis] : inputs
         let engramCache = cache?.last as? MirageEngramCache
-        let hidden = decodeHidden(tokens: ids, memory: engramCache?.crossMemory, cache: cache, probe: probe ?? currentBasaltForwardProbe)
+        let hidden = decodeHidden(
+            tokens: ids,
+            memory: engramCache?.crossMemory,
+            memoryMask: engramCache?.crossMask,
+            cache: cache,
+            probe: probe ?? currentBasaltForwardProbe
+        )
         return projectLogits(hidden)
     }
 
@@ -90,12 +96,20 @@ public final class MirageModel: Module, VLMModel, KVCacheDimensionProvider, LoRA
         guard (cache.first?.offset ?? 0) == 0 else {
             throw BasaltError.invalidRequestStructure(details: "mirage reads an image only at the start of a prompt, not after a cached prefix")
         }
-        let memory = encodeImageMemory(pixels: image.pixels)
+        let validSize = image.frames?.first.map { (height: $0.h, width: $0.w) }
+        let encoded = encodeImageMemoryWithMask(pixels: image.pixels, validSize: validSize)
         if let engramCache = cache.last as? MirageEngramCache {
-            engramCache.crossMemory = memory
+            engramCache.crossMemory = encoded.memory
+            engramCache.crossMask = encoded.mask
         }
         let ids = input.text.tokens.ndim == 1 ? input.text.tokens[.newAxis] : input.text.tokens
-        let hidden = decodeHidden(tokens: ids, memory: memory, cache: cache, probe: currentBasaltForwardProbe)
+        let hidden = decodeHidden(
+            tokens: ids,
+            memory: encoded.memory,
+            memoryMask: encoded.mask,
+            cache: cache,
+            probe: currentBasaltForwardProbe
+        )
         prefill.progress?(ids.dim(1), ids.dim(1))
         let lastLogits = projectLogits(hidden[0..., (hidden.dim(1) - 1)...])
         return .logits(LMOutput(logits: lastLogits, state: state))
@@ -110,17 +124,35 @@ public final class MirageModel: Module, VLMModel, KVCacheDimensionProvider, LoRA
 
 extension MirageModel {
     func encodeImageMemory(pixels: MLXArray) -> MLXArray {
+        encodeImageMemoryWithMask(pixels: pixels, validSize: nil).memory
+    }
+
+    func encodeImageMemoryWithMask(
+        pixels: MLXArray,
+        validSize: (height: Int, width: Int)?
+    ) -> (memory: MLXArray, mask: MLXArray?) {
         let nhwc = normalizeCanvasImage(pixels)
-        let enc = visionEncoder(nhwc)
-        _ = dense(coarseMemory: enc.memory, stemOutputs: enc.stemOutputs)
+        let enc = visionEncoder(nhwc, validSize: validSize)
+        _ = dense(
+            coarseMemory: enc.memory,
+            stemOutputs: enc.stemOutputs,
+            validSize: validSize,
+            canvas: configuration.architecture.canvas
+        )
         let (b, n, c) = (enc.memory.dim(0), enc.memory.dim(1), enc.memory.dim(2))
         let pe = sigmoid(peGate.asType(enc.memory.dtype)) * sinusoids2D(count: n, dim: c, dtype: enc.memory.dtype)
-        return enc.memory + broadcast(pe.expandedDimensions(axis: 0), to: [b, n, c])
+        let memory = enc.memory + broadcast(pe.expandedDimensions(axis: 0), to: [b, n, c])
+        let crossMask = enc.validMask16.map { valid -> MLXArray in
+            let flat = valid.reshaped(1, 1, 1, n)
+            return which(flat .> Float(0), MLXArray(Float(0)), MLXArray(Float(-1e9)))
+        }
+        return (memory, crossMask)
     }
 
     func decodeHidden(
         tokens: MLXArray,
         memory: MLXArray?,
+        memoryMask: MLXArray? = nil,
         cache: [KVCache]?,
         probe: (any ForwardProbe)?
     ) -> MLXArray {
@@ -136,7 +168,14 @@ extension MirageModel {
         let (b, t, c) = (x.dim(0), x.dim(1), x.dim(2))
         var stream = broadcast(x.expandedDimensions(axis: 2), to: [b, t, decoder.lanes, c])
         for (idx, layer) in decoder.layers.enumerated() {
-            stream = layer(stream, mask: mask, memory: memory, engramPair: engramPairs[idx], cache: layerCaches[idx])
+            stream = layer(
+                stream,
+                mask: mask,
+                memory: memory,
+                memoryMask: memoryMask,
+                engramPair: engramPairs[idx],
+                cache: layerCaches[idx]
+            )
             if let probe {
                 let collapsed = probe.residual(layer: idx, stream.mean(axis: 2))
                 stream = stream + (collapsed - stream.mean(axis: 2)).expandedDimensions(axis: 2)
@@ -146,7 +185,11 @@ extension MirageModel {
     }
 
     func projectLogits(_ hidden: MLXArray) -> MLXArray {
-        embedding.asLinear(hidden.asType(.float32))
+        let logits = embedding.asLinear(hidden.asType(.float32))
+        let slotStart = configuration.architecture.text + 11
+        guard slotStart < vocabularySize else { return logits }
+        let mask = (MLXArray(Int32(0) ..< Int32(vocabularySize)) .>= Int32(slotStart)).asType(.float32) * Float(-1e9)
+        return logits + mask
     }
 
     private func computeEngramPairs(tokens: MLXArray, engramCache: MirageEngramCache?) -> [Int: (MLXArray, MLXArray)] {

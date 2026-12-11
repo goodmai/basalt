@@ -119,7 +119,7 @@ final class MirageDecoderCrossAttention: Module {
         self._outProj.wrappedValue = Linear(outDim, arch.dim, bias: false)
     }
 
-    func callAsFunction(_ x: MLXArray, memory: MLXArray, cache: MirageKVCache?) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, memory: MLXArray, memoryMask: MLXArray? = nil, cache: MirageKVCache?) -> MLXArray {
         let (b, l) = (x.dim(0), x.dim(1))
         let q = qNorm(qProj(x).reshaped(b, l, heads, qkDim).transposed(0, 2, 1, 3))
         let k: MLXArray
@@ -134,7 +134,8 @@ final class MirageDecoderCrossAttention: Module {
             cache?.crossKeys = k
             cache?.crossValues = v
         }
-        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: .none)
+        let maskMode: MLXFast.ScaledDotProductAttentionMaskMode = memoryMask.map { .array($0) } ?? .none
+        let attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: maskMode)
         let merged = attended.transposed(0, 2, 1, 3).reshaped(b, l, heads * vDim)
         return outProj(merged * sigmoid(gateProj(x)))
     }
@@ -174,14 +175,12 @@ final class MirageHadamardMLP: Module, UnaryLayer {
             perm1: MLXArray(MirageMath.numpyPermutation(n: paddedDim, seed: 11)),
             perm2: MLXArray(MirageMath.numpyPermutation(n: paddedDim, seed: 13))
         )
-        let wa = MirageMath.walshMatrix(size: ba)
-        let wb = MirageMath.walshMatrix(size: bb)
-        self._w1a.wrappedValue = wa
-        self._w1b.wrappedValue = wb
-        self._w2a.wrappedValue = wa
-        self._w2b.wrappedValue = wb
-        self._w3a.wrappedValue = wa
-        self._w3b.wrappedValue = wb
+        self._w1a.wrappedValue = MirageMath.walshMatrix(size: ba)
+        self._w1b.wrappedValue = MirageMath.walshMatrix(size: bb)
+        self._w2a.wrappedValue = MirageMath.walshMatrix(size: ba)
+        self._w2b.wrappedValue = MirageMath.walshMatrix(size: bb)
+        self._w3a.wrappedValue = MirageMath.walshMatrix(size: ba)
+        self._w3b.wrappedValue = MirageMath.walshMatrix(size: bb)
         self._d1.wrappedValue = MLXArray.ones([paddedDim], dtype: .float32)
         self._d2.wrappedValue = MLXArray.ones([paddedDim], dtype: .float32)
         self._b2.wrappedValue = MLXArray.zeros([paddedDim], dtype: .float32)
@@ -249,6 +248,7 @@ final class MirageDecoderBlock: Module {
         _ input: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         memory: MLXArray?,
+        memoryMask: MLXArray? = nil,
         engramPair: (MLXArray, MLXArray)?,
         cache: MirageKVCache?
     ) -> MLXArray {
@@ -261,7 +261,7 @@ final class MirageDecoderBlock: Module {
         let sa = postAttnNorm(selfAttn(zcNorm0(x), mask: mask, cache: cache))
         x = x + sigmoid(attnGate.asType(x.dtype)) * sa
         if let memory {
-            let ca = postCrossNorm(crossAttn(crossNorm(x), memory: memory, cache: cache))
+            let ca = postCrossNorm(crossAttn(crossNorm(x), memory: memory, memoryMask: memoryMask, cache: cache))
             x = x + sigmoid(crossGate.asType(x.dtype)) * ca
         }
         return x + hadamardMLP(preHadaNorm(x))
@@ -317,6 +317,7 @@ final class MirageDecoderLayer: Module {
         _ stream: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         memory: MLXArray?,
+        memoryMask: MLXArray? = nil,
         engramPair: (MLXArray, MLXArray)?,
         cache: MirageKVCache?
     ) -> MLXArray {
@@ -325,7 +326,7 @@ final class MirageDecoderLayer: Module {
         let nx = MirageMath.rmsUnit(stream.reshaped(b, t, n * c))
         let hPre = sigmoid(aPre.asType(.float32) * matmul(nx, phiPre.asType(.float32)) + bPre.asType(.float32) + offsets.pre)
         let u = (hPre.expandedDimensions(axis: -1) * xf).sum(axis: 2).asType(stream.dtype)
-        let y = block(u, mask: mask, memory: memory, engramPair: engramPair, cache: cache) - u
+        let y = block(u, mask: mask, memory: memory, memoryMask: memoryMask, engramPair: engramPair, cache: cache) - u
         let hPost = Float(2) * sigmoid(aPost.asType(.float32) * matmul(nx, phiPost.asType(.float32)) + bPost.asType(.float32) + offsets.post)
         let resLogits = (aRes.asType(.float32) * matmul(nx, phiRes.asType(.float32))).reshaped(b, t, n, n) + bRes.asType(.float32)
         let hRes = MirageMath.sinkhorn(resLogits)
@@ -350,6 +351,7 @@ final class MirageDecoderStack: Module {
         _ input: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         memory: MLXArray?,
+        memoryMask: MLXArray? = nil,
         engramPairs: [Int: (MLXArray, MLXArray)],
         caches: [MirageKVCache?]
     ) -> MLXArray {
@@ -357,7 +359,7 @@ final class MirageDecoderStack: Module {
         var stream = broadcast(input.expandedDimensions(axis: 2), to: [b, t, lanes, c])
         for (idx, layer) in layers.enumerated() {
             let layerCache = idx < caches.count ? caches[idx] : nil
-            stream = layer(stream, mask: mask, memory: memory, engramPair: engramPairs[idx], cache: layerCache)
+            stream = layer(stream, mask: mask, memory: memory, memoryMask: memoryMask, engramPair: engramPairs[idx], cache: layerCache)
         }
         return finalNorm(stream.mean(axis: 2))
     }
