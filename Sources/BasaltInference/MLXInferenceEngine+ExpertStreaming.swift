@@ -101,6 +101,10 @@ extension MLXInferenceEngine {
             logger.info("SAM3 / SAM-3D-Body vision model: \(directory.lastPathComponent) loaded resident")
             return sam3
         }
+        if let mirage = try await MirageLoader.loadContainer(from: directory) {
+            logger.info("Mirage multimodal model: \(directory.lastPathComponent) loaded resident")
+            return mirage
+        }
         if let brain = try await UniversalBrainBaseLoader.loadContainer(from: directory) {
             logger.info("Universal Brain Base encoder: \(directory.lastPathComponent) loaded for EEG/MEG/iEEG/fMRI/fNIRS encoding")
             return brain

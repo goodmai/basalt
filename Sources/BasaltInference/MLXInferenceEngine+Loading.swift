@@ -506,6 +506,28 @@ extension MLXInferenceEngine {
 
     var wiredLimitBytes: Int? { wiredTicket?.size }
 
+    private static func resolveCheckpointLayout(at directory: URL) -> (hasConfig: Bool, modelType: String?) {
+        let rawConfig = ModelCache.config(at: directory)
+        if let rawConfig {
+            let directType = rawConfig["model_type"] as? String
+            let inferred = directType ?? (UniversalBrainBaseConfiguration.describes(rawConfig) ? UniversalBrainBaseConfiguration.modelType : nil)
+            return (true, inferred)
+        }
+        if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) {
+            return (true, SAM3DBodyDINOv3Model.dinov3ModelType)
+        }
+        if MagentaRealtime3Configuration.isUpstreamCheckpointDirectory(directory) {
+            return (true, MagentaRealtime3Model.modelType)
+        }
+        if KandinskyImageSR2Loader.isKandinskySR2Directory(directory) {
+            return (true, KandinskyImageSR2Configuration.modelType)
+        }
+        if Flux3KleinLoader.isRealFlux3Directory(directory) {
+            return (true, Flux3KleinConfiguration.modelType)
+        }
+        return (false, nil)
+    }
+
     private func resolveLoadTarget(
         _ modelPath: String
     ) throws(BasaltError) -> (directory: URL, modelType: String?, gaugeRoPE: (layout: GaugeRoPELayout?, codecs: [Int: GaugeRoPECodec])) {
@@ -515,17 +537,12 @@ extension MLXInferenceEngine {
             )
         }
         let directory = URL(fileURLWithPath: modelPath)
-        let isUpstreamMagenta = !ModelCache.hasUsableConfig(at: directory)
-            && MagentaRealtime3Configuration.isUpstreamCheckpointDirectory(directory)
-        guard ModelCache.hasUsableConfig(at: directory) || SAM3Loader.isSAM3DBodyYAMLDirectory(directory) || isUpstreamMagenta else {
+        let layout = Self.resolveCheckpointLayout(at: directory)
+        guard layout.hasConfig else {
             logger.error("Refusing to load \(modelPath): no readable config.json; the current model stays loaded")
             throw .modelNotFound(identifier: modelPath)
         }
-        let rawConfig = ModelCache.config(at: directory)
-        let modelType = (rawConfig?["model_type"] as? String)
-            ?? (SAM3Loader.isSAM3DBodyYAMLDirectory(directory) ? SAM3DBodyDINOv3Model.dinov3ModelType : nil)
-            ?? (isUpstreamMagenta ? MagentaRealtime3Model.modelType : nil)
-            ?? (rawConfig.flatMap { UniversalBrainBaseConfiguration.describes($0) ? UniversalBrainBaseConfiguration.modelType : nil })
+        let modelType = layout.modelType
         try verifyStartupLockfileIfPresent(at: directory)
         try refuseUnloadable(directory, modelType: modelType, modelPath: modelPath)
         return (directory, modelType, try gaugeRoPEPlan(directory, modelPath: modelPath))

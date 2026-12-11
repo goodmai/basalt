@@ -72,7 +72,7 @@ package enum SAM3Loader {
         guard !shards.isEmpty else {
             throw BasaltError.weightsCorrupted(path: directory.path, reason: "no .safetensors shards found for sam3")
         }
-        try installQuantizationIfPresent(in: directory, model: model, shards: shards)
+        try installQuantizationIfPresent(in: directory, model: model, shards: shards, mapKey: SAM3Checkpoint.mapKey)
         let (merged, metadata) = try loadAllShards(shards)
         let sanitized = model.sanitize(weights: merged, metadata: metadata)
         model.update(parameters: ModuleParameters.unflattened(sanitized))
@@ -94,7 +94,7 @@ package enum SAM3Loader {
         guard !shards.isEmpty else {
             throw BasaltError.weightsCorrupted(path: directory.path, reason: "no .safetensors shards found for sam-3d-body")
         }
-        try installQuantizationIfPresent(in: directory, model: model, shards: shards)
+        try installQuantizationIfPresent(in: directory, model: model, shards: shards, mapKey: SAM3DBodyCheckpoint.mapKey)
         let (merged, metadata) = try loadAllShards(shards)
         let sanitized = model.sanitize(weights: merged, metadata: metadata)
         model.update(parameters: ModuleParameters.unflattened(sanitized))
@@ -158,10 +158,26 @@ package enum SAM3Loader {
     private static func installQuantizationIfPresent(
         in directory: URL,
         model: Module,
-        shards: [URL]
+        shards: [URL],
+        mapKey: (String) -> String
     ) throws {
         if let manifest = try MACaQNativeLoader.manifest(in: directory) {
-            try MACaQNativeLoader.install(manifest.modules, in: model)
+            let named = Dictionary(model.namedModules(), uniquingKeysWith: { first, _ in first })
+            var mappedModules: [String: MACaQLayerSpec] = [:]
+            for (rawPath, spec) in manifest.modules.sorted(by: { $0.key < $1.key }) {
+                let mappedPath = mapKey(rawPath)
+                guard let target = named[mappedPath],
+                      (target is Linear && !(target is any Quantized))
+                        || (target is SwitchLinear && !(target is any Quantized)) else {
+                    continue
+                }
+                if mappedModules[mappedPath] == nil {
+                    mappedModules[mappedPath] = spec
+                }
+            }
+            if !mappedModules.isEmpty {
+                try MACaQNativeLoader.install(mappedModules, in: model)
+            }
             return
         }
         let cfgURL = directory.appending(component: "config.json")
@@ -177,7 +193,7 @@ package enum SAM3Loader {
             let resolved = shard.resolvingSymlinksInPath()
             let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
             if case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) {
-                scaleKeys.formUnion(header.tensors.keys.filter { $0.hasSuffix(".scales") })
+                scaleKeys.formUnion(header.tensors.keys.filter { $0.hasSuffix(".scales") }.map(mapKey))
             }
         }
         try MACaQNativeLoader.installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)

@@ -36,38 +36,48 @@ enum SAM3DBodyCheckpoint {
         return out
     }
 
-    private static func mapKey(_ rawKey: String) -> String {
+    static func mapKey(_ rawKey: String) -> String {
         var key = rawKey
         for prefix in ["state_dict.", "model."] where key.hasPrefix(prefix) {
             key = String(key.dropFirst(prefix.count))
         }
-        if key.hasPrefix("backbone.encoder.") {
-            key = mapBackboneKey(key)
-        } else if key.hasPrefix("decoder.") || key.hasPrefix("decoder_hand.") {
-            key = mapDecoderKey(key)
-        } else {
-            key = key.replacingOccurrences(of: ".proj.layers.0.0.", with: ".proj.layers.0.")
-            key = key.replacingOccurrences(of: ".proj.layers.1.", with: ".proj.layers.1.")
+        if key.hasPrefix("backbone.") && !key.hasPrefix("backbone.encoder.") {
+            key = "backbone.encoder." + key.dropFirst("backbone.".count)
         }
-        return key
+        var s = key + "."
+        if s.hasPrefix("backbone.encoder.") {
+            s = mapBackboneKey(s)
+        } else if s.hasPrefix("decoder.") || s.hasPrefix("decoder_hand.") {
+            s = mapDecoderKey(s)
+        } else {
+            s = s.replacingOccurrences(of: ".proj.layers.0.0.", with: ".proj.layers.0.")
+        }
+        var mapped = String(s.dropLast())
+        if ["init_pose", "init_camera", "keypoint_embedding", "hand_box_embedding"].contains(mapped) {
+            mapped += ".weight"
+        }
+        return mapped
     }
 
     private static func mapBackboneKey(_ key: String) -> String {
         var mapped = key
         mapped = mapped.replacingOccurrences(of: "backbone.encoder.blocks.", with: "backbone.encoder.layer.")
+        mapped = mapped.replacingOccurrences(of: "backbone.encoder.patch_embed.projection.", with: "backbone.encoder.embeddings.patch_embeddings.")
         mapped = mapped.replacingOccurrences(of: "backbone.encoder.patch_embed.proj.", with: "backbone.encoder.embeddings.patch_embeddings.")
-        mapped = mapped.replacingOccurrences(of: "backbone.encoder.cls_token", with: "backbone.encoder.embeddings.cls_token")
-        mapped = mapped.replacingOccurrences(of: "backbone.encoder.storage_tokens", with: "backbone.encoder.embeddings.register_tokens")
-        mapped = mapped.replacingOccurrences(of: "backbone.encoder.register_tokens", with: "backbone.encoder.embeddings.register_tokens")
+        mapped = mapped.replacingOccurrences(of: "backbone.encoder.cls_token.", with: "backbone.encoder.embeddings.cls_token.")
+        mapped = mapped.replacingOccurrences(of: "backbone.encoder.storage_tokens.", with: "backbone.encoder.embeddings.register_tokens.")
+        mapped = mapped.replacingOccurrences(of: "backbone.encoder.register_tokens.", with: "backbone.encoder.embeddings.register_tokens.")
         mapped = mapped.replacingOccurrences(of: ".attn.q_proj.", with: ".attention.q_proj.")
         mapped = mapped.replacingOccurrences(of: ".attn.k_proj.", with: ".attention.k_proj.")
         mapped = mapped.replacingOccurrences(of: ".attn.v_proj.", with: ".attention.v_proj.")
         mapped = mapped.replacingOccurrences(of: ".attn.proj.", with: ".attention.o_proj.")
-        mapped = mapped.replacingOccurrences(of: ".ls1.gamma", with: ".layer_scale1.lambda1")
-        mapped = mapped.replacingOccurrences(of: ".ls2.gamma", with: ".layer_scale2.lambda1")
+        mapped = mapped.replacingOccurrences(of: ".ls1.gamma.", with: ".layer_scale1.lambda1.")
+        mapped = mapped.replacingOccurrences(of: ".ls2.gamma.", with: ".layer_scale2.lambda1.")
         mapped = mapped.replacingOccurrences(of: ".mlp.fc1.", with: ".mlp.up_proj.")
         mapped = mapped.replacingOccurrences(of: ".mlp.fc2.", with: ".mlp.down_proj.")
         mapped = mapped.replacingOccurrences(of: ".mlp.w12.", with: ".mlp.gate_proj.")
+        mapped = mapped.replacingOccurrences(of: ".mlp.w1.", with: ".mlp.gate_proj.")
+        mapped = mapped.replacingOccurrences(of: ".mlp.w2.", with: ".mlp.up_proj.")
         mapped = mapped.replacingOccurrences(of: ".mlp.w3.", with: ".mlp.down_proj.")
         return mapped
     }
@@ -75,11 +85,10 @@ enum SAM3DBodyCheckpoint {
     private static func mapDecoderKey(_ key: String) -> String {
         var mapped = key
         mapped = mapped.replacingOccurrences(of: ".ffn.layers.0.0.", with: ".ffn.layers.0.")
-        mapped = mapped.replacingOccurrences(of: ".ffn.layers.1.", with: ".ffn.layers.1.")
-        mapped = mapped.replacingOccurrences(of: ".attn.q_proj.", with: ".attn.to_q.")
-        mapped = mapped.replacingOccurrences(of: ".attn.k_proj.", with: ".attn.to_k.")
-        mapped = mapped.replacingOccurrences(of: ".attn.v_proj.", with: ".attn.to_v.")
-        mapped = mapped.replacingOccurrences(of: ".attn.o_proj.", with: ".attn.proj.")
+        mapped = mapped.replacingOccurrences(of: "attn.q_proj.", with: "attn.to_q.")
+        mapped = mapped.replacingOccurrences(of: "attn.k_proj.", with: "attn.to_k.")
+        mapped = mapped.replacingOccurrences(of: "attn.v_proj.", with: "attn.to_v.")
+        mapped = mapped.replacingOccurrences(of: "attn.o_proj.", with: "attn.proj.")
         return mapped
     }
 
@@ -111,7 +120,7 @@ enum SAM3DBodyCheckpoint {
         config: SAM3DBodyConfiguration,
         isMLXFormat: Bool
     ) -> MLXArray {
-        guard value.ndim == 4, !isMLXFormat else { return value }
+        guard value.ndim == 4, !isMLXFormat, key.hasSuffix(".weight"), value.dtype.isFloatingPoint else { return value }
         if key.hasSuffix("embeddings.patch_embeddings.weight") {
             let p = config.backboneConfig.patchSize
             let isAlreadyNHWC = value.dim(1) == p && value.dim(2) == p && value.dim(3) == 3 && p != 3
