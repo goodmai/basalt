@@ -245,6 +245,7 @@ public final class Qwen4ExpTextModel: Module {
     let hcCount: Int
     private let firstIndexedIndex: Int?
     private var attachedRowStoreLayers: Set<Int> = []
+    package var loopBridge: Qwen4LoopBridge? = nil
 
     package var hasAttachedNGramRowStore: Bool { !attachedRowStoreLayers.isEmpty }
 
@@ -306,7 +307,8 @@ public final class Qwen4ExpTextModel: Module {
         let b = embeds.dim(0)
         let s = embeds.dim(1)
         let pastOffset = firstIndexedIndex.flatMap { idx in
-            cache.flatMap { idx < $0.count ? $0[idx].offset : nil }
+            let slot = firstPassCacheIndex(forLayer: idx)
+            return cache.flatMap { slot < $0.count ? $0[slot].offset : nil }
         } ?? 0
         let pos = positionIds ?? broadcast(
             MLXArray(Int32(pastOffset) ..< Int32(pastOffset + s)).reshaped(1, s),
@@ -315,11 +317,26 @@ public final class Qwen4ExpTextModel: Module {
         let (cos, sin) = rotaryEmb.cosSin(positions: pos, dtype: embeds.dtype)
 
         var hyper = MLX.tiled(embeds, repetitions: [1, 1, hcCount])
-        for (index, layer) in layers.enumerated() {
-            let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
-            hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, dtype: embeds.dtype, cache: layerCache)
-            if let probe {
-                hyper = probe.residual(layer: index, hyper)
+        if let loopBridge, loopBridge.config.numPasses > 1 {
+            hyper = forwardLooped(
+                loopBridge,
+                initialHyper: hyper,
+                inputs: LoopedForwardInputs(
+                    cos: cos,
+                    sin: sin,
+                    tokenIds: pleInputIds,
+                    dtype: embeds.dtype,
+                    cache: cache,
+                    probe: probe
+                )
+            )
+        } else {
+            for (index, layer) in layers.enumerated() {
+                let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
+                hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, dtype: embeds.dtype, cache: layerCache)
+                if let probe {
+                    hyper = probe.residual(layer: index, hyper)
+                }
             }
         }
         if let legacyPLECache, let pleInputIds, configuration.pleNGramSize > 1 {
@@ -381,7 +398,10 @@ public final class Qwen4ExpTextModel: Module {
     }
 
     package func newLayerCaches() -> [any KVCache] {
-        layers.map { layer in
+        if let loopBridge, loopBridge.config.numPasses > 1 {
+            return loopedLayerCaches(bridge: loopBridge)
+        }
+        return layers.map { layer in
             if layer.isLinear {
                 return Qwen4GDNCache()
             }
@@ -533,9 +553,28 @@ public final class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider, Lo
             config: configuration.base,
             pleConvKernelSize: configuration.pleConvKernelSize
         )
+        Qwen4Checkpoint.dequantizeBlockFP8(&mapped, configuredBlockSize: configuration.fp8BlockSize)
         Qwen4Checkpoint.sanitizeMoEAndPLE(&mapped, config: configuration, textPrefix: "model")
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
         return mapped
+    }
+}
+
+extension Qwen4ExpModel: Qwen4LoopedBridgeHost {
+    package var loopBaseConfiguration: Qwen4ExpConfiguration { configuration }
+
+    package func setLoopBridge(_ bridge: Qwen4LoopBridge?) throws(BasaltError) {
+        if let bridge {
+            try bridge.config.validated(
+                numLayers: configuration.base.numHiddenLayers,
+                modelHCCount: configuration.base.hcCount,
+                modelHiddenSize: configuration.base.hiddenSize,
+                pleLayerIndices: configuration.pleMode == .engramMultiHead
+                    ? configuration.engramPLELayerIndices
+                    : (configuration.pleMode == .legacySharded ? [configuration.pleLayerIdx] : [])
+            )
+        }
+        model.loopBridge = bridge
     }
 }
 

@@ -113,7 +113,7 @@ extension ModelFitAnalyzer {
     public static func stackedExperts(in directory: URL) -> StackedExpertsSummary? {
         guard let config = ModelCache.config(at: directory),
               let modelType = config["model_type"] as? String, !modelType.isEmpty,
-              config["gguf_quantization"] == nil, config["qtip"] == nil,
+              config["qtip"] == nil,
               config["flatquant_quantization"] == nil,
               config["lirquant_quantization"] == nil else {
             return nil

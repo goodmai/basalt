@@ -318,6 +318,7 @@ extension Qwen4Checkpoint {
         textPrefix: String
     ) {
         guard config.pleMode == .engramMultiHead, let vocabBase = config.ngramVocabSizeBase else { return }
+        let denseDType = preferredFloatDType(in: out)
         let totalHeads = config.totalEngramHeads
         for (pleOrderIdx, oneBasedLayer) in config.pleLayerIds.enumerated() {
             let layerIdx = oneBasedLayer - 1
@@ -329,14 +330,19 @@ extension Qwen4Checkpoint {
             let offsets = Qwen4PLEHashCore.headOffsets(headVocabSizes: sizes)
             let requiredRows = sizes.reduce(0, +)
             let baseKey = "\(textPrefix).layers.\(layerIdx).ple.ple_embedding.ngram_embedding"
+            let fp8Scale = out.removeValue(forKey: "\(baseKey).weight_scale")
             for suffix in ["weight", "scales", "biases", "global_scale"] {
                 sliceEngramSuffix(
                     &out,
-                    baseKey: baseKey,
-                    suffix: suffix,
-                    sizes: sizes,
-                    offsets: offsets,
-                    requiredRows: requiredRows
+                    spec: EngramSliceSpec(
+                        baseKey: baseKey,
+                        suffix: suffix,
+                        sizes: sizes,
+                        offsets: offsets,
+                        requiredRows: requiredRows,
+                        fp8Scale: suffix == "weight" ? fp8Scale : nil,
+                        denseDType: denseDType
+                    )
                 )
             }
         }
@@ -364,26 +370,85 @@ extension Qwen4Checkpoint {
         return out.removeValue(forKey: "\(baseKey).\(suffix)")
     }
 
-    private static func sliceEngramSuffix(
-        _ out: inout [String: MLXArray],
-        baseKey: String,
-        suffix: String,
-        sizes: [Int],
-        offsets: [Int],
-        requiredRows: Int
-    ) {
-        guard let full = takeCombinedEngramSuffix(&out, baseKey: baseKey, suffix: suffix) else { return }
-        if suffix == "global_scale", full.ndim == 0 || (full.ndim == 1 && full.dim(0) == 1) {
-            for headIdx in sizes.indices {
-                out["\(baseKey).\(headIdx).\(suffix)"] = full
+    private struct EngramSliceSpec {
+        let baseKey: String
+        let suffix: String
+        let sizes: [Int]
+        let offsets: [Int]
+        let requiredRows: Int
+        let fp8Scale: MLXArray?
+        let denseDType: DType
+    }
+
+    private static func sliceEngramSuffix(_ out: inout [String: MLXArray], spec: EngramSliceSpec) {
+        guard let full = takeCombinedEngramSuffix(&out, baseKey: spec.baseKey, suffix: spec.suffix) else { return }
+        if spec.suffix == "global_scale", full.ndim == 0 || (full.ndim == 1 && full.dim(0) == 1) {
+            for headIdx in spec.sizes.indices {
+                out["\(spec.baseKey).\(headIdx).\(spec.suffix)"] = full
             }
             return
         }
-        guard full.ndim >= 1, full.dim(0) >= requiredRows else { return }
-        for headIdx in sizes.indices {
-            let start = offsets[headIdx]
-            let end = start + sizes[headIdx]
-            out["\(baseKey).\(headIdx).\(suffix)"] = full[start ..< end]
+        guard full.ndim >= 1, full.dim(0) >= spec.requiredRows else { return }
+        let scalarScale = spec.fp8Scale.map { $0.size == 1 ? $0.asType(.float32).reshaped([]) : $0.asType(.float32) }
+        for headIdx in spec.sizes.indices {
+            let start = spec.offsets[headIdx]
+            let end = start + spec.sizes[headIdx]
+            let slice = full[start ..< end]
+            if let scalarScale, slice.dtype == .uint8 {
+                out["\(spec.baseKey).\(headIdx).\(spec.suffix)"] = (fromFP8(slice, dtype: .float32) * scalarScale).asType(spec.denseDType)
+            } else {
+                out["\(spec.baseKey).\(headIdx).\(spec.suffix)"] = slice
+            }
         }
+    }
+}
+
+extension Qwen4Checkpoint {
+    static func dequantizeBlockFP8(
+        _ out: inout [String: MLXArray],
+        configuredBlockSize: (Int, Int)?
+    ) {
+        let dtype = preferredFloatDType(in: out)
+        for key in Array(out.keys) where key.hasSuffix(".weight_scale_inv") {
+            guard let scaleInv = out.removeValue(forKey: key) else { continue }
+            let weightKey = String(key.dropLast(".weight_scale_inv".count)) + ".weight"
+            guard let weight = out[weightKey], weight.dtype == .uint8 else { continue }
+            let blockSize = configuredBlockSize ?? inferredFP8BlockSize(weight: weight, scaleInv: scaleInv)
+            if let decoded = try? UniversalSourceReader.dequantizeHFMXFP8(
+                weight, scaleInv: scaleInv, blockSize: blockSize, dtype: dtype
+            ) {
+                out[weightKey] = decoded
+            }
+        }
+        for key in Array(out.keys) where key.hasSuffix(".weight_scale") && !key.contains(".ngram_embedding.") {
+            let weightKey = String(key.dropLast(".weight_scale".count)) + ".weight"
+            guard let weight = out[weightKey], weight.dtype == .uint8,
+                  let scale = out.removeValue(forKey: key) else { continue }
+            let factor = scale.size == 1 ? scale.asType(.float32).reshaped([]) : scale.asType(.float32)
+            out[weightKey] = (fromFP8(weight, dtype: .float32) * factor).asType(dtype)
+        }
+    }
+
+    static func preferredFloatDType(in weights: [String: MLXArray]) -> DType {
+        for key in ["model.embed_tokens.weight", "model.language_model.embed_tokens.weight"] {
+            if let embed = weights[key], embed.dtype.isFloatingPoint { return embed.dtype }
+        }
+        for (key, value) in weights where !key.hasSuffix(".weight_scale_inv") && !key.hasSuffix(".weight_scale") {
+            if value.dtype.isFloatingPoint { return value.dtype }
+        }
+        return .bfloat16
+    }
+
+    private static func inferredFP8BlockSize(weight: MLXArray, scaleInv: MLXArray) -> (Int, Int) {
+        guard weight.ndim >= 2, scaleInv.ndim >= 2 else { return (128, 128) }
+        let (m, n) = (weight.dim(-2), weight.dim(-1))
+        let (sm, sn) = (scaleInv.dim(-2), scaleInv.dim(-1))
+        if sm == (m + 127) / 128, sn == (n + 127) / 128 {
+            return (128, 128)
+        }
+        if sm == m, sn == (n + 31) / 32 {
+            return (1, 32)
+        }
+        return (128, 128)
     }
 }

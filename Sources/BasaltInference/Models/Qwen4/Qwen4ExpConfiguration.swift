@@ -86,6 +86,7 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
     public var latentSize: Int?
     public var latentGroups: Int
     public var expertLabels: [Int]?
+    public var weightBlockSize: [Int]?
 
     enum OuterKeys: String, CodingKey {
         case textConfig = "text_config"
@@ -93,6 +94,8 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         case mtp
         case mtpNumHiddenLayers = "mtp_num_hidden_layers"
         case mtpUseDedicatedEmbeddings = "mtp_use_dedicated_embeddings"
+        case quantizationConfig = "quantization_config"
+        case quantization
     }
 
     enum MoEAndPLEKeys: String, CodingKey {
@@ -125,6 +128,8 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         case latentSize = "latent_size"
         case latentGroups = "latent_groups"
         case expertLabels = "expert_labels"
+        case quantizationConfig = "quantization_config"
+        case quantization
     }
 
     public init(from decoder: Decoder) throws {
@@ -167,6 +172,15 @@ public struct Qwen4ExpConfiguration: Codable, Sendable {
         self.latentSize = extras.latentSize
         self.latentGroups = extras.latentGroups
         self.expertLabels = extras.expertLabels
+        self.weightBlockSize = extras.weightBlockSize
+    }
+}
+
+private struct Qwen4BlockSizeProbe: Decodable {
+    let weightBlockSize: [Int]?
+
+    enum CodingKeys: String, CodingKey {
+        case weightBlockSize = "weight_block_size"
     }
 }
 
@@ -201,6 +215,7 @@ extension Qwen4ExpConfiguration {
         let latentSize: Int?
         let latentGroups: Int
         let expertLabels: [Int]?
+        let weightBlockSize: [Int]?
     }
 
     private static func decodeMoEFields(from c: KeyedDecodingContainer<MoEAndPLEKeys>) throws -> DecodedMoE {
@@ -250,12 +265,17 @@ extension Qwen4ExpConfiguration {
     ) throws -> DecodedExtras {
         let innerLMOnly = try text.decodeIfPresent(Bool.self, forKey: .languageModelOnly)
         let outerLMOnly = try outer.decodeIfPresent(Bool.self, forKey: .languageModelOnly)
+        let blockProbe = (try? text.decodeIfPresent(Qwen4BlockSizeProbe.self, forKey: .quantizationConfig))
+            ?? (try? text.decodeIfPresent(Qwen4BlockSizeProbe.self, forKey: .quantization))
+            ?? (try? outer.decodeIfPresent(Qwen4BlockSizeProbe.self, forKey: .quantizationConfig))
+            ?? (try? outer.decodeIfPresent(Qwen4BlockSizeProbe.self, forKey: .quantization))
         return DecodedExtras(
             languageModelOnly: innerLMOnly ?? outerLMOnly ?? false,
             mtpConfig: try decodeMTP(outer: outer, text: text),
             latentSize: try text.decodeIfPresent(Int.self, forKey: .latentSize),
             latentGroups: try text.decodeIfPresent(Int.self, forKey: .latentGroups) ?? 1,
-            expertLabels: try text.decodeIfPresent([Int].self, forKey: .expertLabels)
+            expertLabels: try text.decodeIfPresent([Int].self, forKey: .expertLabels),
+            weightBlockSize: blockProbe?.weightBlockSize
         )
     }
 
@@ -313,6 +333,11 @@ extension Qwen4ExpConfiguration {
             try c.encode(latentGroups, forKey: .latentGroups)
             try c.encodeIfPresent(expertLabels, forKey: .expertLabels)
         }
+    }
+
+    public var fp8BlockSize: (Int, Int)? {
+        guard let weightBlockSize, weightBlockSize.count >= 2 else { return nil }
+        return (max(1, weightBlockSize[0]), max(1, weightBlockSize[1]))
     }
 
     public var pleMode: Qwen4PLEMode {

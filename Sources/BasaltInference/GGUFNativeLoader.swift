@@ -35,6 +35,7 @@ enum GGUFNativeLoader {
 
     static func loadContainer(from directory: URL, tokenizerLoader: any TokenizerLoader) async throws -> ModelContainer? {
         guard let entries = entries(in: directory) else { return nil }
+        await MLXInferenceEngine.registerAliases()
         let configuration = try Data(contentsOf: directory.appending(component: "config.json"))
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configuration)
         var failure: (any Error)?

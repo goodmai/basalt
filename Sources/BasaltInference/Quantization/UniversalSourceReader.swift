@@ -159,8 +159,8 @@ package enum UniversalSourceReader {
                 totalBytes: bytes,
                 requiresCanonicalDecode: true)
         }
-        if quantMethod == "mxfp8" || mode == "mxfp8" {
-            let isHF = hasWeightScaleInv(in: directory) || (quantMethod == "mxfp8" && quant["mode"] == nil)
+        if quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory)) {
+            let isHF = hasWeightScaleInv(in: directory) || ((quantMethod == "mxfp8" || quantMethod == "fp8") && quant["mode"] == nil)
             return DetectedSourceCheckpoint(
                 format: isHF ? "hf:mxfp8" : "mxfp8",
                 effectiveBPW: 8.25,

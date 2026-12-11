@@ -117,8 +117,9 @@ extension MLXInferenceEngine {
             logger.info("Experimental NF4 native weights: \(directory.lastPathComponent) runs NormalFloat 4-bit blocks on basalt's Metal kernels")
             return nf4
         }
-        if let native = try await GGUFNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
-            logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
+        if let native = try await loadGGUFNativeContainer(
+            from: directory, workingSetBudget: workingSetBudget, kvBytes: kvBytes
+        ) {
             return native
         }
         if let edge0 = try await Edge0PackReader.loadContainer(
@@ -134,6 +135,35 @@ extension MLXInferenceEngine {
             return w4a8
         }
         return nil
+    }
+
+    private func loadGGUFNativeContainer(
+        from directory: URL, workingSetBudget: ByteCount, kvBytes: ByteCount
+    ) async throws -> ModelContainer? {
+        guard GGUFNativeLoader.entries(in: directory) != nil else { return nil }
+        let resolvedStreaming = ModelFitAnalyzer.autoExpertStreaming(
+            directory: directory,
+            workingSetBudget: workingSetBudget,
+            kvBytes: kvBytes,
+            explicit: configuration.expertStreaming,
+            disabled: configuration.disableExpertStreaming
+        )
+        if let expertStreaming = resolvedStreaming {
+            if let streamed = try await ExpertStreamingLoader.loadContainer(
+                from: directory, streaming: expertStreaming, kvBytes: kvBytes, tokenizerLoader: DefaultTokenizerLoader()
+            ) {
+                logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) streams routed experts with i-quant/k-quant Metal kernels")
+                return streamed
+            }
+            if configuration.expertStreaming != nil {
+                logger.warn("--expert-streaming: \(directory.lastPathComponent) has no routed experts to stream; it loads resident")
+            }
+        }
+        guard let native = try await GGUFNativeLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) else {
+            return nil
+        }
+        logger.info("Experimental GGUF native weights: \(directory.lastPathComponent) runs its i-quant and k-quant blocks on basalt's Metal kernels")
+        return native
     }
 
     private func loadMACaQContainer(

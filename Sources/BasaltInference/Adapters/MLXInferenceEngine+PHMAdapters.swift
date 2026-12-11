@@ -489,6 +489,13 @@ private enum CustomAdapterDirectoryLoader {
         if EditAdapter.isEditAdapterDirectory(directory) {
             return try loadApprovedEditAdapter(at: directory, refused: refused)
         }
+        if LoopedQwen4AdapterContainer.isLoopedQwen4Directory(directory) {
+            do {
+                return try LoopedQwen4AdapterContainer.from(directory: directory)
+            } catch {
+                throw refused("invalid Looped-Qwen4 adapter directory: \(MLXInferenceEngine.briefly(error))")
+            }
+        }
         if LongLoRAAdapterContainer.isLongLoRADirectory(directory) {
             do {
                 return try LongLoRAAdapterContainer.from(directory: directory)

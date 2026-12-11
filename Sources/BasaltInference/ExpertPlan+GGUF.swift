@@ -7,7 +7,10 @@ import MLXNN
 extension ExpertPlan {
     init(model: any LanguageModel, ggufURLs: [URL], modelType: String) throws(BasaltError) {
         var tensorsByTarget: [String: (fileIndex: Int, tensor: GGUFTensor)] = [:]
-        let layout: any GGUFTensorLayout = GGUFQwen4ExpLayout()
+        let prefix = model is Qwen4MoeVLModel ? "model.language_model." : "model."
+        let layout: any GGUFTensorLayout = GGUFQwen3NextLayout.matches(architecture: modelType)
+            ? GGUFQwen3NextLayout(keyHeads: 1, valueHeads: 1, keyHeadDim: 1, valueHeadDim: 1, prefix: prefix)
+            : GGUFQwen4ExpLayout(prefix: prefix)
         for (idx, url) in ggufURLs.enumerated() {
             let file = try GGUFFile(url: url)
             for tensor in file.tensors {

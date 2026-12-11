@@ -60,14 +60,21 @@ package struct GGUFImporter: Sendable {
         guard keys > 0, values > 0, keyDim > 0, valueDim > 0, values % keys == 0 else {
             throw BasaltError.modelConfigurationInvalid(path: path, reason: "linear attention heads must be positive and value heads a multiple of key heads (\(keys) key, \(values) value)")
         }
-        if let modelType, GGUFQwen4ExpLayout.ggufArchitectures.contains(modelType) || modelType == "qwen4_edge" {
+        if let modelType, GGUFQwen4ExpLayout.ggufArchitectures.contains(modelType) {
             let interval = (text["full_attention_interval"] as? Int) ?? 4
             guard interval > 0 else {
                 throw BasaltError.modelConfigurationInvalid(path: path, reason: "full_attention_interval must be positive (\(interval))")
             }
+            let firstPLE = (text["ple_layer_ids"] as? [Int])?.first.map { max(0, $0 - 1) }
+                ?? (text["ple_layer_idx"] as? Int).map { max(0, $0) }
+                ?? 0
             return GGUFQwen4ExpLayout(
                 keyHeads: keys, valueHeads: values, keyHeadDim: keyDim, valueHeadDim: valueDim,
-                fullAttentionInterval: interval, prefix: prefix)
+                fullAttentionInterval: interval, prefix: "model."
+            )
+            .withHiddenLayers(text["num_hidden_layers"] as? Int)
+            .withHyperConnection(count: (text["hc_count"] as? Int) ?? 4, lowrank: (text["hc_lowrank"] as? Int) ?? 256)
+            .withFirstPLELayer(firstPLE)
         }
         if modelType == GGUFQwen3NextLayout.modelType {
             let interval = (text["full_attention_interval"] as? Int) ?? 4
@@ -102,20 +109,23 @@ package struct GGUFImporter: Sendable {
                file.tensor(String(tensor.name.dropLast(".pre_scale".count)) + ".weight") != nil {
                 continue
             }
-            if isConsumedQwen3NextCompanion(tensor.name) {
+            if isConsumedQwen3NextCompanion(tensor.name) || isConsumedQwen4ExpCompanion(tensor.name) {
                 continue
             }
             guard let plan = layout.plan(tensor) else {
                 summary.skipped.append(tensor.name)
                 continue
             }
-            let result = try importQwen3NextSplit(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
-                ?? importTensorArrays(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
-            if let lq = result.layerQuant { layers[lq.base] = lq.quant }
-            if let nat = result.native { natives[nat.base] = nat.entry }
-            summary.tensors += 1
-            summary.bytes += result.arrays.values.reduce(0) { $0 + $1.nbytes }
-            try writer.add(result.arrays)
+            let results = try importQwen4ExpFused(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
+                ?? [try importQwen3NextSplit(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)
+                    ?? importTensorArrays(tensor, plan: plan, macaqBlock: macaqBlock, summary: &summary)]
+            for result in results {
+                if let lq = result.layerQuant { layers[lq.base] = lq.quant }
+                if let nat = result.native { natives[nat.base] = nat.entry }
+                summary.tensors += 1
+                summary.bytes += result.arrays.values.reduce(0) { $0 + $1.nbytes }
+                try writer.add(result.arrays)
+            }
         }
         _ = try writer.finish()
         try writeConfig(template: template, output: output, layers: layers, natives: natives)
@@ -147,11 +157,13 @@ package struct GGUFImporter: Sendable {
             return ImportedTensorResult(arrays: built, native: (base, entry), layerQuant: nil)
         }
         let bits = resolvedQuantBits(for: tensor, plan: plan)
-        let arrays = convert(tensor, plan, bits: bits, preScale: preTensor, macaqBlock: macaqBlock)
+        let effectiveGroup = resolvedAffineGroupSize(forColumns: tensor.dims.first ?? 0)
+        let effectiveBits = effectiveGroup != nil ? bits : nil
+        let arrays = convert(tensor, plan, bits: effectiveBits, preScale: preTensor, macaqBlock: macaqBlock)
         var layerQuant: (base: String, quant: LayerQuant)?
-        if let bits {
-            layerQuant = (base, LayerQuant(bits: bits, groupSize: groupSize))
-            summary.bits[bits, default: 0] += 1
+        if let effectiveBits, let effectiveGroup {
+            layerQuant = (base, LayerQuant(bits: effectiveBits, groupSize: effectiveGroup))
+            summary.bits[effectiveBits, default: 0] += 1
         }
         return ImportedTensorResult(arrays: arrays, native: nil, layerQuant: layerQuant)
     }
@@ -206,12 +218,20 @@ extension GGUFImporter {
         let targetDense: DType = plan.target.hasSuffix(".softmax_offset")
             || plan.target.hasSuffix(".expert_bias")
             || plan.target.hasSuffix(".value_res_lambda") ? .float32 : dense
-        guard let bits else { return [plan.target: weight.asType(targetDense)] }
-        let (wq, scales, biases) = quantized(weight.asType(.bfloat16), groupSize: groupSize, bits: bits)
+        guard let bits, let effectiveGroup = resolvedAffineGroupSize(forColumns: weight.dim(-1)) else {
+            return [plan.target: weight.asType(targetDense)]
+        }
+        let (wq, scales, biases) = quantized(weight.asType(.bfloat16), groupSize: effectiveGroup, bits: bits)
         let base = String(plan.target.dropLast(".weight".count))
         var arrays = [plan.target: wq, base + ".scales": scales]
         if let biases { arrays[base + ".biases"] = biases }
         return arrays
+    }
+
+    func resolvedAffineGroupSize(forColumns columns: Int) -> Int? {
+        guard columns > 0 else { return nil }
+        if columns.isMultiple(of: groupSize) { return groupSize }
+        return [64, 32].first { columns.isMultiple(of: $0) }
     }
 
     private func applyTransform(_ weight: MLXArray, plan: GGUFTensorPlan, tensor: GGUFTensor, rows: Int) -> MLXArray {
@@ -231,7 +251,12 @@ extension GGUFImporter {
         case .vHeadColumns:
             return weight.take(MLXArray(layout.tiledToGrouped(layout.valueHeadDim).map(Int32.init)), axis: 1)
         case .convChannels(let from):
-            return Self.regroupRows(Self.squeezeConvWeight(weight), from: from, order: layout.tiledToGrouped(layout.valueHeadDim)).expandedDimensions(axis: -1)
+            let squeezed = Self.squeezeConvWeight(weight)
+            let order = layout.tiledToGrouped(layout.valueHeadDim)
+            let regrouped = (from == 0 && squeezed.dim(0) != order.count)
+                ? squeezed
+                : Self.regroupRows(squeezed, from: from, order: order)
+            return regrouped.expandedDimensions(axis: -1)
         }
     }
 
@@ -268,14 +293,7 @@ extension GGUFImporter {
 extension GGUFImporter {
     func writeConfig(template: URL, output: URL, layers: [String: LayerQuant], natives: [String: GGUFNativeLoader.Entry]) throws {
         var config = try JSONSerialization.jsonObject(with: Data(contentsOf: template.appending(component: "config.json"))) as? [String: Any] ?? [:]
-        if layout is GGUFMuseGlimmerLayout {
-            if let textConfig = config["text_config"] as? [String: Any] {
-                for (key, value) in textConfig where config[key] == nil { config[key] = value }
-                config["text_config"] = nil
-            }
-            config["vision_config"] = nil
-            config["model_type"] = MuseGlimmerTextModel.modelType
-        }
+        flattenLayoutTemplate(&config)
         (config["quantization"], config["quantization_config"]) = (nil, nil)
         if !layers.isEmpty {
             let common = Dictionary(layers.values.map { ($0, 1) }, uniquingKeysWith: +).max { $0.value < $1.value }?.key
@@ -295,6 +313,30 @@ extension GGUFImporter {
             guard lowered != "config.json", !lowered.hasSuffix(".safetensors"), !lowered.hasSuffix(".safetensors.index.json"), lowered != "readme.md" else { continue }
             try FileManager.default.copyItem(at: template.appending(component: name).resolvingSymlinksInPath(), to: output.appending(component: name))
         }
+    }
+
+    private func flattenLayoutTemplate(_ config: inout [String: Any]) {
+        if layout is GGUFMuseGlimmerLayout {
+            if let textConfig = config["text_config"] as? [String: Any] {
+                for (key, value) in textConfig where config[key] == nil { config[key] = value }
+                config["text_config"] = nil
+            }
+            config["vision_config"] = nil
+            config["model_type"] = MuseGlimmerTextModel.modelType
+            return
+        }
+        guard layout is GGUFQwen4ExpLayout else { return }
+        let hadWrapper = config["text_config"] != nil || config["vision_config"] != nil
+        if let textConfig = config["text_config"] as? [String: Any] {
+            for (key, value) in textConfig where config[key] == nil { config[key] = value }
+            if let textType = textConfig["model_type"] as? String { config["model_type"] = textType }
+            config["text_config"] = nil
+        }
+        if (config["model_type"] as? String) == Qwen4ExpModel.moeModelType {
+            config["model_type"] = Qwen4ExpModel.moeTextModelType
+        }
+        config["vision_config"] = nil
+        if hadWrapper { config["language_model_only"] = true }
     }
 
     static func squeezeConvWeight(_ weight: MLXArray) -> MLXArray {
