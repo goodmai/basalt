@@ -149,7 +149,7 @@ Privacy: all clients share one prefix tree, and `cached_tokens` reveals how many
 
 Categories come from a row's `category`, or else from its id up to the last `-` (`code-03` → `code`). A pack whose tokenizer file has another sha256 than the reference's is scored only if the reference's prompt tokens round-trip through its tokenizer, and a reference using a token id outside the pack's vocabulary is refused.
 
-## Model X-Ray / Glass-Box (`basalt xray`)
+## Model X-Ray (Glass-Box) (`basalt xray` / `glassbox`)
 
 Model X-Ray (Glass-Box) interpretability, circuit inference, and additive attribution subcommands (`xray` / `glassbox`, see [research tools](research-tools.md)):
 

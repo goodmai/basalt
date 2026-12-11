@@ -124,7 +124,7 @@
       ]
     },
     {
-      "architectureClass" : "Hybrid RDA + NoPE Gated MLA + Helmert mHC + SiTU + effort steering, MoE (128 experts, top-6)",
+      "architectureClass" : "Hybrid RDA + NoPE Gated MLA + Helmert mHC + SiTU, MoE (128 experts, top-6)",
       "fixturePath" : "Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-mini-mlx.json",
       "hfURL" : "https://huggingface.co/KRAFTON/Raon-1-mini-mlx",
       "klTolerance" : 0.001,

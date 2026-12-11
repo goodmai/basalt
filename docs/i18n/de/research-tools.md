@@ -1,8 +1,8 @@
-# Model-X-Ray und Forschungswerkzeuge (#328)
+# Model X-Ray (Glass-Box) und Forschungswerkzeuge (#328)
 
 > Languages: [English](../../research-tools.md) · [Русский](../ru/research-tools.md) · [中文](../zh/research-tools.md) · [Español](../es/research-tools.md) · [Français](../fr/research-tools.md) · [日本語](../ja/research-tools.md) · **Deutsch** · [한국어](../ko/research-tools.md) · [Bahasa Indonesia](../id/research-tools.md)
 
-Der MCP-Server von Basalt kann zeigen, was das geladene Modell intern tut, und kleine, umkehrbare Experimente darauf ausführen. Die schreibgeschützten X-Ray-Werkzeuge sind immer aufgeführt. Die Experimentierwerkzeuge werden nur dann aufgeführt und akzeptiert, wenn der Server mit `basalt serve --mcp --research-tools` gestartet wurde.
+Der MCP-Server von Basalt und die CLI `basalt xray` (`glassbox`) stellen Werkzeuge für Model X-Ray (Glass-Box) bereit, die zeigen, was das geladene Modell intern tut, und kleine, umkehrbare Experimente darauf ausführen. Die schreibgeschützten X-Ray (Glass-Box)-Werkzeuge sind immer aufgeführt. Die Experimentierwerkzeuge werden nur dann aufgeführt und akzeptiert, wenn der Server mit `basalt serve --mcp --research-tools` gestartet wurde.
 
 Jeder Aufruf läuft mit Hintergrundpriorität durch das Generation-Gate, sodass Benutzeranfragen stets Vorrang haben. Antworten sind begrenzt: zurückgegeben werden Statistiken und kleine Slices, niemals ein ganzer Tensor oder eine vollständige Aufmerksamkeitsmatrix.
 
@@ -10,7 +10,7 @@ Jeder Aufruf läuft mit Hintergrundpriorität durch das Generation-Gate, sodass 
 
 Die Beispiele zeigen jeweils das `arguments`-Objekt eines MCP-`tools/call`-Aufrufs.
 
-### Schreibgeschütztes X-Ray
+### Schreibgeschütztes X-Ray (Glass-Box)
 
 | Werkzeug | Was es zurückgibt | Beispielargumente |
 |---|---|---|
@@ -174,5 +174,6 @@ Noch nicht verdrahtet: die System-One-Auslesung als Auslöser oder Labeller, ges
 
 - **Automatische BOS-Behandlung in rohen X-Ray-Traces (`#630`):** `trace_run`, `trace_tokens`, `experiment_compare`, `contrast`, `activation_contrast`, `steer_search` und `TokenAttribution` teilen sich `ModelProbe.encoded(_:_:)`, sodass Tokenizer, deren `encode(addSpecialTokens: true)` kein `bosToken` einfügt (wie etwa Gemma 4), dennoch `<bos>` an Position 0 erhalten und BOS-Attention-Sink-Layer (`L43–L56`) ohne doppeltes BOS bewahrt bleiben.
 - **Tokenweise Logprobs, Attribution & Halluzinationsrisiko (`#613`, `#614`):** `POST /v1/xray/tokens` und Generierungsrouten stellen tokenweise Logprobs, Top-k-Entropie, Layer-/Head-/MoE-Attribution und Halluzinationsrisiko-Signale bereit.
+- **Monograph-3-Suite Model X-Ray (Glass-Box) / `xray` (`glassbox`) (`#1175`–`#1204`):** 28/28 Appendix-C-Mechanismen über `basalt xray` (`glassbox`), `basalt additive`, MCP-Tools (`additive_model`, `additive_neural`, Gruppe `xray`) und `POST /v1/xray/*` / `/v1/explain/*` / `/v1/additive/*`.
 - **Mechanistische Chirurgie & Einfluss-Attribution (`#600`, `#622`):** GQA-KV-Gruppen-Patching, kognitive Nullraum-Projektion, Anti-Steering-Guard, `MAO-SNMF`-Feature-Zerlegung, `Score d'influence`-Head-Attribution (`HeadInfluenceCore`) und temperatur-skaliertes Routing (`CalibratedRouterGate`).
 - **HITL-Governance (`#626`):** `HITLGovernanceCore` / `HITLApprovalActor` sichern wirkungsmächtige MCP-Aktionen über `/v1/mcp/approvals`, gekoppelt mit dem LAAS-CNRS `SymbolicKnowledgeGraph`.

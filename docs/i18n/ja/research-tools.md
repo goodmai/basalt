@@ -1,8 +1,8 @@
-# モデル X-ray と研究ツール (#328)
+# Model X-Ray (Glass-Box) — モデル X-ray と研究ツール (#328)
 
 > Languages: [English](../../research-tools.md) · [Русский](../ru/research-tools.md) · [中文](../zh/research-tools.md) · [Español](../es/research-tools.md) · [Français](../fr/research-tools.md) · **日本語** · [Deutsch](../de/research-tools.md) · [한국어](../ko/research-tools.md) · [Bahasa Indonesia](../id/research-tools.md)
 
-Basalt の MCP サーバーは、読み込まれているモデルが何をしているかを可視化し、小規模で可逆的な実験を実行できます。読み取り専用の X-ray ツールは常に公開されます。実験用ツールは、サーバーを `basalt serve --mcp --research-tools` で起動した場合にのみ一覧表示され、呼び出しが受け付けられます。
+Basalt の MCP サーバーおよび `basalt xray`（`glassbox`）CLI は、読み込まれているモデルが何をしているかを可視化し、小規模で可逆的な実験を実行する Model X-Ray (Glass-Box) ツールを提供します。読み取り専用の X-Ray (Glass-Box) ツールは常に公開されます。実験用ツールは、サーバーを `basalt serve --mcp --research-tools` で起動した場合にのみ一覧表示され、呼び出しが受け付けられます。
 
 すべての呼び出しは生成ゲートを通じてバックグラウンド優先度で実行されるため、ユーザーからのリクエストが常に優先されます。レスポンスはサイズ制限されており、統計値や小さなスライスのみを返し、テンソル全体やアテンション行列全体を返すことはありません。
 
@@ -175,5 +175,6 @@ Basalt の MCP サーバーは、読み込まれているモデルが何をし�
 
 - **生 X-Ray トレースにおける自動 BOS 処理 (`#630`):** `trace_run`、`trace_tokens`、`experiment_compare`、`contrast`、`activation_contrast`、`steer_search`、および `TokenAttribution` が `ModelProbe.encoded(_:_:)` を共有するようになり、`encode(addSpecialTokens: true)` が `bosToken` を省略するトークナイザ（Gemma 4 など）でも位置 0 に `<bos>` が付与され、二重 BOS を起こさずに BOS アテンションシンク層（`L43–L56`）が保持されます。
 - **トークンごとの logprobs、帰属解析 & ハルシネーションリスク (`#613`、`#614`):** `POST /v1/xray/tokens` および生成ルートが、トークンごとの logprobs、top-k エントロピー、レイヤー/ヘッド/MoE 帰属、ハルシネーションリスクシグナルを公開します。
+- **モノグラフ 3 Model X-Ray (Glass-Box) / `xray` (`glassbox`) スイート (`#1175`–`#1204`):** `basalt xray` (`glassbox`)、`basalt additive`、MCP ツール（`additive_model`、`additive_neural`、グループ `xray`）、および `POST /v1/xray/*` / `/v1/explain/*` / `/v1/additive/*` で Appendix C の 28/28 手法を提供。
 - **メカニズム手術 & 影響度帰属 (`#600`、`#622`):** GQA KV グループパッチング、認知ヌルスペース射影、アンチステアリングガード、`MAO-SNMF` 特徴量分解、`Score d'influence` ヘッド帰属（`HeadInfluenceCore`）、および温度スケーリングルーティング（`CalibratedRouterGate`）。
 - **HITL ガバナンス (`#626`):** `HITLGovernanceCore` / `HITLApprovalActor` が、LAAS-CNRS `SymbolicKnowledgeGraph` と連携して `/v1/mcp/approvals` 経由で高影響な MCP アクションにゲート制御をかけます。

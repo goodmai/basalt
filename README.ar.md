@@ -2,20 +2,20 @@
 
 # basalt — جهاز Mac الخاص بك أصبح الآن مختبر الذكاء الاصطناعي.
 
-> شغّل ودرّب وكمِّم وركّب وحلّل من الداخل نماذج اللغة الكبيرة المفتوحة (LLMs) ونماذج التحويل العصبي للنص إلى كلام (TTS) والتعرف على الكلام (ASR) والتعرف الضوئي على النصوص (OCR) ونماذج الرؤية (مع هياكل أولية للصور والفيديو وTTS) على Apple Silicon. ملف تنفيذي واحد بلغة Swift 6.4 يتحدث **واجهات OpenAI API وAnthropic API وMCP**، ويعلوه تطبيق أصيل لنظام macOS 27 Liquid Glass. دون Python وقت التشغيل، ودون اتصال بالسحابة إلا إذا طلبت ذلك.
+> شغّل ودرّب وكمِّم وركّب وحلّل من الداخل نماذج اللغة الكبيرة (LLMs) ونماذج الرؤية (VLMs) ونماذج الصور والفيديو والموسيقى (DiT) والتجزئة وTTS وASR وOCR المفتوحة على Apple Silicon. ملف تنفيذي واحد بلغة Swift 6.4 يتحدث **OpenAI API وAnthropic API وMCP**، ويعلوه تطبيق أصيل لنظام macOS 27 Liquid Glass. دون Python وقت التشغيل ودون سحابة إلا بطلبك.
 
-[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **العربية** · [Kiswahili](README.sw.md) · **[Website — bas-alt.vercel.app](https://bas-alt.vercel.app)**
+[English](README.md) · [Русский](README.ru.md) · [中文](README.zh.md) · [Español](README.es.md) · [Français](README.fr.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [한국어](README.ko.md) · [Bahasa Indonesia](README.id.md) · **العربية** · [Kiswahili](README.sw.md) · **[الموقع — bas-alt.vercel.app](https://bas-alt.vercel.app)**
 
-> **Not affiliated with [jesdga95/basalt](https://github.com/jesdga95/basalt).** This project — goodmai/basalt, Swift and MLX for Apple Silicon, in development since April 2026 — is unrelated to the C++/CUDA inference engine for NVIDIA GPUs that took the same name in October 2026. We will move to a new name in a later release.
+> **غير مرتبط بمشروع [jesdga95/basalt](https://github.com/jesdga95/basalt).** هذا المشروع (`goodmai/basalt` بلغة Swift وMLX لأجهزة Apple Silicon منذ أبريل 2026) لا علاقة له بمحرك C++/CUDA لبطاقات NVIDIA الذي حمل الاسم نفسه في أكتوبر 2026، وسننتقل إلى اسم جديد في إصدار لاحق.
 
-📖 **المونوغراف 1:** [تطور معماريات الشبكات العصبية، 1958–2027](docs/monograph/evo.ar.md) تأليف Aleksei Boklag، باللغات الرسمية الست للأمم المتحدة ([الكل](docs/monograph/README.md)) · **كتاب التمارين:** ما يشغّله `basalt` فعليًا منها، قائمة التحقق [#816](https://github.com/goodmai/basalt/issues/816)
+📖 **المونوغراف 1:** [تطور معماريات الشبكات العصبية، 1958–2027](docs/monograph/evo.ar.md) تأليف Aleksei Boklag، بـ 9 لغات ([الكل](docs/monograph/README.md)) · قائمة [#816](https://github.com/goodmai/basalt/issues/816)
 
-📖 **المونوغراف 2:** [التطور الزمني لأساليب الضبط الدقيق للشبكات العصبية، 2018–2027](docs/monograph/finetune.ar.md) تأليف Aleksei Boklag، باللغات الرسمية الست للأمم المتحدة ([الكل](docs/monograph/README.md)) · **كتاب التمارين:** ما يشغّله `basalt` فعليًا منها، قائمة التحقق [#1075](https://github.com/goodmai/basalt/issues/1075)
+📖 **المونوغراف 2:** [التطور الزمني لأساليب الضبط الدقيق، 2018–2027](docs/monograph/finetune.ar.md) تأليف Aleksei Boklag، بـ 9 لغات ([الكل](docs/monograph/README.md)) · قائمة [#1075](https://github.com/goodmai/basalt/issues/1075)
 
-📖 **المونوغراف 3:** [القابلية للتفسير عبر تفاعلات السمات والنماذج الجمعية، 2006–2027](docs/monograph/additive.ar.md) تأليف Aleksei Boklag، باللغات الرسمية الست للأمم المتحدة ([الكل](docs/monograph/README.md)) · **كتاب التمارين:** ما يشغّله `basalt` فعليًا منها، قائمة التحقق [#1175](https://github.com/goodmai/basalt/issues/1175)
+📖 **المونوغراف 3:** [القابلية للتفسير عبر تفاعلات السمات والنماذج الجمعية، 2006–2027](docs/monograph/additive.ar.md) تأليف Aleksei Boklag، بـ 9 لغات ([الكل](docs/monograph/README.md)) · قائمة [#1175](https://github.com/goodmai/basalt/issues/1175)
 
 [![Website](https://img.shields.io/badge/website-bas--alt.vercel.app-FF5E36.svg)](https://bas-alt.vercel.app)
-[![Release v0.17.0](https://img.shields.io/badge/release-v0.17.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.17.0)
+[![Release v0.18.0](https://img.shields.io/badge/release-v0.18.0-0A84FF.svg)](https://github.com/goodmai/basalt/releases/tag/v0.18.0)
 [![CI Release](https://github.com/goodmai/basalt/actions/workflows/release.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/release.yml)
 [![Security Audit](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/security-audit.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-black.svg)](LICENSE)
@@ -23,217 +23,80 @@
 [![mlx-community LLM/VLM loadable](https://img.shields.io/badge/mlx--community%20LLM%2FVLM-82%25%20loadable-0A84FF.svg)](scripts/hf_model_coverage.swift)
 [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6%20Run%20with%20Basalt-1--click-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?lang=en)
 
-[![Platform](https://img.shields.io/badge/platform-macOS%2027%2B%20%C2%B7%20Apple%20Silicon-black.svg)](docs/install.md#requirements)
-[![Swift 6.4](https://img.shields.io/badge/Swift-6.4-black.svg)](Package.swift)
-[![Homebrew](https://img.shields.io/badge/brew-goodmai%2Fbasalt%2Fbasalt-black.svg)](docs/install.md#install-with-homebrew)
-[![Ladder](https://img.shields.io/badge/ladder-6%20tasks-black.svg)](docs/benchmarks.md#benchmarks)
-[![ARC-AGI](https://img.shields.io/badge/ARC--AGI-pass%402-black.svg)](docs/benchmarks.md#benchmarks)
+<p align="center"><img src="images/models-hive.svg" alt="نماذج مفتوحة يشغّلها basalt" width="240"></p>
 
-[![Quality Metrics](https://github.com/goodmai/basalt/actions/workflows/quality-metrics.yml/badge.svg)](https://github.com/goodmai/basalt/actions/workflows/quality-metrics.yml)
-[![Concurrency Hatches](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/concurrency-hatches.json)](scripts/concurrency-hatches.allow)
-[![Tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/swift-testing.json)](Tests/BasaltTests)
-[![Files ≤600 LOC](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/file-size.json)](scripts/check_size_limits.swift)
-[![Crash Traps](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/crash-traps.json)](scripts/check_quality_metrics.swift)
-[![L10n EN/RU](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/l10n-parity.json)](Localization)
-[![Supply Chain](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/supply-chain.json)](.github/workflows/quality-metrics.yml)
-[![Golden Logits](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/goodmai/basalt/badges/golden-logits.json)](Tests/BasaltTests/Fixtures/ReferenceLogits)
+**خمس قدرات في مستودع واحد:** خادم استدلال محلي (OpenAI/Anthropic/MCP)، محوّل تكميم شامل وتدريب LoRA/PV-MACaQ، تنسيق متعدد النماذج `basalt compose`، مجهر فوري **Model X-Ray (Glass-Box)** (`xray` / `glassbox`)، وتطبيق أصيل لنظام macOS 27 Liquid Glass.
 
-<p align="center"><img src="images/models-hive.svg" alt="نماذج مفتوحة يشغّلها basalt: Qwen, Gemma, Ornith, gpt-oss, DeepSeek, Llama" width="240"></p>
-<p align="center"><sub>يشغّل نماذج مفتوحة الأوزان على Apple Silicon. المتحقَّق من قيم logits لها هنا: Gemma 4 وQwen3.8 وLFM2.5 (الجدول أدناه)؛ والمقاسة والمحزَّمة في <a href="https://huggingface.co/goodmai">huggingface.co/goodmai</a>: Ornith وBonsai وQwen3.6-35B-A3B وDeepSeek-OCR-2 وOpenJev وLaya (انظر <a href="docs/models.md#verified-models">جدول النماذج</a>)؛ بينما تتوافق gpt-oss وLlama مع MLX. الشعارات علامات تجارية لمالكيها وتُعرض لبيان التوافق فقط. نماذج Anthropic مغلقة الأوزان ولذلك لا تظهر هنا؛ وتُدعَم <i>واجهة</i> Anthropic ليتواصل Claude Code مع نموذج محلي.</sub></p>
+### الجديد في الإصدار v0.18.0 ([سجل التغييرات](CHANGELOG.md))
 
-**خمس قدرات في مستودع واحد:** خادم استدلال محلي تتخاطب معه أدواتك مباشرة، تقطير LoRA وضبط ما بعد التكميم، مكافئ `docker-compose` للأنظمة متعددة النماذج، مجهر `Model X-Ray (Glass-Box)` حي لمراقبة ما يجري داخل النموذج، وتطبيق Mac أصيل يضع كل ذلك على بُعد اختصار لوحة مفاتيح واحد.
+- **نماذج Wave-2 Top-25 متحقق منها بأوزان حقيقية ([#1254](https://github.com/goodmai/basalt/issues/1254), [#1258](https://github.com/goodmai/basalt/issues/1258), [#1260](https://github.com/goodmai/basalt/issues/1260), [#1272](https://github.com/goodmai/basalt/pull/1272)–[#1289](https://github.com/goodmai/basalt/pull/1289)).** خطوط تشغيل حقيقية لكل من `Ideogram-4.6-dev` (Qwen3-VL + Flux2 VAE) و`LTX-2.5` (48L AV-DiT + 3D VAE) و`Cactus-Compute/mirage` و`Kandinsky-ImageSR-2.0` و`Magenta-RT3` و`SAM3` و`SAM3DBody` و`UniversalBrain` و`Theta-3B`.
+- **حزم PV-MACaQ الرائدة و`Qwen4` مع Glass-Box ([#1262](https://github.com/goodmai/basalt/pull/1262), [#1280](https://github.com/goodmai/basalt/pull/1280)–[#1287](https://github.com/goodmai/basalt/pull/1287)).** يدعم `Qwen4-35B-A3B-PV-MACaQ-3bit` (`16.1 GB`، `34.3–37.7` tok/s) إعادة استخدام `PromptCache` و`Model X-Ray (Glass-Box)` `ForwardProbe`؛ إضافة إلى `gemma-4-26B-A4B-it-PV-MACaQ-4bit` و`cellgemma-e4b-PV-MACaQ-4bit` و`cohere_asr_v2` و`Amazon-FMR/Ergo` MXFP4 و`PHOTON` ونواة Metal flip المدمجة + دعم 3D MoE GGUF لـ `MACaQ`.
+- **وصول `TS Solver v3` إلى دقة 95.0% ([#1067](https://github.com/goodmai/basalt/issues/1067), [#1278](https://github.com/goodmai/basalt/pull/1278)).** حققت نقطة الحفظ `ckpt-95` نسبة **95.0%** عبر جميع مجموعات التقييم السبع.
+- **بيئة التشغيل التكيفية و`.bslt` RFC-001 والمونوغراف 3 (`28 / 28`, [#1175](https://github.com/goodmai/basalt/issues/1175), [#1217](https://github.com/goodmai/basalt/issues/1217)–[#1228](https://github.com/goodmai/basalt/issues/1228)).** `basalt explain` و`basalt lock` و`.bslt` و`BasaltAdditiveMLX` وحزمة `Model X-Ray (Glass-Box)` / `xray` (`glassbox`) الكاملة.
 
-**فحص مقابل قيم `logits` المرجعية عند كل تعديل** على مسار الاستدلال: يعيد [`GoldenLogitsTests`](Tests/BasaltTests/GoldenLogitsTests.swift) تشغيل المحفزات المسجَّلة ويفشل فور تغيّر أي رمز جشع أو قيمة logit. وتوجد القيم المرجعية لعائلات `qwen3` و`qwen3_5` و`gemma4` و`lfm2` و`nemotron_h` (الكثيفة وMoE) في [`Fixtures/ReferenceLogits`](Tests/BasaltTests/Fixtures/ReferenceLogits).
+### النماذج المرجعية (Golden Logits)
 
-| نموذج باختبار golden | الفئة المعمارية | المثبِّت المرجعي |
+| النموذج المرجعي | الفئة | ملف الاختبار |
 |---|---|---|
-| [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | انتباه نافذة منزلقة + انتباه كامل، MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
+| [`mlx-community/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/mlx-community/gemma-4-26B-A4B-it-qat-4bit) | نافذة منزلقة + انتباه كامل، MoE | [golden](Tests/BasaltTests/Fixtures/golden/mlx-community--gemma-4-26B-A4B-it-qat-4bit.json) |
 | [`lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly`](https://huggingface.co/lukaskremla/Qwen3.8-27B-3bit-MLX-TextOnly) | انتباه هجين خطي/كامل، كثيف | [golden](Tests/BasaltTests/Fixtures/golden/lukaskremla--Qwen3.8-27B-3bit-MLX-TextOnly.json) |
-| [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | هجين التفاف + انتباه، MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |
-| [`KRAFTON/Raon-1-nano-mlx`](https://huggingface.co/KRAFTON/Raon-1-nano-mlx) | هجين RDA + NoPE Gated MLA + Helmert mHC + PLE v2، كثيف | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-nano-mlx.json) |
-| [`KRAFTON/Raon-1-mini-mlx`](https://huggingface.co/KRAFTON/Raon-1-mini-mlx) | هجين RDA + NoPE Gated MLA + Helmert mHC + SiTU + توجيه الجهد، MoE (128 خبيرًا، top-6) | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-mini-mlx.json) |
+| [`LiquidAI/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B-MLX-4bit) | التفاف + انتباه هجين، MoE | [golden](Tests/BasaltTests/Fixtures/golden/LiquidAI--LFM2.5-24B-A2B-MLX-4bit.json) |
+| [`KRAFTON/Raon-1-nano-mlx`](https://huggingface.co/KRAFTON/Raon-1-nano-mlx) | Hybrid RDA + NoPE Gated MLA + Helmert mHC + PLE v2 | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-nano-mlx.json) |
+| [`KRAFTON/Raon-1-mini-mlx`](https://huggingface.co/KRAFTON/Raon-1-mini-mlx) | Hybrid RDA + NoPE Gated MLA + Helmert mHC + SiTU, MoE | [golden](Tests/BasaltTests/Fixtures/golden/KRAFTON--Raon-1-mini-mlx.json) |
 
-### تشغيل بنقرة واحدة من [`huggingface.co/goodmai`](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc) (أكثر من 65 نموذجًا متحققًا منها)
+### تشغيل بنقرة واحدة (`Run with Basalt` · [`huggingface.co/goodmai`](https://huggingface.co/collections/goodmai/basalt-inference-and-quantization-stack-6af94bed95c64cce97e188fc))
 
-تحمل كل بطاقة نموذج تحت [`goodmai`](https://huggingface.co/goodmai) زر **Run with Basalt** ([`goodmai-run-with-basalt.static.hf.space`](https://goodmai-run-with-basalt.static.hf.space/?lang=en)) يفتح `Basalt.app` عبر `basalt://run?model=...` أو يطبع أمر `basalt serve` / `basalt compose` الدقيق:
-
-**أبرز الاختيارات** لأجهزة Mac بذاكرة `24–64 GB`؛ القائمة الكاملة داخل القسم القابل للطي أسفل الجدول.
-
-| النموذج / الحزمة | الدور وبصمة الذاكرة على Mac بذاكرة `24 GB` | التشغيل |
+| النموذج / الحزمة | الدور والذاكرة على Mac 24 GB | تشغيل |
 |---|---|---|
-| [`goodmai/gemma-4-12B-it-qat-4bit`](https://huggingface.co/goodmai/gemma-4-12B-it-qat-4bit) | نموذج 12B QAT يومي للمحادثة والرؤية والصوت (`~7.6 GB`، `Ladder 4/5` + `Lunar 6/6`)؛ `--mtp` مع `google/gemma-4-12B-it-assistant` يسرّع فك الترميز ≈`1.7×` ([#935](https://github.com/goodmai/basalt/issues/935)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-12B-it-qat-4bit&role=chat&lang=en) |
-| [`goodmai/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/goodmai/gemma-4-26B-A4B-it-qat-4bit) | 26B MoE (`A4B`)، متحقق باختبار golden (`14.9 GB`، `56–63 tok/s`، `Ladder 4/5`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-26B-A4B-it-qat-4bit&role=chat&lang=en) |
-| [`goodmai/gemma-4-31B-it-PV-MACaQ-3.2bpw-MLX`](https://huggingface.co/goodmai/gemma-4-31B-it-PV-MACaQ-3.2bpw-MLX) | 31B كثيف PV-MACaQ بدقة `3.2 bpw` لجهاز Mac بذاكرة `24 GB` (`15.1 GB`، `14.1 tok/s`، `Ladder 4/5` + `Lunar 4/6`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-31B-it-PV-MACaQ-3.2bpw-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX) | 27B كثيف PV-MACaQ 4-bit (`15.3 GB`، `11.6 tok/s p50`، `Ladder 4/5`)؛ مقابل BF16: `KL 0.0145`، `top-1 96.7%`، `PPL +1.4%` ([#958](https://github.com/goodmai/basalt/issues/958)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-PV-MACaQ-4bit-Affine-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX) | 27B كثيف PV-MACaQ 3-bit، `Ladder 5/5` (`11.5–12.4 GB`، `15.6–16.7 tok/s`)؛ مقابل BF16: `KL 0.057` مقابل `0.095` لـ 3-bit العادي ([#958](https://github.com/goodmai/basalt/issues/958)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-PV-MACaQ-3bit-Affine-MLX&role=chat&lang=en) |
-| [`goodmai/Ornith-1.5-35B-A3B-MACaQ-3bit-MLX`](https://huggingface.co/goodmai/Ornith-1.5-35B-A3B-MACaQ-3bit-MLX) | 35B MoE (`A3B`) 3-bit MACaQ (`14.6 GB`، `64–75 tok/s` مع `#628` switch WHT) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FOrnith-1.5-35B-A3B-MACaQ-3bit-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.6-35B-A3B-8bit`](https://huggingface.co/goodmai/Qwen3.6-35B-A3B-8bit) | 35B MoE بحجم `37.7 GB` يُبثّ من SSD بسرعة `8.77 tok/s` مع صفر swap | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.6-35B-A3B-8bit&role=moe-stream&lang=en) |
-| [`goodmai/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed`](https://huggingface.co/goodmai/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed) | 27B ثلاثي Hadamard بحجم `7.4 GB`، `27.1 tok/s` مع `--mtp` | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FTernary-Bonsai-2-27B-MTPLX-Optimized-Speed&role=mtp&lang=en) |
-| [`goodmai/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/goodmai/LFM2.5-24B-A2B-MLX-4bit) | 24B MoE هجين التفاف + انتباه، متحقق باختبار golden (`~12.6 GB`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FLFM2.5-24B-A2B-MLX-4bit&role=chat&lang=en) |
-| [`24gb-voice-zonos`](docs/compose.md#bundled-hardware-tiered-profiles-526) | حزمة Compose الموصى بها لذاكرة `24 GB` (Chat + ZONOS3 TTS؛ مع ربط `Kokoro-82M` و`F5-TTS v1` [#821](https://github.com/goodmai/basalt/issues/821), [#903](https://github.com/goodmai/basalt/issues/903)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?profile=24gb-voice-zonos&lang=en) |
+| [`goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX) | **v0.18** · 35B MoE 3-bit PV-MACaQ (`16.1 GB`، `34.3–37.7` tok/s)، PromptCache + X-Ray | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX&role=chat&lang=en) |
+| [`goodmai/gemma-4-26B-A4B-it-PV-MACaQ-4bit`](https://huggingface.co/goodmai/gemma-4-26B-A4B-it-PV-MACaQ-4bit) | **v0.18** · 26B MoE 4-bit PV-MACaQ (`~15 GB`، رؤية + محادثة) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-26B-A4B-it-PV-MACaQ-4bit&role=chat&lang=en) |
+| [`goodmai/cellgemma-e4b-PV-MACaQ-4bit`](https://huggingface.co/goodmai/cellgemma-e4b-PV-MACaQ-4bit) | **v0.18** · أحياء الخلية الواحدة `CellGemma-E4B` 4-bit PV-MACaQ | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fcellgemma-e4b-PV-MACaQ-4bit&role=chat&lang=en) |
+| [`goodmai/gemma-4-12B-it-qat-4bit`](https://huggingface.co/goodmai/gemma-4-12B-it-qat-4bit) | نموذج يومي 12B QAT للمحادثة والرؤية والصوت (`~7.6 GB`، Ladder `4/5`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-12B-it-qat-4bit&role=chat&lang=en) |
+| [`goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX) | نموذج 27B كثيف 3-bit PV-MACaQ، Ladder `5/5` (`11.5–12.4 GB`، `15.6–16.7` tok/s) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-PV-MACaQ-3bit-Affine-MLX&role=chat&lang=en) |
+| [`24gb-voice-zonos`](docs/compose.md#bundled-hardware-tiered-profiles-526) | حزمة Compose موصى بها لأجهزة 24 GB (محادثة + ZONOS3 TTS) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?profile=24gb-voice-zonos&lang=en) |
 
-<details><summary>القائمة الكاملة (16 نموذجًا + حزمة Compose واحدة)</summary>
-
-| النموذج / الحزمة | الدور وبصمة الذاكرة على Mac بذاكرة `24 GB` | التشغيل |
-|---|---|---|
-| [`goodmai/gemma-4-12B-it-qat-4bit`](https://huggingface.co/goodmai/gemma-4-12B-it-qat-4bit) | نموذج 12B QAT يومي للمحادثة والرؤية والصوت (`~7.6 GB`، `Ladder 4/5` + `Lunar 6/6`)؛ `--mtp` مع `google/gemma-4-12B-it-assistant` ≈`1.7×` ([#935](https://github.com/goodmai/basalt/issues/935)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-12B-it-qat-4bit&role=chat&lang=en) |
-| [`goodmai/gemma-4-26B-A4B-it-qat-4bit`](https://huggingface.co/goodmai/gemma-4-26B-A4B-it-qat-4bit) | 26B MoE (`A4B`)، متحقق باختبار golden (`14.9 GB`، `56–63 tok/s`، `Ladder 4/5`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-26B-A4B-it-qat-4bit&role=chat&lang=en) |
-| [`goodmai/gemma-4-31B-it-PV-MACaQ-3.2bpw-MLX`](https://huggingface.co/goodmai/gemma-4-31B-it-PV-MACaQ-3.2bpw-MLX) | 31B كثيف PV-MACaQ بدقة `3.2 bpw` لجهاز Mac بذاكرة `24 GB` (`15.1 GB`، `14.1 tok/s`، `Ladder 4/5` + `Lunar 4/6`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2Fgemma-4-31B-it-PV-MACaQ-3.2bpw-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen3.8-27B-PV-MACaQ-4bit-Affine-MLX) | 27B كثيف PV-MACaQ 4-bit (`15.3 GB`، `11.6 tok/s p50`، `Ladder 4/5`)؛ مقابل BF16: `KL 0.0145`، `top-1 96.7%`، `PPL +1.4%` ([#958](https://github.com/goodmai/basalt/issues/958)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-PV-MACaQ-4bit-Affine-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX`](https://huggingface.co/goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX) | 27B كثيف PV-MACaQ 3-bit، `Ladder 5/5` (`11.5–12.4 GB`، `15.6–16.7 tok/s`)؛ مقابل BF16: `KL 0.057` مقابل `0.095` ([#958](https://github.com/goodmai/basalt/issues/958)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-PV-MACaQ-3bit-Affine-MLX&role=chat&lang=en) |
-| [`goodmai/Ornith-1.5-35B-A3B-MACaQ-3bit-MLX`](https://huggingface.co/goodmai/Ornith-1.5-35B-A3B-MACaQ-3bit-MLX) | 35B MoE (`A3B`) 3-bit MACaQ (`14.6 GB`، `64–75 tok/s` مع `#628` switch WHT) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FOrnith-1.5-35B-A3B-MACaQ-3bit-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.8-27B-QTIP-2.5bpw-MLX`](https://huggingface.co/goodmai/Qwen3.8-27B-QTIP-2.5bpw-MLX) | 27B QTIP 2.5 bpw شبكي (`10.0 GB`، `16k PPL 4.621`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-QTIP-2.5bpw-MLX&role=chat&lang=en) |
-| [`goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native`](https://huggingface.co/goodmai/Qwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native) | 27B GSQ-RCO i-quant أصيل (`11.8 GB`، `PPL 4.17`، `300/300 System One`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.8-27B-GSQ-RCO-IQ3_S-Basalt-Native&role=chat&lang=en) |
-| [`goodmai/Qwen3.6-35B-A3B-8bit`](https://huggingface.co/goodmai/Qwen3.6-35B-A3B-8bit) | 35B MoE بحجم `37.7 GB` يُبثّ من SSD بسرعة `8.77 tok/s` مع صفر swap | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FQwen3.6-35B-A3B-8bit&role=moe-stream&lang=en) |
-| [`goodmai/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed`](https://huggingface.co/goodmai/Ternary-Bonsai-2-27B-MTPLX-Optimized-Speed) | 27B ثلاثي Hadamard بحجم `7.4 GB`، `27.1 tok/s` مع `--mtp` | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FTernary-Bonsai-2-27B-MTPLX-Optimized-Speed&role=mtp&lang=en) |
-| [`goodmai/LFM2.5-24B-A2B-MLX-4bit`](https://huggingface.co/goodmai/LFM2.5-24B-A2B-MLX-4bit) | 24B MoE هجين التفاف + انتباه، متحقق باختبار golden (`~12.6 GB`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FLFM2.5-24B-A2B-MLX-4bit&role=chat&lang=en) |
-| [`LiquidAI/LFM3-1.7B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit) | **جديد** · 1.7B هجين (`lfm3`)، تفكير عبر `enable_thinking`؛ `156–170 tok/s`، ذروة GPU `1.16 GB` ([#971](https://github.com/goodmai/basalt/issues/971), [#973](https://github.com/goodmai/basalt/pull/973)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=LiquidAI%2FLFM3-1.7B-MLX-4bit&role=chat&lang=en) |
-| [`LiquidAI/LFM3-VL-2B-MLX-4bit`](https://huggingface.co/LiquidAI/LFM3-VL-2B-MLX-4bit) | **جديد** · 2B رؤية-لغة (`lfm3_vl`)، `138–157 tok/s`، ذروة GPU `1.72 GB`، OCR متحقق ([#971](https://github.com/goodmai/basalt/issues/971), [#973](https://github.com/goodmai/basalt/pull/973)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=LiquidAI%2FLFM3-VL-2B-MLX-4bit&role=chat&lang=en) |
-| [`Zyphra/ZONOS3-Mini-hf`](https://huggingface.co/Zyphra/ZONOS3-Mini-hf) | تحويل نص إلى كلام عصبي `44.1 kHz` عبر 43 لغة (`2.24 GB`، `RTF 0.23–0.26`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=Zyphra%2FZONOS3-Mini-hf&role=tts&lang=en) |
-| [`goodmai/DeepSeek-OCR-2-8bit`](https://huggingface.co/goodmai/DeepSeek-OCR-2-8bit) | OCR بمشفّر رؤية وتقطيع رسمي `768` (`/v1/pipeline`) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FDeepSeek-OCR-2-8bit&role=ocr&lang=en) |
-| [`goodmai/OpenJev-Flash-9B-MLX-4bit`](https://huggingface.co/goodmai/OpenJev-Flash-9B-MLX-4bit) | مقرر System One محلي بحجم 9B (دقة `98.9%`، خفض `77%` من رموز LLM) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?model=goodmai%2FOpenJev-Flash-9B-MLX-4bit&role=decide&lang=en) |
-| [`24gb-voice-zonos`](docs/compose.md#bundled-hardware-tiered-profiles-526) | حزمة Compose الموصى بها لذاكرة `24 GB` (Chat + ZONOS3 TTS؛ مع ربط `Kokoro-82M` و`F5-TTS v1` [#821](https://github.com/goodmai/basalt/issues/821), [#903](https://github.com/goodmai/basalt/issues/903)) | [![Run with Basalt](https://img.shields.io/badge/%E2%96%B6_Run_with_Basalt-0A84FF.svg)](https://goodmai-run-with-basalt.static.hf.space/?profile=24gb-voice-zonos&lang=en) |
-
-</details>
-
-### الجديد في الإصدار v0.17.0 ([سجل التغييرات](CHANGELOG.md))
-
-- **بيئة التشغيل التكيفية، معيار `.bslt` RFC-001، وCI منذ اليوم الأول (`BSL-101..402`، [#1217](https://github.com/goodmai/basalt/issues/1217)–[#1228](https://github.com/goodmai/basalt/issues/1228)).** ماسح `TensorTopologyScanner`، ومحلل `ArchitectureIntrospector`، ومترجم `DynamicGraphAssembler`، وحاكم الذاكرة الموحدة `MemoryGovernor` (`0.85` macOS / `0.75` iOS)، ومحرك `QuantizationPolicyEngine`، وجدول `AdaptiveKVScheduler`، وأوامر `basalt explain` و`basalt lock`، وحاوية `.bslt` [RFC-001](docs/rfc/RFC-001.md) المحاذية لصفحات 16 KiB، و`basalt-export` / `basalt conformance run`.
-- **نموذج Qwen4-35B-A3B MACaQ وتسريع `--expert-streaming` ([#1205](https://github.com/goodmai/basalt/issues/1205)، [#1232](https://github.com/goodmai/basalt/pull/1232)، [#1242](https://github.com/goodmai/basalt/issues/1242)، [#1245](https://github.com/goodmai/basalt/pull/1245)).** في الذاكرة (`16.1 GB`) يفك النموذج الشفرة بسرعة **`34.27–37.72` tok/s**؛ ومع `--expert-streaming` وجدول `NGramRowStore` PLE على القرص يعمل ضمن `13.2 GB` (`26.35–26.56` tok/s)، مع خفض قراءات SSD بنسبة **`-47.3%`** (`3.087 → 1.626 GB`) ورفع prefill لـ 707 رمزًا إلى **`202.23` tok/s**.
-- **تغطية 219 عائلة `model_type` متعددة الوسائط ([#670](https://github.com/goodmai/basalt/issues/670)، [#1235](https://github.com/goodmai/basalt/pull/1235)–[#1244](https://github.com/goodmai/basalt/pull/1244)).** دمج `GigaChat4` و`GigaChat3.5-Omni` و`DeepSeek-V4/V4.1` و`DeepSeek-V1` (`GigaChat-20B-A3B`) و`Ling-3.0-tiny` و`Inkling 2` و`Granite Docling V2` و`DeepSeek-VL2` و`Unlimited-SVG` و`Lumine 2` و`MedGemma 2` و`CellGemma` و`MiniCPM5` و`FLUNG` و`PHOTON` و`Hy-MT3` و`Qwen3-Coder-Next`.
-- **اكتمال المونوغراف 3 (`28 / 28`، [#1175](https://github.com/goodmai/basalt/issues/1175)، [#1203](https://github.com/goodmai/basalt/issues/1203)، [#1204](https://github.com/goodmai/basalt/issues/1204)، [#1245](https://github.com/goodmai/basalt/pull/1245)).** ربط كامل عبر CLI وREST وMCP لـ `BasaltAdditive` و`BasaltAdditiveMLX` (`basalt additive neural`، `POST /v1/additive/neural`، `additive_neural`) وحزمة `Model X-Ray (Glass-Box)`.
-- **Compose v3 وTS Solver v3 وNNUE وRing Attention P3 ([#898](https://github.com/goodmai/basalt/issues/898)، [#1000](https://github.com/goodmai/basalt/issues/1000)، [#1067](https://github.com/goodmai/basalt/issues/1067)، [#1115](https://github.com/goodmai/basalt/issues/1115)، [#1241](https://github.com/goodmai/basalt/pull/1241)).** GraphQL ReadModel، وهيكل Moshi/Mimi، وTS Solver v3 384/512-dim + Rubik 2x2–5x5، وNNUE FullThreats + SCReLU، وعنقود JACCL Ring Attention P3، وQuantization Pareto (`#1214`).
 ---
 
-## الاستدلال: نموذج 40B MoE بسرعة 67 tok/s، و27B في 7.4 GB، و37.7 GB MoE بصفر swap — خلف واجهات API التي تستخدمها
+## نظرة سريعة على القدرات
 
-- **Claude Code على GPU جهازك في سطر واحد.** `ANTHROPIC_BASE_URL=http://localhost:8080 ANTHROPIC_AUTH_TOKEN=local claude` — دون لمس مفتاحك الحقيقي. وتتصل حزم OpenAI وOpenCode وContinue وCline وaider عبر OpenAI API، بينما يتصل Claude Desktop وCursor عبر MCP (مع `--mcp-enable` / `--mcp-disable`، [#488](https://github.com/goodmai/basalt/pull/488)).
-- **سرعة فائقة على المحمول.** على M4 Pro بذاكرة `24 GB`: يفكّ `Flint-40B-A2.5B` (`oQ3e`) بسرعة `67.02 tok/s` في `17.61 GB` ([#522](https://github.com/goodmai/basalt/pull/522))؛ ويصل `Ornith-1.5-35B-A3B-MACaQ-3bit` إلى `64–75 tok/s` في `14.6 GB` بنواة `MACaQSwitchLinear` WHT + `gatherQuantizedMM` (`3.41×` أسرع لنواة MoE، [#628](https://github.com/goodmai/basalt/pull/628))؛ ويحقق `Qwen3.5-9B-PV-MACaQ-4bit` سرعة `43.2 tok/s` p50 (`+52%` سرعة، `−33%` ذاكرة)؛ ويُلائم `Gemma-4-31B-it-PV-MACaQ-3.2bpw` حجم `15.1 GB` (`14.1 tok/s`، `Ladder 4/5` + `Lunar 4/6`)؛ ويعمل Ternary Bonsai 2 27B في `7.4 GB` بسرعة `27.1 tok/s` مع `--mtp` و`31–38 tok/s` مع prompt lookup ([#239](https://github.com/goodmai/basalt/pull/239), [#263](https://github.com/goodmai/basalt/pull/263))؛ وتُنفَّذ نقاط `.gguf` GSQ-RCO / `i-quant` مباشرة على نوى Metal مخصصة ([#433](https://github.com/goodmai/basalt/pull/433), [#515](https://github.com/goodmai/basalt/pull/515)).
-- **نماذج أكبر من RAM دون أي swap.** يبثّ `Qwen3.6-35B-A3B-8bit` (`37.7 GB`) على Mac بذاكرة `24 GB` بسرعة `8.77 tok/s` عبر POSIX AIO واستباق خبراء SSD بـ `LIO_NOWAIT` (`--expert-streaming`، [#477](https://github.com/goodmai/basalt/pull/477), [#516](https://github.com/goodmai/basalt/pull/516)) مع ذاكرة KV طبقية L0/L1/L2 ([#627](https://github.com/goodmai/basalt/pull/627)).
-- **فك الترميز التخميني والتجريبي.** يمنح prompt lookup تسريعًا `1.84–2.66×` على Bonsai 2 27B و`3.45–3.62×` على Gemma 4 12B دون تغيير المخرج الجشع ([#239](https://github.com/goodmai/basalt/pull/239), [#265](https://github.com/goodmai/basalt/pull/265))؛ وتعمل أعلام `--mtp` و`--experimental-smallm-kernel` ([#208](https://github.com/goodmai/basalt/issues/208)) و`--experimental-dllm` (`llada`، [#819](https://github.com/goodmai/basalt/issues/819)) و`--experimental-loop-exit` ([#820](https://github.com/goodmai/basalt/issues/820)).
-- **الدور التالي يكلّف رموزه الجديدة فقط.** ذاكرة تخزين مؤقت للمحفزات بشجرة البادئات حتى للنماذج الهجينة: على `Ornith-1.5-9B` مع محفز `12.6k` رمز، يستغرق الدور الثاني ~1 ثانية بدل ~36 ثانية ([#82](https://github.com/goodmai/basalt/pull/82)).
-- **سياقات طويلة في ذاكرة أقل.** تكميم KV بمناطق دقيقة (`4|8|k8v4` + `KVarN` + `QJL` 1-bit + `ChanMix`/`ThinKV` + `HeadKV` + `RQ-KV` + `turbo*` + `polar4`، [#472](https://github.com/goodmai/basalt/pull/472), [#602](https://github.com/goodmai/basalt/pull/602)): يبلغ محفز `16k` ذروة `1.03 GB` بدل `3.11 GB` على Qwen3-4B ([#159](https://github.com/goodmai/basalt/pull/159)).
-- **TTS وASR وOCR والرؤية — وهياكل الوسائط الأولية.** الخلفيات المتحققة بأوزان حقيقية: `Zyphra/ZONOS3-Mini-hf` (`44.1 kHz`، 43 لغة)، `Kokoro-82M-bf16`، `F5-TTS v1` + `Vocos-24kHz`، `Nemotron Transcribe` / Apple `SpeechAnalyzer` (`--speech-analyzer`)، `DeepSeek-OCR-2` ([#476](https://github.com/goodmai/basalt/pull/476))، وVLMs (Gemma 4 وQwen3.5). بينما تعمل استوديوهات الفيديو والصور والموسيقى (`LTX-2.5` و`Wan 2.2` و`FLUX.3` و`ACE-Step 1.5`) وبعض محركات TTS كـ**هياكل أولية (scaffolds)** الآن ([#824](https://github.com/goodmai/basalt/issues/824), [#821](https://github.com/goodmai/basalt/issues/821), [#826](https://github.com/goodmai/basalt/issues/826)).
-- **مكدس محلي متكامل + حزمة Swift SDK.** استدعاء الأدوات والمخرجات المقيدة (`XGrammar`) و`/v1/embeddings` و`/v1/rerank` وحزمة `BasaltFoundationModels` ([#606](https://github.com/goodmai/basalt/pull/606)) وتنزيلات Xet ([#587](https://github.com/goodmai/basalt/pull/587)) وتبديل محولات LoRA/PHM/OFT لكل طلب ومستويات LAN قبل السحابة ([#480](https://github.com/goodmai/basalt/pull/480)).
-- **PV-MACaQ 3-bit يلائم 27B على `24 GB`.** يجتاز `Qwen3.8-27B-PV-MACaQ-3bit` معيار Official Ladder `5/5` (`lunar 6/6`) في `11.5–12.4 GB` بسرعة `15.6–16.7 tok/s` على M4 Pro، وتعمل `--kv-bits kvarn|kvarn-qjl` و`--attention-backend moba` مع `basalt serve` ([#632](https://github.com/goodmai/basalt/issues/632), [#634](https://github.com/goodmai/basalt/issues/634)).
-
-التفاصيل: [واجهة REST API](docs/rest-api.md) · [التكاملات](docs/integrations.md) · [الأوامر والأعلام](docs/commands.md) · [النماذج](docs/models.md) · [المعايير](docs/benchmarks.md)
-
-## التدريب والتكميم: محوّل شامل من أي صيغة لأخرى وPV-MACaQ وLoRA/PHM/OFT
-
-- **محوّل التكميم الشامل (`basalt models convert`).** التحويل المتبادل بين `affine` و`mixed` و`mxfp4` و`nvfp4` و`nf4` و`MACaQ` و`FlatQuant` و`LIRQuant` و`SINQ`/`A-SINQ`/`EAQuant` و`QTIP` (`2.0–3.0 bpw`) و`GSQ-RCO` و`.gguf` i-quants و`MACaQ-R` — موحَّدًا عبر CLI وREST `/v1/models/convert*` وواجهة `ConvertModelSheet` ([#546](https://github.com/goodmai/basalt/issues/546)).
-- **PV-Tuning وPV-MACaQ بعد التكميم.** يوازن `basalt models convert --to macaq:affine:4:64 --pv-tune` بين تحديثات المقياس/الإزاحة المستمرة وصقل هسي المتقطع على كتل Walsh–Hadamard: على `Qwen3.5-9B` يخفض الذاكرة `33%` ويسرّع فك الترميز `+52%` مع تكافؤ `4/5` (`valKL = 0.0044`) ([#486](https://github.com/goodmai/basalt/pull/486), [#545](https://github.com/goodmai/basalt/pull/545)).
-- **التقطير والتدريب اللاحق ومعايرة العنقود.** يدعم `basalt models distill` و`basalt models train` محولات `lora` و`phm` و`oft` و`ADPO` المدمج و`basalt cluster` عبر عدة أجهزة Mac ([#501](https://github.com/goodmai/basalt/pull/501), [#565](https://github.com/goodmai/basalt/issues/565)).
-- **التدريب أثناء الخدمة مع بوابة جودة.** `distill` عبر MCP بتقاسم الوقت، و`train_experts` على الإجابات المتحقَّق منها فقط، و`train-jepa`، والتراجع الدقيق بالبت عند تدهور KL أو PPL.
-
-التفاصيل: [أوامر التدريب](docs/commands.md) · [التدريب الذاتي وبوابة الجودة](docs/research-tools.md#self-training-train_experts)
-
-## Compose: ملف `basalt.yaml v2.2` التصريحي والحوكمة و117 ملف عتاد
-
-- **`docker-compose` للنماذج (`basalt.yaml v2.2`).** نماذج محلية وسحابية، مخطط إزالة تكرار RAM، أوضاع ذاكرة `resident` / `on-demand` / `sequential`، توجيه `BusinessOrchestrator`، ذاكرة دلالية `LANTERN`، بوابة موافقة بشرية `HITL` (`/v1/mcp/approvals`)، ونواة المعرفة الرمزية `SymbolicKnowledgeGraph` ([#607](https://github.com/goodmai/basalt/pull/607), [#626](https://github.com/goodmai/basalt/pull/626)).
-- **117 ملفًا مدمجًا لكل جهاز Mac (`16 GB` إلى `256 GB`).** تسع فئات ذاكرة موحدة × 13 نمط تشغيل بأمر واحد (`basalt compose up 24gb-voice-zonos`، [#528](https://github.com/goodmai/basalt/pull/528)).
-- **يرفض ما لا يتسع، ويحدّث حيًّا.** يفحص `basalt compose plan` الأحجام من Hub قبل التنزيل، ويدعم `compose diff` / `compose up` التحديث الساخن و`compose bench` ([#505](https://github.com/goodmai/basalt/pull/505)).
-- **محكّمات محلية وتوجيه معاير وميزانيات سحابية.** يحقق `OpenJev-Flash-9B-4bit` دقة فرز `98.9%` مع خفض رموز LLM بنسبة `77%` ([#465](https://github.com/goodmai/basalt/pull/465))، وتلتزم بوابة `CalibratedRouterGate` + `Gemini Decision 1` بسقوف الإنفاق اليومية ([#418](https://github.com/goodmai/basalt/pull/418), [#622](https://github.com/goodmai/basalt/pull/622)).
-
-التفاصيل: [مرجع compose](docs/compose.md) · [أوضاع الذاكرة](docs/pipelines.md) · [قرارات السحابة](docs/cloud-decisions.md)
-
-## الأبحاث: تشريح النموذج أثناء تشغيله
-
-- **Model X-Ray (Glass-Box)، والإسناد لكل رمز وبوابات بيلناب المعرفية.** `model_describe` ([#630](https://github.com/goodmai/basalt/pull/630))، و`model_tensors`، و`model_tensor`، و`kv_inspect`، و`trace_run`، و`trace_tokens`، ولوغاريتمات الاحتمال ومخاطر الهلوسة على `/v1/xray/tokens` ([#613](https://github.com/goodmai/basalt/pull/613))، وقابلية التفسير `xray` (`glassbox`) من المونوغراف 3 (**21 / 28** فعّالة في الموجات 11–14: `SARM`، `SHAP-RM`، `Poly/Odd/ProxySHAP`، EBM KL وCausal PC، `TextGenSHAP`/CoT، `FIxLIP`، `CB-AE`، `screen`، `amortized`، `fanova`، `causal-explain`، `explain-graph`، `vision-concepts`، `survival`، و`TensorTopologyScanner`؛ وتبلغ **28 / 28** مع الموجة 15 `#1203`/`#1204`، [#1175](https://github.com/goodmai/basalt/issues/1175))، و`Score d'influence` ([#622](https://github.com/goodmai/basalt/pull/622))، وأطياف Marchenko–Pastur، وحالات Belnap `SIXTEEN_3` ([#500](https://github.com/goodmai/basalt/pull/500))، وOpenMetrics على `/api/v1/metrics` ([#458](https://github.com/goodmai/basalt/pull/458)).
-- **جراحة قابلة للعكس ودوائر ميكانيكية.** عبر `serve --research-tools`: `intervene` ([#600](https://github.com/goodmai/basalt/pull/600)) و`MAO-SNMF` و`weights_delta` و`tensor_pack`/`tensor_unpack` و`activation_contrast` و`steer_search`/`steer_commit` و`experiment_compare` و`introspect`. كل تجربة طبقة قابلة للإلغاء بمدة صلاحية وسجل دون تعديل الأوزان على القرص.
-- **معايير تنفّذ شيفرة النموذج.** سُلّم من خمس درجات ينتهي بمهمة أرض–قمر على مدخلات غير مرئية، ومعيار ARC-AGI بقواعد `pass@2` الرسمية.
-
-التفاصيل: [أدوات البحث](docs/research-tools.md) · [الأسس البحثية (أكثر من 95 ورقة)](docs/research-foundations.md) · [المعايير](docs/benchmarks.md) · [أعلام serve](docs/commands.md)
-
-## Basalt for Mac: واجهة macOS 27 Liquid Glass بضغطة مفتاح أو نقرة واحدة
-
-- **تطبيق SwiftUI أصيل فوق محرك مراقَب.** مصمَّم لـ macOS 27 Liquid Glass ([#479](https://github.com/goodmai/basalt/pull/479)) بالإنجليزية والروسية ([#456](https://github.com/goodmai/basalt/pull/456)): فتح نافذة ساخن خلال `257 ms`، `0` إيقاظات في الخمول، `7.4 ms p95` لكل رمز متدفق في محادثة من 2,000 رسالة، و`40 ms` لاستدعاء `⌥Space` ([#463](https://github.com/goodmai/basalt/pull/463)).
-- **واجهة المحوّل الشامل وHugging Face Hub ولوحات Studio التجريبية.** تحويل مباشر في `ConvertModelSheet` ([#616](https://github.com/goodmai/basalt/issues/616))، وتصفّح/نشر عبر Xet وSSE بتردد `10 Hz` ([#587](https://github.com/goodmai/basalt/pull/587))، ومعاينة Video/Image Studio ([#824](https://github.com/goodmai/basalt/issues/824)).
-- **ملفات Compose (`⌥⌘C`) والصوت المحلي والتشغيل بنقرة واحدة عبر `basalt://`.** توصية تلقائية لفئة ذاكرة Mac (`16–256 GB`، [#528](https://github.com/goodmai/basalt/pull/528))، وصوت محلي عبر Apple `SpeechAnalyzer` + `ZONOS3-Mini` و`Kokoro-82M` و`F5-TTS v1`، وروابط `basalt://run?model=...`، وShortcuts، وSpotlight، وحزم `.dmg` موثّقة.
-
-**Basalt.app: تشغيل Compose على المحرك والمحادثة مع الفاحص** (macOS 27 Liquid Glass، الداكن والفاتح):
-
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/app-compose-dark.png"><img src="docs/assets/screenshots/app-compose-light.png" alt="Basalt.app — ملف Compose نشط على المحرك" width="49%"></picture></p>
-
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/app-chat-dark.png"><img src="docs/assets/screenshots/app-chat-light.png" alt="Basalt.app — المحادثة مع الفاحص المفتوح" width="49%"></picture></p>
-
-التفاصيل: [Basalt for Mac](docs/mac-app.md)
-
----
+- **الاستدلال وتعدد الوسائط والبث:** واجهات OpenAI/Anthropic/MCP لـ Claude Code وCursor؛ `--expert-streaming` لتشغيل نماذج MoE أكبر من RAM دون swap؛ أوزان حقيقية لـ `Ideogram-4.6-dev` و`LTX-2.5` و`Kandinsky-ImageSR-2.0` و`Magenta-RT3` و`SAM3`/`SAM3DBody` و`mirage` و`UniversalBrain` و`Theta-3B` و`ZONOS3` و`Kokoro` و`F5-TTS` و`DeepSeek-OCR-2`.
+- **التدريب والتكميم:** محوّل شامل `basalt models convert` وPV-MACaQ (نواة Metal flip) وLoRA/PHM/OFT و`PHOTON`.
+- **Compose وModel X-Ray (Glass-Box) (`xray` / `glassbox`):** 117 ملف عتاد (`16–256 GB`) وحوكمة HITL و`28 / 28` آلية قابلية تفسير من المونوغراف 3 (`basalt xray` و`POST /v1/xray/*` وMCP) وجراحة قابلة للعكس `--research-tools`.
+- **Basalt for Mac:** تطبيق macOS 27 Liquid Glass مع `ConvertModelSheet` وروابط `basalt://`.
 
 ## البدء السريع
 
-المتطلبات: macOS 27+، Xcode 27.0+ / Swift 6.4 مع سلسلة أدوات Metal (`xcodebuild -downloadComponent MetalToolchain`)، معالج Apple Silicon M1–M4، ومساحة قرص `2–38 GB` حسب النموذج. الخطوات الكاملة والبناء من المصدر ومشغّل `./basalt-claude` في [docs/install.md](docs/install.md).
-
-**دون Xcode ودون بناء — شغّل الملف التنفيذي الجاهز لـ Apple Silicon في سطرين** (`mlx.metallib` مضمَّن داخل الأرشيف؛ التشغيل الأول ينزّل نموذج `12 GB`، أو استخدم `goodmai/gemma-4-12B-it-qat-4bit` لبداية أخف):
-
 ```bash
 curl -fsSL https://github.com/goodmai/basalt/releases/latest/download/basalt-macos-arm64.tar.gz | tar -xz
-./basalt-macos-arm64/basalt serve --model goodmai/Qwen3.8-27B-PV-MACaQ-3bit-Affine-MLX --speculative-lookup --rest
+./basalt-macos-arm64/basalt serve --model goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX --rest
 ```
 
 ```bash
-brew tap goodmai/basalt https://github.com/goodmai/basalt
-brew trust goodmai/basalt
-brew install goodmai/basalt/basalt          # builds CLI & server from source
-
-basalt onboard                              # picks a model that fits your Mac and downloads it
-basalt serve --model goodmai/gemma-4-12B-it-qat-4bit --rest
-
-# in another terminal: Claude Code, backed by your own GPU
-ANTHROPIC_BASE_URL=http://localhost:8080 ANTHROPIC_AUTH_TOKEN=local claude
+brew tap goodmai/basalt https://github.com/goodmai/basalt && brew trust goodmai/basalt
+brew install goodmai/basalt/basalt && basalt onboard
 ```
 
-بثّ نموذج MoE بحجم `37.7 GB` على Mac بذاكرة `24 GB`، أو شغّل منظومة Compose متعددة النماذج:
+## التحقق المجتمعي للنماذج الأكبر من `> 81B`
 
-```bash
-basalt serve --model goodmai/Qwen3.6-35B-A3B-8bit --expert-streaming --rest
+جهاز اختبار الصيانة هو Mac بذاكرة 24 GB UMA؛ لذا فإن المعماريات التي تتجاوز **81B معلمة** (`Amazon-FMR/Ergo` 1.1T، `DeepSeek-V4`، `GigaChat3.5-Omni`، `Edge0`) تُختبر عبر unit/tiny-fixture وتعتمد على اختبارات المجتمع على أجهزة Mac بسعة 64–512 GB ([نموذج التحقق المجتمعي](.github/ISSUE_TEMPLATE/community-model-verification.yml) · [CONTRIBUTING.md](CONTRIBUTING.md#community-verification-for--81b-models)):
 
-basalt compose plan 24gb-voice-zonos
-basalt compose up 24gb-voice-zonos          # 117 profiles across 16–256 GB Macs
+<details><summary>قائمة التحقق وقالب القياسات لنماذج &gt; 81B</summary>
+
+```markdown
+- **Model & Quant:** `<org/repo>` (`bf16 | mxfp4 | macaq-3bit`, rev `<sha>`)
+- **Hardware & Build:** `<Mac Studio M3 Ultra / M4 Max>`, `<RAM> GB UMA`, `macOS <ver>`, `basalt v0.18.0+` (`<git_sha>`)
+- **Gates:** [ ] تحميل أوزان حقيقية (بلا stub) · [ ] `basalt explain` UMA ≤ 0.85 · [ ] صفر أخطاء OOM/Metal · [ ] `nonfinite_markers = 0` · [ ] تماسك متعدد الأدوار + prefix-cache
+- **Metrics:** Prefill (`tok/s`) | Decode (`tok/s`) | TTFT/ITL (`ms`) | Peak UMA (`GB`) | Swap (`MB`) | Streaming SSD Read (`GB`) / Cache Hit (`%`)
 ```
 
-تشغيل تطبيق Mac من نسخة المستودع (يسجّل روابط `basalt://` تلقائيًا عند أول فتح):
-
-```bash
-./scripts/bundle_app.swift                  # release build, Metal kernels, then .build/Basalt.app
-open .build/Basalt.app
-```
-
-النماذج المحلية بحجم `4B–12B` ليست بديلًا مباشرًا لنماذج القمة السحابية — بل هي للعمل الوكيلي الخاص دون اتصال وبكلفة صفرية، وللأنظمة الهجينة محلي/سحابي. يخبرك `basalt fit` بما يستطيع جهازك تشغيله فعليًا، ويوضح جدول النماذج ما *تعثّر* أيضًا.
-
-**أضف نجمة للمشروع** إذا أردت المزيد من أدوات MLX الأصلية بلغة Swift، وافتح issue بمواصفات Mac وسرعة `tok/s` لديك — ونرحب بـ [طلبات الدمج لإضافة صف إلى جدول المعايير](docs/benchmarks.md#benchmarks).
+</details>
 
 ---
 
 ## الوثائق
 
-> تتوفر وثائق مترجمة تحت `docs/i18n/`: [Русский](docs/i18n/ru/) · [中文](docs/i18n/zh/) · [Español](docs/i18n/es/) · [Français](docs/i18n/fr/) · [日本語](docs/i18n/ja/) · [Deutsch](docs/i18n/de/) · [한국어](docs/i18n/ko/) · [Bahasa Indonesia](docs/i18n/id/).
-
-| الموضوع | الوثيقة |
-|---|---|
-| التثبيت والمتطلبات والبناء من المصدر و`./basalt-claude` | [docs/install.md](docs/install.md) |
-| أوامر CLI وأعلام `serve` وذاكرة المحفزات وCacheBlend وPV-Tuning | [docs/commands.md](docs/commands.md) |
-| واجهة REST API: الأمان وإدارة النماذج وOpenAI وAnthropic والصور وSSE وOpenMetrics وSwagger | [docs/rest-api.md](docs/rest-api.md) |
-| Claude Code وOpenCode وOpenAI SDKs وMCP لـ Claude Desktop وCursor | [docs/integrations.md](docs/integrations.md) |
-| النماذج المتحققة وحزمة `goodmai` على Hub والتنزيل | [docs/models.md](docs/models.md) |
-| نظرة عامة على الميزات وسُلّم المعايير وARC-AGI والمصدر | [docs/benchmarks.md](docs/benchmarks.md) |
-| القوالب الجاهزة للأنابيب وأوضاع الذاكرة | [docs/pipelines.md](docs/pipelines.md) |
-| القرارات السحابية: Gemini Decision 1 والوسائط ومعلم المعايرة | [docs/cloud-decisions.md](docs/cloud-decisions.md) |
-| مرجع `basalt compose` والقياسات | [docs/compose.md](docs/compose.md) |
-| Basalt for Mac والروابط العميقة `basalt://` | [docs/mac-app.md](docs/mac-app.md) |
-| Model X-Ray (Glass-Box) والقياس عن بُعد والتجارب والتدريب الذاتي والتقطير | [docs/research-tools.md](docs/research-tools.md) |
-| الأسس الرياضية والعلمية (أكثر من 85 ورقة وشكر وتقدير) | [docs/research-foundations.md](docs/research-foundations.md) |
-| بنية المشروع وملاحظات المعمارية والسكربتات والاعتماديات | [docs/architecture.md](docs/architecture.md) |
-| أنماط المعمارية والوحدات (بالروسية) | [docs/ARCHITECTURE_PATTERNS_AND_MODULES.md](docs/ARCHITECTURE_PATTERNS_AND_MODULES.md) |
-| السحابة: إعداد OpenRouter وتحسين التكلفة ومقارنة النماذج | [docs/cloud/OPENROUTER_SETUP.md](docs/cloud/OPENROUTER_SETUP.md) · [docs/cloud/COST_OPTIMIZATION.md](docs/cloud/COST_OPTIMIZATION.md) · [docs/cloud/MODEL_COMPARISON.md](docs/cloud/MODEL_COMPARISON.md) |
-| العمل على basalt مع وكلاء الذكاء الاصطناعي | [docs/AI_SETUP.md](docs/AI_SETUP.md) · [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md) |
-| خارطة الطريق وسياسة الخصوصية | [docs/ROADMAP.md](docs/ROADMAP.md) · [docs/PRIVACY_POLICY.md](docs/PRIVACY_POLICY.md) |
-| ملاحظات بحثية حول أدوات الوكلاء وقوائم التحقق والمواصفات (بالروسية) | [docs/features.md](docs/features.md) · [docs/specs/FEATURES_CHECKLIST.md](docs/specs/FEATURES_CHECKLIST.md) · [docs/specs/AUDIT_CHECKLIST.md](docs/specs/AUDIT_CHECKLIST.md) · [docs/specs/EMOJI_AS_CODE.md](docs/specs/EMOJI_AS_CODE.md) |
-| المساهمة وسجل التغييرات | [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) |
+[التثبيت](docs/install.md) · [الأوامر و`basalt xray` (`glassbox`)](docs/commands.md) · [REST API](docs/rest-api.md) · [التكاملات](docs/integrations.md) · [النماذج](docs/models.md) · [المعايير](docs/benchmarks.md) · [Compose](docs/compose.md) · [Basalt for Mac](docs/mac-app.md) · [Model X-Ray (Glass-Box)](docs/research-tools.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## الترخيص
 
-[MIT](LICENSE) © 2026 goodmai
-
-أوزان النماذج **غير** مشمولة بهذا الترخيص — لكل نموذج على HuggingFace شروطه الخاصة.
+[MIT](LICENSE) © 2026 goodmai — أوزان النماذج تخضع لتراخيصها على HuggingFace.
