@@ -1,9 +1,45 @@
 import Foundation
 import Testing
+import MLX
 import MLXLMCommon
+import MLXNN
 import BasaltCore
 @testable import BasaltInference
 @testable import BasaltCLI
+
+struct EmptyEncodingTokenizer: MLXLMCommon.Tokenizer {
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] { [] }
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String { "" }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    var bosToken: String? { nil }
+    var eosToken: String? { nil }
+    var unknownToken: String? { nil }
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?, additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        throw MLXLMCommon.TokenizerError.missingChatTemplate
+    }
+}
+
+final class ShapedLogitsStubModel: Module, LanguageModel {
+    let outputShape: [Int]
+
+    init(outputShape: [Int]) {
+        self.outputShape = outputShape
+        super.init()
+    }
+
+    func prepare(_ input: LMInput, cache: [any KVCache], state: LMOutput.State?, prefill: PrefillParameters) throws -> PrepareResult {
+        .logits(LMOutput(logits: MLXArray.zeros(outputShape, dtype: .float32)))
+    }
+
+    func callAsFunction(_ inputs: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?) -> LMOutput {
+        LMOutput(logits: MLXArray.zeros(outputShape, dtype: .float32))
+    }
+
+    func newCache(parameters: GenerateParameters?) -> [any KVCache] { [] }
+}
 
 struct ASCIITokenizer: MLXLMCommon.Tokenizer {
     func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.utf8.map(Int.init) }
@@ -117,5 +153,61 @@ struct ModelProbeTests {
         #expect(try ServeCommand.parse([]).modelProbe)
         #expect(try !ServeCommand.parse(["--no-model-probe"]).modelProbe)
         #expect(await !MLXInferenceEngine().configuration.probesModel)
+    }
+
+    @Test("ModelProbe skips non-text vision, image, video, and audio-generation models without crashing")
+    func skipsNonTextModels() async throws {
+        let nonTextFamilies: [TinyModel.Family] = [
+            .kandinskyImageSR2, .magentaRealtime3, .sam3Video, .sam3DBody,
+            .flux3Klein, .ideogram46, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT,
+            .theta, .universalBrainBase,
+        ]
+        for family in nonTextFamilies {
+            let model = try TinyModel.make(family)
+            #expect(MLXInferenceEngine.skipsTeacherForcedProbe(model), "\(family.rawValue)")
+            let container = ModelContainer(context: ModelContext(
+                configuration: ModelConfiguration(id: "tiny-\(family.rawValue)"),
+                model: model,
+                processor: ByteInputProcessor(),
+                tokenizer: EmptyEncodingTokenizer()))
+            let probe = try await ModelProbe.run(container, family: family.rawValue)
+            #expect(probe.failure == nil, "\(family.rawValue)")
+            #expect(probe.verdict == .pass, "\(family.rawValue)")
+            #expect(probe.findings.isEmpty, "\(family.rawValue)")
+        }
+        #expect(!MLXInferenceEngine.skipsTeacherForcedProbe(try TinyModel.make(.qwen3)))
+    }
+
+    @Test("ModelProbe guards empty tokenizations and empty or non-3D logits instead of crashing in logSumExp")
+    func emptyTokensAndEmptyLogitsGuard() async throws {
+        let qwen = try TinyModel.make(.qwen3)
+        let emptyTokFacts = try ModelProbe.facts(model: qwen, tokenizer: EmptyEncodingTokenizer(), stopTokenIds: [])
+        #expect(emptyTokFacts.vocabularySize == 0)
+        #expect(emptyTokFacts.answers.isEmpty)
+
+        let emptyTokContainer = ModelContainer(context: ModelContext(
+            configuration: ModelConfiguration(id: "empty-tok"),
+            model: qwen,
+            processor: ByteInputProcessor(),
+            tokenizer: EmptyEncodingTokenizer()))
+        let emptyTokProbe = try await ModelProbe.run(emptyTokContainer)
+        #expect(emptyTokProbe.verdict == .pass)
+        #expect(emptyTokProbe.findings.isEmpty)
+
+        for shape in [[1, 0, 0], [1, 4, 0], [1, 0, 16], [1, 16], [1, 2, 4, 4]] {
+            let stub = ShapedLogitsStubModel(outputShape: shape)
+            let facts = try ModelProbe.facts(model: stub, tokenizer: ASCIITokenizer(), stopTokenIds: [4])
+            #expect(facts.vocabularySize == 0, "shape \(shape)")
+            #expect(facts.answers.isEmpty, "shape \(shape)")
+
+            let container = ModelContainer(context: ModelContext(
+                configuration: ModelConfiguration(id: "stub-\(shape)"),
+                model: stub,
+                processor: ByteInputProcessor(),
+                tokenizer: ASCIITokenizer()))
+            let probe = try await ModelProbe.run(container)
+            #expect(probe.verdict == .pass, "shape \(shape)")
+            #expect(probe.findings.isEmpty, "shape \(shape)")
+        }
     }
 }

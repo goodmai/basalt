@@ -140,9 +140,7 @@ package enum LTX25CheckpointSanitizer {
             }
             let mappedKey = blockMapper(base) + suffix
             if let target = expected[mappedKey], target.shape == tensor.shape {
-                out[mappedKey] = castIfNeeded(tensor, to: target)
-            } else if expected[mappedKey] != nil && isQuantCompanion(suffix) {
-                out[mappedKey] = tensor
+                out[mappedKey] = isQuantCompanion(suffix) ? tensor : castIfNeeded(tensor, to: target)
             }
         }
         fuseSplitQKV(buckets: qkvBuckets, expected: expected, into: &out)
@@ -175,19 +173,11 @@ package enum LTX25CheckpointSanitizer {
             cur = "blocks." + cur.dropFirst("transformer_blocks.".count)
         }
         let topMap: [String: String] = [
-            "patchify_proj": "video_in",
-            "patch_in": "video_in",
-            "video_patch_in": "video_in",
-            "audio_patchify_proj": "audio_in",
-            "audio_patch_in": "audio_in",
-            "time_embed": "time_proj",
-            "adaln_single.emb.timestep_embedder.linear_1": "time_proj",
-            "final_layer_norm": "final_norm",
-            "norm_out": "final_norm",
-            "norm": "final_norm",
-            "proj_out": "video_out",
-            "video_proj_out": "video_out",
-            "audio_proj_out": "audio_out",
+            "patchify_proj": "video_in", "patch_in": "video_in", "video_patch_in": "video_in", "proj_in": "video_in",
+            "audio_patchify_proj": "audio_in", "audio_patch_in": "audio_in", "audio_proj_in": "audio_in",
+            "time_embed": "time_proj", "adaln_single.emb.timestep_embedder.linear_1": "time_proj",
+            "final_layer_norm": "final_norm", "norm_out": "final_norm", "norm": "final_norm",
+            "proj_out": "video_out", "video_proj_out": "video_out", "audio_proj_out": "audio_out",
         ]
         if let hit = topMap[cur] { return hit }
         return remapBlockSubpath(cur)
@@ -199,14 +189,10 @@ package enum LTX25CheckpointSanitizer {
             cur = "blocks." + cur.dropFirst("transformer_blocks.".count)
         }
         let topMap: [String: String] = [
-            "patchify_proj": "patch_in",
-            "video_in": "patch_in",
-            "caption_projection": "cond_in",
-            "text_proj": "cond_in",
-            "proj_out": "proj_out",
-            "video_out": "proj_out",
-            "audio_proj_out": "audio_head",
-            "audio_out": "audio_head",
+            "patchify_proj": "patch_in", "video_in": "patch_in", "proj_in": "patch_in",
+            "caption_projection": "cond_in", "text_proj": "cond_in",
+            "proj_out": "proj_out", "video_out": "proj_out",
+            "audio_proj_out": "audio_head", "audio_out": "audio_head",
         ]
         if let hit = topMap[cur] { return hit }
         return remapBlockSubpath(cur).replacingOccurrences(of: ".adaln.", with: ".ada_ln.")
@@ -272,6 +258,14 @@ package enum LTX25CheckpointSanitizer {
 }
 
 extension LTX25CheckpointSanitizer {
+    package static func mapAVDiTModulePath(_ rawPath: String) -> String {
+        mapAVDiTBase(stripContainerPrefix(rawPath))
+    }
+
+    package static func mapCausalModulePath(_ rawPath: String) -> String {
+        mapCausalBase(stripContainerPrefix(rawPath))
+    }
+
     private static func castIfNeeded(_ tensor: MLXArray, to target: MLXArray) -> MLXArray {
         guard tensor.dtype != target.dtype, tensor.dtype.isFloatingPoint, target.dtype.isFloatingPoint else {
             return tensor

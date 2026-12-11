@@ -82,6 +82,10 @@ package struct ModelProbe: Codable, Sendable {
     package var verdict: Verdict { findings.map(\.verdict).max() ?? .pass }
     package var failure: Finding? { findings.first { $0.verdict == .fail } }
 
+    package init(findings: [Finding]) {
+        self.findings = findings
+    }
+
     package init(_ facts: Facts, family: String? = nil) {
         findings = [
             Self.template(facts.template), Self.roundTrip(facts.echoed),
@@ -167,12 +171,23 @@ extension ModelProbe {
         stopTokenIds: Set<Int>
     ) throws -> Facts {
         let text = encoded(perplexityText, tokenizer)
+        guard text.count >= 2 else {
+            return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
+        }
         let input = LMInput.Text(tokens: MLXArray(text.map(Int32.init)).reshaped(1, -1))
-        let logits = model(input, cache: try model.newCache(parameters: nil), state: nil).logits[0].asType(.float32)
+        let rawLogits = model(input, cache: try model.newCache(parameters: nil), state: nil).logits
+        guard rawLogits.size > 0, rawLogits.ndim == 3 else {
+            return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
+        }
+        let logits = rawLogits[0].asType(.float32)
+        guard logits.size > 0, logits.ndim == 2, logits.dim(0) > 0, logits.dim(-1) > 0 else {
+            return emptyLogitFacts(tokenizer: tokenizer, stopTokenIds: stopTokenIds)
+        }
         let logp = logits - logSumExp(logits, axis: -1, keepDims: true)
         let entropy = EntropyDynamicTemperature.entropy(logits).mean()
-        let targets = MLXArray(text.dropFirst().map(Int32.init))[0..., .newAxis]
-        let perplexity = exp(-takeAlong(logp[0 ..< (text.count - 1)], targets, axis: -1).mean())
+        let steps = min(logits.dim(0), text.count - 1)
+        let targets = MLXArray(text.dropFirst().prefix(steps).map(Int32.init))[0..., .newAxis]
+        let perplexity = exp(-takeAlong(logp[0 ..< steps], targets, axis: -1).mean())
         let nonFinite = isNaN(logits).sum() + isPosInf(logits).sum()
         eval(entropy, perplexity, nonFinite)
         return Facts(
@@ -182,6 +197,22 @@ extension ModelProbe {
             vocabularySize: logits.dim(-1), nonFiniteLogits: nonFinite.item(Int.self),
             meanEntropy: entropy.item(Float.self), perplexity: perplexity.item(Float.self),
             answers: try knownAnswers.map { try known($0.prompt, expected: $0.expected, model: model, tokenizer: tokenizer) })
+    }
+
+    private static func emptyLogitFacts(
+        tokenizer: any MLXLMCommon.Tokenizer,
+        stopTokenIds: Set<Int>
+    ) -> Facts {
+        Facts(
+            template: template(tokenizer),
+            echoed: tokenizer.decode(tokenIds: tokenizer.encode(text: roundTripText, addSpecialTokens: false), skipSpecialTokens: true),
+            stopTokens: stopTokenIds.sorted().map { StopToken(id: $0, name: tokenizer.convertIdToToken($0)) },
+            vocabularySize: 0,
+            nonFiniteLogits: 0,
+            meanEntropy: .nan,
+            perplexity: .nan,
+            answers: []
+        )
     }
 
     static func encoded(_ text: String, _ tokenizer: any MLXLMCommon.Tokenizer) -> [Int] {
@@ -234,7 +265,15 @@ extension ModelProbe {
     }
 
     static func run(_ container: ModelContainer, family: String? = nil) async throws -> ModelProbe {
+        if await container.perform({ MLXInferenceEngine.skipsTeacherForcedProbe($0.model) }) {
+            logger.info("Model probe skipped for \(family ?? "unknown family"): non-autoregressive model has no teacher-forced next-token AR head to probe")
+            return ModelProbe(findings: [])
+        }
         let gathered = try await container.performEvaluating(nonSendable: ()) { context, _ in try facts(context) }
+        guard gathered.vocabularySize > 0 else {
+            logger.info("Model probe skipped for \(family ?? "unknown family"): model returned empty logits")
+            return ModelProbe(findings: [])
+        }
         logger.info("Model probe measured \(family ?? "unknown family"): perplexity \(rounded(gathered.perplexity)), mean entropy \(rounded(gathered.meanEntropy)) nats, known answers \(gathered.answers.map(\.got))")
         return ModelProbe(gathered, family: family)
     }
@@ -254,11 +293,29 @@ extension ModelProbe {
 }
 
 extension MLXInferenceEngine {
+    private static let nonTextProbeTypeIDs: Set<ObjectIdentifier> = [
+        ObjectIdentifier(ParakeetModel.self),
+        ObjectIdentifier(CohereAsrV2Model.self),
+        ObjectIdentifier(WhisperModel.self),
+        ObjectIdentifier(NemotronTranscribeModel.self),
+        ObjectIdentifier(UniversalBrainBaseModel.self),
+        ObjectIdentifier(SAM3VideoModel.self),
+        ObjectIdentifier(SAM3DBodyDINOv3Model.self),
+        ObjectIdentifier(KandinskyImageSR2Model.self),
+        ObjectIdentifier(Flux3KleinModel.self),
+        ObjectIdentifier(Ideogram46Model.self),
+        ObjectIdentifier(LTX25AVDiTModel.self),
+        ObjectIdentifier(KandinskyCrossDiTModel.self),
+        ObjectIdentifier(MoEVideoDiTModel.self),
+        ObjectIdentifier(MagentaRealtime3Model.self),
+        ObjectIdentifier(ThetaModel.self),
+        ObjectIdentifier(SigLIP2Model.self),
+        ObjectIdentifier(SigLIP2VisionModel.self),
+        ObjectIdentifier(DINOv3ViTModel.self),
+    ]
+
     static func skipsTeacherForcedProbe(_ model: any LanguageModel) -> Bool {
-        model is ParakeetModel
-            || model is CohereAsrV2Model
-            || model is UniversalBrainBaseModel
-            || model is Ideogram46Model
+        nonTextProbeTypeIDs.contains(ObjectIdentifier(type(of: model)))
             || (model as? FLUNGModel)?.configuration.flowMap == true
     }
 

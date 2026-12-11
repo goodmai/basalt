@@ -44,23 +44,20 @@ package enum VideoDiTCheckpointCompat {
         let files = layout.transformerFiles
         guard !files.isEmpty else { return }
         let weightDir = files[0].deletingLastPathComponent()
-        try installQuantizersIfPresent(weightDir: weightDir, rootDir: directory, into: module)
+        let rawTensors = try loadShardTensors(files, directory: directory)
+        try installQuantizersIfPresent(
+            weightDir: weightDir,
+            rootDir: directory,
+            rawTensors: rawTensors,
+            into: module,
+            mapPath: LTX25CheckpointSanitizer.mapCausalModulePath
+        )
         let existing = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
-        do {
-            var rawTensors: [String: MLXArray] = [:]
-            for file in files {
-                for (key, value) in try MLX.loadArrays(url: file) {
-                    rawTensors[key] = value
-                }
-            }
-            let sanitized = LTX25CheckpointSanitizer.sanitizeForCausalVideoDiT(rawTensors, expected: existing)
-            if !sanitized.isEmpty {
-                module.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
-            }
-            eval(module)
-        } catch {
-            throw .weightsCorrupted(path: directory.path, reason: error.localizedDescription)
+        let sanitized = LTX25CheckpointSanitizer.sanitizeForCausalVideoDiT(rawTensors, expected: existing)
+        if !sanitized.isEmpty {
+            module.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
         }
+        eval(module)
     }
 
     package static func loadWeightsIfPresent(in directory: URL, into module: LTX25AVDiTModel) throws(BasaltError) {
@@ -68,7 +65,22 @@ package enum VideoDiTCheckpointCompat {
         let files = layout.transformerFiles
         guard !files.isEmpty else { return }
         let weightDir = files[0].deletingLastPathComponent()
-        try installQuantizersIfPresent(weightDir: weightDir, rootDir: directory, into: module)
+        let rawTensors = try loadShardTensors(files, directory: directory)
+        try installQuantizersIfPresent(
+            weightDir: weightDir,
+            rootDir: directory,
+            rawTensors: rawTensors,
+            into: module,
+            mapPath: LTX25CheckpointSanitizer.mapAVDiTModulePath
+        )
+        let sanitized = module.sanitize(weights: rawTensors)
+        if !sanitized.isEmpty {
+            module.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
+        }
+        eval(module)
+    }
+
+    private static func loadShardTensors(_ files: [URL], directory: URL) throws(BasaltError) -> [String: MLXArray] {
         do {
             var rawTensors: [String: MLXArray] = [:]
             for file in files {
@@ -76,26 +88,78 @@ package enum VideoDiTCheckpointCompat {
                     rawTensors[key] = value
                 }
             }
-            let sanitized = module.sanitize(weights: rawTensors)
-            if !sanitized.isEmpty {
-                module.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
-            }
-            eval(module)
+            return rawTensors
         } catch {
             throw .weightsCorrupted(path: directory.path, reason: error.localizedDescription)
         }
     }
 
-    private static func installQuantizersIfPresent(weightDir: URL, rootDir: URL, into module: Module) throws(BasaltError) {
-        if let macaq = try MACaQNativeLoader.manifest(in: weightDir) {
-            try MACaQNativeLoader.install(macaq.modules, in: module)
-        } else if let macaqRoot = try MACaQNativeLoader.manifest(in: rootDir) {
-            try MACaQNativeLoader.install(macaqRoot.modules, in: module)
+    private static func installQuantizersIfPresent(
+        weightDir: URL,
+        rootDir: URL,
+        rawTensors: [String: MLXArray],
+        into module: Module,
+        mapPath: (String) -> String
+    ) throws(BasaltError) {
+        let macaq: MACaQNativeLoader.Manifest?
+        if let local = try MACaQNativeLoader.manifest(in: weightDir) {
+            macaq = local
+        } else {
+            macaq = try MACaQNativeLoader.manifest(in: rootDir)
+        }
+        if let macaq {
+            let filtered = filterMACaQModules(macaq.modules, rawTensors: rawTensors, into: module, mapPath: mapPath)
+            if !filtered.isEmpty {
+                try MACaQNativeLoader.install(filtered, in: module)
+            }
         } else if let qtip = QTIPNativeLoader.manifest(in: weightDir) ?? QTIPNativeLoader.manifest(in: rootDir) {
             try QTIPNativeLoader.install(qtip, in: module)
         } else {
             LTX25CheckpointSanitizer.installStandardQuantizedIfPresent(in: [weightDir, rootDir], module: module)
         }
+    }
+
+    private static func filterMACaQModules(
+        _ rawModules: [String: MACaQLayerSpec],
+        rawTensors: [String: MLXArray],
+        into module: Module,
+        mapPath: (String) -> String
+    ) -> [String: MACaQLayerSpec] {
+        let named = Dictionary(module.namedModules(), uniquingKeysWith: { first, _ in first })
+        var filtered: [String: MACaQLayerSpec] = [:]
+        for (rawPath, spec) in rawModules.sorted(by: { $0.key < $1.key }) {
+            let resolvedPath = named[rawPath] != nil ? rawPath : mapPath(rawPath)
+            guard filtered[resolvedPath] == nil,
+                  let target = named[resolvedPath],
+                  isCompatibleMACaQTarget(target, rawPath: rawPath, resolvedPath: resolvedPath, spec: spec, rawTensors: rawTensors) else {
+                continue
+            }
+            filtered[resolvedPath] = spec
+        }
+        return filtered
+    }
+
+    private static func isCompatibleMACaQTarget(
+        _ target: Module,
+        rawPath: String,
+        resolvedPath: String,
+        spec: MACaQLayerSpec,
+        rawTensors: [String: MLXArray]
+    ) -> Bool {
+        guard spec.hadamardBlock > 0, spec.groupSize > 0 else { return false }
+        if let linear = target as? Linear, !(linear is any Quantized) {
+            let (outF, inF) = linear.shape
+            guard inF.isMultiple(of: spec.hadamardBlock), inF.isMultiple(of: spec.groupSize) else { return false }
+            if let packed = rawTensors["\(rawPath).weight"] ?? rawTensors["\(resolvedPath).weight"] {
+                return packed.shape == [outF, (inF * spec.bits) / 32]
+            }
+            return true
+        }
+        if let sw = target as? SwitchLinear, !(sw is any Quantized) {
+            let inDim = sw.parameters().flattened().first(where: { $0.0 == "weight" })?.1.dim(-1) ?? 0
+            return inDim > 0 && inDim.isMultiple(of: spec.hadamardBlock) && inDim.isMultiple(of: spec.groupSize)
+        }
+        return false
     }
 
     static func safetensorsFiles(in directory: URL) -> [URL] {
