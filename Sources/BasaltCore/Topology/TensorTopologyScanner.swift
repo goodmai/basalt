@@ -127,18 +127,18 @@ extension TensorTopologyScanner {
 
     private func loadConfig(in dirURL: URL, overrides: [String: TopologyConfigValue]) throws(BasaltError) -> ConfigSnapshot? {
         let configURL = dirURL.appending(component: "config.json")
-        guard let data = try TopologyFileGuard.readChildFileNoFollow(
+        if let data = try TopologyFileGuard.readChildFileNoFollow(
             at: configURL, under: dirURL, maxBytes: Self.maxConfigBytes, allowMissing: true
-        ) else {
-            return overrides.isEmpty ? nil : ConfigSnapshot(rawFields: overrides, appliedOverrides: overrides)
+        ) {
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                throw .modelConfigurationInvalid(path: configURL.path, reason: "malformed config.json")
+            }
+            guard case .object(let fields) = try TopologyConfigValue.fromJSONObject(json, path: configURL.path) else {
+                throw .modelConfigurationInvalid(path: configURL.path, reason: "config.json root must be an object")
+            }
+            return ConfigSnapshot(rawFields: fields).merging(overrides: overrides)
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw .modelConfigurationInvalid(path: configURL.path, reason: "malformed config.json")
-        }
-        guard case .object(let fields) = try TopologyConfigValue.fromJSONObject(json, path: configURL.path) else {
-            throw .modelConfigurationInvalid(path: configURL.path, reason: "config.json root must be an object")
-        }
-        return ConfigSnapshot(rawFields: fields).merging(overrides: overrides)
+        return try loadYAMLConfigFallback(in: dirURL, overrides: overrides)
     }
 
     private func discoverShards(in dirURL: URL) throws(BasaltError) -> (shardNames: [String], weightMap: [String: String]?) {
@@ -168,7 +168,7 @@ extension TensorTopologyScanner {
     }
 }
 
-private enum TopologyFileGuard {
+enum TopologyFileGuard {
     static func validateDirectory(_ directory: URL) throws(BasaltError) -> URL {
         let rawPath = directory.path
         guard !rawPath.isEmpty, !rawPath.contains("\0") else {

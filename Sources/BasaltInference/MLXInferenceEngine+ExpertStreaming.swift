@@ -85,9 +85,7 @@ extension MLXInferenceEngine {
 }
 
 extension MLXInferenceEngine {
-    private func loadNativeQuantizedContainer(
-        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount
-    ) async throws -> ModelContainer? {
+    private func loadSpecializedNativeContainer(from directory: URL) async throws -> ModelContainer? {
         if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
@@ -96,9 +94,28 @@ extension MLXInferenceEngine {
             logger.info("Theta weight-space autoencoder: \(directory.lastPathComponent) loaded for encode/decode weight-space inference")
             return theta
         }
+        if let sam3 = try await SAM3Loader.loadContainer(from: directory) {
+            logger.info("SAM3 / SAM-3D-Body vision model: \(directory.lastPathComponent) loaded resident")
+            return sam3
+        }
+        if let brain = try await UniversalBrainBaseLoader.loadContainer(from: directory) {
+            logger.info("Universal Brain Base encoder: \(directory.lastPathComponent) loaded for EEG/MEG/iEEG/fMRI/fNIRS encoding")
+            return brain
+        }
         if let audio = try await GigaChatAudioLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio
+        }
+        return nil
+    }
+}
+
+extension MLXInferenceEngine {
+    private func loadNativeQuantizedContainer(
+        from directory: URL, autoPLEOnDisk: Bool, workingSetBudget: ByteCount, kvBytes: ByteCount
+    ) async throws -> ModelContainer? {
+        if let specialized = try await loadSpecializedNativeContainer(from: directory) {
+            return specialized
         }
         if let macaq = try await loadMACaQContainer(
             from: directory, autoPLEOnDisk: autoPLEOnDisk, workingSetBudget: workingSetBudget, kvBytes: kvBytes

@@ -87,6 +87,7 @@ extension HFSupportedModalities {
         "distilbert": .featureExtraction, "nomic_bert": .featureExtraction, "dinov3_vit": .featureExtraction,
         "dinov3": .featureExtraction, "siglip2": .featureExtraction, "siglip": .featureExtraction,
         "siglip2_vision_model": .featureExtraction, "siglip_vision_model": .featureExtraction,
+        "universal_brain": .featureExtraction, "universal_brain_base": .featureExtraction, "universal-brain-base": .featureExtraction,
         "ltx_2_5_av": .textToVideo, "ltx2_video": .textToVideo, "kandinsky_cross_dit": .textToVideo,
         "moe_video_dit": .textToVideo, "wan_video_dit": .textToVideo, "video_dit": .textToVideo,
         "hunyuan_video": .textToVideo, "cogvideox": .textToVideo, "mochi_video": .textToVideo, "sana_video": .textToVideo,
@@ -103,6 +104,8 @@ extension HFSupportedModalities {
         "smolvlm": .imageTextToText, "fastvlm": .imageTextToText, "llava_qwen2": .imageTextToText,
         "pixtral": .imageTextToText, "mistral3": .imageTextToText,
         "granite_docling": .imageTextToText, "granite-docling": .imageTextToText, "granite_docling_v2": .imageTextToText, "deepseek_vl_v2": .imageTextToText, "deepseek-vl-v2": .imageTextToText, "unlimited_svg": .imageTextToText, "unlimited-svg": .imageTextToText, "mirage": .imageTextToText,
+        "sam3_video": .featureExtraction, "sam3": .featureExtraction,
+        "sam-3d-body": .featureExtraction, "sam3d_body_dinov3": .featureExtraction, "sam_3d_body": .featureExtraction, "sam3d_body": .featureExtraction,
     ]
 
     public static func inferFromModelType(_ modelType: String) -> HFSupportedModalities? {
@@ -424,7 +427,7 @@ public enum HFReadinessClassifier {
         "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
         "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
-        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta",
+        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base",
     ]
 
     public static let experimentalFlagByModelType: [String: String] = [
@@ -454,7 +457,7 @@ public enum HFReadinessClassifier {
         .textToImage: ["flux", "z-image", "sana", "iris-3b", "hidream", "seedvr2", "fibo", "step1x", "bonsai-image"],
         .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3", "qwen3-tts", "chatterbox", "pocket-tts", "soprano"],
         .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron", "cohere-transcribe"],
-        .featureExtraction: ["bge", "minilm", "nomic", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov3"],
+        .featureExtraction: ["bge", "minilm", "nomic", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov3", "universal-brain"],
         .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio"],
     ]
 

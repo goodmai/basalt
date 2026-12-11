@@ -282,7 +282,7 @@ extension ArchitectureIntrospector {
         let gatedQ = oIn != nil && qOut != nil && qOut == 2 * oIn!
         let effQOut = gatedQ ? qOut! / 2 : qOut
         let headDim = resolveSplitHeadDim(byLeaf: byLeaf, effQOut: effQOut, kOut: kOut, context: context)
-        let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head"], in: context.config)
+        let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head", "heads"], in: context.config)
         let cfgKV = IntrospectorConfigReader.int(forKeys: ["num_key_value_heads"], in: context.config)
         let nHeads = effQOut.map { max(1, $0 / max(1, headDim)) } ?? cfgH ?? max(1, context.dModel / max(1, headDim))
         let nKV = isKVShared ? 0 : (kOut.map { max(1, $0 / max(1, headDim)) } ?? cfgKV ?? nHeads)
@@ -300,7 +300,7 @@ extension ArchitectureIntrospector {
             return normDim
         }
         if let cfgHD = IntrospectorConfigReader.int(forKeys: ["head_dim"], in: context.config) { return cfgHD }
-        if let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head"], in: context.config),
+        if let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head", "heads"], in: context.config),
            let effQOut, cfgH > 0 { return max(1, effQOut / cfgH) }
         let q = effQOut ?? context.dModel
         let k = kOut ?? q

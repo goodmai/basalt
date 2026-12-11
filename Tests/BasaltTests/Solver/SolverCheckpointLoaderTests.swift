@@ -135,6 +135,33 @@ struct SolverCheckpointLoaderTests {
         _ = actor
     }
 
+    @Test("SolverCheckpointLoader root-only snapshot filter skips datasets, runs, and ckpt subfolders unless subfolder is explicit (#1268)")
+    func checkpointSnapshotRootOnlyFiltering() {
+        let repoFiles = [
+            "config.json",
+            "model.safetensors",
+            "adapter_chess.safetensors",
+            "adapter_rubik_3x3.safetensors",
+            "README.md",
+            "datasets/train.jsonl",
+            "corpus/selfplay.parquet",
+            "runs/run-1/metrics.json",
+            "ckpt-80/config.json",
+            "ckpt-80/model.safetensors",
+        ]
+        #expect(SolverCheckpointLoader.filterSnapshotFilenames(repoFiles) == [
+            "config.json",
+            "model.safetensors",
+            "adapter_chess.safetensors",
+            "adapter_rubik_3x3.safetensors",
+            "README.md",
+        ])
+        #expect(SolverCheckpointLoader.filterSnapshotFilenames(repoFiles, subfolder: "ckpt-80") == [
+            "ckpt-80/config.json",
+            "ckpt-80/model.safetensors",
+        ])
+    }
+
     @Test(
         "HuggingFace goodmai/basalt-ts-v2-solver matches parity_fixture.safetensors within 1e-4",
         .enabled(if: ProcessInfo.processInfo.environment["BASALT_RUN_HF_SOLVER_PARITY"] != nil))

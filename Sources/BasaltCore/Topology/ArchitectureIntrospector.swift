@@ -93,7 +93,8 @@ public struct ArchitectureIntrospector: Sendable {
             return cleaned.isEmpty ? nil : cleaned
         }
         let base = assembleSpec(topology: topology, config: resolvedConfig, registryOverride: trimmedOverride)
-        return refineWave19Spec(base, topology: topology, config: resolvedConfig)
+        let wave19 = refineWave19Spec(base, topology: topology, config: resolvedConfig)
+        return refineSAM3OrBodySpec(wave19, topology: topology, config: resolvedConfig)
     }
 
     public func validateFailClosed(
@@ -247,7 +248,7 @@ extension ArchitectureIntrospector {
         )
     }
 
-    private func buildDiagnostic(unmapped: [String], registryOverride: String?) -> ArchitectureDiagnostic {
+    func buildDiagnostic(unmapped: [String], registryOverride: String?) -> ArchitectureDiagnostic {
         let severity: ArchitectureDiagnosticSeverity = registryOverride == nil ? .error : .warning
         let summary = !unmapped.isEmpty
             ? "Unsupported or unrecognized checkpoint tensors cannot be lowered to composed native primitives."
@@ -310,7 +311,14 @@ extension ArchitectureIntrospector {
     func partitionTensors(topology: CheckpointTopology) -> PartitionedBuckets {
         var buckets = PartitionedBuckets()
         let all = topology.allTensors
-        let hasAudioEncoder = all.contains {
+        let modelType = topology.config?.modelType?.lowercased() ?? ""
+        let isUniversalBrain = UniversalBrainBaseConfiguration.supportedModelTypes.contains(modelType)
+            || topology.config?.rawFields["brain_model_config"] != nil
+            || all.contains {
+                let low = $0.normalizedPath.lowercased()
+                return low.hasPrefix("tokenizers.") || low == "register_tokens"
+            }
+        let hasAudioEncoder = !isUniversalBrain && all.contains {
             let low = $0.normalizedPath.lowercased()
             return low.hasPrefix("encoder.") && !low.contains("vision")
         }
@@ -328,18 +336,19 @@ extension ArchitectureIntrospector {
                 continue
             }
             buckets.totalParameterCount += 1
-            classifyTensor(tensor, base: quantStripped, flags: (hasAudioEncoder, hasVideoRoots), into: &buckets)
+            classifyTensor(tensor, base: quantStripped, flags: (hasAudioEncoder, hasVideoRoots, isUniversalBrain), into: &buckets)
         }
         return buckets
     }
 
     private func classifyTensor(
-        _ tensor: TensorDescriptor, base: String, flags: (hasAudioEncoder: Bool, hasVideoRoots: Bool), into buckets: inout PartitionedBuckets
+        _ tensor: TensorDescriptor, base: String, flags: (hasAudioEncoder: Bool, hasVideoRoots: Bool, isUniversalBrain: Bool), into buckets: inout PartitionedBuckets
     ) {
         let stripped = stripLeafSuffix(base)
         let entry = IndexedLayerEntry(descriptor: tensor, basePath: stripped.base, leafName: stripped.leaf, subpath: stripped.base)
         let parts = base.split(separator: ".").map { $0.lowercased() }
         let first = parts.first ?? ""
+        if flags.isUniversalBrain, classifyUniversalBrainTensor(tensor, base: base, into: &buckets) { return }
         if !Self.draftTokens.isDisjoint(with: parts) || first == "fc_fuse" { buckets.draftHeadTensors.append(entry) }
         else if !Self.visionTokens.isDisjoint(with: parts) { buckets.visionTensors.append(entry) }
         else if Self.duplexRootTokens.contains(first) { buckets.duplexSpeechTensors.append(entry) }
@@ -405,7 +414,7 @@ extension ArchitectureIntrospector {
     }
 
     func inferDModel(buckets: PartitionedBuckets, config: ConfigSnapshot?, quant: QuantizationMetadataHint) -> Int {
-        if let configured = IntrospectorConfigReader.int(forKeys: ["hidden_size", "d_model", "n_embd"], in: config), configured > 0 { return configured }
+        if let configured = IntrospectorConfigReader.int(forKeys: ["hidden_size", "d_model", "n_embd", "encoder_dim"], in: config), configured > 0 { return configured }
         let normKeys: Set<String> = ["input_layernorm", "post_attention_layernorm", "operator_norm", "norm1", "norm2", "norm", "ln_1", "self_norm"]
         for index in buckets.layerEntries.keys.sorted() {
             if let hit = (buckets.layerEntries[index] ?? []).first(where: { $0.descriptor.shape.count == 1 && normKeys.contains($0.subpath.lowercased()) }) {
@@ -451,6 +460,7 @@ extension ArchitectureIntrospector {
             else if pleKeys.contains(first) { hasPLE = true }
             else if hcKeys.contains(first) { hasHC = true }
             else if first == "autoencoder", isRecognizedAutoencoderTopLevel(entry.basePath) { continue }
+            else if isRecognizedUniversalBrainTopLevel(entry.basePath) { continue }
             else if !auxTop.contains(first) { unmapped.append(entry.descriptor.name) }
         }
         let normKind: NormKind? = hasNorm ? (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: config) ? .zeroCenteredRMSNorm : .rmsNorm)) : nil
@@ -535,9 +545,13 @@ enum IntrospectorConfigReader {
     static func value(forKeys keys: [String], in config: ConfigSnapshot?) -> TopologyConfigValue? {
         guard let config else { return nil }
         let tc = config.rawFields["text_config"]?.objectValue ?? [:]
+        let bmc = config.rawFields["brain_model_config"]?.objectValue ?? [:]
+        let bmcEncoder = bmc["encoder"]?.objectValue ?? [:]
         for key in keys {
             if let v = config.rawFields[key] { return v }
             if let v = tc[key] { return v }
+            if let v = bmc[key] { return v }
+            if let v = bmcEncoder[key] { return v }
         }
         return nil
     }

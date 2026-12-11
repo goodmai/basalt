@@ -110,12 +110,19 @@ package enum HubRequest {
         "bytes=\(range.lowerBound)-\(range.upperBound)"
     }
 
-    package static func downloadable(_ names: [String], subfolder: String?) -> [String] {
+    package static func downloadable(_ names: [String], subfolder: String?, rootOnly: Bool = false) -> [String] {
         names.filter { name in
             guard HuggingFaceHub.isRelativePath(name), !name.hasSuffix(".gguf") else { return false }
-            guard let subfolder else { return true }
-            return name.hasPrefix("\(subfolder)/")
+            if let subfolder {
+                return name.hasPrefix("\(subfolder)/")
+            }
+            return !rootOnly || !name.contains("/")
         }
+    }
+
+    package static func snapshotMatchingGlobs(_ downloadable: [String], subfolder: String?, rootOnly: Bool) -> [String] {
+        if let subfolder { return ["\(subfolder)/**"] }
+        return rootOnly ? downloadable : []
     }
 }
 

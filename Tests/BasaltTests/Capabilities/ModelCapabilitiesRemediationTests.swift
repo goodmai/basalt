@@ -35,7 +35,8 @@ struct ModelCapabilitiesRemediationTests {
     static let conservativeImplementedTypes: [String] = [
         "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "nemotron_labs_diffusion",
         "flung", "flung_8b", "flung-8b", "theta",
-    ]
+        "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body",
+    ] + UniversalBrainBaseModel.supportedModelTypes
 
     static func allCandidateModelTypes() -> Set<String> {
         let base: [String] = standardAttentionTypes
@@ -137,7 +138,7 @@ struct ModelCapabilitiesRemediationTests {
         #expect(ModelCapabilities.of(modelType: "minicpm5_moe")?.verified == Set(ModelCapabilities.Feature.allCases).subtracting([.mtp, .cacheBlend]))
         #expect(ModelCapabilities.of(modelType: "photon")?.verified == [.promptCacheReuse, .grammarJumpForward])
 
-        for modelType in Self.kvTrappingFullTypes + ["gemma3n", "baichuan_m1", "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "flung", "mirage", "theta"] {
+        for modelType in Self.kvTrappingFullTypes + ["gemma3n", "baichuan_m1", "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "flung", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3"] {
             #expect(throws: BasaltError.self) {
                 try ModelCapabilities.refuseUnverifiedKVBits(.q4, modelType: modelType, path: modelType)
             }

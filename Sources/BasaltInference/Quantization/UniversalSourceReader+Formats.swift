@@ -349,7 +349,25 @@ extension UniversalSourceReader {
                 return detectStandardQuant(quant, json: modelJSON, at: modelDir, bytes: bytes)
             }
         }
-        let shards = ThetaLoader.safetensorsFiles(in: modelDir)
+        return detectF32OrDense(rootJSON, shards: ThetaLoader.safetensorsFiles(in: modelDir), bytes: bytes)
+    }
+
+    static func detectUniversalBrainCheckpoint(
+        _ rootJSON: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint? {
+        guard UniversalBrainBaseConfiguration.describes(rootJSON) else {
+            return nil
+        }
+        return detectF32OrDense(rootJSON, shards: UniversalBrainBaseLoader.safetensorsFiles(in: directory), bytes: bytes)
+    }
+
+    private static func detectF32OrDense(
+        _ rootJSON: [String: Any],
+        shards: [URL],
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint {
         if let firstShard = shards.first {
             let resolved = firstShard.resolvingSymlinksInPath()
             let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
@@ -361,5 +379,106 @@ extension UniversalSourceReader {
             }
         }
         return DetectedSourceCheckpoint(format: detectDenseDType(rootJSON), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+    }
+
+    static func detectSAM3OrBodyYAMLCheckpoint(
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint? {
+        guard SAM3Loader.isSAM3DBodyYAMLDirectory(directory),
+              let cfg = try? SAM3Loader.loadSAM3DBodyConfiguration(from: directory) else {
+            return nil
+        }
+        let dtype = (cfg.torchDType ?? "bfloat16").lowercased()
+        let format = (dtype == "f16" || dtype == "fp16" || dtype == "float16") ? "dense:f16" : "dense:bf16"
+        return DetectedSourceCheckpoint(format: format, effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: true)
+    }
+
+    static func detectSAM3OrBodyCheckpoint(
+        _ json: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint? {
+        let modelType = (json["model_type"] as? String)?.lowercased() ?? ""
+        let isSAM3 = SAM3Configuration.supportedModelTypes.map { $0.lowercased() }.contains(modelType)
+        let isBody = SAM3DBodyConfiguration.supportedModelTypes.map { $0.lowercased() }.contains(modelType)
+        guard isSAM3 || isBody else { return nil }
+        let detCfg = json["detector_config"] as? [String: Any]
+        let visCfg = (detCfg?["vision_config"] as? [String: Any]) ?? (json["vision_config"] as? [String: Any])
+        let bbCfg = (visCfg?["backbone_config"] as? [String: Any]) ?? (json["backbone_config"] as? [String: Any])
+        let rawDType = (json["torch_dtype"] as? String)
+            ?? (json["dtype"] as? String)
+            ?? (bbCfg?["torch_dtype"] as? String)
+            ?? (bbCfg?["dtype"] as? String)
+        if let rawDType {
+            let lower = rawDType.lowercased()
+            let fmt = (lower == "f16" || lower == "fp16" || (lower.contains("float16") && !lower.contains("bfloat"))) ? "dense:f16" : "dense:bf16"
+            return DetectedSourceCheckpoint(format: fmt, effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: true)
+        }
+        let shards = SAM3Loader.safetensorsFiles(in: directory)
+        if let firstShard = shards.first {
+            let resolved = firstShard.resolvingSymlinksInPath()
+            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
+            if case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) {
+                let dtypes = Set(header.tensors.values.map { $0.dtype.uppercased() })
+                if dtypes.contains("F32") && !dtypes.contains("BF16") && !dtypes.contains("F16") {
+                    return DetectedSourceCheckpoint(format: "dense:f32", effectiveBPW: 32.0, totalBytes: bytes, requiresCanonicalDecode: true)
+                }
+            }
+        }
+        return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: true)
+    }
+
+    static func isSAM3OrBodyDirectory(_ directory: URL) -> Bool {
+        if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) { return true }
+        let cfgURL = directory.appending(component: "config.json")
+        guard let data = try? Data(contentsOf: cfgURL),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let modelType = (json["model_type"] as? String)?.lowercased() else {
+            return false
+        }
+        return SAM3Configuration.supportedModelTypes.map { $0.lowercased() }.contains(modelType)
+            || SAM3DBodyConfiguration.supportedModelTypes.map { $0.lowercased() }.contains(modelType)
+    }
+
+    static func synthesizeSAM3DBodyConfigJSON(from source: URL, dtype: DType) throws -> [String: Any] {
+        var cfg = try SAM3Loader.loadSAM3DBodyConfiguration(from: source)
+        cfg.torchDType = dtype == .float16 ? "float16" : "bfloat16"
+        let encoded = try JSONEncoder().encode(cfg)
+        guard let obj = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+            throw BasaltError.modelConfigurationInvalid(path: source.path, reason: "could not encode synthesized sam-3d-body config")
+        }
+        return obj
+    }
+
+    static func readConfigJSONObject(at directory: URL, dtype: DType) throws -> [String: Any] {
+        let cfgURL = directory.appending(component: "config.json")
+        if FileManager.default.fileExists(atPath: cfgURL.path) {
+            let rawCfg = try Data(contentsOf: cfgURL)
+            guard let parsed = (try JSONSerialization.jsonObject(with: rawCfg)) as? [String: Any] else {
+                throw BasaltError.modelConfigurationInvalid(path: cfgURL.path, reason: "invalid config.json")
+            }
+            return parsed
+        }
+        if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) {
+            return try synthesizeSAM3DBodyConfigJSON(from: directory, dtype: dtype)
+        }
+        throw BasaltError.modelConfigurationInvalid(path: cfgURL.path, reason: "missing config.json")
+    }
+
+    static func readSourceConfigJSON(at directory: URL) throws(BasaltError) -> ([String: Any], DetectedSourceCheckpoint?) {
+        let rootCfg = directory.appending(component: "config.json")
+        let transCfg = directory.appending(path: "transformer/config.json")
+        let cfgURL = FileManager.default.fileExists(atPath: rootCfg.path) ? rootCfg : transCfg
+        let bytes = directoryWeightBytes(directory)
+        if !FileManager.default.fileExists(atPath: cfgURL.path),
+           let yamlDet = detectSAM3OrBodyYAMLCheckpoint(at: directory, bytes: bytes) {
+            return ([:], yamlDet)
+        }
+        guard let cfgData = try? Data(contentsOf: cfgURL),
+              let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] else {
+            throw .modelConfigurationInvalid(path: rootCfg.path, reason: "missing or invalid config.json")
+        }
+        return (json, nil)
     }
 }

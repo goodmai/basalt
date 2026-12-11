@@ -157,6 +157,28 @@ struct DINOv3ViTConfiguration: Decodable, Sendable, Equatable {
         useGatedMlp = try c.decodeIfPresent(Bool.self, forKey: .useGatedMlp) ?? false
     }
 
+    init(backbone: SAM3DBodyBackboneConfig, imageSize: Int) {
+        self.modelType = "dinov3_vit"
+        self.hiddenSize = backbone.hiddenSize
+        self.intermediateSize = backbone.intermediateSize
+        self.numHiddenLayers = backbone.numHiddenLayers
+        self.numAttentionHeads = backbone.numAttentionHeads
+        self.numChannels = 3
+        self.imageSize = imageSize
+        self.patchSize = backbone.patchSize
+        self.hiddenAct = backbone.hiddenAct
+        self.layerNormEps = 1e-5
+        self.layerScaleValue = backbone.layerScaleValue
+        self.numRegisterTokens = backbone.numRegisterTokens
+        self.ropeTheta = backbone.ropeTheta
+        self.queryBias = true
+        self.keyBias = false
+        self.valueBias = true
+        self.projBias = true
+        self.mlpBias = true
+        self.useGatedMlp = backbone.useGatedMlp
+    }
+
     var activation: VisionActivation {
         (try? VisionActivation.parse(hiddenAct, path: "", field: "hidden_act")) ?? .gelu
     }

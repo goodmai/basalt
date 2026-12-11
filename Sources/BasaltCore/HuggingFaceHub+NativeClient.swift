@@ -50,9 +50,9 @@ extension HuggingFaceHub {
     package func downloadSnapshotNative(
         repoId: String,
         subfolder: String? = nil,
+        rootOnly: Bool = false,
         token: String? = nil,
         cacheRoot: URL = ModelCache.root,
-        maxConcurrent: Int = 8,
         onFile: @escaping Progress
     ) async throws -> URL {
         let repo = try Self.parseNativeRepoID(repoId)
@@ -60,11 +60,16 @@ extension HuggingFaceHub {
         let client = try makeNativeHubClient(token: resolvedToken, cacheRoot: cacheRoot)
         let details = try await modelDetails(repoId: repoId, token: resolvedToken)
         let targetName = subfolder.map { "\(repoId)/\($0)" } ?? repoId
-        let downloadable = Set(HubRequest.downloadable((details.siblings ?? []).map(\.rfilename), subfolder: subfolder))
+        let downloadableList = HubRequest.downloadable(
+            (details.siblings ?? []).map(\.rfilename),
+            subfolder: subfolder,
+            rootOnly: rootOnly
+        )
+        let downloadable = Set(downloadableList)
         guard !downloadable.isEmpty else {
             throw HFError.emptyDownload(targetName)
         }
-        let globs = subfolder.map { ["\($0)/**"] } ?? []
+        let globs = HubRequest.snapshotMatchingGlobs(downloadableList, subfolder: subfolder, rootOnly: rootOnly)
         let snapshotDir: URL
         do {
             snapshotDir = try await client.downloadSnapshot(
@@ -73,7 +78,7 @@ extension HuggingFaceHub {
                 revision: "main",
                 matching: globs,
                 localFilesOnly: false,
-                maxConcurrentDownloads: maxConcurrent,
+                maxConcurrentDownloads: 8,
                 progressHandler: nil
             ) { rows in
                 for row in rows where downloadable.contains(row.path) {
@@ -251,7 +256,7 @@ extension HuggingFaceHub {
                   !isDir.boolValue else {
                 continue
             }
-            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
+            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.resolvingSymlinksInPath().path)[.size] as? Int64) ?? 0
             result.append(PublishableFile(relativePath: rel, url: resolved, size: size))
         }
         return result.sorted { $0.relativePath < $1.relativePath }

@@ -56,6 +56,8 @@ public enum ModelCapabilitiesAuditCore {
         "gigachat4", "gigachat-4", "gigachat_4",
         "gigachat3_5_omni", "gigachat3_5", "gigachat-3.5-omni",
         "deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1", "mirage", "theta",
+        "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body",
+        "universal_brain", "universal_brain_base", "universal-brain-base",
     ]
 
     public static let vlmNoBatchModelTypes: Set<String> = [

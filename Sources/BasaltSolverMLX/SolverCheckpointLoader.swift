@@ -100,12 +100,19 @@ public enum SolverCheckpointLoader {
         subfolder: String? = nil,
         token: String? = nil
     ) async throws -> URL {
+        let effectiveSubfolder = subfolder.flatMap { $0.isEmpty ? nil : $0 }
         let hub = HuggingFaceHub()
         return try await hub.downloadSnapshotNative(
             repoId: repoId,
-            subfolder: subfolder,
+            subfolder: effectiveSubfolder,
+            rootOnly: effectiveSubfolder == nil,
             token: token
         ) { _, _, _ in }
+    }
+
+    public static func filterSnapshotFilenames(_ names: [String], subfolder: String? = nil) -> [String] {
+        let effectiveSubfolder = subfolder.flatMap { $0.isEmpty ? nil : $0 }
+        return HubRequest.downloadable(names, subfolder: effectiveSubfolder, rootOnly: effectiveSubfolder == nil)
     }
 
     public static func loadActor(
