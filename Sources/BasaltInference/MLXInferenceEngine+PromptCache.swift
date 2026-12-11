@@ -42,7 +42,7 @@ extension MLXInferenceEngine {
         if epoch == modelEpoch, let known = modelIsHybrid { return known }
         let kinds = (try? await container.perform { context -> (hybrid: Bool, recurrent: Bool) in
             let cache = try context.model.newCache(parameters: nil)
-            let recurrent = cache.contains { $0 is MambaCache || $0 is RWKV7LayerCache || $0 is XLSTMLayerCache || $0 is FastWeightLayerCache }
+            let recurrent = cache.contains { $0 is MambaCache || $0 is Qwen4GDNCache || $0 is RWKV7LayerCache || $0 is XLSTMLayerCache || $0 is FastWeightLayerCache }
                 || context.model is BailingHybridModel
                 || context.model is Mamba3Model
                 || context.model is GatedDeltaNet2Model
@@ -60,10 +60,6 @@ extension MLXInferenceEngine {
         _ makeInput: @Sendable (String) -> UserInput
     ) async -> Int {
         guard await cacheIsHybrid(container, epoch: epoch) else { return count - 1 }
-        if count < HybridPrefixSnapshot.minHeavySnapshotTokens,
-           loadedWeightBytes.active >= UInt64(HybridPrefixSnapshot.heavyModelWeightThreshold.rawValue) {
-            return count
-        }
         let suffixKey = template.map { "\($0)|\(policy)" }
         if let suffixKey, let suffix = templateSuffixes[suffixKey] {
             return count - suffix

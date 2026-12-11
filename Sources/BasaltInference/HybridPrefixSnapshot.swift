@@ -31,11 +31,17 @@ extension PromptCache {
             (copy as? ArraysCache)?.offset = count
             (copy as? AliceAIKDACache)?.offset = count
             (copy as? Qwen4GDNCache)?.offset = count
+            (copy as? Qwen4QSACache)?.offset = count
             return copy
         })
         kept.state = state
         if !alreadyEvaluated {
             eval(kept.layers.filter { $0.isSnapshotOnly }.flatMap { $0.innerState() })
+        } else {
+            let slicedQSA = kept.layers.compactMap { $0 as? Qwen4QSACache }.flatMap { $0.innerState() }
+            if !slicedQSA.isEmpty {
+                eval(slicedQSA)
+            }
         }
         return kept
     }
@@ -100,8 +106,6 @@ enum HybridPrefixSnapshot {
     }
 
     static let minForkTokens = 32
-    static let minHeavySnapshotTokens = 128
-    static let heavyModelWeightThreshold = ByteCount(1 << 30)
     static let minAnchorSpacing = 512
 
     static func anchorPrefixes(_ turns: [ChatMessageInput]) -> [[ChatMessageInput]] {

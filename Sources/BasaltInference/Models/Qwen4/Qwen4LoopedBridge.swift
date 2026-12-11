@@ -316,8 +316,8 @@ extension Qwen4ExpTextModel {
             cos: inputs.cos,
             sin: inputs.sin,
             tokenIds: useTokens ? inputs.tokenIds : nil,
-            dtype: inputs.dtype,
-            cache: layerCache
+            cache: layerCache,
+            probe: inputs.probe
         )
         return inputs.probe?.residual(layer: layerIdx, out) ?? out
     }

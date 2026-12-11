@@ -317,7 +317,7 @@ public final class Qwen4MultimodalInnerModel: Module {
     }
 }
 
-public final class Qwen4VLModel: Module, VLMModel, KVCacheDimensionProvider, LoRAModel {
+public final class Qwen4VLModel: Module, VLMModel, KVCacheDimensionProvider, LoRAModel, BasaltProbableModel {
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: Qwen4Configuration
@@ -364,17 +364,21 @@ public final class Qwen4VLModel: Module, VLMModel, KVCacheDimensionProvider, LoR
         let embeds = try mergedEmbeddings(inputIds: tokens, pixelValues: input.image?.pixels, frames: input.image?.frames ?? [])
         let totalPositions = embeds.dim(1)
         let processed = try prefill.forEachChunk(total: totalPositions) { range in
-            _ = model.languageModel(inputsEmbeds: embeds[0..., range, 0...], cache: cache)
+            _ = model.languageModel(inputsEmbeds: embeds[0..., range, 0...], cache: cache, probe: currentBasaltForwardProbe)
             asyncEval(cache)
         }
         if processed > 0 { eval(cache) }
-        let logits = projectLogits(model.languageModel(inputsEmbeds: embeds[0..., processed..., 0...], cache: cache))
+        let logits = projectLogits(model.languageModel(inputsEmbeds: embeds[0..., processed..., 0...], cache: cache, probe: currentBasaltForwardProbe))
         prefill.progress?(totalPositions, totalPositions)
         return .logits(LMOutput(logits: logits))
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
-        projectLogits(model.languageModel(inputs, cache: cache))
+        forwardWithProbe(inputs, cache: cache, probe: currentBasaltForwardProbe)
+    }
+
+    package func forwardWithProbe(_ inputs: MLXArray, cache: [KVCache]?, probe: (any ForwardProbe)?) -> MLXArray {
+        projectLogits(model.languageModel(inputs, cache: cache, probe: probe ?? currentBasaltForwardProbe))
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
