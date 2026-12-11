@@ -7,11 +7,12 @@ package enum DiTBlockQuantizer {
     private static let ditModelTypes: Set<String> = [
         "flux_klein", "flux3_klein", "flux3transformer", "fibo_perceiver",
         "s3_dit", "qwen_image_2_1", "step1x_reason_edit", "pixel_dit",
-        "linear_sana", "seedvr2", "seedvr2_upscaler", "ace_step", "ace_step_1_5",
+        "linear_sana", "seedvr2", "seedvr2_upscaler", "kandinsky_image_sr_2", "kandinsky_imagesr_2",
+        "ideogram_4_6", "ideogram-4.6", "ideogram_4_6_dev", "ideogram46", "ace_step", "ace_step_1_5",
     ]
 
     private static let ditClassMarkers = [
-        "flux", "qwenimage", "fibo", "seedvr2", "acestep", "s3dit", "pixeldit", "sana",
+        "flux", "qwenimage", "fibo", "seedvr2", "kandinskyimagesr", "acestep", "s3dit", "pixeldit", "sana", "ideogram46",
     ]
 
     package static func isDiTCheckpoint(_ directory: URL) -> Bool {

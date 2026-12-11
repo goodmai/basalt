@@ -21,27 +21,69 @@ public struct VideoDiTConfiguration: Codable, Sendable {
         case modelType = "model_type"
         case vocabSize = "vocab_size"
         case hiddenSize = "hidden_size"
+        case dim
         case numHiddenLayers = "num_hidden_layers"
+        case numLayers = "num_layers"
         case numAttentionHeads = "num_attention_heads"
+        case numHeads = "num_heads"
+        case attentionHeadDim = "attention_head_dim"
         case intermediateSize = "intermediate_size"
+        case ffnHiddenSize = "ffn_hidden_size"
         case videoChannels = "video_channels"
+        case inChannels = "in_channels"
+        case latentChannels = "latent_channels"
         case audioChannels = "audio_channels"
+        case audioInChannels = "audio_in_channels"
         case numExperts = "num_experts"
         case numExpertsPerTok = "num_experts_per_tok"
+        case topK = "top_k"
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "ltx_video"
         self.vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? 256
-        self.hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 64
-        self.numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 2
-        self.numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 4
-        self.intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 128
-        self.videoChannels = try c.decodeIfPresent(Int.self, forKey: .videoChannels) ?? 16
-        self.audioChannels = try c.decodeIfPresent(Int.self, forKey: .audioChannels) ?? 8
+        let heads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads)
+            ?? c.decodeIfPresent(Int.self, forKey: .numHeads)
+            ?? 4
+        let headDim = try c.decodeIfPresent(Int.self, forKey: .attentionHeadDim)
+        let derivedHidden = headDim.map { $0 * heads }
+        self.hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize)
+            ?? c.decodeIfPresent(Int.self, forKey: .dim)
+            ?? derivedHidden
+            ?? 64
+        self.numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers)
+            ?? c.decodeIfPresent(Int.self, forKey: .numLayers)
+            ?? 2
+        self.numAttentionHeads = heads
+        self.intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize)
+            ?? c.decodeIfPresent(Int.self, forKey: .ffnHiddenSize)
+            ?? (self.hiddenSize * 2)
+        self.videoChannels = try c.decodeIfPresent(Int.self, forKey: .videoChannels)
+            ?? c.decodeIfPresent(Int.self, forKey: .latentChannels)
+            ?? c.decodeIfPresent(Int.self, forKey: .inChannels)
+            ?? 16
+        self.audioChannels = try c.decodeIfPresent(Int.self, forKey: .audioChannels)
+            ?? c.decodeIfPresent(Int.self, forKey: .audioInChannels)
+            ?? 8
         self.numExperts = try c.decodeIfPresent(Int.self, forKey: .numExperts) ?? 4
-        self.numExpertsPerTok = try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok) ?? 2
+        self.numExpertsPerTok = try c.decodeIfPresent(Int.self, forKey: .numExpertsPerTok)
+            ?? c.decodeIfPresent(Int.self, forKey: .topK)
+            ?? 2
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(modelType, forKey: .modelType)
+        try c.encode(vocabSize, forKey: .vocabSize)
+        try c.encode(hiddenSize, forKey: .hiddenSize)
+        try c.encode(numHiddenLayers, forKey: .numHiddenLayers)
+        try c.encode(numAttentionHeads, forKey: .numAttentionHeads)
+        try c.encode(intermediateSize, forKey: .intermediateSize)
+        try c.encode(videoChannels, forKey: .videoChannels)
+        try c.encode(audioChannels, forKey: .audioChannels)
+        try c.encode(numExperts, forKey: .numExperts)
+        try c.encode(numExpertsPerTok, forKey: .numExpertsPerTok)
     }
 }
 
@@ -200,6 +242,10 @@ final class MoEVideoDiTBlock: Module {
 }
 
 public final class LTX25AVDiTModel: Module, LLMModel, KVCacheDimensionProvider {
+    public static let modelType = "ltx_2_5_av"
+    public static let supportedModelTypes: [String] = [
+        "ltx_2_5_av", "ltx-2.5", "ltx_2_5", "ltx2.5", "ltx2_video", "ltx_video", "ltx-2.5-av",
+    ]
     public let configuration: VideoDiTConfiguration
     public var vocabularySize: Int { configuration.vocabSize }
     public var kvHeads: [Int] { Array(repeating: configuration.numAttentionHeads, count: configuration.numHiddenLayers) }
@@ -228,6 +274,26 @@ public final class LTX25AVDiTModel: Module, LLMModel, KVCacheDimensionProvider {
         self._videoOut.wrappedValue = Linear(d, configuration.videoChannels)
         self._audioOut.wrappedValue = Linear(d, configuration.audioChannels)
         self._lmHead.wrappedValue = Linear(d, configuration.vocabSize, bias: false)
+    }
+
+    public convenience init(configurationData data: Data) throws {
+        let decoded = try JSONDecoder.json5().decode(VideoDiTConfiguration.self, from: data)
+        self.init(decoded)
+    }
+
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let expected = Dictionary(parameters().flattened(), uniquingKeysWith: { first, _ in first })
+        let mapped = LTX25CheckpointSanitizer.sanitizeForAVDiT(weights, expected: expected)
+        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        return mapped
+    }
+
+    public static func registerAliases() async {
+        for type in supportedModelTypes {
+            await LLMTypeRegistry.shared.registerModelType(type) { data in
+                try LTX25AVDiTModel(configurationData: data)
+            }
+        }
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {

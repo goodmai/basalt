@@ -40,30 +40,44 @@ package struct VideoDiTConfig: Sendable, Equatable {
 
     package static func load(from directory: URL?, identifier: String) throws(BasaltError) -> (VideoModelDescriptor, VideoDiTConfig) {
         guard let directory else {
-            return (VideoModelDescriptor.detect(identifier: identifier), VideoDiTConfig(modelID: identifier))
+            let desc = VideoModelDescriptor.detect(identifier: identifier)
+            if let reason = desc.unsupportedExecutionReason {
+                throw .modelConfigurationInvalid(path: identifier, reason: reason)
+            }
+            return (desc, VideoDiTConfig(modelID: identifier))
         }
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
             throw .modelNotFound(identifier: directory.path)
         }
         let raw = try readJSONConfig(in: directory)
-        let modelType = (raw?["model_type"] as? String) ?? "video_dit"
-        let desc = VideoModelDescriptor.detect(identifier: identifier, modelType: modelType)
-        let hidden = (raw?["hidden_size"] as? Int) ?? (raw?["dim"] as? Int) ?? 64
-        let heads = (raw?["num_attention_heads"] as? Int) ?? (raw?["num_heads"] as? Int) ?? 4
-        let layers = (raw?["num_hidden_layers"] as? Int) ?? (raw?["num_layers"] as? Int) ?? 2
-        let latCh = (raw?["latent_channels"] as? Int) ?? (raw?["in_channels"] as? Int) ?? 8
+        let layout = LTX25ComponentLayout.discover(in: directory)
+        let metaRaw = raw == nil ? layout.transformerFiles.first.flatMap(LTX25CheckpointSanitizer.readSafetensorsConfigMetadata) : nil
+        let effectiveRaw = raw ?? metaRaw
+        let modelType = (effectiveRaw?["model_type"] as? String)
+            ?? (layout.isLTX25Layout ? "ltx_2_5_av" : "video_dit")
+        let desc = VideoModelDescriptor.detect(identifier: identifier, configJSON: effectiveRaw ?? ["model_type": modelType])
+        if let reason = desc.unsupportedExecutionReason {
+            throw .modelConfigurationInvalid(path: directory.path, reason: reason)
+        }
+        let hidden = (effectiveRaw?["hidden_size"] as? Int) ?? (effectiveRaw?["dim"] as? Int) ?? 64
+        let heads = (effectiveRaw?["num_attention_heads"] as? Int) ?? (effectiveRaw?["num_heads"] as? Int) ?? 4
+        let layers = (effectiveRaw?["num_hidden_layers"] as? Int) ?? (effectiveRaw?["num_layers"] as? Int) ?? 2
+        let latCh = (effectiveRaw?["latent_channels"] as? Int)
+            ?? (effectiveRaw?["in_channels"] as? Int)
+            ?? (effectiveRaw?["video_channels"] as? Int)
+            ?? 8
         var cfg = VideoDiTConfig(
-            modelID: (raw?["model_id"] as? String) ?? identifier,
+            modelID: (effectiveRaw?["model_id"] as? String) ?? identifier,
             modelType: modelType,
             hiddenSize: hidden,
             numHeads: heads,
             numLayers: layers,
             latentChannels: latCh
         )
-        if let ditGB = (raw?["estimated_dit_gb"] as? NSNumber)?.doubleValue {
-            let encGB = (raw?["estimated_encoder_gb"] as? NSNumber)?.doubleValue ?? 7.5
-            let vaeGB = (raw?["estimated_vae_gb"] as? NSNumber)?.doubleValue ?? 2.2
+        if let ditGB = (effectiveRaw?["estimated_dit_gb"] as? NSNumber)?.doubleValue {
+            let encGB = (effectiveRaw?["estimated_encoder_gb"] as? NSNumber)?.doubleValue ?? 7.5
+            let vaeGB = (effectiveRaw?["estimated_vae_gb"] as? NSNumber)?.doubleValue ?? 2.2
             cfg.footprint = VideoStageFootprint(textEncoderGB: encGB, ditGB: ditGB, vaeAndVocoderGB: vaeGB)
         }
         return (desc, cfg)
@@ -73,6 +87,7 @@ package struct VideoDiTConfig: Sendable, Equatable {
         let candidates = [
             directory.appending(component: "config.json"),
             directory.appending(path: "transformer/config.json"),
+            directory.appending(component: "model_index.json"),
         ]
         for url in candidates where FileManager.default.fileExists(atPath: url.path) {
             guard let data = try? Data(contentsOf: url),

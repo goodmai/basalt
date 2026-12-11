@@ -85,8 +85,8 @@ package enum UniversalSourceReader {
         if let quant = (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any]) {
             return detectStandardQuant(quant, json: json, at: directory, bytes: bytes)
         }
-        if let theta = detectThetaCheckpoint(json, at: directory, bytes: bytes) {
-            return theta
+        if let media = detectMediaDiTCheckpoint(json, at: directory, bytes: bytes) {
+            return media
         }
         if let sam3 = detectSAM3OrBodyCheckpoint(json, at: directory, bytes: bytes) {
             return sam3
@@ -94,7 +94,7 @@ package enum UniversalSourceReader {
         if let brain = detectUniversalBrainCheckpoint(json, at: directory, bytes: bytes) {
             return brain
         }
-        return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+        return detectThetaOrMagentaOrDense(json, at: directory, bytes: bytes)
     }
 
     static func detectDenseDType(_ json: [String: Any]) -> String {
@@ -197,18 +197,22 @@ package enum UniversalSourceReader {
             return (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
         }
         var total: Int64 = 0
-        for sub in [directory, directory.appending(component: "transformer")] {
+        for sub in [directory, directory.appending(component: "transformer"), directory.appending(component: "diffusion_models")] {
             guard let names = try? fm.contentsOfDirectory(atPath: sub.path) else { continue }
             for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
                 let path = sub.appending(component: name).resolvingSymlinksInPath().path
                 total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
             }
         }
-        if total == 0, let names = try? fm.contentsOfDirectory(atPath: directory.appending(component: "model").path) {
-            let modelDir = directory.appending(component: "model")
-            for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
-                let path = modelDir.appending(component: name).resolvingSymlinksInPath().path
-                total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+        if total == 0 {
+            for subName in ["model", "checkpoints"] {
+                let subDir = directory.appending(component: subName)
+                guard let names = try? fm.contentsOfDirectory(atPath: subDir.path) else { continue }
+                for name in names where name.hasSuffix(".safetensors") || name.hasSuffix(".gguf") || name.hasSuffix(".bslt") {
+                    let path = subDir.appending(component: name).resolvingSymlinksInPath().path
+                    total += (try? fm.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+                }
+                if total > 0 { break }
             }
         }
         return total
@@ -228,15 +232,7 @@ extension UniversalSourceReader {
                 details: "Direct GGUF conversion requires config.json and tokenizer sidecars; import first with `basalt models convert <model.gguf> --template <hf-repo-or-dir> --out <dir>`."
             )
         }
-        if detected.format.hasPrefix("bslt:") {
-            return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep)
-        }
-        if detected.format.hasPrefix("modelopt:") {
-            return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)
-        }
-        if detected.format == "hf:mxfp8" {
-            let summary = try exportHFMXFP8Shards(from: source, to: output, blockSize: hfMXFP8BlockSize(at: source), dtype: dtype)
-            onStep?("canonical HF MXFP8 decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+        if let summary = try await exportSpecialCanonicalFormat(detected: detected, source: source, output: output, dtype: dtype, onStep: onStep) {
             return summary
         }
         if (detected.format.hasPrefix("affine:") || detected.format == "mxfp4" || detected.format == "mxfp8" || detected.format.hasPrefix("nvfp4") || detected.format.hasPrefix("dense:")) && !isSAM3OrBodyDirectory(source) {
@@ -256,6 +252,30 @@ extension UniversalSourceReader {
             return summary
         }
         return try await exportContainerDense(from: source, to: output, dtype: dtype, onStep: onStep)
+    }
+
+    private static func exportSpecialCanonicalFormat(
+        detected: DetectedSourceCheckpoint,
+        source: URL,
+        output: URL,
+        dtype: DType,
+        onStep: (@Sendable (String) -> Void)?
+    ) async throws -> WeightConverter.Summary? {
+        if detected.format.hasPrefix("bslt:") {
+            return try await exportBSLTDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        if detected.format.hasPrefix("modelopt:") {
+            return try await exportModelOptDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        if detected.format == "hf:mxfp8" {
+            let summary = try exportHFMXFP8Shards(from: source, to: output, blockSize: hfMXFP8BlockSize(at: source), dtype: dtype)
+            onStep?("canonical HF MXFP8 decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
+            return summary
+        }
+        if isMediaDiTCheckpointDirectory(source) {
+            return try exportMediaDiTCanonicalDense(from: source, to: output, dtype: dtype, onStep: onStep)
+        }
+        return nil
     }
 
     private static func exportShardBasedDense(
@@ -570,17 +590,4 @@ extension UniversalSourceReader {
         return out
     }
 
-    private static func decodeNF4Switch(_ sw: NF4SwitchLinear, prefix: String, dtype: DType) -> [String: MLXArray]? {
-        let p = Dictionary(uniqueKeysWithValues: sw.parameters().flattened())
-        guard let codes = p["weight"] else { return nil }
-        let experts = codes.dim(0)
-        let pieces = (0 ..< experts).map { e in
-            NF4Metal.dequantized(codes[e], scales: sw.scales[e], groupSize: sw.groupSize, dtype: dtype)
-        }
-        let stackedW = stacked(pieces, axis: 0)
-        var out: [String: MLXArray] = ["\(prefix)weight": stackedW]
-        if let b = p["bias"] { out["\(prefix)bias"] = b.asType(dtype) }
-        eval(Array(out.values))
-        return out
-    }
 }

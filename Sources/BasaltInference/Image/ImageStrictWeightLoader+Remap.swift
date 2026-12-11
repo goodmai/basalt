@@ -158,6 +158,10 @@ extension ImageStrictWeightLoader {
         let prefixRules: [(from: String, to: String)] = [
             ("transformer_blocks.", "dual_blocks."),
             ("single_transformer_blocks.", "single_blocks."),
+            ("x_embedder.", "patch_in."),
+            ("pos_embed.proj.", "patch_in."),
+            ("norm_out.", "final_norm."),
+            ("proj_out.", "vel_head."),
             ("context_embedder.", "text_enc.txt_in."),
             ("text_enc.model.", "text_enc."),
             ("text_enc.clip.text_model.embeddings.", "text_enc.clip."),
@@ -189,6 +193,7 @@ extension ImageStrictWeightLoader {
             (".layer.1.layer_norm.", ".ff_norm."),
             (".downsamplers.0.conv.", ".downsample."),
             (".upsamplers.0.conv.", ".upsample."),
+            (".attn.to_out.0.", ".attn.to_out."),
             (".to_out.0.", ".to_out."),
         ]
         var current = key

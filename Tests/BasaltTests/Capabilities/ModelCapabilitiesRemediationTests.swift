@@ -36,6 +36,9 @@ struct ModelCapabilitiesRemediationTests {
         "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "nemotron_labs_diffusion",
         "flung", "flung_8b", "flung-8b", "theta",
         "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body",
+        "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein",
+        "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel",
+        "magenta_realtime_3", "magenta-realtime-3",
     ] + UniversalBrainBaseModel.supportedModelTypes
 
     static func allCandidateModelTypes() -> Set<String> {
@@ -73,6 +76,8 @@ struct ModelCapabilitiesRemediationTests {
             + GraniteDoclingModel.supportedModelTypes
             + DeepseekVLV2Model.supportedModelTypes
             + MirageModel.supportedModelTypes
+            + LTX25AVDiTModel.supportedModelTypes
+            + Ideogram46Model.supportedModelTypes
         return Set(base.map { $0.lowercased() })
     }
 
@@ -138,7 +143,7 @@ struct ModelCapabilitiesRemediationTests {
         #expect(ModelCapabilities.of(modelType: "minicpm5_moe")?.verified == Set(ModelCapabilities.Feature.allCases).subtracting([.mtp, .cacheBlend]))
         #expect(ModelCapabilities.of(modelType: "photon")?.verified == [.promptCacheReuse, .grammarJumpForward])
 
-        for modelType in Self.kvTrappingFullTypes + ["gemma3n", "baichuan_m1", "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "flung", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3"] {
+        for modelType in Self.kvTrappingFullTypes + ["gemma3n", "baichuan_m1", "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "flung", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "ltx_2_5_av", "ideogram_4_6", "magenta_realtime_3", "magenta-realtime-3"] {
             #expect(throws: BasaltError.self) {
                 try ModelCapabilities.refuseUnverifiedKVBits(.q4, modelType: modelType, path: modelType)
             }

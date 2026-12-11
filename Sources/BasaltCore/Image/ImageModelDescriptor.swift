@@ -12,6 +12,8 @@ public enum ImageArchitectureFamily: String, Sendable, Codable, Equatable, CaseI
     case unifiedMoT = "unified_mot"
     case audioToImage = "audio_to_image"
     case seedVR2Upscaler = "seedvr2_upscaler"
+    case ideogram46 = "ideogram_4_6"
+    case kandinskyImageSR2 = "kandinsky_image_sr_2"
 }
 
 public struct ImageMemoryFootprint: Sendable, Codable, Equatable {
@@ -110,6 +112,7 @@ extension ImageModelDescriptor {
         DetectionRule(allOf: ["dev"], anyOf: ["flux-1", "flux.1", "flux1"], build: flux1Dev(id:)),
         DetectionRule(allOf: [], anyOf: ["flux-1", "flux.1", "flux1", "fluxtransformer2dmodel"], build: flux1Schnell(id:)),
         DetectionRule(allOf: [], anyOf: ["seedvr2", "seed_vr2"], build: seedVR2_3B(id:)),
+        DetectionRule(allOf: [], anyOf: ["kandinsky-imagesr", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel"], build: kandinskyImageSR2(id:)),
         DetectionRule(allOf: [], anyOf: ["iris-3b", "iris_3b", "pixel_dit"], build: iris3BTurbo(id:)),
         DetectionRule(allOf: [], anyOf: ["hidream"], build: hiDreamO1(id:)),
         DetectionRule(allOf: [], anyOf: ["sana"], build: sana15(id:)),
@@ -119,6 +122,7 @@ extension ImageModelDescriptor {
         DetectionRule(allOf: [], anyOf: ["qwen-image-2.1", "qwen_image_2_1"], build: qwenImage21(id:)),
         DetectionRule(allOf: [], anyOf: ["fibo"], build: fibo2(id:)),
         DetectionRule(allOf: [], anyOf: ["step1x-edit", "reasonedit"], build: step1XEdit(id:)),
+        DetectionRule(allOf: [], anyOf: ["ideogram-4.6", "ideogram_4_6", "ideogram46", "ideogram"], build: ideogram46Dev(id:)),
         DetectionRule(allOf: [], anyOf: ["sensenova", "lance"], build: unifiedMoT(id:)),
         DetectionRule(allOf: [], anyOf: ["sonicdiffusion", "audiocanvas", "ming-lite-omni"], build: audioToImage(id:)),
     ]
@@ -362,6 +366,20 @@ extension ImageModelDescriptor {
         return d
     }
 
+    public static func kandinskyImageSR2(id: String = "kandinskylab/Kandinsky-ImageSR-2.0") -> ImageModelDescriptor {
+        var d = ImageModelDescriptor(
+            id: id, family: .kandinskyImageSR2, licenseName: "Apache-2.0",
+            licenseTier: .permissiveCommercial, generatorBillionParams: 4.5, textEncoderFamily: "none"
+        )
+        d.textEncoderBillionParams = 0.0
+        d.supportsNativeRGBA = false
+        d.supportsMultiReferenceEdit = true
+        d.maxReferences = 1
+        d.defaultSteps = 1
+        d.minimumRecommendedBits = 8
+        return d
+    }
+
     public static func step1XEdit(id: String = "stepfun-ai/Step1X-Edit-v1p2") -> ImageModelDescriptor {
         var d = ImageModelDescriptor(
             id: id, family: .step1XReasonEdit, licenseName: "Apache-2.0",
@@ -397,6 +415,20 @@ extension ImageModelDescriptor {
         d.supportsMultiReferenceEdit = true
         d.maxReferences = 2
         d.supportsAudioConditioning = true
+        return d
+    }
+
+    public static func ideogram46Dev(id: String = "ideogram-ai/Ideogram-4.6-dev") -> ImageModelDescriptor {
+        var d = ImageModelDescriptor(
+            id: id, family: .ideogram46, licenseName: "Ideogram 4.6 Non-Commercial",
+            licenseTier: .nonCommercialResearch, generatorBillionParams: 12.0, textEncoderFamily: "qwen3"
+        )
+        d.textEncoderBillionParams = 4.0
+        d.supportsMultiReferenceEdit = true
+        d.supportsReferenceKVCache = true
+        d.maxReferences = 6
+        d.defaultSteps = 28
+        d.minimumRecommendedBits = 4
         return d
     }
 }

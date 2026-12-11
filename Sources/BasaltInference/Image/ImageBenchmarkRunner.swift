@@ -104,6 +104,9 @@ extension ImageBenchmarkRunner {
         } else if let flux = synthesizer as? FluxKleinSynthesizer {
             report = flux.strictLoadReport
             hasTokenizers = flux.hasLoadedTokenizers
+        } else if let flux3 = synthesizer as? Flux3KleinSynthesizer {
+            report = flux3.strictLoadReport
+            hasTokenizers = flux3.hasLoadedTokenizers
         } else {
             report = nil
             hasTokenizers = false

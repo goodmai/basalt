@@ -5,10 +5,11 @@ enum ArchKeyCatalog {
         "gate_proj", "up_proj", "down_proj", "up", "down", "gate_up_proj", "w1", "w2", "w3",
         "c_fc", "c_proj", "fc1", "fc2", "mlp_in", "mlp_out", "ffn_in", "ffn_out",
         "linear_fc1", "linear_fc2", "dense_h_to_4h", "dense_4h_to_h", "linear_in", "linear_out", "input_linear", "output_linear",
+        "in_layer", "out_layer", "proj_mlp", "proj_out",
     ]
     static let standardTwoLayerLeaves: Set<String> = [
         "c_fc", "c_proj", "fc1", "fc2", "mlp_in", "mlp_out", "ffn_in", "ffn_out",
-        "linear_fc1", "linear_fc2", "dense_h_to_4h", "dense_4h_to_h",
+        "linear_fc1", "linear_fc2", "dense_h_to_4h", "dense_4h_to_h", "in_layer", "out_layer",
     ]
     static let layerNormNames: Set<String> = [
         "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm",
@@ -16,7 +17,9 @@ enum ArchKeyCatalog {
         "pre_ff_layernorm", "post_ff_layernorm", "post_per_layer_input_norm", "operator_norm", "ffn_norm",
         "attention_norm", "post_attention_norm", "post_ffn_norm",
         "norm", "norm1", "norm2", "ln_1", "ln_2", "self_norm", "cross_norm", "ada_ln", "layer_scalar",
-        "self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm",
+        "self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm", "norm_out", "scale_shift_table", "audio_scale_shift_table",
+        "pre_norm", "post_norm", "pre_ffn_norm", "final_ln", "encoder_ln",
+        "self_attn.pre_norm", "self_attn.post_norm", "cross_attn.pre_norm", "cross_attn.post_norm", "ffn.pre_norm", "ffn.post_norm",
     ]
     static let ergoMoEOnlyLeaves: Set<String> = [
         "gate_kernel", "router_bias", "up_proj_scale", "down_proj_scale",
@@ -35,11 +38,15 @@ enum ArchKeyCatalog {
         "linear_q", "linear_k", "linear_v", "linear_out", "qkv_proj", "wqkv", "qkv", "c_attn", "c_proj", "query_key_value",
         "in_proj", "in_proj_weight", "in_proj_bias", "q_norm", "k_norm", "v_norm", "q_layernorm", "k_layernorm",
         "norm_query", "norm_key", "kv_a_proj_with_mqa", "kv_a_layernorm", "kv_b_proj", "q_a_proj", "q_a_layernorm",
-        "q_b_proj", "embed_q", "unembed_out", "g_proj", "o_norm", "alibi", "alibi_slopes",
+        "q_b_proj", "embed_q", "unembed_out", "g_proj", "o_norm", "alibi", "alibi_slopes", "sink_scalars",
+        "to_q", "to_k", "to_v", "to_qkv", "to_out", "norm_q", "norm_k", "add_q_proj", "add_k_proj", "add_v_proj", "to_add_out",
+        "a_qkv", "c_qkv", "a_proj", "c_proj", "a_q_layernorm", "a_k_layernorm", "c_q_layernorm", "c_k_layernorm",
+        "to_query", "to_key", "to_value", "out_layer", "query_norm", "key_norm",
     ]
     static let rootAttnLeaves: Set<String> = [
         "qkv", "out_proj", "self_qkv", "self_out", "cross_q", "cross_kv", "cross_out",
         "q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm", "v_norm", "c_attn", "c_proj", "in_proj_weight", "in_proj_bias",
+        "to_q", "to_k", "to_v", "to_out", "a_qkv", "c_qkv", "a_proj", "c_proj",
     ]
     static let indexerLeaves: Set<String> = ["wk", "wq_b", "weights_proj", "k_norm", "index_qk_proj", "q_layernorm", "k_layernorm"]
     static let recurrenceLeaves: Set<String> = [
@@ -82,5 +89,10 @@ enum ArchKeyCatalog {
     ]
     static let weightSpaceTopLeaves: Set<String> = [
         "input_layer", "output_layer", "position_embedding", "final_adaln", "sampler", "signal_modules", "conditioning_dropout",
+    ]
+    static let mediaDiTTopLeaves: Set<String> = [
+        "x_embedders", "context_embedder", "timestep_embedder", "target_timestep_embedder",
+        "early_stream_modulations", "single_stream_modulations", "norm_out",
+        "time_embed_table", "visual_embeddings", "out_layer",
     ]
 }

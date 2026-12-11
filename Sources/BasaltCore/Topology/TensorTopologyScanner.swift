@@ -55,7 +55,7 @@ public struct TensorTopologyScanner: Sendable {
 
     public static func normalizePath(_ rawName: String) -> String {
         var current = rawName
-        let prefixes = ["model.", "language_model.", "transformer.", "backbone."]
+        let prefixes = ["model.", "language_model.", "transformer.", "backbone.", "diffusion_model."]
         var stripped = true
         while stripped {
             stripped = false
@@ -81,7 +81,10 @@ extension TensorTopologyScanner {
     private func scanWithOverrides(directory: URL, overrides: [String: TopologyConfigValue]) throws(BasaltError) -> CheckpointTopology {
         let dirURL = try TopologyFileGuard.validateDirectory(directory)
         let config = try loadConfig(in: dirURL, overrides: overrides)
-        let candidateDir = ArchitectureIntrospector.resolveThetaShardDirectory(dirURL: dirURL, config: config)
+        let mediaDir = ArchitectureIntrospector.resolveMediaDiTShardDirectory(dirURL: dirURL, config: config)
+        let candidateDir = mediaDir == dirURL
+            ? ArchitectureIntrospector.resolveMagentaShardDirectory(dirURL: dirURL, config: config)
+            : mediaDir
         let shardDir = try TopologyFileGuard.validateDirectory(candidateDir)
         let discovery = try discoverShards(in: shardDir)
         var allDescriptors: [TensorDescriptor] = []
@@ -126,10 +129,11 @@ extension TensorTopologyScanner {
     }
 
     private func loadConfig(in dirURL: URL, overrides: [String: TopologyConfigValue]) throws(BasaltError) -> ConfigSnapshot? {
-        let configURL = dirURL.appending(component: "config.json")
-        if let data = try TopologyFileGuard.readChildFileNoFollow(
-            at: configURL, under: dirURL, maxBytes: Self.maxConfigBytes, allowMissing: true
-        ) {
+        for relPath in ["config.json", "transformer/config.json"] {
+            let configURL = relPath == "config.json" ? dirURL.appending(component: "config.json") : dirURL.appending(path: relPath)
+            guard let data = try TopologyFileGuard.readChildFileNoFollow(
+                at: configURL, under: dirURL, maxBytes: Self.maxConfigBytes, allowMissing: true
+            ) else { continue }
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw .modelConfigurationInvalid(path: configURL.path, reason: "malformed config.json")
             }
@@ -142,13 +146,12 @@ extension TensorTopologyScanner {
     }
 
     private func discoverShards(in dirURL: URL) throws(BasaltError) -> (shardNames: [String], weightMap: [String: String]?) {
-        let indexURL = dirURL.appending(component: "model.safetensors.index.json")
-        if let indexData = try TopologyFileGuard.readChildFileNoFollow(
-            at: indexURL, under: dirURL, maxBytes: Self.maxIndexBytes, allowMissing: true
-        ) {
+        for indexName in ["model.safetensors.index.json", "diffusion_pytorch_model.safetensors.index.json"] {
+            let indexURL = dirURL.appending(component: indexName)
+            guard let indexData = try TopologyFileGuard.readChildFileNoFollow(at: indexURL, under: dirURL, maxBytes: Self.maxIndexBytes, allowMissing: true) else { continue }
             guard let json = try? JSONSerialization.jsonObject(with: indexData) as? [String: Any],
                   let weightMap = json["weight_map"] as? [String: String], !weightMap.isEmpty else {
-                throw .modelConfigurationInvalid(path: indexURL.path, reason: "malformed model.safetensors.index.json")
+                throw .modelConfigurationInvalid(path: indexURL.path, reason: "malformed \(indexName)")
             }
             for shardName in weightMap.values { try TopologyFileGuard.validateSafeChildName(shardName, directoryPath: dirURL.path) }
             return (Set(weightMap.values).sorted(), weightMap)

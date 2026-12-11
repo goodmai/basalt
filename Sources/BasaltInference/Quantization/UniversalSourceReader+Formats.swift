@@ -330,6 +330,44 @@ extension UniversalSourceReader {
 }
 
 extension UniversalSourceReader {
+    static func detectFallbackWithoutConfig(
+        at directory: URL,
+        rootConfigURL: URL
+    ) throws(BasaltError) -> DetectedSourceCheckpoint {
+        if let magenta = detectMagentaUpstreamCheckpoint(at: directory) {
+            return magenta
+        }
+        throw .modelConfigurationInvalid(path: rootConfigURL.path, reason: "missing or invalid config.json")
+    }
+
+    static func decodeNF4Switch(_ sw: NF4SwitchLinear, prefix: String, dtype: DType) -> [String: MLXArray]? {
+        let p = Dictionary(uniqueKeysWithValues: sw.parameters().flattened())
+        guard let codes = p["weight"] else { return nil }
+        let experts = codes.dim(0)
+        let pieces = (0 ..< experts).map { e in
+            NF4Metal.dequantized(codes[e], scales: sw.scales[e], groupSize: sw.groupSize, dtype: dtype)
+        }
+        let stackedW = stacked(pieces, axis: 0)
+        var out: [String: MLXArray] = ["\(prefix)weight": stackedW]
+        if let b = p["bias"] { out["\(prefix)bias"] = b.asType(dtype) }
+        eval(Array(out.values))
+        return out
+    }
+
+    static func detectThetaOrMagentaOrDense(
+        _ rootJSON: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint {
+        if let theta = detectThetaCheckpoint(rootJSON, at: directory, bytes: bytes) {
+            return theta
+        }
+        if let magenta = detectMagentaConfigCheckpoint(rootJSON, at: directory, bytes: bytes) {
+            return magenta
+        }
+        return DetectedSourceCheckpoint(format: detectDenseDType(rootJSON), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+    }
+
     static func detectThetaCheckpoint(
         _ rootJSON: [String: Any],
         at directory: URL,
@@ -349,7 +387,7 @@ extension UniversalSourceReader {
                 return detectStandardQuant(quant, json: modelJSON, at: modelDir, bytes: bytes)
             }
         }
-        return detectF32OrDense(rootJSON, shards: ThetaLoader.safetensorsFiles(in: modelDir), bytes: bytes)
+        return detectFirstShardDenseDType(shards: ThetaLoader.safetensorsFiles(in: modelDir), fallbackJSON: rootJSON, bytes: bytes)
     }
 
     static func detectUniversalBrainCheckpoint(
@@ -360,12 +398,36 @@ extension UniversalSourceReader {
         guard UniversalBrainBaseConfiguration.describes(rootJSON) else {
             return nil
         }
-        return detectF32OrDense(rootJSON, shards: UniversalBrainBaseLoader.safetensorsFiles(in: directory), bytes: bytes)
+        return detectFirstShardDenseDType(shards: UniversalBrainBaseLoader.safetensorsFiles(in: directory), fallbackJSON: rootJSON, bytes: bytes)
     }
 
-    private static func detectF32OrDense(
+    static func detectMagentaUpstreamCheckpoint(at directory: URL) -> DetectedSourceCheckpoint? {
+        guard MagentaRealtime3Configuration.isUpstreamCheckpointDirectory(directory) else { return nil }
+        let bytes = directoryWeightBytes(directory)
+        return DetectedSourceCheckpoint(format: "dense:f32", effectiveBPW: 32.0, totalBytes: bytes, requiresCanonicalDecode: true)
+    }
+
+    static func detectMagentaConfigCheckpoint(
         _ rootJSON: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint? {
+        guard let modelType = (rootJSON["model_type"] as? String)?.lowercased(),
+              MagentaRealtime3Model.supportedModelTypes.contains(modelType) else {
+            return nil
+        }
+        return detectFirstShardDenseDType(
+            shards: MagentaRealtime3Loader.resolveWeightFiles(in: directory),
+            fallbackJSON: rootJSON,
+            bytes: bytes
+        )
+    }
+}
+
+extension UniversalSourceReader {
+    private static func detectFirstShardDenseDType(
         shards: [URL],
+        fallbackJSON: [String: Any],
         bytes: Int64
     ) -> DetectedSourceCheckpoint {
         if let firstShard = shards.first {
@@ -378,7 +440,7 @@ extension UniversalSourceReader {
                 }
             }
         }
-        return DetectedSourceCheckpoint(format: detectDenseDType(rootJSON), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+        return DetectedSourceCheckpoint(format: detectDenseDType(fallbackJSON), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
     }
 
     static func detectSAM3OrBodyYAMLCheckpoint(
@@ -463,6 +525,11 @@ extension UniversalSourceReader {
         if SAM3Loader.isSAM3DBodyYAMLDirectory(directory) {
             return try synthesizeSAM3DBodyConfigJSON(from: directory, dtype: dtype)
         }
+        if MagentaRealtime3Loader.isMagentaRealtime3Directory(directory) {
+            let encoded = try JSONEncoder().encode(MagentaRealtime3Configuration())
+            return (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any]
+                ?? ["model_type": MagentaRealtime3Configuration.modelType]
+        }
         throw BasaltError.modelConfigurationInvalid(path: cfgURL.path, reason: "missing config.json")
     }
 
@@ -471,9 +538,21 @@ extension UniversalSourceReader {
         let transCfg = directory.appending(path: "transformer/config.json")
         let cfgURL = FileManager.default.fileExists(atPath: rootCfg.path) ? rootCfg : transCfg
         let bytes = directoryWeightBytes(directory)
-        if !FileManager.default.fileExists(atPath: cfgURL.path),
-           let yamlDet = detectSAM3OrBodyYAMLCheckpoint(at: directory, bytes: bytes) {
-            return ([:], yamlDet)
+        if !FileManager.default.fileExists(atPath: cfgURL.path) {
+            let layout = LTX25ComponentLayout.discover(in: directory)
+            if layout.isLTX25Layout {
+                let isNVFP4 = layout.transformerFiles.contains { $0.lastPathComponent.lowercased().contains("nvfp4") }
+                let isInt8 = layout.transformerFiles.contains { $0.lastPathComponent.lowercased().contains("int8") }
+                let fmt = isNVFP4 ? "nvfp4" : (isInt8 ? "int8" : "dense:bf16")
+                let bpw = isNVFP4 ? 4.5 : (isInt8 ? 8.0 : 16.0)
+                return ([:], DetectedSourceCheckpoint(format: fmt, effectiveBPW: bpw, totalBytes: bytes, requiresCanonicalDecode: isNVFP4 || isInt8))
+            }
+            if let yamlDet = detectSAM3OrBodyYAMLCheckpoint(at: directory, bytes: bytes) {
+                return ([:], yamlDet)
+            }
+            if let magentaDet = detectMagentaUpstreamCheckpoint(at: directory) {
+                return ([:], magentaDet)
+            }
         }
         guard let cfgData = try? Data(contentsOf: cfgURL),
               let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] else {

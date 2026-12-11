@@ -38,6 +38,7 @@ public actor PhasedVideoRunnerActor: VideoSynthesizer {
     public nonisolated let descriptor: VideoModelDescriptor
     package let directory: URL?
     package let ditConfig: VideoDiTConfig
+    package nonisolated let componentLayout: LTX25ComponentLayout?
     private let memoryTier: ComposeMemoryTier
     private let memoryCoordinator: MemoryCoordinator?
     private let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
@@ -49,12 +50,17 @@ public actor PhasedVideoRunnerActor: VideoSynthesizer {
     private var residentVAE: Causal3DVAEDecoder?
     public private(set) var recordedPhaseEvents: [VideoPhaseLifecycleEvent] = []
 
+    public nonisolated var discoveredComponentSummary: [String: [String]] {
+        componentLayout?.componentSummary ?? [:]
+    }
+
     public init(identifier: String, options: Options = Options()) throws(BasaltError) {
         let (desc, cfg) = try VideoDiTConfig.load(from: options.directory, identifier: identifier)
         self.modelIdentifier = identifier
         self.descriptor = desc
         self.directory = options.directory
         self.ditConfig = cfg
+        self.componentLayout = options.directory.map { LTX25ComponentLayout.discover(in: $0) }
         self.memoryTier = options.memoryTier
         self.memoryCoordinator = options.memoryCoordinator
         self.sharedTextEmbedder = options.sharedTextEmbedder

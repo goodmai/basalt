@@ -58,6 +58,11 @@ public enum ModelCapabilitiesAuditCore {
         "deepseek_v4", "deepseek_v41", "deepseek-v4", "deepseek-v4.1", "mirage", "theta",
         "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body",
         "universal_brain", "universal_brain_base", "universal-brain-base",
+        "ltx_2_5_av", "ltx-2.5", "ltx_2_5", "ltx2.5", "ltx2_video", "ltx_video", "ltx-2.5-av",
+        "ideogram_4_6", "ideogram-4.6", "ideogram_4_6_dev", "ideogram46", "ideogram46pipeline", "ideogram46transformer2dmodel",
+        "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein",
+        "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel",
+        "magenta_realtime_3", "magenta-realtime-3",
     ]
 
     public static let vlmNoBatchModelTypes: Set<String> = [
