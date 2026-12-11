@@ -91,34 +91,48 @@ final class MirageDenseHead: Module {
         super.init()
     }
 
-    func callAsFunction(coarseMemory: MLXArray, stemOutputs: MirageConvStem.Outputs) -> Outputs {
+    func callAsFunction(
+        coarseMemory: MLXArray,
+        stemOutputs: MirageConvStem.Outputs,
+        validSize: (height: Int, width: Int)? = nil,
+        canvas: Int = 512
+    ) -> Outputs {
         let b = coarseMemory.dim(0)
         let h4 = stemOutputs.stem4.dim(1)
         let w4 = stemOutputs.stem4.dim(2)
+        let v32 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: h4 * 2)
+        let v64 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: h4 * 4)
+        let v128 = MirageVisionEncoder.validMask(validSize: validSize, canvas: canvas, gridSize: h4 * 8)
         let cMap = coarse(coarseMemory).reshaped(b, h4, w4, -1)
-        let fpnMid = upsampleNearest2x(cMap) + mid(stemOutputs.stem3)
-        let fpnFine = upsampleNearest2x(fpnMid) + fine(stemOutputs.stem2)
-        let fineFeat = fpnFine + neckPW(silu(neckNorm(neckDW(fpnFine))))
-        var det = residualDW(fineFeat, dw: dw0, norm: blockNorm0, pw: pw0)
-        det = residualDW(det, dw: dw1, norm: blockNorm1, pw: pw1)
-        det = residualDW(det, dw: dw2, norm: blockNorm2, pw: pw2)
+        var fpnMid = upsampleNearest2x(cMap) + mid(stemOutputs.stem3)
+        if let v32 { fpnMid = fpnMid * v32.asType(fpnMid.dtype) }
+        var fpnFine = upsampleNearest2x(fpnMid) + fine(stemOutputs.stem2)
+        if let v64 { fpnFine = fpnFine * v64.asType(fpnFine.dtype) }
+        let fineFeat = residualNormDW(fpnFine, norm: neckNorm, dw: neckDW, pw: neckPW, validMask: v64)
+        var det = residualNormDW(fineFeat, norm: blockNorm0, dw: dw0, pw: pw0, validMask: v64)
+        det = residualNormDW(det, norm: blockNorm1, dw: dw1, pw: pw1, validMask: v64)
+        det = residualNormDW(det, norm: blockNorm2, dw: dw2, pw: pw2, validMask: v64)
         let detections = out(silu(finalNorm(det))) + bias.asType(det.dtype)
-        let u0 = upsampleNearest2x(fineFeat) + edge(stemOutputs.s4)
-        var p = residualNormDW(u0, norm: protoNorm0, dw: protoDW0, pw: protoPW0)
-        p = residualNormDW(p, norm: protoNorm1, dw: protoDW1, pw: protoPW1)
+        var u0 = upsampleNearest2x(fineFeat) + edge(stemOutputs.s4)
+        if let v128 { u0 = u0 * v128.asType(u0.dtype) }
+        var p = residualNormDW(u0, norm: protoNorm0, dw: protoDW0, pw: protoPW0, validMask: v128)
+        p = residualNormDW(p, norm: protoNorm1, dw: protoDW1, pw: protoPW1, validMask: v128)
         let prototypes = protos(silu(protoFinalNorm(p)))
-        var c = residualNormDW(fineFeat, norm: coefNorm0, dw: coefDW0, pw: coefPW0)
-        c = residualNormDW(c, norm: coefNorm1, dw: coefDW1, pw: coefPW1)
+        var c = residualNormDW(fineFeat, norm: coefNorm0, dw: coefDW0, pw: coefPW0, validMask: v64)
+        c = residualNormDW(c, norm: coefNorm1, dw: coefDW1, pw: coefPW1, validMask: v64)
         let coefficients = coef(silu(coefFinalNorm(c)))
         return Outputs(fineFeatures: fineFeat, detections: detections, prototypes: prototypes, coefficients: coefficients)
     }
 
-    private func residualDW(_ x: MLXArray, dw: Conv2d, norm: MirageZCRMSNorm, pw: Linear) -> MLXArray {
-        x + pw(silu(norm(dw(x))))
-    }
-
-    private func residualNormDW(_ x: MLXArray, norm: MirageZCRMSNorm, dw: Conv2d, pw: Linear) -> MLXArray {
-        x + pw(dw(silu(norm(x))))
+    private func residualNormDW(
+        _ x: MLXArray,
+        norm: MirageZCRMSNorm,
+        dw: Conv2d,
+        pw: Linear,
+        validMask: MLXArray? = nil
+    ) -> MLXArray {
+        let out = x + pw(dw(silu(norm(x))))
+        return validMask.map { out * $0.asType(out.dtype) } ?? out
     }
 
     private func upsampleNearest2x(_ x: MLXArray) -> MLXArray {
