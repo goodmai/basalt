@@ -26,5 +26,5 @@ enum TinyGemma4Unified {
 }
 
 extension TinyModel.Family {
-    var joinsSweeps: Bool { self != .gemma4Vision }
+    var joinsSweeps: Bool { self != .gemma4Vision && self != .cohereAsrV2 }
 }

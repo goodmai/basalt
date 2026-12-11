@@ -110,20 +110,24 @@ struct ExpertPlan {
         let quantization = meta.quantization
         let ggmlType = meta.ggmlType
         let shards = context.shards
-        if let weightArray = sanitized["\(path).weight"], weightArray.dim(0) > 0, sources[ObjectIdentifier(weightArray)] == nil {
+        if let weightArray = sanitized["\(path).weight"], weightArray.dim(0) > 0,
+           sources[ObjectIdentifier(weightArray)] == nil,
+           rawViewSource(path: path, suffix: "weight", array: weightArray, context: context) == nil {
             try addUnfused(path, experts: weightArray.dim(0), context: context, quantization: quantization)
             return
         }
         func tensor(_ suffix: String, experts: Int) throws(BasaltError) -> ExpertTensor? {
             guard let array = sanitized["\(path).\(suffix)"] else { return nil }
-            guard let source = sources[ObjectIdentifier(array)] else {
+            let resolved = sources[ObjectIdentifier(array)].map { (shard: $0.shard, key: $0.key, itemSize: array.itemSize) }
+                ?? rawViewSource(path: path, suffix: suffix, array: array, context: context)
+            guard let source = resolved else {
                 throw .inferenceError("expert streaming: \(path).\(suffix) is rewritten by the model's sanitize, so it cannot be read in place; convert the checkpoint with mlx-lm first")
             }
             guard let span = shards[source.shard].span(of: source.key), span.length == Int64(array.nbytes), array.nbytes % experts == 0 else {
                 throw .inferenceError("expert streaming: \(source.key) in \(shards[source.shard].url.lastPathComponent) does not hold \(array.nbytes) bytes for \(experts) experts inside the file (truncated shard or data_offsets that disagree with the shape)")
             }
             let offset = span.offset
-            if suffix == "weight" { placeholders[source.shard, default: [:]][source.key] = array.itemSize } else { dropped[source.shard, default: []].insert(source.key) }
+            if suffix == "weight" { placeholders[source.shard, default: [:]][source.key] = source.itemSize } else { dropped[source.shard, default: []].insert(source.key) }
             return ExpertTensor(file: source.shard, offset: offset, expertBytes: array.nbytes / experts, shape: Array(array.shape.dropFirst()), dtype: array.dtype)
         }
         guard let experts = sanitized["\(path).weight"]?.dim(0), experts > 0, let weight = try tensor("weight", experts: experts) else {

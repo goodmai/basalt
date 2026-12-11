@@ -8,7 +8,11 @@ extension KVCacheGeometry {
     }
 
     static func slidingWindow(_ c: [String: Any]) -> Int {
-        c["sliding_window"] as? Int ?? c["sliding_window_size"] as? Int ?? c["window_size"] as? Int ?? 0
+        c["sliding_window"] as? Int
+            ?? c["local_attention_window"] as? Int
+            ?? c["sliding_window_size"] as? Int
+            ?? c["window_size"] as? Int
+            ?? 0
     }
 
     static func localLayerKinds(_ c: [String: Any], root: [String: Any]? = nil, layers: Int) -> [LayerKind]? {
@@ -31,7 +35,14 @@ extension KVCacheGeometry {
             let full = (layers / group) * group
             return (0 ..< layers).map { ($0 + 1).isMultiple(of: group) || $0 >= full ? .full : .linear }
         }
-        return nil
+        return slidingEveryNLayers(c, layers: layers)
+    }
+
+    private static func slidingEveryNLayers(_ c: [String: Any], layers: Int) -> [LayerKind]? {
+        guard let everyN = c["global_attention_every_n_layers"] as? Int, everyN > 0, slidingWindow(c) > 0 else {
+            return nil
+        }
+        return (0 ..< layers).map { ($0 + 1).isMultiple(of: everyN) ? .full : .windowed }
     }
 
     static func bailingLinearStateBytes(_ c: [String: Any]) -> Int64 {

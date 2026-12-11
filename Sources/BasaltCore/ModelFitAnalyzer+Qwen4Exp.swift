@@ -56,6 +56,7 @@ extension ModelFitAnalyzer {
 
     public static func isSharedExpertKey(_ key: String) -> Bool {
         key.contains(".shared_expert.") || key.contains(".shared_experts.") || key.contains(".shared_expert_gate.")
+            || key.contains(".feed_forward.shared_")
     }
 
     public static func ssdResidentBytes(in directory: URL, perLayerTableOnDisk: Bool = false) -> ByteCount {

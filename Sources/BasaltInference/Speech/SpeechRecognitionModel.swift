@@ -12,7 +12,7 @@ extension NemotronTranscribeModel: SpeechRecognitionModel {
 
 extension MLXInferenceEngine {
     public static func transcribesAudio(modelType: String?) -> Bool {
-        [NemotronTranscribeModel.modelType, WhisperModel.modelType, ParakeetModel.modelType].contains(modelType)
+        [NemotronTranscribeModel.modelType, WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType].contains(modelType)
     }
 
     public static func speechModelType(config: [String: Any]?) -> String? {

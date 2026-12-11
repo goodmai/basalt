@@ -153,6 +153,8 @@ extension ModelInspector {
         let configDtype = config.dtype?.lowercased()
         if let bits = config.bits {
             return BitWidth(bits: bits, description: "\(bits)-bit quantized (from config.json; no packed layers to measure)")
+        } else if config.mode?.lowercased() == "mxfp4" {
+            return BitWidth(bits: 4, description: "4-bit quantized (MXFP4)")
         } else if dtypes.contains("I8") || dtypes.contains("U8") {
             return BitWidth(bits: 8, description: "8-bit quantized")
         } else if dtypes.contains("F16") || dtypes.contains("BF16") || configDtype?.contains("float16") == true {

@@ -10,6 +10,25 @@ struct RenamedPlaceholder: Sendable {
 }
 
 extension ExpertPlan {
+    func rawViewSource(
+        path: String,
+        suffix: String,
+        array: MLXArray,
+        context: RawContext
+    ) -> (shard: Int, key: String, itemSize: Int)? {
+        guard suffix == "weight",
+              array.dtype == .uint32,
+              let loc = ErgoCheckpoint.rawExpertKeys(forSwitchModulePath: path).lazy.compactMap({ key in
+                  context.rawIndex[key].map { ($0, key) }
+              }).first,
+              let rawArray = context.rawWeights[loc.1],
+              rawArray.dtype == .uint8,
+              rawArray.nbytes == array.nbytes else {
+            return nil
+        }
+        return (loc.0.shard, loc.0.key, rawArray.itemSize)
+    }
+
     struct RawContext {
         let shards: [SafetensorsShard]
         let rawIndex: [String: (shard: Int, key: String)]

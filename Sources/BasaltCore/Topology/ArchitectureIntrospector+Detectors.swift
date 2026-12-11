@@ -28,9 +28,9 @@ extension ArchitectureIntrospector {
         guard ArchKeyCatalog.layerNormNames.contains(sub) else { return false }
         if leaf == "bias" && sub != "ada_ln" { biasNorm = true }
         if sub == "ada_ln" { adaLN = true }
-        if sub == "post_attention_layernorm" { sites.insert(.postAttention) }
-        if sub == "pre_ff_layernorm" || sub.hasPrefix("pre_feedforward_layernorm") { sites.insert(.preFeedforward) }
-        if sub == "post_ff_layernorm" || sub.hasPrefix("post_feedforward_layernorm") { sites.insert(.postFeedforward) }
+        if sub == "post_attention_layernorm" || sub == "post_attention_norm" { sites.insert(.postAttention) }
+        if sub == "pre_ff_layernorm" || sub.hasPrefix("pre_feedforward_layernorm") || sub == "ffn_norm" { sites.insert(.preFeedforward) }
+        if sub == "post_ff_layernorm" || sub.hasPrefix("post_feedforward_layernorm") || sub == "post_ffn_norm" { sites.insert(.postFeedforward) }
         return true
     }
 
@@ -42,6 +42,7 @@ extension ArchitectureIntrospector {
         let pleLeaves: Set<String> = ["per_layer_input_gate", "per_layer_projection", "ple_embedding", "ple_proj", "ple_norm", "ngram_embedding", "shards"]
         if hcRoots.contains(first) { hc = true; return parts.last.map { hcLeaves.contains($0) || parts.contains("res") } ?? false }
         if first == "attn_res_proj" || first == "attn_res_norm_weight" { hc = true; return true }
+        if ["post_attention_residual", "post_ffn_residual", "attention_residual_gate", "feedforward_residual_gate"].contains(first) { return true }
         if first == "per_layer_input_gate" || first == "per_layer_projection" { ple = true; return true }
         if first == "ple" { ple = true; return parts.contains { pleLeaves.contains($0) || $0.hasPrefix("shard_") } }
         return false
@@ -64,7 +65,9 @@ extension ArchitectureIntrospector {
 
     private func isRecognizedMoESubpath(_ sub: String) -> Bool {
         let parts = sub.split(separator: ".").map(String.init)
-        let hasContainer = !ArchKeyCatalog.moeContainers.isDisjoint(with: parts) || (parts.contains("gate") && !parts.contains("gate_proj"))
+        let hasContainer = !ArchKeyCatalog.moeContainers.isDisjoint(with: parts)
+            || (parts.contains("gate") && !parts.contains("gate_proj"))
+            || (parts.contains("feed_forward") && !ArchKeyCatalog.ergoMoEOnlyLeaves.isDisjoint(with: parts))
         guard hasContainer, let last = parts.last else { return false }
         return ArchKeyCatalog.moeLeaves.contains(last)
     }
@@ -80,29 +83,42 @@ extension ArchitectureIntrospector {
 
 extension ArchitectureIntrospector {
     func detectMLPInLayer(entries: [IndexedLayerEntry], context: LayerInferenceContext) -> DetectedLayerMLP? {
+        guard !hasMoEMarkers(in: entries) else { return nil }
         let mlpEntries = entries.filter { isRecognizedMLPSubpath($0.subpath.lowercased()) }
         guard !mlpEntries.isEmpty else { return nil }
         let leaves = Set(mlpEntries.compactMap { $0.subpath.lowercased().split(separator: ".").last.map(String.init) })
-        let isStandard = !leaves.isDisjoint(with: ArchKeyCatalog.standardTwoLayerLeaves) && leaves.isDisjoint(with: ["gate_proj", "w1", "gate_up_proj"])
+        let isStandard = (!leaves.isDisjoint(with: ArchKeyCatalog.standardTwoLayerLeaves) && leaves.isDisjoint(with: ["gate_proj", "w1", "gate_up_proj"]))
+            || (leaves.contains("up") && leaves.contains("down"))
         let layout: MLPProjectionLayout = isStandard ? .twoLayerStandard : (leaves.contains("gate_up_proj") ? .fusedGateUpDown : (leaves.contains("w1") && leaves.contains("w3") ? .w1w2w3 : .splitGateUpDown))
         let act = IntrospectorConfigReader.string(forKeys: ["hidden_act", "hidden_activation"], in: context.config)?.lowercased() ?? ""
         let gemmaNorms = entries.contains { $0.subpath.lowercased().hasPrefix("pre_feedforward_layernorm") }
         let variant: MLPVariant = isStandard ? .standard : ((act.contains("gelu") || act.contains("geglu") || gemmaNorms) ? .geglu : .swiglu)
-        let interKeys: Set<String> = ["gate_proj", "up_proj", "w1", "w3", "c_fc", "fc1", "mlp_in", "ffn_in", "linear_fc1", "dense_h_to_4h", "linear_in"]
+        let interKeys: Set<String> = ["gate_proj", "up_proj", "up", "w1", "w3", "c_fc", "fc1", "mlp_in", "ffn_in", "linear_fc1", "dense_h_to_4h", "linear_in"]
         let interEntry = mlpEntries.first { $0.subpath.lowercased().split(separator: ".").last.map { interKeys.contains(String($0)) } ?? false }
         let interDim = interEntry.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.out }
         return DetectedLayerMLP(variant: variant, layout: layout, intermediateSize: interDim, hasBias: mlpEntries.contains { $0.leafName == "bias" })
     }
 
+    private func hasMoEMarkers(in entries: [IndexedLayerEntry]) -> Bool {
+        entries.contains {
+            isRecognizedMoESubpath($0.subpath.lowercased())
+                || ($0.subpath.lowercased().hasPrefix("feed_forward.") && $0.descriptor.shape.count >= 3)
+        }
+    }
+
     func detectMoEInLayer(entries: [IndexedLayerEntry], context: LayerInferenceContext) -> DetectedLayerMoE? {
-        let moeEntries = entries.filter { isRecognizedMoESubpath($0.subpath.lowercased()) }
+        let isFeedForwardMoE = hasMoEMarkers(in: entries)
+        let moeEntries = entries.filter {
+            let sub = $0.subpath.lowercased()
+            return isRecognizedMoESubpath(sub) || (isFeedForwardMoE && sub.hasPrefix("feed_forward."))
+        }
         guard !moeEntries.isEmpty else { return nil }
         let indexed = moeIndexedStats(moeEntries, context: context)
         let packed = moePackedStats(moeEntries)
         let numExperts = max(moeRouterCount(moeEntries, context: context), indexed.count, packed.count, context.config?.numExperts ?? 0)
         guard numExperts > 0 || packed.hasSwitch || packed.hasPacked3D || indexed.count > 0 else { return nil }
-        let sharedTokens: Set<String> = ["shared_expert", "shared_experts", "shared_mlp"]
-        let biasTokens: Set<String> = ["e_score_correction_bias", "expert_bias", "per_expert_scale", "scale"]
+        let sharedTokens: Set<String> = ["shared_expert", "shared_experts", "shared_mlp", "shared_up_proj", "shared_down_proj", "shared_expert_output_norm"]
+        let biasTokens: Set<String> = ["e_score_correction_bias", "expert_bias", "router_bias", "per_expert_scale", "scale"]
         let hasShared = moeEntries.contains { !sharedTokens.isDisjoint(with: $0.subpath.lowercased().split(separator: ".").map(String.init)) }
         let hasGate = moeEntries.contains { $0.subpath.lowercased().contains("shared_expert_gate") }
         let hasBias = moeEntries.contains { biasTokens.contains($0.subpath.lowercased().split(separator: ".").last.map(String.init) ?? "") }
@@ -141,6 +157,11 @@ extension ArchitectureIntrospector {
                 hasPacked = true
                 if shape.count >= 3 { count = max(count, shape[0]) }
                 if inter == nil, shape.count >= 3, parts.last == "down_proj" { inter = shape[2] }
+            } else if parts.contains("feed_forward"), shape.count >= 3, parts.last == "up_proj" || parts.last == "down_proj" {
+                hasPacked = true
+                count = max(count, shape[0])
+                if inter == nil, parts.last == "up_proj", entry.descriptor.dtype.uppercased() == "U8" { inter = shape[1] }
+                else if inter == nil, parts.last == "down_proj", entry.descriptor.dtype.uppercased() != "U8" { inter = shape[1] }
             }
         }
         return (count, inter, hasSwitch, hasPacked)
@@ -150,9 +171,15 @@ extension ArchitectureIntrospector {
         var best = 0
         for entry in entries {
             let parts = entry.subpath.lowercased().split(separator: ".").map(String.init)
-            guard !parts.contains("experts"), let last = parts.last, ["gate", "router", "proj", "layer"].contains(last) else { continue }
-            if let out = inferLinearShape(entry, quant: context.quant, byBase: context.tensorMapByBase)?.out { best = max(best, out) }
-            else if entry.descriptor.shape.count >= 2 { best = max(best, entry.descriptor.shape[0]) }
+            guard !parts.contains("experts"), let last = parts.last else { continue }
+            if last == "gate_kernel", entry.descriptor.shape.count == 2 {
+                best = max(best, entry.descriptor.shape[1])
+            } else if last == "router_bias", let dim = entry.descriptor.shape.first {
+                best = max(best, dim)
+            } else if ["gate", "router", "proj", "layer"].contains(last) {
+                if let out = inferLinearShape(entry, quant: context.quant, byBase: context.tensorMapByBase)?.out { best = max(best, out) }
+                else if entry.descriptor.shape.count >= 2 { best = max(best, entry.descriptor.shape[0]) }
+            }
         }
         return best
     }
@@ -166,7 +193,7 @@ extension ArchitectureIntrospector {
         if byLeaf["kv_a_proj_with_mqa"] != nil || byLeaf["kv_b_proj"] != nil {
             return detectMLAInLayer(byLeaf: byLeaf, entries: attnEntries, context: context)
         }
-        let fusedKeys: Set<String> = ["qkv", "qkv_proj", "c_attn", "query_key_value", "in_proj", "in_proj_weight", "self_qkv"]
+        let fusedKeys: Set<String> = ["qkv", "qkv_proj", "wqkv", "c_attn", "query_key_value", "in_proj", "in_proj_weight", "self_qkv"]
         if let fused = attnEntries.first(where: { fusedKeys.contains($0.subpath.lowercased().split(separator: ".").last.map(String.init) ?? "") }) {
             return detectFusedAttention(fused: fused, byLeaf: byLeaf, entries: attnEntries, context: context)
         }
@@ -206,7 +233,7 @@ extension ArchitectureIntrospector {
         let shape = inferLinearShape(fused, quant: context.quant, byBase: context.tensorMapByBase)
         let rawOut = shape?.out ?? 0
         let totalOut = (rawOut == context.dModel && (shape?.in ?? 0) > context.dModel) ? (shape?.in ?? rawOut) : rawOut
-        let oEntry = firstEntry(in: byLeaf, keys: ["out_proj", "self_out", "c_proj", "o_proj"])
+        let oEntry = firstEntry(in: byLeaf, keys: ["out_proj", "self_out", "c_proj", "o_proj", "wo"])
         let oIn = oEntry.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.in }
         let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head"], in: context.config)
         let cfgKV = IntrospectorConfigReader.int(forKeys: ["num_key_value_heads"], in: context.config)
@@ -370,8 +397,8 @@ extension ArchitectureIntrospector {
     }
 
     func detectSlidingWindowPattern(results: [LayerInspectionResult], attnIndices: [Int], headDims: [Int], config: ConfigSnapshot?) -> SlidingWindowPattern? {
-        let windowSize = IntrospectorConfigReader.int(forKeys: ["sliding_window"], in: config)
-        let stride = IntrospectorConfigReader.int(forKeys: ["sliding_window_pattern"], in: config)
+        let windowSize = IntrospectorConfigReader.int(forKeys: ["sliding_window", "local_attention_window"], in: config)
+        let stride = IntrospectorConfigReader.int(forKeys: ["sliding_window_pattern", "global_attention_every_n_layers"], in: config)
         let layerTypes = IntrospectorConfigReader.stringArray(forKey: "layer_types", in: config) ?? []
         if layerTypes.contains("sliding_attention") {
             let sliding = attnIndices.filter { $0 < layerTypes.count && layerTypes[$0] == "sliding_attention" }
