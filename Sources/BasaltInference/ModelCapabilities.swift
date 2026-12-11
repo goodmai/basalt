@@ -282,7 +282,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),
             (MoshiModel.supportedModelTypes, attention),
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
-            (FLUNGModel.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType], ModelCapabilities(verified: [])),
+            (FLUNGModel.supportedModelTypes + UniversalBrainBaseModel.supportedModelTypes + SAM3VideoModel.supportedModelTypes + SAM3DBodyDINOv3Model.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType], ModelCapabilities(verified: [])),
             (PHOTONModel.supportedModelTypes, mamba3),
         ]
     }

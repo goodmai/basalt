@@ -242,13 +242,16 @@ public struct ConfigSnapshot: Sendable, Equatable, Codable {
 
     public init(rawFields: [String: TopologyConfigValue], appliedOverrides: [String: TopologyConfigValue] = [:]) {
         let tc = rawFields["text_config"]?.objectValue ?? [:]
+        let bmc = rawFields["brain_model_config"]?.objectValue ?? [:]
+        let bmcEncoder = bmc["encoder"]?.objectValue ?? [:]
         self.rawFields = rawFields
         self.appliedOverrides = appliedOverrides
-        self.modelType = Self.firstString(["model_type"], primary: rawFields, fallback: tc)
+        let rawModelType = Self.firstString(["model_type"], primary: rawFields, fallback: tc)
+        self.modelType = rawModelType ?? (!bmc.isEmpty ? UniversalBrainBaseConfiguration.modelType : nil)
         self.architectures = (rawFields["architectures"]?.arrayValue ?? []).compactMap(\.stringValue)
-        self.hiddenSize = Self.firstInt(["hidden_size", "d_model"], primary: rawFields, fallback: tc)
-        self.numHiddenLayers = Self.firstInt(["num_hidden_layers", "depth"], primary: rawFields, fallback: tc)
-        self.numAttentionHeads = Self.firstInt(["num_attention_heads", "n_heads"], primary: rawFields, fallback: tc)
+        self.hiddenSize = Self.firstInt(["hidden_size", "d_model", "encoder_dim"], primary: rawFields, fallback: tc.isEmpty ? bmc : tc)
+        self.numHiddenLayers = Self.firstInt(["num_hidden_layers", "depth"], primary: rawFields, fallback: tc.isEmpty ? bmcEncoder : tc)
+        self.numAttentionHeads = Self.firstInt(["num_attention_heads", "n_heads", "heads"], primary: rawFields, fallback: tc.isEmpty ? bmcEncoder : tc)
         self.numKeyValueHeads = Self.firstInt(["num_key_value_heads", "n_kv_heads"], primary: rawFields, fallback: tc)
         self.intermediateSize = Self.firstInt(["intermediate_size", "mlp_hidden_size"], primary: rawFields, fallback: tc)
         self.vocabSize = Self.firstInt(["vocab_size"], primary: rawFields, fallback: tc)

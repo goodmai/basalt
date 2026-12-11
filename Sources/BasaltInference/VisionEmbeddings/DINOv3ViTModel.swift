@@ -195,6 +195,19 @@ final class DINOv3ViTModel: Module, BaseLanguageModel {
         return (sequenceOutput, pooled)
     }
 
+    func forwardPatchGrid(_ pixelValuesNHWC: MLXArray) -> MLXArray {
+        let (embedded, gridHeight, gridWidth) = embeddings(pixelValuesNHWC)
+        let (cos, sin) = rope.sinCos(gridHeight: gridHeight, gridWidth: gridWidth)
+        let prefixCount = 1 + config.numRegisterTokens
+        var hidden = embedded
+        for layer in layers {
+            hidden = layer(hidden, cos: cos, sin: sin, numPrefixTokens: prefixCount)
+        }
+        let sequenceOutput = norm(hidden)
+        let patches = sequenceOutput[0..., prefixCount..., 0...]
+        return patches.reshaped(pixelValuesNHWC.dim(0), gridHeight, gridWidth, config.hiddenSize)
+    }
+
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         sanitize(weights: weights, metadata: [:])
     }

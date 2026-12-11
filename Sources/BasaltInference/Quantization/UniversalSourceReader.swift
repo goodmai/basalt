@@ -40,13 +40,8 @@ package enum UniversalSourceReader {
         if let container = try detectContainerFileIfPresent(at: directory) {
             return container
         }
-        let rootCfg = directory.appending(component: "config.json")
-        let transCfg = directory.appending(path: "transformer/config.json")
-        let cfgURL = FileManager.default.fileExists(atPath: rootCfg.path) ? rootCfg : transCfg
-        guard let cfgData = try? Data(contentsOf: cfgURL),
-              let json = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] else {
-            throw .modelConfigurationInvalid(path: rootCfg.path, reason: "missing or invalid config.json")
-        }
+        let (json, specialDet) = try readSourceConfigJSON(at: directory)
+        if let specialDet { return specialDet }
         let bytes = directoryWeightBytes(directory)
         if let macaq = json["macaq_quantization"] as? [String: Any],
            let det = detectMACaQ(macaq, bytes: bytes) {
@@ -92,6 +87,12 @@ package enum UniversalSourceReader {
         }
         if let theta = detectThetaCheckpoint(json, at: directory, bytes: bytes) {
             return theta
+        }
+        if let sam3 = detectSAM3OrBodyCheckpoint(json, at: directory, bytes: bytes) {
+            return sam3
+        }
+        if let brain = detectUniversalBrainCheckpoint(json, at: directory, bytes: bytes) {
+            return brain
         }
         return DetectedSourceCheckpoint(format: detectDenseDType(json), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
     }
@@ -238,7 +239,7 @@ extension UniversalSourceReader {
             onStep?("canonical HF MXFP8 decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
         }
-        if detected.format.hasPrefix("affine:") || detected.format == "mxfp4" || detected.format == "mxfp8" || detected.format.hasPrefix("nvfp4") || detected.format.hasPrefix("dense:") {
+        if (detected.format.hasPrefix("affine:") || detected.format == "mxfp4" || detected.format == "mxfp8" || detected.format.hasPrefix("nvfp4") || detected.format.hasPrefix("dense:")) && !isSAM3OrBodyDirectory(source) {
             let summary = try WeightConverter(precision: .dense(dtype)).run(source: source, output: output)
             onStep?("canonical decode wrote \(summary.outputTensors) tensor(s) in \(summary.shards) shard(s)")
             return summary
@@ -328,11 +329,7 @@ extension UniversalSourceReader {
 
     static func prepareCleanDenseConfigAndSidecars(from source: URL, to output: URL, dtype: DType) throws {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        let cfgURL = source.appending(component: "config.json")
-        let rawCfg = try Data(contentsOf: cfgURL)
-        guard var json = (try JSONSerialization.jsonObject(with: rawCfg)) as? [String: Any] else {
-            throw BasaltError.modelConfigurationInvalid(path: cfgURL.path, reason: "invalid config.json")
-        }
+        var json = try readConfigJSONObject(at: source, dtype: dtype)
         if (json["model_type"] as? String) == PrismHadamard.modelType,
            let prism = json["prism_hadamard"] as? [String: Any],
            let baseType = prism["base_model_type"] as? String {

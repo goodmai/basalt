@@ -96,6 +96,9 @@ extension MLXInferenceEngine {
         await ErgoModel.registerAliases()
         await MirageModel.registerAliases()
         await ThetaModel.registerAliases()
+        await SAM3VideoModel.registerAliases()
+        await SAM3DBodyDINOv3Model.registerAliases()
+        await UniversalBrainBaseModel.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {
@@ -507,11 +510,14 @@ extension MLXInferenceEngine {
             )
         }
         let directory = URL(fileURLWithPath: modelPath)
-        guard ModelCache.hasUsableConfig(at: directory) else {
+        guard ModelCache.hasUsableConfig(at: directory) || SAM3Loader.isSAM3DBodyYAMLDirectory(directory) else {
             logger.error("Refusing to load \(modelPath): no readable config.json; the current model stays loaded")
             throw .modelNotFound(identifier: modelPath)
         }
-        let modelType = ModelCache.config(at: directory)?["model_type"] as? String
+        let rawConfig = ModelCache.config(at: directory)
+        let modelType = (rawConfig?["model_type"] as? String)
+            ?? (SAM3Loader.isSAM3DBodyYAMLDirectory(directory) ? SAM3DBodyDINOv3Model.dinov3ModelType : nil)
+            ?? (rawConfig.flatMap { UniversalBrainBaseConfiguration.describes($0) ? UniversalBrainBaseConfiguration.modelType : nil })
         try verifyStartupLockfileIfPresent(at: directory)
         try refuseUnloadable(directory, modelType: modelType, modelPath: modelPath)
         return (directory, modelType, try gaugeRoPEPlan(directory, modelPath: modelPath))

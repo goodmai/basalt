@@ -8,9 +8,9 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta, sam3Video, sam3DBody, universalBrainBase
 
-        var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta }
+        var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta && self != .sam3Video && self != .sam3DBody && self != .universalBrainBase }
 
         func model(_ config: Data) throws -> any LanguageModel {
             let decoder = JSONDecoder.json5()
@@ -28,7 +28,7 @@ enum TinyModel {
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
             case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta: try multimodalModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -70,6 +70,9 @@ enum TinyModel {
             if self == .museGlimmer { return MuseGlimmerVLM(try decoder.decode(MuseGlimmerConfiguration.self, from: config)) }
             if self == .cohereAsrV2 { return try CohereAsrV2Model(configurationData: config) }
             if self == .theta { return try ThetaModel(configurationData: config) }
+            if self == .sam3Video { return try SAM3VideoModel(configurationData: config) }
+            if self == .sam3DBody { return try SAM3DBodyDINOv3Model(configurationData: config) }
+            if self == .universalBrainBase { return try UniversalBrainBaseModel(configurationData: config) }
             return DeepSeekOCR2(try decoder.decode(DeepSeekOCR2Configuration.self, from: config).validated())
         }
 
@@ -77,7 +80,7 @@ enum TinyModel {
             switch self {
             case .qwen3Small, .gemma3: 4
             case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon: 1
-            case .gigachatAudio, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta: 1
+            case .gigachatAudio, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase: 1
             }
         }
 
@@ -221,7 +224,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .graniteDocling, .deepseekVLV2, .unlimitedSVG, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta:
+            case .graniteDocling, .deepseekVLV2, .unlimitedSVG, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase:
                 extendedConfig
             case .gigachatAudio: Self.deepseekV3.config
             }
@@ -412,6 +415,9 @@ extension TinyModel.Family {
         case .unlimitedSVG: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig
         case .cohereAsrV2: Self.cohereAsrV2Config
         case .theta: Self.thetaConfig
+        case .sam3Video: Self.sam3VideoConfig
+        case .sam3DBody: Self.sam3DBodyConfig
+        case .universalBrainBase: Self.universalBrainBaseConfig
         case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .ergo, .mirage:
             recurrentConfig
         default:
@@ -434,7 +440,7 @@ extension TinyModel.Family {
         .rwkv7: 825, .retnet: 816, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
         .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982, .raon1Nano: 1055, .raon1Mini: 1056, .qwen4: 1084, .qwen4Exp: 639, .qwen4ExpLatent: 643, .qwen4Moe: 1205,
-        .gigachatAudio: 897, .gigachat4: 894, .gigachat35Omni: 895, .deepseekV4: 974, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191, .unlimitedSVG: 1191, .cohereAsrV2: 12531, .ergo: 12532, .mirage: 12581, .theta: 12582,
+        .gigachatAudio: 897, .gigachat4: 894, .gigachat35Omni: 895, .deepseekV4: 974, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191, .unlimitedSVG: 1191, .cohereAsrV2: 12531, .ergo: 12532, .mirage: 12581, .theta: 12582, .sam3Video: 12601, .sam3DBody: 12602, .universalBrainBase: 12603,
     ]
 }
 
@@ -661,6 +667,9 @@ extension TinyModel {
         .ergo: ([".gate.linear.weight", ".gate.e_score_correction_bias", ".attention_residual_gate.weight", ".feedforward_residual_gate.weight"], 0.25),
         .mirage: ([".mhc_phi_pre", ".mhc_phi_post", ".mhc_phi_res", ".cond_v", ".cond_u", "engrams.0.embedding", "engrams.1.embedding", ".gate_conv", ".value_conv", ".out_conv"], 0.25),
         .theta: ([".nulls.description"], 0.02),
+        .sam3Video: ([".layer_norm.weight", ".layer_norm1.weight", ".layer_norm2.weight", ".layer_norm3.weight", ".layer_norm4.weight", ".upscale_layer_norm.weight", ".scale", "no_memory_embedding", "memory_temporal_positional_encoding", "shared_image_embedding.positional_embedding", "shared_embedding.positional_embedding"], 0.2),
+        .sam3DBody: ([".layer_scale1.lambda1", ".layer_scale2.lambda1", ".pe_layer.positional_embedding", "init_pose.weight", "init_camera.weight", "vertex_basis", "joint_regressor"], 0.2),
+        .universalBrainBase: (["register_tokens", ".encoder_modality_embed", ".unknown"], 0.02),
     ]
 
     static func seedSpecialParameters(_ model: any LanguageModel, family: Family) {
@@ -687,5 +696,67 @@ extension TinyModel.Family {
 
     private static let thetaConfig = """
         {"model_type":"theta","pipeline_class":"WeightSpacePipeline","d_model":256,"num_layers":2,"head_dim":128,"input_dim":256,"latent_dim":128,"condition_dim":128,"signal_dims":{"description":512,"lape":512},"window_config":{"window_size":32,"pad_windows":true}}
+        """
+    private static let sam3VideoConfig = """
+        {"model_type":"sam3_video","low_res_mask_size":16,"detector_config":{"vision_config":{"fpn_hidden_size":32,"scale_factors":[4.0,2.0,1.0,0.5],"backbone_config":{"hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"num_channels":3,"image_size":16,"patch_size":4,"window_size":2,"global_attn_indexes":[1],"pretrain_image_size":16,"rope_theta":10000.0}},"mask_decoder_config":{"hidden_size":32,"mlp_dim":64,"num_hidden_layers":2,"num_attention_heads":4,"attention_downsample_rate":2,"num_multimask_outputs":3,"iou_head_depth":2,"iou_head_hidden_dim":32}},"tracker_config":{"prompt_encoder_config":{"hidden_size":32,"image_size":16,"patch_size":4,"mask_input_channels":8,"num_point_embeddings":4},"mask_decoder_config":{"hidden_size":32,"mlp_dim":64,"num_hidden_layers":2,"num_attention_heads":4,"attention_downsample_rate":2,"num_multimask_outputs":3,"iou_head_depth":2,"iou_head_hidden_dim":32},"num_maskmem":4,"memory_attention_hidden_size":32,"memory_attention_num_layers":2,"memory_attention_num_attention_heads":2,"memory_attention_downsample_rate":1,"memory_attention_feed_forward_hidden_size":64,"memory_encoder_hidden_size":32,"memory_encoder_output_channels":16,"mask_downsampler_embed_dim":32,"mask_downsampler_total_stride":16,"memory_fuser_num_layers":1,"memory_fuser_embed_dim":32,"memory_fuser_intermediate_dim":64,"memory_fuser_kernel_size":3,"memory_fuser_padding":1}}
+        """
+
+    private static let sam3DBodyConfig = """
+        {"model_type":"sam3d_body_dinov3","image_size":[32,32],"backbone_config":{"type":"dinov3_vith16plus","hidden_size":32,"intermediate_size":64,"num_hidden_layers":2,"num_attention_heads":4,"patch_size":8,"num_register_tokens":2,"use_gated_mlp":true,"hidden_act":"silu"},"decoder_config":{"type":"sam","dim":32,"depth":2,"heads":4,"mlp_dim":64,"dim_head":8,"condition_type":"cliff","do_interm_preds":true,"do_keypoint_tokens":true,"do_hand_detect_tokens":true,"num_keypoints":10},"head_config":{"pose_type":"mhr","mlp_channel_div_factor":4,"mlp_depth":2,"num_mesh_vertices":24,"num_joints":10,"mask_embed_type":"v2"}}
+        """
+
+    private static let universalBrainBaseConfig = """
+        {
+          "brain_model_config": {
+            "name": "PretrainedModel",
+            "encoder": {"name": "TitanTransformer", "heads": 4, "depth": 2, "causal": false, "pos_embed": "none"},
+            "encoder_dim": 64,
+            "n_register_tokens": 4,
+            "modality_embedding": true,
+            "tokenizers": {
+              "eeg": {
+                "extractor": {"frequency": 200.0},
+                "patchifiers": {
+                  "space": {"pos_embed": {"name": "ChannelPositionEmbeddings", "n_spatial_dims": 3, "coordinate_scale": 5.0, "min_frequency": 1.0, "max_frequency": 32.0, "unknown_position": true}},
+                  "time": {"patch_size": 16, "pos_embed": {"name": "TimeInSeconds", "start_seconds": 0.0, "base": 640.0, "max_frequency": 10.0, "token_time": "center"}}
+                },
+                "input_proj": {"name": "ConvStackPatchCnn", "channels": [16, 16], "kernel_sizes": [5, 3], "strides": [2, 2], "paddings": [2, 1], "groups": 4}
+              },
+              "meg": {
+                "extractor": {"frequency": 200.0},
+                "patchifiers": {
+                  "space": {"pos_embed": {"name": "MegSensorEmbeddings", "n_spatial_dims": 3, "n_direction_features": 3, "n_coil_classes": 2, "coordinate_scale": 5.0, "min_frequency": 1.0, "max_frequency": 32.0, "unknown_position": true, "encoding": "xyz"}},
+                  "time": {"patch_size": 16, "pos_embed": {"name": "TimeInSeconds", "start_seconds": 0.0, "base": 640.0, "max_frequency": 10.0, "token_time": "center"}}
+                },
+                "input_proj": {"name": "ConvStackPatchCnn", "channels": [16, 16], "kernel_sizes": [5, 3], "strides": [2, 2], "paddings": [2, 1], "groups": 4}
+              },
+              "ieeg": {
+                "extractor": {"frequency": 500.0},
+                "patchifiers": {
+                  "space": {"pos_embed": {"name": "ChannelFeatureEmbeddings", "n_spatial_dims": 3, "n_regions": 105, "coordinate_scale": 1.15, "min_frequency": 1.0, "max_frequency": 32.0, "unknown_position": true}},
+                  "time": {"patch_size": 20, "pos_embed": {"name": "TimeInSeconds", "start_seconds": 0.0, "base": 640.0, "max_frequency": 10.0, "token_time": "center"}}
+                },
+                "input_proj": {"name": "ConvStackPatchCnn", "channels": [16, 16], "kernel_sizes": [5, 3], "strides": [2, 2], "paddings": [2, 1], "groups": 4}
+              },
+              "fmri": {
+                "extractor": {"frequency": 1.0},
+                "patchifiers": {
+                  "space": {"pos_embed": {"name": "ChannelPositionEmbeddings", "n_spatial_dims": 3, "coordinate_scale": 5.0, "min_frequency": 1.0, "max_frequency": 32.0, "unknown_position": true}},
+                  "time": {"patch_size": 2, "pos_embed": {"name": "TimeInSeconds", "start_seconds": 0.0, "base": 640.0, "max_frequency": 10.0, "token_time": "center"}}
+                },
+                "input_proj": {"name": "PatchLayers", "num_patches": 4, "in_features": 8, "rank": 4, "shared_stage": "second", "bias": true}
+              },
+              "fnirs": {
+                "extractor": {"frequency": 5.0},
+                "patchifiers": {
+                  "space": {"pos_embed": {"name": "ChannelFeatureEmbeddings", "n_spatial_dims": 3, "n_regions": 105, "coordinate_scale": 5.0, "min_frequency": 1.0, "max_frequency": 32.0, "unknown_position": true}},
+                  "time": {"patch_size": 4, "pos_embed": {"name": "TimeInSeconds", "start_seconds": 0.0, "base": 640.0, "max_frequency": 10.0, "token_time": "center"}}
+                },
+                "input_proj": {"name": "Mlp", "in_features": 8, "bias": true}
+              }
+            }
+          },
+          "intermediate_size": 128
+        }
         """
 }

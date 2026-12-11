@@ -68,6 +68,42 @@ struct HubTransferTests {
         #expect(HubRequest.downloadable(names, subfolder: "4bit") == ["4bit/config.json", "4bit/model.safetensors"])
     }
 
+    @Test("Root-only downloadable filter skips nested datasets, corpus, runs, and checkpoint folders while keeping root solver artifacts")
+    func downloadableRootOnly() {
+        let names = [
+            "config.json",
+            "model.safetensors",
+            "adapter_chess.safetensors",
+            "adapter_rubik_3x3.safetensors",
+            "README.md",
+            "datasets/selfplay.jsonl",
+            "corpus/games.parquet",
+            "runs/train_01/events.out.tfevents",
+            "ckpt-80/config.json",
+            "ckpt-80/model.safetensors",
+            "ckpt-80/adapter_chess.safetensors",
+            "weights.gguf",
+            "../outside.json",
+        ]
+        #expect(HubRequest.downloadable(names, subfolder: nil, rootOnly: true) == [
+            "config.json",
+            "model.safetensors",
+            "adapter_chess.safetensors",
+            "adapter_rubik_3x3.safetensors",
+            "README.md",
+        ])
+        #expect(HubRequest.downloadable(names, subfolder: "ckpt-80", rootOnly: true) == [
+            "ckpt-80/config.json",
+            "ckpt-80/model.safetensors",
+            "ckpt-80/adapter_chess.safetensors",
+        ])
+        #expect(HubRequest.downloadable(names, subfolder: nil, rootOnly: false).contains("ckpt-80/model.safetensors"))
+        let rootFiles = HubRequest.downloadable(names, subfolder: nil, rootOnly: true)
+        #expect(HubRequest.snapshotMatchingGlobs(rootFiles, subfolder: nil, rootOnly: true) == rootFiles)
+        #expect(HubRequest.snapshotMatchingGlobs(rootFiles, subfolder: nil, rootOnly: false) == [])
+        #expect(HubRequest.snapshotMatchingGlobs(rootFiles, subfolder: "ckpt-80", rootOnly: true) == ["ckpt-80/**"])
+    }
+
     @Test("A fetch accepts 200 for a whole file and 206 for a range; 404 names the file, anything else is an API error")
     func fetchStatus() {
         #expect(HubResponse.fetchFailure(status: 200, ranged: false, resource: "r/f") == nil)

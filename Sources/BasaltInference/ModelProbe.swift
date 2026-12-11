@@ -255,7 +255,10 @@ extension ModelProbe {
 
 extension MLXInferenceEngine {
     static func skipsTeacherForcedProbe(_ model: any LanguageModel) -> Bool {
-        model is ParakeetModel || model is CohereAsrV2Model || (model as? FLUNGModel)?.configuration.flowMap == true
+        model is ParakeetModel
+            || model is CohereAsrV2Model
+            || model is UniversalBrainBaseModel
+            || (model as? FLUNGModel)?.configuration.flowMap == true
     }
 
     func probe(_ container: ModelContainer, directory: URL, modelPath: String) async throws(BasaltError) {
