@@ -35,11 +35,15 @@ package enum BasaltMetalSubstrate {
 
         inline uint8_t basalt_compute_e8m0(float max_abs, float grid_max) {
             if (!(max_abs > 0.0f)) { return 0u; }
-            const float raw = max_abs / grid_max;
+            const bool small = max_abs < 1.0f;
+            const float raw = small ? ((max_abs * 16.0f) / grid_max) : (max_abs / grid_max);
             const uint bits = as_type<uint>(raw);
             int biased_exp = int((bits >> 23u) & 255u);
             if ((bits & 0x7fffffu) != 0u && biased_exp < 254) {
                 biased_exp += 1;
+            }
+            if (small) {
+                biased_exp -= 4;
             }
             return uint8_t(clamp(biased_exp, 0, 254));
         }

@@ -149,7 +149,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
                 packed: MACaQPackedWeights(weight: weight, scales: scales, biases: biases),
                 preScale: preScale, spec: spec, rowScale: rowScale, bias: bias,
                 activationMode: activationMode)
-            if MACaQFusedMatmul.supportsLinear(x, inputs: inputs) {
+            if activationMode != .fp16 || MACaQFusedMatmul.supportsLinear(x, inputs: inputs) {
                 return MACaQFusedMatmul.linear(x, inputs: inputs)
             }
         }

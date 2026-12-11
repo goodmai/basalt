@@ -16,7 +16,7 @@ enum MACaQFusedMatmulMSL {
             const uint8_t eb = basalt_compute_e8m0(amax, 6.0f);
             const float sc = basalt_e8m0_scale(eb);
             if (!(sc > 0.0f)) { return 0.0f; }
-            const uint nib = basalt_quant_e2m1(v, 1.0f / sc);
+            const uint nib = basalt_quant_e2m1(v / sc, 1.0f);
             return basalt_e2m1_val(nib) * sc;
         }
 

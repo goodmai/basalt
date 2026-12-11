@@ -2,6 +2,28 @@ import BasaltCore
 import Foundation
 import MLX
 
+package struct MACaQFlipOptions: Sendable, Equatable {
+    package var maxIterations: Int
+    package var rowChunkElements: Int
+    package var rtol: Float
+    package var recomputeEvery: Int
+    package var useMetalKernel: Bool
+
+    package init(
+        maxIterations: Int = 128,
+        rowChunkElements: Int = 36_000_000,
+        rtol: Float = 1e-4,
+        recomputeEvery: Int = 32,
+        useMetalKernel: Bool = true
+    ) {
+        self.maxIterations = maxIterations
+        self.rowChunkElements = rowChunkElements
+        self.rtol = rtol
+        self.recomputeEvery = recomputeEvery
+        self.useMetalKernel = useMetalKernel
+    }
+}
+
 package struct MACaQFlipResult: Sendable, Equatable {
     package var flips: Int
     package var sweeps: Int
@@ -130,11 +152,11 @@ extension MACaQMath {
         let scale = pow(MLXArray(Float(2.0)), clampedExp)
         let scaledAbs = abs(grouped) / scale
         let c1 = (scaledAbs .> Float(0.25)).asType(.int32)
-        let c2 = (scaledAbs .> Float(0.75)).asType(.int32)
+        let c2 = (scaledAbs .>= Float(0.75)).asType(.int32)
         let c3 = (scaledAbs .> Float(1.25)).asType(.int32)
-        let c4 = (scaledAbs .> Float(1.75)).asType(.int32)
+        let c4 = (scaledAbs .>= Float(1.75)).asType(.int32)
         let c5 = (scaledAbs .> Float(2.5)).asType(.int32)
-        let c6 = (scaledAbs .> Float(3.5)).asType(.int32)
+        let c6 = (scaledAbs .>= Float(3.5)).asType(.int32)
         let c7 = (scaledAbs .> Float(5.0)).asType(.int32)
         let mag = c1 + c2 + c3 + c4 + c5 + c6 + c7
         let neg = grouped .< Float(0.0)
@@ -266,14 +288,27 @@ extension MACaQMath {
         maxIterations: Int = 128,
         rowChunkElements: Int = 36_000_000
     ) -> MACaQFlipResult {
+        flipRefine(
+            state: &state,
+            targetWeight: targetWeight,
+            hessian: hessian,
+            options: MACaQFlipOptions(maxIterations: maxIterations, rowChunkElements: rowChunkElements))
+    }
+
+    package static func flipRefine(
+        state: inout MACaQGridState,
+        targetWeight: MLXArray,
+        hessian: MLXArray,
+        options: MACaQFlipOptions
+    ) -> MACaQFlipResult {
         let totalRows = state.codes.dim(0)
         let cols = state.codes.dim(1)
-        guard totalRows > 0, cols > 0, maxIterations > 0 else {
+        guard totalRows > 0, cols > 0, options.maxIterations > 0 else {
             let loss = hessianLoss(values: state.dequantizedValues(), target: targetWeight, hessian: hessian)
             return MACaQFlipResult(flips: 0, sweeps: 0, lossBefore: loss, lossAfter: loss)
         }
         let lossBefore = hessianLoss(values: state.dequantizedValues(), target: targetWeight, hessian: hessian)
-        let rowsPerChunk = max(256, min(totalRows, rowChunkElements / max(1, 3 * cols)))
+        let rowsPerChunk = max(256, min(totalRows, options.rowChunkElements / max(1, 3 * cols)))
         var updatedChunks: [MLXArray] = []
         var totalFlips = 0
         var maxSweeps = 0
@@ -288,7 +323,7 @@ extension MACaQMath {
                 maxLevel: state.maxLevel)
             let chunkRes = MACaQFlipSweep.runChunk(
                 subState, target: targetWeight[startRow ..< endRow],
-                hessian: hessian, maxIterations: maxIterations)
+                hessian: hessian, options: options)
             updatedChunks.append(chunkRes.codes)
             totalFlips += chunkRes.flips
             maxSweeps = max(maxSweeps, chunkRes.sweeps)
@@ -307,74 +342,111 @@ private enum MACaQFlipSweep {
         var hf: MLXArray
         var table: MLXArray?
         var maxLevel: Int32
-        var infVal: MLXArray
+        var rtol: Float
+        var negInfVal: MLXArray
+        var useMetal: Bool
+    }
+
+    struct ActiveState {
+        var ids: [Int32]
+        var arr: MLXArray
+        var q: MLXArray
+        var se: MLXArray
+        var g: MLXArray
+        var target: MLXArray
+        var bias: MLXArray?
     }
 
     static func runChunk(
         _ initial: MACaQGridState,
         target: MLXArray,
         hessian: MLXArray,
-        maxIterations: Int
+        options: MACaQFlipOptions
     ) -> (codes: MLXArray, flips: Int, sweeps: Int) {
         let rows = initial.codes.dim(0)
         let cols = initial.codes.dim(1)
         let hf = hessian.asType(.float32)
+        let useMetal = options.useMetalKernel && MACaQFlipKernel.supports(rows: rows, cols: cols)
         let ctx = SweepContext(
             hdRow: diagonal(hf).reshaped(1, cols), hf: hf,
-            table: initial.levelTable, maxLevel: initial.maxLevel, infVal: MLXArray(Float.infinity))
+            table: initial.levelTable, maxLevel: initial.maxLevel,
+            rtol: options.rtol, negInfVal: MLXArray(-Float.infinity), useMetal: useMetal)
         var fullQ = initial.codes.asType(.int32)
-        var activeIds = (0 ..< rows).map(Int32.init)
-        var activeArr = MLXArray(activeIds)
-        var (q, se) = (fullQ, initial.scaleElem)
-        var g = matmul(target.asType(.float32) - initial.dequantizedValues(), hf)
-        eval(fullQ, q, se, g, ctx.hdRow)
+        let initIds = (0 ..< rows).map(Int32.init)
+        let targetF = target.asType(.float32)
+        var act = ActiveState(
+            ids: initIds, arr: MLXArray(initIds), q: fullQ, se: initial.scaleElem.asType(.float32),
+            g: matmul(targetF - initial.dequantizedValues(), hf), target: targetF,
+            bias: initial.biasElem?.asType(.float32))
+        eval(fullQ, act.q, act.se, act.g, ctx.hdRow)
         var (totalFlips, iter) = (0, 0)
-        while iter < maxIterations && !activeIds.isEmpty {
-            let steps = min(4, maxIterations - iter)
-            var flipsInBatch = MLXArray(Int32(0))
-            var lastImproving = MLXArray.zeros([activeIds.count], dtype: .bool)
-            for _ in 0 ..< steps {
-                let step = singleSweepStep(q: q, se: se, g: g, ctx: ctx)
-                (q, g, lastImproving) = (step.q, step.g, step.improving)
-                flipsInBatch = flipsInBatch + step.improving.asType(.int32).sum()
-            }
+        while iter < options.maxIterations && !act.ids.isEmpty {
+            let untilRec = options.recomputeEvery > 0
+                ? (options.recomputeEvery - (iter % options.recomputeEvery))
+                : 4
+            let steps = min(min(4, options.maxIterations - iter), untilRec)
+            let batch = runSteps(steps: steps, act: &act, ctx: ctx)
             iter += steps
-            eval(q, g, lastImproving, flipsInBatch)
-            let count = Int(flipsInBatch.item(Int32.self))
-            totalFlips += count
-            let idx2D = broadcast(activeArr.expandedDimensions(axis: 1), to: [activeIds.count, cols])
-            fullQ = putAlong(fullQ, idx2D, values: q, axis: 0)
-            if count == 0 || !compactActive(lastImproving, ids: &activeIds, arr: &activeArr, q: &q, se: &se, g: &g) {
+            totalFlips += batch.flips
+            let idx2D = broadcast(act.arr.expandedDimensions(axis: 1), to: [act.ids.count, cols])
+            fullQ = putAlong(fullQ, idx2D, values: act.q, axis: 0)
+            if batch.flips == 0 || !compactActive(batch.lastImproving, act: &act) {
                 eval(fullQ)
                 break
             }
-            eval(fullQ, q, se, g)
+            if iter < options.maxIterations, options.recomputeEvery > 0, iter.isMultiple(of: options.recomputeEvery) {
+                act.g = exactGradient(act: act, ctx: ctx)
+            }
+            eval(fullQ, act.q, act.se, act.g)
         }
         return (fullQ, totalFlips, iter)
     }
 
-    private static func compactActive(
-        _ improving: MLXArray,
-        ids: inout [Int32],
-        arr: inout MLXArray,
-        q: inout MLXArray,
-        se: inout MLXArray,
-        g: inout MLXArray
-    ) -> Bool {
+    private static func runSteps(
+        steps: Int,
+        act: inout ActiveState,
+        ctx: SweepContext
+    ) -> (flips: Int, lastImproving: MLXArray) {
+        var flipsInBatch = MLXArray(Int32(0))
+        var lastImproving = MLXArray.zeros([act.ids.count], dtype: .bool)
+        let stepCtx = MACaQFlipKernel.StepContext(
+            hDiag: ctx.hdRow, hessian: ctx.hf, levelTable: ctx.table,
+            maxLevel: ctx.maxLevel, rtol: ctx.rtol)
+        for _ in 0 ..< steps {
+            let step = ctx.useMetal
+                ? MACaQFlipKernel.step(q: act.q, g: act.g, scaleElem: act.se, context: stepCtx)
+                : singleSweepStep(q: act.q, se: act.se, g: act.g, ctx: ctx)
+            (act.q, act.g, lastImproving) = (step.q, step.g, step.improving)
+            flipsInBatch = flipsInBatch + step.improving.asType(.int32).sum()
+        }
+        eval(act.q, act.g, lastImproving, flipsInBatch)
+        return (Int(flipsInBatch.item(Int32.self)), lastImproving)
+    }
+
+    private static func exactGradient(act: ActiveState, ctx: SweepContext) -> MLXArray {
+        let base = ctx.table.map { $0.take(act.q) } ?? act.q.asType(.float32)
+        let scaled = base * act.se
+        let deq = act.bias.map { scaled + $0 } ?? scaled
+        return matmul(act.target - deq, ctx.hf)
+    }
+
+    private static func compactActive(_ improving: MLXArray, act: inout ActiveState) -> Bool {
         let flags = improving.asArray(Bool.self)
         var (keptLocal, nextGlobal) = ([Int32](), [Int32]())
         for (localIdx, flag) in flags.enumerated() where flag {
             keptLocal.append(Int32(localIdx))
-            nextGlobal.append(ids[localIdx])
+            nextGlobal.append(act.ids[localIdx])
         }
         guard !keptLocal.isEmpty else { return false }
-        if keptLocal.count < ids.count {
+        if keptLocal.count < act.ids.count {
             let keepArr = MLXArray(keptLocal)
-            ids = nextGlobal
-            arr = MLXArray(nextGlobal)
-            q = q.take(keepArr, axis: 0)
-            se = se.take(keepArr, axis: 0)
-            g = g.take(keepArr, axis: 0)
+            act.ids = nextGlobal
+            act.arr = MLXArray(nextGlobal)
+            act.q = act.q.take(keepArr, axis: 0)
+            act.se = act.se.take(keepArr, axis: 0)
+            act.g = act.g.take(keepArr, axis: 0)
+            act.target = act.target.take(keepArr, axis: 0)
+            act.bias = act.bias.map { $0.take(keepArr, axis: 0) }
         }
         return true
     }
@@ -385,34 +457,40 @@ private enum MACaQFlipSweep {
         g: MLXArray,
         ctx: SweepContext
     ) -> (q: MLXArray, g: MLXArray, improving: MLXArray) {
-        let upOk = q .< ctx.maxLevel
-        let dnOk = q .> Int32(0)
+        let qClamped = clip(q, min: Int32(0), max: ctx.maxLevel)
+        let upOk = qClamped .< ctx.maxLevel
+        let dnOk = qClamped .> Int32(0)
         let cUp: MLXArray
         let cDn: MLXArray
         if let table = ctx.table {
-            let cur = table.take(q)
-            cUp = (table.take(minimum(q + Int32(1), ctx.maxLevel)) - cur) * se
-            cDn = (table.take(maximum(q - Int32(1), Int32(0))) - cur) * se
+            let cur = table.take(qClamped)
+            cUp = which(upOk, (table.take(minimum(qClamped + Int32(1), ctx.maxLevel)) - cur) * se, Float(0.0))
+            cDn = which(dnOk, (table.take(maximum(qClamped - Int32(1), Int32(0))) - cur) * se, Float(0.0))
         } else {
-            cUp = se
-            cDn = -se
+            cUp = which(upOk, se, Float(0.0))
+            cDn = which(dnOk, -se, Float(0.0))
         }
-        let dlUp = which(upOk, cUp * cUp * ctx.hdRow - Float(2.0) * cUp * g, ctx.infVal)
-        let dlDn = which(dnOk, cDn * cDn * ctx.hdRow - Float(2.0) * cDn * g, ctx.infVal)
-        let upBetter = dlUp .<= dlDn
-        let dl = which(upBetter, dlUp, dlDn)
-        let bestJ = argMin(dl, axis: 1)
+        let gUp = which(upOk, Float(2.0) * cUp * g - cUp * cUp * ctx.hdRow, ctx.negInfVal)
+        let gDn = which(dnOk, Float(2.0) * cDn * g - cDn * cDn * ctx.hdRow, ctx.negInfVal)
+        let upBetter = gUp .>= gDn
+        let gain = which(upBetter, gUp, gDn)
+        let bestJ = argMax(gain, axis: 1)
         let bestIdx2D = bestJ.expandedDimensions(axis: 1)
-        let bestDL = takeAlong(dl, bestIdx2D, axis: 1).squeezed(axis: 1)
-        let improving = bestDL .< Float(-1e-12)
+        let bestGain = takeAlong(gain, bestIdx2D, axis: 1).squeezed(axis: 1)
         let upSel = takeAlong(upBetter, bestIdx2D, axis: 1).squeezed(axis: 1)
+        let chosenUp = takeAlong(cUp, bestIdx2D, axis: 1).squeezed(axis: 1)
+        let chosenDn = takeAlong(cDn, bestIdx2D, axis: 1).squeezed(axis: 1)
+        let cRaw = which(upSel, chosenUp, chosenDn)
+        let hSel = ctx.hdRow.squeezed(axis: 0).take(bestJ, axis: 0)
+        let improving = isFinite(bestGain)
+            .&& (bestGain .> (ctx.rtol * cRaw * cRaw * hSel))
+            .&& (bestGain .> Float(0.0))
+            .&& (cRaw .!= Float(0.0))
         let deltaQ = which(
             improving,
             which(upSel, MLXArray(Int32(1)), MLXArray(Int32(-1))),
             MLXArray(Int32(0)))
-        let chosenUp = takeAlong(cUp, bestIdx2D, axis: 1).squeezed(axis: 1)
-        let chosenDn = takeAlong(cDn, bestIdx2D, axis: 1).squeezed(axis: 1)
-        let cChosen = which(improving, which(upSel, chosenUp, chosenDn), MLXArray(Float(0.0)))
+        let cChosen = which(improving, cRaw, MLXArray(Float(0.0)))
         let nextQ = putAlong(
             q, bestIdx2D,
             values: takeAlong(q, bestIdx2D, axis: 1) + deltaQ.expandedDimensions(axis: 1),
