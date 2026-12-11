@@ -197,6 +197,7 @@ extension PHOTONModel {
             return MLXArray.zeros([tokens.dim(0), 0, vocabularySize], dtype: .float32)
         }
         ensureInitialized(caches: caches, batchSize: tokens.dim(0), dtype: decoderEmbedTokens.weight.dtype)
+        let effectiveMode: PHOTONDecodingMode = configuration.levels == 1 ? .hierGen : mode
         var cursor = 0
         var outputs: [MLXArray] = []
         let chunkSize0 = configuration.chunkFactors[0]
@@ -204,7 +205,7 @@ extension PHOTONModel {
             let buffered = caches[0].offset % chunkSize0
             let take = Swift.min(seqLen - cursor, chunkSize0 - buffered)
             let span = tokens[0..., cursor ..< (cursor + take)]
-            outputs.append(processTokenSpan(span, caches: caches, mode: mode))
+            outputs.append(processTokenSpan(span, caches: caches, mode: effectiveMode))
             cursor += take
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 1)
@@ -254,10 +255,6 @@ extension PHOTONModel {
         if mode == .hierGen {
             caches[0].appendEncoderBuffer(encoderEmbedTokens(span))
         }
-        if configuration.levels == 1 && mode == .recGen {
-            let recSlice = projectDecoderToEncoderDim(decOut)
-            caches[0].appendDecoderReconstruction(recSlice)
-        }
         advanceCacheOffsets(caches, by: take)
         return projectLogits(decOut)
     }
@@ -273,17 +270,9 @@ extension PHOTONModel {
             let prefixSpan = span[0..., ..<(take - 1)]
             let decPrefix = levels[0].decoder(decoderEmbedTokens(prefixSpan), caches: caches[0].decoderCaches())
             prefixLogits = projectLogits(decPrefix)
-            if configuration.levels == 1 && mode == .recGen {
-                caches[0].appendDecoderReconstruction(projectDecoderToEncoderDim(decPrefix))
-            }
         }
         if mode == .hierGen {
             caches[0].appendEncoderBuffer(encoderEmbedTokens(span))
-        }
-        if configuration.levels == 1 && mode == .recGen {
-            let lastToken = span[0..., (take - 1) ..< take]
-            let decLast = levels[0].decoder(decoderEmbedTokens(lastToken), caches: caches[0].decoderCaches())
-            caches[0].appendDecoderReconstruction(projectDecoderToEncoderDim(decLast))
         }
         let nextTotal = caches[0].offset + take
         let transition = PHOTONChunkScheduleCore.stepTransition(configuration, processedTokenCount: nextTotal)
@@ -300,14 +289,6 @@ extension PHOTONModel {
             return concatenated([prefixLogits, boundaryLogits], axis: 1)
         }
         return boundaryLogits
-    }
-
-    private func projectDecoderToEncoderDim(_ decOut: MLXArray) -> MLXArray {
-        let encDim = configuration.resolvedEncoderEmbedDim
-        if encDim == configuration.hiddenDim {
-            return decOut
-        }
-        return decOut[0..., 0..., ..<encDim]
     }
 
     private func advanceCacheOffsets(_ caches: [PHOTONLevelCache], by count: Int) {
