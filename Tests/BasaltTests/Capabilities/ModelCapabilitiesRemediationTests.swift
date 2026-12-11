@@ -34,7 +34,7 @@ struct ModelCapabilitiesRemediationTests {
 
     static let conservativeImplementedTypes: [String] = [
         "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "nemotron_labs_diffusion",
-        "flung", "flung_8b", "flung-8b",
+        "flung", "flung_8b", "flung-8b", "theta",
     ]
 
     static func allCandidateModelTypes() -> Set<String> {
@@ -71,6 +71,7 @@ struct ModelCapabilitiesRemediationTests {
             + MoshiModel.supportedModelTypes
             + GraniteDoclingModel.supportedModelTypes
             + DeepseekVLV2Model.supportedModelTypes
+            + MirageModel.supportedModelTypes
         return Set(base.map { $0.lowercased() })
     }
 
@@ -136,7 +137,7 @@ struct ModelCapabilitiesRemediationTests {
         #expect(ModelCapabilities.of(modelType: "minicpm5_moe")?.verified == Set(ModelCapabilities.Feature.allCases).subtracting([.mtp, .cacheBlend]))
         #expect(ModelCapabilities.of(modelType: "photon")?.verified == [.promptCacheReuse, .grammarJumpForward])
 
-        for modelType in Self.kvTrappingFullTypes + ["gemma3n", "baichuan_m1", "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "flung"] {
+        for modelType in Self.kvTrappingFullTypes + ["gemma3n", "baichuan_m1", "whisper", "parakeet_tdt", "cohere_asr_v2", "llada", "flung", "mirage", "theta"] {
             #expect(throws: BasaltError.self) {
                 try ModelCapabilities.refuseUnverifiedKVBits(.q4, modelType: modelType, path: modelType)
             }

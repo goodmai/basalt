@@ -261,7 +261,7 @@ struct ModelCapabilities: Equatable, Sendable {
         let attentionNoKV = ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend, .kvQuantization, .kvZones, .kvHeadSplit, .quest]))
         return [
             ([FlintModel.modelType, OuroModel.modelType, HuginnModel.modelType, "gpt_oss", ErgoModel.modelType], flint),
-            (["gemma3n", PLTModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType], raon1),
+            (["gemma3n", PLTModel.modelType, Raon1NanoModel.modelType, Raon1MiniModel.modelType, MirageModel.modelType], raon1),
             (HyperConnectionModel.modelTypes, hyperConnection),
             (["falcon_h1", "falcon-h1"], falconH1),
             ([BailingHybridModel.modelType], ModelCapabilities(verified: [.batchedDecode, .promptCacheReuse, .grammarJumpForward])),
@@ -282,7 +282,7 @@ struct ModelCapabilities: Equatable, Sendable {
             (["baichuan_m1"], ModelCapabilities(verified: [.grammarJumpForward])),
             (MoshiModel.supportedModelTypes, attention),
             (MiniCPM5MoEModel.supportedModelTypes, ModelCapabilities(verified: all.subtracting([.mtp, .cacheBlend]))),
-            (FLUNGModel.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType], ModelCapabilities(verified: [])),
+            (FLUNGModel.supportedModelTypes + [LLaDAModel.modelType, "nemotron_labs_diffusion", WhisperModel.modelType, ParakeetModel.modelType, CohereAsrV2Model.modelType, ThetaModel.modelType], ModelCapabilities(verified: [])),
             (PHOTONModel.supportedModelTypes, mamba3),
         ]
     }

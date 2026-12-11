@@ -43,7 +43,7 @@ extension ArchitectureIntrospector {
         let pleLeaves: Set<String> = ["per_layer_input_gate", "per_layer_projection", "ple_embedding", "ple_proj", "ple_norm", "ngram_embedding", "shards"]
         if hcRoots.contains(first) { hc = true; return parts.last.map { hcLeaves.contains($0) || parts.contains("res") } ?? false }
         if first == "attn_res_proj" || first == "attn_res_norm_weight" { hc = true; return true }
-        if ["post_attention_residual", "post_ffn_residual", "attention_residual_gate", "feedforward_residual_gate"].contains(first) { return true }
+        if ["post_attention_residual", "post_ffn_residual", "attention_residual_gate", "feedforward_residual_gate", "adaln"].contains(first) { return true }
         if first == "per_layer_input_gate" || first == "per_layer_projection" { ple = true; return true }
         if first == "ple" { ple = true; return parts.contains { pleLeaves.contains($0) || $0.hasPrefix("shard_") } }
         return false

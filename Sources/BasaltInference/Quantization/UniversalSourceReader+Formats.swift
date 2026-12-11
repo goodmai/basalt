@@ -328,3 +328,38 @@ extension UniversalSourceReader {
         return summary
     }
 }
+
+extension UniversalSourceReader {
+    static func detectThetaCheckpoint(
+        _ rootJSON: [String: Any],
+        at directory: URL,
+        bytes: Int64
+    ) -> DetectedSourceCheckpoint? {
+        guard (rootJSON["model_type"] as? String)?.lowercased() == ThetaConfiguration.modelType else {
+            return nil
+        }
+        let modelDir = ThetaLoader.resolveWeightDirectory(in: directory)
+        if let modelCfgData = try? Data(contentsOf: modelDir.appending(component: "config.json")),
+           let modelJSON = try? JSONSerialization.jsonObject(with: modelCfgData) as? [String: Any] {
+            if let macaq = modelJSON["macaq_quantization"] as? [String: Any],
+               let det = detectMACaQ(macaq, bytes: bytes) {
+                return det
+            }
+            if let quant = (modelJSON["quantization"] as? [String: Any]) ?? (modelJSON["quantization_config"] as? [String: Any]) {
+                return detectStandardQuant(quant, json: modelJSON, at: modelDir, bytes: bytes)
+            }
+        }
+        let shards = ThetaLoader.safetensorsFiles(in: modelDir)
+        if let firstShard = shards.first {
+            let resolved = firstShard.resolvingSymlinksInPath()
+            let size = (try? FileManager.default.attributesOfItem(atPath: resolved.path)[.size] as? Int64) ?? 0
+            if case .success(let header) = ModelInspector.readSafetensors(at: resolved, fileSize: size) {
+                let dtypes = Set(header.tensors.values.map { $0.dtype.uppercased() })
+                if dtypes.contains("F32") && !dtypes.contains("BF16") && !dtypes.contains("F16") {
+                    return DetectedSourceCheckpoint(format: "dense:f32", effectiveBPW: 32.0, totalBytes: bytes, requiresCanonicalDecode: false)
+                }
+            }
+        }
+        return DetectedSourceCheckpoint(format: detectDenseDType(rootJSON), effectiveBPW: 16.0, totalBytes: bytes, requiresCanonicalDecode: false)
+    }
+}

@@ -92,6 +92,10 @@ extension MLXInferenceEngine {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
         }
+        if let theta = try await ThetaLoader.loadContainer(from: directory) {
+            logger.info("Theta weight-space autoencoder: \(directory.lastPathComponent) loaded for encode/decode weight-space inference")
+            return theta
+        }
         if let audio = try await GigaChatAudioLoader.loadContainer(from: directory, tokenizerLoader: DefaultTokenizerLoader()) {
             logger.info("GigaChat audio: \(directory.lastPathComponent) wraps its deepseek_v3 decoder with the GigaAM conformer named by gigachat_audio_mlx and loads resident")
             return audio

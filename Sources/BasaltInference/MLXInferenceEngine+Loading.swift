@@ -94,6 +94,8 @@ extension MLXInferenceEngine {
         await GigaChat35OmniModel.registerAliases()
         await DeepseekV4Model.registerAliases()
         await ErgoModel.registerAliases()
+        await MirageModel.registerAliases()
+        await ThetaModel.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {

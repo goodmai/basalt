@@ -5,7 +5,7 @@ import BasaltCore
 
 extension KVCache {
     var isSnapshotOnly: Bool {
-        self is ArraysCache || self is AliceAIKDACache || self is Qwen4GDNCache || self is Qwen4QSACache || type(of: self) == RotatingKVCache.self || self is Inkling2WindowKVCache || self is RWKV7LayerCache || self is XLSTMLayerCache || self is FastWeightLayerCache
+        self is ArraysCache || self is AliceAIKDACache || self is Qwen4GDNCache || self is Qwen4QSACache || type(of: self) == RotatingKVCache.self || self is Inkling2WindowKVCache || self is RWKV7LayerCache || self is XLSTMLayerCache || self is FastWeightLayerCache || self is MirageKVCache || self is MirageEngramCache || self is PHOTONLevelCache
     }
 
     var holdsWholeContext: Bool {
