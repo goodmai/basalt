@@ -3,17 +3,18 @@ import Foundation
 extension ArchitectureIntrospector {
     func inspectLayer(index: Int, entries: [IndexedLayerEntry], context: LayerInferenceContext) -> LayerInspectionResult {
         var normSites: Set<NormSite> = []
-        var (hasBiasNorm, hasAdaLN, hasHC, hasPLE) = (false, false, false, false)
+        var (hasBiasNorm, hasAdaLN, hasFlowMod, hasHC, hasPLE) = (false, false, false, false, false)
         var unmapped: [String] = []
         for entry in entries {
             let sub = entry.subpath.lowercased()
             if isRecognizedLayerNorm(sub, leaf: entry.leafName, sites: &normSites, biasNorm: &hasBiasNorm, adaLN: &hasAdaLN) { continue }
+            if sub == "mod1.lin" || sub == "mod2.lin" { hasFlowMod = true; continue }
             if isRecognizedLayerResidual(sub, hc: &hasHC, ple: &hasPLE) { continue }
             if isRecognizedAttentionSubpath(sub) || isRecognizedRecurrenceSubpath(sub) || isRecognizedMoESubpath(sub) || isRecognizedMLPSubpath(sub) { continue }
             unmapped.append(entry.descriptor.name)
         }
         let attention = detectAttentionInLayer(entries: entries, context: context)
-        let normKind: NormKind = hasAdaLN ? .adaLN : (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: context.config) ? .zeroCenteredRMSNorm : .rmsNorm))
+        let normKind: NormKind = (hasAdaLN || hasFlowMod) ? .adaLN : (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: context.config) ? .zeroCenteredRMSNorm : .rmsNorm))
         return LayerInspectionResult(
             layerIndex: index, attention: attention,
             recurrence: detectRecurrenceInLayer(entries: entries, context: context),
@@ -54,6 +55,7 @@ extension ArchitectureIntrospector {
         if parts.count == 1 { return ArchKeyCatalog.rootAttnLeaves.contains(first) }
         guard ["self_attn", "attention", "attn", "encoder_attn"].contains(first) else { return false }
         if parts.count >= 3 && parts[1] == "indexer" { return ArchKeyCatalog.indexerLeaves.contains(parts[2]) }
+        if parts.count == 4 && parts[1] == "norm" && ["query_norm", "key_norm"].contains(parts[2]) && parts[3] == "scale" { return true }
         return parts.count == 2 && ArchKeyCatalog.attnLeaves.contains(parts[1])
     }
 
@@ -77,7 +79,8 @@ extension ArchitectureIntrospector {
         let parts = sub.split(separator: ".").map(String.init)
         guard let root = parts.first else { return false }
         if parts.count == 1 { return ArchKeyCatalog.standardTwoLayerLeaves.contains(root) }
-        return ["mlp", "feed_forward", "ffn", "gating"].contains(root) && (parts.last.map { ArchKeyCatalog.denseMLPLeaves.contains($0) } ?? false)
+        let isSeqMLP = parts.count == 2 && ["0", "2"].contains(parts[1])
+        return ["mlp", "feed_forward", "ffn", "gating"].contains(root) && (isSeqMLP || (parts.last.map { ArchKeyCatalog.denseMLPLeaves.contains($0) } ?? false))
     }
 }
 
@@ -87,6 +90,18 @@ extension ArchitectureIntrospector {
         let mlpEntries = entries.filter { isRecognizedMLPSubpath($0.subpath.lowercased()) }
         guard !mlpEntries.isEmpty else { return nil }
         let leaves = Set(mlpEntries.compactMap { $0.subpath.lowercased().split(separator: ".").last.map(String.init) })
+        if leaves.contains("0") && leaves.contains("2") {
+            return detectSequentialMLP(mlpEntries, context: context)
+        }
+        return detectNamedMLP(mlpEntries, leaves: leaves, entries: entries, context: context)
+    }
+
+    private func detectNamedMLP(
+        _ mlpEntries: [IndexedLayerEntry],
+        leaves: Set<String>,
+        entries: [IndexedLayerEntry],
+        context: LayerInferenceContext
+    ) -> DetectedLayerMLP {
         let isStandard = (!leaves.isDisjoint(with: ArchKeyCatalog.standardTwoLayerLeaves) && leaves.isDisjoint(with: ["gate_proj", "w1", "gate_up_proj"]))
             || (leaves.contains("up") && leaves.contains("down"))
         let layout: MLPProjectionLayout = isStandard ? .twoLayerStandard : (leaves.contains("gate_up_proj") ? .fusedGateUpDown : (leaves.contains("w1") && leaves.contains("w3") ? .w1w2w3 : .splitGateUpDown))
@@ -233,10 +248,10 @@ extension ArchitectureIntrospector {
         let shape = inferLinearShape(fused, quant: context.quant, byBase: context.tensorMapByBase)
         let rawOut = shape?.out ?? 0
         let totalOut = (rawOut == context.dModel && (shape?.in ?? 0) > context.dModel) ? (shape?.in ?? rawOut) : rawOut
-        let oEntry = firstEntry(in: byLeaf, keys: ["out_proj", "self_out", "c_proj", "o_proj", "wo"])
+        let oEntry = firstEntry(in: byLeaf, keys: ["out_proj", "self_out", "c_proj", "o_proj", "wo", "proj"])
         let oIn = oEntry.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.in }
-        let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head"], in: context.config)
-        let cfgKV = IntrospectorConfigReader.int(forKeys: ["num_key_value_heads"], in: context.config)
+        let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head", "n_heads"], in: context.config)
+        let cfgKV = IntrospectorConfigReader.int(forKeys: ["num_key_value_heads", "n_kv_heads"], in: context.config)
         let qWidth = oIn ?? (cfgH != nil && cfgKV != nil ? (totalOut * cfgH!) / max(1, cfgH! + 2 * cfgKV!) : totalOut / 3)
         let kvWidth = max(0, totalOut - qWidth) / 2
         let headDim = IntrospectorConfigReader.int(forKeys: ["head_dim"], in: context.config)
@@ -247,7 +262,7 @@ extension ArchitectureIntrospector {
         return DetectedLayerAttention(
             variant: variant, layout: .fusedQKV, nHeads: nHeads, nKV: nKV, headDim: headDim,
             hasOutputGate: false, hasBias: entries.contains { $0.leafName == "bias" },
-            qkNorm: extractQKNorm(byLeaf: byLeaf), mlaDims: nil, isKVShared: false,
+            qkNorm: extractQKNorm(byLeaf: byLeaf, entries: entries), mlaDims: nil, isKVShared: false,
             isCrossAttention: byLeaf["cross_q"] != nil && byLeaf["cross_kv"] != nil
         )
     }
@@ -309,9 +324,11 @@ extension ArchitectureIntrospector {
         return nil
     }
 
-    private func extractQKNorm(byLeaf: [String: [IndexedLayerEntry]]) -> QKNormSpec {
+    private func extractQKNorm(byLeaf: [String: [IndexedLayerEntry]], entries: [IndexedLayerEntry] = []) -> QKNormSpec {
         let hasQ = firstEntry(in: byLeaf, keys: ["q_norm", "q_layernorm", "norm_query"]) != nil
+            || entries.contains { $0.subpath.lowercased().contains("norm.query_norm") }
         let hasK = firstEntry(in: byLeaf, keys: ["k_norm", "k_layernorm", "norm_key"]) != nil
+            || entries.contains { $0.subpath.lowercased().contains("norm.key_norm") }
         return QKNormSpec(hasQNorm: hasQ, hasKNorm: hasK, hasVNorm: byLeaf["v_norm"] != nil, normKind: (hasQ || hasK) ? .rmsNorm : nil)
     }
 
@@ -493,7 +510,9 @@ extension ArchitectureIntrospector {
             if let idx = parts.enumerated().first(where: { $0.offset + 1 < parts.count && ["blocks", "layers"].contains($0.element) }).flatMap({ Int(parts[$0.offset + 1]) }) {
                 layerIndices.insert(idx)
             }
-            if hiddenSize == nil, entry.descriptor.shape.count == 1, let last = parts.last, ["norm", "norm1", "ln_post", "layer_norm"].contains(last) {
+            if hiddenSize == nil, entry.descriptor.shape.count == 1, let last = parts.last,
+               ["norm", "norm1", "ln_post", "post_layernorm", "layer_norm1", "ln_in"].contains(last)
+                || (last == "layer_norm" && !parts.contains("deepstack_mergers") && !parts.contains("connector")) {
                 hiddenSize = entry.descriptor.shape[0]
             }
             if modality == .vision, parts.contains("patch_embed"), entry.descriptor.shape.count >= 4 { patchSize = entry.descriptor.shape.last }
@@ -539,7 +558,10 @@ extension ArchitectureIntrospector {
 
     private func detectSpeculativeDraftTower(entries: [IndexedLayerEntry], dModel: Int) -> (tower: MultimodalTowerSpec?, unmapped: [String]) {
         guard !entries.isEmpty else { return (nil, []) }
-        let draftDirect: Set<String> = ["fc_fuse", "fc", "pre_fc_norm_embedding", "pre_fc_norm_hidden", "embed_tokens", "lm_head", "draft_head", "spec_head", "norm", "gate_proj", "up_proj", "down_proj"]
+        let draftDirect: Set<String> = [
+            "fc_fuse", "fc", "pre_fc_norm_embedding", "pre_fc_norm_hidden", "embed_tokens", "lm_head", "draft_head", "spec_head",
+            "norm", "gate_proj", "up_proj", "down_proj", "eh_proj", "enorm", "hnorm", "post_norm",
+        ]
         var (draftLayers, tapCount, hasEmb, hasHead, isEagle, isSpecTr): (Set<Int>, Int?, Bool, Bool, Bool, Bool) = ([], nil, false, false, false, false)
         var unmapped: [String] = []
         for entry in entries {
@@ -552,7 +574,8 @@ extension ArchitectureIntrospector {
             if let lIdx = parts.firstIndex(of: "layers"), lIdx + 1 < parts.count, let idx = Int(parts[lIdx + 1]) {
                 draftLayers.insert(idx)
                 let sub = parts.dropFirst(lIdx + 2).joined(separator: ".")
-                if isRecognizedAttentionSubpath(sub) || isRecognizedMLPSubpath(sub) || isRecognizedMoESubpath(sub) || ArchKeyCatalog.layerNormNames.contains(sub) { continue }
+                if isRecognizedAttentionSubpath(sub) || isRecognizedMLPSubpath(sub) || isRecognizedMoESubpath(sub)
+                    || ArchKeyCatalog.layerNormNames.contains(sub) || draftDirect.contains(leafToken(of: parts)) { continue }
             } else if draftDirect.contains(leafToken(of: parts)) { continue }
             unmapped.append(entry.descriptor.name)
         }

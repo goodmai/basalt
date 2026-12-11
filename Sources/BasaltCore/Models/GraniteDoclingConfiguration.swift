@@ -52,6 +52,10 @@ public struct GraniteDoclingVisionConfiguration: Codable, Sendable, Equatable {
     public var layerNormEps: Float = 1e-6
     public var maxTiles: Int = 16
     public var useGlobalThumbnail: Bool = true
+    public var outHiddenSize: Int? = nil
+    public var scaleFactor: Int? = nil
+    public var deepstackVisualIndexes: [Int] = []
+    public var useFineRoute: Bool = false
 
     public var patchesPerSide: Int { tileSize / max(1, patchSize) }
     public var globalPatchesPerSide: Int { imageSize / max(1, patchSize) }
@@ -63,6 +67,8 @@ public struct GraniteDoclingVisionConfiguration: Codable, Sendable, Equatable {
         case imageSize = "image_size", tileSize = "tile_size", patchSize = "patch_size"
         case numChannels = "num_channels", layerNormEps = "layer_norm_eps"
         case maxTiles = "max_tiles", useGlobalThumbnail = "use_global_thumbnail"
+        case outHiddenSize = "out_hidden_size", scaleFactor = "scale_factor"
+        case deepstackVisualIndexes = "deepstack_visual_indexes", useFineRoute = "use_fine_route"
     }
 
     public init(_ configure: (inout Self) -> Void = { _ in }) {
@@ -84,6 +90,10 @@ public struct GraniteDoclingVisionConfiguration: Codable, Sendable, Equatable {
         layerNormEps = try c.decodeIfPresent(Float.self, forKey: .layerNormEps) ?? 1e-6
         maxTiles = try c.decodeIfPresent(Int.self, forKey: .maxTiles) ?? 16
         useGlobalThumbnail = try c.decodeIfPresent(Bool.self, forKey: .useGlobalThumbnail) ?? true
+        outHiddenSize = try c.decodeIfPresent(Int.self, forKey: .outHiddenSize)
+        scaleFactor = try c.decodeIfPresent(Int.self, forKey: .scaleFactor)
+        deepstackVisualIndexes = try c.decodeIfPresent([Int].self, forKey: .deepstackVisualIndexes) ?? []
+        useFineRoute = try c.decodeIfPresent(Bool.self, forKey: .useFineRoute) ?? false
     }
 
     public func validate(scaleFactor: Int, path: String) throws(BasaltError) {
@@ -102,6 +112,21 @@ public struct GraniteDoclingVisionConfiguration: Codable, Sendable, Equatable {
         }
         guard (1 ... 64).contains(maxTiles), layerNormEps.isFinite, layerNormEps > 0 else {
             throw .modelConfigurationInvalid(path: path, reason: "granite_docling vision max_tiles or layer_norm_eps out of range")
+        }
+        if let outHiddenSize, outHiddenSize <= 0 {
+            throw .modelConfigurationInvalid(path: path, reason: "granite_docling vision out_hidden_size must be positive")
+        }
+        for idx in deepstackVisualIndexes {
+            guard (0 ..< numHiddenLayers).contains(idx) else {
+                throw .modelConfigurationInvalid(path: path, reason: "granite_docling deepstack_visual_indexes entry \(idx) out of bounds 0..<\(numHiddenLayers)")
+            }
+        }
+        if useFineRoute {
+            let fineScale = scaleFactor / 2
+            guard scaleFactor.isMultiple(of: 2), fineScale > 0,
+                  patchesPerSide.isMultiple(of: fineScale), globalPatchesPerSide.isMultiple(of: fineScale) else {
+                throw .modelConfigurationInvalid(path: path, reason: "granite_docling use_fine_route requires even scale_factor dividing patch grid")
+            }
         }
     }
 }
@@ -205,6 +230,15 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
     public var imageTokenId: Int
     public var vocabSize: Int
     public var tieWordEmbeddings: Bool
+    public var densityRouterHiddenSize: Int?
+    public var densityRouterThreshold: Float
+
+    public var usesDeepStackConnector: Bool {
+        !visionConfig.deepstackVisualIndexes.isEmpty
+            || visionConfig.outHiddenSize != nil
+            || visionConfig.useFineRoute
+            || visionConfig.modelType == "granite_docling_vision"
+    }
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type", textConfig = "text_config", visionConfig = "vision_config"
@@ -212,6 +246,8 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
         case intermediateFusionLayers = "intermediate_fusion_layers"
         case imageTokenId = "image_token_id", imageTokenIndex = "image_token_index"
         case vocabSize = "vocab_size", tieWordEmbeddings = "tie_word_embeddings"
+        case densityRouterHiddenSize = "density_router_hidden_size"
+        case densityRouterThreshold = "density_router_threshold"
     }
 
     public init(
@@ -229,6 +265,8 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
         self.imageTokenId = imageTokenId
         self.vocabSize = textConfig.vocabSize
         self.tieWordEmbeddings = textConfig.tieWordEmbeddings
+        self.densityRouterHiddenSize = nil
+        self.densityRouterThreshold = 0.4
     }
 
     public static func preset(_ variant: GraniteDoclingVariant) -> Self {
@@ -275,11 +313,13 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
         visionConfig = vision
         scaleFactor = try c.decodeIfPresent(Int.self, forKey: .scaleFactor)
             ?? (try c.decodeIfPresent(Int.self, forKey: .pixelShuffleFactor))
-            ?? (try c.decodeIfPresent(Int.self, forKey: .pixelShuffle)) ?? 2
+            ?? (try c.decodeIfPresent(Int.self, forKey: .pixelShuffle)) ?? vision.scaleFactor ?? 2
         imageTokenId = try c.decodeIfPresent(Int.self, forKey: .imageTokenId)
             ?? (try c.decodeIfPresent(Int.self, forKey: .imageTokenIndex)) ?? 49150
         vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? text.vocabSize
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? text.tieWordEmbeddings
+        densityRouterHiddenSize = try c.decodeIfPresent(Int.self, forKey: .densityRouterHiddenSize)
+        densityRouterThreshold = try c.decodeIfPresent(Float.self, forKey: .densityRouterThreshold) ?? 0.4
         intermediateFusionLayers = try Self.decodeFusionLayers(c, visionLayers: vision.numHiddenLayers)
     }
 
@@ -311,6 +351,8 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
         try c.encode(imageTokenId, forKey: .imageTokenId)
         try c.encode(vocabSize, forKey: .vocabSize)
         try c.encode(tieWordEmbeddings, forKey: .tieWordEmbeddings)
+        try c.encodeIfPresent(densityRouterHiddenSize, forKey: .densityRouterHiddenSize)
+        try c.encode(densityRouterThreshold, forKey: .densityRouterThreshold)
         try c.encode(Dictionary(uniqueKeysWithValues: intermediateFusionLayers.map { (String($0.key), $0.value) }), forKey: .intermediateFusionLayers)
     }
 
@@ -323,6 +365,20 @@ public struct GraniteDoclingConfiguration: Codable, Sendable, Equatable {
         }
         try visionConfig.validate(scaleFactor: scaleFactor, path: path)
         try textConfig.validate(path: path)
+        if let outHidden = visionConfig.outHiddenSize, outHidden != textConfig.hiddenSize {
+            throw .modelConfigurationInvalid(path: path, reason: "granite_docling vision out_hidden_size (\(outHidden)) must equal text hidden_size (\(textConfig.hiddenSize))")
+        }
+        if usesDeepStackConnector, !textConfig.hiddenSize.isMultiple(of: 4) {
+            throw .modelConfigurationInvalid(path: path, reason: "granite_docling text hidden_size (\(textConfig.hiddenSize)) must divide 4 for 2D sinusoidal connector embeddings")
+        }
+        if let routerHidden = densityRouterHiddenSize {
+            guard routerHidden > 0, visionConfig.useFineRoute else {
+                throw .modelConfigurationInvalid(path: path, reason: "granite_docling density_router requires positive hidden size and use_fine_route=true")
+            }
+        }
+        guard densityRouterThreshold.isFinite, (0.0 ... 1.0).contains(densityRouterThreshold) else {
+            throw .modelConfigurationInvalid(path: path, reason: "granite_docling density_router_threshold must be finite in 0...1")
+        }
         guard vocabSize == textConfig.vocabSize, imageTokenId >= 0, imageTokenId < textConfig.vocabSize else {
             throw .modelConfigurationInvalid(path: path, reason: "granite_docling image_token_id (\(imageTokenId)) must be in 0..<\(textConfig.vocabSize) and match vocab_size")
         }

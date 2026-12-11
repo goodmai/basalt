@@ -377,3 +377,204 @@ struct GraniteDoclingQuantAndDocLangTests {
         #expect(html == "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>")
     }
 }
+
+@Suite("Granite Docling V2: coarse-only DeepStack connector, processor_config and MACaQ load (#1252)", .serialized)
+struct GraniteDoclingCoarseDeepStackTests {
+    static let tinyCoarseDeepStackConfig: String = """
+        {"model_type": "granite_docling", "image_token_id": 250, "tie_word_embeddings": true,
+         "density_router_hidden_size": null, "density_router_threshold": 0.4,
+         "vision_config": {"model_type": "granite_docling_vision", "hidden_size": 32, "intermediate_size": 64,
+          "num_hidden_layers": 3, "num_attention_heads": 4, "image_size": 16, "tile_size": 16,
+          "patch_size": 4, "num_channels": 3, "layer_norm_eps": 1e-6, "max_tiles": 4, "use_global_thumbnail": true,
+          "out_hidden_size": 64, "scale_factor": 2, "deepstack_visual_indexes": [0, 2], "use_fine_route": false},
+         "text_config": {"model_type": "granite_docling_text", "vocab_size": 256, "hidden_size": 64, "intermediate_size": 128,
+          "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+          "rms_norm_eps": 1e-5, "rope_parameters": {"rope_theta": 10000000.0, "rope_type": "default"},
+          "tie_word_embeddings": true, "embedding_multiplier": 12.0, "logits_scaling": 8.0,
+          "residual_multiplier": 0.22, "attention_multiplier": 0.0625}}
+        """
+
+    static func makeTinyCoarseModel(seed: UInt64 = 1252) throws -> GraniteDoclingModel {
+        try withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let model = try GraniteDoclingModel(configurationData: Data(Self.tinyCoarseDeepStackConfig.utf8))
+            eval(model)
+            return model
+        }
+    }
+
+    @Test("Upstream 2B coarse-only and 500M configs and nested processor_config.json decode cleanly")
+    func upstreamCoarseAndProcessorConfigDecoding() throws {
+        let cfg2B = """
+            {"model_type": "granite_docling", "image_token_id": 100337, "tie_word_embeddings": true,
+             "density_router_hidden_size": null, "density_router_threshold": 0.4,
+             "vision_config": {"model_type": "granite_docling_vision", "hidden_size": 1152, "intermediate_size": 4304,
+              "num_hidden_layers": 27, "num_attention_heads": 16, "image_size": 512, "patch_size": 16,
+              "out_hidden_size": 2048, "scale_factor": 2, "deepstack_visual_indexes": [8, 16, 24], "use_fine_route": false},
+             "text_config": {"model_type": "granite_docling_text", "vocab_size": 133800, "hidden_size": 2048,
+              "intermediate_size": 8192, "num_hidden_layers": 24, "num_attention_heads": 16, "num_key_value_heads": 4,
+              "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"}, "tie_word_embeddings": true}}
+            """
+        let decoded2B = try JSONDecoder.json5().decode(GraniteDoclingConfiguration.self, from: Data(cfg2B.utf8)).validated()
+        #expect(decoded2B.scaleFactor == 2 && decoded2B.usesDeepStackConnector)
+        #expect(!decoded2B.visionConfig.useFineRoute && decoded2B.visionConfig.deepstackVisualIndexes == [8, 16, 24])
+        #expect(decoded2B.densityRouterHiddenSize == nil && decoded2B.textConfig.headDim == 128)
+
+        let cfg500M = cfg2B
+            .replacingOccurrences(of: "\"density_router_hidden_size\": null", with: "\"density_router_hidden_size\": 128")
+            .replacingOccurrences(of: "\"scale_factor\": 2", with: "\"scale_factor\": 4")
+            .replacingOccurrences(of: "\"use_fine_route\": false", with: "\"use_fine_route\": true")
+        let decoded500M = try JSONDecoder.json5().decode(GraniteDoclingConfiguration.self, from: Data(cfg500M.utf8)).validated()
+        #expect(decoded500M.scaleFactor == 4 && decoded500M.visionConfig.useFineRoute && decoded500M.densityRouterHiddenSize == 128)
+
+        let procJSON = """
+            {"image_processor": {"image_mean": [0.48145466, 0.4578275, 0.40821073],
+              "image_std": [0.26862954, 0.26130258, 0.27577711], "max_tiles_per_side": 16,
+              "size": {"height": 512, "width": 512}},
+             "image_seq_len": 256, "processor_class": "GraniteDoclingProcessor"}
+            """
+        let proc2B = try JSONDecoder.json5().decode(GraniteDoclingProcessorConfiguration.self, from: Data(procJSON.utf8))
+        #expect(proc2B.imageSize == 512 && proc2B.scaleFactor == 2 && abs(proc2B.imageMean[0] - 0.48145466) < 1e-6)
+        let proc500M = try JSONDecoder.json5().decode(
+            GraniteDoclingProcessorConfiguration.self,
+            from: Data(procJSON.replacingOccurrences(of: "\"image_seq_len\": 256", with: "\"image_seq_len\": 64").utf8)
+        )
+        #expect(proc500M.scaleFactor == 4)
+
+        var badRouter = decoded2B
+        badRouter.densityRouterHiddenSize = 64
+        #expect(throws: BasaltError.self) { _ = try badRouter.validated() }
+        var badDeepStack = decoded2B
+        badDeepStack.visionConfig.deepstackVisualIndexes = [27]
+        #expect(throws: BasaltError.self) { _ = try badDeepStack.validated() }
+    }
+
+    @Test("Coarse-only DeepStack connector builds exact 2D sinusoidal embeddings and passes image KV parity")
+    func coarseDeepStackConnectorAndKVParity() throws {
+        let pos = GraniteDoclingConnectorPath.build2DSinusoidalPositionEmbedding(gridSize: 2, embedDim: 8)
+        eval(pos)
+        let flat = pos.asArray(Float.self)
+        let row2Expected: [Float] = [sin(0), sin(0), cos(0), cos(0), sin(1), sin(0.01), cos(1), cos(0.01)]
+        for i in 0 ..< 8 {
+            #expect(abs(flat[2 * 8 + i] - row2Expected[i]) < 1e-5)
+        }
+
+        let model = try Self.makeTinyCoarseModel(seed: 1253)
+        #expect(model.visionConnector.coarse != nil && model.visionConnector.fine == nil && model.densityRouter == nil)
+        #expect(model.visionConnector.coarse?.deepstackMergers.count == 2)
+
+        let imagePrompt = [1, 2] + Array(repeating: 250, count: 20) + [7, 11]
+        let imageInput = GraniteDoclingModelTests.makeImageInput(tokens: imagePrompt, tileCount: 4, includeGlobal: true)
+        let cachedTokens = try Array(TokenIterator(
+            input: imageInput, model: model, processor: nil, sampler: ArgMaxSampler(), maxTokens: 4
+        ))
+        #expect(cachedTokens.count == 4)
+
+        let cache = try model.newCache(parameters: nil)
+        guard case .logits(let first) = try model.prepare(imageInput, cache: cache, state: nil, prefill: PrefillParameters()) else {
+            Issue.record("coarse deepstack image prepare must yield logits")
+            return
+        }
+        var slices = [first.logits[0, -1].asType(.float32)]
+        for idx in 0 ..< (cachedTokens.count - 1) {
+            let tok = MLXArray([Int32(cachedTokens[idx])]).reshaped(1, 1)
+            slices.append(model(LMInput.Text(tokens: tok), cache: cache, state: first.state).logits[0, -1].asType(.float32))
+        }
+        try GraniteDoclingModelTests.verifyFreshImageParity(model: model, imagePrompt: imagePrompt, cachedTokens: cachedTokens, cachedSlices: slices)
+    }
+}
+
+@Suite("Granite Docling V2: coarse-only BF16 and MACaQ sanitization (#1252)", .serialized)
+struct GraniteDoclingCoarseSanitizationTests {
+    @Test("Upstream BF16 and MACaQ 4-bit coarse-only checkpoints sanitize and load strictly with verify: [.all]")
+    func upstreamCoarseBF16AndMACaQSanitization() throws {
+        let ref = try GraniteDoclingCoarseDeepStackTests.makeTinyCoarseModel(seed: 1254)
+        let upstreamWeights = Self.exportUpstreamCoarseLayout(ref)
+        let bf16Loaded = try GraniteDoclingModel(configurationData: Data(GraniteDoclingCoarseDeepStackTests.tinyCoarseDeepStackConfig.utf8))
+        let bf16Sanitized = bf16Loaded.sanitize(weights: upstreamWeights)
+        try bf16Loaded.update(parameters: ModuleParameters.unflattened(bf16Sanitized), verify: [.all])
+        eval(bf16Loaded)
+        let imgPrompt = [1, 2] + Array(repeating: 250, count: 20) + [7, 11]
+        let imgInput = GraniteDoclingModelTests.makeImageInput(tokens: imgPrompt, tileCount: 4, includeGlobal: true)
+        guard case .logits(let refOut) = try ref.prepare(imgInput, cache: try ref.newCache(parameters: nil), state: nil, prefill: PrefillParameters()),
+              case .logits(let loadedOut) = try bf16Loaded.prepare(imgInput, cache: try bf16Loaded.newCache(parameters: nil), state: nil, prefill: PrefillParameters()) else {
+            Issue.record("image prepare must yield logits")
+            return
+        }
+        #expect(GraniteDoclingModelTests.maxAbsDiff(refOut.logits, loadedOut.logits) < 1e-5)
+
+        try Self.verifyCachedMACaQCoarseLoad(from: ref, imageInput: imgInput)
+
+        #expect(GraniteDoclingModel.isProtectedFromQuantization("vision_connector.coarse.deepstack_mergers.0.linear_1"))
+        #expect(GraniteDoclingModel.isProtectedFromQuantization("density_router.fc1"))
+        #expect(!WeightConverter.isLinearPath("vision_connector.coarse.deepstack_mergers.0.linear_1.weight"))
+        #expect(!WeightConverter.isLinearPath("vision_connector.mlp_fc2.weight"))
+        #expect(!WeightConverter.isLinearPath("density_router.fc1.weight"))
+        #expect(PVTuner.textBlockIndex("vision_connector.coarse.deepstack_mergers.0.linear_1") == nil)
+    }
+
+    private static func exportUpstreamCoarseLayout(_ model: GraniteDoclingModel) -> [String: MLXArray] {
+        var weights: [String: MLXArray] = [:]
+        for (key, value) in Dictionary(uniqueKeysWithValues: model.parameters().flattened()) {
+            if key.hasPrefix("vision_model.layers.") {
+                weights["model.vision_model.encoder.layers." + key.dropFirst("vision_model.layers.".count)] = value
+            } else if key.hasPrefix("vision_model.") {
+                let transposed = key.hasSuffix("patch_embedding.weight") ? value.transposed(0, 3, 1, 2) : value
+                weights["model." + key] = transposed
+            } else if key.hasPrefix("vision_connector.") {
+                weights["model.vision_model.connector." + key.dropFirst("vision_connector.".count)] = value
+            } else if key.hasPrefix("language_model.model.") {
+                weights["model.text_model." + key.dropFirst("language_model.model.".count)] = value
+            } else {
+                weights[key] = value
+            }
+        }
+        weights["lm_head.weight"] = model.languageModel.model.embedTokens.weight
+        weights["mtp.layers.0.eh_proj.weight"] = MLXArray.zeros([64, 128])
+        return weights
+    }
+
+    private static func verifyCachedMACaQCoarseLoad(from ref: GraniteDoclingModel, imageInput: LMInput) throws {
+        let qSource = try GraniteDoclingCoarseDeepStackTests.makeTinyCoarseModel(seed: 1254)
+        let cal = [(0 ..< 16).map { Int32(($0 * 7 + 3) % 240) }]
+        var macCfg = MACaQConfig()
+        macCfg.hadamardBlock = 64
+        macCfg.maxFlipIterations = 1
+        _ = try MACaQRefiner.quantizeModel(
+            qSource, targetMode: .affine(bits: 4, groupSize: 64), calibrationTokenBatches: cal, config: macCfg
+        )
+        let quantEmb = qSource.languageModel.model.embedTokens.toQuantized(groupSize: 64, bits: 6, mode: .affine)
+        try FlintModel.applyLeafModuleUpdatesChecked([("language_model.model.embed_tokens", quantEmb)], in: qSource)
+        eval(qSource)
+
+        var cachedWeights: [String: MLXArray] = [:]
+        var manifestModules: [String: MACaQLayerSpec] = [:]
+        for (key, value) in Dictionary(uniqueKeysWithValues: qSource.parameters().flattened()) {
+            if key.hasPrefix("vision_model.layers.") {
+                cachedWeights["vision_model.encoder.layers." + key.dropFirst("vision_model.layers.".count)] = value
+            } else if key.hasPrefix("vision_connector.") {
+                cachedWeights["vision_model.connector." + key.dropFirst("vision_connector.".count)] = value
+            } else if key.hasSuffix("patch_embedding.weight") {
+                cachedWeights[key] = value.transposed(0, 3, 1, 2)
+            } else {
+                cachedWeights[key] = value
+            }
+        }
+        for (path, mod) in (qSource as Module).namedModules() where mod is MACaQQuantizedLinear {
+            manifestModules[path] = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        }
+        let target = try GraniteDoclingModel(configurationData: Data(GraniteDoclingCoarseDeepStackTests.tinyCoarseDeepStackConfig.utf8))
+        try MACaQNativeLoader.install(manifestModules, in: target)
+        let targetEmb = target.languageModel.model.embedTokens.toQuantized(groupSize: 64, bits: 6, mode: .affine)
+        try FlintModel.applyLeafModuleUpdatesChecked([("language_model.model.embed_tokens", targetEmb)], in: target)
+        let sanitized = target.sanitize(weights: cachedWeights)
+        try target.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+        eval(target)
+        guard case .logits(let out) = try target.prepare(imageInput, cache: try target.newCache(parameters: nil), state: nil, prefill: PrefillParameters()) else {
+            Issue.record("cached MACaQ coarse model must prefill image prompts")
+            return
+        }
+        eval(out.logits)
+        #expect(isFinite(out.logits).all().item(Bool.self))
+        #expect(ref.languageModel.model.embedTokens.weight.shape[0] == 256)
+    }
+}

@@ -338,7 +338,7 @@ package enum PVTuner {
     package static func textBlockIndex(_ path: String) -> Int? {
         guard !path.contains("vision"), !path.contains("audio") else { return nil }
         let parts = path.split(separator: ".")
-        guard let at = parts.firstIndex(of: "layers"), at + 1 < parts.count else { return nil }
+        guard let at = parts.firstIndex(of: "layers") ?? parts.firstIndex(of: "blocks"), at + 1 < parts.count else { return nil }
         return Int(parts[at + 1])
     }
 

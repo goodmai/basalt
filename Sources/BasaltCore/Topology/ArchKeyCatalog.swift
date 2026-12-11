@@ -51,11 +51,17 @@ enum ArchKeyCatalog {
         "mimo_x", "mimo_z", "mimo_o", "norm_conv",
     ]
     static let visionLeaves: Set<String> = [
-        "patch_embed", "pos_embed", "rotary_pos_emb", "class_embedding", "cls_token", "embeddings", "attn", "self_attn",
-        "mlp", "merger", "deepstack_merger_list", "mm_projector", "multi_modal_projector", "connector", "image_newline",
-        "norm", "norm1", "norm2", "pre_layrnorm", "post_layernorm", "layernorm", "ln_pre", "ln_post",
-        "linear_fc1", "linear_fc2", "linear_1", "linear_2", "qkv", "q_proj", "k_proj", "v_proj", "o_proj",
-        "out_proj", "proj", "fc1", "fc2", "gate_proj", "up_proj", "down_proj", "neck", "conv", "conv1", "conv2",
+        "patch_embed", "patch_embedding", "patch_embeddings", "pos_embed", "position_embedding", "position_embeddings",
+        "rotary_pos_emb", "class_embedding", "cls_token", "embeddings", "attn", "att", "self_attn",
+        "mlp", "merger", "deepstack_merger_list", "deepstack_mergers", "mm_projector", "multi_modal_projector",
+        "projector", "connector", "projection", "ln_in", "ln_mid", "ln_out", "mlp_fc2",
+        "image_newline", "view_separator", "view_seperator",
+        "norm", "norm1", "norm2", "layer_norm", "layer_norm1", "layer_norm2",
+        "pre_layrnorm", "post_layernorm", "layernorm", "ln_pre", "ln_post",
+        "linear_fc1", "linear_fc2", "linear_1", "linear_2", "lin1", "lin2",
+        "qkv", "qkv_proj", "q_proj", "k_proj", "v_proj", "o_proj",
+        "out_proj", "proj", "fc1", "fc2", "gate_proj", "up_proj", "down_proj",
+        "neck", "net_2", "net_3", "rel_pos_h", "rel_pos_w", "conv", "conv1", "conv2",
         "input_layernorm", "post_attention_layernorm", "layers", "blocks",
     ]
     static let audioLeaves: Set<String> = [

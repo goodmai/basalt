@@ -398,7 +398,8 @@ private enum TopologyClassifier {
     private static let multimodalTokens: Set<String> = [
         "vision", "vision_tower", "vision_model", "visual", "vision_encoder",
         "audio", "audio_tower", "audio_model", "audio_encoder", "speech",
-        "mm_projector", "multi_modal_projector", "projector", "merger", "connector", "image_newline",
+        "mm_projector", "multi_modal_projector", "projector", "merger", "connector",
+        "image_newline", "view_separator", "view_seperator",
     ]
     private static let auxiliaryTokens: Set<String> = [
         "inv_freq", "cos_cached", "sin_cached", "causal_mask", "running_mean",

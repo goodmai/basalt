@@ -338,7 +338,7 @@ extension WeightConverter {
         base: String, layout: SourceLayout, shardCache: inout SingleShardCache
     ) throws -> PackedWeight? {
         guard layout.shardOf[base + ".scales"] != nil,
-              let quant = layout.quantization?.quantization(layer: base),
+              let quant = layout.quantization?.resolvedQuantization(layer: base),
               let scales = try shardCache.baseTensor(base + ".scales", in: layout) else {
             return nil
         }

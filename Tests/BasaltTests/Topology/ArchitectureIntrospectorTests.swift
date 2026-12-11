@@ -906,3 +906,136 @@ struct ArchitectureIntrospectorFailClosedTests {
         #expect(decoded == spec)
     }
 }
+
+@Suite("ArchitectureIntrospector Top-25 regressions (#1252)")
+struct ArchitectureIntrospectorTop25Tests {
+    private static let flungConfig: [String: TopologyConfigValue] = [
+        "model_type": .string("flung"),
+        "vocab_size": .int(151936),
+        "d_model": .int(3584),
+        "depth": .int(34),
+        "n_heads": .int(56),
+        "mlp_type": .string("swiglu"),
+    ]
+
+    @Test("Introspects upstream black-forest-labs/flung-8b BF16 topology with zero unmapped tensors")
+    func introspectsUpstreamFLUNGBF16() throws {
+        let bf16Specs: [SynthSpec] = [
+            SynthSpec("embed_table.weight", [151936, 3584]),
+            SynthSpec("self_cond_proj.weight", [3584, 7168]),
+            SynthSpec("self_cond_proj.bias", [3584]),
+            SynthSpec("time_embed.mlp.in_layer.weight", [3584, 256]),
+            SynthSpec("time_embed.mlp.in_layer.bias", [3584]),
+            SynthSpec("time_embed.mlp.out_layer.weight", [3584, 3584]),
+            SynthSpec("time_embed.mlp.out_layer.bias", [3584]),
+            SynthSpec("ref_time_embed.mlp.in_layer.weight", [3584, 256]),
+            SynthSpec("ref_time_embed.mlp.in_layer.bias", [3584]),
+            SynthSpec("ref_time_embed.mlp.out_layer.weight", [3584, 3584]),
+            SynthSpec("ref_time_embed.mlp.out_layer.bias", [3584]),
+            SynthSpec("output_head.proj.weight", [151936, 3584]),
+            SynthSpec("output_head.proj.bias", [151936]),
+            SynthSpec("flow_velocity_head.weight", [3584, 3584]),
+            SynthSpec("flow_velocity_head.bias", [3584]),
+            SynthSpec("blocks.0.attn.qkv.weight", [10752, 3584]),
+            SynthSpec("blocks.0.attn.proj.weight", [3584, 3584]),
+            SynthSpec("blocks.0.attn.norm.query_norm.scale", [64]),
+            SynthSpec("blocks.0.attn.norm.key_norm.scale", [64]),
+            SynthSpec("blocks.0.mlp.0.weight", [19200, 3584]),
+            SynthSpec("blocks.0.mlp.2.weight", [3584, 9600]),
+            SynthSpec("blocks.0.mod1.lin.weight", [10752, 3584]),
+            SynthSpec("blocks.0.mod2.lin.weight", [10752, 3584]),
+        ]
+        let bf16Spec = try ArchitectureIntrospector().validateFailClosed(
+            SynthTopologyBuilder.build("flung-bf16", specs: bf16Specs, configFields: Self.flungConfig)
+        )
+        #expect(bf16Spec.unmappedTensors.isEmpty && bf16Spec.confidence == 1.0)
+        #expect(bf16Spec.dimensions.dModel == 3584 && bf16Spec.dimensions.numLayers == 34)
+        #expect(bf16Spec.dimensions.vocabSize == 151936 && bf16Spec.dimensions.intermediateSize == 9600)
+        #expect(bf16Spec.attention?.variant == .mha && bf16Spec.attention?.projectionLayout == .fusedQKV)
+        #expect(bf16Spec.attention?.nHeads == 56 && bf16Spec.attention?.headDim == 64)
+        #expect(bf16Spec.attention?.qkNorm.hasQNorm == true && bf16Spec.attention?.qkNorm.hasKNorm == true)
+        #expect(bf16Spec.mlp?.variant == .swiglu)
+        #expect(bf16Spec.norms.primaryNorm == .adaLN)
+        #expect(bf16Spec.multimodalTowers.isEmpty)
+    }
+
+    @Test("Introspects goodmai/flung-8b-PV-MACaQ-4bit-Affine-MLX topology with zero unmapped tensors")
+    func introspectsUpstreamFLUNGMACaQ() throws {
+        let macaqSpecs: [SynthSpec] = [
+            SynthSpec("embed_table.weight", [151936, 672], "U32"),
+            SynthSpec("embed_table.scales", [151936, 56], "BF16"),
+            SynthSpec("embed_table.biases", [151936, 56], "BF16"),
+            SynthSpec("output_head.proj.weight", [151936, 672], "U32"),
+            SynthSpec("output_head.proj.scales", [151936, 56], "BF16"),
+            SynthSpec("output_head.proj.biases", [151936, 56], "BF16"),
+            SynthSpec("output_head.proj.bias", [151936], "BF16"),
+            SynthSpec("blocks.0.attn.qkv.weight", [10752, 448], "U32"),
+            SynthSpec("blocks.0.attn.qkv.scales", [10752, 56], "BF16"),
+            SynthSpec("blocks.0.attn.qkv.biases", [10752, 56], "BF16"),
+            SynthSpec("blocks.0.attn.qkv.pre_scale", [3584], "BF16"),
+            SynthSpec("blocks.0.attn.proj.weight", [3584, 448], "U32"),
+            SynthSpec("blocks.0.attn.proj.scales", [3584, 56], "BF16"),
+            SynthSpec("blocks.0.attn.proj.biases", [3584, 56], "BF16"),
+            SynthSpec("blocks.0.attn.proj.pre_scale", [3584], "BF16"),
+            SynthSpec("blocks.0.attn.norm.query_norm.scale", [64], "BF16"),
+            SynthSpec("blocks.0.attn.norm.key_norm.scale", [64], "BF16"),
+            SynthSpec("blocks.0.mlp.0.weight", [19200, 448], "U32"),
+            SynthSpec("blocks.0.mlp.0.scales", [19200, 56], "BF16"),
+            SynthSpec("blocks.0.mlp.0.biases", [19200, 56], "BF16"),
+            SynthSpec("blocks.0.mlp.0.pre_scale", [3584], "BF16"),
+            SynthSpec("blocks.0.mlp.2.weight", [3584, 1200], "U32"),
+            SynthSpec("blocks.0.mlp.2.scales", [3584, 150], "BF16"),
+            SynthSpec("blocks.0.mlp.2.biases", [3584, 150], "BF16"),
+            SynthSpec("blocks.0.mlp.2.pre_scale", [9600], "BF16"),
+            SynthSpec("blocks.0.mod1.lin.weight", [10752, 3584], "BF16"),
+            SynthSpec("blocks.0.mod2.lin.weight", [10752, 3584], "BF16"),
+        ]
+        var macaqCfg = Self.flungConfig
+        macaqCfg["macaq_quantization"] = .object(["bits": .int(4), "group_size": .int(64), "version": .int(1)])
+        let macaqSpec = try ArchitectureIntrospector().validateFailClosed(
+            SynthTopologyBuilder.build("flung-macaq", specs: macaqSpecs, configFields: macaqCfg)
+        )
+        #expect(macaqSpec.unmappedTensors.isEmpty && macaqSpec.confidence == 1.0)
+        #expect(macaqSpec.quantization.primaryScheme == .macaq)
+        #expect(macaqSpec.dimensions.intermediateSize == 9600)
+        #expect(macaqSpec.attention?.nHeads == 56 && macaqSpec.attention?.headDim == 64)
+    }
+
+    @Test("Recognizes GraniteDocling v2 coarse deepstack connector and encoder topology without unmapped tensors")
+    func recognizesGraniteDoclingV2CoarseTopology() throws {
+        var specs = [
+            SynthSpec("language_model.model.embed_tokens.weight", [133800, 384], "U32"),
+            SynthSpec("language_model.model.embed_tokens.scales", [133800, 32]),
+            SynthSpec("language_model.model.embed_tokens.biases", [133800, 32]),
+            SynthSpec("language_model.model.norm.weight", [2048]),
+            SynthSpec("vision_model.embeddings.patch_embedding.weight", [1152, 3, 16, 16]),
+            SynthSpec("vision_model.embeddings.patch_embedding.bias", [1152]),
+            SynthSpec("vision_model.embeddings.position_embedding.weight", [1024, 1152]),
+            SynthSpec("vision_model.encoder.layers.0.layer_norm1.weight", [1152]),
+            SynthSpec("vision_model.encoder.layers.0.layer_norm2.weight", [1152]),
+            SynthSpec("vision_model.encoder.layers.0.self_attn.q_proj.weight", [1152, 1152]),
+            SynthSpec("vision_model.encoder.layers.0.mlp.fc1.weight", [4304, 1152]),
+            SynthSpec("vision_model.encoder.layers.0.mlp.fc2.weight", [1152, 4304]),
+            SynthSpec("vision_model.post_layernorm.weight", [1152]),
+            SynthSpec("vision_model.connector.ln_in.weight", [1152]),
+            SynthSpec("vision_model.connector.ln_mid.weight", [2048]),
+            SynthSpec("vision_model.connector.ln_out.weight", [2048]),
+            SynthSpec("vision_model.connector.mlp_fc2.weight", [2048, 2048]),
+            SynthSpec("vision_model.connector.coarse.projection.weight", [2048, 4608]),
+            SynthSpec("vision_model.connector.coarse.deepstack_mergers.0.layer_norm.weight", [4608]),
+            SynthSpec("vision_model.connector.coarse.deepstack_mergers.0.linear_1.weight", [2048, 4608]),
+            SynthSpec("vision_model.connector.coarse.deepstack_mergers.0.linear_2.weight", [2048, 2048]),
+            SynthSpec("mtp.layers.0.eh_proj.weight", [2048, 4096]),
+            SynthSpec("mtp.layers.0.enorm.weight", [2048]),
+            SynthSpec("mtp.layers.0.hnorm.weight", [2048]),
+            SynthSpec("mtp.layers.0.post_norm.weight", [2048]),
+        ]
+        specs += SynthTopologyBuilder.swigluLayer(0, d: 2048, inter: 8192, prefix: "language_model.model.layers")
+        specs += SynthTopologyBuilder.splitAttn(0, d: 2048, qOut: 2048, kvOut: 512)
+        let topology = SynthTopologyBuilder.build("granite-docling-v2-2b", specs: specs)
+        let spec = try ArchitectureIntrospector().validateFailClosed(topology)
+        #expect(spec.unmappedTensors.isEmpty && spec.resolvedExecutionPath == .composedNative)
+        let vision = try #require(spec.multimodalTowers.first { $0.modality == .vision })
+        #expect(vision.hasProjector && vision.patchSize == 16 && vision.hiddenSize == 1152)
+    }
+}

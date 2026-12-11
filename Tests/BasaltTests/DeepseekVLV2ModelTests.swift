@@ -77,7 +77,7 @@ private enum DeepseekVLV2TestFixtures {
                     updates.append((name, MLXRandom.normal(arr.shape, dtype: .float32) * Float(0.25)))
                 } else if name.hasSuffix(".mlp.gate.e_score_correction_bias") {
                     updates.append((name, MLXRandom.uniform(low: -0.2, high: 0.2, arr.shape, dtype: .float32)))
-                } else if name.hasSuffix("view_separator") {
+                } else if name.hasSuffix("view_separator") || name.hasSuffix("image_newline") {
                     updates.append((name, MLXRandom.normal(arr.shape, dtype: .float32) * Float(0.1)))
                 }
             }
@@ -127,11 +127,81 @@ private enum DeepseekVLV2TestFixtures {
         return logits
     }
 
+    static func realUnlimitedSVGConfigJSON() -> String {
+        """
+        {
+          "model_type": "deepseek_vl_v2",
+          "global_view_pos": "head",
+          "tile_tag": "2D",
+          "candidate_resolutions": [[1024, 1024]],
+          "language_config": {
+            "vocab_size": 129280, "hidden_size": 1280, "intermediate_size": 6848, "moe_intermediate_size": 896,
+            "num_hidden_layers": 12, "num_attention_heads": 10, "num_key_value_heads": 10,
+            "n_routed_experts": 64, "n_shared_experts": 2, "num_experts_per_tok": 6,
+            "n_group": 1, "topk_group": 1, "topk_method": "greedy",
+            "use_mla": false, "q_lora_rank": null, "kv_lora_rank": null,
+            "qk_nope_head_dim": 0, "qk_rope_head_dim": 0, "v_head_dim": 0,
+            "max_position_embeddings": 32768
+          },
+          "vision_config": {
+            "image_size": 1024, "mlp_ratio": 3.7362, "model_name": "deeplip_b_l", "model_type": "vision",
+            "width": {
+              "sam_vit_b": {"downsample_channels": [512, 1024], "global_attn_indexes": [2, 5, 8, 11], "heads": 12, "layers": 12, "width": 768},
+              "clip-l-14-224": {"heads": 16, "image_size": 224, "layers": 24, "patch_size": 14, "width": 1024}
+            }
+          },
+          "projector_config": {"input_dim": 2048, "model_type": "mlp_projector", "n_embed": 1280, "projector_type": "linear"}
+        }
+        """
+    }
+
+    static func exportUnlimitedSVGHFWeights(from ref: DeepseekVLV2Model) -> [String: MLXArray] {
+        let nchwTargets: Set<String> = [
+            "model.sam_model.patch_embed.proj.weight",
+            "model.sam_model.neck.0.weight",
+            "model.sam_model.neck.2.weight",
+            "model.sam_model.net_2.weight",
+            "model.sam_model.net_3.weight",
+            "model.vision_model.embeddings.patch_embedding.weight",
+        ]
+        var hfWeights: [String: MLXArray] = [:]
+        for (k, v) in ref.parameters().flattened() {
+            if k.hasPrefix("language_model.lm_head.") || k.hasPrefix("language_model.model.") {
+                hfWeights[String(k.dropFirst("language_model.".count))] = v
+            } else if k == "vision_tower.view_separator" {
+                hfWeights["model.view_seperator"] = v
+            } else if k == "vision_tower.image_newline" {
+                hfWeights["model.image_newline"] = v
+            } else if k.hasPrefix("vision_tower.projector.layers.0.") {
+                hfWeights["model.projector.layers." + k.dropFirst("vision_tower.projector.layers.0.".count)] = v
+            } else if k.hasPrefix("vision_tower.") {
+                let sub = "model." + k.dropFirst("vision_tower.".count)
+                hfWeights[sub] = nchwTargets.contains(sub) && v.ndim == 4 ? v.transposed(0, 3, 1, 2) : v
+            }
+        }
+        return hfWeights
+    }
+
     static func deterministicPixels(count: Int, phase: Double = 0) -> MLXArray {
         let values = (0 ..< count).map { idx in
             Float(0.25 * Foundation.sin(0.31 * Double(idx) + phase))
         }
         return MLXArray(values)
+    }
+
+    static func assertContainerMatchesReference(
+        _ container: ModelContainer,
+        reference: DeepseekVLV2Model,
+        tokens: [Int32] = [2, 11, 29, 53]
+    ) async {
+        let out = await container.perform { context -> [Float] in
+            let logits = context.model(MLXArray(tokens)[.newAxis], cache: nil)[0, -1].asType(.float32)
+            eval(logits)
+            return logits.asArray(Float.self)
+        }
+        let expected = reference(MLXArray(tokens)[.newAxis], cache: nil)[0, -1].asType(.float32)
+        eval(expected)
+        #expect((zip(out, expected.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1) < 1e-5)
     }
 }
 
@@ -187,6 +257,46 @@ struct DeepseekVLV2ConfigurationTests {
         #expect(config.languageConfig.qLoraRank == 32)
         #expect(config.languageConfig.topkMethod == "group_limited_greedy")
         #expect(config.visualTokensPerView() == 4)
+    }
+
+    @Test("Decodes real baidu/Unlimited-SVG MHA config (use_mla=false, null kv_lora_rank, zero MLA head dims) and computes MHA KV geometry")
+    func decodesRealUnlimitedSVGMHAConfig() throws {
+        let data = try #require(DeepseekVLV2TestFixtures.realUnlimitedSVGConfigJSON().data(using: .utf8))
+        let config = try JSONDecoder.json5().decode(DeepseekVLV2Configuration.self, from: data).validated()
+
+        #expect(!config.languageConfig.useMLA)
+        #expect(config.languageConfig.kvLoraRank == 0)
+        #expect(config.languageConfig.qkRopeHeadDim == 0)
+        #expect(config.languageConfig.resolvedHeadDim == 128)
+        #expect(config.languageConfig.qHeadDim == 128)
+        #expect(config.visualTokensPerView() == 256)
+        #expect(config.projectorConfig.projectorType == "linear" && config.projectorConfig.depth == 1)
+        #expect(config.visionConfig.clip.mlpRatio == 4.0)
+
+        let kvDict = config.languageConfig.kvCacheConfigDictionary
+        #expect(kvDict["kv_lora_rank"] == nil)
+        #expect((kvDict["head_dim"] as? Int) == 128)
+        let geometry = try #require(KVCacheGeometry(config: kvDict))
+        #expect(geometry.elementsPerToken == Double(12 * 10 * 256))
+
+        let encoded = try JSONEncoder().encode(config)
+        let roundTripped = try JSONDecoder.json5().decode(DeepseekVLV2Configuration.self, from: encoded).validated()
+        #expect(roundTripped == config)
+    }
+
+    @Test("Rejects invalid standard MHA dimensions when use_mla is false")
+    func rejectsInvalidMHAConfigurations() throws {
+        let edits: [(String, String)] = [
+            (#""hidden_size": 64"#, #""hidden_size": 66"#),
+            (#""num_attention_heads": 4"#, #""num_attention_heads": 3"#),
+            (#""qk_rope_head_dim": 0"#, #""qk_rope_head_dim": -2"#),
+        ]
+        for (target, replacement) in edits {
+            let edited = DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig.replacingOccurrences(of: target, with: replacement)
+            #expect(edited != DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig)
+            let decoded = try JSONDecoder.json5().decode(DeepseekVLV2Configuration.self, from: Data(edited.utf8))
+            #expect(throws: BasaltError.self) { _ = try decoded.validated() }
+        }
     }
 
     @Test("Fail-closed validation rejects out-of-bounds dimensions, MoE groupings, and projector mismatches")
@@ -386,6 +496,54 @@ struct DeepseekVLV2DecodeParityTests {
         eval(prefill, decoded)
         #expect(isFinite(decoded).all().item(Bool.self))
     }
+
+    @Test("Unlimited-SVG MHA (use_mla=false) and GQA decode identically across uncached, cached, multimodal, and 4-bit KV paths")
+    func unlimitedSVGMHAAndGQADecodeParity() throws {
+        let model = try DeepseekVLV2TestFixtures.makeModel(configJSON: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig, seed: 1252)
+        let attn = model.languageModel.model.layers[0].selfAttn
+        #expect(!attn.useMLA && attn.qProj != nil && attn.kProj != nil && attn.vProj != nil)
+        #expect(attn.kvAProjWithMqa == nil && attn.kvALayerNorm == nil && attn.kvBProj == nil)
+
+        let textPrompt: [Int32] = [1, 7, 19, 31]
+        let (cachedText, cachedLogits) = try DeepseekVLV2TestFixtures.greedyDecode(model: model, prompt: textPrompt, steps: 5)
+        var uncachedSeq = textPrompt
+        for step in 0 ..< 5 {
+            let logits = model(MLXArray(uncachedSeq)[.newAxis], cache: nil)[0, -1].asType(.float32)
+            eval(logits)
+            let next = argMax(logits, axis: -1).item(Int32.self)
+            #expect(next == cachedText[step])
+            if step == 4 {
+                #expect(zip(cachedLogits, logits.asArray(Float.self)).map { abs($0 - $1) }.max() ?? 1 < 1e-4)
+            }
+            uncachedSeq.append(next)
+        }
+
+        let layout = DeepseekVLV2ImageLayout(side: 128, totalStride: 64, downsampleRatio: 1)
+        let pixels = DeepseekVLV2TestFixtures.deterministicPixels(count: layout.values, phase: 0.7)
+        let mmPrompt: [Int32] = [1, 2] + Array(repeating: Int32(250), count: layout.tokens) + [5, 8]
+        let cache = try model.newCache(parameters: nil)
+        let input = LMInput(text: .init(tokens: MLXArray(mmPrompt)[.newAxis]), image: .init(pixels: pixels, frames: layout.frames))
+        guard case .logits(let prepared) = try model.prepare(input, cache: cache, state: nil, prefill: .init()) else {
+            Issue.record("Expected .logits from Unlimited-SVG multimodal prepare")
+            return
+        }
+        let step0 = prepared.logits[0, -1].asType(.float32)
+        let ref0 = try DeepseekVLV2TestFixtures.multimodalUncachedLogits(model: model, ids: mmPrompt, pixels: pixels, frames: layout.frames)
+        #expect(DeepseekVLV2TestFixtures.maxAbsDiff(step0, ref0) < 1e-4)
+
+        let gqaJSON = DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig.replacingOccurrences(
+            of: #""num_key_value_heads": 4"#, with: #""num_key_value_heads": 2"#
+        )
+        let gqaModel = try DeepseekVLV2TestFixtures.makeModel(configJSON: gqaJSON, seed: 1253)
+        #expect(gqaModel.kvHeads == [2, 2, 2])
+        var qCache = try gqaModel.newCache(parameters: GenerateParameters(kvBits: 4, kvGroupSize: 32, quantizedKVStart: 0))
+        let qLogits = gqaModel(MLXArray(textPrompt)[.newAxis], cache: qCache)
+        maybeQuantizeKVCache(cache: &qCache, kvBits: 4, kvGroupSize: 32, quantizedKVStart: 0)
+        let nextTok = argMax(qLogits[0, -1], axis: -1).item(Int32.self)
+        let qNext = gqaModel(MLXArray([nextTok])[.newAxis], cache: qCache)
+        eval(qLogits, qNext)
+        #expect(isFinite(qNext).all().item(Bool.self))
+    }
 }
 
 @Suite("DeepseekVLV2 Sanitization, 4-bit Quantization & MACaQ+PV-Tuning")
@@ -444,6 +602,8 @@ struct DeepseekVLV2QuantizationTests {
                 packedWeights[String(k.dropFirst("vision_tower.".count))] = v
             } else if k == "vision_tower.view_separator" {
                 packedWeights["view_separator"] = v
+            } else if k == "vision_tower.image_newline" {
+                packedWeights["image_newline"] = v
             }
         }
         let fresh = try DeepseekVLV2TestFixtures.makeModel(seed: 1196)
@@ -481,6 +641,124 @@ struct DeepseekVLV2QuantizationTests {
         #expect(quantizable.contains("language_model.model.layers.1.mlp.switch_mlp.gate_proj"))
         #expect(quantizable.contains("language_model.model.layers.1.self_attn.kv_b_proj"))
         #expect(!quantizable.contains(where: { $0.hasPrefix("vision_tower.") || $0.hasSuffix(".mlp.gate") }))
+    }
+
+    @Test("Unlimited-SVG MHA supports bidirectional view_seperator/image_newline/projector, NCHW Conv2d, MACaQ pack, and verify .all parity")
+    func unlimitedSVGMACaQAndBidirectionalSanitize() throws {
+        let ref = try DeepseekVLV2TestFixtures.makeModel(configJSON: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig, seed: 1254)
+        var macaqCfg = MACaQConfig()
+        macaqCfg.hadamardBlock = 32
+        macaqCfg.maxFlipIterations = 2
+        let (summary, manifest) = try MACaQRefiner.quantizeModel(
+            ref,
+            targetMode: .affine(bits: 4, groupSize: 32),
+            calibrationTokenBatches: [[1, 5, 9, 13, 17, 21, 25, 29]],
+            config: macaqCfg
+        )
+        #expect(summary.refinedLayers > 0)
+        try FlintModel.applyLeafModuleUpdatesChecked([
+            ("language_model.model.embed_tokens", ref.languageModel.model.embedTokens.toQuantized(groupSize: 32, bits: 6, mode: .affine)),
+            ("language_model.lm_head", try #require(ref.languageModel.lmHead).toQuantized(groupSize: 32, bits: 6, mode: .affine)),
+        ], in: ref)
+        eval(ref)
+
+        let hfWeights = DeepseekVLV2TestFixtures.exportUnlimitedSVGHFWeights(from: ref)
+        let hfManifest = Dictionary(uniqueKeysWithValues: manifest.map { key, spec in
+            (key.hasPrefix("language_model.model.") ? String(key.dropFirst("language_model.".count)) : key, spec)
+        })
+
+        let fresh = try DeepseekVLV2TestFixtures.makeModel(configJSON: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig, seed: 1255)
+        try MACaQNativeLoader.install(hfManifest, in: fresh)
+        try FlintModel.applyLeafModuleUpdatesChecked([
+            ("language_model.model.embed_tokens", fresh.languageModel.model.embedTokens.toQuantized(groupSize: 32, bits: 6, mode: .affine)),
+            ("language_model.lm_head", try #require(fresh.languageModel.lmHead).toQuantized(groupSize: 32, bits: 6, mode: .affine)),
+        ], in: fresh)
+        let sanitized = fresh.sanitize(weights: hfWeights)
+        try fresh.update(parameters: ModuleParameters.unflattened(sanitized), verify: [.all])
+        eval(fresh)
+
+        let tokens = MLXArray([Int32(2), 11, 29, 53])[.newAxis]
+        #expect(DeepseekVLV2TestFixtures.maxAbsDiff(fresh(tokens, cache: nil), ref(tokens, cache: nil)) < 1e-5)
+        let imgLayout = DeepseekVLV2ImageLayout(side: 128, totalStride: 64, downsampleRatio: 1)
+        let px = DeepseekVLV2TestFixtures.deterministicPixels(count: imgLayout.values, phase: 0.3)
+        #expect(DeepseekVLV2TestFixtures.maxAbsDiff(try fresh.imageFeatures(pixels: px, layout: imgLayout), try ref.imageFeatures(pixels: px, layout: imgLayout)) < 1e-5)
+    }
+
+    @Test("ArchitectureIntrospector validates Unlimited-SVG MHA, DeepEncoder, projector, and view_seperator topology fail-closed")
+    func unlimitedSVGIntrospectorValidation() throws {
+        let model = try DeepseekVLV2TestFixtures.makeModel(configJSON: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig, seed: 1256)
+        let hfWeights = DeepseekVLV2TestFixtures.exportUnlimitedSVGHFWeights(from: model)
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unlimited-svg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig.utf8).write(to: dir.appending(component: "config.json"))
+        try save(arrays: hfWeights, metadata: [:], url: dir.appending(component: "model.safetensors"))
+
+        let spec = try ArchitectureIntrospector().validateFailClosed(try TensorTopologyScanner().scan(directory: dir))
+        #expect(spec.unmappedTensors.isEmpty)
+        #expect(spec.confidence == 1.0)
+        #expect(spec.attention?.variant == .mha)
+        #expect(spec.multimodalTowers.contains { $0.modality == .vision && $0.hasProjector })
+        #expect(SVGStreamSanityHarness.macaqPVTuneProfile.isProtectedPath("model.view_seperator"))
+        #expect(SVGStreamSanityHarness.macaqPVTuneProfile.isProtectedPath("model.projector.layers"))
+    }
+
+    @Test("VLMModelFactory loads Unlimited-SVG BF16 NCHW directory via loadModelContainer end-to-end")
+    func unlimitedSVGBF16DirectoryLoadContainerRoundTrip() async throws {
+        await MLXInferenceEngine.registerAliases()
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unlimited-svg-bf16-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let processorJSON = Data(#"{"processor_class": "DeepseekVLV2Processor", "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}"#.utf8)
+        let ref = try DeepseekVLV2TestFixtures.makeModel(configJSON: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig, seed: 1257)
+        try Data(DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig.utf8).write(to: dir.appending(path: "config.json"))
+        try processorJSON.write(to: dir.appending(path: "processor_config.json"))
+        try save(arrays: DeepseekVLV2TestFixtures.exportUnlimitedSVGHFWeights(from: ref), url: dir.appending(path: "model.safetensors"))
+
+        let loaded = try await loadModelContainer(from: dir, using: ByteTokenizerLoader())
+        await DeepseekVLV2TestFixtures.assertContainerMatchesReference(loaded, reference: ref)
+    }
+
+    @Test("MACaQNativeLoader.loadContainer loads Unlimited-SVG MACaQ + mixed-bit directory end-to-end")
+    func unlimitedSVGMACaQDirectoryLoadContainerRoundTrip() async throws {
+        await MLXInferenceEngine.registerAliases()
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unlimited-svg-macaq-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let processorJSON = Data(#"{"processor_class": "DeepseekVLV2Processor", "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]}"#.utf8)
+        let ref = try DeepseekVLV2TestFixtures.makeModel(configJSON: DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig, seed: 1258)
+        var macaqCfg = MACaQConfig()
+        macaqCfg.hadamardBlock = 32
+        macaqCfg.maxFlipIterations = 2
+        let (_, manifest) = try MACaQRefiner.quantizeModel(
+            ref, targetMode: .affine(bits: 4, groupSize: 32), calibrationTokenBatches: [[1, 5, 9, 13, 17, 21, 25, 29]], config: macaqCfg
+        )
+        try FlintModel.applyLeafModuleUpdatesChecked([
+            ("language_model.model.embed_tokens", ref.languageModel.model.embedTokens.toQuantized(groupSize: 32, bits: 6, mode: .affine)),
+            ("language_model.lm_head", try #require(ref.languageModel.lmHead).toQuantized(groupSize: 32, bits: 6, mode: .affine)),
+        ], in: ref)
+        eval(ref)
+
+        var cfgObj = try #require(JSONSerialization.jsonObject(with: Data(DeepseekVLV2Model.tinyUnlimitedSVGFixtureConfig.utf8)) as? [String: Any])
+        let hfManifest = Dictionary(uniqueKeysWithValues: manifest.map { key, spec in
+            (key.hasPrefix("language_model.model.") ? String(key.dropFirst("language_model.".count)) : key, spec)
+        })
+        cfgObj["quantization"] = [
+            "bits": 4, "group_size": 32, "mode": "affine",
+            "lm_head": ["bits": 6, "group_size": 32, "mode": "affine"],
+            "model.embed_tokens": ["bits": 6, "group_size": 32, "mode": "affine"],
+        ]
+        cfgObj[MACaQNativeLoader.configKey] = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(MACaQNativeLoader.Manifest(version: 1, alpha: 0.75, modules: hfManifest))
+        )
+        try JSONSerialization.data(withJSONObject: cfgObj).write(to: dir.appending(path: "config.json"))
+        try processorJSON.write(to: dir.appending(path: "processor_config.json"))
+        try save(arrays: DeepseekVLV2TestFixtures.exportUnlimitedSVGHFWeights(from: ref), url: dir.appending(path: "model.safetensors"))
+
+        let loaded = try #require(try await MACaQNativeLoader.loadContainer(from: dir, tokenizerLoader: ByteTokenizerLoader()))
+        await DeepseekVLV2TestFixtures.assertContainerMatchesReference(loaded, reference: ref)
     }
 }
 

@@ -20,13 +20,7 @@ package struct PVQuantTarget {
 
 extension PVTuner {
     package static func swapModule(_ path: String, with module: Module, in root: Module) throws {
-        var parts = path.split(separator: ".").map(String.init)
-        guard let key = parts.popLast(),
-              let parent = root.namedModules().first(where: { $0.0 == parts.joined(separator: ".") })?.1 else {
-            throw BasaltError.invalidRequestStructure(details: "pv: missing parent for \(path)")
-        }
-        try parent.update(modules: ModuleChildren.unflattened([(key, module)]), verify: .noUnusedKeys)
-        root.invalidateCompiledTraces()
+        try FlintModel.applyLeafModuleUpdatesChecked([(path, module)], in: root)
     }
 
     static func collectTargets(_ root: Module, blocks: Set<Int>, maxSwitchExperts: Int) -> [PVQuantTarget] {

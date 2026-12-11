@@ -85,7 +85,7 @@ struct ExpertPlan {
         for (path, module) in model.namedModules() where module is SwitchLinear {
             let layerQuant = (module as? QuantizedSwitchLinear).map { ($0.groupSize, $0.bits, $0.mode) }
                 ?? (module as? MACaQSwitchLinear).map { ($0.groupSize, $0.bits, $0.mode) }
-                ?? (sanitized["\(path).scales"] != nil ? quantization?.quantization(layer: path)?.asTuple : nil)
+                ?? (sanitized["\(path).scales"] != nil ? quantization?.resolvedQuantization(layer: path)?.asTuple : nil)
             let meta = LayerAddMeta(
                 quantization: layerQuant,
                 ggmlType: (module as? GSQRCOSwitchLinear)?.spec.type,
@@ -221,7 +221,9 @@ public enum ExpertStreamingLoader {
         _ directory: URL, family: Family, base: BaseConfiguration, configuration: Data, budget: LoadBudget,
         tokenizerLoader: any TokenizerLoader
     ) async throws -> ModelContainer? {
-        let model = try await prepareModel(directory, family: family, base: base, configuration: configuration)
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        let model = try await prepareModel(
+            directory, family: family, base: base, configuration: configuration, headerSummary: headerSummary)
         let shards = try shardURLs(in: directory).map { try SafetensorsShard(url: $0) }
         let plan = try ExpertPlan(model: model, shards: shards, quantization: base.perLayerQuantization)
         guard !plan.layouts.isEmpty else { return nil }
@@ -247,10 +249,16 @@ public enum ExpertStreamingLoader {
             extraPlaceholders: pleSetup?.placeholders ?? [:]
         )
         defer { try? FileManager.default.removeItem(at: view) }
-        let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
+        let request = ModelContainerLoadRequest(
+            weightDirectory: view,
+            configDirectory: directory,
+            base: base,
+            modelType: base.modelType,
+            headerSummary: headerSummary,
+            quantizationForSanitized: nil)
         let container: ModelContainer
         do {
-            container = try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
+            container = try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
         } catch {
             pleSetup?.closeAll()
             throw error
@@ -509,24 +517,32 @@ extension ExpertStreamingLoader {
         _ directory: URL,
         family: Family,
         base: BaseConfiguration,
-        configuration: Data
+        configuration: Data,
+        headerSummary: SafetensorsHeaderSummary
     ) async throws -> any LanguageModel {
         let model = try await family.types.createModel(configuration: configuration, modelType: base.modelType)
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
         if let ggufEntries = GGUFNativeLoader.entries(in: directory) {
             try GGUFNativeLoader.install(ggufEntries, in: model)
         }
+        let skipPLE = (model is any Qwen4PLEHost) && ModelFitAnalyzer.ssdResidentBytes(in: directory) > .zero
         if let macaqManifest = try MACaQNativeLoader.manifest(in: directory) {
             try MACaQNativeLoader.install(macaqManifest.modules, in: model)
             if let perLayer = base.perLayerQuantization {
-                let skipPLE = (model is any Qwen4PLEHost) && ModelFitAnalyzer.ssdResidentBytes(in: directory) > .zero
                 try MACaQNativeLoader.installUntouchedQuantized(
                     perLayer: perLayer,
-                    scaleKeys: MACaQNativeLoader.safetensorsScaleKeys(in: directory),
+                    scaleKeys: headerSummary.scaleKeys,
+                    globalScaleKeys: headerSummary.globalScaleKeys,
                     skipSSDResidentPLE: skipPLE,
-                    in: model
-                )
+                    in: model)
             }
+        } else if let perLayer = base.perLayerQuantization {
+            try perLayer.installUntouchedQuantized(
+                in: model,
+                scaleKeys: headerSummary.scaleKeys,
+                globalScaleKeys: headerSummary.globalScaleKeys,
+                skipSSDResidentPLE: skipPLE,
+                onlyPrefixMismatched: !headerSummary.needsVLMQwen35SanitizeWithMLXFormat)
         }
         return model
     }

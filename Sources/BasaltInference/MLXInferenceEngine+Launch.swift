@@ -105,6 +105,11 @@ extension MLXInferenceEngine {
             patchResiduals: options.patchResiduals, coDesignHints: options.coDesignHints,
             servedAdapterWeights: options.servedAdapterWeights, fusedPrefillD512Plan: options.fusedPrefillD512Plan,
             blockedD512Prefill: blockedD512Scratch)
+        if let model = context.model as? FLUNGModel, model.configuration.flowMap {
+            return start.uncached(try FLUNGFlowTokenIterator(
+                model: model, input: input, parameters: options.params,
+                stopTokenIds: DiffusionTokenIterator.stopTokens(context.configuration, tokenizer: context.tokenizer, extra: ["<|im_end|>"])))
+        }
         if let diffusion = options.diffusion, let model = context.model as? any DiffusionLanguageModel {
             return start.uncached(try DiffusionTokenIterator(
                 model: model, input: input, maxTokens: options.params.maxTokens, config: diffusion,

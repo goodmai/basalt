@@ -170,7 +170,7 @@ extension ArchitectureIntrospector {
         vocabSize: Int?, dModel: Int, numLayers: Int, intermediateSize: Int?, config: ConfigSnapshot?
     ) -> ModelDimensionsSpec {
         let resolvedLayers = max(
-            numLayers, IntrospectorConfigReader.int(forKeys: ["num_hidden_layers", "num_layers", "n_layer"], in: config) ?? 0
+            numLayers, IntrospectorConfigReader.int(forKeys: ["num_hidden_layers", "num_layers", "n_layer", "depth"], in: config) ?? 0
         )
         let limits = ModelLimitsSpec(
             maxPositionEmbeddings: IntrospectorConfigReader.int(
@@ -276,7 +276,8 @@ extension ArchitectureIntrospector {
     ]
     static let visionTokens: Set<String> = [
         "vision", "vision_tower", "vision_model", "visual", "vision_encoder", "sam_model",
-        "mm_projector", "multi_modal_projector", "merger", "deepstack_merger_list", "connector", "image_newline",
+        "mm_projector", "multi_modal_projector", "projector", "merger", "deepstack_merger_list", "connector",
+        "image_newline", "view_separator", "view_seperator", "density_router",
     ]
     static let audioTokens: Set<String> = [
         "audio_tower", "audio_model", "audio_encoder", "audio_projector", "speech", "pre_encode", "scale_codebooks",
@@ -297,8 +298,10 @@ extension ArchitectureIntrospector {
     ]
     static let topLevelTokens: Set<String> = [
         "embed_tokens", "tok_embeddings", "word_embeddings", "wte", "wpe", "position_embeddings", "embeddings",
-        "shared", "embed_tokens_per_layer", "lm_head", "output", "classifier", "score", "norm", "norm_f",
-        "final_layernorm", "ln_f", "embedding_norm", "per_layer_model_projection", "per_layer_projection_norm",
+        "embed_table", "shared", "embed_tokens_per_layer", "lm_head", "output", "output_head", "flow_velocity_head",
+        "self_cond_proj", "time_embed", "ref_time_embed", "input_head", "input_norm",
+        "classifier", "score", "norm", "norm_f", "final_layernorm", "ln_f", "embedding_norm",
+        "per_layer_model_projection", "per_layer_projection_norm",
         "hyper_connection_mixer", "res_proj", "res_norm_weight", "res", "alibi", "alibi_slopes",
     ]
 }
@@ -412,7 +415,7 @@ extension ArchitectureIntrospector {
         if let finalEntry = buckets.topLevelEntries.first(where: { $0.descriptor.shape.count == 1 && finalKeys.contains($0.basePath.lowercased()) }) {
             return finalEntry.descriptor.shape[0]
         }
-        let embKeys: Set<String> = ["embed_tokens", "tok_embeddings", "word_embeddings", "wte", "embeddings", "text_emb"]
+        let embKeys: Set<String> = ["embed_tokens", "tok_embeddings", "word_embeddings", "wte", "embeddings", "text_emb", "embed_table"]
         for entry in buckets.topLevelEntries + buckets.duplexSpeechTensors where embKeys.contains(entry.basePath.lowercased()) {
             if let width = inferLinearShape(entry, quant: quant, byBase: buckets.tensorMapByBase)?.in { return width }
         }
@@ -421,7 +424,7 @@ extension ArchitectureIntrospector {
 
     func inferVocabSize(buckets: PartitionedBuckets, config: ConfigSnapshot?) -> Int? {
         if let configured = IntrospectorConfigReader.int(forKeys: ["vocab_size", "text_vocab_size"], in: config), configured > 0 { return configured }
-        let keys: Set<String> = ["embed_tokens", "tok_embeddings", "word_embeddings", "wte", "embeddings", "text_emb", "lm_head", "output", "text_linear"]
+        let keys: Set<String> = ["embed_tokens", "tok_embeddings", "word_embeddings", "wte", "embeddings", "text_emb", "embed_table", "lm_head", "output", "output_head.proj", "text_linear"]
         for entry in buckets.topLevelEntries + buckets.duplexSpeechTensors where keys.contains(entry.basePath.lowercased()) {
             if let firstDim = entry.descriptor.shape.first, firstDim > 0 { return firstDim }
         }
@@ -431,11 +434,12 @@ extension ArchitectureIntrospector {
 
 extension ArchitectureIntrospector {
     func inspectEmbeddingsAndHead(entries: [IndexedLayerEntry], config: ConfigSnapshot?) -> (spec: EmbeddingsAndHeadSpec, unmapped: [String]) {
-        let embedKeys: Set<String> = ["embed_tokens", "tok_embeddings", "word_embeddings", "wte", "wpe", "position_embeddings", "embeddings", "shared"]
-        let headKeys: Set<String> = ["lm_head", "output", "classifier", "score"]
-        let normKeys: Set<String> = ["norm", "norm_f", "final_layernorm", "ln_f", "embedding_norm"]
+        let embedKeys: Set<String> = ["embed_tokens", "tok_embeddings", "word_embeddings", "wte", "wpe", "position_embeddings", "embeddings", "shared", "embed_table"]
+        let headKeys: Set<String> = ["lm_head", "output", "output_head", "flow_velocity_head", "classifier", "score"]
+        let normKeys: Set<String> = ["norm", "norm_f", "final_layernorm", "ln_f", "embedding_norm", "input_norm"]
         let hcKeys: Set<String> = ["hyper_connection_mixer", "res_proj", "res_norm_weight", "res"]
         let pleKeys: Set<String> = ["embed_tokens_per_layer", "per_layer_model_projection", "per_layer_projection_norm"]
+        let auxTop: Set<String> = ["alibi", "alibi_slopes", "time_embed", "ref_time_embed", "self_cond_proj", "input_head"]
         var (hasEmb, hasHead, hasNorm, hasPLE, hasHC, hasBiasNorm) = (false, false, false, false, false, false)
         var unmapped: [String] = []
         for entry in entries {
@@ -445,7 +449,7 @@ extension ArchitectureIntrospector {
             else if normKeys.contains(first) { hasNorm = true; if entry.leafName == "bias" { hasBiasNorm = true } }
             else if pleKeys.contains(first) { hasPLE = true }
             else if hcKeys.contains(first) { hasHC = true }
-            else if first != "alibi" && first != "alibi_slopes" { unmapped.append(entry.descriptor.name) }
+            else if !auxTop.contains(first) { unmapped.append(entry.descriptor.name) }
         }
         let normKind: NormKind? = hasNorm ? (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: config) ? .zeroCenteredRMSNorm : .rmsNorm)) : nil
         return (EmbeddingsAndHeadSpec(
@@ -507,6 +511,21 @@ extension ArchitectureIntrospector {
             hasRouterCorrectionBias: moeLayers.contains { $0.moe?.hasRouterCorrectionBias == true }
         )
         return MoESpec(routingKind: first.routingKind, expertLayout: first.expertLayout, details: details, layerIndices: moeLayers.map(\.layerIndex))
+    }
+
+    func detectSequentialMLP(_ mlpEntries: [IndexedLayerEntry], context: LayerInferenceContext) -> DetectedLayerMLP {
+        let mlp0 = mlpEntries.first { $0.subpath.lowercased().hasSuffix(".0") }
+        let mlp2 = mlpEntries.first { $0.subpath.lowercased().hasSuffix(".2") }
+        let out0 = mlp0.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.out }
+        let in2 = mlp2.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.in }
+        let isSwiGLU = (out0 != nil && in2 != nil && out0 == 2 * in2!)
+            || (IntrospectorConfigReader.string(forKeys: ["mlp_type"], in: context.config)?.lowercased() == "swiglu")
+        return DetectedLayerMLP(
+            variant: isSwiGLU ? .swiglu : .standard,
+            layout: isSwiGLU ? .fusedGateUpDown : .twoLayerStandard,
+            intermediateSize: in2 ?? out0,
+            hasBias: mlpEntries.contains { $0.leafName == "bias" }
+        )
     }
 }
 

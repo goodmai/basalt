@@ -98,7 +98,7 @@ extension VisionEmbeddingContainer {
             try await MLXLMCommon.loadWeights(
                 modelDirectory: directory,
                 model: model,
-                perLayerQuantization: baseConfig.perLayerQuantization)
+                perLayerQuantization: baseConfig.perLayerQuantization?.normalized(for: model))
         } catch {
             throw .weightsCorrupted(path: directory.path, reason: "failed to load weights for '\(modelId)': \(error.localizedDescription)")
         }

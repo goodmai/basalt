@@ -88,7 +88,7 @@ private enum Wave19Catalog {
     static let hashRouterLeaves: Set<String> = ["hash_router", "weight", "bias", "proj", "gate", "buckets", "hash_keys", "hash_proj", "table", "seed", "seeds", "lookup", "e_score_correction_bias", "scale", "scales", "norm"]
     static let mtpDirectLeaves: Set<String> = [
         "fc_fuse", "fc", "pre_fc_norm_embedding", "pre_fc_norm_hidden", "embed_tokens", "lm_head", "draft_head", "spec_head",
-        "norm", "gate_proj", "up_proj", "down_proj", "eh_proj", "enorm", "hnorm", "shared_head", "head", "fc_norm", "final_layernorm",
+        "norm", "gate_proj", "up_proj", "down_proj", "eh_proj", "enorm", "hnorm", "post_norm", "shared_head", "head", "fc_norm", "final_layernorm",
     ]
     static let familyByName: [String: Wave19FamilyKind] = [
         "gigachat3_5_omni": .gigachat35Omni, "gigachat-3.5-omni": .gigachat35Omni, "gigachat3_5": .gigachat35, "gigachat-3.5": .gigachat35,
@@ -254,6 +254,7 @@ extension ArchitectureIntrospector {
             let subParts = Array(baseParts.dropFirst(lIdx + 2))
             return isRecognizedWave19LayerSubpath(subParts) || ArchKeyCatalog.layerNormNames.contains(subParts.joined(separator: "."))
                 || ArchKeyCatalog.denseMLPLeaves.contains(wave19LeafToken(of: subParts))
+                || Wave19Catalog.mtpDirectLeaves.contains(wave19LeafToken(of: subParts))
         }
         return Wave19Catalog.mtpDirectLeaves.contains(wave19LeafToken(of: baseParts))
     }

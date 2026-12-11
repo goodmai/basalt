@@ -10,7 +10,7 @@ extension WeightConverter {
         for key in layout.shardOf.keys where key.hasSuffix(".biases") {
             let base = String(key.dropLast(".biases".count))
             guard layout.shardOf[base + ".scales"] != nil, !isLinearPath(base + ".weight"),
-                  let layer = quantization.quantization(layer: base) else { continue }
+                  let layer = quantization.resolvedQuantization(layer: base) else { continue }
             for name in MixedBits.loaderNames(base) { block[name] = ["bits": layer.bits, "group_size": layer.groupSize, "mode": "affine"] }
         }
         var next = config
@@ -24,7 +24,7 @@ extension WeightConverter {
         for key in layout.shardOf.keys where key.hasSuffix(".scales") {
             let base = String(key.dropLast(".scales".count))
             guard !isLinearPath(base + ".weight"),
-                  let layer = quantization.quantization(layer: base) else { continue }
+                  let layer = quantization.resolvedQuantization(layer: base) else { continue }
             for name in MixedBits.loaderNames(base) {
                 block[name] = ["bits": layer.bits, "group_size": layer.groupSize, "mode": layer.mode.rawValue]
             }
@@ -81,8 +81,9 @@ extension WeightConverter {
             let (codes, scales) = NF4Metal.quantized(weight, groupSize: groupSize)
             return [base + ".weight": codes, base + ".scales": scales]
         case .mxfp4:
-            let (wq, scales, _) = MLX.quantized(weight, groupSize: 32, bits: 4, mode: .mxfp4)
-            return [base + ".weight": wq, base + ".scales": scales]
+            return encodeQuantizedTarget(
+                weight, target: BaseConfiguration.Quantization(groupSize: 32, bits: 4, mode: .mxfp4),
+                packed: nil, base: base)
         case .nvfp4:
             let (wq, scales, global) = Self.quantizedNVFP4(weight)
             return [base + ".weight": wq, base + ".scales": scales, base + ".global_scale": global]
@@ -123,7 +124,7 @@ enum NF4Passthrough {
         _ weight: MLXArray, scales: MLXArray, biases: MLXArray, base: String,
         layers: [String: Layer], dtype: DType
     ) throws -> MLXArray {
-        guard let layer = MixedBits.loaderNames(base).lazy.compactMap({ layers[$0] }).first else {
+        guard let layer = LayerPathCandidates.candidates(for: base).lazy.compactMap({ layers[$0] }).first else {
             throw BasaltError.modelConfigurationInvalid(path: base, reason: "an affine layer in an nf4 pack has no recorded bits and group size; reconvert it with a current basalt")
         }
         return MLX.dequantized(weight, scales: scales, biases: biases, groupSize: layer.groupSize, bits: layer.bits, mode: .affine, dtype: dtype)

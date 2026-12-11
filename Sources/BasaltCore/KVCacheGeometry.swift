@@ -207,10 +207,11 @@ public struct KVCacheGeometry: Sendable, Equatable {
         let c = root["text_config"] as? [String: Any] ?? root
         if let xlstm = Self.xlstmGeometry(c) { self = xlstm; return }
         if let recurrent = Self.recurrentModelGeometry(c) ?? Self.photonGeometry(c) { self = recurrent; return }
-        guard let layers = c["num_hidden_layers"] as? Int, (1 ... Self.maxDimension).contains(layers),
+        guard let layers = (c["num_hidden_layers"] as? Int) ?? (c["depth"] as? Int), (1 ... Self.maxDimension).contains(layers),
               let heads = Self.attentionHeads(c), (1 ... Self.maxDimension).contains(heads) else { return nil }
         let kvHeads = c["num_key_value_heads"] as? Int ?? heads
-        guard let headDim = c["head_dim"] as? Int ?? (c["hidden_size"] as? Int).map({ $0 / heads }),
+        let hiddenSize = (c["hidden_size"] as? Int) ?? (c["d_model"] as? Int)
+        guard let headDim = c["head_dim"] as? Int ?? hiddenSize.map({ $0 / heads }),
               (1 ... Self.maxDimension).contains(headDim), (1 ... Self.maxDimension).contains(kvHeads) else { return nil }
 
         let shared = min(layers, max(0, c["num_kv_shared_layers"] as? Int ?? 0))
@@ -261,17 +262,6 @@ public struct KVCacheGeometry: Sendable, Equatable {
         let dim = c["global_head_dim"] as? Int ?? headDim
         let globalHeads = c["attention_k_eq_v"] as? Bool == true ? c["num_global_key_value_heads"] as? Int : nil
         return (globalHeads ?? kvHeads, dim, dim)
-    }
-
-    static func tucker3dKVElements(root: [String: Any], fallbackLayers: Int) -> (total: Int, keys: Int)? {
-        guard let raw = root[Tucker3DGaugeConfig.configKey],
-              let data = try? JSONSerialization.data(withJSONObject: raw),
-              let manifest = try? JSONDecoder().decode(Tucker3DManifest.self, from: data),
-              !manifest.layers.isEmpty else {
-            return nil
-        }
-        _ = fallbackLayers
-        return Tucker3DKVGeometry.kvElementsPerToken(manifest: manifest)
     }
 
     public static func load(modelDirectory: URL) -> KVCacheGeometry? {

@@ -268,6 +268,8 @@ public struct DeepseekVLV2LanguageConfig: Codable, Sendable, Equatable {
     public var nSharedExperts: Int? = 2
     public var nRoutedExperts: Int? = 64
     public var routedScalingFactor: Float = 1.0
+    public var useMLA: Bool = true
+    public var headDim: Int? = nil
     public var kvLoraRank: Int = 512
     public var qLoraRank: Int? = nil
     public var qkRopeHeadDim: Int = 64
@@ -288,14 +290,15 @@ public struct DeepseekVLV2LanguageConfig: Codable, Sendable, Equatable {
     public var attentionBias: Bool = false
     public var tieWordEmbeddings: Bool = false
 
-    public var qHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
+    public var resolvedHeadDim: Int { headDim ?? (hiddenSize / max(1, numAttentionHeads)) }
+    public var qHeadDim: Int { useMLA ? qkNopeHeadDim + qkRopeHeadDim : resolvedHeadDim }
 
     enum CodingKeys: String, CodingKey {
         case vocabSize = "vocab_size", hiddenSize = "hidden_size", intermediateSize = "intermediate_size"
         case moeIntermediateSize = "moe_intermediate_size", numHiddenLayers = "num_hidden_layers"
         case numAttentionHeads = "num_attention_heads", numKeyValueHeads = "num_key_value_heads"
         case nSharedExperts = "n_shared_experts", nRoutedExperts = "n_routed_experts"
-        case routedScalingFactor = "routed_scaling_factor", kvLoraRank = "kv_lora_rank"
+        case routedScalingFactor = "routed_scaling_factor", useMLA = "use_mla", headDim = "head_dim", kvLoraRank = "kv_lora_rank"
         case qLoraRank = "q_lora_rank", qkRopeHeadDim = "qk_rope_head_dim", vHeadDim = "v_head_dim"
         case qkNopeHeadDim = "qk_nope_head_dim", topkMethod = "topk_method", scoringFunc = "scoring_func"
         case normTopkProb = "norm_topk_prob", nGroup = "n_group", topkGroup = "topk_group"
@@ -320,11 +323,13 @@ public struct DeepseekVLV2LanguageConfig: Codable, Sendable, Equatable {
         nSharedExperts = try c.decodeIfPresent(Int.self, forKey: .nSharedExperts)
         nRoutedExperts = try c.decodeIfPresent(Int.self, forKey: .nRoutedExperts)
         routedScalingFactor = try c.decodeIfPresent(Float.self, forKey: .routedScalingFactor) ?? 1.0
-        kvLoraRank = try c.decodeIfPresent(Int.self, forKey: .kvLoraRank) ?? 512
+        useMLA = try c.decodeIfPresent(Bool.self, forKey: .useMLA) ?? true
+        headDim = try c.decodeIfPresent(Int.self, forKey: .headDim)
+        kvLoraRank = try c.decodeIfPresent(Int.self, forKey: .kvLoraRank) ?? (useMLA ? 512 : 0)
         qLoraRank = try c.decodeIfPresent(Int.self, forKey: .qLoraRank)
-        qkRopeHeadDim = try c.decodeIfPresent(Int.self, forKey: .qkRopeHeadDim) ?? 64
-        vHeadDim = try c.decodeIfPresent(Int.self, forKey: .vHeadDim) ?? 128
-        qkNopeHeadDim = try c.decodeIfPresent(Int.self, forKey: .qkNopeHeadDim) ?? 128
+        qkRopeHeadDim = try c.decodeIfPresent(Int.self, forKey: .qkRopeHeadDim) ?? (useMLA ? 64 : 0)
+        vHeadDim = try c.decodeIfPresent(Int.self, forKey: .vHeadDim) ?? (useMLA ? 128 : 0)
+        qkNopeHeadDim = try c.decodeIfPresent(Int.self, forKey: .qkNopeHeadDim) ?? (useMLA ? 128 : 0)
         topkMethod = try c.decodeIfPresent(String.self, forKey: .topkMethod) ?? "greedy"
         scoringFunc = try c.decodeIfPresent(String.self, forKey: .scoringFunc) ?? "softmax"
         normTopkProb = try c.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? false
@@ -347,17 +352,22 @@ public struct DeepseekVLV2LanguageConfig: Codable, Sendable, Equatable {
     }
 
     public var kvCacheConfigDictionary: [String: Any] {
-        [
+        var dict: [String: Any] = [
             "model_type": "deepseek_v2",
             "num_hidden_layers": numHiddenLayers,
             "num_attention_heads": numAttentionHeads,
-            "num_key_value_heads": numAttentionHeads,
+            "num_key_value_heads": useMLA ? numAttentionHeads : numKeyValueHeads,
             "hidden_size": hiddenSize,
-            "kv_lora_rank": kvLoraRank,
-            "qk_rope_head_dim": qkRopeHeadDim,
-            "qk_nope_head_dim": qkNopeHeadDim,
-            "v_head_dim": vHeadDim,
         ]
+        if useMLA {
+            dict["kv_lora_rank"] = kvLoraRank
+            dict["qk_rope_head_dim"] = qkRopeHeadDim
+            dict["qk_nope_head_dim"] = qkNopeHeadDim
+            dict["v_head_dim"] = vHeadDim
+        } else {
+            dict["head_dim"] = resolvedHeadDim
+        }
+        return dict
     }
 }
 
@@ -489,11 +499,24 @@ extension DeepseekVLV2Configuration {
             (l.vocabSize > 0 && l.hiddenSize > 0 && l.intermediateSize > 0, "positive vocab/hidden/intermediate required"),
             ((1 ... 512).contains(l.numHiddenLayers), "num_hidden_layers must be in 1...512"),
             (l.numAttentionHeads > 0 && l.numKeyValueHeads > 0 && l.numAttentionHeads.isMultiple(of: l.numKeyValueHeads), "invalid attention head ratio"),
-            (l.kvLoraRank > 0 && l.vHeadDim > 0 && l.qkNopeHeadDim >= 0, "invalid MLA latent dimensions"),
-            (l.qkRopeHeadDim > 0 && l.qkRopeHeadDim.isMultiple(of: 2), "qk_rope_head_dim must be positive and even"),
-            ((l.qLoraRank ?? 0) >= 0, "q_lora_rank cannot be negative"),
             (l.rmsNormEps.isFinite && l.rmsNormEps > 0 && l.ropeTheta.isFinite && l.ropeTheta > 0, "rms_norm_eps and rope_theta must be positive finite"),
             (l.maxPositionEmbeddings > 0 && imageTokenIndex >= 0, "max_position_embeddings and image_token_index must be valid"),
+        ] + attentionChecks()
+    }
+
+    private func attentionChecks() -> [(Bool, String)] {
+        let l = languageConfig
+        if l.useMLA {
+            return [
+                (l.kvLoraRank > 0 && l.vHeadDim > 0 && l.qkNopeHeadDim >= 0, "invalid MLA latent dimensions"),
+                (l.qkRopeHeadDim > 0 && l.qkRopeHeadDim.isMultiple(of: 2), "qk_rope_head_dim must be positive and even"),
+                ((l.qLoraRank ?? 0) >= 0, "q_lora_rank cannot be negative"),
+            ]
+        }
+        return [
+            (l.headDim != nil || l.hiddenSize.isMultiple(of: l.numAttentionHeads), "hidden_size must be divisible by num_attention_heads"),
+            (l.resolvedHeadDim > 0 && l.resolvedHeadDim.isMultiple(of: 2), "head_dim must be positive and even"),
+            (l.kvLoraRank >= 0 && l.qkNopeHeadDim >= 0 && l.qkRopeHeadDim >= 0 && l.vHeadDim >= 0, "attention dimensions cannot be negative"),
         ]
     }
 

@@ -3,6 +3,10 @@ import Foundation
 extension KVCacheGeometry {
     static func attentionHeads(_ c: [String: Any]) -> Int? {
         if let heads = c["num_attention_heads"] as? Int { return heads }
+        if let heads = c["n_heads"] as? Int,
+           FLUNGConfiguration.supportedModelTypes.contains((c["model_type"] as? String ?? "").lowercased()) {
+            return heads
+        }
         guard FastWeightFootprint.isFastWeightModelType(c["model_type"] as? String) else { return nil }
         return c["num_attn_heads"] as? Int ?? c["num_heads"] as? Int
     }
@@ -141,5 +145,16 @@ extension KVCacheGeometry {
                 fixedStateBytes: cfg.recurrentStateFootprint(activationBytes: Int(activationBytes)).bytes.rawValue,
                 quantizedGroupSize: groupSize
             )
+    }
+
+    static func tucker3dKVElements(root: [String: Any], fallbackLayers: Int) -> (total: Int, keys: Int)? {
+        guard let raw = root[Tucker3DGaugeConfig.configKey],
+              let data = try? JSONSerialization.data(withJSONObject: raw),
+              let manifest = try? JSONDecoder().decode(Tucker3DManifest.self, from: data),
+              !manifest.layers.isEmpty else {
+            return nil
+        }
+        _ = fallbackLayers
+        return Tucker3DKVGeometry.kvElementsPerToken(manifest: manifest)
     }
 }

@@ -254,10 +254,14 @@ extension ModelProbe {
 }
 
 extension MLXInferenceEngine {
+    static func skipsTeacherForcedProbe(_ model: any LanguageModel) -> Bool {
+        model is ParakeetModel || model is CohereAsrV2Model || (model as? FLUNGModel)?.configuration.flowMap == true
+    }
+
     func probe(_ container: ModelContainer, directory: URL, modelPath: String) async throws(BasaltError) {
         guard configuration.probesModel else { return }
-        guard await !container.perform({ $0.model is ParakeetModel || $0.model is CohereAsrV2Model }) else {
-            return ModelProbe.logger.info("Model probe skipped: ASR model has no standalone text LM head to probe")
+        guard await !container.perform({ Self.skipsTeacherForcedProbe($0.model) }) else {
+            return ModelProbe.logger.info("Model probe skipped: non-autoregressive model has no teacher-forced next-token AR head to probe")
         }
         let started = ContinuousClock.now
         let probe: ModelProbe

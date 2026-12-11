@@ -415,33 +415,31 @@ package enum MACaQNativeLoader {
         await MLXInferenceEngine.registerAliases()
         let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
         let perLayer = base?.perLayerQuantization
-        let scaleKeys: Set<String> = perLayer != nil ? safetensorsScaleKeys(in: directory) : []
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
                 try InjectedBiasLoader.installIfPresent(in: directory, model: model)
-                var diskPLESetup: NGramRowStore.DiskPLESetup?
-                let view: URL?
-                if pleOnDisk {
-                    if let gemmaView = try base.flatMap({ try DiskEmbeddingLoader.prepare(for: model, in: directory, base: $0) }) {
-                        view = gemmaView
-                    } else if let qwenPLE = try NGramRowStore.prepareDiskPLEView(for: model, in: directory) {
-                        view = qwenPLE.view
-                        diskPLESetup = qwenPLE.setup
-                    } else {
-                        view = nil
-                    }
-                } else {
-                    view = nil
-                }
+                let (view, diskPLESetup) = try preparePLEViewIfEnabled(
+                    pleOnDisk: pleOnDisk, model: model, directory: directory, base: base)
                 defer { if let view { try? FileManager.default.removeItem(at: view) } }
                 do {
                     try install(manifest.modules, in: model)
                     if let perLayer {
-                        try installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
+                        try installUntouchedQuantized(
+                            perLayer: perLayer,
+                            scaleKeys: headerSummary.scaleKeys,
+                            globalScaleKeys: headerSummary.globalScaleKeys,
+                            in: model)
                     }
-                    let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                    return try await family.factory(registry).loadContainer(from: view ?? directory, using: tokenizerLoader)
+                    let request = ModelContainerLoadRequest(
+                        weightDirectory: view ?? directory,
+                        configDirectory: directory,
+                        base: base,
+                        modelType: modelType,
+                        headerSummary: headerSummary,
+                        quantizationForSanitized: nil)
+                    return try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
                 } catch {
                     diskPLESetup?.closeAll()
                     throw error
@@ -455,6 +453,22 @@ package enum MACaQNativeLoader {
 }
 
 extension MACaQNativeLoader {
+    private static func preparePLEViewIfEnabled(
+        pleOnDisk: Bool,
+        model: any LanguageModel,
+        directory: URL,
+        base: BaseConfiguration?
+    ) throws -> (view: URL?, setup: NGramRowStore.DiskPLESetup?) {
+        guard pleOnDisk else { return (nil, nil) }
+        if let gemmaView = try base.flatMap({ try DiskEmbeddingLoader.prepare(for: model, in: directory, base: $0) }) {
+            return (gemmaView, nil)
+        }
+        if let qwenPLE = try NGramRowStore.prepareDiskPLEView(for: model, in: directory) {
+            return (qwenPLE.view, qwenPLE.setup)
+        }
+        return (nil, nil)
+    }
+
     private static func validateSpec(_ spec: MACaQLayerSpec, path: String) throws(BasaltError) {
         guard spec.hadamardBlock > 0, (spec.hadamardBlock & (spec.hadamardBlock - 1)) == 0,
               [2, 3, 4, 8].contains(spec.bits), [32, 64, 128].contains(spec.groupSize) else {
@@ -481,18 +495,7 @@ extension MACaQNativeLoader {
     }
 
     private static func candidatePaths(_ path: String) -> [String] {
-        var out = [path]
-        if path.hasPrefix("model.language_model.") {
-            out.append("model." + path.dropFirst("model.language_model.".count))
-        } else if path.hasPrefix("model.") {
-            out.append("model.language_model." + path.dropFirst("model.".count))
-        }
-        if path.hasPrefix("language_model.") {
-            out.append(String(path.dropFirst("language_model.".count)))
-        } else {
-            out.append("language_model.\(path)")
-        }
-        return out
+        LayerPathCandidates.candidates(for: path)
     }
 
     private static func resolvePath(_ path: String, in named: [String: Module]) -> (String, Module)? {
@@ -536,21 +539,15 @@ extension MACaQNativeLoader {
     static func installUntouchedQuantized(
         perLayer: BaseConfiguration.PerLayerQuantization,
         scaleKeys: Set<String>,
+        globalScaleKeys: Set<String> = [],
         skipSSDResidentPLE: Bool = false,
         in model: Module
     ) throws(BasaltError) {
-        var updates: [(String, Module)] = []
-        for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) && !(leaf is DiskEmbedding) {
-            if let emb = leaf as? Embedding, emb.weight.ndim < 2 { continue }
-            if skipSSDResidentPLE, ModelFitAnalyzer.isSSDResidentPLEKey("\(path).weight") { continue }
-            guard let quantizable = leaf as? Quantizable else { continue }
-            let candidates = candidatePaths(path)
-            guard candidates.contains(where: { scaleKeys.contains("\($0).scales") }),
-                  let q = candidates.lazy.compactMap({ perLayer.quantization(layer: $0) }).first
-            else { continue }
-            updates.append((path, quantizable.toQuantized(groupSize: q.groupSize, bits: q.bits, mode: q.mode)))
-        }
-        try FlintModel.applyLeafModuleUpdatesChecked(updates, in: model)
+        try perLayer.installUntouchedQuantized(
+            in: model,
+            scaleKeys: scaleKeys,
+            globalScaleKeys: globalScaleKeys,
+            skipSSDResidentPLE: skipSSDResidentPLE)
     }
 
     static func swapChild(
@@ -563,16 +560,6 @@ extension MACaQNativeLoader {
     }
 
     static func safetensorsScaleKeys(in directory: URL) -> Set<String> {
-        let fm = FileManager.default
-        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return [] }
-        var out: Set<String> = []
-        for name in names where name.lowercased().hasSuffix(".safetensors") {
-            let url = directory.appending(component: name).resolvingSymlinksInPath()
-            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-            if case .success(let hdr) = ModelInspector.readSafetensors(at: url, fileSize: size) {
-                for key in hdr.tensors.keys where key.hasSuffix(".scales") { out.insert(key) }
-            }
-        }
-        return out
+        BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory).scaleKeys
     }
 }
