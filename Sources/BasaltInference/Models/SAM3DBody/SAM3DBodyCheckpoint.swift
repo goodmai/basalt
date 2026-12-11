@@ -16,7 +16,8 @@ enum SAM3DBodyCheckpoint {
         _ weights: [String: MLXArray],
         config: SAM3DBodyConfiguration,
         metadata: [String: String] = [:],
-        expectedKeys: Set<String>
+        expectedKeys: Set<String>,
+        expectedShapes: [String: [Int]] = [:]
     ) -> [String: MLXArray] {
         let isMLXFormat = metadata["format"] == "mlx"
         var out: [String: MLXArray] = [:]
@@ -31,7 +32,13 @@ enum SAM3DBodyCheckpoint {
                 continue
             }
             guard expectedKeys.contains(mapped) else { continue }
-            out[mapped] = convertTensor(value, key: mapped, config: config, isMLXFormat: isMLXFormat)
+            out[mapped] = convertTensor(
+                value,
+                key: mapped,
+                config: config,
+                isMLXFormat: isMLXFormat,
+                expectedShape: expectedShapes[mapped]
+            )
         }
         return out
     }
@@ -118,18 +125,16 @@ enum SAM3DBodyCheckpoint {
         _ value: MLXArray,
         key: String,
         config: SAM3DBodyConfiguration,
-        isMLXFormat: Bool
+        isMLXFormat: Bool,
+        expectedShape: [Int]?
     ) -> MLXArray {
-        guard value.ndim == 4, !isMLXFormat, key.hasSuffix(".weight"), value.dtype.isFloatingPoint else { return value }
+        guard value.ndim == 4, key.hasSuffix(".weight"), value.dtype.isFloatingPoint else { return value }
+        if let expectedShape, expectedShape.count == 4 {
+            return SAM3Checkpoint.convertConvToExpected(value, expectedShape: expectedShape, isMLXFormat: isMLXFormat)
+        }
         if key.hasSuffix("embeddings.patch_embeddings.weight") {
-            let p = config.backboneConfig.patchSize
-            let isAlreadyNHWC = value.dim(1) == p && value.dim(2) == p && value.dim(3) == 3 && p != 3
-            return isAlreadyNHWC ? value : value.transposed(0, 2, 3, 1)
+            return SAM3Checkpoint.convertPatchEmbedding(value, patch: config.backboneConfig.patchSize, isMLXFormat: isMLXFormat)
         }
-        if key.hasSuffix(".weight") {
-            let looksPyTorchNCHW = value.dim(2) == value.dim(3) && [1, 2, 4].contains(value.dim(2))
-            return looksPyTorchNCHW ? value.transposed(0, 2, 3, 1) : value
-        }
-        return value
+        return SAM3Checkpoint.convertSquareConv(value, kernelSizes: [1, 2, 4], isMLXFormat: isMLXFormat)
     }
 }

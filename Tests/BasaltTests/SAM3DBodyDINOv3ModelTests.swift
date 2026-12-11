@@ -381,3 +381,65 @@ struct SAM3DBodyDINOv3ModelTests {
         #expect(maxDiff < 1e-5)
     }
 }
+
+@Suite("SAM3DBodyCheckpoint MLX-metadata PyTorch OIHW Conv2d transposition (#1260)", .serialized)
+struct SAM3DBodyMLXConvTranspositionTests {
+    @Test("SAM3DBodyCheckpoint transposes PyTorch OIHW Conv2d weights even when metadata format is mlx while leaving OHWI untouched and runs forward pass")
+    func mlxFormatTransposesPyTorchConvsAndRunsForward() throws {
+        let model = try #require(try TinyModel.make(.sam3DBody) as? SAM3DBodyDINOv3Model)
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+
+        var oihwWeights: [String: MLXArray] = [:]
+        for (key, value) in flat {
+            if value.ndim == 4, key.hasSuffix(".weight") {
+                oihwWeights[key] = value.transposed(0, 3, 1, 2)
+            } else {
+                oihwWeights[key] = value
+            }
+        }
+
+        let sanitized = model.sanitize(weights: oihwWeights, metadata: ["format": "mlx"])
+        for (key, expected) in flat where expected.ndim == 4 && key.hasSuffix(".weight") {
+            let actual = try #require(sanitized[key], "missing \(key)")
+            #expect(actual.shape == expected.shape, "shape mismatch for \(key)")
+        }
+
+        let target = try #require(try TinyModel.make(.sam3DBody) as? SAM3DBodyDINOv3Model)
+        target.update(parameters: ModuleParameters.unflattened(sanitized))
+        let pixels = MLXRandom.normal([1, 32, 32, 3], dtype: .float32, key: MLXRandom.key(12610))
+        let out = target(pixels, cache: nil)
+        let refOut = model(pixels, cache: nil)
+        eval(out, refOut)
+        #expect(out.shape == refOut.shape)
+        #expect(abs(out - refOut).max().item(Float.self) < 1e-5)
+
+        let preserved = model.sanitize(weights: flat, metadata: ["format": "mlx"])
+        for (key, expected) in flat where expected.ndim == 4 && key.hasSuffix(".weight") {
+            #expect(preserved[key]?.shape == expected.shape, "already-OHWI altered for \(key)")
+        }
+    }
+
+    @Test("SAM3DBodyCheckpoint fallback shape disambiguation handles PyTorch OIHW and MLX OHWI when metadata format is mlx without expectedShapes")
+    func fallbackShapeDisambiguationWithMLXMetadata() throws {
+        let model = try #require(try TinyModel.make(.sam3DBody) as? SAM3DBodyDINOv3Model)
+        let expectedKeys: Set<String> = [
+            "backbone.encoder.embeddings.patch_embeddings.weight",
+            "ray_cond_emb.conv.weight",
+            "prompt_encoder.mask_downscaling.0.weight",
+        ]
+        let oihwInputs: [String: MLXArray] = [
+            "backbone.patch_embed.projection.weight": MLXArray.zeros([32, 3, 8, 8], dtype: .float32),
+            "ray_cond_emb.conv.weight": MLXArray.zeros([32, 131, 1, 1], dtype: .float32),
+            "prompt_encoder.mask_downscaling.0.weight": MLXArray.zeros([4, 1, 2, 2], dtype: .float32),
+        ]
+        let converted = SAM3DBodyCheckpoint.sanitize(oihwInputs, config: model.configuration, metadata: ["format": "mlx"], expectedKeys: expectedKeys)
+        #expect(converted["backbone.encoder.embeddings.patch_embeddings.weight"]?.shape == [32, 8, 8, 3])
+        #expect(converted["ray_cond_emb.conv.weight"]?.shape == [32, 1, 1, 131])
+        #expect(converted["prompt_encoder.mask_downscaling.0.weight"]?.shape == [4, 2, 2, 1])
+
+        let preserved = SAM3DBodyCheckpoint.sanitize(converted, config: model.configuration, metadata: ["format": "mlx"], expectedKeys: expectedKeys)
+        #expect(preserved["backbone.encoder.embeddings.patch_embeddings.weight"]?.shape == [32, 8, 8, 3])
+        #expect(preserved["ray_cond_emb.conv.weight"]?.shape == [32, 1, 1, 131])
+        #expect(preserved["prompt_encoder.mask_downscaling.0.weight"]?.shape == [4, 2, 2, 1])
+    }
+}

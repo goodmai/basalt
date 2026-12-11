@@ -362,3 +362,76 @@ struct SAM3VideoModelTests {
         #expect(maxDiff < 1e-5)
     }
 }
+
+@Suite("SAM3Checkpoint MLX-metadata PyTorch OIHW Conv2d and ConvTransposed2d transposition (#1260)", .serialized)
+struct SAM3MLXConvTranspositionTests {
+    @Test("SAM3Checkpoint transposes PyTorch OIHW Conv2d and IOHW ConvTransposed2d weights even when metadata format is mlx and runs forward pass")
+    func mlxFormatTransposesPyTorchConvsAndRunsForward() throws {
+        let model = try #require(try TinyModel.make(.sam3Video) as? SAM3VideoModel)
+        let flat = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
+
+        var mixedOIHW: [String: MLXArray] = [:]
+        for (key, value) in flat {
+            if value.ndim == 4, key.hasSuffix(".weight") {
+                if key.hasSuffix("upscale_conv1.weight")
+                    || key.hasSuffix("upscale_conv2.weight")
+                    || key.hasSuffix("scale_layers.0.weight")
+                    || key.hasSuffix("scale_layers.2.weight") {
+                    mixedOIHW[key] = value.transposed(3, 0, 1, 2)
+                } else {
+                    mixedOIHW[key] = value.transposed(0, 3, 1, 2)
+                }
+            } else {
+                mixedOIHW[key] = value
+            }
+        }
+
+        let sanitized = model.sanitize(weights: mixedOIHW, metadata: ["format": "mlx"])
+        for (key, expected) in flat where expected.ndim == 4 && key.hasSuffix(".weight") {
+            let actual = try #require(sanitized[key], "missing \(key)")
+            #expect(actual.shape == expected.shape, "shape mismatch for \(key)")
+        }
+
+        let target = try #require(try TinyModel.make(.sam3Video) as? SAM3VideoModel)
+        target.update(parameters: ModuleParameters.unflattened(sanitized))
+        let frames = MLXRandom.normal([1, 16, 16, 3], dtype: .float32, key: MLXRandom.key(12609))
+        let out = target(frames, cache: nil)
+        let refOut = model(frames, cache: nil)
+        eval(out, refOut)
+        #expect(out.shape == refOut.shape)
+        #expect(abs(out - refOut).max().item(Float.self) < 1e-5)
+
+        let preserved = model.sanitize(weights: flat, metadata: ["format": "mlx"])
+        for (key, expected) in flat where expected.ndim == 4 && key.hasSuffix(".weight") {
+            #expect(preserved[key]?.shape == expected.shape, "already-OHWI altered for \(key)")
+        }
+    }
+
+    @Test("SAM3Checkpoint fallback shape disambiguation handles both PyTorch OIHW and MLX OHWI when metadata format is mlx without expectedShapes")
+    func fallbackShapeDisambiguationWithMLXMetadata() throws {
+        let model = try #require(try TinyModel.make(.sam3Video) as? SAM3VideoModel)
+        let expectedKeys: Set<String> = [
+            "vision_encoder.backbone.embeddings.patch_embeddings.projection.weight",
+            "mask_decoder.upscale_conv1.weight",
+            "vision_encoder.neck.fpn_layers.0.proj2.weight",
+            "memory_encoder.feature_projection.weight",
+        ]
+        let oihwInputs: [String: MLXArray] = [
+            "detector_model.vision_encoder.backbone.embeddings.patch_embeddings.projection.weight": MLXArray.zeros([32, 3, 4, 4], dtype: .float32),
+            "tracker_model.mask_decoder.upscale_conv1.weight": MLXArray.zeros([32, 8, 2, 2], dtype: .float32),
+            "detector_model.vision_encoder.neck.fpn_layers.0.proj2.weight": MLXArray.zeros([32, 32, 3, 3], dtype: .float32),
+            "tracker_model.memory_encoder.feature_projection.weight": MLXArray.zeros([32, 32, 1, 1], dtype: .float32),
+        ]
+        let converted = SAM3Checkpoint.sanitize(oihwInputs, config: model.configuration, metadata: ["format": "mlx"], expectedKeys: expectedKeys)
+        #expect(converted["vision_encoder.backbone.embeddings.patch_embeddings.projection.weight"]?.shape == [32, 4, 4, 3])
+        #expect(converted["mask_decoder.upscale_conv1.weight"]?.shape == [8, 2, 2, 32])
+        #expect(converted["vision_encoder.neck.fpn_layers.0.proj2.weight"]?.shape == [32, 3, 3, 32])
+        #expect(converted["memory_encoder.feature_projection.weight"]?.shape == [32, 1, 1, 32])
+
+        let preserved = SAM3Checkpoint.sanitize(converted, config: model.configuration, metadata: ["format": "mlx"], expectedKeys: expectedKeys)
+        #expect(preserved["vision_encoder.backbone.embeddings.patch_embeddings.projection.weight"]?.shape == [32, 4, 4, 3])
+        #expect(preserved["mask_decoder.upscale_conv1.weight"]?.shape == [8, 2, 2, 32])
+        #expect(preserved["vision_encoder.neck.fpn_layers.0.proj2.weight"]?.shape == [32, 3, 3, 32])
+        #expect(preserved["memory_encoder.feature_projection.weight"]?.shape == [32, 1, 1, 32])
+    }
+}

@@ -308,3 +308,100 @@ extension VideoImage1254Tests {
         ]
     }
 }
+
+@Suite("VideoDiTCheckpointCompat MACaQ manifest remapping and filtering for LTX-2.5 (#1254)", .serialized)
+struct VideoDiTMACaQCompatTests {
+    private static func writeFixture(in root: URL) throws -> Data {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let specJSON: [String: Any] = [
+            "bits": 4, "group_size": 64, "hadamard_block": 64,
+            "has_bias": true, "mode": "affine", "scale_dtype": "bfloat16",
+        ]
+        let configJSON: [String: Any] = [
+            "model_type": "ltx_2_5_av", "video_dit": true, "hidden_size": 64,
+            "num_attention_heads": 4, "num_hidden_layers": 1, "intermediate_size": 128,
+            "video_channels": 8, "audio_channels": 64, "vocab_size": 64,
+            "macaq_quantization": [
+                "version": 1,
+                "alpha": 0.5,
+                "modules": [
+                    "audio_proj_in": specJSON,
+                    "prompt_adaln.linear": specJSON,
+                    "proj_in": specJSON,
+                    "transformer_blocks.0.attn1.to_q": specJSON,
+                    "transformer_blocks.0.attn1.to_out.0": specJSON,
+                    "transformer_blocks.0.ff.net.0.proj": specJSON,
+                ],
+            ],
+        ]
+        let cfgData = try JSONSerialization.data(withJSONObject: configJSON, options: [.sortedKeys])
+        try cfgData.write(to: root.appending(component: "config.json"))
+        let (outW, outS, outB) = MLX.quantized(
+            MLXRandom.normal([64, 64], dtype: .bfloat16, key: MLXRandom.key(12545)),
+            groupSize: 64, bits: 4, mode: .affine)
+        let (audW, audS, audB) = MLX.quantized(
+            MLXRandom.normal([64, 64], dtype: .bfloat16, key: MLXRandom.key(12546)),
+            groupSize: 64, bits: 4, mode: .affine)
+        let tensors: [String: MLXArray] = [
+            "transformer_blocks.0.attn1.to_out.0.weight": outW,
+            "transformer_blocks.0.attn1.to_out.0.scales": outS,
+            "transformer_blocks.0.attn1.to_out.0.biases": try #require(outB),
+            "transformer_blocks.0.attn1.to_out.0.pre_scale": MLXArray.ones([64], dtype: .bfloat16),
+            "transformer_blocks.0.attn1.to_out.0.bias": MLXArray.zeros([64], dtype: .bfloat16),
+            "transformer_blocks.0.ff.net.0.proj.weight": MLXArray.zeros([4096, 512], dtype: .uint32),
+            "transformer_blocks.0.ff.net.0.proj.scales": MLXArray.ones([4096, 64], dtype: .bfloat16),
+            "transformer_blocks.0.ff.net.0.proj.biases": MLXArray.zeros([4096, 64], dtype: .bfloat16),
+            "transformer_blocks.0.ff.net.0.proj.pre_scale": MLXArray.ones([4096], dtype: .bfloat16),
+            "audio_proj_in.weight": audW,
+            "audio_proj_in.scales": audS,
+            "audio_proj_in.biases": try #require(audB),
+            "audio_proj_in.pre_scale": MLXArray.ones([64], dtype: .bfloat16),
+            "audio_proj_in.bias": MLXArray.zeros([64], dtype: .bfloat16),
+        ]
+        try MLX.save(arrays: tensors, metadata: ["format": "mlx"], url: root.appending(component: "model.safetensors"))
+        return cfgData
+    }
+
+    @Test("VideoDiTCheckpointCompat filters extra keys like audio_proj_in and mismatched shapes when loading CausalVideoDiTModule")
+    func macaqManifestRemapAndFilterForCausalVideoDiT() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ltx25-macaq-causal-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        _ = try Self.writeFixture(in: root)
+        #expect(LTX25CheckpointSanitizer.mapCausalModulePath("proj_in") == "patch_in")
+
+        let (_, ditCfg) = try VideoDiTConfig.load(from: root, identifier: "goodmai/LTX-2.5-PV-MACaQ-4bit-Affine-MLX")
+        let causal = CausalVideoDiTModule(config: ditCfg)
+        try VideoDiTCheckpointCompat.loadWeightsIfPresent(in: root, into: causal)
+        let named = Dictionary(causal.namedModules(), uniquingKeysWith: { first, _ in first })
+        #expect(named["blocks.0.out_proj"] is MACaQQuantizedLinear)
+        #expect(named["blocks.0.mlp_in"] is Linear && !(named["blocks.0.mlp_in"] is any Quantized))
+        #expect(named["patch_in"] is Linear && !(named["patch_in"] is any Quantized))
+
+        let noise = MLXRandom.normal([1, 4, ditCfg.latentChannels], dtype: .float32, key: MLXRandom.key(12547))
+        let cond = MLXRandom.normal([1, ditCfg.hiddenSize], dtype: .float32, key: MLXRandom.key(12548))
+        let pred = causal.predictVelocity(causal.modulatedInput(noise, timestep: 0.5, pooledCond: cond), pooledCond: cond, staWindow: nil)
+        eval(pred.velocity, pred.audio)
+        #expect(pred.velocity.asArray(Float.self).allSatisfy { $0.isFinite })
+    }
+
+    @Test("VideoDiTCheckpointCompat remaps audio_proj_in and skips extra manifest keys when loading LTX25AVDiTModel")
+    func macaqManifestRemapAndFilterForAVDiT() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ltx25-macaq-avdit-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cfgData = try Self.writeFixture(in: root)
+        #expect(LTX25CheckpointSanitizer.mapAVDiTModulePath("audio_proj_in") == "audio_in")
+
+        let avModel = try LTX25AVDiTModel(configurationData: cfgData)
+        try VideoDiTCheckpointCompat.loadWeightsIfPresent(in: root, into: avModel)
+        let named = Dictionary(avModel.namedModules(), uniquingKeysWith: { first, _ in first })
+        #expect(named["blocks.0.out_proj"] is MACaQQuantizedLinear)
+        #expect(named["audio_in"] is MACaQQuantizedLinear)
+
+        let vLat = MLXRandom.normal([1, 4, 8], dtype: .float32, key: MLXRandom.key(12549))
+        let aLat = MLXRandom.normal([1, 2, 64], dtype: .float32, key: MLXRandom.key(12550))
+        let txt = MLXRandom.normal([1, 3, 64], dtype: .float32, key: MLXRandom.key(12551))
+        let out = avModel.predictAudioVideoVelocity(videoLatents: vLat, audioLatents: aLat, textTokens: txt, timestep: 0.5)
+        eval(out.videoVelocity, out.audioVelocity)
+        #expect(out.videoVelocity.asArray(Float.self).allSatisfy { $0.isFinite })
+    }
+}

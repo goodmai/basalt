@@ -197,8 +197,14 @@ extension SAM3VideoModel {
     }
 
     public func sanitize(weights: [String: MLXArray], metadata: [String: String]) -> [String: MLXArray] {
-        let expected = Set(parameters().flattened().map(\.0))
-        return SAM3Checkpoint.sanitize(weights, config: configuration, metadata: metadata, expectedKeys: expected)
+        let expectedShapes = Dictionary(uniqueKeysWithValues: parameters().flattened().map { ($0.0, $0.1.shape) })
+        return SAM3Checkpoint.sanitize(
+            weights,
+            config: configuration,
+            metadata: metadata,
+            expectedKeys: Set(expectedShapes.keys),
+            expectedShapes: expectedShapes
+        )
     }
 
     public static func registerAliases() async {
