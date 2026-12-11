@@ -329,7 +329,7 @@ private enum SafetensorsHeaderReader {
         root: [String: Any], payloadStart: Int64, payloadBytes: Int64, shardID: String, path: String
     ) throws(BasaltError) -> (tensors: [TensorDescriptor], metadata: [String: String]) {
         var metadata: [String: String] = [:]
-        if let rawMeta = root["__metadata__"] {
+        if let rawMeta = root["__metadata__"], !(rawMeta is NSNull) {
             guard let typedMeta = rawMeta as? [String: String] else {
                 throw .weightsCorrupted(path: path, reason: "malformed __metadata__ in safetensors header")
             }
@@ -504,6 +504,9 @@ extension TopologyClassifier {
     private static func splitQuantSuffix(_ path: String) -> (base: String, suffix: String)? {
         for suffix in quantSuffixes where path.hasSuffix(suffix) {
             return (String(path.dropLast(suffix.count)), suffix)
+        }
+        if path.hasSuffix("_proj_scale") {
+            return (String(path.dropLast("_scale".count)), ".scales")
         }
         return nil
     }

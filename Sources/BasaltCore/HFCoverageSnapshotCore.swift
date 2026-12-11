@@ -75,7 +75,7 @@ extension HFSupportedModalities {
 
     private static let modelTypeModalityMap: [String: HFSupportedModalities] = [
         "whisper": .automaticSpeechRecognition, "parakeet_tdt": .automaticSpeechRecognition,
-        "nemotron_transcribe": .automaticSpeechRecognition,
+        "nemotron_transcribe": .automaticSpeechRecognition, "cohere_asr_v2": .automaticSpeechRecognition,
         "kokoro_82m": .textToSpeech, "zonos3_mini": .textToSpeech, "f5_tts": .textToSpeech,
         "cosyvoice3": .textToSpeech, "qwen3_tts": .textToSpeech, "chatterbox": .textToSpeech,
         "pocket_tts": .textToSpeech, "soprano_80m": .textToSpeech,
@@ -410,7 +410,7 @@ public enum HFReadinessClassifier {
         "lfm2-vl", "lfm3", "lfm-3", "lfm3_moe", "lfm-3-moe", "lfm3_vl", "lfm3-vl", "lfm3_audio", "lfm3-audio",
         "lfm3_omni", "lfm3-omni", "mimo", "mimo_v2_flash", "mimo-v2-flash", "minimax", "minimax_m1", "minimax-m1",
         "minimax_m2", "minimax-m2", "falcon_h1", "falcon-h1", "bitnet", "bitnet_b1_58", "bitnet-b1.58", "smollm3",
-        "ernie4_5", "baichuan_m1", "exaone4", "gpt_oss", "olmoe", "olmo2", "olmo3", "bailing_moe", "bailing_hybrid",
+        "ernie4_5", "baichuan_m1", "exaone4", "gpt_oss", "ergo", "olmoe", "olmo2", "olmo3", "bailing_moe", "bailing_hybrid",
         "nemotron_h", "nemotron_lightning", "nemotron-lightning", "jamba", "mamba2", "mamba3", "mamba_3", "mamba-3",
         "gdn2", "gated_deltanet_2", "gated-deltanet-2", "rwkv7", "xlstm", "retnet", "flint", "ouro", "huginn_raven",
         "iquestpltcoder", "inkling2", "inkling2_loop", "ricursive", "rcr", "ripple", "muse_glimmer", "muse_glimmer_text",
@@ -423,7 +423,7 @@ public enum HFReadinessClassifier {
         "hunyuan_v1_dense", "hy_v3", "paligemma", "idefics3", "smolvlm", "fastvlm", "llava_qwen2", "pixtral", "ttt",
         "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
-        "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "kokoro_82m",
+        "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
         "zonos3_mini", "f5_tts", "cosyvoice3",
     ]
 
@@ -453,7 +453,7 @@ public enum HFReadinessClassifier {
     private static let modalityIDMarkers: [HFSupportedModalities: [String]] = [
         .textToImage: ["flux", "z-image", "sana", "iris-3b", "hidream", "seedvr2", "fibo", "step1x", "bonsai-image"],
         .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3", "qwen3-tts", "chatterbox", "pocket-tts", "soprano"],
-        .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron"],
+        .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron", "cohere-transcribe"],
         .featureExtraction: ["bge", "minilm", "nomic", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov3"],
         .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio"],
     ]

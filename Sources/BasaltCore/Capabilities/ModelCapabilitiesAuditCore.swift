@@ -45,7 +45,7 @@ public enum ModelCapabilitiesAuditCore {
     public static let expectedKVRefusingImplementedTypes: Set<String> = [
         "gemma2", "apertus", "bitnet", "glm4_moe_lite", "gemma3n", "baichuan_m1",
         "deepseek_v3", "deepseek-v3", "bailing_hybrid", "raon1_nano", "raon1_mini",
-        "paddleocr_vl", "deepseekocr", "deepseekocr_2", "whisper", "parakeet_tdt",
+        "paddleocr_vl", "deepseekocr", "deepseekocr_2", "whisper", "parakeet_tdt", "cohere_asr_v2",
         "llada", "nemotron_labs_diffusion", "flung", "flung_8b", "flung-8b", "photon",
         "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_latent", "qwen4_edge",
         "qwen4_moe", "qwen4_moe_text", "alice_ai", "alice-ai", "rwkv7", "xlstm",

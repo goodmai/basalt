@@ -99,6 +99,9 @@ public actor MemoryEvaluator {
                 directory: localDir, modelId: modelId, resources: resources,
                 contextLength: contextLength, kvPrecision: kvPrecision, kvZones: kvZones)
         }
+        if let ergoDef = ModelFitAnalyzer.ergoDefinition(for: modelId) {
+            return evaluate(definition: ergoDef, resources: resources, contextLength: contextLength, kvPrecision: kvPrecision, kvZones: kvZones)
+        }
         return evaluateHeuristic(modelId: modelId, resources: resources, contextLength: contextLength, kvPrecision: kvPrecision, kvZones: kvZones)
     }
 

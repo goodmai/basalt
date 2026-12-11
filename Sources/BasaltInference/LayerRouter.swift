@@ -23,8 +23,8 @@ struct LayerRouter {
             return resolveHyperConnectionRouter(moePath: moePath, layerPath: layerPath, hc: hc, modules: modules, parameters: parameters)
         }
         let normEntry = resolveNormEntry(layerPath: layerPath, modules: modules, parameters: parameters)
-        if let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).router.gate"]) as? Linear, let (norm, weight) = normEntry {
-            let expertBias = parameters["\(moePath).expert_bias"]
+        if let gate = (modules["\(moePath).gate"] ?? modules["\(moePath).gate.linear"] ?? modules["\(moePath).router.gate"]) as? Linear, let (norm, weight) = normEntry {
+            let expertBias = parameters["\(moePath).expert_bias"] ?? parameters["\(moePath).gate.e_score_correction_bias"]
             return (LayerRouter { hidden in
                 guard hidden.size == hidden.dim(-1), weight.map({ hidden.dim(-1) == $0.dim(0) }) ?? true else { return nil }
                 let normed = norm(hidden)
@@ -62,7 +62,7 @@ struct LayerRouter {
         modules: [String: Module],
         parameters: [String: MLXArray]
     ) -> (any UnaryLayer, MLXArray?)? {
-        let normNames = ["post_attention_layernorm", "ffn_norm", "pre_feedforward_layernorm_2", "norm"]
+        let normNames = ["pre_feedforward_layernorm", "ffn_norm", "pre_feedforward_layernorm_2", "post_attention_layernorm", "norm"]
         return normNames.lazy.compactMap { name -> (any UnaryLayer, MLXArray?)? in
             guard let norm = modules["\(layerPath).\(name)"] as? any UnaryLayer else { return nil }
             let rawWeight = parameters["\(layerPath).\(name).weight"]

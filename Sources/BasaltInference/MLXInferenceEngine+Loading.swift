@@ -52,6 +52,7 @@ extension MLXInferenceEngine {
             )
         }
         await registry.registerModelType(WhisperModel.modelType) { data in try WhisperModel(configurationData: data) }
+        await registry.registerModelType(CohereAsrV2Model.modelType) { data in try CohereAsrV2Model(configurationData: data) }
         await VLMTypeRegistry.shared.registerModelType(PaddleOCRVL.modelType) { data in
             PaddleOCRVL(try JSONDecoder.json5().decode(PaddleOCRVLConfiguration.self, from: data))
         }
@@ -92,6 +93,7 @@ extension MLXInferenceEngine {
         await GigaChat4Model.registerAliases()
         await GigaChat35OmniModel.registerAliases()
         await DeepseekV4Model.registerAliases()
+        await ErgoModel.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {

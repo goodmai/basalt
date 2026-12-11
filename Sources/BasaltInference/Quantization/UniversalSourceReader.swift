@@ -159,25 +159,15 @@ package enum UniversalSourceReader {
                 totalBytes: bytes,
                 requiresCanonicalDecode: true)
         }
-        if quantMethod == "mxfp8" || mode == "mxfp8" || (quantMethod == "fp8" && hasWeightScaleInv(in: directory)) {
-            let isHF = hasWeightScaleInv(in: directory) || ((quantMethod == "mxfp8" || quantMethod == "fp8") && quant["mode"] == nil)
-            return DetectedSourceCheckpoint(
-                format: isHF ? "hf:mxfp8" : "mxfp8",
-                effectiveBPW: 8.25,
-                totalBytes: bytes,
-                requiresCanonicalDecode: true)
-        }
-        if mode == "mxfp4" {
-            return DetectedSourceCheckpoint(format: "mxfp4", effectiveBPW: 4.25, totalBytes: bytes, requiresCanonicalDecode: true)
-        }
-        if mode == "nf4" {
-            return DetectedSourceCheckpoint(format: "nf4:\(group)", effectiveBPW: 4.0 + 16.0 / Double(max(1, group)), totalBytes: bytes, requiresCanonicalDecode: true)
-        }
-        if mode == "nvfp4" {
-            let hasGlobal = hasGlobalScale(in: directory, quant: quant)
-            return DetectedSourceCheckpoint(
-                format: hasGlobal ? "nvfp4+global" : "nvfp4",
-                effectiveBPW: 4.5, totalBytes: bytes, requiresCanonicalDecode: true)
+        if let special = detectFloatingOrFourBitQuant(
+            quantMethod: quantMethod,
+            mode: mode,
+            group: group,
+            quant: quant,
+            at: directory,
+            bytes: bytes
+        ) {
+            return special
         }
         return DetectedSourceCheckpoint(
             format: "affine:\(bits):\(group)",
