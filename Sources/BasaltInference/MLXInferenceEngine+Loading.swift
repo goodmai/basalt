@@ -525,6 +525,9 @@ extension MLXInferenceEngine {
         if Flux3KleinLoader.isRealFlux3Directory(directory) {
             return (true, Flux3KleinConfiguration.modelType)
         }
+        if Ideogram46Loader.isIdeogram46Directory(directory) {
+            return (true, Ideogram46Configuration.modelType)
+        }
         return (false, nil)
     }
 

@@ -454,7 +454,7 @@ extension ArchitectureIntrospector {
         let ropeType = (fullObj?["rope_type"]?.stringValue ?? fullObj?["type"]?.stringValue ?? "").lowercased()
         let theta = fullObj?["rope_theta"]?.doubleValue ?? IntrospectorConfigReader.double(forKeys: ["rope_theta"], in: config)
         let partial = resolvePartialRotaryFactor(fullObj: fullObj, buckets: buckets, headDim: headDim, config: config)
-        if let mrope = fullObj?["mrope_section"]?.arrayValue?.compactMap(\.intValue), !mrope.isEmpty {
+        if let mrope = (fullObj?["mrope_section"] ?? config?.rawFields["mrope_section"])?.arrayValue?.compactMap(\.intValue), !mrope.isEmpty {
             return PositionalEncodingSpec(kind: .mrope, ropeTheta: theta, partialRotaryFactor: partial, mropeSection: mrope)
         }
         if ropeType.contains("yarn") { return PositionalEncodingSpec(kind: .yarn, ropeTheta: theta, partialRotaryFactor: partial, yarnFactor: fullObj?["factor"]?.doubleValue) }
@@ -536,7 +536,7 @@ extension ArchitectureIntrospector {
         let latentCh = IntrospectorConfigReader.int(forKeys: ["latent_channels", "in_channels", "video_channels"], in: config)
         let caps = VideoDiTModalCapabilities(hasAdaLN: hasAdaLN, hasCrossAttention: hasCross, hasAudioTrack: hasAudio, hasTemporalMix: hasTemporal, latentChannels: latentCh)
         let hidden = topEntries.first { $0.basePath.lowercased() == "final_norm" }?.descriptor.shape.first
-        return (MultimodalTowerSpec(modality: .videoDiT, prefix: "blocks", layerCount: layerResults.count, hiddenSize: hidden, hasProjector: roots.contains("cond_in"), details: .videoDiT(caps)), unmapped)
+        return (MultimodalTowerSpec(modality: .videoDiT, prefix: "blocks", layerCount: layerResults.count, hiddenSize: hidden, hasProjector: roots.contains("cond_in") || roots.contains("llm_cond_proj"), details: .videoDiT(caps)), unmapped)
     }
 
     private func detectDuplexSpeechTower(entries: [IndexedLayerEntry], layerResults: [LayerInspectionResult]) -> (tower: MultimodalTowerSpec?, unmapped: [String]) {

@@ -332,6 +332,10 @@ extension MLXInferenceEngine {
             logger.info("Kandinsky-ImageSR-2.0 super-resolution transformer: \(directory.lastPathComponent) loaded")
             return kandinsky
         }
+        if let ideogram46 = try await Ideogram46Loader.loadContainer(from: directory) {
+            logger.info("Ideogram-4.6-dev image transformer: \(directory.lastPathComponent) loaded")
+            return ideogram46
+        }
         return nil
     }
 }

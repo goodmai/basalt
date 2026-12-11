@@ -294,8 +294,9 @@ extension ArchitectureIntrospector {
         "ref_patch_in", "text_proj", "vel_head", "adaln_proj", "magic_prompt_proj",
         "patchify_proj", "audio_patchify_proj", "caption_projection", "audio_caption_projection",
         "adaln_single", "audio_adaln_single", "audio_proj_out", "duration_head",
-        "patch_embed", "a_embed", "c_embed", "timestep_embed", "final_layer",
-        "x_embedder", "context_embedder", "time_text_embed", "norm_out",
+        "patch_embed", "a_embed", "c_embed", "timestep_embed", "final_layer", "t_embedding",
+        "x_embedder", "context_embedder", "time_text_embed", "norm_out", "input_proj", "ref_latent_proj",
+        "llm_cond_proj", "llm_cond_norm", "embed_image_indicator", "reference_latent_indicator",
     ]
     static let duplexRootTokens: Set<String> = ["mimi", "depformer", "text_emb", "emb", "text_linear", "out_norm"]
     static let draftTokens: Set<String> = ["mtp", "draft", "draft_head", "spec_head", "eagle"]
@@ -441,7 +442,7 @@ extension ArchitectureIntrospector {
         if let configured = IntrospectorConfigReader.int(forKeys: ["hidden_size", "d_model", "n_embd", "encoder_dim"], in: config), configured > 0 { return configured }
         let normKeys: Set<String> = [
             "input_layernorm", "post_attention_layernorm", "operator_norm", "norm1", "norm2",
-            "norm", "ln_1", "self_norm", "pre_norm", "post_norm", "self_attn.pre_norm",
+            "norm", "ln_1", "self_norm", "pre_norm", "post_norm", "self_attn.pre_norm", "attention_norm1",
         ]
         for index in buckets.layerEntries.keys.sorted() {
             if let hit = (buckets.layerEntries[index] ?? []).first(where: { $0.descriptor.shape.count == 1 && normKeys.contains($0.subpath.lowercased()) }) {

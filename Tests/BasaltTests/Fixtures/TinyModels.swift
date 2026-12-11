@@ -10,7 +10,7 @@ enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
         case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, ideogram46, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta, sam3Video, sam3DBody, universalBrainBase, flux3Klein, kandinskyImageSR2, magentaRealtime3
 
-        var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta && self != .sam3Video && self != .sam3DBody && self != .universalBrainBase && self != .flux3Klein && self != .kandinskyImageSR2 && self != .magentaRealtime3 }
+        var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta && self != .sam3Video && self != .sam3DBody && self != .universalBrainBase && self != .ideogram46 && self != .flux3Klein && self != .kandinskyImageSR2 && self != .magentaRealtime3 }
 
         func model(_ config: Data) throws -> any LanguageModel {
             let decoder = JSONDecoder.json5()

@@ -5,74 +5,6 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 
-struct Ideogram46Gates {
-    let shiftMSA: MLXArray
-    let scaleMSA: MLXArray
-    let gateMSA: MLXArray
-    let shiftMLP: MLXArray
-    let scaleMLP: MLXArray
-    let gateMLP: MLXArray
-}
-
-final class Ideogram46DiTBlock: Module {
-    let dimensions: Int
-    let heads: Int
-    let scale: Float
-    @ModuleInfo(key: "norm1") var norm1: RMSNorm
-    @ModuleInfo(key: "qkv") var qkv: Linear
-    @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
-    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
-    @ModuleInfo(key: "out_proj") var outProj: Linear
-    @ModuleInfo(key: "norm2") var norm2: RMSNorm
-    @ModuleInfo(key: "mlp_in") var mlpIn: Linear
-    @ModuleInfo(key: "mlp_out") var mlpOut: Linear
-
-    init(dimensions: Int, heads: Int, intermediate: Int) {
-        let headDim = dimensions / heads
-        self.dimensions = dimensions
-        self.heads = heads
-        self.scale = 1.0 / Float(headDim).squareRoot()
-        self._norm1.wrappedValue = RMSNorm(dimensions: dimensions)
-        self._qkv.wrappedValue = Linear(dimensions, dimensions * 3, bias: false)
-        self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
-        self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: 1e-6)
-        self._outProj.wrappedValue = Linear(dimensions, dimensions, bias: false)
-        self._norm2.wrappedValue = RMSNorm(dimensions: dimensions)
-        self._mlpIn.wrappedValue = Linear(dimensions, intermediate, bias: false)
-        self._mlpOut.wrappedValue = Linear(intermediate, dimensions, bias: false)
-    }
-
-    func forwardCausal(_ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?) -> MLXArray {
-        let b = x.dim(0)
-        let n = x.dim(1)
-        let hd = dimensions / heads
-        let parts = qkv(norm1(x)).reshaped(b, n, 3, heads, hd).transposed(2, 0, 3, 1, 4)
-        let q = qNorm(parts[0])
-        let k = kNorm(parts[1])
-        let attn = attentionWithCacheUpdate(
-            queries: q, keys: k, values: parts[2], cache: cache, scale: scale, mask: mask
-        ).transposed(0, 2, 1, 3).reshaped(b, n, dimensions)
-        let h = x + outProj(attn)
-        return h + mlpOut(geluApproximate(mlpIn(norm2(h))))
-    }
-
-    func forwardDiT(_ x: MLXArray, gates: Ideogram46Gates) -> MLXArray {
-        let b = x.dim(0)
-        let n = x.dim(1)
-        let hd = dimensions / heads
-        let mod1 = norm1(x) * (1.0 + gates.scaleMSA) + gates.shiftMSA
-        let parts = qkv(mod1).reshaped(b, n, 3, heads, hd).transposed(2, 0, 3, 1, 4)
-        let q = qNorm(parts[0])
-        let k = kNorm(parts[1])
-        let attn = MLXFast.scaledDotProductAttention(
-            queries: q, keys: k, values: parts[2], scale: scale, mask: .none
-        ).transposed(0, 2, 1, 3).reshaped(b, n, dimensions)
-        let h = x + gates.gateMSA * outProj(attn)
-        let mod2 = norm2(h) * (1.0 + gates.scaleMLP) + gates.shiftMLP
-        return h + gates.gateMLP * mlpOut(geluApproximate(mlpIn(mod2)))
-    }
-}
-
 public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
     public static let modelType = Ideogram46Configuration.modelType
     public static let supportedModelTypes = Ideogram46Configuration.supportedModelTypes
@@ -80,41 +12,37 @@ public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
     public let configuration: Ideogram46Configuration
     public var vocabularySize: Int { configuration.vocabSize }
     public var kvHeads: [Int] { Array(repeating: configuration.numAttentionHeads, count: configuration.totalBlocks) }
-    public var loraLayers: [Module] { blocks }
+    public var loraLayers: [Module] { layers }
 
-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
-    @ModuleInfo(key: "patch_in") var patchIn: Conv2d
-    @ModuleInfo(key: "ref_patch_in") var refPatchIn: Conv2d
-    @ModuleInfo(key: "text_proj") var textProj: Linear
-    @ModuleInfo(key: "time_proj") var timeProj: Linear
+    @ModuleInfo(key: "embed_image_indicator") var embedImageIndicator: Embedding
+    @ModuleInfo(key: "reference_latent_indicator") var referenceLatentIndicator: Embedding
+    @ModuleInfo(key: "input_proj") var inputProj: Linear
+    @ModuleInfo(key: "ref_latent_proj") var refLatentProj: Linear
+    @ModuleInfo(key: "llm_cond_norm") var llmCondNorm: RMSNorm
+    @ModuleInfo(key: "llm_cond_proj") var llmCondProj: Linear
+    @ModuleInfo(key: "t_embedding") var tEmbedding: Ideogram46TimestepEmbedding
     @ModuleInfo(key: "adaln_proj") var adalnProj: Linear
-    @ModuleInfo(key: "blocks") var blocks: [Ideogram46DiTBlock]
-    @ModuleInfo(key: "final_norm") var finalNorm: RMSNorm
-    @ModuleInfo(key: "vel_head") var velHead: Linear
-    @ModuleInfo(key: "lm_head") var lmHead: Linear
+    @ModuleInfo(key: "layers") var layers: [Ideogram46TransformerBlock]
+    @ModuleInfo(key: "final_layer") var finalLayer: Ideogram46FinalLayer
 
     public init(_ configuration: Ideogram46Configuration) {
         let cfg = configuration.validated()
         self.configuration = cfg
         let d = cfg.hiddenSize
-        let p = cfg.patchSize
-        self._embedTokens.wrappedValue = Embedding(embeddingCount: cfg.vocabSize, dimensions: d)
-        self._patchIn.wrappedValue = Conv2d(
-            inputChannels: cfg.latentChannels, outputChannels: d, kernelSize: IntOrPair(p), stride: IntOrPair(p)
+        self._embedImageIndicator.wrappedValue = Embedding(embeddingCount: 2, dimensions: d)
+        self._referenceLatentIndicator.wrappedValue = Embedding(embeddingCount: 2, dimensions: d)
+        self._inputProj.wrappedValue = Linear(cfg.inChannels, d, bias: true)
+        self._refLatentProj.wrappedValue = Linear(cfg.refInChannels, d, bias: true)
+        self._llmCondNorm.wrappedValue = RMSNorm(dimensions: cfg.llmFeaturesDim, eps: cfg.normEps)
+        self._llmCondProj.wrappedValue = Linear(cfg.llmFeaturesDim, d, bias: true)
+        self._tEmbedding.wrappedValue = Ideogram46TimestepEmbedding(dim: d)
+        self._adalnProj.wrappedValue = Linear(d, cfg.adalnDim, bias: true)
+        self._layers.wrappedValue = (0 ..< cfg.numLayers).map { _ in Ideogram46TransformerBlock(config: cfg) }
+        self._finalLayer.wrappedValue = Ideogram46FinalLayer(
+            hiddenSize: d, adalnDim: cfg.adalnDim, outChannels: cfg.outChannels, normEps: cfg.normEps
         )
-        self._refPatchIn.wrappedValue = Conv2d(
-            inputChannels: cfg.latentChannels, outputChannels: d, kernelSize: IntOrPair(p), stride: IntOrPair(p)
-        )
-        self._textProj.wrappedValue = Linear(cfg.textEmbedDim, d)
-        self._timeProj.wrappedValue = Linear(16 + cfg.pooledProjectionDim, d)
-        self._adalnProj.wrappedValue = Linear(d, d * 6)
-        self._blocks.wrappedValue = (0 ..< cfg.totalBlocks).map { _ in
-            Ideogram46DiTBlock(dimensions: d, heads: cfg.numAttentionHeads, intermediate: cfg.intermediateSize)
-        }
-        self._finalNorm.wrappedValue = RMSNorm(dimensions: d)
-        self._velHead.wrappedValue = Linear(d, p * p * cfg.outChannels)
-        self._lmHead.wrappedValue = Linear(d, cfg.vocabSize, bias: false)
         super.init()
+        train(false)
     }
 
     public convenience init(configurationData data: Data) throws {
@@ -122,72 +50,112 @@ public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
         self.init(decoded)
     }
 
+    public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
+        []
+    }
+
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        var h = embedTokens(inputs)
-        let mask = makeAttentionMask(n: h.dim(1), cache: cache?.first, windowSize: nil)
-        for (index, block) in blocks.enumerated() {
-            let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
-            h = block.forwardCausal(h, mask: mask, cache: layerCache)
+        let modelDType = embedImageIndicator.weight.dtype
+        let batch = inputs.ndim >= 2 ? inputs.dim(0) : 1
+        let seqLen = inputs.ndim >= 2 ? inputs.dim(1) : inputs.dim(0)
+        let latents: MLXArray
+        if inputs.ndim == 3, inputs.dim(-1) == configuration.inChannels, inputs.dtype.isFloatingPoint {
+            latents = inputs.asType(modelDType)
+        } else {
+            let ids = (inputs.ndim == 1 ? inputs.expandedDimensions(axis: 0) : inputs).asType(.float32)
+            let norm = (ids / Float(max(1, configuration.vocabSize))).expandedDimensions(axis: -1)
+            latents = broadcast(norm, to: [batch, seqLen, configuration.inChannels]).asType(modelDType)
         }
-        return lmHead(finalNorm(h))
+        let txt = MLXArray.zeros([batch, 1, configuration.llmFeaturesDim], dtype: modelDType)
+        let t = MLXArray.ones([batch], dtype: .float32)
+        return predictVelocity(
+            Ideogram46ForwardRequest(hiddenStates: latents, textFeatures: txt, timestep: t, gridHeight: 1, gridWidth: seqLen)
+        ).asType(.float32)
+    }
+
+    public func predictVelocity(_ req: Ideogram46ForwardRequest) -> MLXArray {
+        let modelDType = embedImageIndicator.weight.dtype
+        let txtIn = req.textFeatures.asType(modelDType)
+        let imgIn = req.hiddenStates.asType(modelDType)
+        let txtFlag = embedImageIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
+        let imgFlag = embedImageIndicator(MLXArray([Int32(1)]).reshaped(1, 1)).asType(modelDType)
+        let txtHidden = llmCondProj(llmCondNorm(txtIn)) + txtFlag
+        var imgHidden = inputProj(imgIn) + imgFlag
+        let nTxt = txtHidden.dim(1)
+        let nImg = imgHidden.dim(1)
+        var seq: MLXArray
+        let refLen: Int
+        if let ref = req.referenceLatents {
+            let refOff = referenceLatentIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
+            let refOn = referenceLatentIndicator(MLXArray([Int32(1)]).reshaped(1, 1)).asType(modelDType)
+            imgHidden = imgHidden + refOff
+            let refHidden = refLatentProj(ref.asType(modelDType)) + imgFlag + refOn
+            refLen = refHidden.dim(1)
+            seq = concatenated([txtHidden, imgHidden, refHidden], axis: 1)
+        } else {
+            refLen = 0
+            seq = concatenated([txtHidden, imgHidden], axis: 1)
+        }
+        let sinT = Ideogram46RoPE.timestepSinusoidal(req.timestep, dim: configuration.hiddenSize, dtype: modelDType)
+        let adalnEmb = adalnProj(MLXNN.silu(tEmbedding(sinT)))
+        let rope = Ideogram46RoPE.buildFrequencies(
+            layout: .init(textLen: nTxt, gridH: req.gridHeight, gridW: req.gridWidth, refLen: refLen),
+            headDim: configuration.attentionHeadDim,
+            mropeSection: configuration.mropeSection,
+            theta: configuration.ropeTheta
+        )
+        for layer in layers {
+            seq = layer(seq, adalnEmb: adalnEmb, cos: rope.cos, sin: rope.sin)
+        }
+        return finalLayer(seq[0..., nTxt ..< (nTxt + nImg), 0...], adalnEmb: adalnEmb)
     }
 
     public func predictFlowVelocity(
         latents: MLXArray,
         referenceLatents: MLXArray? = nil,
-        textTokens: MLXArray,
-        pooledText: MLXArray,
-        timestep: Float,
-        guidance: Float = 3.5
+        textFeatures: MLXArray,
+        timestep: Float
     ) -> MLXArray {
-        let patched = patchIn(latents)
-        let b = patched.dim(0)
-        let tokH = patched.dim(1)
-        let tokW = patched.dim(2)
-        let imgTokens = patched.reshaped(b, tokH * tokW, configuration.hiddenSize)
-        let txtTokens = textProj(textTokens)
-        let nTxt = txtTokens.dim(1)
-        let nImg = imgTokens.dim(1)
-        var seq = concatenated([txtTokens, imgTokens], axis: 1)
-        if let referenceLatents {
-            let refPatched = refPatchIn(referenceLatents)
-            let refTokens = refPatched.reshaped(b, refPatched.dim(1) * refPatched.dim(2), configuration.hiddenSize)
-            seq = concatenated([seq, refTokens], axis: 1)
-        }
-        let gates = buildStepGates(batch: b, pooledText: pooledText, timestep: timestep, guidance: guidance, dtype: seq.dtype)
-        for block in blocks {
-            seq = block.forwardDiT(seq, gates: gates)
-        }
-        let imgSlice = seq[0..., nTxt ..< (nTxt + nImg), 0...]
-        let rawVel = velHead(finalNorm(imgSlice))
         let p = configuration.patchSize
-        return rawVel
-            .reshaped(b, tokH, tokW, p, p, configuration.outChannels)
-            .transposed(0, 1, 3, 2, 4, 5)
-            .reshaped(b, tokH * p, tokW * p, configuration.outChannels)
+        let packed = Self.packLatents(latents, patchSize: p)
+        let gridH = max(1, latents.dim(1) / p)
+        let gridW = max(1, latents.dim(2) / p)
+        let packedRef = referenceLatents.map { adaptReferenceTokens(Self.packLatents($0, patchSize: p)) }
+        let vel = predictVelocity(
+            Ideogram46ForwardRequest(
+                hiddenStates: packed,
+                textFeatures: textFeatures,
+                timestep: MLXArray([timestep], [1]),
+                referenceLatents: packedRef,
+                gridHeight: gridH,
+                gridWidth: gridW
+            )
+        )
+        return Self.unpackLatents(vel, height: gridH * p, width: gridW * p, patchSize: p)
     }
 
     public func eulerStep(
         latents: MLXArray,
         referenceLatents: MLXArray? = nil,
-        textTokens: MLXArray,
-        pooledText: MLXArray,
+        textFeatures: MLXArray,
         timestep: Float,
         dt: Float
     ) -> MLXArray {
         let vel = predictFlowVelocity(
-            latents: latents, referenceLatents: referenceLatents,
-            textTokens: textTokens, pooledText: pooledText,
-            timestep: timestep
+            latents: latents, referenceLatents: referenceLatents, textFeatures: textFeatures, timestep: timestep
         )
         return latents + dt * vel
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        let sanitized = Ideogram46Sanitizer.sanitizeTransformerWeights(weights, config: configuration)
         let expected = Dictionary(parameters().flattened(), uniquingKeysWith: { first, _ in first })
-        let mapped = Ideogram46CheckpointSanitizer.sanitize(weights: weights, expected: expected)
-        FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
-        return mapped
+        var filtered: [String: MLXArray] = [:]
+        filtered.reserveCapacity(sanitized.count)
+        for (key, value) in sanitized where expected[key] != nil {
+            filtered[key] = value
+        }
+        return filtered
     }
 
     public static func registerAliases() async {
@@ -198,168 +166,122 @@ public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
         }
     }
 
-    private func buildStepGates(
-        batch: Int,
-        pooledText: MLXArray,
-        timestep: Float,
-        guidance: Float,
-        dtype: DType
-    ) -> Ideogram46Gates {
-        let timeEmb = broadcast(Self.sinusoidalEmbed16(timestep: timestep, guidance: guidance, dtype: dtype), to: [batch, 16])
-        let condIn = concatenated([timeEmb, pooledText.asType(dtype)], axis: -1)
-        let raw = adalnProj(MLXNN.silu(timeProj(condIn))).expandedDimensions(axis: 1)
-        let d = configuration.hiddenSize
-        return Ideogram46Gates(
-            shiftMSA: raw[0..., 0..., ..<d],
-            scaleMSA: 0.25 * tanh(raw[0..., 0..., d ..< (2 * d)]),
-            gateMSA: 0.5 + 0.5 * tanh(raw[0..., 0..., (2 * d) ..< (3 * d)]),
-            shiftMLP: raw[0..., 0..., (3 * d) ..< (4 * d)],
-            scaleMLP: 0.25 * tanh(raw[0..., 0..., (4 * d) ..< (5 * d)]),
-            gateMLP: 0.5 + 0.5 * tanh(raw[0..., 0..., (5 * d)...])
-        )
+    public static func packLatents(_ nhwc: MLXArray, patchSize: Int = 2) -> MLXArray {
+        let b = nhwc.dim(0)
+        let h = nhwc.dim(1)
+        let w = nhwc.dim(2)
+        let c = nhwc.dim(3)
+        let p = max(1, patchSize)
+        let ph = max(1, h / p)
+        let pw = max(1, w / p)
+        return nhwc
+            .reshaped(b, ph, p, pw, p, c)
+            .transposed(0, 1, 3, 2, 4, 5)
+            .reshaped(b, ph * pw, p * p * c)
     }
 
-    private static func sinusoidalEmbed16(timestep: Float, guidance: Float, dtype: DType) -> MLXArray {
-        var vals: [Float] = []
-        vals.reserveCapacity(16)
-        for idx in 0 ..< 4 {
-            let freq = Float(pow(2.0, Double(idx))) * Float.pi
-            vals.append(sin(timestep * freq))
-            vals.append(cos(timestep * freq))
+    public static func unpackLatents(_ tokens: MLXArray, height: Int, width: Int, patchSize: Int = 2) -> MLXArray {
+        let b = tokens.dim(0)
+        let p = max(1, patchSize)
+        let ph = max(1, height / p)
+        let pw = max(1, width / p)
+        let c = max(1, tokens.dim(2) / (p * p))
+        return tokens
+            .reshaped(b, ph, pw, p, p, c)
+            .transposed(0, 1, 3, 2, 4, 5)
+            .reshaped(b, ph * p, pw * p, c)
+    }
+
+    package func adaptReferenceTokens(_ packed: MLXArray) -> MLXArray {
+        let dim = packed.dim(2)
+        let target = configuration.refInChannels
+        if dim == target { return packed }
+        if dim < target {
+            let repeats = (target + dim - 1) / dim
+            return repeated(packed, count: repeats, axis: -1)[0..., 0..., ..<target]
         }
-        for idx in 0 ..< 4 {
-            let freq = Float(pow(2.0, Double(idx))) * 0.25 * Float.pi
-            vals.append(sin(guidance * freq))
-            vals.append(cos(guidance * freq))
-        }
-        return MLXArray(vals, [1, 16]).asType(dtype)
+        return packed[0..., 0..., ..<target]
     }
 }
 
-enum Ideogram46CheckpointSanitizer {
-    private static let prefixes = ["transformer.", "model.", "dit."]
-    private static let suffixes = [".weight", ".bias", ".scales", ".biases", ".global_scale"]
+package enum Ideogram46Sanitizer {
+    package static func hasRealIdeogram46Keys<C: Collection>(_ keys: C) -> Bool where C.Element == String {
+        var sawInputProj = false
+        var sawAdalnMod = false
+        var sawLLMCond = false
+        for raw in keys {
+            let k = stripOuterPrefix(raw)
+            if k.hasPrefix("input_proj.") || k.hasPrefix("embed_image_indicator.") { sawInputProj = true }
+            if k.contains(".adaln_modulation.") || k.hasPrefix("adaln_proj.") { sawAdalnMod = true }
+            if k.hasPrefix("llm_cond_proj.") || k.hasPrefix("llm_cond_norm.") { sawLLMCond = true }
+            if sawInputProj && (sawAdalnMod || sawLLMCond) { return true }
+        }
+        return false
+    }
 
-    static func sanitize(weights: [String: MLXArray], expected: [String: MLXArray]) -> [String: MLXArray] {
+    package static func sanitizeTransformerWeights(
+        _ weights: [String: MLXArray],
+        config: Ideogram46Configuration
+    ) -> [String: MLXArray] {
         var out: [String: MLXArray] = [:]
         out.reserveCapacity(weights.count)
-        var qkvBuckets: [String: [String: MLXArray]] = [:]
-        for rawKey in weights.keys.sorted() {
-            guard let tensor = weights[rawKey] else { continue }
-            if let target = expected[rawKey], let adapted = adaptTensor(tensor, to: target) {
-                out[rawKey] = adapted
-                continue
-            }
-            let stripped = stripPrefix(rawKey)
-            let (base, suffix) = splitSuffix(stripped)
-            if let qkv = splitQKVSlot(base: base) {
-                qkvBuckets[qkv.prefix + "|" + suffix, default: [:]][qkv.slot] = tensor
-                continue
-            }
-            let mapped = mapBase(base) + suffix
-            if let target = expected[mapped], let adapted = adaptTensor(tensor, to: target) {
-                out[mapped] = adapted
-            }
+        for (rawKey, value) in weights {
+            if isIgnoredNonTransformerKey(rawKey) { continue }
+            var key = stripOuterPrefix(rawKey)
+            key = normalizeOutProjectionWeightKey(key)
+            if isOutOfRangeLayerKey(key, config: config) { continue }
+            out[key] = value
         }
-        fuseQKV(buckets: qkvBuckets, expected: expected, into: &out)
         return out
     }
 
-    private static func fuseQKV(
-        buckets: [String: [String: MLXArray]],
-        expected: [String: MLXArray],
-        into out: inout [String: MLXArray]
-    ) {
-        for (bucket, parts) in buckets {
-            let split = bucket.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
-            guard split.count == 2 else { continue }
-            let key = "\(split[0]).qkv\(split[1])"
-            guard out[key] == nil, let q = parts["q"], let k = parts["k"], let v = parts["v"] else { continue }
-            let fused = concatenated([q, k, v], axis: 0)
-            if let target = expected[key], let adapted = adaptTensor(fused, to: target) {
-                out[key] = adapted
+    package static func mapQuantizationModulePath(_ rawPath: String) -> String {
+        var path = stripOuterPrefix(rawPath)
+        if path.hasSuffix(".attention.to_out") || path.hasSuffix(".attn.to_out") {
+            path += ".0"
+        }
+        return path
+    }
+
+    package static func stripOuterPrefix(_ raw: String) -> String {
+        var key = raw
+        let prefixes = ["transformer.", "model.", "dit."]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in prefixes where key.hasPrefix(prefix) {
+                key = String(key.dropFirst(prefix.count))
+                changed = true
+                break
             }
         }
+        return key
     }
 
-    private static func adaptTensor(_ tensor: MLXArray, to target: MLXArray) -> MLXArray? {
-        if tensor.shape == target.shape {
-            return castFloating(tensor, to: target)
-        }
-        if tensor.ndim == 4 && target.ndim == 4 {
-            let nhwc = tensor.transposed(0, 2, 3, 1)
-            if nhwc.shape == target.shape {
-                return castFloating(nhwc, to: target)
+    private static func normalizeOutProjectionWeightKey(_ key: String) -> String {
+        for suffix in [".weight", ".bias", ".scales", ".biases", ".pre_scale", ".global_scale"] {
+            let marker = ".attention.to_out" + suffix
+            if key.hasSuffix(marker) {
+                return String(key.dropLast(marker.count)) + ".attention.to_out.0" + suffix
             }
         }
-        return nil
+        return key
     }
 
-    private static func castFloating(_ tensor: MLXArray, to target: MLXArray) -> MLXArray {
-        guard tensor.dtype != target.dtype, tensor.dtype.isFloatingPoint, target.dtype.isFloatingPoint else {
-            return tensor
-        }
-        return tensor.asType(target.dtype)
+    private static func isIgnoredNonTransformerKey(_ rawKey: String) -> Bool {
+        rawKey.hasSuffix(".inv_freq")
+            || rawKey.hasSuffix(".position_ids")
+            || rawKey.hasPrefix("vae.")
+            || rawKey.hasPrefix("text_encoder.")
+            || rawKey.hasPrefix("model.language_model.")
+            || rawKey.hasPrefix("model.visual.")
+            || rawKey == "initted"
+            || rawKey == "step"
     }
 
-    private static func mapBase(_ base: String) -> String {
-        var cur = base
-        if cur.hasPrefix("transformer_blocks.") {
-            cur = "blocks." + cur.dropFirst("transformer_blocks.".count)
-        }
-        let topMap: [String: String] = [
-            "x_embedder": "patch_in",
-            "pos_embed.proj": "patch_in",
-            "img_in": "patch_in",
-            "ref_x_embedder": "ref_patch_in",
-            "context_embedder": "text_proj",
-            "txt_in": "text_proj",
-            "time_text_embed": "time_proj",
-            "norm_out": "final_norm",
-            "proj_out": "vel_head",
-        ]
-        if let hit = topMap[cur] { return hit }
-        let subRules: [(String, String)] = [
-            (".attn.to_out.0", ".out_proj"),
-            (".attn.to_out", ".out_proj"),
-            (".attn.norm_q", ".q_norm"),
-            (".attn.norm_k", ".k_norm"),
-            (".ff.net.0.proj", ".mlp_in"),
-            (".ff.net.2", ".mlp_out"),
-        ]
-        for (from, to) in subRules where cur.contains(from) {
-            cur = cur.replacingOccurrences(of: from, with: to)
-        }
-        return cur
-    }
-
-    private static func splitQKVSlot(base: String) -> (prefix: String, slot: String)? {
-        let suffixes: [(String, String)] = [
-            (".attn.to_q", "q"), (".attn.to_k", "k"), (".attn.to_v", "v"),
-            (".to_q", "q"), (".to_k", "k"), (".to_v", "v"),
-        ]
-        for (suf, slot) in suffixes where base.hasSuffix(suf) {
-            var prefix = String(base.dropLast(suf.count))
-            if prefix.hasPrefix("transformer_blocks.") {
-                prefix = "blocks." + prefix.dropFirst("transformer_blocks.".count)
-            }
-            return (prefix, slot)
-        }
-        return nil
-    }
-
-    private static func stripPrefix(_ key: String) -> String {
-        var cur = key
-        for prefix in prefixes where cur.hasPrefix(prefix) {
-            cur = String(cur.dropFirst(prefix.count))
-        }
-        return cur
-    }
-
-    private static func splitSuffix(_ key: String) -> (base: String, suffix: String) {
-        for suffix in suffixes where key.hasSuffix(suffix) {
-            return (String(key.dropLast(suffix.count)), suffix)
-        }
-        return (key, "")
+    private static func isOutOfRangeLayerKey(_ key: String, config: Ideogram46Configuration) -> Bool {
+        let parts = key.split(separator: ".")
+        guard parts.count >= 2, parts[0] == "layers", let idx = Int(parts[1]) else { return false }
+        return idx < 0 || idx >= config.numLayers
     }
 }

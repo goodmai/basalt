@@ -2,6 +2,14 @@ import Foundation
 import BasaltCore
 
 public enum ImageSynthesizerLoader {
+    private struct LoadContext {
+        let identifier: String
+        let directory: URL
+        let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
+        let externalDecoderDirectory: URL?
+        let requireStrictTokenizers: Bool
+    }
+
     public static func load(
         identifier: String,
         directory: URL,
@@ -15,48 +23,54 @@ public enum ImageSynthesizerLoader {
             identifier: identifier,
             externalDecoderDirectory: externalDecoderDirectory
         )
-        switch descriptor.family {
-        case .flux3Klein where Flux3KleinLoader.isRealFlux3Directory(directory):
+        let ctx = LoadContext(
+            identifier: identifier,
+            directory: directory,
+            sharedTextEmbedder: sharedTextEmbedder,
+            externalDecoderDirectory: externalDecoderDirectory,
+            requireStrictTokenizers: requireStrictTokenizers
+        )
+        return try makeSynthesizer(family: descriptor.family, context: ctx)
+    }
+
+    private static func makeSynthesizer(
+        family: ImageArchitectureFamily,
+        context ctx: LoadContext
+    ) throws -> any ImageSynthesizer {
+        switch family {
+        case .flux3Klein where Flux3KleinLoader.isRealFlux3Directory(ctx.directory):
             return try Flux3KleinSynthesizer(
-                directory: directory,
-                identifier: identifier,
-                sharedTextEmbedder: sharedTextEmbedder,
-                externalDecoderDirectory: externalDecoderDirectory,
-                requireStrictTokenizers: requireStrictTokenizers
+                directory: ctx.directory, identifier: ctx.identifier,
+                sharedTextEmbedder: ctx.sharedTextEmbedder, externalDecoderDirectory: ctx.externalDecoderDirectory,
+                requireStrictTokenizers: ctx.requireStrictTokenizers
             )
         case .fluxKlein, .flux3Klein, .fiboPerceiver:
             return try FluxKleinSynthesizer(
-                directory: directory,
-                identifier: identifier,
-                sharedTextEmbedder: sharedTextEmbedder,
-                externalDecoderDirectory: externalDecoderDirectory,
-                requireStrictTokenizers: requireStrictTokenizers
+                directory: ctx.directory, identifier: ctx.identifier,
+                sharedTextEmbedder: ctx.sharedTextEmbedder, externalDecoderDirectory: ctx.externalDecoderDirectory,
+                requireStrictTokenizers: ctx.requireStrictTokenizers
             )
-        case .s3DiT, .step1XReasonEdit, .ideogram46:
+        case .s3DiT, .step1XReasonEdit:
             return try S3DiTSynthesizer(
-                directory: directory,
-                identifier: identifier,
-                sharedTextEmbedder: sharedTextEmbedder,
-                externalDecoderDirectory: externalDecoderDirectory,
-                requireStrictTokenizers: requireStrictTokenizers
+                directory: ctx.directory, identifier: ctx.identifier,
+                sharedTextEmbedder: ctx.sharedTextEmbedder, externalDecoderDirectory: ctx.externalDecoderDirectory,
+                requireStrictTokenizers: ctx.requireStrictTokenizers
+            )
+        case .ideogram46:
+            return try Ideogram46Synthesizer(
+                directory: ctx.directory, identifier: ctx.identifier,
+                sharedTextEmbedder: ctx.sharedTextEmbedder, externalDecoderDirectory: ctx.externalDecoderDirectory,
+                requireStrictTokenizers: ctx.requireStrictTokenizers
             )
         case .pixelDiT, .linearSana, .ternaryBitNet, .unifiedMoT, .audioToImage:
             return try PixelDiTSynthesizer(
-                directory: directory,
-                identifier: identifier,
-                sharedTextEmbedder: sharedTextEmbedder,
-                externalDecoderDirectory: externalDecoderDirectory
+                directory: ctx.directory, identifier: ctx.identifier,
+                sharedTextEmbedder: ctx.sharedTextEmbedder, externalDecoderDirectory: ctx.externalDecoderDirectory
             )
         case .seedVR2Upscaler:
-            return try SeedVR2OneStepUpscaler(
-                directory: directory,
-                identifier: identifier
-            )
+            return try SeedVR2OneStepUpscaler(directory: ctx.directory, identifier: ctx.identifier)
         case .kandinskyImageSR2:
-            return try KandinskyImageSR2Synthesizer(
-                directory: directory,
-                identifier: identifier
-            )
+            return try KandinskyImageSR2Synthesizer(directory: ctx.directory, identifier: ctx.identifier)
         }
     }
 

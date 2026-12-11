@@ -258,6 +258,7 @@ extension MLXInferenceEngine {
         model is ParakeetModel
             || model is CohereAsrV2Model
             || model is UniversalBrainBaseModel
+            || model is Ideogram46Model
             || (model as? FLUNGModel)?.configuration.flowMap == true
     }
 
