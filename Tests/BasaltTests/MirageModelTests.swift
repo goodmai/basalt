@@ -330,4 +330,50 @@ struct MirageModelTests {
         #expect(detected.format == "dense:bf16")
         #expect(detected.totalBytes == 64)
     }
+
+    @Test("MirageLoader loads mirage.safetensors without tokenizer.json, falls back to byte tokenizer, and runs forward/decode (#1258)")
+    func mirageLoaderWithoutTokenizerAndEngineLoad() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "mirage-loader-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let base = try #require(try TinyModel.make(.mirage) as? MirageModel)
+        let rawWeights = MirageTestFixtures.makeRawCactusWeights(from: base, decLayers: base.configuration.architecture.decLayers)
+        try Data(MirageModel.tinyConfigJSON.utf8).write(to: dir.appending(component: "config.json"))
+        try save(arrays: rawWeights, metadata: ["format": "mirage"], url: dir.appending(component: "mirage.safetensors"))
+
+        let nonMirageDir = dir.appending(component: "other")
+        try FileManager.default.createDirectory(at: nonMirageDir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"qwen3"}"#.utf8).write(to: nonMirageDir.appending(component: "config.json"))
+        #expect(try await MirageLoader.loadContainer(from: nonMirageDir) == nil)
+
+        let container = try #require(try await MirageLoader.loadContainer(from: dir))
+        let bosId = base.configuration.architecture.bos
+        let eosId = base.configuration.architecture.eos
+        let vocabSize = base.vocabularySize
+        let (tokens, loadedLogits) = try await container.perform { context in
+            let ids = context.tokenizer.encode(text: "hello", addSpecialTokens: true)
+            #expect(ids.first == bosId)
+            #expect(ids.allSatisfy { $0 >= 0 && $0 < vocabSize })
+            #expect(context.tokenizer.decode(tokenIds: ids, skipSpecialTokens: true) == "hello")
+            #expect(context.tokenizer.convertTokenToId("<eos>") == eosId)
+            #expect(context.tokenizer.convertIdToToken(bosId) == "<bos>")
+            let lmInput = try await context.processor.prepare(input: UserInput(prompt: "hi"))
+            let caches = try context.model.newCache(parameters: nil)
+            let out = context.model(lmInput.text, cache: caches, state: nil).logits
+            eval(out)
+            return (lmInput.text.tokens.asArray(Int32.self), out.asArray(Float.self))
+        }
+        let refOut = base(MLXArray(tokens).reshaped(1, -1), cache: nil)
+        eval(refOut)
+        let refLogits = refOut.asArray(Float.self)
+        #expect(loadedLogits.count == refLogits.count)
+        let maxDiff = zip(refLogits, loadedLogits).map { Swift.abs($0 - $1) }.max() ?? 0
+        #expect(maxDiff < 1e-5)
+
+        let engine = MLXInferenceEngine()
+        try await engine.load(modelPath: dir.path)
+        #expect(await engine.isLoaded)
+        await engine.unloadCurrentModel()
+    }
 }

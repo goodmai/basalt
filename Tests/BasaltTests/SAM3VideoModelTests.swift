@@ -57,6 +57,113 @@ private enum SAM3TestSupport {
         let h2 = referenceLayerNorm(mid, weight: layer.layerNorm2.weight!, bias: layer.layerNorm2.bias!)
         return mid + layer.mlp.fc2(gelu(layer.mlp.fc1(h2)))
     }
+    static func reverseMapSAM3Key(_ key: String) -> String {
+        if key.hasPrefix("vision_encoder.") {
+            return "detector_model." + key
+        }
+        if key.hasPrefix("tracker_neck.") {
+            return key
+        }
+        if key.hasPrefix("mask_decoder.transformer.") {
+            var s = key + "."
+            s = s.replacingOccurrences(of: ".out_proj.", with: ".o_proj.")
+            return "tracker_model." + String(s.dropLast())
+        }
+        return "tracker_model." + key
+    }
+
+    static func sam3MACaQTinyConfigJSON() -> String {
+        """
+        {
+          "model_type": "sam3_video",
+          "detector_config": {
+            "vision_config": {
+              "fpn_hidden_size": 64,
+              "scale_factors": [2.0, 1.0, 0.5],
+              "backbone_config": {
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "image_size": 16,
+                "patch_size": 4,
+                "window_size": 2,
+                "global_attn_indexes": [1],
+                "pretrain_image_size": 16
+              }
+            }
+          },
+          "tracker_config": {
+            "num_maskmem": 2,
+            "memory_attention_hidden_size": 64,
+            "memory_attention_num_layers": 1,
+            "memory_attention_num_attention_heads": 2,
+            "memory_attention_downsample_rate": 1,
+            "memory_attention_feed_forward_hidden_size": 128,
+            "memory_encoder_hidden_size": 64,
+            "memory_encoder_output_channels": 64,
+            "mask_downsampler_embed_dim": 64,
+            "mask_downsampler_total_stride": 4,
+            "memory_fuser_num_layers": 1,
+            "memory_fuser_embed_dim": 64,
+            "memory_fuser_intermediate_dim": 128,
+            "memory_fuser_kernel_size": 3,
+            "memory_fuser_padding": 1,
+            "prompt_encoder_config": {
+              "hidden_size": 64,
+              "image_size": 16,
+              "patch_size": 4,
+              "mask_input_channels": 8
+            },
+            "mask_decoder_config": {
+              "hidden_size": 64,
+              "mlp_dim": 128,
+              "num_hidden_layers": 1,
+              "num_attention_heads": 4,
+              "attention_downsample_rate": 1,
+              "iou_head_hidden_dim": 64
+            }
+          }
+        }
+        """
+    }
+
+    static func writeSAM3MACaQFixture(
+        in dir: URL,
+        spec: MACaQLayerSpec,
+        modeledPaths: [String]
+    ) throws -> SAM3VideoModel {
+        let cfgJSON = sam3MACaQTinyConfigJSON()
+        let ref = try SAM3VideoModel(configurationData: Data(cfgJSON.utf8))
+        try MACaQNativeLoader.install(Dictionary(uniqueKeysWithValues: modeledPaths.map { ($0, spec) }), in: ref)
+        var rawModules: [String: MACaQLayerSpec] = [
+            "detector_model.detr_decoder.box_head.layer1": spec,
+            "detector_model.mask_decoder.prompt_cross_attn.q_proj": spec,
+        ]
+        for path in modeledPaths {
+            rawModules[reverseMapSAM3Key(path)] = spec
+        }
+        let manifest = MACaQNativeLoader.Manifest(alpha: 0.75, modules: rawModules)
+        var rootObj = try #require(try JSONSerialization.jsonObject(with: Data(cfgJSON.utf8)) as? [String: Any])
+        rootObj[MACaQNativeLoader.configKey] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest))
+        try JSONSerialization.data(withJSONObject: rootObj, options: [.sortedKeys])
+            .write(to: dir.appending(component: "config.json"))
+
+        var rawArrays: [String: MLXArray] = [
+            "detector_model.detr_decoder.box_head.layer1.weight": MLXArray.zeros([64, 8], dtype: .uint32),
+            "detector_model.detr_decoder.box_head.layer1.scales": MLXArray.ones([64, 1], dtype: .bfloat16),
+        ]
+        for (k, v) in ref.parameters().flattened() {
+            let val = k.hasSuffix(".scales") ? MLXArray.ones(v.shape, dtype: v.dtype) * Float(0.25) : v
+            if k.hasSuffix(".scales") {
+                ref.update(parameters: ModuleParameters.unflattened([(k, val)]))
+            }
+            rawArrays[reverseMapSAM3Key(k)] = val
+        }
+        eval(ref)
+        try save(arrays: rawArrays, metadata: ["format": "mlx"], url: dir.appending(component: "model.safetensors"))
+        return ref
+    }
 }
 
 @Suite("SAM3 Video model (facebook/sam3) config, sanitizer, parity, introspector, and converter (#1260)", .serialized)
@@ -213,5 +320,45 @@ struct SAM3VideoModelTests {
         #expect(summary.outputTensors == flat.count)
         #expect(FileManager.default.fileExists(atPath: outDir.appending(component: "config.json").path))
         #expect(try UniversalSourceReader.detect(at: outDir).format == "dense:bf16")
+    }
+
+    @Test("SAM3Loader maps and filters HF MACaQ 4-bit manifest keys and runs quantized forward pass (#1260, #1255)")
+    func macaqManifestKeyMappingAndContainerLoad() async throws {
+        let dir = try SAM3TestSupport.makeTempDirectory(prefix: "sam3-macaq")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let spec = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        let modeledPaths = [
+            "vision_encoder.backbone.layers.0.attention.q_proj",
+            "vision_encoder.backbone.layers.0.mlp.fc1",
+            "memory_attention.layers.0.linear1",
+            "memory_encoder.memory_fuser.layers.0.pointwise_conv1",
+            "mask_decoder.transformer.layers.0.self_attn.out_proj",
+        ]
+        let ref = try SAM3TestSupport.writeSAM3MACaQFixture(in: dir, spec: spec, modeledPaths: modeledPaths)
+
+        #expect(SAM3Checkpoint.mapKey("detector_model.vision_encoder.backbone.layers.0.attention.q_proj") == "vision_encoder.backbone.layers.0.attention.q_proj")
+        #expect(SAM3Checkpoint.mapKey("tracker_model.mask_decoder.transformer.layers.0.self_attn.o_proj") == "mask_decoder.transformer.layers.0.self_attn.out_proj")
+
+        let container = try #require(try await SAM3Loader.loadContainer(from: dir))
+        let loadedFlat = await container.perform { context -> [Float] in
+            let frames = MLXRandom.normal([1, 16, 16, 3], dtype: .float32, key: MLXRandom.key(12605))
+            let loadedModel = context.model as! SAM3VideoModel
+            let named = Dictionary(loadedModel.namedModules(), uniquingKeysWith: { first, _ in first })
+            for path in modeledPaths {
+                #expect(named[path] is MACaQQuantizedLinear)
+            }
+            let out = loadedModel(frames, cache: nil)
+            eval(out)
+            return out.asArray(Float.self)
+        }
+        let frames = MLXRandom.normal([1, 16, 16, 3], dtype: .float32, key: MLXRandom.key(12605))
+        let refOut = ref(frames, cache: nil)
+        eval(refOut)
+        let refFlat = refOut.asArray(Float.self)
+        #expect(loadedFlat.count == refFlat.count)
+        #expect(loadedFlat.allSatisfy { !$0.isNaN && !$0.isInfinite })
+        let maxDiff = zip(loadedFlat, refFlat).map { Swift.abs($0 - $1) }.max() ?? 0
+        #expect(maxDiff < 1e-5)
     }
 }

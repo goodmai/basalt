@@ -144,6 +144,13 @@ struct KandinskyImageSR2Tests {
             )
         )
         #expect(hf == .go)
+
+        try Data(#"{"_class_name":"KandinskyImageSRPipeline","transformer":["diffusers","KandinskyImageSRBakedTransformer3DModel"]}"#.utf8)
+            .write(to: dir.appending(component: "model_index.json"))
+        let engine = MLXInferenceEngine()
+        try await engine.load(modelPath: dir.path)
+        #expect(await engine.isLoaded)
+        await engine.unloadCurrentModel()
     }
 }
 

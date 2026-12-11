@@ -73,6 +73,100 @@ private enum SAM3DBodyTestSupport {
         }
         return h
     }
+
+    static func reverseMapSAM3DBodyKey(_ key: String) -> String {
+        var mapped = key
+        if mapped.hasPrefix("backbone.encoder.") {
+            mapped = "backbone." + mapped.dropFirst("backbone.encoder.".count)
+        }
+        var s = mapped + "."
+        s = s.replacingOccurrences(of: "backbone.layer.", with: "backbone.blocks.")
+        s = s.replacingOccurrences(of: "backbone.embeddings.patch_embeddings.", with: "backbone.patch_embed.projection.")
+        s = s.replacingOccurrences(of: "backbone.embeddings.cls_token.", with: "backbone.cls_token.")
+        s = s.replacingOccurrences(of: "backbone.embeddings.register_tokens.", with: "backbone.storage_tokens.")
+        s = s.replacingOccurrences(of: ".mlp.gate_proj.", with: ".mlp.w1.")
+        s = s.replacingOccurrences(of: ".mlp.up_proj.", with: ".mlp.w2.")
+        s = s.replacingOccurrences(of: ".mlp.down_proj.", with: ".mlp.w3.")
+        s = s.replacingOccurrences(of: ".layer_scale1.lambda1.", with: ".ls1.gamma.")
+        s = s.replacingOccurrences(of: ".layer_scale2.lambda1.", with: ".ls2.gamma.")
+        s = s.replacingOccurrences(of: "attn.to_q.", with: "attn.q_proj.")
+        s = s.replacingOccurrences(of: "attn.to_k.", with: "attn.k_proj.")
+        s = s.replacingOccurrences(of: "attn.to_v.", with: "attn.v_proj.")
+        s = s.replacingOccurrences(of: ".ffn.layers.0.", with: ".ffn.layers.0.0.")
+        s = s.replacingOccurrences(of: ".proj.layers.0.", with: ".proj.layers.0.0.")
+        return String(s.dropLast())
+    }
+
+    static func sam3DBodyMACaQTinyConfigJSON() -> String {
+        """
+        {
+          "model_type": "sam3d_body_dinov3",
+          "image_size": [32, 32],
+          "backbone_config": {
+            "type": "dinov3_vith16plus",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "patch_size": 8,
+            "num_register_tokens": 2,
+            "use_gated_mlp": true,
+            "hidden_act": "silu"
+          },
+          "decoder_config": {
+            "dim": 64,
+            "depth": 2,
+            "heads": 4,
+            "mlp_dim": 64,
+            "dim_head": 16,
+            "num_keypoints": 8
+          },
+          "head_config": {
+            "mlp_channel_div_factor": 1,
+            "num_mesh_vertices": 16,
+            "num_joints": 8
+          }
+        }
+        """
+    }
+
+    static func writeSAM3DBodyMACaQFixture(
+        in dir: URL,
+        spec: MACaQLayerSpec,
+        modeledPaths: [String]
+    ) throws -> SAM3DBodyDINOv3Model {
+        let cfgJSON = sam3DBodyMACaQTinyConfigJSON()
+        let ref = try SAM3DBodyDINOv3Model(configurationData: Data(cfgJSON.utf8))
+        try MACaQNativeLoader.install(Dictionary(uniqueKeysWithValues: modeledPaths.map { ($0, spec) }), in: ref)
+        var rawModules: [String: MACaQLayerSpec] = [
+            "decoder_hand.layers.0.self_attn.q_proj": spec,
+            "keypoint_feat_linear": spec,
+            "head_pose_hand.proj.layers.0.0": spec,
+        ]
+        for path in modeledPaths {
+            rawModules[reverseMapSAM3DBodyKey(path)] = spec
+        }
+        let manifest = MACaQNativeLoader.Manifest(alpha: 0.75, modules: rawModules)
+        var rootObj = try #require(try JSONSerialization.jsonObject(with: Data(cfgJSON.utf8)) as? [String: Any])
+        rootObj[MACaQNativeLoader.configKey] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest))
+        try JSONSerialization.data(withJSONObject: rootObj, options: [.sortedKeys])
+            .write(to: dir.appending(component: "config.json"))
+
+        var rawArrays: [String: MLXArray] = [
+            "decoder_hand.layers.0.self_attn.q_proj.weight": MLXArray.zeros([64, 8], dtype: .uint32),
+            "keypoint_feat_linear.scales": MLXArray.ones([64, 1], dtype: .bfloat16),
+        ]
+        for (k, v) in ref.parameters().flattened() {
+            let val = k.hasSuffix(".scales") ? MLXArray.ones(v.shape, dtype: v.dtype) * Float(0.25) : v
+            if k.hasSuffix(".scales") {
+                ref.update(parameters: ModuleParameters.unflattened([(k, val)]))
+            }
+            rawArrays[reverseMapSAM3DBodyKey(k)] = val
+        }
+        eval(ref)
+        try save(arrays: rawArrays, metadata: ["format": "mlx"], url: dir.appending(component: "model.safetensors"))
+        return ref
+    }
 }
 
 @Suite("SAM-3D-Body DINOv3 model (facebook/sam-3d-body-dinov3) config, sanitizer, parity, introspector, and converter (#1260)", .serialized)
@@ -240,5 +334,50 @@ struct SAM3DBodyDINOv3ModelTests {
         #expect(summary.outputTensors == flat.count)
         #expect(FileManager.default.fileExists(atPath: outDir.appending(component: "config.json").path))
         #expect(try UniversalSourceReader.detect(at: outDir).format == "dense:bf16")
+    }
+
+    @Test("SAM3Loader maps and filters SAM-3D-Body HF MACaQ 4-bit manifest keys including backbone.blocks and runs forward pass (#1260, #1255)")
+    func macaqManifestKeyMappingAndContainerLoad() async throws {
+        let dir = try SAM3DBodyTestSupport.makeTempDirectory(prefix: "sam3d-macaq")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let spec = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        let modeledPaths = [
+            "backbone.encoder.layer.0.attention.k_proj",
+            "backbone.encoder.layer.0.mlp.gate_proj",
+            "backbone.encoder.layer.0.mlp.up_proj",
+            "backbone.encoder.layer.0.mlp.down_proj",
+            "decoder.layers.0.self_attn.to_q",
+            "decoder.layers.0.ffn.layers.0",
+            "head_pose.proj.layers.0",
+        ]
+        let ref = try SAM3DBodyTestSupport.writeSAM3DBodyMACaQFixture(in: dir, spec: spec, modeledPaths: modeledPaths)
+
+        #expect(SAM3DBodyCheckpoint.mapKey("backbone.blocks.0.attention.k_proj") == "backbone.encoder.layer.0.attention.k_proj")
+        #expect(SAM3DBodyCheckpoint.mapKey("backbone.blocks.0.mlp.w1") == "backbone.encoder.layer.0.mlp.gate_proj")
+        #expect(SAM3DBodyCheckpoint.mapKey("decoder.layers.0.self_attn.q_proj") == "decoder.layers.0.self_attn.to_q")
+        #expect(SAM3DBodyCheckpoint.mapKey("decoder.layers.0.ffn.layers.0.0") == "decoder.layers.0.ffn.layers.0")
+        #expect(SAM3DBodyCheckpoint.mapKey("head_pose.proj.layers.0.0") == "head_pose.proj.layers.0")
+
+        let container = try #require(try await SAM3Loader.loadContainer(from: dir))
+        let loadedFlat = await container.perform { context -> [Float] in
+            let pixels = MLXRandom.normal([1, 32, 32, 3], dtype: .float32, key: MLXRandom.key(12606))
+            let loadedModel = context.model as! SAM3DBodyDINOv3Model
+            let named = Dictionary(loadedModel.namedModules(), uniquingKeysWith: { first, _ in first })
+            for path in modeledPaths {
+                #expect(named[path] is MACaQQuantizedLinear)
+            }
+            let out = loadedModel(pixels, cache: nil)
+            eval(out)
+            return out.asArray(Float.self)
+        }
+        let pixels = MLXRandom.normal([1, 32, 32, 3], dtype: .float32, key: MLXRandom.key(12606))
+        let refOut = ref(pixels, cache: nil)
+        eval(refOut)
+        let refFlat = refOut.asArray(Float.self)
+        #expect(loadedFlat.count == refFlat.count)
+        #expect(loadedFlat.allSatisfy { !$0.isNaN && !$0.isInfinite })
+        let maxDiff = zip(loadedFlat, refFlat).map { Swift.abs($0 - $1) }.max() ?? 0
+        #expect(maxDiff < 1e-5)
     }
 }

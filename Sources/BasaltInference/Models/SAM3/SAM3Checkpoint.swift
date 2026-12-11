@@ -35,7 +35,7 @@ enum SAM3Checkpoint {
         return out
     }
 
-    private static func mapKey(_ rawKey: String) -> String {
+    static func mapKey(_ rawKey: String) -> String {
         var key = rawKey
         if key.hasPrefix("model.") {
             key = String(key.dropFirst("model.".count))
@@ -47,6 +47,11 @@ enum SAM3Checkpoint {
         } else if key.hasPrefix("detector_model.mask_decoder.") {
             key = "mask_decoder." + key.dropFirst("detector_model.mask_decoder.".count)
         }
+        if key.hasPrefix("mask_decoder.transformer.") {
+            var s = key + "."
+            s = s.replacingOccurrences(of: ".o_proj.", with: ".out_proj.")
+            key = String(s.dropLast())
+        }
         return key
     }
 
@@ -56,7 +61,7 @@ enum SAM3Checkpoint {
         config: SAM3Configuration,
         isMLXFormat: Bool
     ) -> MLXArray {
-        guard value.ndim == 4, !isMLXFormat else { return value }
+        guard value.ndim == 4, !isMLXFormat, key.hasSuffix(".weight"), value.dtype.isFloatingPoint else { return value }
         if transposedConvMarkers.contains(where: { key.hasSuffix($0) }) {
             let isAlreadyMLX = value.dim(1) == 2 && value.dim(2) == 2 && value.dim(3) != 2
             return isAlreadyMLX ? value : value.transposed(1, 2, 3, 0)
@@ -66,7 +71,6 @@ enum SAM3Checkpoint {
             let isAlreadyNHWC = value.dim(1) == patch && value.dim(2) == patch && value.dim(3) == 3 && patch != 3
             return isAlreadyNHWC ? value : value.transposed(0, 2, 3, 1)
         }
-        guard key.hasSuffix(".weight") else { return value }
         let kernelSizes: Set<Int> = [1, 2, 3, config.trackerConfig.memoryFuserKernelSize]
         let isSquarePyTorchKernel = value.dim(2) == value.dim(3) && kernelSizes.contains(value.dim(2))
         return isSquarePyTorchKernel ? value.transposed(0, 2, 3, 1) : value
