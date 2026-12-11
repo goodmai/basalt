@@ -120,7 +120,10 @@ extension ModelInspector {
         }
 
         func groupSize(forLayer layer: String) -> Int {
-            layerGroupSizes[layer] ?? groupSize ?? defaultGroupSize
+            for candidate in LayerPathCandidates.candidates(for: layer) {
+                if let size = layerGroupSizes[candidate] { return size }
+            }
+            return groupSize ?? defaultGroupSize
         }
     }
 

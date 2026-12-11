@@ -1,6 +1,4 @@
 import BasaltCore
-import CoreGraphics
-import CoreImage
 import Foundation
 import MLX
 import MLXLMCommon
@@ -172,17 +170,147 @@ final class GraniteDoclingModalityProjection: Module, UnaryLayer {
     }
 }
 
+final class GraniteDoclingDeepStackMerger: Module, UnaryLayer {
+    @ModuleInfo(key: "layer_norm") var layerNorm: LayerNorm
+    @ModuleInfo(key: "linear_1") var linear1: Linear
+    @ModuleInfo(key: "linear_2") var linear2: Linear
+
+    init(visionHiddenSize: Int, outHiddenSize: Int, scaleFactor: Int) {
+        let mergedDim = visionHiddenSize * scaleFactor * scaleFactor
+        self._layerNorm.wrappedValue = LayerNorm(dimensions: mergedDim)
+        self._linear1.wrappedValue = Linear(mergedDim, outHiddenSize, bias: true)
+        self._linear2.wrappedValue = Linear(outHiddenSize, outHiddenSize, bias: true)
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        linear2(gelu(linear1(layerNorm(x))))
+    }
+}
+
+private struct SinusoidalPositionBuffer {
+    let values: MLXArray
+}
+
+final class GraniteDoclingConnectorPath: Module {
+    let scaleFactor: Int
+    let outHiddenSize: Int
+    let cachedGridSize: Int
+    private let cachedPosEmbed: SinusoidalPositionBuffer
+    @ModuleInfo var projection: Linear
+    @ModuleInfo(key: "deepstack_mergers") var deepstackMergers: [GraniteDoclingDeepStackMerger]
+
+    init(config: GraniteDoclingConfiguration, scaleFactor: Int) {
+        let textHiddenSize = config.textConfig.hiddenSize
+        let gridSize = config.visionConfig.globalPatchesPerSide / max(1, scaleFactor)
+        self.scaleFactor = scaleFactor
+        self.outHiddenSize = textHiddenSize
+        self.cachedGridSize = gridSize
+        self.cachedPosEmbed = SinusoidalPositionBuffer(
+            values: Self.build2DSinusoidalPositionEmbedding(gridSize: gridSize, embedDim: textHiddenSize)
+        )
+        let inputDim = config.visionConfig.hiddenSize * scaleFactor * scaleFactor
+        self._projection.wrappedValue = Linear(inputDim, textHiddenSize, bias: false)
+        self._deepstackMergers.wrappedValue = config.visionConfig.deepstackVisualIndexes.map { _ in
+            GraniteDoclingDeepStackMerger(
+                visionHiddenSize: config.visionConfig.hiddenSize,
+                outHiddenSize: textHiddenSize,
+                scaleFactor: scaleFactor
+            )
+        }
+    }
+
+    static func build2DSinusoidalPositionEmbedding(
+        gridSize: Int,
+        embedDim: Int,
+        temperature: Float = 10_000.0
+    ) -> MLXArray {
+        let posDim = embedDim / 4
+        guard posDim > 0, gridSize > 0 else {
+            return MLXArray.zeros([max(1, gridSize * gridSize), embedDim], dtype: .float32)
+        }
+        let exponent = MLXArray(0 ..< posDim).asType(.float32) / Float(posDim)
+        let omega = 1.0 / pow(MLXArray(temperature), exponent)
+        let coords = MLXArray(0 ..< gridSize).asType(.float32)
+        let gridH = broadcast(coords.reshaped(gridSize, 1), to: [gridSize, gridSize]).flattened()
+        let gridW = broadcast(coords.reshaped(1, gridSize), to: [gridSize, gridSize]).flattened()
+        let embH = gridH.expandedDimensions(axis: 1) * omega.expandedDimensions(axis: 0)
+        let embW = gridW.expandedDimensions(axis: 1) * omega.expandedDimensions(axis: 0)
+        return concatenated([sin(embW), cos(embW), sin(embH), cos(embH)], axis: 1)
+    }
+
+    func callAsFunction(
+        _ hiddenStates: MLXArray,
+        deepstackStates: [MLXArray]
+    ) -> (features: MLXArray, deepstackFeatures: [MLXArray]) {
+        let shuffled = GraniteDoclingConnector.pixelShuffle(hiddenStates, scaleFactor: scaleFactor)
+        var projected = projection(shuffled)
+        let gridSide = Int(Double(projected.dim(1)).squareRoot())
+        let pos = gridSide == cachedGridSize
+            ? cachedPosEmbed.values
+            : Self.build2DSinusoidalPositionEmbedding(gridSize: gridSide, embedDim: outHiddenSize)
+        projected = projected + pos.expandedDimensions(axis: 0).asType(projected.dtype)
+        var merged: [MLXArray] = []
+        merged.reserveCapacity(deepstackMergers.count)
+        for (merger, deepstackHidden) in zip(deepstackMergers, deepstackStates) {
+            let dsShuffled = GraniteDoclingConnector.pixelShuffle(deepstackHidden, scaleFactor: scaleFactor)
+            let out = merger(dsShuffled)
+            merged.append(out.reshaped(-1, out.dim(-1)))
+        }
+        return (projected, merged)
+    }
+}
+
+final class GraniteDoclingDensityRouter: Module {
+    @ModuleInfo var att: Linear
+    @ModuleInfo var norm: LayerNorm
+    @ModuleInfo var fc1: Linear
+    @ModuleInfo var fc2: Linear
+
+    init(visionHiddenSize: Int, routerHiddenSize: Int) {
+        self._att.wrappedValue = Linear(visionHiddenSize, 1)
+        self._norm.wrappedValue = LayerNorm(dimensions: visionHiddenSize)
+        self._fc1.wrappedValue = Linear(visionHiddenSize, routerHiddenSize)
+        self._fc2.wrappedValue = Linear(routerHiddenSize, 1)
+    }
+
+    func callAsFunction(_ imageHiddenStates: MLXArray) -> MLXArray {
+        let weights = softmax(att(imageHiddenStates), axis: 1)
+        let tileFeatures = (imageHiddenStates * weights).sum(axis: 1)
+        let sampleFeature = tileFeatures.mean(axis: 0, keepDims: true)
+        return fc2(gelu(fc1(norm(sampleFeature)))).squeezed(axis: -1)
+    }
+}
+
 public final class GraniteDoclingConnector: Module {
     let scaleFactor: Int
-    @ModuleInfo(key: "modality_projection") var modalityProjection: GraniteDoclingModalityProjection
+    let usesDeepStack: Bool
+    @ModuleInfo(key: "modality_projection") var modalityProjection: GraniteDoclingModalityProjection?
+    @ModuleInfo(key: "ln_in") var lnIn: LayerNorm?
+    @ModuleInfo var coarse: GraniteDoclingConnectorPath?
+    @ModuleInfo var fine: GraniteDoclingConnectorPath?
+    @ModuleInfo(key: "ln_mid") var lnMid: LayerNorm?
+    @ModuleInfo(key: "mlp_fc2") var mlpFc2: Linear?
+    @ModuleInfo(key: "ln_out") var lnOut: LayerNorm?
 
     public init(_ config: GraniteDoclingConfiguration) {
         self.scaleFactor = config.scaleFactor
-        let inputDim = config.visionConfig.hiddenSize * config.scaleFactor * config.scaleFactor
-        self._modalityProjection.wrappedValue = GraniteDoclingModalityProjection(
-            inputDim: inputDim,
-            outputDim: config.textConfig.hiddenSize
-        )
+        self.usesDeepStack = config.usesDeepStackConnector
+        if usesDeepStack {
+            self._lnIn.wrappedValue = LayerNorm(dimensions: config.visionConfig.hiddenSize)
+            self._coarse.wrappedValue = GraniteDoclingConnectorPath(config: config, scaleFactor: config.scaleFactor)
+            if config.visionConfig.useFineRoute {
+                self._fine.wrappedValue = GraniteDoclingConnectorPath(config: config, scaleFactor: config.scaleFactor / 2)
+            }
+            self._lnMid.wrappedValue = LayerNorm(dimensions: config.textConfig.hiddenSize)
+            self._mlpFc2.wrappedValue = Linear(config.textConfig.hiddenSize, config.textConfig.hiddenSize, bias: false)
+            self._lnOut.wrappedValue = LayerNorm(dimensions: config.textConfig.hiddenSize)
+        } else {
+            let inputDim = config.visionConfig.hiddenSize * config.scaleFactor * config.scaleFactor
+            self._modalityProjection.wrappedValue = GraniteDoclingModalityProjection(
+                inputDim: inputDim,
+                outputDim: config.textConfig.hiddenSize
+            )
+        }
     }
 
     public static func pixelShuffle(_ x: MLXArray, scaleFactor: Int) -> MLXArray {
@@ -196,7 +324,25 @@ public final class GraniteDoclingConnector: Module {
     }
 
     public func callAsFunction(_ hiddenStates: MLXArray) -> MLXArray {
-        modalityProjection(Self.pixelShuffle(hiddenStates, scaleFactor: scaleFactor))
+        if usesDeepStack {
+            return project(hiddenStates, deepstackStates: [], fine: false).features
+        }
+        return modalityProjection!(Self.pixelShuffle(hiddenStates, scaleFactor: scaleFactor))
+    }
+
+    public func project(
+        _ hiddenStates: MLXArray,
+        deepstackStates: [MLXArray],
+        fine: Bool = false
+    ) -> (features: MLXArray, deepstackFeatures: [MLXArray]) {
+        guard usesDeepStack, let lnIn, let lnMid, let mlpFc2, let lnOut else {
+            return (modalityProjection!(Self.pixelShuffle(hiddenStates, scaleFactor: scaleFactor)), [])
+        }
+        let path = (fine ? self.fine : nil) ?? coarse!
+        let (projected, deepstack) = path(lnIn(hiddenStates), deepstackStates: deepstackStates)
+        let activated = gelu(lnMid(projected))
+        let features = lnOut(mlpFc2(activated))
+        return (features.reshaped(-1, features.dim(-1)), deepstack)
     }
 }
 
@@ -254,189 +400,5 @@ public final class GraniteDoclingCrossLayerFusion: Module {
         let index = maximum(cumsum(imageMask.asType(.int32), axis: -1) - 1, 0)
         let aligned = visualFeatures.take(index, axis: 0).asType(hidden.dtype)
         return which(imageMask[.ellipsis, .newAxis], hidden + aligned, hidden)
-    }
-}
-
-public struct GraniteDoclingProcessorConfiguration: Codable, Sendable, Equatable {
-    public var imageMean: [Float] = [0.5, 0.5, 0.5]
-    public var imageStd: [Float] = [0.5, 0.5, 0.5]
-    public var tileSize: Int = 512
-    public var imageSize: Int = 512
-    public var patchSize: Int = 16
-    public var scaleFactor: Int = 2
-    public var maxTiles: Int = 16
-    public var useGlobalThumbnail: Bool = true
-    public var imageToken: String = GraniteDoclingProcessor.imageToken
-    public var imageTokenId: Int = 49150
-
-    enum CodingKeys: String, CodingKey {
-        case imageMean = "image_mean", imageStd = "image_std", tileSize = "tile_size"
-        case imageSize = "image_size", patchSize = "patch_size", scaleFactor = "scale_factor"
-        case maxTiles = "max_tiles", useGlobalThumbnail = "use_global_thumbnail"
-        case imageToken = "image_token", imageTokenId = "image_token_id"
-    }
-
-    public init(_ configure: (inout Self) -> Void = { _ in }) {
-        configure(&self)
-    }
-
-    public init(from decoder: any Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let imgSize = try c.decodeIfPresent(Int.self, forKey: .imageSize) ?? 512
-        imageMean = try c.decodeIfPresent([Float].self, forKey: .imageMean) ?? [0.5, 0.5, 0.5]
-        imageStd = try c.decodeIfPresent([Float].self, forKey: .imageStd) ?? [0.5, 0.5, 0.5]
-        imageSize = imgSize
-        tileSize = try c.decodeIfPresent(Int.self, forKey: .tileSize) ?? imgSize
-        patchSize = try c.decodeIfPresent(Int.self, forKey: .patchSize) ?? 16
-        scaleFactor = try c.decodeIfPresent(Int.self, forKey: .scaleFactor) ?? 2
-        maxTiles = try c.decodeIfPresent(Int.self, forKey: .maxTiles) ?? 16
-        useGlobalThumbnail = try c.decodeIfPresent(Bool.self, forKey: .useGlobalThumbnail) ?? true
-        imageToken = try c.decodeIfPresent(String.self, forKey: .imageToken) ?? GraniteDoclingProcessor.imageToken
-        imageTokenId = try c.decodeIfPresent(Int.self, forKey: .imageTokenId) ?? 49150
-    }
-}
-
-public enum GraniteDoclingImageTiler {
-    public static func tileGrid(width: Int, height: Int, tileSize: Int, maxTiles: Int) -> (columns: Int, rows: Int) {
-        guard width > 0, height > 0, tileSize > 0, maxTiles > 0 else { return (1, 1) }
-        var cols = max(1, Int((Double(width) / Double(tileSize)).rounded(.up)))
-        var rows = max(1, Int((Double(height) / Double(tileSize)).rounded(.up)))
-        while cols * rows > maxTiles {
-            if cols >= rows, cols > 1 { cols -= 1 }
-            else if rows > 1 { rows -= 1 }
-            else { break }
-        }
-        return (cols, rows)
-    }
-
-    public static func prepareTiles(
-        _ image: CIImage,
-        config: GraniteDoclingProcessorConfiguration
-    ) throws(BasaltError) -> (pixels: MLXArray, frames: [THW]) {
-        guard !image.extent.isInfinite, image.extent.width.isFinite, image.extent.height.isFinite,
-              image.extent.width * image.extent.height <= CGFloat(ImageInput.maxPixels) else {
-            throw .invalidRequestStructure(details: "granite_docling cannot read an unbounded or oversized image")
-        }
-        let extent = image.extent.integral
-        let (width, height) = (Int(extent.width), Int(extent.height))
-        guard width > 0, height > 0 else {
-            throw .invalidRequestStructure(details: "granite_docling cannot read an empty image \(width)x\(height)")
-        }
-        let (cols, rows) = tileGrid(width: width, height: height, tileSize: config.tileSize, maxTiles: config.maxTiles)
-        let tileSide = config.tileSize
-        let canvas = try ImageCanvas.rgb(image, width: cols * tileSide, height: rows * tileSide)
-        var views = [canvas.reshaped(rows, tileSide, cols, tileSide, 3).transposed(0, 2, 1, 3, 4).reshaped(rows * cols, tileSide, tileSide, 3)]
-        if config.useGlobalThumbnail {
-            let global = try ImageCanvas.rgb(image, width: tileSide, height: tileSide).expandedDimensions(axis: 0)
-            views.append(global)
-        }
-        let stacked = concatenated(views, axis: 0).asType(.float32) / 255.0
-        let normalized = (stacked - MLXArray(config.imageMean)) / MLXArray(config.imageStd)
-        let patchGrid = tileSide / max(1, config.patchSize)
-        let frames = (0 ..< normalized.dim(0)).map { _ in THW(1, patchGrid, patchGrid) }
-        return (normalized, frames)
-    }
-}
-
-public struct GraniteDoclingProcessor: UserInputProcessor {
-    public static let processorType = "GraniteDoclingProcessor"
-    public static let imageToken = "<image>"
-
-    public let config: GraniteDoclingProcessorConfiguration
-    public let tokenizer: any Tokenizer
-
-    public init(_ config: GraniteDoclingProcessorConfiguration, tokenizer: any Tokenizer) {
-        (self.config, self.tokenizer) = (config, tokenizer)
-    }
-
-    public static func messages(_ input: UserInput) -> [Message] {
-        func message(_ role: String, _ text: String, images: Int) -> Message {
-            ["role": role, "content": Array(repeating: ["type": "image"], count: images) + [["type": "text", "text": text]]]
-        }
-        return switch input.prompt {
-        case .text(let text): [message("user", text, images: input.images.count)]
-        case .messages(let messages): messages
-        case .chat(let messages): messages.map { message($0.role.rawValue, $0.content, images: $0.images.count) }
-        }
-    }
-
-    public static func expanded(
-        _ tokens: [Int],
-        token: Int,
-        imageFrameCounts: [Int],
-        tokensPerFrame: Int
-    ) throws(BasaltError) -> [Int] {
-        guard tokens.count(where: { $0 == token }) == imageFrameCounts.count else {
-            throw .invalidRequestStructure(details: "granite_docling prompt image placeholder count does not match provided images")
-        }
-        var pending = imageFrameCounts[...]
-        return tokens.flatMap { id -> [Int] in
-            guard id == token, let count = pending.popFirst() else { return [id] }
-            return Array(repeating: token, count: count * tokensPerFrame)
-        }
-    }
-
-    public func prepare(input: UserInput) async throws -> LMInput {
-        let placeholderId = tokenizer.convertTokenToId(config.imageToken) ?? config.imageTokenId
-        let tokens = try tokenizedPrompt(input, placeholderId: placeholderId)
-        guard !input.images.isEmpty else {
-            return LMInput(tokens: MLXArray(tokens.map { Int32($0) }))
-        }
-        let prepared = try input.images.map {
-            try GraniteDoclingImageTiler.prepareTiles(
-                MediaProcessing.apply(try $0.asCIImage(), processing: input.processing),
-                config: config
-            )
-        }
-        let patchGrid = config.tileSize / max(1, config.patchSize)
-        let tokensPerFrame = (patchGrid / config.scaleFactor) * (patchGrid / config.scaleFactor)
-        let expandedTokens = try Self.expanded(
-            tokens, token: placeholderId,
-            imageFrameCounts: prepared.map { $0.pixels.dim(0) }, tokensPerFrame: tokensPerFrame
-        )
-        let ids = MLXArray(expandedTokens.map { Int32($0) })[.newAxis]
-        return LMInput(
-            text: LMInput.Text(tokens: ids, mask: ones(like: ids).asType(.int8)),
-            image: LMInput.ProcessedImage(
-                pixels: concatenated(prepared.map(\.pixels), axis: 0),
-                frames: prepared.flatMap(\.frames)
-            )
-        )
-    }
-
-    private func tokenizedPrompt(_ input: UserInput, placeholderId: Int) throws -> [Int] {
-        if let applied = try? tokenizer.applyChatTemplate(
-            messages: Self.messages(input), tools: input.tools, additionalContext: input.additionalContext
-        ), input.images.isEmpty || applied.count(where: { $0 == placeholderId }) == input.images.count {
-            return applied
-        }
-        let text = Self.extractText(input)
-        if !input.images.isEmpty, tokenizer.convertTokenToId(config.imageToken) != nil {
-            let prompt = String(repeating: config.imageToken + "\n", count: input.images.count) + text
-            if let applied = try? tokenizer.applyChatTemplate(
-                messages: [["role": "user", "content": prompt]],
-                tools: input.tools,
-                additionalContext: input.additionalContext
-            ), applied.count(where: { $0 == placeholderId }) == input.images.count {
-                return applied
-            }
-        }
-        return Array(repeating: placeholderId, count: input.images.count)
-            + tokenizer.encode(text: text, addSpecialTokens: false)
-    }
-
-    private static func extractText(_ input: UserInput) -> String {
-        switch input.prompt {
-        case .text(let text):
-            return text
-        case .chat(let msgs):
-            return msgs.map(\.content).joined(separator: "\n")
-        case .messages(let msgs):
-            return msgs.compactMap { message -> String? in
-                if let text = message["content"] as? String { return text }
-                guard let parts = message["content"] as? [[String: any Sendable]] else { return nil }
-                return parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
-            }.joined(separator: "\n")
-        }
     }
 }

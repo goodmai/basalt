@@ -255,7 +255,7 @@ extension BasisWeightMergerHelpers {
         var maxOut = 1
         var maxIn = 1
         for base in bases {
-            if let q = quantization?.quantization(layer: base), let sc = infos["\(base).scales"]?.shape, sc.count == 2 {
+            if let q = quantization?.resolvedQuantization(layer: base), let sc = infos["\(base).scales"]?.shape, sc.count == 2 {
                 maxOut = max(maxOut, sc[0])
                 maxIn = max(maxIn, sc[1] * q.groupSize)
             } else if let wInfo = infos["\(base).weight"], wInfo.shape.count == 2 {

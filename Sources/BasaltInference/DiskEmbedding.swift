@@ -59,8 +59,21 @@ enum DiskEmbeddingLoader {
         guard let view = try prepare(for: model, in: directory, base: base) else { return nil }
         defer { try? FileManager.default.removeItem(at: view) }
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
-        let registry = ModelTypeRegistry<any LanguageModel>(creators: [base.modelType: { _ in model }])
-        return try await family.factory(registry).loadContainer(from: view, using: tokenizerLoader)
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        try base.perLayerQuantization?.installUntouchedQuantized(
+            in: model,
+            scaleKeys: headerSummary.scaleKeys,
+            globalScaleKeys: headerSummary.globalScaleKeys,
+            skipSSDResidentPLE: true,
+            onlyPrefixMismatched: !headerSummary.needsVLMQwen35SanitizeWithMLXFormat)
+        let request = ModelContainerLoadRequest(
+            weightDirectory: view,
+            configDirectory: directory,
+            base: base,
+            modelType: base.modelType,
+            headerSummary: headerSummary,
+            quantizationForSanitized: nil)
+        return try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
     }
 
     static func prepare(
@@ -108,15 +121,8 @@ enum DiskEmbeddingLoader {
         _ base: BaseConfiguration, path: String, sourcePrefix: String? = nil, quantized: Bool
     ) throws -> NGramQuantization? {
         guard quantized else { return nil }
-        let perLayer = base.perLayerQuantization
-        let stripped = path.hasPrefix("language_model.")
-            ? String(path.dropFirst("language_model.".count)) : path
-        let prefixed = path.hasPrefix("language_model.") ? path : "language_model.\(path)"
-        let candidates = [path, sourcePrefix, stripped, prefixed].compactMap { $0 }
-        let matchedKey = perLayer.flatMap { table in
-            candidates.first { table.perLayerQuantization[$0] != nil }
-        }
-        let resolved = perLayer?.quantization(layer: matchedKey ?? path)
+        let resolved = base.perLayerQuantization?.resolvedQuantization(
+            layer: path, extraCandidates: sourcePrefix.map { [$0] } ?? [])
         guard let (groupSize, bits, mode) = resolved?.asTuple, mode == .affine else {
             throw BasaltError.inferenceError("--experimental-ple-on-disk: \(path) is quantized without an affine quantization config; only unquantized and affine tables are read from disk — drop --experimental-ple-on-disk to load resident")
         }
@@ -130,6 +136,7 @@ enum DiskEmbeddingLoader {
             throw BasaltError.inferenceError("disk per-layer table: \(path) has no parent module")
         }
         try parent.update(modules: ModuleChildren.unflattened([(key, embedding)]), verify: .noUnusedKeys)
+        model.invalidateCompiledTraces()
     }
 
     static func residentPlan(prefix: String, shards: [SafetensorsShard], itemSize: Int) -> ExpertPlan {

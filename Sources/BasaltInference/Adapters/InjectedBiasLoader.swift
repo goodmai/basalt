@@ -29,13 +29,26 @@ package enum InjectedBiasLoader {
         }
         await MLXInferenceEngine.registerAliases()
         let biasKeys = safetensorsBiasKeys(in: directory)
+        let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
                 try installInjectedBiases(biasKeys: biasKeys, in: model)
-                let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                try base?.perLayerQuantization?.installUntouchedQuantized(
+                    in: model,
+                    scaleKeys: headerSummary.scaleKeys,
+                    globalScaleKeys: headerSummary.globalScaleKeys,
+                    onlyPrefixMismatched: !headerSummary.needsVLMQwen35SanitizeWithMLXFormat)
+                let request = ModelContainerLoadRequest(
+                    weightDirectory: directory,
+                    configDirectory: directory,
+                    base: base,
+                    modelType: modelType,
+                    headerSummary: headerSummary,
+                    quantizationForSanitized: nil)
+                return try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
             } catch {
                 failure = error
             }
@@ -51,12 +64,7 @@ package enum InjectedBiasLoader {
     static func installInjectedBiases(biasKeys: Set<String>, in model: Module) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() {
-            let stripped = path.hasPrefix("language_model.")
-                ? String(path.dropFirst("language_model.".count))
-                : path
-            let matched = biasKeys.contains("\(path).bias")
-                || biasKeys.contains("\(stripped).bias")
-                || biasKeys.contains("language_model.\(path).bias")
+            let matched = LayerPathCandidates.candidates(for: path).contains { biasKeys.contains("\($0).bias") }
             guard matched, let updated = leafWithInjectedBias(leaf) else { continue }
             updates.append((path, updated))
         }

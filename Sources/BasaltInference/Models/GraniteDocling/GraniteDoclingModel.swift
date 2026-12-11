@@ -127,6 +127,7 @@ public final class GraniteDoclingTextBackbone: Module {
         _ inputsEmbeds: MLXArray,
         cache: [KVCache]? = nil,
         fusionStates: [Int: MLXArray] = [:],
+        postFusionStates: [Int: MLXArray] = [:],
         imageMask: MLXArray? = nil,
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
@@ -138,6 +139,9 @@ public final class GraniteDoclingTextBackbone: Module {
             }
             let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
             hidden = layer(hidden, mask: mask, cache: layerCache)
+            if let postStage = postFusionStates[index], let imageMask {
+                hidden = GraniteDoclingCrossLayerFusion.apply(hidden: hidden, visualFeatures: postStage, imageMask: imageMask)
+            }
             if let probe {
                 hidden = probe.residual(layer: index, hidden)
             }
@@ -176,6 +180,7 @@ public final class GraniteDoclingModel: Module, VLMModel, KVCacheDimensionProvid
     @ModuleInfo(key: "vision_model") public var visionModel: GraniteDoclingVisionEncoder
     @ModuleInfo(key: "vision_connector") public var visionConnector: GraniteDoclingConnector
     @ModuleInfo(key: "vision_fusion") public var visionFusion: GraniteDoclingCrossLayerFusion
+    @ModuleInfo(key: "density_router") var densityRouter: GraniteDoclingDensityRouter?
     @ModuleInfo(key: "language_model") public var languageModel: GraniteDoclingLanguageModel
 
     public var loraLayers: [Module] { languageModel.model.layers }
@@ -187,6 +192,12 @@ public final class GraniteDoclingModel: Module, VLMModel, KVCacheDimensionProvid
         self._visionModel.wrappedValue = GraniteDoclingVisionEncoder(config.visionConfig)
         self._visionConnector.wrappedValue = GraniteDoclingConnector(config)
         self._visionFusion.wrappedValue = GraniteDoclingCrossLayerFusion(config)
+        if let routerHidden = config.densityRouterHiddenSize {
+            self._densityRouter.wrappedValue = GraniteDoclingDensityRouter(
+                visionHiddenSize: config.visionConfig.hiddenSize,
+                routerHiddenSize: routerHidden
+            )
+        }
         self._languageModel.wrappedValue = GraniteDoclingLanguageModel(config.textConfig)
     }
 
@@ -233,7 +244,12 @@ public final class GraniteDoclingModel: Module, VLMModel, KVCacheDimensionProvid
         }
         let merged = mergeVisualEmbeddings(textEmbeds: embeds, features: encoded.features, imageMask: mask)
         let hidden = try runPrefillChunks(
-            merged: merged, mask: mask, fusionStates: encoded.fusionStates, cache: cache, prefill: prefill
+            merged: merged,
+            mask: mask,
+            fusionStates: encoded.fusionStates,
+            postFusionStates: encoded.postFusionStates,
+            cache: cache,
+            prefill: prefill
         )
         prefill.progress?(merged.dim(1), merged.dim(1))
         let lastLogits = languageModel.projectLogits(hidden[0..., (hidden.dim(1) - 1)...])
@@ -247,7 +263,7 @@ public final class GraniteDoclingModel: Module, VLMModel, KVCacheDimensionProvid
     }
 
     public static func isProtectedFromQuantization(_ path: String) -> Bool {
-        let prefixes = ["vision_model.", "vision_connector.", "vision_fusion."]
+        let prefixes = ["vision_model.", "vision_connector.", "vision_fusion.", "density_router."]
         if prefixes.contains(where: { path.hasPrefix($0) }) { return true }
         return !WeightConverter.isLinearPath(path + ".weight")
     }
@@ -314,16 +330,27 @@ extension GraniteDoclingModel {
     private func encodeVision(
         pixels: MLXArray,
         targetDType: DType
-    ) -> (features: MLXArray, fusionStates: [Int: MLXArray]) {
+    ) -> (features: MLXArray, fusionStates: [Int: MLXArray], postFusionStates: [Int: MLXArray]) {
         if pixels.ndim == 2 {
-            return (pixels.asType(targetDType), [:])
+            return (pixels.asType(targetDType), [:], [:])
         }
-        let visionOut = visionModel(pixels, tapLayers: visionFusion.tapLayers)
+        let deepstackIndexes = configuration.visionConfig.deepstackVisualIndexes
+        let visionOut = visionModel(pixels, tapLayers: visionFusion.tapLayers.union(deepstackIndexes))
+        if configuration.usesDeepStackConnector {
+            let deepstackInputs = deepstackIndexes.compactMap { visionOut.intermediateStates[$0] }
+            let connected = visionConnector.project(visionOut.finalStates, deepstackStates: deepstackInputs)
+            let postFusion = Dictionary(
+                uniqueKeysWithValues: connected.deepstackFeatures.enumerated().map {
+                    ($0.offset, $0.element.asType(targetDType))
+                }
+            )
+            return (connected.features.asType(targetDType), [:], postFusion)
+        }
         let connected = visionConnector(visionOut.finalStates)
             .reshaped(-1, configuration.textConfig.hiddenSize)
             .asType(targetDType)
         let fusion = visionFusion.project(intermediateStates: visionOut.intermediateStates, dtype: targetDType)
-        return (connected, fusion)
+        return (connected, fusion, [:])
     }
 
     private func mergeVisualEmbeddings(
@@ -340,6 +367,7 @@ extension GraniteDoclingModel {
         merged: MLXArray,
         mask: MLXArray,
         fusionStates: [Int: MLXArray],
+        postFusionStates: [Int: MLXArray],
         cache: [KVCache],
         prefill: PrefillParameters
     ) throws -> MLXArray {
@@ -348,10 +376,15 @@ extension GraniteDoclingModel {
             let chunkMask = mask[0..., range]
             let count = chunkMask.asType(.int32).sum().item(Int.self)
             let chunkFusion = Self.sliceFusion(fusionStates, offset: visualOffset, count: count)
+            let chunkPostFusion = Self.sliceFusion(postFusionStates, offset: visualOffset, count: count)
             visualOffset += count
             _ = languageModel.model(
-                merged[0..., range], cache: cache, fusionStates: chunkFusion,
-                imageMask: count > 0 ? chunkMask : nil, probe: nil
+                merged[0..., range],
+                cache: cache,
+                fusionStates: chunkFusion,
+                postFusionStates: chunkPostFusion,
+                imageMask: count > 0 ? chunkMask : nil,
+                probe: nil
             )
             asyncEval(cache)
         }
@@ -359,9 +392,14 @@ extension GraniteDoclingModel {
         let tailMask = mask[0..., processed...]
         let tailCount = tailMask.asType(.int32).sum().item(Int.self)
         let tailFusion = Self.sliceFusion(fusionStates, offset: visualOffset, count: tailCount)
+        let tailPostFusion = Self.sliceFusion(postFusionStates, offset: visualOffset, count: tailCount)
         return languageModel.model(
-            merged[0..., processed...], cache: cache, fusionStates: tailFusion,
-            imageMask: tailCount > 0 ? tailMask : nil, probe: currentBasaltForwardProbe
+            merged[0..., processed...],
+            cache: cache,
+            fusionStates: tailFusion,
+            postFusionStates: tailPostFusion,
+            imageMask: tailCount > 0 ? tailMask : nil,
+            probe: currentBasaltForwardProbe
         )
     }
 
@@ -386,6 +424,7 @@ enum GraniteDoclingCheckpoint {
 
     private static func isIgnored(_ key: String, config: GraniteDoclingConfiguration) -> Bool {
         if key.contains("rotary_emb.inv_freq") || key.contains("position_ids") { return true }
+        if key == "mtp" || key.hasPrefix("mtp.") || key.contains(".mtp.") { return true }
         if config.textConfig.tieWordEmbeddings && (key.hasPrefix("lm_head.") || key.hasPrefix("language_model.lm_head.")) {
             return true
         }
@@ -393,6 +432,8 @@ enum GraniteDoclingCheckpoint {
     }
 
     private static let prefixMap: [(from: String, to: String)] = [
+        ("vision_tower.connector.", "vision_connector."),
+        ("vision_model.connector.", "vision_connector."),
         ("vision_tower.", "vision_model."),
         ("connector.", "vision_connector."),
         ("multi_modal_projector.", "vision_connector."),
@@ -410,6 +451,9 @@ enum GraniteDoclingCheckpoint {
         var key = rawKey.hasPrefix("model.") ? String(rawKey.dropFirst("model.".count)) : rawKey
         if let rule = prefixMap.first(where: { key.hasPrefix($0.from) }) {
             key = rule.to + key.dropFirst(rule.from.count)
+        }
+        if key.hasPrefix("vision_model.encoder.layers.") {
+            key = "vision_model.layers." + key.dropFirst("vision_model.encoder.layers.".count)
         }
         if key.hasPrefix("vision_connector.proj.") {
             key = "vision_connector.modality_projection.proj." + key.dropFirst("vision_connector.proj.".count)

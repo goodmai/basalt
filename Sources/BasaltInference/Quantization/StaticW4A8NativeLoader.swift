@@ -91,14 +91,27 @@ package enum StaticW4A8NativeLoader {
                 reason: "static W4A8 checkpoint requires model_type and quantization config")
         }
         await MLXInferenceEngine.registerAliases()
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
         var failure: (any Error)?
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
                 try InjectedBiasLoader.installIfPresent(in: directory, model: model)
                 try install(in: model, perLayer: perLayer, actScaleShapes: actShapes)
-                let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                let container = try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                try perLayer.installUntouchedQuantized(
+                    in: model,
+                    scaleKeys: headerSummary.scaleKeys,
+                    globalScaleKeys: headerSummary.globalScaleKeys,
+                    onlyPrefixMismatched: !headerSummary.needsVLMQwen35SanitizeWithMLXFormat)
+                let request = ModelContainerLoadRequest(
+                    weightDirectory: directory,
+                    configDirectory: directory,
+                    base: base,
+                    modelType: modelType,
+                    headerSummary: headerSummary,
+                    quantizationForSanitized: nil)
+                let container = try await request.finalize(
+                    model: model, family: family, tokenizerLoader: tokenizerLoader)
                 try await container.perform { context in
                     try validateLoaded(model: context.model, manifest: manifest)
                 }
@@ -117,16 +130,11 @@ package enum StaticW4A8NativeLoader {
     ) throws(BasaltError) {
         var updates: [(String, Module)] = []
         for (path, leaf) in model.leafModules().flattened() where !(leaf is Quantized) {
-            let stripped = path.hasPrefix("language_model.")
-                ? String(path.dropFirst("language_model.".count)) : path
-            let matchedShape = actScaleShapes[path]
-                ?? actScaleShapes[stripped]
-                ?? actScaleShapes["language_model.\(path)"]
+            let candidates = LayerPathCandidates.candidates(for: path)
+            let matchedShape = candidates.lazy.compactMap { actScaleShapes[$0] }.first
             guard let scaleShape = matchedShape,
                   let linear = leaf as? Linear,
-                  let q = perLayer.quantization(layer: path)
-                    ?? perLayer.quantization(layer: stripped)
-                    ?? perLayer.quantization(layer: "language_model.\(path)") else {
+                  let q = perLayer.resolvedQuantization(layer: path) else {
                 continue
             }
             guard q.mode == .affine, [4, 8].contains(q.bits), [32, 64, 128].contains(q.groupSize) else {

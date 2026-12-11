@@ -73,7 +73,7 @@ final class MACaQShardTeacherReader {
             eval(deq)
             return deq
         }
-        let qSpec = quantization?.quantization(layer: base) ?? quantization?.quantization(layer: modulePath)
+        let qSpec = quantization?.resolvedQuantization(layer: modulePath, extraCandidates: [base])
         if directGlobalScaledLinears.contains(base) || directGlobalScaledLinears.contains(modulePath) {
             let q = qSpec ?? BaseConfiguration.Quantization(groupSize: 16, bits: 4, mode: .nvfp4)
             let deq = UniversalSourceReader.dequantizeDirectGlobalScale(
@@ -104,18 +104,12 @@ final class MACaQShardTeacherReader {
 
 extension MACaQShardTeacherReader {
     private func candidateBases(for path: String) -> [String] {
-        var bases = [path]
-        if path.hasPrefix("language_model.") {
-            bases.append(String(path.dropFirst("language_model.".count)))
-        } else {
-            bases.append("language_model." + path)
-        }
         var out: [String] = []
         var seen: Set<String> = []
         func add(_ candidate: String) {
             if seen.insert(candidate).inserted { out.append(candidate) }
         }
-        for base in bases {
+        for base in LayerPathCandidates.candidates(for: path) {
             add(base)
             if base.contains(".experts.") {
                 add(base.replacingOccurrences(of: ".experts.", with: ".switch_mlp."))

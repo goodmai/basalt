@@ -54,31 +54,7 @@ package enum Qwen35MoEUnfusedLoader {
         let stem = String(switchPath[..<marker.lowerBound])
         let projection = String(switchPath[marker.upperBound...])
         guard expertProjections.contains(projection), !stem.isEmpty else { return nil }
-        var candidates: [String] = []
-        var seen: Set<String> = []
-        func add(_ value: String) {
-            if !value.isEmpty, seen.insert(value).inserted { candidates.append(value) }
-        }
-        add(stem)
-        if stem.hasPrefix("language_model.model.") {
-            let rest = String(stem.dropFirst("language_model.model.".count))
-            add("model.language_model.\(rest)")
-            add("model.\(rest)")
-        } else if stem.hasPrefix("model.language_model.") {
-            let rest = String(stem.dropFirst("model.language_model.".count))
-            add("language_model.model.\(rest)")
-            add("model.\(rest)")
-        } else if stem.hasPrefix("model.") {
-            let rest = String(stem.dropFirst("model.".count))
-            add("language_model.model.\(rest)")
-            add("model.language_model.\(rest)")
-        }
-        if stem.hasPrefix("language_model.") {
-            add(String(stem.dropFirst("language_model.".count)))
-        } else {
-            add("language_model.\(stem)")
-        }
-        return (candidates, projection)
+        return (LayerPathCandidates.candidates(for: stem), projection)
     }
 
     package static func stackUnfusedExperts(in weights: inout [String: MLXArray], numExperts: Int? = nil) {
@@ -106,6 +82,17 @@ package enum Qwen35MoEUnfusedLoader {
         }
     }
 
+    package static func isUnsanitizedVLMQwen35Tensor(key: String, shape: [Int]) -> Bool {
+        key.hasPrefix("model.language_model.")
+            || key.hasPrefix("model.layers.")
+            || key.hasPrefix("model.visual.")
+            || key.hasPrefix("lm_head.")
+            || key.hasSuffix(".experts.gate_up_proj")
+            || key.hasSuffix(".experts.down_proj")
+            || (key.contains("conv1d.weight") && shape.last != 1)
+            || (key.contains("patch_embed.proj.weight") && shape.count == 5 && shape[1] == 3 && shape.last != 3)
+    }
+
     package static func sanitizeForModel(
         _ model: any LanguageModel,
         weights rawWeights: [String: MLXArray],
@@ -117,13 +104,8 @@ package enum Qwen35MoEUnfusedLoader {
             weights = normalizeTextModelWeights(weights)
             return model.sanitize(weights: weights, metadata: metadata)
         }
-        if model is MLXVLM.Qwen35MoE, metadata["format"]?.lowercased() == "mlx" {
-            let needsRemap = weights.keys.contains {
-                $0.hasPrefix("model.language_model.")
-                    || $0.hasPrefix("model.layers.")
-                    || $0.hasSuffix(".experts.gate_up_proj")
-                    || $0.hasSuffix(".experts.down_proj")
-            }
+        if model is MLXVLM.Qwen35, metadata["format"]?.lowercased() == "mlx" {
+            let needsRemap = weights.contains { isUnsanitizedVLMQwen35Tensor(key: $0.key, shape: $0.value.shape) }
             if needsRemap {
                 return model.sanitize(weights: weights)
             }
@@ -196,17 +178,34 @@ extension Qwen35MoEUnfusedLoader {
         }
         await MLXInferenceEngine.registerAliases()
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData)
-        let shards = try ExpertStreamingLoader.shardURLs(in: directory)
-        guard !shards.isEmpty else {
-            throw BasaltError.modelConfigurationInvalid(path: directory.path, reason: "no safetensors shards found")
-        }
-        let tokenizer = try await tokenizerLoader.load(from: directory)
         let model = try await createModel(modelType: base.modelType, configData: configData, directory: directory)
         try InjectedBiasLoader.installIfPresent(in: directory, model: model)
-        try loadSanitizedWeights(shards: shards, model: model, quantization: base.perLayerQuantization)
-        let modelConfig = buildModelConfiguration(directory: directory, base: base, model: model)
+        return try await loadSanitizedContainer(
+            from: directory,
+            configDirectory: directory,
+            model: model,
+            base: base,
+            quantization: base.perLayerQuantization,
+            tokenizerLoader: tokenizerLoader)
+    }
+
+    package static func loadSanitizedContainer(
+        from weightDirectory: URL,
+        configDirectory: URL,
+        model: any LanguageModel,
+        base: BaseConfiguration,
+        quantization: BaseConfiguration.PerLayerQuantization?,
+        tokenizerLoader: any TokenizerLoader
+    ) async throws -> ModelContainer {
+        let shards = try ExpertStreamingLoader.shardURLs(in: weightDirectory)
+        guard !shards.isEmpty else {
+            throw BasaltError.modelConfigurationInvalid(path: weightDirectory.path, reason: "no safetensors shards found")
+        }
+        let tokenizer = try await tokenizerLoader.load(from: configDirectory)
+        try loadSanitizedWeights(shards: shards, model: model, quantization: quantization)
+        let modelConfig = buildModelConfiguration(directory: configDirectory, base: base, model: model)
         let processor = try await buildProcessor(
-            directory: directory, model: model, configuration: modelConfig, tokenizer: tokenizer)
+            directory: configDirectory, model: model, configuration: modelConfig, tokenizer: tokenizer)
         let context = ModelContext(configuration: modelConfig, model: model, processor: processor, tokenizer: tokenizer)
         return ModelContainer(context: context)
     }
@@ -259,7 +258,7 @@ extension Qwen35MoEUnfusedLoader {
         for (path, module) in model.leafModules().flattened() where !(module is Quantized) {
             guard weights["\(path).scales"] != nil,
                   weights["\(path).global_scale"] != nil,
-                  let spec = quantization.quantization(layer: path),
+                  let spec = quantization.resolvedQuantization(layer: path),
                   spec.mode != .nvfp4 else { continue }
             throw BasaltError.modelConfigurationInvalid(
                 path: path,

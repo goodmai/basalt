@@ -184,22 +184,24 @@ package final class DeepseekVLV2SAMEncoder: Module {
 }
 
 package final class DeepseekVLV2CLIPEmbeddings: Module {
+    let numPositions: Int
     @ParameterInfo(key: "class_embedding") var classEmbedding: MLXArray
     @ModuleInfo(key: "patch_embedding") var patchEmbedding: Conv2d
     @ModuleInfo(key: "position_embedding") var positionEmbedding: Embedding
 
     init(_ config: DeepseekVLV2CLIPConfig) {
         let side = max(1, config.imageSize / config.patchSize)
+        self.numPositions = side * side + 1
         _classEmbedding.wrappedValue = zeros([config.width])
         _patchEmbedding.wrappedValue = Conv2d(
             inputChannels: 3, outputChannels: config.width, kernelSize: .init(config.patchSize), stride: .init(config.patchSize), bias: false
         )
-        _positionEmbedding.wrappedValue = Embedding(embeddingCount: side * side + 1, dimensions: config.width)
+        _positionEmbedding.wrappedValue = Embedding(embeddingCount: numPositions, dimensions: config.width)
     }
 
     func callAsFunction(_ samFeatures: MLXArray) -> MLXArray {
         let (b, side) = (samFeatures.dim(0), samFeatures.dim(1))
-        let table = positionEmbedding(MLXArray(Int32(0) ..< Int32(positionEmbedding.weight.dim(0))))
+        let table = positionEmbedding(MLXArray(Int32(0) ..< Int32(numPositions)))
         let dtype = table.dtype
         let patches = samFeatures.reshaped(b, side * side, -1)
         let cls = broadcast(classEmbedding, to: [b, 1, classEmbedding.dim(0)]).asType(dtype)
@@ -303,6 +305,7 @@ public final class DeepseekVLV2DeepEncoder: Module {
     @ModuleInfo(key: "sam_model") var samModel: DeepseekVLV2SAMEncoder
     @ModuleInfo(key: "vision_model") var visionModel: DeepseekVLV2CLIPEncoder
     @ModuleInfo(key: "projector") var projector: DeepseekVLV2Projector
+    @ParameterInfo(key: "image_newline") var imageNewline: MLXArray
     @ParameterInfo(key: "view_separator") var viewSeparator: MLXArray
     let globalViewPos: String
 
@@ -311,7 +314,15 @@ public final class DeepseekVLV2DeepEncoder: Module {
         _samModel.wrappedValue = DeepseekVLV2SAMEncoder(config.visionConfig.sam, imageSize: config.visionConfig.imageSize)
         _visionModel.wrappedValue = DeepseekVLV2CLIPEncoder(config.visionConfig.clip)
         _projector.wrappedValue = DeepseekVLV2Projector(config.projectorConfig)
+        _imageNewline.wrappedValue = zeros([config.languageConfig.hiddenSize])
         _viewSeparator.wrappedValue = zeros([config.languageConfig.hiddenSize])
+    }
+
+    public override func updateMissing(
+        parameter: String, verify: VerifyUpdate, path: [String], modulePath: [String]
+    ) throws {
+        if parameter == "image_newline" { return }
+        try super.updateMissing(parameter: parameter, verify: verify, path: path, modulePath: modulePath)
     }
 
     public func encodeViews(_ views: MLXArray) -> MLXArray {
@@ -387,8 +398,9 @@ public enum SVGStreamSanityHarness {
         targetSpec: "macaq:affine:4:64",
         pvTune: true,
         protectedPathPrefixes: [
-            "vision_tower.", "sam_model.", "vision_model.", "projector.", "view_separator",
-            "language_model.model.embed_tokens", "language_model.lm_head",
+            "vision_tower.", "sam_model.", "vision_model.", "projector.", "view_separator", "view_seperator", "image_newline",
+            "model.sam_model.", "model.vision_model.", "model.projector.", "model.view_separator", "model.view_seperator", "model.image_newline",
+            "language_model.model.embed_tokens", "language_model.lm_head", "model.embed_tokens", "lm_head",
         ],
         protectedPathSuffixes: [
             ".mlp.gate", ".mlp.gate.weight", ".mlp.gate.e_score_correction_bias",

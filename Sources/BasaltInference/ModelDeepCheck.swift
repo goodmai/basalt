@@ -140,30 +140,23 @@ package struct ModelDeepCheck: Codable, Sendable {
 extension ModelDeepCheck {
     static func quantizeLikeLoader(_ model: LanguageModel, weights: [String: MLXArray], quantization: BaseConfiguration.PerLayerQuantization) {
         var updates: [(String, Module)] = []
-        for (path, module) in model.leafModules().flattened() where !(module is Quantized) {
-            guard weights["\(path).scales"] != nil, let (groupSize, bits, mode) = quantization.quantization(layer: path)?.asTuple else { continue }
+        for (path, module) in model.leafModules().flattened()
+        where !(module is Quantized) && !(module is DiskEmbedding)
+            && !(module is StreamedSwitchLinear) && !(module is MACaQStreamedSwitchLinear) {
+            guard weights["\(path).scales"] != nil,
+                  let spec = quantization.resolvedQuantization(layer: path) else { continue }
             let globalScale = weights["\(path).global_scale"]
-            let global = globalScale != nil
-            if global && mode != .nvfp4 { continue }
-            if let switchLayer = module as? SwitchLinear {
-                let placeholder: MLXArray? = if global, case .value(let w) = switchLayer.parameters()["weight"] {
-                    MLXArray.ones([w.dim(0)], dtype: .float32)
-                } else {
-                    nil
-                }
-                updates.append((path, QuantizedSwitchLinear(switchLayer, groupSize: groupSize, bits: bits, mode: mode, globalScale: placeholder)))
-            } else if let linear = module as? Linear, let actScaleWeight = weights["\(path).act_scales"],
-                      mode == .affine, [4, 8].contains(bits), [32, 64, 128].contains(groupSize) {
+            let hasGlobalScale = globalScale != nil
+            if hasGlobalScale && spec.mode != .nvfp4 { continue }
+            if let linear = module as? Linear, let actScaleWeight = weights["\(path).act_scales"],
+               spec.mode == .affine, [4, 8].contains(spec.bits), [32, 64, 128].contains(spec.groupSize) {
                 let placeholder = MLXArray.ones(actScaleWeight.shape, dtype: .float32)
                 updates.append((path, StaticW4A8Linear.placeholder(
-                    replacing: linear, actScales: placeholder, groupSize: groupSize, bits: bits)))
-            } else if let linear = module as? Linear, global {
-                updates.append((path, QuantizedLinear(weight: linear.weight, bias: linear.bias, groupSize: groupSize, bits: bits, mode: mode, globalScale: MLXArray(Float(1)))))
-            } else if let multi = module as? Raon1MultiLinear {
-                let placeholder = globalScale.map { MLXArray.ones($0.shape, dtype: .float32) }
-                updates.append((path, Raon1QuantizedMultiLinear(weight: multi.weight, groupSize: groupSize, bits: bits, mode: mode, globalScale: placeholder)))
-            } else if let quantized = quantizeSingle(layer: module, groupSize: groupSize, bits: bits, mode: mode) {
-                updates.append((path, quantized))
+                    replacing: linear, actScales: placeholder, groupSize: spec.groupSize, bits: spec.bits)))
+            } else if let replacement = BaseConfiguration.PerLayerQuantization.quantizedReplacement(
+                for: module, spec: spec, hasGlobalScale: hasGlobalScale, globalScaleShape: globalScale?.shape
+            ) {
+                updates.append((path, replacement))
             }
         }
         FlintModel.applyLeafModuleUpdates(updates, in: model)

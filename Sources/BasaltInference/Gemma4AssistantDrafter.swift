@@ -118,7 +118,10 @@ enum Gemma4AssistantDrafter {
         if let reason = mismatch(configuration, target: target) { throw MTPSidecarError.malformed(reason) }
         let model = Gemma4AssistantDraftModel(configuration)
         let base = try JSONDecoder.json5().decode(BaseConfiguration.self, from: data)
-        try MLXLMCommon.loadWeights(modelDirectory: directory, model: model, perLayerQuantization: base.perLayerQuantization)
+        try MLXLMCommon.loadWeights(
+            modelDirectory: directory,
+            model: model,
+            perLayerQuantization: base.perLayerQuantization?.normalized(for: model))
         eval(model)
         let drafter = GreedySharedKVDrafter(model)
         warmUp(drafter, configuration: configuration, target: target)

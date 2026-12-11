@@ -320,8 +320,8 @@ extension BasisTransformConverter {
             return (tensor.dtype.isFloatingPoint ? tensor.asType(dtype) : tensor, 1)
         }
         let base = String(key.dropLast(".weight".count))
-        let alt = base.hasPrefix("language_model.") ? String(base.dropFirst("language_model.".count)) : "language_model.\(base)"
-        if let spec = context.fqModules?[base] ?? context.fqModules?[alt],
+        let candidates = LayerPathCandidates.candidates(for: base)
+        if let spec = candidates.lazy.compactMap({ context.fqModules?[$0] }).first,
            let scales = arrays["\(base).scales"], let p1 = arrays["\(base).p1"], let p2 = arrays["\(base).p2"] {
             let biases = arrays["\(base).biases"]
             let clip = arrays["\(base).clip_bounds"]
@@ -333,7 +333,7 @@ extension BasisTransformConverter {
             let count = 4 + (biases != nil ? 1 : 0) + (clip != nil ? 1 : 0) + (row != nil ? 1 : 0)
             return (layer.unrotatedDenseWeight().asType(dtype), count)
         }
-        if let spec = context.lirModules?[base] ?? context.lirModules?[alt],
+        if let spec = candidates.lazy.compactMap({ context.lirModules?[$0] }).first,
            let scales = arrays["\(base).scales"], let perm = arrays["\(base).perm"],
            let pairs = arrays["\(base).givens_pairs"], let angles = arrays["\(base).givens_angles"],
            let diag = arrays["\(base).diag_scale"] {
@@ -363,7 +363,6 @@ extension BasisTransformConverter {
         dtype: DType,
         context: UntouchedQuantizedContext
     ) -> (MLXArray, Int) {
-        let alt = base.hasPrefix("language_model.") ? String(base.dropFirst("language_model.".count)) : "language_model.\(base)"
         let biases = arrays["\(base).biases"]
         let globalScale = arrays["\(base).global_scale"]
         let count = 2 + (biases != nil ? 1 : 0) + (globalScale != nil ? 1 : 0)
@@ -371,8 +370,8 @@ extension BasisTransformConverter {
             let groupSize = max(1, (tensor.dim(-1) * 8) / max(1, scales.dim(-1)))
             return (NF4Metal.dequantized(tensor, scales: scales, groupSize: groupSize).asType(dtype), count)
         }
-        let configured = context.perLayer?.quantization(layer: base) ?? context.perLayer?.quantization(layer: alt)
-        let isDirect = context.directGlobalScaled.contains(base) || context.directGlobalScaled.contains(alt)
+        let configured = context.perLayer?.resolvedQuantization(layer: base)
+        let isDirect = LayerPathCandidates.candidates(for: base).contains { context.directGlobalScaled.contains($0) }
         let quant = inferUntouchedQuantization(
             packed: tensor, scales: scales, biases: biases,
             globalScale: globalScale, configured: configured, isDirectGlobalScale: isDirect)

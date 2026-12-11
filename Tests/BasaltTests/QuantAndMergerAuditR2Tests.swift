@@ -400,20 +400,20 @@ extension QuantAndMergerAuditR2Tests {
         let targetPath = "model.layers.0.self_attn.q_proj"
         let prefixedPath = "language_model.\(targetPath)"
         let cfgJSON = """
-        {"model_type": "qwen3", "quantization": {"bits": 4, "group_size": 32, "mode": "affine", "\(prefixedPath)": {"bits": 4, "group_size": 32, "mode": "affine"}}}
+        {"model_type": "qwen3", "quantization": {"bits": 4, "group_size": 32, "mode": "affine", "\(prefixedPath)": {"bits": 8, "group_size": 32, "mode": "affine"}}}
         """
         let perLayer = try #require(try JSONDecoder.json5().decode(BaseConfiguration.self, from: Data(cfgJSON.utf8)).perLayerQuantization)
 
         let w4a8Model = try TinyModel.make(.qwen3Small)
         let qDim = try #require((w4a8Model as Module).leafModules().flattened().first { $0.0 == targetPath }?.1 as? Linear).shape.1
         try StaticW4A8NativeLoader.install(in: w4a8Model, perLayer: perLayer, actScaleShapes: [prefixedPath: [qDim]])
-        let installedW4A8 = (w4a8Model as Module).leafModules().flattened().first { $0.0 == targetPath }?.1
-        #expect(installedW4A8 is StaticW4A8Linear)
+        let installedW4A8 = try #require((w4a8Model as Module).leafModules().flattened().first { $0.0 == targetPath }?.1 as? StaticW4A8Linear)
+        #expect(installedW4A8.bits == 8)
 
         let macaqModel = try TinyModel.make(.qwen3Small)
         try MACaQNativeLoader.installUntouchedQuantized(perLayer: perLayer, scaleKeys: ["\(prefixedPath).scales"], in: macaqModel)
-        let installedQuantized = (macaqModel as Module).leafModules().flattened().first { $0.0 == targetPath }?.1
-        #expect(installedQuantized is QuantizedLinear)
+        let installedQuantized = try #require((macaqModel as Module).leafModules().flattened().first { $0.0 == targetPath }?.1 as? QuantizedLinear)
+        #expect(installedQuantized.bits == 8)
 
         let inner = try TinyModel.make(.qwen3Small)
         quantize(model: inner as Module, groupSize: 32, bits: 4, mode: .affine) { p, _ in p == targetPath }

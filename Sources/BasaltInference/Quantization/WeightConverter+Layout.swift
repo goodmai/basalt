@@ -45,7 +45,7 @@ struct SourceLayout {
             ? nil : try JSONDecoder.json5().decode(BaseConfiguration.self, from: configData).perLayerQuantization
         for key in shardOf.keys where key.hasSuffix(".scales") {
             let base = String(key.dropLast(".scales".count))
-            if shardOf[base + ".weight"] != nil, quantization?.quantization(layer: base) == nil {
+            if shardOf[base + ".weight"] != nil, quantization?.resolvedQuantization(layer: base) == nil {
                 throw WeightConverter.Failure.malformed("\(base) is quantized but config.json has no quantization for it")
             }
         }
@@ -73,7 +73,7 @@ struct SourceLayout {
     func packed(_ key: String, taking arrays: inout [String: MLXArray]) throws -> PackedWeight? {
         guard key.hasSuffix(".weight") else { return nil }
         let base = String(key.dropLast(".weight".count))
-        guard shardOf[base + ".scales"] != nil, let quantization = quantization?.quantization(layer: base) else { return nil }
+        guard shardOf[base + ".scales"] != nil, let quantization = quantization?.resolvedQuantization(layer: base) else { return nil }
         func take(_ name: String) throws -> MLXArray? {
             guard let shard = shardOf[name] else { return nil }
             return try arrays.removeValue(forKey: name) ?? loadArrays(url: shard)[name]

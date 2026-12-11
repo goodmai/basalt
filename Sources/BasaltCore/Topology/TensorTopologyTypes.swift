@@ -246,11 +246,11 @@ public struct ConfigSnapshot: Sendable, Equatable, Codable {
         self.appliedOverrides = appliedOverrides
         self.modelType = Self.firstString(["model_type"], primary: rawFields, fallback: tc)
         self.architectures = (rawFields["architectures"]?.arrayValue ?? []).compactMap(\.stringValue)
-        self.hiddenSize = Self.firstInt(["hidden_size"], primary: rawFields, fallback: tc)
-        self.numHiddenLayers = Self.firstInt(["num_hidden_layers"], primary: rawFields, fallback: tc)
-        self.numAttentionHeads = Self.firstInt(["num_attention_heads"], primary: rawFields, fallback: tc)
-        self.numKeyValueHeads = Self.firstInt(["num_key_value_heads"], primary: rawFields, fallback: tc)
-        self.intermediateSize = Self.firstInt(["intermediate_size"], primary: rawFields, fallback: tc)
+        self.hiddenSize = Self.firstInt(["hidden_size", "d_model"], primary: rawFields, fallback: tc)
+        self.numHiddenLayers = Self.firstInt(["num_hidden_layers", "depth"], primary: rawFields, fallback: tc)
+        self.numAttentionHeads = Self.firstInt(["num_attention_heads", "n_heads"], primary: rawFields, fallback: tc)
+        self.numKeyValueHeads = Self.firstInt(["num_key_value_heads", "n_kv_heads"], primary: rawFields, fallback: tc)
+        self.intermediateSize = Self.firstInt(["intermediate_size", "mlp_hidden_size"], primary: rawFields, fallback: tc)
         self.vocabSize = Self.firstInt(["vocab_size"], primary: rawFields, fallback: tc)
         self.maxPositionEmbeddings = Self.firstInt(["max_position_embeddings"], primary: rawFields, fallback: tc)
         self.tieWordEmbeddings = Self.firstValue(["tie_word_embeddings"], primary: rawFields, fallback: tc)?.boolValue

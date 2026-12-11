@@ -144,8 +144,9 @@ extension BasisTransformNativeLoader {
         }
         var failure: (any Error)?
         await MLXInferenceEngine.registerAliases()
-        let scaleKeys = MACaQNativeLoader.safetensorsScaleKeys(in: directory)
-        let perLayer = (try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig))?.perLayerQuantization
+        let headerSummary = BaseConfiguration.PerLayerQuantization.safetensorsHeaderSummary(in: directory)
+        let base = try? JSONDecoder.json5().decode(BaseConfiguration.self, from: rawConfig)
+        let perLayer = base?.perLayerQuantization
         for family in ExpertStreamingLoader.families where await family.types.contains(modelType) {
             do {
                 let model = try await family.types.createModel(configuration: rawConfig, modelType: modelType)
@@ -153,10 +154,20 @@ extension BasisTransformNativeLoader {
                 if let fqManifest { try installFlatQuant(fqManifest.modules, in: model) }
                 if let lirManifest { try installLIRQuant(lirManifest.modules, in: model) }
                 if let perLayer {
-                    try MACaQNativeLoader.installUntouchedQuantized(perLayer: perLayer, scaleKeys: scaleKeys, in: model)
+                    try MACaQNativeLoader.installUntouchedQuantized(
+                        perLayer: perLayer,
+                        scaleKeys: headerSummary.scaleKeys,
+                        globalScaleKeys: headerSummary.globalScaleKeys,
+                        in: model)
                 }
-                let registry = ModelTypeRegistry<any LanguageModel>(creators: [modelType: { _ in model }])
-                return try await family.factory(registry).loadContainer(from: directory, using: tokenizerLoader)
+                let request = ModelContainerLoadRequest(
+                    weightDirectory: directory,
+                    configDirectory: directory,
+                    base: base,
+                    modelType: modelType,
+                    headerSummary: headerSummary,
+                    quantizationForSanitized: nil)
+                return try await request.finalize(model: model, family: family, tokenizerLoader: tokenizerLoader)
             } catch {
                 failure = error
             }
