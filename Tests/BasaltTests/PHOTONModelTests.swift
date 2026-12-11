@@ -61,6 +61,32 @@ struct PHOTONScheduleAndGeometryTests {
         #expect(decoded.chunkerType == .conv1d)
         #expect(decoded.converterType == .mlp)
         #expect(decoded.decodingMode == .recGen)
+        #expect(decoded.qkNorm == false)
+    }
+
+    @Test("Decodes qk_norm and use_qk_norm aliases with false default and Codable round-trip")
+    func qkNormConfigurationDecoding() throws {
+        #expect(PHOTONConfiguration().qkNorm == false)
+
+        let qkNormJSON = """
+        {"model_type": "photon", "qk_norm": true}
+        """
+        let fromQKNorm = try JSONDecoder.json5().decode(PHOTONConfiguration.self, from: Data(qkNormJSON.utf8)).validated()
+        #expect(fromQKNorm.qkNorm == true)
+
+        let useQKNormJSON = """
+        {"model_type": "photon", "use_qk_norm": true}
+        """
+        let fromUseQKNorm = try JSONDecoder.json5().decode(PHOTONConfiguration.self, from: Data(useQKNormJSON.utf8)).validated()
+        #expect(fromUseQKNorm.qkNorm == true)
+
+        let encoded = try JSONEncoder().encode(fromUseQKNorm)
+        let roundTripped = try JSONDecoder().decode(PHOTONConfiguration.self, from: encoded).validated()
+        #expect(roundTripped.qkNorm == true)
+
+        let defaultEncoded = try JSONEncoder().encode(PHOTONConfiguration())
+        let defaultDecoded = try JSONDecoder().decode(PHOTONConfiguration.self, from: defaultEncoded).validated()
+        #expect(defaultDecoded.qkNorm == false)
     }
 
     @Test("Rejects out-of-range levels, divisors, bounds, overflow, and MoE errors")
@@ -378,6 +404,80 @@ struct PHOTONInferenceAndCacheTests {
     }
 }
 
+@Suite("PHOTON QK-Norm attention and cache parity", .serialized)
+struct PHOTONQKNormTests {
+    private func makeModel(qkNorm: Bool, seed: UInt64) -> PHOTONModel {
+        var cfg = PHOTONConfiguration(
+            vocabSize: 32,
+            levels: 2,
+            chunkFactors: [2, 2],
+            conditioningLengths: [2, 2],
+            decodingMode: .hierGen,
+            recursiveLossAlpha: 0.3
+        )
+        cfg.hiddenDim = 32
+        cfg.intermediateDim = 64
+        cfg.numLayers = 1
+        cfg.numHeads = 4
+        cfg.numKVHeads = 2
+        cfg.headDim = 8
+        cfg.qkNorm = qkNorm
+        return withRandomState(MLXRandom.RandomState(seed: seed)) {
+            let model = PHOTONModel(cfg)
+            eval(model)
+            return model
+        }
+    }
+
+    private func maxAbsDiff(_ a: MLXArray, _ b: MLXArray) -> Float {
+        eval(a, b)
+        return abs(a - b).max().item(Float.self)
+    }
+
+    @Test("Omits q_norm and k_norm parameters when qkNorm is false")
+    func qkNormDisabledOmitsNormParameters() {
+        let model = makeModel(qkNorm: false, seed: 201)
+        let keys = Dictionary(model.parameters().flattened(), uniquingKeysWith: { _, latest in latest }).keys
+        #expect(keys.contains { $0.contains("q_norm") || $0.contains("k_norm") } == false)
+    }
+
+    @Test("Applies q_norm and k_norm and preserves cached step-by-step vs uncached prefill parity", arguments: [5, 7])
+    func qkNormForwardAndLevelCacheParity(promptLength: Int) throws {
+        let model = makeModel(qkNorm: true, seed: 202)
+        let headDim = model.configuration.headDim
+        let paramMap = Dictionary(model.parameters().flattened(), uniquingKeysWith: { _, latest in latest })
+        let qNormKey = "levels.0.encoder.layers.0.self_attn.q_norm.weight"
+        let kNormKey = "levels.0.decoder.layers.0.self_attn.k_norm.weight"
+        #expect(paramMap[qNormKey]?.shape == [headDim])
+        #expect(paramMap[kNormKey]?.shape == [headDim])
+
+        let ids = (0 ..< promptLength).map { Int32(($0 * 3 + 1) % 32) }
+        let tokens2D = MLXArray(ids).reshaped(1, promptLength)
+        let baselineLogits = model.forward(tokens2D, cache: nil, mode: .hierGen)
+
+        model.update(parameters: ModuleParameters.unflattened([
+            (qNormKey, MLXArray(Array(repeating: Float(2.5), count: headDim))),
+            (kNormKey, MLXArray(Array(repeating: Float(0.5), count: headDim))),
+        ]))
+        eval(model)
+
+        let uncachedLogits = model.forward(tokens2D, cache: nil, mode: .hierGen)
+        #expect(maxAbsDiff(baselineLogits, uncachedLogits) > 1e-3)
+
+        let batchCache = try model.newCache(parameters: nil)
+        let batchLogits = model.forward(tokens2D, cache: batchCache, mode: .hierGen)
+        let streamCache = try model.newCache(parameters: nil)
+        let stepped = (0 ..< promptLength).map { idx in
+            model.forward(tokens2D[0..., idx ..< (idx + 1)], cache: streamCache, mode: .hierGen)
+        }
+        let streamLogits = concatenated(stepped, axis: 1)
+
+        #expect(uncachedLogits.shape == [1, promptLength, 32])
+        #expect(maxAbsDiff(uncachedLogits, batchLogits) < 1e-4)
+        #expect(maxAbsDiff(uncachedLogits, streamLogits) < 1e-4)
+    }
+}
+
 @Suite("PHOTON Transformer upcycling and recursive consistency (#1229)", .serialized)
 struct PHOTONUpcyclerTests {
     private func makeLlamaAndPhoton(encoderEmbedDim: Int? = nil) -> (LlamaModel, PHOTONConfiguration) {
@@ -472,5 +572,71 @@ struct PHOTONUpcyclerTests {
         #expect(throws: BasaltError.self) {
             _ = try PHOTONUpcycler.upcycleWeights(from: [:], into: photon)
         }
+    }
+
+    private func makeQwen3DonorWeights(_ cfg: PHOTONConfiguration) -> [String: MLXArray] {
+        var weights: [String: MLXArray] = [
+            "model.embed_tokens.weight": MLXRandom.normal([cfg.vocabSize, cfg.hiddenDim]) * 0.02,
+            "model.norm.weight": MLXArray.ones([cfg.hiddenDim], dtype: .float32),
+            "lm_head.weight": MLXRandom.normal([cfg.vocabSize, cfg.hiddenDim]) * 0.02,
+        ]
+        for layer in 0 ..< cfg.numLayers {
+            let p = "model.layers.\(layer)"
+            weights["\(p).self_attn.q_proj.weight"] = MLXRandom.normal([cfg.numHeads * cfg.headDim, cfg.hiddenDim]) * 0.02
+            weights["\(p).self_attn.k_proj.weight"] = MLXRandom.normal([cfg.numKVHeads * cfg.headDim, cfg.hiddenDim]) * 0.02
+            weights["\(p).self_attn.v_proj.weight"] = MLXRandom.normal([cfg.numKVHeads * cfg.headDim, cfg.hiddenDim]) * 0.02
+            weights["\(p).self_attn.o_proj.weight"] = MLXRandom.normal([cfg.hiddenDim, cfg.numHeads * cfg.headDim]) * 0.02
+            weights["\(p).self_attn.q_norm.weight"] = MLXArray((0 ..< cfg.headDim).map { Float($0 + 1) + Float(layer) * 0.1 })
+            weights["\(p).self_attn.k_norm.weight"] = MLXArray((0 ..< cfg.headDim).map { Float($0 + 1) * 0.5 + Float(layer) * 0.2 })
+            weights["\(p).mlp.gate_proj.weight"] = MLXRandom.normal([cfg.intermediateDim, cfg.hiddenDim]) * 0.02
+            weights["\(p).mlp.up_proj.weight"] = MLXRandom.normal([cfg.intermediateDim, cfg.hiddenDim]) * 0.02
+            weights["\(p).mlp.down_proj.weight"] = MLXRandom.normal([cfg.hiddenDim, cfg.intermediateDim]) * 0.02
+            weights["\(p).input_layernorm.weight"] = MLXArray.ones([cfg.hiddenDim], dtype: .float32)
+            weights["\(p).post_attention_layernorm.weight"] = MLXArray.ones([cfg.hiddenDim], dtype: .float32)
+        }
+        return weights
+    }
+
+    @Test("Upcycles Qwen3-style q_norm and k_norm tensors when qkNorm is enabled and skips them when disabled")
+    func upcyclesQwen3QKNormWeights() throws {
+        var (_, cfg) = makeLlamaAndPhoton()
+        cfg.qkNorm = true
+        let donorWeights = withRandomState(MLXRandom.RandomState(seed: 404)) {
+            makeQwen3DonorWeights(cfg)
+        }
+        let photonWithNorm = PHOTONModel(cfg)
+        let reportWithNorm = try PHOTONUpcycler.upcycleWeights(from: donorWeights, into: photonWithNorm)
+        #expect(reportWithNorm.missingSourceKeys.isEmpty)
+        let paramsWithNorm = Dictionary(photonWithNorm.parameters().flattened(), uniquingKeysWith: { _, latest in latest })
+
+        var blockIdx = 0
+        for levelIdx in 0 ..< cfg.levels {
+            for stackName in ["encoder", "decoder"] {
+                for layerIdx in 0 ..< cfg.numLayers {
+                    let srcIdx = blockIdx % cfg.numLayers
+                    let dstPrefix = "levels.\(levelIdx).\(stackName).layers.\(layerIdx).self_attn"
+                    let srcPrefix = "model.layers.\(srcIdx).self_attn"
+                    let copiedQ = try #require(paramsWithNorm["\(dstPrefix).q_norm.weight"])
+                    let copiedK = try #require(paramsWithNorm["\(dstPrefix).k_norm.weight"])
+                    let expectedQ = try #require(donorWeights["\(srcPrefix).q_norm.weight"])
+                    let expectedK = try #require(donorWeights["\(srcPrefix).k_norm.weight"])
+                    #expect(abs(copiedQ - expectedQ).max().item(Float.self) < 1e-6)
+                    #expect(abs(copiedK - expectedK).max().item(Float.self) < 1e-6)
+                    blockIdx += 1
+                }
+            }
+        }
+        let logits = photonWithNorm.forward(MLXArray([Int32(1), 4, 7, 10, 13]).reshaped(1, 5), cache: nil, mode: .hierGen)
+        eval(logits)
+        #expect(logits.shape == [1, 5, cfg.vocabSize])
+        #expect(isFinite(logits).all().item(Bool.self))
+
+        var cfgWithoutNorm = cfg
+        cfgWithoutNorm.qkNorm = false
+        let photonWithoutNorm = PHOTONModel(cfgWithoutNorm)
+        let reportWithoutNorm = try PHOTONUpcycler.upcycleWeights(from: donorWeights, into: photonWithoutNorm)
+        #expect(reportWithoutNorm.missingSourceKeys.isEmpty)
+        let keysWithoutNorm = Dictionary(photonWithoutNorm.parameters().flattened(), uniquingKeysWith: { _, latest in latest }).keys
+        #expect(keysWithoutNorm.contains { $0.contains("q_norm") || $0.contains("k_norm") } == false)
     }
 }
