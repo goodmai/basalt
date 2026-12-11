@@ -99,6 +99,11 @@ extension MLXInferenceEngine {
         await SAM3VideoModel.registerAliases()
         await SAM3DBodyDINOv3Model.registerAliases()
         await UniversalBrainBaseModel.registerAliases()
+        await LTX25AVDiTModel.registerAliases()
+        await Ideogram46Model.registerAliases()
+        await Flux3KleinModel.registerAliases()
+        await KandinskyImageSR2Model.registerAliases()
+        await MagentaRealtime3Model.registerAliases()
     }
 
     private static func registerPHOTONAliases() async {
@@ -510,13 +515,16 @@ extension MLXInferenceEngine {
             )
         }
         let directory = URL(fileURLWithPath: modelPath)
-        guard ModelCache.hasUsableConfig(at: directory) || SAM3Loader.isSAM3DBodyYAMLDirectory(directory) else {
+        let isUpstreamMagenta = !ModelCache.hasUsableConfig(at: directory)
+            && MagentaRealtime3Configuration.isUpstreamCheckpointDirectory(directory)
+        guard ModelCache.hasUsableConfig(at: directory) || SAM3Loader.isSAM3DBodyYAMLDirectory(directory) || isUpstreamMagenta else {
             logger.error("Refusing to load \(modelPath): no readable config.json; the current model stays loaded")
             throw .modelNotFound(identifier: modelPath)
         }
         let rawConfig = ModelCache.config(at: directory)
         let modelType = (rawConfig?["model_type"] as? String)
             ?? (SAM3Loader.isSAM3DBodyYAMLDirectory(directory) ? SAM3DBodyDINOv3Model.dinov3ModelType : nil)
+            ?? (isUpstreamMagenta ? MagentaRealtime3Model.modelType : nil)
             ?? (rawConfig.flatMap { UniversalBrainBaseConfiguration.describes($0) ? UniversalBrainBaseConfiguration.modelType : nil })
         try verifyStartupLockfileIfPresent(at: directory)
         try refuseUnloadable(directory, modelType: modelType, modelPath: modelPath)

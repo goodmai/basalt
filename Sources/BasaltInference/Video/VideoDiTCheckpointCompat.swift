@@ -9,7 +9,13 @@ package enum VideoDiTCheckpointCompat {
         "video_dit",
         "wan_video_dit",
         "ltx2_video",
+        "ltx_video",
         "ltx_2_5_av",
+        "ltx-2.5",
+        "ltx_2_5",
+        "ltx2.5",
+        "ltx-2.5-av",
+        "ltx_2_5_av_dit",
         "kandinsky_cross_dit",
         "moe_video_dit",
         "hunyuan_video",
@@ -19,41 +25,37 @@ package enum VideoDiTCheckpointCompat {
     ]
 
     package static func isVideoDiTDirectory(_ directory: URL) -> Bool {
-        let cfgURL = directory.appending(component: "config.json")
-        guard let data = try? Data(contentsOf: cfgURL),
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return false
+        for cfgURL in [directory.appending(component: "config.json"), directory.appending(path: "transformer/config.json")] {
+            if let data = try? Data(contentsOf: cfgURL),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                if ViduS3Scope.isViduS3(identifier: directory.lastPathComponent, configJSON: json) { return false }
+                if (json["video_dit"] as? Bool) == true { return true }
+                if let modelType = (json["model_type"] as? String)?.lowercased(),
+                   supportedModelTypes.contains(modelType) {
+                    return true
+                }
+            }
         }
-        if (json["video_dit"] as? Bool) == true { return true }
-        guard let modelType = (json["model_type"] as? String)?.lowercased() else { return false }
-        return supportedModelTypes.contains(modelType)
+        return LTX25ComponentLayout.discover(in: directory).isLTX25Layout
     }
 
     package static func loadWeightsIfPresent(in directory: URL, into module: CausalVideoDiTModule) throws(BasaltError) {
-        let candidates = [directory, directory.appending(component: "transformer")]
-        guard let weightDir = candidates.first(where: { !safetensorsFiles(in: $0).isEmpty }) else { return }
-        if let macaq = try MACaQNativeLoader.manifest(in: weightDir) {
-            try MACaQNativeLoader.install(macaq.modules, in: module)
-        } else if let macaqRoot = try MACaQNativeLoader.manifest(in: directory) {
-            try MACaQNativeLoader.install(macaqRoot.modules, in: module)
-        } else if let qtip = QTIPNativeLoader.manifest(in: weightDir) ?? QTIPNativeLoader.manifest(in: directory) {
-            try QTIPNativeLoader.install(qtip, in: module)
-        } else {
-            installStandardQuantizedIfPresent(in: [weightDir, directory], module: module)
-        }
+        let layout = LTX25ComponentLayout.discover(in: directory)
+        let files = layout.transformerFiles
+        guard !files.isEmpty else { return }
+        let weightDir = files[0].deletingLastPathComponent()
+        try installQuantizersIfPresent(weightDir: weightDir, rootDir: directory, into: module)
         let existing = Dictionary(uniqueKeysWithValues: module.parameters().flattened())
-        var matched: [(String, MLXArray)] = []
         do {
-            for file in safetensorsFiles(in: weightDir) {
-                let tensors = try MLX.loadArrays(url: file)
-                for (key, value) in tensors {
-                    if let target = existing[key], target.shape == value.shape {
-                        matched.append((key, value.asType(target.dtype)))
-                    }
+            var rawTensors: [String: MLXArray] = [:]
+            for file in files {
+                for (key, value) in try MLX.loadArrays(url: file) {
+                    rawTensors[key] = value
                 }
             }
-            if !matched.isEmpty {
-                module.update(parameters: ModuleParameters.unflattened(matched))
+            let sanitized = LTX25CheckpointSanitizer.sanitizeForCausalVideoDiT(rawTensors, expected: existing)
+            if !sanitized.isEmpty {
+                module.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
             }
             eval(module)
         } catch {
@@ -61,21 +63,38 @@ package enum VideoDiTCheckpointCompat {
         }
     }
 
-    private static func installStandardQuantizedIfPresent(in directories: [URL], module: Module) {
-        let quant: [String: Any]? = directories.lazy.compactMap { dir in
-            guard let data = try? Data(contentsOf: dir.appending(component: "config.json")),
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-                return nil
+    package static func loadWeightsIfPresent(in directory: URL, into module: LTX25AVDiTModel) throws(BasaltError) {
+        let layout = LTX25ComponentLayout.discover(in: directory)
+        let files = layout.transformerFiles
+        guard !files.isEmpty else { return }
+        let weightDir = files[0].deletingLastPathComponent()
+        try installQuantizersIfPresent(weightDir: weightDir, rootDir: directory, into: module)
+        do {
+            var rawTensors: [String: MLXArray] = [:]
+            for file in files {
+                for (key, value) in try MLX.loadArrays(url: file) {
+                    rawTensors[key] = value
+                }
             }
-            return (json["quantization"] as? [String: Any]) ?? (json["quantization_config"] as? [String: Any])
-        }.first
-        guard let quant else { return }
-        let bits = (quant["bits"] as? Int) ?? 4
-        let groupSize = (quant["group_size"] as? Int) ?? 64
-        let mode: QuantizationMode = ((quant["mode"] as? String)?.lowercased() == "mxfp4") ? .mxfp4 : .affine
-        quantize(model: module, groupSize: groupSize, bits: bits, mode: mode) { _, mod in
-            guard let lin = mod as? Linear else { return false }
-            return lin.weight.dim(-1).isMultiple(of: groupSize)
+            let sanitized = module.sanitize(weights: rawTensors)
+            if !sanitized.isEmpty {
+                module.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
+            }
+            eval(module)
+        } catch {
+            throw .weightsCorrupted(path: directory.path, reason: error.localizedDescription)
+        }
+    }
+
+    private static func installQuantizersIfPresent(weightDir: URL, rootDir: URL, into module: Module) throws(BasaltError) {
+        if let macaq = try MACaQNativeLoader.manifest(in: weightDir) {
+            try MACaQNativeLoader.install(macaq.modules, in: module)
+        } else if let macaqRoot = try MACaQNativeLoader.manifest(in: rootDir) {
+            try MACaQNativeLoader.install(macaqRoot.modules, in: module)
+        } else if let qtip = QTIPNativeLoader.manifest(in: weightDir) ?? QTIPNativeLoader.manifest(in: rootDir) {
+            try QTIPNativeLoader.install(qtip, in: module)
+        } else {
+            LTX25CheckpointSanitizer.installStandardQuantizedIfPresent(in: [weightDir, rootDir], module: module)
         }
     }
 

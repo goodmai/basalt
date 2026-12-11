@@ -8,9 +8,9 @@ import MLXVLM
 
 enum TinyModel {
     enum Family: String, CaseIterable, Sendable {
-        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta, sam3Video, sam3DBody, universalBrainBase
+        case qwen3Small, qwen3, qwen3HeadDim32, qwen35, qwen35Moe, qwen3Next, qwen4, qwen4Exp, qwen4ExpLatent, qwen4Moe, gemma3, gemma4, gemma4Moe, gemma4KEqV, gemma4KEqV512, gemma4Unified, gemma4Vision, inkling2Loop, qwen3Moe, sigmoidMoe, nemotronH, lfm2, lfm2Moe, lfm3, lfm3VL, lfm3Audio, lfm3Omni, prism, paddleOCR, deepSeekOCR, deepSeekOCR2, graniteDocling, deepseekVLV2, unlimitedSVG, flint, ricursive, museGlimmer, museGlimmerText, ltxVideo, kandinskyCrossDiT, moeVideoDiT, ideogram46, bailingHybrid, ouro, llada, flung, huginn, rwkv7, retnet, xlstm, mhc, mamba3Siso, mamba3Mimo, gdn2, tttLinear, tttMlp, titans, lact, plt, deepseekV3, hyV3, hunyuanV1Dense, gigachatAudio, gigachat4, deepseekV1, aliceAI, raon1Nano, raon1Mini, moshi, minicpm5Moe, photon, gigachat35Omni, deepseekV4, cohereAsrV2, ergo, mirage, theta, sam3Video, sam3DBody, universalBrainBase, flux3Klein, kandinskyImageSR2, magentaRealtime3
 
-        var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta && self != .sam3Video && self != .sam3DBody && self != .universalBrainBase }
+        var decodesTokenByToken: Bool { self != .llada && self != .flung && self != .theta && self != .sam3Video && self != .sam3DBody && self != .universalBrainBase && self != .flux3Klein && self != .kandinskyImageSR2 && self != .magentaRealtime3 }
 
         func model(_ config: Data) throws -> any LanguageModel {
             let decoder = JSONDecoder.json5()
@@ -27,8 +27,8 @@ enum TinyModel {
             case .flint: FlintModel(try decoder.decode(FlintConfiguration.self, from: config).validated())
             case .ricursive: RicursiveModel(try decoder.decode(RicursiveConfiguration.self, from: config).validated())
             case .museGlimmerText: MuseGlimmerTextModel(try MuseGlimmerTextConfiguration.decodeFlexible(from: config))
-            case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT: try videoModel(config, decoder: decoder)
-            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase: try multimodalModel(config, decoder: decoder)
+            case .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46: try videoModel(config, decoder: decoder)
+            case .gemma4Unified, .gemma4Vision, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .museGlimmer, .inkling2Loop, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3: try multimodalModel(config, decoder: decoder)
             }
         }
 
@@ -41,6 +41,7 @@ enum TinyModel {
         }
 
         private func videoModel(_ config: Data, decoder: JSONDecoder) throws -> any LanguageModel {
+            if self == .ideogram46 { return try Ideogram46Model(configurationData: config) }
             let decoded = try decoder.decode(VideoDiTConfiguration.self, from: config)
             if self == .ltxVideo { return LTX25AVDiTModel(decoded) }
             if self == .kandinskyCrossDiT { return KandinskyCrossDiTModel(decoded) }
@@ -62,6 +63,7 @@ enum TinyModel {
         }
 
         private func vlmOrSpeechModel(_ config: Data, decoder: JSONDecoder) throws -> any LanguageModel {
+            if let mediaOrAudio = try mediaOrAudioModel(config) { return mediaOrAudio }
             if self == .plt { return try PLTModel(configurationData: config) }
             if self == .paddleOCR { return PaddleOCRVL(try decoder.decode(PaddleOCRVLConfiguration.self, from: config)) }
             if self == .deepSeekOCR { return DeepSeekOCR(try decoder.decode(DeepSeekOCRConfiguration.self, from: config).validated()) }
@@ -69,18 +71,24 @@ enum TinyModel {
             if self == .deepseekVLV2 || self == .unlimitedSVG { return try DeepseekVLV2Model(configurationData: config) }
             if self == .museGlimmer { return MuseGlimmerVLM(try decoder.decode(MuseGlimmerConfiguration.self, from: config)) }
             if self == .cohereAsrV2 { return try CohereAsrV2Model(configurationData: config) }
+            return DeepSeekOCR2(try decoder.decode(DeepSeekOCR2Configuration.self, from: config).validated())
+        }
+
+        private func mediaOrAudioModel(_ config: Data) throws -> (any LanguageModel)? {
             if self == .theta { return try ThetaModel(configurationData: config) }
             if self == .sam3Video { return try SAM3VideoModel(configurationData: config) }
             if self == .sam3DBody { return try SAM3DBodyDINOv3Model(configurationData: config) }
             if self == .universalBrainBase { return try UniversalBrainBaseModel(configurationData: config) }
-            return DeepSeekOCR2(try decoder.decode(DeepSeekOCR2Configuration.self, from: config).validated())
+            if self == .flux3Klein { return try Flux3KleinModel(configurationData: config) }
+            if self == .kandinskyImageSR2 { return try KandinskyImageSR2Model(configurationData: config) }
+            if self == .magentaRealtime3 { return try MagentaRealtime3Model(configurationData: config) }
+            return nil
         }
 
         var weightScale: Float {
             switch self {
             case .qwen3Small, .gemma3: 4
-            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon: 1
-            case .gigachatAudio, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase: 1
+            case .qwen3, .qwen3HeadDim32, .gemma4, .gemma4Moe, .gemma4KEqV, .gemma4KEqV512, .gemma4Unified, .gemma4Vision, .inkling2Loop, .qwen35, .qwen35Moe, .qwen3Next, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .qwen3Moe, .sigmoidMoe, .nemotronH, .lfm2, .lfm2Moe, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .prism, .paddleOCR, .deepSeekOCR, .deepSeekOCR2, .graniteDocling, .deepseekVLV2, .unlimitedSVG, .flint, .ricursive, .museGlimmer, .museGlimmerText, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .moshi, .minicpm5Moe, .photon, .gigachatAudio, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3: 1
             }
         }
 
@@ -224,7 +232,7 @@ enum TinyModel {
                   "qwen2-0-5b": {"dim": 64, "layers": 2, "heads": 4, "kv_heads": 2, "intermediate_size": 128}}},
                  "projector_config": {"input_dim": 64, "n_embed": 64, "projector_type": "linear"}}
                 """
-            case .graniteDocling, .deepseekVLV2, .unlimitedSVG, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase:
+            case .graniteDocling, .deepseekVLV2, .unlimitedSVG, .gemma4Vision, .gemma4KEqV512, .flint, .ricursive, .museGlimmerText, .museGlimmer, .ltxVideo, .kandinskyCrossDiT, .moeVideoDiT, .ideogram46, .bailingHybrid, .ouro, .llada, .flung, .huginn, .rwkv7, .retnet, .xlstm, .mhc, .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .tttLinear, .tttMlp, .titans, .lact, .plt, .deepseekV3, .hyV3, .hunyuanV1Dense, .deepseekV1, .aliceAI, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .cohereAsrV2, .ergo, .mirage, .theta, .sam3Video, .sam3DBody, .universalBrainBase, .flux3Klein, .kandinskyImageSR2, .magentaRealtime3:
                 extendedConfig
             case .gigachatAudio: Self.deepseekV3.config
             }
@@ -418,6 +426,10 @@ extension TinyModel.Family {
         case .sam3Video: Self.sam3VideoConfig
         case .sam3DBody: Self.sam3DBodyConfig
         case .universalBrainBase: Self.universalBrainBaseConfig
+        case .ideogram46: Ideogram46Configuration.tinyConfigJSON
+        case .flux3Klein: #"{"model_type":"flux3_klein","in_channels":16,"cond_in_channels":16,"num_layers":1,"num_single_layers":1,"attention_head_dim":16,"num_attention_heads":2,"joint_attention_dim":24,"timestep_channels":8,"mlp_ratio":2.0,"axes_dims_rope":[4,4,4,4],"rope_theta":10000.0,"flow_map":true,"flow_alpha":6.93,"vocab_size":256}"#
+        case .kandinskyImageSR2: #"{"model_type":"kandinsky_image_sr_2","in_visual_dim":4,"out_visual_dim":4,"time_dim":16,"patch_size":[1,2,2],"model_dim":32,"ff_dim":64,"num_visual_blocks":2,"axes_dims":[4,6,6],"baked_visual_modulation":true,"visual_cond":false,"baked_timesteps":[0.05,0.15,0.244],"upscale_factors":[1,2,4],"one_step_t_by_factor":{"1":0.05,"2":0.15,"4":0.244},"tile_size":16,"overlap":0.25,"vocab_size":256}"#
+        case .magentaRealtime3: Self.magentaRealtime3Config
         case .mamba3Siso, .mamba3Mimo, .gdn2, .lfm3, .lfm3VL, .lfm3Audio, .lfm3Omni, .aliceAI, .retnet, .raon1Nano, .raon1Mini, .qwen4, .qwen4Exp, .qwen4ExpLatent, .qwen4Moe, .moshi, .minicpm5Moe, .photon, .gigachat4, .gigachat35Omni, .deepseekV4, .ergo, .mirage:
             recurrentConfig
         default:
@@ -440,7 +452,7 @@ extension TinyModel.Family {
         .rwkv7: 825, .retnet: 816, .xlstm: 843, .mhc: 844, .mamba3Siso: 8471, .mamba3Mimo: 8472,
         .gdn2: 8473, .tttLinear: 8481, .tttMlp: 8482, .titans: 8483, .lact: 8484,
         .plt: 8201, .deepseekV3: 893, .hyV3: 907, .gemma4Vision: 935, .lfm3: 971, .lfm3VL: 9712, .lfm3Audio: 9713, .lfm3Omni: 9714, .hunyuanV1Dense: 920, .deepseekV1: 896, .aliceAI: 982, .raon1Nano: 1055, .raon1Mini: 1056, .qwen4: 1084, .qwen4Exp: 639, .qwen4ExpLatent: 643, .qwen4Moe: 1205,
-        .gigachatAudio: 897, .gigachat4: 894, .gigachat35Omni: 895, .deepseekV4: 974, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191, .unlimitedSVG: 1191, .cohereAsrV2: 12531, .ergo: 12532, .mirage: 12581, .theta: 12582, .sam3Video: 12601, .sam3DBody: 12602, .universalBrainBase: 12603,
+        .gigachatAudio: 897, .gigachat4: 894, .gigachat35Omni: 895, .deepseekV4: 974, .moshi: 826, .minicpm5Moe: 1185, .photon: 1229, .graniteDocling: 1190, .deepseekVLV2: 1191, .unlimitedSVG: 1191, .cohereAsrV2: 12531, .ergo: 12532, .mirage: 12581, .theta: 12582, .sam3Video: 12601, .sam3DBody: 12602, .universalBrainBase: 12603, .ideogram46: 12541, .flux3Klein: 12591, .kandinskyImageSR2: 12592, .magentaRealtime3: 1259,
     ]
 }
 
@@ -670,6 +682,7 @@ extension TinyModel {
         .sam3Video: ([".layer_norm.weight", ".layer_norm1.weight", ".layer_norm2.weight", ".layer_norm3.weight", ".layer_norm4.weight", ".upscale_layer_norm.weight", ".scale", "no_memory_embedding", "memory_temporal_positional_encoding", "shared_image_embedding.positional_embedding", "shared_embedding.positional_embedding"], 0.2),
         .sam3DBody: ([".layer_scale1.lambda1", ".layer_scale2.lambda1", ".pe_layer.positional_embedding", "init_pose.weight", "init_camera.weight", "vertex_basis", "joint_regressor"], 0.2),
         .universalBrainBase: (["register_tokens", ".encoder_modality_embed", ".unknown"], 0.02),
+        .magentaRealtime3: ([".sink_scalars"], 0.1),
     ]
 
     static func seedSpecialParameters(_ model: any LanguageModel, family: Family) {
@@ -758,5 +771,9 @@ extension TinyModel.Family {
           },
           "intermediate_size": 128
         }
+        """
+
+    private static let magentaRealtime3Config = """
+        {"model_type":"magenta_realtime_3","encoder":{"num_layers":2,"hidden_size":32,"intermediate_size":64,"num_attention_heads":4,"head_dim":8,"max_past_horizon":4,"use_rope":true,"use_sink_scalars":true,"rms_norm_eps":1e-6},"temporal_decoder":{"num_layers":2,"hidden_size":32,"intermediate_size":64,"num_attention_heads":4,"head_dim":8,"max_past_horizon":4,"use_rope":true,"use_sink_scalars":true,"rms_norm_eps":1e-6,"distance_aware_dropout_rate":0.999,"distance_aware_dropout_alpha":0.9},"depth_decoder":{"num_layers":2,"hidden_size":16,"intermediate_size":32,"num_attention_heads":2,"head_dim":8,"max_past_horizon":4,"use_rope":true,"use_sink_scalars":false,"rms_norm_eps":1e-6},"audio":{"sample_rate":16000,"frame_rate":25,"channels":2,"codec_num_quantizers":8,"codec_codebook_size":16,"codec_embedding_dim":16,"stft_frame_length":320,"stft_frame_step":160,"stft_fft_length":320,"num_freq_bins":16,"encoder_base_conv_depth":4,"decoder_base_conv_depth":4,"channel_splits":2,"channel_recombo_block":-2,"ratios":[[2,2],[2,2]],"mults":[1,1]},"style_codebook_size":16,"style_num_levels":4,"style_embedding_dim":16,"input_audio_codebook_size":16,"input_audio_num_levels":4,"role_codebook_size":7,"cfg_style_codebook_size":26,"cfg_audio_codebook_size":21,"cfg_role_codebook_size":26,"num_extra_tokens":6,"target_codebook_size":16,"target_num_codebooks":4,"sos_token_id":0,"soft_cap_logits":30.0}
         """
 }

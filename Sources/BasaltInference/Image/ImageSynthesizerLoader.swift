@@ -16,6 +16,14 @@ public enum ImageSynthesizerLoader {
             externalDecoderDirectory: externalDecoderDirectory
         )
         switch descriptor.family {
+        case .flux3Klein where Flux3KleinLoader.isRealFlux3Directory(directory):
+            return try Flux3KleinSynthesizer(
+                directory: directory,
+                identifier: identifier,
+                sharedTextEmbedder: sharedTextEmbedder,
+                externalDecoderDirectory: externalDecoderDirectory,
+                requireStrictTokenizers: requireStrictTokenizers
+            )
         case .fluxKlein, .flux3Klein, .fiboPerceiver:
             return try FluxKleinSynthesizer(
                 directory: directory,
@@ -24,7 +32,7 @@ public enum ImageSynthesizerLoader {
                 externalDecoderDirectory: externalDecoderDirectory,
                 requireStrictTokenizers: requireStrictTokenizers
             )
-        case .s3DiT, .step1XReasonEdit:
+        case .s3DiT, .step1XReasonEdit, .ideogram46:
             return try S3DiTSynthesizer(
                 directory: directory,
                 identifier: identifier,
@@ -41,6 +49,11 @@ public enum ImageSynthesizerLoader {
             )
         case .seedVR2Upscaler:
             return try SeedVR2OneStepUpscaler(
+                directory: directory,
+                identifier: identifier
+            )
+        case .kandinskyImageSR2:
+            return try KandinskyImageSR2Synthesizer(
                 directory: directory,
                 identifier: identifier
             )
@@ -64,7 +77,7 @@ public enum ImageSynthesizerLoader {
     ) async throws(BasaltError) -> ImageCompletedArtifact {
         var cfg = ImageGenerationConfig(guidanceScale: 2.0, seed: 42)
         cfg.previewEverySteps = 0
-        if synthesizer.descriptor.family == .seedVR2Upscaler {
+        if synthesizer.descriptor.family == .seedVR2Upscaler || synthesizer.descriptor.family == .kandinskyImageSR2 {
             let pixels = [Float](repeating: 0.5, count: 16 * 16 * 3)
             let encoded = try ImagePNGCodec.encodePixels(pixels, dimensions: ImageDimensions(width: 16, height: 16), channels: 3)
             cfg.referenceImages = [encoded.data]

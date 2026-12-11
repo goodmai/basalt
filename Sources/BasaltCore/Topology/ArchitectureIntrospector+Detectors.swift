@@ -10,19 +10,21 @@ extension ArchitectureIntrospector {
             if isRecognizedLayerNorm(sub, leaf: entry.leafName, sites: &normSites, biasNorm: &hasBiasNorm, adaLN: &hasAdaLN) { continue }
             if sub == "mod1.lin" || sub == "mod2.lin" { hasFlowMod = true; continue }
             if isRecognizedLayerResidual(sub, hc: &hasHC, ple: &hasPLE) { continue }
-            if isRecognizedAttentionSubpath(sub) || isRecognizedRecurrenceSubpath(sub) || isRecognizedMoESubpath(sub) || isRecognizedMLPSubpath(sub) { continue }
+            if isRecognizedVideoDiTSubpath(sub, adaLN: &hasAdaLN) || isRecognizedBlockSubpath(sub) { continue }
             unmapped.append(entry.descriptor.name)
         }
         let attention = detectAttentionInLayer(entries: entries, context: context)
         let normKind: NormKind = (hasAdaLN || hasFlowMod) ? .adaLN : (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: context.config) ? .zeroCenteredRMSNorm : .rmsNorm))
         return LayerInspectionResult(
-            layerIndex: index, attention: attention,
-            recurrence: detectRecurrenceInLayer(entries: entries, context: context),
-            mlp: detectMLPInLayer(entries: entries, context: context),
-            moe: detectMoEInLayer(entries: entries, context: context),
+            layerIndex: index, attention: attention, recurrence: detectRecurrenceInLayer(entries: entries, context: context),
+            mlp: detectMLPInLayer(entries: entries, context: context), moe: detectMoEInLayer(entries: entries, context: context),
             normKind: normKind, normSites: normSites, hasHyperConnection: hasHC, hasPerLayerEmbedding: hasPLE,
-            hasAdaLN: hasAdaLN, hasVideoCrossAttention: attention?.isCrossAttention ?? false, unmappedNames: unmapped
-        )
+            hasAdaLN: hasAdaLN, hasVideoCrossAttention: attention?.isCrossAttention ?? false, unmappedNames: unmapped)
+    }
+
+    private func isRecognizedBlockSubpath(_ sub: String) -> Bool {
+        isRecognizedAttentionSubpath(sub) || isRecognizedRecurrenceSubpath(sub)
+            || isRecognizedMoESubpath(sub) || isRecognizedMLPSubpath(sub) || isRecognizedMediaDiTSubpath(sub)
     }
 
     private func isRecognizedLayerNorm(_ sub: String, leaf: String?, sites: inout Set<NormSite>, biasNorm: inout Bool, adaLN: inout Bool) -> Bool {
@@ -53,8 +55,9 @@ extension ArchitectureIntrospector {
         let parts = sub.split(separator: ".").map(String.init)
         guard let first = parts.first else { return false }
         if parts.count == 1 { return ArchKeyCatalog.rootAttnLeaves.contains(first) }
-        guard ["self_attn", "attention", "attn", "encoder_attn"].contains(first) else { return false }
+        guard ["self_attn", "cross_attn", "attention", "attn", "encoder_attn", "self_attention", "attn1", "attn2", "audio_attn1", "audio_attn2"].contains(first) else { return false }
         if parts.count >= 3 && parts[1] == "indexer" { return ArchKeyCatalog.indexerLeaves.contains(parts[2]) }
+        if parts.count == 3 && parts[1] == "to_out" && parts[2] == "0" { return true }
         if parts.count == 4 && parts[1] == "norm" && ["query_norm", "key_norm"].contains(parts[2]) && parts[3] == "scale" { return true }
         return parts.count == 2 && ArchKeyCatalog.attnLeaves.contains(parts[1])
     }
@@ -208,11 +211,11 @@ extension ArchitectureIntrospector {
         if byLeaf["kv_a_proj_with_mqa"] != nil || byLeaf["kv_b_proj"] != nil {
             return detectMLAInLayer(byLeaf: byLeaf, entries: attnEntries, context: context)
         }
-        let fusedKeys: Set<String> = ["qkv", "qkv_proj", "wqkv", "c_attn", "query_key_value", "in_proj", "in_proj_weight", "self_qkv"]
+        let fusedKeys: Set<String> = ["qkv", "qkv_proj", "wqkv", "c_attn", "query_key_value", "in_proj", "in_proj_weight", "self_qkv", "a_qkv", "c_qkv", "to_qkv"]
         if let fused = attnEntries.first(where: { fusedKeys.contains($0.subpath.lowercased().split(separator: ".").last.map(String.init) ?? "") }) {
             return detectFusedAttention(fused: fused, byLeaf: byLeaf, entries: attnEntries, context: context)
         }
-        guard firstEntry(in: byLeaf, keys: ["q_proj", "wq", "linear_q", "cross_q"]) != nil else { return nil }
+        guard firstEntry(in: byLeaf, keys: ["q_proj", "wq", "linear_q", "cross_q", "to_q", "to_query"]) != nil else { return nil }
         return detectSplitAttention(byLeaf: byLeaf, entries: attnEntries, context: context)
     }
 
@@ -248,7 +251,7 @@ extension ArchitectureIntrospector {
         let shape = inferLinearShape(fused, quant: context.quant, byBase: context.tensorMapByBase)
         let rawOut = shape?.out ?? 0
         let totalOut = (rawOut == context.dModel && (shape?.in ?? 0) > context.dModel) ? (shape?.in ?? rawOut) : rawOut
-        let oEntry = firstEntry(in: byLeaf, keys: ["out_proj", "self_out", "c_proj", "o_proj", "wo", "proj"])
+        let oEntry = firstEntry(in: byLeaf, keys: ["out_proj", "self_out", "c_proj", "o_proj", "wo", "proj", "a_proj", "to_out"])
         let oIn = oEntry.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.in }
         let cfgH = IntrospectorConfigReader.int(forKeys: ["num_attention_heads", "num_heads", "n_head", "n_heads"], in: context.config)
         let cfgKV = IntrospectorConfigReader.int(forKeys: ["num_key_value_heads", "n_kv_heads"], in: context.config)
@@ -270,10 +273,10 @@ extension ArchitectureIntrospector {
     private func detectSplitAttention(
         byLeaf: [String: [IndexedLayerEntry]], entries: [IndexedLayerEntry], context: LayerInferenceContext
     ) -> DetectedLayerAttention {
-        let qEntry = firstEntry(in: byLeaf, keys: ["q_proj", "wq", "linear_q", "cross_q"])
-        let kEntry = firstEntry(in: byLeaf, keys: ["k_proj", "wk", "linear_k"])
-        let vEntry = firstEntry(in: byLeaf, keys: ["v_proj", "wv", "linear_v"])
-        let oEntry = firstEntry(in: byLeaf, keys: ["o_proj", "out_proj", "wo", "dense", "linear_out"])
+        let qEntry = firstEntry(in: byLeaf, keys: ["q_proj", "wq", "linear_q", "cross_q", "to_q", "to_query"])
+        let kEntry = firstEntry(in: byLeaf, keys: ["k_proj", "wk", "linear_k", "to_k", "to_key"])
+        let vEntry = firstEntry(in: byLeaf, keys: ["v_proj", "wv", "linear_v", "to_v", "to_value"])
+        let oEntry = firstEntry(in: byLeaf, keys: ["o_proj", "out_proj", "wo", "dense", "linear_out", "0", "to_out", "out_layer"])
         let isCross = entries.contains { $0.subpath.lowercased().hasPrefix("encoder_attn.") || $0.subpath.lowercased() == "cross_q" }
         let isKVShared = kEntry == nil && vEntry == nil && !isCross
         let qOut = qEntry.flatMap { inferLinearShape($0, quant: context.quant, byBase: context.tensorMapByBase)?.out }
@@ -296,7 +299,7 @@ extension ArchitectureIntrospector {
     }
 
     private func resolveSplitHeadDim(byLeaf: [String: [IndexedLayerEntry]], effQOut: Int?, kOut: Int?, context: LayerInferenceContext) -> Int {
-        if let normDim = firstEntry(in: byLeaf, keys: ["q_norm", "q_layernorm", "k_norm", "k_layernorm"])?.descriptor.shape.first {
+        if let normDim = firstEntry(in: byLeaf, keys: ["q_norm", "q_layernorm", "k_norm", "k_layernorm", "norm_q", "norm_k", "query_norm", "key_norm"])?.descriptor.shape.first {
             return normDim
         }
         if let cfgHD = IntrospectorConfigReader.int(forKeys: ["head_dim"], in: context.config) { return cfgHD }
@@ -325,9 +328,9 @@ extension ArchitectureIntrospector {
     }
 
     private func extractQKNorm(byLeaf: [String: [IndexedLayerEntry]], entries: [IndexedLayerEntry] = []) -> QKNormSpec {
-        let hasQ = firstEntry(in: byLeaf, keys: ["q_norm", "q_layernorm", "norm_query"]) != nil
+        let hasQ = firstEntry(in: byLeaf, keys: ["q_norm", "q_layernorm", "norm_query", "norm_q", "query_norm"]) != nil
             || entries.contains { $0.subpath.lowercased().contains("norm.query_norm") }
-        let hasK = firstEntry(in: byLeaf, keys: ["k_norm", "k_layernorm", "norm_key"]) != nil
+        let hasK = firstEntry(in: byLeaf, keys: ["k_norm", "k_layernorm", "norm_key", "norm_k", "key_norm"]) != nil
             || entries.contains { $0.subpath.lowercased().contains("norm.key_norm") }
         return QKNormSpec(hasQNorm: hasQ, hasKNorm: hasK, hasVNorm: byLeaf["v_norm"] != nil, normKind: (hasQ || hasK) ? .rmsNorm : nil)
     }
@@ -526,10 +529,10 @@ extension ArchitectureIntrospector {
     private func detectVideoDiTTower(topEntries: [IndexedLayerEntry], layerResults: [LayerInspectionResult], config: ConfigSnapshot?) -> (tower: MultimodalTowerSpec?, unmapped: [String]) {
         let hasAdaLN = layerResults.contains { $0.hasAdaLN }, hasCross = layerResults.contains { $0.hasVideoCrossAttention }
         guard !topEntries.isEmpty || hasAdaLN || hasCross else { return (nil, []) }
-        let unmapped = topEntries.filter { $0.basePath.contains(".") }.map(\.descriptor.name)
+        let unmapped = topEntries.filter { !isRecognizedVideoDiTTopEntry($0.basePath) }.map(\.descriptor.name)
         let roots = Set(topEntries.compactMap { $0.basePath.split(separator: ".").first.map { $0.lowercased() } })
-        let hasAudio = roots.contains("audio_head") || roots.contains("audio_in") || roots.contains("audio_out")
-        let hasTemporal = roots.contains("temporal_mix") || roots.contains("time_proj")
+        let hasAudio = mediaDiTVectorHasAudio(roots: roots, topEntries: topEntries)
+        let hasTemporal = mediaDiTVectorHasTemporal(roots: roots)
         let latentCh = IntrospectorConfigReader.int(forKeys: ["latent_channels", "in_channels", "video_channels"], in: config)
         let caps = VideoDiTModalCapabilities(hasAdaLN: hasAdaLN, hasCrossAttention: hasCross, hasAudioTrack: hasAudio, hasTemporalMix: hasTemporal, latentChannels: latentCh)
         let hidden = topEntries.first { $0.basePath.lowercased() == "final_norm" }?.descriptor.shape.first
@@ -538,6 +541,13 @@ extension ArchitectureIntrospector {
 
     private func detectDuplexSpeechTower(entries: [IndexedLayerEntry], layerResults: [LayerInspectionResult]) -> (tower: MultimodalTowerSpec?, unmapped: [String]) {
         guard !entries.isEmpty else { return (nil, []) }
+        if entries.contains(where: {
+            let low = $0.basePath.lowercased()
+            return low.hasPrefix("temporal_decoder.") || low.hasPrefix("depth_decoder.") || low.hasPrefix("codec.")
+                || low.hasPrefix("depthformer/") || low.hasPrefix("soundstream/")
+        }) {
+            return detectMagentaDuplexTower(entries: entries, layerResults: layerResults)
+        }
         let validRoots: Set<String> = ["text_emb", "emb", "text_linear", "out_norm", "depformer", "mimi"]
         let mimiValid: Set<String> = ["encoder", "decoder", "encoder_transformer", "decoder_transformer", "downsample", "upsample", "quantizer", "conv", "convtr", "layers", "in_proj", "out_proj", "q_proj", "k_proj", "v_proj", "codebook", "embed", "embed_sum", "cluster_usage", "embedding_sum", "output_proj", "input_proj", "layer_scale", "norm", "norm1", "norm2", "linear1", "linear2", "self_attn", "mlp"]
         let depValid: Set<String> = ["depformer_in", "depformer_text_emb", "depformer_emb", "layers", "steps", "linears", "out_norm", "self_attn", "mlp", "input_layernorm", "post_attention_layernorm", "q_proj", "k_proj", "v_proj", "o_proj", "in_proj_weight", "in_proj_bias", "gate_proj", "up_proj", "down_proj", "linear_in", "linear_out"]
@@ -558,10 +568,7 @@ extension ArchitectureIntrospector {
 
     private func detectSpeculativeDraftTower(entries: [IndexedLayerEntry], dModel: Int) -> (tower: MultimodalTowerSpec?, unmapped: [String]) {
         guard !entries.isEmpty else { return (nil, []) }
-        let draftDirect: Set<String> = [
-            "fc_fuse", "fc", "pre_fc_norm_embedding", "pre_fc_norm_hidden", "embed_tokens", "lm_head", "draft_head", "spec_head",
-            "norm", "gate_proj", "up_proj", "down_proj", "eh_proj", "enorm", "hnorm", "post_norm",
-        ]
+        let draftDirect: Set<String> = ["fc_fuse", "fc", "pre_fc_norm_embedding", "pre_fc_norm_hidden", "embed_tokens", "lm_head", "draft_head", "spec_head", "norm", "gate_proj", "up_proj", "down_proj", "eh_proj", "enorm", "hnorm", "post_norm"]
         var (draftLayers, tapCount, hasEmb, hasHead, isEagle, isSpecTr): (Set<Int>, Int?, Bool, Bool, Bool, Bool) = ([], nil, false, false, false, false)
         var unmapped: [String] = []
         for entry in entries {
@@ -587,7 +594,6 @@ extension ArchitectureIntrospector {
 
     private func leafToken(of parts: [String]) -> String {
         guard let last = parts.last else { return "" }
-        if Int(last) != nil, let prev = parts.dropLast().last { return prev }
-        return last
+        return Int(last) != nil ? (parts.dropLast().last ?? last) : last
     }
 }

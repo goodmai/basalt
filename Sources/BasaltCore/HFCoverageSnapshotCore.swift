@@ -70,7 +70,7 @@ extension HFSupportedModalities {
     private static let pipelineAliasMap: [String: HFSupportedModalities] = [
         "sentence-similarity": .featureExtraction, "text-ranking": .featureExtraction,
         "visual-question-answering": .imageTextToText, "image-to-text": .imageTextToText,
-        "any-to-any": .audioTextToText,
+        "any-to-any": .audioTextToText, "audio-to-audio": .audioTextToText,
     ]
 
     private static let modelTypeModalityMap: [String: HFSupportedModalities] = [
@@ -83,18 +83,14 @@ extension HFSupportedModalities {
         "lfm3-omni": .audioTextToText, "lfm25_audio": .audioTextToText, "moshi": .audioTextToText,
         "moshi_7b": .audioTextToText, "moshiko": .audioTextToText, "moshika": .audioTextToText,
         "personaplex": .audioTextToText, "gigachat_audio_mlx": .audioTextToText, "gigachat3_5_omni": .audioTextToText, "gigachat-3.5-omni": .audioTextToText,
+        "magenta_realtime_3": .audioTextToText, "magenta-realtime-3": .audioTextToText,
         "bert": .featureExtraction, "roberta": .featureExtraction, "xlm-roberta": .featureExtraction,
         "distilbert": .featureExtraction, "nomic_bert": .featureExtraction, "dinov3_vit": .featureExtraction,
         "dinov3": .featureExtraction, "siglip2": .featureExtraction, "siglip": .featureExtraction,
         "siglip2_vision_model": .featureExtraction, "siglip_vision_model": .featureExtraction,
         "universal_brain": .featureExtraction, "universal_brain_base": .featureExtraction, "universal-brain-base": .featureExtraction,
-        "ltx_2_5_av": .textToVideo, "ltx2_video": .textToVideo, "kandinsky_cross_dit": .textToVideo,
-        "moe_video_dit": .textToVideo, "wan_video_dit": .textToVideo, "video_dit": .textToVideo,
-        "hunyuan_video": .textToVideo, "cogvideox": .textToVideo, "mochi_video": .textToVideo, "sana_video": .textToVideo,
-        "flux_klein": .textToImage, "flux3_klein": .textToImage, "flux3transformer": .textToImage,
-        "s3_dit": .textToImage, "z_image_turbo": .textToImage, "pixel_dit": .textToImage,
-        "linear_sana": .textToImage, "fibo_perceiver": .textToImage, "step1x_reason_edit": .textToImage,
-        "seedvr2": .textToImage, "seedvr2_upscaler": .textToImage,
+        "ltx_2_5_av": .textToVideo, "ltx-2.5": .textToVideo, "ltx_2_5": .textToVideo, "ltx2.5": .textToVideo, "ltx-2.5-av": .textToVideo, "ltx_video": .textToVideo, "ltx2_video": .textToVideo, "kandinsky_cross_dit": .textToVideo, "moe_video_dit": .textToVideo, "wan_video_dit": .textToVideo, "video_dit": .textToVideo, "vidu_s3": .textToVideo, "vidu-s3": .textToVideo, "vidus3pipeline": .textToVideo, "hunyuan_video": .textToVideo, "cogvideox": .textToVideo, "mochi_video": .textToVideo, "sana_video": .textToVideo,
+        "flux_klein": .textToImage, "flux3_klein": .textToImage, "flux3transformer": .textToImage, "flux3_image_klein": .textToImage, "flux_3_klein": .textToImage, "kandinsky_image_sr_2": .textToImage, "kandinsky-image-sr-2": .textToImage, "kandinsky_image_sr": .textToImage, "kandinskyimagesrbakedtransformer3dmodel": .textToImage, "s3_dit": .textToImage, "z_image_turbo": .textToImage, "pixel_dit": .textToImage, "linear_sana": .textToImage, "fibo_perceiver": .textToImage, "step1x_reason_edit": .textToImage, "seedvr2": .textToImage, "seedvr2_upscaler": .textToImage, "ideogram_4_6": .textToImage, "ideogram-4.6": .textToImage, "ideogram_4_6_dev": .textToImage, "ideogram46": .textToImage, "ideogram46pipeline": .textToImage, "ideogram46transformer2dmodel": .textToImage,
         "qwen2_vl": .imageTextToText, "qwen2_5_vl": .imageTextToText, "qwen3_vl": .imageTextToText,
         "qwen3_vl_moe": .imageTextToText, "lfm2_vl": .imageTextToText, "lfm2-vl": .imageTextToText,
         "lfm3_vl": .imageTextToText, "lfm3-vl": .imageTextToText, "paddleocr_vl": .imageTextToText,
@@ -427,22 +423,21 @@ public enum HFReadinessClassifier {
         "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
         "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
         "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
-        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base",
+        "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base", "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein", "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel", "magenta_realtime_3", "magenta-realtime-3",
     ]
 
     public static let experimentalFlagByModelType: [String: String] = [
         "llada": "--experimental-dllm", "nemotron_labs_diffusion": "--experimental-dllm",
         "video_dit": "--experimental-video-studio", "wan_video_dit": "--experimental-video-studio",
-        "ltx2_video": "--experimental-video-studio", "ltx_2_5_av": "--experimental-video-studio",
+        "ltx2_video": "--experimental-video-studio", "ltx_2_5_av": "--experimental-video-studio", "ltx-2.5": "--experimental-video-studio", "ltx_2_5": "--experimental-video-studio", "ltx2.5": "--experimental-video-studio", "ltx-2.5-av": "--experimental-video-studio", "ltx_video": "--experimental-video-studio",
         "kandinsky_cross_dit": "--experimental-video-studio", "moe_video_dit": "--experimental-video-studio",
         "hunyuan_video": "--experimental-video-studio", "cogvideox": "--experimental-video-studio",
         "mochi_video": "--experimental-video-studio", "sana_video": "--experimental-video-studio",
-        "flux_klein": "--experimental-image-dit", "flux3_klein": "--experimental-image-dit",
-        "flux3transformer": "--experimental-image-dit", "s3_dit": "--experimental-image-dit",
+        "flux_klein": "--experimental-image-dit", "s3_dit": "--experimental-image-dit",
         "z_image_turbo": "--experimental-image-dit", "pixel_dit": "--experimental-image-dit",
         "linear_sana": "--experimental-image-dit", "fibo_perceiver": "--experimental-image-dit",
         "step1x_reason_edit": "--experimental-image-dit", "seedvr2": "--experimental-image-dit",
-        "seedvr2_upscaler": "--experimental-image-dit", "qwen3_tts": "--experimental-tts-scaffold",
+        "seedvr2_upscaler": "--experimental-image-dit", "ideogram_4_6": "--experimental-image-dit", "ideogram-4.6": "--experimental-image-dit", "ideogram_4_6_dev": "--experimental-image-dit", "ideogram46": "--experimental-image-dit", "ideogram46pipeline": "--experimental-image-dit", "ideogram46transformer2dmodel": "--experimental-image-dit", "qwen3_tts": "--experimental-tts-scaffold",
         "chatterbox": "--experimental-tts-scaffold", "pocket_tts": "--experimental-tts-scaffold",
         "soprano_80m": "--experimental-tts-scaffold", "lfm25_audio": "--experimental-duplex-audio",
         "ace_step": "--experimental-music-dit", "ace_step_1_5": "--experimental-music-dit",
@@ -454,11 +449,11 @@ public enum HFReadinessClassifier {
     ]
 
     private static let modalityIDMarkers: [HFSupportedModalities: [String]] = [
-        .textToImage: ["flux", "z-image", "sana", "iris-3b", "hidream", "seedvr2", "fibo", "step1x", "bonsai-image"],
+        .textToImage: ["flux", "z-image", "sana", "iris-3b", "hidream", "seedvr2", "fibo", "step1x", "bonsai-image", "ideogram", "kandinsky-imagesr", "kandinsky_image_sr"],
         .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3", "qwen3-tts", "chatterbox", "pocket-tts", "soprano"],
         .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron", "cohere-transcribe"],
         .featureExtraction: ["bge", "minilm", "nomic", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov3", "universal-brain"],
-        .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio"],
+        .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio", "magenta-realtime-3", "magenta-realtime", "mrt3"],
     ]
 
     public static func checkpointBlocker(for entry: HFRepoSnapshotEntry) -> String? {
@@ -478,10 +473,12 @@ public enum HFReadinessClassifier {
         if ["zonos", "zonos_v0_1", "zonos2", "zonos_v2"].contains(lowerType) {
             return "legacy Zonos v0.1/v2 checkpoint unsupported; use Zyphra/ZONOS3-Mini-hf"
         }
+        if ViduS3Scope.isViduS3(identifier: entry.id, configJSON: entry.modelType.map { ["model_type": $0] }) { return ViduS3Scope.unsupportedReason(identifier: entry.id) }
         return nil
     }
 
     public static func isSupportedFamily(entry: HFRepoSnapshotEntry, loadableModelTypes: Set<String> = []) -> Bool {
+        if ViduS3Scope.isViduS3(identifier: entry.id, configJSON: entry.modelType.map { ["model_type": $0] }) { return false }
         let lowerType = entry.modelType?.lowercased() ?? ""
         if !lowerType.isEmpty {
             let normalizedLoadable = Set(loadableModelTypes.map { $0.lowercased() })

@@ -86,13 +86,16 @@ extension MLXInferenceEngine {
 
 extension MLXInferenceEngine {
     private func loadSpecializedNativeContainer(from directory: URL) async throws -> ModelContainer? {
+        if let media = try await loadSpecializedMediaContainer(from: directory) {
+            return media
+        }
         if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
             logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
             return parakeet
         }
-        if let theta = try await ThetaLoader.loadContainer(from: directory) {
-            logger.info("Theta weight-space autoencoder: \(directory.lastPathComponent) loaded for encode/decode weight-space inference")
-            return theta
+        if let magenta = try await MagentaRealtime3Loader.loadContainer(from: directory) {
+            logger.info("Magenta RealTime 3: \(directory.lastPathComponent) loaded for real-time audio-to-audio music generation")
+            return magenta
         }
         if let sam3 = try await SAM3Loader.loadContainer(from: directory) {
             logger.info("SAM3 / SAM-3D-Body vision model: \(directory.lastPathComponent) loaded resident")
@@ -304,5 +307,27 @@ extension MLXInferenceEngine {
 
     static func expertReserve(_ container: ModelContainer) async -> ByteCount {
         await container.perform { ExpertStreamingLoader.store(in: $0.model)?.unclaimedReserve } ?? .zero
+    }
+}
+
+extension MLXInferenceEngine {
+    private func loadSpecializedMediaContainer(from directory: URL) async throws -> ModelContainer? {
+        if let parakeet = try await ParakeetLoader.loadContainer(from: directory) {
+            logger.info("Parakeet TDT speech recognition: \(directory.lastPathComponent) (NeMo config without model_type) serves /v1/audio/transcriptions only")
+            return parakeet
+        }
+        if let theta = try await ThetaLoader.loadContainer(from: directory) {
+            logger.info("Theta weight-space autoencoder: \(directory.lastPathComponent) loaded for encode/decode weight-space inference")
+            return theta
+        }
+        if let flux3 = try await Flux3KleinLoader.loadContainer(from: directory) {
+            logger.info("FLUX.3-Klein flow-map transformer: \(directory.lastPathComponent) loaded")
+            return flux3
+        }
+        if let kandinsky = try await KandinskyImageSR2Loader.loadContainer(from: directory) {
+            logger.info("Kandinsky-ImageSR-2.0 super-resolution transformer: \(directory.lastPathComponent) loaded")
+            return kandinsky
+        }
+        return nil
     }
 }

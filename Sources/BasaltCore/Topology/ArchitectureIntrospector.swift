@@ -291,11 +291,16 @@ extension ArchitectureIntrospector {
     static let videoDiTRootTokens: Set<String> = [
         "patch_in", "cond_in", "proj_out", "audio_head", "video_in", "audio_in",
         "time_proj", "video_out", "audio_out", "final_norm", "temporal_mix", "rgb_out",
+        "ref_patch_in", "text_proj", "vel_head", "adaln_proj", "magic_prompt_proj",
+        "patchify_proj", "audio_patchify_proj", "caption_projection", "audio_caption_projection",
+        "adaln_single", "audio_adaln_single", "audio_proj_out", "duration_head",
+        "patch_embed", "a_embed", "c_embed", "timestep_embed", "final_layer",
+        "x_embedder", "context_embedder", "time_text_embed", "norm_out",
     ]
     static let duplexRootTokens: Set<String> = ["mimi", "depformer", "text_emb", "emb", "text_linear", "out_norm"]
     static let draftTokens: Set<String> = ["mtp", "draft", "draft_head", "spec_head", "eagle"]
     static let layerContainers: Set<String> = [
-        "layers", "layer", "h", "blocks", "block", "transformer_blocks", "decoder_layers", "encoder_layers",
+        "layers", "layer", "h", "blocks", "block", "transformer_blocks", "decoder_layers", "encoder_layers", "vidu_blocks",
     ]
     static let topLevelTokens: Set<String> = [
         "embed_tokens", "tok_embeddings", "word_embeddings", "wte", "wpe", "position_embeddings", "embeddings",
@@ -326,6 +331,15 @@ extension ArchitectureIntrospector {
             let first = $0.normalizedPath.split(separator: ".").first.map { $0.lowercased() } ?? ""
             return Self.videoDiTRootTokens.contains(first) || first == "temporal_mix"
         }
+        let hasMediaDiTRoots = Self.hasMediaDiTRootTokens(all)
+        let hasMagentaRoots = Self.hasMagentaRealtime3Roots(in: all)
+        let flags = ClassifyTensorFlags(
+            hasAudioEncoder: hasAudioEncoder,
+            hasVideoRoots: hasVideoRoots,
+            isUniversalBrain: isUniversalBrain,
+            hasMediaDiTRoots: hasMediaDiTRoots,
+            hasMagentaRoots: hasMagentaRoots
+        )
         for tensor in all {
             let quantStripped = stripQuantSuffix(tensor.normalizedPath)
             let leafStripped = stripLeafSuffix(quantStripped)
@@ -336,13 +350,21 @@ extension ArchitectureIntrospector {
                 continue
             }
             buckets.totalParameterCount += 1
-            classifyTensor(tensor, base: quantStripped, flags: (hasAudioEncoder, hasVideoRoots, isUniversalBrain), into: &buckets)
+            classifyTensor(tensor, base: quantStripped, flags: flags, into: &buckets)
         }
         return buckets
     }
 
+    private struct ClassifyTensorFlags {
+        let hasAudioEncoder: Bool
+        let hasVideoRoots: Bool
+        let isUniversalBrain: Bool
+        let hasMediaDiTRoots: Bool
+        let hasMagentaRoots: Bool
+    }
+
     private func classifyTensor(
-        _ tensor: TensorDescriptor, base: String, flags: (hasAudioEncoder: Bool, hasVideoRoots: Bool, isUniversalBrain: Bool), into buckets: inout PartitionedBuckets
+        _ tensor: TensorDescriptor, base: String, flags: ClassifyTensorFlags, into buckets: inout PartitionedBuckets
     ) {
         let stripped = stripLeafSuffix(base)
         let entry = IndexedLayerEntry(descriptor: tensor, basePath: stripped.base, leafName: stripped.leaf, subpath: stripped.base)
@@ -350,9 +372,11 @@ extension ArchitectureIntrospector {
         let first = parts.first ?? ""
         if flags.isUniversalBrain, classifyUniversalBrainTensor(tensor, base: base, into: &buckets) { return }
         if !Self.draftTokens.isDisjoint(with: parts) || first == "fc_fuse" { buckets.draftHeadTensors.append(entry) }
+        else if classifyMagentaRealtime3Tensor(tensor, base: base, hasMagentaRoots: flags.hasMagentaRoots, into: &buckets) { return }
         else if !Self.visionTokens.isDisjoint(with: parts) { buckets.visionTensors.append(entry) }
         else if Self.duplexRootTokens.contains(first) { buckets.duplexSpeechTensors.append(entry) }
         else if isAudioTensor(parts: parts, first: first, hasAudioEncoder: flags.hasAudioEncoder) { buckets.audioTensors.append(entry) }
+        else if classifyMediaDiTTensor(tensor, base: base, hasMediaDiTRoots: flags.hasMediaDiTRoots, into: &buckets) { return }
         else if Self.videoDiTRootTokens.contains(first) || (first == "in_proj" && flags.hasVideoRoots) { buckets.videoDiTTopTensors.append(entry) }
         else if first == "autoencoder", classifyAutoencoderTensor(tensor, base: base, into: &buckets) { return }
         else if let layer = extractLayerIndexAndSubpath(base: stripped.base, leaf: stripped.leaf, descriptor: tensor) {
@@ -415,7 +439,10 @@ extension ArchitectureIntrospector {
 
     func inferDModel(buckets: PartitionedBuckets, config: ConfigSnapshot?, quant: QuantizationMetadataHint) -> Int {
         if let configured = IntrospectorConfigReader.int(forKeys: ["hidden_size", "d_model", "n_embd", "encoder_dim"], in: config), configured > 0 { return configured }
-        let normKeys: Set<String> = ["input_layernorm", "post_attention_layernorm", "operator_norm", "norm1", "norm2", "norm", "ln_1", "self_norm"]
+        let normKeys: Set<String> = [
+            "input_layernorm", "post_attention_layernorm", "operator_norm", "norm1", "norm2",
+            "norm", "ln_1", "self_norm", "pre_norm", "post_norm", "self_attn.pre_norm",
+        ]
         for index in buckets.layerEntries.keys.sorted() {
             if let hit = (buckets.layerEntries[index] ?? []).first(where: { $0.descriptor.shape.count == 1 && normKeys.contains($0.subpath.lowercased()) }) {
                 return hit.descriptor.shape[0]
@@ -429,7 +456,8 @@ extension ArchitectureIntrospector {
         for entry in buckets.topLevelEntries + buckets.duplexSpeechTensors where embKeys.contains(entry.basePath.lowercased()) {
             if let width = inferLinearShape(entry, quant: quant, byBase: buckets.tensorMapByBase)?.in { return width }
         }
-        return 0
+        let mediaD = inferMediaDiTDModel(buckets: buckets, config: config, quant: quant)
+        return mediaD > 0 ? mediaD : inferVideoDiTVectorDModel(buckets: buckets, quant: quant)
     }
 
     func inferVocabSize(buckets: PartitionedBuckets, config: ConfigSnapshot?) -> Int? {
@@ -461,6 +489,9 @@ extension ArchitectureIntrospector {
             else if hcKeys.contains(first) { hasHC = true }
             else if first == "autoencoder", isRecognizedAutoencoderTopLevel(entry.basePath) { continue }
             else if isRecognizedUniversalBrainTopLevel(entry.basePath) { continue }
+            else if isRecognizedMediaDiTTopLevel(entry.basePath) {
+                applyMediaDiTTopFlags(first, hasEmb: &hasEmb, hasHead: &hasHead, hasNorm: &hasNorm)
+            }
             else if !auxTop.contains(first) { unmapped.append(entry.descriptor.name) }
         }
         let normKind: NormKind? = hasNorm ? (hasBiasNorm ? .layerNorm : (isZeroCenteredModel(config: config) ? .zeroCenteredRMSNorm : .rmsNorm)) : nil
@@ -544,7 +575,10 @@ extension ArchitectureIntrospector {
 enum IntrospectorConfigReader {
     static func value(forKeys keys: [String], in config: ConfigSnapshot?) -> TopologyConfigValue? {
         guard let config else { return nil }
-        let tc = config.rawFields["text_config"]?.objectValue ?? [:]
+        let tc = config.rawFields["text_config"]?.objectValue
+            ?? config.rawFields["temporal_decoder"]?.objectValue
+            ?? config.rawFields["encoder"]?.objectValue
+            ?? [:]
         let bmc = config.rawFields["brain_model_config"]?.objectValue ?? [:]
         let bmcEncoder = bmc["encoder"]?.objectValue ?? [:]
         for key in keys {

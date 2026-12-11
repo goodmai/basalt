@@ -4,6 +4,7 @@ public enum VideoArchitectureFamily: String, Sendable, Codable, Equatable, CaseI
     case ltx25AV = "ltx_2_5_av"
     case kandinskyCrossDiT = "kandinsky_cross_dit"
     case moeVideoDiT = "moe_video_dit"
+    case viduS3 = "vidu_s3"
 }
 
 public enum VideoExecutionStrategy24GB: String, Sendable, Codable, Equatable {
@@ -34,6 +35,14 @@ public struct VideoModelDescriptor: Sendable, Codable, Equatable {
     public var supportsAudio: Bool {
         get { supportsJointAudio }
         set { supportsJointAudio = newValue }
+    }
+
+    public var isUnsupportedForExecution: Bool {
+        family == .viduS3
+    }
+
+    public var unsupportedExecutionReason: String? {
+        family == .viduS3 ? ViduS3Scope.unsupportedReason(identifier: id) : nil
     }
 
     public init(
@@ -85,6 +94,40 @@ extension VideoModelDescriptor {
         d.defaultSteps = 8
         d.defaultGuidanceScale = 1.0
         d.strategy24GB = .resident4Bit
+        return d
+    }
+
+    public static func ltx25Dev(id: String = "Lightricks/LTX-2.5") -> VideoModelDescriptor {
+        var d = VideoModelDescriptor(
+            id: id,
+            family: .ltx25AV,
+            licenseName: "LTX Open",
+            activeBillionParams: 22.0
+        )
+        d.supportsJointAudio = true
+        d.defaultSteps = 40
+        d.defaultGuidanceScale = 4.0
+        d.strategy24GB = .resident4Bit
+        return d
+    }
+
+    public static func viduS3Scope(
+        id: String = "GensPI/Vidu-S3",
+        variant: ViduS3Variant = .avatarMini
+    ) -> VideoModelDescriptor {
+        let isPro = variant == .avatarPro || variant == .editingPro
+        var d = VideoModelDescriptor(
+            id: id,
+            family: .viduS3,
+            licenseName: "Vidu S3 Community",
+            activeBillionParams: isPro ? 14.0 : 19.2,
+            totalBillionParams: isPro ? 112.0 : 19.2
+        )
+        d.supportsJointAudio = variant == .avatarMini || variant == .avatarPro
+        d.supportsExpertStreaming = isPro
+        d.defaultSteps = 4
+        d.defaultGuidanceScale = 1.0
+        d.strategy24GB = isPro ? .expertStreamingSSD : .resident4Bit
         return d
     }
 
@@ -149,8 +192,13 @@ extension VideoModelDescriptor {
     }
 
     public static func detect(identifier: String, configJSON: [String: Any]? = nil) -> VideoModelDescriptor {
+        if ViduS3Scope.isViduS3(identifier: identifier, configJSON: configJSON) {
+            let variant = ViduS3Scope.detectVariant(identifier: identifier, configJSON: configJSON)
+            return viduS3Scope(id: identifier, variant: variant)
+        }
         let modelType = (configJSON?["model_type"] as? String)?.lowercased() ?? ""
-        let lower = "\(identifier.lowercased()) \(modelType)"
+        let cls = (configJSON?["_class_name"] as? String)?.lowercased() ?? ""
+        let lower = "\(identifier.lowercased()) \(modelType) \(cls)"
         if lower.contains("kandinsky") {
             return (lower.contains("29b") || lower.contains("pro"))
                 ? kandinsky60Pro29B(id: identifier)
@@ -162,7 +210,18 @@ extension VideoModelDescriptor {
         if lower.contains("wan") {
             return wan22A14B(id: identifier)
         }
+        if isLTX25DevMarker(lower) {
+            return ltx25Dev(id: identifier)
+        }
         return ltx25Distilled(id: identifier)
+    }
+
+    private static func isLTX25DevMarker(_ lower: String) -> Bool {
+        guard !lower.contains("distilled") else { return false }
+        return lower.contains("dev")
+            || lower.contains("ltx-2.5")
+            || lower.contains("ltx_2_5")
+            || lower.contains("ltx2.5")
     }
 
     public static func detect(identifier: String, modelType: String?) -> VideoModelDescriptor {

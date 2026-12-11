@@ -1,0 +1,293 @@
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+import Testing
+@testable import BasaltCore
+@testable import BasaltInference
+
+@Suite("LTX-2.5 AV-DiT Real-Weight Promotion, Ideogram-4.6-dev & Vidu-S3 Scoping (#1254)", .serialized)
+struct VideoImage1254Tests {
+    @Test("LTX-2.5 real HF layout discovery, safetensors sanitization, and split-QKV fusion load cleanly")
+    func ltx25RealLayoutDiscoveryAndSanitization() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ltx25-1254-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (cfgData, refModel) = try Self.writeLTX25SyntheticLayout(in: root)
+
+        let layout = LTX25ComponentLayout.discover(in: root)
+        #expect(layout.isLTX25Layout && layout.transformerFiles.count == 1)
+        #expect(layout.textEncoderFiles.count == 1 && layout.videoVAEFiles.count == 1 && layout.audioVAEFiles.count == 1)
+        #expect(layout.spatialUpscalerFiles.count == 1 && layout.durationHeadFiles.count == 1)
+        #expect(VideoDiTCheckpointCompat.isVideoDiTDirectory(root))
+        let detected = try UniversalSourceReader.detect(at: root)
+        #expect(detected.format == "dense:bf16" && detected.totalBytes > 0)
+
+        let loaded = try LTX25AVDiTModel(configurationData: cfgData)
+        try VideoDiTCheckpointCompat.loadWeightsIfPresent(in: root, into: loaded)
+        let vLat = MLXRandom.normal([1, 4, 16], dtype: .float32, key: MLXRandom.key(7))
+        let aLat = MLXRandom.normal([1, 2, 8], dtype: .float32, key: MLXRandom.key(8))
+        let txt = MLXRandom.normal([1, 3, 64], dtype: .float32, key: MLXRandom.key(9))
+        let refOut = refModel.predictAudioVideoVelocity(videoLatents: vLat, audioLatents: aLat, textTokens: txt, timestep: 0.4)
+        let loadOut = loaded.predictAudioVideoVelocity(videoLatents: vLat, audioLatents: aLat, textTokens: txt, timestep: 0.4)
+        let diff = abs(refOut.videoVelocity - loadOut.videoVelocity).max()
+        eval(diff)
+        #expect(diff.item(Float.self) < 1e-5)
+
+        let runner = try PhasedVideoRunnerActor(identifier: "Lightricks/LTX-2.5", options: .init(directory: root))
+        #expect(runner.descriptor.defaultSteps == 40)
+        #expect(VideoModelDescriptor.detect(identifier: "Lightricks/LTX-2.5-22B-Distilled").defaultSteps == 8)
+        #expect(runner.discoveredComponentSummary["audio_vae"] == ["ltx-2.5-audio-vae-bf16.safetensors"])
+        #expect(runner.discoveredComponentSummary["duration_head"] == ["ltx-2.5-duration-head-bf16.safetensors"])
+    }
+
+    @Test("Ideogram-4.6-dev model supports diffusers schema, image-to-image flow, NCHW sanitization, and registry")
+    func ideogram46ModelAndImagePipeline() async throws {
+        let diffusersJSON = Data("""
+            {"_class_name":"Ideogram46Transformer2DModel","num_layers":2,"num_attention_heads":4,"attention_head_dim":16,"in_channels":8,"out_channels":8,"patch_size":2,"joint_attention_dim":64,"pooled_projection_dim":64,"vocab_size":256}
+            """.utf8)
+        let model = try withRandomState(MLXRandom.RandomState(seed: 12541)) {
+            try Ideogram46Model(configurationData: diffusersJSON)
+        }
+        eval(model)
+        #expect(model.configuration.hiddenSize == 64)
+
+        let latents = MLXRandom.normal([1, 8, 8, 8], dtype: .float32, key: MLXRandom.key(11))
+        let refLatents = MLXRandom.normal([1, 8, 8, 8], dtype: .float32, key: MLXRandom.key(12))
+        let textTokens = MLXRandom.normal([1, 4, 64], dtype: .float32, key: MLXRandom.key(13))
+        let pooled = MLXRandom.normal([1, 64], dtype: .float32, key: MLXRandom.key(14))
+        let t2iVel = model.predictFlowVelocity(latents: latents, textTokens: textTokens, pooledText: pooled, timestep: 0.5)
+        let i2iVel = model.predictFlowVelocity(latents: latents, referenceLatents: refLatents, textTokens: textTokens, pooledText: pooled, timestep: 0.5)
+        let stepped = model.eulerStep(latents: latents, referenceLatents: refLatents, textTokens: textTokens, pooledText: pooled, timestep: 0.5, dt: -0.25)
+        eval(t2iVel, i2iVel, stepped)
+        #expect(t2iVel.shape == [1, 8, 8, 8] && i2iVel.shape == [1, 8, 8, 8] && stepped.shape == [1, 8, 8, 8])
+        let editDelta = abs(t2iVel - i2iVel).max()
+        eval(editDelta)
+        #expect(editDelta.item(Float.self) > 1e-5)
+
+        let reloaded = try Self.reloadIdeogramViaDiffusersWeights(from: model, configData: diffusersJSON)
+        let reloadedVel = reloaded.predictFlowVelocity(latents: latents, referenceLatents: refLatents, textTokens: textTokens, pooledText: pooled, timestep: 0.5)
+        let velDiff = abs(i2iVel - reloadedVel).max()
+        eval(velDiff)
+        #expect(velDiff.item(Float.self) < 1e-5)
+
+        let desc = ImageModelDescriptor.detect(identifier: "ideogram-ai/Ideogram-4.6-dev", configJSON: ["_class_name": "Ideogram46Pipeline"])
+        #expect(desc.family == .ideogram46 && desc.supportsMultiReferenceEdit && desc.supportsReferenceKVCache)
+
+        await MLXInferenceEngine.registerAliases()
+        for alias in ["ltx_2_5_av", "ltx-2.5", "ideogram_4_6", "ideogram-4.6"] {
+            #expect(await LLMTypeRegistry.shared.contains(alias))
+        }
+    }
+
+    @Test("Ideogram-4.6-dev directory loads strictly through ImageSynthesizerLoader")
+    func ideogram46StrictImageDirectoryLoad() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ideogram46-img-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (_, expectedCount) = try RealWeightImageFixture.writeZImageFixture(in: root, seed: 12542, multiComponent: true)
+        try RealWeightImageFixture.writeJSON(
+            [
+                "_class_name": "Ideogram46Transformer2DModel",
+                "model_type": "ideogram_4_6",
+                "hidden_size": 48,
+                "num_attention_heads": 4,
+                "num_layers": 2,
+                "latent_channels": 16,
+                "patch_size": 2,
+            ],
+            to: root.appending(path: "transformer/config.json")
+        )
+        #expect(DiTBlockQuantizer.isDiTCheckpoint(root))
+        let synth = try await ImageSynthesizerLoader.load(
+            identifier: "ideogram-ai/Ideogram-4.6-dev",
+            directory: root,
+            requireStrictTokenizers: true
+        )
+        let s3 = try #require(synth as? S3DiTSynthesizer)
+        #expect(s3.descriptor.family == .ideogram46)
+        #expect(s3.strictLoadReport?.zeroRandomParameters == true)
+        #expect(s3.strictLoadReport?.loadedParameterCount == expectedCount)
+    }
+
+    @Test("Vidu-S3 metadata config parses real GensPI/Vidu-S3 schemas and fails closed on execution")
+    func viduS3ScopingAndFailClosedDiagnostics() throws {
+        let miniJSON = Data("""
+            {"hidden_size":4096,"video_channels":48,"num_attention_heads":32,"num_layers":24,"ffn_hidden_size":10880,"gemm_backend":"bf16","task":"avatar","text_dim":3584,"caption_length":4096,"dac_channels":64,"rope_interpolate_factor":8.333333333333334,"speech_channels":768,"reference_embeddings":8}
+            """.utf8)
+        let miniCfg = try JSONDecoder().decode(ViduS3BackboneConfig.self, from: miniJSON)
+        #expect(miniCfg.hiddenSize == 4096 && miniCfg.numLayers == 24 && !miniCfg.isMoEPro)
+
+        let proJSON = Data("""
+            {"hidden_size":4096,"video_channels":48,"num_attention_heads":32,"num_layers":29,"ffn_hidden_size":24576,"gemm_backend":"bf16","task":"editing","text_dim":3584,"caption_length":4096,"num_experts":256,"expert_hidden_size":1920,"top_k":8,"condition_ffn_hidden_size":16320}
+            """.utf8)
+        let proCfg = try JSONDecoder().decode(ViduS3BackboneConfig.self, from: proJSON)
+        #expect(proCfg.numLayers == 29 && proCfg.numExperts == 256 && proCfg.topK == 8 && proCfg.isMoEPro)
+
+        let detected = VideoModelDescriptor.detect(identifier: "GensPI/Vidu-S3", configJSON: ["_class_name": "ViduS3Pipeline"])
+        #expect(detected.family == .viduS3 && detected.isUnsupportedForExecution)
+        #expect(ModelCapabilities.of(modelType: "vidu_s3") == nil)
+
+        let hfEntry = HFRepoSnapshotEntry(
+            id: "GensPI/Vidu-S3",
+            downloads: 500,
+            metadata: HFRepoMetadata(pipelineTag: "image-to-video", modelType: "vidu_s3"),
+            readiness: .go
+        )
+        let readiness = HFReadinessClassifier.classify(entry: hfEntry)
+        #expect(readiness.blockedReason?.contains("Vidu-S3") == true)
+
+        #expect(throws: BasaltError.self) {
+            _ = try PhasedVideoRunnerActor(identifier: "GensPI/Vidu-S3")
+        }
+    }
+
+    @Test("ArchitectureIntrospector recognizes LTX-2.5 AV-DiT, Ideogram-4.6, and Vidu-S3 topologies without BSL-401")
+    func introspectorRecognizesMediaDiTAndViduS3() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "introspect-1254-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scanner = TensorTopologyScanner()
+        let introspector = ArchitectureIntrospector()
+
+        let ltxDir = root.appending(component: "ltx25")
+        try FileManager.default.createDirectory(at: ltxDir, withIntermediateDirectories: true)
+        try MLX.save(arrays: Self.ltxTopologyTensors(), url: ltxDir.appending(component: "model.safetensors"))
+        let ltxInferred = try introspector.validateFailClosed(try scanner.scan(directory: ltxDir))
+        #expect(ltxInferred.dimensions.dModel == 64 && ltxInferred.dimensions.numLayers == 1)
+        #expect(ltxInferred.multimodalTowers.first?.videoDiT?.hasAudioTrack == true)
+
+        let ideoDir = root.appending(component: "ideogram46")
+        try FileManager.default.createDirectory(at: ideoDir, withIntermediateDirectories: true)
+        try MLX.save(arrays: Self.ideogramTopologyTensors(), url: ideoDir.appending(component: "model.safetensors"))
+        let ideoInferred = try introspector.validateFailClosed(try scanner.scan(directory: ideoDir))
+        #expect(ideoInferred.dimensions.dModel == 64 && ideoInferred.dimensions.numLayers == 1)
+
+        let viduDir = root.appending(component: "vidu_s3")
+        try FileManager.default.createDirectory(at: viduDir, withIntermediateDirectories: true)
+        try MLX.save(arrays: Self.viduTopologyTensors(), url: viduDir.appending(component: "model.safetensors"))
+        let viduInferred = try introspector.validateFailClosed(try scanner.scan(directory: viduDir))
+        #expect(viduInferred.dimensions.dModel == 128 && viduInferred.dimensions.numLayers == 1)
+        #expect(viduInferred.multimodalTowers.first?.videoDiT?.hasAdaLN == true)
+        #expect(viduInferred.multimodalTowers.first?.videoDiT?.hasAudioTrack == true)
+    }
+}
+
+extension VideoImage1254Tests {
+    private static func writeLTX25SyntheticLayout(in root: URL) throws -> (Data, LTX25AVDiTModel) {
+        for sub in ["diffusion_models", "text_encoders", "vae", "latent_upscale_models", "model_patches"] {
+            try FileManager.default.createDirectory(at: root.appending(component: sub), withIntermediateDirectories: true)
+        }
+        let cfgData = Data("""
+            {"model_type":"ltx_2_5_av","vocab_size":256,"hidden_size":64,"num_hidden_layers":2,"num_attention_heads":4,"intermediate_size":128,"video_channels":16,"audio_channels":8}
+            """.utf8)
+        let refModel = try withRandomState(MLXRandom.RandomState(seed: 1254)) {
+            try LTX25AVDiTModel(configurationData: cfgData)
+        }
+        eval(refModel)
+        var rawCheckpoint: [String: MLXArray] = [:]
+        for (key, tensor) in refModel.parameters().flattened() {
+            appendSanitizedLTX25Key(key, tensor: tensor, into: &rawCheckpoint)
+        }
+        let tfFile = root.appending(path: "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors")
+        try MLX.save(arrays: rawCheckpoint, url: tfFile)
+        try MLX.save(arrays: ["dummy": MLXArray.zeros([2])], url: root.appending(path: "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"))
+        try MLX.save(arrays: ["dummy": MLXArray.zeros([2])], url: root.appending(path: "vae/ltx-2.5-video-vae-bf16.safetensors"))
+        try MLX.save(arrays: ["dummy": MLXArray.zeros([2])], url: root.appending(path: "vae/ltx-2.5-audio-vae-bf16.safetensors"))
+        try MLX.save(arrays: ["dummy": MLXArray.zeros([2])], url: root.appending(path: "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"))
+        try MLX.save(arrays: ["dummy": MLXArray.zeros([2])], url: root.appending(path: "model_patches/ltx-2.5-duration-head-bf16.safetensors"))
+        return (cfgData, refModel)
+    }
+
+    private static func appendSanitizedLTX25Key(_ key: String, tensor: MLXArray, into dict: inout [String: MLXArray]) {
+        if key == "video_in.weight" || key == "video_in.bias" {
+            let suffix = key.hasSuffix(".bias") ? "bias" : "weight"
+            dict["model.diffusion_model.patchify_proj.\(suffix)"] = tensor
+        } else if key == "audio_in.weight" || key == "audio_in.bias" {
+            let suffix = key.hasSuffix(".bias") ? "bias" : "weight"
+            dict["model.diffusion_model.audio_patchify_proj.\(suffix)"] = tensor
+        } else if key.hasPrefix("blocks."), key.hasSuffix(".qkv.weight") {
+            let prefix = "model.diffusion_model.transformer_blocks." + key.dropFirst("blocks.".count).dropLast(".qkv.weight".count)
+            let chunks = split(tensor, parts: 3, axis: 0)
+            dict["\(prefix).attn1.to_q.weight"] = chunks[0]
+            dict["\(prefix).attn1.to_k.weight"] = chunks[1]
+            dict["\(prefix).attn1.to_v.weight"] = chunks[2]
+        } else {
+            dict["model.diffusion_model." + key] = tensor
+        }
+    }
+
+    private static func reloadIdeogramViaDiffusersWeights(from model: Ideogram46Model, configData: Data) throws -> Ideogram46Model {
+        var weights: [String: MLXArray] = [:]
+        for (key, tensor) in model.parameters().flattened() {
+            if key == "patch_in.weight" {
+                weights["transformer.x_embedder.weight"] = tensor.transposed(0, 3, 1, 2)
+            } else if key == "patch_in.bias" {
+                weights["transformer.x_embedder.bias"] = tensor
+            } else if key.hasPrefix("blocks."), key.hasSuffix(".qkv.weight") {
+                let prefix = "transformer.transformer_blocks." + key.dropFirst("blocks.".count).dropLast(".qkv.weight".count)
+                let chunks = split(tensor, parts: 3, axis: 0)
+                weights["\(prefix).attn.to_q.weight"] = chunks[0]
+                weights["\(prefix).attn.to_k.weight"] = chunks[1]
+                weights["\(prefix).attn.to_v.weight"] = chunks[2]
+            } else {
+                weights["transformer." + key] = tensor
+            }
+        }
+        let reloaded = try Ideogram46Model(configurationData: configData)
+        let sanitized = reloaded.sanitize(weights: weights)
+        #expect(sanitized.count == model.parameters().flattened().count)
+        reloaded.update(parameters: ModuleParameters.unflattened(Array(sanitized)))
+        eval(reloaded)
+        return reloaded
+    }
+
+    private static func ltxTopologyTensors() -> [String: MLXArray] {
+        [
+            "model.diffusion_model.patchify_proj.weight": MLXArray.zeros([64, 16], dtype: .bfloat16),
+            "model.diffusion_model.audio_patchify_proj.weight": MLXArray.zeros([64, 8], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.norm1.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.attn1.to_q.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.attn1.to_k.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.attn1.to_v.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.attn1.to_out.0.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.ff.net.0.proj.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
+            "model.diffusion_model.transformer_blocks.0.ff.net.2.weight": MLXArray.zeros([64, 128], dtype: .bfloat16),
+            "model.diffusion_model.proj_out.weight": MLXArray.zeros([16, 64], dtype: .bfloat16),
+            "model.diffusion_model.audio_proj_out.weight": MLXArray.zeros([8, 64], dtype: .bfloat16),
+        ]
+    }
+
+    private static func ideogramTopologyTensors() -> [String: MLXArray] {
+        [
+            "transformer.x_embedder.weight": MLXArray.zeros([64, 2, 2, 16], dtype: .bfloat16),
+            "transformer.context_embedder.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "transformer.time_text_embed.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.norm1.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.attn1.to_q.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.attn1.to_k.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.attn1.to_v.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.attn1.to_out.0.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.ff.net.0.proj.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
+            "transformer.transformer_blocks.0.ff.net.2.weight": MLXArray.zeros([64, 128], dtype: .bfloat16),
+            "transformer.norm_out.weight": MLXArray.zeros([64], dtype: .bfloat16),
+            "transformer.proj_out.weight": MLXArray.zeros([64, 64], dtype: .bfloat16),
+        ]
+    }
+
+    private static func viduTopologyTensors() -> [String: MLXArray] {
+        [
+            "patch_embed.0.weight": MLXArray.zeros([128, 48], dtype: .bfloat16),
+            "a_embed.0.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
+            "c_embed.y_proj.weight": MLXArray.zeros([128, 64], dtype: .bfloat16),
+            "timestep_embed.linear1.weight": MLXArray.zeros([128, 32], dtype: .bfloat16),
+            "vidu_blocks.0.a_adamod.modulate_proj.weight": MLXArray.zeros([768, 128], dtype: .bfloat16),
+            "vidu_blocks.0.c_adamod.modulate_proj.weight": MLXArray.zeros([768, 128], dtype: .bfloat16),
+            "vidu_blocks.0.self_attention.a_qkv.weight": MLXArray.zeros([384, 128], dtype: .bfloat16),
+            "vidu_blocks.0.self_attention.a_proj.weight": MLXArray.zeros([128, 128], dtype: .bfloat16),
+            "vidu_blocks.0.self_attention.c_qkv.weight": MLXArray.zeros([384, 128], dtype: .bfloat16),
+            "vidu_blocks.0.self_attention.c_proj.weight": MLXArray.zeros([128, 128], dtype: .bfloat16),
+            "vidu_blocks.0.a_mlp.linear_fc1.weight": MLXArray.zeros([256, 128], dtype: .bfloat16),
+            "vidu_blocks.0.a_mlp.linear_fc2.weight": MLXArray.zeros([128, 256], dtype: .bfloat16),
+            "final_layer.linear.weight": MLXArray.zeros([192, 128], dtype: .bfloat16),
+        ]
+    }
+}
