@@ -58,6 +58,7 @@ enum SAM3DBodyCheckpoint {
             s = mapDecoderKey(s)
         } else {
             s = s.replacingOccurrences(of: ".proj.layers.0.0.", with: ".proj.layers.0.")
+            s = s.replacingOccurrences(of: ".pe_layer.positional_encoding_gaussian_matrix.", with: ".pe_layer.positional_embedding.")
         }
         var mapped = String(s.dropLast())
         if ["init_pose", "init_camera", "keypoint_embedding", "hand_box_embedding"].contains(mapped) {

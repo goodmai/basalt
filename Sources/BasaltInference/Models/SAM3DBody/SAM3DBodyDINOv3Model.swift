@@ -141,6 +141,7 @@ extension SAM3DBodyDINOv3Model {
     }
 
     public func sanitize(weights: [String: MLXArray], metadata: [String: String]) -> [String: MLXArray] {
+        headPose.installBodyModelAssets(from: weights)
         let expectedShapes = Dictionary(uniqueKeysWithValues: parameters().flattened().map { ($0.0, $0.1.shape) })
         return SAM3DBodyCheckpoint.sanitize(
             weights,

@@ -145,11 +145,12 @@ struct Ideogram46RealWeightTests {
 
     @Test("Ideogram46Synthesizer handles Flux2 VAE, isolated load, and ImagesController generations and edits")
     func synthesizerAndImagesControllerE2E() async throws {
-        let dir = try Ideogram46TestFixtures.writeDensePipelineDirectory(includeRootConfig: true, includeFlux2VAE: true)
+        let dir = try Ideogram46TestFixtures.writeDensePipelineDirectory(includeRootConfig: true, includeFlux2VAE: true, includeTextEncoder: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let synth = try await ImageSynthesizerLoader.load(identifier: "ideogram-ai/Ideogram-4.6-dev", directory: dir)
-        #expect((synth as? Ideogram46Synthesizer) != nil)
+        let ideoSynth = try #require(synth as? Ideogram46Synthesizer)
+        #expect(await ideoSynth.hasLoadedTextEncoder)
         let probe = try await ImageSynthesizerLoader.probeImageSynthesizer(synth)
         #expect(!probe.imageData.isEmpty)
 
@@ -216,6 +217,50 @@ struct Ideogram46RealWeightTests {
     }
 }
 
+extension Ideogram46RealWeightTests {
+    @Test("Schedule ascends from noise to clean, Qwen3 text encoder loads MACaQ & interleaves taps, and precomputed textHidden matches")
+    func scheduleTextEncoderAndPrecomputedParity() async throws {
+        let sig512 = Ideogram46Schedule.sigmas(steps: 12, height: 512, width: 512)
+        let sig1024 = Ideogram46Schedule.sigmas(steps: 12, height: 1024, width: 1024)
+        #expect(sig512.count == 13 && sig1024.count == 13)
+        #expect(abs(sig512[0] - 0.0001234) < 1e-5)
+        #expect(abs(sig512[12] - 0.9994472) < 1e-5)
+        for idx in 0 ..< 12 {
+            #expect(sig512[idx + 1] > sig512[idx])
+        }
+        #expect(sig1024[6] < sig512[6])
+
+        let formattedT2I = Ideogram46TextEncoderLoader.formatChatMLPrompt("red mug", hasReferences: false)
+        let formattedI2I = Ideogram46TextEncoderLoader.formatChatMLPrompt("red mug", hasReferences: true)
+        #expect(formattedT2I == "<|im_start|>user\nred mug<|im_end|>\n<|im_start|>assistant\n")
+        #expect(formattedI2I == "<|im_start|>user\nred mug<|im_end|>\n")
+
+        let (teDir, refEnc) = try Ideogram46TestFixtures.writeMACaQTextEncoderDirectory()
+        defer { try? FileManager.default.removeItem(at: teDir) }
+        let loadedEnc = try #require(try Ideogram46TextEncoderLoader.loadIfPresent(in: teDir))
+        let ids: [Int32] = [1, 5, 12, 3]
+        let refOut = refEnc.extractInterleavedFeatures(tokenIDs: ids, expectedFeatureDim: 128)
+        let loadOut = loadedEnc.extractInterleavedFeatures(tokenIDs: ids, expectedFeatureDim: 128)
+        #expect(loadOut.features.shape == [1, 4, 128])
+        let encDiff = Float(max(abs(refOut.features - loadOut.features)).item(Float.self))
+        #expect(encDiff < 1e-4)
+
+        let cfg = Ideogram46TestFixtures.tinyConfig()
+        let model = withRandomState(MLXRandom.RandomState(seed: 12549)) { Ideogram46Model(cfg) }
+        eval(model)
+        let x = MLXRandom.normal([1, 4, cfg.inChannels], dtype: .float32, key: MLXRandom.key(31))
+        let txt = MLXRandom.normal([1, 3, cfg.llmFeaturesDim], dtype: .float32, key: MLXRandom.key(32))
+        let pre = model.projectTextConditioning(txt)
+        let baseReq = Ideogram46ForwardRequest(
+            hiddenStates: x, textFeatures: txt, timestep: MLXArray([Float(0.45)]), gridHeight: 2, gridWidth: 2
+        )
+        let vInline = model.predictVelocity(baseReq)
+        let vPre = model.predictVelocity(baseReq.withConditioning(precomputedTextHidden: pre))
+        let preDiff = Float(max(abs(vInline.asType(.float32) - vPre.asType(.float32))).item(Float.self))
+        #expect(preDiff < 1e-5)
+    }
+}
+
 private enum Ideogram46TestFixtures {
     static func tinyConfig() -> Ideogram46Configuration {
         Ideogram46Configuration {
@@ -234,7 +279,8 @@ private enum Ideogram46TestFixtures {
 
     static func writeDensePipelineDirectory(
         includeRootConfig: Bool,
-        includeFlux2VAE: Bool = false
+        includeFlux2VAE: Bool = false,
+        includeTextEncoder: Bool = false
     ) throws -> URL {
         let root = FileManager.default.temporaryDirectory.appending(path: "ideogram46-dense-\(UUID().uuidString)")
         let tfDir = root.appending(component: "transformer")
@@ -254,8 +300,13 @@ private enum Ideogram46TestFixtures {
             ],
             to: root.appending(component: "model_index.json")
         )
-        try FileManager.default.createDirectory(at: root.appending(component: "text_encoder"), withIntermediateDirectories: true)
-        try RealWeightImageFixture.writeJSON(["model_type": "qwen3_vl"], to: root.appending(path: "text_encoder/config.json"))
+        let teDir = root.appending(component: "text_encoder")
+        try FileManager.default.createDirectory(at: teDir, withIntermediateDirectories: true)
+        if includeTextEncoder {
+            try writeDenseTextEncoderFixture(in: teDir, hiddenSize: 32, layers: 2)
+        } else {
+            try RealWeightImageFixture.writeJSON(["model_type": "qwen3_vl"], to: teDir.appending(component: "config.json"))
+        }
         let model = withRandomState(MLXRandom.RandomState(seed: 12543)) { Ideogram46Model(cfg) }
         eval(model)
         var arrays = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
@@ -279,6 +330,7 @@ private enum Ideogram46TestFixtures {
             "latent_channels": latCh,
             "layers_per_block": 1,
             "norm_num_groups": 4,
+            "batch_norm_eps": 0.0001,
             "use_quant_conv": true,
             "use_post_quant_conv": true,
         ]
@@ -289,6 +341,9 @@ private enum Ideogram46TestFixtures {
         )
         dVaeCfg.doubleZ = true
         dVaeCfg.decoderLayersPerBlock = 2
+        dVaeCfg.useQuantConv = true
+        dVaeCfg.usePostQuantConv = true
+        dVaeCfg.asymmetricDownsamplePadding = true
         let vae = DiffusionAutoencoderKL(dVaeCfg)
         eval(vae)
         var vaeArrays: [String: MLXArray] = [:]
@@ -297,8 +352,6 @@ private enum Ideogram46TestFixtures {
         }
         vaeArrays["bn.running_mean"] = MLXArray.zeros([latCh * 4], dtype: .float32)
         vaeArrays["bn.running_var"] = MLXArray.ones([latCh * 4], dtype: .float32)
-        vaeArrays["quant_conv.weight"] = MLXArray.zeros([latCh * 2, 1, 1, latCh * 2], dtype: .float32)
-        vaeArrays["post_quant_conv.weight"] = MLXArray.zeros([latCh, 1, 1, latCh], dtype: .float32)
         try MLX.save(arrays: vaeArrays, url: vaeDir.appending(component: "0.safetensors"))
     }
 
@@ -351,6 +404,84 @@ private enum Ideogram46TestFixtures {
         arrays["rotary_emb.inv_freq"] = MLXArray.zeros([8], dtype: .float32)
         try MLX.save(arrays: arrays, metadata: ["format": "mlx"], url: tfDir.appending(component: "0.safetensors"))
         return root
+    }
+}
+
+extension Ideogram46TestFixtures {
+    static func writeDenseTextEncoderFixture(in teDir: URL, hiddenSize: Int, layers: Int) throws {
+        var teCfg = Ideogram46TextEncoderConfig()
+        teCfg.vocabSize = 320
+        teCfg.hiddenSize = hiddenSize
+        teCfg.intermediateSize = hiddenSize * 2
+        teCfg.numHiddenLayers = layers
+        teCfg.numAttentionHeads = 4
+        teCfg.numKeyValueHeads = 2
+        teCfg.headDim = max(4, hiddenSize / 4)
+        teCfg.ropeTheta = 5_000_000.0
+        let teJSON: [String: Any] = [
+            "model_type": "qwen3_vl",
+            "text_config": [
+                "vocab_size": teCfg.vocabSize,
+                "hidden_size": teCfg.hiddenSize,
+                "intermediate_size": teCfg.intermediateSize,
+                "num_hidden_layers": teCfg.numHiddenLayers,
+                "num_attention_heads": teCfg.numAttentionHeads,
+                "num_key_value_heads": teCfg.numKeyValueHeads,
+                "head_dim": teCfg.headDim,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": ["rope_theta": 5_000_000.0],
+            ],
+        ]
+        try RealWeightImageFixture.writeJSON(teJSON, to: teDir.appending(component: "config.json"))
+        let encoder = withRandomState(MLXRandom.RandomState(seed: 12548)) { Ideogram46Qwen3TextEncoder(teCfg) }
+        eval(encoder)
+        var teArrays = Dictionary(uniqueKeysWithValues: encoder.parameters().flattened())
+        teArrays["rotary_emb.inv_freq"] = MLXArray.zeros([teCfg.headDim / 2], dtype: .float32)
+        try MLX.save(arrays: teArrays, metadata: ["format": "mlx"], url: teDir.appending(component: "0.safetensors"))
+    }
+
+    static func writeMACaQTextEncoderDirectory() throws -> (url: URL, encoder: Ideogram46Qwen3TextEncoder) {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ideogram46-te-macaq-\(UUID().uuidString)")
+        let teDir = root.appending(component: "text_encoder")
+        try FileManager.default.createDirectory(at: teDir, withIntermediateDirectories: true)
+        var teCfg = Ideogram46TextEncoderConfig()
+        teCfg.vocabSize = 320
+        teCfg.hiddenSize = 64
+        teCfg.intermediateSize = 128
+        teCfg.numHiddenLayers = 2
+        teCfg.numAttentionHeads = 4
+        teCfg.numKeyValueHeads = 2
+        teCfg.headDim = 16
+        teCfg.ropeTheta = 5_000_000.0
+        let encoder = withRandomState(MLXRandom.RandomState(seed: 12547)) { Ideogram46Qwen3TextEncoder(teCfg) }
+        let spec = MACaQLayerSpec(bits: 4, groupSize: 64, mode: .affine, hadamardBlock: 64)
+        var manifestModules: [String: MACaQLayerSpec] = [:]
+        for (path, module) in encoder.namedModules() where module is Linear {
+            manifestModules[path] = spec
+        }
+        try MACaQNativeLoader.install(manifestModules, in: encoder)
+        eval(encoder)
+        let manifest = MACaQNativeLoader.Manifest(version: 1, alpha: 0.75, modules: manifestModules)
+        let teJSON: [String: Any] = [
+            "model_type": "qwen3_vl",
+            "text_config": [
+                "vocab_size": teCfg.vocabSize,
+                "hidden_size": teCfg.hiddenSize,
+                "intermediate_size": teCfg.intermediateSize,
+                "num_hidden_layers": teCfg.numHiddenLayers,
+                "num_attention_heads": teCfg.numAttentionHeads,
+                "num_key_value_heads": teCfg.numKeyValueHeads,
+                "head_dim": teCfg.headDim,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": ["rope_theta": 5_000_000.0],
+            ],
+            MACaQNativeLoader.configKey: try JSONSerialization.jsonObject(with: JSONEncoder().encode(manifest)),
+        ]
+        try RealWeightImageFixture.writeJSON(teJSON, to: teDir.appending(component: "config.json"))
+        var teArrays = Dictionary(uniqueKeysWithValues: encoder.parameters().flattened())
+        teArrays["rotary_emb.inv_freq"] = MLXArray.zeros([8], dtype: .float32)
+        try MLX.save(arrays: teArrays, metadata: ["format": "mlx"], url: teDir.appending(component: "0.safetensors"))
+        return (root, encoder)
     }
 }
 
@@ -460,18 +591,17 @@ private enum Ideogram46ReferenceMath {
         let dtype = p["embed_image_indicator.weight"]!.dtype
         let txtFlag = p["embed_image_indicator.weight"]![0 ..< 1].expandedDimensions(axis: 0)
         let imgFlag = p["embed_image_indicator.weight"]![1 ..< 2].expandedDimensions(axis: 0)
-        let txtNorm = MLXFast.rmsNorm(req.textFeatures.asType(dtype), weight: p["llm_cond_norm.weight"]!, eps: config.normEps)
-        let txtH = linear(txtNorm, weight: p["llm_cond_proj.weight"]!, bias: p["llm_cond_proj.bias"]!) + txtFlag
-        var imgH = linear(req.hiddenStates.asType(dtype), weight: p["input_proj.weight"]!, bias: p["input_proj.bias"]!) + imgFlag
+        let refOff = p["reference_latent_indicator.weight"]![0 ..< 1].expandedDimensions(axis: 0)
+        let refOn = p["reference_latent_indicator.weight"]![1 ..< 2].expandedDimensions(axis: 0)
+        let txtNorm = MLXFast.rmsNorm(req.textFeatures.asType(dtype), weight: p["llm_cond_norm.weight"]!, eps: 1e-6)
+        let txtH = linear(txtNorm, weight: p["llm_cond_proj.weight"]!, bias: p["llm_cond_proj.bias"]!) + txtFlag + refOff
+        let imgH = linear(req.hiddenStates.asType(dtype), weight: p["input_proj.weight"]!, bias: p["input_proj.bias"]!) + imgFlag + refOff
         var seq: MLXArray
         let refLen: Int
         if let ref = req.referenceLatents {
-            let refOff = p["reference_latent_indicator.weight"]![0 ..< 1].expandedDimensions(axis: 0)
-            let refOn = p["reference_latent_indicator.weight"]![1 ..< 2].expandedDimensions(axis: 0)
-            imgH = imgH + refOff
-            let refH = linear(ref.asType(dtype), weight: p["ref_latent_proj.weight"]!, bias: p["ref_latent_proj.bias"]!) + imgFlag + refOn
+            let refH = linear(ref.asType(dtype), weight: p["ref_latent_proj.weight"]!, bias: p["ref_latent_proj.bias"]!) + txtFlag + refOn
             refLen = refH.dim(1)
-            seq = concatenated([txtH, imgH, refH], axis: 1)
+            seq = concatenated([txtH, refH, imgH], axis: 1)
         } else {
             refLen = 0
             seq = concatenated([txtH, imgH], axis: 1)
@@ -479,18 +609,19 @@ private enum Ideogram46ReferenceMath {
         let sinT = Ideogram46RoPE.timestepSinusoidal(req.timestep, dim: config.hiddenSize, dtype: dtype)
         let t1 = MLXNN.silu(linear(sinT, weight: p["t_embedding.mlp_in.weight"]!, bias: p["t_embedding.mlp_in.bias"]!))
         let t2 = linear(t1, weight: p["t_embedding.mlp_out.weight"]!, bias: p["t_embedding.mlp_out.bias"]!)
-        let adaln = linear(MLXNN.silu(t2), weight: p["adaln_proj.weight"]!, bias: p["adaln_proj.bias"]!)
+        let adaln = MLXNN.silu(linear(t2, weight: p["adaln_proj.weight"]!, bias: p["adaln_proj.bias"]!))
         let rope = Ideogram46RoPE.buildFrequencies(
-            layout: .init(textLen: txtH.dim(1), gridH: req.gridHeight, gridW: req.gridWidth, refLen: refLen),
+            layout: .init(textLen: txtH.dim(1), gridH: req.gridHeight, gridW: req.gridWidth, refLen: refLen, refGrids: req.referenceGrids),
             headDim: config.attentionHeadDim, mropeSection: config.mropeSection, theta: config.ropeTheta
         )
         let ctx = LayerContext(p: p, cfg: config, rope: rope, adaln: adaln)
         for idx in 0 ..< config.numLayers {
             seq = forwardLayer(idx: idx, x: seq, ctx: ctx)
         }
-        let imgOut = seq[0..., txtH.dim(1) ..< (txtH.dim(1) + imgH.dim(1)), 0...]
-        let finalScale = (1.0 + linear(adaln, weight: p["final_layer.adaln_modulation.weight"]!, bias: p["final_layer.adaln_modulation.bias"]!)).expandedDimensions(axis: 1)
-        let normOut = MLXFast.layerNorm(imgOut.asType(.float32), weight: nil, bias: nil, eps: config.normEps).asType(imgOut.dtype) * finalScale
+        let imgStart = txtH.dim(1) + refLen
+        let imgOut = seq[0..., imgStart ..< (imgStart + imgH.dim(1)), 0...]
+        let finalScale = (1.0 + linear(MLXNN.silu(adaln), weight: p["final_layer.adaln_modulation.weight"]!, bias: p["final_layer.adaln_modulation.bias"]!)).expandedDimensions(axis: 1)
+        let normOut = MLXFast.layerNorm(imgOut.asType(.float32), weight: nil, bias: nil, eps: 1e-6).asType(imgOut.dtype) * finalScale
         return linear(normOut, weight: p["final_layer.linear.weight"]!, bias: p["final_layer.linear.bias"]!)
     }
 

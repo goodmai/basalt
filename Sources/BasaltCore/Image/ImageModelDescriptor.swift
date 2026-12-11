@@ -421,13 +421,13 @@ extension ImageModelDescriptor {
     public static func ideogram46Dev(id: String = "ideogram-ai/Ideogram-4.6-dev") -> ImageModelDescriptor {
         var d = ImageModelDescriptor(
             id: id, family: .ideogram46, licenseName: "Ideogram 4.6 Non-Commercial",
-            licenseTier: .nonCommercialResearch, generatorBillionParams: 12.0, textEncoderFamily: "qwen3"
+            licenseTier: .nonCommercialResearch, generatorBillionParams: 9.3, textEncoderFamily: "qwen3_vl"
         )
-        d.textEncoderBillionParams = 4.0
+        d.textEncoderBillionParams = 8.0
         d.supportsMultiReferenceEdit = true
         d.supportsReferenceKVCache = true
         d.maxReferences = 6
-        d.defaultSteps = 28
+        d.defaultSteps = 12
         d.minimumRecommendedBits = 4
         return d
     }

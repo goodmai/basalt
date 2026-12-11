@@ -263,7 +263,8 @@ final class SAM3MemoryEncoder: Module {
     }
 
     func callAsFunction(visionFeaturesNHWC: MLXArray, maskNHWC: MLXArray) -> MLXArray {
-        let downMask = maskDownsampler(maskNHWC)
+        let scaledMask = sigmoid(maskNHWC.asType(.float32)) * Float(20.0) - Float(10.0)
+        let downMask = maskDownsampler(scaledMask.asType(maskNHWC.dtype))
         let projFeat = featureProjection(visionFeaturesNHWC)
         let fused = projFeat + SAM3SpatialAlign.match(downMask, targetH: projFeat.dim(1), targetW: projFeat.dim(2))
         return projection(memoryFuser(fused))

@@ -34,7 +34,7 @@ private enum SAM3TopologyCatalog {
         "output_layer_norm", "text_projection", "token_embedding", "encoder", "decoder",
         "query_embed", "reference_points", "presence_token", "bbox_embed", "class_embed",
         "pixel_decoder", "mask_embedder", "semantic_seg_head", "inv_freq", "position_ids",
-        "weight", "bias", "lambda1", "query_position_embeddings", "object_queries",
+        "proj_in", "proj_out", "weight", "bias", "lambda1", "query_position_embeddings", "object_queries",
     ])
 
     static let sam3DBodyRoots: Set<String> = [
@@ -43,8 +43,11 @@ private enum SAM3TopologyCatalog {
         "init_camera", "init_camera_hand", "init_to_token_mhr", "prev_to_token_mhr",
         "init_to_token_mhr_hand", "prev_to_token_mhr_hand", "prompt_encoder",
         "prompt_to_token", "ray_cond_emb", "ray_cond_emb_hand", "keypoint_embedding",
-        "keypoint_embedding_hand", "hand_box_embedding", "hand_cls_embed",
-        "bbox_embed", "hand_pe_layer", "image_mean", "image_std",
+        "keypoint_embedding_hand", "keypoint3d_embedding", "keypoint3d_embedding_hand",
+        "keypoint_feat_linear", "keypoint_feat_linear_hand", "keypoint_posemb_linear",
+        "keypoint_posemb_linear_hand", "keypoint3d_posemb_linear", "keypoint3d_posemb_linear_hand",
+        "hand_box_embedding", "hand_cls_embed", "bbox_embed", "hand_pe_layer",
+        "image_mean", "image_std",
     ]
 
     static let sam3DBodyLeaves: Set<String> = ArchKeyCatalog.visionLeaves.union([
@@ -55,11 +58,24 @@ private enum SAM3TopologyCatalog {
         "gamma1", "gamma2", "lambda1", "gate_proj", "up_proj", "down_proj", "fc1", "fc2",
         "w1", "w2", "w3", "ffn", "self_attn", "cross_attn", "conv", "mask_downscaling",
         "point_embeddings", "not_a_point_embed", "invalid_point_embed", "no_mask_embed",
-        "pe_layer", "positional_embedding", "hand_pose_comps", "hand_pose_comps_ori",
-        "vertex_basis", "joint_regressor", "init_pose", "init_pose_hand", "init_camera",
+        "pe_layer", "positional_embedding", "positional_encoding_gaussian_matrix",
+        "rope_embed", "periods", "hand_pose_comps", "hand_pose_comps_ori", "hand_pose_mean",
+        "vertex_basis", "joint_regressor", "body_model", "base_shape", "shape_vectors",
+        "face_shape_vectors", "inverse_bind_pose", "joint_parents", "joint_prerotations",
+        "joint_translation_offsets", "minmax_max", "minmax_min", "minmax_parameter_index",
+        "minmax_weight", "parameter_limits", "parameter_transform", "pc_linear_weight",
+        "pc_sparse_indices", "pc_sparse_weight", "pmi", "pose_parameters", "rigid_parameters",
+        "scaling_parameters", "skin_indices", "skin_weights", "texcoord_faces", "texcoords",
+        "vert_indices", "faces", "keypoint_mapping", "scale_comps", "scale_mean",
+        "joint_rotation", "local_to_world_wrist", "nonhand_param_idxs",
+        "hand_joint_idxs_left", "hand_joint_idxs_right", "right_wrist_coords", "root_coords",
+        "init_pose", "init_pose_hand", "init_camera",
         "init_camera_hand", "init_to_token_mhr", "prev_to_token_mhr",
         "init_to_token_mhr_hand", "prev_to_token_mhr_hand", "prompt_to_token",
         "ray_cond_emb", "ray_cond_emb_hand", "keypoint_embedding", "keypoint_embedding_hand",
+        "keypoint3d_embedding", "keypoint3d_embedding_hand", "keypoint_feat_linear",
+        "keypoint_feat_linear_hand", "keypoint_posemb_linear", "keypoint_posemb_linear_hand",
+        "keypoint3d_posemb_linear", "keypoint3d_posemb_linear_hand",
         "hand_box_embedding", "hand_cls_embed", "bbox_embed", "hand_pe_layer",
         "image_mean", "image_std", "weight", "bias",
     ])

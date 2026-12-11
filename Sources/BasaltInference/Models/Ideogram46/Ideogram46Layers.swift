@@ -6,8 +6,10 @@ import MLXNN
 public struct Ideogram46ForwardRequest {
     public let hiddenStates: MLXArray
     public let textFeatures: MLXArray
+    public var precomputedTextHidden: MLXArray?
     public let timestep: MLXArray
     public let referenceLatents: MLXArray?
+    public var referenceGrids: [(height: Int, width: Int)]
     public let gridHeight: Int
     public let gridWidth: Int
 
@@ -21,41 +23,64 @@ public struct Ideogram46ForwardRequest {
     ) {
         self.hiddenStates = hiddenStates
         self.textFeatures = textFeatures
+        self.precomputedTextHidden = nil
         self.timestep = timestep
         self.referenceLatents = referenceLatents
+        self.referenceGrids = []
         let seqLen = max(1, hiddenStates.dim(1))
         let h = max(1, gridHeight)
         self.gridHeight = h
         self.gridWidth = max(1, gridWidth ?? (seqLen / h))
     }
+
+    public func withConditioning(
+        precomputedTextHidden: MLXArray? = nil,
+        referenceGrids: [(height: Int, width: Int)] = []
+    ) -> Ideogram46ForwardRequest {
+        var copy = self
+        copy.precomputedTextHidden = precomputedTextHidden
+        copy.referenceGrids = referenceGrids
+        return copy
+    }
 }
 
 package enum Ideogram46RoPE {
+    package static let imagePositionOffset: Float = 65_536.0
+
     package struct SequenceLayout {
         package let textLen: Int
         package let gridH: Int
         package let gridW: Int
         package let refLen: Int
+        package let refGrids: [(height: Int, width: Int)]
 
-        package init(textLen: Int, gridH: Int, gridW: Int, refLen: Int) {
+        package init(
+            textLen: Int,
+            gridH: Int,
+            gridW: Int,
+            refLen: Int,
+            refGrids: [(height: Int, width: Int)] = []
+        ) {
             self.textLen = textLen
             self.gridH = gridH
             self.gridW = gridW
             self.refLen = refLen
+            self.refGrids = refGrids
         }
     }
 
     package static func timestepSinusoidal(_ timestep: MLXArray, dim: Int, dtype: DType) -> MLXArray {
         let half = max(1, dim / 2)
+        let denom = max(1, half - 1)
         let logPeriod = log(Double(10_000.0))
         var freqs: [Float] = []
         freqs.reserveCapacity(half)
         for idx in 0 ..< half {
-            freqs.append(Float(exp(-logPeriod * Double(idx) / Double(half))))
+            freqs.append(Float(exp(-logPeriod * Double(idx) / Double(denom))))
         }
-        let t = timestep.asType(.float32).reshaped(-1, 1) * Float(1000.0)
+        let t = timestep.asType(.float32).reshaped(-1, 1) * Float(10_000.0)
         let args = t * MLXArray(freqs).reshaped(1, half)
-        let emb = concatenated([MLX.cos(args), MLX.sin(args)], axis: -1)
+        let emb = concatenated([MLX.sin(args), MLX.cos(args)], axis: -1)
         if emb.dim(-1) == dim { return emb.asType(dtype) }
         return emb[0..., ..<dim].asType(dtype)
     }
@@ -75,19 +100,12 @@ package enum Ideogram46RoPE {
             let exponent = Double(2 * idx) / Double(max(1, headDim))
             invFreqs.append(Float(1.0 / pow(baseTheta, exponent)))
         }
-        let sectionSizes = normalizedSections(mropeSection, total: halfDim)
-        var angleParts: [MLXArray] = []
-        angleParts.reserveCapacity(3)
-        var offset = 0
-        for axis in 0 ..< 3 {
-            let width = sectionSizes[axis]
-            guard width > 0 else { continue }
-            let omegaSlice = MLXArray(Array(invFreqs[offset ..< (offset + width)])).reshaped(1, width)
-            let axisPos = pos3[0..., axis ..< (axis + 1)]
-            angleParts.append(axisPos * omegaSlice)
-            offset += width
-        }
-        let angles = concatenated(angleParts, axis: -1)
+        let invArr = MLXArray(invFreqs).reshaped(1, halfDim)
+        let freqsT = pos3[0..., 0 ..< 1] * invArr
+        let freqsH = pos3[0..., 1 ..< 2] * invArr
+        let freqsW = pos3[0..., 2 ..< 3] * invArr
+        let (maskH, maskW) = interleavedAxisMasks(mropeSection: mropeSection, halfDim: halfDim)
+        let angles = which(maskW, freqsW, which(maskH, freqsH, freqsT))
         return (MLX.cos(angles), MLX.sin(angles))
     }
 
@@ -106,7 +124,7 @@ package enum Ideogram46RoPE {
 
     private static func build3DPositions(layout: SequenceLayout) -> MLXArray {
         var rows: [Float] = []
-        let total = layout.textLen + layout.gridH * layout.gridW + layout.refLen
+        let total = layout.textLen + layout.refLen + layout.gridH * layout.gridW
         rows.reserveCapacity(total * 3)
         for idx in 0 ..< layout.textLen {
             let p = Float(idx)
@@ -114,33 +132,73 @@ package enum Ideogram46RoPE {
             rows.append(p)
             rows.append(p)
         }
-        let baseT = Float(layout.textLen)
+        appendReferencePositions(layout: layout, into: &rows)
+        let baseImg = imagePositionOffset
         for r in 0 ..< layout.gridH {
             for c in 0 ..< layout.gridW {
-                rows.append(baseT)
-                rows.append(Float(r))
-                rows.append(Float(c))
+                rows.append(baseImg)
+                rows.append(baseImg + Float(r))
+                rows.append(baseImg + Float(c))
             }
-        }
-        for idx in 0 ..< layout.refLen {
-            rows.append(baseT + 1.0)
-            rows.append(Float(idx / max(1, layout.gridW)))
-            rows.append(Float(idx % max(1, layout.gridW)))
         }
         return MLXArray(rows, [total, 3])
     }
 
-    private static func normalizedSections(_ raw: [Int], total: Int) -> [Int] {
-        guard raw.count == 3 else {
-            let a = total / 3
-            let b = (total - a) / 2
-            return [a, b, total - a - b]
+    private static func appendReferencePositions(layout: SequenceLayout, into rows: inout [Float]) {
+        guard layout.refLen > 0 else { return }
+        let grids = resolvedReferenceGrids(layout: layout)
+        var nextOffset = Float(layout.textLen)
+        var written = 0
+        for grid in grids where written < layout.refLen {
+            let gh = max(1, grid.height)
+            let gw = max(1, grid.width)
+            for r in 0 ..< gh where written < layout.refLen {
+                for c in 0 ..< gw where written < layout.refLen {
+                    rows.append(nextOffset)
+                    rows.append(nextOffset + Float(r))
+                    rows.append(nextOffset + Float(c))
+                    written += 1
+                }
+            }
+            nextOffset += Float(max(gh, gw) + 1)
         }
-        let rawSum = max(1, raw.reduce(0, +))
-        let a = max(1, (raw[0] * total) / rawSum)
-        let b = max(1, (raw[1] * total) / rawSum)
-        let c = max(0, total - a - b)
-        return [a, b, c]
+        while written < layout.refLen {
+            let r = written / max(1, layout.gridW)
+            let c = written % max(1, layout.gridW)
+            rows.append(nextOffset)
+            rows.append(nextOffset + Float(r))
+            rows.append(nextOffset + Float(c))
+            written += 1
+        }
+    }
+
+    private static func resolvedReferenceGrids(layout: SequenceLayout) -> [(height: Int, width: Int)] {
+        if !layout.refGrids.isEmpty {
+            return layout.refGrids
+        }
+        let side = max(1, Int(Double(layout.refLen).squareRoot()))
+        if side * side == layout.refLen {
+            return [(side, side)]
+        }
+        let gw = max(1, min(layout.refLen, layout.gridW))
+        let gh = max(1, (layout.refLen + gw - 1) / gw)
+        return [(gh, gw)]
+    }
+
+    private static func interleavedAxisMasks(mropeSection: [Int], halfDim: Int) -> (MLXArray, MLXArray) {
+        var isH = [Bool](repeating: false, count: halfDim)
+        var isW = [Bool](repeating: false, count: halfDim)
+        let hCount = mropeSection.count >= 2 ? max(0, mropeSection[1]) : halfDim / 3
+        let wCount = mropeSection.count >= 3 ? max(0, mropeSection[2]) : halfDim / 3
+        for idx in 0 ..< hCount {
+            let slot = 3 * idx + 1
+            if slot < halfDim { isH[slot] = true }
+        }
+        for idx in 0 ..< wCount {
+            let slot = 3 * idx + 2
+            if slot < halfDim { isW[slot] = true }
+        }
+        return (MLXArray(isH).reshaped(1, halfDim), MLXArray(isW).reshaped(1, halfDim))
     }
 }
 
@@ -258,14 +316,14 @@ final class Ideogram46FinalLayer: Module {
     @ModuleInfo(key: "linear") var linear: Linear
 
     init(hiddenSize: Int, adalnDim: Int, outChannels: Int, normEps: Float) {
-        self.norm = LayerNorm(dimensions: hiddenSize, eps: normEps, affine: false)
+        self.norm = LayerNorm(dimensions: hiddenSize, eps: 1e-6, affine: false)
         self._adalnModulation.wrappedValue = Linear(adalnDim, hiddenSize, bias: true)
         self._linear.wrappedValue = Linear(hiddenSize, outChannels, bias: true)
         super.init()
     }
 
     func callAsFunction(_ x: MLXArray, adalnEmb: MLXArray) -> MLXArray {
-        let scale = (1.0 + adalnModulation(adalnEmb)).expandedDimensions(axis: 1)
+        let scale = (1.0 + adalnModulation(MLXNN.silu(adalnEmb))).expandedDimensions(axis: 1)
         let normed = norm(x.asType(.float32)).asType(x.dtype) * scale
         return linear(normed)
     }

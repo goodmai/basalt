@@ -39,16 +39,27 @@ package struct LTX25ComponentLayout: Sendable, Equatable {
         let primaryTransformer = !diffusionFiles.isEmpty ? diffusionFiles : (!transformerSubFiles.isEmpty ? transformerSubFiles : rootFiles)
         let vaeAll = safetensors(in: directory.appending(component: "vae"))
         let videoVAE = vaeAll.filter { !$0.lastPathComponent.lowercased().contains("audio") }
-        let audioVAE = vaeAll.filter { $0.lastPathComponent.lowercased().contains("audio") }
+        let audioVAESub = safetensors(in: directory.appending(component: "audio_vae"))
+        let audioVAE = !audioVAESub.isEmpty
+            ? audioVAESub
+            : vaeAll.filter { $0.lastPathComponent.lowercased().contains("audio") }
         let upscalers = safetensors(in: directory.appending(component: "latent_upscale_models"))
+        let diffusersUpscaler = safetensors(in: directory.appending(component: "latent_upsampler"))
+        let spatialUpscalers = !diffusersUpscaler.isEmpty
+            ? diffusersUpscaler
+            : upscalers.filter { $0.lastPathComponent.lowercased().contains("spatial") }
+        let textEncodersComfy = safetensors(in: directory.appending(component: "text_encoders"))
+        let textEncodersDiff = safetensors(in: directory.appending(component: "text_encoder"))
+        let durationPatches = safetensors(in: directory.appending(component: "model_patches"))
+        let durationDiff = safetensors(in: directory.appending(component: "duration_head"))
         return LTX25ComponentLayout(
             transformerFiles: primaryTransformer,
-            textEncoderFiles: safetensors(in: directory.appending(component: "text_encoders")),
+            textEncoderFiles: !textEncodersComfy.isEmpty ? textEncodersComfy : textEncodersDiff,
             videoVAEFiles: videoVAE,
             audioVAEFiles: audioVAE,
-            spatialUpscalerFiles: upscalers.filter { $0.lastPathComponent.lowercased().contains("spatial") },
+            spatialUpscalerFiles: spatialUpscalers,
             temporalUpscalerFiles: upscalers.filter { $0.lastPathComponent.lowercased().contains("temporal") },
-            durationHeadFiles: safetensors(in: directory.appending(component: "model_patches")),
+            durationHeadFiles: !durationPatches.isEmpty ? durationPatches : durationDiff,
             loraFiles: safetensors(in: directory.appending(component: "loras"))
         )
     }

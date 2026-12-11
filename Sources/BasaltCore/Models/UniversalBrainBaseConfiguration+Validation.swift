@@ -92,7 +92,8 @@ extension UniversalBrainBaseConfiguration {
         guard fileStd.hasPrefix(prefix) else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: "config.json escapes model directory")
         }
-        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        let targetURL = try resolveSafeConfigTarget(fileURL, under: directory)
+        let fd = Darwin.open(targetURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: String(cString: strerror(errno)))
         }
@@ -109,5 +110,23 @@ extension UniversalBrainBaseConfiguration {
         } catch {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: error.localizedDescription)
         }
+    }
+
+    private static func resolveSafeConfigTarget(_ fileURL: URL, under directory: URL) throws(BasaltError) -> URL {
+        let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL
+        let rootResolved = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootResolved.hasSuffix("/") ? rootResolved : rootResolved + "/"
+        if resolved.path.hasPrefix(rootPrefix) {
+            return resolved
+        }
+        let snapshotsDir = directory.resolvingSymlinksInPath().deletingLastPathComponent()
+        if snapshotsDir.lastPathComponent == "snapshots" {
+            let blobsRoot = snapshotsDir.deletingLastPathComponent().appending(component: "blobs").standardizedFileURL.path
+            let blobsPrefix = blobsRoot.hasSuffix("/") ? blobsRoot : blobsRoot + "/"
+            if resolved.path.hasPrefix(blobsPrefix) {
+                return resolved
+            }
+        }
+        throw .modelConfigurationInvalid(path: fileURL.path, reason: "config.json symlink escapes model directory")
     }
 }

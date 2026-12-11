@@ -142,6 +142,18 @@ struct UniversalBrainBaseModelTests {
         #expect(throws: BasaltError.self) {
             _ = try JSONDecoder().decode(UniversalBrainBaseConfiguration.self, from: Data(badHeads.utf8)).validated()
         }
+
+        let hubRoot = try UniversalBrainTestFixtures.makeTempDirectory(prefix: "models--ub-hf")
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+        let blobs = hubRoot.appending(component: "blobs")
+        let snap = hubRoot.appending(path: "snapshots/rev1")
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snap, withIntermediateDirectories: true)
+        let blobFile = blobs.appending(component: "cfgblob")
+        try Data(UniversalBrainTestFixtures.upstreamBaseConfig.utf8).write(to: blobFile)
+        try FileManager.default.createSymbolicLink(atPath: snap.appending(component: "config.json").path, withDestinationPath: "../../blobs/cfgblob")
+        let hfLoaded = try UniversalBrainBaseConfiguration.load(from: snap)
+        #expect(hfLoaded.encoderDim == 768)
     }
 
     @Test("#228 TinyModel.make(.universalBrainBase) matches deterministic seed, all 5 modalities, registers, masking, and reference math")
