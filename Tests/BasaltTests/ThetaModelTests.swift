@@ -116,6 +116,19 @@ struct ThetaModelTests {
         #expect(throws: BasaltError.self) {
             _ = try ThetaConfiguration.load(from: traversalDir)
         }
+
+        let hubRoot = try ThetaTestFixtures.makeTempDirectory(prefix: "models--theta-hf")
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+        let blobs = hubRoot.appending(component: "blobs")
+        let snap = hubRoot.appending(path: "snapshots/rev1")
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snap.appending(component: "model"), withIntermediateDirectories: true)
+        try Data(ThetaTestFixtures.upstreamRootConfig.utf8).write(to: blobs.appending(component: "rootblob"))
+        try Data(ThetaTestFixtures.upstreamModelConfig.utf8).write(to: blobs.appending(component: "modelblob"))
+        try FileManager.default.createSymbolicLink(atPath: snap.appending(component: "config.json").path, withDestinationPath: "../../blobs/rootblob")
+        try FileManager.default.createSymbolicLink(atPath: snap.appending(path: "model/config.json").path, withDestinationPath: "../../../blobs/modelblob")
+        let hfTheta = try ThetaConfiguration.load(from: snap)
+        #expect(hfTheta.dModel == 3072 && hfTheta.numLayers == 14)
     }
 
     @Test("ThetaTokenizer matches Python tuple strings, packed/wide slicing, windowing, detokenize, and signal normalization")

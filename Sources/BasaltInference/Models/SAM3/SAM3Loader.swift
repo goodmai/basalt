@@ -147,8 +147,7 @@ package enum SAM3Loader {
         var merged: [String: MLXArray] = [:]
         var metadata: [String: String] = [:]
         for shard in shards {
-            let resolved = shard.resolvingSymlinksInPath()
-            let (arrays, shardMeta) = try MLX.loadArraysAndMetadata(url: resolved)
+            let (arrays, shardMeta) = try MLX.loadArraysAndMetadata(url: shard)
             for (k, v) in arrays { merged[k] = v }
             for (k, v) in shardMeta where metadata[k] == nil { metadata[k] = v }
         }

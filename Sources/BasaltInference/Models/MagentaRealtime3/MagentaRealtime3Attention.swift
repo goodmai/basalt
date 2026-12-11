@@ -4,6 +4,91 @@ import MLXLMCommon
 import MLXNN
 import BasaltCore
 
+final class MagentaSlidingKVCache: KVCache {
+    let limit: Int
+    var offset: Int = 0
+    private var keys: MLXArray?
+    private var values: MLXArray?
+
+    init(maxSize: Int) {
+        self.limit = max(1, maxSize)
+    }
+
+    var maxSize: Int? { limit }
+    var isTrimmable: Bool { true }
+    func isTrimmable(after positions: Int) -> Bool { positions >= 0 }
+
+    var state: [MLXArray] {
+        get {
+            guard let keys, let values else { return [] }
+            return [keys, values]
+        }
+        set {
+            if newValue.count >= 2 {
+                keys = newValue[0]
+                values = newValue[1]
+            } else {
+                keys = nil
+                values = nil
+            }
+        }
+    }
+
+    var metaState: [String] {
+        get { [String(offset)] }
+        set { offset = newValue.first.flatMap(Int.init) ?? 0 }
+    }
+
+    func innerState() -> [MLXArray] { state }
+
+    func update(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
+        let mergedK = keys.map { concatenated([$0, newKeys], axis: 2) } ?? newKeys
+        let mergedV = values.map { concatenated([$0, newValues], axis: 2) } ?? newValues
+        let total = mergedK.dim(2)
+        let keptK: MLXArray
+        let keptV: MLXArray
+        if total > limit {
+            let start = total - limit
+            keptK = mergedK[0..., 0..., start..., 0...]
+            keptV = mergedV[0..., 0..., start..., 0...]
+        } else {
+            keptK = mergedK
+            keptV = mergedV
+        }
+        keys = keptK
+        values = keptV
+        offset += newKeys.dim(2)
+        return (keptK, keptV)
+    }
+
+    func trim(_ n: Int) -> Int {
+        guard let k = keys, let v = values, n > 0 else { return 0 }
+        let kept = max(0, k.dim(2) - n)
+        let removed = k.dim(2) - kept
+        if kept == 0 {
+            keys = nil
+            values = nil
+        } else {
+            keys = k[0..., 0..., ..<kept, 0...]
+            values = v[0..., 0..., ..<kept, 0...]
+        }
+        offset = max(0, offset - removed)
+        return removed
+    }
+
+    func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        n > 1 ? .causal : .none
+    }
+
+    func copy() -> any KVCache {
+        let clone = MagentaSlidingKVCache(maxSize: limit)
+        clone.offset = offset
+        clone.keys = keys
+        clone.values = values
+        return clone
+    }
+}
+
 public struct MagentaRealtime3Sampling: Sendable, Equatable {
     public var temperature: Float
     public var topK: Int

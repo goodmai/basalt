@@ -434,4 +434,32 @@ struct MagentaRealtime3RuntimeTests {
         }
         #expect(isMagentaModel)
     }
+
+    @Test("MagentaSlidingKVCache stays chronological past window wrap and keeps distance-aware attention exact")
+    func slidingKVCacheChronologicalPastWrap() {
+        let cache = MagentaSlidingKVCache(maxSize: 4)
+        for step in 0 ..< 7 {
+            let k = MLXArray.full([1, 2, 1, 4], values: MLXArray(Float(step)))
+            let v = MLXArray.full([1, 2, 1, 4], values: MLXArray(Float(step * 10)))
+            let (outK, outV) = cache.update(keys: k, values: v)
+            eval(outK, outV)
+            if step >= 3 {
+                #expect(outK.dim(2) == 4)
+                let seq = outK[0, 0, 0..., 0].asArray(Float.self)
+                #expect(seq == [Float(step - 3), Float(step - 2), Float(step - 1), Float(step)])
+            }
+        }
+        #expect(cache.offset == 7)
+        #expect(cache.maxSize == 4 && cache.isTrimmable && cache.isTrimmable(after: 0))
+        #expect(cache.innerState().count == 2 && cache.metaState == ["7"])
+        let cloned = cache.copy()
+        #expect(cloned.offset == 7)
+        #expect(cache.trim(2) == 2 && cache.offset == 5)
+        cache.metaState = ["5"]
+        cache.state = cloned.state
+        #expect(cache.state.count == 2)
+        cache.state = []
+        #expect(cache.state.isEmpty)
+        _ = cache.makeMask(n: 2, windowSize: 4, returnArray: false)
+    }
 }

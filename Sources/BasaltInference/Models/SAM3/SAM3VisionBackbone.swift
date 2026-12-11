@@ -41,18 +41,16 @@ final class SAM3ViTEmbeddings: Module {
     }
 
     private func tiledPosEmbedding(height: Int, width: Int, channels: Int) -> MLXArray {
-        let pretrainGrid = max(1, config.pretrainImageSize / config.patchSize)
         let posCount = positionEmbeddings.dim(1)
         let srcSide = max(1, Int(Double(posCount).squareRoot()))
         let pos2D = positionEmbeddings.reshaped(1, srcSide, srcSide, channels)
         if srcSide == height && srcSide == width {
             return pos2D
         }
-        let tileH = (height + srcSide - 1) / srcSide
-        let tileW = (width + srcSide - 1) / srcSide
-        let tiledH = repeated(pos2D, count: max(1, tileH), axis: 1)
-        let tiledHW = repeated(tiledH, count: max(1, tileW), axis: 2)
-        _ = pretrainGrid
+        let tileH = max(1, (height + srcSide - 1) / srcSide)
+        let tileW = max(1, (width + srcSide - 1) / srcSide)
+        let tiledH = tileH > 1 ? concatenated(Array(repeating: pos2D, count: tileH), axis: 1) : pos2D
+        let tiledHW = tileW > 1 ? concatenated(Array(repeating: tiledH, count: tileW), axis: 2) : tiledH
         return tiledHW[0..., ..<height, ..<width, 0...]
     }
 }

@@ -125,14 +125,14 @@ public actor PhasedVideoRunnerActor: VideoSynthesizer {
         )
     }
 
-    fileprivate func recordEvent(_ event: VideoPhaseLifecycleEvent) async {
+    package func recordEvent(_ event: VideoPhaseLifecycleEvent) async {
         recordedPhaseEvents.append(event)
         if let phaseObserver {
             await phaseObserver(event)
         }
     }
 
-    fileprivate func checkEpoch(_ expected: Int) throws(BasaltError) {
+    package func checkEpoch(_ expected: Int) throws(BasaltError) {
         guard epoch == expected else {
             throw .cancelled
         }
@@ -151,6 +151,17 @@ extension PhasedVideoRunnerActor {
             await withTaskCancellationShield {
                 await self.finishSessionCleanup()
             }
+        }
+        if let directory, LTX25RealLoader.isRealLTX25Directory(directory) {
+            let result = try await runRealLTX25Pipeline(
+                directory: directory,
+                request: request,
+                plan: plan,
+                expectedEpoch: expectedEpoch,
+                continuation: continuation
+            )
+            continuation.yield(.completed(result))
+            return
         }
         let conditioning = try await executePhase1TextConditioning(
             request: request,

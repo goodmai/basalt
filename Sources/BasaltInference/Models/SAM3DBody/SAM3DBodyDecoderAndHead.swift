@@ -140,10 +140,19 @@ final class SAM3DBodyPromptableDecoder: Module {
 }
 
 final class SAM3DBodyMHRHead: Module {
+    struct BodyModelAssets {
+        let baseShape: MLXArray
+        let shapeVectors: MLXArray
+        let faceShapeVectors: MLXArray
+        let restJoints: MLXArray
+        let keypointMapping: MLXArray?
+    }
+
     let config: SAM3DBodyHeadConfig
     @ModuleInfo(key: "proj") var proj: SAM3DBodyFFN
     @ParameterInfo(key: "vertex_basis") var vertexBasis: MLXArray
     @ParameterInfo(key: "joint_regressor") var jointRegressor: MLXArray
+    var bodyAssets: BodyModelAssets?
 
     init(inputDim: Int, headConfig: SAM3DBodyHeadConfig) {
         self.config = headConfig
@@ -158,16 +167,122 @@ final class SAM3DBodyMHRHead: Module {
         self._jointRegressor.wrappedValue = MLXArray.zeros([headConfig.numPoseParams, headConfig.numJoints * 3])
     }
 
+    func installBodyModelAssets(from rawWeights: [String: MLXArray]) {
+        func lookup(_ suffix: String) -> MLXArray? {
+            rawWeights[suffix] ?? rawWeights["model.\(suffix)"]
+        }
+        guard let base = lookup("head_pose.body_model.base_shape"),
+              let shapes = lookup("head_pose.body_model.shape_vectors"),
+              let faces = lookup("head_pose.body_model.face_shape_vectors"),
+              let parentsArr = lookup("head_pose.body_model.joint_parents"),
+              let offsetsArr = lookup("head_pose.body_model.joint_translation_offsets") else {
+            return
+        }
+        let restJoints = Self.buildRestJoints(parents: parentsArr, offsets: offsetsArr)
+        let kpMap = lookup("head_pose.keypoint_mapping")?.asType(.float32)
+        self.bodyAssets = BodyModelAssets(
+            baseShape: base.asType(.float32),
+            shapeVectors: shapes.asType(.float32),
+            faceShapeVectors: faces.asType(.float32),
+            restJoints: restJoints,
+            keypointMapping: kpMap
+        )
+    }
+
     func callAsFunction(_ poseToken: MLXArray, initEstimate: MLXArray? = nil) -> MLXArray {
         let pred = proj(poseToken)
         return initEstimate.map { pred + $0 } ?? pred
     }
 
     func regressMeshAndJoints(_ poseParams: MLXArray) -> (vertices3D: MLXArray, joints3D: MLXArray) {
+        if let assets = bodyAssets {
+            return regressFromBodyAssets(poseParams: poseParams, assets: assets)
+        }
         let batch = poseParams.dim(0)
         let verts = matmul(poseParams.asType(vertexBasis.dtype), vertexBasis).reshaped(batch, config.numMeshVertices, 3)
         let joints = matmul(poseParams.asType(jointRegressor.dtype), jointRegressor).reshaped(batch, config.numJoints, 3)
         return (verts, joints)
+    }
+
+    private func regressFromBodyAssets(poseParams: MLXArray, assets: BodyModelAssets) -> (vertices3D: MLXArray, joints3D: MLXArray) {
+        let b = poseParams.dim(0)
+        let p = poseParams.asType(.float32)
+        let numVerts = assets.baseShape.dim(0)
+        let rot6D = p[0..., 0 ..< 6]
+        let shapeStart = 6 + config.bodyContDim
+        let shapeEnd = min(p.dim(1), shapeStart + min(config.numShapeComps, assets.shapeVectors.dim(0)))
+        let faceStart = shapeStart + config.numShapeComps + config.numScaleComps + config.numHandComps * 2
+        let faceEnd = min(p.dim(1), faceStart + min(config.numFaceComps, assets.faceShapeVectors.dim(0)))
+        var verts = broadcast(assets.baseShape.expandedDimensions(axis: 0), to: [b, numVerts, 3])
+        if shapeEnd > shapeStart {
+            let sCoef = p[0..., shapeStart ..< shapeEnd]
+            let sBasis = assets.shapeVectors[0 ..< (shapeEnd - shapeStart)].reshaped(shapeEnd - shapeStart, numVerts * 3)
+            verts = verts + matmul(sCoef, sBasis).reshaped(b, numVerts, 3)
+        }
+        if faceEnd > faceStart {
+            let fCoef = p[0..., faceStart ..< faceEnd]
+            let fBasis = assets.faceShapeVectors[0 ..< (faceEnd - faceStart)].reshaped(faceEnd - faceStart, numVerts * 3)
+            verts = verts + matmul(fCoef, fBasis).reshaped(b, numVerts, 3)
+        }
+        let rot = Self.rotationMatrixFrom6D(rot6D)
+        let rotVerts = matmul(verts, rot.transposed(0, 2, 1))
+        let restB = broadcast(assets.restJoints.expandedDimensions(axis: 0), to: [b, assets.restJoints.dim(0), 3])
+        let rotSkel = matmul(restB, rot.transposed(0, 2, 1))
+        if config.numJoints == rotSkel.dim(1) {
+            return (rotVerts, rotSkel)
+        }
+        if let kpMap = assets.keypointMapping, kpMap.dim(1) == numVerts + rotSkel.dim(1) {
+            let combined = concatenated([rotVerts, rotSkel], axis: 1)
+            let count = min(config.numJoints, kpMap.dim(0))
+            let joints = matmul(kpMap[0 ..< count], combined)
+            return (rotVerts, joints)
+        }
+        return (rotVerts, rotSkel[0..., 0 ..< min(config.numJoints, rotSkel.dim(1)), 0...])
+    }
+
+    private static func rotationMatrixFrom6D(_ rot6D: MLXArray) -> MLXArray {
+        let eps = Float(1e-6)
+        let a1 = rot6D[0..., 0 ..< 3]
+        let a2 = rot6D[0..., 3 ..< 6]
+        let b1 = a1 / maximum(sqrt(sum(a1 * a1, axis: -1, keepDims: true)), MLXArray(eps))
+        let proj = sum(b1 * a2, axis: -1, keepDims: true) * b1
+        let orth = a2 - proj
+        let b2 = orth / maximum(sqrt(sum(orth * orth, axis: -1, keepDims: true)), MLXArray(eps))
+        let b3 = stacked([
+            b1[0..., 1] * b2[0..., 2] - b1[0..., 2] * b2[0..., 1],
+            b1[0..., 2] * b2[0..., 0] - b1[0..., 0] * b2[0..., 2],
+            b1[0..., 0] * b2[0..., 1] - b1[0..., 1] * b2[0..., 0],
+        ], axis: -1)
+        return stacked([b1, b2, b3], axis: -1)
+    }
+
+    private static func buildRestJoints(parents: MLXArray, offsets: MLXArray) -> MLXArray {
+        eval(parents, offsets)
+        let parentIDs = parents.asType(.int32).asArray(Int32.self)
+        let flatOff = offsets.asType(.float32).asArray(Float.self)
+        let n = parentIDs.count
+        guard n > 0, flatOff.count >= n * 3 else {
+            return MLXArray.zeros([max(1, n), 3], dtype: .float32)
+        }
+        var world = [Float](repeating: 0, count: n * 3)
+        var resolved = [Bool](repeating: false, count: n)
+        for _ in 0 ..< n {
+            var progressed = false
+            for idx in 0 ..< n where !resolved[idx] {
+                let p = Int(parentIDs[idx])
+                if p < 0 || p >= n || p == idx {
+                    for c in 0 ..< 3 { world[idx * 3 + c] = flatOff[idx * 3 + c] }
+                    resolved[idx] = true
+                    progressed = true
+                } else if resolved[p] {
+                    for c in 0 ..< 3 { world[idx * 3 + c] = world[p * 3 + c] + flatOff[idx * 3 + c] }
+                    resolved[idx] = true
+                    progressed = true
+                }
+            }
+            if !progressed { break }
+        }
+        return MLXArray(world, [n, 3])
     }
 }
 

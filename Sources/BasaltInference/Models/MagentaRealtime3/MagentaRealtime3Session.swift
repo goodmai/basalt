@@ -79,12 +79,13 @@ package enum MagentaRealtime3Loader {
     static func resolveWeightFiles(in directory: URL) -> [URL] {
         let rootShards = safetensorsFiles(in: directory)
         if !rootShards.isEmpty { return rootShards }
-        var files = safetensorsFiles(in: directory.appending(component: "checkpoints"))
+        let checkpointShards = safetensorsFiles(in: directory.appending(component: "checkpoints"))
+        if !checkpointShards.isEmpty { return checkpointShards }
         let encoderSidecar = directory.appending(path: "resources/spectrostream/encoder.safetensors")
         if FileManager.default.fileExists(atPath: encoderSidecar.path) {
-            files.append(encoderSidecar)
+            return [encoderSidecar]
         }
-        return files
+        return []
     }
 
     static func safetensorsFiles(in directory: URL) -> [URL] {

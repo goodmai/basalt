@@ -95,22 +95,22 @@ public final class MagentaRealtime3Model: Module, LLMModel, KVCacheDimensionProv
 
     public func newCache(parameters: GenerateParameters?) throws -> [any KVCache] {
         let win = configuration.temporalDecoder.maxPastHorizon + 1
-        return (0 ..< configuration.temporalDecoder.numLayers).map { _ in
-            win > 1 ? RotatingKVCache(maxSize: win, keep: 0) : KVCacheSimple()
+        return (0 ..< configuration.temporalDecoder.numLayers).map { _ -> any KVCache in
+            win > 1 ? MagentaSlidingKVCache(maxSize: win) : KVCacheSimple()
         }
     }
 
     public func newStreamingState(batchSize: Int = 1) -> MagentaRealtime3StreamingState {
         let encWin = configuration.encoder.maxPastHorizon + 1
         let decWin = configuration.temporalDecoder.maxPastHorizon + 1
-        let encCaches: [KVCache] = (0 ..< configuration.encoder.numLayers).map { _ in
-            encWin > 1 ? RotatingKVCache(maxSize: encWin, keep: 0) : KVCacheSimple()
+        let encCaches: [KVCache] = (0 ..< configuration.encoder.numLayers).map { _ -> any KVCache in
+            encWin > 1 ? MagentaSlidingKVCache(maxSize: encWin) : KVCacheSimple()
         }
-        let selfCaches: [KVCache] = (0 ..< configuration.temporalDecoder.numLayers).map { _ in
-            decWin > 1 ? RotatingKVCache(maxSize: decWin, keep: 0) : KVCacheSimple()
+        let selfCaches: [KVCache] = (0 ..< configuration.temporalDecoder.numLayers).map { _ -> any KVCache in
+            decWin > 1 ? MagentaSlidingKVCache(maxSize: decWin) : KVCacheSimple()
         }
-        let crossCaches: [KVCache] = (0 ..< configuration.temporalDecoder.numLayers).map { _ in
-            decWin > 1 ? RotatingKVCache(maxSize: decWin, keep: 0) : KVCacheSimple()
+        let crossCaches: [KVCache] = (0 ..< configuration.temporalDecoder.numLayers).map { _ -> any KVCache in
+            decWin > 1 ? MagentaSlidingKVCache(maxSize: decWin) : KVCacheSimple()
         }
         let sos = MLXArray.full(
             [batchSize, 1, configuration.targetNumCodebooks],
@@ -193,7 +193,9 @@ public final class MagentaRealtime3Model: Module, LLMModel, KVCacheDimensionProv
         eval(wave)
         return wave.reshaped(-1).asArray(Float.self)
     }
+}
 
+extension MagentaRealtime3Model {
     public func generateAccompaniment(
         inputAudio: [Float],
         sourceRate: Int,
@@ -205,13 +207,30 @@ public final class MagentaRealtime3Model: Module, LLMModel, KVCacheDimensionProv
         if let tail = chunker.flush() {
             frames.append(tail)
         }
-        let state = newStreamingState(batchSize: 1)
-        var outputPCM: [Float] = []
-        var outputCodes: [[Int32]] = []
-        outputPCM.reserveCapacity(frames.count * configuration.audio.frameSamples * configuration.audio.channels)
-        outputCodes.reserveCapacity(frames.count)
+        guard !frames.isEmpty else { return ([], []) }
+        let ch = configuration.audio.channels
+        let frameSamples = configuration.audio.frameSamples
+        var fullInput: [Float] = []
+        fullInput.reserveCapacity(frames.count * frameSamples * ch)
         for frame in frames {
-            let inCodes = encodeAudioFrame(frame)
+            fullInput.append(contentsOf: normalizeFrameSamples(frame, frameSamples: frameSamples, channels: ch))
+        }
+        let fullWave = MLXArray(fullInput).reshaped(1, frames.count * frameSamples, ch)
+        let encodedAll = codec.encodeAudio(fullWave, numQuantizers: configuration.inputAudioNumLevels)
+        eval(encodedAll)
+        let encodedFrames = encodedAll.dim(1)
+        let inLevels = encodedAll.dim(2)
+        let flatInCodes = encodedAll.reshaped(-1).asArray(Int32.self)
+        let state = newStreamingState(batchSize: 1)
+        var outputCodes: [[Int32]] = []
+        outputCodes.reserveCapacity(frames.count)
+        let qTarget = configuration.targetNumCodebooks
+        var flatOutCodes: [Int32] = []
+        flatOutCodes.reserveCapacity(frames.count * qTarget)
+        for idx in 0 ..< frames.count {
+            let srcIdx = min(idx, max(0, encodedFrames - 1))
+            let start = srcIdx * inLevels
+            let inCodes = encodedFrames > 0 ? Array(flatInCodes[start ..< (start + inLevels)]) : []
             let condFrame = MagentaRealtime3ConditioningFrame(
                 styleTokens: options.styleTokens,
                 inputAudioTokens: inCodes,
@@ -224,9 +243,15 @@ public final class MagentaRealtime3Model: Module, LLMModel, KVCacheDimensionProv
             eval(stepOut.codebookCodes)
             let generatedCodes = stepOut.codebookCodes.reshaped(-1).asArray(Int32.self)
             outputCodes.append(generatedCodes)
-            outputPCM.append(contentsOf: decodeAudioFrame(generatedCodes))
+            for q in 0 ..< qTarget {
+                let raw = q < generatedCodes.count ? generatedCodes[q] : 0
+                flatOutCodes.append(max(0, min(Int32(configuration.targetCodebookSize - 1), raw)))
+            }
         }
-        return (outputPCM, outputCodes)
+        let codeTensor = MLXArray(flatOutCodes).reshaped(1, frames.count, qTarget)
+        let decodedWave = codec.decodeCodes(codeTensor)
+        eval(decodedWave)
+        return (decodedWave.reshaped(-1).asArray(Float.self), outputCodes)
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

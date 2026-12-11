@@ -382,6 +382,34 @@ struct SAM3DBodyDINOv3ModelTests {
     }
 }
 
+extension SAM3DBodyDINOv3ModelTests {
+    @Test("SAM3DBody flat config decodes mlp_channel_div_factor=1 and MHR body_model produces non-zero 3D mesh & joints")
+    func flatConfigAndMHRBodyModelGeometry() throws {
+        let flatJSON = Data("""
+            {"model_type":"sam3d_body_dinov3","embed_dim":64,"depth":2,"num_heads":4,"patch_size":8,"image_size":[32,32],"decoder_dim":64,"decoder_depth":2,"decoder_heads":4,"decoder_head_dim":16,"decoder_mlp_dim":64,"num_joints":4,"num_vertices":6}
+            """.utf8)
+        let flatCfg = try JSONDecoder().decode(SAM3DBodyConfiguration.self, from: flatJSON).validated()
+        #expect(flatCfg.backboneConfig.hiddenSize == 64 && flatCfg.headConfig.mlpChannelDivFactor == 1)
+        #expect(flatCfg.headConfig.numMeshVertices == 6 && flatCfg.headConfig.numJoints == 4)
+
+        #expect(SAM3DBodyCheckpoint.mapKey("prompt_encoder.pe_layer.positional_encoding_gaussian_matrix") == "prompt_encoder.pe_layer.positional_embedding")
+        let flatModel = SAM3DBodyDINOv3Model(flatCfg)
+        let bodyWeights: [String: MLXArray] = [
+            "head_pose.body_model.base_shape": MLXArray.ones([6, 3], dtype: .float32) * Float(0.5),
+            "head_pose.body_model.shape_vectors": MLXArray.ones([45, 6, 3], dtype: .float32) * Float(0.01),
+            "head_pose.body_model.face_shape_vectors": MLXArray.ones([72, 6, 3], dtype: .float32) * Float(0.01),
+            "head_pose.body_model.joint_parents": MLXArray([Int32(-1), 0, 1, 2], [4]),
+            "head_pose.body_model.joint_translation_offsets": MLXArray.ones([4, 3], dtype: .float32) * Float(0.25),
+        ]
+        _ = flatModel.sanitize(weights: bodyWeights)
+        let pred = flatModel.predict3DBody(pixelValues: MLXArray.zeros([1, 32, 32, 3], dtype: .float32))
+        eval(pred.vertices3D, pred.joints3D)
+        #expect(pred.vertices3D.shape == [1, 6, 3] && pred.joints3D.shape == [1, 4, 3])
+        #expect(Float(abs(pred.vertices3D).max().item(Float.self)) > 0.1)
+        #expect(Float(abs(pred.joints3D).max().item(Float.self)) > 0.1)
+    }
+}
+
 @Suite("SAM3DBodyCheckpoint MLX-metadata PyTorch OIHW Conv2d transposition (#1260)", .serialized)
 struct SAM3DBodyMLXConvTranspositionTests {
     @Test("SAM3DBodyCheckpoint transposes PyTorch OIHW Conv2d weights even when metadata format is mlx while leaving OHWI untouched and runs forward pass")

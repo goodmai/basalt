@@ -14,6 +14,9 @@ package struct DiffusionVAEConfig: Sendable, Codable, Equatable {
     package var shiftFactor: Float
     package var doubleZ: Bool
     package var decoderLayersPerBlock: Int?
+    package var useQuantConv: Bool
+    package var usePostQuantConv: Bool
+    package var asymmetricDownsamplePadding: Bool
 
     package var resolvedDecoderLayersPerBlock: Int {
         max(1, decoderLayersPerBlock ?? layersPerBlock)
@@ -42,6 +45,9 @@ package struct DiffusionVAEConfig: Sendable, Codable, Equatable {
         self.shiftFactor = 0.1159
         self.doubleZ = false
         self.decoderLayersPerBlock = nil
+        self.useQuantConv = false
+        self.usePostQuantConv = false
+        self.asymmetricDownsamplePadding = false
     }
 
     package static func tiny(
@@ -136,10 +142,19 @@ final class VAEMidAttentionBlock: Module {
 }
 
 final class VAEDownBlock: Module {
+    let asymmetricPadding: Bool
     @ModuleInfo(key: "resnets") var resnets: [VAEResnetBlock]
     @ModuleInfo(key: "downsample") var downsample: Conv2d?
 
-    init(inChannels: Int, outChannels: Int, layers: Int, normGroups: Int, addDownsample: Bool) {
+    init(
+        inChannels: Int,
+        outChannels: Int,
+        layers: Int,
+        normGroups: Int,
+        addDownsample: Bool,
+        asymmetricPadding: Bool = false
+    ) {
+        self.asymmetricPadding = asymmetricPadding
         var blocks: [VAEResnetBlock] = []
         blocks.reserveCapacity(layers)
         for idx in 0 ..< layers {
@@ -153,7 +168,13 @@ final class VAEDownBlock: Module {
         }
         self._resnets.wrappedValue = blocks
         self._downsample.wrappedValue = addDownsample
-            ? Conv2d(inputChannels: outChannels, outputChannels: outChannels, kernelSize: 3, stride: 2, padding: 1)
+            ? Conv2d(
+                inputChannels: outChannels,
+                outputChannels: outChannels,
+                kernelSize: 3,
+                stride: 2,
+                padding: asymmetricPadding ? 0 : 1
+            )
             : nil
         super.init()
     }
@@ -164,6 +185,9 @@ final class VAEDownBlock: Module {
             h = block(h)
         }
         if let downsample {
+            if asymmetricPadding {
+                h = padded(h, widths: [.init(0), .init((0, 1)), .init((0, 1)), .init(0)])
+            }
             h = downsample(h)
         }
         return h
@@ -215,6 +239,8 @@ package final class DiffusionAutoencoderKL: Module {
     @ModuleInfo(key: "enc_mid_res2") var encMidRes2: VAEResnetBlock
     @ModuleInfo(key: "enc_norm_out") var encNormOut: GroupNorm
     @ModuleInfo(key: "enc_conv_out") var encConvOut: Conv2d
+    @ModuleInfo(key: "quant_conv") var quantConv: Conv2d?
+    @ModuleInfo(key: "post_quant_conv") var postQuantConv: Conv2d?
     @ModuleInfo(key: "dec_conv_in") var decConvIn: Conv2d
     @ModuleInfo(key: "dec_mid_res1") var decMidRes1: VAEResnetBlock
     @ModuleInfo(key: "dec_mid_attn") var decMidAttn: VAEMidAttentionBlock
@@ -230,13 +256,24 @@ package final class DiffusionAutoencoderKL: Module {
         let lastCh = chs[chs.count - 1]
         let g = config.normNumGroups
         self._encConvIn.wrappedValue = Conv2d(inputChannels: config.inChannels, outputChannels: firstCh, kernelSize: 3, padding: 1)
-        self._downBlocks.wrappedValue = Self.makeDownBlocks(channels: chs, layers: config.layersPerBlock, normGroups: g)
+        self._downBlocks.wrappedValue = Self.makeDownBlocks(
+            channels: chs,
+            layers: config.layersPerBlock,
+            normGroups: g,
+            asymmetricPadding: config.asymmetricDownsamplePadding
+        )
         self._encMidRes1.wrappedValue = VAEResnetBlock(inChannels: lastCh, outChannels: lastCh, normGroups: g)
         self._encMidAttn.wrappedValue = VAEMidAttentionBlock(channels: lastCh, normGroups: g)
         self._encMidRes2.wrappedValue = VAEResnetBlock(inChannels: lastCh, outChannels: lastCh, normGroups: g)
         self._encNormOut.wrappedValue = Self.makeGroupNorm(channels: lastCh, requestedGroups: g)
         let encOutChannels = config.doubleZ ? (config.latentChannels * 2) : config.latentChannels
         self._encConvOut.wrappedValue = Conv2d(inputChannels: lastCh, outputChannels: encOutChannels, kernelSize: 3, padding: 1)
+        self._quantConv.wrappedValue = config.useQuantConv
+            ? Conv2d(inputChannels: encOutChannels, outputChannels: encOutChannels, kernelSize: 1)
+            : nil
+        self._postQuantConv.wrappedValue = config.usePostQuantConv
+            ? Conv2d(inputChannels: config.latentChannels, outputChannels: config.latentChannels, kernelSize: 1)
+            : nil
         self._decConvIn.wrappedValue = Conv2d(inputChannels: config.latentChannels, outputChannels: lastCh, kernelSize: 3, padding: 1)
         self._decMidRes1.wrappedValue = VAEResnetBlock(inChannels: lastCh, outChannels: lastCh, normGroups: g)
         self._decMidAttn.wrappedValue = VAEMidAttentionBlock(channels: lastCh, normGroups: g)
@@ -257,7 +294,12 @@ package final class DiffusionAutoencoderKL: Module {
         )
     }
 
-    private static func makeDownBlocks(channels: [Int], layers: Int, normGroups: Int) -> [VAEDownBlock] {
+    private static func makeDownBlocks(
+        channels: [Int],
+        layers: Int,
+        normGroups: Int,
+        asymmetricPadding: Bool
+    ) -> [VAEDownBlock] {
         var downs: [VAEDownBlock] = []
         var prev = channels[0]
         for idx in channels.indices {
@@ -267,7 +309,8 @@ package final class DiffusionAutoencoderKL: Module {
                     outChannels: channels[idx],
                     layers: layers,
                     normGroups: normGroups,
-                    addDownsample: idx < channels.count - 1
+                    addDownsample: idx < channels.count - 1,
+                    asymmetricPadding: asymmetricPadding
                 )
             )
             prev = channels[idx]
@@ -305,7 +348,8 @@ package final class DiffusionAutoencoderKL: Module {
         }
         h = encMidRes2(encMidAttn(encMidRes1(h)))
         let rawLatent = encConvOut(MLXNN.silu(encNormOut(h)))
-        let latent = config.doubleZ ? rawLatent[0..., 0..., 0..., ..<config.latentChannels] : rawLatent
+        let projectedLatent = quantConv?(rawLatent) ?? rawLatent
+        let latent = config.doubleZ ? projectedLatent[0..., 0..., 0..., ..<config.latentChannels] : projectedLatent
         return (latent - config.shiftFactor) * config.scalingFactor
     }
 
@@ -342,7 +386,8 @@ package final class DiffusionAutoencoderKL: Module {
     }
 
     private func decodeRawTile(_ z: MLXArray) -> MLXArray {
-        var h = decConvIn(z)
+        let prepared = postQuantConv?(z) ?? z
+        var h = decConvIn(prepared)
         h = decMidRes2(decMidAttn(decMidRes1(h)))
         for block in upBlocks {
             h = block(h)

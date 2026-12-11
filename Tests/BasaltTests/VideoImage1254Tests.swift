@@ -404,4 +404,147 @@ struct VideoDiTMACaQCompatTests {
         eval(out.videoVelocity, out.audioVelocity)
         #expect(out.videoVelocity.asArray(Float.self).allSatisfy { $0.isFinite })
     }
+
+    @Test("LTX25RealTransformer loads strictly from diffusers layout and matches forward velocity")
+    func ltx25RealTransformerStrictLoad() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ltx25-real-tf-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let tfCfg = LTX25RealConfig.tiny()
+        let tfJSON: [String: Any] = [
+            "_class_name": "LTX2VideoTransformer3DModel",
+            "model_type": "ltx_2_5_av",
+            "num_layers": tfCfg.numLayers,
+            "num_attention_heads": tfCfg.numAttentionHeads,
+            "attention_head_dim": tfCfg.attentionHeadDim,
+            "in_channels": tfCfg.inChannels,
+            "out_channels": tfCfg.outChannels,
+            "cross_attention_dim": tfCfg.crossAttentionDim,
+            "ff_bias": tfCfg.ffBias,
+            "audio_num_attention_heads": tfCfg.audioNumAttentionHeads,
+            "audio_attention_head_dim": tfCfg.audioAttentionHeadDim,
+            "audio_in_channels": tfCfg.audioInChannels,
+            "audio_out_channels": tfCfg.audioOutChannels,
+            "audio_cross_attention_dim": tfCfg.audioCrossAttentionDim,
+            "audio_ff_bias": tfCfg.audioFFBias,
+            "cross_attn_mod": true,
+            "gated_attn": true,
+            "audio_gated_attn": true,
+        ]
+        try JSONSerialization.data(withJSONObject: tfJSON, options: [.sortedKeys])
+            .write(to: root.appending(component: "config.json"))
+        let refTF = withRandomState(MLXRandom.RandomState(seed: 12552)) { LTX25RealTransformer(tfCfg) }
+        eval(refTF)
+        try MLX.save(
+            arrays: Dictionary(uniqueKeysWithValues: refTF.parameters().flattened()),
+            metadata: ["format": "mlx"],
+            url: root.appending(component: "model-00001-of-00001.safetensors")
+        )
+        #expect(LTX25RealLoader.isRealLTX25Directory(root))
+        let loadedTF = try LTX25RealLoader.loadTransformer(in: root)
+        let vLat = MLXRandom.normal([1, 4, tfCfg.inChannels], dtype: .float32, key: MLXRandom.key(12553))
+        let aLat = MLXRandom.normal([1, 2, tfCfg.audioInChannels], dtype: .float32, key: MLXRandom.key(12554))
+        let vCtx = MLXRandom.normal([1, 3, tfCfg.crossAttentionDim], dtype: .float32, key: MLXRandom.key(12555))
+        let aCtx = MLXRandom.normal([1, 3, tfCfg.audioCrossAttentionDim], dtype: .float32, key: MLXRandom.key(12556))
+        let refVel = refTF.predictVelocity(videoLatents: vLat, audioLatents: aLat, videoContext: vCtx, audioContext: aCtx, timestep: 0.5, grid: (1, 2, 2))
+        let loadVel = loadedTF.predictVelocity(videoLatents: vLat, audioLatents: aLat, videoContext: vCtx, audioContext: aCtx, timestep: 0.5, grid: (1, 2, 2))
+        let velDiff = Float(max(abs(refVel.video.asType(.float32) - loadVel.video.asType(.float32))).item(Float.self))
+        #expect(velDiff < 1e-4)
+    }
+
+    @Test("LTX25RealVideoVAEDecoder transposes PyTorch 5D conv weights strictly and unpatchifies RGB frames")
+    func ltx25RealVideoVAEStrictLoad() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ltx25-real-vae-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appending(component: "vae"), withIntermediateDirectories: true)
+
+        let vaeCfg = LTX25RealVideoVAEConfig.tiny()
+        let vaeJSON: [String: Any] = [
+            "_class_name": "AutoencoderKLLTX2Video",
+            "latent_channels": vaeCfg.latentChannels,
+            "out_channels": vaeCfg.outChannels,
+            "patch_size": vaeCfg.patchSize,
+            "decoder_block_out_channels": vaeCfg.decoderBlockOutChannels,
+            "decoder_layers_per_block": vaeCfg.decoderLayersPerBlock,
+            "upsample_type": vaeCfg.upsampleTypes,
+            "resnet_norm_eps": 1e-6,
+        ]
+        try JSONSerialization.data(withJSONObject: vaeJSON, options: [.sortedKeys])
+            .write(to: root.appending(path: "vae/config.json"))
+        let refVAE = withRandomState(MLXRandom.RandomState(seed: 12557)) { LTX25RealVideoVAEDecoder(vaeCfg) }
+        eval(refVAE)
+        var ptVAETensors: [String: MLXArray] = [:]
+        for (k, v) in refVAE.parameters().flattened() {
+            ptVAETensors[k] = v.ndim == 5 ? v.transposed(0, 4, 1, 2, 3) : v
+        }
+        try MLX.save(
+            arrays: ptVAETensors,
+            metadata: ["format": "pt"],
+            url: root.appending(path: "vae/diffusion_pytorch_model.safetensors")
+        )
+        let loadedVAE = try #require(try LTX25RealVideoVAEDecoder.loadIfPresent(in: root))
+        let z = MLXRandom.normal([1, 1, 2, 2, vaeCfg.latentChannels], dtype: .float32, key: MLXRandom.key(12558))
+        let refRGB = refVAE.decodeLatents(z)
+        let loadRGB = loadedVAE.decodeLatents(z)
+        eval(refRGB, loadRGB)
+        #expect(loadRGB.shape == [1, 1, 32, 32, 3])
+        let rgbDiff = Float(max(abs(refRGB - loadRGB)).item(Float.self))
+        #expect(rgbDiff < 1e-4)
+    }
+}
+
+extension VideoDiTMACaQCompatTests {
+    @Test("PhasedVideoRunnerActor routes real LTX-2.5 directories through phased DiT and 3D VAE muxing")
+    func ltx25RealPhasedRunnerEndToEnd() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "ltx25-real-phased-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appending(component: "vae"), withIntermediateDirectories: true)
+
+        let tfCfg = LTX25RealConfig.tiny()
+        let tfJSON: [String: Any] = [
+            "_class_name": "LTX2VideoTransformer3DModel",
+            "num_layers": tfCfg.numLayers, "num_attention_heads": tfCfg.numAttentionHeads,
+            "attention_head_dim": tfCfg.attentionHeadDim, "in_channels": tfCfg.inChannels,
+            "out_channels": tfCfg.outChannels, "cross_attention_dim": tfCfg.crossAttentionDim,
+            "ff_bias": tfCfg.ffBias, "audio_num_attention_heads": tfCfg.audioNumAttentionHeads,
+            "audio_attention_head_dim": tfCfg.audioAttentionHeadDim, "audio_in_channels": tfCfg.audioInChannels,
+            "audio_out_channels": tfCfg.audioOutChannels, "audio_cross_attention_dim": tfCfg.audioCrossAttentionDim,
+            "audio_ff_bias": tfCfg.audioFFBias, "cross_attn_mod": true, "gated_attn": true, "audio_gated_attn": true,
+        ]
+        try JSONSerialization.data(withJSONObject: tfJSON).write(to: root.appending(component: "config.json"))
+        let refTF = withRandomState(MLXRandom.RandomState(seed: 12560)) { LTX25RealTransformer(tfCfg) }
+        eval(refTF)
+        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: refTF.parameters().flattened()), url: root.appending(component: "model.safetensors"))
+
+        let vaeCfg = LTX25RealVideoVAEConfig.tiny()
+        let vaeJSON: [String: Any] = [
+            "_class_name": "AutoencoderKLLTX2Video",
+            "latent_channels": vaeCfg.latentChannels, "out_channels": vaeCfg.outChannels,
+            "patch_size": vaeCfg.patchSize, "decoder_block_out_channels": vaeCfg.decoderBlockOutChannels,
+            "decoder_layers_per_block": vaeCfg.decoderLayersPerBlock, "upsample_type": vaeCfg.upsampleTypes,
+        ]
+        try JSONSerialization.data(withJSONObject: vaeJSON).write(to: root.appending(path: "vae/config.json"))
+        let refVAE = withRandomState(MLXRandom.RandomState(seed: 12561)) { LTX25RealVideoVAEDecoder(vaeCfg) }
+        eval(refVAE)
+        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: refVAE.parameters().flattened()), url: root.appending(path: "vae/diffusion_pytorch_model.safetensors"))
+
+        let runner = try PhasedVideoRunnerActor(identifier: "Lightricks/LTX-2.5", options: .init(directory: root))
+        let req = try VideoGenerationRequest(
+            model: "Lightricks/LTX-2.5",
+            prompt: "tiny real ltx25 test",
+            dimensions: VideoDimensions(width: 64, height: 64),
+            temporal: VideoTemporalSpec(frames: 1, fps: 24, steps: 1),
+            containerFormat: .mp4,
+            config: VideoGenerationConfig(guidanceScale: 1.0, seed: 42, codec: .h264, includeAudio: false)
+        )
+        var finished: VideoGenerationResult?
+        for try await event in try await runner.generate(req) {
+            if case .completed(let res) = event { finished = res }
+        }
+        let result = try #require(finished)
+        #expect(!result.videoData.isEmpty && result.frames == 1)
+        let events = await runner.recordedPhaseEvents
+        #expect(events.contains(.unloaded(.denoising)) && events.contains(.unloaded(.vaeAndAudioMuxing)))
+    }
 }

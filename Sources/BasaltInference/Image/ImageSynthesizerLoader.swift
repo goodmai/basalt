@@ -30,7 +30,11 @@ public enum ImageSynthesizerLoader {
             externalDecoderDirectory: externalDecoderDirectory,
             requireStrictTokenizers: requireStrictTokenizers
         )
-        return try makeSynthesizer(family: descriptor.family, context: ctx)
+        let synthesizer = try makeSynthesizer(family: descriptor.family, context: ctx)
+        if let ideogram = synthesizer as? Ideogram46Synthesizer {
+            await ideogram.warmUpstreamTokenizerIfPresent()
+        }
+        return synthesizer
     }
 
     private static func makeSynthesizer(

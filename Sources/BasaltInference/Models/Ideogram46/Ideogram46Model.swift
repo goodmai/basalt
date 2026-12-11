@@ -33,7 +33,7 @@ public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
         self._referenceLatentIndicator.wrappedValue = Embedding(embeddingCount: 2, dimensions: d)
         self._inputProj.wrappedValue = Linear(cfg.inChannels, d, bias: true)
         self._refLatentProj.wrappedValue = Linear(cfg.refInChannels, d, bias: true)
-        self._llmCondNorm.wrappedValue = RMSNorm(dimensions: cfg.llmFeaturesDim, eps: cfg.normEps)
+        self._llmCondNorm.wrappedValue = RMSNorm(dimensions: cfg.llmFeaturesDim, eps: 1e-6)
         self._llmCondProj.wrappedValue = Linear(cfg.llmFeaturesDim, d, bias: true)
         self._tEmbedding.wrappedValue = Ideogram46TimestepEmbedding(dim: d)
         self._adalnProj.wrappedValue = Linear(d, cfg.adalnDim, bias: true)
@@ -73,33 +73,46 @@ public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
         ).asType(.float32)
     }
 
+    package func projectTextConditioning(_ textFeatures: MLXArray) -> MLXArray {
+        let modelDType = embedImageIndicator.weight.dtype
+        let txtIn = textFeatures.asType(modelDType)
+        let txtFlag = embedImageIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
+        let refOff = referenceLatentIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
+        return llmCondProj(llmCondNorm(txtIn)) + txtFlag + refOff
+    }
+
     public func predictVelocity(_ req: Ideogram46ForwardRequest) -> MLXArray {
         let modelDType = embedImageIndicator.weight.dtype
-        let txtIn = req.textFeatures.asType(modelDType)
         let imgIn = req.hiddenStates.asType(modelDType)
         let txtFlag = embedImageIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
         let imgFlag = embedImageIndicator(MLXArray([Int32(1)]).reshaped(1, 1)).asType(modelDType)
-        let txtHidden = llmCondProj(llmCondNorm(txtIn)) + txtFlag
-        var imgHidden = inputProj(imgIn) + imgFlag
+        let refOff = referenceLatentIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
+        let txtHidden = req.precomputedTextHidden?.asType(modelDType)
+            ?? (llmCondProj(llmCondNorm(req.textFeatures.asType(modelDType))) + txtFlag + refOff)
+        let imgHidden = inputProj(imgIn) + imgFlag + refOff
         let nTxt = txtHidden.dim(1)
         let nImg = imgHidden.dim(1)
         var seq: MLXArray
         let refLen: Int
         if let ref = req.referenceLatents {
-            let refOff = referenceLatentIndicator(MLXArray([Int32(0)]).reshaped(1, 1)).asType(modelDType)
             let refOn = referenceLatentIndicator(MLXArray([Int32(1)]).reshaped(1, 1)).asType(modelDType)
-            imgHidden = imgHidden + refOff
-            let refHidden = refLatentProj(ref.asType(modelDType)) + imgFlag + refOn
+            let refHidden = refLatentProj(ref.asType(modelDType)) + txtFlag + refOn
             refLen = refHidden.dim(1)
-            seq = concatenated([txtHidden, imgHidden, refHidden], axis: 1)
+            seq = concatenated([txtHidden, refHidden, imgHidden], axis: 1)
         } else {
             refLen = 0
             seq = concatenated([txtHidden, imgHidden], axis: 1)
         }
         let sinT = Ideogram46RoPE.timestepSinusoidal(req.timestep, dim: configuration.hiddenSize, dtype: modelDType)
-        let adalnEmb = adalnProj(MLXNN.silu(tEmbedding(sinT)))
+        let adalnEmb = MLXNN.silu(adalnProj(tEmbedding(sinT)))
         let rope = Ideogram46RoPE.buildFrequencies(
-            layout: .init(textLen: nTxt, gridH: req.gridHeight, gridW: req.gridWidth, refLen: refLen),
+            layout: .init(
+                textLen: nTxt,
+                gridH: req.gridHeight,
+                gridW: req.gridWidth,
+                refLen: refLen,
+                refGrids: req.referenceGrids
+            ),
             headDim: configuration.attentionHeadDim,
             mropeSection: configuration.mropeSection,
             theta: configuration.ropeTheta
@@ -107,7 +120,8 @@ public final class Ideogram46Model: Module, LLMModel, KVCacheDimensionProvider {
         for layer in layers {
             seq = layer(seq, adalnEmb: adalnEmb, cos: rope.cos, sin: rope.sin)
         }
-        return finalLayer(seq[0..., nTxt ..< (nTxt + nImg), 0...], adalnEmb: adalnEmb)
+        let imgStart = nTxt + refLen
+        return finalLayer(seq[0..., imgStart ..< (imgStart + nImg), 0...], adalnEmb: adalnEmb)
     }
 
     public func predictFlowVelocity(

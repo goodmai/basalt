@@ -434,4 +434,32 @@ struct SAM3MLXConvTranspositionTests {
         #expect(preserved["vision_encoder.neck.fpn_layers.0.proj2.weight"]?.shape == [32, 3, 3, 32])
         #expect(preserved["memory_encoder.feature_projection.weight"]?.shape == [32, 1, 1, 32])
     }
+
+    @Test("SAM3FeedForward exposes proj_in/layers/proj_out keys and ViT tiles position embeddings periodically")
+    func maskDecoderMLPKeysAndPeriodicTiling() throws {
+        let model = try #require(try TinyModel.make(.sam3Video) as? SAM3VideoModel)
+        let paramKeys = Set(model.parameters().flattened().map(\.0))
+        #expect(paramKeys.contains("mask_decoder.iou_prediction_head.proj_in.weight"))
+        #expect(paramKeys.contains("mask_decoder.iou_prediction_head.proj_out.weight"))
+        #expect(paramKeys.contains("mask_decoder.transformer.layers.0.mlp.proj_in.weight"))
+        #expect(paramKeys.contains("mask_decoder.transformer.layers.0.mlp.proj_out.weight"))
+
+        var vitCfg = SAM3ViTConfiguration()
+        vitCfg.hiddenSize = 4
+        vitCfg.patchSize = 2
+        vitCfg.pretrainImageSize = 4
+        vitCfg.imageSize = 8
+        let emb = SAM3ViTEmbeddings(vitCfg)
+        let posVals = MLXArray([Float(1), 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0], [1, 4, 4])
+        emb.update(parameters: ModuleParameters.unflattened([
+            ("position_embeddings", posVals),
+            ("patch_embeddings.projection.weight", MLXArray.zeros([4, 2, 2, 3])),
+        ]))
+        let out = emb(MLXArray.zeros([1, 8, 8, 3]))
+        eval(out)
+        #expect(abs(out[0, 0, 0, 0].item(Float.self) - 1.0) < 1e-5)
+        #expect(abs(out[0, 0, 1, 0].item(Float.self) - 2.0) < 1e-5)
+        #expect(abs(out[0, 0, 2, 0].item(Float.self) - 1.0) < 1e-5)
+        #expect(abs(out[0, 2, 0, 0].item(Float.self) - 1.0) < 1e-5)
+    }
 }

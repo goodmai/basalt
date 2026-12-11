@@ -2,6 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 import MLXNN
+import Tokenizers
 
 public actor Ideogram46Synthesizer: ImageStepRunner {
     struct ActiveSession {
@@ -14,9 +15,12 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
         let latentHeight: Int
         let latentWidth: Int
         let textFeatures: MLXArray
+        let textHidden: MLXArray
         let uncondFeatures: MLXArray?
+        let uncondHidden: MLXArray?
         let condVec: MLXArray
         let refTokens: MLXArray?
+        let refGrids: [(height: Int, width: Int)]
         let primaryRefImage: MLXArray?
         let pixelMask: MLXArray?
     }
@@ -26,15 +30,23 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
     public nonisolated let configuration: Ideogram46Configuration
     package nonisolated let strictLoadReport: ImageStrictLoadReport?
     let tokenizer: DiffusionPromptTokenizer
+    private let tokenizerDirectory: URL?
+    private var upstreamTokenizer: (any Tokenizers.Tokenizer)?
     private let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
     private var model: Ideogram46Model?
+    private var textEncoder: Ideogram46Qwen3TextEncoder?
     private var vae: DiffusionAutoencoderKL?
+    private var vaeLatentNorm: Ideogram46VAELatentNorm?
     private var sessions: [Int: ActiveSession] = [:]
     private var nextSessionID = 0
     private var epoch = 0
 
     package nonisolated var hasLoadedTokenizers: Bool {
-        tokenizer.hasLoadedVocabulary
+        tokenizer.hasLoadedVocabulary || hasTokenizerJSON(in: tokenizerDirectory)
+    }
+
+    package var hasLoadedTextEncoder: Bool {
+        textEncoder != nil
     }
 
     package init(
@@ -59,6 +71,8 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
         self.configuration = configuration
         self.strictLoadReport = nil
         self.tokenizer = tokenizer ?? DiffusionPromptTokenizer(vocabSize: 320)
+        self.tokenizerDirectory = nil
+        self.upstreamTokenizer = nil
         self.sharedTextEmbedder = sharedTextEmbedder
         let patchArea = max(1, configuration.patchSize * configuration.patchSize)
         let latCh = max(4, configuration.inChannels / patchArea)
@@ -70,7 +84,9 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
         }
         eval(built.0, built.1)
         self.model = built.0
+        self.textEncoder = nil
         self.vae = built.1
+        self.vaeLatentNorm = nil
     }
 
     public init(
@@ -82,7 +98,8 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
     ) throws(BasaltError) {
         let cfg = try Ideogram46Configuration.load(from: directory)
         let (loadedModel, report) = try Ideogram46Loader.loadTransformer(directory: directory, config: cfg)
-        let builtVAE = try Self.loadVAEIfPresent(
+        let loadedTextEncoder = try Ideogram46TextEncoderLoader.loadIfPresent(in: directory)
+        let (builtVAE, loadedNorm) = try Ideogram46VAELoader.loadVAEIfPresent(
             directory: directory,
             externalDecoderDirectory: externalDecoderDirectory,
             modelConfig: cfg
@@ -106,16 +123,30 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
         self.configuration = cfg
         self.strictLoadReport = report
         self.tokenizer = tok
+        self.tokenizerDirectory = Self.resolveTokenizerDirectory(in: directory)
+        self.upstreamTokenizer = nil
         self.sharedTextEmbedder = sharedTextEmbedder
         self.model = loadedModel
+        self.textEncoder = loadedTextEncoder
         self.vae = builtVAE
+        self.vaeLatentNorm = loadedNorm
+    }
+
+    package func warmUpstreamTokenizerIfPresent() async {
+        guard upstreamTokenizer == nil, let tokDir = tokenizerDirectory else { return }
+        if let loaded = try? await MLXInferenceEngine.upstreamTokenizer(at: tokDir) {
+            upstreamTokenizer = loaded
+        }
     }
 
     public func unload() async {
         epoch &+= 1
         sessions.removeAll()
         model = nil
+        textEncoder = nil
         vae = nil
+        vaeLatentNorm = nil
+        upstreamTokenizer = nil
         Memory.clearCache()
     }
 
@@ -144,7 +175,12 @@ public actor Ideogram46Synthesizer: ImageStepRunner {
     }
 
     package func debugEncodePrompt(_ prompt: String) -> [Float] {
-        encodeTextConditioning(prompt: prompt, sharedVector: nil).pooled
+        encodeTextConditioning(prompt: prompt, hasReferences: false, sharedVector: nil).pooled
+    }
+
+    private nonisolated func hasTokenizerJSON(in dir: URL?) -> Bool {
+        guard let dir else { return false }
+        return ImageStrictWeightLoader.isRegularFile(dir.appending(component: "tokenizer.json"))
     }
 }
 
@@ -155,28 +191,32 @@ extension Ideogram46Synthesizer {
         seed: UInt64,
         expectedEpoch: Int
     ) async throws(BasaltError) -> Int {
-        guard model != nil, let vae, epoch == expectedEpoch else { throw .modelNotLoaded }
+        await warmUpstreamTokenizerIfPresent()
+        guard let model, let vae, epoch == expectedEpoch else { throw .modelNotLoaded }
         let p = max(1, configuration.patchSize)
         let hLat = max(p, ((request.height / 8 + p - 1) / p) * p)
         let wLat = max(p, ((request.width / 8 + p - 1) / p) * p)
         let latCh = max(4, configuration.inChannels / (p * p))
         let rawNoise = MLXRandom.normal([1, hLat, wLat, latCh], dtype: .float32, key: MLXRandom.key(seed))
         let stateTokens = Ideogram46Model.packLatents(rawNoise, patchSize: p)
-        let (refTokens, primaryRef, mask) = try encodeReferenceImages(request: request, vae: vae, targetH: hLat, targetW: wLat)
+        let refResult = try encodeReferenceImages(request: request, vae: vae, targetH: hLat, targetW: wLat)
+        let hasRefs = refResult.tokens != nil
         let cond = encodeTextConditioning(
             prompt: request.effectivePrompt,
+            hasReferences: hasRefs,
             sharedVector: promptVectors.hasSharedVector ? promptVectors.positive : nil
         )
-        let uncond = request.negativePrompt.flatMap { neg -> MLXArray? in
-            let trimmed = neg.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            return encodeTextConditioning(
-                prompt: trimmed,
-                sharedVector: promptVectors.hasSharedVector ? promptVectors.negative : nil
-            ).tokens
-        }
-        let sigmas = RectifiedFlowSchedule.zImageSigmas(steps: request.steps, shift: configuration.flowShift)
-        eval(stateTokens, cond.tokens, cond.vec)
+        let textHidden = model.projectTextConditioning(cond.tokens)
+        let uncondPair = encodeNegativeConditioning(
+            request: request,
+            hasReferences: hasRefs,
+            promptVectors: promptVectors,
+            model: model
+        )
+        let sigmas = Ideogram46Schedule.sigmas(steps: request.steps, height: request.height, width: request.width)
+        eval(stateTokens, textHidden, cond.vec)
+        if let uHidden = uncondPair.hidden { eval(uHidden) }
+        Memory.clearCache()
         nextSessionID += 1
         sessions[nextSessionID] = ActiveSession(
             request: request,
@@ -188,11 +228,14 @@ extension Ideogram46Synthesizer {
             latentHeight: hLat,
             latentWidth: wLat,
             textFeatures: cond.tokens,
-            uncondFeatures: uncond,
+            textHidden: textHidden,
+            uncondFeatures: uncondPair.tokens,
+            uncondHidden: uncondPair.hidden,
             condVec: cond.vec,
-            refTokens: refTokens,
-            primaryRefImage: primaryRef,
-            pixelMask: mask
+            refTokens: refResult.tokens,
+            refGrids: refResult.grids,
+            primaryRefImage: refResult.primary,
+            pixelMask: refResult.mask
         )
         return nextSessionID
     }
@@ -216,11 +259,14 @@ extension Ideogram46Synthesizer {
                 referenceLatents: session.refTokens,
                 gridHeight: gridH,
                 gridWidth: gridW
+            ).withConditioning(
+                precomputedTextHidden: session.textHidden,
+                referenceGrids: session.refGrids
             )
         )
         let guidance = Float(max(0.0, session.request.config.guidanceScale))
         let velocity: MLXArray
-        if let uTok = session.uncondFeatures, guidance > 1.0 {
+        if let uTok = session.uncondFeatures, let uHidden = session.uncondHidden, guidance > 1.0 {
             let vNeg = model.predictVelocity(
                 Ideogram46ForwardRequest(
                     hiddenStates: session.state,
@@ -229,6 +275,9 @@ extension Ideogram46Synthesizer {
                     referenceLatents: session.refTokens,
                     gridHeight: gridH,
                     gridWidth: gridW
+                ).withConditioning(
+                    precomputedTextHidden: uHidden,
+                    referenceGrids: session.refGrids
                 )
             )
             velocity = vNeg.asType(.float32) + guidance * (vPos.asType(.float32) - vNeg.asType(.float32))
@@ -240,21 +289,24 @@ extension Ideogram46Synthesizer {
         session.state = nextTokens
         sessions[sessionID] = session
         guard emitPreview else { return nil }
-        let grid = Ideogram46Model.unpackLatents(nextTokens, height: session.latentHeight, width: session.latentWidth, patchSize: p)
+        let grid = Ideogram46Model.unpackLatents(denormalizePackedLatents(nextTokens), height: session.latentHeight, width: session.latentWidth, patchSize: p)
         return try TinyAutoencoderPreview.makePartialFrame(
             state: grid, step: step, request: session.request, isLatent: true, includeAlpha: session.wantsAlpha
         )
     }
+}
 
+extension Ideogram46Synthesizer {
     func finalizeCandidateSession(_ sessionID: Int) async throws(BasaltError) -> CandidateOutcome {
         guard let vae, let session = sessions[sessionID], epoch == session.epoch else {
             throw .modelNotLoaded
         }
         let p = max(1, configuration.patchSize)
+        let denorm = denormalizePackedLatents(session.state)
         let latentGrid = Ideogram46Model.unpackLatents(
-            session.state, height: session.latentHeight, width: session.latentWidth, patchSize: p
+            denorm, height: session.latentHeight, width: session.latentWidth, patchSize: p
         )
-        let rawDecoded = vae.decode(latentGrid, includeAlpha: session.wantsAlpha)
+        let rawDecoded = vae.decode(latentGrid, includeAlpha: session.wantsAlpha, tileLatentSize: Int.max)
         let decoded = rawDecoded[0..., ..<session.request.height, ..<session.request.width, 0...]
         let composited = ImageRunnerCore.compositeMaskedPixels(
             generated: decoded,
@@ -297,30 +349,103 @@ extension Ideogram46Synthesizer {
 }
 
 extension Ideogram46Synthesizer {
+    private struct EncodedReferences {
+        let tokens: MLXArray?
+        let grids: [(height: Int, width: Int)]
+        let primary: MLXArray?
+        let mask: MLXArray?
+    }
+
     private func encodeReferenceImages(
         request: ImageGenerationRequest,
         vae: DiffusionAutoencoderKL,
         targetH: Int,
         targetW: Int
-    ) throws(BasaltError) -> (tokens: MLXArray?, primary: MLXArray?, mask: MLXArray?) {
+    ) throws(BasaltError) -> EncodedReferences {
         guard let model else { throw .modelNotLoaded }
         guard !request.config.referenceImages.isEmpty else {
             let mask = try request.config.maskImage != nil ? ImageRunnerCore.decodeReferencesAndMask(request: request).mask : nil
-            return (nil, nil, mask)
+            return EncodedReferences(tokens: nil, grids: [], primary: nil, mask: mask)
         }
         let (refs, mask) = try ImageRunnerCore.decodeReferencesAndMask(request: request)
         let p = max(1, configuration.patchSize)
+        let latCh = max(4, configuration.inChannels / (p * p))
+        let refPatch = max(1, Int(Double(max(1, configuration.refInChannels / max(1, latCh))).squareRoot()))
         var refTokenList: [MLXArray] = []
+        var refGrids: [(height: Int, width: Int)] = []
         for refImg in refs {
             let encoded = vae.encode(refImg)
-            let aligned = encoded[0..., ..<targetH, ..<targetW, 0...]
-            let packed = Ideogram46Model.packLatents(aligned, patchSize: p)
+            let snapH = max(refPatch, (min(encoded.dim(1), targetH) / refPatch) * refPatch)
+            let snapW = max(refPatch, (min(encoded.dim(2), targetW) / refPatch) * refPatch)
+            var aligned = encoded[0..., ..<snapH, ..<snapW, 0...]
+            if let norm = vaeLatentNorm, snapH.isMultiple(of: p), snapW.isMultiple(of: p) {
+                let packed2 = Ideogram46Model.packLatents(aligned, patchSize: p)
+                let normalized = (packed2.asType(.float32) - norm.mean) / norm.std
+                aligned = Ideogram46Model.unpackLatents(normalized, height: snapH, width: snapW, patchSize: p)
+            }
+            let packed = Ideogram46Model.packLatents(aligned, patchSize: refPatch)
             refTokenList.append(model.adaptReferenceTokens(packed))
+            refGrids.append((snapH / refPatch, snapW / refPatch))
         }
-        return (concatenated(refTokenList, axis: 1), refs.first, mask)
+        return EncodedReferences(
+            tokens: concatenated(refTokenList, axis: 1),
+            grids: refGrids,
+            primary: refs.first,
+            mask: mask
+        )
+    }
+
+    private func encodeNegativeConditioning(
+        request: ImageGenerationRequest,
+        hasReferences: Bool,
+        promptVectors: PromptVectorPair,
+        model: Ideogram46Model
+    ) -> (tokens: MLXArray?, hidden: MLXArray?) {
+        guard let neg = request.negativePrompt else { return (nil, nil) }
+        let trimmed = neg.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil) }
+        let cond = encodeTextConditioning(
+            prompt: trimmed,
+            hasReferences: hasReferences,
+            sharedVector: promptVectors.hasSharedVector ? promptVectors.negative : nil
+        )
+        return (cond.tokens, model.projectTextConditioning(cond.tokens))
     }
 
     private func encodeTextConditioning(
+        prompt: String,
+        hasReferences: Bool,
+        sharedVector: [Float]?
+    ) -> (tokens: MLXArray, vec: MLXArray, pooled: [Float]) {
+        if let textEncoder {
+            let formatted = Ideogram46TextEncoderLoader.formatChatMLPrompt(prompt, hasReferences: hasReferences)
+            let tokenIDs = encodePromptTokenIDs(formatted)
+            let (features, pooled) = textEncoder.extractInterleavedFeatures(
+                tokenIDs: tokenIDs,
+                expectedFeatureDim: configuration.llmFeaturesDim
+            )
+            return (features, MLXArray(pooled).reshaped(1, -1), pooled)
+        }
+        return encodeFallbackTextConditioning(prompt: prompt, sharedVector: sharedVector)
+    }
+
+    private func encodePromptTokenIDs(_ formattedPrompt: String) -> [Int32] {
+        if let upstreamTokenizer {
+            let raw = upstreamTokenizer.encode(text: formattedPrompt, addSpecialTokens: false)
+            let capped = raw.prefix(2048).map(Int32.init)
+            if !capped.isEmpty { return Array(capped) }
+        }
+        let tokenized = tokenizer.encode(formattedPrompt, maxLength: 512)
+        var active: [Int32] = []
+        active.reserveCapacity(tokenized.ids.count)
+        for idx in tokenized.ids.indices {
+            if idx < tokenized.attentionMask.count && tokenized.attentionMask[idx] <= 0 { continue }
+            active.append(tokenized.ids[idx])
+        }
+        return active.isEmpty ? [Int32(0)] : active
+    }
+
+    private func encodeFallbackTextConditioning(
         prompt: String,
         sharedVector: [Float]?
     ) -> (tokens: MLXArray, vec: MLXArray, pooled: [Float]) {
@@ -342,125 +467,24 @@ extension Ideogram46Synthesizer {
         }
         return (MLXArray(tokData, [1, seqLen, featDim]), vecArr, pooled)
     }
+
+    private func denormalizePackedLatents(_ tokens: MLXArray) -> MLXArray {
+        guard let norm = vaeLatentNorm else { return tokens }
+        return tokens.asType(.float32) * norm.std + norm.mean
+    }
 }
 
 extension Ideogram46Synthesizer {
-    private static func loadVAEIfPresent(
-        directory: URL,
-        externalDecoderDirectory: URL?,
-        modelConfig: Ideogram46Configuration
-    ) throws(BasaltError) -> DiffusionAutoencoderKL {
-        let patchArea = max(1, modelConfig.patchSize * modelConfig.patchSize)
-        let latCh = max(4, modelConfig.inChannels / patchArea)
-        let vaeCfg = resolveVAEConfig(
-            directory: directory,
-            externalDecoderDirectory: externalDecoderDirectory,
-            fallbackLatentChannels: latCh
-        )
-        let builtVAE = DiffusionAutoencoderKL(vaeCfg)
-        let vaeDirs = [
-            externalDecoderDirectory?.appending(component: "vae"),
-            externalDecoderDirectory,
-            directory.appending(component: "vae"),
-        ].compactMap { $0 }
-        guard let activeVAEDir = vaeDirs.first(where: { !MediaDiTStrictLoader.safetensorsFiles(in: $0).isEmpty }) else {
-            return builtVAE
-        }
-        let (rawVAE, vaePath) = try MediaDiTStrictLoader.loadDirectoryTensors(in: activeVAEDir, tag: "ideogram_4_6.vae")
-        let isFlux2 = rawVAE.keys.contains {
-            $0.hasPrefix("bn.") || $0.hasPrefix("quant_conv.") || $0.hasPrefix("post_quant_conv.")
-        }
-        if !isFlux2 {
-            _ = try ImageStrictWeightLoader.loadStrict(
-                directory: externalDecoderDirectory ?? directory,
-                into: builtVAE,
-                vaeModule: builtVAE,
-                externalDecoderDirectory: externalDecoderDirectory,
-                family: "ideogram_4_6.vae"
-            )
-            return builtVAE
-        }
-        try loadFlux2VAEWeights(rawVAE, into: builtVAE, path: vaePath)
-        return builtVAE
-    }
-
-    private static func loadFlux2VAEWeights(
-        _ rawVAE: [String: MLXArray],
-        into vae: DiffusionAutoencoderKL,
-        path: String
-    ) throws(BasaltError) {
-        let expected = Dictionary(uniqueKeysWithValues: vae.parameters().flattened())
-        var mapped: [String: MLXArray] = [:]
-        mapped.reserveCapacity(expected.count)
-        for (rawKey, tensor) in rawVAE {
-            if rawKey.hasPrefix("bn.") || rawKey.hasPrefix("quant_conv.") || rawKey.hasPrefix("post_quant_conv.") {
-                continue
-            }
-            let prefixed = rawKey.hasPrefix("vae.") ? rawKey : "vae." + rawKey
-            let remapped = ImageStrictWeightLoader.remapDiffusersKey(prefixed)
-            let localKey = remapped.hasPrefix("vae.") ? String(remapped.dropFirst("vae.".count)) : remapped
-            guard let target = expected[localKey] else { continue }
-            if target.shape == tensor.shape {
-                mapped[localKey] = tensor.dtype == target.dtype ? tensor : tensor.asType(target.dtype)
-            } else if tensor.ndim == 4, target.ndim == 4,
-                      [tensor.dim(0), tensor.dim(2), tensor.dim(3), tensor.dim(1)] == target.shape {
-                let nhwc = tensor.transposed(0, 2, 3, 1)
-                mapped[localKey] = nhwc.dtype == target.dtype ? nhwc : nhwc.asType(target.dtype)
+    private static func resolveTokenizerDirectory(in directory: URL) -> URL? {
+        for sub in ["tokenizer", "text_encoder"] {
+            let candidate = directory.appending(component: sub)
+            if ImageStrictWeightLoader.isRegularFile(candidate.appending(component: "tokenizer.json")) {
+                return candidate
             }
         }
-        guard mapped.count == expected.count else {
-            let missing = Set(expected.keys).subtracting(mapped.keys).sorted().prefix(6).joined(separator: ", ")
-            throw .weightsCorrupted(
-                path: path,
-                reason: "ideogram_4_6.vae: AutoencoderKLFlux2 parameter mismatch (loaded \(mapped.count)/\(expected.count), missing: [\(missing)])"
-            )
+        if ImageStrictWeightLoader.isRegularFile(directory.appending(component: "tokenizer.json")) {
+            return directory
         }
-        do {
-            try vae.update(parameters: ModuleParameters.unflattened(Array(mapped)), verify: .all)
-        } catch {
-            throw .weightsCorrupted(path: path, reason: "ideogram_4_6.vae: \(error.localizedDescription)")
-        }
-        eval(vae)
-    }
-
-    private static func resolveVAEConfig(
-        directory: URL,
-        externalDecoderDirectory: URL?,
-        fallbackLatentChannels: Int
-    ) -> DiffusionVAEConfig {
-        let candidates = [
-            externalDecoderDirectory?.appending(component: "config.json"),
-            externalDecoderDirectory?.appending(path: "vae/config.json"),
-            directory.appending(path: "vae/config.json"),
-        ].compactMap { $0 }
-        for cfgURL in candidates where ImageStrictWeightLoader.isRegularFile(cfgURL) {
-            guard let data = try? Data(contentsOf: cfgURL.resolvingSymlinksInPath()),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let blocks = json["block_out_channels"] as? [Int], blocks.count == 4 else {
-                continue
-            }
-            var cfg = DiffusionVAEConfig(
-                inChannels: json["in_channels"] as? Int ?? 3,
-                outChannels: json["out_channels"] as? Int ?? 3,
-                latentChannels: json["latent_channels"] as? Int ?? fallbackLatentChannels,
-                blockOutChannels: blocks,
-                layersPerBlock: json["layers_per_block"] as? Int ?? 1,
-                normNumGroups: json["norm_num_groups"] as? Int ?? 32
-            )
-            let isDiffusersKL = (json["_class_name"] as? String)?.lowercased().contains("autoencoderkl") == true
-                || json["up_block_types"] != nil
-            if let explicitDoubleZ = json["double_z"] as? Bool {
-                cfg.doubleZ = explicitDoubleZ
-            } else if isDiffusersKL || json["use_quant_conv"] as? Bool == true {
-                cfg.doubleZ = true
-            }
-            if let decLayers = json["decoder_layers_per_block"] as? Int, decLayers >= 1 {
-                cfg.decoderLayersPerBlock = decLayers
-            } else if isDiffusersKL {
-                cfg.decoderLayersPerBlock = cfg.layersPerBlock + 1
-            }
-            return cfg
-        }
-        return DiffusionVAEConfig.tiny(latentChannels: fallbackLatentChannels, decoderChannels: 24)
+        return nil
     }
 }

@@ -119,7 +119,7 @@ public struct SAM3DBodyHeadConfig: Sendable, Equatable, Codable {
     public var numHandComps: Int = 54
     public var numFaceComps: Int = 72
     public var numCameraParams: Int = 3
-    public var mlpChannelDivFactor: Int = 8
+    public var mlpChannelDivFactor: Int = 1
     public var mlpDepth: Int = 2
     public var numMeshVertices: Int = 18_439
     public var numJoints: Int = 70
@@ -157,7 +157,7 @@ public struct SAM3DBodyHeadConfig: Sendable, Equatable, Codable {
         numHandComps = try c.decodeIfPresent(Int.self, forKey: .numHandComps) ?? 54
         numFaceComps = try c.decodeIfPresent(Int.self, forKey: .numFaceComps) ?? 72
         numCameraParams = try c.decodeIfPresent(Int.self, forKey: .numCameraParams) ?? 3
-        mlpChannelDivFactor = try c.decodeIfPresent(Int.self, forKey: .mlpChannelDivFactor) ?? 8
+        mlpChannelDivFactor = try c.decodeIfPresent(Int.self, forKey: .mlpChannelDivFactor) ?? 1
         mlpDepth = try c.decodeIfPresent(Int.self, forKey: .mlpDepth) ?? 2
         numMeshVertices = try c.decodeIfPresent(Int.self, forKey: .numMeshVertices) ?? 18_439
         numJoints = try c.decodeIfPresent(Int.self, forKey: .numJoints) ?? 70
@@ -195,6 +195,18 @@ extension SAM3DBodyConfiguration: Codable {
         case headConfig = "head_config"
         case torchDType = "torch_dtype"
         case dtype
+        case embedDim = "embed_dim"
+        case depth
+        case numHeads = "num_heads"
+        case patchSize = "patch_size"
+        case decoderDim = "decoder_dim"
+        case decoderDepth = "decoder_depth"
+        case decoderHeads = "decoder_heads"
+        case decoderHeadDim = "decoder_head_dim"
+        case decoderMlpDim = "decoder_mlp_dim"
+        case cameraOutputDim = "camera_output_dim"
+        case numJoints = "num_joints"
+        case numVertices = "num_vertices"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -203,9 +215,24 @@ extension SAM3DBodyConfiguration: Codable {
         imageSize = try c.decodeIfPresent([Int].self, forKey: .imageSize) ?? [512, 512]
         imageMean = try c.decodeIfPresent([Float].self, forKey: .imageMean) ?? [0.485, 0.456, 0.406]
         imageStd = try c.decodeIfPresent([Float].self, forKey: .imageStd) ?? [0.229, 0.224, 0.225]
-        backboneConfig = try c.decodeIfPresent(SAM3DBodyBackboneConfig.self, forKey: .backboneConfig) ?? SAM3DBodyBackboneConfig()
-        decoderConfig = try c.decodeIfPresent(SAM3DBodyDecoderConfig.self, forKey: .decoderConfig) ?? SAM3DBodyDecoderConfig()
-        headConfig = try c.decodeIfPresent(SAM3DBodyHeadConfig.self, forKey: .headConfig) ?? SAM3DBodyHeadConfig()
+        var bb = try c.decodeIfPresent(SAM3DBodyBackboneConfig.self, forKey: .backboneConfig) ?? SAM3DBodyBackboneConfig()
+        if let v = try c.decodeIfPresent(Int.self, forKey: .embedDim) { bb.hiddenSize = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .depth) { bb.numHiddenLayers = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .numHeads) { bb.numAttentionHeads = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .patchSize) { bb.patchSize = v }
+        backboneConfig = bb
+        var dec = try c.decodeIfPresent(SAM3DBodyDecoderConfig.self, forKey: .decoderConfig) ?? SAM3DBodyDecoderConfig()
+        if let v = try c.decodeIfPresent(Int.self, forKey: .decoderDim) { dec.dim = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .decoderDepth) { dec.depth = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .decoderHeads) { dec.heads = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .decoderHeadDim) { dec.dimHead = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .decoderMlpDim) { dec.mlpDim = v }
+        decoderConfig = dec
+        var hd = try c.decodeIfPresent(SAM3DBodyHeadConfig.self, forKey: .headConfig) ?? SAM3DBodyHeadConfig()
+        if let v = try c.decodeIfPresent(Int.self, forKey: .cameraOutputDim) { hd.numCameraParams = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .numVertices) { hd.numMeshVertices = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .numJoints) { hd.numJoints = v }
+        headConfig = hd
         torchDType = try c.decodeIfPresent(String.self, forKey: .torchDType) ?? c.decodeIfPresent(String.self, forKey: .dtype)
     }
 
@@ -315,7 +342,14 @@ extension SAM3DBodyConfiguration {
         if let person = modelObj["PERSON_HEAD"]?.objectValue, let poseType = person["POSE_TYPE"]?.stringValue {
             head.poseType = poseType
         }
-        if let maskType = modelObj["MASK_EMBED_TYPE"]?.stringValue {
+        if let mhrHead = modelObj["MHR_HEAD"]?.objectValue, let div = mhrHead["MLP_CHANNEL_DIV_FACTOR"]?.intValue {
+            head.mlpChannelDivFactor = div
+        } else if let camHead = modelObj["CAMERA_HEAD"]?.objectValue, let div = camHead["MLP_CHANNEL_DIV_FACTOR"]?.intValue {
+            head.mlpChannelDivFactor = div
+        }
+        if let promptEnc = modelObj["PROMPT_ENCODER"]?.objectValue, let maskType = promptEnc["MASK_EMBED_TYPE"]?.stringValue {
+            head.maskEmbedType = maskType
+        } else if let maskType = modelObj["MASK_EMBED_TYPE"]?.stringValue {
             head.maskEmbedType = maskType
         }
     }

@@ -131,26 +131,35 @@ final class SAM3DecoderAttention: Module {
 
 final class SAM3FeedForward: Module, UnaryLayer {
     let sigmoidOutput: Bool
+    @ModuleInfo(key: "proj_in") var projIn: Linear
     @ModuleInfo(key: "layers") var layers: [Linear]
+    @ModuleInfo(key: "proj_out") var projOut: Linear?
 
     init(inputDim: Int, hiddenDim: Int, outputDim: Int, numLayers: Int, sigmoidOutput: Bool = false) {
         self.sigmoidOutput = sigmoidOutput
-        var built: [Linear] = []
         let count = max(1, numLayers)
-        for idx in 0 ..< count {
-            let inD = idx == 0 ? inputDim : hiddenDim
-            let outD = idx == count - 1 ? outputDim : hiddenDim
-            built.append(Linear(inD, outD))
+        if count == 1 {
+            self._projIn.wrappedValue = Linear(inputDim, outputDim)
+            self._layers.wrappedValue = []
+            self._projOut.wrappedValue = nil
+        } else {
+            self._projIn.wrappedValue = Linear(inputDim, hiddenDim)
+            self._layers.wrappedValue = (0 ..< max(0, count - 2)).map { _ in Linear(hiddenDim, hiddenDim) }
+            self._projOut.wrappedValue = Linear(hiddenDim, outputDim)
         }
-        self._layers.wrappedValue = built
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        var h = x
-        for (idx, layer) in layers.enumerated() {
-            h = idx < layers.count - 1 ? relu(layer(h)) : layer(h)
+        guard let projOut else {
+            let out = projIn(x)
+            return sigmoidOutput ? sigmoid(out) : out
         }
-        return sigmoidOutput ? sigmoid(h) : h
+        var h = relu(projIn(x))
+        for layer in layers {
+            h = relu(layer(h))
+        }
+        let out = projOut(h)
+        return sigmoidOutput ? sigmoid(out) : out
     }
 }
 
