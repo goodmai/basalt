@@ -230,11 +230,28 @@ When you edit an English doc:
    swift scripts/check_readme_models.swift
    ```
 
+## Fine-tuning and upcycling method selection (Monograph 2)
+
+Do **not** default to vanilla LoRA (`q/v`-only, random init, single LR, `α/r` scaling) when fine-tuning, distilling, or upcycling models in Basalt or on Colab/Nebius. Choose the method by **price (VRAM / GPU-hours), parameter/artifact size, and quality** from [Monograph 2](docs/monograph/finetune.ru.md):
+
+| Workload / Constraint | Preferred Method (Monograph 2) | Why (Price / Size / Quality) | Avoid as Default |
+|---|---|---|---|
+| **Architectural upcycling / heavy structural shift** (e.g. PHOTON, hybrid layers, continued pretraining) | **8-bit `GaLore` / `Q-GaLore` / `GRASS`** (full-rank projected optimizer) | Full-rank updates across 100% of weights with **−63% total VRAM** and **−82.5% optimizer states** (`7B` in ~22 GB vs 58 GB BF16 AdamW); avoids low-rank PPL ceiling | Vanilla LoRA (plateaus early under structural compression) |
+| **BF16 SFT / domain adaptation (best quality per GPU-hour)** | **`DoRA` + `PiSSA` (or `OLoRA`) + `rsLoRA` + `LoRA+` (`η_B = 16·η_A`)** on **all-linear** layers | Magnitude/direction split + principal-subspace SVD init + `α/√r` + asymmetric LR (`+3–4 pp` over vanilla LoRA, 2–3× faster convergence, zero inference overhead after merge) | Vanilla LoRA (`q/v`-only, single LR) |
+| **VRAM-tight 4-bit SFT / distillation** (`9B–70B` on 1× L4/A100/24 GB Mac) | **`QPiSSA` / `QDoRA` + `rsLoRA` + `LoRA+`** (or **`LoftQ`** for 2-bit) | 4-bit base (~4.3 GB static for 7B, ~42.8 GB for 70B); `QPiSSA` beats `QLoRA` by `+4.3 pp` on GSM8K 70B with `−20%` quant error | Plain `QLoRA` when `QPiSSA`/`QDoRA` is available |
+| **Adaptive rank / heterogeneous layer sensitivity** | **`AdaLoRA`** or **`LR-LoRA` / `HiRA`** | Allocates rank where sensitivity is highest (`LR-LoRA`: `88.22` vs `85.24` vanilla LoRA on LLaMA3-8B) | Uniform fixed-rank LoRA |
+| **Quantization-aware distillation to 4-bit (`NVFP4` / `MXFP4` / `PV-MACaQ`)** | **`QAD` (`QATFactory`)** or **`PV-Tuning` + `MACaQ`** | Recovers `+3.5` to `+9.6 pp` over PTQ on native 4-bit (`Qwen3.5-9B`); zero runtime overhead | Unrefined PTQ at ≤4-bit |
+| **Reasoning / verifiable rewards (RLVR)** | **`DAPO`** (or `GRPO` / `GDPO`) with all-linear low-rank (`r = 1–16`) | `DAPO` lifts AIME 2024 from `30%` (naive GRPO) to `50%` with entropy control and token-level loss | Pure SFT memorization or naive GRPO |
+| **Ultra-compact multi-tenant adapters** | **`VeRA`** (~1M trainable params) or **`DARE` + `TIES-Merging`** | Minimal storage per tenant with clean adapter composition | Storing full checkpoints per task |
+| **Long-context adaptation (`32K–65K`)** | **`LongLoRA` (`S²-Attn`)** + `GaLore`/`DoRA` | Cuts attention FLOPs at 65K from `72.2%` to `39.4%` without full-attention OOM | Full-attention FFT |
+
+Vanilla LoRA is acceptable only as an explicit **baseline comparison** in benchmarks or when an upstream framework lacks support (document why in the run log).
+
 ## Colab model training, merging, and HF publishing
 
-When fine-tuning or distilling models on Google Colab (e.g. `TranslateGemma-4`) and packaging them for Basalt on Apple Silicon, decouple GPU work from BF16 weight merging and avoid pulling full BF16 checkpoints onto the local Mac SSD:
+When fine-tuning, upcycling, or distilling models on Google Colab (e.g. `TranslateGemma-4`, `PHOTON`) and packaging them for Basalt on Apple Silicon, pick the training method from the Monograph 2 table above, decouple GPU work from BF16 weight merging, and avoid pulling full BF16 checkpoints onto the local Mac SSD:
 
-1. **Train LoRA on GPU (`L4` / `A100` / `H100`) and publish the lightweight adapter first** (~100 MB safetensors + `adapter_config.json` + tokenizer + `README.md` with `model-index` YAML). Always wrap sessions with `set -euo pipefail` and `trap 'colab stop -s <name> || true' EXIT`.
+1. **Train with the Monograph 2 preferred method on GPU (`L4` / `A100` / `H100`) and publish checkpoints/adapters first** (e.g. `8-bit GaLore` for structural upcycling, or `DoRA`+`PiSSA`+`rsLoRA`+`LoRA+` / `QPiSSA` for SFT — ~100 MB adapter safetensors + `adapter_config.json` + tokenizer + `README.md` with `model-index` YAML). Always wrap sessions with `set -euo pipefail` and `trap 'colab stop -s <name> || true' EXIT`.
 2. **Merge BF16 and upload directly from Colab CPU high-RAM (`colab new -s <name> --high-mem`):**
    - CPU high-RAM (~53 GB RAM, ~0.07 CU/hr) allocates immediately without waiting on GPU pool capacity (`503 Service Unavailable`).
    - Run `PeftModel.from_pretrained(...).merge_and_unload()` in `bfloat16` on CPU, save 4 GB safetensors shards, and upload straight from Colab to Hugging Face Hub over datacenter bandwidth (no 24+ GB transfer to the Mac).
