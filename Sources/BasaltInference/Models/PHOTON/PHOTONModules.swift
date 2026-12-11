@@ -16,6 +16,8 @@ package final class PHOTONAttention: Module {
     @ModuleInfo(key: "k_proj") var wk: Linear
     @ModuleInfo(key: "v_proj") var wv: Linear
     @ModuleInfo(key: "o_proj") var wo: Linear
+    @ModuleInfo(key: "q_norm") var qNorm: RMSNorm?
+    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm?
 
     package init(_ config: PHOTONConfiguration, maxSpan: Int? = nil) {
         self.heads = config.numHeads
@@ -28,6 +30,13 @@ package final class PHOTONAttention: Module {
         self._wk.wrappedValue = Linear(config.hiddenDim, config.numKVHeads * config.headDim, bias: false)
         self._wv.wrappedValue = Linear(config.hiddenDim, config.numKVHeads * config.headDim, bias: false)
         self._wo.wrappedValue = Linear(config.numHeads * config.headDim, config.hiddenDim, bias: false)
+        if config.qkNorm {
+            self._qNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)
+            self._kNorm.wrappedValue = RMSNorm(dimensions: config.headDim, eps: config.rmsNormEps)
+        } else {
+            self._qNorm.wrappedValue = nil
+            self._kNorm.wrappedValue = nil
+        }
     }
 
     package func callAsFunction(
@@ -43,15 +52,19 @@ package final class PHOTONAttention: Module {
                 "PHOTON chunk-local attention span \(currentOffset + l) exceeds bound \(maxSpan)"
             )
         }
+        var rawQueries = wq(x).reshaped(b, l, heads, headDim)
+        if let qNorm { rawQueries = qNorm(rawQueries) }
+        var rawKeys = wk(x).reshaped(b, l, kvHeads, headDim)
+        if let kNorm { rawKeys = kNorm(rawKeys) }
         let offset = cache?.ropeOffset
         let queries = applyRotaryPosition(
             rope,
-            to: wq(x).reshaped(b, l, heads, headDim).transposed(0, 2, 1, 3),
+            to: rawQueries.transposed(0, 2, 1, 3),
             offset: offset
         )
         let keys = applyRotaryPosition(
             rope,
-            to: wk(x).reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3),
+            to: rawKeys.transposed(0, 2, 1, 3),
             offset: offset
         )
         let values = wv(x).reshaped(b, l, kvHeads, headDim).transposed(0, 2, 1, 3)

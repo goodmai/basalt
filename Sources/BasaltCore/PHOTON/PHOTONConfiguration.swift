@@ -169,6 +169,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
     public var moeSpecs: [PHOTONSparseMoELevelSpec?]?
     public var decodingMode: PHOTONDecodingMode
     public var recursiveLossAlpha: Float
+    public var qkNorm: Bool
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -197,6 +198,8 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         case moeSpecs = "moe_specs"
         case decodingMode = "decoding_mode"
         case recursiveLossAlpha = "recursive_loss_alpha"
+        case qkNorm = "qk_norm"
+        case useQKNorm = "use_qk_norm"
     }
 
     public init(
@@ -228,6 +231,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         self.moeSpecs = nil
         self.decodingMode = decodingMode
         self.recursiveLossAlpha = recursiveLossAlpha
+        self.qkNorm = false
     }
 }
 
@@ -276,6 +280,9 @@ extension PHOTONConfiguration {
         chunkerType = try c.decodeIfPresent(PHOTONChunkerType.self, forKey: .chunkerType) ?? .concatenate
         converterType = try c.decodeIfPresent(PHOTONConverterType.self, forKey: .converterType) ?? .conv1d
         moeSpecs = try c.decodeIfPresent([PHOTONSparseMoELevelSpec?].self, forKey: .moeSpecs)
+        qkNorm = try c.decodeIfPresent(Bool.self, forKey: .qkNorm)
+            ?? c.decodeIfPresent(Bool.self, forKey: .useQKNorm)
+            ?? false
     }
 
     private static func firstInt(
@@ -317,6 +324,7 @@ extension PHOTONConfiguration {
         try c.encodeIfPresent(moeSpecs, forKey: .moeSpecs)
         try c.encode(decodingMode, forKey: .decodingMode)
         try c.encode(recursiveLossAlpha, forKey: .recursiveLossAlpha)
+        try c.encode(qkNorm, forKey: .qkNorm)
     }
 }
 
