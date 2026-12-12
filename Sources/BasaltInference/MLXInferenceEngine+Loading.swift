@@ -227,7 +227,7 @@ extension MLXInferenceEngine {
     }
 
     static func validateLoadedModel(_ model: any LanguageModel, modelPath: String) throws(BasaltError) {
-        guard let deepseek = model as? DeepseekV3Model else { return }
+        guard let deepseek = model as? any LatentMLACacheModel else { return }
         do {
             try deepseek.prepare()
         } catch {

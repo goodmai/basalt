@@ -1,0 +1,240 @@
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXNN
+import Testing
+@testable import BasaltCore
+@testable import BasaltInference
+
+@Suite("Track T2 DeepseekV3 Metal decode boost parity (#1307, #228)", .serialized)
+struct DeepseekV3BoostTests {
+    private static func copyIntoBasalt(_ stock: DeepseekV3Model, configData: Data, quantized: Bool) throws -> BasaltDeepseekV3Model {
+        let cfg = try JSONDecoder.json5().decode(BasaltDeepseekV3Configuration.self, from: configData)
+        let fast = BasaltDeepseekV3Model(cfg)
+        let weights = Dictionary(uniqueKeysWithValues: stock.parameters().flattened())
+        let sanitized = fast.sanitize(weights: weights)
+        if quantized {
+            quantize(model: fast, groupSize: 32, bits: 4, mode: .affine) { path, _ in
+                sanitized["\(path).scales"] != nil
+            }
+        }
+        try fast.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+        fast.train(false)
+        try fast.prepare()
+        eval(fast)
+        return fast
+    }
+
+    @Test("DeepseekV3MoEGateKernel matches stock sigmoid top-k routing with exact expert indices and weights",
+          arguments: [(8, 2, true, Float(1.0), 1), (64, 4, true, Float(1.0), 1), (64, 4, false, Float(2.5), 11), (128, 8, true, Float(1.5), 4)])
+    func moeGateKernelParity(spec: (Int, Int, Bool, Float, Int)) {
+        let (experts, topK, normProb, scale, rows) = spec
+        let (logits, bias) = withRandomState(MLXRandom.RandomState(seed: 2026)) {
+            (
+                MLXRandom.normal([1, rows, experts]).asType(.float32),
+                (MLXRandom.normal([experts]) * 0.1).asType(.float32)
+            )
+        }
+        #expect(DeepseekV3MoEGateKernel.canUse(logits: logits, bias: bias, nGroup: 1, topK: topK))
+        let (actualIdx, actualW) = DeepseekV3MoEGateKernel.run(
+            logits: logits, bias: bias, topK: topK, normTopkProb: normProb, routedScalingFactor: scale
+        )
+        let orig = sigmoid(logits)
+        let biased = orig + bias
+        let refIdx = argPartition(-biased, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
+        var refW = takeAlong(orig, refIdx, axis: -1)
+        if topK > 1, normProb {
+            refW = refW / refW.sum(axis: -1, keepDims: true)
+        }
+        refW = refW * scale
+        eval(actualIdx, actualW, refIdx, refW)
+        let gotI = actualIdx.reshaped(rows, topK).asArray(UInt32.self).map(Int.init)
+        let gotW = actualW.reshaped(rows, topK).asArray(Float.self)
+        let expI = refIdx.reshaped(rows, topK).asArray(Int32.self).map(Int.init)
+        let expW = refW.reshaped(rows, topK).asArray(Float.self)
+        for row in 0 ..< rows {
+            let base = row * topK
+            let gotMap = Dictionary(uniqueKeysWithValues: (0 ..< topK).map { (gotI[base + $0], gotW[base + $0]) })
+            let expMap = Dictionary(uniqueKeysWithValues: (0 ..< topK).map { (expI[base + $0], expW[base + $0]) })
+            #expect(Set(gotMap.keys) == Set(expMap.keys), "row \(row) expert set mismatch")
+            for (k, v) in expMap {
+                #expect(abs((gotMap[k] ?? -999) - v) < 1e-5, "row \(row) expert \(k) weight drift")
+            }
+        }
+    }
+
+    @Test("BasaltDeepseekV3Model matches stock MLXLLM DeepseekV3Model across float, quantized, low-rank Q, and combined kv_b_proj variants",
+          arguments: [LatentMLA.Variant.base, .lowRankQuery, .quantizedPerHead, .quantizedCombined])
+    func basaltDeepseekV3MatchesStock(variant: LatentMLA.Variant) throws {
+        let configData = try LatentMLA.config(variant)
+        let stock = try LatentMLA.model(variant)
+        if variant == .base {
+            quantize(model: stock, groupSize: 32, bits: 4, mode: .affine) { _, module in
+                module is Linear || module is SwitchLinear
+            }
+            eval(stock)
+        }
+        let isQuant = variant == .base || variant == .quantizedPerHead || variant == .quantizedCombined
+        let fast = try Self.copyIntoBasalt(stock, configData: configData, quantized: isQuant)
+
+        let prompt = LatentMLA.prompt(18)
+        let stockCache = try stock.newCache(parameters: nil)
+        let fastCache = try fast.newCache(parameters: nil)
+        var stockLast = stock(MLXArray(prompt)[.newAxis], cache: stockCache).asType(.float32)
+        var fastLast = fast(MLXArray(prompt)[.newAxis], cache: fastCache).asType(.float32)
+        let prefillGap = LatentMLA.relativeGap(fastLast, stockLast)
+        #expect(prefillGap < 2e-3, "\(variant) prefill gap \(prefillGap)")
+        #expect(argMax(fastLast, axis: -1).asArray(Int32.self) == argMax(stockLast, axis: -1).asArray(Int32.self))
+
+        var stockTokens: [Int32] = []
+        var fastTokens: [Int32] = []
+        for _ in 0 ..< 16 {
+            let sTok = argMax(stockLast[0, -1], axis: -1).item(Int32.self)
+            let fTok = argMax(fastLast[0, -1], axis: -1).item(Int32.self)
+            stockTokens.append(sTok)
+            fastTokens.append(fTok)
+            stockLast = stock(MLXArray([sTok])[.newAxis], cache: stockCache).asType(.float32)
+            fastLast = fast(MLXArray([fTok])[.newAxis], cache: fastCache).asType(.float32)
+            let stepGap = LatentMLA.relativeGap(fastLast, stockLast)
+            #expect(stepGap < 2e-3, "\(variant) decode gap \(stepGap)")
+        }
+        #expect(fastTokens == stockTokens)
+    }
+
+    @Test("BasaltDeepseekV3Model invalidates fused weight packs on parameter update (DJ-13)")
+    func deepseekV3InvalidationFreshness() throws {
+        let configData = try LatentMLA.config(.base)
+        let stock = try LatentMLA.model(.base)
+        let fast = try Self.copyIntoBasalt(stock, configData: configData, quantized: false)
+        let prompt = MLXArray(LatentMLA.prompt(6))[.newAxis]
+        let tok = MLXArray([Int32(5)])[.newAxis]
+
+        let cacheA = try fast.newCache(parameters: nil)
+        _ = fast(prompt, cache: cacheA)
+        let before = fast(tok, cache: cacheA).asType(.float32)
+        eval(before)
+
+        let origWeight = fast.model.layers[0].selfAttn.qProj!.weight
+        let bumped = origWeight + MLXArray(Float(0.25), dtype: origWeight.dtype)
+        try fast.update(parameters: ModuleParameters.unflattened([("model.layers.0.self_attn.q_proj.weight", bumped)]), verify: .noUnusedKeys)
+
+        let cacheB = try fast.newCache(parameters: nil)
+        _ = fast(prompt, cache: cacheB)
+        let after = fast(tok, cache: cacheB).asType(.float32)
+        eval(after)
+        let diff = abs(after - before).max().item(Float.self)
+        #expect(diff > 1e-3, "expected logits to reflect updated q_proj weight, diff=\(diff)")
+    }
+}
+
+@Suite("Track T3 FLUNG Metal decode boost parity (#1307, #228)", .serialized)
+struct FLUNGBoostTests {
+    @Test("FLUNG precomputed modulation schedule matches live mod1/mod2 and invalidates on weight update (DJ-13)")
+    func flungPrecomputedModulationParityAndInvalidation() throws {
+        let model = try FLUNGModelTests.makeTinyModel(seed: 1307, json: FLUNGModelTests.tinyUpstreamConfigJSON)
+        let states = withRandomState(MLXRandom.RandomState(seed: 42)) {
+            MLXRandom.normal([1, 4, model.configuration.inputDim]).asType(.float32)
+        }
+        let prompt = MLXArray([Int32(1), 2, 3, 4])[.newAxis]
+        let liveCache = try model.newFlowCache()
+        model.prefillAlignedPrefix(tokens: prompt, cache: liveCache, positionOffset: 0)
+        let ts = FLUNGFlowTokenIterator.descentGrid(
+            steps: model.configuration.flowSteps, tMin: model.configuration.samplingProfile.tMin)
+        let tStart = ts[1]
+        let tNext = ts[2]
+        let a = min(Float(1), max(Float(0), Float(1) - model.configuration.samplingProfile.sdeGamma * max(Float(0), tStart - tNext)))
+        let effT = Float(1) - a * (Float(1) - tStart)
+        let liveOut = model.predictBlockFlow(
+            states: states, timestep: effT, tRef: tNext, selfCond: states, cache: liveCache, positionOffset: 4)
+        eval(liveOut.logits)
+
+        model.prepareFlowSchedule(dtype: .float32)
+        let cachedCache = try model.newFlowCache()
+        model.prefillAlignedPrefix(tokens: prompt, cache: cachedCache, positionOffset: 0)
+        let fastOut = model.predictBlockFlow(
+            states: states, timestep: effT, tRef: tNext, selfCond: states, cache: cachedCache, positionOffset: 4)
+        eval(fastOut.logits)
+
+        let gap = abs(fastOut.logits - liveOut.logits).max().item(Float.self)
+        #expect(gap < 1e-4, "precomputed modulation drift \(gap)")
+        #expect(argMax(fastOut.logits, axis: -1).asArray(Int32.self) == argMax(liveOut.logits, axis: -1).asArray(Int32.self))
+        #expect(cachedCache.first?.offset == 4)
+
+        let origMod = model.blocks[0].mod1.lin.weight
+        let bumpedMod = origMod + MLXArray(Float(0.25), dtype: origMod.dtype)
+        try model.update(parameters: ModuleParameters.unflattened([("blocks.0.mod1.lin.weight", bumpedMod)]), verify: .noUnusedKeys)
+        let mutatedOut = model.predictBlockFlow(
+            states: states, timestep: effT, tRef: tNext, selfCond: states, cache: cachedCache, positionOffset: 4)
+        eval(mutatedOut.logits)
+        #expect(abs(mutatedOut.logits - fastOut.logits).max().item(Float.self) > 1e-3)
+    }
+
+    @Test("FLUNG zero-copy KVCacheSimple read-only prefix preserves prefix state across steps")
+    func flungZeroCopyPrefixKVCacheParity() throws {
+        let model = try FLUNGModelTests.makeTinyModel(seed: 1308, json: FLUNGModelTests.tinyUpstreamConfigJSON)
+        let prompt = MLXArray([Int32(4), 9, 12, 17, 23, 31])[.newAxis]
+        let cache = try model.newFlowCache()
+        model.prefillAlignedPrefix(tokens: prompt, cache: cache, positionOffset: 0)
+        let savedPrefix = cache.map { $0.state.map { $0 + MLXArray(Float(0), dtype: $0.dtype) } }
+        eval(savedPrefix.flatMap { $0 })
+
+        let statesA = withRandomState(MLXRandom.RandomState(seed: 7)) {
+            MLXRandom.normal([1, 4, model.configuration.inputDim]).asType(.float32)
+        }
+        let statesB = withRandomState(MLXRandom.RandomState(seed: 8)) {
+            MLXRandom.normal([1, 4, model.configuration.inputDim]).asType(.float32)
+        }
+        let outA = model.predictBlockFlow(states: statesA, timestep: 0.5, tRef: 0.4, selfCond: statesA, cache: cache, positionOffset: 6)
+        eval(outA.logits)
+        let outB = model.predictBlockFlow(states: statesB, timestep: 0.4, tRef: 0.3, selfCond: statesB, cache: cache, positionOffset: 6)
+        eval(outB.logits)
+
+        #expect(cache.allSatisfy { $0.offset == 6 })
+        for (layerIdx, layerCache) in cache.enumerated() {
+            for (tensorIdx, tensor) in layerCache.state.enumerated() {
+                let diff = abs(tensor - savedPrefix[layerIdx][tensorIdx]).max().item(Float.self)
+                #expect(diff == 0, "prefix KV layer \(layerIdx) tensor \(tensorIdx) mutated: \(diff)")
+            }
+        }
+    }
+
+    @Test("FLUNGTopPKernel matches exact full-vocab topPMaskedProbabilities, argmax, top1Prob, and expectedState (#228)",
+          arguments: [(512, DType.float32), (512, DType.bfloat16)])
+    func flungTopPKernelParity(spec: (Int, DType)) throws {
+        let (vocab, dtype) = spec
+        let bigVocabJSON = FLUNGModelTests.tinyUpstreamConfigJSON.replacingOccurrences(
+            of: "\"vocab_size\": 256", with: "\"vocab_size\": \(vocab)")
+        let model = try FLUNGModelTests.makeTinyModel(seed: 1309, json: bigVocabJSON)
+        let logits = withRandomState(MLXRandom.RandomState(seed: 99)) {
+            (MLXRandom.normal([1, 6, vocab]) * 2.5).asType(dtype)
+        }
+        #expect(FLUNGTopPKernel.canUse(logits: logits))
+        let top = FLUNGTopPKernel.run(logits: logits, temperature: 0.3, topP: 0.9)
+        let gathered = model.cleanStateFromIds(top.topIndices)
+        let kernelExpected = sum(
+            top.topWeights.asType(gathered.dtype).expandedDimensions(axis: -1) * gathered,
+            axis: -2
+        ).asType(.float32)
+
+        let table = try #require(model.normalizedEmbeddingTable())
+        let fullProbs = FLUNGFlowTokenIterator.topPMaskedProbabilities(logits, temperature: 0.3, topP: 0.9)
+        let fullExpected = matmul(fullProbs.asType(table.dtype), table).asType(.float32)
+        let fullIds = argMax(logits, axis: -1)[0]
+        let rawSoftmax = softmax(logits.asType(.float32) / Float(0.3), axis: -1)
+        let fullTop1Prob = MLX.max(rawSoftmax, axis: -1)[0]
+        eval(kernelExpected, top.argmaxIds, top.top1Probs, fullExpected, fullIds, fullTop1Prob)
+
+        #expect(top.argmaxIds.asArray(UInt32.self).map(Int32.init) == fullIds.asArray(Int32.self))
+        let probGap = abs(top.top1Probs - fullTop1Prob).max().item(Float.self)
+        #expect(probGap < 1e-4, "top1Prob drift \(probGap)")
+        let stateGap = abs(kernelExpected - fullExpected).max().item(Float.self)
+        #expect(stateGap < 1e-3, "expectedState drift \(stateGap)")
+
+        let stops: Set<Int> = [255]
+        #expect(FLUNGFlowTokenIterator.effectiveObservedPrefix([10, 20, 255, 77, 88], stopTokenIds: stops, stepIndex: 1) == [10, 20, 255])
+        #expect(FLUNGFlowTokenIterator.effectiveObservedPrefix([255, 1, 2], stopTokenIds: stops, stepIndex: 2) == [255, 1, 2])
+        #expect(FLUNGFlowTokenIterator.effectiveObservedPrefix([255, 1, 2], stopTokenIds: stops, stepIndex: 4) == [255])
+        #expect(FLUNGFlowTokenIterator.convergedPrefixLength(ids: [1, 2, 3, 4], probs: [0.99, 0.97, 0.80, 0.99], posStable: [2, 3, 2, 2]) == 2)
+    }
+}

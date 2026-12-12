@@ -15,18 +15,15 @@ final class FLUNGRMSNorm: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let xFloat = x.asType(.float32)
-        let rrms = rsqrt(mean(xFloat * xFloat, axis: -1, keepDims: true) + eps)
-        let normed = (xFloat * rrms).asType(x.dtype)
         let weight = scale.dtype == x.dtype ? scale : scale.asType(x.dtype)
-        return normed * weight
+        return MLXFast.rmsNorm(x, weight: weight, eps: eps)
     }
 }
 
 final class FLUNGGatedActivation: Module, UnaryLayer {
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let parts = x.split(parts: 2, axis: -1)
-        return silu(parts[0]) * parts[1]
+        return compiledSiluProduct(parts[0], parts[1])
     }
 }
 
@@ -146,6 +143,14 @@ final class FLUNGSelfAttention: Module {
                 queries: queries, keys: keys, values: values,
                 cache: cache, scale: scale, mask: mask
             )
+        } else if let simple = cache as? KVCacheSimple, simple.offset > 0 {
+            let blockLen = keys.dim(2)
+            let (allKeys, allValues) = simple.update(keys: keys, values: values)
+            output = MLXFast.scaledDotProductAttention(
+                queries: queries, keys: allKeys, values: allValues,
+                scale: scale, mask: mask
+            )
+            simple.trim(blockLen)
         } else {
             let (allKeys, allValues) = Self.mergedReadOnlyPrefix(keys: keys, values: values, cache: cache)
             output = MLXFast.scaledDotProductAttention(
@@ -217,21 +222,20 @@ final class FLUNGBlock: Module {
 
     func callAsFunction(
         _ x: MLXArray,
-        tCond: MLXArray,
+        modulation: FLUNGBlockModulation,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
         cache: KVCache?,
         commitToCache: Bool,
         positionOffset: Int? = nil
     ) -> MLXArray {
-        let (shift1, scale1, gate1) = mod1(tCond)
-        let one1 = MLXArray(Float(1), dtype: scale1.dtype)
-        let attnIn = MLXFast.layerNorm(x, weight: nil, bias: nil, eps: eps) * (one1 + scale1) + shift1
-        let h = x + gate1 * attn(
+        let attnNorm = MLXFast.layerNorm(x, weight: nil, bias: nil, eps: eps)
+        let attnIn = flungCompiledScaleShift(attnNorm, modulation.onePlusScale1, modulation.shift1)
+        let attnOut = attn(
             attnIn, mask: mask, cache: cache, commitToCache: commitToCache, positionOffset: positionOffset)
-        let (shift2, scale2, gate2) = mod2(tCond)
-        let one2 = MLXArray(Float(1), dtype: scale2.dtype)
-        let mlpIn = MLXFast.layerNorm(h, weight: nil, bias: nil, eps: eps) * (one2 + scale2) + shift2
-        return h + gate2 * applyMLP(mlpIn)
+        let h = flungCompiledGatedResidual(x, modulation.gate1, attnOut)
+        let mlpNorm = MLXFast.layerNorm(h, weight: nil, bias: nil, eps: eps)
+        let mlpIn = flungCompiledScaleShift(mlpNorm, modulation.onePlusScale2, modulation.shift2)
+        return flungCompiledGatedResidual(h, modulation.gate2, applyMLP(mlpIn))
     }
 
     private func applyMLP(_ x: MLXArray) -> MLXArray {
@@ -290,6 +294,7 @@ public final class FLUNGModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
     public let configuration: FLUNGConfiguration
+    let fastDecodeCache = FLUNGModulationCache()
 
     @ModuleInfo(key: "embed_table") var embedTable: Embedding?
     @ModuleInfo(key: "self_cond_proj") var selfCondProj: Linear?
@@ -361,7 +366,24 @@ public final class FLUNGModel: Module, LLMModel, KVCacheDimensionProvider {
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         let mapped = FLUNGCheckpoint.sanitize(weights, config: configuration)
         FlintModel.quantizeModulesMatchingPackedWeights(in: self, weights: mapped)
+        invalidateCompiledTraces()
         return mapped
+    }
+
+    @discardableResult
+    public override func update(
+        parameters: ModuleParameters,
+        verify: VerifyUpdate,
+        path: [String] = [],
+        modulePath: [String] = []
+    ) throws -> Self {
+        invalidateCompiledTraces()
+        return try super.update(parameters: parameters, verify: verify, path: path, modulePath: modulePath)
+    }
+
+    public override func updateModule(key: String, _ value: Any) throws {
+        invalidateCompiledTraces()
+        try super.updateModule(key: key, value)
     }
 }
 
@@ -411,12 +433,17 @@ extension FLUNGModel {
         positionOffset: Int? = nil
     ) -> MLXArray {
         var h = embedInputs(states, selfCond: condition.selfCond)
-        let tCond = timeConditioning(timestep: condition.timestep, tRef: condition.tRef, dtype: h.dtype)
+        let cachedMods = training ? nil : fastDecodeCache.lookup(
+            timestep: condition.timestep, tRef: condition.tRef, dtype: h.dtype)
+        let tCond = cachedMods == nil
+            ? computeTimeConditioning(timestep: condition.timestep, tRef: condition.tRef, dtype: h.dtype)
+            : nil
         let resolvedMask = mask ?? createAttentionMask(h: h, cache: cache?.first)
         for (index, block) in blocks.enumerated() {
             let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
+            let mod = cachedMods?[index] ?? FLUNGBlockModulation.live(block: block, tCond: tCond!)
             h = block(
-                h, tCond: tCond, mask: resolvedMask,
+                h, modulation: mod, mask: resolvedMask,
                 cache: layerCache, commitToCache: commitToCache, positionOffset: positionOffset)
         }
         return MLXFast.layerNorm(h, weight: nil, bias: nil, eps: configuration.rmsNormEps)
@@ -439,7 +466,7 @@ extension FLUNGModel {
         return x
     }
 
-    private func timeConditioning(timestep: Float, tRef: Float?, dtype: DType) -> MLXArray {
+    func computeTimeConditioning(timestep: Float, tRef: Float?, dtype: DType) -> MLXArray {
         var cond = timeEmbed(timestep: timestep, dtype: dtype)
         if let tRef, let refTimeEmbed, timestep != 0.0 {
             cond = cond + refTimeEmbed(timestep: tRef, dtype: dtype)
@@ -458,119 +485,6 @@ extension FLUNGModel {
             return quantized.scales.dtype.isFloatingPoint ? quantized.scales.dtype : fallback
         }
         return embedding.weight.dtype.isFloatingPoint ? embedding.weight.dtype : fallback
-    }
-}
-
-extension FLUNGModel: FLUNGBlockFlowPredictor {
-    public var blockSize: Int { configuration.blockSize }
-
-    public func newFlowCache() throws -> [any KVCache] {
-        try newCache(parameters: nil)
-    }
-
-    public static func makeBlockBidirectionalMask(
-        promptLength: Int,
-        blockSize: Int,
-        totalLength: Int
-    ) -> MLXArray {
-        guard totalLength > 0 else { return MLXArray.zeros([0, 0], type: Bool.self) }
-        let clampedPrompt = min(max(0, promptLength), totalLength)
-        let safeBlock = max(1, blockSize)
-        var limits = [Int32](repeating: 0, count: totalLength)
-        for row in 0 ..< totalLength {
-            if row < clampedPrompt {
-                limits[row] = Int32(row + 1)
-            } else {
-                let blockIdx = (row - clampedPrompt) / safeBlock
-                limits[row] = Int32(min(totalLength, clampedPrompt + (blockIdx + 1) * safeBlock))
-            }
-        }
-        let cols = MLXArray(Int32(0) ..< Int32(totalLength))[.newAxis, 0...]
-        let rowLimits = MLXArray(limits)[0..., .newAxis]
-        return cols .< rowLimits
-    }
-
-    public func prefillPrefix(tokens: MLXArray, cache: [any KVCache]) {
-        prefillAlignedPrefix(tokens: tokens, cache: cache, positionOffset: nil)
-    }
-
-    public func prefillAlignedPrefix(tokens: MLXArray, cache: [any KVCache], positionOffset: Int?) {
-        let batch = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
-        guard batch.dim(1) > 0 else { return }
-        let clean = cleanStateFromIds(batch)
-        let cond = FLUNGForwardCondition(timestep: 0.0, selfCond: configuration.selfConditioning ? clean : nil)
-        _ = forwardHidden(
-            states: clean, condition: cond, mask: nil, cache: cache, commitToCache: true, positionOffset: positionOffset)
-        if !cache.isEmpty { eval(cache) }
-    }
-
-    public func commitBlock(tokens: MLXArray, cache: [any KVCache]) {
-        commitAlignedBlock(tokens: tokens, cache: cache, positionOffset: nil)
-    }
-
-    public func commitAlignedBlock(tokens: MLXArray, cache: [any KVCache], positionOffset: Int?) {
-        let batch = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
-        guard batch.dim(1) > 0 else { return }
-        let clean = cleanStateFromIds(batch)
-        let cond = FLUNGForwardCondition(timestep: 0.0, selfCond: configuration.selfConditioning ? clean : nil)
-        _ = forwardHidden(
-            states: clean, condition: cond,
-            mask: MLXFast.ScaledDotProductAttentionMaskMode.none,
-            cache: cache, commitToCache: true, positionOffset: positionOffset
-        )
-        if !cache.isEmpty { eval(cache) }
-    }
-
-    public func predictBlockLogits(
-        probabilities: MLXArray,
-        timestep: Float,
-        cache: [any KVCache]?
-    ) -> MLXArray {
-        let probs = probabilities.ndim == 2 ? probabilities.expandedDimensions(axis: 0) : probabilities
-        let hidden = forwardHidden(
-            states: softEmbed(probs), condition: FLUNGForwardCondition(timestep: timestep),
-            mask: MLXFast.ScaledDotProductAttentionMaskMode.none,
-            cache: cache, commitToCache: false
-        )
-        return projectLogits(hidden)
-    }
-
-    public func predictBlockFlow(
-        states: MLXArray,
-        timestep: Float,
-        tRef: Float? = nil,
-        selfCond: MLXArray? = nil,
-        cache: [any KVCache]?,
-        positionOffset: Int? = nil
-    ) -> (logits: MLXArray, flowResidual: MLXArray?) {
-        let cond = FLUNGForwardCondition(timestep: timestep, tRef: tRef, selfCond: selfCond)
-        let hidden = forwardHidden(
-            states: states, condition: cond,
-            mask: MLXFast.ScaledDotProductAttentionMaskMode.none,
-            cache: cache, commitToCache: false, positionOffset: positionOffset
-        )
-        return (projectLogits(hidden), flowVelocityHead?(hidden))
-    }
-
-    public func forwardFullSequence(
-        tokens: MLXArray,
-        promptLength: Int,
-        timestep: Float = 0.0,
-        blockSize: Int? = nil
-    ) -> MLXArray {
-        let batch = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
-        let maskArray = Self.makeBlockBidirectionalMask(
-            promptLength: promptLength,
-            blockSize: blockSize ?? configuration.blockSize,
-            totalLength: batch.dim(1)
-        )
-        let clean = cleanStateFromIds(batch)
-        let cond = FLUNGForwardCondition(timestep: timestep, selfCond: configuration.selfConditioning ? clean : nil)
-        let hidden = forwardHidden(
-            states: clean, condition: cond,
-            mask: .array(maskArray), cache: nil, commitToCache: false
-        )
-        return projectLogits(hidden)
     }
 }
 
