@@ -117,6 +117,11 @@ Before writing a custom kernel, measure the stock MLX graph (or `mlx_lm.generate
 - If stock MLX is **faster** than Basalt, you have an architectural overhead, host sync, missing `MLX.compile`, or suboptimal dtype/layout — fix that first before writing MSL.
 - If stock MLX matches Basalt and sits below `eta = 0.85` (or wastes bandwidth on extra passes), proceed to Section 2.
 
+### 1.6 Consolidation-First Multi-Worker Execution Architecture
+When optimizing multiple model families or issues in parallel on a single Mac, **never** run full Release builds, full TSan suites, or multi-model Gate C sweeps independently inside every isolated worker workspace:
+1. **Worker Phase (`<= 2` concurrent Swift-compiling workers):** Each worker runs `metal_boost_memory.py roofline`, implements strictly scoped code/kernels, and verifies **only** fast incremental Debug build (`-warnings-as-errors`), targeted `--filter` `#228` parity tests, a short (`<= 30s`) isolated micro-bench proving the win, and static gates (`check_no_new_comments.swift`, `check_size_limits.swift`, `defect_journal.swift scan`).
+2. **Consolidation Phase (1 shared PR workspace & 1 warm `.build/`):** Rebase the completed worker commits onto a single consolidated branch off `main@origin` (preferring an existing warm `.build/` workspace to avoid cold 400–500s Release rebuilds). Run **one** combined Debug/TSan verification, **one** `swift build -c release -Xswiftc -warnings-as-errors --product Basalt`, and **one** unified Gate C real-model sweep across all touched models and HF packs before opening the consolidated PR.
+
 ---
 
 ## 2. The 5 Proven 2×–5× Apple Silicon Metal Boost Patterns
