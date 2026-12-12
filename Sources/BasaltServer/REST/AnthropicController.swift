@@ -26,11 +26,15 @@ extension AnthropicController {
             if let problem = dto.thinkingBudgetProblem { throw pipeline.rejection(.badRequest, problem) }
             let tools = try pipeline.tools(in: ChatPipeline.object(in: data))
             let stream = dto.stream == true
+            let controlTokenPolicy = try pipeline.parsed { () throws(BasaltError) in
+                try ControlTokenPolicy.parseREST(user: dto.controlTokensPolicy, system: dto.systemControlTokensPolicy)
+            }
             let prepared = try pipeline.prepare(ChatPipeline.Input(
                 chat: try pipeline.parsed { () throws(BasaltError) in try Self.chatMessages(system: dto.system, messages: dto.messages) },
                 maxTokens: dto.effectiveMaxTokens, sampling: dto.sampling(try pipeline.antiRepetition(body.antiRepetition, bodyBytes: data.count)),
                 reasoningEffort: dto.effectiveReasoningEffort, tools: tools, thinkingBudget: dto.thinkingBudget,
-                responseFormat: nil, model: dto.model, stream: stream, reservesThinking: dto.thinkingBudget == nil), headers: request.headers)
+                responseFormat: nil, model: dto.model, stream: stream, reservesThinking: dto.thinkingBudget == nil,
+                controlTokenPolicy: controlTokenPolicy), headers: request.headers)
             if stream { try await pipeline.admitStream(prepared.request) }
             let model = dto.model ?? modelId
             return await pipeline.respond(to: prepared, stream: stream) { chunks in

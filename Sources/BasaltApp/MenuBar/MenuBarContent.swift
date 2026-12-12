@@ -14,8 +14,7 @@ public struct MenuBarContent: View {
         VStack(alignment: .leading, spacing: 10) {
             statusHeader
             if let update = model.update {
-                Link("Update available: \(update.version)", destination: update.url)
-                    .font(.callout)
+                updateCard(update)
             }
             Divider()
             menuRow("New Conversation", systemImage: "square.and.pencil") { show { model.newConversation() } }
@@ -81,6 +80,39 @@ public struct MenuBarContent: View {
                 .controlSize(.small)
                 .adaptiveGlassButton()
         }
+    }
+
+    private func updateCard(_ update: AvailableUpdate) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Update available: \(update.version)", systemImage: "arrow.down.circle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+            HStack(spacing: 8) {
+                Button {
+                    show { model.showingReleaseNotes = true }
+                } label: {
+                    Text("What's New…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor, in: .capsule)
+                }
+                .buttonStyle(.plain)
+                Link(destination: update.url) {
+                    Text("Download")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(.quaternary, in: .capsule)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.accentColor.opacity(0.08), in: .rect(cornerRadius: 10))
     }
 
     private func menuRow(_ title: LocalizedStringKey, systemImage: String, action: @escaping () -> Void) -> some View {

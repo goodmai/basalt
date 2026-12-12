@@ -26,7 +26,16 @@ public struct RootView: View {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaBar(edge: .top) {
-                    EngineStatusBar(model: model)
+                    VStack(spacing: 0) {
+                        EngineStatusBar(model: model)
+                        if let update = model.visibleUpdate {
+                            UpdateBannerView(
+                                update: update,
+                                onWhatsNew: { model.showingReleaseNotes = true },
+                                onDismiss: { model.dismissUpdate() }
+                            )
+                        }
+                    }
                 }
         }
         .onAppear {
@@ -35,6 +44,13 @@ public struct RootView: View {
             }
         }
         .onChange(of: model.selection) { _, id in restored = id?.raw.uuidString ?? "" }
+        .sheet(isPresented: $model.showingReleaseNotes) {
+            if let update = model.update {
+                ReleaseNotesSheet(update: update) {
+                    model.showingReleaseNotes = false
+                }
+            }
+        }
     }
 
     @ViewBuilder

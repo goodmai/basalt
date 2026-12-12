@@ -194,10 +194,11 @@ extension MLXInferenceEngine {
             let transcribes = await loaded.perform { $0.model is any SpeechRecognitionModel }
             let steering = await Self.reasoningEffortSteering(in: loaded)
             let tucker3dCodecs = try Self.loadTucker3DCodecs(at: source)
+            let resolvedProfile = ModelProfileRegistry.profile(forModelAt: modelPath)
             let facts = ModelFacts(
-                profile: ModelProfileRegistry.profile(forModelAt: modelPath),
+                profile: resolvedProfile,
                 samplingDefaults: SamplingDefaults(generationConfig: ModelCache.generationConfig(at: directory)),
-                controlTokens: ControlTokenGuard(modelDirectory: directory),
+                controlTokens: ControlTokenGuard(modelDirectory: directory, profileName: resolvedProfile.name, modelType: modelType),
                 fingerprint: promptCacheDisk == nil ? nil : PromptCacheDiskStore.fingerprint(modelDirectory: source),
                 description: modelPath, hasMTPDrafter: drafts, mtpDrafterKeepsState: keepsState, expertReserve: await Self.expertReserve(loaded), capabilities: capabilities ?? .conservative,
                 imageToken: Self.imageToken(in: modelConfig),

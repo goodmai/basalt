@@ -18,6 +18,9 @@ extension OpenAIController {
             let detailBudget = try pipeline.parsed { () throws(BasaltError) in
                 try Self.imageDetailBudget(dto.messages, overridden: dto.imageTokenBudget != nil)
             }
+            let controlTokenPolicy = try pipeline.parsed { () throws(BasaltError) in
+                try ControlTokenPolicy.parseREST(user: dto.controlTokensPolicy, system: dto.systemControlTokensPolicy)
+            }
             let model = dto.model ?? modelId
             let prepared = try pipeline.prepare(ChatPipeline.Input(
                 chat: chat, maxTokens: dto.maxTokens,
@@ -26,7 +29,8 @@ extension OpenAIController {
                 responseFormat: format, model: dto.model, stream: stream,
                 enableThinking: dto.thinkingSwitch, reservesThinking: true,
                 imageTokenBudget: dto.imageTokenBudget, imageDetailBudget: detailBudget,
-                templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix), headers: request.headers)
+                templateVerification: dto.chatTemplateKwargs?.verification, assistantPrefix: dto.assistantPrefix,
+                controlTokenPolicy: controlTokenPolicy), headers: request.headers)
             if anti.xrayTrace == true, !stream {
                 if request.headers[APIKeyAuthenticator<BasicRequestContext>.budgetKeyHeader] != nil {
                     throw pipeline.rejection(.forbidden, "Forbidden: virtual keys cannot request xray_trace attribution.")
@@ -73,6 +77,8 @@ extension OpenAIController {
         var chatTemplateKwargs: ChatTemplateKwargs? = nil
         var seed: Int64? = nil
         var assistantPrefix: String? = nil
+        var controlTokensPolicy: String? = nil
+        var systemControlTokensPolicy: String? = nil
 
         var thinkingSwitch: Bool? { enableThinking ?? chatTemplateKwargs?.enableThinking }
 
@@ -112,6 +118,8 @@ extension OpenAIController {
             case imageTokenBudget = "image_token_budget"
             case chatTemplateKwargs = "chat_template_kwargs"
             case assistantPrefix = "assistant_prefix"
+            case controlTokensPolicy = "control_tokens_policy"
+            case systemControlTokensPolicy = "system_control_tokens_policy"
         }
 
         func sampling(_ antiRepetition: ChatPipeline.AntiRepetition) -> ChatPipeline.Sampling {

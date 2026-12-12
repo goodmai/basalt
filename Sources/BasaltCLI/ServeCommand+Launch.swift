@@ -99,6 +99,7 @@ extension ServeCommand {
         sampling.configure(&configuration)
         promptCache.configure(&configuration)
         speculative.configure(&configuration)
+        controlTokens.configure(&configuration)
         (configuration.kvPrecision, configuration.kvZones) = (kvCache.bits?.fixedPrecision, kvCache.zones)
         (configuration.kvHeadSplit, configuration.questTopK) = (kvCache.headSplit, kvCache.questTopK)
         configuration.ropeYarn = kvCache.ropeYarn

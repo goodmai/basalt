@@ -39,6 +39,14 @@ struct ChatCommand: AsyncParsableCommand {
 
     @OptionGroup var promptCacheDisk: PromptCacheDiskOptions
 
+    @OptionGroup var controlTokens: ControlTokenOptions
+
+    @Flag(name: .long, help: "Display release notes and exit")
+    var changelog: Bool = false
+
+    @Option(name: .customLong("changelog-version"), help: "Show release notes for a specific version")
+    var changelogVersion: String?
+
     func validate() throws {
         try KVCacheOptions.validateRopeYarn(ropeYarn)
         try promptCacheDisk.validate(sessionLog: sessionLog)
@@ -69,6 +77,10 @@ struct ChatCommand: AsyncParsableCommand {
     private static let logger = BasaltLogger(module: "ChatCommand")
 
     mutating func run() async throws {
+        if changelog || changelogVersion != nil {
+            try await ChangelogCommand.display(ChangelogRequest(version: changelogVersion))
+            return
+        }
         BasaltLogger.globalLevel = logLevel.basaltLevel
         Self.logger.trace("ChatCommand started.")
         let (sessionId, history) = try startingSession()
@@ -96,21 +108,12 @@ struct ChatCommand: AsyncParsableCommand {
         print("Goodbye!")
     }
 
-    private func startingSession() throws -> (session: String, history: [ChatMessageInput]) {
-        let sessionId = "chat-" + ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime])
-            .replacingOccurrences(of: ":", with: "")
-        guard let resume else { return (sessionId, []) }
-        let logDirectory = sessionLogDir.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? SessionLogWriter.defaultDirectory
-        let resumed = try Self.resumed(resume, in: logDirectory)
-        log("Resuming \(bold(resumed.session)) with \(resumed.history.count) earlier messages")
-        return resumed
-    }
-
     private func loadedOrchestrator(sessionLog writer: SessionLogWriter?) async throws -> ModelOrchestratorActor<MLXInferenceEngine> {
         let resolvedPath = try await resolveModelPath()
 
         var configuration = EngineConfiguration.standard
         configuration.ropeYarn = ropeYarn
+        controlTokens.configure(&configuration)
         let engine = MLXInferenceEngine(configuration, promptCacheDisk: try promptCacheDisk.store())
         let orchestrator = ModelOrchestratorActor(engine: engine, maxTokens: Self.orchestratorMaxTokens(for: maxTokens), sessionLog: writer)
 
@@ -219,6 +222,16 @@ struct ChatCommand: AsyncParsableCommand {
 
 @available(macOS 10.15, macCatalyst 13, iOS 13, tvOS 13, watchOS 6, *)
 extension ChatCommand {
+    func startingSession() throws -> (session: String, history: [ChatMessageInput]) {
+        let sessionId = "chat-" + ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate, .withTime])
+            .replacingOccurrences(of: ":", with: "")
+        guard let resume else { return (sessionId, []) }
+        let logDirectory = sessionLogDir.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) } ?? SessionLogWriter.defaultDirectory
+        let resumed = try Self.resumed(resume, in: logDirectory)
+        log("Resuming \(bold(resumed.session)) with \(resumed.history.count) earlier messages")
+        return resumed
+    }
+
     static func orchestratorMaxTokens(for maxTokens: Int) -> Int {
         GenerationRequest(prompt: "", maxTokens: maxTokens).reservingThinking().maxTokens ?? maxTokens
     }

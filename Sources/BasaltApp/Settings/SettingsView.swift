@@ -5,13 +5,20 @@ import SwiftUI
 
 public struct SettingsView: View {
     let keychain: KeychainClient
+    let model: AppModel?
     let restart: @MainActor ([String]) async -> Void
 
-    public init(keychain: KeychainClient, restart: @escaping @MainActor ([String]) async -> Void = { _ in }) { (self.keychain, self.restart) = (keychain, restart) }
+    public init(
+        keychain: KeychainClient,
+        model: AppModel? = nil,
+        restart: @escaping @MainActor ([String]) async -> Void = { _ in }
+    ) {
+        (self.keychain, self.model, self.restart) = (keychain, model, restart)
+    }
 
     public var body: some View {
         TabView {
-            Tab("General", systemImage: "gearshape") { GeneralSettings() }
+            Tab("General", systemImage: "gearshape") { GeneralSettings(model: model) }
             Tab("Engine", systemImage: "cpu") { EngineSettings(restart: restart) }
             Tab("Cloud Keys", systemImage: "key") { CloudKeySettings(keychain: keychain) }
         }
@@ -20,18 +27,26 @@ public struct SettingsView: View {
 }
 
 struct GeneralSettings: View {
-    @AppStorage("model") private var model = AppModel.defaultModel
+    let model: AppModel?
+    @AppStorage("model") private var selectedModel = AppModel.defaultModel
     @AppStorage("quickAsk") private var quickAsk = true
     @AppStorage(UpdateCheck.enabledKey) private var checkUpdates = true
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    @State private var standaloneUpdate: AvailableUpdate?
+    @State private var standaloneChecking = false
+    @State private var standaloneStatus: UpdateNoticeState.CheckStatus = .idle
+    @State private var showingReleaseNotes = false
+
+    private var activeUpdate: AvailableUpdate? { model?.update ?? standaloneUpdate }
+    private var isChecking: Bool { model?.isCheckingForUpdate ?? standaloneChecking }
+    private var checkStatus: UpdateNoticeState.CheckStatus { model?.updateNotice.checkStatus ?? standaloneStatus }
 
     var body: some View {
         Form {
-            TextField("Model", text: $model)
+            TextField("Model", text: $selectedModel)
             Text("The engine loads this model at its next start.").font(.caption).foregroundStyle(.secondary)
             Toggle("Quick ask on ⌥Space", isOn: $quickAsk)
-            Toggle("Check GitHub for new versions once a day", isOn: $checkUpdates)
             Toggle("Open at login", isOn: $openAtLogin)
                 .onChange(of: openAtLogin) { _, on in
                     do {
@@ -42,8 +57,75 @@ struct GeneralSettings: View {
                     }
                 }
             if let loginError { Text(loginError).font(.caption).foregroundStyle(.red) }
+            Section("Updates") {
+                LabeledContent("Current version") {
+                    Text(verbatim: "v\(HealthResponse.version)").monospaced()
+                }
+                Toggle("Check GitHub for new versions once a day", isOn: $checkUpdates)
+                HStack(spacing: 10) {
+                    Button("Check for Updates Now") {
+                        Task { await checkNow() }
+                    }
+                    .disabled(isChecking)
+                    if isChecking {
+                        ProgressView().controlSize(.small)
+                    }
+                    if activeUpdate != nil {
+                        Button("What's New…") { showingReleaseNotes = true }
+                    }
+                }
+                statusView
+            }
         }
         .padding(20)
+        .sheet(isPresented: $showingReleaseNotes) {
+            if let update = activeUpdate {
+                ReleaseNotesSheet(update: update) {
+                    showingReleaseNotes = false
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusView: some View {
+        switch checkStatus {
+        case .idle:
+            if let last = model?.lastUpdateCheck {
+                Text("Last checked: \(last.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case .checking:
+            Text("Checking for updates…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .upToDate:
+            Text("Up to date")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .updateAvailable(let version):
+            Text("Update available: \(version)")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+        case .failed:
+            Text("Could not check for updates.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func checkNow() async {
+        if let model {
+            await model.checkForUpdate(force: true)
+            return
+        }
+        standaloneChecking = true
+        standaloneStatus = .checking
+        let found = await UpdateCheck.latest()
+        standaloneChecking = false
+        standaloneUpdate = found
+        standaloneStatus = found.map { .updateAvailable($0.version) } ?? .upToDate
     }
 }
 

@@ -15,6 +15,9 @@ private final class MainActorCallback<Value: Sendable> {
 @Observable @MainActor
 public final class AppModel {
     public static let defaultModel = "mlx-community/gemma-4-12B-it-qat-4bit"
+    public nonisolated static func defaultCloudEnvironment() -> [String: String] {
+        CloudKeys.environment(defaults: .standard, keychain: .live())
+    }
 
     public private(set) var engine = EngineState()
     public private(set) var engineLog: [String] = []
@@ -25,7 +28,8 @@ public final class AppModel {
     public var selection: ConversationID?
     public internal(set) var chats: [ConversationID: ChatStore] = [:]
     public internal(set) var quickAsk: ChatStore?
-    public private(set) var update: AvailableUpdate?
+    public internal(set) var updateNotice = UpdateNoticeState()
+    public var showingReleaseNotes = false
     public internal(set) var latestComposeEvent: ComposeStreamEvent?
     public let monitor: MonitorStore
     public let library: LibraryStore
@@ -39,8 +43,10 @@ public final class AppModel {
     public var model: String { library.state.models.first(where: \.isLoaded)?.id ?? configuredModel }
     @ObservationIgnored private var listening = false
     @ObservationIgnored var composeEventsTask: Task<Void, Never>?
+    @ObservationIgnored var updateCheckEpoch: UInt64 = 0
 
     @ObservationIgnored public var answered: @MainActor (ConversationSnapshot) -> Void = { _ in }
+    @ObservationIgnored public var updateFound: @MainActor (AvailableUpdate) -> Void = { _ in }
 
     public init(
         launch: HelperLaunch,
@@ -48,7 +54,7 @@ public final class AppModel {
         storeURL: URL?,
         environment: EngineEnvironment = .live,
         drafts: DraftStore = .defaults(),
-        cloudEnvironment: @escaping @Sendable () -> [String: String] = { CloudKeys.environment(defaults: .standard, keychain: .live()) }
+        cloudEnvironment: @escaping @Sendable () -> [String: String] = AppModel.defaultCloudEnvironment
     ) throws {
         let supervisor = EngineSupervisor(launch: launch, environment: environment)
         (self.supervisor, self.configuredModel, self.drafts, self.cloudEnvironment) = (supervisor, model, drafts, cloudEnvironment)
@@ -104,13 +110,6 @@ public final class AppModel {
         composeEventsTask?.cancel()
         composeEventsTask = nil
         await supervisor.shutdown()
-    }
-
-    public func checkForUpdate(defaults: UserDefaults = .standard, now: Date = Date(), fetch: @Sendable () async -> AvailableUpdate? = { await UpdateCheck.latest() }) async {
-        guard defaults.object(forKey: UpdateCheck.enabledKey) as? Bool ?? true,
-              UpdateCheck.due(last: defaults.object(forKey: UpdateCheck.lastKey) as? Date, now: now) else { return }
-        defaults.set(now, forKey: UpdateCheck.lastKey)
-        update = await fetch()
     }
 
     public func readyEndpoint(within limit: Duration = .seconds(180)) async -> EngineEndpoint? {

@@ -168,6 +168,8 @@ extension AnthropicController {
         let topK: Int?
         let speculativeLookup: Bool?
         let grammarJumpForward: Bool?
+        var controlTokensPolicy: String? = nil
+        var systemControlTokensPolicy: String? = nil
 
         enum CodingKeys: String, CodingKey {
             case model, messages, system, temperature, stream, thinking
@@ -179,6 +181,8 @@ extension AnthropicController {
             case topK = "top_k"
             case speculativeLookup = "speculative_lookup"
             case grammarJumpForward = "grammar_jump_forward"
+            case controlTokensPolicy = "control_tokens_policy"
+            case systemControlTokensPolicy = "system_control_tokens_policy"
         }
 
         var effectiveMaxTokens: Int { maxTokens ?? 8192 }

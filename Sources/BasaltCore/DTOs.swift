@@ -1,9 +1,5 @@
 import Foundation
 
-// MARK: — Request DTOs
-
-/// A function the model may call (an OpenAI `function` tool). The JSON-Schema of its
-/// parameters is kept as JSON text so the request stays Codable and Sendable.
 public struct ToolDefinition: Codable, Sendable, Equatable {
     public let name: String
     public let description: String?
@@ -16,7 +12,6 @@ public struct ToolDefinition: Codable, Sendable, Equatable {
     }
 }
 
-/// A call the model made: a call id, the function name, and its arguments as JSON text.
 public struct ToolCallOutput: Codable, Sendable, Equatable {
     public let id: String
     public let name: String
@@ -126,6 +121,7 @@ public struct GenerationRequest: Codable, Sendable {
     public var imageTokenBudget: Int? = nil
     public var imageDetailBudget: Int? = nil
     public var templateVerification: Bool? = nil
+    public var controlTokenPolicy: ControlTokenPolicy? = nil
 
     public var templateContext: [String: any Sendable] {
         var context = ocrMode?.templateContext ?? [:]
@@ -141,7 +137,7 @@ public struct GenerationRequest: Codable, Sendable {
         case dryMultiplier, dryBase, dryAllowedLength, drySequenceBreakers, xtcThreshold, xtcProbability
         case logprobs
         case topLogprobs = "top_logprobs"
-        case reasoningLoopThreshold, reasoningRepetitionPenalty
+        case reasoningLoopThreshold, reasoningRepetitionPenalty, controlTokenPolicy
     }
 
     public init(
