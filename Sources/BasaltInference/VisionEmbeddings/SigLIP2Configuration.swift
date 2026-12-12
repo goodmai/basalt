@@ -99,7 +99,7 @@ struct SigLIPTextRuntimeConfig: Sendable, Equatable {
             textConfig.padTokenId,
             Self.exactTokenId("<pad>", tokenizer: tokenizer),
             Self.exactTokenId("</s>", tokenizer: tokenizer),
-            kind == .siglip ? min(1, max(0, vocab - 1)) : 0,
+            (kind == .siglip || kind == .siglipText) ? min(1, max(0, vocab - 1)) : 0,
         ]
         let padId = candidates.compactMap { $0 }.first { (0 ..< vocab).contains($0) } ?? 0
         let eosId = eosName.flatMap { Self.exactTokenId($0, tokenizer: tokenizer) }
@@ -187,5 +187,26 @@ struct SigLIP2Configuration: Sendable, Equatable {
             return SigLIP2Configuration(kind: kind, vision: vision, text: text)
         }
         return SigLIP2Configuration(kind: kind, vision: vision, text: nil)
+    }
+
+    static func decodeTextOnly(from data: Data, path: String) throws(BasaltError) -> SigLIP2TextConfiguration {
+        let root: RawRoot
+        do {
+            root = try JSONDecoder.json5().decode(RawRoot.self, from: data)
+        } catch {
+            throw .modelConfigurationInvalid(path: path, reason: "invalid SigLIP text config.json: \(error.localizedDescription)")
+        }
+        let textConfig: SigLIP2TextConfiguration
+        if let nested = root.textConfig {
+            textConfig = nested
+        } else {
+            do {
+                textConfig = try JSONDecoder.json5().decode(SigLIP2TextConfiguration.self, from: data)
+            } catch {
+                throw .modelConfigurationInvalid(path: path, reason: "invalid SigLIP text config: \(error.localizedDescription)")
+            }
+        }
+        try textConfig.validate(path: path)
+        return textConfig
     }
 }

@@ -30,6 +30,12 @@ extension EmbeddingService {
             throw .modelConfigurationInvalid(path: directory.path, reason: reason)
         }
         let modelType = config["model_type"] as? String ?? ""
+        if modelType == ModernBERTConfiguration.modelType {
+            let modernBert = try await ModernBERTContainer.load(id: id, directory: resolvedDir)
+            let readme = (try? String(contentsOf: resolvedDir.appending(component: "README.md"), encoding: .utf8)) ?? ""
+            let truncates = readme.localizedCaseInsensitiveContains("matryoshka") || readme.contains("MRL")
+            return (.modernBert(modernBert), EmbeddingModelInfo(id: id, task: .embedding, truncatesDimensions: truncates))
+        }
         if VisionEmbeddingModelKind.resolve(modelType: modelType) != nil {
             let vision = try await VisionEmbeddingContainer.load(id: id, directory: resolvedDir)
             return (.vision(vision), EmbeddingModelInfo(id: id, task: .embedding, truncatesDimensions: false))

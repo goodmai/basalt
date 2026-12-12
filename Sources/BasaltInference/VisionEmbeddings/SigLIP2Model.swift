@@ -127,7 +127,8 @@ enum SigLIP2Sanitizer {
 
     private static func transformedWeight(key: String, value: MLXArray, isMLXFormat: Bool) -> MLXArray {
         if key == "vision_model.embeddings.patch_embedding.weight", value.ndim == 4 {
-            let isAlreadyNHWC = isMLXFormat || (value.dim(3) == 3 && value.dim(1) != 3)
+            let isAlreadyNHWC = (value.dim(3) == 3 && value.dim(1) != 3)
+                || (value.dim(3) == 3 && value.dim(1) == 3 && isMLXFormat)
             let nhwc = isAlreadyNHWC ? value : value.transposed(0, 2, 3, 1)
             return nhwc.reshaped(nhwc.dim(0), -1)
         }

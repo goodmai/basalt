@@ -80,6 +80,19 @@ struct VisionPreprocessorConfig: Sendable, Equatable {
         }
     }
 
+    static func defaultDINOv2(_ config: DINOv2ViTConfiguration) -> VisionPreprocessorConfig {
+        VisionPreprocessorConfig(
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+            scaleBeforeNormalize: 1.0,
+            targetHeight: config.imageSize,
+            targetWidth: config.imageSize,
+            patchSize: config.patchSize,
+            maxNumPatches: config.baseNumPatches,
+            isNaFlex: false,
+            resample: .bicubic)
+    }
+
     static func defaultDINOv3(_ config: DINOv3ViTConfiguration) -> VisionPreprocessorConfig {
         VisionPreprocessorConfig(
             mean: [0.485, 0.456, 0.406],

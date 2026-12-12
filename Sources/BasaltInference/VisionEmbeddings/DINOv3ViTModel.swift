@@ -182,30 +182,36 @@ final class DINOv3ViTModel: Module, BaseLanguageModel {
         self._norm.wrappedValue = LayerNorm(dimensions: config.hiddenSize, eps: config.layerNormEps)
     }
 
-    func forward(_ pixelValuesNHWC: MLXArray) -> (lastHiddenState: MLXArray, poolerOutput: MLXArray) {
+    func forwardFeatures(_ pixelValuesNHWC: MLXArray) -> VisionTokenFeatures {
         let (embedded, gridHeight, gridWidth) = embeddings(pixelValuesNHWC)
         let (cos, sin) = rope.sinCos(gridHeight: gridHeight, gridWidth: gridWidth)
-        let prefixCount = 1 + config.numRegisterTokens
+        let regCount = config.numRegisterTokens
+        let prefixCount = 1 + regCount
         var hidden = embedded
         for layer in layers {
             hidden = layer(hidden, cos: cos, sin: sin, numPrefixTokens: prefixCount)
         }
         let sequenceOutput = norm(hidden)
-        let pooled = sequenceOutput[0..., 0, 0...]
-        return (sequenceOutput, pooled)
+        let clsToken = sequenceOutput[0..., 0, 0...]
+        let registers: MLXArray? = regCount > 0 ? sequenceOutput[0..., 1 ..< prefixCount, 0...] : nil
+        let patches = sequenceOutput[0..., prefixCount..., 0...]
+        let patchGrid = patches.reshaped(pixelValuesNHWC.dim(0), gridHeight, gridWidth, config.hiddenSize)
+        return VisionTokenFeatures(
+            lastHiddenState: sequenceOutput,
+            clsToken: clsToken,
+            registerTokens: registers,
+            patchTokens: patches,
+            patchGrid: patchGrid,
+            poolerOutput: clsToken)
+    }
+
+    func forward(_ pixelValuesNHWC: MLXArray) -> (lastHiddenState: MLXArray, poolerOutput: MLXArray) {
+        let features = forwardFeatures(pixelValuesNHWC)
+        return (features.lastHiddenState, features.poolerOutput)
     }
 
     func forwardPatchGrid(_ pixelValuesNHWC: MLXArray) -> MLXArray {
-        let (embedded, gridHeight, gridWidth) = embeddings(pixelValuesNHWC)
-        let (cos, sin) = rope.sinCos(gridHeight: gridHeight, gridWidth: gridWidth)
-        let prefixCount = 1 + config.numRegisterTokens
-        var hidden = embedded
-        for layer in layers {
-            hidden = layer(hidden, cos: cos, sin: sin, numPrefixTokens: prefixCount)
-        }
-        let sequenceOutput = norm(hidden)
-        let patches = sequenceOutput[0..., prefixCount..., 0...]
-        return patches.reshaped(pixelValuesNHWC.dim(0), gridHeight, gridWidth, config.hiddenSize)
+        forwardFeatures(pixelValuesNHWC).patchGrid
     }
 
     func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {

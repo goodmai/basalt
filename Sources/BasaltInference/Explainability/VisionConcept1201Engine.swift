@@ -55,8 +55,8 @@ extension VisionEmbeddingContainer: VisionConceptAttributing {
                 modelId: modelId, visionModel: net.visionModel, prepared: prepared,
                 request: request, textFeatures: nil
             )
-        case .dinov3:
-            throw .invalidRequestStructure(details: "vision_concepts requires a SigLIP-2 model, got DINOv3 '\(modelId)'")
+        case .dinov2, .dinov3, .siglip2Text:
+            throw .invalidRequestStructure(details: "vision_concepts requires a SigLIP-2 vision or dual-encoder model, got '\(modelId)'")
         }
     }
 }
