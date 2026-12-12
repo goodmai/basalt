@@ -62,4 +62,19 @@ enum AnswerNotifications {
         (content.title, content.body) = (conversation.title.isEmpty ? "Basalt answered" : conversation.title, String(answer.prefix(240)))
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: conversation.id.raw.uuidString, content: content, trigger: nil))
     }
+
+    static func postUpdate(_ update: AvailableUpdate) {
+        guard available else { return }
+        let content = UNMutableNotificationContent()
+        content.title = String(localized: "Basalt \(update.version) is available")
+        content.body = update.notes.isEmpty
+            ? String(localized: "Open Basalt to view release notes and download.")
+            : String(update.notes.prefix(180))
+        let request = UNNotificationRequest(
+            identifier: "basalt-update-\(update.version)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
 }

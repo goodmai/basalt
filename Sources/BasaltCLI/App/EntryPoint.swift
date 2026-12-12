@@ -20,6 +20,8 @@ public struct BasaltCLI: AsyncParsableCommand {
           basalt serve --model mlx-community/…               Start inference server
           basalt chat  --model mlx-community/…               Interactive chat
           basalt ocr page.pdf --model mlx-community/GLM-OCR-bf16  PDF or image to Markdown
+          basalt --changelog                                  Display latest release notes
+          basalt --no-update-check <command>                  Skip automatic release check
         RECOMMENDED MODELS (by RAM)
           mlx-community/gemma-4-e2b-it-4bit               Gemma 4 2B   ~2.7 GB
           mlx-community/Qwen3.5-4B-4bit                   Qwen3.5 4B   ~3.0 GB
@@ -98,6 +100,7 @@ public struct BasaltCLI: AsyncParsableCommand {
             SolverCommand.self,
             WSCCommand.self,
             RingWorkerCommand.self,
+            ChangelogCommand.self,
         ],
         defaultSubcommand: ChatCommand.self
     )

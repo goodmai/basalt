@@ -57,11 +57,12 @@ extension MLXInferenceEngine {
         let continued = request.messages.flatMap(ChatMessageInput.splittingPrefill)
         let prefill = continued.flatMap { $0.prefill.isEmpty ? nil : $0.prefill }
         let requestedPolicy = Self.reasoningPolicy(request: request, defaultReasoningEffort: configuration.reasoningEffort)
-        let policy = prefill.map { Self.opensThinking($0) ? requestedPolicy : .disabled } ?? requestedPolicy
         let audio = try await checkAudio(request.messages, container: container)
-        let rawTurns = (continued?.turns ?? request.messages).flatMap { $0.isEmpty ? nil : controlTokens.neutralize($0) }
-        try Self.validateVerificationPrecondition(request: request, turns: rawTurns)
-        let turns = rawTurns.map { profile.turns($0, for: policy) }.map { audio?.marked($0) ?? $0 }
+        let inputTurns = (continued?.turns ?? request.messages).flatMap { $0.isEmpty ? nil : $0 }
+        let guarded = try prepareControlTokens(request: request, turns: inputTurns, requestedPolicy: requestedPolicy)
+        let policy = prefill.map { Self.opensThinking($0) ? guarded.reasoning : .disabled } ?? guarded.reasoning
+        try Self.validateVerificationPrecondition(request: request, turns: guarded.turns)
+        let turns = guarded.turns.map { profile.turns($0, for: policy) }.map { audio?.marked($0) ?? $0 }
         let templateContext = profile.templateContext(for: policy).merging(request.templateContext) { $1 }
         let context = templateContext.isEmpty ? nil : templateContext
         let budget = request.imageTokenBudget
@@ -70,10 +71,10 @@ extension MLXInferenceEngine {
         }
         var draft: Draft
         var anchorTurns: [ChatMessageInput] = []
-        if turns == nil, request.prompt.contains("<|turn|>") || request.prompt.contains("<|channel|>") {
-            draft = ({ UserInput(prompt: $0) }, "raw", Self.normalizedRawPrompt(request.prompt, stripTrailing: profile.stripsTrailingPromptWhitespace))
+        if let rawPrompt = guarded.rawPrompt {
+            draft = ({ UserInput(prompt: $0) }, "raw", rawPrompt)
         } else {
-            anchorTurns = turns ?? profile.turns(controlTokens.neutralize([ChatMessageInput(role: .user, text: Self.normalizedRawPrompt(request.prompt, stripTrailing: profile.stripsTrailingPromptWhitespace))]), for: policy)
+            anchorTurns = turns ?? []
             draft = drafting("native", anchorTurns)
         }
         try faults.check(.tokenize)
@@ -442,6 +443,48 @@ extension MLXInferenceEngine {
                 await self.relay(relay, inputs, into: continuation)
             }
             continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+extension MLXInferenceEngine {
+    func prepareControlTokens(
+        request: GenerationRequest,
+        turns: [ChatMessageInput]?,
+        requestedPolicy: ReasoningPolicy
+    ) throws(BasaltError) -> (turns: [ChatMessageInput]?, rawPrompt: String?, reasoning: ReasoningPolicy) {
+        let tokenPolicy = request.controlTokenPolicy ?? configuration.controlTokenPolicy
+        if let turns {
+            let processed = try controlTokens.process(turns, policy: tokenPolicy)
+            logControlTokenReport(processed.report)
+            let reasoning = Self.resolvedReasoning(requestedPolicy, extracted: processed.report.extractedReasoningPolicy)
+            return (processed.messages, nil, reasoning)
+        }
+        let normalized = Self.normalizedRawPrompt(request.prompt, stripTrailing: profile.stripsTrailingPromptWhitespace)
+        if tokenPolicy.userAction != .reject,
+           request.prompt.contains("<|turn|>") || request.prompt.contains("<|channel|>") {
+            return (nil, normalized, requestedPolicy)
+        }
+        let processed = try controlTokens.process(prompt: normalized, role: .user, policy: tokenPolicy)
+        logControlTokenReport(processed.report)
+        let reasoning = Self.resolvedReasoning(requestedPolicy, extracted: processed.report.extractedReasoningPolicy)
+        return ([ChatMessageInput(role: .user, text: processed.text)], nil, reasoning)
+    }
+
+    private static func resolvedReasoning(
+        _ requested: ReasoningPolicy,
+        extracted: ReasoningPolicy?
+    ) -> ReasoningPolicy {
+        guard requested == .modelDefault, let extracted else { return requested }
+        return extracted
+    }
+
+    private func logControlTokenReport(_ report: ControlTokenScanReport) {
+        guard report.hasDetections else { return }
+        if report.detections.allSatisfy({ $0.actionTaken == .allow }) {
+            logger.debug("Control tokens allowed: \(report.summary)")
+        } else {
+            logger.info("Control tokens processed: \(report.summary)")
         }
     }
 }

@@ -97,6 +97,8 @@ struct ServeCommand: AsyncParsableCommand {
 
     @OptionGroup var thinking: ThinkingOptions
 
+    @OptionGroup var controlTokens: ControlTokenOptions
+
     @OptionGroup var reasoningMonitor: ReasoningMonitorOptions
 
     @OptionGroup var network: ServeNetworkOptions

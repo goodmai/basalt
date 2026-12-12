@@ -314,10 +314,17 @@ extension ServeConfigFile {
 
 extension BasaltCLI {
     public static func configuredArguments(_ arguments: [String] = Array(CommandLine.arguments.dropFirst())) -> [String] {
+        let prepared = CLIUpdatePolicy.preprocess(arguments)
         do {
-            return try ServeConfigFile.expand(arguments)
+            return try ServeConfigFile.expand(prepared.arguments)
         } catch {
             exit(withError: error)
         }
+    }
+
+    public static func runEntryPoint(_ rawArguments: [String] = Array(CommandLine.arguments.dropFirst())) async {
+        let session = CLIUpdateNotifier.startIfEligible(CLIUpdateNotifier.Config(arguments: rawArguments))
+        await main(configuredArguments(rawArguments))
+        await CLIUpdateNotifier.finish(session)
     }
 }

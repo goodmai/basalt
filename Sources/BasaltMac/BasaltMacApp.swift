@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         (self.services, NSApplication.shared.servicesProvider) = (services, services)
         model.answered = { AnswerNotifications.post($0) }
+        model.updateFound = { AnswerNotifications.postUpdate($0) }
         AnswerNotifications.request()
         let quickAsk = QuickAskController(model: model) { [weak self] in
             self?.openMain?()
@@ -105,7 +106,7 @@ struct BasaltMacApp: App {
             MenuBarLabel(delegate: delegate)
         }
         .menuBarExtraStyle(.window)
-        Settings { SettingsView(keychain: .live()) { arguments in await delegate.model?.switchEngine(arguments, forceRestart: true) } }
+        Settings { SettingsView(keychain: .live(), model: delegate.model) { arguments in await delegate.model?.switchEngine(arguments, forceRestart: true) } }
     }
 
     static func makeModel() -> AppModel? {
