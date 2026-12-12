@@ -301,6 +301,21 @@ struct TSV3TranspositionSearchTests {
             #expect(bVerified.solveRate >= 0.5)
         }
     }
+
+    @Test("TS-20 Rubik preset enables canonical child pruning, full root expansion, and 1.80 heuristic weight")
+    func ts20RubikPresetCanonicalAndFullRootExpansion() throws {
+        let preset = TranspositionSearchConfig.ts20RubikPreset(maxEvalNodes: 48)
+        #expect(preset.mode == .weightedAStar && preset.pruneNonCanonicalChildren && preset.expandAllRootActions)
+        #expect(preset.topActs == 12 && abs(preset.wHeuristic - 1.80) < 1e-6 && preset.maxEvalNodes == 48)
+
+        let rubikCtx = Self.buildContext(spec: RubikCube.spec, goalTokens: RubikCube().goalTokens(solverToMove: true), seed: 53)
+        var cube = RubikCube()
+        cube.apply(1)
+        cube.apply(6)
+        let res = try SolverTranspositionSearch.search(state: cube, context: rubikCtx, config: preset)
+        #expect(res.mode == .weightedAStar && cube.legalMask.contains(res.chosenAction))
+        #expect(res.expansions >= 18 && res.expansions <= 48)
+    }
 }
 
 extension TSV3TranspositionSearchTests {
