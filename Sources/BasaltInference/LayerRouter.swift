@@ -111,6 +111,6 @@ struct LayerRouter {
         } else {
             return nil
         }
-        return hc.mix(hyper3D).mixed.reshaped(1, hc.hiddenSize)
+        return hc.mixOnly(hyper3D).reshaped(1, hc.hiddenSize)
     }
 }

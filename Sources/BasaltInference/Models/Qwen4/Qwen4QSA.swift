@@ -271,15 +271,14 @@ package final class Qwen4QSAIndexer: Module {
         let s = hiddenStates.dim(1)
         let qk = indexQKProj(hiddenStates)
         let qDim = nHeads * headDim
-        let qRaw = qk[0..., 0..., ..<qDim].reshaped(b, s, nHeads, headDim)
         let kRaw = qk[0..., 0..., qDim...]
-        let qRot = Qwen4RotaryEmbedding.apply(to: qLayerNorm(qRaw), cos: cos, sin: sin, unsqueezeAxis: 2)
-
         let compressed = compressedBlocks(kRaw: kRaw, cos: cos, sin: sin, batch: b, cache: cache)
         let totalPositions = pastOffset + s
         guard totalPositions > tokenBudget + compressRatio - 1, let compressed else {
             return s == 1 ? .none : .causal
         }
+        let qRaw = qk[0..., 0..., ..<qDim].reshaped(b, s, nHeads, headDim)
+        let qRot = Qwen4RotaryEmbedding.apply(to: qLayerNorm(qRaw), cos: cos, sin: sin, unsqueezeAxis: 2)
         let boolMask = sparseMask(
             queries: qRot,
             compressedKeys: compressed,
@@ -461,6 +460,7 @@ package final class Qwen4Attention: Module {
             attended = Qwen4ForwardProbe.applyHeadMask(attended, layerIdx: layerIdx, probe: probe)
         }
         let out = attended.transposed(0, 2, 1, 3).reshaped(b, s, numHeads * headDim)
-        return oProj(out * sigmoid(gate))
+        let gated = training ? (out * sigmoid(gate)) : compiledQwen4MulSigmoid(out, gate)
+        return oProj(gated)
     }
 }

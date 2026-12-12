@@ -230,6 +230,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
 }
 
 extension ExpertSlotTable {
+    public var residentCount: Int { slotOf.count }
     public var residents: [Int] { expertIn.compactMap { $0 } }
 
     public mutating func replace(_ victim: Int, with expert: Int) -> Load? {

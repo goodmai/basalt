@@ -70,6 +70,29 @@ enum MACaQFusedMatmulMSL {
             wv1 = fma(float(q1), s1, qb1);
         }
 
+        template <int BITS, int G, bool HAS_QBIASES, typename PtrW, typename PtrS, typename PtrQB>
+        inline float macaq_dot_pair64_affine(
+            PtrW w_row,
+            PtrS s_row,
+            PtrQB b_row,
+            int base,
+            int lane,
+            float xr0,
+            float xr1,
+            float xSum
+        ) {
+            const int wb0 = (base >> 5) * BITS;
+            const int g0 = (G == 64) ? (base >> 6) : (base >> 7);
+            const float s0 = float(s_row[g0]);
+            const uint q0 = macaq_extract_aligned32<BITS>(w_row, wb0, lane);
+            const uint q1 = macaq_extract_aligned32<BITS>(w_row, wb0 + BITS, lane);
+            const float dot_q = fma(xr1, float(q1), xr0 * float(q0));
+            if (HAS_QBIASES) {
+                return fma(dot_q, s0, xSum * float(b_row[g0]));
+            }
+            return dot_q * s0;
+        }
+
         template <int BITS, int G, bool IS_MXFP4, bool HAS_QBIASES, typename PtrW, typename PtrS, typename PtrQB>
         inline float macaq_decode_one32(
             PtrW w_row,
@@ -91,13 +114,13 @@ enum MACaQFusedMatmulMSL {
         """
 
     static let linearSource = """
-        const int M = int(shapes[0]);
-        const int N = int(shapes[1]);
-        const int K = int(shapes[2]);
-        const int WPR = int(shapes[3]);
+        const int M = int(x_shape[0]);
+        const int K = int(x_shape[1]);
+        const int N = int(w_shape[0]);
+        const int WPR = int(w_shape[1]);
         const int lane = int(thread_index_in_simdgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
-        const int n0 = (int(threadgroup_position_in_grid.y) * 4 + sg) * 4;
+        const int n0 = (int(threadgroup_position_in_grid.y) * SG_PER_TG + sg) * 4;
         const int m0 = int(threadgroup_position_in_grid.z) * MTILE;
         if (n0 >= N || m0 >= M) { return; }
         const int last = min(3, N - 1 - n0);
@@ -119,16 +142,26 @@ enum MACaQFusedMatmulMSL {
             for (int base = 0; base < K; base += 32) {
                 const int col = base + lane;
                 const float ps = float(pre_scale[col]);
-                float wv[4];
-                for (int r = 0; r < 4; ++r) {
-                    wv[r] = macaq_decode_one32<BITS, G, IS_MXFP4, HAS_QBIASES>(
-                        w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane);
-                }
-                for (int m = 0; m < MTILE; ++m) {
-                    const int mr = m0 + m;
-                    const float xv = (mr < M) ? (float(x[size_t(mr) * size_t(K) + size_t(col)]) * ps) : 0.0f;
+                if (MTILE == 1) {
+                    const float xv = float(x[size_t(m0) * size_t(K) + size_t(col)]) * ps;
                     const float xr = macaq_micro_act32(basalt_wht32_simd(xv, lane), ACT_MODE);
-                    for (int r = 0; r < 4; ++r) { acc[m][r] = fma(xr, wv[r], acc[m][r]); }
+                    for (int r = 0; r < 4; ++r) {
+                        const float wv = macaq_decode_one32<BITS, G, IS_MXFP4, HAS_QBIASES>(
+                            w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane);
+                        acc[0][r] = fma(xr, wv, acc[0][r]);
+                    }
+                } else {
+                    float wv[4];
+                    for (int r = 0; r < 4; ++r) {
+                        wv[r] = macaq_decode_one32<BITS, G, IS_MXFP4, HAS_QBIASES>(
+                            w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane);
+                    }
+                    for (int m = 0; m < MTILE; ++m) {
+                        const int mr = m0 + m;
+                        const float xv = (mr < M) ? (float(x[size_t(mr) * size_t(K) + size_t(col)]) * ps) : 0.0f;
+                        const float xr = macaq_micro_act32(basalt_wht32_simd(xv, lane), ACT_MODE);
+                        for (int r = 0; r < 4; ++r) { acc[m][r] = fma(xr, wv[r], acc[m][r]); }
+                    }
                 }
             }
         } else {
@@ -137,23 +170,49 @@ enum MACaQFusedMatmulMSL {
                 const int col1 = col0 + 32;
                 const float ps0 = float(pre_scale[col0]);
                 const float ps1 = float(pre_scale[col1]);
-                float wv0[4];
-                float wv1[4];
-                for (int r = 0; r < 4; ++r) {
-                    macaq_decode_pair64<BITS, G, IS_MXFP4, HAS_QBIASES>(
-                        w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, wv0[r], wv1[r]);
-                }
-                for (int m = 0; m < MTILE; ++m) {
-                    const int mr = m0 + m;
-                    const float x0 = (mr < M) ? (float(x[size_t(mr) * size_t(K) + size_t(col0)]) * ps0) : 0.0f;
-                    const float x1 = (mr < M) ? (float(x[size_t(mr) * size_t(K) + size_t(col1)]) * ps1) : 0.0f;
+                if (MTILE == 1) {
+                    const size_t xOff = size_t(m0) * size_t(K);
+                    const float x0 = float(x[xOff + size_t(col0)]) * ps0;
+                    const float x1 = float(x[xOff + size_t(col1)]) * ps1;
                     float xr0 = 0.0f;
                     float xr1 = 0.0f;
                     basalt_wht64_simd(x0, x1, lane, xr0, xr1);
                     xr0 = macaq_micro_act32(xr0, ACT_MODE);
                     xr1 = macaq_micro_act32(xr1, ACT_MODE);
+                    if (!IS_MXFP4 && G >= 64) {
+                        const float xSum = xr0 + xr1;
+                        for (int r = 0; r < 4; ++r) {
+                            acc[0][r] += macaq_dot_pair64_affine<BITS, G, HAS_QBIASES>(
+                                w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, xr0, xr1, xSum);
+                        }
+                    } else {
+                        for (int r = 0; r < 4; ++r) {
+                            float wv0 = 0.0f;
+                            float wv1 = 0.0f;
+                            macaq_decode_pair64<BITS, G, IS_MXFP4, HAS_QBIASES>(
+                                w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, wv0, wv1);
+                            acc[0][r] = fma(xr1, wv1, fma(xr0, wv0, acc[0][r]));
+                        }
+                    }
+                } else {
+                    float wv0[4];
+                    float wv1[4];
                     for (int r = 0; r < 4; ++r) {
-                        acc[m][r] = fma(xr1, wv1[r], fma(xr0, wv0[r], acc[m][r]));
+                        macaq_decode_pair64<BITS, G, IS_MXFP4, HAS_QBIASES>(
+                            w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, wv0[r], wv1[r]);
+                    }
+                    for (int m = 0; m < MTILE; ++m) {
+                        const int mr = m0 + m;
+                        const float x0 = (mr < M) ? (float(x[size_t(mr) * size_t(K) + size_t(col0)]) * ps0) : 0.0f;
+                        const float x1 = (mr < M) ? (float(x[size_t(mr) * size_t(K) + size_t(col1)]) * ps1) : 0.0f;
+                        float xr0 = 0.0f;
+                        float xr1 = 0.0f;
+                        basalt_wht64_simd(x0, x1, lane, xr0, xr1);
+                        xr0 = macaq_micro_act32(xr0, ACT_MODE);
+                        xr1 = macaq_micro_act32(xr1, ACT_MODE);
+                        for (int r = 0; r < 4; ++r) {
+                            acc[m][r] = fma(xr1, wv1[r], fma(xr0, wv0[r], acc[m][r]));
+                        }
                     }
                 }
             }
@@ -171,11 +230,13 @@ enum MACaQFusedMatmulMSL {
         """
 
     static let gatherSource = """
-        const int R = int(shapes[0]);
-        const int E = int(shapes[1]);
-        const int N = int(shapes[2]);
-        const int K = int(shapes[3]);
-        const int WPR = int(shapes[4]);
+        const int R = int(rhs_indices_shape[0]);
+        const int E = int(w_shape[0]);
+        const int N = int(w_shape[1]);
+        const int WPR = int(w_shape[2]);
+        const int K = int(x_shape[1]);
+        const int X_ROWS = int(x_shape[0]);
+        const int P_E = int(pre_scale_shape[0]);
         const int lane = int(thread_index_in_simdgroup);
         const int sg = int(simdgroup_index_in_threadgroup);
         const int n0 = (int(threadgroup_position_in_grid.y) * 4 + sg) * 4;
@@ -183,7 +244,8 @@ enum MACaQFusedMatmulMSL {
         if (n0 >= N || task >= R) { return; }
         const int last = min(3, N - 1 - n0);
         const int64_t e = int64_t(rhs_indices[task]);
-        if (e < 0 || e >= int64_t(E)) {
+        const int64_t pe = SEPARATE_PRE_INDICES ? int64_t(pre_indices[task]) : e;
+        if (e < 0 || e >= int64_t(E) || (PER_EXPERT_PRE && (pe < 0 || pe >= int64_t(P_E)))) {
             if (lane == 0) {
                 for (int r = 0; r <= last; ++r) {
                     out[size_t(task) * size_t(N) + size_t(n0 + r)] = static_cast<T>(0.0f);
@@ -203,8 +265,10 @@ enum MACaQFusedMatmulMSL {
             sOff[r] = ri * size_t(KG);
             bOff[r] = (IS_MXFP4 || !HAS_QBIASES) ? size_t(0) : sOff[r];
         }
-        auto p_row = PER_EXPERT_PRE ? (pre_scale + size_t(e) * size_t(K)) : pre_scale;
-        auto x_row = x + size_t(task) * size_t(K);
+        auto p_row = PER_EXPERT_PRE ? (pre_scale + size_t(pe) * size_t(K)) : pre_scale;
+        const int x_div = max(1, R / max(1, X_ROWS));
+        const int x_task = (X_ROWS == R) ? task : (task / x_div);
+        auto x_row = x + size_t(x_task) * size_t(K);
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         if (B == 32) {
             for (int base = 0; base < K; base += 32) {
@@ -226,12 +290,20 @@ enum MACaQFusedMatmulMSL {
                     float(x_row[col0]) * float(p_row[col0]),
                     float(x_row[col1]) * float(p_row[col1]),
                     lane, xr0, xr1);
-                for (int r = 0; r < 4; ++r) {
-                    float wv0 = 0.0f;
-                    float wv1 = 0.0f;
-                    macaq_decode_pair64<BITS, G, IS_MXFP4, HAS_QBIASES>(
-                        w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, wv0, wv1);
-                    acc[r] = fma(xr1, wv1, fma(xr0, wv0, acc[r]));
+                if (!IS_MXFP4 && G >= 64) {
+                    const float xSum = xr0 + xr1;
+                    for (int r = 0; r < 4; ++r) {
+                        acc[r] += macaq_dot_pair64_affine<BITS, G, HAS_QBIASES>(
+                            w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, xr0, xr1, xSum);
+                    }
+                } else {
+                    for (int r = 0; r < 4; ++r) {
+                        float wv0 = 0.0f;
+                        float wv1 = 0.0f;
+                        macaq_decode_pair64<BITS, G, IS_MXFP4, HAS_QBIASES>(
+                            w + wOff[r], scales + sOff[r], qbiases + bOff[r], base, lane, wv0, wv1);
+                        acc[r] = fma(xr1, wv1, fma(xr0, wv0, acc[r]));
+                    }
                 }
             }
         }

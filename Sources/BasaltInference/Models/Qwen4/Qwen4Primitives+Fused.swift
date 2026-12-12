@@ -25,11 +25,15 @@ enum Qwen4FusedOps {
         let totalGroups = (x.size / lastDim) * groups
         guard totalGroups > 0 else { return nil }
         let tgSize = groupWidth <= 256 ? 32 : 128
-        let params = MLXArray([Int32(totalGroups), Int32(groups), Int32(groupWidth)])
-        let epsBuf = MLXArray([eps])
         let out = qwen4RMSNormKernel(
-            [x.reshaped(totalGroups, groupWidth), weight.reshaped(lastDim), params, epsBuf],
-            template: [("T", x.dtype), ("TW", weight.dtype), ("TG", tgSize)],
+            [x.reshaped(totalGroups, groupWidth), weight.reshaped(lastDim)],
+            template: [
+                ("T", x.dtype),
+                ("TW", weight.dtype),
+                ("TG", tgSize),
+                ("GROUPS", groups),
+                ("EPS_BITS", Int(eps.bitPattern)),
+            ],
             grid: (tgSize, totalGroups, 1),
             threadGroup: (tgSize, 1, 1),
             outputShapes: [[totalGroups, groupWidth]],
@@ -58,11 +62,16 @@ enum Qwen4FusedOps {
         let rows = x.size / d
         guard rows > 0 else { return nil }
         let tgSize = d <= 256 ? 32 : 128
-        let params = MLXArray([Int32(rows), Int32(d)])
-        let epsBuf = MLXArray([eps])
         let out = qwen4RMSNormGatedKernel(
-            [x.reshaped(rows, d), gate.reshaped(rows, d), weight.reshaped(d), params, epsBuf],
-            template: [("T", x.dtype), ("TGATE", gate.dtype), ("TW", weight.dtype), ("TG", tgSize), ("USE_SIGMOID", useSigmoid)],
+            [x.reshaped(rows, d), gate.reshaped(rows, d), weight.reshaped(d)],
+            template: [
+                ("T", x.dtype),
+                ("TGATE", gate.dtype),
+                ("TW", weight.dtype),
+                ("TG", tgSize),
+                ("USE_SIGMOID", useSigmoid),
+                ("EPS_BITS", Int(eps.bitPattern)),
+            ],
             grid: (tgSize, rows, 1),
             threadGroup: (tgSize, 1, 1),
             outputShapes: [[rows, d]],
@@ -87,9 +96,8 @@ enum Qwen4FusedOps {
         let cols = hiddenSize
         let tgX = min(cols, 256)
         let gridX = ((cols + tgX - 1) / tgX) * tgX
-        let params = MLXArray([Int32(rows), Int32(hcCount), Int32(cols)])
         let out = qwen4HCMixReduceKernel(
-            [upRaw.reshaped(rows, hcCount * cols), normed.reshaped(rows, hcCount * cols), params],
+            [upRaw.reshaped(rows, hcCount, cols), normed.reshaped(rows, hcCount, cols)],
             template: [("T", upRaw.dtype)],
             grid: (gridX, rows, 1),
             threadGroup: (tgX, 1, 1),
@@ -101,7 +109,12 @@ enum Qwen4FusedOps {
         return out.reshaped(outShape)
     }
 
-    static func hcCombineGPU(hyperInput: MLXArray, sublayerOutput: MLXArray, injectionWeights: MLXArray) -> MLXArray? {
+    static func hcCombineGPU(
+        hyperInput: MLXArray,
+        sublayerOutput: MLXArray,
+        injectionWeights: MLXArray,
+        rawInjectionScale: Float? = nil
+    ) -> MLXArray? {
         guard Device.defaultDevice() == .gpu,
               supported.contains(hyperInput.dtype),
               supported.contains(sublayerOutput.dtype),
@@ -121,10 +134,15 @@ enum Qwen4FusedOps {
         let rows = b * s
         let tgX = min(hcH, 256)
         let gridX = ((hcH + tgX - 1) / tgX) * tgX
-        let params = MLXArray([Int32(rows), Int32(n), Int32(h)])
         let out = qwen4HCCombineKernel(
-            [hyperInput.reshaped(rows, hcH), sublayerOutput.reshaped(rows, h), injectionWeights.reshaped(rows, n), params],
-            template: [("T", hyperInput.dtype), ("TS", sublayerOutput.dtype), ("TI", injectionWeights.dtype)],
+            [hyperInput.reshaped(rows, hcH), sublayerOutput.reshaped(rows, h), injectionWeights.reshaped(rows, n)],
+            template: [
+                ("T", hyperInput.dtype),
+                ("TS", sublayerOutput.dtype),
+                ("TI", injectionWeights.dtype),
+                ("RAW_INJ", rawInjectionScale != nil),
+                ("INJ_SCALE_BITS", Int((rawInjectionScale ?? 1.0).bitPattern)),
+            ],
             grid: (gridX, rows, 1),
             threadGroup: (tgX, 1, 1),
             outputShapes: [[rows, hcH]],
@@ -132,7 +150,9 @@ enum Qwen4FusedOps {
         )[0]
         return out.reshaped(b, s, hcH)
     }
+}
 
+extension Qwen4FusedOps {
     static func pleGateGPU(key: MLXArray, query: MLXArray, value: MLXArray, hcCount: Int, hiddenSize: Int) -> MLXArray? {
         guard Device.defaultDevice() == .gpu,
               supported.contains(key.dtype),
@@ -151,11 +171,9 @@ enum Qwen4FusedOps {
         let slices = key.dim(0) * key.dim(1) * hcCount
         let invSqrtH = Float(1.0 / Double(hiddenSize).squareRoot())
         let tgSize = hiddenSize <= 256 ? 32 : 128
-        let params = MLXArray([Int32(slices), Int32(hcCount), Int32(hiddenSize)])
-        let scaleBuf = MLXArray([invSqrtH])
         let out = qwen4PLEGateKernel(
-            [key.reshaped(slices, hiddenSize), query.reshaped(slices, hiddenSize), value.reshaped(key.dim(0) * key.dim(1), hiddenSize), params, scaleBuf],
-            template: [("T", key.dtype), ("TG", tgSize)],
+            [key.reshaped(slices, hiddenSize), query.reshaped(slices, hiddenSize), value.reshaped(key.dim(0) * key.dim(1), hiddenSize)],
+            template: [("T", key.dtype), ("TG", tgSize), ("HC", hcCount), ("SCALE_BITS", Int(invSqrtH.bitPattern))],
             grid: (tgSize, slices, 1),
             threadGroup: (tgSize, 1, 1),
             outputShapes: [[slices, hiddenSize]],
@@ -174,9 +192,8 @@ enum Qwen4FusedOps {
         let total = a.size
         let tgX = min(total, 256)
         let gridX = ((total + tgX - 1) / tgX) * tgX
-        let params = MLXArray([Int32(total)])
         let out = qwen4AddSiluKernel(
-            [a.reshaped(total), b.reshaped(total), params],
+            [a.reshaped(total), b.reshaped(total)],
             template: [("T", a.dtype), ("TB", b.dtype)],
             grid: (gridX, 1, 1),
             threadGroup: (tgX, 1, 1),
@@ -197,11 +214,9 @@ enum Qwen4FusedOps {
         guard d > 0, d <= 1024 else { return nil }
         let rows = x.size / d
         guard rows > 0 else { return nil }
-        let params = MLXArray([Int32(rows), Int32(d)])
-        let scaleBuf = MLXArray([scale])
         let out = qwen4L2NormKernel(
-            [x.reshaped(rows, d), params, scaleBuf],
-            template: [("T", x.dtype), ("TOUT", outDType)],
+            [x.reshaped(rows, d)],
+            template: [("T", x.dtype), ("TOUT", outDType), ("SCALE_BITS", Int(scale.bitPattern))],
             grid: (32, rows, 1),
             threadGroup: (32, 1, 1),
             outputShapes: [[rows, d]],
@@ -213,17 +228,16 @@ enum Qwen4FusedOps {
 
 private let qwen4RMSNormKernel = MLXFast.metalKernel(
     name: "qwen4_rmsnorm",
-    inputNames: ["x", "w", "params", "eps_buf"],
+    inputNames: ["x", "w"],
     outputNames: ["out"],
     source: """
-        const int total_groups = int(params[0]);
-        const int groups = int(params[1]);
-        const int D = int(params[2]);
-        const float eps = float(eps_buf[0]);
+        const int total_groups = int(x_shape[0]);
+        const int D = int(x_shape[1]);
+        const float eps = as_type<float>(uint(EPS_BITS));
         const int row = int(threadgroup_position_in_grid.y);
         if (row >= total_groups) { return; }
         const int tid = int(thread_index_in_threadgroup);
-        const int g = (groups == 1) ? 0 : (row % groups);
+        const int g = (GROUPS == 1) ? 0 : (row % GROUPS);
         auto x_row = x + size_t(row) * size_t(D);
         auto w_row = w + size_t(g) * size_t(D);
         auto out_row = out + size_t(row) * size_t(D);
@@ -255,12 +269,12 @@ private let qwen4RMSNormKernel = MLXFast.metalKernel(
 
 private let qwen4RMSNormGatedKernel = MLXFast.metalKernel(
     name: "qwen4_rmsnorm_gated",
-    inputNames: ["x", "gate", "w", "params", "eps_buf"],
+    inputNames: ["x", "gate", "w"],
     outputNames: ["out"],
     source: """
-        const int rows = int(params[0]);
-        const int D = int(params[1]);
-        const float eps = float(eps_buf[0]);
+        const int rows = int(x_shape[0]);
+        const int D = int(x_shape[1]);
+        const float eps = as_type<float>(uint(EPS_BITS));
         const int row = int(threadgroup_position_in_grid.y);
         if (row >= rows) { return; }
         const int tid = int(thread_index_in_threadgroup);
@@ -299,12 +313,12 @@ private let qwen4RMSNormGatedKernel = MLXFast.metalKernel(
 
 private let qwen4HCMixReduceKernel = MLXFast.metalKernel(
     name: "qwen4_hc_mix_reduce",
-    inputNames: ["up_raw", "normed", "params"],
+    inputNames: ["up_raw", "normed"],
     outputNames: ["out"],
     source: """
-        const int rows = int(params[0]);
-        const int HC = int(params[1]);
-        const int D = int(params[2]);
+        const int rows = int(up_raw_shape[0]);
+        const int HC = int(up_raw_shape[1]);
+        const int D = int(up_raw_shape[2]);
         const int col = int(thread_position_in_grid.x);
         const int row = int(thread_position_in_grid.y);
         if (col >= D || row >= rows) { return; }
@@ -322,34 +336,37 @@ private let qwen4HCMixReduceKernel = MLXFast.metalKernel(
 
 private let qwen4HCCombineKernel = MLXFast.metalKernel(
     name: "qwen4_hc_combine",
-    inputNames: ["hyper", "sub", "inj", "params"],
+    inputNames: ["hyper", "sub", "inj"],
     outputNames: ["out"],
     source: """
-        const int rows = int(params[0]);
-        const int N = int(params[1]);
-        const int H = int(params[2]);
+        const int rows = int(hyper_shape[0]);
+        const int NH = int(hyper_shape[1]);
+        const int H = int(sub_shape[1]);
+        const int N = int(inj_shape[1]);
         const int col = int(thread_position_in_grid.x);
         const int row = int(thread_position_in_grid.y);
-        const int NH = N * H;
         if (col >= NH || row >= rows) { return; }
         const int stream = col / H;
         const int c = col - stream * H;
         const size_t outIdx = size_t(row) * size_t(NH) + size_t(col);
         const float sv = float(sub[size_t(row) * size_t(H) + size_t(c)]);
-        const float iw = float(inj[size_t(row) * size_t(N) + size_t(stream)]);
+        float iw = float(inj[size_t(row) * size_t(N) + size_t(stream)]);
+        if (RAW_INJ) {
+            const float scaled = iw * as_type<float>(uint(INJ_SCALE_BITS));
+            iw = float(static_cast<TI>(2.0f / (1.0f + exp(-scaled))));
+        }
         out[outIdx] = static_cast<T>(fma(sv, iw, float(hyper[outIdx])));
         """
 )
 
 private let qwen4PLEGateKernel = MLXFast.metalKernel(
     name: "qwen4_ple_gate",
-    inputNames: ["key", "query", "value", "params", "scale_buf"],
+    inputNames: ["key", "query", "value"],
     outputNames: ["out"],
     source: """
-        const int slices = int(params[0]);
-        const int HC = int(params[1]);
-        const int D = int(params[2]);
-        const float invSqrtH = float(scale_buf[0]);
+        const int slices = int(key_shape[0]);
+        const int D = int(key_shape[1]);
+        const float invSqrtH = as_type<float>(uint(SCALE_BITS));
         const int sIdx = int(threadgroup_position_in_grid.y);
         if (sIdx >= slices) { return; }
         const int tid = int(thread_index_in_threadgroup);
@@ -386,10 +403,10 @@ private let qwen4PLEGateKernel = MLXFast.metalKernel(
 
 private let qwen4AddSiluKernel = MLXFast.metalKernel(
     name: "qwen4_add_silu",
-    inputNames: ["a", "b", "params"],
+    inputNames: ["a", "b"],
     outputNames: ["out"],
     source: """
-        const int total = int(params[0]);
+        const int total = int(a_shape[0]);
         const int idx = int(thread_position_in_grid.x);
         if (idx >= total) { return; }
         const float bv = float(b[idx]);
@@ -400,12 +417,12 @@ private let qwen4AddSiluKernel = MLXFast.metalKernel(
 
 private let qwen4L2NormKernel = MLXFast.metalKernel(
     name: "qwen4_l2_norm",
-    inputNames: ["x", "params", "scale_buf"],
+    inputNames: ["x"],
     outputNames: ["out"],
     source: """
-        const int rows = int(params[0]);
-        const int D = int(params[1]);
-        const float scale = float(scale_buf[0]);
+        const int rows = int(x_shape[0]);
+        const int D = int(x_shape[1]);
+        const float scale = as_type<float>(uint(SCALE_BITS));
         const int row = int(threadgroup_position_in_grid.y);
         if (row >= rows) { return; }
         const int lane = int(thread_index_in_simdgroup);

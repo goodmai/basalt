@@ -143,16 +143,7 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
     }
 
     public override func callAsFunction(_ x: MLXArray) -> MLXArray {
-        if !training, levels == nil, codebook == nil, activationMode != .fp16 || rowScale != nil {
-            let spec = MACaQLayerSpec(bits: bits, groupSize: groupSize, mode: mode, hadamardBlock: hadamardBlock)
-            let inputs = MACaQFusedLinearInputs(
-                packed: MACaQPackedWeights(weight: weight, scales: scales, biases: biases),
-                preScale: preScale, spec: spec, rowScale: rowScale, bias: bias,
-                activationMode: activationMode)
-            if activationMode != .fp16 || MACaQFusedMatmul.supportsLinear(x, inputs: inputs) {
-                return MACaQFusedMatmul.linear(x, inputs: inputs)
-            }
-        }
+        if let fused = fusedLinearIfEligible(x) { return fused }
         let rotated = training
             ? MACaQFusedKernels.differentiableBlockHadamard(x, scaleVector: preScale, blockSize: hadamardBlock)
             : MACaQFusedKernels.blockHadamard(x, scaleVector: preScale, blockSize: hadamardBlock, isInverse: false)
@@ -177,6 +168,17 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
             return bias.map { scaled + $0 } ?? scaled
         }
         return super.callAsFunction(rotated)
+    }
+
+    private func fusedLinearIfEligible(_ x: MLXArray) -> MLXArray? {
+        guard !training, levels == nil, codebook == nil, activationMode != .fp16 || rowScale != nil else { return nil }
+        let spec = MACaQLayerSpec(bits: bits, groupSize: groupSize, mode: mode, hadamardBlock: hadamardBlock)
+        let inputs = MACaQFusedLinearInputs(
+            packed: MACaQPackedWeights(weight: weight, scales: scales, biases: biases),
+            preScale: preScale, spec: spec, rowScale: rowScale, bias: bias,
+            activationMode: activationMode)
+        guard activationMode != .fp16 || MACaQFusedMatmul.supportsLinear(x, inputs: inputs) else { return nil }
+        return MACaQFusedMatmul.linear(x, inputs: inputs)
     }
 
     private func applyOutputPostProcess(_ raw: MLXArray, inputDType: DType) -> MLXArray {
@@ -294,6 +296,10 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
         guard case .value(let w)? = params["weight"] else { return x }
         let numExperts = w.dim(0)
         let input = x.dtype == .float32 ? activationDType.map { x.asType($0) } ?? x : x
+        let biasArr: MLXArray? = if case .value(let b)? = params["bias"] { b } else { nil }
+        if !sortedIndices, let fused = fusedGatherIfEligible(input, indices: indices, weight: w, bias: biasArr) {
+            return fused.dtype == x.dtype ? fused : fused.asType(x.dtype)
+        }
         let rotated: MLXArray
         if training {
             rotated = MACaQFusedKernels.differentiableSwitchHadamard(
@@ -303,14 +309,26 @@ package final class MACaQSwitchLinear: SwitchLinear, Quantized {
                 input, indices: indices, preScale: preScale, blockSize: hadamardBlock, numExperts: numExperts)
         }
         var out = dispatchMatmul(rotated, indices: indices, weight: w, sortedIndices: sortedIndices)
-        if case .value(let b)? = params["bias"] {
-            let idx64 = indices.asType(.int64)
-            let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
-            let safeIdx = which(valid, idx64, Int64(0)).asType(.int32)
-            let added = out + expandedDimensions(b.take(safeIdx, axis: 0), axis: -2)
-            out = which(valid.reshaped(indices.shape + [1, 1]), added, MLXArray.zeros(added.shape, dtype: added.dtype))
+        if let biasArr {
+            out = applySwitchBias(out, indices: indices, bias: biasArr, numExperts: numExperts)
         }
         return out.dtype == x.dtype ? out : out.asType(x.dtype)
+    }
+
+    private func applySwitchBias(
+        _ out: MLXArray, indices: MLXArray, bias: MLXArray, numExperts: Int
+    ) -> MLXArray {
+        let idx64 = indices.asType(.int64)
+        let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
+        let safeIdx = which(valid, idx64, Int64(0)).asType(.int32)
+        let added = out + expandedDimensions(bias.take(safeIdx, axis: 0), axis: -2)
+        return which(valid.reshaped(indices.shape + [1, 1]), added, MLXArray.zeros(added.shape, dtype: added.dtype))
+    }
+
+    private func fusedGatherIfEligible(
+        _ input: MLXArray, indices: MLXArray, weight: MLXArray, bias: MLXArray?
+    ) -> MLXArray? {
+        nil
     }
 
     private func dispatchMatmul(

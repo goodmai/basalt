@@ -84,7 +84,7 @@ public enum BenchmarkAdapterID {
     ]
 
     public static let pureSwift: Set<String> = [
-        "arc-agi", "arc-agi-2", "basalt:translation",
+        "arc-agi", "arc-agi-2", "basalt:translation", "hfe", "humanitys-first-exam",
     ]
 
     public static let externalHarnesses: Set<String> = [

@@ -55,11 +55,42 @@ package struct MACaQFusedLinearInputs {
     }
 }
 
+package struct MACaQFusedGatherInputs {
+    package var packed: MACaQPackedWeights
+    package var preScale: MLXArray
+    package var bias: MLXArray?
+    package var preScaleIndices: MLXArray?
+    package var spec: MACaQLayerSpec
+
+    package var weight: MLXArray { packed.weight }
+    package var scales: MLXArray { packed.scales }
+    package var biases: MLXArray? { packed.biases }
+    package var groupSize: Int { spec.groupSize }
+    package var bits: Int { spec.bits }
+    package var mode: QuantizationMode { spec.quantizationMode }
+    package var hadamardBlock: Int { spec.hadamardBlock }
+
+    package init(
+        packed: MACaQPackedWeights,
+        preScale: MLXArray,
+        spec: MACaQLayerSpec,
+        bias: MLXArray? = nil,
+        preScaleIndices: MLXArray? = nil
+    ) {
+        self.packed = packed
+        self.preScale = preScale
+        self.spec = spec
+        self.bias = bias
+        self.preScaleIndices = preScaleIndices
+    }
+}
+
 package enum MACaQFusedMatmul {
     package static let supportedDTypes: Set<DType> = [.bfloat16, .float16, .float32]
     package static let supportedBlocks: Set<Int> = [32, 64]
     package static let supportedBits: Set<Int> = [2, 3, 4, 8]
     package static let supportedGroups: Set<Int> = [32, 64, 128]
+    package static let maxFP16LinearRows = 8
     static let rowsPerThreadgroup = 4
     static let outputsPerSimdgroup = 4
 
@@ -106,7 +137,7 @@ package enum MACaQFusedMatmul {
               inputs.bias.map({ isLastAxisVector($0, dim: nOut, maxRank: x.ndim) }) ?? true,
               hasValidLinearPackedShapes(inputs, k: k, nOut: nOut)
         else { return false }
-        if inputs.activationMode == .fp16 && inputs.rowScale == nil && rows > 8 {
+        if inputs.activationMode == .fp16 && inputs.rowScale == nil && rows > maxFP16LinearRows {
             return false
         }
         return true
@@ -158,7 +189,8 @@ package enum MACaQFusedMatmul {
         let rows = x.size / k
         let mTile = selectMTile(rows: rows)
         let mBlocks = (rows + mTile - 1) / mTile
-        let outputsPerThreadgroup = rowsPerThreadgroup * outputsPerSimdgroup
+        let sgPerTG = nOut <= 512 ? 2 : rowsPerThreadgroup
+        let outputsPerThreadgroup = sgPerTG * outputsPerSimdgroup
         let nGroups = (nOut + outputsPerThreadgroup - 1) / outputsPerThreadgroup
         let dummy = MLXArray.zeros([2], dtype: origType)
         let preClean = cleanDType(inputs.preScale)
@@ -166,19 +198,19 @@ package enum MACaQFusedMatmul {
         let biasesClean = inputs.packed.biases.map(cleanDType) ?? dummy
         let rowScaleClean = inputs.rowScale.map(cleanDType) ?? dummy
         let biasClean = inputs.bias.map(cleanDType) ?? dummy
-        let shapeInfo = MLXArray([Int32(rows), Int32(nOut), Int32(k), Int32(inputs.packed.weight.dim(1))])
         let out = fusedLinearKernel(
-            [x.reshaped(rows, k), inputs.packed.weight, scalesClean, biasesClean, preClean.reshaped(k), rowScaleClean.reshaped(rowScaleClean.size), biasClean.reshaped(biasClean.size), shapeInfo],
+            [x.reshaped(rows, k), inputs.packed.weight, scalesClean, biasesClean, preClean.reshaped(k), rowScaleClean.reshaped(rowScaleClean.size), biasClean.reshaped(biasClean.size)],
             template: [
                 ("T", origType), ("TP", preClean.dtype), ("TS", scalesClean.dtype),
                 ("TQB", biasesClean.dtype), ("TRS", rowScaleClean.dtype), ("TB", biasClean.dtype),
                 ("B", inputs.hadamardBlock), ("BITS", inputs.bits), ("G", inputs.groupSize),
                 ("IS_MXFP4", inputs.mode == .mxfp4), ("HAS_QBIASES", inputs.packed.biases != nil),
                 ("ACT_MODE", inputs.activationMode.kernelCode),
-                ("HAS_ROW_SCALE", inputs.rowScale != nil), ("HAS_BIAS", inputs.bias != nil), ("MTILE", mTile),
+                ("HAS_ROW_SCALE", inputs.rowScale != nil), ("HAS_BIAS", inputs.bias != nil),
+                ("MTILE", mTile), ("SG_PER_TG", sgPerTG),
             ],
-            grid: (32, nGroups * rowsPerThreadgroup, mBlocks),
-            threadGroup: (32, rowsPerThreadgroup, 1),
+            grid: (32, nGroups * sgPerTG, mBlocks),
+            threadGroup: (32, sgPerTG, 1),
             outputShapes: [[rows, nOut]],
             outputDTypes: [origType]
         )[0]
@@ -246,84 +278,109 @@ extension MACaQFusedMatmul {
     package static func supportsGather(
         _ x: MLXArray, indices: MLXArray, switchLayer: MACaQSwitchLinear, bias: MLXArray? = nil
     ) -> Bool {
-        guard isSupportedGatherKernel(x, switchLayer: switchLayer) else { return false }
-        let k = x.dim(-1)
-        let rows = x.dim(-2)
-        let numExperts = switchLayer.scales.ndim >= 1 ? switchLayer.scales.dim(0) : 0
-        let nOut = switchLayer.scales.ndim >= 2 ? switchLayer.scales.dim(1) : 0
-        guard let batchShape = BasaltMetalSubstrate.broadcastShape(Array(x.shape.dropLast(2)), indices.shape) else { return false }
-        let flatTasks = batchShape.reduce(1, *) * max(0, rows)
-        return x.size > 0 && indices.size > 0 && rows > 0 && flatTasks > 0 && flatTasks <= 64
-            && k > 0 && hasGatherPreAndBias(switchLayer: switchLayer, k: k, numExperts: numExperts, nOut: nOut, bias: bias)
+        let weight: MLXArray = if case .value(let w)? = switchLayer.parameters()["weight"] { w } else { MLXArray.zeros([0]) }
+        let spec = MACaQLayerSpec(bits: switchLayer.bits, groupSize: switchLayer.groupSize, mode: switchLayer.mode, hadamardBlock: switchLayer.hadamardBlock)
+        let packed = MACaQPackedWeights(weight: weight, scales: switchLayer.scales, biases: switchLayer.biases)
+        let inputs = MACaQFusedGatherInputs(packed: packed, preScale: switchLayer.preScale, spec: spec, bias: bias)
+        return supportsGather(x, indices: indices, inputs: inputs)
     }
 
-    private static func isSupportedGatherKernel(_ x: MLXArray, switchLayer: MACaQSwitchLinear) -> Bool {
+    package static func supportsGather(
+        _ x: MLXArray, indices: MLXArray, inputs: MACaQFusedGatherInputs
+    ) -> Bool {
+        guard isSupportedGatherKernel(x, inputs: inputs) else { return false }
+        let k = x.dim(-1)
+        let rows = x.dim(-2)
+        let numExperts = inputs.scales.ndim >= 1 ? inputs.scales.dim(0) : 0
+        let nOut = inputs.scales.ndim >= 2 ? inputs.scales.dim(1) : 0
+        guard let batchShape = BasaltMetalSubstrate.broadcastShape(Array(x.shape.dropLast(2)), indices.shape) else { return false }
+        if let preIdx = inputs.preScaleIndices {
+            guard preIdx.dtype.isInteger,
+                  BasaltMetalSubstrate.broadcastShape(preIdx.shape, batchShape) == batchShape else { return false }
+        }
+        let flatTasks = batchShape.reduce(1, *) * max(0, rows)
+        return x.size > 0 && indices.size > 0 && rows > 0 && flatTasks > 0 && flatTasks <= 64
+            && k > 0 && hasGatherPreAndBias(inputs: inputs, k: k, numExperts: numExperts, nOut: nOut)
+    }
+
+    private static func isSupportedGatherKernel(_ x: MLXArray, inputs: MACaQFusedGatherInputs) -> Bool {
         Device.defaultDevice() == .gpu
             && x.ndim >= 2
             && supportedDTypes.contains(x.dtype)
-            && supportedBlocks.contains(switchLayer.hadamardBlock)
-            && supportedBits.contains(switchLayer.bits)
-            && supportedGroups.contains(switchLayer.groupSize)
-            && validQuantMode(mode: switchLayer.mode, bits: switchLayer.bits, groupSize: switchLayer.groupSize, hasBiases: switchLayer.biases != nil)
-            && x.dim(-1).isMultiple(of: switchLayer.hadamardBlock)
-            && x.dim(-1).isMultiple(of: switchLayer.groupSize)
+            && supportedBlocks.contains(inputs.hadamardBlock)
+            && supportedBits.contains(inputs.bits)
+            && supportedGroups.contains(inputs.groupSize)
+            && validQuantMode(mode: inputs.mode, bits: inputs.bits, groupSize: inputs.groupSize, hasBiases: inputs.biases != nil)
+            && x.dim(-1).isMultiple(of: inputs.hadamardBlock)
+            && x.dim(-1).isMultiple(of: inputs.groupSize)
     }
 
     private static func hasGatherPreAndBias(
-        switchLayer: MACaQSwitchLinear, k: Int, numExperts: Int, nOut: Int, bias: MLXArray?
+        inputs: MACaQFusedGatherInputs, k: Int, numExperts: Int, nOut: Int
     ) -> Bool {
         guard numExperts > 0, nOut > 0 else { return false }
-        let pre = switchLayer.preScale
-        let preOK = (pre.ndim == 1 && pre.dim(0) == k) || (pre.ndim == 2 && pre.dim(0) >= numExperts && pre.dim(1) == k)
-        let biasOK = bias.map { $0.ndim == 2 && $0.dim(0) >= numExperts && $0.dim(1) == nOut } ?? true
+        let pre = inputs.preScale
+        let preOK = (pre.ndim == 1 && pre.dim(0) == k)
+            || (pre.ndim == 2 && pre.dim(1) == k && (inputs.preScaleIndices != nil ? pre.dim(0) > 0 : pre.dim(0) >= numExperts))
+        let biasOK = inputs.bias.map { $0.ndim == 2 && $0.dim(0) >= numExperts && $0.dim(1) == nOut } ?? true
         return preOK && biasOK
     }
 
     private static func hasValidGatherShapes(
-        weight: MLXArray, switchLayer: MACaQSwitchLinear, k: Int, bias: MLXArray?
+        inputs: MACaQFusedGatherInputs, k: Int
     ) -> Bool {
-        guard weight.ndim == 3, weight.dtype == .uint32 else { return false }
-        let (numExperts, nOut) = (weight.dim(0), weight.dim(1))
-        let expectedGroups = k / switchLayer.groupSize
-        let expectedPacked = (k * switchLayer.bits) / 32
-        return weight.dim(2) == expectedPacked
-            && switchLayer.scales.shape == [numExperts, nOut, expectedGroups]
-            && (switchLayer.mode != .affine || switchLayer.biases?.shape == [numExperts, nOut, expectedGroups])
-            && hasGatherPreAndBias(switchLayer: switchLayer, k: k, numExperts: numExperts, nOut: nOut, bias: bias)
+        guard inputs.weight.ndim == 3, inputs.weight.dtype == .uint32 else { return false }
+        let (numExperts, nOut) = (inputs.weight.dim(0), inputs.weight.dim(1))
+        let expectedGroups = k / inputs.groupSize
+        let expectedPacked = (k * inputs.bits) / 32
+        return inputs.weight.dim(2) == expectedPacked
+            && inputs.scales.shape == [numExperts, nOut, expectedGroups]
+            && (inputs.mode != .affine || inputs.biases?.shape == [numExperts, nOut, expectedGroups])
+            && hasGatherPreAndBias(inputs: inputs, k: k, numExperts: numExperts, nOut: nOut)
     }
 
     private static func canDispatchGatherKernel(
-        _ x: MLXArray, weight: MLXArray, k: Int, switchLayer: MACaQSwitchLinear, bias: MLXArray?
+        _ x: MLXArray, k: Int, batchShape: [Int], inputs: MACaQFusedGatherInputs
     ) -> Bool {
-        isSupportedGatherKernel(x, switchLayer: switchLayer)
-            && hasValidGatherShapes(weight: weight, switchLayer: switchLayer, k: k, bias: bias)
+        if let preIdx = inputs.preScaleIndices {
+            guard preIdx.dtype.isInteger,
+                  BasaltMetalSubstrate.broadcastShape(preIdx.shape, batchShape) == batchShape else { return false }
+        }
+        return isSupportedGatherKernel(x, inputs: inputs) && hasValidGatherShapes(inputs: inputs, k: k)
     }
 
     private static func gatherFallback(
-        _ x: MLXArray, indices: MLXArray, weight: MLXArray, switchLayer: MACaQSwitchLinear, bias: MLXArray?
+        _ x: MLXArray, indices: MLXArray, inputs: MACaQFusedGatherInputs
     ) -> MLXArray {
         let origType = x.dtype
-        let numExperts = weight.dim(0)
+        let numExperts = inputs.weight.dim(0)
+        let separatePre = inputs.preScaleIndices != nil && inputs.preScale.ndim == 2
+        let preIdx = separatePre ? inputs.preScaleIndices! : indices
+        let preExperts = separatePre ? inputs.preScale.dim(0) : numExperts
         let rotated = MACaQFusedKernels.switchBlockHadamard(
-            x, indices: indices, preScale: switchLayer.preScale,
-            blockSize: switchLayer.hadamardBlock, numExperts: numExperts)
+            x, indices: preIdx, preScale: inputs.preScale,
+            blockSize: inputs.hadamardBlock, numExperts: preExperts)
         let idx64 = indices.asType(.int64)
-        let valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
+        var valid = (idx64 .>= Int64(0)) .&& (idx64 .< Int64(numExperts))
+        if separatePre {
+            let p64 = preIdx.asType(.int64)
+            valid = valid .&& (p64 .>= Int64(0)) .&& (p64 .< Int64(preExperts))
+        }
         let safeIdx = which(valid, idx64, Int64(0)).asType(.int32)
         let raw: MLXArray
-        if switchLayer.mode != .affine {
+        if inputs.mode != .affine {
             raw = MLX.gatherQuantizedMM(
-                rotated.asType(.float32), weight, scales: switchLayer.scales.asType(.uint8), biases: nil,
-                rhsIndices: safeIdx, transpose: true, groupSize: switchLayer.groupSize, bits: switchLayer.bits, mode: switchLayer.mode)
+                rotated.asType(.float32), inputs.weight, scales: inputs.scales.asType(.uint8), biases: nil,
+                rhsIndices: safeIdx, transpose: true, groupSize: inputs.groupSize, bits: inputs.bits, mode: inputs.mode)
         } else {
-            let s = switchLayer.scales.asType(.float32)
-            let qb = switchLayer.biases?.asType(.float32) ?? MLXArray.zeros(s.shape, dtype: .float32)
+            let s = inputs.scales.asType(.float32)
+            let qb = inputs.biases?.asType(.float32) ?? MLXArray.zeros(s.shape, dtype: .float32)
             raw = MLX.gatherQuantizedMM(
-                rotated.asType(.float32), weight, scales: s, biases: qb,
-                rhsIndices: safeIdx, transpose: true, groupSize: switchLayer.groupSize, bits: switchLayer.bits, mode: switchLayer.mode)
+                rotated.asType(.float32), inputs.weight, scales: s, biases: qb,
+                rhsIndices: safeIdx, transpose: true, groupSize: inputs.groupSize, bits: inputs.bits, mode: inputs.mode)
         }
         var out = raw.asType(.float32)
-        if let bias {
+        if let bias = inputs.bias {
             out = out + expandedDimensions(bias.asType(.float32).take(safeIdx, axis: 0), axis: -2)
         }
         let mask = valid.reshaped(indices.shape + [1, 1])
@@ -344,14 +401,30 @@ extension MACaQFusedMatmul {
     }
 }
 
+private struct GatherDispatchShape {
+    let xBatch: [Int]
+    let batchShape: [Int]
+    let rows: Int
+    let k: Int
+    let nOut: Int
+    let outShape: [Int]
+}
+
 extension MACaQFusedMatmul {
     package static func gather(
         _ x: MLXArray, indices: MLXArray, weight: MLXArray, switchLayer: MACaQSwitchLinear, bias: MLXArray?
     ) -> MLXArray {
-        if hasFloat64([x, indices, weight, switchLayer.scales, switchLayer.biases, switchLayer.preScale, bias]) {
-            return Device.withDefaultDevice(.cpu) {
-                gather(x, indices: indices, weight: weight, switchLayer: switchLayer, bias: bias)
-            }
+        let spec = MACaQLayerSpec(bits: switchLayer.bits, groupSize: switchLayer.groupSize, mode: switchLayer.mode, hadamardBlock: switchLayer.hadamardBlock)
+        let packed = MACaQPackedWeights(weight: weight, scales: switchLayer.scales, biases: switchLayer.biases)
+        let inputs = MACaQFusedGatherInputs(packed: packed, preScale: switchLayer.preScale, spec: spec, bias: bias)
+        return gather(x, indices: indices, inputs: inputs)
+    }
+
+    package static func gather(
+        _ x: MLXArray, indices: MLXArray, inputs: MACaQFusedGatherInputs
+    ) -> MLXArray {
+        if hasFloat64([x, indices, inputs.weight, inputs.scales, inputs.biases, inputs.preScale, inputs.bias, inputs.preScaleIndices]) {
+            return Device.withDefaultDevice(.cpu) { gather(x, indices: indices, inputs: inputs) }
         }
         let origType = x.dtype
         let xBatch = x.ndim >= 2 ? Array(x.shape.dropLast(2)) : []
@@ -359,53 +432,99 @@ extension MACaQFusedMatmul {
         let batchShape = validBroadcast ?? indices.shape
         let batch = batchShape.reduce(1, *)
         let (rows, k) = x.ndim >= 2 ? (x.dim(-2), x.dim(-1)) : (0, 0)
-        let (numExperts, nOut) = (weight.ndim >= 1 ? weight.dim(0) : 0, weight.ndim >= 2 ? weight.dim(1) : 0)
+        let (numExperts, nOut) = (inputs.weight.ndim >= 1 ? inputs.weight.dim(0) : 0, inputs.weight.ndim >= 2 ? inputs.weight.dim(1) : 0)
         let outShape = batchShape + [max(0, rows), max(0, nOut)]
         guard k > 0, rows > 0, nOut > 0, numExperts > 0, x.size > 0, indices.size > 0, batch > 0,
               validBroadcast != nil else {
             return emptyGatherOutput(
                 outShape: outShape, batchShape: batchShape, indices: indices,
-                numExperts: k == 0 && validBroadcast != nil ? numExperts : 0, bias: bias, dtype: origType)
+                numExperts: k == 0 && validBroadcast != nil ? numExperts : 0, bias: inputs.bias, dtype: origType)
         }
-        let targetXShape = batchShape + [rows, k]
-        let xExp = x.shape == targetXShape ? x : broadcast(x, to: targetXShape)
         let idxB = indices.shape == batchShape ? indices : broadcast(indices, to: batchShape)
-        guard canDispatchGatherKernel(xExp, weight: weight, k: k, switchLayer: switchLayer, bias: bias) else {
-            return gatherFallback(xExp, indices: idxB, weight: weight, switchLayer: switchLayer, bias: bias)
+        guard canDispatchGatherKernel(x, k: k, batchShape: batchShape, inputs: inputs) else {
+            let targetXShape = batchShape + [rows, k]
+            let xExp = x.shape == targetXShape ? x : broadcast(x, to: targetXShape)
+            return gatherFallback(xExp, indices: idxB, inputs: inputs)
         }
-        let idxExp = rows == 1
-            ? idxB.asType(.int64)
-            : broadcast(idxB.asType(.int64).expandedDimensions(axis: -1), to: batchShape + [rows])
-        let flatTasks = batch * rows
+        let shape = GatherDispatchShape(
+            xBatch: xBatch, batchShape: batchShape, rows: rows, k: k, nOut: nOut, outShape: outShape)
+        return runGatherKernel(x: x, idxB: idxB, shape: shape, inputs: inputs)
+    }
+
+    private static func runGatherKernel(
+        x: MLXArray,
+        idxB: MLXArray,
+        shape: GatherDispatchShape,
+        inputs: MACaQFusedGatherInputs
+    ) -> MLXArray {
+        let origType = x.dtype
+        let flatTasks = shape.batchShape.reduce(1, *) * shape.rows
+        let xFlat = flattenGatherX(x, shape: shape, flatTasks: flatTasks)
+        let idxFlat = expandGatherIndices(idxB, batchShape: shape.batchShape, rows: shape.rows, flatTasks: flatTasks)
+        let separatePre = inputs.preScaleIndices != nil && inputs.preScale.ndim == 2
+        let preIdxFlat: MLXArray
+        if separatePre, let preIndices = inputs.preScaleIndices {
+            let preB = preIndices.shape == shape.batchShape ? preIndices : broadcast(preIndices, to: shape.batchShape)
+            preIdxFlat = expandGatherIndices(preB, batchShape: shape.batchShape, rows: shape.rows, flatTasks: flatTasks)
+        } else {
+            preIdxFlat = idxFlat
+        }
         let outputsPerThreadgroup = rowsPerThreadgroup * outputsPerSimdgroup
-        let nGroups = (nOut + outputsPerThreadgroup - 1) / outputsPerThreadgroup
+        let nGroups = (shape.nOut + outputsPerThreadgroup - 1) / outputsPerThreadgroup
         let dummy = MLXArray.zeros([2], dtype: origType)
-        let preClean = cleanDType(switchLayer.preScale)
-        let scalesClean = switchLayer.mode == .mxfp4 ? switchLayer.scales.asType(.uint8) : cleanDType(switchLayer.scales)
-        let biasesClean = switchLayer.biases.map(cleanDType) ?? dummy
-        let biasClean = bias.map(cleanDType) ?? dummy
-        let shapeInfo = MLXArray([Int32(flatTasks), Int32(numExperts), Int32(nOut), Int32(k), Int32(weight.dim(2))])
+        let preClean = cleanDType(inputs.preScale)
+        let scalesClean = inputs.mode == .mxfp4 ? inputs.scales.asType(.uint8) : cleanDType(inputs.scales)
+        let biasesClean = inputs.biases.map(cleanDType) ?? dummy
+        let biasClean = inputs.bias.map(cleanDType) ?? dummy
         let out = fusedGatherKernel(
-            [xExp.reshaped(flatTasks, k), idxExp.reshaped(flatTasks), weight, scalesClean, biasesClean, preClean, biasClean, shapeInfo],
+            [xFlat, idxFlat, preIdxFlat, inputs.weight, scalesClean, biasesClean, preClean, biasClean],
             template: [
                 ("T", origType), ("TP", preClean.dtype), ("TS", scalesClean.dtype),
                 ("TQB", biasesClean.dtype), ("TB", biasClean.dtype),
-                ("B", switchLayer.hadamardBlock), ("BITS", switchLayer.bits), ("G", switchLayer.groupSize),
-                ("IS_MXFP4", switchLayer.mode == .mxfp4), ("HAS_QBIASES", switchLayer.biases != nil),
-                ("PER_EXPERT_PRE", switchLayer.preScale.ndim == 2), ("HAS_BIAS", bias != nil),
+                ("B", inputs.hadamardBlock), ("BITS", inputs.bits), ("G", inputs.groupSize),
+                ("IS_MXFP4", inputs.mode == .mxfp4), ("HAS_QBIASES", inputs.biases != nil),
+                ("PER_EXPERT_PRE", inputs.preScale.ndim == 2), ("SEPARATE_PRE_INDICES", separatePre),
+                ("HAS_BIAS", inputs.bias != nil),
             ],
             grid: (32, nGroups * rowsPerThreadgroup, flatTasks),
             threadGroup: (32, rowsPerThreadgroup, 1),
-            outputShapes: [[flatTasks, nOut]],
+            outputShapes: [[flatTasks, shape.nOut]],
             outputDTypes: [origType]
         )[0]
-        return out.reshaped(outShape)
+        return out.reshaped(shape.outShape)
+    }
+
+    private static func flattenGatherX(
+        _ x: MLXArray, shape: GatherDispatchShape, flatTasks: Int
+    ) -> MLXArray {
+        let canDirectBroadcast = shape.rows == 1
+            && !shape.xBatch.isEmpty
+            && shape.xBatch.count == shape.batchShape.count
+            && shape.xBatch.dropLast() == shape.batchShape.dropLast()
+            && shape.xBatch.last == 1
+            && (shape.batchShape.last ?? 1) > 1
+        if canDirectBroadcast {
+            let xRows = flatTasks / shape.batchShape.last!
+            return x.reshaped(xRows, shape.k)
+        }
+        let targetXShape = shape.batchShape + [shape.rows, shape.k]
+        let xExp = x.shape == targetXShape ? x : broadcast(x, to: targetXShape)
+        return xExp.reshaped(flatTasks, shape.k)
+    }
+
+    private static func expandGatherIndices(
+        _ idxB: MLXArray, batchShape: [Int], rows: Int, flatTasks: Int
+    ) -> MLXArray {
+        let expanded = rows == 1
+            ? idxB.asType(.int64)
+            : broadcast(idxB.asType(.int64).expandedDimensions(axis: -1), to: batchShape + [rows])
+        return expanded.reshaped(flatTasks)
     }
 }
 
 private let fusedLinearKernel = MLXFast.metalKernel(
     name: "macaq_fused_linear_qmm",
-    inputNames: ["x", "w", "scales", "qbiases", "pre_scale", "row_scale", "bias", "shapes"],
+    inputNames: ["x", "w", "scales", "qbiases", "pre_scale", "row_scale", "bias"],
     outputNames: ["out"],
     source: MACaQFusedMatmulMSL.linearSource,
     header: BasaltMetalSubstrate.combinedHeader + MACaQFusedMatmulMSL.helpers
@@ -413,7 +532,7 @@ private let fusedLinearKernel = MLXFast.metalKernel(
 
 private let fusedGatherKernel = MLXFast.metalKernel(
     name: "macaq_fused_gather_qmm",
-    inputNames: ["x", "rhs_indices", "w", "scales", "qbiases", "pre_scale", "bias", "shapes"],
+    inputNames: ["x", "rhs_indices", "pre_indices", "w", "scales", "qbiases", "pre_scale", "bias"],
     outputNames: ["out"],
     source: MACaQFusedMatmulMSL.gatherSource,
     header: BasaltMetalSubstrate.combinedHeader + MACaQFusedMatmulMSL.helpers

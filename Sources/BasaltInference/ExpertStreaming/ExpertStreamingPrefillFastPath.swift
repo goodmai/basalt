@@ -6,6 +6,8 @@ struct ExpertStepMemo {
     let indicesID: ObjectIdentifier
     let routed: [Int]
     let ids: [Int]
+    var lastMappedSlots: [UInt32]? = nil
+    var lastSlotArray: MLXArray? = nil
 }
 
 struct SlotSortPlan {
@@ -60,6 +62,7 @@ private struct SlotSortCall {
     let arrays: ExpertArrays
     let mappedSlots: [UInt32]
     let origExperts: [UInt32]?
+    let rawIndices: MLXArray?
     let sorted: Bool
     let projector: ExpertProjector
 }
@@ -135,13 +138,15 @@ extension ExpertStore {
         let output: MLXArray
         if let slots = slots(module: input.module, ids), let arrays = slotArrays(module: input.module) {
             let mapped = mapRouted(module: input.module, routed, ids: ids, slots: slots)
-            let origExperts = input.needsOriginalExpertIndices ? routed.map(UInt32.init) : nil
+            let origExperts = (input.needsOriginalExpertIndices && sorted) ? routed.map(UInt32.init) : nil
+            let rawIndices = (input.needsOriginalExpertIndices && !sorted) ? input.indices : nil
             output = dispatchWithOptionalSlotSort(SlotSortCall(
                 x: input.x,
                 indicesShape: input.indices.shape,
                 arrays: arrays,
                 mappedSlots: mapped,
                 origExperts: origExperts,
+                rawIndices: rawIndices,
                 sorted: sorted,
                 projector: projector
             ), state: state)
@@ -173,6 +178,27 @@ extension ExpertStore {
         let siblingRequests = siblingLoads.flatMap { requests(module: $0.module, $0.loads) }
         if !siblingRequests.isEmpty { state.inFlight = ExpertReader.InFlight(siblingRequests) }
     }
+
+    func shouldRunNextLayerPrediction(next: LayerState) -> Bool {
+        let table = modules[next.entry].table
+        let numExperts = layouts[next.entry].numExperts
+        if table.capacity >= numExperts && table.residentCount >= numExperts {
+            return false
+        }
+        if next.router?.expectsHyperInput == true && table.capacity * 2 >= numExperts {
+            return false
+        }
+        if !next.gate.scores.isEmpty && next.gate.budget == 0 {
+            if next.prefetchProbeCountdown > 0 {
+                next.prefetchProbeCountdown -= 1
+                return false
+            }
+            next.prefetchProbeCountdown = 63
+        } else {
+            next.prefetchProbeCountdown = 0
+        }
+        return true
+    }
 }
 
 private extension ExpertStore {
@@ -201,13 +227,15 @@ private extension ExpertStore {
             experts: layouts[input.module].numExperts,
             quantized: input.quantized
         )
-        let origExperts = input.needsOriginalExpertIndices ? batch.routed.map(UInt32.init) : nil
+        let origExperts = (input.needsOriginalExpertIndices && sorted) ? batch.routed.map(UInt32.init) : nil
+        let rawIndices = (input.needsOriginalExpertIndices && !sorted) ? input.indices : nil
         return dispatchWithOptionalSlotSort(SlotSortCall(
             x: input.x,
             indicesShape: input.indices.shape,
             arrays: readArrays,
             mappedSlots: mapped,
             origExperts: origExperts,
+            rawIndices: rawIndices,
             sorted: sorted,
             projector: projector
         ))
@@ -232,6 +260,7 @@ private extension ExpertStore {
             arrays: spec.arrays,
             mappedSlots: split.cachedSlots,
             origExperts: spec.input.needsOriginalExpertIndices ? split.cachedExperts : nil,
+            rawIndices: nil,
             sorted: useSorted && split.cachedPos.count / max(1, modules[module].table.capacity) >= 2,
             projector: projector
         ))
@@ -248,6 +277,7 @@ private extension ExpertStore {
             arrays: missingArrays,
             mappedSlots: missingMapped,
             origExperts: spec.input.needsOriginalExpertIndices ? split.missingExperts.map(UInt32.init) : nil,
+            rawIndices: nil,
             sorted: useSorted && split.missingPos.count / max(1, missingIds.count) >= 2,
             projector: projector
         ))
@@ -264,11 +294,12 @@ private extension ExpertStore {
         let slots = call.mappedSlots
         let orig = call.origExperts
         if !call.sorted || zip(slots, slots.dropFirst()).allSatisfy(<=) {
+            let slotArray = reusableSlotArray(slots: slots, shape: call.indicesShape, state: state)
             return call.projector.run(StreamedProjectCall(
                 x: call.x,
                 experts: call.arrays,
-                slotIndices: MLXArray(slots, call.indicesShape),
-                expertIndices: orig.map { MLXArray($0, call.indicesShape) },
+                slotIndices: slotArray,
+                expertIndices: call.rawIndices ?? orig.map { MLXArray($0, call.indicesShape) },
                 sorted: call.sorted
             ))
         }
@@ -277,7 +308,7 @@ private extension ExpertStore {
                 x: call.x,
                 experts: call.arrays,
                 slotIndices: MLXArray(slots, call.indicesShape),
-                expertIndices: orig.map { MLXArray($0, call.indicesShape) },
+                expertIndices: call.rawIndices ?? orig.map { MLXArray($0, call.indicesShape) },
                 sorted: false
             ))
         }
@@ -290,6 +321,23 @@ private extension ExpertStore {
             sorted: true
         ))
         return outSorted[plan.inv]
+    }
+
+    private func reusableSlotArray(slots: [UInt32], shape: [Int], state: LayerState?) -> MLXArray {
+        if let memo = state?.cachedStep,
+           let cachedSlots = memo.lastMappedSlots,
+           let cachedArray = memo.lastSlotArray,
+           cachedSlots == slots,
+           cachedArray.shape == shape
+        {
+            return cachedArray
+        }
+        let created = MLXArray(slots, shape)
+        if state?.cachedStep != nil {
+            state?.cachedStep?.lastMappedSlots = slots
+            state?.cachedStep?.lastSlotArray = created
+        }
+        return created
     }
 
     private func resolveSlotSortPlan(slots: [UInt32], orig: [UInt32]?, state: LayerState?) -> SlotSortPlan {

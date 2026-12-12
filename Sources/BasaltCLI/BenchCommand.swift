@@ -7,7 +7,7 @@ struct BenchCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "bench",
         abstract: "Inspect benchmark adapters, compare run artifacts, and export verified leaderboard submission bundles (#492)",
-        subcommands: [List.self, Compare.self, Submit.self, Monitorability.self]
+        subcommands: [List.self, HFEBenchRunCommand.self, Compare.self, Submit.self, Monitorability.self]
     )
 
     @Flag(name: .customLong("uma-oracle"), help: "Run active UMA hardware oracle & zero-swap probe")
@@ -121,7 +121,7 @@ struct BenchCommand: AsyncParsableCommand {
         @Option(name: .customLong("target"), help: "Submission target (\(SubmissionTarget.allCases.map(\.rawValue).joined(separator: ", ")))")
         var target: String
 
-        @Option(name: .customLong("output-dir"), help: "Destination directory for the submission bundle")
+        @Option(name: [.customLong("output-dir"), .customLong("out")], help: "Destination directory for the submission bundle")
         var outputDir: String?
 
         @Option(name: .customLong("api-key-env"), help: "Environment variable name holding the target credential")

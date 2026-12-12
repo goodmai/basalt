@@ -53,15 +53,13 @@ package final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             (indices, weights) = (r.indices, r.weights)
         }
         probe?.routerTopK(layer: layerIdx, indices: indices, gates: weights)
+        if let fused = fusedDecodeForward(x, indices: indices, weights: weights) { return fused }
         let expertOut = switchMLP(x, indices)
         let sharedOut = sharedExpert?(x)
         let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
-        if !training,
-           let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
-               expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
-           ) {
-            return fused
-        }
+        if !training, let fused = Qwen4FusedOps.moeReduceAddSharedGPU(
+            expertOut: expertOut, weights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit
+        ) { return fused }
         let out = (expertOut.asType(.float32) * weights.expandedDimensions(axis: -1)).sum(axis: -2).asType(x.dtype)
         guard let sharedOut else { return out }
         if let sharedGateLogit {
@@ -154,7 +152,7 @@ package final class Qwen4ExpDecoderLayer: Module {
             )
         }
         let current = applyPLE(hyperStates, tokenIds: tokenIds, dtype: hyperStates.dtype, cache: cache)
-        let attnMix = attnHyperConnection.mix(current)
+        let attnMix = attnHyperConnection.mixRawInjection(current)
         let attnOut: MLXArray
         if let linearAttn {
             attnOut = linearAttn(attnMix.mixed, cache: cache, layerIdx: layerIdx, probe: probe)
@@ -163,10 +161,11 @@ package final class Qwen4ExpDecoderLayer: Module {
         } else {
             preconditionFailure("Qwen4ExpDecoderLayer missing attention module")
         }
-        let afterAttn = Qwen4GatedResidual.combine(
+        let afterAttn = Qwen4GatedResidual.combineRaw(
             hyperInput: current,
             sublayerOutput: attnOut,
-            injectionWeights: attnMix.injectionWeights!
+            rawInjection: attnMix.rawInjection!,
+            hcCount: hcCount
         )
         return applyMLP(afterAttn, probe: probe)
     }
@@ -185,12 +184,13 @@ package final class Qwen4ExpDecoderLayer: Module {
     }
 
     private func applyMLP(_ afterAttn: MLXArray, probe: (any ForwardProbe)?) -> MLXArray {
-        let mlpMix = mlpHyperConnection.mix(afterAttn)
+        let mlpMix = mlpHyperConnection.mixRawInjection(afterAttn)
         let mlpOut = Qwen4ForwardProbe.forwardMLP(mlp, input: mlpMix.mixed, layerIdx: layerIdx, probe: probe)
-        return Qwen4GatedResidual.combine(
+        return Qwen4GatedResidual.combineRaw(
             hyperInput: afterAttn,
             sublayerOutput: mlpOut,
-            injectionWeights: mlpMix.injectionWeights!
+            rawInjection: mlpMix.rawInjection!,
+            hcCount: hcCount
         )
     }
 
