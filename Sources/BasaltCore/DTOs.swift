@@ -574,7 +574,7 @@ public struct HealthResponse: Codable, Sendable {
     public let isReady: Bool
     public let version: String
 
-    public static let version = "0.18.0"
+    public static let version = "0.18.1"
 
     package init(status: String, modelId: String?, isReady: Bool, version: String) {
         self.status = status

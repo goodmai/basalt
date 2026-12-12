@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.18.1 — 2026-12-12
+
+Measured on Mac16,8 (M4 Pro, 24 GB / 273 GB/s), release build, CI idle.
+
+### Apple Silicon Metal Boosts (`#1307`, `#1313`, `#1314`)
+- **Qwen4-35B-A3B Tier B2 Compiled Optimistic Decode & Fused MSL 3.2 Kernels (`#1307`, `#1314`).** Added GPU-resident `expertToSlot` LUTs, EMA-adaptive optimistic windowing with zero-copy cache rollback, per-layer `MLX.compile` traces (`DJ-13` `CompiledTraceInvalidating`), and zero-TG-memory fused MSL 3.2 kernels (`qwen4_moe_dual_wht64`, `qwen4_moe_up_gate_q3_qmv`, `qwen4_moe_down_q3_reduce_act`, `qwen4_hc_up_mix_q4` `1.57×`, `qwen4_gdn_pre_wht_ab`, vectorized `float4` GDN state). On `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX` (`--expert-streaming`): load **`15.25s → 8.12s` (`1.88×`)**, warm decode **`31.29 → 39.92 tok/s` (`+27.6%`)**, ITL p50 **`29.80 → 25.44 ms` (`+17.1%`)**, prefill **`354.8 → 380.9 tok/s` (`+7.3%`)**, TTFT p50 **`-34.8%`**, and SSD misses **`-32.1%`**.
+- **FLUNG-8B `2.06×` Block-Diffusion Flow-Map Boost (`#1307`, `#1314`).** Added `FLUNGModulationCache` (`DJ-13`), 1-pass Metal `FLUNGTopPKernel` (`20.7×`, `0.893 ms` vs `18.52 ms`), zero-copy `KVCacheSimple` prefix attention, and verified 16-step Flow-Map schedule. On `goodmai/flung-8b-PV-MACaQ-4bit-Affine-MLX`: sustained decode **`3.95 → 8.14 tok/s` (`2.06×`)**, wall-clock **`2.14×–3.17×`**, single coding turn **`32.01 tok/s`**, and peak VRAM **`15.75 → 11.48 GB` (`-4.27 GB`)**.
+- **GigaChat3.1-10B-A1.8B MLA + 64-Expert MoE Boost (`#1307`, `#1314`).** Added `BasaltDeepseekV3Model` with fused 1-simdgroup Metal sigmoid top-K router (`DeepseekV3MoEGateKernel`), `DeepseekFusedLinearPair` (`DJ-13` `prepared`/`materialized` separation), and steady-state `CompiledTrace` decode: **`111.73 → 118.61 tok/s` (`+6.2%`)**, `ready=2.55s`, prefill `806.2 → 814.5–823.7 tok/s`.
+- **Gemma 4 12B MXFP4 Prefill Roofline & K3 Upgrades (`#1307`, `#1313`).** Large-M (`rows >= 512`) BF16 `prefillDequantizedMatmul` (`95–98%` M4 Pro peak), 2D multi-row tiled `singleSimdBlockWHTKernel` (`1.98×`), and stall-free `FlashAttentionD512Metal` K3 SWA skipping (`1.87×`, `DJ-12`/`DJ-18`): `goodmai/gemma-4-12B-it-PV-MACaQ-4bit-MXFP4-MLX` prefill **`220.42 → 235.97 tok/s` (`+7.05%`, `-1.55s` TTFT)** with `0.0%` decode regression.
+
+### Real-Model Gate C Bugfixes, Encoders, Frontier Math & Skills (`#1306`, `#1309`, `#1310`, `#1312`)
+- **4 Real-Model Gate C Fixes (`#1309`).** Multi-component Diffusers integrity scan (`ModelCache`/`ModelInspector` — `Ideogram-4.6`, `FLUX.3-Klein`, `Kandinsky-SR2` zero re-downloads), safe HF Hub `snapshots → blobs` symlink containment (`HubPathContainment` — `Kandinsky-ImageSR-2.0` `256→512` in `11.14s` with zero `ELOOP`), `TopologyFileGuard` 2-hop shared `blobs/<xx>/` support (`basalt explain` live pass on `gemma-4-12B` & `sam3`), and `ActiveWeightEstimator` PHOTON hierarchical cadence amortization (`Llama-3.2-1B-PHOTON` `bw_util` `2.078 → 0.628`).
+- **Wave 5 Encoders & Loop-Diffusion (`#1292`, `#1295`, `#1306`).** Standalone `ModernBERT`, `DINOv2`/`DINOv3`, `SigLIP 2` (`6/6` `100%` zero-shot Top-1), `Hourglass`/`Matryoshka`/`SafeBridge`, and `LoopMDM`/`VAR`.
+- **Frontier Math Repo Adapters & Update Watcher (`#1310`, `#1313`).** Curated 9 official OpenAI/Anthropic/Google DeepMind math repos, 4 `BasaltBench` adapters (`openai-math`, `anthropic-formal-math`, `deepmind-imobench`, `deepmind-alphaevolve`), and `basalt bench math-watch` (`9/9 repos ok`).
+- **Engineering Protocols & Issue Taxonomy (`#1309`, `#1312`, `#1313`, `#1314`).** Added `metal-kernel-boost` skill with Computable Hardware Roofline Optimum Protocol (`metal_boost_memory.py roofline`), Mandatory 12-Round Adversarial Kernel Audit Gate, and Consolidation-First multi-worker workflow; deployed living pinned Label Taxonomy & Monograph Cross-Reference Index (`#1312`, 29 labels incl. `heavy`, `594/594` issues backfilled).
+
 ## 0.18.0 — 2026-12-12
 
 Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
