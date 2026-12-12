@@ -38,7 +38,7 @@ enum FusedPrefillD512Kernel {
     }
 
     static func rowWarps(qLen: Int, dtype: DType) -> Int {
-        (dtype != .float32 && qLen > blockQSmall) ? 4 : 2
+        2
     }
 
     static func blockQ(qLen: Int, dtype: DType) -> Int {
