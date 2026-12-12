@@ -39,13 +39,13 @@ extension FullRankTrainer {
                 throw BasaltError.inferenceError("train: loss became non-finite at step \(progress.step); checkpoint discarded")
             }
             progress = next
-            try stepHook?(progress.step)
             if next.checkpointDue(every: session.request.checkpointEvery, of: session.request.iterations) {
                 session.ulmfit?.restorePEFTUnfrozen(model: context.model, peftKeys: session.allCandidateKeys)
                 try saveCheckpoint(
                     stepProgress: next, model: context.model, optimizer: session.optimizer, to: session.directory
                 )
             }
+            try stepHook?(progress.step)
         }
         return (monitor.isEnabled ? stability.finalize() : nil, qkClipCurve.isEmpty ? nil : qkClipCurve)
     }

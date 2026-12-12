@@ -7,18 +7,19 @@ import Testing
 @testable import BasaltInference
 
 extension FusedPrefillD512Tests {
-    @Test("Tile geometry selects BQ=32 for half/bf16 qLen>16 and stays within 32 KB threadgroup memory")
+    @Test("Tile geometry selects BQ=16 (<= 256 threads) across dtypes and stays within 32 KB threadgroup memory")
     func tileGeometryAndThreadgroupBudget() {
         for dtype in [DType.bfloat16, .float16, .float32] {
             for qLen in [2, 16, 17, 32, 64, 512] {
                 let bytes = FusedPrefillD512Kernel.threadgroupMemoryBytes(dtype: dtype, qLen: qLen)
                 #expect(bytes > 0)
                 #expect(bytes <= FusedPrefillD512Kernel.maxThreadgroupMemoryBytes)
+                #expect(FusedPrefillD512Kernel.rowWarps(qLen: qLen, dtype: dtype) * 128 <= 384)
             }
         }
         #expect(FusedPrefillD512Kernel.blockQ(qLen: 16, dtype: .bfloat16) == 16)
-        #expect(FusedPrefillD512Kernel.blockQ(qLen: 17, dtype: .bfloat16) == 32)
-        #expect(FusedPrefillD512Kernel.blockQ(qLen: 64, dtype: .float16) == 32)
+        #expect(FusedPrefillD512Kernel.blockQ(qLen: 17, dtype: .bfloat16) == 16)
+        #expect(FusedPrefillD512Kernel.blockQ(qLen: 64, dtype: .float16) == 16)
         #expect(FusedPrefillD512Kernel.blockQ(qLen: 64, dtype: .float32) == 16)
     }
 
