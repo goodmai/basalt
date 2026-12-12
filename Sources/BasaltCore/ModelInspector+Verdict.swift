@@ -3,6 +3,7 @@ import Foundation
 extension ModelInspector {
     enum ShardOutcome: Sendable {
         case missingBlob
+        case escapedSymlink
         case present(sizeBytes: Int64, header: Result<SafetensorsHeader, ShardProblem>?)
     }
 
@@ -13,30 +14,42 @@ extension ModelInspector {
         var dtypes = Set<String>()
         var tensors: [String: Tensor] = [:]
 
-        mutating func record(_ name: String, _ outcome: ShardOutcome) {
-            guard case .present(let size, let header) = outcome else {
+        mutating func record(_ name: String, _ outcome: ShardOutcome, tensorPrefix: String = "") {
+            switch outcome {
+            case .missingBlob:
                 errors.append("Weight shard points to a missing blob: \(name)")
                 shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
                 return
-            }
-            totalSizeBytes += size
-            guard size > 0 else {
-                errors.append("Weight shard is empty (0 bytes): \(name)")
+            case .escapedSymlink:
+                errors.append("Weight shard symlink escapes model directory: \(name)")
                 shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
                 return
+            case .present(let size, let header):
+                totalSizeBytes += size
+                guard size > 0 else {
+                    errors.append("Weight shard is empty (0 bytes): \(name)")
+                    shards.append(ShardInfo(name: name, sizeBytes: 0, sizeFormatted: "0 B", valid: false))
+                    return
+                }
+                var valid = true
+                switch header {
+                case .failure(let problem):
+                    errors.append("\(problem.message): \(name)")
+                    valid = false
+                case .success(let parsed):
+                    if tensorPrefix.isEmpty {
+                        tensors.merge(parsed.tensors) { first, _ in first }
+                    } else {
+                        for (key, value) in parsed.tensors where tensors[tensorPrefix + key] == nil {
+                            tensors[tensorPrefix + key] = value
+                        }
+                    }
+                    dtypes.formUnion(parsed.tensors.values.map(\.dtype))
+                case nil:
+                    break
+                }
+                shards.append(ShardInfo(name: name, sizeBytes: size, sizeFormatted: formatBytes(size), valid: valid))
             }
-            var valid = true
-            switch header {
-            case .failure(let problem):
-                errors.append("\(problem.message): \(name)")
-                valid = false
-            case .success(let parsed):
-                tensors.merge(parsed.tensors) { first, _ in first }
-                dtypes.formUnion(parsed.tensors.values.map(\.dtype))
-            case nil:
-                break
-            }
-            shards.append(ShardInfo(name: name, sizeBytes: size, sizeFormatted: formatBytes(size), valid: valid))
         }
     }
 
@@ -120,7 +133,8 @@ extension ModelInspector {
         }
 
         func groupSize(forLayer layer: String) -> Int {
-            for candidate in LayerPathCandidates.candidates(for: layer) {
+            let unscoped = layer.firstIndex(of: "/").map { String(layer[layer.index(after: $0)...]) } ?? layer
+            for candidate in LayerPathCandidates.candidates(for: unscoped) {
                 if let size = layerGroupSizes[candidate] { return size }
             }
             return groupSize ?? defaultGroupSize

@@ -1,3 +1,4 @@
+import BasaltCore
 import Foundation
 import MLX
 import MLXLMCommon
@@ -112,6 +113,88 @@ struct ActiveWeightEstimatorEmbeddingTests {
         let diskActive = await disk.perform { ActiveWeightEstimator.activeBytes(model: $0.model, expertsPerToken: nil) }
         #expect(diskActive == UInt64((Double(residentActive) - pleRowBytes).rounded()))
         #expect(diskActive < residentActive)
+    }
+
+    private static func makeTinyPHOTON(
+        levels: Int,
+        chunkFactors: [Int],
+        tieWordEmbeddings: Bool = true,
+        decodingMode: PHOTONDecodingMode = .hierGen,
+        moeSpecs: [PHOTONSparseMoELevelSpec?]? = nil
+    ) -> PHOTONModel {
+        var cfg = PHOTONConfiguration(
+            vocabSize: 64,
+            levels: levels,
+            chunkFactors: chunkFactors,
+            conditioningLengths: Array(repeating: 2, count: levels),
+            decodingMode: decodingMode
+        )
+        cfg.hiddenDim = 32
+        cfg.intermediateDim = 64
+        cfg.numLayers = 1
+        cfg.numHeads = 4
+        cfg.numKVHeads = 2
+        cfg.headDim = 8
+        cfg.tieWordEmbeddings = tieWordEmbeddings
+        cfg.chunkerType = .linear
+        cfg.converterType = .conv1d
+        cfg.moeSpecs = moeSpecs
+        return PHOTONModel(cfg)
+    }
+
+    @Test("PHOTON active weight bytes amortize coarse encoder and converter by chunk rate for C=2 and C=4")
+    func photonAmortizedChunkRates() {
+        let modelC2 = Self.makeTinyPHOTON(levels: 1, chunkFactors: [2], tieWordEmbeddings: true)
+        let modelC4 = Self.makeTinyPHOTON(levels: 1, chunkFactors: [4], tieWordEmbeddings: true)
+        let totalC2 = UInt64(Self.totalBytes(Self.parameters(modelC2)))
+        let activeC2 = ActiveWeightEstimator.activeBytes(model: modelC2, expertsPerToken: nil)
+        let activeC4 = ActiveWeightEstimator.activeBytes(model: modelC4, expertsPerToken: nil)
+
+        #expect(activeC2 > 0 && activeC2 < totalC2)
+        #expect(activeC4 > 0 && activeC4 < activeC2)
+
+        let params2 = Self.parameters(modelC2)
+        let decEmbed = Double(params2["decoder_embed_tokens.weight"]!.nbytes)
+        let encEmbedRow = Double(params2["encoder_embed_tokens.weight"]!.nbytes) / 64.0
+        let dec0 = Double(params2.filter { $0.key.hasPrefix("levels.0.decoder.") }.values.reduce(0) { $0 + $1.nbytes })
+        let coarse0 = Double(params2.filter {
+            $0.key.hasPrefix("levels.0.encoder.") || $0.key.hasPrefix("levels.0.chunker.") || $0.key.hasPrefix("levels.0.converter.")
+        }.values.reduce(0) { $0 + $1.nbytes })
+        let expectedC2 = UInt64((decEmbed + encEmbedRow + dec0 + coarse0 / 2.0).rounded())
+        #expect(activeC2 == expectedC2)
+    }
+
+    @Test("Multi-level PHOTON amortizes level 1 by C0 and C0*C1, skips lower encoders in recGen, and composes MoE")
+    func photonMultiLevelRecGenAndMoE() {
+        let hier = Self.makeTinyPHOTON(levels: 2, chunkFactors: [4, 4], tieWordEmbeddings: true, decodingMode: .hierGen)
+        let rec = Self.makeTinyPHOTON(levels: 2, chunkFactors: [4, 4], tieWordEmbeddings: true, decodingMode: .recGen)
+        let params = Self.parameters(hier)
+        let total = UInt64(Self.totalBytes(params))
+        let activeHier = ActiveWeightEstimator.activeBytes(model: hier, expertsPerToken: nil)
+        let activeRec = ActiveWeightEstimator.activeBytes(model: rec, expertsPerToken: nil)
+
+        let decEmbed = Double(params["decoder_embed_tokens.weight"]!.nbytes)
+        let encEmbedRow = Double(params["encoder_embed_tokens.weight"]!.nbytes) / 64.0
+        let sumPrefix: (String) -> Double = { prefix in
+            Double(params.filter { $0.key.hasPrefix(prefix) }.values.reduce(0) { $0 + $1.nbytes })
+        }
+        let expectedHier = UInt64((
+            decEmbed
+                + encEmbedRow
+                + sumPrefix("levels.0.decoder.")
+                + (sumPrefix("levels.0.encoder.") + sumPrefix("levels.0.chunker.") + sumPrefix("levels.0.converter.")) / 4.0
+                + sumPrefix("levels.1.decoder.") / 4.0
+                + (sumPrefix("levels.1.encoder.") + sumPrefix("levels.1.chunker.") + sumPrefix("levels.1.converter.")) / 16.0
+        ).rounded())
+        #expect(activeHier == expectedHier)
+        #expect(activeHier < total / 2)
+        #expect(activeRec < activeHier)
+
+        let moeSpec = PHOTONSparseMoELevelSpec(numExperts: 4, numExpertsPerToken: 1, moeIntermediateDim: 32)
+        let moeModel = Self.makeTinyPHOTON(levels: 1, chunkFactors: [4], tieWordEmbeddings: false, moeSpecs: [moeSpec])
+        let moeTotal = UInt64(Self.totalBytes(Self.parameters(moeModel)))
+        let moeActive = ActiveWeightEstimator.activeBytes(model: moeModel, expertsPerToken: nil)
+        #expect(moeActive > 0 && moeActive < moeTotal / 2)
     }
 }
 

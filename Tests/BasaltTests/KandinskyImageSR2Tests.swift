@@ -253,6 +253,47 @@ extension KandinskyImageSR2Tests {
             )
         }
     }
+
+    @Test("HF Hub snapshots-to-blobs symlinks load KandinskyImageSR2 configuration while escaping symlinks fail closed")
+    func hfHubSymlinkContainment() throws {
+        let hubRoot = FileManager.default.temporaryDirectory.appending(component: "kandinsky-hub-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+        let blobs = hubRoot.appending(component: "blobs")
+        let snap = hubRoot.appending(path: "snapshots/rev1")
+        let tfDir = snap.appending(component: "transformer")
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tfDir, withIntermediateDirectories: true)
+
+        let cfg = KandinskySR2TestFixtures.tinyConfig(baked: true, visualCond: false)
+        try JSONEncoder().encode(cfg).write(to: blobs.appending(component: "cfgblob"))
+        try Data(#"{"_class_name":"KandinskyImageSRPipeline","tile_size":512,"overlap":0.125,"one_step_t_by_factor":{"2":0.15}}"#.utf8)
+            .write(to: blobs.appending(component: "idxblob"))
+
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: snap.appending(component: "model_index.json").path, withDestinationPath: "../../blobs/idxblob")
+        try fm.createSymbolicLink(atPath: tfDir.appending(component: "config.json").path, withDestinationPath: "../../../blobs/cfgblob")
+
+        #expect(KandinskyImageSR2Loader.isKandinskySR2Directory(snap))
+        let loaded = try KandinskyImageSR2Configuration.load(from: snap)
+        #expect(loaded.tileSize == 512)
+        #expect(loaded.overlap == 0.125)
+        #expect(loaded.modelDim == cfg.modelDim)
+
+        let outside = FileManager.default.temporaryDirectory.appending(component: "kandinsky-outside-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try JSONEncoder().encode(cfg).write(to: outside)
+
+        let escapeSnap = hubRoot.appending(path: "snapshots/escape")
+        let escapeTf = escapeSnap.appending(component: "transformer")
+        try fm.createDirectory(at: escapeTf, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: escapeTf.appending(component: "config.json").path, withDestinationPath: outside.path)
+        #expect(throws: BasaltError.self) { _ = try KandinskyImageSR2Configuration.load(from: escapeSnap) }
+
+        let dirSymSnap = hubRoot.appending(path: "snapshots/dirsym")
+        try fm.createDirectory(at: dirSymSnap, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dirSymSnap.appending(component: "transformer").path, withDestinationPath: tfDir.path)
+        #expect(throws: BasaltError.self) { _ = try KandinskyImageSR2Configuration.load(from: dirSymSnap) }
+    }
 }
 
 private enum KandinskySR2ReferenceMath {

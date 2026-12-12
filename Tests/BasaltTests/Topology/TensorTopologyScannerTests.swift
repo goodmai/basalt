@@ -339,3 +339,99 @@ struct TensorTopologyQuantAndSecurityTests {
         #expect(rssDelta <= 16 * 1024 * 1024)
     }
 }
+
+extension TensorTopologyQuantAndSecurityTests {
+    @Test("Scans HF Hub snapshots including repo blobs, shared deduplicated blobs, and component subdirs")
+    func hfHubSymlinkLayouts() throws {
+        let root = try TopologyTestFixtures.makeTempDir("topo-hfhub")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let scanner = TensorTopologyScanner()
+
+        let repoRoot = root.appending(component: "models--org--demo")
+        let blobs = repoRoot.appending(component: "blobs")
+        let snap = repoRoot.appending(path: "snapshots/rev1")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try fm.createDirectory(at: snap, withIntermediateDirectories: true)
+
+        try TopologyTestFixtures.writeJSON(["model_type": "qwen3", "hidden_size": 16], to: blobs.appending(component: "cfgsha"))
+        try TopologyTestFixtures.writeSafetensors(
+            to: blobs.appending(component: "shardsha"),
+            entries: [.init(name: "model.layers.0.self_attn.q_proj.weight", dtype: "BF16", shape: [4, 4], byteLength: 32)]
+        )
+        try TopologyTestFixtures.writeJSON(
+            ["weight_map": ["model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors"]],
+            to: blobs.appending(component: "idxsha")
+        )
+        try fm.createSymbolicLink(atPath: snap.appending(component: "config.json").path, withDestinationPath: "../../blobs/cfgsha")
+        try fm.createSymbolicLink(atPath: snap.appending(component: "model.safetensors.index.json").path, withDestinationPath: "../../blobs/idxsha")
+        try fm.createSymbolicLink(atPath: snap.appending(component: "model-00001-of-00001.safetensors").path, withDestinationPath: "../../blobs/shardsha")
+
+        let topology = try scanner.scan(directory: snap)
+        #expect(topology.config?.modelType == "qwen3")
+        #expect(topology.tensorCount == 1)
+        #expect(topology.shardNames == ["model-00001-of-00001.safetensors"])
+
+        let sharedBlobsSub = root.appending(path: "blobs/be")
+        try fm.createDirectory(at: sharedBlobsSub, withIntermediateDirectories: true)
+        try TopologyTestFixtures.writeSafetensors(
+            to: sharedBlobsSub.appending(component: "sharedsha"),
+            entries: [.init(name: "model.layers.0.self_attn.k_proj.weight", dtype: "BF16", shape: [4, 4], byteLength: 32)]
+        )
+        try fm.createSymbolicLink(atPath: blobs.appending(component: "dedupsha").path, withDestinationPath: "../../blobs/be/sharedsha")
+        let dedupSnap = repoRoot.appending(path: "snapshots/rev_dedup")
+        try fm.createDirectory(at: dedupSnap, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dedupSnap.appending(component: "config.json").path, withDestinationPath: "../../blobs/cfgsha")
+        try fm.createSymbolicLink(atPath: dedupSnap.appending(component: "model.safetensors").path, withDestinationPath: "../../blobs/dedupsha")
+        let dedupTopology = try scanner.scan(directory: dedupSnap)
+        #expect(dedupTopology.tensorCount == 1)
+        #expect(dedupTopology.shardNames == ["model.safetensors"])
+
+        let subSnap = repoRoot.appending(path: "snapshots/rev2")
+        let subTf = subSnap.appending(component: "transformer")
+        try fm.createDirectory(at: subTf, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: subTf.appending(component: "config.json").path, withDestinationPath: "../../../blobs/cfgsha")
+        try fm.createSymbolicLink(atPath: subTf.appending(component: "0.safetensors").path, withDestinationPath: "../../../blobs/shardsha")
+        let subTopology = try scanner.scan(directory: subSnap)
+        #expect(subTopology.tensorCount == 1)
+        #expect(subTopology.shardNames == ["0.safetensors"])
+    }
+
+    @Test("Rejects escaping symlinks, FIFO blob targets, and symlinked blobs directories inside HF Hub snapshots")
+    func hfHubSymlinkSecurityRejections() throws {
+        let root = try TopologyTestFixtures.makeTempDir("topo-hfhub-sec")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let scanner = TensorTopologyScanner()
+
+        let repoRoot = root.appending(component: "models--org--demo")
+        let blobs = repoRoot.appending(component: "blobs")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try TopologyTestFixtures.writeSafetensors(
+            to: blobs.appending(component: "shardsha"),
+            entries: [.init(name: "model.layers.0.self_attn.q_proj.weight", dtype: "BF16", shape: [4, 4], byteLength: 32)]
+        )
+
+        let outside = root.appending(component: "outside.json")
+        try TopologyTestFixtures.writeJSON(["model_type": "evil"], to: outside)
+        let escSnap = repoRoot.appending(path: "snapshots/escape")
+        try fm.createDirectory(at: escSnap, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: escSnap.appending(component: "config.json").path, withDestinationPath: outside.path)
+        try fm.createSymbolicLink(atPath: escSnap.appending(component: "model.safetensors").path, withDestinationPath: "../../blobs/shardsha")
+        #expect(throws: BasaltError.self) { try scanner.scan(directory: escSnap) }
+
+        let fifoBlob = blobs.appending(component: "fifosha")
+        #expect(Darwin.mkfifo(fifoBlob.path, 0o600) == 0)
+        let fifoSnap = repoRoot.appending(path: "snapshots/fifo")
+        try fm.createDirectory(at: fifoSnap, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: fifoSnap.appending(component: "model.safetensors").path, withDestinationPath: "../../blobs/fifosha")
+        #expect(throws: BasaltError.self) { try scanner.scan(directory: fifoSnap) }
+
+        let fakeRepo = root.appending(component: "models--org--fakeblobs")
+        let fakeSnap = fakeRepo.appending(path: "snapshots/rev1")
+        try fm.createDirectory(at: fakeSnap, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: fakeRepo.appending(component: "blobs").path, withDestinationPath: blobs.path)
+        try fm.createSymbolicLink(atPath: fakeSnap.appending(component: "model.safetensors").path, withDestinationPath: "../../blobs/shardsha")
+        #expect(throws: BasaltError.self) { try scanner.scan(directory: fakeSnap) }
+    }
+}

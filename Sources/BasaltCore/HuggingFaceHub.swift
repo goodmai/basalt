@@ -148,21 +148,29 @@ public struct ModelCache: Sendable {
     }
 
     public static func isDownloaded(repoId: String) -> Bool {
-        let dir = cacheDir(for: repoId)
-        let marker = dir.appendingPathComponent("config.json")
-        return FileManager.default.fileExists(atPath: marker.path)
+        hasUsableConfig(at: cacheDir(for: repoId))
     }
 
-    /// True when the directory holds a config.json that actually parses.
-    ///
-    /// Existence alone is not enough: an interrupted download leaves a truncated
-    /// or duplicated config that only fails much later, deep inside model loading.
     public static func hasUsableConfig(at dir: URL) -> Bool {
-        config(at: dir) != nil
+        inspectConfig(at: dir) != nil
     }
 
     public static func config(at dir: URL) -> [String: Any]? {
         json("config.json", at: dir)
+    }
+
+    package static func diffusersConfig(at dir: URL) -> [String: Any]? {
+        for rel in ["transformer/config.json", "unet/config.json", "model_index.json"] {
+            if let parsed = json(rel, at: dir) { return parsed }
+        }
+        return nil
+    }
+
+    package static func inspectConfig(at dir: URL) -> [String: Any]? {
+        if FileManager.default.fileExists(atPath: dir.appendingPathComponent("config.json").path) {
+            return config(at: dir)
+        }
+        return diffusersConfig(at: dir)
     }
 
     public static func generationConfig(at dir: URL) -> [String: Any]? {
@@ -176,16 +184,6 @@ public struct ModelCache: Sendable {
 
     package static let quantFolders = ["4bit", "8bit", "6bit", "2bit", "bf16", "fp16"]
 
-    /// Resolves a repo ID (plus optional quantization subfolder) to a loadable
-    /// directory, or nil when nothing usable is cached.
-    ///
-    /// Shared by `serve` and the benchmark so they cannot disagree about which
-    /// weights are being run — the benchmark previously returned the snapshot
-    /// root, which for a repo shipping only per-quant subfolders contains no
-    /// config.json at all, making those models unbenchmarkable.
-    ///
-    /// An explicit `quant` is never silently substituted: reporting numbers for
-    /// 8-bit when 4-bit was requested would be worse than reporting nothing.
     public static func resolve(repoId: String, quant: String? = nil, root: URL = ModelCache.root) -> URL? {
         if repoId.hasPrefix("/") || repoId.hasPrefix(".") {
             return URL(fileURLWithPath: repoId)

@@ -175,3 +175,90 @@ struct ModelInspectorTests {
         #expect(report.totalShards == 1)
     }
 }
+
+extension ModelInspectorTests {
+    @Test("Multi-component Diffusers HF Hub snapshot without top-level config.json resolves in cache and inspects intact")
+    func multiComponentDiffusersHubSnapshot() async throws {
+        let hubRoot = FileManager.default.temporaryDirectory.appendingPathComponent("inspector-hub-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: hubRoot) }
+        let repoRoot = hubRoot.appendingPathComponent("models--org--diffusers-sr")
+        let refs = repoRoot.appendingPathComponent("refs")
+        let blobs = repoRoot.appendingPathComponent("blobs")
+        let snap = repoRoot.appendingPathComponent("snapshots/rev1")
+        let tfDir = snap.appendingPathComponent("transformer")
+        let vaeDir = snap.appendingPathComponent("vae")
+        try FileManager.default.createDirectory(at: refs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tfDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaeDir, withIntermediateDirectories: true)
+        try Data("rev1\n".utf8).write(to: refs.appendingPathComponent("main"))
+
+        try Data(#"{"_class_name":"KandinskyImageSRPipeline","transformer":["diffusers","T"],"vae":["diffusers","V"]}"#.utf8)
+            .write(to: blobs.appendingPathComponent("idx"))
+        try Data(#"{"_class_name":"KandinskyImageSRBakedTransformer3DModel","torch_dtype":"bfloat16"}"#.utf8)
+            .write(to: blobs.appendingPathComponent("tfcfg"))
+        try Data(#"{"_class_name":"AutoencoderKL"}"#.utf8)
+            .write(to: blobs.appendingPathComponent("vaecfg"))
+        try writeShard(blobs.appendingPathComponent("tfblob"), [T(name: "blocks.0.weight", dtype: "BF16", shape: [2, 2])])
+        try writeShard(blobs.appendingPathComponent("vaeblob"), [T(name: "conv.weight", dtype: "BF16", shape: [2, 2])])
+
+        let fm = FileManager.default
+        try fm.createSymbolicLink(atPath: snap.appendingPathComponent("model_index.json").path, withDestinationPath: "../../blobs/idx")
+        try fm.createSymbolicLink(atPath: tfDir.appendingPathComponent("config.json").path, withDestinationPath: "../../../blobs/tfcfg")
+        try fm.createSymbolicLink(atPath: vaeDir.appendingPathComponent("config.json").path, withDestinationPath: "../../../blobs/vaecfg")
+        try fm.createSymbolicLink(atPath: tfDir.appendingPathComponent("diffusion_pytorch_model.safetensors").path, withDestinationPath: "../../../blobs/tfblob")
+        try fm.createSymbolicLink(atPath: vaeDir.appendingPathComponent("diffusion_pytorch_model.safetensors").path, withDestinationPath: "../../../blobs/vaeblob")
+
+        #expect(ModelCache.hasUsableConfig(at: snap))
+        #expect(ModelCache.resolve(repoId: "org/diffusers-sr", root: hubRoot)?.standardizedFileURL.path == snap.standardizedFileURL.path)
+
+        let report = await ModelInspector().inspect(modelIdOrPath: snap.path)
+        #expect(report.intact)
+        #expect(report.errors.isEmpty)
+        #expect(report.totalShards == 2)
+        #expect(report.totalSizeBytes > 0)
+        #expect(report.detectedBitWidth == 16)
+        #expect(report.shardFiles.map(\.name) == [
+            "transformer/diffusion_pytorch_model.safetensors",
+            "vae/diffusion_pytorch_model.safetensors",
+        ])
+    }
+
+    @Test("Multi-component quantized Diffusers repo measures bit width and rejects escaping shard symlinks or missing indexed shards")
+    func multiComponentQuantizedAndEscapeRejection() async throws {
+        let dir = try modelDir("diffusers-4bit")
+        defer { cleanup(dir) }
+        try config(dir, #"{"macaq_quantization":{"modules":{"blocks.0.mlp":{"bits":4,"group_size":64,"mode":"affine"}}}}"#)
+        let tfDir = dir.appendingPathComponent("transformer")
+        let teDir = dir.appendingPathComponent("text_encoder")
+        let vaeDir = dir.appendingPathComponent("vae")
+        for sub in [tfDir, teDir, vaeDir] {
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        }
+        try writeShard(tfDir.appendingPathComponent("0.safetensors"), quantLayer("blocks.0.mlp", bits: 4))
+        try writeShard(teDir.appendingPathComponent("0.safetensors"), quantLayer("layers.0.mlp", bits: 4))
+        try writeShard(vaeDir.appendingPathComponent("0.safetensors"), [T(name: "conv.weight", dtype: "BF16", shape: [2, 2])])
+        try Data(#"{"weight_map":{"blocks.0.mlp.weight":"0.safetensors"}}"#.utf8)
+            .write(to: tfDir.appendingPathComponent("model.safetensors.index.json"))
+
+        let okReport = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(okReport.intact)
+        #expect(okReport.totalShards == 3)
+        #expect(okReport.detectedBitWidth == 4)
+
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("inspector-outside-\(UUID().uuidString).safetensors")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        try writeShard(outside, [T(name: "x", dtype: "F16", shape: [2])])
+        try FileManager.default.createSymbolicLink(atPath: tfDir.appendingPathComponent("escape.safetensors").path, withDestinationPath: outside.path)
+        let escapedReport = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(!escapedReport.intact)
+        #expect(escapedReport.errors.contains { $0.contains("escapes model directory") })
+
+        try FileManager.default.removeItem(at: tfDir.appendingPathComponent("escape.safetensors"))
+        try Data(#"{"weight_map":{"blocks.0.mlp.weight":"0.safetensors","missing.weight":"1.safetensors"}}"#.utf8)
+            .write(to: tfDir.appendingPathComponent("model.safetensors.index.json"))
+        let missingIndexed = await ModelInspector().inspect(modelIdOrPath: dir.path)
+        #expect(!missingIndexed.intact)
+        #expect(missingIndexed.errors.contains { $0.contains("transformer/1.safetensors") })
+    }
+}

@@ -1,6 +1,15 @@
+import Darwin
 import Foundation
 
 public actor ModelInspector {
+    private static let componentDirectories: Set<String> = [
+        "transformer", "unet", "vae", "text_encoder", "text_encoder_2", "text_encoder_3",
+        "audio_vae", "vocoder", "connectors", "image_encoder", "vision_encoder",
+    ]
+    private static let indexFilenames = [
+        "model.safetensors.index.json",
+        "diffusion_pytorch_model.safetensors.index.json",
+    ]
 
     public init() {}
 
@@ -38,37 +47,88 @@ public actor ModelInspector {
             return Report(missingDirectory: dirURL?.path ?? modelIdOrPath, modelId: resolvedId)
         }
 
-        let fileURLs = (try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: [.fileSizeKey], options: [])) ?? []
-        let shardFiles = fileURLs.filter(Self.isWeightShard).sorted { $0.lastPathComponent < $1.lastPathComponent }
-
-        var scan = ShardScan(errors: indexProblems(in: dirURL))
-        if shardFiles.isEmpty {
-            scan.errors.append("No weight shards (.safetensors, .npz, .bin) found in \(dirURL.path)")
-        }
-        for fileURL in shardFiles {
-            scan.record(fileURL.lastPathComponent, shardOutcome(fileURL))
-        }
+        var scan = scanWeights(in: dirURL)
         var files: [HubFileVerdict]?
         if let hub { files = await HubSnapshot(directory: dirURL).verify(hub: hub) }
         scan.errors += (files ?? []).filter { $0.verified == .mismatch }.map { "Digest mismatch: \($0.name)" }
-        var report = Report(modelId: resolvedId, path: dirURL.path, scan: scan, config: ModelCache.config(at: dirURL))
+        var report = Report(modelId: resolvedId, path: dirURL.path, scan: scan, config: ModelCache.inspectConfig(at: dirURL))
         report.files = files
         return report
     }
 
-    private func indexProblems(in dirURL: URL) -> [String] {
-        let indexURL = dirURL.appendingPathComponent("model.safetensors.index.json")
-        guard FileManager.default.fileExists(atPath: indexURL.path) else { return [] }
-        guard let data = try? Data(contentsOf: indexURL), let required = Self.requiredShards(index: data) else {
-            return ["Malformed model.safetensors.index.json"]
+    private func scanWeights(in dirURL: URL) -> ShardScan {
+        let fileURLs = (try? FileManager.default.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: [.fileSizeKey], options: [])) ?? []
+        let topLevelShards = fileURLs.filter(Self.isWeightShard).sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var scan = ShardScan(errors: indexProblems(in: dirURL, under: dirURL, prefix: ""))
+        if !topLevelShards.isEmpty {
+            for fileURL in topLevelShards {
+                scan.record(fileURL.lastPathComponent, shardOutcome(fileURL, under: dirURL))
+            }
+            return scan
         }
-        return required
-            .filter { !FileManager.default.fileExists(atPath: dirURL.appendingPathComponent($0).path) }
-            .map { "Missing shard referenced in index: \($0)" }
+        for subDir in componentSubdirectories(in: dirURL, entries: fileURLs) {
+            let subEntries = (try? FileManager.default.contentsOfDirectory(at: subDir, includingPropertiesForKeys: [.fileSizeKey], options: [])) ?? []
+            let subShards = subEntries.filter(Self.isWeightShard).sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let prefix = "\(subDir.lastPathComponent)/"
+            let subErrors = indexProblems(in: subDir, under: dirURL, prefix: prefix)
+            scan.errors += subErrors
+            for shardURL in subShards {
+                scan.record("\(prefix)\(shardURL.lastPathComponent)", shardOutcome(shardURL, under: dirURL), tensorPrefix: prefix)
+            }
+        }
+        if scan.shards.isEmpty {
+            scan.errors.append("No weight shards (.safetensors, .npz, .bin) found in \(dirURL.path)")
+        }
+        return scan
     }
 
-    private func shardOutcome(_ fileURL: URL) -> ShardOutcome {
-        let resolved = fileURL.resolvingSymlinksInPath()
+    private func componentSubdirectories(in dirURL: URL, entries: [URL]) -> [URL] {
+        var allowed = Self.componentDirectories
+        let indexURL = dirURL.appendingPathComponent("model_index.json")
+        if let data = try? HubPathContainment.readContainedFile(indexURL, under: dirURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in json.keys where !key.hasPrefix("_") {
+                allowed.insert(key)
+            }
+        }
+        return entries
+            .filter { url in
+                guard allowed.contains(url.lastPathComponent) else { return false }
+                var st = stat()
+                return Darwin.lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func indexProblems(in dirURL: URL, under rootDir: URL, prefix: String) -> [String] {
+        var problems: [String] = []
+        for indexName in Self.indexFilenames {
+            let indexURL = dirURL.appendingPathComponent(indexName)
+            guard FileManager.default.fileExists(atPath: indexURL.path) else { continue }
+            guard let data = try? HubPathContainment.readContainedFile(indexURL, under: rootDir, maxBytes: 33_554_432),
+                  let required = Self.requiredShards(index: data) else {
+                problems.append("Malformed \(prefix)\(indexName)")
+                continue
+            }
+            problems += required
+                .sorted()
+                .filter { !FileManager.default.fileExists(atPath: dirURL.appendingPathComponent($0).path) }
+                .map { "Missing shard referenced in index: \(prefix)\($0)" }
+        }
+        return problems
+    }
+
+    private func shardOutcome(_ fileURL: URL, under rootDir: URL) -> ShardOutcome {
+        var st = stat()
+        guard Darwin.lstat(fileURL.path, &st) == 0 else { return .missingBlob }
+        let resolved: URL
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+            guard let targetPath = HubPathContainment.canonicalPath(fileURL.path) else { return .missingBlob }
+            guard HubPathContainment.isContainedOrHubBlob(fileURL, under: rootDir) else { return .escapedSymlink }
+            resolved = URL(fileURLWithPath: targetPath)
+        } else {
+            resolved = fileURL
+        }
         guard FileManager.default.fileExists(atPath: resolved.path) else { return .missingBlob }
         let size = (try? resolved.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { Int64($0) } ?? 0
         guard fileURL.pathExtension.lowercased() == "safetensors" else { return .present(sizeBytes: size, header: nil) }
