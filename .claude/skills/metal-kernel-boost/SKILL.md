@@ -1,24 +1,96 @@
 ---
 name: metal-kernel-boost
-description: Roofline-first Apple Silicon Metal 3.2/4 optimization skill for basalt with persistent local memory (`.basalt/metal-boost-memory.jsonl`), Swift 6.4 + MSL 3.2/4 + Python 3.9+ examples, and safety gates (`#228`, `DJ-12`, `DJ-13`, `DJ-18`). Use whenever profiling slow decode or prefill on Apple Silicon, classifying bottlenecks via `/api/v1/stats` and `/v1/telemetry/frontier`, writing fused `MLXFast.metalKernel` shaders, eliminating per-layer host syncs, accelerating quantized GEMV / `switch_glu` / block-diffusion / DiT attention, or recording kernel wins and dead-ends.
+description: Roofline-first Apple Silicon Metal 3.2/4 optimization skill for basalt with the Computable Hardware Roofline Optimum Protocol (`metal_boost_memory.py roofline`), Mandatory 12-Round Adversarial Kernel Audit Gate, persistent local memory (`.basalt/metal-boost-memory.jsonl`), Swift 6.4 + MSL 3.2/4 + Python 3.9+ examples, and safety gates (`#228`, `DJ-12`, `DJ-13`, `DJ-18`). Use whenever profiling slow decode or prefill on Apple Silicon, computing exact hardware roofline ceilings and stopping criteria, classifying bottlenecks via `/api/v1/stats` and `/v1/telemetry/frontier`, writing or auditing fused `MLXFast.metalKernel` / `x2metal` shaders, eliminating per-layer host syncs, accelerating quantized GEMV / `switch_glu` / block-diffusion / DiT attention, or recording kernel wins and dead-ends.
 ---
 
-# Apple Silicon Metal Kernel Boost Skill (Roofline-First + Persistent Memory)
+# Apple Silicon Metal Kernel Boost Skill (Roofline-First + 12-Round Audit + Persistent Memory)
 
 Use this skill whenever optimizing inference throughput (`decode_tokens_per_second`, `prefill_tokens_per_second`, TTFT/ITL) on Apple Silicon in `basalt`. It combines:
-1. **Roofline-first diagnosis** via `/api/v1/stats` and `/v1/telemetry/frontier` before writing a single line of MSL.
+1. **Computable Hardware Roofline Optimum Protocol** (`T_mem`, `T_compute`, `T_launch`, `T_roofline`, `TPS_max`, efficiency `eta`, headroom `1 / eta`, and deterministic stopping rules) executable via `metal_boost_memory.py roofline`.
 2. **Five proven 2×–5× Apple Silicon Metal 3.2/4 boost patterns** with copy-paste-ready Swift 6.4 + MSL templates.
-3. **Mandatory Basalt safety gates** (`#228`, `DJ-12`, `DJ-13`, `DJ-18`, and Zero Prefill Regression).
+3. **Mandatory Basalt safety gates** (`#228`, `DJ-12`, `DJ-13`, `DJ-18`, and Zero Prefill Regression) plus the **Mandatory 12-Round Adversarial Kernel Audit & Fix Gate** required before any custom or `x2metal`-imported kernel enters `basalt`.
 4. **Persistent local optimization memory** in gitignored `.basalt/metal-boost-memory.jsonl` via `.claude/skills/metal-kernel-boost/metal_boost_memory.py` so future agents never repeat dead-end kernel experiments.
 5. **Cross-architecture transpiler alignment** for `#1308` (`x2metal`).
 
 ---
 
-## 1. Roofline-First Diagnosis Protocol
+## 1. Computable Hardware Roofline Optimum Protocol
 
-**Golden Rule: Never write Metal blind.** Writing a custom shader for a host-sync-bound model yields 0% speedup and adds maintenance burden.
+**Golden Rule: Never write Metal blind — and know mathematically when to STOP.** Writing a custom shader for a host-sync-bound model yields 0% speedup, and chasing custom MSL on a model already at `>= 85%` of the hardware roofline burns engineering time for `< 15%` theoretical gain.
 
-### 1.1 Read Persistent Memory & Live Roofline Telemetry First
+### 1.1 Exact Hardware Roofline Equations
+
+Compute the single-token (or single-step) hardware lower bound from active weights read, KV cache bytes read, FLOPs, kernel dispatches, and synchronous host barriers:
+
+$$T_{\text{mem}} = \frac{W_{\text{active}} + S_{\text{kv\_read}}}{B_{\text{peak}}}$$
+
+$$T_{\text{compute}} = \frac{\text{FLOPs}}{F_{\text{peak}}}$$
+
+$$T_{\text{launch}} = N_{\text{dispatches}} \cdot L_{\text{disp}} + N_{\text{host\_syncs}} \cdot L_{\text{sync}}$$
+
+$$T_{\text{roofline}} = \max\!\left(T_{\text{mem}},\, T_{\text{compute}}\right) + T_{\text{min\_launch}}$$
+
+$$\text{TPS}_{\max} = \frac{1}{T_{\text{roofline}}}, \qquad \eta = \frac{T_{\text{roofline}}}{T_{\text{measured}}}, \qquad \text{Headroom} = \frac{1}{\eta}$$
+
+- **$W_{\text{active}}$ (GB)**: active weight bytes read per generated token (for MoE, count ONLY `top_k` active experts + shared attention/embed/lm_head layers, not total checkpoint size).
+- **$S_{\text{kv\_read}}$ (GB)**: KV cache bytes read per step (converted from MB as `kv_read_mb / 1000`).
+- **$\text{FLOPs}$ (GFLOP)**: arithmetic operations per token/step (`~2 × active_params` for dense/MoE linear decode plus attention).
+- **$I = \frac{\text{FLOPs}}{W_{\text{active}} + S_{\text{kv\_read}}}$ (FLOP/B)** vs hardware ridge point **$I^* = \frac{F_{\text{peak}}}{B_{\text{peak}}}$ (FLOP/B)**: when $I < I^*$, $T_{\text{mem}} > T_{\text{compute}}$ (memory-bound); when $I > I^*$, $T_{\text{compute}} > T_{\text{mem}}$ (compute-bound).
+- **Apple Silicon dispatch & sync constants**: $L_{\text{disp}} \approx 6\ \mu\text{s}$ per Metal kernel dispatch; $L_{\text{sync}} \approx 250\ \mu\text{s}$ per synchronous CPU/GPU barrier (`.item()`, `eval()`, host routing).
+- **$T_{\text{min\_launch}}$**: irreducible fused dispatch floor with $N_{\text{host\_syncs}} = 0$ and minimal fused dispatches $N_{\min} = \min(N_{\text{dispatches}}, 64)$ ($\approx 2$ fused dispatches per layer; override with `--min-dispatches` when layer count differs). Using $T_{\text{min\_launch}}$ rather than raw $T_{\text{launch}}$ keeps `T_roofline` honest so host syncs and unfused dispatch bloat never disguise real headroom.
+
+### 1.2 Apple Silicon Chip Roofline Reference Table
+
+All values use $L_{\text{disp}} \approx 6\ \mu\text{s}$ and $L_{\text{sync}} \approx 250\ \mu\text{s}$:
+
+| Chip | CLI Key | $B_{\text{peak}}$ (GB/s) | FP16 $F_{\text{peak}}$ (TFLOP/s) | Ridge Point $I^*$ (FLOP/B) | Practical `85%` BW Wall (GB/s) |
+|---|---|---:|---:|---:|---:|
+| **M3** (10-core) | `m3` | `100` | `8.2` | `82.0` | `85` |
+| **M3 Pro** (18-core) | `m3-pro` | `150` | `14.8` | `98.7` | `128` |
+| **M3 Max** (40-core) | `m3-max` | `400` | `32.8` | `82.0` | `340` |
+| **M4** (10-core) | `m4` | `120` | `9.2` | `76.7` | `102` |
+| **M4 Pro** (20-core) | `m4-pro` | `273` | `18.4` | `67.4` | `232` |
+| **M4 Max** (40-core) | `m4-max` | `546` | `36.8` | `67.4` | `464` |
+| **M5** (10-core) | `m5` | `153` | `12.0`\* | `78.4` | `130` |
+
+*\*M5 FP16 ALU shader baseline is `~12.0 TFLOP/s`; Metal 4 per-core Neural Accelerators raise dense matrix prefill throughput well above ALU peak, while decode remains governed by `B_peak = 153 GB/s`. Legacy/Ultra SKUs (`m4-ultra` `819 GB/s`, `m2-ultra` `800 GB/s`, `m2-max`/`m1-max` `400 GB/s`) are also supported in `metal_boost_memory.py`.*
+
+### 1.3 Deterministic Decision & Stopping Loop
+
+Run `metal_boost_memory.py roofline` before every optimization round and follow the strict priority order below:
+
+```bash
+python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py roofline \
+  --chip m4-pro \
+  --active-weight-gb 1.8 \
+  --kv-read-mb 32 \
+  --flops-g 3.6 \
+  --dispatches 260 \
+  --host-syncs 0 \
+  --measured-tps 111.7 \
+  --json
+```
+
+| Priority | Condition | Regime (`dominant_bottleneck`) | Deterministic Action |
+|---:|---|---|---|
+| **1** | $\eta \ge 0.85$ (`headroom <= 1.18×`) | **`at_wall`** | **STOP kernel work.** Change $W_{\text{active}}$ instead (lower-bit quant, KV compression, MoE/PHOTON sparsity, or speculative decoding). |
+| **2** | $N_{\text{host\_syncs}} > 0$ | **`host_sync_bound`** | **Eliminate host syncs first** (Pattern 1: GPU-resident LUT / `expertToSlot` + `MLX.compile`, zero `.item()`/`eval()` in decode). |
+| **3** | Multi-step diffusion / block-diffusion / DiT (`--recompute-steps > 1`) | **`recompute_bound`** | **DualCache / Prefix-KV reuse / TeaCache** (Pattern 4 & Pattern 5) to cut redundant step recomputation. |
+| **4** | Unfused dispatch overhead dominates (`T_launch >= 0.35 * max(T_mem, T_compute)` or reducible launch `>= 40%` of gap) | **`launch_bound`** | **Fuse ops** into single-dispatch `MLXFast.metalKernel` shaders + `MLX.compile` (Pattern 2). |
+| **5** | $T_{\text{compute}} > T_{\text{mem}}$ ($I > I^*$) | **`compute_bound`** | **L2 / `simdgroup_matrix` tiling**, online-softmax flash attention, fused AdaLN (Pattern 5). |
+| **6** | $T_{\text{mem}} \ge T_{\text{compute}}$ and $\eta < 0.85$ | **`memory_bound`** | **Cut HBM round-trips** via in-register dequant/WHT + vectorized `uint4`/`half4` GEMV (Pattern 3). |
+
+**Mandatory Stopping Rule (Hard Halt):**
+- **STOP** when **$\eta \ge 0.85$** (`stop_recommended == true`), **OR**
+- **STOP** when **2 consecutive targeted optimization moves yield `< 3%` (`< 1.03×`) measured gain** (`--consecutive-small-gains 2`). Record every dead-end in `.basalt/metal-boost-memory.jsonl` and pivot to reducing $W_{\text{active}}$.
+
+**Reference Basalt Roofline Profiles (M4 Pro `273 GB/s`, verified in `--self-test`):**
+- **Lumine2 (`6.50 GB` active, `38.13 tok/s`)** → $\eta = 92.9\%$, headroom `1.08×` → **`at_wall` (`STOP`)** — do not write custom kernels; shrink $W_{\text{active}}$.
+- **Qwen4 Tier B2 (`2.0 GB` active, `40` host syncs, `30.2 tok/s`)** → $\eta = 23.7\%$, headroom `4.21×` → **`host_sync_bound`** — Pattern 1 GPU LUT + `MLX.compile` first.
+- **GigaChat3.1-10B-A1.8B (`1.1 GB` active, `900` unfused dispatches, `83.5 tok/s`)** → $\eta = 37.5\%$, `T_launch = 5.40 ms > T_mem = 4.10 ms` → **`launch_bound`** — fuse ops first.
+- **FLUNG-8B (`8.8 GB`, `32` flow steps, `3.31 tok/s`)** → $\eta = 10.9\%$, headroom `9.20×` → **`recompute_bound`** — DualCache / Prefix-KV reuse + TeaCache first.
+
+### 1.4 Read Persistent Memory & Live Roofline Telemetry First
 Before proposing any kernel:
 ```bash
 python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py summary --model "<model-name>"
@@ -40,74 +112,10 @@ curl -s http://127.0.0.1:8080/v1/telemetry/frontier | jq '{
 }'
 ```
 
-### 1.2 Apple Silicon Peak Unified Memory Bandwidth Reference
-
-| Chip | Peak Unified Memory BW | Practical Decode Roofline (`~75–85%`) | Example 4-bit 4B Active (`~2.4 GB`) Ceiling |
-|---|---:|---:|---:|
-| **M4 Pro** | `273 GB/s` | `~205–232 GB/s` | `~85–96 tok/s` |
-| **M4 Max** | `546 GB/s` | `~410–464 GB/s` | `~170–193 tok/s` |
-| **M4 Ultra** | `819 GB/s` | `~615–696 GB/s` | `~255–290 tok/s` |
-| **M3 Max** | `400 GB/s` | `~300–340 GB/s` | `~125–142 tok/s` |
-| **M3 Pro** | `150 GB/s` | `~112–128 GB/s` | `~47–53 tok/s` |
-| **M2 Ultra** | `800 GB/s` | `~600–680 GB/s` | `~250–283 tok/s` |
-| **M2 Max / M1 Max** | `400 GB/s` | `~300–340 GB/s` | `~125–142 tok/s` |
-
-Compute theoretical decode ceiling from **active weights read per token** (for MoE, count only `top_k` active experts + shared layers + KV cache read, not total parameter size):
-$$\text{tok/s}_{\max} \approx \frac{\text{Peak BW (GB/s)}}{\text{Active Weight + KV Bytes per Step (GB)}}$$
-
-### 1.3 Classify the Bottleneck Regime (Typed Python 3.9+ Classifier)
-
-| Regime | Telemetry Signature | Root Cause | First Move |
-|---|---|---|---|
-| **`host_sync_bound`** | `bw_util < 0.35`, low GPU busy time, CPU spins between layers | Per-layer `.item()`, `eval()`, host routing dicts, or dynamic shapes breaking `MLX.compile` | **Pattern 1**: GPU-side LUT (`expertToSlot`) + `MLX.compile` (often `2×–3×`, zero MSL) |
-| **`launch_bound`** | `bw_util < 0.50`, 6–15 tiny elementwise/recurrence kernels per layer | Metal command-encoder & kernel-launch latency dominates tiny decode tensors (`B=1, T=1`) | **Pattern 2**: Single-dispatch fused `MLXFast.metalKernel` |
-| **`memory_bound`** | `bw_util >= 0.65`, decode near bandwidth ceiling | Redundant HBM round-trips (unpacked FP16 intermediates, separate RMSNorm/WHT + GEMV) | **Pattern 3**: In-register dequant/WHT + vectorized `uint4`/`half4` GEMV |
-| **`recompute_bound`** | High FLOPs/step on multi-step diffusion/dLLM/DiT loops | Recomputing invariant prompt K/V or near-identical DiT velocities every step | **Pattern 4** (Prefix-KV reuse) & **Pattern 5** (L2 tiling + TeaCache) |
-
-```python
-from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Literal
-
-Regime = Literal["host_sync_bound", "launch_bound", "memory_bound", "recompute_bound"]
-
-
-@dataclass(frozen=True)
-class RooflineDiagnosis:
-    regime: Regime
-    bw_utilization: float
-    theoretical_max_tok_s: float
-    gap_factor: float
-    recommended_pattern: str
-
-
-def diagnose_decode_roofline(
-    *,
-    decode_tok_s: float,
-    achieved_bw_gbps: float,
-    peak_bw_gbps: float,
-    active_bytes_gb: float,
-    dispatches_per_layer: int,
-    has_host_sync_in_layer: bool,
-    is_multistep_diffusion: bool = False,
-) -> RooflineDiagnosis:
-    bw_util = achieved_bw_gbps / max(peak_bw_gbps, 1e-6)
-    max_tok_s = peak_bw_gbps / max(active_bytes_gb, 1e-6)
-    gap = max_tok_s / max(decode_tok_s, 1e-6)
-    if is_multistep_diffusion and gap > 2.0:
-        return RooflineDiagnosis("recompute_bound", bw_util, max_tok_s, gap, "Pattern 4/5: Prefix-KV reuse + TeaCache")
-    if has_host_sync_in_layer and bw_util < 0.45:
-        return RooflineDiagnosis("host_sync_bound", bw_util, max_tok_s, gap, "Pattern 1: GPU LUT + MLX.compile")
-    if bw_util < 0.55 and dispatches_per_layer >= 6:
-        return RooflineDiagnosis("launch_bound", bw_util, max_tok_s, gap, "Pattern 2: Single-dispatch fused kernel")
-    return RooflineDiagnosis("memory_bound", bw_util, max_tok_s, gap, "Pattern 3: Fused quantized GEMV / WHT")
-```
-
-### 1.4 Check Stock Reference (`mlx_lm` / Unpatched MLX Graph) First
+### 1.5 Check Stock Reference (`mlx_lm` / Unpatched MLX Graph) First
 Before writing a custom kernel, measure the stock MLX graph (or `mlx_lm.generate`) on the exact same quantized checkpoint and prompt length.
 - If stock MLX is **faster** than Basalt, you have an architectural overhead, host sync, missing `MLX.compile`, or suboptimal dtype/layout — fix that first before writing MSL.
-- If stock MLX matches Basalt and sits below `~70%` peak BW (or wastes bandwidth on extra passes), proceed to Section 2.
+- If stock MLX matches Basalt and sits below `eta = 0.85` (or wastes bandwidth on extra passes), proceed to Section 2.
 
 ---
 
@@ -471,14 +479,38 @@ Every kernel PR MUST clear all five gates below before merge.
 
 ---
 
-## 4. Persistent Optimization Memory (`.basalt/metal-boost-memory.jsonl`)
+## 4. Mandatory 12-Round Adversarial Kernel Audit & Fix Gate
+
+Before **any** custom MSL shader or `#1308` (`x2metal`)-imported kernel enters `basalt`, it MUST clear all 12 adversarial rounds below. A failure in any round blocks merge until fixed with a regression `@Test` and logged to `.basalt/defect-journal.jsonl`.
+
+| Round | Adversarial Target | Exact Stress Case / Failure Mode | Required Fix & Pass Criterion |
+|---:|---|---|---|
+| **R1** | **Odd & Non-Tile Shapes** | `N = 1, 3, 7, 17, 33, 65, 129` across batch, seq, hidden, head, and output dims (non-power-of-two, non-warp-32, non-tile-aligned). | Bounds-guard every global load/store (`if (idx < N)`) and threadgroup reduction lane; fall back cleanly to stock MLX when alignment preconditions are not met; zero OOB reads/writes. |
+| **R2** | **All-Masked `-inf` Softmax & Zero Rows** | Completely masked attention rows (every logit `-INFINITY`), empty KV segments, and all-zero RMSNorm/LayerNorm/DoRA rows. | Guard `tile_max == -INFINITY` (`exp` skipped, weight `0.0f`, denominator clamped) and add `eps` before `rsqrt`; assert **zero `NaN` / `Inf`** on output. |
+| **R3** | **FP16 `±65504` Overflow & Underflow** | Extreme FP16/BF16 inputs (`±65504`, `±3e4`, `±1e-7`), large dot-product accumulations, and unscaled attention logits. | Accumulate dot products, online-softmax state `(m, l)`, and norms in `float32`; clamp/scale before narrowing back to `half`/`bfloat`. |
+| **R4** | **`E8M0 = 0` (`2^-127`) & OCP/MXFP4 Midpoints** | `E8M0 == 0` (`2^-127`), `E8M0 == 255` (`NaN`), `max_abs < 1.0f`, and all 7 E2M1 round-half-to-even midpoints (`DJ-18`). | Pre-scale `max_abs < 1.0f` by `16.0f` (exponent adjustment `-4`), divide directly (`v / sc`, never `1.0f / sc`), and match exact IEEE/OCP tie-to-even rounding on every E2M1 midpoint. |
+| **R5** | **`threadgroup_barrier` Divergent Branches** | `threadgroup_barrier(mem_flags::...)` or `simdgroup_barrier` placed inside `if (...)`, early `return`, or thread-dependent `for` bounds. | Zero barriers inside divergent control flow; every active thread in the threadgroup executes the exact same barrier sequence unconditionally (eliminates GPU hang/watchdog reset). |
+| **R6** | **Bank Conflicts & Coalesced Memory Access** | 32-bank Apple Silicon `threadgroup` stride-32 conflicts (e.g. `float tile[32][32]`), unaligned weight loads, or `> 32 KB` threadgroup spill. | Pad shared tiles (`tile[32][33]`) or XOR-swizzle indices, load packed weights via coalesced `uint4` (`128-bit`) accesses, and stay within the 32 KB threadgroup memory budget. |
+| **R7** | **`DJ-12` Small-Buffer `constant` Pointers (`< 8` elems)** | MLX binds `< 8`-element kernel inputs to Metal `constant` address space and `>= 8` elements to `device`. | Parameterize MSL helper pointer args with `template <typename P>` (never hardcoded `const device T*`), and include a `< 8`-element test (`len = 1, 4, 7`). |
+| **R8** | **`DJ-18` Metal Fast-Math Numerical Traps** | Metal enables `-ffast-math` by default: `1.0f / x`, `rsqrt(0)`, `log(0)`, `exp(> 88.7f)`, and elided `isnan`/`isinf` checks. | Use direct division, explicit input clamping before `exp`/`log`/`rsqrt`, and integer bit-pattern checks (`as_type<uint>(x)`) where IEEE NaN/Inf detection is required. |
+| **R9** | **`DJ-13` Trace Invalidation, `LMOutput.state` & Strides** | Stale compiled Metal traces after weight/adapter/slot swaps, dropped `ropeDeltas`, or transposed/sliced non-contiguous inputs. | Call `root.invalidateCompiledTraces()` on every mutation, thread `LMOutput.state` end-to-end, and enforce contiguous layout (or explicit strides) before dispatch. |
+| **R10** | **`#228` `TinyModel.make(_:)` Parity & CPU Fallback** | Kernel drift vs stock MLX graph, missing `model.train(false)`, mocked engine below `BasaltServer`, or crash on CPU device. | Pass Swift Testing (`@Suite`/`@Test`) parity on `TinyModel.make(_:)` (exact token IDs/expert indices + stated `maxAbsDiff`) and verify clean fallback when `Device.defaultDevice() != .gpu`. |
+| **R11** | **Release Roofline & Zero Prefill Regression** | Fast decode that slows prefill (`T > 1`), Debug-only benchmarks, or HTTP 200 smoke hiding garbage tokens. | Measure Release build (`swift build -c release -Xswiftc -warnings-as-errors`) under `bus run --claim` for both decode & prefill `tok/s`, re-run `metal_boost_memory.py roofline`, confirm `prefill_ratio >= 0.98`, and verify Gate C real-task coherence. |
+| **R12** | **Defect Journal & Persistent Memory Logging** | Fixing a bug or hitting a dead-end without persisting the lesson for future waves/agents. | Run `verify-gitignore`, log every real bug/fix from R1–R11 to gitignored `.basalt/defect-journal.jsonl` (`swift scripts/defect_journal.swift record`), log baseline/win/dead-end + `eta` to `.basalt/metal-boost-memory.jsonl`, and confirm `jj status` shows zero `.basalt/` entries. |
+
+---
+
+## 5. Persistent Optimization Memory (`.basalt/metal-boost-memory.jsonl`)
 
 The ledger lives at `.basalt/metal-boost-memory.jsonl` and is **strictly gitignored**. `metal_boost_memory.py` refuses to append if the target path is inside a git repository and not gitignored.
 
-### Verify gitignore & self-test
+### Verify gitignore, roofline calculator & self-test
 ```bash
 python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py verify-gitignore
 python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py --self-test
+python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py roofline \
+  --chip m4-pro --active-weight-gb 1.8 --kv-read-mb 32 --flops-g 3.6 \
+  --dispatches 260 --host-syncs 0 --measured-tps 111.7 --json
 ```
 
 ### Record a baseline before editing code
@@ -533,7 +565,7 @@ python3 .claude/skills/metal-kernel-boost/metal_boost_memory.py query --pattern 
 
 ---
 
-## 5. Future Cross-Architecture Kernel Pipeline (`#1308` — `x2metal`)
+## 6. Future Cross-Architecture Kernel Pipeline (`#1308` — `x2metal`)
 
 Hand-tuned Metal kernels cover Basalt's hot paths today, while **`#1308`** tracks the separate **`x2metal`** cross-architecture lowering and transpiler roadmap for importing upstream accelerator kernels onto Apple Silicon MSL 3.2/4:
 
@@ -546,6 +578,7 @@ Hand-tuned Metal kernels cover Basalt's hot paths today, while **`#1308`** track
 | **BANG** (Cambricon MLU) | NRAM/WRAM explicit tile staging → Apple Silicon L2 / `threadgroup` double-buffered tiles |
 
 **Consumer Contract:** Every transpiled kernel produced by `#1308` enters `basalt` through the exact same admission gates as hand-written MSL:
-1. Wrapped in `MLXFast.metalKernel` with `Device.defaultDevice() == .gpu` guard and stock MLX fallback.
-2. Passes `#228` `TinyModel.make(_:)` parity + `DJ-12` (`< 8`-element `constant` space) + `DJ-13` (trace invalidation) + `DJ-18` (fast-math numeric bounds).
-3. Verified on Release builds via `bus run --claim` for both decode AND prefill `tok/s`, and recorded in `.basalt/metal-boost-memory.jsonl`.
+1. Justified first by `metal_boost_memory.py roofline` (`eta < 0.85` and regime matches the kernel's target bottleneck).
+2. Wrapped in `MLXFast.metalKernel` with `Device.defaultDevice() == .gpu` guard and stock MLX fallback.
+3. Clears the full **Mandatory 12-Round Adversarial Kernel Audit & Fix Gate** (Section 4): odd/non-tile shapes, `-inf` softmax, FP16 `±65504`, `E8M0=0`, barrier uniformity, bank conflicts, `DJ-12`, `DJ-13`, `DJ-18`, and `#228` `TinyModel.make(_:)` parity.
+4. Verified on Release builds via `bus run --claim` for both decode AND prefill `tok/s`, with defects logged to `.basalt/defect-journal.jsonl` and roofline measurements logged to `.basalt/metal-boost-memory.jsonl`.

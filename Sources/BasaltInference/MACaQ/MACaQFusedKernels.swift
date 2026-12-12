@@ -112,6 +112,11 @@ package enum MACaQFusedKernels {
         dtypes.contains(array.dtype) ? array : array.asType(.float32, stream: array.dtype == .float64 ? .cpu : .default)
     }
 
+    private static func blockHadamardRowTile(rows: Int) -> Int {
+        if rows <= 1 { return 1 }
+        return rows <= 32 ? 4 : 8
+    }
+
     package static func blockHadamard(
         _ x: MLXArray,
         scaleVector: MLXArray,
@@ -149,18 +154,21 @@ package enum MACaQFusedKernels {
                 x, signs: scaleVector, blockSize: blockSize, isInverse: isInverse)
         }
         let clean = cleanScale(scaleVector)
-        let simdPerTG = totalBlocks.isMultiple(of: 4) ? 4 : (totalBlocks.isMultiple(of: 2) ? 2 : 1)
+        let rowTile = blockHadamardRowTile(rows: rows)
+        let rowBlocks = (rows + rowTile - 1) / rowTile
+        let simdPerTG = numBlocks.isMultiple(of: 4) ? 4 : (numBlocks.isMultiple(of: 2) ? 2 : 1)
         let out = singleSimdBlockWHTKernel(
-            [x.reshaped(totalBlocks, blockSize), clean.reshaped(width)],
+            [x.reshaped(rows, width), clean.reshaped(width)],
             template: [
                 ("T", origType),
                 ("TS", clean.dtype),
                 ("N", blockSize),
                 ("IS_INV", isInverse),
+                ("ROW_TILE", rowTile),
             ],
-            grid: (32, totalBlocks, 1),
+            grid: (32, numBlocks, rowBlocks),
             threadGroup: (32, simdPerTG, 1),
-            outputShapes: [[totalBlocks, blockSize]],
+            outputShapes: [[rows, width]],
             outputDTypes: [origType]
         )[0]
         return out.reshaped(x.shape)
@@ -350,42 +358,52 @@ private enum MACaQFusedMetal {
     static let blockWHTSource = """
         constexpr int R = (N >= 32) ? (N / 32) : 1;
         constexpr int INNER = (N < 32) ? N : 32;
-        const int blk_idx = int(thread_position_in_grid.y);
+        const int blk = int(thread_position_in_grid.y);
+        const int row_base = int(thread_position_in_grid.z) * ROW_TILE;
         const int lane = int(thread_index_in_simdgroup);
-        const int num_blocks = signs_shape[0] / N;
-        const size_t base = size_t(blk_idx) * size_t(N);
-        const size_t sign_base = size_t(blk_idx % num_blocks) * size_t(N);
+        const int rows = int(inp_shape[0]);
+        const int width = int(inp_shape[1]);
+        const size_t col_base = size_t(blk) * size_t(N);
         const float scale = rsqrt(float(N));
-        float a[R];
+        float sgn[R];
         for (int r = 0; r < R; ++r) {
             const int col = r * 32 + lane;
-            if (col < N) {
-                float xv = float(inp[base + size_t(col)]);
-                if (!IS_INV) { xv *= float(signs[sign_base + size_t(col)]); }
-                a[r] = xv;
-            } else {
-                a[r] = 0.0f;
+            sgn[r] = (col < N) ? float(signs[col_base + size_t(col)]) : 0.0f;
+        }
+        const int row_end = min(row_base + ROW_TILE, rows);
+        for (int row = row_base; row < row_end; ++row) {
+            const size_t base = size_t(row) * size_t(width) + col_base;
+            float a[R];
+            for (int r = 0; r < R; ++r) {
+                const int col = r * 32 + lane;
+                if (col < N) {
+                    float xv = float(inp[base + size_t(col)]);
+                    if (!IS_INV) { xv *= sgn[r]; }
+                    a[r] = xv;
+                } else {
+                    a[r] = 0.0f;
+                }
+                a[r] = macaq_wht_simd<INNER>(a[r], lane);
             }
-            a[r] = macaq_wht_simd<INNER>(a[r], lane);
-        }
-        if (R == 2) {
-            const float u0 = a[0], u1 = a[1 % R];
-            a[0] = u0 + u1;
-            a[1 % R] = u0 - u1;
-        } else if (R == 4) {
-            const float t0 = a[0] + a[1 % R], t1 = a[0] - a[1 % R];
-            const float t2 = a[2 % R] + a[3 % R], t3 = a[2 % R] - a[3 % R];
-            a[0] = t0 + t2;
-            a[1 % R] = t1 + t3;
-            a[2 % R] = t0 - t2;
-            a[3 % R] = t1 - t3;
-        }
-        for (int r = 0; r < R; ++r) {
-            const int col = r * 32 + lane;
-            if (col < N) {
-                float res = a[r] * scale;
-                if (IS_INV) { res *= float(signs[sign_base + size_t(col)]); }
-                out[base + size_t(col)] = static_cast<T>(res);
+            if (R == 2) {
+                const float u0 = a[0], u1 = a[1 % R];
+                a[0] = u0 + u1;
+                a[1 % R] = u0 - u1;
+            } else if (R == 4) {
+                const float t0 = a[0] + a[1 % R], t1 = a[0] - a[1 % R];
+                const float t2 = a[2 % R] + a[3 % R], t3 = a[2 % R] - a[3 % R];
+                a[0] = t0 + t2;
+                a[1 % R] = t1 + t3;
+                a[2 % R] = t0 - t2;
+                a[3 % R] = t1 - t3;
+            }
+            for (int r = 0; r < R; ++r) {
+                const int col = r * 32 + lane;
+                if (col < N) {
+                    float res = a[r] * scale;
+                    if (IS_INV) { res *= sgn[r]; }
+                    out[base + size_t(col)] = static_cast<T>(res);
+                }
             }
         }
         """

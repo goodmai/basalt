@@ -95,9 +95,18 @@ extension MLXInferenceEngine {
         let blockedD512Scratch = (allowBlocked && activeScratch?.blockedD512 == true
             && baseParams.prefill.stepSize == nil && baseParams.prefill.chunking != .unchunked)
             ? activeScratch : nil
-        let launchParams = baseParams.capped(
+        var launchParams = baseParams.capped(
             for: context.model, promptTokens: promptTokens, newTokens: max(0, promptTokens - reusedTokens),
             scratch: activeScratch, allowBlockedD512: allowBlocked)
+        if launchParams.prefill.stepSize == nil,
+           launchParams.prefill.chunking != .unchunked,
+           let fusedStep = FusedPrefillD512Plan.prefillStepSize(
+               options: options, activeScratch: activeScratch,
+               carriesMedia: carriesMoreThanTokens(input),
+               newTokens: max(0, promptTokens - reusedTokens))
+        {
+            launchParams.prefill.stepSize = fusedStep
+        }
         let start = GenerationLauncher(
             input: input, params: launchParams, components: options.components, tools: options.tools, context: context, started: .now, gaugeRoPECodecs: options.gaugeRoPECodecs,
             tucker3dCodecs: options.tucker3dCodecs,

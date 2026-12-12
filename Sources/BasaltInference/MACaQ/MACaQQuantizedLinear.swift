@@ -160,6 +160,9 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
         if !training, let raw = customKernelMatmul(rotated) {
             return applyOutputPostProcess(raw, inputDType: x.dtype)
         }
+        if let raw = prefillDequantizedMatmul(rotated) {
+            return applyOutputPostProcess(raw, inputDType: x.dtype)
+        }
         if let rowScale {
             let raw = quantizedMM(
                 rotated, weight, scales: scales, biases: biases,
@@ -172,6 +175,9 @@ package final class MACaQQuantizedLinear: QuantizedLinear {
 
     private func fusedLinearIfEligible(_ x: MLXArray) -> MLXArray? {
         guard !training, levels == nil, codebook == nil, activationMode != .fp16 || rowScale != nil else { return nil }
+        if activationMode == .fp16, x.ndim > 0, x.dim(-1) > 0, (x.size / x.dim(-1)) > MACaQFusedMatmul.maxFP16LinearRows {
+            return nil
+        }
         let spec = MACaQLayerSpec(bits: bits, groupSize: groupSize, mode: mode, hadamardBlock: hadamardBlock)
         let inputs = MACaQFusedLinearInputs(
             packed: MACaQPackedWeights(weight: weight, scales: scales, biases: biases),

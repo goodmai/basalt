@@ -78,6 +78,20 @@ struct FusedPrefillD512Plan: Sendable, Equatable {
         return nil
     }
 
+    static func prefillStepSize(
+        options: LaunchOptions,
+        activeScratch: PrefillAttentionScratch?,
+        carriesMedia: Bool,
+        newTokens: Int
+    ) -> Int? {
+        guard activeScratch == nil,
+              !carriesMedia,
+              options.fusedPrefillD512Plan?.coversAllD512Layers == true,
+              newTokens > PrefillAttentionScratch.blockedD512MinQuery
+        else { return nil }
+        return PrefillAttentionScratch.blockedD512MinQuery
+    }
+
     private static func usesStockAttentionOptions(
         options: LaunchOptions,
         prompt: CachedPrompt,

@@ -38,8 +38,22 @@ private enum FlashAttentionD512MSL {
             return v;
         }
 
-        static inline float flash_d512_softcap(float score, float cap, float inv_cap) {
-            const float x = score * inv_cap;
+        template <typename P>
+        static inline float flash_d512_load_f(P ptr, size_t idx) {
+            return float(ptr[idx]);
+        }
+
+        template <typename P>
+        static inline int flash_d512_load_i(P ptr, size_t idx) {
+            return int(ptr[idx]);
+        }
+
+        static inline float flash_d512_safe_div(float num, float den) {
+            return precise::divide(num, den);
+        }
+
+        static inline float flash_d512_softcap(float score, float cap) {
+            const float x = flash_d512_safe_div(score, cap);
             if (isnan(x)) {
                 return NAN;
             }
@@ -53,13 +67,14 @@ private enum FlashAttentionD512MSL {
         constexpr bool USE_PRE_LOG2 = (!HAS_MASK || BOOL_MASK) && (!HAS_SOFTCAP);
         constexpr int THREADS = 256;
 
-        const int total_rows = shapes[0];
-        const int k_cols = shapes[1];
-        const int q_rows = shapes[2];
-        const int q_start = shapes[3];
-        const int k_start = shapes[4];
-        const int causal_offset = shapes[5];
-        const int H_q = shapes[6];
+        const int total_rows = flash_d512_load_i(shapes, 0);
+        const int k_cols = flash_d512_load_i(shapes, 1);
+        const int q_rows = flash_d512_load_i(shapes, 2);
+        const int q_start = flash_d512_load_i(shapes, 3);
+        const int k_start = flash_d512_load_i(shapes, 4);
+        const int causal_offset = flash_d512_load_i(shapes, 5);
+        const int H_q = flash_d512_load_i(shapes, 6);
+        const int window_size = flash_d512_load_i(shapes, 7);
 
         const int row = int(threadgroup_position_in_grid.y);
         if (row >= total_rows) { return; }
@@ -72,11 +87,12 @@ private enum FlashAttentionD512MSL {
         const int bh = row / q_rows;
         const int h_q = bh % H_q;
         const int b = bh / H_q;
-        const int k_limit = DO_CAUSAL ? (causal_offset + q_start + local_q) : (k_start + k_cols - 1);
+        const int q_abs = causal_offset + q_start + local_q;
+        const int k_limit = DO_CAUSAL ? q_abs : (k_start + k_cols - 1);
+        const int k_min = HAS_WINDOW ? max(0, q_abs + 1 - window_size) : 0;
 
-        const float scale = params[0];
-        const float softcap = params[1];
-        const float inv_softcap = params[2];
+        const float scale = flash_d512_load_f(params, 0);
+        const float softcap = flash_d512_load_f(params, 1);
         const float score_scale = USE_PRE_LOG2 ? (scale * kLog2E) : scale;
 
         const int64_t s_row_base = int64_t(b) * scores_strides[0]
@@ -94,27 +110,29 @@ private enum FlashAttentionD512MSL {
         for (int i = 0; i < 8; ++i) {
             const int col = tid + i * THREADS;
             if (col < k_cols) {
-                const bool valid = !DO_CAUSAL || ((k_start + col) <= k_limit);
+                const int k_abs = k_start + col;
+                const bool valid = (!DO_CAUSAL || (k_abs <= k_limit))
+                    && (!HAS_WINDOW || (k_abs >= k_min));
                 float v;
                 if (!valid) {
                     v = -INFINITY;
                 } else if (HAS_MASK && BOOL_MASK) {
-                    const float mv = float(mask[m_row_base + int64_t(col) * m_s3]);
+                    const float mv = flash_d512_load_f(mask, size_t(m_row_base + int64_t(col) * m_s3));
                     if (mv == 0.0f) {
                         v = -INFINITY;
                     } else {
                         v = float(scores[s_row_base + int64_t(col) * s_s3]) * score_scale;
                         if (HAS_SOFTCAP) {
-                            v = flash_d512_softcap(v, softcap, inv_softcap);
+                            v = flash_d512_softcap(v, softcap);
                         }
                     }
                 } else {
                     v = float(scores[s_row_base + int64_t(col) * s_s3]) * score_scale;
                     if (HAS_SOFTCAP) {
-                        v = flash_d512_softcap(v, softcap, inv_softcap);
+                        v = flash_d512_softcap(v, softcap);
                     }
                     if (HAS_MASK) {
-                        v += float(mask[m_row_base + int64_t(col) * m_s3]);
+                        v += flash_d512_load_f(mask, size_t(m_row_base + int64_t(col) * m_s3));
                     }
                 }
                 reg[i] = v;
@@ -140,8 +158,8 @@ private enum FlashAttentionD512MSL {
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float tile_max = sg_max[0];
-        const float m_old = FIRST_TILE ? -INFINITY : m_in[row];
-        const float l_old = FIRST_TILE ? 0.0f : l_in[row];
+        const float m_old = FIRST_TILE ? -INFINITY : flash_d512_load_f(m_in, size_t(row));
+        const float l_old = FIRST_TILE ? 0.0f : flash_d512_load_f(l_in, size_t(row));
         const float m_new = FIRST_TILE ? tile_max : flash_d512_nan_max(m_old, tile_max);
         const bool bad_row = isnan(m_new);
         const bool active_row = bad_row || (m_new != -INFINITY);
@@ -187,16 +205,17 @@ private enum FlashAttentionD512MSL {
 
         const float tile_sum = sg_sum[0];
         const float l_new = FIRST_TILE ? tile_sum : (l_old * alpha + tile_sum);
-        const float inv_l = SINGLE_TILE
-            ? ((isnan(l_new) || isnan(m_new)) ? NAN : ((l_new > 0.0f) ? (1.0f / l_new) : 0.0f))
-            : 1.0f;
+        const bool bad_norm = SINGLE_TILE && (isnan(l_new) || isnan(m_new));
 
         const size_t p_row_base = size_t(row) * size_t(k_cols);
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int col = tid + i * THREADS;
             if (col < k_cols) {
-                probs[p_row_base + size_t(col)] = static_cast<T>(SINGLE_TILE ? (reg[i] * inv_l) : reg[i]);
+                const float val = SINGLE_TILE
+                    ? (bad_norm ? NAN : ((l_new > 0.0f) ? flash_d512_safe_div(reg[i], l_new) : 0.0f))
+                    : reg[i];
+                probs[p_row_base + size_t(col)] = static_cast<T>(val);
             }
         }
 
@@ -212,24 +231,25 @@ private enum FlashAttentionD512MSL {
         """
 
     static let accumOSource = """
-        const int total_rows = shapes[0];
-        const int head_dim = shapes[1];
+        const int total_rows = flash_d512_load_i(shapes, 0);
+        const int head_dim = flash_d512_load_i(shapes, 1);
         const int row = int(threadgroup_position_in_grid.y);
         if (row >= total_rows) { return; }
 
         const int tid = int(thread_index_in_threadgroup);
-        const float a = alpha[row];
-        const float l_val = FINAL_TILE ? l_cur[row] : 1.0f;
-        const float m_val = FINAL_TILE ? m_cur[row] : 0.0f;
-        const float inv_l = FINAL_TILE
-            ? ((isnan(l_val) || isnan(m_val)) ? NAN : ((l_val > 0.0f) ? (1.0f / l_val) : 0.0f))
-            : 1.0f;
+        const float a = flash_d512_load_f(alpha, size_t(row));
+        const float l_val = FINAL_TILE ? flash_d512_load_f(l_cur, size_t(row)) : 1.0f;
+        const float m_val = FINAL_TILE ? flash_d512_load_f(m_cur, size_t(row)) : 0.0f;
+        const bool bad_norm = FINAL_TILE && (isnan(l_val) || isnan(m_val));
 
         const size_t base = size_t(row) * size_t(head_dim) + size_t(tid) * 4;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float acc = o_prev[base + size_t(j)] * a + float(pv_tile[base + size_t(j)]);
-            o_out[base + size_t(j)] = static_cast<OUT_T>(FINAL_TILE ? (acc * inv_l) : acc);
+            const float val = FINAL_TILE
+                ? (bad_norm ? NAN : ((l_val > 0.0f) ? flash_d512_safe_div(acc, l_val) : 0.0f))
+                : acc;
+            o_out[base + size_t(j)] = static_cast<OUT_T>(val);
         }
         """
 }

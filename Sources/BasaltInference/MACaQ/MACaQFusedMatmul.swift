@@ -537,3 +537,19 @@ private let fusedGatherKernel = MLXFast.metalKernel(
     source: MACaQFusedMatmulMSL.gatherSource,
     header: BasaltMetalSubstrate.combinedHeader + MACaQFusedMatmulMSL.helpers
 )
+
+extension MACaQQuantizedLinear {
+    package static let densePrefillMinRows = 512
+
+    func prefillDequantizedMatmul(_ rotated: MLXArray) -> MLXArray? {
+        guard !training, Device.defaultDevice() == .gpu, rotated.dtype == .bfloat16,
+              bits == 4, mode == .mxfp4 || mode == .affine, rotated.ndim >= 2
+        else { return nil }
+        let k = rotated.dim(-1)
+        guard k > 0, rotated.size / k >= Self.densePrefillMinRows else { return nil }
+        let dense = dequantized(
+            weight, scales: scales, biases: biases,
+            groupSize: groupSize, bits: bits, mode: mode, dtype: .bfloat16)
+        return MLX.matmul(rotated, dense.transposed())
+    }
+}
