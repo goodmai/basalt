@@ -166,29 +166,38 @@ package enum ResidentExpertRoutingTap {
 }
 
 package enum ActiveWeightEstimator {
+    private struct EstimationContext {
+        let photon: PHOTONModel?
+        let expertsPerToken: Int?
+        let routedCounts: [String: Int]
+        let inputOnlyRows: [String: Int]
+        let diskEmbeddings: Set<String>
+    }
+
     package static func activeBytes(model: Module, expertsPerToken: Int?) -> UInt64 {
         let streamedStore = ExpertStreamingLoader.store(in: model)
         if streamedStore != nil, (expertsPerToken ?? 0) <= 0 {
             return 0
         }
-        let routedCounts = routedExpertCounts(in: model)
-        let inputOnlyRows = inputOnlyEmbeddingRows(in: model)
-        let diskEmbeddings = diskEmbeddingPaths(in: model)
-        var total: Double = 0
-        for (name, array) in model.parameters().flattened() {
-            let bytes = Double(max(0, array.nbytes))
-            let owner = name.split(separator: ".").dropLast().joined(separator: ".")
-            if diskEmbeddings.contains(owner) {
-                continue
-            } else if let totalExperts = routedCounts[owner],
-               let k = expertsPerToken,
-               k > 0, totalExperts > 0, k < totalExperts {
-                total += bytes * Double(k) / Double(totalExperts)
-            } else if let rows = inputOnlyRows[owner] {
-                total += bytes / Double(rows)
+        let photon = model as? PHOTONModel
+        var inputOnlyRows = inputOnlyEmbeddingRows(in: model)
+        if let photon {
+            inputOnlyRows["encoder_embed_tokens"] = photon.encoderEmbedTokens.shape.0
+            if photon.configuration.tieWordEmbeddings {
+                inputOnlyRows.removeValue(forKey: "decoder_embed_tokens")
             } else {
-                total += bytes
+                inputOnlyRows["decoder_embed_tokens"] = photon.decoderEmbedTokens.shape.0
             }
+        }
+        let ctx = EstimationContext(
+            photon: photon,
+            expertsPerToken: expertsPerToken,
+            routedCounts: routedExpertCounts(in: model),
+            inputOnlyRows: inputOnlyRows,
+            diskEmbeddings: diskEmbeddingPaths(in: model)
+        )
+        var total = model.parameters().flattened().reduce(0.0) { acc, item in
+            acc + parameterContribution(name: item.0, array: item.1, context: ctx)
         }
         if let streamedStore, let k = expertsPerToken, k > 0 {
             for layout in streamedStore.layouts {
@@ -197,6 +206,65 @@ package enum ActiveWeightEstimator {
         }
         guard total.isFinite, total > 0 else { return 0 }
         return UInt64(total.rounded())
+    }
+
+    private static func parameterContribution(
+        name: String,
+        array: MLXArray,
+        context: EstimationContext
+    ) -> Double {
+        let owner = name.split(separator: ".").dropLast().joined(separator: ".")
+        guard !context.diskEmbeddings.contains(owner) else { return 0 }
+        let cadence = context.photon.map { photonCadence(for: name, model: $0) } ?? 1.0
+        guard cadence > 0 else { return 0 }
+        let bytes = Double(max(0, array.nbytes))
+        let effectiveK = context.photon.flatMap { photonExpertsPerToken(for: name, model: $0) } ?? context.expertsPerToken
+        if let totalExperts = context.routedCounts[owner],
+           let k = effectiveK,
+           k > 0, totalExperts > 0, k < totalExperts {
+            return bytes * (Double(k) / Double(totalExperts)) * cadence
+        }
+        if let rows = context.inputOnlyRows[owner] {
+            return (bytes / Double(rows)) * cadence
+        }
+        return bytes * cadence
+    }
+
+    private static func photonCadence(for name: String, model: PHOTONModel) -> Double {
+        let cfg = model.configuration
+        let parts = name.split(separator: ".")
+        guard let first = parts.first else { return 1.0 }
+        if first == "encoder_embed_tokens" {
+            return (cfg.decodingMode == .recGen && cfg.levels > 1) ? 0.0 : 1.0
+        }
+        guard first == "levels", parts.count >= 3,
+              let levelIndex = Int(parts[1]),
+              levelIndex >= 0, levelIndex < cfg.levels else {
+            return 1.0
+        }
+        let prevProduct = cfg.chunkFactors[..<levelIndex].reduce(1) { $0 * max(1, $1) }
+        let cumProduct = prevProduct * max(1, cfg.chunkFactors[levelIndex])
+        switch parts[2] {
+        case "decoder":
+            return 1.0 / Double(prevProduct)
+        case "encoder", "chunker":
+            if cfg.decodingMode == .recGen && cfg.levels > 1 && levelIndex < cfg.levels - 1 {
+                return 0.0
+            }
+            return 1.0 / Double(cumProduct)
+        case "converter":
+            return 1.0 / Double(cumProduct)
+        case "start_latent":
+            return 0.0
+        default:
+            return 1.0
+        }
+    }
+
+    private static func photonExpertsPerToken(for name: String, model: PHOTONModel) -> Int? {
+        let parts = name.split(separator: ".")
+        guard parts.count >= 2, parts[0] == "levels", let levelIndex = Int(parts[1]) else { return nil }
+        return model.configuration.moeSpec(at: levelIndex)?.numExpertsPerToken
     }
 
     private static func diskEmbeddingPaths(in model: Module) -> Set<String> {

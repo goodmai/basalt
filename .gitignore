@@ -139,5 +139,7 @@ posts/
 .basalt/defect-journal.jsonl
 .basalt/photon-colab/
 .basalt/photon-colab-memory.jsonl
+.basalt/metal-boost/
+.basalt/metal-boost-memory.jsonl
 .basalt/lichess-games.jsonl
 .basalt/lichess-*

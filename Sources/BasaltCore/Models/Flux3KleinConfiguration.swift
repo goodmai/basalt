@@ -305,44 +305,10 @@ extension Flux3KleinConfiguration {
     }
 
     public static func isContainedOrHubBlob(_ fileURL: URL, under directory: URL) -> Bool {
-        let rootStd = directory.standardizedFileURL.path
-        let fileStd = fileURL.standardizedFileURL.path
-        let lexicalPrefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
-        guard fileStd.hasPrefix(lexicalPrefix) else { return false }
-        let resolvedRoot = directory.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedFile = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
-        if resolvedFile.hasPrefix(resolvedPrefix) { return true }
-        let snapshotsDir = directory.standardizedFileURL.deletingLastPathComponent()
-        if snapshotsDir.lastPathComponent == "snapshots" {
-            let hubRepoRoot = snapshotsDir.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
-            let blobsPrefix = (hubRepoRoot.hasSuffix("/") ? hubRepoRoot : hubRepoRoot + "/") + "blobs/"
-            return resolvedFile.hasPrefix(blobsPrefix)
-        }
-        return false
+        HubPathContainment.isContainedOrHubBlob(fileURL, under: directory)
     }
 
     private static func readContainedFile(_ fileURL: URL, under directory: URL) throws(BasaltError) -> Data {
-        guard isContainedOrHubBlob(fileURL, under: directory) else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path escapes model directory")
-        }
-        let resolvedPath = fileURL.resolvingSymlinksInPath().path
-        let fd = Darwin.open(resolvedPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: String(cString: strerror(errno)))
-        }
-        defer { _ = Darwin.close(fd) }
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path must be a regular file")
-        }
-        guard st.st_size >= 0, st.st_size <= 16_777_216 else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config file exceeds 16 MiB limit")
-        }
-        do {
-            return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 16_777_217) ?? Data()
-        } catch {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: error.localizedDescription)
-        }
+        try HubPathContainment.readContainedFile(fileURL, under: directory)
     }
 }

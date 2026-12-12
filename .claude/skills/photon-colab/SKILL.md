@@ -69,8 +69,9 @@ python3 .claude/skills/photon-colab/photon_memory.py --self-test
 4. **Never Steer by `val_ppl` Alone (ICLR 2027 Periodic Weak Spots):**
    - Chunked compression exhibits up to **40 pp** fact-retrieval variance across chunk phases (`pos % C == 0` vs `pos % C != 0`), and teacher-forcing PPL is blind to autoregressive repetition loops.
    - Every checkpoint MUST log the **Multi-Metric Eval Suite** (Section 4.3).
-5. **Colab Token Expiry & Zero-Waste GPU Hunt (`H100` -> `A100` -> `L4`):**
+5. **Colab Token Expiry, Idle-Reaper Keepalive & Zero-Waste GPU Hunt (`H100` -> `A100` -> `L4`):**
    - Colab runtime tokens expire periodically (`RuntimeError: Connection was lost.`), while the background Python process on the VM keeps running (`pid` alive). Reconnect/refresh before declaring failure!
+   - **Idle-Reaper Keepalive:** `colab download` hits only the HTTP Contents API and does **not** reset Colab's kernel idle timer — a background training job monitored only via `colab download` can be reaped mid-run. Always pair background training with `--push-every 250` and a lightweight `colab exec` heartbeat (e.g., `colab exec 'date; tail -n 3 train.log'`) every 10–15 minutes.
    - Always probe **`H100` first**, then **`A100`**, falling back to **`L4`**. Never stop a live L4 training VM until an H100/A100 runtime is confirmed allocated and has pulled the latest HF checkpoint.
    - Never print `HF_TOKEN` in logs or memory files. Zero Mac GPU usage while running Colab.
 

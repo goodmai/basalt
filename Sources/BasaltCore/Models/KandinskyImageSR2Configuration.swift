@@ -251,28 +251,6 @@ extension KandinskyImageSR2Configuration {
     }
 
     private static func readContainedFile(_ fileURL: URL, under directory: URL) throws(BasaltError) -> Data {
-        let rootStd = directory.standardizedFileURL.path
-        let fileStd = fileURL.standardizedFileURL.path
-        let prefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
-        guard fileStd.hasPrefix(prefix) else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path escapes model directory")
-        }
-        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: String(cString: strerror(errno)))
-        }
-        defer { _ = Darwin.close(fd) }
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path must be a regular file")
-        }
-        guard st.st_size >= 0, st.st_size <= 16_777_216 else {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: "config file exceeds 16 MiB limit")
-        }
-        do {
-            return try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 16_777_217) ?? Data()
-        } catch {
-            throw .modelConfigurationInvalid(path: fileURL.path, reason: error.localizedDescription)
-        }
+        try HubPathContainment.readContainedFile(fileURL, under: directory)
     }
 }
