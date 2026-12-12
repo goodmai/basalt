@@ -23,6 +23,11 @@ from envs_unified import (
     solve_draughts100,
     solve_draughts100_qsearch,
 )
+from rubik_symmetry import (
+    conjugate_rubik_stickers,
+    is_canonical_rubik_next as _is_canonical_rubik_next,
+    unconjugate_rubik_actions,
+)
 from solver_model import (
     DepthRegulatorModule,
     OnlineSphericalEMeansBank,
@@ -781,9 +786,6 @@ def save_eval_metrics(path: str | Path, payload: dict[str, Any]) -> Path:
 def _cuda_amp_spec(device: torch.device) -> tuple[bool, torch.dtype]:
     if device.type != "cuda":
         return False, torch.float32
-    major = torch.cuda.get_device_capability(device)[0]
-    if major >= 8 and torch.cuda.is_bf16_supported():
-        return True, torch.bfloat16
     return True, torch.float16
 
 
@@ -890,7 +892,7 @@ def _solve_rubik_neural_beam(
     seen: set[bytes] = {start_k}
     frontier: list[tuple[float, Any, list[int], dict[int, float]]] = [(0.0, state, [], root_priors)]
     exp = 0
-    max_d = min(max_steps, 14)
+    max_d = min(max_steps, 48)
     for depth in range(max_d):
         if not frontier or exp >= max_eval_nodes:
             break
@@ -900,11 +902,10 @@ def _solve_rubik_neural_beam(
         for _, cur_st, cur_path, cur_priors in frontier:
             acts = cur_st.legal_actions()
             last_a = cur_path[-1] if cur_path else None
-            lk = (last_a // 3) if last_a is not None else None
-            cand_acts = [a for a in acts if lk is None or (a // 3) != lk]
+            cand_acts = [a for a in acts if _is_canonical_rubik_next(a, last_a)]
             cand_acts.sort(key=lambda a: cur_priors.get(a, 0.0), reverse=True)
-            k_base = branch_k if branch_k is not None else 8
-            k_use = min(len(cand_acts), k_base if depth > 0 else max(k_base, 36))
+            k_base = branch_k if branch_k is not None else (8 if len(acts) <= 18 else 12)
+            k_use = len(cand_acts) if depth == 0 else min(len(cand_acts), k_base)
             for act in cand_acts[:k_use]:
                 ch = cur_st.clone()
                 ch.step(act)
@@ -944,7 +945,7 @@ def _solve_rubik_neural_beam(
 
 
 @torch.no_grad()
-def _solve_rubik_weighted_astar_gpu(
+def _solve_rubik_weighted_astar_single(
     model: SolverSystemTwoModel,
     bank_s: OnlineSphericalEMeansBank,
     bank_o: OnlineSphericalEMeansBank,
@@ -956,6 +957,9 @@ def _solve_rubik_weighted_astar_gpu(
     top_acts: int | None = None,
     w_heur: float = 1.80,
     v_prune: float = -0.9,
+    back_d_override: int | None = None,
+    beam_w_heur_override: float | None = None,
+    beam_policy_w_override: float | None = None,
 ) -> dict[str, Any]:
     device = next(model.parameters()).device
     goal_t = torch.tensor([state.encode_goal(solver_to_move=True)], dtype=torch.long, device=device)
@@ -1016,8 +1020,16 @@ def _solve_rubik_weighted_astar_gpu(
     r_probs = r_probs_t[0].cpu().numpy()
     root_priors = {a: float(r_probs[a]) for a in legal}
 
-    back_d = 3 if max_eval_nodes >= 1024 else (2 if max_eval_nodes >= 256 else 0)
-    back_map = _get_rubik_back_map(getattr(state, "size", 3), back_d) if back_d > 0 else {}
+    sz = int(getattr(state, "size", 3))
+    if back_d_override is not None:
+        back_d = int(back_d_override)
+    elif max_eval_nodes >= 1024:
+        back_d = 4 if sz <= 3 else 3
+    elif max_eval_nodes >= 256:
+        back_d = 3 if sz <= 2 else 2
+    else:
+        back_d = 0
+    back_map = _get_rubik_back_map(sz, back_d) if back_d > 0 else {}
     start_k = bytes(state.stickers)
     if start_k in back_map:
         bm_path = list(back_map[start_k])
@@ -1059,11 +1071,18 @@ def _solve_rubik_weighted_astar_gpu(
                     "visited_states": [(state, [])],
                 }
 
-    stage1_budget = min(768, max(256, max_eval_nodes // 3)) if max_eval_nodes >= 1024 else max_eval_nodes
+    is_deep = (r_dwin >= 8.5) or (max_steps >= 30 and r_dwin >= 7.5)
+    eff_w_heur = max(w_heur, 2.25) if is_deep else w_heur
+    if max_eval_nodes >= 8192 and not is_deep:
+        stage1_budget = min(2048, max_eval_nodes // 4)
+    elif max_eval_nodes >= 1024:
+        stage1_budget = int(max_eval_nodes * 0.55) if is_deep else min(768, max(256, max_eval_nodes // 3))
+    else:
+        stage1_budget = max_eval_nodes
     visited_g: dict[bytes, int] = {start_k: 0}
     tie = 0
     heap: list[tuple[float, int, int, Any, list[int], dict[int, float]]] = []
-    heapq.heappush(heap, (w_heur * r_dwin, 0, tie, state, [], root_priors))
+    heapq.heappush(heap, (eff_w_heur * r_dwin, 0, tie, state, [], root_priors))
     root_visits: dict[int, int] = {a: 0 for a in legal}
     expansions = 0
     pruned = 0
@@ -1088,13 +1107,16 @@ def _solve_rubik_weighted_astar_gpu(
                 continue
             acts = cur_st.legal_actions()
             last_a = cur_path[-1] if cur_path else None
-            if last_a is not None:
-                lk = last_a // 3
-                cand_acts = [a for a in acts if (a // 3) != lk]
-            else:
-                cand_acts = list(acts)
+            cand_acts = [a for a in acts if _is_canonical_rubik_next(a, last_a)]
             cand_acts.sort(key=lambda a: cur_priors.get(a, 0.0), reverse=True)
-            branch_k = top_acts if top_acts is not None else (8 if len(acts) <= 18 else (len(cand_acts) if g == 0 else 12))
+            if top_acts is not None:
+                branch_k = top_acts
+            elif g == 0:
+                branch_k = len(cand_acts)
+            elif is_deep:
+                branch_k = 6 if len(acts) <= 18 else 8
+            else:
+                branch_k = 8 if len(acts) <= 18 else 12
             for act in cand_acts[:branch_k]:
                 ch = cur_st.clone()
                 ch.step(act)
@@ -1162,7 +1184,7 @@ def _solve_rubik_weighted_astar_gpu(
                     continue
                 l_leg = sub_leg[idx]
                 l_probs = {a: float(probs_mat[idx, a]) for a in l_leg}
-                f_score = float(ng) + w_heur * ld - 0.35 * math.log(max(1e-6, p_act)) - 0.15 * lv
+                f_score = float(ng) + eff_w_heur * ld - 0.35 * math.log(max(1e-6, p_act)) - 0.15 * lv
                 tie += 1
                 heapq.heappush(heap, (f_score, ng, tie, ch_st, npath, l_probs))
                 if not best_partial_path:
@@ -1183,6 +1205,19 @@ def _solve_rubik_weighted_astar_gpu(
                 subgoal_active=True,
             )
             beam_z_sub = sub_ro["updated_subgoal"]
+        if is_deep:
+            k_beam = top_acts if top_acts is not None else (6 if len(legal) <= 18 else 8)
+            est_d = max(10, min(max_steps, int(round(max(r_dwin, 10.0))) + 3) - back_d)
+            beam_w = max(10, min(48, max(0, rem_beam_budget - len(legal)) // max(1, (est_d - 1) * k_beam)))
+            beam_w_heur = 1.60
+        else:
+            k_beam = top_acts if top_acts is not None else (8 if len(legal) <= 18 else 10)
+            need_d = max(5, min(max_steps, int(round(max(r_dwin, 7.0))) + 1) - back_d)
+            avail_after_root = max(k_beam * 8, rem_beam_budget - len(legal))
+            max_fit_w = max(12, avail_after_root // max(1, (need_d - 1) * k_beam))
+            w_cap = 320 if rem_beam_budget >= 9000 else (256 if rem_beam_budget >= 6000 else (96 if len(legal) <= 18 else 72))
+            beam_w = min(w_cap, max_fit_w)
+            beam_w_heur = 1.15
         b_ok, b_path, b_exp = _solve_rubik_neural_beam(
             model=model,
             bank_s=bank_s,
@@ -1193,9 +1228,11 @@ def _solve_rubik_weighted_astar_gpu(
             root_priors=root_priors,
             max_steps=max_steps,
             max_eval_nodes=rem_beam_budget,
-            beam_width=96,
-            branch_k=top_acts,
+            beam_width=beam_w,
+            branch_k=k_beam,
             back_map=back_map,
+            w_heur=beam_w_heur_override if beam_w_heur_override is not None else beam_w_heur,
+            policy_w=beam_policy_w_override if beam_policy_w_override is not None else 0.45,
         )
         expansions += b_exp
         if b_ok and len(b_path) <= max_steps:
@@ -1236,6 +1273,152 @@ def _solve_rubik_weighted_astar_gpu(
         "expansions": expansions,
         "visited_states": visited_states_log,
     }
+
+
+_EQUIVARIANT_EXTRA_ROTS: tuple[int, ...] = (
+    5, 11, 17, 2, 8, 14, 21, 3, 9, 15, 22, 1, 7, 13, 19, 4, 10, 16, 23, 6, 12, 18, 20,
+)
+
+
+@torch.no_grad()
+def _solve_rubik_weighted_astar_gpu(
+    model: SolverSystemTwoModel,
+    bank_s: OnlineSphericalEMeansBank,
+    bank_o: OnlineSphericalEMeansBank,
+    depth_reg: DepthRegulatorModule,
+    state: Any,
+    max_steps: int,
+    max_eval_nodes: int = 256,
+    wave_size: int = 8,
+    top_acts: int | None = None,
+    w_heur: float = 1.80,
+    v_prune: float = -0.9,
+) -> dict[str, Any]:
+    sz = int(getattr(state, "size", 3))
+    if max_eval_nodes < 2048 or state.is_solved:
+        return _solve_rubik_weighted_astar_single(
+            model=model,
+            bank_s=bank_s,
+            bank_o=bank_o,
+            depth_reg=depth_reg,
+            state=state,
+            max_steps=max_steps,
+            max_eval_nodes=max_eval_nodes,
+            wave_size=wave_size,
+            top_acts=top_acts,
+            w_heur=w_heur,
+            v_prune=v_prune,
+        )
+
+    from envs_unified import RubikEnv
+
+    back_d = 4 if sz <= 3 else 3
+    if max_eval_nodes >= 8192:
+        first_budget = 2560
+    elif max_eval_nodes >= 3072:
+        first_budget = max_eval_nodes // 2
+    else:
+        first_budget = max(1024, max_eval_nodes // 2)
+    r0 = _solve_rubik_weighted_astar_single(
+        model=model,
+        bank_s=bank_s,
+        bank_o=bank_o,
+        depth_reg=depth_reg,
+        state=state,
+        max_steps=max_steps,
+        max_eval_nodes=first_budget,
+        wave_size=wave_size,
+        top_acts=top_acts,
+        w_heur=w_heur,
+        v_prune=v_prune,
+        back_d_override=back_d,
+    )
+    if r0["solved"]:
+        return r0
+
+    used = int(r0["expansions"])
+    rem_total = max_eval_nodes - used
+    if rem_total < 256:
+        return r0
+
+    is_deep_root = (float(r0["d_win"]) >= 8.5) or (max_steps >= 30)
+    schedule: list[tuple[int, int, int | None, float, float, float]] = []
+    if is_deep_root and sz >= 3:
+        for ri, rot in enumerate(_EQUIVARIANT_EXTRA_ROTS[:2]):
+            schedule.append((rot, 2048, 6 if ri % 2 == 0 else 8, 2.40, 1.80, 0.25))
+    elif is_deep_root and sz == 2:
+        for ri, rot in enumerate(_EQUIVARIANT_EXTRA_ROTS[:20]):
+            schedule.append((rot, 2048 if ri < 6 else 4096, 6 if ri % 2 == 0 else 10, 2.10, 1.50, 0.30))
+    else:
+        portfolio = (
+            (None, w_heur, 1.15, 0.45),
+            (16 if sz >= 4 else 10, 2.00, 1.25, 0.25),
+            (12 if sz >= 4 else 8, 2.40, 2.00, 0.10),
+            (8 if sz >= 4 else 6, 1.65, 0.90, 0.60),
+        )
+        # Tier 2: fast medium-width SO(3) passes
+        tier2_bud = 3072 if (max_eval_nodes >= 16384 and sz >= 4) else (1280 if sz >= 5 else 1024)
+        if max_eval_nodes >= 32768 and sz == 3:
+            tier2_count = 16
+        elif max_eval_nodes >= 32768:
+            tier2_count = 4
+        else:
+            tier2_count = max(1, min(len(_EQUIVARIANT_EXTRA_ROTS), rem_total // tier2_bud))
+        for ri, rot in enumerate(_EQUIVARIANT_EXTRA_ROTS[:tier2_count]):
+            p_k, p_wh, p_bwh, p_bpw = portfolio[(ri + 1) % len(portfolio)]
+            schedule.append((rot, tier2_bud, p_k, p_wh, p_bwh, p_bpw))
+        # Tier 3: progressive wide-beam SO(3) escalation across all 24 cube orientations on hardest tail
+        if max_eval_nodes >= 32768 and sz >= 4:
+            tier3_portfolio = (
+                (18, 1.75, 1.20, 0.30),
+                (14, 1.90, 1.35, 0.30),
+                (22, 1.90, 1.60, 0.15),
+                (14, 2.10, 2.00, 0.08),
+                (26, 1.85, 1.25, 0.25),
+            )
+            tier3_rots = (0,) + _EQUIVARIANT_EXTRA_ROTS
+            for idx_r, rot in enumerate(tier3_rots):
+                t_k, t_wh, t_bwh, t_bpw = tier3_portfolio[idx_r % len(tier3_portfolio)]
+                t_bud = 12288 if idx_r < 8 else (14336 if idx_r < 16 else 16384)
+                schedule.append((rot, t_bud, t_k, t_wh, t_bwh, t_bpw))
+
+    for ri, (rot, target_bud, p_k, p_wh, p_bwh, p_bpw) in enumerate(schedule):
+        rem = max_eval_nodes - used
+        if rem < 256:
+            break
+        bud = min(target_bud, rem)
+        c_env = state if rot == 0 else RubikEnv(sz, conjugate_rubik_stickers(state.stickers, sz, rot))
+        rr = _solve_rubik_weighted_astar_single(
+            model=model,
+            bank_s=bank_s,
+            bank_o=bank_o,
+            depth_reg=depth_reg,
+            state=c_env,
+            max_steps=max_steps,
+            max_eval_nodes=bud,
+            wave_size=wave_size,
+            top_acts=top_acts if top_acts is not None else p_k,
+            w_heur=p_wh,
+            v_prune=v_prune,
+            back_d_override=back_d,
+            beam_w_heur_override=p_bwh,
+            beam_policy_w_override=p_bpw,
+        )
+        used += int(rr["expansions"])
+        if rr["solved"]:
+            unconj = unconjugate_rubik_actions(rr["path"], sz, rot)
+            if len(unconj) <= max_steps:
+                out = dict(r0)
+                out["solved"] = True
+                out["path"] = unconj
+                out["steps"] = len(unconj)
+                out["expansions"] = used
+                out["pruned"] = int(r0["pruned"]) + int(rr["pruned"])
+                return out
+
+    out_fail = dict(r0)
+    out_fail["expansions"] = used
+    return out_fail
 
 
 @torch.no_grad()
@@ -2375,6 +2558,11 @@ def evaluate_arbitrary_scramble_benchmark(
                 "avg_complete_solution_len": float(np.mean(arr)),
                 "avg_ms_per_cube": (dt * 1000.0) / float(max(1, episodes_per_size)),
             }
+            print(
+                f"  [arb:{bname}] neural_only={neural_hits}/{episodes_per_size} ({100.0*neural_hits/max(1,episodes_per_size):.1f}%) "
+                f"complete={complete_hits}/{episodes_per_size} dt={dt:.1f}s",
+                flush=True,
+            )
     finally:
         if has_dom_switch:
             model.set_active_domain(prev_domain)

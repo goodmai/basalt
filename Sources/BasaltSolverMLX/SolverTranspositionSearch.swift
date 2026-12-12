@@ -25,6 +25,15 @@ public struct TranspositionSearchConfig: Sendable, Equatable {
     public var cFpu: Float = 0.25, betaCur: Float = 0.10
     public var tacticalPriorBoost: Float = 0.35, tacticalRootBonus: Float = 0.15
     public var useGumbelRootScoring = false, enableOnePlyTerminalCheck = true
+    public var pruneNonCanonicalChildren = false, expandAllRootActions = false
+
+    public static func ts20RubikPreset(maxEvalNodes: Int = 4096) -> TranspositionSearchConfig {
+        var cfg = TranspositionSearchConfig(mode: .weightedAStar, maxSimsCap: maxEvalNodes, topActs: 12, waveSize: 8, wHeuristic: 1.80)
+        cfg.maxEvalNodes = maxEvalNodes
+        cfg.pruneNonCanonicalChildren = true
+        cfg.expandAllRootActions = true
+        return cfg
+    }
 
     public init(
         mode: SearchMode? = nil, maxSimsCap: Int = 48, topActs: Int = 24,
@@ -315,8 +324,12 @@ struct WeightedAStarRunner<Environment: TaskEnvironment> {
         for entry in popped {
             if let first = entry.path.first { rootVisits[first, default: 0] += 1 }
             guard entry.g < config.maxDepthSteps else { continue }
-            for act in SolverTranspositionSearch.legalActions(of: entry.state.legalMask)
-                .sorted(by: { (entry.priors[$0] ?? 0) > (entry.priors[$1] ?? 0) }).prefix(config.topActs) {
+            let rawLegal = entry.g == 0 ? rootEval.legalActions : SolverTranspositionSearch.legalActions(of: entry.state.legalMask)
+            let cand = (config.pruneNonCanonicalChildren && !Environment.spec.isTwoPlayer && entry.path.last != nil)
+                ? rawLegal.filter { Environment.isCanonicalRootAction($0, after: entry.path.last) } : rawLegal
+            let legal = cand.isEmpty ? rawLegal : cand
+            let limit = (config.expandAllRootActions && entry.g == 0) ? legal.count : config.topActs
+            for act in legal.sorted(by: { (entry.priors[$0] ?? 0) > (entry.priors[$1] ?? 0) }).prefix(limit) {
                 if let solved = stepCandidate(entry: entry, act: act, pending: &pending) { return (solved, []) }
                 if counters.expansions + pending.count >= budget { return (nil, pending) }
             }
