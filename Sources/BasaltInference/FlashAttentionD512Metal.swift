@@ -7,15 +7,18 @@ package enum FlashAttentionD512Metal {
         package var scale: Float
         package var causalOffset: Int?
         package var logitSoftcap: Float?
+        package var slidingWindow: Int?
 
         package init(
             scale: Float,
             causalOffset: Int? = nil,
-            logitSoftcap: Float? = nil
+            logitSoftcap: Float? = nil,
+            slidingWindow: Int? = nil
         ) {
             self.scale = scale
             self.causalOffset = causalOffset
             self.logitSoftcap = logitSoftcap
+            self.slidingWindow = slidingWindow
         }
     }
 
@@ -41,6 +44,7 @@ package enum FlashAttentionD512Metal {
         let causalOffset: Int
         let scale: Float
         let softcap: Float?
+        let slidingWindow: Int?
         let blockK: Int
         let gqa: Int
     }
@@ -55,6 +59,7 @@ package enum FlashAttentionD512Metal {
         let causalOffset: Int
         let scale: Float
         let softcap: Float?
+        let slidingWindow: Int?
         let firstTile: Bool
         let singleTile: Bool
     }
@@ -181,6 +186,7 @@ package enum FlashAttentionD512Metal {
             causalOffset: config.causalOffset ?? (kLen - qLen),
             scale: config.scale,
             softcap: resolvedSoftcap(config.logitSoftcap),
+            slidingWindow: resolvedSlidingWindow(config.slidingWindow),
             blockK: geom.blockK,
             gqa: qHeads / kvHeads
         )
@@ -192,9 +198,6 @@ package enum FlashAttentionD512Metal {
             let qEnd = min(qStart + geom.blockQ, qLen)
             let qSlice = queries[0..., 0..., qStart ..< qEnd, 0...]
             let blockOut = attendQueryBlock(qSlice: qSlice, qStart: qStart, ctx: ctx)
-            if qBlocks >= 4, qBlockIdx % 2 == 1, qBlockIdx + 1 < qBlocks {
-                eval(blockOut)
-            }
             outputs.append(blockOut)
         }
         return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 2)
@@ -210,17 +213,19 @@ extension FlashAttentionD512Metal {
         let (batch, qHeads, qRows) = (qSlice.dim(0), qSlice.dim(1), qSlice.dim(2))
         let (kvHeads, kLen) = (ctx.keys.dim(1), ctx.keys.dim(2))
         let kLimit = ctx.resolved.doCausal ? max(0, min(kLen, ctx.causalOffset + qStart + qRows)) : kLen
-        if kLimit == 0 {
+        let kMin = ctx.slidingWindow.map { max(0, ctx.causalOffset + qStart + 1 - $0) } ?? 0
+        let kSpan = kLimit - kMin
+        if kSpan <= 0 {
             return MLXArray.zeros([batch, qHeads, qRows, headDim], dtype: qSlice.dtype)
         }
         let qGQA = qSlice.reshaped([batch, kvHeads, ctx.gqa * qRows, headDim])
-        let kTiles = (kLimit + ctx.blockK - 1) / ctx.blockK
+        let kTiles = (kSpan + ctx.blockK - 1) / ctx.blockK
         let isSingleTile = kTiles == 1
         var mRun = MLXArray.zeros([8], dtype: .float32)
         var lRun = mRun
         var oAcc: MLXArray?
         for tileIdx in 0 ..< kTiles {
-            let kStart = tileIdx * ctx.blockK
+            let kStart = kMin + tileIdx * ctx.blockK
             let kEnd = min(kStart + ctx.blockK, kLimit)
             let kCols = kEnd - kStart
             let kSlice = ctx.keys[0..., 0..., kStart ..< kEnd, 0...]
@@ -230,7 +235,7 @@ extension FlashAttentionD512Metal {
             let soft = runTileSoftmax(SoftmaxRequest(
                 scores: scores, mask: ctx.resolved, mIn: mRun, lIn: lRun,
                 qStart: qStart, kStart: kStart, causalOffset: ctx.causalOffset,
-                scale: ctx.scale, softcap: ctx.softcap,
+                scale: ctx.scale, softcap: ctx.softcap, slidingWindow: ctx.slidingWindow,
                 firstTile: tileIdx == 0, singleTile: isSingleTile
             ))
             let pv = MLX.matmul(soft.probs.reshaped([batch, kvHeads, ctx.gqa * qRows, kCols]), vSlice)
@@ -243,9 +248,6 @@ extension FlashAttentionD512Metal {
             oAcc = mergeTileOutput(
                 prev: oAcc, pv: pv, alpha: soft.alpha, lCur: lRun, mCur: mRun, finalTile: tileIdx == kTiles - 1
             )
-            if kTiles >= 4, tileIdx < kTiles - 1, tileIdx % 4 == 3, let acc = oAcc {
-                eval(acc, mRun, lRun)
-            }
         }
         return oAcc ?? MLXArray.zeros([batch, qHeads, qRows, headDim], dtype: qSlice.dtype)
     }
@@ -291,12 +293,11 @@ extension FlashAttentionD512Metal {
         let params = MLXArray([
             req.scale,
             req.softcap ?? 0,
-            req.softcap.map { 1.0 / $0 } ?? 0,
-            Float(0), Float(0), Float(0), Float(0), Float(0),
+            Float(0), Float(0), Float(0), Float(0), Float(0), Float(0),
         ])
         let shapes = MLXArray([
             Int32(totalRows), Int32(kCols), Int32(qRows), Int32(req.qStart),
-            Int32(req.kStart), Int32(req.causalOffset), Int32(qHeads), Int32(0),
+            Int32(req.kStart), Int32(req.causalOffset), Int32(qHeads), Int32(req.slidingWindow ?? 0),
         ])
         let stateShape = req.singleTile ? [1] : [totalRows]
         let alphaShape = (req.singleTile || req.firstTile) ? [1] : [totalRows]
@@ -307,6 +308,7 @@ extension FlashAttentionD512Metal {
             ("HAS_MASK", req.mask.hasMask),
             ("BOOL_MASK", req.mask.boolMask),
             ("HAS_SOFTCAP", req.softcap != nil),
+            ("HAS_WINDOW", req.slidingWindow != nil),
             ("FIRST_TILE", req.firstTile),
             ("SINGLE_TILE", req.singleTile),
         ]
@@ -326,6 +328,11 @@ extension FlashAttentionD512Metal {
     private static func resolvedSoftcap(_ raw: Float?) -> Float? {
         guard let cap = raw, cap.isFinite, cap > 0 else { return nil }
         return cap
+    }
+
+    private static func resolvedSlidingWindow(_ raw: Int?) -> Int? {
+        guard let window = raw, window > 0 else { return nil }
+        return window
     }
 
     private static func hasValidShapesAndDTypes(

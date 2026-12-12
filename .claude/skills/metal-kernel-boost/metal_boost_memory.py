@@ -5,11 +5,13 @@ import argparse
 import dataclasses
 import datetime
 import fcntl
+import io
 import json
 import pathlib
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Sequence, TypedDict
 
@@ -31,26 +33,66 @@ BoostPattern = Literal[
     "other",
 ]
 AppleChip = Literal[
+    "M3",
+    "M3_Pro",
+    "M3_Max",
+    "M4",
     "M4_Pro",
     "M4_Max",
     "M4_Ultra",
-    "M3_Max",
-    "M3_Pro",
+    "M5",
     "M2_Ultra",
     "M2_Max",
     "M1_Max",
     "other",
 ]
+RooflineBottleneck = Literal[
+    "at_wall",
+    "host_sync_bound",
+    "recompute_bound",
+    "launch_bound",
+    "compute_bound",
+    "memory_bound",
+]
+
+DEFAULT_DISPATCH_LATENCY_US: float = 6.0
+DEFAULT_HOST_SYNC_LATENCY_US: float = 250.0
+DEFAULT_MIN_DISPATCHES: int = 64
+ROOFLINE_STOP_ETA: float = 0.85
+ROOFLINE_SMALL_GAIN_STREAK_STOP: int = 2
+
+
+@dataclass(frozen=True)
+class ChipSpec:
+    name: str
+    peak_bw_gbps: float
+    peak_fp16_tflops: float
+
+    @property
+    def ridge_point_flop_per_byte(self) -> float:
+        return (self.peak_fp16_tflops * 1000.0) / self.peak_bw_gbps
+
+
+CHIP_SPECS: dict[str, ChipSpec] = {
+    "M3": ChipSpec(name="M3", peak_bw_gbps=100.0, peak_fp16_tflops=8.2),
+    "M3_Pro": ChipSpec(name="M3_Pro", peak_bw_gbps=150.0, peak_fp16_tflops=14.8),
+    "M3_Max": ChipSpec(name="M3_Max", peak_bw_gbps=400.0, peak_fp16_tflops=32.8),
+    "M4": ChipSpec(name="M4", peak_bw_gbps=120.0, peak_fp16_tflops=9.2),
+    "M4_Pro": ChipSpec(name="M4_Pro", peak_bw_gbps=273.0, peak_fp16_tflops=18.4),
+    "M4_Max": ChipSpec(name="M4_Max", peak_bw_gbps=546.0, peak_fp16_tflops=36.8),
+    "M4_Ultra": ChipSpec(name="M4_Ultra", peak_bw_gbps=819.0, peak_fp16_tflops=73.6),
+    "M5": ChipSpec(name="M5", peak_bw_gbps=153.0, peak_fp16_tflops=12.0),
+    "M2_Ultra": ChipSpec(name="M2_Ultra", peak_bw_gbps=800.0, peak_fp16_tflops=54.4),
+    "M2_Max": ChipSpec(name="M2_Max", peak_bw_gbps=400.0, peak_fp16_tflops=27.2),
+    "M1_Max": ChipSpec(name="M1_Max", peak_bw_gbps=400.0, peak_fp16_tflops=20.8),
+}
+
+_CHIP_LOOKUP: dict[str, ChipSpec] = {
+    key.lower(): spec for key, spec in CHIP_SPECS.items()
+}
 
 CHIP_PEAK_BW_GBPS: dict[str, float] = {
-    "M4_Pro": 273.0,
-    "M4_Max": 546.0,
-    "M4_Ultra": 819.0,
-    "M3_Max": 400.0,
-    "M3_Pro": 150.0,
-    "M2_Ultra": 800.0,
-    "M2_Max": 400.0,
-    "M1_Max": 400.0,
+    key: spec.peak_bw_gbps for key, spec in CHIP_SPECS.items()
 }
 
 ENTRY_KINDS: tuple[str, ...] = (
@@ -78,16 +120,241 @@ PATTERNS: tuple[str, ...] = (
     "other",
 )
 CHIPS: tuple[str, ...] = (
+    "M3",
+    "M3_Pro",
+    "M3_Max",
+    "M4",
     "M4_Pro",
     "M4_Max",
     "M4_Ultra",
-    "M3_Max",
-    "M3_Pro",
+    "M5",
     "M2_Ultra",
     "M2_Max",
     "M1_Max",
     "other",
 )
+
+
+def resolve_chip_spec(chip: str) -> ChipSpec:
+    normalized = chip.strip().lower().replace("-", "_").replace(" ", "_")
+    spec = _CHIP_LOOKUP.get(normalized)
+    if spec is None:
+        supported = ", ".join(sorted(CHIP_SPECS.keys()))
+        raise ValueError(f"Unsupported Apple Silicon chip '{chip}'. Supported: {supported}")
+    return spec
+
+
+@dataclass(frozen=True)
+class RooflineResult:
+    chip: str
+    peak_bw_gbps: float
+    peak_fp16_tflops: float
+    ridge_point_flop_per_byte: float
+    arithmetic_intensity_flop_per_byte: float
+    t_mem_ms: float
+    t_compute_ms: float
+    t_launch_ms: float
+    t_min_launch_ms: float
+    t_roofline_ms: float
+    tps_ceiling: float
+    t_measured_ms: float | None
+    measured_tps: float | None
+    eta: float | None
+    headroom_x: float | None
+    dominant_bottleneck: RooflineBottleneck
+    next_action: str
+    stop_recommended: bool
+    stop_reason: str | None = None
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return {
+            "chip": self.chip,
+            "peak_bw_gbps": round(self.peak_bw_gbps, 2),
+            "peak_fp16_tflops": round(self.peak_fp16_tflops, 2),
+            "ridge_point_flop_per_byte": round(self.ridge_point_flop_per_byte, 2),
+            "arithmetic_intensity_flop_per_byte": round(self.arithmetic_intensity_flop_per_byte, 4),
+            "t_mem_ms": round(self.t_mem_ms, 4),
+            "t_compute_ms": round(self.t_compute_ms, 4),
+            "t_launch_ms": round(self.t_launch_ms, 4),
+            "t_min_launch_ms": round(self.t_min_launch_ms, 4),
+            "t_roofline_ms": round(self.t_roofline_ms, 4),
+            "tps_ceiling": round(self.tps_ceiling, 2),
+            "t_measured_ms": round(self.t_measured_ms, 4) if self.t_measured_ms is not None else None,
+            "measured_tps": round(self.measured_tps, 2) if self.measured_tps is not None else None,
+            "eta": round(self.eta, 4) if self.eta is not None else None,
+            "headroom_x": round(self.headroom_x, 4) if self.headroom_x is not None else None,
+            "dominant_bottleneck": self.dominant_bottleneck,
+            "next_action": self.next_action,
+            "stop_recommended": self.stop_recommended,
+            "stop_reason": self.stop_reason,
+        }
+
+
+def compute_roofline(
+    *,
+    chip: str,
+    active_weight_gb: float,
+    kv_read_mb: float = 0.0,
+    flops_g: float = 0.0,
+    dispatches: int = 0,
+    host_syncs: int = 0,
+    measured_tps: float | None = None,
+    recompute_steps: int = 1,
+    min_dispatches: int | None = None,
+    l_disp_us: float = DEFAULT_DISPATCH_LATENCY_US,
+    l_sync_us: float = DEFAULT_HOST_SYNC_LATENCY_US,
+    consecutive_small_gains: int = 0,
+) -> RooflineResult:
+    if active_weight_gb < 0.0 or kv_read_mb < 0.0 or flops_g < 0.0:
+        raise ValueError("active_weight_gb, kv_read_mb, and flops_g must be non-negative")
+    if dispatches < 0 or host_syncs < 0 or consecutive_small_gains < 0:
+        raise ValueError("dispatches, host_syncs, and consecutive_small_gains must be non-negative")
+    if recompute_steps < 1:
+        raise ValueError("recompute_steps must be >= 1")
+    if l_disp_us < 0.0 or l_sync_us < 0.0:
+        raise ValueError("l_disp_us and l_sync_us must be non-negative")
+    if min_dispatches is not None and min_dispatches < 0:
+        raise ValueError("min_dispatches must be non-negative")
+    if measured_tps is not None and measured_tps <= 0.0:
+        raise ValueError("measured_tps must be > 0")
+
+    spec = resolve_chip_spec(chip)
+    total_bytes_gb = active_weight_gb + (kv_read_mb / 1000.0)
+    t_mem_ms = (total_bytes_gb / spec.peak_bw_gbps) * 1000.0
+    t_compute_ms = flops_g / spec.peak_fp16_tflops
+    l_disp_ms = l_disp_us / 1000.0
+    l_sync_ms = l_sync_us / 1000.0
+    t_launch_ms = (dispatches * l_disp_ms) + (host_syncs * l_sync_ms)
+    eff_min_dispatches = (
+        min(dispatches, DEFAULT_MIN_DISPATCHES)
+        if min_dispatches is None
+        else min(dispatches, min_dispatches)
+    )
+    t_min_launch_ms = eff_min_dispatches * l_disp_ms
+    t_roofline_ms = max(t_mem_ms, t_compute_ms) + t_min_launch_ms
+    tps_ceiling = (1000.0 / t_roofline_ms) if t_roofline_ms > 0.0 else 0.0
+    arithmetic_intensity = (flops_g / total_bytes_gb) if total_bytes_gb > 0.0 else 0.0
+
+    t_measured_ms: float | None = None
+    eta: float | None = None
+    headroom_x: float | None = None
+    if measured_tps is not None:
+        t_measured_ms = 1000.0 / measured_tps
+        eta = t_roofline_ms / t_measured_ms if t_measured_ms > 0.0 else 0.0
+        headroom_x = (1.0 / eta) if eta > 0.0 else 0.0
+
+    dominant: RooflineBottleneck
+    next_action: str
+    stop_recommended = False
+    stop_reason: str | None = None
+
+    core_bound_ms = max(t_mem_ms, t_compute_ms)
+    reducible_launch_ms = max(0.0, t_launch_ms - t_min_launch_ms)
+    gap_ms = (t_measured_ms - t_roofline_ms) if t_measured_ms is not None else 0.0
+
+    if eta is not None and eta >= ROOFLINE_STOP_ETA:
+        dominant = "at_wall"
+        stop_recommended = True
+        stop_reason = f"eta={eta * 100.0:.1f}% >= {ROOFLINE_STOP_ETA * 100.0:.0f}% hardware roofline wall"
+        next_action = (
+            "STOP kernel optimization: near hardware roofline wall. "
+            "Reduce W_active instead (lower-bit quant, KV compression, MoE/PHOTON sparsity, or speculative decoding)."
+        )
+    elif host_syncs > 0:
+        dominant = "host_sync_bound"
+        next_action = (
+            "Eliminate per-layer host syncs first (Pattern 1: GPU-resident LUT / expertToSlot + MLX.compile, "
+            "remove .item()/eval() from decode loop)."
+        )
+    elif recompute_steps > 1:
+        dominant = "recompute_bound"
+        next_action = (
+            "Eliminate multi-step recomputation (Pattern 4/5: DualCache / Prefix-KV reuse, "
+            "compiled block refinement, or TeaCache)."
+        )
+    elif (
+        t_launch_ms >= 0.35 * core_bound_ms
+        or (
+            gap_ms > 0.0
+            and reducible_launch_ms >= 0.40 * gap_ms
+            and t_launch_ms >= 0.20 * core_bound_ms
+        )
+    ):
+        dominant = "launch_bound"
+        next_action = (
+            "Fuse tiny dispatches into single-dispatch Metal kernels "
+            "(Pattern 2: fused recurrence/elementwise MLXFast.metalKernel + MLX.compile)."
+        )
+    elif t_compute_ms > t_mem_ms:
+        dominant = "compute_bound"
+        next_action = (
+            "Optimize ALU & L2 locality (Pattern 5: L2/simdgroup_matrix tiling, "
+            "online softmax flash attention, fused AdaLN)."
+        )
+    else:
+        dominant = "memory_bound"
+        next_action = (
+            "Cut redundant HBM round-trips (Pattern 3: in-register dequant/WHT + "
+            "vectorized uint4/half4 GEMV, fuse RMSNorm/SiLU into matmul)."
+        )
+
+    if not stop_recommended and consecutive_small_gains >= ROOFLINE_SMALL_GAIN_STREAK_STOP:
+        stop_recommended = True
+        stop_reason = (
+            f"{consecutive_small_gains} consecutive targeted moves yielded < 3% gain "
+            "(diminishing returns threshold reached)"
+        )
+        next_action = (
+            f"STOP kernel loop ({consecutive_small_gains} consecutive moves < 3% gain): "
+            "record dead-ends in .basalt/metal-boost-memory.jsonl and reduce W_active instead."
+        )
+
+    return RooflineResult(
+        chip=spec.name,
+        peak_bw_gbps=spec.peak_bw_gbps,
+        peak_fp16_tflops=spec.peak_fp16_tflops,
+        ridge_point_flop_per_byte=spec.ridge_point_flop_per_byte,
+        arithmetic_intensity_flop_per_byte=arithmetic_intensity,
+        t_mem_ms=t_mem_ms,
+        t_compute_ms=t_compute_ms,
+        t_launch_ms=t_launch_ms,
+        t_min_launch_ms=t_min_launch_ms,
+        t_roofline_ms=t_roofline_ms,
+        tps_ceiling=tps_ceiling,
+        t_measured_ms=t_measured_ms,
+        measured_tps=measured_tps,
+        eta=eta,
+        headroom_x=headroom_x,
+        dominant_bottleneck=dominant,
+        next_action=next_action,
+        stop_recommended=stop_recommended,
+        stop_reason=stop_reason,
+    )
+
+
+def format_roofline_result(result: RooflineResult, *, as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps(result.to_json_dict(), indent=2, ensure_ascii=False)
+    lines: list[str] = [
+        f"Hardware Roofline ({result.chip}: B_peak={result.peak_bw_gbps:.0f} GB/s, "
+        f"F_peak={result.peak_fp16_tflops:.1f} TFLOP/s, I*={result.ridge_point_flop_per_byte:.1f} FLOP/B):",
+        f"  T_mem={result.t_mem_ms:.3f} ms | T_compute={result.t_compute_ms:.3f} ms | "
+        f"T_launch={result.t_launch_ms:.3f} ms (T_min_launch={result.t_min_launch_ms:.3f} ms)",
+        f"  T_roofline={result.t_roofline_ms:.3f} ms | TPS_ceiling={result.tps_ceiling:.2f} tok/s | "
+        f"I={result.arithmetic_intensity_flop_per_byte:.2f} FLOP/B",
+    ]
+    if result.measured_tps is not None and result.eta is not None and result.headroom_x is not None:
+        lines.append(
+            f"  Measured={result.measured_tps:.2f} tok/s ({result.t_measured_ms:.3f} ms) | "
+            f"eta={result.eta * 100.0:.1f}% | headroom={result.headroom_x:.2f}x"
+        )
+    lines.append(
+        f"  Dominant={result.dominant_bottleneck} | stop_recommended={result.stop_recommended}"
+    )
+    if result.stop_reason:
+        lines.append(f"  Stop reason: {result.stop_reason}")
+    lines.append(f"  Next action: {result.next_action}")
+    return "\n".join(lines)
 
 
 class BoostMetricsDict(TypedDict, total=False):
@@ -471,6 +738,150 @@ def run_self_test() -> None:
         JSONLMetalBoostStore(unignored).append(base)
         assert len(JSONLMetalBoostStore(unignored).load_all()) == 1
 
+    # Roofline self-tests across all regimes and stopping conditions
+    lumine2 = compute_roofline(
+        chip="m4-pro",
+        active_weight_gb=6.50,
+        kv_read_mb=46.0,
+        flops_g=14.0,
+        dispatches=240,
+        host_syncs=0,
+        measured_tps=38.13,
+    )
+    assert lumine2.dominant_bottleneck == "at_wall", f"Lumine2 expected at_wall, got {lumine2.dominant_bottleneck}"
+    assert lumine2.stop_recommended is True, "Lumine2 at 92.9% must recommend STOP"
+    assert lumine2.eta is not None and 0.925 <= lumine2.eta <= 0.935, f"Lumine2 eta expected ~0.929, got {lumine2.eta}"
+    assert lumine2.headroom_x is not None and abs(lumine2.headroom_x - (1.0 / lumine2.eta)) < 1e-6
+    assert "W_active" in lumine2.next_action
+
+    qwen4 = compute_roofline(
+        chip="M4_Pro",
+        active_weight_gb=2.0,
+        kv_read_mb=40.0,
+        flops_g=6.0,
+        dispatches=320,
+        host_syncs=40,
+        measured_tps=30.2,
+    )
+    assert qwen4.dominant_bottleneck == "host_sync_bound", f"Qwen4 expected host_sync_bound, got {qwen4.dominant_bottleneck}"
+    assert qwen4.stop_recommended is False
+    assert qwen4.t_launch_ms > 10.0
+    assert qwen4.eta is not None and qwen4.eta < 0.35
+    assert "host sync" in qwen4.next_action.lower()
+
+    gigachat31 = compute_roofline(
+        chip="m4-pro",
+        active_weight_gb=1.1,
+        kv_read_mb=20.0,
+        flops_g=3.6,
+        dispatches=900,
+        host_syncs=0,
+        measured_tps=83.5,
+    )
+    assert gigachat31.dominant_bottleneck == "launch_bound", (
+        f"GigaChat3.1 expected launch_bound, got {gigachat31.dominant_bottleneck}"
+    )
+    assert gigachat31.stop_recommended is False
+    assert gigachat31.t_launch_ms > gigachat31.t_mem_ms
+    assert "fuse" in gigachat31.next_action.lower()
+
+    flung8b = compute_roofline(
+        chip="m4-pro",
+        active_weight_gb=8.8,
+        kv_read_mb=64.0,
+        flops_g=16.0,
+        dispatches=300,
+        host_syncs=0,
+        recompute_steps=32,
+        measured_tps=3.31,
+    )
+    assert flung8b.dominant_bottleneck == "recompute_bound", (
+        f"FLUNG-8B expected recompute_bound, got {flung8b.dominant_bottleneck}"
+    )
+    assert flung8b.stop_recommended is False
+    assert flung8b.headroom_x is not None and flung8b.headroom_x > 5.0
+    assert "DualCache" in flung8b.next_action and "TeaCache" in flung8b.next_action
+
+    compute_case = compute_roofline(
+        chip="m5",
+        active_weight_gb=1.0,
+        kv_read_mb=16.0,
+        flops_g=200.0,
+        dispatches=60,
+        host_syncs=0,
+        measured_tps=35.0,
+    )
+    assert compute_case.dominant_bottleneck == "compute_bound"
+    assert compute_case.t_compute_ms > compute_case.t_mem_ms
+    assert compute_case.stop_recommended is False
+
+    mem_case = compute_roofline(
+        chip="m4-max",
+        active_weight_gb=8.0,
+        kv_read_mb=64.0,
+        flops_g=16.0,
+        dispatches=100,
+        host_syncs=0,
+        measured_tps=45.0,
+    )
+    assert mem_case.dominant_bottleneck == "memory_bound"
+    assert mem_case.stop_recommended is False
+
+    diminishing_case = compute_roofline(
+        chip="m4-max",
+        active_weight_gb=8.0,
+        kv_read_mb=64.0,
+        flops_g=16.0,
+        dispatches=100,
+        host_syncs=0,
+        measured_tps=45.0,
+        consecutive_small_gains=2,
+    )
+    assert diminishing_case.stop_recommended is True
+    assert diminishing_case.stop_reason is not None and "< 3%" in diminishing_case.stop_reason
+
+    # CLI end-to-end JSON verification on the exact documented command
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = main(
+            [
+                "roofline",
+                "--chip",
+                "m4-pro",
+                "--active-weight-gb",
+                "1.8",
+                "--kv-read-mb",
+                "32",
+                "--flops-g",
+                "3.6",
+                "--dispatches",
+                "260",
+                "--host-syncs",
+                "0",
+                "--measured-tps",
+                "111.7",
+                "--json",
+            ]
+        )
+    assert rc == 0, f"roofline CLI returned {rc}"
+    payload = json.loads(buf.getvalue())
+    required_keys = (
+        "t_mem_ms",
+        "t_compute_ms",
+        "t_launch_ms",
+        "t_roofline_ms",
+        "tps_ceiling",
+        "eta",
+        "headroom_x",
+        "dominant_bottleneck",
+        "next_action",
+        "stop_recommended",
+    )
+    for key in required_keys:
+        assert key in payload, f"missing required JSON key: {key}"
+    assert isinstance(payload["stop_recommended"], bool)
+    assert payload["tps_ceiling"] > 100.0
+
     print("metal_boost_memory.py self-test: PASS")
 
 
@@ -514,6 +925,24 @@ def build_parser() -> argparse.ArgumentParser:
     parity_group.add_argument("--parity-ok", action="store_true", dest="parity_ok", default=None)
     parity_group.add_argument("--no-parity-ok", action="store_false", dest="parity_ok")
     p_rec.add_argument("--tags", type=str, default="")
+
+    p_roof = sub.add_parser(
+        "roofline",
+        help="Compute Apple Silicon hardware roofline ceiling, efficiency eta, and next action",
+    )
+    p_roof.add_argument("--chip", required=True, type=str)
+    p_roof.add_argument("--active-weight-gb", required=True, type=float)
+    p_roof.add_argument("--kv-read-mb", type=float, default=0.0)
+    p_roof.add_argument("--flops-g", type=float, default=0.0)
+    p_roof.add_argument("--dispatches", type=int, default=0)
+    p_roof.add_argument("--host-syncs", type=int, default=0)
+    p_roof.add_argument("--measured-tps", type=float, default=None)
+    p_roof.add_argument("--recompute-steps", type=int, default=1)
+    p_roof.add_argument("--min-dispatches", type=int, default=None)
+    p_roof.add_argument("--l-disp-us", type=float, default=DEFAULT_DISPATCH_LATENCY_US)
+    p_roof.add_argument("--l-sync-us", type=float, default=DEFAULT_HOST_SYNC_LATENCY_US)
+    p_roof.add_argument("--consecutive-small-gains", type=int, default=0)
+    p_roof.add_argument("--json", action="store_true", dest="as_json")
     return parser
 
 
@@ -529,6 +958,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         ok, reason = verify_path_gitignored(target)
         print(f"{'OK' if ok else 'FAIL'}: {reason}")
         return 0 if ok else 1
+    if args.cmd == "roofline":
+        try:
+            result = compute_roofline(
+                chip=args.chip,
+                active_weight_gb=args.active_weight_gb,
+                kv_read_mb=args.kv_read_mb,
+                flops_g=args.flops_g,
+                dispatches=args.dispatches,
+                host_syncs=args.host_syncs,
+                measured_tps=args.measured_tps,
+                recompute_steps=args.recompute_steps,
+                min_dispatches=args.min_dispatches,
+                l_disp_us=args.l_disp_us,
+                l_sync_us=args.l_sync_us,
+                consecutive_small_gains=args.consecutive_small_gains,
+            )
+        except ValueError as err:
+            print(str(err), file=sys.stderr)
+            return 2
+        print(format_roofline_result(result, as_json=args.as_json))
+        return 0
     store = JSONLMetalBoostStore(memory_path)
     if args.cmd == "summary":
         print(format_summary(store.load_all(), model=args.model))
