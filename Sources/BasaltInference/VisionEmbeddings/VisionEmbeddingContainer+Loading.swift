@@ -24,6 +24,12 @@ extension VisionEmbeddingContainer {
         let configPath = resolvedDirectory.appending(path: "config.json").path
         let baseConfig = try decodeBaseConfig(configData, path: configPath)
         switch kind {
+        case .dinov2:
+            let config = try DINOv2ViTConfiguration.decode(from: configData, path: configPath)
+            let preprocessor = try VisionPreprocessorConfig.load(directory: resolvedDirectory, defaults: .defaultDINOv2(config))
+            let net = DINOv2ViTModel(config)
+            try await loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
+            return (preprocessor, .dinov2(net))
         case .dinov3:
             let config = try decodeDINOv3Config(configData, path: configPath)
             let preprocessor = try VisionPreprocessorConfig.load(directory: resolvedDirectory, defaults: .defaultDINOv3(config))
@@ -50,6 +56,20 @@ extension VisionEmbeddingContainer {
             let net = SigLIP2VisionModel(config.vision)
             try await loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
             return (preprocessor, .siglip2Vision(net))
+        case .siglipText, .siglip2Text:
+            let textConfig = try SigLIP2Configuration.decodeTextOnly(from: configData, path: configPath)
+            let net = SigLIP2TextModel(textConfig)
+            try await loadVerifiedWeights(directory: resolvedDirectory, model: net, modelId: modelId, baseConfig: baseConfig)
+            let textRuntime = SigLIPTextRuntimeConfig.resolve(
+                textConfig: textConfig,
+                kind: kind,
+                tokenizer: tokenizer,
+                tokenizerConfigObject: SigLIPTextRuntimeConfig.loadTokenizerConfigObject(in: resolvedDirectory))
+            let fallbackPreprocessor = VisionPreprocessorConfig(
+                mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5], scaleBeforeNormalize: 1.0,
+                targetHeight: 224, targetWidth: 224, patchSize: 16, maxNumPatches: 196,
+                isNaFlex: false, resample: .bilinear)
+            return (fallbackPreprocessor, .siglip2Text(net, textRuntime: textRuntime, tokenizer: tokenizer))
         }
     }
 

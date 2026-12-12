@@ -84,10 +84,10 @@ extension HFSupportedModalities {
         "moshi_7b": .audioTextToText, "moshiko": .audioTextToText, "moshika": .audioTextToText,
         "personaplex": .audioTextToText, "gigachat_audio_mlx": .audioTextToText, "gigachat3_5_omni": .audioTextToText, "gigachat-3.5-omni": .audioTextToText,
         "magenta_realtime_3": .audioTextToText, "magenta-realtime-3": .audioTextToText,
-        "bert": .featureExtraction, "roberta": .featureExtraction, "xlm-roberta": .featureExtraction,
-        "distilbert": .featureExtraction, "nomic_bert": .featureExtraction, "dinov3_vit": .featureExtraction,
+        "bert": .featureExtraction, "roberta": .featureExtraction, "xlm-roberta": .featureExtraction, "modernbert": .featureExtraction,
+        "distilbert": .featureExtraction, "nomic_bert": .featureExtraction, "dinov2": .featureExtraction, "dinov2_with_registers": .featureExtraction, "dinov3_vit": .featureExtraction,
         "dinov3": .featureExtraction, "siglip2": .featureExtraction, "siglip": .featureExtraction,
-        "siglip2_vision_model": .featureExtraction, "siglip_vision_model": .featureExtraction,
+        "siglip2_vision_model": .featureExtraction, "siglip_vision_model": .featureExtraction, "siglip2_text_model": .featureExtraction, "siglip_text_model": .featureExtraction,
         "universal_brain": .featureExtraction, "universal_brain_base": .featureExtraction, "universal-brain-base": .featureExtraction,
         "ltx_2_5_av": .textToVideo, "ltx-2.5": .textToVideo, "ltx_2_5": .textToVideo, "ltx2.5": .textToVideo, "ltx-2.5-av": .textToVideo, "ltx_video": .textToVideo, "ltx2_video": .textToVideo, "kandinsky_cross_dit": .textToVideo, "moe_video_dit": .textToVideo, "wan_video_dit": .textToVideo, "video_dit": .textToVideo, "vidu_s3": .textToVideo, "vidu-s3": .textToVideo, "vidus3pipeline": .textToVideo, "hunyuan_video": .textToVideo, "cogvideox": .textToVideo, "mochi_video": .textToVideo, "sana_video": .textToVideo,
         "flux_klein": .textToImage, "flux3_klein": .textToImage, "flux3transformer": .textToImage, "flux3_image_klein": .textToImage, "flux_3_klein": .textToImage, "kandinsky_image_sr_2": .textToImage, "kandinsky-image-sr-2": .textToImage, "kandinsky_image_sr": .textToImage, "kandinskyimagesrbakedtransformer3dmodel": .textToImage, "s3_dit": .textToImage, "z_image_turbo": .textToImage, "pixel_dit": .textToImage, "linear_sana": .textToImage, "fibo_perceiver": .textToImage, "step1x_reason_edit": .textToImage, "seedvr2": .textToImage, "seedvr2_upscaler": .textToImage, "ideogram_4_6": .textToImage, "ideogram-4.6": .textToImage, "ideogram_4_6_dev": .textToImage, "ideogram46": .textToImage, "ideogram46pipeline": .textToImage, "ideogram46transformer2dmodel": .textToImage,
@@ -421,8 +421,8 @@ public enum HFReadinessClassifier {
         "openelm", "acereason", "apertus", "afmoe", "nanochat", "lille-130m", "hunyuan", "hunyuan_mt", "hunyuan-mt",
         "hunyuan_v1_dense", "hy_v3", "paligemma", "idefics3", "smolvlm", "fastvlm", "llava_qwen2", "pixtral", "ttt",
         "titans", "titans_mac", "titans_mag", "titans_mal", "lact", "lact_swiglu", "mhc", "hyper_connection", "ihc",
-        "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "dinov3_vit", "dinov3", "siglip2", "siglip",
-        "siglip2_vision_model", "siglip_vision_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
+        "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert", "modernbert", "dinov2", "dinov2_with_registers", "dinov3_vit", "dinov3", "siglip2", "siglip",
+        "siglip2_vision_model", "siglip_vision_model", "siglip2_text_model", "siglip_text_model", "whisper", "parakeet_tdt", "nemotron_transcribe", "cohere_asr_v2", "kokoro_82m",
         "zonos3_mini", "f5_tts", "cosyvoice3", "mirage", "theta", "sam3_video", "sam3", "sam-3d-body", "sam3d_body_dinov3", "sam_3d_body", "sam3d_body", "universal_brain", "universal_brain_base", "universal-brain-base", "flux3_klein", "flux3transformer", "flux3_image_klein", "flux_3_klein", "kandinsky_image_sr_2", "kandinsky-image-sr-2", "kandinsky_image_sr", "kandinskyimagesrbakedtransformer3dmodel", "magenta_realtime_3", "magenta-realtime-3",
     ]
 
@@ -452,7 +452,7 @@ public enum HFReadinessClassifier {
         .textToImage: ["flux", "z-image", "sana", "iris-3b", "hidream", "seedvr2", "fibo", "step1x", "bonsai-image", "ideogram", "kandinsky-imagesr", "kandinsky_image_sr"],
         .textToSpeech: ["kokoro", "zonos3", "f5-tts", "cosyvoice3", "cosyvoice-3", "qwen3-tts", "chatterbox", "pocket-tts", "soprano"],
         .automaticSpeechRecognition: ["whisper", "parakeet", "nemotron", "cohere-transcribe"],
-        .featureExtraction: ["bge", "minilm", "nomic", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov3", "universal-brain"],
+        .featureExtraction: ["bge", "minilm", "nomic", "modernbert", "qwen3-embed", "qwen3-rerank", "jina-rerank", "siglip", "dinov2", "dinov3", "universal-brain"],
         .audioTextToText: ["lfm3-audio", "lfm3-omni", "lfm2.5-audio", "moshi", "moshiko", "moshika", "personaplex", "gigachat-audio", "magenta-realtime-3", "magenta-realtime", "mrt3"],
     ]
 

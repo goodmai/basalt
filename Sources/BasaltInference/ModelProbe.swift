@@ -311,7 +311,10 @@ extension MLXInferenceEngine {
         ObjectIdentifier(ThetaModel.self),
         ObjectIdentifier(SigLIP2Model.self),
         ObjectIdentifier(SigLIP2VisionModel.self),
+        ObjectIdentifier(SigLIP2TextModel.self),
+        ObjectIdentifier(DINOv2ViTModel.self),
         ObjectIdentifier(DINOv3ViTModel.self),
+        ObjectIdentifier(ModernBERTModel.self),
     ]
 
     static func skipsTeacherForcedProbe(_ model: any LanguageModel) -> Bool {

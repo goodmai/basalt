@@ -12,9 +12,11 @@ enum VisionPreparedItem {
 
 actor VisionEmbeddingContainer {
     enum LoadedModel {
+        case dinov2(DINOv2ViTModel)
         case dinov3(DINOv3ViTModel)
         case siglip2(SigLIP2Model, textRuntime: SigLIPTextRuntimeConfig, tokenizer: (any MLXLMCommon.Tokenizer)?)
         case siglip2Vision(SigLIP2VisionModel)
+        case siglip2Text(SigLIP2TextModel, textRuntime: SigLIPTextRuntimeConfig, tokenizer: (any MLXLMCommon.Tokenizer)?)
     }
 
     let modelId: String
@@ -46,7 +48,7 @@ actor VisionEmbeddingContainer {
             throw .modelConfigurationInvalid(path: configURL.path, reason: "unsupported vision embedding model_type '\(modelType)'")
         }
         let tokenizer: (any MLXLMCommon.Tokenizer)?
-        if kind.isDualEncoder {
+        if kind.needsTokenizer {
             tokenizer = try await Self.loadTokenizerIfPresent(from: resolvedDir)
         } else {
             tokenizer = nil

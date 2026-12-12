@@ -4,33 +4,49 @@ import MLXNN
 import BasaltCore
 
 enum VisionEmbeddingModelKind: String, Sendable, Equatable {
+    case dinov2 = "dinov2"
     case dinov3 = "dinov3_vit"
     case siglip2 = "siglip2"
     case siglip = "siglip"
     case siglip2Vision = "siglip2_vision_model"
     case siglipVision = "siglip_vision_model"
+    case siglip2Text = "siglip2_text_model"
+    case siglipText = "siglip_text_model"
 
     static let supportedModelTypes: [String] = [
-        "dinov3_vit", "dinov3", "siglip2", "siglip", "siglip2_vision_model", "siglip_vision_model"
+        "dinov2", "dinov2_with_registers", "dinov3_vit", "dinov3",
+        "siglip2", "siglip", "siglip2_vision_model", "siglip_vision_model",
+        "siglip2_text_model", "siglip_text_model"
     ]
 
     static func resolve(modelType: String) -> VisionEmbeddingModelKind? {
         switch modelType {
+        case "dinov2", "dinov2_with_registers": .dinov2
         case "dinov3_vit", "dinov3": .dinov3
         case "siglip2": .siglip2
         case "siglip": .siglip
         case "siglip2_vision_model": .siglip2Vision
         case "siglip_vision_model": .siglipVision
+        case "siglip2_text_model": .siglip2Text
+        case "siglip_text_model": .siglipText
         default: nil
         }
     }
 
     var isSigLIPFamily: Bool {
-        self != .dinov3
+        self != .dinov2 && self != .dinov3
     }
 
     var isDualEncoder: Bool {
         self == .siglip2 || self == .siglip
+    }
+
+    var isTextOnly: Bool {
+        self == .siglip2Text || self == .siglipText
+    }
+
+    var needsTokenizer: Bool {
+        isDualEncoder || isTextOnly
     }
 
     var isNaFlexDefault: Bool {

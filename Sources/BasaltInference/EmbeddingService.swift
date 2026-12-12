@@ -8,6 +8,7 @@ import BasaltCore
 enum EmbedderBackend: Sendable {
     case text(embedder: EmbedderModelContainer, isCausal: Bool, poolingStrategyOverride: Pooling.Strategy?)
     case vision(VisionEmbeddingContainer)
+    case modernBert(ModernBERTContainer)
 }
 
 public struct EmbeddingService: EmbeddingEngine {
@@ -63,6 +64,14 @@ public struct EmbeddingService: EmbeddingEngine {
         case "bert", "roberta", "xlm-roberta", "distilbert", "nomic_bert":
             guard architectures.contains(where: { $0.hasSuffix("ForSequenceClassification") }) else { return nil }
             return "\(name) is a sequence-classification (reranker) checkpoint; pass it as --rerank-model."
+        case "modernbert":
+            if architectures.contains(where: { $0.hasSuffix("ForSequenceClassification") }) {
+                return "\(name) is a sequence-classification (reranker) checkpoint; pass it as --rerank-model."
+            }
+            if hasAdapter {
+                return "\(name) is a ModernBERT checkpoint and does not take --embedding-adapter."
+            }
+            return nil
         case "qwen3":
             guard !sentenceTransformersLayout, !hasAdapter, config["pooling"] == nil,
                   !name.localizedCaseInsensitiveContains("embed") else { return nil }
@@ -70,13 +79,13 @@ public struct EmbeddingService: EmbeddingEngine {
         case "lfm2":
             guard (config["mlx"] as? [String: Any])?["head"] as? String != "embedding" else { return nil }
             return "\(name) is not an LFM2.5 embedding checkpoint (config.json has no \"mlx\": {\"head\": \"embedding\"}); chat and ColBERT checkpoints are not served as embedders."
-        case "dinov3_vit", "dinov3", "siglip2", "siglip", "siglip2_vision_model", "siglip_vision_model":
+        case "dinov2", "dinov2_with_registers", "dinov3_vit", "dinov3", "siglip2", "siglip", "siglip2_vision_model", "siglip_vision_model", "siglip2_text_model", "siglip_text_model":
             if hasAdapter {
-                return "\(name) is a vision embedding model (\(type)), so it does not take --embedding-adapter."
+                return "\(name) is a vision/contrastive embedding model (\(type)), so it does not take --embedding-adapter."
             }
             return nil
         default:
-            return "\(name) has model_type '\(type)', which is not an embedding model basalt serves: BERT, RoBERTa, XLM-RoBERTa, DistilBERT, NomicBERT, Qwen3-Embedding, LFM2.5-Embedding, DINOv3 or SigLIP 2."
+            return "\(name) has model_type '\(type)', which is not an embedding model basalt serves: BERT, RoBERTa, XLM-RoBERTa, DistilBERT, NomicBERT, ModernBERT, Qwen3-Embedding, LFM2.5-Embedding, DINOv2, DINOv3 or SigLIP 2."
         }
     }
 
@@ -85,6 +94,8 @@ public struct EmbeddingService: EmbeddingEngine {
         switch backend {
         case .vision(let vision):
             return try await vision.embed(inputs, dimensions: dimensions, yieldingTo: gate)
+        case .modernBert(let modernBert):
+            return try await modernBert.embed(inputs, dimensions: dimensions, yieldingTo: gate)
         case .text(let embedder, let causal, let override):
             return try await Self.embedText(
                 embedder: embedder,
@@ -120,7 +131,7 @@ public struct EmbeddingService: EmbeddingEngine {
             pooled = pooled[0..., ..<dimensions]
         }
         let width = pooled.dim(1)
-        let flat = pooled.MLXEmbedders::l2Normalized().asArray(Float.self)
+        let flat = pooled.asType(.float32).MLXEmbedders::l2Normalized().asArray(Float.self)
         return (0 ..< tokens.count).map { Array(flat[$0 * width ..< ($0 + 1) * width]) }
     }
 

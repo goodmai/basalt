@@ -17,12 +17,13 @@ extension VisionEmbeddingContainer {
         for (index, input) in inputs.enumerated() {
             switch input {
             case .image(let image):
+                if case .siglip2Text = model {
+                    throw .invalidRequestStructure(details: "text-only model '\(modelId)' accepts only text or token inputs, not images")
+                }
                 let item = try VisionImagePreprocessor.preprocess(image, config: preprocessor)
                 prepared.images.append((index, item))
             case .text(let text):
-                guard case .siglip2(_, let textRuntime, let tokenizer) = model else {
-                    throw .invalidRequestStructure(details: "vision-only model '\(modelId)' accepts only image inputs; load a dual-encoder model such as SigLIP 2 for text embeddings")
-                }
+                let (textRuntime, tokenizer) = try requireTextRuntime(forTokens: false)
                 guard let tokenizer else {
                     throw .invalidRequestStructure(details: "'\(modelId)' was loaded without tokenizer files; send token IDs or images, or include tokenizer.json in the checkpoint directory")
                 }
@@ -31,9 +32,7 @@ extension VisionEmbeddingContainer {
                 totalTextTokens += ids.count
                 prepared.texts.append((index, ids))
             case .tokens(let ids):
-                guard case .siglip2(_, let textRuntime, _) = model else {
-                    throw .invalidRequestStructure(details: "vision-only model '\(modelId)' accepts only image inputs; load a dual-encoder model such as SigLIP 2 for token embeddings")
-                }
+                let (textRuntime, _) = try requireTextRuntime(forTokens: true)
                 try validateTokens(ids, runtime: textRuntime)
                 totalTextTokens += ids.count
                 prepared.texts.append((index, ids))
@@ -43,6 +42,18 @@ extension VisionEmbeddingContainer {
             throw .contextLengthExceeded(maxTokens: EmbeddingLimits.maxTokens, requested: totalTextTokens)
         }
         return prepared
+    }
+
+    private func requireTextRuntime(
+        forTokens: Bool
+    ) throws(BasaltError) -> (SigLIPTextRuntimeConfig, (any MLXLMCommon.Tokenizer)?) {
+        switch model {
+        case .siglip2(_, let runtime, let tokenizer), .siglip2Text(_, let runtime, let tokenizer):
+            return (runtime, tokenizer)
+        case .dinov2, .dinov3, .siglip2Vision:
+            let noun = forTokens ? "token" : "text"
+            throw .invalidRequestStructure(details: "vision-only model '\(modelId)' accepts only image inputs; load a dual-encoder model such as SigLIP 2 for \(noun) embeddings")
+        }
     }
 
     private func validateTokens(_ ids: [Int], runtime: SigLIPTextRuntimeConfig) throws(BasaltError) {
@@ -95,7 +106,14 @@ extension VisionEmbeddingContainer {
         yieldingTo gate: GenerationGate?,
         into vectors: inout [[Float]]
     ) async throws(BasaltError) -> Int {
-        guard !items.isEmpty, case .siglip2(let net, let textRuntime, _) = model else { return 0 }
+        guard !items.isEmpty else { return 0 }
+        let runtime: SigLIPTextRuntimeConfig
+        switch model {
+        case .siglip2(_, let r, _), .siglip2Text(_, let r, _):
+            runtime = r
+        case .dinov2, .dinov3, .siglip2Vision:
+            return 0
+        }
         var pending = EmbeddingService.microBatches(items.map { $0.tokens.count })
         var totalTokens = 0
         while !pending.isEmpty {
@@ -106,7 +124,7 @@ extension VisionEmbeddingContainer {
                 batchIndices = [batchIndices[0]]
             }
             let batchTokens = batchIndices.map { items[$0].tokens }
-            let rows = encodeNormalizedTexts(batchTokens, model: net, runtime: textRuntime)
+            let rows = encodeNormalizedTexts(batchTokens, runtime: runtime)
             for (row, listIndex) in batchIndices.enumerated() {
                 vectors[items[listIndex].index] = rows[row]
                 totalTokens += items[listIndex].tokens.count
@@ -120,6 +138,9 @@ private extension VisionEmbeddingContainer {
     func encodeNormalizedImages(_ images: [PreparedVisionImage]) -> [[Float]] {
         let pooled: MLXArray
         switch model {
+        case .dinov2(let net):
+            let batch = VisionImagePreprocessor.pixelValuesNHWC(images)
+            pooled = net.forward(batch).poolerOutput
         case .dinov3(let net):
             let batch = VisionImagePreprocessor.pixelValuesNHWC(images)
             pooled = net.forward(batch).poolerOutput
@@ -127,13 +148,14 @@ private extension VisionEmbeddingContainer {
             pooled = net.encodeImages(images)
         case .siglip2Vision(let net):
             pooled = net.encodeImages(images)
+        case .siglip2Text:
+            return []
         }
         return extractNormalizedRows(pooled, count: images.count)
     }
 
     private func encodeNormalizedTexts(
         _ batch: [[Int]],
-        model: SigLIP2Model,
         runtime: SigLIPTextRuntimeConfig
     ) -> [[Float]] {
         let maxLen = runtime.maxPositionEmbeddings
@@ -144,7 +166,15 @@ private extension VisionEmbeddingContainer {
         let mask: MLXArray? = runtime.useAttentionMask ? MLXArray(batch.flatMap { tokens in
             Array(repeating: Int32(1), count: tokens.count) + Array(repeating: Int32(0), count: maxLen - tokens.count)
         }).reshaped(batch.count, maxLen) : nil
-        let pooled = model.encodeText(inputIds: ids, attentionMask: mask)
+        let pooled: MLXArray
+        switch model {
+        case .siglip2(let net, _, _):
+            pooled = net.encodeText(inputIds: ids, attentionMask: mask)
+        case .siglip2Text(let net, _, _):
+            pooled = net.encodeText(inputIds: ids, attentionMask: mask)
+        case .dinov2, .dinov3, .siglip2Vision:
+            return []
+        }
         return extractNormalizedRows(pooled, count: batch.count)
     }
 
