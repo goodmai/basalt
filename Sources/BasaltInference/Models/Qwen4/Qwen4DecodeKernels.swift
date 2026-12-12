@@ -215,11 +215,23 @@ extension Qwen4ExpSparseMoeBlock {
               let downProj = downMod as? MACaQStreamedSwitchLinear,
               downProj.supportsFusedDownReduce(topK: indices.size)
         else { return nil }
+        let sharedOut: MLXArray?
+        let sharedGateLogit: MLXArray?
+        if let sharedExpert, let fused = sharedExpert.fusedDecodeWithSharedGate(x, sharedGate: sharedExpertGate) {
+            (sharedOut, sharedGateLogit) = (fused.output, fused.gateLogit)
+        } else {
+            sharedOut = sharedExpert?(x)
+            sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
+        }
+        if let fusedAll = fusedSyncUpGateDown(
+            x: x, indices: indices, weights: weights,
+            shared: sharedOut.map { Qwen4DecodeKernels.MoESharedInputs(output: $0, gate: sharedGateLogit) }
+        ) {
+            return fusedAll
+        }
         let xExp = MLX.expandedDimensions(x, axes: [-2, -3])
         let xUp = upProj(xExp, indices, sortedIndices: false)
         let xGate = gateProj(xExp, indices, sortedIndices: false)
-        let sharedOut = sharedExpert?(x)
-        let sharedGateLogit = sharedOut != nil ? sharedExpertGate?(x) : nil
         return downProj.fusedDownReduce(
             xGate: xGate, xUp: xUp, indices: indices,
             routerWeights: weights, sharedOut: sharedOut, sharedGate: sharedGateLogit

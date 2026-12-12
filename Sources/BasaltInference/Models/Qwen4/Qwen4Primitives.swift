@@ -133,17 +133,54 @@ package final class Qwen4GatedResidual: Module {
               hyperInput.ndim == 3, hyperInput.dim(0) == 1, hyperInput.dim(1) == 1,
               let down = inputMixWeightDown as? MACaQQuantizedLinear,
               let up = inputMixWeightUp as? MACaQQuantizedLinear,
-              Self.isFusedDecodeQ4(down), Self.isFusedDecodeQ4(up)
+              Self.isFusedDecodeQ4(down), Self.isFusedDecodeQ4(up),
+              let normStep = hcNormAndRotate(hyperInput, downPreScale: down.preScale, includeInjection: includeInjection)
         else { return nil }
-        guard let (normed, rotated) = Qwen4DecodeKernels.hcNormAndWHT(
-            hyperInput, normWeight: hcNorm.weight, preScale: down.preScale,
-            hcCount: hcCount, hiddenSize: hiddenSize, eps: hcNorm.eps
-        ) else { return nil }
         let scale = 1.0 / Float(hcCount)
         let downIn = MLX.quantizedMM(
-            rotated, down.weight, scales: down.scales, biases: down.biases,
+            normStep.rotated, down.weight, scales: down.scales, biases: down.biases,
             transpose: true, groupSize: down.groupSize, bits: down.bits, mode: down.mode
         )
+        guard let mixed = hcUpAndMix(downIn: downIn, up: up, normed: normStep.normed, scale: scale) else {
+            return nil
+        }
+        let injection = resolveFusedInjection(
+            normed: normStep.normed,
+            fusedRaw: normStep.rawInjection,
+            includeInjection: includeInjection,
+            activateInjection: activateInjection,
+            scale: scale
+        )
+        return (mixed, injection)
+    }
+
+    private func hcNormAndRotate(
+        _ hyperInput: MLXArray,
+        downPreScale: MLXArray,
+        includeInjection: Bool
+    ) -> (normed: MLXArray, rotated: MLXArray, rawInjection: MLXArray?)? {
+        guard let nr = Qwen4DecodeKernels.hcNormAndWHT(
+            hyperInput, normWeight: hcNorm.weight, preScale: downPreScale,
+            hcCount: hcCount, hiddenSize: hiddenSize, eps: hcNorm.eps
+        ) else { return nil }
+        return (nr.normed, nr.rotated, nil)
+    }
+
+    private func hcUpAndMix(
+        downIn: MLXArray,
+        up: MACaQQuantizedLinear,
+        normed: MLXArray,
+        scale: Float
+    ) -> MLXArray? {
+        let upView = Qwen4DenseProjView(
+            preScale: up.preScale,
+            packed: MACaQPackedWeights(weight: up.weight, scales: up.scales, biases: up.biases)
+        )
+        if let fusedMix = Qwen4TierB2Kernels.hcUpMixQ4(Qwen4HCUpMixInputs(
+            downIn: downIn, up: upView, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize
+        )) {
+            return fusedMix
+        }
         guard let upRot = Qwen4DecodeKernels.siluScaleAndWHT(downIn, preScale: up.preScale, scale: scale) else {
             return nil
         }
@@ -151,19 +188,28 @@ package final class Qwen4GatedResidual: Module {
             upRot, up.weight, scales: up.scales, biases: up.biases,
             transpose: true, groupSize: up.groupSize, bits: up.bits, mode: up.mode
         )
-        guard let mixed = Qwen4FusedOps.hcMixReduceGPU(
-            upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize
-        ) else { return nil }
-        let injection: MLXArray?
-        if includeInjection, let inj = blockInjectWeight {
-            let injIn = inj(normed)
-            injection = activateInjection
-                ? (Qwen4FusedOps.scaledTwoSigmoidGPU(injIn, scale: scale) ?? (2.0 * sigmoid(injIn * scale)))
-                : injIn
+        return Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
+    }
+
+    private func resolveFusedInjection(
+        normed: MLXArray,
+        fusedRaw: MLXArray?,
+        includeInjection: Bool,
+        activateInjection: Bool,
+        scale: Float
+    ) -> MLXArray? {
+        guard includeInjection else { return nil }
+        let rawIn: MLXArray
+        if let fusedRaw {
+            rawIn = fusedRaw
+        } else if let inj = blockInjectWeight {
+            rawIn = inj(normed)
         } else {
-            injection = nil
+            return nil
         }
-        return (mixed, injection)
+        return activateInjection
+            ? (Qwen4FusedOps.scaledTwoSigmoidGPU(rawIn, scale: scale) ?? (2.0 * sigmoid(rawIn * scale)))
+            : rawIn
     }
 
     package static func combineRaw(
@@ -247,15 +293,48 @@ package final class Qwen4MLP: Module, UnaryLayer {
     }
 
     private func fusedDecodeForward(_ x: MLXArray) -> MLXArray? {
+        fusedDecodeWithSharedGate(x, sharedGate: nil)?.output
+    }
+
+    package func fusedDecodeWithSharedGate(
+        _ x: MLXArray,
+        sharedGate: Linear?
+    ) -> (output: MLXArray, gateLogit: MLXArray?)? {
         guard !training, x.size == x.dim(-1),
               let dp = downProj as? MACaQQuantizedLinear,
               Self.isFusedDecodeQ4(dp),
               dp.shape.1 == 512
         else { return nil }
-        let gateOut = gateProj(x)
-        let upOut = upProj(x)
+        let (gateOut, upOut, gateLogit): (MLXArray, MLXArray, MLXArray?)
+        if let gp = gateProj as? MACaQQuantizedLinear,
+           let up = upProj as? MACaQQuantizedLinear,
+           Self.isFusedDecodeQ4(gp), Self.isFusedDecodeQ4(up),
+           let pre = Qwen4TierB2Kernels.dualWHT64Gate(
+               x,
+               preA: gp.preScale,
+               preB: up.preScale,
+               gateWeight: sharedGate.flatMap { type(of: $0) == Linear.self && $0.bias == nil ? $0.weight : nil }
+           )
+        {
+            gateOut = MLX.quantizedMM(
+                pre.rotA, gp.weight, scales: gp.scales, biases: gp.biases,
+                transpose: true, groupSize: gp.groupSize, bits: gp.bits, mode: gp.mode
+            )
+            upOut = MLX.quantizedMM(
+                pre.rotB, up.weight, scales: up.scales, biases: up.biases,
+                transpose: true, groupSize: up.groupSize, bits: up.bits, mode: up.mode
+            )
+            gateLogit = pre.gate ?? sharedGate?(x)
+        } else {
+            gateOut = gateProj(x)
+            upOut = upProj(x)
+            gateLogit = sharedGate?(x)
+        }
         let pD = MACaQPackedWeights(weight: dp.weight, scales: dp.scales, biases: dp.biases)
-        return Qwen4DecodeKernels.siluMulWHTQMV4(gate: gateOut, up: upOut, preScale: dp.preScale, packed: pD)
+        guard let out = Qwen4DecodeKernels.siluMulWHTQMV4(gate: gateOut, up: upOut, preScale: dp.preScale, packed: pD) else {
+            return nil
+        }
+        return (out, gateLogit)
     }
 
     private static func isFusedDecodeQ4(_ layer: MACaQQuantizedLinear) -> Bool {

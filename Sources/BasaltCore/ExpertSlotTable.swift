@@ -80,6 +80,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
     private static let prefetchProtectSteps = 2
 
     public let capacity: Int
+    public private(set) var mutationVersion: UInt64 = 0
     private var slotOf: [Int: Int] = [:]
     private var expertIn: [Int?]
     private var lastUse: [Int]
@@ -122,6 +123,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
             let slot = selectDemandVictim(excluding: pinned)
             evictIfOccupied(slot: slot, evictions: &placement.evictions)
             (expertIn[slot], slotOf[expert], lastUse[slot]) = (expert, slot, clock)
+            mutationVersion &+= 1
             lastDemandStep[slot] = prefetch ? -Self.prefetchProtectSteps : demandSteps
             placement.loads.append(Load(expert: expert, slot: slot))
             if prefetch { prefetched.insert(expert) }
@@ -150,6 +152,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
             let slot = selectDemandVictim(excluding: pinned)
             evictIfOccupied(slot: slot, evictions: &placement.evictions)
             (expertIn[slot], slotOf[expert], lastUse[slot]) = (expert, slot, base + target.count - rank)
+            mutationVersion &+= 1
             placement.loads.append(Load(expert: expert, slot: slot))
         }
         clock = base + target.count
@@ -168,6 +171,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
             guard let slot = selectSpeculativeVictim(excluding: pinned) else { continue }
             evictIfOccupied(slot: slot, evictions: &placement.evictions)
             (expertIn[slot], slotOf[expert], lastUse[slot]) = (expert, slot, clock)
+            mutationVersion &+= 1
             speculative.insert(expert)
             placement.loads.append(Load(expert: expert, slot: slot))
         }
@@ -223,6 +227,7 @@ public struct ExpertSlotTable: Sendable, Equatable {
     private mutating func evictIfOccupied(slot: Int, evictions: inout Int) {
         guard let old = expertIn[slot] else { return }
         slotOf[old] = nil
+        mutationVersion &+= 1
         prefetched.remove(old)
         speculative.remove(old)
         evictions += 1
@@ -238,6 +243,7 @@ extension ExpertSlotTable {
         var evictions = 0
         evictIfOccupied(slot: slot, evictions: &evictions)
         (expertIn[slot], slotOf[expert], lastUse[slot], lastDemandStep[slot]) = (expert, slot, clock, demandSteps)
+        mutationVersion &+= 1
         return Load(expert: expert, slot: slot)
     }
 
@@ -259,6 +265,7 @@ extension ExpertSlotTable {
             clock += 1
             expertIn[slot] = expert
             slotOf[expert] = slot
+            mutationVersion &+= 1
             lastUse[slot] = clock
             lastDemandStep[slot] = demandSteps
             if frequencies[expert] == nil {
@@ -267,5 +274,19 @@ extension ExpertSlotTable {
             loads.append(Load(expert: expert, slot: slot))
         }
         return loads
+    }
+
+    public mutating func touchResidents(_ experts: [Int]) {
+        guard !experts.isEmpty else { return }
+        clock += 1
+        demandSteps += 1
+        let epoch = currentEpoch
+        for expert in experts {
+            recordFrequency(expert, epoch: epoch)
+            if let slot = slotOf[expert] {
+                lastUse[slot] = clock
+                lastDemandStep[slot] = demandSteps
+            }
+        }
     }
 }

@@ -214,7 +214,7 @@ final class ExpertStore {
     var modules: UniqueArray<ModuleSlots>
     let groups: [LayerState]
     private let groupOfModule: [Int]
-    fileprivate var hasPrefill = false
+    var hasPrefill = false
     var warmStart = true
     var skipsNextWarmStart = false
     var nextLayerPrefetch = true
@@ -224,7 +224,9 @@ final class ExpertStore {
     var wiredBytes: ByteCount = .zero
     var issuedPackRequests = 0
     var macaqShared: [Int: MACaQSharedArrays] = [:]
-    private(set) var routing = ExpertRouting()
+    var gpuSlotMaps = GPUSlotMapBank()
+    var optimisticTracker = OptimisticWindowTracker()
+    var routing = ExpertRouting()
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
 
@@ -245,6 +247,8 @@ final class ExpertStore {
         capacity = newCapacity
         budgetPlan = budget
         modules = try Self.makeModules(layouts: layouts, capacity: newCapacity)
+        gpuSlotMaps.invalidateAll()
+        optimisticTracker.reset()
     }
 
     private static func makeModules(layouts: [ExpertLayout], capacity: ByteCount) throws(BasaltError) -> UniqueArray<ModuleSlots> {
