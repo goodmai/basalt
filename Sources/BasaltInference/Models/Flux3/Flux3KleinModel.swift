@@ -129,7 +129,7 @@ public final class Flux3KleinModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
-        let modelDType = projOut.weight.dtype
+        let modelDType = Flux3DType.computeDType(for: projOut)
         let batch = inputs.ndim >= 2 ? inputs.dim(0) : 1
         let seqLen = inputs.ndim >= 2 ? inputs.dim(1) : inputs.dim(0)
         let latents: MLXArray
@@ -196,7 +196,7 @@ extension Flux3KleinModel {
     }
 
     public func predictVelocity(_ req: Flux3ForwardRequest) -> MLXArray {
-        let streamDType = xEmbedders.image.weight.dtype
+        let streamDType = Flux3DType.computeDType(for: xEmbedders.image)
         let numImage = req.hiddenStates.dim(1)
         let hasCond = (req.condHiddenStates?.dim(1) ?? 0) > 0
         let conds = buildConditioningVectors(timestep: req.timestep, targetTimestep: req.targetTimestep, hasCond: hasCond)

@@ -137,5 +137,7 @@ posts/
 # Local audit/fix defect journal (never committed or pushed)
 .basalt/defect-journal/
 .basalt/defect-journal.jsonl
+.basalt/photon-colab/
+.basalt/photon-colab-memory.jsonl
 .basalt/lichess-games.jsonl
 .basalt/lichess-*

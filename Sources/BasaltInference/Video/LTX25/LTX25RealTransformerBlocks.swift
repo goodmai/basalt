@@ -204,6 +204,31 @@ package enum LTX25RoPE {
         return concatenated([x1 * c - x2 * s, x2 * c + x1 * s], axis: -1).asType(x.dtype)
     }
 
+    package static func applyInterleaved(_ x: MLXArray, cos: MLXArray, sin: MLXArray) -> MLXArray {
+        let b = x.dim(0)
+        let h = x.dim(1)
+        let l = x.dim(2)
+        let d = x.dim(3)
+        let half = d / 2
+        let pairs = x.asType(.float32).reshaped(b, h, l, half, 2)
+        let xEven = pairs[0..., 0..., 0..., 0..., 0]
+        let xOdd = pairs[0..., 0..., 0..., 0..., 1]
+        let c = cos.asType(.float32).reshaped(1, l, h, half).transposed(0, 2, 1, 3)
+        let s = sin.asType(.float32).reshaped(1, l, h, half).transposed(0, 2, 1, 3)
+        return stacked([xEven * c - xOdd * s, xOdd * c + xEven * s], axis: -1)
+            .reshaped(b, h, l, d)
+            .asType(x.dtype)
+    }
+
+    package static func apply(
+        _ x: MLXArray,
+        cos: MLXArray,
+        sin: MLXArray,
+        interleaved: Bool
+    ) -> MLXArray {
+        interleaved ? applyInterleaved(x, cos: cos, sin: sin) : applySplit(x, cos: cos, sin: sin)
+    }
+
     private static func logspaceFreqs(count: Int, theta: Float) -> [Float] {
         guard count > 1 else { return [1.0] }
         let base = Double(max(2.0, theta))
@@ -301,7 +326,9 @@ final class LTX25Attention: Module {
         _ hiddenStates: MLXArray,
         context: MLXArray? = nil,
         qRoPE: (cos: MLXArray, sin: MLXArray)? = nil,
-        kRoPE: (cos: MLXArray, sin: MLXArray)? = nil
+        kRoPE: (cos: MLXArray, sin: MLXArray)? = nil,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
+        interleavedRoPE: Bool = false
     ) -> MLXArray {
         let kvSrc = context ?? hiddenStates
         let b = hiddenStates.dim(0)
@@ -310,9 +337,9 @@ final class LTX25Attention: Module {
         var q = normQ(toQ(hiddenStates)).reshaped(b, qLen, heads, headDim).transposed(0, 2, 1, 3)
         var k = normK(toK(kvSrc)).reshaped(b, kLen, heads, headDim).transposed(0, 2, 1, 3)
         let v = toV(kvSrc).reshaped(b, kLen, heads, headDim).transposed(0, 2, 1, 3)
-        if let qRoPE { q = LTX25RoPE.applySplit(q, cos: qRoPE.cos, sin: qRoPE.sin) }
-        if let kRoPE { k = LTX25RoPE.applySplit(k, cos: kRoPE.cos, sin: kRoPE.sin) }
-        var attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: .none)
+        if let qRoPE { q = LTX25RoPE.apply(q, cos: qRoPE.cos, sin: qRoPE.sin, interleaved: interleavedRoPE) }
+        if let kRoPE { k = LTX25RoPE.apply(k, cos: kRoPE.cos, sin: kRoPE.sin, interleaved: interleavedRoPE) }
+        var attended = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: attentionMask)
         if let gateProj = toGateLogits {
             let gates = (Float(2.0) * sigmoid(gateProj(hiddenStates).asType(.float32)))
                 .asType(attended.dtype)

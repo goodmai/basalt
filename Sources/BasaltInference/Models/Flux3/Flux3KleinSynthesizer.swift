@@ -2,6 +2,7 @@ import BasaltCore
 import Foundation
 import MLX
 import MLXNN
+import Tokenizers
 
 public actor Flux3KleinSynthesizer: ImageStepRunner {
     struct ActiveSession {
@@ -29,16 +30,25 @@ public actor Flux3KleinSynthesizer: ImageStepRunner {
     public nonisolated let descriptor: ImageModelDescriptor
     public nonisolated let configuration: Flux3KleinConfiguration
     package nonisolated let strictLoadReport: ImageStrictLoadReport?
+    package nonisolated let loadedRealVAE: Bool
     let tokenizer: DiffusionPromptTokenizer
+    private let tokenizerDirectory: URL?
+    private var upstreamTokenizer: (any Tokenizers.Tokenizer)?
     private let sharedTextEmbedder: (@Sendable (String) async throws -> [Float])?
     private var model: Flux3KleinModel?
+    private var textEncoder: Flux3KleinQwen3TextEncoder?
     private var vae: DiffusionAutoencoderKL?
+    private var vaeLatentNorm: Flux3KleinVAELatentNorm?
     private var sessions: [Int: ActiveSession] = [:]
     private var nextSessionID = 0
     private var epoch = 0
 
     package nonisolated var hasLoadedTokenizers: Bool {
-        tokenizer.hasLoadedVocabulary
+        tokenizer.hasLoadedVocabulary || hasTokenizerJSON(in: tokenizerDirectory)
+    }
+
+    package var hasLoadedTextEncoder: Bool {
+        textEncoder != nil
     }
 
     package init(
@@ -61,7 +71,10 @@ public actor Flux3KleinSynthesizer: ImageStepRunner {
         self.descriptor = descriptor
         self.configuration = configuration
         self.strictLoadReport = nil
+        self.loadedRealVAE = false
         self.tokenizer = tokenizer ?? DiffusionPromptTokenizer(vocabSize: 320)
+        self.tokenizerDirectory = nil
+        self.upstreamTokenizer = nil
         self.sharedTextEmbedder = sharedTextEmbedder
         let latCh = max(4, configuration.inChannels / 4)
         let built = withRandomState(MLXRandom.RandomState(seed: 1259)) {
@@ -72,7 +85,9 @@ public actor Flux3KleinSynthesizer: ImageStepRunner {
         }
         eval(built.0, built.1)
         self.model = built.0
+        self.textEncoder = nil
         self.vae = built.1
+        self.vaeLatentNorm = nil
     }
 
     public init(
@@ -84,46 +99,56 @@ public actor Flux3KleinSynthesizer: ImageStepRunner {
     ) throws(BasaltError) {
         let cfg = try Flux3KleinConfiguration.load(from: directory)
         let (loadedModel, report) = try Flux3KleinLoader.loadTransformer(directory: directory, config: cfg)
-        let vaeCfg = Self.resolveVAEConfig(directory: directory, externalDecoderDirectory: externalDecoderDirectory, modelConfig: cfg)
-        let builtVAE = DiffusionAutoencoderKL(vaeCfg)
-        if Self.hasVAEWeights(directory: directory, externalDecoderDirectory: externalDecoderDirectory) {
-            _ = try ImageStrictWeightLoader.loadStrict(
-                directory: externalDecoderDirectory ?? directory,
-                into: builtVAE,
-                vaeModule: builtVAE,
-                externalDecoderDirectory: externalDecoderDirectory,
-                family: "flux3_klein.vae"
-            )
-        }
+        let loadedTextEncoder = try Flux3KleinTextEncoderLoader.loadIfPresent(in: directory)
+        let (builtVAE, loadedNorm, isRealVAE) = try Flux3KleinVAELoader.loadVAEIfPresent(
+            directory: directory,
+            externalDecoderDirectory: externalDecoderDirectory,
+            modelConfig: cfg
+        )
         let tok: DiffusionPromptTokenizer
         if requireStrictTokenizers {
             tok = try DiffusionPromptTokenizer.loadStrict(
                 in: directory,
                 subdirectories: ["tokenizer", "text_encoder"],
-                fallbackVocabSize: 320
+                fallbackVocabSize: 151_936
             )
         } else {
             tok = DiffusionPromptTokenizer.load(
                 in: directory,
                 subdirectories: ["tokenizer", "text_encoder"],
-                fallbackVocabSize: 320
+                fallbackVocabSize: 151_936
             )
         }
         self.modelIdentifier = identifier
         self.descriptor = ImageModelDescriptor.detect(identifier: identifier)
         self.configuration = cfg
         self.strictLoadReport = report
+        self.loadedRealVAE = isRealVAE
         self.tokenizer = tok
+        self.tokenizerDirectory = Self.resolveTokenizerDirectory(in: directory)
+        self.upstreamTokenizer = nil
         self.sharedTextEmbedder = sharedTextEmbedder
         self.model = loadedModel
+        self.textEncoder = loadedTextEncoder
         self.vae = builtVAE
+        self.vaeLatentNorm = loadedNorm
+    }
+
+    package func warmUpstreamTokenizerIfPresent() async {
+        guard upstreamTokenizer == nil, let tokDir = tokenizerDirectory else { return }
+        if let loaded = try? await MLXInferenceEngine.upstreamTokenizer(at: tokDir) {
+            upstreamTokenizer = loaded
+        }
     }
 
     public func unload() async {
         epoch &+= 1
         sessions.removeAll()
         model = nil
+        textEncoder = nil
         vae = nil
+        vaeLatentNorm = nil
+        upstreamTokenizer = nil
         Memory.clearCache()
     }
 
@@ -150,6 +175,11 @@ public actor Flux3KleinSynthesizer: ImageStepRunner {
         eval(vel)
         return vel
     }
+
+    private nonisolated func hasTokenizerJSON(in dir: URL?) -> Bool {
+        guard let dir else { return false }
+        return ImageStrictWeightLoader.isRegularFile(dir.appending(component: "tokenizer.json"))
+    }
 }
 
 extension Flux3KleinSynthesizer {
@@ -159,36 +189,43 @@ extension Flux3KleinSynthesizer {
         seed: UInt64,
         expectedEpoch: Int
     ) async throws(BasaltError) -> Int {
+        await warmUpstreamTokenizerIfPresent()
         guard model != nil, let vae, epoch == expectedEpoch else { throw .modelNotLoaded }
         let hLat = max(2, ((request.height / 8 + 1) / 2) * 2)
         let wLat = max(2, ((request.width / 8 + 1) / 2) * 2)
         let latCh = max(4, configuration.inChannels / 4)
         let rawNoise = MLXRandom.normal([1, hLat, wLat, latCh], dtype: .float32, key: MLXRandom.key(seed))
         let stateTokens = Flux3KleinModel.packLatents(rawNoise)
-        let imgIDs = Flux3PosEmbed.buildImageIDs(height: hLat / 2, width: wLat / 2, streamIndex: 0)
-        let (refHidden, refIDs, primaryRef, mask) = try encodeReferenceImages(request: request, vae: vae, targetH: hLat, targetW: wLat)
+        let imgIDs = Flux3PosEmbed.buildImageIDs(
+            height: hLat / 2,
+            width: wLat / 2,
+            ropeScale: configuration.imageRopeScale,
+            streamIndex: 0,
+            referenceAxis: 0
+        )
+        let (refHidden, refIDs, primaryRef, mask) = try encodeReferenceImages(
+            request: request,
+            vae: vae,
+            targetH: hLat,
+            targetW: wLat
+        )
         let (condTokens, condIDsText, condVec) = encodeTextConditioning(
             prompt: request.effectivePrompt,
             sharedVector: promptVectors.hasSharedVector ? promptVectors.positive : nil
         )
-        let uncond = request.negativePrompt.flatMap { neg -> (MLXArray, MLXArray)? in
-            let trimmed = neg.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return nil }
-            let encoded = encodeTextConditioning(
-                prompt: trimmed,
-                sharedVector: promptVectors.hasSharedVector ? promptVectors.negative : nil
-            )
-            return (encoded.tokens, encoded.ids)
-        }
+        let uncond = encodeNegativeConditioning(request: request, promptVectors: promptVectors)
         let scheduler = Flux3FlowMapScheduler(steps: request.steps, alpha: configuration.flowAlpha)
+        let wantsAlpha = resolveWantsAlpha(request: request, vae: vae)
         eval(stateTokens, condTokens, condVec)
+        if let uTok = uncond?.0 { eval(uTok) }
+        Memory.clearCache()
         nextSessionID += 1
         sessions[nextSessionID] = ActiveSession(
             request: request,
             scheduler: scheduler,
             seed: seed,
             epoch: expectedEpoch,
-            wantsAlpha: ImageRunnerCore.wantsNativeAlpha(request: request, descriptor: descriptor),
+            wantsAlpha: wantsAlpha,
             state: stateTokens,
             latentHeight: hLat,
             latentWidth: wLat,
@@ -237,7 +274,7 @@ extension Flux3KleinSynthesizer {
                     conditioning: .init(targetTimestep: nil, hiddenStates: session.refHiddenStates, ids: session.refIDs)
                 )
             )
-            velocity = (vNeg.asType(.float32) + guidance * (vPos.asType(.float32) - vNeg.asType(.float32)))
+            velocity = vNeg.asType(.float32) + guidance * (vPos.asType(.float32) - vNeg.asType(.float32))
         } else {
             velocity = vPos
         }
@@ -246,18 +283,23 @@ extension Flux3KleinSynthesizer {
         session.state = nextTokens
         sessions[sessionID] = session
         guard emitPreview else { return nil }
-        let grid = Flux3KleinModel.unpackLatents(nextTokens, height: session.latentHeight, width: session.latentWidth)
+        let denorm = denormalizePackedLatents(nextTokens)
+        let grid = Flux3KleinModel.unpackLatents(denorm, height: session.latentHeight, width: session.latentWidth)
         return try TinyAutoencoderPreview.makePartialFrame(
             state: grid, step: step, request: session.request, isLatent: true, includeAlpha: session.wantsAlpha
         )
     }
+}
 
+extension Flux3KleinSynthesizer {
     func finalizeCandidateSession(_ sessionID: Int) async throws(BasaltError) -> CandidateOutcome {
         guard let vae, let session = sessions[sessionID], epoch == session.epoch else {
             throw .modelNotLoaded
         }
-        let latentGrid = Flux3KleinModel.unpackLatents(session.state, height: session.latentHeight, width: session.latentWidth)
-        let rawDecoded = vae.decode(latentGrid, includeAlpha: session.wantsAlpha)
+        let denorm = denormalizePackedLatents(session.state)
+        let latentGrid = Flux3KleinModel.unpackLatents(denorm, height: session.latentHeight, width: session.latentWidth)
+        Memory.clearCache()
+        let rawDecoded = vae.decode(latentGrid, includeAlpha: session.wantsAlpha, tileLatentSize: Int.max)
         let decoded = rawDecoded[0..., ..<session.request.height, ..<session.request.width, 0...]
         let composited = ImageRunnerCore.compositeMaskedPixels(
             generated: decoded,
@@ -300,6 +342,12 @@ extension Flux3KleinSynthesizer {
 }
 
 extension Flux3KleinSynthesizer {
+    private func resolveWantsAlpha(request: ImageGenerationRequest, vae: DiffusionAutoencoderKL) -> Bool {
+        guard request.outputFormat != .jpeg else { return false }
+        if request.config.background == .transparent { return true }
+        return vae.config.outChannels >= 4 && ImageRunnerCore.wantsNativeAlpha(request: request, descriptor: descriptor)
+    }
+
     private func encodeReferenceImages(
         request: ImageGenerationRequest,
         vae: DiffusionAutoencoderKL,
@@ -315,9 +363,17 @@ extension Flux3KleinSynthesizer {
         var condIDList: [MLXArray] = []
         for (idx, refImg) in refs.enumerated() {
             let encoded = vae.encode(refImg)
-            let aligned = encoded[0..., ..<targetH, ..<targetW, 0...]
-            let packed = Flux3KleinModel.packLatents(aligned)
-            let ids = Flux3PosEmbed.buildImageIDs(height: targetH / 2, width: targetW / 2, streamIndex: Int32(10 + idx))
+            let snapH = max(2, (min(encoded.dim(1), targetH) / 2) * 2)
+            let snapW = max(2, (min(encoded.dim(2), targetW) / 2) * 2)
+            let aligned = encoded[0..., ..<snapH, ..<snapW, 0...]
+            let packed = normalizePackedLatents(Flux3KleinModel.packLatents(aligned))
+            let ids = Flux3PosEmbed.buildImageIDs(
+                height: snapH / 2,
+                width: snapW / 2,
+                ropeScale: configuration.imageRopeScale,
+                streamIndex: 0,
+                referenceAxis: -Int32(1 + idx)
+            )
             condTokenList.append(packed)
             condIDList.append(ids)
         }
@@ -329,7 +385,57 @@ extension Flux3KleinSynthesizer {
         )
     }
 
+    private func encodeNegativeConditioning(
+        request: ImageGenerationRequest,
+        promptVectors: PromptVectorPair
+    ) -> (MLXArray, MLXArray)? {
+        let trimmed = request.negativePrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let needsEmptyCFG = !configuration.flowMap && request.config.guidanceScale > 1.0
+        guard !trimmed.isEmpty || needsEmptyCFG else { return nil }
+        let encoded = encodeTextConditioning(
+            prompt: trimmed,
+            sharedVector: promptVectors.hasSharedVector ? promptVectors.negative : nil
+        )
+        return (encoded.tokens, encoded.ids)
+    }
+
     private func encodeTextConditioning(
+        prompt: String,
+        sharedVector: [Float]?
+    ) -> (tokens: MLXArray, ids: MLXArray, vec: MLXArray) {
+        if let textEncoder {
+            let formatted = Flux3KleinTextEncoderLoader.formatChatMLPrompt(prompt)
+            let tokenIDs = encodePromptTokenIDs(formatted)
+            let (features, pooled) = textEncoder.extractFeatures(
+                tokenIDs: tokenIDs,
+                tapLayers: configuration.textEncoderLayers,
+                padMultiple: configuration.textPadMultiple,
+                maxTokens: configuration.textMaxTokens,
+                expectedFeatureDim: configuration.jointAttentionDim
+            )
+            let ids = Flux3PosEmbed.buildTextIDs(length: features.dim(1))
+            return (features, ids, MLXArray(pooled).reshaped(1, -1))
+        }
+        return encodeFallbackTextConditioning(prompt: prompt, sharedVector: sharedVector)
+    }
+
+    private func encodePromptTokenIDs(_ formattedPrompt: String) -> [Int32] {
+        if let upstreamTokenizer {
+            let raw = upstreamTokenizer.encode(text: formattedPrompt, addSpecialTokens: false)
+            let capped = raw.prefix(configuration.textMaxTokens).map(Int32.init)
+            if !capped.isEmpty { return Array(capped) }
+        }
+        let tokenized = tokenizer.encode(formattedPrompt, maxLength: min(512, configuration.textMaxTokens))
+        var active: [Int32] = []
+        active.reserveCapacity(tokenized.ids.count)
+        for idx in tokenized.ids.indices {
+            if idx < tokenized.attentionMask.count && tokenized.attentionMask[idx] <= 0 { continue }
+            active.append(tokenized.ids[idx])
+        }
+        return active.isEmpty ? [Int32(0)] : active
+    }
+
+    private func encodeFallbackTextConditioning(
         prompt: String,
         sharedVector: [Float]?
     ) -> (tokens: MLXArray, ids: MLXArray, vec: MLXArray) {
@@ -353,43 +459,28 @@ extension Flux3KleinSynthesizer {
         return (tokens, ids, vecArr)
     }
 
-    private static func hasVAEWeights(directory: URL, externalDecoderDirectory: URL?) -> Bool {
-        let candidates = [
-            externalDecoderDirectory?.appending(component: "vae"),
-            externalDecoderDirectory,
-            directory.appending(component: "vae"),
-        ].compactMap { $0 }
-        return candidates.contains { dir in
-            !MediaDiTStrictLoader.safetensorsFiles(in: dir).isEmpty
-        }
+    private func normalizePackedLatents(_ tokens: MLXArray) -> MLXArray {
+        guard let norm = vaeLatentNorm else { return tokens }
+        return (tokens.asType(.float32) - norm.mean) / norm.std
     }
 
-    private static func resolveVAEConfig(
-        directory: URL,
-        externalDecoderDirectory: URL?,
-        modelConfig: Flux3KleinConfiguration
-    ) -> DiffusionVAEConfig {
-        let latCh = max(4, modelConfig.inChannels / 4)
-        let candidates = [
-            externalDecoderDirectory?.appending(component: "config.json"),
-            externalDecoderDirectory?.appending(path: "vae/config.json"),
-            directory.appending(path: "vae/config.json"),
-        ].compactMap { $0 }
-        for cfgURL in candidates where ImageStrictWeightLoader.isRegularFile(cfgURL) {
-            guard let data = try? Data(contentsOf: cfgURL.resolvingSymlinksInPath()),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let blocks = json["block_out_channels"] as? [Int], blocks.count == 4 else {
-                continue
+    private func denormalizePackedLatents(_ tokens: MLXArray) -> MLXArray {
+        guard let norm = vaeLatentNorm else { return tokens }
+        return tokens.asType(.float32) * norm.std + norm.mean
+    }
+}
+
+extension Flux3KleinSynthesizer {
+    private static func resolveTokenizerDirectory(in directory: URL) -> URL? {
+        for sub in ["tokenizer", "text_encoder"] {
+            let candidate = directory.appending(component: sub)
+            if ImageStrictWeightLoader.isRegularFile(candidate.appending(component: "tokenizer.json")) {
+                return candidate
             }
-            return DiffusionVAEConfig(
-                inChannels: json["in_channels"] as? Int ?? 3,
-                outChannels: json["out_channels"] as? Int ?? 3,
-                latentChannels: json["latent_channels"] as? Int ?? latCh,
-                blockOutChannels: blocks,
-                layersPerBlock: json["layers_per_block"] as? Int ?? 1,
-                normNumGroups: json["norm_num_groups"] as? Int ?? 32
-            )
         }
-        return DiffusionVAEConfig.tiny(latentChannels: latCh, decoderChannels: 24)
+        if ImageStrictWeightLoader.isRegularFile(directory.appending(component: "tokenizer.json")) {
+            return directory
+        }
+        return nil
     }
 }

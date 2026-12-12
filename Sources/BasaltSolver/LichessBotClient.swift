@@ -270,6 +270,12 @@ public actor LichessBotClient {
         _ = try await performDataWithRetry(request)
     }
 
+    public func cancelChallenge(id: String) async throws {
+        let safeId = encodePathSegment(id)
+        let request = makeRequest(path: "/api/challenge/\(safeId)/cancel", method: "POST", accept: "application/json")
+        _ = try await performDataWithRetry(request)
+    }
+
     public func onlineBots(limit: Int = 50) async throws -> [LichessOnlineBotUser] {
         let nb = max(1, min(100, limit))
         let request = makeRequest(path: "/api/bot/online?nb=\(nb)", method: "GET", accept: "application/x-ndjson")

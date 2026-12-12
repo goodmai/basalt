@@ -60,6 +60,7 @@ public struct LichessMatchSessionConfig: Sendable, Equatable {
     public var ratedChallenges: Bool
     public var outgoingTimeControl: LichessTimeControlSpec = LichessTimeControlSpec(initialSeconds: 60, incrementSeconds: 0)
     public var outgoingVariant: LichessVariantKey = .standard
+    public var outgoingChallengeTimeout: Duration = .seconds(45)
     public var scorecardPath: String?
     public var modelId: String = "goodmai/basalt-ts-v3-solver"
     public var baseURLString: String = "https://lichess.org"
@@ -100,27 +101,61 @@ public struct LichessSessionReport: Sendable, Equatable {
     }
 }
 
+private struct LichessOutgoingState {
+    let isOutgoingMode: Bool
+    var queue: [String] = []
+    var pendingChallenges: [String: String] = [:]
+    var challengesCreated: Int = 0
+    var lastChallengeError: (any Error)?
+
+    func canDispatchMore(active: Int, completed: Int, maxConcurrent: Int, targetGames: Int?) -> Bool {
+        guard isOutgoingMode, !queue.isEmpty else { return false }
+        let inFlight = active + pendingChallenges.count
+        guard inFlight < max(1, maxConcurrent) else { return false }
+        return targetGames.map { completed + inFlight < $0 } ?? true
+    }
+
+    func shouldFinishSession(activeGameCount: Int) -> Bool {
+        isOutgoingMode && activeGameCount == 0 && pendingChallenges.isEmpty && queue.isEmpty
+    }
+
+    mutating func resolvePendingForGameStart(gameId: String) -> String? {
+        if pendingChallenges.removeValue(forKey: gameId) != nil { return gameId }
+        if gameId.count > 8 {
+            let prefix = String(gameId.prefix(8))
+            if pendingChallenges.removeValue(forKey: prefix) != nil { return prefix }
+        }
+        return nil
+    }
+
+    static func isSkippableChallengeError(_ error: any Error) -> Bool {
+        guard let botError = error as? LichessBotError else { return false }
+        switch botError {
+        case .rateLimited: return true
+        case .httpStatus(let code, _): return code == 400 || code == 404 || code == 429
+        case .token, .invalidBaseURL, .notABotAccount, .malformedNDJSON, .invalidPosition, .illegalMove, .transportFailure:
+            return false
+        }
+    }
+}
+
 public actor LichessBotRunner {
     private enum Signal: Sendable {
         case event(LichessStreamEvent)
         case eventStreamEnded(String?)
         case gameFinished(gameId: String, entry: LichessScorecardEntry?, error: String?)
-    }
-
-    private struct OutgoingState {
-        var queue: [String] = []
-        var pendingChallengeId: String?
-        var remainingAutoChallenges: Int
-        var completedCount: Int = 0
+        case outgoingChallengeTimedOut(challengeId: String, targetBot: String)
     }
 
     private struct SessionState {
         let account: LichessAccountProfile
-        var outgoing: OutgoingState
+        var outgoing: LichessOutgoingState
         var activeGames: Set<String> = []
         var completedGames: [LichessScorecardEntry] = []
+        var timeoutTasks: [String: Task<Void, Never>] = [:]
         var acceptedCount: Int = 0
         var declinedCount: Int = 0
+        var eventStreamEnded: Bool = false
         let targetGames: Int?
     }
 
@@ -128,6 +163,7 @@ public actor LichessBotRunner {
     private let moveSelector: any LichessMoveSelector
     private let config: LichessMatchSessionConfig
     private let tokenForRedaction: String
+    private let sleep: @Sendable (Duration) async throws -> Void
     private let logHandler: @Sendable (String) -> Void
 
     public init(
@@ -135,52 +171,45 @@ public actor LichessBotRunner {
         moveSelector: any LichessMoveSelector,
         config: LichessMatchSessionConfig,
         tokenForRedaction: String = "",
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         logHandler: @escaping @Sendable (String) -> Void = { print($0) }
     ) {
         self.client = client
         self.moveSelector = moveSelector
         self.config = config
         self.tokenForRedaction = tokenForRedaction
+        self.sleep = sleep
         self.logHandler = logHandler
     }
 
     public func runSession() async throws -> LichessSessionReport {
         let account = try await client.verifyBotAccount()
         log("Lichess BOT verified: @\(account.username) (title=\(account.title ?? "none"))")
-        let outgoing = try await buildInitialOutgoingState(selfUsername: account.username)
-        var session = SessionState(
-            account: account,
-            outgoing: outgoing,
-            targetGames: resolvedTargetGames()
-        )
-        try await dispatchNextChallengeIfIdle(
-            outgoing: &session.outgoing,
-            activeGames: session.activeGames,
-            targetGames: session.targetGames
-        )
+        let outgoing = try await buildInitialOutgoingState(account: account)
+        var session = SessionState(account: account, outgoing: outgoing, targetGames: resolvedTargetGames())
+        defer { cancelAllTimeouts(&session.timeoutTasks) }
+
+        try await dispatchOutgoingChallenges(session: &session, continuation: nil)
+        if session.outgoing.isOutgoingMode && session.outgoing.challengesCreated == 0 {
+            throw session.outgoing.lastChallengeError
+                ?? LichessBotError.transportFailure("No eligible online bots available for auto-match")
+        }
 
         let (signals, continuation) = AsyncStream<Signal>.makeStream()
+        for (challengeId, targetBot) in session.outgoing.pendingChallenges {
+            scheduleChallengeTimeout(id: challengeId, targetBot: targetBot, session: &session, continuation: continuation)
+        }
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                await self.pumpEvents(into: continuation)
-            }
+            group.addTask { await self.pumpEvents(into: continuation) }
             for await signal in signals {
-                try await processSignal(
-                    signal,
-                    session: &session,
-                    group: &group,
-                    continuation: continuation
-                )
+                try await processSignal(signal, session: &session, group: &group, continuation: continuation)
             }
             group.cancelAll()
         }
 
         return LichessSessionReport(
-            account: account,
-            games: session.completedGames,
-            acceptedChallenges: session.acceptedCount,
-            declinedChallenges: session.declinedCount
-        )
+            account: account, games: session.completedGames,
+            acceptedChallenges: session.acceptedCount, declinedChallenges: session.declinedCount)
     }
 
     public func playSingleGame(gameId: String, selfUsername: String) async throws -> LichessScorecardEntry? {
@@ -226,70 +255,27 @@ extension LichessBotRunner {
         case .event(let ev):
             try await handleStreamEvent(ev, session: &session, group: &group, continuation: continuation)
         case .eventStreamEnded(let errMsg):
+            session.eventStreamEnded = true
             if let errMsg { log("Event stream ended: \(errMsg)") }
             if session.activeGames.isEmpty { continuation.finish() }
+        case .outgoingChallengeTimedOut(let challengeId, let targetBot):
+            try await handleOutgoingChallengeTimedOut(
+                id: challengeId, targetBot: targetBot, session: &session, continuation: continuation)
         case .gameFinished(let gameId, let entry, let errMsg):
             session.activeGames.remove(gameId)
             if let errMsg { log("Game \(gameId) error: \(errMsg)") }
             if let entry {
                 session.completedGames.append(entry)
-                session.outgoing.completedCount = session.completedGames.count
                 recordScorecard(entry)
             }
             if let targetGames = session.targetGames, session.completedGames.count >= targetGames {
                 continuation.finish()
+            } else if session.eventStreamEnded && session.activeGames.isEmpty {
+                continuation.finish()
             } else {
-                try? await dispatchNextChallengeIfIdle(
-                    outgoing: &session.outgoing,
-                    activeGames: session.activeGames,
-                    targetGames: session.targetGames
-                )
+                try await advanceOutgoingOrFinish(session: &session, continuation: continuation)
             }
         }
-    }
-
-    private func resolvedTargetGames() -> Int? {
-        if let maxGames = config.maxGames { return max(1, maxGames) }
-        if config.autoMatchCount > 0 { return config.autoMatchCount }
-        if config.challengeBot != nil { return 1 }
-        return nil
-    }
-
-    private func buildInitialOutgoingState(selfUsername: String) async throws -> OutgoingState {
-        var queue: [String] = []
-        if let targetBot = config.challengeBot, !targetBot.isEmpty {
-            queue.append(targetBot)
-        } else if config.autoMatchCount > 0 {
-            let bots = try await client.onlineBots(limit: 50)
-            let selfLower = selfUsername.lowercased()
-            queue = bots.filter { $0.id.lowercased() != selfLower && $0.disabled != true }.map(\.username)
-        }
-        let budget = config.challengeBot != nil ? 1 : config.autoMatchCount
-        return OutgoingState(queue: queue, pendingChallengeId: nil, remainingAutoChallenges: budget)
-    }
-
-    private func dispatchNextChallengeIfIdle(
-        outgoing: inout OutgoingState,
-        activeGames: Set<String>,
-        targetGames: Int?
-    ) async throws {
-        if let targetGames, outgoing.completedCount >= targetGames { return }
-        guard activeGames.count < config.filter.maxConcurrentGames,
-              outgoing.pendingChallengeId == nil,
-              outgoing.remainingAutoChallenges > 0,
-              !outgoing.queue.isEmpty
-        else { return }
-        let target = outgoing.queue.removeFirst()
-        outgoing.remainingAutoChallenges -= 1
-        let req = LichessChallengeCreateRequest(
-            rated: config.ratedChallenges,
-            clockLimitSeconds: config.outgoingTimeControl.initialSeconds,
-            clockIncrementSeconds: config.outgoingTimeControl.incrementSeconds,
-            variant: config.outgoingVariant
-        )
-        let created = try await client.createChallenge(username: target, options: req)
-        outgoing.pendingChallengeId = created.id
-        log("Challenged bot @\(target) (id=\(created.id), \(config.outgoingVariant.rawValue) \(config.outgoingTimeControl.label))")
     }
 
     private func pumpEvents(into continuation: AsyncStream<Signal>.Continuation) async {
@@ -328,16 +314,18 @@ extension LichessBotRunner {
                 session.declinedCount += 1
                 log("Declined challenge \(ch.id) from @\(ch.challenger.name) (reason=\(reason))")
             }
-        case .challengeCanceled(let ch), .challengeDeclined(let ch):
-            if session.outgoing.pendingChallengeId == ch.id {
-                session.outgoing.pendingChallengeId = nil
-                try? await dispatchNextChallengeIfIdle(
-                    outgoing: &session.outgoing, activeGames: session.activeGames, targetGames: session.targetGames)
-            }
+        case .challengeCanceled(let ch):
+            try await handleOutgoingChallengeEnded(
+                id: ch.id, reason: "canceled", session: &session, continuation: continuation)
+        case .challengeDeclined(let ch):
+            try await handleOutgoingChallengeEnded(
+                id: ch.id, reason: "declined", session: &session, continuation: continuation)
         case .gameStart(let game):
             let gameId = game.resolvedGameId
             guard !gameId.isEmpty, !session.activeGames.contains(gameId) else { return }
-            if session.outgoing.pendingChallengeId != nil { session.outgoing.pendingChallengeId = nil }
+            if let matchedId = session.outgoing.resolvePendingForGameStart(gameId: gameId) {
+                session.timeoutTasks.removeValue(forKey: matchedId)?.cancel()
+            }
             session.activeGames.insert(gameId)
             log("Starting game \(config.baseURLString)/\(gameId)")
             let username = session.account.username
@@ -353,6 +341,129 @@ extension LichessBotRunner {
         case .gameFinish, .unknown:
             break
         }
+    }
+}
+
+extension LichessBotRunner {
+    private func resolvedChallengeBot() -> String? {
+        let trimmed = config.challengeBot?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func resolvedTargetGames() -> Int? {
+        if let maxGames = config.maxGames { return max(1, maxGames) }
+        if config.autoMatchCount > 0 { return config.autoMatchCount }
+        return resolvedChallengeBot() != nil ? 1 : nil
+    }
+
+    private func buildInitialOutgoingState(account: LichessAccountProfile) async throws -> LichessOutgoingState {
+        if let targetBot = resolvedChallengeBot() {
+            return LichessOutgoingState(isOutgoingMode: true, queue: [targetBot])
+        }
+        guard config.autoMatchCount > 0 else { return LichessOutgoingState(isOutgoingMode: false) }
+        let fetchLimit = min(100, max(50, config.autoMatchCount * 5))
+        let bots = try await client.onlineBots(limit: fetchLimit)
+        var seen: Set<String> = [account.id.lowercased(), account.username.lowercased()]
+        var candidates: [String] = []
+        for bot in bots where bot.disabled != true && seen.insert(bot.id.lowercased()).inserted {
+            candidates.append(bot.username)
+        }
+        return LichessOutgoingState(isOutgoingMode: true, queue: candidates)
+    }
+
+    private func dispatchOutgoingChallenges(
+        session: inout SessionState,
+        continuation: AsyncStream<Signal>.Continuation?
+    ) async throws {
+        let req = LichessChallengeCreateRequest(
+            rated: config.ratedChallenges,
+            clockLimitSeconds: config.outgoingTimeControl.initialSeconds,
+            clockIncrementSeconds: config.outgoingTimeControl.incrementSeconds,
+            variant: config.outgoingVariant
+        )
+        while session.outgoing.canDispatchMore(
+            active: session.activeGames.count, completed: session.completedGames.count,
+            maxConcurrent: config.filter.maxConcurrentGames, targetGames: session.targetGames
+        ) {
+            let target = session.outgoing.queue.removeFirst()
+            do {
+                let created = try await client.createChallenge(username: target, options: req)
+                session.outgoing.pendingChallenges[created.id] = target
+                session.outgoing.challengesCreated += 1
+                log("Challenged bot @\(target) (id=\(created.id), \(config.outgoingVariant.rawValue) \(config.outgoingTimeControl.label))")
+                if let continuation {
+                    scheduleChallengeTimeout(id: created.id, targetBot: target, session: &session, continuation: continuation)
+                }
+            } catch {
+                guard LichessOutgoingState.isSkippableChallengeError(error) else { throw error }
+                session.outgoing.lastChallengeError = error
+                log("Skipping bot @\(target): \(LichessSecretRedactor.redact("\(error)", token: tokenForRedaction))")
+            }
+        }
+    }
+
+    private func handleOutgoingChallengeEnded(
+        id: String, reason: String, session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
+    ) async throws {
+        guard let targetBot = session.outgoing.pendingChallenges.removeValue(forKey: id) else { return }
+        session.timeoutTasks.removeValue(forKey: id)?.cancel()
+        log("Outgoing challenge \(id) to @\(targetBot) was \(reason)")
+        try await advanceOutgoingOrFinish(session: &session, continuation: continuation)
+    }
+
+    private func handleOutgoingChallengeTimedOut(
+        id: String, targetBot: String, session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
+    ) async throws {
+        guard session.outgoing.pendingChallenges.removeValue(forKey: id) != nil else { return }
+        session.timeoutTasks.removeValue(forKey: id)?.cancel()
+        log("Outgoing challenge \(id) to @\(targetBot) timed out after \(config.outgoingChallengeTimeout)")
+        await cancelChallengeBestEffort(id: id, targetBot: targetBot)
+        guard !Task.isCancelled else { continuation.finish(); return }
+        try await advanceOutgoingOrFinish(session: &session, continuation: continuation)
+    }
+
+    private func advanceOutgoingOrFinish(
+        session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
+    ) async throws {
+        try await dispatchOutgoingChallenges(session: &session, continuation: continuation)
+        if session.outgoing.shouldFinishSession(activeGameCount: session.activeGames.count) {
+            log("No pending outgoing challenges or remaining candidates; ending session")
+            continuation.finish()
+        }
+    }
+
+    private func cancelChallengeBestEffort(id: String, targetBot: String) async {
+        do {
+            try await client.cancelChallenge(id: id)
+            log("Canceled expired outgoing challenge \(id) to @\(targetBot)")
+        } catch is CancellationError {
+            return
+        } catch {
+            log("Best-effort cancel for challenge \(id) to @\(targetBot) failed: \(LichessSecretRedactor.redact("\(error)", token: tokenForRedaction))")
+        }
+    }
+
+    private func scheduleChallengeTimeout(
+        id: String, targetBot: String, session: inout SessionState, continuation: AsyncStream<Signal>.Continuation
+    ) {
+        let timeout = config.outgoingChallengeTimeout
+        guard timeout > .zero else {
+            continuation.yield(.outgoingChallengeTimedOut(challengeId: id, targetBot: targetBot))
+            return
+        }
+        let sleeper = self.sleep
+        session.timeoutTasks[id]?.cancel()
+        session.timeoutTasks[id] = Task {
+            do { try await sleeper(timeout) } catch { return }
+            if !Task.isCancelled {
+                continuation.yield(.outgoingChallengeTimedOut(challengeId: id, targetBot: targetBot))
+            }
+        }
+    }
+
+    private func cancelAllTimeouts(_ timeoutTasks: inout [String: Task<Void, Never>]) {
+        for task in timeoutTasks.values { task.cancel() }
+        timeoutTasks.removeAll()
     }
 }
 

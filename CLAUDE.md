@@ -14,6 +14,7 @@ Before proposing designs, writing code, running real-model benchmarks, or review
 | **Concurrency in Depth** | `async`/`await`, actors, task groups, `AsyncStream`, continuations, cancellation, strict-concurrency diagnostics | `.claude/skills/swift-concurrency-pro/SKILL.md` |
 | **Swift Testing in Depth** | Writing or reviewing tests: structure, `#expect`/`#require`, parameterized and async tests, confirmations, traits | `.claude/skills/swift-testing-pro/SKILL.md` |
 | **Real-Model Benchmarks & Parity** | Running MLX weights on Metal (`PerformanceBenchmark`, PPL/passkey/memory, GPU lock, PR tables) | `.claude/skills/basalt-model-runs/SKILL.md` |
+| **PHOTON Colab Distillation & Memory** | Upcycling/distilling models into `PHOTONForCausalLM` on Colab (`H100 -> A100 -> L4`), Multi-Metric Eval, persistent `.basalt/photon-colab-memory.jsonl` | `.claude/skills/photon-colab/SKILL.md` |
 | **Inside a Running Model & basalt MCP** | Wrong answers, layer anatomy, tensor stats, prompt-cache tree, or calling `basalt serve --mcp` | `.claude/skills/model-xray/SKILL.md` |
 | **Model Surgery & Weight Edits** | Targeted weight edits (`weights_delta`, rank-1 `adapter_apply`, `steer_commit`, `tensor_pack`, `MLXNN.Module` code/scale updates) | `.claude/skills/model-surgery/SKILL.md` |
 | **API Facts & Xcode MCP** | Relying on a Swift 6.2–6.4 / stdlib / framework API from memory (`DocumentationSearch` via `mcp__xcode__*` or helper) | `.claude/skills/xcode-mcp/SKILL.md` |

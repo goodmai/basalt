@@ -231,7 +231,7 @@ private enum Flux3ReferenceMath {
         }
         let imgOut = single[0..., ..<input.img.dim(1), 0...]
         let outMod = linear(MLXNN.silu(input.vecs.img), weight: params["norm_out.linear.weight"]!).expandedDimensions(axis: 1).split(parts: 2, axis: -1)
-        let normed = layerNorm(imgOut, eps: 1e-6) * (1.0 + outMod[0]) + outMod[1]
+        let normed = layerNorm(imgOut, eps: 1e-6) * (1.0 + outMod[1]) + outMod[0]
         return linear(normed, weight: params["proj_out.weight"]!)
     }
 

@@ -3,6 +3,17 @@ import Foundation
 import MLX
 import MLXNN
 
+package enum Flux3DType {
+    package static func computeDType(for linear: Linear) -> DType {
+        if let quantized = linear as? QuantizedLinear {
+            let sd = quantized.scales.dtype
+            return sd.isFloatingPoint ? sd : .bfloat16
+        }
+        let wd = linear.weight.dtype
+        return wd.isFloatingPoint ? wd : .bfloat16
+    }
+}
+
 package struct Flux3FlowMapScheduler: Sendable {
     package let steps: Int
     package let alpha: Float
@@ -73,17 +84,26 @@ package enum Flux3PosEmbed {
         return rotated.reshaped(batch, heads, length, dim).asType(x.dtype)
     }
 
-    package static func buildImageIDs(height: Int, width: Int, streamIndex: Int32 = 0) -> MLXArray {
+    package static func buildImageIDs(
+        height: Int,
+        width: Int,
+        ropeScale: Float = 1.0,
+        streamIndex: Int32 = 0,
+        referenceAxis: Int32 = 0
+    ) -> MLXArray {
         let h = max(1, height)
         let w = max(1, width)
-        var rows: [Int32] = []
+        var rows: [Float] = []
         rows.reserveCapacity(h * w * 4)
+        let streamF = Float(streamIndex)
+        let refF = Float(referenceAxis)
         for r in 0 ..< h {
+            let rf = Float(r) * ropeScale
             for c in 0 ..< w {
-                rows.append(streamIndex)
-                rows.append(Int32(r))
-                rows.append(Int32(c))
-                rows.append(0)
+                rows.append(streamF)
+                rows.append(rf)
+                rows.append(Float(c) * ropeScale)
+                rows.append(refF)
             }
         }
         return MLXArray(rows, [h * w, 4])
@@ -117,7 +137,7 @@ final class Flux3TimestepEmbedder: Module {
 
     func callAsFunction(_ timestep: MLXArray) -> MLXArray {
         let half = inChannels / 2
-        let targetDType = linear1.weight.dtype
+        let targetDType = Flux3DType.computeDType(for: linear1)
         let t = timestep.asType(.float32) * Float(1000.0)
         var freqs: [Float] = []
         freqs.reserveCapacity(half)
@@ -286,6 +306,6 @@ final class Flux3NormOut: Module {
         let emb = linear(MLXNN.silu(conditioning)).expandedDimensions(axis: 1)
         let parts = emb.split(parts: 2, axis: -1)
         let normed = norm(x.asType(.float32)).asType(x.dtype)
-        return normed * (1.0 + parts[0]) + parts[1]
+        return normed * (1.0 + parts[1]) + parts[0]
     }
 }

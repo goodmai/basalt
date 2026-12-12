@@ -33,6 +33,8 @@ public enum ImageSynthesizerLoader {
         let synthesizer = try makeSynthesizer(family: descriptor.family, context: ctx)
         if let ideogram = synthesizer as? Ideogram46Synthesizer {
             await ideogram.warmUpstreamTokenizerIfPresent()
+        } else if let flux3 = synthesizer as? Flux3KleinSynthesizer {
+            await flux3.warmUpstreamTokenizerIfPresent()
         }
         return synthesizer
     }
