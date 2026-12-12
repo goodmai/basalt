@@ -190,8 +190,11 @@ package struct PrefillAttentionScratch: Sendable, Equatable {
         return generation >= (match.2 == "p" ? 18 : 17)
     }
 
-    static var deviceHasNAX: Bool {
+    private static let cachedDeviceHasNAX: Bool =
         MTLCreateSystemDefaultDevice().map { naxAvailable(architecture: $0.architecture.name) } ?? false
+
+    static var deviceHasNAX: Bool {
+        cachedDeviceHasNAX
     }
 }
 

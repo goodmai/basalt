@@ -132,6 +132,7 @@ struct FusedPrefillD512Plan: Sendable, Equatable {
 final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
     let base: KVCacheSimple
     private(set) var fusedInvocationCount = 0
+    private var allChunksSharedKV: Bool
 
     var requiresAttentionThroughCache: Bool { true }
     var offset: Int {
@@ -143,7 +144,10 @@ final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
 
     var state: [MLXArray] {
         get { base.state }
-        set { base.state = newValue }
+        set {
+            allChunksSharedKV = false
+            base.state = newValue
+        }
     }
 
     var metaState: [String] {
@@ -153,6 +157,7 @@ final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
 
     init(wrapping base: KVCacheSimple = KVCacheSimple()) {
         self.base = base
+        self.allChunksSharedKV = base.offset == 0
     }
 
     func innerState() -> [MLXArray] {
@@ -160,7 +165,8 @@ final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
     }
 
     func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
-        base.update(keys: keys, values: values)
+        allChunksSharedKV = allChunksSharedKV && (keys === values)
+        return base.update(keys: keys, values: values)
     }
 
     @discardableResult
@@ -182,10 +188,12 @@ final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
         let cloned = (base.copy() as? KVCacheSimple) ?? KVCacheSimple()
         let copy = FusedPrefillD512KVCache(wrapping: cloned)
         copy.fusedInvocationCount = fusedInvocationCount
+        copy.allChunksSharedKV = allChunksSharedKV
         return copy
     }
 
     func resetStorage() {
+        allChunksSharedKV = true
         base.state = [MLXArray.zeros([1, 1, 0, 1]), MLXArray.zeros([1, 1, 0, 1])]
     }
 
@@ -193,12 +201,12 @@ final class FusedPrefillD512KVCache: KVCacheAttentionProtocol {
         queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
         mask: MLXFast.ScaledDotProductAttentionMaskMode
     ) -> MLXArray {
-        let freshSharedKV = base.offset == 0 && keys === values
+        allChunksSharedKV = allChunksSharedKV && (keys === values)
         let (allKeys, allValues) = base.update(keys: keys, values: values)
-        let activeValues = freshSharedKV ? allKeys : allValues
+        let activeValues = allChunksSharedKV ? allKeys : allValues
         if !FusedPrefillD512Kernel.isDisabled,
-           queries.dim(2) > 1,
-           let out = FusedPrefillD512Kernel.attention(
+           queries.dim(2) >= FlashAttentionD512Metal.minPrefillQueryLength,
+           let out = FlashAttentionD512Metal.attention(
                queries: queries, keys: allKeys, values: activeValues, scale: scale, mask: mask)
         {
             fusedInvocationCount += 1

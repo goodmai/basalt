@@ -12,6 +12,7 @@ package struct LTX25ComponentLayout: Sendable, Equatable {
     package var temporalUpscalerFiles: [URL]
     package var durationHeadFiles: [URL]
     package var loraFiles: [URL]
+    package var connectorsFiles: [URL] = []
 
     package var isLTX25Layout: Bool {
         let hasDiffusionDir = transformerFiles.contains { $0.path.contains("/diffusion_models/") }
@@ -29,6 +30,7 @@ package struct LTX25ComponentLayout: Sendable, Equatable {
         if !temporalUpscalerFiles.isEmpty { out["temporal_upscaler"] = temporalUpscalerFiles.map(\.lastPathComponent) }
         if !durationHeadFiles.isEmpty { out["duration_head"] = durationHeadFiles.map(\.lastPathComponent) }
         if !loraFiles.isEmpty { out["lora"] = loraFiles.map(\.lastPathComponent) }
+        if !connectorsFiles.isEmpty { out["connectors"] = connectorsFiles.map(\.lastPathComponent) }
         return out
     }
 
@@ -60,7 +62,8 @@ package struct LTX25ComponentLayout: Sendable, Equatable {
             spatialUpscalerFiles: spatialUpscalers,
             temporalUpscalerFiles: upscalers.filter { $0.lastPathComponent.lowercased().contains("temporal") },
             durationHeadFiles: !durationPatches.isEmpty ? durationPatches : durationDiff,
-            loraFiles: safetensors(in: directory.appending(component: "loras"))
+            loraFiles: safetensors(in: directory.appending(component: "loras")),
+            connectorsFiles: safetensors(in: directory.appending(component: "connectors"))
         )
     }
 
@@ -123,10 +126,13 @@ package enum LTX25CheckpointSanitizer {
         case "nvfp4": .nvfp4
         default: .affine
         }
-        quantize(model: module, groupSize: groupSize, bits: bits, mode: mode) { _, mod in
-            guard let lin = mod as? Linear else { return false }
-            return lin.weight.dim(-1).isMultiple(of: groupSize)
+        var updates: [(String, Module)] = []
+        for (path, leaf) in module.leafModules().flattened() {
+            if let lin = leaf as? Linear, !(lin is any Quantized), lin.weight.dim(-1).isMultiple(of: groupSize) {
+                updates.append((path, QuantizedLinear(lin, groupSize: groupSize, bits: bits, mode: mode)))
+            }
         }
+        try? FlintModel.applyLeafModuleUpdatesChecked(updates, in: module)
     }
 
     private static func sanitize(

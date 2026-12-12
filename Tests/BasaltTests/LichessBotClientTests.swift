@@ -272,6 +272,164 @@ struct LichessBotSolverTests {
     }
 }
 
+@Suite("TS-21 Lichess Auto-Match & Outgoing Challenge Lifecycle")
+struct LichessOutgoingResilienceTests {
+    private func okChallenge(_ id: String) -> LichessHTTPResponse {
+        LichessHTTPResponse(statusCode: 200, body: Data(#"{"id":"\#(id)","status":"created"}"#.utf8))
+    }
+
+    @Test("Auto-match skips HTTP 400 bot.vsBot.day and HTTP 429 candidates, succeeds on next bot, and throws if all fail")
+    func autoMatchSkipsRateLimitedCandidates() async throws {
+        let transport = MockLichessTransport(token: "lip_automatch_secret")
+        await transport.configureOutgoing(
+            onlineBots: [("basaltbot", false), ("disabled_bot", true), ("maia1", false), ("sargon-1ply", false), ("maia2", false)],
+            responses: [
+                "maia1": LichessHTTPResponse(statusCode: 400, body: Data(#"{"error":{"bot.vsBot.day":"100 games/day limit"}}"#.utf8)),
+                "sargon-1ply": LichessHTTPResponse(statusCode: 429, headers: ["retry-after": "1"], body: Data("rate limit".utf8)),
+                "maia2": okChallenge("ch_maia2"),
+            ],
+            reactions: ["maia2": [#"{"type":"gameStart","game":{"gameId":"ch_maia2","color":"white"}}"#]],
+            games: ["ch_maia2": "maia2"]
+        )
+        let config = LichessMatchSessionConfig(autoMatchCount: 1, maxGames: 1, scorecardPath: nil)
+        let report = try await runScriptedSession(
+            token: "lip_automatch_secret", transport: transport, config: config, sleep: { _ in try await suspendUntilCancelled() })
+        #expect(report.games.count == 1)
+        #expect(report.games.first?.gameId == "ch_maia2")
+        #expect(await transport.challengedUsers == ["maia1", "sargon-1ply", "maia2"])
+        #expect((await transport.lastOnlineBotsLimit ?? 0) >= 25)
+
+        let failTransport = MockLichessTransport(token: "lip_automatch_secret")
+        await failTransport.configureOutgoing(
+            onlineBots: [("maia1", false), ("sargon-1ply", false)],
+            responses: [
+                "maia1": LichessHTTPResponse(statusCode: 400, body: Data(#"{"error":{"bot.vsBot.day":"100 games/day limit"}}"#.utf8)),
+                "sargon-1ply": LichessHTTPResponse(statusCode: 400, body: Data(#"{"error":"cannot challenge"}"#.utf8)),
+            ]
+        )
+        await #expect(throws: LichessBotError.self) {
+            _ = try await runScriptedSession(token: "lip_automatch_secret", transport: failTransport, config: config)
+        }
+        #expect(await failTransport.challengedUsers == ["maia1", "sargon-1ply"])
+    }
+
+    @Test("Declined outgoing challenge advances auto-match to next bot and exits cleanly when single challenge-bot declines")
+    func outgoingChallengeDeclinedAdvancesAndExitsCleanly() async throws {
+        let transport = MockLichessTransport(token: "lip_decline_secret")
+        await transport.configureOutgoing(
+            onlineBots: [("maia3", false), ("maia4", false)],
+            responses: ["maia3": okChallenge("ch_decline"), "maia4": okChallenge("ch_maia4")],
+            reactions: [
+                "maia3": [
+                    MockLichessTransport.challengeEventLine(type: "challengeCanceled", id: "unrelated_id"),
+                    MockLichessTransport.challengeEventLine(type: "challengeDeclined", id: "ch_decline"),
+                ],
+                "maia4": [#"{"type":"gameStart","game":{"gameId":"ch_maia4","color":"white"}}"#],
+            ],
+            games: ["ch_maia4": "maia4"]
+        )
+        let report = try await runScriptedSession(
+            token: "lip_decline_secret", transport: transport,
+            config: LichessMatchSessionConfig(autoMatchCount: 1, maxGames: 1, scorecardPath: nil),
+            sleep: { _ in try await suspendUntilCancelled() })
+        #expect(report.games.count == 1)
+        #expect(report.games.first?.gameId == "ch_maia4")
+        #expect(await transport.challengedUsers == ["maia3", "maia4"])
+
+        let singleTransport = MockLichessTransport(token: "lip_decline_secret")
+        await singleTransport.configureOutgoing(
+            responses: ["maia3": okChallenge("ch_only")],
+            reactions: ["maia3": [MockLichessTransport.challengeEventLine(type: "challengeDeclined", id: "ch_only")]]
+        )
+        let emptyReport = try await runScriptedSession(
+            token: "lip_decline_secret", transport: singleTransport,
+            config: LichessMatchSessionConfig(challengeBot: "maia3", maxGames: 1, scorecardPath: nil),
+            sleep: { _ in try await suspendUntilCancelled() })
+        #expect(emptyReport.games.isEmpty)
+        #expect(await singleTransport.challengedUsers == ["maia3"])
+    }
+
+    @Test("Outgoing challenge timeout cancels best-effort and advances to next bot or exits cleanly without hanging")
+    func outgoingChallengeTimeoutCancelsAndExitsCleanly() async throws {
+        let transport = MockLichessTransport(token: "lip_timeout_secret")
+        await transport.configureOutgoing(
+            onlineBots: [("ghost_bot", false), ("maia5", false)],
+            responses: ["ghost_bot": okChallenge("ch_ghost"), "maia5": okChallenge("ch_live")],
+            reactions: ["maia5": [#"{"type":"gameStart","game":{"gameId":"ch_live","color":"white"}}"#]],
+            games: ["ch_live": "maia5"]
+        )
+        let sleeper = ControlledTimeoutSleeper(immediateTriggers: 1)
+        var autoConfig = LichessMatchSessionConfig(autoMatchCount: 1, maxGames: 1, scorecardPath: nil)
+        autoConfig.outgoingChallengeTimeout = .seconds(15)
+        let report = try await runScriptedSession(
+            token: "lip_timeout_secret", transport: transport, config: autoConfig, sleep: { try await sleeper.sleep(for: $0) })
+        #expect(report.games.count == 1)
+        #expect(report.games.first?.gameId == "ch_live")
+        #expect(await transport.challengedUsers == ["ghost_bot", "maia5"])
+        #expect(await transport.canceledChallengeIds == ["ch_ghost"])
+        #expect(await sleeper.requestedDurations.first == .seconds(15))
+
+        let singleTransport = MockLichessTransport(token: "lip_timeout_secret")
+        await singleTransport.configureOutgoing(responses: ["ghost_only": okChallenge("ch_404")], cancelStatus: 404)
+        let singleSleeper = ControlledTimeoutSleeper(immediateTriggers: 1)
+        var singleConfig = LichessMatchSessionConfig(challengeBot: "ghost_only", maxGames: 1, scorecardPath: nil)
+        singleConfig.outgoingChallengeTimeout = .seconds(12)
+        let timedOutReport = try await runScriptedSession(
+            token: "lip_timeout_secret", transport: singleTransport, config: singleConfig,
+            sleep: { try await singleSleeper.sleep(for: $0) })
+        #expect(timedOutReport.games.isEmpty)
+        #expect(await singleTransport.canceledChallengeIds == ["ch_404"])
+    }
+
+    private func runScriptedSession(
+        token: String, transport: MockLichessTransport, config: LichessMatchSessionConfig,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { _ in }
+    ) async throws -> LichessSessionReport {
+        let client = try LichessBotClient(
+            token: token, transport: transport, backoff: LichessBackoffPolicy(maxRetries: 0), sleep: { _ in })
+        let runner = LichessBotRunner(
+            client: client, moveSelector: FixedFirstLegalSelector(), config: config,
+            tokenForRedaction: token, sleep: sleep, logHandler: { _ in })
+        return try await runner.runSession()
+    }
+}
+
+private func suspendUntilCancelled() async throws {
+    let gate = CancelGate()
+    try await withTaskCancellationHandler { try await gate.wait() } onCancel: { Task { await gate.cancel() } }
+}
+
+private actor CancelGate {
+    private var continuation: CheckedContinuation<Void, any Error>?
+    private var cancelled = false
+
+    func wait() async throws {
+        if cancelled { throw CancellationError() }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            if cancelled { cont.resume(throwing: CancellationError()) } else { continuation = cont }
+        }
+    }
+
+    func cancel() {
+        cancelled = true
+        continuation?.resume(throwing: CancellationError())
+        continuation = nil
+    }
+}
+
+private actor ControlledTimeoutSleeper {
+    private var remainingImmediate: Int
+    private(set) var requestedDurations: [Duration] = []
+
+    init(immediateTriggers: Int) { self.remainingImmediate = immediateTriggers }
+
+    func sleep(for duration: Duration) async throws {
+        requestedDurations.append(duration)
+        if remainingImmediate > 0 { remainingImmediate -= 1; return }
+        try await suspendUntilCancelled()
+    }
+}
+
 private struct FixedFirstLegalSelector: LichessMoveSelector {
     func selectMove(for request: LichessMoveRequest) async throws -> LichessMoveChoice {
         guard let first = request.position.legalMovesUCI.first?.uci else {
@@ -295,10 +453,19 @@ private actor MockLichessTransport: LichessTransport {
     private var accountJSON = #"{"id":"basaltbot","username":"BasaltBot","title":"BOT"}"#
     private var eventStreamCalls = 0
     private var eventLines: [String] = []
-    private var gameLines: [String] = []
+    private var keepEventStreamOpen = false
+    private var openEventContinuation: AsyncThrowingStream<String, Error>.Continuation?
+    private var gameLinesById: [String: [String]] = [:]
+    private var onlineBotsNDJSON = ""
+    private var challengeResponses: [String: LichessHTTPResponse] = [:]
+    private var eventsOnChallengeCreated: [String: [String]] = [:]
+    private var cancelChallengeStatus = 200
     private var return429OnFirstMove = false
     private(set) var submittedMoves: [(gameId: String, uci: String)] = []
     private(set) var declinedChallengeIds: [String] = []
+    private(set) var canceledChallengeIds: [String] = []
+    private(set) var challengedUsers: [String] = []
+    private(set) var lastOnlineBotsLimit: Int?
 
     init(token: String) {
         self.expectedToken = token
@@ -317,65 +484,107 @@ private actor MockLichessTransport: LichessTransport {
             #"{"type":"challenge","challenge":{"id":"ch_bot","challenger":{"id":"oppbot","name":"OppBot","title":"BOT","rating":1600},"variant":{"key":"chess960"},"rated":false,"timeControl":{"type":"clock","limit":60,"increment":0}}}"#,
             #"{"type":"gameStart","game":{"gameId":"g99","color":"white"}}"#,
         ]
-        gameLines = [
-            #"{"type":"gameFull","id":"g99","variant":{"key":"chess960"},"clock":{"initial":60000,"increment":0},"rated":false,"white":{"id":"basaltbot","name":"BasaltBot","title":"BOT"},"black":{"id":"oppbot","name":"OppBot","title":"BOT"},"initialFen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1","state":{"moves":"","wtime":60000,"btime":60000,"winc":0,"binc":0,"status":"started"}}"#,
-            #"{"type":"gameState","moves":"a2a3","wtime":59500,"btime":60000,"winc":0,"binc":0,"status":"started"}"#,
-            #"{"type":"gameState","moves":"a2a3 a7a6","wtime":59500,"btime":59000,"winc":0,"binc":0,"status":"mate","winner":"white"}"#,
-        ]
+        gameLinesById["g99"] = Self.makeQuickMateLines(gameId: "g99", opponent: "OppBot", variant: "chess960")
+    }
+
+    func configureOutgoing(
+        onlineBots: [(String, Bool)] = [],
+        responses: [String: LichessHTTPResponse] = [:],
+        reactions: [String: [String]] = [:],
+        games: [String: String] = [:],
+        cancelStatus: Int = 200
+    ) {
+        keepEventStreamOpen = true
+        cancelChallengeStatus = cancelStatus
+        onlineBotsNDJSON = onlineBots.map { name, disabled in
+            let extra = disabled ? #","disabled":true"# : ""
+            return #"{"id":"\#(name.lowercased())","username":"\#(name)","title":"BOT"\#(extra)}"#
+        }.joined(separator: "\n")
+        challengeResponses = responses
+        eventsOnChallengeCreated = reactions
+        for (gameId, opp) in games {
+            gameLinesById[gameId] = Self.makeQuickMateLines(gameId: gameId, opponent: opp, variant: "standard")
+        }
     }
 
     func data(for request: URLRequest) async throws -> LichessHTTPResponse {
-        let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
-        if auth != "Bearer \(expectedToken)" {
+        guard (request.value(forHTTPHeaderField: "Authorization") ?? "") == "Bearer \(expectedToken)" else {
             return LichessHTTPResponse(statusCode: 401, body: Data("unauthorized".utf8))
         }
         let path = request.url?.path ?? ""
         if path == "/api/account" {
             return LichessHTTPResponse(statusCode: accountStatus, body: Data(accountJSON.utf8))
         }
-        if path.hasPrefix("/api/challenge/") && path.hasSuffix("/decline") {
-            let comps = path.split(separator: "/")
-            if comps.count >= 3 { declinedChallengeIds.append(String(comps[2])) }
-            return LichessHTTPResponse(statusCode: 200, body: Data(#"{"ok":true}"#.utf8))
+        if path == "/api/bot/online" {
+            lastOnlineBotsLimit = request.url?.query?.split(separator: "=").last.flatMap { Int($0) }
+            return LichessHTTPResponse(statusCode: 200, body: Data(onlineBotsNDJSON.utf8))
         }
-        if path.hasPrefix("/api/challenge/") && path.hasSuffix("/accept") {
-            return LichessHTTPResponse(statusCode: 200, body: Data(#"{"ok":true}"#.utf8))
-        }
+        if path.hasPrefix("/api/challenge/") { return handleChallengeRequest(path: path) }
         if path.hasPrefix("/api/bot/game/") && path.contains("/move/") {
             if return429OnFirstMove {
                 return429OnFirstMove = false
                 return LichessHTTPResponse(statusCode: 429, headers: ["retry-after": "1"], body: Data("slow down".utf8))
             }
             let comps = path.split(separator: "/")
-            if comps.count >= 6 {
-                submittedMoves.append((gameId: String(comps[3]), uci: String(comps[5])))
-            }
-            return LichessHTTPResponse(statusCode: 200, body: Data(#"{"ok":true}"#.utf8))
+            if comps.count >= 6 { submittedMoves.append((gameId: String(comps[3]), uci: String(comps[5]))) }
         }
         return LichessHTTPResponse(statusCode: 200, body: Data(#"{"ok":true}"#.utf8))
     }
 
     func lineStream(for request: URLRequest) async throws -> (
-        statusCode: Int,
-        headers: [String: String],
-        lines: AsyncThrowingStream<String, Error>
+        statusCode: Int, headers: [String: String], lines: AsyncThrowingStream<String, Error>
     ) {
         let path = request.url?.path ?? ""
-        let payload: [String]
         if path == "/api/stream/event" {
             eventStreamCalls += 1
-            payload = eventStreamCalls == 1 ? eventLines : []
-        } else if path == "/api/bot/game/stream/g99" {
-            payload = gameLines
-        } else {
-            payload = []
-        }
-        let stream = AsyncThrowingStream<String, Error> { continuation in
-            for line in payload {
-                continuation.yield(line)
+            let initial = eventStreamCalls == 1 ? eventLines : []
+            eventLines = []
+            let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+            for line in initial { continuation.yield(line) }
+            if keepEventStreamOpen {
+                openEventContinuation = continuation
+            } else {
+                continuation.finish()
             }
-            continuation.finish()
+            return (200, [:], stream)
+        }
+        let payload = gameLinesById[path.split(separator: "/").last.map(String.init) ?? ""] ?? []
+        let stream = AsyncThrowingStream<String, Error> { cont in
+            for line in payload { cont.yield(line) }
+            cont.finish()
         }
         return (200, [:], stream)
+    }
+
+    private func handleChallengeRequest(path: String) -> LichessHTTPResponse {
+        let comps = path.split(separator: "/")
+        if path.hasSuffix("/decline"), comps.count >= 3 { declinedChallengeIds.append(String(comps[2])) }
+        else if path.hasSuffix("/cancel"), comps.count >= 3 {
+            canceledChallengeIds.append(String(comps[2]))
+            return LichessHTTPResponse(statusCode: cancelChallengeStatus, body: Data(#"{"ok":true}"#.utf8))
+        } else if !path.hasSuffix("/accept"), comps.count == 3 {
+            let user = String(comps[2])
+            challengedUsers.append(user)
+            let resp = challengeResponses[user] ?? LichessHTTPResponse(statusCode: 404, body: Data("unknown".utf8))
+            if (200 ... 299).contains(resp.statusCode), let reactions = eventsOnChallengeCreated[user] {
+                for line in reactions {
+                    if let cont = openEventContinuation { cont.yield(line) } else { eventLines.append(line) }
+                }
+            }
+            return resp
+        }
+        return LichessHTTPResponse(statusCode: 200, body: Data(#"{"ok":true}"#.utf8))
+    }
+
+    static func challengeEventLine(type: String, id: String) -> String {
+        #"{"type":"\#(type)","challenge":{"id":"\#(id)","challenger":{"id":"basaltbot","name":"BasaltBot","title":"BOT"},"variant":{"key":"standard"},"rated":false,"timeControl":{"type":"clock","limit":60,"increment":0}}}"#
+    }
+
+    private static func makeQuickMateLines(gameId: String, opponent: String, variant: String) -> [String] {
+        [
+            #"{"type":"gameFull","id":"\#(gameId)","variant":{"key":"\#(variant)"},"clock":{"initial":60000,"increment":0},"rated":false,"white":{"id":"basaltbot","name":"BasaltBot","title":"BOT"},"black":{"id":"\#(opponent.lowercased())","name":"\#(opponent)","title":"BOT"},"initialFen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1","state":{"moves":"","wtime":60000,"btime":60000,"winc":0,"binc":0,"status":"started"}}"#,
+            #"{"type":"gameState","moves":"a2a3","wtime":59500,"btime":60000,"winc":0,"binc":0,"status":"started"}"#,
+            #"{"type":"gameState","moves":"a2a3 a7a6","wtime":59500,"btime":59000,"winc":0,"binc":0,"status":"mate","winner":"white"}"#,
+        ]
     }
 }

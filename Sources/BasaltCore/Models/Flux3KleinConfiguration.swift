@@ -22,6 +22,10 @@ public struct Flux3KleinConfiguration: Sendable, Equatable {
     public static let defaultAxesDimsRope = [32, 32, 32, 32]
     public static let defaultRopeTheta: Float = 10_000.0
     public static let defaultFlowAlpha: Float = 6.93
+    public static let defaultImageRopeScale: Float = 0.5
+    public static let defaultTextEncoderLayers = [4, 8, 12, 16, 20, 24, 28, 32]
+    public static let defaultTextPadMultiple = 80
+    public static let defaultTextMaxTokens = 4096
 
     public var modelType: String = Flux3KleinConfiguration.modelType
     public var className: String? = Flux3KleinConfiguration.transformerClassName
@@ -36,8 +40,12 @@ public struct Flux3KleinConfiguration: Sendable, Equatable {
     public var mlpRatio: Float = Flux3KleinConfiguration.defaultMLPRatio
     public var axesDimsRope: [Int] = Flux3KleinConfiguration.defaultAxesDimsRope
     public var ropeTheta: Float = Flux3KleinConfiguration.defaultRopeTheta
+    public var imageRopeScale: Float = Flux3KleinConfiguration.defaultImageRopeScale
     public var flowMap: Bool = true
     public var flowAlpha: Float = Flux3KleinConfiguration.defaultFlowAlpha
+    public var textEncoderLayers: [Int] = Flux3KleinConfiguration.defaultTextEncoderLayers
+    public var textPadMultiple: Int = Flux3KleinConfiguration.defaultTextPadMultiple
+    public var textMaxTokens: Int = Flux3KleinConfiguration.defaultTextMaxTokens
     public var vocabSize: Int = 256
     public var torchDType: String? = "bfloat16"
 
@@ -52,6 +60,45 @@ public struct Flux3KleinConfiguration: Sendable, Equatable {
     public var ffHiddenDim: Int {
         max(1, Int((Float(innerDim) * mlpRatio).rounded()))
     }
+}
+
+private struct Flux3NestedDiT: Decodable {
+    let hidden: Int?
+    let heads: Int?
+    let depth: Int?
+    let depthSingle: Int?
+    let mlpRatio: Float?
+    let axesDim: [Int]?
+    let theta: Float?
+    let inChannels: [String: Int]?
+    let imageRopeScale: Float?
+    let flowMap: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case hidden, heads, depth, theta
+        case depthSingle = "depth_single"
+        case mlpRatio = "mlp_ratio"
+        case axesDim = "axes_dim"
+        case inChannels = "in_channels"
+        case imageRopeScale = "image_rope_scale"
+        case flowMap = "flow_map"
+    }
+}
+
+private struct Flux3NestedTextEncoder: Decodable {
+    let layers: [Int]?
+    let padMultiple: Int?
+    let maxTokens: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case layers
+        case padMultiple = "pad_multiple"
+        case maxTokens = "max_tokens"
+    }
+}
+
+private struct Flux3NestedSampler: Decodable {
+    let alpha: Float?
 }
 
 extension Flux3KleinConfiguration: Codable {
@@ -69,36 +116,90 @@ extension Flux3KleinConfiguration: Codable {
         case mlpRatio = "mlp_ratio"
         case axesDimsRope = "axes_dims_rope"
         case ropeTheta = "rope_theta"
+        case imageRopeScale = "image_rope_scale"
         case flowMap = "flow_map"
         case flowAlpha = "flow_alpha"
+        case textEncoderLayers = "text_encoder_layers"
+        case textPadMultiple = "text_pad_multiple"
+        case textMaxTokens = "text_max_tokens"
         case guidanceEmbeds = "guidance_embeds"
         case isDistilled = "is_distilled"
         case vocabSize = "vocab_size"
         case torchDType = "torch_dtype"
         case dtype
+        case dit
+        case textEncoder = "text_encoder"
+        case sampler
     }
 
     public init(from decoder: any Decoder) throws {
+        self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? Self.modelType
+        applyNestedDiT(try c.decodeIfPresent(Flux3NestedDiT.self, forKey: .dit))
+        applyNestedText(try c.decodeIfPresent(Flux3NestedTextEncoder.self, forKey: .textEncoder))
+        if let samplerAlpha = try c.decodeIfPresent(Flux3NestedSampler.self, forKey: .sampler)?.alpha {
+            flowAlpha = samplerAlpha
+        }
+        try applyFlatGeometry(from: c)
+        try applyFlatScheduleAndText(from: c)
+    }
+
+    private mutating func applyNestedDiT(_ dit: Flux3NestedDiT?) {
+        guard let dit else { return }
+        if let v = dit.inChannels?["image"] { inChannels = v }
+        if let v = dit.inChannels?["image_cond"] { condInChannels = v } else { condInChannels = inChannels }
+        if let v = dit.inChannels?["text"] { jointAttentionDim = v }
+        if let v = dit.depth { numLayers = v }
+        if let v = dit.depthSingle { numSingleLayers = v }
+        if let v = dit.heads { numAttentionHeads = v }
+        if let hidden = dit.hidden, numAttentionHeads > 0 { attentionHeadDim = max(2, hidden / numAttentionHeads) }
+        if let v = dit.mlpRatio { mlpRatio = v }
+        if let v = dit.axesDim { axesDimsRope = v }
+        if let v = dit.theta { ropeTheta = v }
+        if let v = dit.imageRopeScale { imageRopeScale = v }
+        if let v = dit.flowMap { flowMap = v }
+    }
+
+    private mutating func applyNestedText(_ te: Flux3NestedTextEncoder?) {
+        guard let te else { return }
+        if let v = te.layers { textEncoderLayers = v }
+        if let v = te.padMultiple { textPadMultiple = v }
+        if let v = te.maxTokens { textMaxTokens = v }
+    }
+
+    private mutating func applyFlatGeometry(from c: KeyedDecodingContainer<CodingKeys>) throws {
+        if let v = try c.decodeIfPresent(String.self, forKey: .modelType) { modelType = v }
         className = try c.decodeIfPresent(String.self, forKey: .className)
-        inChannels = try c.decodeIfPresent(Int.self, forKey: .inChannels) ?? Self.defaultInChannels
-        condInChannels = try c.decodeIfPresent(Int.self, forKey: .condInChannels) ?? inChannels
-        numLayers = try c.decodeIfPresent(Int.self, forKey: .numLayers) ?? Self.defaultNumLayers
-        numSingleLayers = try c.decodeIfPresent(Int.self, forKey: .numSingleLayers) ?? Self.defaultNumSingleLayers
-        attentionHeadDim = try c.decodeIfPresent(Int.self, forKey: .attentionHeadDim) ?? Self.defaultAttentionHeadDim
-        numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? Self.defaultNumAttentionHeads
-        jointAttentionDim = try c.decodeIfPresent(Int.self, forKey: .jointAttentionDim) ?? Self.defaultJointAttentionDim
-        timestepChannels = try c.decodeIfPresent(Int.self, forKey: .timestepChannels) ?? Self.defaultTimestepChannels
-        mlpRatio = try c.decodeIfPresent(Float.self, forKey: .mlpRatio) ?? Self.defaultMLPRatio
-        axesDimsRope = try c.decodeIfPresent([Int].self, forKey: .axesDimsRope) ?? Self.defaultAxesDimsRope
-        ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? Self.defaultRopeTheta
-        let explicitFlowMap = try c.decodeIfPresent(Bool.self, forKey: .flowMap)
-        let distilled = try c.decodeIfPresent(Bool.self, forKey: .isDistilled)
-        let guidanceEmbeds = try c.decodeIfPresent(Bool.self, forKey: .guidanceEmbeds)
-        flowMap = explicitFlowMap ?? distilled ?? (guidanceEmbeds.map { !$0 } ?? true)
-        flowAlpha = try c.decodeIfPresent(Float.self, forKey: .flowAlpha) ?? Self.defaultFlowAlpha
-        vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? 256
+        if let v = try? c.decodeIfPresent(Int.self, forKey: .inChannels) {
+            inChannels = v
+            condInChannels = v
+        }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .condInChannels) { condInChannels = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .numLayers) { numLayers = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .numSingleLayers) { numSingleLayers = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .attentionHeadDim) { attentionHeadDim = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) { numAttentionHeads = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .jointAttentionDim) { jointAttentionDim = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .timestepChannels) { timestepChannels = v }
+        if let v = try c.decodeIfPresent(Float.self, forKey: .mlpRatio) { mlpRatio = v }
+    }
+
+    private mutating func applyFlatScheduleAndText(from c: KeyedDecodingContainer<CodingKeys>) throws {
+        if let v = try c.decodeIfPresent([Int].self, forKey: .axesDimsRope) { axesDimsRope = v }
+        if let v = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) { ropeTheta = v }
+        if let v = try c.decodeIfPresent(Float.self, forKey: .imageRopeScale) { imageRopeScale = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .flowMap) {
+            flowMap = v
+        } else if let v = try c.decodeIfPresent(Bool.self, forKey: .isDistilled) {
+            flowMap = v
+        } else if let v = try c.decodeIfPresent(Bool.self, forKey: .guidanceEmbeds) {
+            flowMap = !v
+        }
+        if let v = try c.decodeIfPresent(Float.self, forKey: .flowAlpha) { flowAlpha = v }
+        if let v = try c.decodeIfPresent([Int].self, forKey: .textEncoderLayers) { textEncoderLayers = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .textPadMultiple) { textPadMultiple = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .textMaxTokens) { textMaxTokens = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .vocabSize) { vocabSize = v }
         torchDType = try c.decodeIfPresent(String.self, forKey: .torchDType)
             ?? c.decodeIfPresent(String.self, forKey: .dtype)
     }
@@ -118,8 +219,12 @@ extension Flux3KleinConfiguration: Codable {
         try c.encode(mlpRatio, forKey: .mlpRatio)
         try c.encode(axesDimsRope, forKey: .axesDimsRope)
         try c.encode(ropeTheta, forKey: .ropeTheta)
+        try c.encode(imageRopeScale, forKey: .imageRopeScale)
         try c.encode(flowMap, forKey: .flowMap)
         try c.encode(flowAlpha, forKey: .flowAlpha)
+        try c.encode(textEncoderLayers, forKey: .textEncoderLayers)
+        try c.encode(textPadMultiple, forKey: .textPadMultiple)
+        try c.encode(textMaxTokens, forKey: .textMaxTokens)
         try c.encode(vocabSize, forKey: .vocabSize)
         try c.encodeIfPresent(torchDType, forKey: .torchDType)
     }
@@ -127,6 +232,12 @@ extension Flux3KleinConfiguration: Codable {
 
 extension Flux3KleinConfiguration {
     public func validated() throws(BasaltError) -> Flux3KleinConfiguration {
+        try validateDimensions()
+        try validateRoPEAndText()
+        return self
+    }
+
+    private func validateDimensions() throws(BasaltError) {
         guard inChannels > 0, condInChannels > 0, numLayers > 0, numSingleLayers > 0 else {
             throw .modelConfigurationInvalid(
                 path: modelType,
@@ -142,10 +253,14 @@ extension Flux3KleinConfiguration {
                 path: modelType,
                 reason: "flux3_klein requires positive joint_attention_dim and positive even timestep_channels")
         }
-        guard mlpRatio.isFinite, mlpRatio > 0, ropeTheta.isFinite, ropeTheta > 0, flowAlpha.isFinite, flowAlpha > 0 else {
+    }
+
+    private func validateRoPEAndText() throws(BasaltError) {
+        guard mlpRatio.isFinite, mlpRatio > 0, ropeTheta.isFinite, ropeTheta > 0,
+              flowAlpha.isFinite, flowAlpha > 0, imageRopeScale.isFinite, imageRopeScale > 0 else {
             throw .modelConfigurationInvalid(
                 path: modelType,
-                reason: "flux3_klein requires finite positive mlp_ratio, rope_theta, and flow_alpha")
+                reason: "flux3_klein requires finite positive mlp_ratio, rope_theta, flow_alpha, and image_rope_scale")
         }
         guard !axesDimsRope.isEmpty,
               axesDimsRope.allSatisfy({ $0 > 0 && $0.isMultiple(of: 2) }),
@@ -154,9 +269,16 @@ extension Flux3KleinConfiguration {
                 path: modelType,
                 reason: "flux3_klein axes_dims_rope must contain positive even values summing to attention_head_dim (\(attentionHeadDim))")
         }
-        return self
+        guard textPadMultiple > 0, textMaxTokens > 0,
+              !textEncoderLayers.isEmpty, textEncoderLayers.allSatisfy({ $0 >= 0 }) else {
+            throw .modelConfigurationInvalid(
+                path: modelType,
+                reason: "flux3_klein requires positive text_pad_multiple, text_max_tokens, and non-empty text_encoder_layers")
+        }
     }
+}
 
+extension Flux3KleinConfiguration {
     public static func load(from directory: URL) throws(BasaltError) -> Flux3KleinConfiguration {
         let candidates = ["transformer/config.json", "config.json"]
         var loadedData: (url: URL, data: Data)?
@@ -182,14 +304,30 @@ extension Flux3KleinConfiguration {
         }
     }
 
-    private static func readContainedFile(_ fileURL: URL, under directory: URL) throws(BasaltError) -> Data {
+    public static func isContainedOrHubBlob(_ fileURL: URL, under directory: URL) -> Bool {
         let rootStd = directory.standardizedFileURL.path
         let fileStd = fileURL.standardizedFileURL.path
-        let prefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
-        guard fileStd.hasPrefix(prefix) else {
+        let lexicalPrefix = rootStd.hasSuffix("/") ? rootStd : rootStd + "/"
+        guard fileStd.hasPrefix(lexicalPrefix) else { return false }
+        let resolvedRoot = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedFile = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+        if resolvedFile.hasPrefix(resolvedPrefix) { return true }
+        let snapshotsDir = directory.standardizedFileURL.deletingLastPathComponent()
+        if snapshotsDir.lastPathComponent == "snapshots" {
+            let hubRepoRoot = snapshotsDir.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+            let blobsPrefix = (hubRepoRoot.hasSuffix("/") ? hubRepoRoot : hubRepoRoot + "/") + "blobs/"
+            return resolvedFile.hasPrefix(blobsPrefix)
+        }
+        return false
+    }
+
+    private static func readContainedFile(_ fileURL: URL, under directory: URL) throws(BasaltError) -> Data {
+        guard isContainedOrHubBlob(fileURL, under: directory) else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: "config path escapes model directory")
         }
-        let fd = Darwin.open(fileURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        let resolvedPath = fileURL.resolvingSymlinksInPath().path
+        let fd = Darwin.open(resolvedPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             throw .modelConfigurationInvalid(path: fileURL.path, reason: String(cString: strerror(errno)))
         }
