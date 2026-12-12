@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.18.0 — 2026-12-12
+
+Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
+
+### Qwen4-35B-A3B 2× Decode Boost, PromptCache & FlashAttention `D=512`
+- **Qwen4-35B-A3B MACaQ & GDN Metal Decode Boost Tier A + Tier B (`#1286`, `#1301`).** Fused Qwen4 HC/SharedMLP/MoE decode kernels, zero-copy `MACaQFusedMatmul.gather`, smart `ExpertStore` prefetch gating, lazy `Qwen4QSAIndexer` Q-projection, and single-dispatch `qwen4_gdn_decode_step` Metal kernel (`2.29×–3.05×` GDN step speedup, `-1.8 ms/tok`). On `goodmai/Qwen4-35B-A3B-PV-MACaQ-3bit-Affine-MLX` (`--expert-streaming`, `24,480` slots loaded in `5.23 s`): short decode `29.56–34.85 tok/s`, Turn-2 cached decode **`32.95–38.66 tok/s`** (**up to `2.00×`** vs `19.3` baseline), and 1,729-token long prefill **`457.3 tok/s`** (**+37.6%** vs `332.35` baseline) with `33.54 tok/s` long decode.
+- **Qwen4 PromptCache Reuse & Glass-Box `ForwardProbe` (`#1284`, `#1287`).** Re-enabled `Qwen4GDNCache`/`Qwen4QSACache` prefix reuse across turns (`kv_inspect` live verified: `234.99 MB`, `3` snapshots, `1,876` tokens, `0` evictions, Turn-2 `cached_tokens = 52`) and wired `withBasaltForwardProbe` + `trace_run` (`" Paris"` top-1 `0.3478`).
+- **L2-Tiled GQA FlashAttention `head_dim=512` Prefill Metal Kernel (`#768`, `#1303`).** `FlashAttentionD512Metal` (`basalt_flash_d512_tile_softmax` + `basalt_flash_d512_accum_o`, `DJ-5`/`DJ-12`/`DJ-18` hardened, opt-in behind `BASALT_EXPERIMENTAL_FUSED_PREFILL_D512=1`) delivers **`3.74×`** speedup over legacy `FusedPrefillD512Kernel` (`812.08 → 217.20 ms`, **`5.06 TFLOP/s`** at `T=8192`) and **`1.49×`** over stock SDPA at `T=512` (`2.69 → 1.80 ms`).
+
+### Real-Weight Multimodal Promotion (`FLUX.3-Klein`, `Ideogram-4.6`, `LTX-2.5`, `Kandinsky-SR2`, `Mirage` & Domain Models)
+- **FLUX.3-Klein, Ideogram-4.6-dev & Kandinsky-ImageSR-2.0 (`#824`, `#1259`, `#1285`, `#1289`, `#1303`).** Real 36-layer `Qwen3-VL-4B` text encoders + Flux2/Flux3 VAE replace scaffolds on `FLUX.3-Klein` (`vanch007/FLUX.3-Image-Klein-mlx-4bit`, `load=2.05s`, `gen=32.50s`) and `Ideogram-4.6-dev` (`512×512`, 12 steps, `48.8s`, visually verified photorealistic PNGs); `Kandinsky-ImageSR-2.0` VAE isolation + NCHW Conv2d verified `128→256` (`MAE=20.10/255`, `corr=0.7414`, `12.85s`).
+- **LTX-2.5 48L AV-DiT, 3D VAE & Gemma 4 Text/Connectors (`#1254`, `#1289`, `#1303`).** Real 48-layer `LTX25RealTransformer` (`8,207` tensors) + 86-tensor `LTX25RealVideoVAEDecoder` + `LTX25Gemma4TextEncoder` + `LTX25TextConnectors` + two-stage Phase 1 teardown + CFG verified on `gemma-4-12B-PV-MACaQ` (`11.18–11.47 GB` peak RAM, `0` swaps).
+- **Mirage, SAM3, SAM3DBody, UniversalBrain, Theta-3B & Magenta-RT3 (`#1258`, `#1260`, `#1288`, `#1289`).** Real 8,203-piece `mirage.cact` SentencePiece tokenizer + `MirageHadamardMLP` aliasing fix; real-weight Metal verification of `SAM3` (`2.12s`), `SAM3DBody` MHR (`18,439` verts / `127` joints, `0.99s`), `UniversalBrain Base` (`0.18s`), `Theta-3B` (`mse=0.0836`, `6.75s`), and `Magenta-RT3` (`56` frames past wrap, `48 kHz` stereo WAV, `10.13s`).
+
+### Solver (`TS-20` 100% Neural Rubik + Live Lichess Wins), Benchmarks, UX & Prompt Security
+- **TS-20 100.0% Neural-Only Rubik 2×2–7×7 & Live Lichess Bot (`#1267`, `#1268`, `#1291`, `#1303`).** Pure neural Rubik's Cube `2×2–7×7` reached **`100.00%` (`240/240`)** (`9-bucket 98.61%`, promoted to `goodmai/basalt-ts-v3-solver`). Fixed `LichessMatchRunner` `--auto-match` per-bot skip isolation and outgoing challenge timeout/cancel cleanup; live `@baslat_solver` verified **2/2 wins** vs `@maia1` (`74.5 ms/move`) and `@maia5` (**`46.6 ms/move`**, `max 78.8 ms`).
+- **Humanity's First Exam (HFE) Multimodal `pass^4` & `kaggle-hfe` (`#1283`, `#492`, `#1301`).** Added `HFEBenchmarkCore`, `HFEGrader`, `HFEBenchmarkAdapter`, `HFEDatasetLoader`, `HFECheckpointStore`, `HFEJudgeClient`, `basalt bench --hfe`, and 12th `SubmissionTarget.kaggleHFE`.
+- **Release Auto-Detection, macOS Update Banner/Sheet & `--changelog` (`#1299`, `#1304`).** Shared `BasaltCore` `ReleaseUpdateCore` + `ChangelogParser` (`DJ-4`/`DJ-16` hardened), CLI `basalt --changelog` + non-blocking 24h-cached TTY-safe stderr notices (`--no-update-check` / `BASALT_NO_UPDATE_CHECK=1`), macOS `UpdateBannerView` + Markdown `ReleaseNotesSheet` + Settings "Check Now" + one-time notifications (EN/RU `440/440` parity).
+- **Family-Aware Control Token Guard for Gemma, Qwen, Alice (YandexGPT) & GigaChat (`#1300`, `#1304`).** Curated 4-family `ControlTokenCatalog`, role-aware `ControlTokenPolicy` (`neutralize`/`strip`/`reject`/`allow` across `system` and `user`), URL-safe word-boundary `/think`/`/no_think` directive extraction, fixed-point strip against nested payloads, REST OpenAI/Anthropic + CLI `--control-tokens`/`--system-control-tokens` (live REST HTTP 400 reject verified).
+- **Global Docs (`11` README Locales, `9`-Language Monographs), Incremental HF Coverage & Skills (`#1215`, `#1290`, `#1303`).** Added Arabic & Swahili READMEs, complete Japanese/Indonesian/Swahili translations for all 3 monographs (`11,829` lines, 100% parity), `Run with Basalt` & `Model X-Ray (Glass-Box)` badges, `>81B` community verification checklist, incremental 11-modality `hf_model_coverage.swift` (**`3,365/4,019` (`83%`) LLM/VLM repos, `93.9%` downloads, `18/20` (`90%`) Top-20 GO**), Defect Journal v2 (`DJ-17`/`DJ-18`), and `photon-colab` skill with persistent typed memory.
+
 ## 0.17.0 — 2026-12-09
 
 Measured on Mac16,8 (M4 Pro, 24 GB), release build, CI idle.
