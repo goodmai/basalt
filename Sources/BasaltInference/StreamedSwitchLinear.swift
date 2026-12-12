@@ -167,6 +167,7 @@ final class LayerState {
     var router: LayerRouter?
     var normWeight: MLXArray?
     var gate = ExpertPrefetchGate(topK: 0)
+    var prefetchProbeCountdown = 0
     var lastPredicted: [Int] = []
     var prefillCounts: [Int: Int] = [:]
     var singleToken = false
@@ -402,7 +403,8 @@ extension ExpertStore {
     func predictionArray(from state: LayerState, x: MLXArray, topK: Int) -> MLXArray? {
         guard nextLayerPrefetch, topK > 0, state.group + 1 < groups.count else { return nil }
         let next = groups[state.group + 1]
-        guard next.layer == state.layer + 1, let router = next.router, modules[next.entry].table.capacity >= topK * 2 else { return nil }
+        guard next.layer == state.layer + 1, let router = next.router, modules[next.entry].table.capacity >= topK * 2,
+              shouldRunNextLayerPrediction(next: next) else { return nil }
         guard x.size == x.dim(-1) else { return nil }
         var hidden = x.reshaped(1, x.dim(-1))
         if !router.expectsHyperInput, let weight = state.normWeight {

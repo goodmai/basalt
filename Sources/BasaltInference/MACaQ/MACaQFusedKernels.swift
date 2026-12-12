@@ -190,38 +190,86 @@ package enum MACaQFusedKernels {
               BasaltMetalSubstrate.broadcastShape(xBatch, indices.shape) != nil else {
             return MLXArray.zeros(targetShape, dtype: origType)
         }
-        let xExp = x.shape == targetShape ? x : broadcast(x, to: targetShape)
-        let idxB = indices.shape == batchShape ? indices : broadcast(indices, to: batchShape)
         guard canDispatchSwitchKernel(
             preScale: preScale, width: width, blockSize: blockSize, numExperts: numExperts, dtype: origType)
         else {
+            let xExp = x.shape == targetShape ? x : broadcast(x, to: targetShape)
+            let idxB = indices.shape == batchShape ? indices : broadcast(indices, to: batchShape)
             return switchBlockHadamardFallback(
                 xExp, indices: idxB, preScale: preScale, blockSize: blockSize, numExperts: numExperts)
         }
+        let idxB = indices.shape == batchShape ? indices : broadcast(indices, to: batchShape)
         let idxExp = rows == 1
-            ? idxB.asType(.int64)
-            : broadcast(idxB.asType(.int64).expandedDimensions(axis: -1), to: batchShape + [rows])
-        let numBlocks = width / blockSize
-        let clean = cleanScale(preScale)
-        let simdPerTG = numBlocks.isMultiple(of: 4) ? 4 : (numBlocks.isMultiple(of: 2) ? 2 : 1)
-        let out = switchSimdBlockWHTKernel(
-            [xExp.reshaped(flatTasks, width), idxExp.reshaped(flatTasks), clean, MLXArray([Int32(numExperts)])],
-            template: [
-                ("T", origType),
-                ("TS", clean.dtype),
-                ("N", blockSize),
-                ("PER_EXPERT_PRE", preScale.ndim == 2),
-            ],
-            grid: (32, numBlocks, flatTasks),
-            threadGroup: (32, simdPerTG, 1),
-            outputShapes: [[flatTasks, width]],
-            outputDTypes: [origType]
-        )[0]
-        return out.reshaped(targetShape)
+            ? idxB
+            : broadcast(idxB.expandedDimensions(axis: -1), to: batchShape + [rows])
+        let xDiv = switchInputBroadcastDivisor(xBatch: xBatch, batchShape: batchShape)
+        let xFlat = xDiv.map { x.reshaped(flatTasks / $0, width) }
+            ?? (x.shape == targetShape ? x : broadcast(x, to: targetShape)).reshaped(flatTasks, width)
+        return dispatchSwitchWHT(
+            xFlat: xFlat, idxFlat: idxExp.reshaped(flatTasks), preScale: preScale,
+            spec: SwitchWHTDispatch(
+                flatTasks: flatTasks, width: width, blockSize: blockSize,
+                numExperts: numExperts, xDiv: xDiv ?? 1, targetShape: targetShape, dtype: origType
+            )
+        )
     }
 }
 
+private struct SwitchWHTDispatch {
+    let flatTasks: Int
+    let width: Int
+    let blockSize: Int
+    let numExperts: Int
+    let xDiv: Int
+    let targetShape: [Int]
+    let dtype: DType
+}
+
 private extension MACaQFusedKernels {
+    static func dispatchSwitchWHT(
+        xFlat: MLXArray, idxFlat: MLXArray, preScale: MLXArray, spec: SwitchWHTDispatch
+    ) -> MLXArray {
+        let numBlocks = spec.width / spec.blockSize
+        let clean = cleanScale(preScale)
+        let simdPerTG = numBlocks.isMultiple(of: 4) ? 4 : (numBlocks.isMultiple(of: 2) ? 2 : 1)
+        let out = switchSimdBlockWHTKernel(
+            [xFlat, idxFlat, clean],
+            template: [
+                ("T", spec.dtype),
+                ("TS", clean.dtype),
+                ("TI", idxFlat.dtype),
+                ("N", spec.blockSize),
+                ("PER_EXPERT_PRE", preScale.ndim == 2),
+                ("X_DIV", spec.xDiv),
+                ("NUM_EXPERTS", spec.numExperts),
+            ],
+            grid: (32, numBlocks, spec.flatTasks),
+            threadGroup: (32, simdPerTG, 1),
+            outputShapes: [[spec.flatTasks, spec.width]],
+            outputDTypes: [spec.dtype]
+        )[0]
+        return out.reshaped(spec.targetShape)
+    }
+    static func switchInputBroadcastDivisor(xBatch: [Int], batchShape: [Int]) -> Int? {
+        if xBatch == batchShape { return 1 }
+        let pad = batchShape.count - xBatch.count
+        guard pad >= 0 else { return nil }
+        let padded = Array(repeating: 1, count: pad) + xBatch
+        var sawBroadcast = false
+        var divisor = 1
+        for (a, b) in zip(padded, batchShape) {
+            if a == b {
+                if sawBroadcast && a > 1 { return nil }
+            } else if a == 1 {
+                sawBroadcast = true
+                divisor *= b
+            } else {
+                return nil
+            }
+        }
+        return divisor
+    }
+
     static func canDispatchSwitchKernel(
         preScale: MLXArray, width: Int, blockSize: Int, numExperts: Int, dtype: DType
     ) -> Bool {
@@ -349,23 +397,24 @@ private enum MACaQFusedMetal {
         const int task = int(thread_position_in_grid.z);
         const int lane = int(thread_index_in_simdgroup);
         const int K = inp_shape[1];
-        const int E = int(meta[0]);
         const int64_t e = int64_t(rhs_indices[task]);
-        const size_t row_off = size_t(task) * size_t(K) + size_t(blk) * size_t(N);
-        if (e < 0 || e >= int64_t(E)) {
+        const size_t out_off = size_t(task) * size_t(K) + size_t(blk) * size_t(N);
+        if (e < 0 || e >= int64_t(NUM_EXPERTS)) {
             for (int r = 0; r < R; ++r) {
                 const int col = r * 32 + lane;
-                if (col < N) { out[row_off + size_t(col)] = static_cast<T>(0.0f); }
+                if (col < N) { out[out_off + size_t(col)] = static_cast<T>(0.0f); }
             }
             return;
         }
+        const int x_task = (X_DIV == 1) ? task : (task / X_DIV);
+        const size_t inp_off = size_t(x_task) * size_t(K) + size_t(blk) * size_t(N);
         const size_t p_off = (PER_EXPERT_PRE ? (size_t(e) * size_t(K)) : size_t(0)) + size_t(blk) * size_t(N);
         const float scale = rsqrt(float(N));
         float a[R];
         for (int r = 0; r < R; ++r) {
             const int col = r * 32 + lane;
             if (col < N) {
-                a[r] = float(inp[row_off + size_t(col)]) * float(signs[p_off + size_t(col)]);
+                a[r] = float(inp[inp_off + size_t(col)]) * float(signs[p_off + size_t(col)]);
             } else {
                 a[r] = 0.0f;
             }
@@ -386,7 +435,7 @@ private enum MACaQFusedMetal {
         for (int r = 0; r < R; ++r) {
             const int col = r * 32 + lane;
             if (col < N) {
-                out[row_off + size_t(col)] = static_cast<T>(a[r] * scale);
+                out[out_off + size_t(col)] = static_cast<T>(a[r] * scale);
             }
         }
         """
@@ -402,7 +451,7 @@ private let singleSimdBlockWHTKernel = MLXFast.metalKernel(
 
 private let switchSimdBlockWHTKernel = MLXFast.metalKernel(
     name: "macaq_switch_simd_wht",
-    inputNames: ["inp", "rhs_indices", "signs", "meta"],
+    inputNames: ["inp", "rhs_indices", "signs"],
     outputNames: ["out"],
     source: MACaQFusedMetal.switchBlockWHTSource,
     header: MACaQFusedMetal.header

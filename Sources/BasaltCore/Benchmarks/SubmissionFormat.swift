@@ -12,6 +12,7 @@ public enum SubmissionTarget: String, Sendable, Codable, CaseIterable {
     case gaia = "gaia"
     case weaveOTel = "weave-otel"
     case mtLeaderboard = "mt-leaderboard"
+    case kaggleHFE = "kaggle-hfe"
 }
 
 public struct SubmissionFile: Sendable, Equatable, Codable {
@@ -87,6 +88,7 @@ public enum SubmissionFormatter {
         case .gaia: buildGAIA(artifact, submit: submit)
         case .weaveOTel: buildWeaveOTel(artifact, submit: submit)
         case .mtLeaderboard: buildMTLeaderboard(artifact, submit: submit)
+        case .kaggleHFE: buildKaggleHFE(artifact, submit: submit)
         }
         if let env = submit?.apiKeyEnv, let issue = BenchmarkSecretGuard.apiKeyEnvIssue(env, path: "submit.api_key_env") {
             plan.validationErrors.append(issue.message)
@@ -116,7 +118,11 @@ public enum SubmissionFormatter {
     static func encodeCodable<T: Encodable>(_ value: T) -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        return (try? encoder.encode(value)) ?? Data()
+        do {
+            return try encoder.encode(value)
+        } catch {
+            return Data("{}".utf8)
+        }
     }
 
     static func safeFilename(_ raw: String) -> String {

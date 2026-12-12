@@ -88,21 +88,119 @@ package final class Qwen4GatedResidual: Module {
         super.init()
     }
 
+    package func mixOnly(_ hyperInput: MLXArray) -> MLXArray {
+        if let fused = fusedDecodeMix(hyperInput, includeInjection: false) {
+            return fused.mixed
+        }
+        let normed = hcNorm(hyperInput)
+        return mixFromNormed(normed, batch: hyperInput.dim(0), seqLen: hyperInput.dim(1))
+    }
+
     package func mix(_ hyperInput: MLXArray) -> (mixed: MLXArray, injectionWeights: MLXArray?) {
+        if let fused = fusedDecodeMix(hyperInput, includeInjection: true) {
+            return fused
+        }
         let b = hyperInput.dim(0)
         let s = hyperInput.dim(1)
         let normed = hcNorm(hyperInput)
         let scale = 1.0 / Float(hcCount)
-        let downIn = inputMixWeightDown(normed)
-        let down = Qwen4FusedOps.siluScaleGPU(downIn, scale: scale) ?? silu(downIn * scale)
-        let upRaw = inputMixWeightUp(down)
-        let mixed = Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
-            ?? (sigmoid(upRaw).reshaped(b, s, hcCount, hiddenSize) * normed.reshaped(b, s, hcCount, hiddenSize)).mean(axis: -2)
+        let mixed = mixFromNormed(normed, batch: b, seqLen: s)
         let injection = blockInjectWeight.map {
             let injIn = $0(normed)
             return Qwen4FusedOps.scaledTwoSigmoidGPU(injIn, scale: scale) ?? (2.0 * sigmoid(injIn * scale))
         }
         return (mixed, injection)
+    }
+
+    package func mixRawInjection(_ hyperInput: MLXArray) -> (mixed: MLXArray, rawInjection: MLXArray?) {
+        if let fused = fusedDecodeMix(hyperInput, includeInjection: true, activateInjection: false) {
+            return (fused.mixed, fused.injectionWeights)
+        }
+        let b = hyperInput.dim(0)
+        let s = hyperInput.dim(1)
+        let normed = hcNorm(hyperInput)
+        let mixed = mixFromNormed(normed, batch: b, seqLen: s)
+        let rawInjection = blockInjectWeight.map { $0(normed) }
+        return (mixed, rawInjection)
+    }
+
+    private func fusedDecodeMix(
+        _ hyperInput: MLXArray,
+        includeInjection: Bool,
+        activateInjection: Bool = true
+    ) -> (mixed: MLXArray, injectionWeights: MLXArray?)? {
+        guard !training,
+              hyperInput.ndim == 3, hyperInput.dim(0) == 1, hyperInput.dim(1) == 1,
+              let down = inputMixWeightDown as? MACaQQuantizedLinear,
+              let up = inputMixWeightUp as? MACaQQuantizedLinear,
+              Self.isFusedDecodeQ4(down), Self.isFusedDecodeQ4(up)
+        else { return nil }
+        guard let (normed, rotated) = Qwen4DecodeKernels.hcNormAndWHT(
+            hyperInput, normWeight: hcNorm.weight, preScale: down.preScale,
+            hcCount: hcCount, hiddenSize: hiddenSize, eps: hcNorm.eps
+        ) else { return nil }
+        let scale = 1.0 / Float(hcCount)
+        let downIn = MLX.quantizedMM(
+            rotated, down.weight, scales: down.scales, biases: down.biases,
+            transpose: true, groupSize: down.groupSize, bits: down.bits, mode: down.mode
+        )
+        guard let upRot = Qwen4DecodeKernels.siluScaleAndWHT(downIn, preScale: up.preScale, scale: scale) else {
+            return nil
+        }
+        let upRaw = MLX.quantizedMM(
+            upRot, up.weight, scales: up.scales, biases: up.biases,
+            transpose: true, groupSize: up.groupSize, bits: up.bits, mode: up.mode
+        )
+        guard let mixed = Qwen4FusedOps.hcMixReduceGPU(
+            upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize
+        ) else { return nil }
+        let injection: MLXArray?
+        if includeInjection, let inj = blockInjectWeight {
+            let injIn = inj(normed)
+            injection = activateInjection
+                ? (Qwen4FusedOps.scaledTwoSigmoidGPU(injIn, scale: scale) ?? (2.0 * sigmoid(injIn * scale)))
+                : injIn
+        } else {
+            injection = nil
+        }
+        return (mixed, injection)
+    }
+
+    package static func combineRaw(
+        hyperInput: MLXArray,
+        sublayerOutput: MLXArray,
+        rawInjection: MLXArray,
+        hcCount: Int
+    ) -> MLXArray {
+        let scale = 1.0 / Float(hcCount)
+        if let fused = Qwen4FusedOps.hcCombineGPU(
+            hyperInput: hyperInput,
+            sublayerOutput: sublayerOutput,
+            injectionWeights: rawInjection,
+            rawInjectionScale: scale
+        ) {
+            return fused
+        }
+        return combine(
+            hyperInput: hyperInput,
+            sublayerOutput: sublayerOutput,
+            injectionWeights: 2.0 * sigmoid(rawInjection * scale)
+        )
+    }
+
+    private static func isFusedDecodeQ4(_ layer: MACaQQuantizedLinear) -> Bool {
+        layer.bits == 4 && layer.groupSize == 64 && layer.mode == .affine && layer.hadamardBlock == 64
+            && layer.bias == nil && layer.rowScale == nil && layer.levels == nil
+            && layer.codebook == nil && layer.activationMode == .fp16 && layer.biases != nil
+    }
+
+    private func mixFromNormed(_ normed: MLXArray, batch b: Int, seqLen s: Int) -> MLXArray {
+        let scale = 1.0 / Float(hcCount)
+        let downIn = inputMixWeightDown(normed)
+        let down = Qwen4FusedOps.siluScaleGPU(downIn, scale: scale) ?? silu(downIn * scale)
+        let upRaw = inputMixWeightUp(down)
+        return Qwen4FusedOps.hcMixReduceGPU(upRaw: upRaw, normed: normed, hcCount: hcCount, hiddenSize: hiddenSize)
+            ?? (sigmoid(upRaw).reshaped(b, s, hcCount, hiddenSize) * normed.reshaped(b, s, hcCount, hiddenSize)).mean(axis: -2)
     }
 
     package static func combine(
@@ -141,7 +239,29 @@ package final class Qwen4MLP: Module, UnaryLayer {
     }
 
     package func callAsFunction(_ x: MLXArray) -> MLXArray {
-        downProj(silu(gateProj(x)) * upProj(x))
+        if let fused = fusedDecodeForward(x) { return fused }
+        let gate = gateProj(x)
+        let up = upProj(x)
+        let activated = training ? (silu(gate) * up) : compiledQwen4SiluProduct(gate, up)
+        return downProj(activated)
+    }
+
+    private func fusedDecodeForward(_ x: MLXArray) -> MLXArray? {
+        guard !training, x.size == x.dim(-1),
+              let dp = downProj as? MACaQQuantizedLinear,
+              Self.isFusedDecodeQ4(dp),
+              dp.shape.1 == 512
+        else { return nil }
+        let gateOut = gateProj(x)
+        let upOut = upProj(x)
+        let pD = MACaQPackedWeights(weight: dp.weight, scales: dp.scales, biases: dp.biases)
+        return Qwen4DecodeKernels.siluMulWHTQMV4(gate: gateOut, up: upOut, preScale: dp.preScale, packed: pD)
+    }
+
+    private static func isFusedDecodeQ4(_ layer: MACaQQuantizedLinear) -> Bool {
+        layer.bits == 4 && layer.groupSize == 64 && layer.mode == .affine && layer.hadamardBlock == 64
+            && layer.bias == nil && layer.rowScale == nil && layer.levels == nil
+            && layer.codebook == nil && layer.activationMode == .fp16 && layer.biases != nil
     }
 }
 
@@ -188,7 +308,17 @@ package struct Qwen4RotaryEmbedding: Sendable {
         let s = sin.expandedDimensions(axis: unsqueezeAxis)
         let dim = c.dim(-1)
         let xRope = x[.ellipsis, ..<dim]
-        let rotated = (xRope * c) + (rotateHalf(xRope) * s)
+        let half = dim / 2
+        let rotated: MLXArray
+        if half > 0 && dim == half * 2 && x.size > 0 {
+            rotated = compiledQwen4Rope([
+                xRope[.ellipsis, ..<half], xRope[.ellipsis, half...],
+                c[.ellipsis, ..<half], c[.ellipsis, half...],
+                s[.ellipsis, ..<half], s[.ellipsis, half...],
+            ])[0]
+        } else {
+            rotated = (xRope * c) + (rotateHalf(xRope) * s)
+        }
         if dim >= x.dim(-1) {
             return rotated
         }
@@ -239,4 +369,17 @@ package struct Qwen4RotaryEmbedding: Sendable {
         let merged = cols.count == 1 ? cols[0] : concatenated(cols, axis: -1)
         return concatenated([merged, merged], axis: -1)
     }
+}
+
+private let compiledQwen4SiluProduct: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(shapeless: true) { gate, up in
+    silu(gate) * up
+}
+
+private let compiledQwen4Rope: @Sendable ([MLXArray]) -> [MLXArray] = compile(shapeless: true) { args in
+    let (xLo, xHi, cLo, cHi, sLo, sHi) = (args[0], args[1], args[2], args[3], args[4], args[5])
+    return [concatenated([xLo * cLo - xHi * sLo, xHi * cHi + xLo * sHi], axis: -1)]
+}
+
+package let compiledQwen4MulSigmoid: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(shapeless: true) { out, gate in
+    out * sigmoid(gate)
 }

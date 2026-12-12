@@ -219,10 +219,56 @@ package final class Qwen4GatedDeltaNet: Module {
         let arraysCache = cache as? ArraysCache
         let gdnCache = cache as? Qwen4GDNCache
         let effectiveMask = mask ?? arraysCache?.makeMask(N: s)
+        let allowKernel = useKernel ?? !training
+        if s == 1, effectiveMask == nil, allowKernel,
+           let fused = tryFusedDecodeStep(
+               qkv: qkv, z: z, a: aIn, b: betaIn,
+               gdnCache: gdnCache, arraysCache: arraysCache
+           ) {
+            return finishOutput(fused, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
+        }
         if let effectiveMask {
             qkv = MLX.where(effectiveMask[.ellipsis, .newAxis], qkv, 0)
         }
-        let (convOut, newConvState) = applyConv(qkv: qkv, convState: gdnCache?[0] ?? arraysCache?[0], batch: b, dtype: dtype)
+        let convState = gdnCache?[0] ?? arraysCache?[0]
+        let (qNorm, kNorm, v, newConvState) = computeConvAndQKV(
+            qkv: qkv, convState: convState, batch: b, seqLen: s, dtype: dtype
+        )
+        let (y, newRecState) = gatedDeltaUpdate(
+            q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,
+            aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? arraysCache?[1],
+            mask: effectiveMask, useKernel: allowKernel
+        )
+        storeCacheState(
+            convState: newConvState, recState: newRecState, steps: s,
+            gdnCache: gdnCache, arraysCache: arraysCache
+        )
+        let gated = norm(y, gate: z)
+        return finishOutput(gated, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
+    }
+
+    private func computeConvAndQKV(
+        qkv: MLXArray,
+        convState: MLXArray?,
+        batch b: Int,
+        seqLen s: Int,
+        dtype: DType
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray, nextState: MLXArray) {
+        if !training, b == 1, s == 1, conv1d.bias == nil, conv1d.groups == convDim,
+           conv1d.padding == 0, conv1d.stride == 1, conv1d.dilation == 1,
+           let fused = Qwen4FusedOps.gdnConvL2NormStepGPU(
+               prior: convState,
+               qkv: qkv,
+               weight: conv1d.weight,
+               spec: Qwen4FusedOps.GDNConvNormSpec(
+                   numKHeads: numKHeads, headKDim: headKDim,
+                   numVHeads: numVHeads, headVDim: headVDim, kernelSize: convKernelSize
+               )
+           )
+        {
+            return fused
+        }
+        let (convOut, newConvState) = applyConv(qkv: qkv, convState: convState, batch: b, dtype: dtype)
         let parts = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
         let qRaw = parts[0].reshaped(b, s, numKHeads, headKDim)
         let kRaw = parts[1].reshaped(b, s, numKHeads, headKDim)
@@ -232,27 +278,7 @@ package final class Qwen4GatedDeltaNet: Module {
             ?? (Self.l2Norm(qRaw) * qScale).asType(dtype)
         let kNorm = Qwen4FusedOps.l2NormScaledGPU(kRaw, scale: 1.0, outDType: dtype)
             ?? Self.l2Norm(kRaw).asType(dtype)
-        let (y, newRecState) = gatedDeltaUpdate(
-            q: qNorm, k: kNorm, v: v, a: aIn, b: betaIn,
-            aLog: aLog, dtBias: dtBias, state: gdnCache?[1] ?? arraysCache?[1],
-            mask: effectiveMask, useKernel: useKernel ?? !training
-        )
-        if let gdnCache {
-            gdnCache[0] = newConvState
-            gdnCache[1] = newRecState
-            gdnCache.advance(s)
-        } else if let arraysCache {
-            arraysCache[0] = newConvState
-            arraysCache[1] = newRecState
-            arraysCache.offset += s
-            arraysCache.advance(s)
-        }
-        var gated = norm(y, gate: z)
-        if let probe {
-            let perHead = Qwen4ForwardProbe.applyHeadMask(gated.transposed(0, 2, 1, 3), layerIdx: layerIdx, probe: probe)
-            gated = perHead.transposed(0, 2, 1, 3)
-        }
-        return outProj(gated.reshaped(b, s, valueDim))
+        return (qNorm, kNorm, v, newConvState)
     }
 
     private func applyConv(
@@ -284,5 +310,96 @@ package final class Qwen4GatedDeltaNet: Module {
     private static func l2Norm(_ x: MLXArray) -> MLXArray {
         let fp = x.asType(.float32)
         return fp * rsqrt((fp * fp).sum(axis: -1, keepDims: true) + 1e-6)
+    }
+}
+
+extension Qwen4GatedDeltaNet {
+    private var gdnGeometry: Qwen4GDNGeometry {
+        Qwen4GDNGeometry(
+            numKHeads: numKHeads,
+            numVHeads: numVHeads,
+            headKDim: headKDim,
+            headVDim: headVDim,
+            convKernelSize: convKernelSize
+        )
+    }
+
+    private func tryFusedDecodeStep(
+        qkv: MLXArray,
+        z: MLXArray,
+        a: MLXArray,
+        b: MLXArray,
+        gdnCache: Qwen4GDNCache?,
+        arraysCache: ArraysCache?
+    ) -> MLXArray? {
+        guard conv1d.bias == nil,
+              conv1d.groups == convDim,
+              conv1d.padding == 0,
+              conv1d.stride == 1,
+              conv1d.dilation == 1
+        else { return nil }
+        let inputs = Qwen4GDNDecodeInputs(
+            qkv: qkv,
+            z: z,
+            a: a,
+            b: b,
+            convWeight: conv1d.weight,
+            aLog: aLog,
+            dtBias: dtBias,
+            normWeight: norm.weight,
+            priorConv: gdnCache?[0] ?? arraysCache?[0],
+            recState: gdnCache?[1] ?? arraysCache?[1],
+            eps: norm.eps,
+            useSigmoid: norm.useSigmoid
+        )
+        guard let result = Qwen4GDNMetalKernel.step(inputs, geometry: gdnGeometry) else {
+            return nil
+        }
+        storeCacheState(
+            convState: result.nextConvState,
+            recState: result.nextRecState,
+            steps: 1,
+            gdnCache: gdnCache,
+            arraysCache: arraysCache
+        )
+        return result.gated
+    }
+
+    private func storeCacheState(
+        convState: MLXArray,
+        recState: MLXArray,
+        steps: Int,
+        gdnCache: Qwen4GDNCache?,
+        arraysCache: ArraysCache?
+    ) {
+        if let gdnCache {
+            gdnCache[0] = convState
+            gdnCache[1] = recState
+            gdnCache.advance(steps)
+        } else if let arraysCache {
+            arraysCache[0] = convState
+            arraysCache[1] = recState
+            arraysCache.offset += steps
+            arraysCache.advance(steps)
+        }
+    }
+
+    private func finishOutput(
+        _ gated: MLXArray,
+        batch: Int,
+        steps: Int,
+        layerIdx: Int,
+        probe: (any ForwardProbe)?
+    ) -> MLXArray {
+        var finalGated = gated
+        if let probe {
+            let perHead = Qwen4ForwardProbe.applyHeadMask(
+                finalGated.transposed(0, 2, 1, 3),
+                layerIdx: layerIdx,
+                probe: probe
+            )
+            finalGated = perHead.transposed(0, 2, 1, 3)
+        }
+        return outProj(finalGated.reshaped(batch, steps, valueDim))
     }
 }

@@ -76,6 +76,95 @@ final class MACaQStreamedSwitchLinear: SwitchLinear, UntracedModule {
         }
     }
 
+    func supportsFusedDownReduce(topK: Int) -> Bool {
+        let layout = store.layouts[module]
+        guard let macaq = layout.macaq,
+              let quant = layout.quantization,
+              macaq.hadamardBlock == 64,
+              quant.bits == 3,
+              quant.groupSize == 64,
+              quant.mode == .affine,
+              layout.dimensions.input == 512,
+              layout.bias == nil,
+              macaq.levels == nil, sharedLevels == nil,
+              macaq.codebook == nil, sharedCodebook == nil,
+              store.modules[module].table.capacity >= topK
+        else { return false }
+        return true
+    }
+
+    func fusedDownReduce(
+        xGate: MLXArray,
+        xUp: MLXArray,
+        indices: MLXArray,
+        routerWeights: MLXArray,
+        sharedOut: MLXArray?,
+        sharedGate: MLXArray?
+    ) -> MLXArray? {
+        guard supportsFusedDownReduce(topK: indices.size),
+              let macaq = store.layouts[module].macaq
+        else { return nil }
+        let needsOrig = sharedPreScale?.ndim == 2 && macaq.preScale == nil
+        let input = StreamedForwardInput(
+            module: module,
+            x: xGate,
+            indices: indices,
+            sortedIndices: false,
+            quantized: true,
+            needsOriginalExpertIndices: needsOrig
+        )
+        return store.forwardStreamed(input) { call in
+            self.projectFusedDownReduce(
+                call, xGate: xGate, xUp: xUp,
+                routerWeights: routerWeights, sharedOut: sharedOut, sharedGate: sharedGate
+            )
+        }
+    }
+
+    private func projectFusedDownReduce(
+        _ call: StreamedProjectCall,
+        xGate: MLXArray,
+        xUp: MLXArray,
+        routerWeights: MLXArray,
+        sharedOut: MLXArray?,
+        sharedGate: MLXArray?
+    ) -> MLXArray {
+        let layout = store.layouts[module]
+        let preScale = call.experts.preScale ?? sharedPreScale ?? MLXArray.ones([layout.dimensions.input], dtype: xGate.dtype)
+        let usesResidentPerExpertPre = call.experts.preScale == nil && preScale.ndim == 2
+        let preIdx = (usesResidentPerExpertPre ? call.expertIndices : nil) ?? call.slotIndices
+        if let scales = call.experts.scales {
+            let packed = MACaQPackedWeights(weight: call.experts.weight, scales: scales, biases: call.experts.biases)
+            let routing = Qwen4DecodeKernels.MoERoutingInputs(
+                slotIndices: call.slotIndices, preScaleIndices: preIdx, routerWeights: routerWeights
+            )
+            let shared = sharedOut.map { Qwen4DecodeKernels.MoESharedInputs(output: $0, gate: sharedGate) }
+            let req = Qwen4DecodeKernels.MoEDownReduceInputs(
+                xGate: xGate, xUp: xUp, routing: routing, preScale: preScale, packed: packed, shared: shared
+            )
+            if let fused = Qwen4DecodeKernels.moeDownQ3Reduce(req) {
+                return fused
+            }
+        }
+        let act = silu(xGate) * xUp
+        let downCall = StreamedProjectCall(
+            x: act, experts: call.experts, slotIndices: call.slotIndices,
+            expertIndices: call.expertIndices, sorted: call.sorted
+        )
+        let expertOut = project(downCall, macaq: layout.macaq!).squeezed(axis: -2)
+        if let reduced = Qwen4FusedOps.moeReduceAddSharedGPU(
+            expertOut: expertOut, weights: routerWeights, sharedOut: sharedOut, sharedGate: sharedGate
+        ) {
+            return reduced
+        }
+        let out = (expertOut.asType(.float32) * routerWeights.expandedDimensions(axis: -1)).sum(axis: -2).asType(xGate.dtype)
+        guard let sharedOut else { return out }
+        if let sharedGate {
+            return out + sigmoid(sharedGate.asType(.float32)).asType(sharedOut.dtype) * sharedOut
+        }
+        return out + sharedOut
+    }
+
     private func project(_ call: StreamedProjectCall, macaq: MACaQExpertLayout) -> MLXArray {
         let layout = store.layouts[module]
         guard let quant = layout.quantization, let scales = call.experts.scales else {
