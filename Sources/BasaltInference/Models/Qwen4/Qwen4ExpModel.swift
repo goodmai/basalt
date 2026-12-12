@@ -74,6 +74,7 @@ package final class Qwen4ExpDecoderLayer: Module {
     let isLinear: Bool
     let hcCount: Int
     let hasEngramPLE: Bool
+    let compiledDecode = Qwen4CompiledDecodeTrace()
 
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen4GatedDeltaNet?
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen4Attention?
@@ -320,25 +321,18 @@ public final class Qwen4ExpTextModel: Module {
 
         var hyper = MLX.tiled(embeds, repetitions: [1, 1, hcCount])
         if let loopBridge, loopBridge.config.numPasses > 1 {
-            hyper = forwardLooped(
-                loopBridge,
-                initialHyper: hyper,
-                inputs: LoopedForwardInputs(
-                    cos: cos,
-                    sin: sin,
-                    tokenIds: pleInputIds,
-                    dtype: embeds.dtype,
-                    cache: cache,
-                    probe: probe
-                )
+            let loopInputs = LoopedForwardInputs(
+                cos: cos, sin: sin, tokenIds: pleInputIds, dtype: embeds.dtype, cache: cache, probe: probe
             )
+            hyper = forwardLooped(loopBridge, initialHyper: hyper, inputs: loopInputs)
+        } else if b == 1, s == 1, probe == nil,
+                  let fast = forwardSingleTokenOptimistic(initialHyper: hyper, cos: cos, sin: sin, tokenIds: pleInputIds, cache: cache) {
+            hyper = fast
         } else {
             for (index, layer) in layers.enumerated() {
                 let layerCache = cache.flatMap { index < $0.count ? $0[index] : nil }
                 hyper = layer(hyper, cos: cos, sin: sin, tokenIds: pleInputIds, cache: layerCache, probe: probe)
-                if let probe {
-                    hyper = probe.residual(layer: index, hyper)
-                }
+                if let probe { hyper = probe.residual(layer: index, hyper) }
             }
         }
         if let legacyPLECache, let pleInputIds, configuration.pleNGramSize > 1 {

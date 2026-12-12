@@ -279,7 +279,7 @@ extension ZonedKVCache {
 
 extension LanguageModel {
     var usesLatentMLACache: Bool {
-        let deepseek = (self as? DeepseekV3Model) ?? (self as? GigaChatAudioModel)?.languageModel
+        let deepseek = (self as? any LatentMLACacheModel) ?? (self as? GigaChatAudioModel)?.languageModel
         return deepseek?.latentKVCache == true
     }
 }

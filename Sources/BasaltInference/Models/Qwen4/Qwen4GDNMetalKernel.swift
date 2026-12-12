@@ -402,9 +402,19 @@ private let qwen4GDNDecodeStepKernel = MLXFast.metalKernel(
         for (int dv = sg; dv < Dv; dv += NSG) {
             const size_t stateBase = (n * size_t(Dv) + size_t(dv)) * size_t(Dk);
             float state[n_per_t];
-            for (int i = 0; i < n_per_t; ++i) {
-                const int s_idx = n_per_t * lane + i;
-                state[i] = HAS_STATE ? float(state_in[stateBase + size_t(s_idx)]) : 0.0f;
+            if (n_per_t == 4) {
+                const float4 sv = HAS_STATE
+                    ? reinterpret_cast<const device float4*>(state_in + stateBase)[lane]
+                    : float4(0.0f);
+                state[0] = sv.x;
+                state[1 % n_per_t] = sv.y;
+                state[2 % n_per_t] = sv.z;
+                state[3 % n_per_t] = sv.w;
+            } else {
+                for (int i = 0; i < n_per_t; ++i) {
+                    const int s_idx = n_per_t * lane + i;
+                    state[i] = HAS_STATE ? float(state_in[stateBase + size_t(s_idx)]) : 0.0f;
+                }
             }
 
             float kv_mem = 0.0f;
@@ -432,9 +442,15 @@ private let qwen4GDNDecodeStepKernel = MLXFast.metalKernel(
             }
             out_val = simd_sum(out_val);
 
-            for (int i = 0; i < n_per_t; ++i) {
-                const int s_idx = n_per_t * lane + i;
-                state_out[stateBase + size_t(s_idx)] = state[i];
+            if (n_per_t == 4) {
+                reinterpret_cast<device float4*>(state_out + stateBase)[lane] = float4(
+                    state[0], state[1 % n_per_t], state[2 % n_per_t], state[3 % n_per_t]
+                );
+            } else {
+                for (int i = 0; i < n_per_t; ++i) {
+                    const int s_idx = n_per_t * lane + i;
+                    state_out[stateBase + size_t(s_idx)] = state[i];
+                }
             }
 
             if (lane == 0) {

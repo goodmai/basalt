@@ -6,7 +6,7 @@ import MLXNN
 public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
     public static let maximumRewind = 16
 
-    private struct Checkpoint {
+    fileprivate struct Checkpoint {
         let slots: [MLXArray?]
         let offset: Int
     }
@@ -94,6 +94,24 @@ public final class Qwen4GDNCache: KVCache, Qwen4PLEHistoryCache {
 
     public func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         .none
+    }
+
+    package struct DecodeSnapshot {
+        let slots: [MLXArray?]
+        let offset: Int
+        fileprivate let checkpoints: [Checkpoint]
+        let pleHistory: Qwen4PLETokenHistory
+    }
+
+    package func takeDecodeSnapshot() -> DecodeSnapshot {
+        DecodeSnapshot(slots: slots, offset: offset, checkpoints: checkpoints, pleHistory: pleHistory)
+    }
+
+    package func restoreDecodeSnapshot(_ snapshot: DecodeSnapshot) {
+        slots = snapshot.slots
+        offset = snapshot.offset
+        checkpoints = snapshot.checkpoints
+        pleHistory = snapshot.pleHistory
     }
 
     public func copy() -> any KVCache {
@@ -212,10 +230,7 @@ package final class Qwen4GatedDeltaNet: Module {
         probe: (any ForwardProbe)? = nil
     ) -> MLXArray {
         let (b, s, dtype) = (x.dim(0), x.dim(1), x.dtype)
-        var qkv = inProjQKV(x)
-        let z = inProjZ(x).reshaped(b, s, numVHeads, headVDim)
-        let betaIn = inProjB(x)
-        let aIn = inProjA(x)
+        var (qkv, z, aIn, betaIn) = projectInputs(x, batch: b, steps: s)
         let arraysCache = cache as? ArraysCache
         let gdnCache = cache as? Qwen4GDNCache
         let effectiveMask = mask ?? arraysCache?.makeMask(N: s)
@@ -247,7 +262,44 @@ package final class Qwen4GatedDeltaNet: Module {
         return finishOutput(gated, batch: b, steps: s, layerIdx: layerIdx, probe: probe)
     }
 
-    private func computeConvAndQKV(
+    private func projectInputs(
+        _ x: MLXArray,
+        batch b: Int,
+        steps s: Int
+    ) -> (qkv: MLXArray, z: MLXArray, a: MLXArray, b: MLXArray) {
+        if !training, s == 1, b == 1,
+           let qkvM = inProjQKV as? MACaQQuantizedLinear,
+           let zM = inProjZ as? MACaQQuantizedLinear,
+           Self.isStandardMACaQ(qkvM), Self.isStandardMACaQ(zM),
+           type(of: inProjA) == Linear.self, type(of: inProjB) == Linear.self,
+           inProjA.bias == nil, inProjB.bias == nil,
+           let pre = Qwen4TierB2Kernels.gdnPreWHTAB(Qwen4GDNPreInputs(
+               x: x, preQKV: qkvM.preScale, preZ: zM.preScale,
+               weightA: inProjA.weight, weightB: inProjB.weight
+           ))
+        {
+            let qkv = MLX.quantizedMM(
+                pre.rotQKV, qkvM.weight, scales: qkvM.scales, biases: qkvM.biases,
+                transpose: true, groupSize: qkvM.groupSize, bits: qkvM.bits, mode: qkvM.mode
+            )
+            let z = MLX.quantizedMM(
+                pre.rotZ, zM.weight, scales: zM.scales, biases: zM.biases,
+                transpose: true, groupSize: zM.groupSize, bits: zM.bits, mode: zM.mode
+            ).reshaped(b, s, numVHeads, headVDim)
+            return (qkv, z, pre.a, pre.b)
+        }
+        return (inProjQKV(x), inProjZ(x).reshaped(b, s, numVHeads, headVDim), inProjA(x), inProjB(x))
+    }
+
+    private static func isStandardMACaQ(_ layer: MACaQQuantizedLinear) -> Bool {
+        layer.hadamardBlock == 64 && layer.mode == .affine && layer.bias == nil
+            && layer.rowScale == nil && layer.levels == nil && layer.codebook == nil
+            && layer.activationMode == .fp16 && layer.biases != nil
+    }
+}
+
+extension Qwen4GatedDeltaNet {
+    fileprivate func computeConvAndQKV(
         qkv: MLXArray,
         convState: MLXArray?,
         batch b: Int,
@@ -382,6 +434,27 @@ extension Qwen4GatedDeltaNet {
             arraysCache.offset += steps
             arraysCache.advance(steps)
         }
+    }
+
+    package func compiledSingleTokenStep(
+        _ x: MLXArray,
+        convState: MLXArray,
+        recState: MLXArray
+    ) -> (out: MLXArray, nextConv: MLXArray, nextRec: MLXArray)? {
+        guard !training, x.ndim == 3, x.dim(0) == 1, x.dim(1) == 1,
+              conv1d.bias == nil, conv1d.groups == convDim,
+              conv1d.padding == 0, conv1d.stride == 1, conv1d.dilation == 1
+        else { return nil }
+        let (qkv, z, aIn, betaIn) = projectInputs(x, batch: 1, steps: 1)
+        let inputs = Qwen4GDNDecodeInputs(
+            qkv: qkv, z: z, a: aIn, b: betaIn,
+            convWeight: conv1d.weight, aLog: aLog, dtBias: dtBias, normWeight: norm.weight,
+            priorConv: convState, recState: recState, eps: norm.eps, useSigmoid: norm.useSigmoid
+        )
+        guard let result = Qwen4GDNMetalKernel.step(inputs, geometry: gdnGeometry) else {
+            return nil
+        }
+        return (outProj(result.gated.reshaped(1, 1, valueDim)), result.nextConvState, result.nextRecState)
     }
 
     private func finishOutput(

@@ -6,7 +6,7 @@ import MLXNN
 public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
     public static let maximumRewind = 16
 
-    private struct Checkpoint {
+    fileprivate struct Checkpoint {
         let offset: Int
         let compressedKeys: MLXArray?
         let tailKeys: MLXArray?
@@ -102,6 +102,42 @@ public final class Qwen4QSACache: KVCache, Qwen4PLEHistoryCache {
 
     public func makeMask(n: Int, windowSize: Int?, returnArray: Bool) -> MLXFast.ScaledDotProductAttentionMaskMode {
         kv.makeMask(n: n, windowSize: windowSize, returnArray: returnArray)
+    }
+
+    package struct DecodeSnapshot {
+        let offset: Int
+        let kvOffset: Int
+        let compressedKeys: MLXArray?
+        let tailKeys: MLXArray?
+        let tailCos: MLXArray?
+        let tailSin: MLXArray?
+        fileprivate let checkpoints: [Checkpoint]
+        let pleHistory: Qwen4PLETokenHistory
+    }
+
+    package func takeDecodeSnapshot() -> DecodeSnapshot {
+        DecodeSnapshot(
+            offset: offset,
+            kvOffset: kv.offset,
+            compressedKeys: compressedKeys,
+            tailKeys: tailKeys,
+            tailCos: tailCos,
+            tailSin: tailSin,
+            checkpoints: checkpoints,
+            pleHistory: pleHistory
+        )
+    }
+
+    package func restoreDecodeSnapshot(_ snapshot: DecodeSnapshot) {
+        let delta = kv.offset - snapshot.kvOffset
+        if delta > 0 { _ = kv.trim(delta) }
+        offset = snapshot.offset
+        compressedKeys = snapshot.compressedKeys
+        tailKeys = snapshot.tailKeys
+        tailCos = snapshot.tailCos
+        tailSin = snapshot.tailSin
+        checkpoints = snapshot.checkpoints
+        pleHistory = snapshot.pleHistory
     }
 
     public func copy() -> any KVCache {
@@ -259,6 +295,16 @@ package final class Qwen4QSAIndexer: Module {
         super.init()
     }
 
+    package func projectQK(_ hiddenStates: MLXArray, preRotated: MLXArray? = nil) -> MLXArray {
+        if let preRotated, let idxM = indexQKProj as? MACaQQuantizedLinear {
+            return MLX.quantizedMM(
+                preRotated, idxM.weight, scales: idxM.scales, biases: idxM.biases,
+                transpose: true, groupSize: idxM.groupSize, bits: idxM.bits, mode: idxM.mode
+            )
+        }
+        return indexQKProj(hiddenStates)
+    }
+
     package func selectMask(
         hiddenStates: MLXArray,
         cos: MLXArray,
@@ -267,9 +313,19 @@ package final class Qwen4QSAIndexer: Module {
         kvLength: Int,
         cache: Qwen4QSACache?
     ) -> MLXFast.ScaledDotProductAttentionMaskMode {
-        let b = hiddenStates.dim(0)
-        let s = hiddenStates.dim(1)
-        let qk = indexQKProj(hiddenStates)
+        selectMask(qk: indexQKProj(hiddenStates), cos: cos, sin: sin, pastOffset: pastOffset, kvLength: kvLength, cache: cache)
+    }
+
+    package func selectMask(
+        qk: MLXArray,
+        cos: MLXArray,
+        sin: MLXArray,
+        pastOffset: Int,
+        kvLength: Int,
+        cache: Qwen4QSACache?
+    ) -> MLXFast.ScaledDotProductAttentionMaskMode {
+        let b = qk.dim(0)
+        let s = qk.dim(1)
         let qDim = nHeads * headDim
         let kRaw = qk[0..., 0..., qDim...]
         let compressed = compressedBlocks(kRaw: kRaw, cos: cos, sin: sin, batch: b, cache: cache)
@@ -412,17 +468,7 @@ package final class Qwen4Attention: Module {
     ) -> MLXArray {
         let b = hiddenStates.dim(0)
         let s = hiddenStates.dim(1)
-
-        let qGate = qProj(hiddenStates).reshaped(b, s, numHeads, headDim * 2)
-        let qRaw = qGate[0..., 0..., 0..., ..<headDim]
-        let gate = qGate[0..., 0..., 0..., headDim...].reshaped(b, s, numHeads * headDim)
-
-        let qNormed = qNorm(qRaw).transposed(0, 2, 1, 3)
-        let kNormed = kNorm(kProj(hiddenStates).reshaped(b, s, numKVHeads, headDim)).transposed(0, 2, 1, 3)
-        let v = vProj(hiddenStates).reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
-
-        let qRot = Qwen4RotaryEmbedding.apply(to: qNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
-        let kRot = Qwen4RotaryEmbedding.apply(to: kNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
+        let (qRot, kRot, v, gate, preIdxRot) = projectQKV(hiddenStates, cos: cos, sin: sin)
 
         let pastOffset = cache?.offset ?? 0
         if let qsaCache = cache as? Qwen4QSACache {
@@ -430,7 +476,7 @@ package final class Qwen4Attention: Module {
         }
         let (keys, values) = cache?.update(keys: kRot, values: v) ?? (kRot, v)
         let qsaMask = indexer.selectMask(
-            hiddenStates: hiddenStates,
+            qk: indexer.projectQK(hiddenStates, preRotated: preIdxRot),
             cos: cos,
             sin: sin,
             pastOffset: pastOffset,
@@ -462,5 +508,45 @@ package final class Qwen4Attention: Module {
         let out = attended.transposed(0, 2, 1, 3).reshaped(b, s, numHeads * headDim)
         let gated = training ? (out * sigmoid(gate)) : compiledQwen4MulSigmoid(out, gate)
         return oProj(gated)
+    }
+
+    private func projectQKV(
+        _ hiddenStates: MLXArray,
+        cos: MLXArray,
+        sin: MLXArray
+    ) -> (q: MLXArray, k: MLXArray, v: MLXArray, gate: MLXArray, preIdxRot: MLXArray?) {
+        let (b, s) = (hiddenStates.dim(0), hiddenStates.dim(1))
+        let (qOut, kOut, vOut, preIdxRot): (MLXArray, MLXArray, MLXArray, MLXArray?)
+        if !training, b == 1, s == 1,
+           let qM = qProj as? MACaQQuantizedLinear,
+           let kM = kProj as? MACaQQuantizedLinear,
+           let vM = vProj as? MACaQQuantizedLinear,
+           let iM = indexer.indexQKProj as? MACaQQuantizedLinear,
+           Self.isStandardMACaQ(qM), Self.isStandardMACaQ(kM), Self.isStandardMACaQ(vM), Self.isStandardMACaQ(iM),
+           let rots = Qwen4TierB2Kernels.quadWHT64(
+               hiddenStates, preQ: qM.preScale, preK: kM.preScale, preV: vM.preScale, preI: iM.preScale
+           )
+        {
+            qOut = MLX.quantizedMM(rots.q, qM.weight, scales: qM.scales, biases: qM.biases, transpose: true, groupSize: qM.groupSize, bits: qM.bits, mode: qM.mode)
+            kOut = MLX.quantizedMM(rots.k, kM.weight, scales: kM.scales, biases: kM.biases, transpose: true, groupSize: kM.groupSize, bits: kM.bits, mode: kM.mode)
+            vOut = MLX.quantizedMM(rots.v, vM.weight, scales: vM.scales, biases: vM.biases, transpose: true, groupSize: vM.groupSize, bits: vM.bits, mode: vM.mode)
+            preIdxRot = rots.i
+        } else {
+            (qOut, kOut, vOut, preIdxRot) = (qProj(hiddenStates), kProj(hiddenStates), vProj(hiddenStates), nil)
+        }
+        let qGate = qOut.reshaped(b, s, numHeads, headDim * 2)
+        let qNormed = qNorm(qGate[0..., 0..., 0..., ..<headDim]).transposed(0, 2, 1, 3)
+        let gate = qGate[0..., 0..., 0..., headDim...].reshaped(b, s, numHeads * headDim)
+        let kNormed = kNorm(kOut.reshaped(b, s, numKVHeads, headDim)).transposed(0, 2, 1, 3)
+        let v = vOut.reshaped(b, s, numKVHeads, headDim).transposed(0, 2, 1, 3)
+        let qRot = Qwen4RotaryEmbedding.apply(to: qNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
+        let kRot = Qwen4RotaryEmbedding.apply(to: kNormed, cos: cos, sin: sin, unsqueezeAxis: 1)
+        return (qRot, kRot, v, gate, preIdxRot)
+    }
+
+    private static func isStandardMACaQ(_ layer: MACaQQuantizedLinear) -> Bool {
+        layer.hadamardBlock == 64 && layer.mode == .affine && layer.bias == nil
+            && layer.rowScale == nil && layer.levels == nil && layer.codebook == nil
+            && layer.activationMode == .fp16 && layer.biases != nil
     }
 }

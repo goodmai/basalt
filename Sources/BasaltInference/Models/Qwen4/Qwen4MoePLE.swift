@@ -74,6 +74,7 @@ package final class Qwen4MoePLEEmbedding: Module {
             return plain
         }
         update(modules: ModuleChildren(values: ["ngram_embedding": .array(replacements.map { .value($0) })]))
+        invalidateCompiledTraces()
     }
 
     package func localHeadIndices(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
@@ -104,6 +105,11 @@ package final class Qwen4MoePLEEmbedding: Module {
     }
 
     package func callAsFunction(tokenIds: MLXArray, cache: KVCache?) -> MLXArray {
+        if let rowStore, tokenIds.size == 1, let fast = lookupSingleTokenFromRowStore(
+            tokenIds: tokenIds, cache: cache, rowStore: rowStore
+        ) {
+            return fast
+        }
         let localRows = localHeadIndices(tokenIds: tokenIds, cache: cache)
         if let rowStore {
             let offsets = MLXArray(headOffsets.map(Int64.init)).reshaped(1, 1, totalHeads)
@@ -127,7 +133,62 @@ package final class Qwen4MoePLEEmbedding: Module {
         return pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: -1)
     }
 
-    private func hashShiftedTokens(_ shifted: [MLXArray]) -> MLXArray {
+    private func lookupSingleTokenFromRowStore(
+        tokenIds: MLXArray,
+        cache: KVCache?,
+        rowStore: NGramRowStore
+    ) -> MLXArray? {
+        let current = tokenIds.asType(.int64).item(Int64.self)
+        let engramCache = Self.engramArraysCache(cache)
+        let prev: [Int64]
+        if let cached = engramCache?[3], cached.size == contextLen {
+            eval(cached)
+            prev = cached.asType(.int64).asArray(Int64.self).map { $0 ^ eosTokenId }
+        } else {
+            prev = [Int64](repeating: eosTokenId, count: contextLen)
+        }
+        var history = prev
+        history.append(current)
+        let globalRows = hostGlobalRowIDs(history: history, current: current)
+        guard let gathered = try? rowStore.lookup(globalRows) else { return nil }
+        if let engramCache {
+            let nextEncoded = Array(history.suffix(contextLen)).map { $0 ^ eosTokenId }
+            engramCache[3] = MLXArray(nextEncoded, [1, contextLen])
+        }
+        return gathered.reshaped(1, 1, pleEmbedDim)
+    }
+
+    package func hostGlobalRowIDs(history: [Int64], current: Int64) -> [Int] {
+        var shifted = [Int64](repeating: eosTokenId, count: ngramSize)
+        shifted[0] = current
+        var alive = true
+        for shift in 1 ..< ngramSize {
+            let prevVal = history[contextLen - shift]
+            alive = alive && (prevVal != eosTokenId)
+            shifted[shift] = alive ? prevVal : eosTokenId
+        }
+        var result: [Int] = []
+        result.reserveCapacity(totalHeads)
+        for ngram in 2 ... ngramSize {
+            let startHead = (ngram - 2) * headsPerNGram
+            var mixed = shifted[0] &* layerMultipliers[0]
+            for pos in 1 ..< ngram {
+                mixed ^= (shifted[pos] &* layerMultipliers[pos])
+            }
+            for offset in 0 ..< headsPerNGram {
+                let h = startHead + offset
+                let sz = Int64(headVocabSizes[h])
+                let rem = mixed % sz
+                let nonNeg = (rem + sz) % sz
+                result.append(Int(nonNeg) + headOffsets[h])
+            }
+        }
+        return result
+    }
+}
+
+extension Qwen4MoePLEEmbedding {
+    fileprivate func hashShiftedTokens(_ shifted: [MLXArray]) -> MLXArray {
         var blocks: [MLXArray] = []
         blocks.reserveCapacity(max(1, ngramSize - 1))
         for ngram in 2 ... ngramSize {

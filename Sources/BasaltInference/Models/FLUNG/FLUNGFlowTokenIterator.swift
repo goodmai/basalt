@@ -9,7 +9,6 @@ struct FLUNGFlowTokenIterator: TokenIteratorProtocol {
     private let stopTokenIds: Set<Int>
     private let cache: [any KVCache]
     private let stateDType: DType
-    private let normalizedTable: MLXArray?
     private let ropePad: Int
     private let temperature: Float
     private let topP: Float
@@ -34,9 +33,9 @@ struct FLUNGFlowTokenIterator: TokenIteratorProtocol {
         self.promptTokens = prompt
         self.stopTokenIds = stopTokenIds.union(model.configuration.eosTokenId.map { [$0] } ?? [])
         self.cache = try model.newFlowCache()
-        self.stateDType = Self.inferActivationDType(model: model)
-        self.normalizedTable = model.normalizedEmbeddingTable()
-        if let normalizedTable { eval(normalizedTable) }
+        let dtype = Self.inferActivationDType(model: model)
+        self.stateDType = dtype
+        model.evaluating { model.prepareFlowSchedule(dtype: dtype) }
         let blockSize = Swift.max(1, model.configuration.blockSize)
         self.ropePad = (blockSize - (prompt.count % blockSize)) % blockSize
         let profile = model.configuration.samplingProfile
@@ -70,14 +69,17 @@ struct FLUNGFlowTokenIterator: TokenIteratorProtocol {
             }
             let blockLen = Swift.min(model.configuration.blockSize, remainingTokens)
             let startOffset = ropePad + promptTokens.count + tokenCount
-            let block = model.evaluating { sampleBlock(length: blockLen, startOffset: startOffset) }
+            let (block, committedCount) = model.evaluating { sampleBlock(length: blockLen, startOffset: startOffset) }
             pendingBlock = block
             pendingCursor = 0
             remainingTokens = Swift.max(0, remainingTokens - block.count)
             let hitStop = block.contains { stopTokenIds.contains($0) }
-            if !hitStop, remainingTokens > 0, !block.isEmpty {
-                let ids = MLXArray(block.map(Int32.init))[.newAxis, 0...]
-                model.evaluating { model.commitAlignedBlock(tokens: ids, cache: cache, positionOffset: startOffset) }
+            if !hitStop, remainingTokens > 0, committedCount < block.count {
+                let tail = Array(block[committedCount...])
+                let ids = MLXArray(tail.map(Int32.init))[.newAxis, 0...]
+                model.evaluating {
+                    model.commitAlignedBlock(tokens: ids, cache: cache, positionOffset: startOffset + committedCount)
+                }
             }
             if block.isEmpty {
                 finished = true
@@ -98,6 +100,17 @@ struct FLUNGFlowTokenIterator: TokenIteratorProtocol {
 }
 
 extension FLUNGFlowTokenIterator {
+    private static let confidenceThreshold: Float = 0.90
+    private static let prefixCommitConfidence: Float = 0.95
+    private static let confidenceMaxT: Float = 0.80
+    private static let minPrefixCommitChunk = 16
+    private static let minRemainingAfterCommit = 8
+    private static let flowMapMaxSteps = 16
+
+    static func effectiveFlowSteps(for configuration: FLUNGConfiguration) -> Int {
+        configuration.flowMap ? Swift.min(configuration.flowSteps, flowMapMaxSteps) : configuration.flowSteps
+    }
+
     static func descentGrid(steps: Int, tMin: Float) -> [Float] {
         let count = Swift.max(2, steps)
         return (0 ... count).map { idx in
@@ -118,6 +131,32 @@ extension FLUNGFlowTokenIterator {
         return masked / maximum(sum(masked, axis: -1, keepDims: true), MLXArray(Float(1e-12)))
     }
 
+    static func effectiveObservedPrefix(_ tokens: [Int], stopTokenIds: Set<Int>, stepIndex: Int) -> [Int] {
+        guard !stopTokenIds.isEmpty,
+              let stopIndex = tokens.firstIndex(where: { stopTokenIds.contains($0) })
+        else { return tokens }
+        if stopIndex == 0 && stepIndex < 4 { return tokens }
+        return Array(tokens[...stopIndex])
+    }
+
+    static func convergedPrefixLength(
+        ids: [Int],
+        probs: [Float],
+        posStable: [Int],
+        minStable: Int = 2,
+        minConfidence: Float = prefixCommitConfidence
+    ) -> Int {
+        var count = 0
+        while count < ids.count, count < probs.count, count < posStable.count,
+              posStable[count] >= minStable, probs[count] >= minConfidence
+        {
+            count += 1
+        }
+        return count
+    }
+}
+
+extension FLUNGFlowTokenIterator {
     private mutating func nextNoise(shape: [Int]) -> MLXArray {
         let (k0, k1) = MLXRandom.split(key: noiseKey)
         noiseKey = k0
@@ -125,36 +164,94 @@ extension FLUNGFlowTokenIterator {
     }
 
     private mutating func prefillPromptChunks() {
-        let blockSize = Swift.max(1, model.configuration.blockSize)
+        let chunkSize = Swift.max(model.configuration.blockSize, 512)
         var start = 0
         while start < promptTokens.count {
-            let chunkSpan = blockSize - ((ropePad + start) % blockSize)
-            let end = Swift.min(promptTokens.count, start + chunkSpan)
+            let end = Swift.min(promptTokens.count, start + chunkSize)
             let chunk = MLXArray(promptTokens[start ..< end].map(Int32.init))[.newAxis, 0...]
             model.prefillAlignedPrefix(tokens: chunk, cache: cache, positionOffset: ropePad + start)
             start = end
         }
     }
 
-    private mutating func sampleBlock(length: Int, startOffset: Int) -> [Int] {
+    private mutating func sampleBlock(length: Int, startOffset: Int) -> ([Int], Int) {
         let cfg = model.configuration
-        let profile = cfg.samplingProfile
-        let ts = Self.descentGrid(steps: cfg.flowSteps, tMin: profile.tMin)
+        let ts = Self.descentGrid(steps: Self.effectiveFlowSteps(for: cfg), tMin: cfg.samplingProfile.tMin)
         var x = nextNoise(shape: [1, length, cfg.inputDim])
         var hint = MLXArray.zeros(like: x)
         var tracker = FLUNGStableStopTracker(patience: cfg.stableStop)
+        var committed: [Int] = []
+        var activeOffset = startOffset
+        var prevIds: [Int] = []
+        var posStable = Array(repeating: 0, count: length)
+
         for i in 0 ..< (ts.count - 1) {
-            let stepResult = stepDenoising(
-                x: &x, hint: &hint, tStart: ts[i], tNext: ts[i + 1],
-                isLast: i == ts.count - 2, startOffset: startOffset)
-            if i == ts.count - 2 || tracker.observe(stepResult) { return stepResult }
+            let isLast = i == ts.count - 2
+            let tNext = ts[i + 1]
+            let (ids, probs) = stepDenoising(
+                x: &x, hint: &hint, tStart: ts[i], tNext: tNext,
+                isLast: isLast, startOffset: activeOffset)
+            Self.updateStability(ids: ids, probs: probs, prevIds: &prevIds, posStable: &posStable)
+            let observed = Self.effectiveObservedPrefix(ids, stopTokenIds: stopTokenIds, stepIndex: i)
+            if isLast || tracker.observe(observed) {
+                return (committed + ids, committed.count)
+            }
+            if tNext <= Self.confidenceMaxT && !observed.isEmpty
+                && Self.allStable(posStable, count: observed.count, minStable: 2)
+            {
+                return (committed + ids, committed.count)
+            }
+            if tNext <= Self.confidenceMaxT && ids.count >= Self.minPrefixCommitChunk + Self.minRemainingAfterCommit {
+                let converged = Self.convergedPrefixLength(ids: ids, probs: probs, posStable: posStable)
+                if converged > 0 && ids[0 ..< converged].contains(where: { stopTokenIds.contains($0) }) {
+                    return (committed + ids, committed.count)
+                }
+                if converged >= Self.minPrefixCommitChunk && ids.count - converged >= Self.minRemainingAfterCommit {
+                    let prefix = Array(ids[0 ..< converged])
+                    let prefixArr = MLXArray(prefix.map(Int32.init))[.newAxis, 0...]
+                    model.commitAlignedBlock(tokens: prefixArr, cache: cache, positionOffset: activeOffset)
+                    committed.append(contentsOf: prefix)
+                    x = x[0..., converged..., 0...]
+                    hint = hint[0..., converged..., 0...]
+                    activeOffset += converged
+                    prevIds = Array(ids[converged...])
+                    posStable = Array(posStable[converged...])
+                    tracker = FLUNGStableStopTracker(patience: cfg.stableStop)
+                }
+            }
         }
-        return []
+        return (committed, committed.count)
     }
 
+    private static func updateStability(
+        ids: [Int], probs: [Float], prevIds: inout [Int], posStable: inout [Int]
+    ) {
+        if posStable.count != ids.count {
+            posStable = Array(repeating: 0, count: ids.count)
+        }
+        for p in 0 ..< ids.count {
+            let confOK = p < probs.count && probs[p] >= confidenceThreshold
+            if prevIds.count == ids.count && prevIds[p] == ids[p] && confOK {
+                posStable[p] += 1
+            } else {
+                posStable[p] = confOK ? 1 : 0
+            }
+        }
+        prevIds = ids
+    }
+
+    private static func allStable(_ posStable: [Int], count: Int, minStable: Int) -> Bool {
+        for p in 0 ..< count where posStable[p] < minStable {
+            return false
+        }
+        return true
+    }
+}
+
+extension FLUNGFlowTokenIterator {
     private mutating func stepDenoising(
         x: inout MLXArray, hint: inout MLXArray, tStart: Float, tNext: Float, isLast: Bool, startOffset: Int
-    ) -> [Int] {
+    ) -> ([Int], [Float]) {
         let profile = model.configuration.samplingProfile
         var t = tStart
         if t > profile.epsMin {
@@ -164,30 +261,71 @@ extension FLUNGFlowTokenIterator {
             x = a * x + Foundation.sqrt(variance) * nextNoise(shape: x.shape)
             t = s
         }
-        let selfCond = model.configuration.selfConditioning ? hint.asType(stateDType) : nil
+        let cond = FLUNGForwardCondition(
+            timestep: t, tRef: tNext,
+            selfCond: model.configuration.selfConditioning ? hint.asType(stateDType) : nil)
         let (logits, flowResidual) = model.predictBlockFlow(
-            states: x.asType(stateDType), timestep: t, tRef: tNext, selfCond: selfCond,
-            cache: cache, positionOffset: startOffset)
-        let candidateIds = argMax(logits, axis: -1)[0]
-        eval(candidateIds)
-        let ids = candidateIds.asArray(Int32.self).map(Int.init)
-        guard !isLast else { return ids }
-        let x0 = expectedState(from: logits)
-        hint = x0
-        if tNext > profile.epsMin {
-            x = (Float(1) - tNext) * x0 + tNext * nextNoise(shape: x.shape)
-        } else {
-            let r = (flowResidual ?? MLXArray.zeros(like: x)).asType(.float32)
-            let denom = Swift.max(t, profile.epsMin)
-            x = x + ((x - x0) / denom + profile.flowResidualScale * r) * (tNext - t)
+            states: x.asType(stateDType), condition: cond,
+            cache: cache, positionOffset: startOffset,
+            computeFlowResidual: !isLast && tNext <= profile.epsMin)
+        if isLast {
+            let candidateIds = argMax(logits, axis: -1)[0]
+            eval(candidateIds)
+            let ids = candidateIds.asArray(Int32.self).map(Int.init)
+            return (ids, Array(repeating: Float(1.0), count: ids.count))
         }
-        eval(x, hint)
-        return ids
+        return finishNonFinalStep(
+            logits: logits, flowResidual: flowResidual, x: &x, hint: &hint, t: t, tNext: tNext)
     }
 
-    private func expectedState(from logits: MLXArray) -> MLXArray {
+    private mutating func finishNonFinalStep(
+        logits: MLXArray, flowResidual: MLXArray?, x: inout MLXArray, hint: inout MLXArray, t: Float, tNext: Float
+    ) -> ([Int], [Float]) {
+        let stepNoise = tNext > model.configuration.samplingProfile.epsMin ? nextNoise(shape: x.shape) : nil
+        if model.configuration.repMode == "embedding",
+           model.embedTable != nil,
+           FLUNGTopPKernel.canUse(logits: logits)
+        {
+            let top = FLUNGTopPKernel.run(logits: logits, temperature: temperature, topP: topP)
+            let gathered = model.cleanStateFromIds(top.topIndices)
+            let x0 = sum(
+                top.topWeights.asType(gathered.dtype).expandedDimensions(axis: -1) * gathered,
+                axis: -2
+            ).asType(.float32)
+            let nextX = advanceFlowState(
+                x: x, x0: x0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
+            eval(nextX, x0, top.argmaxIds, top.top1Probs)
+            hint = x0
+            x = nextX
+            return (top.argmaxIds.asArray(UInt32.self).map(Int.init), top.top1Probs.asArray(Float.self))
+        }
+        let safeTemp = Swift.max(temperature, Float(1e-4))
+        let probs = softmax(logits.asType(.float32) / safeTemp, axis: -1)
+        let candidateIds = argMax(logits, axis: -1)[0]
+        let top1Probs = MLX.max(probs, axis: -1)[0]
+        let x0 = expectedStateFullVocab(from: logits)
+        let nextX = advanceFlowState(x: x, x0: x0, flowResidual: flowResidual, t: t, tNext: tNext, stepNoise: stepNoise)
+        eval(nextX, x0, candidateIds, top1Probs)
+        hint = x0
+        x = nextX
+        return (candidateIds.asArray(Int32.self).map(Int.init), top1Probs.asArray(Float.self))
+    }
+
+    private func advanceFlowState(
+        x: MLXArray, x0: MLXArray, flowResidual: MLXArray?, t: Float, tNext: Float, stepNoise: MLXArray?
+    ) -> MLXArray {
+        let profile = model.configuration.samplingProfile
+        if let stepNoise {
+            return (Float(1) - tNext) * x0 + tNext * stepNoise
+        }
+        let r = (flowResidual ?? MLXArray.zeros(like: x)).asType(.float32)
+        let denom = Swift.max(t, profile.epsMin)
+        return x + ((x - x0) / denom + profile.flowResidualScale * r) * (tNext - t)
+    }
+
+    private func expectedStateFullVocab(from logits: MLXArray) -> MLXArray {
         let filtered = Self.topPMaskedProbabilities(logits, temperature: temperature, topP: topP)
-        guard let table = normalizedTable else {
+        guard let table = model.cachedNormalizedEmbeddingTable() else {
             return filtered.asType(.float32)
         }
         return matmul(filtered.asType(table.dtype), table).asType(.float32)

@@ -31,7 +31,9 @@ public enum ModelFamilyAliases {
             await llm.registerModelType(type) { LFM2MoEModel(try decoder.decode(LFM2MoEConfiguration.self, from: $0)) }
         }
         await llm.registerModelType("deepseek-v2") { DeepseekV2Model(try decoder.decode(DeepseekV2Configuration.self, from: $0)) }
-        await llm.registerModelType("deepseek-v3") { DeepseekV3Model(try decoder.decode(DeepseekV3Configuration.self, from: $0)) }
+        for type in ["deepseek_v3", "deepseek-v3"] {
+            await llm.registerModelType(type) { BasaltDeepseekV3Model(try decoder.decode(BasaltDeepseekV3Configuration.self, from: $0)) }
+        }
         await llm.registerModelType("mimo-v2-flash") { MiMoV2FlashModel(try decoder.decode(MiMoV2FlashConfiguration.self, from: $0)) }
         for type in ["minimax_m1", "minimax-m1", "minimax_m2", "minimax-m2"] {
             await llm.registerModelType(type) { MiniMaxModel(try decoder.decode(MiniMaxConfiguration.self, from: $0)) }
