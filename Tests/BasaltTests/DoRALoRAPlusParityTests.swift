@@ -279,7 +279,9 @@ struct DoRAQDoRANVFP4Tests {
             if case .dora = method {
                 #expect(model.namedModules().contains { $0.1 is QDoRALinear })
             } else {
-                #expect(model.namedModules().contains { $0.1 is QLoRALinear })
+                #expect(model.namedModules().contains {
+                    $0.1 is QLoRALinear || $0.1 is SpectralLoRALinear || $0.1 is QuantizedSpectralLoRALinear
+                })
             }
 
             let step0 = model(tokens, cache: nil).asType(.float32)

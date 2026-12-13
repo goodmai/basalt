@@ -579,7 +579,7 @@ extension BasaltLockfileIO {
     }
 
     private static func canonicalizeMacOSSystemPrefix(_ path: String) -> String {
-        for root in ["/var", "/tmp", "/etc"] where path == root || path.hasPrefix(root + "/") { return "/private" + path }
+        for root in ["var", "tmp", "etc"].map({ "/" + $0 }) where path == root || path.hasPrefix(root + "/") { return "/private" + path }
         return path
     }
 
