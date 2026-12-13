@@ -37,7 +37,7 @@ extension SolverCommand {
         @Option(name: .long, help: "Automatically challenge up to N online bots.")
         var autoMatch: Int = 0
 
-        @Option(name: .long, help: "Maximum concurrent games.")
+        @Option(name: .long, help: "Maximum concurrent games (1-16).")
         var maxConcurrent: Int = 1
 
         @Flag(name: .long, help: "Play rated games when issuing outgoing challenges (default casual).")
@@ -62,8 +62,8 @@ extension SolverCommand {
             if rated && casual {
                 throw ValidationError("--rated and --casual are mutually exclusive")
             }
-            if maxConcurrent < 1 {
-                throw ValidationError("--max-concurrent must be at least 1")
+            if maxConcurrent < 1 || maxConcurrent > 16 {
+                throw ValidationError("--max-concurrent must be between 1 and 16")
             }
             if autoMatch < 0 {
                 throw ValidationError("--auto-match cannot be negative")

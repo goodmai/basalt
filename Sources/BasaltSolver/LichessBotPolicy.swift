@@ -158,7 +158,20 @@ public enum LichessPositionReconstructor {
         variant: LichessVariantKey,
         moves: [String]
     ) throws(LichessBotError) -> Chess {
+        try reconstructPositionAndHistory(
+            initialFen: initialFen, variant: variant, moves: moves
+        ).position
+    }
+
+    public static func reconstructPositionAndHistory(
+        initialFen: String,
+        variant: LichessVariantKey,
+        moves: [String]
+    ) throws(LichessBotError) -> (position: Chess, historyHashes: [UInt64]) {
         var pos = try makeInitialPosition(initialFen: initialFen, variant: variant)
+        var hashes: [UInt64] = []
+        hashes.reserveCapacity(moves.count + 1)
+        hashes.append(pos.zobristHash)
         for uci in moves {
             let trimmed = uci.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
@@ -169,8 +182,9 @@ public enum LichessPositionReconstructor {
             } catch {
                 throw .illegalMove(uci: trimmed, fen: pos.fen)
             }
+            hashes.append(pos.zobristHash)
         }
-        return pos
+        return (pos, hashes)
     }
 
     private static func makeInitialPosition(
@@ -225,6 +239,11 @@ public enum LichessPositionReconstructor {
 }
 
 public enum LichessClockBridge {
+    private struct AllocationOptions {
+        let networkBufferMs: Int
+        let activeGameCount: Int
+    }
+
     public static func allocateMove(
         state: LichessGameStatePayload,
         clockConfig: LichessGameClock?,
@@ -233,27 +252,118 @@ public enum LichessClockBridge {
         budget: SolverResourceBudget,
         networkBufferMs: Int = 250
     ) -> RapidMoveAllocation {
+        allocateScaled(
+            state: state,
+            clockConfig: clockConfig,
+            botIsWhite: botIsWhite,
+            ply: ply,
+            budget: budget,
+            options: AllocationOptions(networkBufferMs: networkBufferMs, activeGameCount: 1)
+        )
+    }
+
+    public static func allocateMove(
+        state: LichessGameStatePayload,
+        clockConfig: LichessGameClock?,
+        botIsWhite: Bool,
+        ply: Int,
+        budget: SolverResourceBudget,
+        activeGameCount: Int
+    ) -> RapidMoveAllocation {
+        allocateScaled(
+            state: state,
+            clockConfig: clockConfig,
+            botIsWhite: botIsWhite,
+            ply: ply,
+            budget: budget,
+            options: AllocationOptions(networkBufferMs: 250, activeGameCount: activeGameCount)
+        )
+    }
+
+    public static func allocateMove(
+        for request: LichessMoveRequest,
+        budget: SolverResourceBudget,
+        networkBufferMs: Int = 250
+    ) -> RapidMoveAllocation {
+        allocateScaled(
+            state: request.state,
+            clockConfig: request.clockConfig,
+            botIsWhite: request.botIsWhite,
+            ply: request.ply,
+            budget: budget,
+            options: AllocationOptions(networkBufferMs: networkBufferMs, activeGameCount: request.activeGameCount)
+        )
+    }
+
+    private static func allocateScaled(
+        state: LichessGameStatePayload,
+        clockConfig: LichessGameClock?,
+        botIsWhite: Bool,
+        ply: Int,
+        budget: SolverResourceBudget,
+        options: AllocationOptions
+    ) -> RapidMoveAllocation {
         let initialMs = max(1_000, clockConfig?.initial ?? max(state.wtime, state.btime))
         let incMs = max(0, clockConfig?.increment ?? (botIsWhite ? state.winc : state.binc))
-        let reserve = max(150, networkBufferMs)
+        let reserve = max(150, options.networkBufferMs)
+        let horizon = initialMs <= 90_000 ? 40 : 38
         let control = RapidTimeControl(
             initialMilliseconds: initialMs,
             incrementMilliseconds: incMs,
             minReserveMilliseconds: reserve,
-            maxMovesHorizon: 60,
-            hardFractionCap: 0.15
+            maxMovesHorizon: horizon,
+            hardFractionCap: 0.14
         )
         var clock = RapidClockState(control: control)
         clock.whiteRemainingMilliseconds = max(0, state.wtime)
         clock.blackRemainingMilliseconds = max(0, state.btime)
         clock.moveCountWhite = (ply + 1) / 2
         clock.moveCountBlack = ply / 2
-        return RapidTimeControlPolicy.allocateMove(
+        let base = RapidTimeControlPolicy.allocateMove(
             clock: clock,
             whiteToMove: botIsWhite,
             ply: ply,
             control: control,
             budget: budget
+        )
+        return scaleForConcurrency(
+            base: base,
+            initialMs: initialMs,
+            incMs: incMs,
+            activeGameCount: options.activeGameCount
+        )
+    }
+
+    private static func scaleForConcurrency(
+        base: RapidMoveAllocation,
+        initialMs: Int,
+        incMs: Int,
+        activeGameCount: Int
+    ) -> RapidMoveAllocation {
+        let boards = max(1, activeGameCount)
+        guard boards > 1 else {
+            let cappedSoft = min(base.softMilliseconds, initialMs <= 90_000 ? 2_500 : 8_000)
+            let cappedHard = min(base.hardMilliseconds, max(cappedSoft, initialMs <= 90_000 ? 4_000 : 12_000))
+            return RapidMoveAllocation(
+                softMilliseconds: cappedSoft,
+                hardMilliseconds: cappedHard,
+                maxDepthBin: base.maxDepthBin,
+                maxFlopsForMove: base.maxFlopsForMove
+            )
+        }
+        let scale = sqrt(Double(boards))
+        let isBullet = initialMs <= 90_000 && incMs == 0
+        let maxSoftCap = isBullet ? 450 : 1_400
+        let maxHardCap = isBullet ? 600 : 1_800
+        let scaledSoft = max(1, Int((Double(base.softMilliseconds) / scale).rounded()))
+        let scaledHardRaw = max(scaledSoft, Int((Double(base.hardMilliseconds) / scale).rounded()))
+        let hard = min(base.hardMilliseconds, min(maxHardCap, scaledHardRaw))
+        let soft = min(hard, min(maxSoftCap, scaledSoft))
+        return RapidMoveAllocation(
+            softMilliseconds: soft,
+            hardMilliseconds: hard,
+            maxDepthBin: min(base.maxDepthBin, boards >= 4 ? 1 : base.maxDepthBin),
+            maxFlopsForMove: base.maxFlopsForMove
         )
     }
 }
