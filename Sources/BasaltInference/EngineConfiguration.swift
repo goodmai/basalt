@@ -25,6 +25,7 @@ public struct EngineConfiguration: Sendable {
     public var mtpDraftHead = false
     public var mtpDraftExperts: Int? = nil
     public var mtpModel: String?
+    public var clusteredHead: ClusteredHeadRuntimeSpec = .disabled
     public var experimentalSamplers = false
     public var grammarJumpForward = false
     public var hybridAnchors = 8
@@ -70,6 +71,7 @@ extension EngineConfiguration {
         configuration.batchSlots = max(1, batchSlots)
         configuration.mtpBlockSize = mtpBlockSize.map { max(2, $0) }
         configuration.mtpDraftExperts = mtpDraftExperts.map { max(1, $0) }
+        configuration.clusteredHead = clusteredHead.normalized()
         configuration.mobaTopK = max(1, mobaTopK)
         configuration.nsaWindow = max(1, nsaWindow)
         configuration.questTopK = questTopK.map { max(1, $0) }
