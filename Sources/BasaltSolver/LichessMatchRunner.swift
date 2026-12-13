@@ -8,6 +8,8 @@ public struct LichessMoveRequest: Sendable {
     public let clockConfig: LichessGameClock?
     public let botIsWhite: Bool
     public let ply: Int
+    public var activeGameCount: Int = 1
+    public var positionHistoryHashes: [UInt64] = []
 
     public init(
         gameId: String,
@@ -50,6 +52,11 @@ public struct LichessMoveChoice: Sendable, Equatable {
 
 public protocol LichessMoveSelector: Sendable {
     func selectMove(for request: LichessMoveRequest) async throws -> LichessMoveChoice
+    func finishGame(gameId: String) async
+}
+
+public extension LichessMoveSelector {
+    func finishGame(gameId: String) async {}
 }
 
 public struct LichessMatchSessionConfig: Sendable, Equatable {
@@ -165,6 +172,7 @@ public actor LichessBotRunner {
     private let tokenForRedaction: String
     private let sleep: @Sendable (Duration) async throws -> Void
     private let logHandler: @Sendable (String) -> Void
+    private var liveActiveGameCount: Int = 0
 
     public init(
         client: LichessBotClient,
@@ -187,7 +195,11 @@ public actor LichessBotRunner {
         log("Lichess BOT verified: @\(account.username) (title=\(account.title ?? "none"))")
         let outgoing = try await buildInitialOutgoingState(account: account)
         var session = SessionState(account: account, outgoing: outgoing, targetGames: resolvedTargetGames())
-        defer { cancelAllTimeouts(&session.timeoutTasks) }
+        liveActiveGameCount = 0
+        defer {
+            liveActiveGameCount = 0
+            cancelAllTimeouts(&session.timeoutTasks)
+        }
 
         try await dispatchOutgoingChallenges(session: &session, continuation: nil)
         if session.outgoing.isOutgoingMode && session.outgoing.challengesCreated == 0 {
@@ -212,7 +224,12 @@ public actor LichessBotRunner {
             acceptedChallenges: session.acceptedCount, declinedChallenges: session.declinedCount)
     }
 
-    public func playSingleGame(gameId: String, selfUsername: String) async throws -> LichessScorecardEntry? {
+    public nonisolated func playSingleGame(gameId: String, selfUsername: String) async throws -> LichessScorecardEntry? {
+        defer {
+            await withTaskCancellationShield {
+                await moveSelector.finishGame(gameId: gameId)
+            }
+        }
         var gameFull: LichessGameFullPayload?
         var latestState: LichessGameStatePayload?
         var lastSubmittedPly = -1
@@ -242,6 +259,10 @@ public actor LichessBotRunner {
         guard let full = gameFull, let finalState = latestState else { return nil }
         return buildScorecardEntry(full: full, state: finalState, selfUsername: selfUsername, moveTimesMs: moveTimesMs)
     }
+
+    private func currentActiveGameCount() -> Int {
+        max(1, liveActiveGameCount)
+    }
 }
 
 extension LichessBotRunner {
@@ -263,6 +284,7 @@ extension LichessBotRunner {
                 id: challengeId, targetBot: targetBot, session: &session, continuation: continuation)
         case .gameFinished(let gameId, let entry, let errMsg):
             session.activeGames.remove(gameId)
+            liveActiveGameCount = session.activeGames.count
             if let errMsg { log("Game \(gameId) error: \(errMsg)") }
             if let entry {
                 session.completedGames.append(entry)
@@ -302,8 +324,10 @@ extension LichessBotRunner {
         case .challenge(let ch):
             if ch.challenger.id.lowercased() == session.account.id.lowercased() { return }
             let decision = LichessChallengePolicy.evaluate(
-                challenge: ch, activeGameCount: session.activeGames.count,
-                selfUsername: session.account.username, config: config.filter)
+                challenge: ch,
+                activeGameCount: session.activeGames.count + session.outgoing.pendingChallenges.count,
+                selfUsername: session.account.username,
+                config: config.filter)
             switch decision {
             case .accept:
                 try await client.acceptChallenge(id: ch.id)
@@ -327,6 +351,7 @@ extension LichessBotRunner {
                 session.timeoutTasks.removeValue(forKey: matchedId)?.cancel()
             }
             session.activeGames.insert(gameId)
+            liveActiveGameCount = session.activeGames.count
             log("Starting game \(config.baseURLString)/\(gameId)")
             let username = session.account.username
             group.addTask {
@@ -468,7 +493,7 @@ extension LichessBotRunner {
 }
 
 extension LichessBotRunner {
-    private func maybePlayTurn(
+    private nonisolated func maybePlayTurn(
         full: LichessGameFullPayload,
         state: LichessGameStatePayload,
         selfUsername: String,
@@ -483,12 +508,16 @@ extension LichessBotRunner {
         guard ply != lastSubmittedPly else { return nil }
         let botIsWhite = full.white.id?.lowercased() == selfUsername.lowercased()
             || full.white.name?.lowercased() == selfUsername.lowercased()
-        let position = try LichessPositionReconstructor.reconstructPosition(
+        let reconstructed = try LichessPositionReconstructor.reconstructPositionAndHistory(
             initialFen: full.initialFen, variant: variant, moves: moves)
+        let position = reconstructed.position
         guard position.outcome == .ongoing, position.whiteToMove == botIsWhite else { return nil }
-        let request = LichessMoveRequest(
+        let activeCount = await currentActiveGameCount()
+        var request = LichessMoveRequest(
             gameId: full.id, position: position, state: state,
             clockConfig: full.clock, botIsWhite: botIsWhite, ply: ply)
+        request.activeGameCount = max(1, activeCount)
+        request.positionHistoryHashes = reconstructed.historyHashes
         let choice = try await moveSelector.selectMove(for: request)
         guard let validUCI = verifyLegalMove(choice.uci, in: position) else {
             throw LichessBotError.illegalMove(uci: choice.uci, fen: position.fen)
@@ -499,14 +528,14 @@ extension LichessBotRunner {
         return choice.elapsedMs
     }
 
-    private func verifyLegalMove(_ uci: String, in position: Chess) -> String? {
+    private nonisolated func verifyLegalMove(_ uci: String, in position: Chess) -> String? {
         for item in position.legalMovesUCI where item.uci == uci {
             return item.uci
         }
         return nil
     }
 
-    private func buildScorecardEntry(
+    private nonisolated func buildScorecardEntry(
         full: LichessGameFullPayload,
         state: LichessGameStatePayload,
         selfUsername: String,
@@ -551,7 +580,7 @@ extension LichessBotRunner {
         }
     }
 
-    private func log(_ message: String) {
+    private nonisolated func log(_ message: String) {
         logHandler(LichessSecretRedactor.redact(message, token: tokenForRedaction))
     }
 }
