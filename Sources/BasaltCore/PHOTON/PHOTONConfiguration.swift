@@ -170,6 +170,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
     public var decodingMode: PHOTONDecodingMode
     public var recursiveLossAlpha: Float
     public var qkNorm: Bool
+    public var engramSpec: PHOTONEngramSpec?
 
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
@@ -200,6 +201,8 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         case recursiveLossAlpha = "recursive_loss_alpha"
         case qkNorm = "qk_norm"
         case useQKNorm = "use_qk_norm"
+        case engramSpec = "engram_spec"
+        case engram
     }
 
     public init(
@@ -232,6 +235,7 @@ public struct PHOTONConfiguration: Codable, Sendable, Equatable, Hashable {
         self.decodingMode = decodingMode
         self.recursiveLossAlpha = recursiveLossAlpha
         self.qkNorm = false
+        self.engramSpec = nil
     }
 }
 
@@ -283,6 +287,8 @@ extension PHOTONConfiguration {
         qkNorm = try c.decodeIfPresent(Bool.self, forKey: .qkNorm)
             ?? c.decodeIfPresent(Bool.self, forKey: .useQKNorm)
             ?? false
+        engramSpec = try c.decodeIfPresent(PHOTONEngramSpec.self, forKey: .engramSpec)
+            ?? c.decodeIfPresent(PHOTONEngramSpec.self, forKey: .engram)
     }
 
     private static func firstInt(
@@ -325,6 +331,7 @@ extension PHOTONConfiguration {
         try c.encode(decodingMode, forKey: .decodingMode)
         try c.encode(recursiveLossAlpha, forKey: .recursiveLossAlpha)
         try c.encode(qkNorm, forKey: .qkNorm)
+        try c.encodeIfPresent(engramSpec, forKey: .engramSpec)
     }
 }
 
@@ -349,6 +356,7 @@ extension PHOTONConfiguration {
         try validateDimensions()
         try validateNumerics()
         try validateMoESpecs()
+        try engramSpec?.validate(path: modelType)
         return self
     }
 
