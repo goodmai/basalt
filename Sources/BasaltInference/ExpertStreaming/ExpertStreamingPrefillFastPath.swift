@@ -3,7 +3,7 @@ import Foundation
 import MLX
 
 struct ExpertStepMemo {
-    let indicesID: ObjectIdentifier
+    let indices: MLXArray
     let routed: [Int]
     let ids: [Int]
     var lastMappedSlots: [UInt32]? = nil
@@ -97,9 +97,8 @@ extension ExpertStore {
         sortedIndices: Bool = false
     ) -> (routed: [Int], ids: [Int]) {
         let state = groups[groupIndex(module: module)]
-        let idxID = ObjectIdentifier(indices)
         if module != state.entry {
-            if let memo = state.cachedStep, memo.indicesID == idxID {
+            if let memo = state.cachedStep, memo.indices === indices {
                 finishInFlight(state)
                 if module == state.exit { state.cachedStep = nil }
                 return (memo.routed, memo.ids)
@@ -111,7 +110,7 @@ extension ExpertStore {
         }
         let routed = computeEntryStep(state: state, x: x, indices: indices, sortedIndices: sortedIndices)
         let ids = Array(Set(routed)).sorted()
-        state.cachedStep = state.modules.count > 1 ? ExpertStepMemo(indicesID: idxID, routed: routed, ids: ids) : nil
+        state.cachedStep = state.modules.count > 1 ? ExpertStepMemo(indices: indices, routed: routed, ids: ids) : nil
         return (routed, ids)
     }
 
@@ -150,6 +149,7 @@ extension ExpertStore {
                 sorted: sorted,
                 projector: projector
             ), state: state)
+            pendingSlotReads[input.module] = output
         } else {
             let batch = OverflowBatch(input: input, routed: routed, ids: ids)
             output = forwardOverflow(batch: batch, projector: projector)
@@ -165,7 +165,9 @@ extension ExpertStore {
         siblingLoads: [(module: Int, loads: [ExpertSlotTable.Load])]
     ) {
         let allLoads = [(module: module, loads: entryLoads)] + siblingLoads
-        guard !allLoads.allSatisfy(\.loads.isEmpty) else { return }
+        let dirty = allLoads.compactMap { $0.loads.isEmpty ? nil : $0.module }
+        guard !dirty.isEmpty else { return }
+        synchronizeSlotWrites(modules: dirty)
         if loadDemandFromPack(group: state.group, loadsByModule: allLoads) { return }
         let overlapSiblings = module == state.entry && !state.singleToken && !siblingLoads.isEmpty
         if !overlapSiblings {
@@ -264,6 +266,7 @@ private extension ExpertStore {
             sorted: useSorted && split.cachedPos.count / max(1, modules[module].table.capacity) >= 2,
             projector: projector
         ))
+        pendingSlotReads[module] = outCached
         asyncEval(outCached)
         let missingIds = split.missingIdSet.sorted()
         var rankOf: [Int: UInt32] = Dictionary(minimumCapacity: missingIds.count)

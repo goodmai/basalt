@@ -110,32 +110,36 @@ extension ChessDeepSearch {
         }
         let stopFlag = SMPStopSignal()
         let start = ContinuousClock.now
-        let outcomes = await withTaskGroup(of: (Int, ChessDeepSearchResult).self) { group in
-            for workerId in 0 ..< workers {
-                var workerCfg = config
-                if workerId > 0 {
-                    workerCfg.aspirationWindowCp = config.aspirationWindowCp + Int32((workerId % 4) * 10)
+        let outcomes = await withTaskCancellationHandler {
+            await withTaskGroup(of: (Int, ChessDeepSearchResult).self) { group in
+                for workerId in 0 ..< workers {
+                    var workerCfg = config
+                    if workerId > 0 {
+                        workerCfg.aspirationWindowCp = config.aspirationWindowCp + Int32((workerId % 4) * 10)
+                    }
+                    let payload = SMPWorkerConfig(
+                        workerId: workerId,
+                        position: position,
+                        deadline: deadline,
+                        sharedTable: sharedTable,
+                        historyHashes: historyHashes,
+                        rootPriors: rootPriors,
+                        config: workerCfg,
+                        stopFlag: stopFlag
+                    )
+                    group.addTask {
+                        await runSMPWorker(payload)
+                    }
                 }
-                let payload = SMPWorkerConfig(
-                    workerId: workerId,
-                    position: position,
-                    deadline: deadline,
-                    sharedTable: sharedTable,
-                    historyHashes: historyHashes,
-                    rootPriors: rootPriors,
-                    config: workerCfg,
-                    stopFlag: stopFlag
-                )
-                group.addTask {
-                    await runSMPWorker(payload)
+                var collected: [(Int, ChessDeepSearchResult)] = []
+                collected.reserveCapacity(workers)
+                for await item in group {
+                    collected.append(item)
                 }
+                return collected
             }
-            var collected: [(Int, ChessDeepSearchResult)] = []
-            collected.reserveCapacity(workers)
-            for await item in group {
-                collected.append(item)
-            }
-            return collected
+        } onCancel: {
+            stopFlag.stop()
         }
         return selectBestSMPResult(outcomes: outcomes, start: start)
     }
@@ -262,7 +266,7 @@ extension DeepSearchContext {
             return
         }
         if (nodesVisited & 1023) == 0 && currentIterDepth > startDepth {
-            if stopFlag?.isStopped == true || ContinuousClock.now >= deadline {
+            if stopFlag?.isStopped == true || Task.isCancelled || ContinuousClock.now >= deadline {
                 timedOut = true
             }
         }

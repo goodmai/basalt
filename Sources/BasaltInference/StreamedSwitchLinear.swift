@@ -229,6 +229,8 @@ final class ExpertStore {
     var gpuSlotMaps = GPUSlotMapBank()
     var optimisticTracker = OptimisticWindowTracker()
     var routing = ExpertRouting()
+    var pendingSlotReads: [Int: MLXArray] = [:]
+    var hasPendingOptimisticReads = false
     private(set) var capacity: ByteCount
     private(set) var budgetPlan: ExpertCacheBudgetPlan?
 
@@ -246,6 +248,7 @@ final class ExpertStore {
 
     func configureSlots(capacity newCapacity: ByteCount, budget: ExpertCacheBudgetPlan? = nil) throws(BasaltError) {
         drainAllInFlight()
+        synchronizeAllSlotWrites()
         capacity = newCapacity
         budgetPlan = budget
         modules = try Self.makeModules(layouts: layouts, capacity: newCapacity)
@@ -304,6 +307,7 @@ final class ExpertStore {
 
     func resetStats() {
         drainAllInFlight()
+        synchronizeAllSlotWrites()
         stats = ExpertCacheStats()
     }
 
@@ -372,12 +376,7 @@ final class ExpertStore {
                 }
             }
         }
-        loadSlotDemand(
-            state: state,
-            module: module,
-            entryLoads: placement.loads,
-            siblingLoads: siblingLoads
-        )
+        loadSlotDemand(state: state, module: module, entryLoads: placement.loads, siblingLoads: siblingLoads)
         stats.hits += ids.count - placement.misses
         stats.misses += placement.misses
         stats.evictions += placement.evictions
@@ -392,17 +391,21 @@ extension ExpertStore {
         let skipping = skipsNextWarmStart
         skipsNextWarmStart = false
         var loadRequests: [ExpertReader.Request] = []
+        var dirtyModules: [Int] = []
+        var seenDirty: Set<Int> = []
         for state in groups {
             defer { state.prefillCounts.removeAll(keepingCapacity: true) }
             guard warmStart, !skipping, !state.prefillCounts.isEmpty else { continue }
             let ranked = state.prefillCounts.sorted { ($0.value, -$0.key) > ($1.value, -$1.key) }.map(\.key)
             for member in state.modules {
                 let placement = modules[member].table.warm(ranked)
+                if !placement.loads.isEmpty, seenDirty.insert(member).inserted { dirtyModules.append(member) }
                 loadRequests += requests(module: member, placement.loads)
                 stats.warmed += placement.loads.count
                 stats.evictions += placement.evictions
             }
         }
+        synchronizeSlotWrites(modules: dirtyModules)
         ExpertReader.read(loadRequests)
     }
 
@@ -445,6 +448,7 @@ extension ExpertStore {
             stats.evictions += ahead.evictions
         }
         guard !aheadByModule.allSatisfy(\.loads.isEmpty) else { return }
+        synchronizeSlotWrites(modules: aheadByModule.compactMap { $0.loads.isEmpty ? nil : $0.module })
         if startPackPrefetch(group: group, experts: candidates, aheadByModule: aheadByModule) {
             return
         }
@@ -540,17 +544,9 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
     override func callAsFunction(_ x: MLXArray, _ indices: MLXArray, sortedIndices: Bool = false) -> MLXArray {
         let layout = store.layouts[module]
         if indices.size == 0 {
-            return MLXArray.zeros(
-                Self.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output),
-                dtype: x.dtype)
+            return MLXArray.zeros(Self.emptyOutputShape(x: x, indices: indices, outputDims: layout.dimensions.output), dtype: x.dtype)
         }
-        let input = StreamedForwardInput(
-            module: module,
-            x: x,
-            indices: indices,
-            sortedIndices: sortedIndices,
-            quantized: layout.quantization != nil
-        )
+        let input = StreamedForwardInput(module: module, x: x, indices: indices, sortedIndices: sortedIndices, quantized: layout.quantization != nil)
         return store.forwardStreamed(input) { call in
             self.project(call.x, call.experts, call.slotIndices, sorted: call.sorted)
         }
@@ -587,8 +583,7 @@ final class StreamedSwitchLinear: SwitchLinear, UntracedModule {
             if let quantization, let scales = experts.scales {
                 MLX.gatherQuantizedMM(
                     x, experts.weight, scales: scales, biases: experts.biases, rhsIndices: indices, transpose: true,
-                    groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode,
-                    globalScale: experts.globalScale, sortedIndices: sorted)
+                    groupSize: quantization.groupSize, bits: quantization.bits, mode: quantization.mode, globalScale: experts.globalScale, sortedIndices: sorted)
             } else {
                 MLX.gatherMM(x, experts.weight.swappedAxes(-1, -2), rhsIndices: indices, sortedIndices: sorted)
             }

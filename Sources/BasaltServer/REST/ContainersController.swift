@@ -224,7 +224,11 @@ struct ContainersController: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
-        let data = (try? encoder.encode(value)) ?? Data()
-        return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
+        do {
+            let data = try encoder.encode(value)
+            return Response(status: .ok, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(bytes: data)))
+        } catch {
+            return ProviderErrorResponse.response(status: .internalServerError, message: "Failed to encode JSON response.", shape: .openAI)
+        }
     }
 }
