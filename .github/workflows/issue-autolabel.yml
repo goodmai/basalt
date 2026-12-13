@@ -1,0 +1,85 @@
+name: Issue Auto-Label
+
+on:
+  issues:
+    types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to classify and label
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  autolabel:
+    name: Classify & label issue
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Determine and apply domain labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          issue_number = os.environ.get("ISSUE_NUMBER", "").strip()
+          if not issue_number.isdigit():
+              sys.exit(0)
+
+          title = os.environ.get("ISSUE_TITLE", "")
+          body = os.environ.get("ISSUE_BODY", "")
+          if not title:
+              raw = subprocess.check_output(
+                  ["gh", "issue", "view", issue_number, "--repo", repo, "--json", "title,body"],
+                  text=True,
+              )
+              payload = json.loads(raw)
+              title = payload.get("title", "")
+              body = payload.get("body", "")
+
+          haystack = f"{title}\n{body}".lower()
+          rules = [
+              ("security", r"\b(cve|ssrf|dns[- ]rebinding|auth bypass|symlink|path traversal|sandbox|origin header|tls|mtls)\b"),
+              ("mlx", r"\b(mlx|metal|metallib|nax|mxfp4|nvfp4|macaq|quantiz|safetensors|gguf)\b"),
+              ("kv-cache", r"\b(kv[- ]?cache|prefix cache|ssd cache|rotatingkvcache|boundary snapshot)\b"),
+              ("release-ci", r"\b(workflow|github actions|homebrew|formula|dmg|ci|packaging)\b"),
+              ("docs-i18n", r"\b(readme|translation|i18n|localizable|monograph|documentation)\b"),
+              ("bug", r"^\[bug\]|\b(crash|sigabrt|sigtrap|sigbus|oom|jetsam|panic|regression)\b"),
+              ("enhancement", r"^\[feat\]|^\[verify\]|\b(feature request|support for|add support)\b"),
+          ]
+
+          matched = [label for label, pattern in rules if re.search(pattern, haystack)]
+          if not matched:
+              sys.exit(0)
+
+          existing_raw = subprocess.check_output(
+              ["gh", "label", "list", "--repo", repo, "--limit", "200", "--json", "name"],
+              text=True,
+          )
+          available = {item["name"] for item in json.loads(existing_raw)}
+          to_apply = [label for label in matched if label in available]
+          if not to_apply:
+              sys.exit(0)
+
+          cmd = ["gh", "issue", "edit", issue_number, "--repo", repo]
+          for label in to_apply:
+              cmd.extend(["--add-label", label])
+          subprocess.check_call(cmd)
+          PY

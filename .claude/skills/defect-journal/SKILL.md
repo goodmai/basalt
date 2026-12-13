@@ -1,6 +1,6 @@
 ---
 name: defect-journal
-description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-18` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
+description: Audit/fix defect journal and anti-recurrence protocol for basalt using jj and Swift CLI (`scripts/defect_journal.swift`). Records verified bugs/fixes into gitignored `.basalt/defect-journal.jsonl` (never committed), enforces engineering rules `DJ-1`..`DJ-23` with Swift 6.4 examples, and provides executable checklists for spec review, code/PR review, post-model Gate C checks, and test-method audits. Use when running audits, fixing regressions, reviewing specs or PRs, validating real models, or auditing tests.
 ---
 
 # Defect Journal & Anti-Recurrence Protocol (`jj` + Swift CLI)
@@ -45,7 +45,7 @@ swift scripts/defect_journal.swift checklist --stage post-model
 swift scripts/defect_journal.swift checklist --stage test-methods
 swift scripts/defect_journal.swift checklist --stage all
 
-# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-18`)
+# 3. Inspect anti-recurrence rules (`DJ-1`..`DJ-23`)
 swift scripts/defect_journal.swift rules
 swift scripts/defect_journal.swift rules --id DJ-2 --json
 
@@ -72,7 +72,7 @@ swift scripts/defect_journal.swift report --stage audit --rule DJ-1 --format jso
 
 ---
 
-## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-18`) with Swift Examples
+## 3. Anti-Recurrence Rules (`DJ-1`..`DJ-23`) with Swift Examples
 
 *(Remember `CONTRIBUTING.md`: production Swift files and Swift scripts contain zero `//`, `///`, or `/* */` comments.)*
 
@@ -498,6 +498,30 @@ Distilled from `llama.cpp`, `vLLM`, `SGLang`, `Ollama`, `mlx-lm`, `mlx`, `Tensor
 3. **8-Way Concurrent Metal & Long-Step Quantized Stress (`sglang#37633`, `mlx#3216`, `mlx#2670`):** Gate C must include an `8+` concurrent request Metal stress run (catches concurrency-only IMA hidden at `B=1`) and a `> 2,048`-step quantized decode run (`QuantizedMatmul::eval_gpu`); validate tensor shapes/bounds BEFORE dispatching MLX eval so uncatchable C++ background-thread faults cannot crash the server.
 4. **Multi-Mac Cluster Hygiene (`exo#1664`, `exo#1808`, `exo#732`, `exo#1050`, `exo#1641`):** Stream shards directly to target ranks (never load full unsharded weights into Node 0 RAM first), gracefully fall back RDMA -> TCP on Thunderbolt 5 when RDMA is unavailable, stress-test parallel sub-agent tool bursts across ranks, and run fast localhost stub-engine multi-node scenarios in CI.
 
+### `DJ-23` — Parallel Worker `AGENT_NAME` Isolation, Frozen Cross-Slot Route/Type Contracts, Cooperative Async Tests & Dynamic Test PEMs
+Hard-won multi-agent consolidation and CI safety invariants:
+1. **Unique `AGENT_NAME` per Parallel Worker on `bus run`:** Never invoke `bus run --claim` with a shared default `AGENT_NAME` across concurrent wave workers; assign each worker a distinct identity (e.g. `AGENT_NAME=agy-f7`) so one worker can never steal or release a sibling worker's build/GPU claim.
+2. **Frozen Cross-Slot REST Routes & Public Type Table in `spec-review`:** Before launching parallel slots that touch shared REST/MCP/Core seams, freeze an explicit table of exact HTTP routes, DTO field names, and public type signatures in `spec-review` so consolidation never breaks on duplicate routes or drifted signatures.
+3. **Zero Busy-Spin Async Tests Without `await`/Timeout:** Never poll shared state in a tight synchronous `while` loop inside an `async` test; use deterministic continuations or bounded `await` iterations with explicit timeouts so Swift's cooperative thread pool cannot starve or hang CI.
+4. **Dynamic PEM Header Construction for Security Audit:** Never commit literal PEM private-key header markers in unit-test fixtures (trips `scripts/security_audit.sh` hardcoded-secret checks); assemble synthetic PEM boundaries dynamically at runtime from separate tokens (e.g. `["-----BEGIN", "PRIVATE", "KEY-----"].joined(separator: " ")`).
+
+**Avoid:**
+```bash
+bus run --claim "build" -- swift test
+```
+```swift
+while !flag.load() {}
+```
+
+**Do:**
+```bash
+AGENT_NAME=agy-f7 "$HOME/Library/Application Support/basalt-agents/bin/bus" run --claim "F7 build/test" -- swift test
+```
+```swift
+let pemHeader = ["-----BEGIN", "PRIVATE", "KEY-----"].joined(separator: " ")
+await waiter.waitForSignal()
+```
+
 ---
 
 ## 4. Checklists by Stage
@@ -515,6 +539,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-16**: Allowed-root path containment, pre-decode image/header allocation bounds, throwing numerical solver contracts, and non-conforming `-inf`/`nan` JSON serialization are specified up front.
 - [ ] **DJ-17 / DJ-18**: Non-AR-text `skipsTeacherForcedProbe` registration, `withBasaltForwardProbe` + `PromptCache` hybrid hooks, contained HF `snapshots->blobs` symlink validation, checkpoint-wide Conv2d NCHW/OHWI inference, and real-task visual/domain Gate C acceptance criteria are specified up front.
 - [ ] **DJ-19..DJ-22**: Cross-prompt KV isolation, combined `PrefixCache + Speculative + ThinkingBudget` parity, deny-by-default auth & multimodal SSRF bounds, grammar DFA/recursion DoS caps, single-source CLI/config & centralized `ENV` reader, `64-bit` Metal MoE offsets, `metalfe` NAX canary, and shard-before-load cluster contracts are specified up front.
+- [ ] **DJ-23**: Unique `AGENT_NAME` assigned per parallel worker for `bus run`, cross-slot REST routes and public type/signature table frozen before fan-out, cooperative async test synchronization (zero busy-spin loops), and dynamic PEM header construction for test fixtures.
 
 ### Stage 2: Code / PR Review (`code-review`)
 - [ ] **DJ-1**: All format/precision/bias/scale combinations handled uniformly (`encodeQuantizedTarget`, unscaled sparse export, biased `.mxfp4`/`.mxfp8`/`.nvfp4` in `resolveBase`, `dequantizeWithGlobalScale`, no direct `.weight` reads on potentially quantized `Embedding`, converter fast paths require `recipe == .rtn && !qatRefine`, odd-width `uint16` codebook packs preserve dtype, `SwitchLinear` masks `bias` on invalid expert indices, re-freeze `Quantized` + `NF4Linear`/`NF4SwitchLinear` via `reFreezeQuantizedModules` after `model.unfreeze()`, validate `[numExperts]` `global_scale` & `0..<E` presence, handle both PyTorch NCHW and MLX NHWC checkpoints).
@@ -536,6 +561,7 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-17**: Distinct `MLXArray` instances per `@ParameterInfo` (zero shared-instance aliasing), `stopGradient` weight snapshots, `ModelProbe` `text.count >= 2` / `rawLogits.size > 0` guards + `skipsTeacherForcedProbe`, `withBasaltForwardProbe` + `cacheIsHybrid` wiring, and contained HF Hub `snapshots->blobs` symlink validation.
 - [ ] **DJ-18**: Checkpoint-wide 4D Conv2d NCHW/OHWI layout inference (never skipping transpose solely on `metadata["format"] == "mlx"`), component-scoped MACaQ/VAE manifest remapping, pre-scaled Metal E8M0 kernels (`max_abs < 1.0f` by `16.0f`, `v / sc` without `1.0f / sc`), exact E2M1 round-half-to-even, 3D MoE MACaQ GGUF untransform, `saveDType` `pre_scale` rounding, and `w4a4`/`w4a8` fallback coverage.
 - [ ] **DJ-19..DJ-22**: Atomic validate-before-mutate settings, `thinking_budget <= max_tokens`, `Origin` check on local privileged routes, `ffmpeg -nostdin` / non-interactive shells, `MLX.Memory.clearCache()` on unload/swap + GDN scratch accounting, 2-secret KV isolation, SSE disconnect cancellation, deny-by-default auth + multimodal SSRF validation, GBNF/JSON-Schema DFA/depth/timeout caps, 64-bit Metal `ulong` offsets, and centralized `ENV` config reader (zero scattered `ProcessInfo.environment` lookups).
+- [ ] **DJ-23**: Unique `AGENT_NAME` per parallel worker on `bus run`, cross-slot REST routes & public types match the frozen spec table, zero busy-spin async `while` loops without `await`/timeout, and synthetic test PEM headers constructed dynamically so `scripts/security_audit.sh` passes cleanly.
 
 ### Stage 3: Post-Model / Real-Model Gate C Checks (`post-model`)
 - [ ] **DJ-1 / DJ-3 (`basalt-model-runs`)**: Run Release binary sequentially under GPU lock across >= 2 families + Gemma 4 (e.g. `GigaEdge-LLM`, `LFM3-1.7B-MLX-4bit`, `Raon-1-nano-mlx`, `Nemotron-3-Nano-4B`, `gemma-4-12B-it-qat-4bit`) using HF symlinks cleanly, verifying Gemma 4 explicit `<bos>` scoring and `<|channel>thought` / Qwen `<think>` stripping.
@@ -557,4 +583,5 @@ Run `swift scripts/defect_journal.swift checklist --stage <stage>` to print or e
 - [ ] **DJ-16**: Test symlink/out-of-root/FIFO rejection before open, pre-decode `1x16385` image & EXIF 1..8 orientation bounds, non-finite WLS/Shapley error propagation, Pearl `do()` zero-weight branch normalization, non-conforming `-inf` JSON encoding, and SSD `[1]` placeholder + `Qwen4GDNCache` MTP parity on `TinyModel.make(.qwen4Moe)`.
 - [ ] **DJ-17 / DJ-18**: Test distinct `@ParameterInfo` mutation isolation across `Module.update`, `ModelProbe` empty-logit guards, `withBasaltForwardProbe` + 2-turn `PromptCache` reuse, contained HF `snapshots->blobs` symlink resolution, ambiguous `[128, 3, 3, 3]` Conv2d layout inference under `format == "mlx"`, Metal E8M0 `1e-37`/`1e35` activations + all 7 E2M1 midpoints vs `MLX.quantized`, 3D MoE MACaQ GGUF parity, and sparse `PHOTONLevelCache` `state`/`metaState` round-trips.
 - [ ] **DJ-19..DJ-22**: Test 2-secret concurrent KV cache isolation (`SECRET_A`/`SECRET_B`), combined `PrefixCache Hit + Speculative/MTP/DFlash + ThinkingBudget` parity, `RotatingKVCache` multi-token SWA eviction, SSE client-abort zero-zombie cancellation, tight KV-budget (`16 MB`) non-corruption, GBNF/JSON-Schema DoS depth/state/timeout refusals, deny-by-default auth + SSRF refusals, tool calls inside/outside `<think>`, canonical text-block vs string prompt-cache hash parity, and centralized env-reader gate test.
+- [ ] **DJ-23**: Async tests use continuations or bounded `await`/timeout (zero busy-spin loops), synthetic PEM fixtures construct header markers dynamically without tripping `scripts/security_audit.sh`, and parallel `bus run` invocations use unique per-worker `AGENT_NAME`.
 - [ ] **Coverage & Hygiene**: `check_changed_coverage.swift >= 60%`, 0 `XCTestCase`, 0 global `MLXRandom.seed`, 0 comments.

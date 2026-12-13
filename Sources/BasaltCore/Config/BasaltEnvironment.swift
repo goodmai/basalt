@@ -25,10 +25,14 @@ public enum BasaltEnvironmentKey: String, Sendable, CaseIterable, Hashable {
     case launchHost = "BASALT_LAUNCH_HOST"
     case launchPort = "BASALT_LAUNCH_PORT"
     case allowPrivateMultimodalURLs = "BASALT_ALLOW_PRIVATE_MULTIMODAL_URLS"
+    case playStrategyTokenLower = "ps_token"
+    case playStrategyTokenUpper = "PS_TOKEN"
+    case playStrategyTokenFull = "PLAYSTRATEGY_TOKEN"
 
     public var isSecret: Bool {
         switch self {
-        case .apiKey, .hfToken, .hfHubToken, .msToken:
+        case .apiKey, .hfToken, .hfHubToken, .msToken,
+             .playStrategyTokenLower, .playStrategyTokenUpper, .playStrategyTokenFull:
             true
         case .strictNonHealthAuth, .hfEndpoint, .msEndpoint, .modelDirs,
              .tlsPort, .tlsCertPath, .tlsKeyPath, .tlsClientCAPath, .tlsRequireClientCert,
@@ -93,6 +97,9 @@ public struct BasaltEnvironment: Sendable, Equatable {
     public var hfEndpoint: String? { string(.hfEndpoint) }
     public var msEndpoint: String? { string(.msEndpoint) }
     public var msToken: String? { string(.msToken) }
+    public var playStrategyToken: String? {
+        string(.playStrategyTokenLower) ?? string(.playStrategyTokenUpper) ?? string(.playStrategyTokenFull)
+    }
     public var modelDirectories: [String] { paths(.modelDirs) }
     public var tlsPort: Int? { optionalInt(.tlsPort, in: 1 ... 65_535) }
     public var tlsCertPath: String? { string(.tlsCertPath) }

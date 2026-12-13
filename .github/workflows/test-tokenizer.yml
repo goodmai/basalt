@@ -1,0 +1,86 @@
+name: Tokenizer Tests
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'Sources/BasaltCore/**Tokenizer**'
+      - 'Sources/BasaltCore/**ControlToken**'
+      - 'Sources/BasaltInference/**Tokenizer**'
+      - 'Sources/BasaltInference/**Template**'
+      - 'Tests/BasaltTests/**Tokenizer**'
+      - 'Tests/BasaltTests/**ControlToken**'
+      - 'Tests/BasaltTests/TemplateGoldenTests.swift'
+      - 'Tests/BasaltTests/SwiftTransformersCompatibilityTests.swift'
+      - '.github/workflows/test-tokenizer.yml'
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: test-tokenizer-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tokenizer:
+    name: Tokenizer & Chat Template Gate
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false)
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    env:
+      SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH: 6
+    steps:
+      - name: Claim GPU on agent bus
+        id: claim-gpu
+        env:
+          AGENT_NAME: ci-tokenizer-${{ github.run_id }}
+          BUS_REF: ${{ github.ref_name }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            while true; do
+              set +e
+              "$BUS" gpu claim "CI tokenizer $BUS_REF (run ${GITHUB_RUN_ID})" --minutes 30 --ref "$BUS_REF"
+              RC=$?
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                break
+              elif [ "$RC" -eq 2 ]; then
+                sleep 15
+              else
+                exit "$RC"
+              fi
+            done
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
+
+      - name: Configure Swift toolchain
+        uses: ./.github/actions/xcode-toolchain
+
+      - name: Build tests
+        run: swift build --build-tests -Xswiftc -warnings-as-errors
+
+      - name: MLX Metal kernels
+        uses: ./.github/actions/mlx-metallib
+
+      - name: Run tokenizer suites
+        run: swift test --skip-build --parallel --filter 'TokenizerRegexCompatibilityTests|RWKVWorldTokenizerTests|MetaspaceBoundaryTokenizerTests|ControlTokenGuardTests|ControlTokenPolicyTests|UniversalControlTokens1311Tests|SwiftTransformersCompatibilityTests|TemplateGoldenTests'
+
+      - name: Release GPU on agent bus
+        if: always() && steps.claim-gpu.outcome == 'success'
+        env:
+          AGENT_NAME: ci-tokenizer-${{ github.run_id }}
+        run: |
+          BUS="$HOME/Library/Application Support/basalt-agents/bin/bus"
+          [ -x "$BUS" ] || BUS="/private/tmp/basalt-agents/bus/bus"
+          if [ -x "$BUS" ]; then
+            "$BUS" gpu release || true
+          fi
